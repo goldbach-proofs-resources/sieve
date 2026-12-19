@@ -6,7 +6,7 @@
 
 use super::level::U;
 use super::locals::merge;
-use super::source::{DeclEntry, DeclKind, List, Name, E, TAG_PI};
+use super::source::{DeclEntry, DeclKind, List, Name, BVAR_MASK, E, TAG_BVAR, TAG_PI};
 use super::{
     Check, Env, Scope, SmallArgs, V2Error, Val, ABS, MAX_CHECKED_BINDERS, MAX_SEMANTIC_DEPTH,
     NATIVE_DEPTH_LIMIT, R, V,
@@ -148,10 +148,18 @@ impl Check<'_> {
         match self.node(v) {
             Val::App(..) => self.infer_app::<false>(v),
             Val::Pi(d, s) => {
-                let x = self.eigen(d, self.top(v));
-                let b = self.inst(s, x)?;
-                let u = self.known_sort(d)?;
+                let b = if (s.0 & ABS) == 0 && (self.p.uses[s.0 as usize] & BVAR_MASK) == 0 {
+                    let root = self.h.roots[self.h.env[s.1 as usize].sub as usize];
+                    self.eval(s.0, root)?
+                } else {
+                    let x = self.eigen(d, self.top(v));
+                    self.inst(s, x)?
+                };
                 let w = self.known_sort(b)?;
+                if w == 0 {
+                    return Ok(self.v(Val::Sort(0)));
+                }
+                let u = self.known_sort(d)?;
                 let level = self.h.levels.imax(u, w);
                 Ok(self.v(Val::Sort(level)))
             }
@@ -203,33 +211,30 @@ impl Check<'_> {
     }
 
     #[inline]
-    pub(crate) fn prop(&mut self, t: V) -> R<bool> {
-        match self.node(t) {
-            Val::Sort(_) => return Ok(false),
-            Val::Const(n, us) => {
-                if let Ok(d) = self.decl(n) {
-                    if let DeclKind::Ind(idx) = d.kind {
-                        let ind = &self.p.inds[idx as usize];
-                        if ind.params == 0
-                            && ind.indices == 0
-                            && self.p.lists.get(d.params).len() == self.h.levels.lists.get(us).len()
-                        {
-                            if ind.returns_prop {
-                                return Ok(true);
-                            }
-                            if ind.returns_type {
-                                return Ok(false);
-                            }
-                        }
+    pub(crate) fn prop(&mut self, mut t: V) -> R<bool> {
+        let mut pi_peeled = 0u32;
+        loop {
+            match self.node(t) {
+                Val::Sort(_) => return Ok(false),
+                Val::Pi(d, s) if pi_peeled < 64 => {
+                    // For any well-typed `∀ x : d, body`, `Sort(imax(u, w)) == Prop` iff `w == 0`.
+                    // Peeling the `Pi` telescope avoids calling `known_sort(d)` on every domain.
+                    pi_peeled += 1;
+                    if (s.0 & ABS) == 0 && (self.p.uses[s.0 as usize] & BVAR_MASK) == 0 {
+                        let root = self.h.roots[self.h.env[s.1 as usize].sub as usize];
+                        t = self.eval(s.0, root)?;
+                    } else {
+                        let x = self.eigen(d, self.top(t));
+                        t = self.inst(s, x)?;
                     }
+                    continue;
                 }
-            }
-            Val::App(f, _, arity) => {
-                if let Val::Const(n, us) = self.node(f) {
+                Val::Const(n, us) => {
                     if let Ok(d) = self.decl(n) {
                         if let DeclKind::Ind(idx) = d.kind {
                             let ind = &self.p.inds[idx as usize];
-                            if ind.params.checked_add(ind.indices) == Some(arity)
+                            if ind.params == 0
+                                && ind.indices == 0
                                 && self.p.lists.get(d.params).len()
                                     == self.h.levels.lists.get(us).len()
                             {
@@ -243,17 +248,37 @@ impl Check<'_> {
                         }
                     }
                 }
+                Val::App(f, _, arity) => {
+                    if let Val::Const(n, us) = self.node(f) {
+                        if let Ok(d) = self.decl(n) {
+                            if let DeclKind::Ind(idx) = d.kind {
+                                let ind = &self.p.inds[idx as usize];
+                                if ind.params.checked_add(ind.indices) == Some(arity)
+                                    && self.p.lists.get(d.params).len()
+                                        == self.h.levels.lists.get(us).len()
+                                {
+                                    if ind.returns_prop {
+                                        return Ok(true);
+                                    }
+                                    if ind.returns_type {
+                                        return Ok(false);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Val::Local(..)
+                | Val::Pi(..)
+                | Val::Lam(..)
+                | Val::Let(..)
+                | Val::Proj(..)
+                | Val::Small(_)
+                | Val::Big(_)
+                | Val::Str(_) => {}
             }
-            Val::Local(..)
-            | Val::Pi(..)
-            | Val::Lam(..)
-            | Val::Let(..)
-            | Val::Proj(..)
-            | Val::Small(_)
-            | Val::Big(_)
-            | Val::Str(_) => {}
+            return Ok(self.known_sort(t)? == 0);
         }
-        Ok(self.known_sort(t)? == 0)
     }
 
     /// Bidirectional checking `v : t` with fast non-binder path and iterative peeling for `Lam`/`Let`.
@@ -420,11 +445,73 @@ impl Check<'_> {
         };
         let mut i = start as usize;
         let end = i + n as usize;
-        let mut ty = if VERIFY {
-            self.infer(f)?
-        } else {
-            self.known_type(f)?
-        };
+        let mut ty: V = 0;
+        if !VERIFY {
+            if let Val::Const(cn, us) = self.node(f) {
+                let d = self.decl(cn)?;
+                if self.p.lists.get(d.params).len() != self.h.levels.lists.get(us).len() {
+                    return Err(V2Error::invalid(
+                        "LEVEL_ARITY",
+                        format!("wrong number of universes for {}", self.p.display_name(cn)),
+                    ));
+                }
+                let mut e = d.ty;
+                if self.p.expr(e).tag() == TAG_PI {
+                    let start_i = i;
+                    let mut bodies = [0u32; 16];
+                    let mut peeled = 0usize;
+                    while i < end {
+                        let pi = self.p.expr(e);
+                        if pi.tag() != TAG_PI {
+                            break;
+                        }
+                        e = pi.b();
+                        if peeled < 16 {
+                            bodies[peeled] = e;
+                        }
+                        peeled += 1;
+                        i += 1;
+                    }
+                    let tail_node = self.p.expr(e);
+                    if tail_node.tag() == TAG_BVAR {
+                        let idx = tail_node.b() as usize;
+                        if idx < peeled {
+                            ty = self.h.args[start_i + peeled - 1 - idx];
+                        }
+                    }
+                    if ty == 0 {
+                        let root_env = self.root(d.params, us);
+                        if (self.p.uses[e as usize] & BVAR_MASK) == 0 {
+                            ty = self.eval(e, root_env)?;
+                        } else {
+                            let mut env = root_env;
+                            let cached = peeled.min(16);
+                            for (k, &next_e) in bodies.iter().enumerate().take(cached) {
+                                let x = self.h.args[start_i + k];
+                                env = self.extend(env, x, next_e);
+                            }
+                            if peeled > 16 {
+                                let mut cur_e = bodies[15];
+                                for k in 16..peeled {
+                                    let next_e = self.p.expr(cur_e).b();
+                                    let x = self.h.args[start_i + k];
+                                    env = self.extend(env, x, next_e);
+                                    cur_e = next_e;
+                                }
+                            }
+                            ty = self.eval(e, env)?;
+                        }
+                    }
+                }
+            }
+        }
+        if ty == 0 {
+            ty = if VERIFY {
+                self.infer(f)?
+            } else {
+                self.known_type(f)?
+            };
+        }
         while i < end {
             let arg = self.h.args[i];
             i += 1;
@@ -569,13 +656,141 @@ impl Check<'_> {
                 "unsaturated projection type",
             ));
         }
-        let mut r = self.const_type(ctor, levels)?;
-        for pi in 0..info.params as usize {
-            let p = self.h.args[arg_start + pi];
-            let (_, s) = self.pi(r)?;
-            r = self.inst(s, p)?;
-        }
         let proof = self.prop(ty)?;
+        let ctor_decl = self.decl(ctor)?;
+        if self.p.lists.get(ctor_decl.params).len() != self.h.levels.lists.get(levels).len() {
+            return Err(V2Error::invalid(
+                "LEVEL_ARITY",
+                format!(
+                    "wrong number of universes for {}",
+                    self.p.display_name(ctor)
+                ),
+            ));
+        }
+
+        // Fast raw `TAG_PI` spine walk on the constructor type: skips allocating
+        // intermediate `Val::Pi`s and evaluating unused parameter/earlier-field domains.
+        let n_params = info.params as usize;
+        let mut cur_e = ctor_decl.ty;
+        let mut raw_ok = true;
+        if !proof {
+            // Walk `n_params + idx` raw `TAG_PI` binders first; for `idx == 0` with
+            // `BVar(< n_params)` domain (e.g. `Prod.fst`, `Subtype.val`, `Sigma.fst`),
+            // resolve directly without `root()`, `extend()`, or `eval()`.
+            if idx == 0 {
+                let mut param_bodies = [0u32; 16];
+                for k in 0..n_params {
+                    let node = self.p.expr(cur_e);
+                    if node.tag() != TAG_PI {
+                        raw_ok = false;
+                        break;
+                    }
+                    cur_e = node.b();
+                    if let Some(slot) = param_bodies.get_mut(k) {
+                        *slot = cur_e;
+                    }
+                }
+                if raw_ok {
+                    let field_pi = self.p.expr(cur_e);
+                    if field_pi.tag() == TAG_PI {
+                        let dom_e = field_pi.a();
+                        let dom_node = self.p.expr(dom_e);
+                        if dom_node.tag() == TAG_BVAR {
+                            let bidx = dom_node.b() as usize;
+                            if bidx < n_params {
+                                return Ok(self.h.args[arg_start + n_params - 1 - bidx]);
+                            }
+                        }
+                        let root_env = self.root(ctor_decl.params, levels);
+                        if (self.p.uses[dom_e as usize] & BVAR_MASK) == 0 {
+                            return self.eval(dom_e, root_env);
+                        }
+                        let mut env = root_env;
+                        let cached = n_params.min(16);
+                        for (k, &next_e) in param_bodies.iter().enumerate().take(cached) {
+                            let p = self.h.args[arg_start + k];
+                            env = self.extend(env, p, next_e);
+                        }
+                        if n_params > 16 {
+                            let mut ce = param_bodies[15];
+                            for k in 16..n_params {
+                                let next_e = self.p.expr(ce).b();
+                                let p = self.h.args[arg_start + k];
+                                env = self.extend(env, p, next_e);
+                                ce = next_e;
+                            }
+                        }
+                        return self.eval(dom_e, env);
+                    }
+                }
+            } else {
+                let mut env = self.root(ctor_decl.params, levels);
+                for pi in 0..n_params {
+                    let node = self.p.expr(cur_e);
+                    if node.tag() != TAG_PI {
+                        raw_ok = false;
+                        break;
+                    }
+                    let body = node.b();
+                    let p = self.h.args[arg_start + pi];
+                    env = self.extend(env, p, body);
+                    cur_e = body;
+                }
+                if raw_ok {
+                    for j in 0..idx {
+                        let node = self.p.expr(cur_e);
+                        if node.tag() != TAG_PI {
+                            raw_ok = false;
+                            break;
+                        }
+                        let body = node.b();
+                        let val = if (self.p.uses[body as usize] & 1) != 0 {
+                            self.v(Val::Proj(n, j, x))
+                        } else {
+                            1
+                        };
+                        env = self.extend(env, val, body);
+                        cur_e = body;
+                    }
+                }
+                if raw_ok {
+                    let field_pi = self.p.expr(cur_e);
+                    if field_pi.tag() == TAG_PI {
+                        return self.eval(field_pi.a(), env);
+                    }
+                }
+            }
+        }
+        // For `proof == true` (or if the raw `TAG_PI` fast path saw a non-`TAG_PI`),
+        // instantiate `n_params` and run the single authoritative `for j in 0..=idx`
+        // loop so `PROJ_DATA_FROM_PROP` and `PROJ_DEP_DATA_FROM_PROP` stay single-sourced.
+        let mut r = {
+            let mut env = self.root(ctor_decl.params, levels);
+            let mut ce = ctor_decl.ty;
+            let mut params_raw_ok = true;
+            for pi in 0..n_params {
+                let node = self.p.expr(ce);
+                if node.tag() != TAG_PI {
+                    params_raw_ok = false;
+                    break;
+                }
+                let body = node.b();
+                let p = self.h.args[arg_start + pi];
+                env = self.extend(env, p, body);
+                ce = body;
+            }
+            if params_raw_ok {
+                self.eval(ce, env)?
+            } else {
+                let mut r = self.const_type(ctor, levels)?;
+                for pi in 0..n_params {
+                    let p = self.h.args[arg_start + pi];
+                    let (_, s) = self.pi(r)?;
+                    r = self.inst(s, p)?;
+                }
+                r
+            }
+        };
         for j in 0..=idx {
             let (field, s) = self.pi(r)?;
             if j == idx {
@@ -1588,5 +1803,161 @@ mod tests {
         let mut c_out = Check::new(&view, Primitives::new(&view), &nats);
         let v_p0_out = c_out.v(Val::Const(n_p0.0, 0));
         assert!(c_out.prop(v_p0_out).is_err());
+    }
+
+    #[test]
+    fn wave2_raw_pi_proj_type_fast_path_and_prop_guard() {
+        use crate::types::{
+            BinderInfo, ConstructorInfo, Decl, InductiveInfo, LevelId, LevelNode, NameId,
+        };
+
+        let mut a = GlobalArena::new();
+        let prop = a.intern_sort(LevelId::ZERO);
+        let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_sort(l1);
+        let bi = BinderInfo::Default;
+        let anon = NameId::ANONYMOUS;
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+        let b2 = a.intern_bvar(2);
+
+        // `T : Type`, `P : Prop`
+        let n_t = a.intern_name_str(anon, "T");
+        let n_p = a.intern_name_str(anon, "P");
+        let e_t = a.intern_const(n_t, &[]);
+        let e_p = a.intern_const(n_p, &[]);
+        a.push_decl(Decl::Axiom {
+            name: n_t,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: n_p,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+
+        // `Box2 (α β : Type) : Type` with `Box2.mk : ∀ α β, α → β → Box2 α β`
+        let n_box = a.intern_name_str(anon, "Box2");
+        let n_box_mk = a.intern_name_str(n_box, "mk");
+        let e_box = a.intern_const(n_box, &[]);
+        let box_ty1 = a.intern_forall(anon, type0, type0, bi);
+        let box_ty = a.intern_forall(anon, type0, box_ty1, bi);
+        let b3 = a.intern_bvar(3);
+        let box_b3 = a.intern_app(e_box, b3);
+        let box_mk_ret = a.intern_app(box_b3, b2);
+        let mk3 = a.intern_forall(anon, b1, box_mk_ret, bi);
+        let mk2 = a.intern_forall(anon, b1, mk3, bi);
+        let mk1 = a.intern_forall(anon, type0, mk2, bi);
+        let box_mk_ty = a.intern_forall(anon, type0, mk1, bi);
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: n_box,
+                level_params: Box::new([]),
+                ty: box_ty,
+                num_params: 2,
+                num_indices: 0,
+                all: Box::new([n_box]),
+                ctors: Box::new([n_box_mk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: n_box_mk,
+                level_params: Box::new([]),
+                ty: box_mk_ty,
+                indep_ind: n_box,
+                cidx: 0,
+                num_params: 2,
+                num_fields: 2,
+                is_unsafe: false,
+            }],
+            vec![],
+        );
+
+        // `BadEx (α : Type) : Prop` with `BadEx.mk : ∀ α, α → P → BadEx α`
+        // Field 0 is data (`α : Type`) inside `Prop` -> projection MUST be rejected!
+        let n_bad = a.intern_name_str(anon, "BadEx");
+        let n_bad_mk = a.intern_name_str(n_bad, "mk");
+        let e_bad = a.intern_const(n_bad, &[]);
+        let bad_ty = a.intern_forall(anon, type0, prop, bi);
+        let bad_mk_ret = a.intern_app(e_bad, b2);
+        let bad_mk_2 = a.intern_forall(anon, e_p, bad_mk_ret, bi);
+        let bad_mk_1 = a.intern_forall(anon, b0, bad_mk_2, bi);
+        let bad_mk_ty = a.intern_forall(anon, type0, bad_mk_1, bi);
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: n_bad,
+                level_params: Box::new([]),
+                ty: bad_ty,
+                num_params: 1,
+                num_indices: 0,
+                all: Box::new([n_bad]),
+                ctors: Box::new([n_bad_mk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: n_bad_mk,
+                level_params: Box::new([]),
+                ty: bad_mk_ty,
+                indep_ind: n_bad,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 2,
+                is_unsafe: false,
+            }],
+            vec![],
+        );
+
+        let n_x = a.intern_name_str(anon, "x");
+        let e_box_t = a.intern_app(e_box, e_t);
+        let e_box_tp = a.intern_app(e_box_t, e_p);
+        a.push_decl(Decl::Axiom {
+            name: n_x,
+            level_params: Box::new([]),
+            ty: e_box_tp,
+            is_unsafe: false,
+        });
+        let n_h = a.intern_name_str(anon, "h");
+        let e_bad_t = a.intern_app(e_bad, e_t);
+        a.push_decl(Decl::Axiom {
+            name: n_h,
+            level_params: Box::new([]),
+            ty: e_bad_t,
+            is_unsafe: false,
+        });
+        a.finalize_readonly();
+
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        c.limit = view.decls.len() as u32;
+
+        let vx = c.v(Val::Const(n_x.0, 0));
+        let vh = c.v(Val::Const(n_h.0, 0));
+        let vt = c.v(Val::Const(n_t.0, 0));
+        let vp = c.v(Val::Const(n_p.0, 0));
+
+        // Field 0 (`BVar` shortcut) and field 1 (`raw TAG_PI` walk) on `Box2 T P`.
+        let p0 = c.v(Val::Proj(n_box.0, 0, vx));
+        let p1 = c.v(Val::Proj(n_box.0, 1, vx));
+        assert_eq!(c.infer(p0).unwrap(), vt);
+        assert_eq!(c.infer(p1).unwrap(), vp);
+
+        // Data projection from `Prop` (field 0) MUST fail with `PROJ_DATA_FROM_PROP`.
+        let bad_p0 = c.v(Val::Proj(n_bad.0, 0, vh));
+        assert!(c.infer(bad_p0).is_err());
+        // Non-dependent `Prop` projection (field 1 = `P`) from `Prop` MUST succeed.
+        let ok_p1 = c.v(Val::Proj(n_bad.0, 1, vh));
+        assert_eq!(c.infer(ok_p1).unwrap(), vp);
     }
 }

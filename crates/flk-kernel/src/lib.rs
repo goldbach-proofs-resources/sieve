@@ -855,9 +855,72 @@ impl<'a> Check<'a> {
         id as V
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn app(&mut self, f: V, arg: V) -> V {
-        self.apps(f, &[arg])
+        if matches!(self.node(f), Val::App(..)) {
+            return self.apps(f, &[arg]);
+        }
+        self.reg1(f, arg)
+    }
+
+    #[inline(always)]
+    pub(crate) fn app2(&mut self, f: V, x0: V, x1: V) -> V {
+        if matches!(self.node(f), Val::App(..)) {
+            return self.apps(f, &[x0, x1]);
+        }
+        self.reg2(f, x0, x1)
+    }
+
+    /// Zero-slice specialized 1-argument `Val::App` registration.
+    #[inline]
+    pub(crate) fn reg1(&mut self, f: V, x0: V) -> V {
+        let h = fold(f, x0);
+        let vals = &self.h.val;
+        let args = &self.h.args;
+        let id = vals.len();
+        if let Some(existing) = self.h.ids.register(
+            id,
+            mix(h, 1),
+            |j| matches!(vals[j], Val::App(g, start, 1) if f == g && args[start as usize] == x0),
+        ) {
+            return existing;
+        }
+        let top = merge(self.top(f), self.top(x0));
+        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+        let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
+        self.h.args.push(x0);
+        self.h.val.push(Val::App(f, start, 1));
+        self.h.memo.push(Memo {
+            top,
+            ..Default::default()
+        });
+        id as V
+    }
+
+    /// Zero-slice specialized 2-argument `Val::App` registration.
+    #[inline]
+    pub(crate) fn reg2(&mut self, f: V, x0: V, x1: V) -> V {
+        let h = fold(fold(f, x0), x1);
+        let vals = &self.h.val;
+        let args = &self.h.args;
+        let id = vals.len();
+        if let Some(existing) = self.h.ids.register(id, mix(h, 2), |j| {
+            matches!(vals[j], Val::App(g, start, 2)
+                if f == g && args[start as usize] == x0 && args[start as usize + 1] == x1)
+        }) {
+            return existing;
+        }
+        let top = merge(merge(self.top(f), self.top(x0)), self.top(x1));
+        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+        let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
+        self.h.args.push(x0);
+        self.h.args.push(x1);
+        self.h.val.push(Val::App(f, start, 2));
+        self.h.memo.push(Memo {
+            top,
+            ..Default::default()
+        });
+        id as V
     }
 
     #[inline]
@@ -972,6 +1035,52 @@ impl<'a> Check<'a> {
         self.h
             .args
             .extend_from_within(span_start..span_start + span_len);
+        self.h.val.push(Val::App(f, start, n));
+        self.h.memo.push(Memo {
+            top,
+            ..Default::default()
+        });
+        id as V
+    }
+
+    /// Zero-copy `Val::App` registration for `f` applied to `args[span_start..+span_len]` plus one extra arg.
+    #[inline]
+    pub(crate) fn reg_from_span_plus_one(
+        &mut self,
+        f: V,
+        span_start: usize,
+        span_len: usize,
+        extra: V,
+    ) -> V {
+        let mut h = f;
+        for &x in &self.h.args[span_start..span_start + span_len] {
+            h = fold(h, x);
+        }
+        h = fold(h, extra);
+        let total = span_len + 1;
+        let n = u32::try_from(total).expect("application arity overflow");
+        let vals = &self.h.val;
+        let args = &self.h.args;
+        let id = vals.len();
+        if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
+            matches!(vals[j], Val::App(g, start, k)
+                if f == g && n == k
+                    && args[span_start..span_start + span_len] == args[start as usize..][..span_len]
+                    && args[start as usize + span_len] == extra)
+        }) {
+            return existing;
+        }
+        let mut top = merge(self.top(f), self.top(extra));
+        for &x in &self.h.args[span_start..span_start + span_len] {
+            top = merge(top, self.top(x));
+        }
+        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+        let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
+        self.h.args.reserve(total);
+        self.h
+            .args
+            .extend_from_within(span_start..span_start + span_len);
+        self.h.args.push(extra);
         self.h.val.push(Val::App(f, start, n));
         self.h.memo.push(Memo {
             top,
@@ -1461,14 +1570,14 @@ impl<'a> Check<'a> {
         let mut p = self.p.expr(call.a());
         if p.tag() != TAG_APP {
             let f = self.eval(call.a(), env)?;
-            return Ok(self.fixed(f, &[last]));
+            return Ok(self.app(f, last));
         }
         let b = self.eval(p.b(), env)?;
         let mut f = p.a();
         p = self.p.expr(f);
         if p.tag() != TAG_APP {
             let head = self.eval(f, env)?;
-            return Ok(self.fixed(head, &[b, last]));
+            return Ok(self.app2(head, b, last));
         }
         let c = self.eval(p.b(), env)?;
         f = p.a();
@@ -6037,7 +6146,7 @@ impl V2Session {
                                 undo.push((v2_idx, old_entry));
                             }
                         }
-                        self.owned.decls[v2_idx].kind = entry.kind;
+                        self.owned.set_decl_kind(v2_idx, entry.kind);
                         if reclaim_ephemeral {
                             swapped.push((v2_idx, old_entry.kind));
                         }
@@ -6070,7 +6179,7 @@ impl V2Session {
 
         if let Some(ckpt) = ephem_ckpt {
             for (v2_idx, old_kind) in swapped.into_iter().rev() {
-                self.owned.decls[v2_idx].kind = old_kind;
+                self.owned.set_decl_kind(v2_idx, old_kind);
             }
             self.owned.rollback_ephemeral(ckpt);
             self.mark_worker_slots_dirty();

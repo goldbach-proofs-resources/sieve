@@ -4,7 +4,10 @@
 //! array (`core`, `wh`, `delta`) with zero hash lookups.
 
 use super::nat::NatStep;
-use super::source::{DeclEntry, DeclKind, List, Name, RecEntry, RecRuleEntry, E, TAG_LAM};
+use super::source::{
+    DeclEntry, DeclKind, List, Name, RecEntry, RecRuleEntry, BVAR_MASK, E, NAME_FLAG_DEF,
+    NAME_FLAG_IND, NAME_FLAG_QUOT_ELIM, NAME_FLAG_REC, NAME_FLAG_THM, TAG_BVAR, TAG_LAM, TAG_PROJ,
+};
 use super::{
     Check, Env, SmallArgs, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V,
 };
@@ -16,28 +19,74 @@ enum CoreStep {
 }
 
 impl Check<'_> {
-    /// Apply a checked source expression body directly to `self.h.args[start..start+len]`,
-    /// peeling raw source `Lam` binders with `extend` without copying arguments into `SmallArgs`.
+    /// Walk-first application of a checked source expression body directly to
+    /// `self.h.args[start..start+len]`.
+    ///
+    /// Counts leading raw `TAG_LAM` binders first; for common shallow bodies
+    /// (`BVar(< peeled)`, `Proj(_, BVar(< peeled))`, or closed bodies with no free bvars),
+    /// resolves directly without allocating any `Binding`s or probing `Heap::eids`.
     pub(crate) fn apply_source_span(
         &mut self,
-        mut e: E,
+        e: E,
         mut env: Env,
         start: usize,
         len: usize,
     ) -> R<V> {
-        let mut i = 0usize;
-        while i < len {
-            let raw = self.p.expr(e);
+        let mut body_e = e;
+        let mut peeled = 0usize;
+        let mut bodies = [0u32; 8];
+        while peeled < len {
+            let raw = self.p.expr(body_e);
             if raw.tag() != TAG_LAM {
                 break;
             }
-            let arg = self.h.args[start + i];
-            env = self.extend(env, arg, raw.b());
-            e = raw.b();
-            i += 1;
+            body_e = raw.b();
+            if peeled < 8 {
+                bodies[peeled] = body_e;
+            }
+            peeled += 1;
         }
-        let body = self.eval(e, env)?;
-        Ok(self.apps_from_span(body, start + i, len - i))
+        if peeled > 0 {
+            let body_node = self.p.expr(body_e);
+            if body_node.tag() == TAG_BVAR {
+                let idx = body_node.b() as usize;
+                if idx < peeled {
+                    let arg = self.h.args[start + peeled - 1 - idx];
+                    return Ok(self.apps_from_span(arg, start + peeled, len - peeled));
+                }
+            } else if body_node.tag() == TAG_PROJ {
+                let inner = self.p.expr(body_node.b());
+                if inner.tag() == TAG_BVAR {
+                    let idx = inner.b() as usize;
+                    if idx < peeled {
+                        let (n, field) = self.p.projs[body_node.a() as usize];
+                        let arg = self.h.args[start + peeled - 1 - idx];
+                        let pv = self.v(Val::Proj(n, field, arg));
+                        return Ok(self.apps_from_span(pv, start + peeled, len - peeled));
+                    }
+                }
+            } else if (self.p.uses[body_e as usize] & BVAR_MASK) == 0 {
+                let root_sub = self.h.roots[self.h.env[env as usize].sub as usize];
+                let body = self.eval(body_e, root_sub)?;
+                return Ok(self.apps_from_span(body, start + peeled, len - peeled));
+            }
+            let cached = peeled.min(8);
+            for (i, &next_e) in bodies.iter().enumerate().take(cached) {
+                let arg = self.h.args[start + i];
+                env = self.extend(env, arg, next_e);
+            }
+            if peeled > 8 {
+                let mut cur_e = bodies[7];
+                for i in 8..peeled {
+                    let next_e = self.p.expr(cur_e).b();
+                    let arg = self.h.args[start + i];
+                    env = self.extend(env, arg, next_e);
+                    cur_e = next_e;
+                }
+            }
+        }
+        let body = self.eval(body_e, env)?;
+        Ok(self.apps_from_span(body, start + peeled, len - peeled))
     }
 
     fn apply_rule_with_slice_fields(
@@ -53,9 +102,21 @@ impl Check<'_> {
         let (tail_start, tail_len) = tail;
         if rule.simple_minor != u32::MAX && (rule.simple_minor as usize) < prefix_len {
             let minor = self.h.args[prefix_start + rule.simple_minor as usize];
-            let with_fields = self.apps(minor, fields);
-            let result = self.apps_from_span(with_fields, tail_start, tail_len);
-            return Ok(CoreStep::Continue(result));
+            if rule.rec_field == u8::MAX {
+                let with_fields = self.apps(minor, fields);
+                let result = self.apps_from_span(with_fields, tail_start, tail_len);
+                return Ok(CoreStep::Continue(result));
+            }
+            let rf = rule.rec_field as usize;
+            if rf < fields.len() {
+                let rec_head = self.v(Val::Const(d.name, us));
+                let ih =
+                    self.reg_from_span_plus_one(rec_head, prefix_start, prefix_len, fields[rf]);
+                let with_fields = self.apps(minor, fields);
+                let with_ih = self.app(with_fields, ih);
+                let result = self.apps_from_span(with_ih, tail_start, tail_len);
+                return Ok(CoreStep::Continue(result));
+            }
         }
         let mut env = self.root(d.params, us);
         let mut rhs = rule.rhs;
@@ -100,9 +161,25 @@ impl Check<'_> {
         let (tail_start, tail_len) = tail;
         if rule.simple_minor != u32::MAX && (rule.simple_minor as usize) < prefix_len {
             let minor = self.h.args[prefix_start + rule.simple_minor as usize];
-            let with_fields = self.apps_from_span(minor, fields_start, fields_len);
-            let result = self.apps_from_span(with_fields, tail_start, tail_len);
-            return Ok(CoreStep::Continue(result));
+            if rule.rec_field == u8::MAX {
+                let with_fields = self.apps_from_span(minor, fields_start, fields_len);
+                let result = self.apps_from_span(with_fields, tail_start, tail_len);
+                return Ok(CoreStep::Continue(result));
+            }
+            let rf = rule.rec_field as usize;
+            if rf < fields_len {
+                let rec_head = self.v(Val::Const(d.name, us));
+                let rec_arg = self.h.args[fields_start + rf];
+                let ih = self.reg_from_span_plus_one(rec_head, prefix_start, prefix_len, rec_arg);
+                let with_ih = if !matches!(self.node(minor), Val::App(..)) {
+                    self.reg_from_span_plus_one(minor, fields_start, fields_len, ih)
+                } else {
+                    let with_fields = self.apps_from_span(minor, fields_start, fields_len);
+                    self.app(with_fields, ih)
+                };
+                let result = self.apps_from_span(with_ih, tail_start, tail_len);
+                return Ok(CoreStep::Continue(result));
+            }
         }
         let mut env = self.root(d.params, us);
         let mut rhs = rule.rhs;
@@ -252,6 +329,13 @@ impl Check<'_> {
         let head = self.head(t);
         match self.node(head) {
             Val::Const(n, args) => {
+                if let Some(&ix) = self.p.by_name.get(n as usize) {
+                    if ix < self.limit
+                        && (self.p.name_flag(n) & (NAME_FLAG_REC | NAME_FLAG_QUOT_ELIM)) == 0
+                    {
+                        return Ok(CoreStep::Done(t));
+                    }
+                }
                 let d = self.decl(n)?;
                 match d.kind {
                     DeclKind::Rec(i) => self.iota(t, d, &self.p.recs[i as usize], args),
@@ -339,6 +423,9 @@ impl Check<'_> {
     /// single-constructor inductive structure eligible for structure-eta.
     #[inline]
     pub(crate) fn structure(&self, n: Name) -> Option<(Name, u32)> {
+        if (self.p.name_flag(n) & NAME_FLAG_IND) == 0 {
+            return None;
+        }
         let info = self.p.ind(n)?;
         if info.all.len() != 1
             || info.nested != 0
@@ -471,6 +558,9 @@ impl Check<'_> {
         let Val::Const(n, _) = self.node(self.head(t)) else {
             return None;
         };
+        if (self.p.name_flag(n) & (NAME_FLAG_DEF | NAME_FLAG_THM)) == 0 {
+            return None;
+        }
         let d = self.p.get(n)?;
         match d.kind {
             DeclKind::Def { height, .. } => match self.transparency {

@@ -357,64 +357,183 @@ pub(crate) struct CtorEntry {
     pub(crate) fields: u32,
 }
 
+/// 1-byte per-`Name` declaration class flags for O(1) L1-cache fast paths in
+/// `delta_height`, `structure`, `proof_argument`, `reduce_app`, and `compare`.
+pub(crate) const NAME_FLAG_DEF: u8 = 1 << 0;
+pub(crate) const NAME_FLAG_THM: u8 = 1 << 1;
+pub(crate) const NAME_FLAG_IND: u8 = 1 << 2;
+pub(crate) const NAME_FLAG_CTOR: u8 = 1 << 3;
+pub(crate) const NAME_FLAG_REC: u8 = 1 << 4;
+pub(crate) const NAME_FLAG_QUOT_ELIM: u8 = 1 << 5;
+
+#[inline]
+pub(crate) fn decl_kind_flag(kind: DeclKind, _inds: &[IndEntry]) -> u8 {
+    match kind {
+        DeclKind::Def { .. } => NAME_FLAG_DEF,
+        DeclKind::Thm(_) => NAME_FLAG_THM,
+        DeclKind::Ind(_) => NAME_FLAG_IND,
+        DeclKind::Ctor(_) => NAME_FLAG_CTOR,
+        DeclKind::Rec(_) => NAME_FLAG_REC,
+        DeclKind::Quot(QuotKind::Lift | QuotKind::Ind) => NAME_FLAG_QUOT_ELIM,
+        DeclKind::Axiom | DeclKind::Opaque(_) | DeclKind::Quot(QuotKind::Type | QuotKind::Ctor) => {
+            0
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RecRuleEntry {
     pub(crate) ctor: Name,
     pub(crate) fields: u32,
     pub(crate) rhs: E,
-    /// When `rhs` is syntactically `λ p_0 .. p_{P-1} f_0 .. f_{F-1} => p_m f_0 .. f_{F-1}`
-    /// (standard non-recursive minor application), stores `m` (< `P`); otherwise `u32::MAX`.
+    /// When `rhs` is syntactically:
+    /// - `λ p_0 .. p_{P-1} f_0 .. f_{F-1} => p_m f_0 .. f_{F-1}` (`rec_field == u8::MAX`), OR
+    /// - `λ p_0 .. p_{P-1} f_0 .. f_{F-1} => p_m f_0 .. f_{F-1} (Rec.{params} p_0 .. p_{P-1} f_r)`
+    ///   for a non-indexed recursor (`rec_field == r < F`),
+    ///   stores `m` (< `P`); otherwise `u32::MAX`.
     pub(crate) simple_minor: u32,
+    /// Field index `r` passed to the single recursive `Rec` call (`u8::MAX` if non-recursive or complex).
+    pub(crate) rec_field: u8,
 }
 
-pub(crate) fn detect_simple_rec_minor(exprs: &[u64], rhs: E, n_prefix: u32, n_fields: u32) -> u32 {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn detect_rec_rule_shape(
+    exprs: &[u64],
+    lists: &Lists,
+    levels: &[LevelNode],
+    rec_name: Name,
+    rec_level_params: &[NameId],
+    num_indices: u32,
+    rhs: E,
+    n_prefix: u32,
+    n_fields: u32,
+) -> (u32, u8) {
     let Some(total_lams) = n_prefix.checked_add(n_fields) else {
-        return u32::MAX;
+        return (u32::MAX, u8::MAX);
     };
     let mut cur = rhs;
     for _ in 0..total_lams {
         let Some(&raw) = exprs.get(cur as usize) else {
-            return u32::MAX;
+            return (u32::MAX, u8::MAX);
         };
         let node = SrcExpr::from_raw(raw);
         if node.tag() != TAG_LAM {
-            return u32::MAX;
+            return (u32::MAX, u8::MAX);
         }
         cur = node.b();
     }
-    for expected_bvar in 0..n_fields {
-        let Some(&raw) = exprs.get(cur as usize) else {
+    let body_root = cur;
+
+    // 1. Try standard non-recursive shape: `p_m f_0 .. f_{F-1}`.
+    let check_head_and_fields = |mut c: E| -> u32 {
+        for expected_bvar in 0..n_fields {
+            let Some(&raw) = exprs.get(c as usize) else {
+                return u32::MAX;
+            };
+            let node = SrcExpr::from_raw(raw);
+            if node.tag() != TAG_APP {
+                return u32::MAX;
+            }
+            let Some(&arg_raw) = exprs.get(node.b() as usize) else {
+                return u32::MAX;
+            };
+            let arg = SrcExpr::from_raw(arg_raw);
+            if arg.tag() != TAG_BVAR || arg.b() != expected_bvar {
+                return u32::MAX;
+            }
+            c = node.a();
+        }
+        let Some(&head_raw) = exprs.get(c as usize) else {
             return u32::MAX;
         };
-        let node = SrcExpr::from_raw(raw);
-        if node.tag() != TAG_APP {
+        let head = SrcExpr::from_raw(head_raw);
+        if head.tag() != TAG_BVAR {
             return u32::MAX;
         }
-        let Some(&arg_raw) = exprs.get(node.b() as usize) else {
-            return u32::MAX;
-        };
-        let arg = SrcExpr::from_raw(arg_raw);
-        if arg.tag() != TAG_BVAR || arg.b() != expected_bvar {
+        let bvar_idx = head.b();
+        if bvar_idx < n_fields || bvar_idx >= total_lams {
             return u32::MAX;
         }
-        cur = node.a();
-    }
-    let Some(&head_raw) = exprs.get(cur as usize) else {
-        return u32::MAX;
+        total_lams - 1 - bvar_idx
     };
-    let head = SrcExpr::from_raw(head_raw);
-    if head.tag() != TAG_BVAR {
-        return u32::MAX;
+
+    let nonrec_minor = check_head_and_fields(body_root);
+    if nonrec_minor != u32::MAX {
+        return (nonrec_minor, u8::MAX);
     }
-    let bvar_idx = head.b();
-    if bvar_idx < n_fields || bvar_idx >= total_lams {
-        return u32::MAX;
+
+    // 2. Try standard 1-recursive-field non-indexed shape (e.g. `Nat.succ`, `List.cons`):
+    //    `p_m f_0 .. f_{F-1} (rec_name.{rec_level_params} p_0 .. p_{P-1} f_r)`.
+    if num_indices != 0 || n_fields == 0 || n_fields > u32::from(u8::MAX) {
+        return (u32::MAX, u8::MAX);
     }
-    total_lams - 1 - bvar_idx
+    let Some(&outer_raw) = exprs.get(body_root as usize) else {
+        return (u32::MAX, u8::MAX);
+    };
+    let outer = SrcExpr::from_raw(outer_raw);
+    if outer.tag() != TAG_APP {
+        return (u32::MAX, u8::MAX);
+    }
+    let minor_idx = check_head_and_fields(outer.a());
+    if minor_idx == u32::MAX {
+        return (u32::MAX, u8::MAX);
+    }
+    // Verify `outer.b()` is `rec_name.{rec_level_params} p_0 .. p_{P-1} f_r`.
+    let Some(&ih_raw) = exprs.get(outer.b() as usize) else {
+        return (u32::MAX, u8::MAX);
+    };
+    let ih = SrcExpr::from_raw(ih_raw);
+    if ih.tag() != TAG_APP {
+        return (u32::MAX, u8::MAX);
+    }
+    let Some(&rf_raw) = exprs.get(ih.b() as usize) else {
+        return (u32::MAX, u8::MAX);
+    };
+    let rf_node = SrcExpr::from_raw(rf_raw);
+    if rf_node.tag() != TAG_BVAR || rf_node.b() >= n_fields {
+        return (u32::MAX, u8::MAX);
+    }
+    let rec_field = (n_fields - 1 - rf_node.b()) as u8;
+    let mut rc = ih.a();
+    for p_from_end in 0..n_prefix {
+        let Some(&r_raw) = exprs.get(rc as usize) else {
+            return (u32::MAX, u8::MAX);
+        };
+        let r_node = SrcExpr::from_raw(r_raw);
+        if r_node.tag() != TAG_APP {
+            return (u32::MAX, u8::MAX);
+        }
+        let Some(&a_raw) = exprs.get(r_node.b() as usize) else {
+            return (u32::MAX, u8::MAX);
+        };
+        let a_node = SrcExpr::from_raw(a_raw);
+        if a_node.tag() != TAG_BVAR || a_node.b() != n_fields + p_from_end {
+            return (u32::MAX, u8::MAX);
+        }
+        rc = r_node.a();
+    }
+    let Some(&head_raw) = exprs.get(rc as usize) else {
+        return (u32::MAX, u8::MAX);
+    };
+    let head_node = SrcExpr::from_raw(head_raw);
+    if head_node.tag() != TAG_CONST || head_node.a() != rec_name {
+        return (u32::MAX, u8::MAX);
+    }
+    let us = lists.get(head_node.b());
+    if us.len() != rec_level_params.len() {
+        return (u32::MAX, u8::MAX);
+    }
+    for (&lid, &lp_name) in us.iter().zip(rec_level_params.iter()) {
+        if !matches!(levels.get(lid as usize), Some(LevelNode::Param(n)) if *n == lp_name) {
+            return (u32::MAX, u8::MAX);
+        }
+    }
+    (minor_idx, rec_field)
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct RecEntry {
+    pub(crate) name: Name,
     pub(crate) params: u32,
     pub(crate) indices: u32,
     pub(crate) motives: u32,
@@ -500,6 +619,8 @@ pub(crate) struct OwnedProgram {
     /// - `PARTIAL_BIT | pidx`: `compiler_partials[pidx]`
     /// - `0..PARTIAL_BIT`: logical `decls[idx]`
     pub(crate) by_name: Vec<u32>,
+    /// 1-byte declaration class flags indexed by `Name`, kept strictly synced with `by_name`.
+    pub(crate) name_flags: Vec<u8>,
     pub(crate) extra_theorems: Vec<DeclEntry>,
     pub(crate) first_decline: Option<NameId>,
     pub(crate) unsafe_skipped: usize,
@@ -535,6 +656,7 @@ pub(crate) struct ProgramView<'a> {
     pub(crate) exprs: &'a [u64],
     pub(crate) decls: &'a [DeclEntry],
     pub(crate) by_name: &'a [u32],
+    pub(crate) name_flags: &'a [u8],
     pub(crate) uses: Cow<'a, [u16]>,
     pub(crate) big: &'a [BigUint],
     pub(crate) strings: &'a [Box<str>],
@@ -990,6 +1112,7 @@ impl OwnedProgram {
             recs: Vec::new(),
             groups: Vec::new(),
             by_name: vec![u32::MAX],
+            name_flags: vec![0],
             extra_theorems: Vec::new(),
             first_decline: None,
             unsafe_skipped: 0,
@@ -1934,6 +2057,7 @@ impl OwnedProgram {
         self.refresh_well_known(arena);
         let well_known = self.cached_well_known;
         let mut lvl_buf: Vec<u32> = Vec::with_capacity(8);
+        let decls_start = self.decls.len();
         let groups_start = self.groups.len();
         let partials_start = self.compiler_partials.len();
         let mut wave_unsafe_skipped = 0usize;
@@ -2123,8 +2247,13 @@ impl OwnedProgram {
                                         .num_params
                                         .saturating_add(info.num_motives)
                                         .saturating_add(info.num_minors);
-                                    let simple_minor = detect_simple_rec_minor(
+                                    let (simple_minor, rec_field) = detect_rec_rule_shape(
                                         &self.exprs,
+                                        &self.lists,
+                                        &arena.levels,
+                                        info.name.0,
+                                        &info.level_params,
+                                        info.num_indices,
                                         rhs,
                                         n_prefix,
                                         rule.nfields,
@@ -2134,10 +2263,12 @@ impl OwnedProgram {
                                         fields: rule.nfields,
                                         rhs,
                                         simple_minor,
+                                        rec_field,
                                     });
                                 }
                                 let rec_id = self.recs.len() as u32;
                                 self.recs.push(RecEntry {
+                                    name: info.name.0,
                                     params: info.num_params,
                                     indices: info.num_indices,
                                     motives: info.num_motives,
@@ -2504,6 +2635,7 @@ impl OwnedProgram {
             ));
         }
 
+        self.sync_name_flags_delta(decls_start, partials_start);
         self.unsafe_skipped += wave_unsafe_skipped;
         self.trust_axioms += wave_trust_axioms;
         self.inductive_block_count += wave_inductive_blocks;
@@ -2650,15 +2782,32 @@ impl OwnedProgram {
         for (v2_idx, old_entry) in decl_upgrade_undo.drain(..).rev() {
             if v2_idx < self.decls.len() {
                 self.decls[v2_idx] = old_entry;
+                let ni = old_entry.name as usize;
+                if ni < self.name_flags.len() {
+                    self.name_flags[ni] = decl_kind_flag(old_entry.kind, &self.inds);
+                }
             }
         }
         for (name_idx, prev) in by_name_undo.drain(..).rev() {
             let ni = name_idx as usize;
             if ni < self.by_name.len() {
                 self.by_name[ni] = prev;
+                if ni < self.name_flags.len() {
+                    self.name_flags[ni] = self.flag_for_encoded(prev);
+                }
             }
         }
         self.by_name.truncate(ckpt.by_name_len);
+        self.name_flags.truncate(ckpt.by_name_len);
+        if self.name_flags.capacity()
+            > self
+                .name_flags
+                .len()
+                .saturating_mul(2)
+                .saturating_add(16_384)
+        {
+            self.name_flags.shrink_to(self.name_flags.len() + 4_096);
+        }
         if self.by_name.capacity() > self.by_name.len().saturating_mul(2).saturating_add(16_384) {
             self.by_name.shrink_to(self.by_name.len() + 4_096);
         }
@@ -2682,6 +2831,64 @@ impl OwnedProgram {
         self.synced_decls = ckpt.synced_decls;
         self.synced_blocks = ckpt.synced_blocks;
         self.rollback_ephemeral(ckpt.expr);
+    }
+
+    #[inline]
+    fn flag_for_encoded(&self, encoded: u32) -> u8 {
+        if encoded == u32::MAX || encoded == SKIPPED_UNSAFE {
+            return 0;
+        }
+        let kind = if (encoded & PARTIAL_BIT) != 0 {
+            self.compiler_partials[(encoded & !PARTIAL_BIT) as usize].kind
+        } else {
+            self.decls[encoded as usize].kind
+        };
+        decl_kind_flag(kind, &self.inds)
+    }
+
+    pub(crate) fn sync_name_flags_delta(&mut self, decls_start: usize, partials_start: usize) {
+        if self.name_flags.len() < self.by_name.len() {
+            self.name_flags.resize(self.by_name.len(), 0);
+        }
+        for &d in &self.decls[decls_start..] {
+            let ni = d.name as usize;
+            if ni < self.name_flags.len() {
+                self.name_flags[ni] = decl_kind_flag(d.kind, &self.inds);
+            }
+        }
+        for &d in &self.compiler_partials[partials_start..] {
+            let ni = d.name as usize;
+            if ni < self.name_flags.len() {
+                self.name_flags[ni] = decl_kind_flag(d.kind, &self.inds);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_decl_kind(&mut self, v2_idx: usize, kind: DeclKind) {
+        self.decls[v2_idx].kind = kind;
+        let ni = self.decls[v2_idx].name as usize;
+        if ni >= self.name_flags.len() {
+            self.name_flags.resize(ni + 1, 0);
+        }
+        self.name_flags[ni] = decl_kind_flag(kind, &self.inds);
+    }
+
+    pub(crate) fn rebuild_name_flags(&mut self) {
+        self.name_flags.clear();
+        self.name_flags.resize(self.by_name.len(), 0);
+        for &d in &self.decls {
+            let ni = d.name as usize;
+            if ni < self.name_flags.len() {
+                self.name_flags[ni] = decl_kind_flag(d.kind, &self.inds);
+            }
+        }
+        for &d in &self.compiler_partials {
+            let ni = d.name as usize;
+            if ni < self.name_flags.len() {
+                self.name_flags[ni] = decl_kind_flag(d.kind, &self.inds);
+            }
+        }
     }
 
     pub(crate) fn freeze(&mut self) {
@@ -2740,6 +2947,7 @@ impl OwnedProgram {
             exprs: &self.exprs,
             decls: &self.decls,
             by_name: &self.by_name,
+            name_flags: &self.name_flags,
             uses,
             big: &arena.cold_bignats,
             strings: &arena.cold_strings,
@@ -3208,17 +3416,28 @@ impl OwnedProgram {
                             &mut expr_map,
                             &mut lvl_buf,
                         )?;
-                        let simple_minor =
-                            detect_simple_rec_minor(&owned.exprs, rhs_e, n_prefix, r.nfields);
+                        let (simple_minor, rec_field) = detect_rec_rule_shape(
+                            &owned.exprs,
+                            &owned.lists,
+                            &arena.levels,
+                            info.name.0,
+                            &info.level_params,
+                            info.num_indices,
+                            rhs_e,
+                            n_prefix,
+                            r.nfields,
+                        );
                         rules.push(RecRuleEntry {
                             ctor: r.ctor.0,
                             fields: r.nfields,
                             rhs: rhs_e,
                             simple_minor,
+                            rec_field,
                         });
                     }
                     let rec_id = owned.recs.len() as u32;
                     owned.recs.push(RecEntry {
+                        name: info.name.0,
                         params: info.num_params,
                         indices: info.num_indices,
                         motives: info.num_motives,
@@ -3240,6 +3459,7 @@ impl OwnedProgram {
             owned.decls.push(entry);
         }
 
+        owned.rebuild_name_flags();
         Ok((owned, uses, expr_map))
     }
 
@@ -3261,6 +3481,7 @@ impl OwnedProgram {
             exprs: &self.exprs,
             decls: &self.decls,
             by_name: &self.by_name,
+            name_flags: &self.name_flags,
             uses: Cow::Borrowed(uses),
             big: &arena.cold_bignats,
             strings: &arena.cold_strings,
@@ -3275,6 +3496,11 @@ impl<'a> ProgramView<'a> {
     #[inline(always)]
     pub(crate) fn expr(&self, e: E) -> SrcExpr {
         SrcExpr::from_raw(self.exprs[e as usize])
+    }
+
+    #[inline(always)]
+    pub(crate) fn name_flag(&self, n: Name) -> u8 {
+        self.name_flags.get(n as usize).copied().unwrap_or(0)
     }
 
     #[inline(always)]

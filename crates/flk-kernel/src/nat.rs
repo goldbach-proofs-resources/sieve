@@ -168,6 +168,24 @@ impl Primitives {
         None
     }
 
+    #[inline]
+    pub(crate) fn name_for_nat_op(&self, op: NatOp) -> Option<Name> {
+        let len = self.ops_len as usize;
+        for i in 0..len {
+            if self.ops_vals[i] == op {
+                return Some(self.ops_names[i]);
+            }
+        }
+        if !self.ops_overflow.is_empty() {
+            for &(k, v) in &self.ops_overflow {
+                if v == op {
+                    return Some(k);
+                }
+            }
+        }
+        None
+    }
+
     pub(crate) fn clear_ops(&mut self) {
         self.min_op = u32::MAX;
         self.max_op = 0;

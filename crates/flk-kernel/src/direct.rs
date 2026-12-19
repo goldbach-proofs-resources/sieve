@@ -16,7 +16,7 @@ use super::decl::{CheckConfig, CheckStats};
 use super::index::{fold, mix, Index};
 use super::nat::Primitives;
 use super::source::{
-    classify_ind_sort, detect_simple_rec_minor, ColdNames, CtorEntry, DeclEntry, DeclKind, Group,
+    classify_ind_sort, detect_rec_rule_shape, ColdNames, CtorEntry, DeclEntry, DeclKind, Group,
     IndEntry, List, Lists, Name, OwnedProgram, ProgramView, RecEntry, RecRuleEntry, SrcExpr,
     BVAR_MASK, E, HIGH_USE, MAX_28BIT, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64, OPEN_LEVELS,
     PARTIAL_BIT, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT,
@@ -574,6 +574,7 @@ impl DirectProgram {
             exprs: &self.owned.exprs,
             decls: &self.owned.decls,
             by_name: &self.owned.by_name,
+            name_flags: &self.owned.name_flags,
             uses: Cow::Borrowed(&self.uses),
             big: &self.cold.bignats,
             strings: &self.cold.strings,
@@ -2939,17 +2940,28 @@ impl DirectProgramBuilder {
                         return;
                     }
                 };
-                let simple_minor =
-                    detect_simple_rec_minor(&self.owned.exprs, rhs, n_prefix, rule.nfields);
+                let (simple_minor, rec_field) = detect_rec_rule_shape(
+                    &self.owned.exprs,
+                    &self.owned.lists,
+                    &self.levels,
+                    info.name.0,
+                    &info.level_params,
+                    info.num_indices,
+                    rhs,
+                    n_prefix,
+                    rule.nfields,
+                );
                 rules.push(RecRuleEntry {
                     ctor: rule.ctor.0,
                     fields: rule.nfields,
                     rhs,
                     simple_minor,
+                    rec_field,
                 });
             }
             let rec_id = self.owned.recs.len() as u32;
             self.owned.recs.push(RecEntry {
+                name: info.name.0,
                 params: info.num_params,
                 indices: info.num_indices,
                 motives: info.num_motives,
@@ -3007,6 +3019,7 @@ impl DirectProgramBuilder {
         if self.owned.by_name.len() < target_names {
             self.owned.by_name.resize(target_names, u32::MAX);
         }
+        self.owned.rebuild_name_flags();
         let shrink_by_name = self.prealloc_failed
             || self.owned.by_name.capacity()
                 > self.owned.by_name.len().saturating_mul(4).max(4_096);

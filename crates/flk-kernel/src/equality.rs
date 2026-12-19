@@ -5,7 +5,10 @@ use rustc_hash::FxHashSet as Set;
 
 use super::locals::merge;
 use super::nat::{NatOp, NatStep};
-use super::source::{DeclKind, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM};
+use super::source::{
+    DeclKind, NAME_FLAG_CTOR, NAME_FLAG_DEF, NAME_FLAG_IND, NAME_FLAG_REC, NAME_FLAG_THM, TAG_APP,
+    TAG_BVAR, TAG_CONST, TAG_LAM,
+};
 use super::{Check, Scope, V2Error, Val, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V};
 
 impl Check<'_> {
@@ -263,7 +266,8 @@ impl Check<'_> {
         match (self.node(self.head(x)), self.node(self.head(y))) {
             (Val::Small(i), Val::Small(j)) => i != j,
             (Val::Const(f, _), Val::Const(g, _)) if f != g => {
-                self.p.ctor(f).is_some() && self.p.ctor(g).is_some()
+                (self.p.name_flag(f) & NAME_FLAG_CTOR) != 0
+                    && (self.p.name_flag(g) & NAME_FLAG_CTOR) != 0
             }
             (Val::Const(..), Val::Const(..)) => {
                 self.slice(x).iter().zip(self.slice(y)).any(|(&l, &r)| {
@@ -279,18 +283,20 @@ impl Check<'_> {
             return false;
         }
         if let Val::Const(n, _) = self.node(self.head(a)) {
-            if let Some(DeclKind::Rec(i)) = self.p.get(n).map(|d| d.kind) {
-                let rec = &self.p.recs[i as usize];
-                let pos = rec.major();
-                if self.slice(a).get(pos) != self.slice(b).get(pos)
-                    && !rec
-                        .rules
-                        .first()
-                        .and_then(|rule| self.p.ctor(rule.ctor))
-                        .and_then(|ctor| self.p.get(ctor.induct))
-                        .is_some_and(|family| self.p.returns_type(family.ty))
-                {
-                    return false;
+            if (self.p.name_flag(n) & NAME_FLAG_REC) != 0 {
+                if let Some(DeclKind::Rec(i)) = self.p.get(n).map(|d| d.kind) {
+                    let rec = &self.p.recs[i as usize];
+                    let pos = rec.major();
+                    if self.slice(a).get(pos) != self.slice(b).get(pos)
+                        && !rec
+                            .rules
+                            .first()
+                            .and_then(|rule| self.p.ctor(rule.ctor))
+                            .and_then(|ctor| self.p.get(ctor.induct))
+                            .is_some_and(|family| self.p.returns_type(family.ty))
+                    {
+                        return false;
+                    }
                 }
             }
         }
@@ -383,19 +389,15 @@ impl Check<'_> {
 
     fn proof_argument(&mut self, x: V) -> R<bool> {
         match self.node(self.head(x)) {
-            Val::Const(n, _) => match self.p.get(n).map(|d| d.kind) {
-                Some(DeclKind::Thm(_)) => return Ok(true),
-                Some(DeclKind::Ind(_)) => return Ok(false),
-                Some(
-                    DeclKind::Axiom
-                    | DeclKind::Def { .. }
-                    | DeclKind::Opaque(_)
-                    | DeclKind::Quot(_)
-                    | DeclKind::Ctor(_)
-                    | DeclKind::Rec(_),
-                )
-                | None => {}
-            },
+            Val::Const(n, _) => {
+                let fl = self.p.name_flag(n);
+                if (fl & NAME_FLAG_THM) != 0 {
+                    return Ok(true);
+                }
+                if (fl & NAME_FLAG_IND) != 0 {
+                    return Ok(false);
+                }
+            }
             Val::Sort(_) | Val::Small(_) | Val::Big(_) | Val::Str(_) | Val::Pi(..) => {
                 return Ok(false);
             }
@@ -415,7 +417,9 @@ impl Check<'_> {
         }
         match (self.node(self.head(x)), self.node(self.head(y))) {
             (Val::Const(nx, _), Val::Const(ny, _))
-                if nx != ny && self.p.ctor(nx).is_some() && self.p.ctor(ny).is_some() =>
+                if nx != ny
+                    && (self.p.name_flag(nx) & NAME_FLAG_CTOR) != 0
+                    && (self.p.name_flag(ny) & NAME_FLAG_CTOR) != 0 =>
             {
                 return 0;
             }
@@ -556,7 +560,7 @@ impl Check<'_> {
                 (Val::App(f, ..), Val::App(g, ..))
                     if f == g
                         && !self.in_speculate
-                        && matches!(self.node(f), Val::Const(k, _) if self.p.ind(k).is_some()) =>
+                        && matches!(self.node(f), Val::Const(k, _) if (self.p.name_flag(k) & NAME_FLAG_IND) != 0) =>
                 {
                     return self.eq_args(a, b);
                 }
@@ -624,8 +628,7 @@ impl Check<'_> {
                             || (c.numeric(term) && matches!(c.node(other), Val::Small(_)))
                     }
                     Val::Const(k, 0) => {
-                        !c.is_scalar(term)
-                            && matches!(c.p.get(k).map(|d| d.kind), Some(DeclKind::Def { .. }))
+                        !c.is_scalar(term) && (c.p.name_flag(k) & NAME_FLAG_DEF) != 0
                     }
                     Val::Const(..)
                     | Val::Sort(_)
@@ -1320,8 +1323,7 @@ impl Check<'_> {
                             || (c.numeric(term) && matches!(c.node(other), Val::Small(_)))
                     }
                     Val::Const(k, 0) => {
-                        !c.is_scalar(term)
-                            && matches!(c.p.get(k).map(|d| d.kind), Some(DeclKind::Def { .. }))
+                        !c.is_scalar(term) && (c.p.name_flag(k) & NAME_FLAG_DEF) != 0
                     }
                     Val::Const(..)
                     | Val::Sort(_)
