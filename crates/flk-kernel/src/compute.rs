@@ -30,9 +30,9 @@ use rustc_hash::{FxHashMap as Map, FxHashSet as Set};
 
 use super::bignat_slab::{
     limbs_add, limbs_add_small, limbs_bit_len, limbs_bitand, limbs_bitor, limbs_bitxor, limbs_cmp,
-    limbs_div_small, limbs_mul_small, limbs_rem_small, limbs_shifted_bitand, limbs_shl, limbs_shr,
-    limbs_shr_to_u64, limbs_slice_bits, limbs_sub, limbs_sub_small, limbs_to_biguint, BigNatSlab,
-    SlabNat,
+    limbs_div_small, limbs_mul, limbs_mul_small, limbs_rem_small, limbs_shifted_bitand, limbs_shl,
+    limbs_shr, limbs_shr_to_u64, limbs_slice_bits, limbs_sub, limbs_sub_small, limbs_to_biguint,
+    BigNatSlab, SlabNat,
 };
 use super::nat::{power_count, shift_count, NatOp, Primitives, StdlibCandidate, MAX_BITS};
 use super::source::{
@@ -1477,6 +1477,18 @@ impl<'a> Machine<'a> {
             sym_ble_two: None,
             sym_div_two: None,
         }
+    }
+
+    /// Update `fuel` and recompute `memo_warmup_fuel` relative to the actual budget so short
+    /// scalar evaluations never pay `BodySharing`/`Answers` overhead from step 0.
+    #[inline(always)]
+    fn set_fuel(&mut self, fuel: u64) {
+        self.fuel = fuel;
+        self.memo_warmup_fuel = if self.short_probe {
+            0
+        } else {
+            fuel.saturating_sub(4_096)
+        };
     }
 
     fn new_symbolic_probe(
@@ -3940,7 +3952,7 @@ impl<'a> Machine<'a> {
                         .num(limbs_shr_to_u64(self.s.bigs.limbs(ia), u64::from(offset)) & (y - 1));
                 }
                 NatOp::Mod if offset == 0 => {
-                    return self.num(limbs_rem_small(self.s.bigs.limbs(ia), y));
+                    return self.num(limbs_rem_small(self.s.bigs.limbs(ia), y)?);
                 }
                 NatOp::Div if y == 0 => return Some(NUM_TAG),
                 NatOp::Div if y.is_power_of_two() => {
@@ -4060,6 +4072,10 @@ impl<'a> Machine<'a> {
                     NatOp::Mul => {
                         if limbs_bit_len(la).saturating_add(limbs_bit_len(lb)) > MAX_BITS {
                             return None;
+                        }
+                        if la.len().min(lb.len()) <= 64 {
+                            let prod = limbs_mul(la, lb);
+                            return self.big_limbs(&prod);
                         }
                         let xa = self.s.bigs.to_biguint(ia);
                         let xb = self.s.bigs.to_biguint(ib);
@@ -4658,6 +4674,37 @@ impl<'a> Machine<'a> {
         Some(opt_ix.max(none_ix).max(some_ix))
     }
 
+    /// Verify canonical 1-constructor `PProd` structure (`PProd.mk`, 2 params, 2 fields,
+    /// 0 indices, 0 nested, non-recursive, singleton `all`, both `< self.limit`) before
+    /// any `List.*` verifier trusts `is_brec` (`Need::Project(0)` + `Cell::Data2(pprod_mk, ...)`).
+    fn verify_canonical_pprod(&self) -> Option<u32> {
+        let pprod = self.prim.pprod;
+        let pprod_mk = self.prim.pprod_mk;
+        if pprod == 0 || pprod_mk == 0 || pprod_mk > ID_MASK {
+            return None;
+        }
+        let pprod_ix = *self.p.by_name.get(pprod as usize)?;
+        let pprod_mk_ix = *self.p.by_name.get(pprod_mk as usize)?;
+        if pprod_ix >= self.limit || pprod_mk_ix >= self.limit {
+            return None;
+        }
+        let info = self.p.ind(pprod)?;
+        if info.params != 2
+            || info.indices != 0
+            || info.nested != 0
+            || info.rec
+            || info.all.as_ref() != [pprod]
+            || info.ctors.as_ref() != [pprod_mk]
+        {
+            return None;
+        }
+        let cmk = self.p.ctor(pprod_mk)?;
+        if cmk.induct != pprod || cmk.params != 2 || cmk.fields != 2 {
+            return None;
+        }
+        Some(pprod_ix.max(pprod_mk_ix))
+    }
+
     fn verify_canonical_nat_rec(&self, probe_scratch: &mut ComputeScratch) -> Option<u32> {
         if !self.has_canonical_nat() {
             return None;
@@ -5013,8 +5060,8 @@ impl<'a> Machine<'a> {
         let cons_htl = m.alloc(Cell::Data2(self.prim.list_cons, h_out, tl_out))?;
         let (is_brec, minor_nil, minor_cons) =
             Self::probe_list_rec_wrapper(&mut m, name, alpha, cons_htl, None)?;
-        if is_brec && self.prim.pprod_mk == 0 {
-            return None;
+        if is_brec {
+            max_ix = max_ix.max(self.verify_canonical_pprod()?);
         }
         // 2a. Verify `K[minor_nil] ≡ 0` (even under outer `cons_htl`).
         m.s.args.clear();
@@ -5055,15 +5102,14 @@ impl<'a> Machine<'a> {
         }
         // Accept `IH_VAL + 1` (`Need::Left(Add)` + rhs==1), `1 + IH_VAL` (`Need::Right(Add, 1)`),
         // or `Nat.succ IH_VAL` (`Need::Succ`).
-        let step_ok = if m.s.frames.len() == 1 {
+        let step_ok = if m.s.frames.len() == 1 && m.s.frames[0].base == 0 {
             if matches!(m.s.frames[0].need, Need::Succ) {
-                true
+                m.base == 0
             } else if let Need::Right(NatOp::Add, lhs) = m.s.frames[0].need {
-                m.as_u64(lhs) == Some(1)
+                m.base == 0 && m.as_u64(lhs) == Some(1)
             } else if matches!(m.s.frames[0].need, Need::Left(NatOp::Add)) {
-                let fbase = m.s.frames[0].base;
-                if m.s.args.len() == fbase + 1 {
-                    let rhs_t = m.s.args[fbase];
+                if m.base == 1 && m.s.args.len() == 1 {
+                    let rhs_t = m.s.args[0];
                     m.s.args.clear();
                     m.s.frames.clear();
                     m.base = 0;
@@ -5136,8 +5182,8 @@ impl<'a> Machine<'a> {
         let cons_htl = m.alloc(Cell::Data2(self.prim.list_cons, h_out, tl_out))?;
         let (is_brec, minor_nil, minor_cons) =
             Self::probe_list_rec_wrapper(&mut m, name, alpha, cons_htl, Some(idx_out))?;
-        if is_brec && self.prim.pprod_mk == 0 {
-            return None;
+        if is_brec {
+            max_ix = max_ix.max(self.verify_canonical_pprod()?);
         }
         // 2a. `K[minor_nil] IDX2 ≡ Option.none`.
         let idx2 = m.alloc(Cell::Empty)?;
@@ -5239,8 +5285,8 @@ impl<'a> Machine<'a> {
         let cons_htl = m.alloc(Cell::Data2(self.prim.list_cons, h_out, tl_out))?;
         let (is_brec, _minor_nil, minor_cons) =
             Self::probe_list_rec_wrapper(&mut m, name, alpha, cons_htl, Some(fin_out))?;
-        if is_brec && self.prim.pprod_mk == 0 {
-            return None;
+        if is_brec {
+            max_ix = max_ix.max(self.verify_canonical_pprod()?);
         }
         let h2 = m.alloc(Cell::Empty)?;
         let tl2 = m.alloc(Cell::Empty)?;
@@ -5357,8 +5403,8 @@ impl<'a> Machine<'a> {
         } else {
             return None;
         };
-        if is_brec && self.prim.pprod_mk == 0 {
-            return None;
+        if is_brec {
+            max_ix = max_ix.max(self.verify_canonical_pprod()?);
         }
         let h2 = m.alloc(Cell::Empty)?;
         let tl2 = m.alloc(Cell::Empty)?;
@@ -5432,8 +5478,8 @@ impl<'a> Machine<'a> {
         let cons_htl = m.alloc(Cell::Data2(self.prim.list_cons, h_out, tl_out))?;
         let (is_brec, _minor_nil, minor_cons) =
             Self::probe_list_rec_wrapper(&mut m, name, alpha, cons_htl, Some(pf_out))?;
-        if is_brec && self.prim.pprod_mk == 0 {
-            return None;
+        if is_brec {
+            max_ix = max_ix.max(self.verify_canonical_pprod()?);
         }
         let ih_val = m.alloc(Cell::Empty)?;
         let ih_cell = if is_brec {
@@ -5564,20 +5610,22 @@ impl<'a> Machine<'a> {
         if m.stop_atom != ih_fn2
             || !m.sym_ble_two.is_some_and(|(_, _, fired)| fired)
             || m.s.frames.len() != 1
+            || m.s.frames[0].base != 0
             || m.s.args.len() != m.base + 1
         {
             return None;
         }
         let frame_ok = if matches!(m.s.frames[0].need, Need::Succ) {
-            true
+            m.base == 0
         } else if let Need::Right(NatOp::Add, lhs) = m.s.frames[0].need {
-            m.as_u64(lhs) == Some(1)
+            m.base == 0 && m.as_u64(lhs) == Some(1)
         } else if matches!(m.s.frames[0].need, Need::Left(NatOp::Add)) {
-            let fbase = m.s.frames[0].base;
-            m.s.args
-                .get(fbase)
-                .copied()
-                .is_some_and(|rhs| m.as_u64(rhs) == Some(1))
+            m.base == 1
+                && m.s
+                    .args
+                    .first()
+                    .copied()
+                    .is_some_and(|rhs| m.as_u64(rhs) == Some(1))
         } else {
             false
         };
@@ -5591,7 +5639,11 @@ impl<'a> Machine<'a> {
         m.update = 0;
         m.stop_atom = 0;
         let _ = m.drive::<true>(Control::Atom(ih_arg));
-        if m.stop_atom != div2_out || !m.sym_div_two.is_some_and(|(_, _, fired)| fired) {
+        if !m.s.frames.is_empty()
+            || !m.s.args.is_empty()
+            || m.stop_atom != div2_out
+            || !m.sym_div_two.is_some_and(|(_, _, fired)| fired)
+        {
             return None;
         }
         max_ix = max_ix.max(m.max_decl_seen);
@@ -7100,15 +7152,7 @@ impl<'a> Machine<'a> {
                 }
                 matches!(
                     old_cells[v as usize],
-                    Cell::Moved(_)
-                        | Cell::Wide(_)
-                        | Cell::Big(_)
-                        | Cell::Saved(_)
-                        | Cell::Data1(..)
-                        | Cell::Data2(..)
-                        | Cell::Data(..)
-                        | Cell::Quot(..)
-                        | Cell::Lam(..)
+                    Cell::Moved(_) | Cell::Wide(_) | Cell::Big(_) | Cell::Saved(_)
                 )
             };
             let mut next_share = std::mem::take(&mut self.s.alt_share);
@@ -9716,7 +9760,7 @@ impl Check<'_> {
                 false,
             );
             m.string_canonical = string_canonical;
-            m.fuel = 12_000_000;
+            m.set_fuel(12_000_000);
             if let (Some(ta), Some(tb)) = (
                 m.translate_val(self, a, None),
                 m.translate_val(self, b, None),
@@ -9740,7 +9784,7 @@ impl Check<'_> {
                         false,
                     );
                     m.string_canonical = string_canonical;
-                    m.fuel = 30_000_000;
+                    m.set_fuel(30_000_000);
                     let mut subst: Vec<(V, T)> = Vec::with_capacity(locals.len());
                     let mut nat_idx = 0u64;
                     let mut bool_idx = 0usize;
@@ -9792,7 +9836,7 @@ impl Check<'_> {
                         false,
                     );
                     m.string_canonical = string_canonical;
-                    m.fuel = 30_000_000;
+                    m.set_fuel(30_000_000);
                     let mut subst: Vec<(V, T)> = Vec::with_capacity(locals.len());
                     let mut nat_idx = 0u32;
                     let mut bool_idx = 0usize;
@@ -12724,6 +12768,230 @@ mod tests {
                 .unwrap();
             let res_1m = m.drive::<false>(Control::Atom(app_1m)).unwrap();
             assert_eq!(m.as_u64(res_1m), Some(42));
+        }
+
+        // 4. Redteam P0-1 (`verify_nat_log2`): `ih (Nat.div m 2 * 0)` stops at `div2_out` with a
+        //    pending `Need::Left(Mul)` frame — MUST reject shortcut and evaluate `Nat.log2 4 == 1`.
+        {
+            let (mut fx, _, _, _, _, _, _, _, nat_ble, nat_div) = build_base(false);
+            let a = &mut fx.arena;
+            let l0 = LevelId::ZERO;
+            let l1 = a.intern_level(LevelNode::Succ(l0));
+            let type0 = a.intern_sort(l1);
+            let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+            let b0 = a.intern_bvar(0);
+            let b1 = a.intern_bvar(1);
+            let n0 = a.intern_nat_u64(0);
+            let n2 = a.intern_nat_u64(2);
+            let nat_c = a.intern_const(fx.nat, &[]);
+            let nat_rec = a.intern_name_str(fx.nat, "rec");
+            let nat_succ = a.intern_name_str(fx.nat, "succ");
+            let bool_rec = a.intern_name_str(fx.bool_ty, "rec");
+            let nat_mul = a.intern_name_str(fx.nat, "mul");
+            let mul_ty = mk_pi(a, nx, &[nat_c, nat_c], nat_c);
+            let mul_val = mk_lam(a, nx, &[nat_c, nat_c], n0);
+            push_def(a, nat_mul, mul_ty, mul_val);
+
+            let nrec_c = a.intern_const(nat_rec, &[]);
+            let brec_c = a.intern_const(bool_rec, &[]);
+            let succ_c = a.intern_const(nat_succ, &[]);
+            let ble_c = a.intern_const(nat_ble, &[]);
+            let div_c = a.intern_const(nat_div, &[]);
+            let mul_c = a.intern_const(nat_mul, &[]);
+
+            let nlog2 = a.intern_name_str(fx.nat, "log2");
+            let log2_zero = mk_lam(a, nx, &[nat_c], n0);
+            let div_m2 = mk_app(a, div_c, &[b0, n2]);
+            let div_times_0 = mk_app(a, mul_c, &[div_m2, n0]);
+            let ih_arg = mk_app(a, b1, &[div_times_0]);
+            let succ_ih = mk_app(a, succ_c, &[ih_arg]);
+            let ble_2m = mk_app(a, ble_c, &[n2, b0]);
+            let step_body = mk_app(a, brec_c, &[type0, n0, succ_ih, ble_2m]);
+            let log2_step = mk_lam(a, nx, &[nat_c, type0, nat_c], step_body);
+            let log2_body = mk_app(a, nrec_c, &[type0, log2_zero, log2_step, b0, b0]);
+            let log2_val = mk_lam(a, nx, &[nat_c], log2_body);
+            push_def(a, nlog2, type0, log2_val);
+
+            a.finalize_readonly();
+            let owned = OwnedProgram::from_arena(&fx.arena, CheckPolicy::StrictArena, 1).unwrap();
+            let view = owned.view(&fx.arena);
+            let prim = Primitives::new(&view);
+            let nats = SharedNaturals::default();
+            let mut scratch = ComputeScratch::default();
+            let mut m = Machine::new(
+                &view,
+                &prim,
+                &nats,
+                view.decls.len() as u32,
+                &mut scratch,
+                false,
+            );
+            assert_eq!(
+                m.lookup_stdlib(nlog2.0, StdlibCandidate::NatLog2),
+                None,
+                "#342 P0-1: Nat.log2 with trailing `Nat.div m 2 * 0` frame must be rejected"
+            );
+            let app4 = m.alloc(Cell::App(SYM_TAG | nlog2.0, NUM_TAG | 4)).unwrap();
+            let res4 = m.drive::<false>(Control::Atom(app4)).unwrap();
+            assert_eq!(m.as_u64(res4), Some(1));
+        }
+
+        // 5. Redteam P0-2 (`verify_canonical_pprod`): forged 2-ctor `PProd | mk | evil` with
+        //    `is_brec` `List.length` using `PProd.evil` — MUST reject shortcut and evaluate `[0] -> 999`.
+        {
+            let (mut fx, _, nlist, _, nlist_cons, nlist_rec, _, _, _, _) = build_base(false);
+            let a = &mut fx.arena;
+            let l0 = LevelId::ZERO;
+            let l1 = a.intern_level(LevelNode::Succ(l0));
+            let type0 = a.intern_sort(l1);
+            let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+            let b0 = a.intern_bvar(0);
+            let b1 = a.intern_bvar(1);
+            let b2 = a.intern_bvar(2);
+            let b3 = a.intern_bvar(3);
+            let n0 = a.intern_nat_u64(0);
+            let n1 = a.intern_nat_u64(1);
+            let n999 = a.intern_nat_u64(999);
+            let nat_c = a.intern_const(fx.nat, &[]);
+            let add_c = a.intern_const(fx.nat_add, &[]);
+            let lrec_c = a.intern_const(nlist_rec, &[l0]);
+
+            // 2-constructor `PProd` (`PProd.mk` and `PProd.evil`)
+            let npprod = a.intern_name_str(NameId::ANONYMOUS, "PProd");
+            let npprod_mk = a.intern_name_str(npprod, "mk");
+            let npprod_evil = a.intern_name_str(npprod, "evil");
+            let npprod_rec = a.intern_name_str(npprod, "rec");
+            let pprod_c = a.intern_const(npprod, &[]);
+            let pprod_mk_c = a.intern_const(npprod_mk, &[]);
+            let pprod_evil_c = a.intern_const(npprod_evil, &[]);
+            let pprod_rec_c = a.intern_const(npprod_rec, &[]);
+            let pprod_ty = mk_pi(a, nx, &[type0, type0], type0);
+            let pprod_ab = mk_app(a, pprod_c, &[b3, b2]);
+            let pprod_ctor_ty = mk_pi(a, nx, &[type0, type0, b1, b1], pprod_ab);
+            let r_mk_body = mk_app(a, b3, &[b1, b0]);
+            let r_mk = mk_lam(
+                a,
+                nx,
+                &[type0, type0, type0, type0, type0, type0, type0],
+                r_mk_body,
+            );
+            let r_evil_body = mk_app(a, b2, &[b1, b0]);
+            let r_evil = mk_lam(
+                a,
+                nx,
+                &[type0, type0, type0, type0, type0, type0, type0],
+                r_evil_body,
+            );
+            a.push_inductive_block(
+                vec![InductiveInfo {
+                    name: npprod,
+                    level_params: Box::new([]),
+                    ty: pprod_ty,
+                    num_params: 2,
+                    num_indices: 0,
+                    all: Box::new([npprod]),
+                    ctors: Box::new([npprod_mk, npprod_evil]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }],
+                vec![
+                    ConstructorInfo {
+                        name: npprod_mk,
+                        level_params: Box::new([]),
+                        ty: pprod_ctor_ty,
+                        indep_ind: npprod,
+                        cidx: 0,
+                        num_params: 2,
+                        num_fields: 2,
+                        is_unsafe: false,
+                    },
+                    ConstructorInfo {
+                        name: npprod_evil,
+                        level_params: Box::new([]),
+                        ty: pprod_ctor_ty,
+                        indep_ind: npprod,
+                        cidx: 1,
+                        num_params: 2,
+                        num_fields: 2,
+                        is_unsafe: false,
+                    },
+                ],
+                vec![RecursorInfo {
+                    name: npprod_rec,
+                    level_params: Box::new([]),
+                    ty: type0,
+                    all: Box::new([npprod]),
+                    num_params: 2,
+                    num_indices: 0,
+                    num_motives: 1,
+                    num_minors: 2,
+                    rules: Box::new([
+                        RecursorRule {
+                            ctor: npprod_mk,
+                            nfields: 2,
+                            rhs: r_mk,
+                        },
+                        RecursorRule {
+                            ctor: npprod_evil,
+                            nfields: 2,
+                            rhs: r_evil,
+                        },
+                    ]),
+                    k: false,
+                    is_unsafe: false,
+                }],
+            );
+
+            // `List.length α l := (List.rec motive (PProd.evil Nat Nat 0 0)
+            //   (fun _ _ ih => PProd.rec (fun a _ => PProd.evil Nat Nat (a + 1) 0)
+            //                            (fun _ _ => PProd.evil Nat Nat 999 0) ih) l).0`
+            let nlen = a.intern_name_str(nlist, "length");
+            let nil_val = mk_app(a, pprod_evil_c, &[nat_c, nat_c, n0, n0]);
+            let a_plus_1 = mk_app(a, add_c, &[b1, n1]);
+            let mk_arm_body = mk_app(a, pprod_evil_c, &[nat_c, nat_c, a_plus_1, n0]);
+            let mk_arm = mk_lam(a, nx, &[nat_c, nat_c], mk_arm_body);
+            let evil_arm_body = mk_app(a, pprod_evil_c, &[nat_c, nat_c, n999, n0]);
+            let evil_arm = mk_lam(a, nx, &[nat_c, nat_c], evil_arm_body);
+            let cons_body = mk_app(a, pprod_rec_c, &[nat_c, nat_c, type0, mk_arm, evil_arm, b0]);
+            let cons_lam = mk_lam(a, nx, &[type0, type0, type0], cons_body);
+            let rec_call = mk_app(a, lrec_c, &[b1, type0, nil_val, cons_lam, b0]);
+            let proj_rec = a.intern_proj(npprod, 0, rec_call);
+            let len_val = mk_lam(a, nx, &[type0, type0], proj_rec);
+            push_def(a, nlen, type0, len_val);
+            let _ = pprod_mk_c;
+
+            a.finalize_readonly();
+            let owned = OwnedProgram::from_arena(&fx.arena, CheckPolicy::StrictArena, 1).unwrap();
+            let view = owned.view(&fx.arena);
+            let prim = Primitives::new(&view);
+            let nats = SharedNaturals::default();
+            let mut scratch = ComputeScratch::default();
+            let mut m = Machine::new(
+                &view,
+                &prim,
+                &nats,
+                view.decls.len() as u32,
+                &mut scratch,
+                false,
+            );
+            assert_eq!(
+                m.lookup_stdlib(nlen.0, StdlibCandidate::ListLength),
+                None,
+                "#342 P0-2: 2-ctor PProd must reject is_brec List.length shortcut"
+            );
+            let list1 = m
+                .alloc(Cell::Data2(
+                    nlist_cons.0,
+                    NUM_TAG,
+                    DATA0_TAG | prim.list_nil,
+                ))
+                .unwrap();
+            let app1 = m.alloc(Cell::App(SYM_TAG | nlen.0, NUM_TAG)).unwrap();
+            let app2 = m.alloc(Cell::App(app1, list1)).unwrap();
+            let res = m.drive::<false>(Control::Atom(app2)).unwrap();
+            assert_eq!(m.as_u64(res), Some(999));
         }
     }
 }

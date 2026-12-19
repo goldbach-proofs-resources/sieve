@@ -113,8 +113,14 @@ impl BigNatSlab {
                 Some((SlabNat::Small(v), 0))
             }
             _ => {
-                let ln = u32::try_from(n).ok()?;
-                let id = u32::try_from(self.spans.len()).ok()?;
+                let Some(ln) = u32::try_from(n).ok() else {
+                    self.limbs.truncate(st as usize);
+                    return None;
+                };
+                let Some(id) = u32::try_from(self.spans.len()).ok() else {
+                    self.limbs.truncate(st as usize);
+                    return None;
+                };
                 self.spans.push((st, ln));
                 Some((SlabNat::Slab(id), n.saturating_mul(8)))
             }
@@ -158,7 +164,9 @@ pub(crate) fn limbs_cmp(a: &[u64], b: &[u64]) -> Ordering {
 /// Return the low 64 bits of `xs >> shift` without allocating.
 #[inline]
 pub(crate) fn limbs_shr_to_u64(xs: &[u64], shift: u64) -> u64 {
-    let word = (shift / 64) as usize;
+    let Ok(word) = usize::try_from(shift / 64) else {
+        return 0;
+    };
     if word >= xs.len() {
         return 0;
     }
@@ -213,7 +221,9 @@ pub(crate) fn limbs_slice_bits(xs: &[u64], shift: u64, width: u32) -> Option<Vec
 
 /// Right-shift `xs >> shift` into normalized 64-bit limbs.
 pub(crate) fn limbs_shr(xs: &[u64], shift: u64) -> Vec<u64> {
-    let word = (shift / 64) as usize;
+    let Ok(word) = usize::try_from(shift / 64) else {
+        return Vec::new();
+    };
     if word >= xs.len() {
         return Vec::new();
     }
@@ -369,20 +379,49 @@ pub(crate) fn limbs_mul_small(xs: &[u64], y: u64) -> Vec<u64> {
     out
 }
 
-pub(crate) fn limbs_rem_small(xs: &[u64], y: u64) -> u64 {
-    debug_assert!(y != 0);
+/// Sparse-aware schoolbook multiplication directly on 64-bit limbs (zero `BigUint` allocation).
+pub(crate) fn limbs_mul(a: &[u64], b: &[u64]) -> Vec<u64> {
+    if a.is_empty() || b.is_empty() {
+        return Vec::new();
+    }
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let mut out = vec![0u64; short.len() + long.len()];
+    for (i, &ai) in short.iter().enumerate() {
+        if ai == 0 {
+            continue;
+        }
+        let ai128 = u128::from(ai);
+        let mut carry = 0u128;
+        let dst = &mut out[i..i + long.len()];
+        for (d, &bj) in dst.iter_mut().zip(long.iter()) {
+            let prod = u128::from(*d) + ai128 * u128::from(bj) + carry;
+            *d = prod as u64;
+            carry = prod >> 64;
+        }
+        out[i + long.len()] = carry as u64;
+    }
+    while out.last() == Some(&0) {
+        out.pop();
+    }
+    out
+}
+
+pub(crate) fn limbs_rem_small(xs: &[u64], y: u64) -> Option<u64> {
+    if y == 0 {
+        return None;
+    }
     if y == 1 {
-        return 0;
+        return Some(0);
     }
     if y.is_power_of_two() {
-        return xs.first().copied().unwrap_or(0) & (y - 1);
+        return Some(xs.first().copied().unwrap_or(0) & (y - 1));
     }
     let mut rem = 0u128;
     let d = u128::from(y);
     for &w in xs.iter().rev() {
         rem = ((rem << 64) | u128::from(w)) % d;
     }
-    rem as u64
+    Some(rem as u64)
 }
 
 pub(crate) fn limbs_div_small(xs: &[u64], y: u64) -> Vec<u64> {
@@ -446,7 +485,9 @@ pub(crate) fn limbs_bitxor(a: &[u64], b: &[u64]) -> Vec<u64> {
 
 /// Fused `(a >> shift) & mask` directly on 64-bit limbs without allocating shifted `a`.
 pub(crate) fn limbs_shifted_bitand(a: &[u64], shift: u64, mask: &[u64]) -> Vec<u64> {
-    let word_shift = (shift / 64) as usize;
+    let Ok(word_shift) = usize::try_from(shift / 64) else {
+        return Vec::new();
+    };
     if word_shift >= a.len() || mask.is_empty() {
         return Vec::new();
     }
@@ -500,10 +541,18 @@ mod tests {
 
         let prod = limbs_mul_small(slab.limbs(ia), 1_000_000_007);
         assert_eq!(limbs_to_biguint(&prod), &a_big * 1_000_000_007u64);
+        let prod_ab = limbs_mul(slab.limbs(ia), slab.limbs(ib));
+        assert_eq!(limbs_to_biguint(&prod_ab), &a_big * &b_big);
         let q = limbs_div_small(slab.limbs(ia), 1_000_000_007);
-        let r = limbs_rem_small(slab.limbs(ia), 1_000_000_007);
+        let r = limbs_rem_small(slab.limbs(ia), 1_000_000_007).unwrap();
+        assert_eq!(limbs_rem_small(slab.limbs(ia), 0), None);
         assert_eq!(limbs_to_biguint(&q), &a_big / 1_000_000_007u64);
         assert_eq!(BigUint::from(r), &a_big % 1_000_000_007u64);
+
+        // Huge shifts must never truncate on 32-bit targets or panic.
+        assert_eq!(limbs_shr_to_u64(slab.limbs(ia), u64::MAX), 0);
+        assert!(limbs_shr(slab.limbs(ia), u64::MAX).is_empty());
+        assert!(limbs_shifted_bitand(slab.limbs(ia), u64::MAX, slab.limbs(ib)).is_empty());
 
         let sliced = limbs_slice_bits(slab.limbs(ia), 37, 130).unwrap();
         let expected_slice = (&a_big >> 37usize) & ((BigUint::from(1u64) << 130usize) - 1u64);
