@@ -71,17 +71,45 @@ pub enum NatOp {
     Shr,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StdlibCandidate {
+    Ite,
+    Dite,
+    ListLength,
+    ListGet,
+    ListGetBang,
+    ListGetOpt,
+    ListGetLast,
+    NatLog2,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Primitives {
     pub(crate) nat: Name,
     pub(crate) zero: Name,
     pub(crate) succ: Name,
+    pub(crate) nat_rec: Name,
     pub(crate) string: Name,
     pub(crate) char_ty: Name,
     pub(crate) char_of_nat: Name,
     pub(crate) list: Name,
     pub(crate) list_nil: Name,
     pub(crate) list_cons: Name,
+    pub(crate) list_rec: Name,
+    pub(crate) list_brec_on: Name,
+    pub(crate) decidable: Name,
+    pub(crate) decidable_intro: Name,
+    pub(crate) decidable_is_false: Name,
+    pub(crate) decidable_is_true: Name,
+    pub(crate) decidable_rec: Name,
+    pub(crate) option: Name,
+    pub(crate) option_none: Name,
+    pub(crate) option_some: Name,
+    pub(crate) fin: Name,
+    pub(crate) fin_mk: Name,
+    pub(crate) pprod: Name,
+    pub(crate) pprod_mk: Name,
+    pub(crate) punit_unit: Name,
     pub(crate) string_mk: Name,
     pub(crate) string_of_list: Name,
     pub(crate) string_of_byte_array: Name,
@@ -93,6 +121,7 @@ pub(crate) struct Primitives {
     pub(crate) eq_refl: Name,
     pub(crate) nat_canonical: bool,
     pub(crate) bool_canonical: bool,
+    pub(crate) fin_canonical: bool,
     pub(crate) min_op: Name,
     pub(crate) max_op: Name,
     pub(crate) ops_bloom: u64,
@@ -100,6 +129,10 @@ pub(crate) struct Primitives {
     pub(crate) ops_names: [Name; 16],
     pub(crate) ops_vals: [NatOp; 16],
     pub(crate) ops_overflow: Vec<(Name, NatOp)>,
+    pub(crate) stdlib_bloom: u64,
+    pub(crate) stdlib_len: u8,
+    pub(crate) stdlib_names: [Name; 12],
+    pub(crate) stdlib_kinds: [StdlibCandidate; 12],
 }
 
 impl Primitives {
@@ -120,12 +153,28 @@ impl Primitives {
         n == self.nat
             || n == self.zero
             || n == self.succ
+            || n == self.nat_rec
             || n == self.string
             || n == self.char_ty
             || n == self.char_of_nat
             || n == self.list
             || n == self.list_nil
             || n == self.list_cons
+            || n == self.list_rec
+            || n == self.list_brec_on
+            || n == self.decidable
+            || n == self.decidable_intro
+            || n == self.decidable_is_false
+            || n == self.decidable_is_true
+            || n == self.decidable_rec
+            || n == self.option
+            || n == self.option_none
+            || n == self.option_some
+            || n == self.fin
+            || n == self.fin_mk
+            || n == self.pprod
+            || n == self.pprod_mk
+            || n == self.punit_unit
             || n == self.string_mk
             || n == self.string_of_list
             || n == self.string_of_byte_array
@@ -136,6 +185,24 @@ impl Primitives {
             || n == self.no
             || n == self.eq_refl
             || self.nat_op(n).is_some()
+            || self.stdlib_candidate(n).is_some()
+    }
+
+    #[inline(always)]
+    pub(crate) fn stdlib_candidate(&self, n: Name) -> Option<StdlibCandidate> {
+        if self.stdlib_len == 0 || n == 0 {
+            return None;
+        }
+        let m = Self::op_bloom_mask(n);
+        if (self.stdlib_bloom & m) != m {
+            return None;
+        }
+        for i in 0..self.stdlib_len as usize {
+            if self.stdlib_names[i] == n {
+                return Some(self.stdlib_kinds[i]);
+            }
+        }
+        None
     }
 
     #[inline(always)]
@@ -400,16 +467,123 @@ impl Primitives {
         })()
         .is_some();
 
+        let mut stdlib_bloom = 0u64;
+        let mut stdlib_len = 0u8;
+        let mut stdlib_names = [0u32; 12];
+        let mut stdlib_kinds = [StdlibCandidate::Ite; 12];
+        let stdlib_specs: &[(&[&str], StdlibCandidate)] = &[
+            (&["ite"], StdlibCandidate::Ite),
+            (&["dite"], StdlibCandidate::Dite),
+            (&["List", "length"], StdlibCandidate::ListLength),
+            (&["List", "get"], StdlibCandidate::ListGet),
+            (&["List", "get!"], StdlibCandidate::ListGetBang),
+            (&["List", "get!Internal"], StdlibCandidate::ListGetBang),
+            (&["List", "get?"], StdlibCandidate::ListGetOpt),
+            (&["List", "get?Internal"], StdlibCandidate::ListGetOpt),
+            (&["List", "getLast"], StdlibCandidate::ListGetLast),
+            (&["Nat", "log2"], StdlibCandidate::NatLog2),
+        ];
+        for &(path, kind) in stdlib_specs {
+            if let Some(id_n) = p.lookup_path(path) {
+                if id_n != 0 && (stdlib_len as usize) < stdlib_names.len() {
+                    stdlib_bloom |= Self::op_bloom_mask(id_n);
+                    stdlib_names[stdlib_len as usize] = id_n;
+                    stdlib_kinds[stdlib_len as usize] = kind;
+                    stdlib_len += 1;
+                }
+            }
+        }
+
+        let fin = p.lookup_path(&["Fin"]).unwrap_or(0);
+        let fin_mk = p.lookup_path(&["Fin", "mk"]).unwrap_or(0);
+        let fin_canonical = (|| -> Option<()> {
+            if !nat_canonical || fin == 0 || fin_mk == 0 {
+                return None;
+            }
+            let info = p.ind(fin)?;
+            if info.params != 1
+                || info.indices != 0
+                || info.nested != 0
+                || info.all.as_ref() != [fin]
+                || info.ctors.as_ref() != [fin_mk]
+            {
+                return None;
+            }
+            let ctor = p.ctor(fin_mk)?;
+            if ctor.induct != fin || ctor.params != 1 || ctor.fields != 2 {
+                return None;
+            }
+            let mk_decl = p.get(fin_mk)?;
+            let p0 = p.expr(mk_decl.ty);
+            if p0.tag() != TAG_PI {
+                return None;
+            }
+            let f0 = p.expr(p0.b());
+            if f0.tag() != TAG_PI || !is_const_no_levels(f0.a(), nat) {
+                return None;
+            }
+            let f1 = p.expr(f0.b());
+            if f1.tag() != TAG_PI {
+                return None;
+            }
+            // Syntactic Prop check for field 1 (`val < n : Prop`).
+            let mut ty = f1.a();
+            let mut args = 0usize;
+            loop {
+                let h = p.expr(ty);
+                if h.tag() == TAG_APP {
+                    ty = h.a();
+                    args += 1;
+                    if args > 1024 {
+                        return None;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let head = p.expr(ty);
+            if head.tag() != TAG_CONST {
+                return None;
+            }
+            let mut cur = p.get(head.a())?.ty;
+            for _ in 0..args {
+                let h = p.expr(cur);
+                if h.tag() != TAG_PI {
+                    return None;
+                }
+                cur = h.b();
+            }
+            let end = p.expr(cur);
+            (end.tag() == TAG_SORT && end.b() == 0).then_some(())
+        })()
+        .is_some();
+
         Self {
             nat,
             zero,
             succ,
+            nat_rec: p.lookup_path(&["Nat", "rec"]).unwrap_or(0),
             string: id(wk.string),
             char_ty: id(wk.char_),
             char_of_nat: id(wk.char_of_nat),
             list: id(wk.list),
             list_nil: id(wk.list_nil),
             list_cons: id(wk.list_cons),
+            list_rec: p.lookup_path(&["List", "rec"]).unwrap_or(0),
+            list_brec_on: p.lookup_path(&["List", "brecOn"]).unwrap_or(0),
+            decidable: p.lookup_path(&["Decidable"]).unwrap_or(0),
+            decidable_intro: p.lookup_path(&["Decidable", "intro"]).unwrap_or(0),
+            decidable_is_false: p.lookup_path(&["Decidable", "isFalse"]).unwrap_or(0),
+            decidable_is_true: p.lookup_path(&["Decidable", "isTrue"]).unwrap_or(0),
+            decidable_rec: p.lookup_path(&["Decidable", "rec"]).unwrap_or(0),
+            option: p.lookup_path(&["Option"]).unwrap_or(0),
+            option_none: p.lookup_path(&["Option", "none"]).unwrap_or(0),
+            option_some: p.lookup_path(&["Option", "some"]).unwrap_or(0),
+            fin,
+            fin_mk,
+            pprod: p.lookup_path(&["PProd"]).unwrap_or(0),
+            pprod_mk: p.lookup_path(&["PProd", "mk"]).unwrap_or(0),
+            punit_unit: p.lookup_path(&["PUnit", "unit"]).unwrap_or(0),
             string_mk: id(wk.string_mk),
             string_of_list: id(wk.string_of_list),
             string_of_byte_array: p.lookup_path(&["String", "ofByteArray"]).unwrap_or(0),
@@ -421,6 +595,7 @@ impl Primitives {
             eq_refl,
             nat_canonical,
             bool_canonical,
+            fin_canonical,
             min_op,
             max_op,
             ops_bloom,
@@ -428,6 +603,10 @@ impl Primitives {
             ops_names,
             ops_vals,
             ops_overflow: Vec::new(),
+            stdlib_bloom,
+            stdlib_len,
+            stdlib_names,
+            stdlib_kinds,
         }
     }
 }

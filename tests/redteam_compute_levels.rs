@@ -1139,3 +1139,52 @@ fn captured_cache_rejects_distinct_open_levels() {
         "single-free-var captured cache must exclude OPEN_LEVELS expressions",
     );
 }
+
+#[test]
+fn body_sharing_let_and_answers_reject_distinct_open_levels() {
+    // Regression guard: neither two-generation `BodySharing` (`TAG_LET` & multi-var thunks)
+    // nor bounded `Answers` may share results across distinct universe instantiations `{1, 0}` vs `{0, 1}`.
+    let env = build_env();
+    // 2-arg universe-polymorphic `def kle2.{u, v} (a b : Bool) : Bool -> Type 0 :=
+    //   let h := (fun (_ : Bool) => (fun (_ : Bool) => Phantom2.{u, v}) b) a
+    //   fun _ => h`
+    let kle2_n = env.b.name(&["kle2"]);
+    let const_ph = env
+        .b
+        .lam(&[env.bool_c], env.b.cnst(env.ph_n, &[env.lu, env.lv]));
+    // Inside `lam [a, b]`: `a = bvar(1)`, `b = bvar(0)` -> 2-var open-level `let` value!
+    let two_var_open = env.b.lam(
+        &[env.bool_c],
+        env.b.app(
+            env.b
+                .lam(&[env.bool_c], env.b.app(const_ph, &[env.b.bvar(2)])),
+            &[env.b.bvar(2)],
+        ),
+    );
+    let kle2_body = env.b.lam(
+        &[env.bool_c, env.bool_c],
+        env.b.let_expr(env.fn_ty, two_var_open, env.b.bvar(0)),
+    );
+    env.b.push_def(
+        kle2_n,
+        &[env.u, env.v],
+        env.b.pi(&[env.bool_c, env.bool_c], env.fn_ty),
+        kle2_body,
+    );
+
+    let lhs = env.b.app(
+        env.b.cnst(kle2_n, &[env.l1, env.l0]),
+        &[env.btrue_c, env.btrue_c],
+    );
+    let rhs = env.b.app(
+        env.b.cnst(kle2_n, &[env.l0, env.l1]),
+        &[env.btrue_c, env.btrue_c],
+    );
+    push_k_rec_bool_theorem(&env, "kle2_10_01", env.fn_ty, env.l2, lhs, rhs);
+
+    assert_strict_rejected(
+        &env.b.finish(),
+        "TYPE_MISMATCH",
+        "BodySharing and Answers must exclude OPEN_LEVELS expressions",
+    );
+}
