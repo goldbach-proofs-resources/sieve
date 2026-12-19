@@ -988,6 +988,7 @@ impl<'a> Check<'a> {
             top,
             ..Default::default()
         });
+        self.h.uf_parent.push(id as V);
         id as V
     }
 
@@ -1014,6 +1015,7 @@ impl<'a> Check<'a> {
             top,
             ..Default::default()
         });
+        self.h.uf_parent.push(id as V);
         id as V
     }
 
@@ -1183,6 +1185,7 @@ impl<'a> Check<'a> {
             top,
             ..Default::default()
         });
+        self.h.uf_parent.push(id as V);
         id as V
     }
 
@@ -9368,6 +9371,316 @@ mod eval_workspace_tests {
         // 4. Because both `vc ≡ vx` and `vc ≡ vy` used non-confluent `struct_eta` + proof irrelevance,
         //    neither entered `uf_parent`, so `(vx, vy)` MUST remain `false` (no transitive UF pollution).
         assert!(!c.eq(vx, vy).unwrap());
+    }
+
+    #[test]
+    fn uf_parent_k_reduce_memo_core_hit_and_iota_struct_eta_stay_impure() {
+        use crate::types::{
+            BinderInfo, ConstructorInfo, InductiveInfo, LevelId, LevelNode, RecursorInfo,
+            RecursorRule,
+        };
+        let mut a = GlobalArena::new();
+        let l0 = LevelId::ZERO;
+        let l1 = a.intern_level(LevelNode::Succ(l0));
+        let l2 = a.intern_level(LevelNode::Succ(l1));
+        let u_name = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = a.intern_level(LevelNode::Param(u_name));
+        let prop = a.intern_sort(l0);
+        let type0 = a.intern_sort(l1);
+        let type1 = a.intern_sort(l2);
+        let sort_u = a.intern_sort(lu);
+        let bi = BinderInfo::Default;
+        let anon = NameId::ANONYMOUS;
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+        let b2 = a.intern_bvar(2);
+
+        // 1. K-reducible `True : Prop` (`True.intro : True`, `True.rec` with `k: true`).
+        let true_n = a.intern_name_str(anon, "MyTrue");
+        let true_intro_n = a.intern_name_str(true_n, "intro");
+        let true_rec_n = a.intern_name_str(true_n, "rec");
+        let true_c = a.intern_const(true_n, &[]);
+        let true_intro_c = a.intern_const(true_intro_n, &[]);
+        let true_rec_c = a.intern_const(true_rec_n, &[]);
+        let true_mot_ty = a.intern_forall(anon, true_c, type0, bi);
+        let true_rec_ty = {
+            let m_app_intro = a.intern_app(b0, true_intro_c);
+            let m_app_t = a.intern_app(b2, b0);
+            let p_t = a.intern_forall(anon, true_c, m_app_t, bi);
+            let p_min = a.intern_forall(anon, m_app_intro, p_t, bi);
+            a.intern_forall(anon, true_mot_ty, p_min, bi)
+        };
+        let true_rec_rhs = {
+            let inner = a.intern_lam(anon, type0, b0, bi);
+            a.intern_lam(anon, true_mot_ty, inner, bi)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: true_n,
+                level_params: Box::default(),
+                ty: prop,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([true_n]),
+                ctors: Box::new([true_intro_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: true_intro_n,
+                level_params: Box::default(),
+                ty: true_c,
+                indep_ind: true_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: true_rec_n,
+                level_params: Box::default(),
+                ty: true_rec_ty,
+                all: Box::new([true_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: true_intro_n,
+                    nfields: 0,
+                    rhs: true_rec_rhs,
+                }]),
+                k: true,
+                is_unsafe: false,
+            }],
+        );
+        let h_n = a.intern_name_str(anon, "hTrue");
+        a.push_decl(Decl::Axiom {
+            name: h_n,
+            level_params: Box::default(),
+            ty: true_c,
+            is_unsafe: false,
+        });
+        let h_c = a.intern_const(h_n, &[]);
+
+        // 2. Non-Prop single-ctor structure `Box : Type 0` (triggers fast `returns_type` eta shortcut).
+        let box_n = a.intern_name_str(anon, "TBox");
+        let box_mk_n = a.intern_name_str(box_n, "mk");
+        let box_rec_n = a.intern_name_str(box_n, "rec");
+        let box_c = a.intern_const(box_n, &[]);
+        let box_rec_c = a.intern_const(box_rec_n, &[]);
+        let box_mk_ty = a.intern_forall(anon, prop, box_c, bi);
+        let box_mot_ty = a.intern_forall(anon, box_c, type0, bi);
+        let prop_to_type0 = a.intern_forall(anon, prop, type0, bi);
+        let box_rec_ty = {
+            let p_t = a.intern_forall(anon, box_c, type0, bi);
+            let p_min = a.intern_forall(anon, prop_to_type0, p_t, bi);
+            a.intern_forall(anon, box_mot_ty, p_min, bi)
+        };
+        let box_rec_rhs = {
+            let app = a.intern_app(b1, b0);
+            let lam_f = a.intern_lam(anon, prop, app, bi);
+            let lam_m = a.intern_lam(anon, prop_to_type0, lam_f, bi);
+            a.intern_lam(anon, box_mot_ty, lam_m, bi)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: box_n,
+                level_params: Box::default(),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([box_n]),
+                ctors: Box::new([box_mk_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: box_mk_n,
+                level_params: Box::default(),
+                ty: box_mk_ty,
+                indep_ind: box_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: box_rec_n,
+                level_params: Box::default(),
+                ty: box_rec_ty,
+                all: Box::new([box_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: box_mk_n,
+                    nfields: 1,
+                    rhs: box_rec_rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+        let xb_n = a.intern_name_str(anon, "xBox");
+        a.push_decl(Decl::Axiom {
+            name: xb_n,
+            level_params: Box::default(),
+            ty: box_c,
+            is_unsafe: false,
+        });
+        let xb_c = a.intern_const(xb_n, &[]);
+
+        // 3. Polymorphic single-ctor structure `PolyBox.{u} : Sort u` (instantiated at `l1`,
+        //    so `returns_type(fam.ty)` is false and `iota` takes the `!self.prop(ty)` fallback).
+        let pbox_n = a.intern_name_str(anon, "PolyBox");
+        let pbox_mk_n = a.intern_name_str(pbox_n, "mk");
+        let pbox_rec_n = a.intern_name_str(pbox_n, "rec");
+        let pbox_u = a.intern_const(pbox_n, &[lu]);
+        let pbox_1 = a.intern_const(pbox_n, &[l1]);
+        let pbox_rec_1 = a.intern_const(pbox_rec_n, &[l1]);
+        let pbox_mk_ty = a.intern_forall(anon, prop, pbox_u, bi);
+        let pbox_mot_ty = a.intern_forall(anon, pbox_u, type0, bi);
+        let pbox_rec_ty = {
+            let p_t = a.intern_forall(anon, pbox_u, type0, bi);
+            let p_min = a.intern_forall(anon, prop_to_type0, p_t, bi);
+            a.intern_forall(anon, pbox_mot_ty, p_min, bi)
+        };
+        let pbox_rec_rhs = {
+            let app = a.intern_app(b1, b0);
+            let lam_f = a.intern_lam(anon, prop, app, bi);
+            let lam_m = a.intern_lam(anon, prop_to_type0, lam_f, bi);
+            a.intern_lam(anon, pbox_mot_ty, lam_m, bi)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: pbox_n,
+                level_params: Box::new([u_name]),
+                ty: sort_u,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([pbox_n]),
+                ctors: Box::new([pbox_mk_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: pbox_mk_n,
+                level_params: Box::new([u_name]),
+                ty: pbox_mk_ty,
+                indep_ind: pbox_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: pbox_rec_n,
+                level_params: Box::new([u_name]),
+                ty: pbox_rec_ty,
+                all: Box::new([pbox_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: pbox_mk_n,
+                    nfields: 1,
+                    rhs: pbox_rec_rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+        let xpb_n = a.intern_name_str(anon, "xPolyBox");
+        a.push_decl(Decl::Axiom {
+            name: xpb_n,
+            level_params: Box::default(),
+            ty: pbox_1,
+            is_unsafe: false,
+        });
+        let xpb_c = a.intern_const(xpb_n, &[]);
+        let f_prop_n = a.intern_name_str(anon, "fProp");
+        a.push_decl(Decl::Axiom {
+            name: f_prop_n,
+            level_params: Box::default(),
+            ty: prop_to_type0,
+            is_unsafe: false,
+        });
+        let f_prop_c = a.intern_const(f_prop_n, &[]);
+
+        let k_app = {
+            let mot = a.intern_lam(anon, true_c, type1, bi);
+            let r1 = a.intern_app(true_rec_c, mot);
+            let r2 = a.intern_app(r1, prop);
+            a.intern_app(r2, h_c)
+        };
+        let box_app = {
+            let mot = a.intern_lam(anon, box_c, type0, bi);
+            let r1 = a.intern_app(box_rec_c, mot);
+            let r2 = a.intern_app(r1, f_prop_c);
+            a.intern_app(r2, xb_c)
+        };
+        let pbox_app = {
+            let mot = a.intern_lam(anon, pbox_1, type0, bi);
+            let r1 = a.intern_app(pbox_rec_1, mot);
+            let r2 = a.intern_app(r1, f_prop_c);
+            a.intern_app(r2, xpb_c)
+        };
+        a.finalize_readonly();
+
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let p = owned.view(&a);
+        let ns = SharedNaturals::default();
+        let mut c = Check::new(&p, Primitives::new(&p), &ns);
+        c.limit = owned.decls.len() as u32;
+
+        // 1. K-reduction: call #1 warms `memo.core` while `memo.wh == 0`; call #2 hits `memo.core`
+        //    from both `whnf()` and `eq()` — MUST stay impure and never merge into `uf_parent`.
+        let vk = c.eval(k_app.0, 0).unwrap();
+        let vprop = c.eval(prop.0, 0).unwrap();
+        assert_eq!(c.core(vk).unwrap(), vprop);
+        assert_eq!(c.h.memo[vk as usize].wh, 0);
+        assert_ne!(c.h.uf_find(vk), c.h.uf_find(vprop));
+        assert_eq!(c.whnf(vk).unwrap(), vprop);
+        assert_ne!(
+            c.h.uf_find(vk),
+            c.h.uf_find(vprop),
+            "whnf() hitting K-reduced memo.core must not union into uf_parent"
+        );
+        assert!(c.eq(vk, vprop).unwrap());
+        assert_ne!(
+            c.h.uf_find(vk),
+            c.h.uf_find(vprop),
+            "eq() hitting K-reduced memo.core must not union into uf_parent"
+        );
+
+        // 2. Non-Prop `struct_eta` fast shortcut (`returns_type`): must stay impure across `core`/`whnf`/`eq`.
+        let vbox = c.eval(box_app.0, 0).unwrap();
+        let vbox_res = c.core(vbox).unwrap();
+        assert_ne!(vbox_res, vbox);
+        assert_ne!(c.h.uf_find(vbox), c.h.uf_find(vbox_res));
+        assert_eq!(c.whnf(vbox).unwrap(), vbox_res);
+        assert_ne!(c.h.uf_find(vbox), c.h.uf_find(vbox_res));
+        assert!(c.eq(vbox, vbox_res).unwrap());
+        assert_ne!(c.h.uf_find(vbox), c.h.uf_find(vbox_res));
+
+        // 3. Non-Prop `struct_eta` `!self.prop(ty)` fallback (`PolyBox.{1}`): must stay impure across `core`/`whnf`/`eq`.
+        let vpbox = c.eval(pbox_app.0, 0).unwrap();
+        let vpbox_res = c.core(vpbox).unwrap();
+        assert_ne!(vpbox_res, vpbox);
+        assert_ne!(c.h.uf_find(vpbox), c.h.uf_find(vpbox_res));
+        assert_eq!(c.whnf(vpbox).unwrap(), vpbox_res);
+        assert_ne!(c.h.uf_find(vpbox), c.h.uf_find(vpbox_res));
+        assert!(c.eq(vpbox, vpbox_res).unwrap());
+        assert_ne!(c.h.uf_find(vpbox), c.h.uf_find(vpbox_res));
     }
 
     #[test]

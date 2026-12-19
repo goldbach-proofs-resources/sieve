@@ -216,6 +216,7 @@ impl Check<'_> {
     pub(crate) fn core(&mut self, root: V) -> R<V> {
         let cached = self.h.memo[root as usize].core(root);
         if cached != 0 {
+            self.check_core_hit(root, cached);
             return Ok(cached);
         }
         match self.node(root) {
@@ -240,6 +241,36 @@ impl Check<'_> {
     }
 
     #[inline(always)]
+    fn record_core(&mut self, t: V, v: V) {
+        self.h.memo[t as usize].set_core(v);
+        if v != t && !self.whnf_used_k && self.transparency == crate::TransparencyMode::All {
+            self.h.uf_union(t, v);
+        }
+    }
+
+    #[inline(always)]
+    fn check_core_hit(&mut self, t: V, c: V) {
+        if c != t
+            && self.transparency == crate::TransparencyMode::All
+            && self.h.uf_find(t) != self.h.uf_find(c)
+        {
+            self.whnf_used_k = true;
+            self.eq_impure = true;
+        }
+    }
+
+    #[inline(always)]
+    fn check_whnf_hit(&mut self, t: V, w: V) {
+        if w != t
+            && self.transparency == crate::TransparencyMode::All
+            && self.h.uf_find(t) != self.h.uf_find(w)
+        {
+            self.whnf_used_k = true;
+            self.eq_impure = true;
+        }
+    }
+
+    #[inline(always)]
     fn charge_step(&mut self) -> R<()> {
         self.steps += 1;
         if self.steps >= self.budget {
@@ -249,80 +280,88 @@ impl Check<'_> {
     }
 
     fn core_inner(&mut self, root: V) -> R<V> {
-        let mut t = root;
-        let v = loop {
-            let c = self.h.memo[t as usize].core(t);
-            if c != 0 {
-                break c;
-            }
-            match self.node(t) {
-                Val::Let(_, _, b) => {
-                    self.steps += 1;
-                    if self.steps >= self.budget {
-                        return Err(V2Error::BudgetExhausted);
-                    }
-                    t = b;
-                    continue;
+        let saved_k = self.whnf_used_k;
+        self.whnf_used_k = false;
+        let res = (|| -> R<V> {
+            let mut t = root;
+            let v = loop {
+                let c = self.h.memo[t as usize].core(t);
+                if c != 0 {
+                    self.check_core_hit(t, c);
+                    break c;
                 }
-                Val::Proj(_, i, x) => {
-                    let a = self.whnf(x)?;
-                    let a = self.expand_literal(a)?;
-                    match self.node(self.head(a)) {
-                        Val::Const(k, _) => {
-                            if let Some(ctor) = self.p.ctor(k) {
-                                let Some(field) = self.arg_at(a, (ctor.params + i) as usize) else {
-                                    return Err(V2Error::invalid(
-                                        "PROJ_MISSING_FIELD",
-                                        "constructor field missing",
-                                    ));
-                                };
-                                self.steps += 1;
-                                if self.steps >= self.budget {
-                                    return Err(V2Error::BudgetExhausted);
-                                }
-                                t = field;
-                                continue;
-                            }
-                            break t;
-                        }
-                        Val::Sort(_)
-                        | Val::Local(..)
-                        | Val::App(..)
-                        | Val::Pi(..)
-                        | Val::Lam(..)
-                        | Val::Let(..)
-                        | Val::Proj(..)
-                        | Val::Small(_)
-                        | Val::Big(_)
-                        | Val::Str(_) => break t,
-                    }
-                }
-                Val::App(..) => match self.reduce_app(t)? {
-                    CoreStep::Done(res) => break res,
-                    CoreStep::Continue(next) => {
+                match self.node(t) {
+                    Val::Let(_, _, b) => {
                         self.steps += 1;
                         if self.steps >= self.budget {
                             return Err(V2Error::BudgetExhausted);
                         }
-                        t = next;
+                        t = b;
                         continue;
                     }
-                },
-                Val::Sort(_)
-                | Val::Local(..)
-                | Val::Const(..)
-                | Val::Pi(..)
-                | Val::Lam(..)
-                | Val::Small(_)
-                | Val::Big(_)
-                | Val::Str(_) => break t,
+                    Val::Proj(_, i, x) => {
+                        let a = self.whnf(x)?;
+                        let a = self.expand_literal(a)?;
+                        match self.node(self.head(a)) {
+                            Val::Const(k, _) => {
+                                if let Some(ctor) = self.p.ctor(k) {
+                                    let Some(field) = self.arg_at(a, (ctor.params + i) as usize)
+                                    else {
+                                        return Err(V2Error::invalid(
+                                            "PROJ_MISSING_FIELD",
+                                            "constructor field missing",
+                                        ));
+                                    };
+                                    self.steps += 1;
+                                    if self.steps >= self.budget {
+                                        return Err(V2Error::BudgetExhausted);
+                                    }
+                                    t = field;
+                                    continue;
+                                }
+                                break t;
+                            }
+                            Val::Sort(_)
+                            | Val::Local(..)
+                            | Val::App(..)
+                            | Val::Pi(..)
+                            | Val::Lam(..)
+                            | Val::Let(..)
+                            | Val::Proj(..)
+                            | Val::Small(_)
+                            | Val::Big(_)
+                            | Val::Str(_) => break t,
+                        }
+                    }
+                    Val::App(..) => match self.reduce_app(t)? {
+                        CoreStep::Done(res) => break res,
+                        CoreStep::Continue(next) => {
+                            self.steps += 1;
+                            if self.steps >= self.budget {
+                                return Err(V2Error::BudgetExhausted);
+                            }
+                            t = next;
+                            continue;
+                        }
+                    },
+                    Val::Sort(_)
+                    | Val::Local(..)
+                    | Val::Const(..)
+                    | Val::Pi(..)
+                    | Val::Lam(..)
+                    | Val::Small(_)
+                    | Val::Big(_)
+                    | Val::Str(_) => break t,
+                }
+            };
+            self.record_core(root, v);
+            if t != root && self.h.memo[t as usize].core(t) == 0 {
+                self.record_core(t, v);
             }
-        };
-        self.h.memo[root as usize].set_core(v);
-        if t != root && self.h.memo[t as usize].core(t) == 0 {
-            self.h.memo[t as usize].set_core(v);
-        }
-        Ok(v)
+            Ok(v)
+        })();
+        self.whnf_used_k |= saved_k;
+        res
     }
 
     fn reduce_app(&mut self, t: V) -> R<CoreStep> {
@@ -457,6 +496,8 @@ impl Check<'_> {
                     if self.structure(c.induct).is_some() {
                         if let Some(fam) = self.p.get(c.induct) {
                             if self.p.returns_type(fam.ty) && d.group == fam.group {
+                                self.eq_impure = true;
+                                self.whnf_used_k = true;
                                 let mut fields = SmallArgs::new();
                                 for i in 0..rule.fields {
                                     fields.push(self.v(Val::Proj(c.induct, i, item)));
@@ -523,6 +564,8 @@ impl Check<'_> {
                                 projs.push(p);
                             }
                             major = self.apps(c, &projs);
+                            self.eq_impure = true;
+                            self.whnf_used_k = true;
                         }
                     }
                 }
@@ -622,6 +665,7 @@ impl Check<'_> {
     pub(crate) fn whnf(&mut self, t: V) -> R<V> {
         let cached = self.h.memo[t as usize].wh;
         if cached != 0 {
+            self.check_whnf_hit(t, cached);
             return Ok(cached);
         }
         match self.node(t) {
@@ -663,9 +707,7 @@ impl Check<'_> {
             loop {
                 let prev = self.h.memo[v as usize].wh;
                 if prev != 0 {
-                    if prev != v && self.h.uf_find(v) != self.h.uf_find(prev) {
-                        self.whnf_used_k = true;
-                    }
+                    self.check_whnf_hit(v, prev);
                     v = prev;
                     break;
                 }
@@ -836,6 +878,7 @@ impl Check<'_> {
                 Goal::Whnf(t) => {
                     let cached = self.h.memo[t as usize].wh;
                     if cached != 0 {
+                        self.check_whnf_hit(t, cached);
                         result = cached;
                     } else if !matches!(
                         self.node(t),
@@ -861,7 +904,8 @@ impl Check<'_> {
                     result = loop {
                         let c = self.h.memo[cur as usize].core(cur);
                         if c != 0 {
-                            self.h.memo[croot as usize].set_core(c);
+                            self.check_core_hit(cur, c);
+                            self.record_core(croot, c);
                             break c;
                         }
                         match self.node(cur) {
@@ -893,7 +937,7 @@ impl Check<'_> {
                                                 let pos = r.major();
                                                 let (xs_start, xs_len) = self.arg_span(cur);
                                                 if pos >= xs_len {
-                                                    self.h.memo[croot as usize].set_core(cur);
+                                                    self.record_core(croot, cur);
                                                     if cur != croot {
                                                         self.h.memo[cur as usize].set_core(cur);
                                                     }
@@ -915,6 +959,8 @@ impl Check<'_> {
                                                                     if self.p.returns_type(fam.ty)
                                                                         && d.group == fam.group
                                                                     {
+                                                                        self.eq_impure = true;
+                                                                        self.whnf_used_k = true;
                                                                         let mut fields =
                                                                             SmallArgs::new();
                                                                         for i in 0..rule.fields {
@@ -934,13 +980,13 @@ impl Check<'_> {
                                                                             (xs_start + pos + 1, xs_len - pos - 1),
                                                                         )? {
                                                                             CoreStep::Done(res) => {
-                                                                                self.h.memo[croot
-                                                                                    as usize]
-                                                                                    .set_core(res);
+                                                                                self.record_core(
+                                                                                    croot, res,
+                                                                                );
                                                                                 if cur != croot {
-                                                                                    self.h.memo
-                                                                                        [cur as usize]
-                                                                                        .set_core(res);
+                                                                                    self.record_core(
+                                                                                        cur, res,
+                                                                                    );
                                                                                 }
                                                                                 break res;
                                                                             }
@@ -1016,7 +1062,7 @@ impl Check<'_> {
                                                 let (xs_start, xs_len) = self.arg_span(cur);
                                                 let pos = if qk == QuotKind::Lift { 5 } else { 4 };
                                                 if xs_len <= pos {
-                                                    self.h.memo[croot as usize].set_core(cur);
+                                                    self.record_core(croot, cur);
                                                     if cur != croot {
                                                         self.h.memo[cur as usize].set_core(cur);
                                                     }
@@ -1038,7 +1084,7 @@ impl Check<'_> {
                                             | DeclKind::Quot(QuotKind::Type | QuotKind::Ctor)
                                             | DeclKind::Ind(_)
                                             | DeclKind::Ctor(_) => {
-                                                self.h.memo[croot as usize].set_core(cur);
+                                                self.record_core(croot, cur);
                                                 if cur != croot {
                                                     self.h.memo[cur as usize].set_core(cur);
                                                 }
@@ -1065,7 +1111,7 @@ impl Check<'_> {
                                     | Val::Small(_)
                                     | Val::Big(_)
                                     | Val::Str(_) => {
-                                        self.h.memo[croot as usize].set_core(cur);
+                                        self.record_core(croot, cur);
                                         if cur != croot {
                                             self.h.memo[cur as usize].set_core(cur);
                                         }
@@ -1081,7 +1127,7 @@ impl Check<'_> {
                             | Val::Small(_)
                             | Val::Big(_)
                             | Val::Str(_) => {
-                                self.h.memo[croot as usize].set_core(cur);
+                                self.record_core(croot, cur);
                                 if cur != croot {
                                     self.h.memo[cur as usize].set_core(cur);
                                 }
@@ -1117,9 +1163,7 @@ impl Check<'_> {
                         }
                         let prev = self.h.memo[v as usize].wh;
                         if prev != 0 {
-                            if prev != v && self.h.uf_find(v) != self.h.uf_find(prev) {
-                                self.whnf_used_k = true;
-                            }
+                            self.check_whnf_hit(v, prev);
                             self.record_whnf(orig, prev);
                             result = prev;
                             continue;
@@ -1179,7 +1223,7 @@ impl Check<'_> {
                                 continue 'dispatch;
                             }
                         }
-                        self.h.memo[croot as usize].set_core(cur);
+                        self.record_core(croot, cur);
                         if cur != croot {
                             self.h.memo[cur as usize].set_core(cur);
                         }
@@ -1211,7 +1255,7 @@ impl Check<'_> {
                                 }
                             }
                         }
-                        self.h.memo[croot as usize].set_core(cur);
+                        self.record_core(croot, cur);
                         if cur != croot {
                             self.h.memo[cur as usize].set_core(cur);
                         }
@@ -1274,7 +1318,7 @@ impl Check<'_> {
                             | Val::Str(_) => {
                                 let r = self.apps_from_span(result, xs_start + idx, xs_len - idx);
                                 if r == cur {
-                                    self.h.memo[croot as usize].set_core(cur);
+                                    self.record_core(croot, cur);
                                     if cur != croot {
                                         self.h.memo[cur as usize].set_core(cur);
                                     }
@@ -1329,9 +1373,9 @@ impl Check<'_> {
                         }
                         match self.finish_iota(cur, d, r, us, pos, major)? {
                             CoreStep::Done(res) => {
-                                self.h.memo[croot as usize].set_core(res);
+                                self.record_core(croot, res);
                                 if cur != croot {
-                                    self.h.memo[cur as usize].set_core(res);
+                                    self.record_core(cur, res);
                                 }
                                 result = res;
                             }
@@ -1372,6 +1416,8 @@ impl Check<'_> {
                                 }
                                 let c = self.apps_from_span(ctor, ty_start, info.params as usize);
                                 if !self.prop(ty)? {
+                                    self.eq_impure = true;
+                                    self.whnf_used_k = true;
                                     let mut projs = SmallArgs::new();
                                     for i in 0..info.fields {
                                         let p = self.v(Val::Proj(ind, i, major));
@@ -1384,9 +1430,9 @@ impl Check<'_> {
                         let r = &self.p.recs[rec_idx as usize];
                         match self.finish_iota(cur, d, r, us, pos, major)? {
                             CoreStep::Done(res) => {
-                                self.h.memo[croot as usize].set_core(res);
+                                self.record_core(croot, res);
                                 if cur != croot {
-                                    self.h.memo[cur as usize].set_core(res);
+                                    self.record_core(cur, res);
                                 }
                                 result = res;
                             }
@@ -1449,9 +1495,9 @@ impl Check<'_> {
                         let r = &self.p.recs[rec_idx as usize];
                         match self.finish_iota(cur, d, r, us, pos, major)? {
                             CoreStep::Done(res) => {
-                                self.h.memo[croot as usize].set_core(res);
+                                self.record_core(croot, res);
                                 if cur != croot {
-                                    self.h.memo[cur as usize].set_core(res);
+                                    self.record_core(cur, res);
                                 }
                                 result = res;
                             }
@@ -1476,9 +1522,9 @@ impl Check<'_> {
                         let r = &self.p.recs[rec_idx as usize];
                         match self.finish_iota(cur, d, r, us, pos, result)? {
                             CoreStep::Done(res) => {
-                                self.h.memo[croot as usize].set_core(res);
+                                self.record_core(croot, res);
                                 if cur != croot {
-                                    self.h.memo[cur as usize].set_core(res);
+                                    self.record_core(cur, res);
                                 }
                                 result = res;
                             }
