@@ -269,7 +269,11 @@ impl WasmSession {
         }
         let arena = match parse_ndjson(bytes) {
             Ok(arena) => arena,
-            Err(err) if err.code == "UNIMPLEMENTED" || err.code == "DECLINED_LIMIT" => {
+            Err(err)
+                if err.code == "UNIMPLEMENTED"
+                    || err.code == "DECLINED_LIMIT"
+                    || err.code == "UNSUPPORTED_FORMAT" =>
+            {
                 return Err(VerifyResult::from_outcome(
                     KernelOutcome::Declined(err.detail),
                     0,

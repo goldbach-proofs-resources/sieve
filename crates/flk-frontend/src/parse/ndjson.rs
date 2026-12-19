@@ -1456,9 +1456,18 @@ impl NdjsonSink for DirectProgramBuilder {
         val: ExprId,
         hints: ReducibilityHints,
         safety: DefinitionSafety,
-        _all: &[NameId],
+        all: &[NameId],
     ) {
-        DirectProgramBuilder::push_def(self, name, level_params, ty, val, hints, safety);
+        DirectProgramBuilder::push_def_with_all(
+            self,
+            name,
+            level_params,
+            ty,
+            val,
+            hints,
+            safety,
+            all,
+        );
     }
 
     #[inline]
@@ -1468,9 +1477,9 @@ impl NdjsonSink for DirectProgramBuilder {
         level_params: &[NameId],
         ty: ExprId,
         val: ExprId,
-        _all: &[NameId],
+        all: &[NameId],
     ) {
-        DirectProgramBuilder::push_thm(self, name, level_params, ty, val);
+        DirectProgramBuilder::push_thm_with_all(self, name, level_params, ty, val, all);
     }
 
     #[inline]
@@ -1481,9 +1490,17 @@ impl NdjsonSink for DirectProgramBuilder {
         ty: ExprId,
         val: ExprId,
         is_unsafe: bool,
-        _all: &[NameId],
+        all: &[NameId],
     ) {
-        DirectProgramBuilder::push_opaque(self, name, level_params, ty, val, is_unsafe);
+        DirectProgramBuilder::push_opaque_with_all(
+            self,
+            name,
+            level_params,
+            ty,
+            val,
+            is_unsafe,
+            all,
+        );
     }
 
     #[inline]
@@ -3064,6 +3081,16 @@ impl<S: NdjsonSink> NdjsonParser<S> {
             "isRec" => set_once(&mut is_rec, c.parse_bool()?, "isRec", c),
             "isUnsafe" => set_once(&mut is_unsafe, c.parse_bool()?, "isUnsafe", c),
             "isReflexive" => set_once(&mut is_reflexive, c.parse_bool()?, "isReflexive", c),
+            "isK" => {
+                let _ = c.parse_bool()?;
+                Err(KernelError::new(
+                    "UNSUPPORTED_FORMAT",
+                    format!(
+                        "line {}: unsupported future inductive flag 'isK'",
+                        c.line_no
+                    ),
+                ))
+            }
             other => Err(c.err(format!("unknown field '{other}' in inductive.types[]"))),
         })?;
 
@@ -3881,10 +3908,16 @@ pub fn check_ndjson_bytes_with_config(
     }
     match parse_ndjson_direct(bytes, config.policy) {
         Ok(program) => check_direct_program(&program, config),
-        Err(e) if e.code == "UNIMPLEMENTED" || e.code == "DECLINED_LIMIT" => (
-            crate::types::KernelOutcome::Declined(e.detail),
-            crate::kernel::decl::CheckStats::default(),
-        ),
+        Err(e)
+            if e.code == "UNIMPLEMENTED"
+                || e.code == "DECLINED_LIMIT"
+                || e.code == "UNSUPPORTED_FORMAT" =>
+        {
+            (
+                crate::types::KernelOutcome::Declined(e.detail),
+                crate::kernel::decl::CheckStats::default(),
+            )
+        }
         Err(e) => (
             crate::types::KernelOutcome::Rejected(e),
             crate::kernel::decl::CheckStats::default(),
@@ -4021,6 +4054,129 @@ mod tests {
         // Unsupported NDJSON format version
         let err = parse_ndjson(b"{\"meta\":{\"format\":{\"version\":\"2.0.0\"}}}\n").unwrap_err();
         assert_eq!(err.code, "UNSUPPORTED_FORMAT");
+    }
+
+    #[test]
+    fn wave0_decl_all_reserved_quot_and_future_format_declined() {
+        use crate::types::KernelOutcome;
+
+        let meta = "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n";
+
+        // 1. Future export version 3.2.0 must Decline (not Reject).
+        let ver_out = check_ndjson_bytes(b"{\"meta\":{\"format\":{\"version\":\"3.2.0\"}}}\n");
+        assert!(
+            matches!(ver_out, KernelOutcome::Declined(ref msg) if msg.contains("3.2.0")),
+            "version 3.2.0 should Decline, got {ver_out:?}"
+        );
+
+        // 2. Future inductive flag `isK` must Decline when bool, Reject when malformed.
+        let base_ind = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"T\"}}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"inductive\":{\"ctors\":[],\"recs\":[],\"types\":[{\"all\":[1],\"ctors\":[],\"isK\":false,\"isRec\":false,\"isReflexive\":false,\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"numIndices\":0,\"numNested\":0,\"numParams\":0,\"type\":0}]}}\n"
+        );
+        let isk_out = check_ndjson_bytes(base_ind.as_bytes());
+        assert!(
+            matches!(isk_out, KernelOutcome::Declined(ref msg) if msg.contains("isK")),
+            "isK flag should Decline, got {isk_out:?}"
+        );
+        let isk_bad = base_ind.replace("\"isK\":false", "\"isK\":\"bad\"");
+        let isk_bad_out = check_ndjson_bytes(isk_bad.as_bytes());
+        assert!(
+            matches!(isk_bad_out, KernelOutcome::Rejected(ref e) if e.code == "PARSE_ERROR"),
+            "malformed isK value should Reject with PARSE_ERROR, got {isk_bad_out:?}"
+        );
+
+        // 3. Declaration group `all` validation across canonical fast-path and fallback paths.
+        let hdr = format!(
+            "{meta}\
+             {{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"D\"}}}}\n\
+             {{\"in\":2,\"str\":{{\"pre\":0,\"str\":\"E\"}}}}\n\
+             {{\"il\":1,\"succ\":0}}\n\
+             {{\"ie\":0,\"sort\":0}}\n\
+             {{\"ie\":1,\"sort\":1}}\n"
+        );
+        for bad_all in ["[]", "[2]", "[1,1]"] {
+            // Canonical fast def
+            let def_fast = format!(
+                "{hdr}{{\"def\":{{\"all\":{bad_all},\"hints\":\"abbrev\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":1,\"value\":0}}}}\n"
+            );
+            let out = check_ndjson_bytes(def_fast.as_bytes());
+            assert!(
+                matches!(out, KernelOutcome::Rejected(ref e) if e.code == "INVALID_DECL_ALL"),
+                "fast def all={bad_all} should reject with INVALID_DECL_ALL, got {out:?}"
+            );
+            // General-path def (scrambled keys)
+            let def_gen = format!(
+                "{hdr}{{\"def\":{{\"name\":1,\"all\":{bad_all},\"hints\":\"abbrev\",\"levelParams\":[],\"safety\":\"safe\",\"type\":1,\"value\":0}}}}\n"
+            );
+            let out = check_ndjson_bytes(def_gen.as_bytes());
+            assert!(
+                matches!(out, KernelOutcome::Rejected(ref e) if e.code == "INVALID_DECL_ALL"),
+                "general def all={bad_all} should reject with INVALID_DECL_ALL, got {out:?}"
+            );
+            // Canonical fast thm
+            let thm_fast = format!(
+                "{hdr}{{\"thm\":{{\"all\":{bad_all},\"levelParams\":[],\"name\":1,\"type\":0,\"value\":0}}}}\n"
+            );
+            let out = check_ndjson_bytes(thm_fast.as_bytes());
+            assert!(
+                matches!(out, KernelOutcome::Rejected(ref e) if e.code == "INVALID_DECL_ALL"),
+                "fast thm all={bad_all} should reject with INVALID_DECL_ALL, got {out:?}"
+            );
+            // Opaque
+            let opq = format!(
+                "{hdr}{{\"opaque\":{{\"all\":{bad_all},\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"type\":1,\"value\":0}}}}\n"
+            );
+            let out = check_ndjson_bytes(opq.as_bytes());
+            assert!(
+                matches!(out, KernelOutcome::Rejected(ref e) if e.code == "INVALID_DECL_ALL"),
+                "opaque all={bad_all} should reject with INVALID_DECL_ALL, got {out:?}"
+            );
+        }
+        // Valid mutual group containing self without duplicates must accept.
+        let def_mut_ok = format!(
+            "{hdr}{{\"def\":{{\"all\":[1,2],\"hints\":\"abbrev\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":1,\"value\":0}}}}\n"
+        );
+        assert!(
+            matches!(
+                check_ndjson_bytes(def_mut_ok.as_bytes()),
+                KernelOutcome::Accepted
+            ),
+            "valid mutual all=[1,2] containing self must accept"
+        );
+
+        // 4. Reserved quotient names rejected as plain axioms in DirectProgram NDJSON path; siblings allowed.
+        let qhdr = format!(
+            "{meta}\
+             {{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"Quot\"}}}}\n\
+             {{\"in\":2,\"str\":{{\"pre\":1,\"str\":\"mk\"}}}}\n\
+             {{\"in\":3,\"str\":{{\"pre\":1,\"str\":\"lift\"}}}}\n\
+             {{\"in\":4,\"str\":{{\"pre\":1,\"str\":\"ind\"}}}}\n\
+             {{\"in\":5,\"str\":{{\"pre\":1,\"str\":\"other\"}}}}\n\
+             {{\"ie\":0,\"sort\":0}}\n"
+        );
+        for id in [1u32, 2, 3, 4] {
+            let s = format!(
+                "{qhdr}{{\"axiom\":{{\"isUnsafe\":false,\"levelParams\":[],\"name\":{id},\"type\":0}}}}\n"
+            );
+            let out = check_ndjson_bytes(s.as_bytes());
+            assert!(
+                matches!(out, KernelOutcome::Rejected(ref e) if e.code == "RESERVED_QUOT_NAME"),
+                "reserved quot name id={id} as axiom should reject with RESERVED_QUOT_NAME, got {out:?}"
+            );
+        }
+        let ok_other = format!(
+            "{qhdr}{{\"axiom\":{{\"isUnsafe\":false,\"levelParams\":[],\"name\":5,\"type\":0}}}}\n"
+        );
+        assert!(
+            matches!(
+                check_ndjson_bytes(ok_other.as_bytes()),
+                KernelOutcome::Accepted
+            ),
+            "Quot.other as axiom must accept"
+        );
     }
 
     #[test]

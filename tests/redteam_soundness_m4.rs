@@ -1600,7 +1600,8 @@ fn m4_proj_non_single_ctor_and_multi_ctor_rejected() {
 
 #[test]
 fn m4_proj_indexed_mutual_and_recursive_rejected() {
-    // 1. Indexed single-ctor inductive (`Eq`, `num_indices == 1`)
+    // 1. Indexed single-ctor inductive with 0 fields (`Eq`, `num_indices == 1`, `num_fields == 0`):
+    //    field 0 is out of bounds (`PROJ_OOB`).
     {
         let b = Builder::new();
         let (eq_n, refl_n, _) = b.add_eq();
@@ -1622,75 +1623,171 @@ fn m4_proj_indexed_mutual_and_recursive_rejected() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("PROJ_INDEXED"),
-            "indexed inductive proj must reject",
+            Some("PROJ_OOB"),
+            "0-field indexed inductive proj must reject as out of bounds",
         );
     }
 
-    // 1b. Indexed single-ctor inductive WITH 1 field (`IdxWrap : True -> Type 0 | mk (x : True) : IdxWrap x`):
-    //     field 0 is IN-BOUNDS (`idx < num_fields`), so rejection MUST come from the `info.indices != 0`
-    //     guard (`PROJ_INDEXED`), not accidental `PROJ_OOB`.
+    // 1b. Lean 4.36 compatibility: saturated single-ctor indexed inductive WITH 1 field
+    //     (`IdxWrap : True -> Type 0 | mk (x : True) : IdxWrap x`) allows in-bounds `Expr.proj`,
+    //     while rejecting out-of-bounds fields (`PROJ_OOB`).
+    {
+        let build_idx_wrap = |proj_idx: u32| {
+            let b = Builder::new();
+            let type0 = b.type0();
+            let u = b.name(&["u"]);
+            let lu = b.l_param(u);
+            let sort_u = b.sort(lu);
+            let (true_n, intro_n) = b.add_true();
+            let true_c = b.cnst(true_n, &[]);
+            let intro_c = b.cnst(intro_n, &[]);
+            let iw_n = b.name(&["IdxWrap"]);
+            let iw_mk = b.name(&["IdxWrap", "mk"]);
+            let iw_rec = b.name(&["IdxWrap", "rec"]);
+            let iw_c = b.cnst(iw_n, &[]);
+            let mk_c = b.cnst(iw_mk, &[]);
+            let b0 = b.bvar(0);
+            let b1 = b.bvar(1);
+            let b3 = b.bvar(3);
+            let iw_ty = b.pi(&[true_c], type0);
+            let mk_ty = b.pi(&[true_c], b.app(iw_c, &[b0]));
+            let mot_ty = b.pi(&[true_c, b.app(iw_c, &[b0])], sort_u);
+            let min_ty = b.pi(&[true_c], b.app(b1, &[b0, b.app(mk_c, &[b0])]));
+            let rec_ty = b.pi(
+                &[mot_ty, min_ty, true_c, b.app(iw_c, &[b0])],
+                b.app(b3, &[b1, b0]),
+            );
+            let rhs = b.lam(&[mot_ty, min_ty, true_c], b.app(b1, &[b0]));
+            b.push_inductive_block(
+                vec![InductiveInfo {
+                    name: iw_n,
+                    level_params: Box::new([]),
+                    ty: iw_ty,
+                    num_params: 0,
+                    num_indices: 1,
+                    all: Box::new([iw_n]),
+                    ctors: Box::new([iw_mk]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }],
+                vec![ConstructorInfo {
+                    name: iw_mk,
+                    level_params: Box::new([]),
+                    ty: mk_ty,
+                    indep_ind: iw_n,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 1,
+                    is_unsafe: false,
+                }],
+                vec![RecursorInfo {
+                    name: iw_rec,
+                    level_params: Box::new([u]),
+                    ty: rec_ty,
+                    all: Box::new([iw_n]),
+                    num_params: 0,
+                    num_indices: 1,
+                    num_motives: 1,
+                    num_minors: 1,
+                    rules: Box::new([RecursorRule {
+                        ctor: iw_mk,
+                        nfields: 1,
+                        rhs,
+                    }]),
+                    k: false,
+                    is_unsafe: false,
+                }],
+            );
+            let d = b.name(&["idxFieldProj"]);
+            b.push_decl(Decl::Definition {
+                name: d,
+                level_params: Box::new([]),
+                ty: true_c,
+                val: b.proj(iw_n, proj_idx, b.app(mk_c, &[intro_c])),
+                hints: ReducibilityHints::Opaque,
+                safety: DefinitionSafety::Safe,
+                all: Box::new([d]),
+            });
+            b.finish()
+        };
+        assert_accepted_all_threads(
+            &build_idx_wrap(0),
+            CheckPolicy::StrictArena,
+            "Lean 4.36 saturated 1-field indexed single-ctor proj must accept",
+        );
+        assert_rejected_all_threads(
+            &build_idx_wrap(1),
+            CheckPolicy::StrictArena,
+            Some("PROJ_OOB"),
+            "out-of-bounds indexed single-ctor proj must reject with PROJ_OOB",
+        );
+    }
+
+    // 1c. Indexed Prop single-ctor inductive projecting data (`IdxProp : True -> Prop | mk (x : Bool) : IdxProp True.intro`)
+    //     MUST still reject with `PROJ_DATA_FROM_PROP`.
     {
         let b = Builder::new();
-        let type0 = b.type0();
-        let u = b.name(&["u"]);
-        let lu = b.l_param(u);
-        let sort_u = b.sort(lu);
+        let prop = b.prop();
         let (true_n, intro_n) = b.add_true();
         let true_c = b.cnst(true_n, &[]);
         let intro_c = b.cnst(intro_n, &[]);
-        let iw_n = b.name(&["IdxWrap"]);
-        let iw_mk = b.name(&["IdxWrap", "mk"]);
-        let iw_rec = b.name(&["IdxWrap", "rec"]);
-        let iw_c = b.cnst(iw_n, &[]);
-        let mk_c = b.cnst(iw_mk, &[]);
+        let (bool_n, _, true_b, _) = b.add_bool();
+        let bool_c = b.cnst(bool_n, &[]);
+        let true_b_c = b.cnst(true_b, &[]);
+        let ip_n = b.name(&["IdxProp"]);
+        let ip_mk = b.name(&["IdxProp", "mk"]);
+        let ip_rec = b.name(&["IdxProp", "rec"]);
+        let ip_c = b.cnst(ip_n, &[]);
+        let mk_c = b.cnst(ip_mk, &[]);
         let b0 = b.bvar(0);
         let b1 = b.bvar(1);
         let b3 = b.bvar(3);
-        let iw_ty = b.pi(&[true_c], type0);
-        let mk_ty = b.pi(&[true_c], b.app(iw_c, &[b0]));
-        let mot_ty = b.pi(&[true_c, b.app(iw_c, &[b0])], sort_u);
-        let min_ty = b.pi(&[true_c], b.app(b1, &[b0, b.app(mk_c, &[b0])]));
+        let ip_ty = b.pi(&[true_c], prop);
+        let mk_ty = b.pi(&[bool_c], b.app(ip_c, &[intro_c]));
+        let mot_ty = b.pi(&[true_c, b.app(ip_c, &[b0])], prop);
+        let min_ty = b.pi(&[bool_c], b.app(b1, &[intro_c, b.app(mk_c, &[b0])]));
         let rec_ty = b.pi(
-            &[mot_ty, min_ty, true_c, b.app(iw_c, &[b0])],
+            &[mot_ty, min_ty, true_c, b.app(ip_c, &[b0])],
             b.app(b3, &[b1, b0]),
         );
-        let rhs = b.lam(&[mot_ty, min_ty, true_c], b.app(b1, &[b0]));
+        let rhs = b.lam(&[mot_ty, min_ty, bool_c], b.app(b1, &[b0]));
         b.push_inductive_block(
             vec![InductiveInfo {
-                name: iw_n,
+                name: ip_n,
                 level_params: Box::new([]),
-                ty: iw_ty,
+                ty: ip_ty,
                 num_params: 0,
                 num_indices: 1,
-                all: Box::new([iw_n]),
-                ctors: Box::new([iw_mk]),
+                all: Box::new([ip_n]),
+                ctors: Box::new([ip_mk]),
                 num_nested: 0,
                 is_rec: false,
                 is_unsafe: false,
                 is_reflexive: false,
             }],
             vec![ConstructorInfo {
-                name: iw_mk,
+                name: ip_mk,
                 level_params: Box::new([]),
                 ty: mk_ty,
-                indep_ind: iw_n,
+                indep_ind: ip_n,
                 cidx: 0,
                 num_params: 0,
                 num_fields: 1,
                 is_unsafe: false,
             }],
             vec![RecursorInfo {
-                name: iw_rec,
-                level_params: Box::new([u]),
+                name: ip_rec,
+                level_params: Box::new([]),
                 ty: rec_ty,
-                all: Box::new([iw_n]),
+                all: Box::new([ip_n]),
                 num_params: 0,
                 num_indices: 1,
                 num_motives: 1,
                 num_minors: 1,
                 rules: Box::new([RecursorRule {
-                    ctor: iw_mk,
+                    ctor: ip_mk,
                     nfields: 1,
                     rhs,
                 }]),
@@ -1698,12 +1795,12 @@ fn m4_proj_indexed_mutual_and_recursive_rejected() {
                 is_unsafe: false,
             }],
         );
-        let d = b.name(&["badIdxField"]);
+        let d = b.name(&["badIdxPropData"]);
         b.push_decl(Decl::Definition {
             name: d,
             level_params: Box::new([]),
-            ty: true_c,
-            val: b.proj(iw_n, 0, b.app(mk_c, &[intro_c])),
+            ty: bool_c,
+            val: b.proj(ip_n, 0, b.app(mk_c, &[true_b_c])),
             hints: ReducibilityHints::Opaque,
             safety: DefinitionSafety::Safe,
             all: Box::new([d]),
@@ -1711,8 +1808,8 @@ fn m4_proj_indexed_mutual_and_recursive_rejected() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("PROJ_INDEXED"),
-            "1-field indexed single-ctor inductive proj must reject with PROJ_INDEXED",
+            Some("PROJ_DATA_FROM_PROP"),
+            "data projection from indexed Prop inductive must reject with PROJ_DATA_FROM_PROP",
         );
     }
 
@@ -2253,6 +2350,73 @@ fn m4_proj_indexed_mutual_and_recursive_rejected() {
             Some("PROJ_DATA_FROM_PROP"),
             "mutual Prop structure projecting non-Prop field MUST reject",
         );
+    }
+}
+
+#[test]
+fn m4_quot_reserved_names_allowed_siblings_accepted() {
+    for path in [&["Quot", "other"][..], &["Quot", "sound"][..]] {
+        let b = Builder::new();
+        let n = b.name(path);
+        b.push_decl(Decl::Axiom {
+            name: n,
+            level_params: Box::new([]),
+            ty: b.prop(),
+            is_unsafe: false,
+        });
+        assert_accepted_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            "non-reserved sibling names under Quot namespace must accept",
+        );
+    }
+}
+
+#[test]
+fn m4_quot_reserved_names_rejected() {
+    for path in [
+        &["Quot"][..],
+        &["Quot", "mk"][..],
+        &["Quot", "lift"][..],
+        &["Quot", "ind"][..],
+    ] {
+        // 1. Plain Axiom claiming reserved quotient name
+        {
+            let b = Builder::new();
+            let n = b.name(path);
+            b.push_decl(Decl::Axiom {
+                name: n,
+                level_params: Box::new([]),
+                ty: b.prop(),
+                is_unsafe: false,
+            });
+            assert_rejected_all_threads(
+                &b.finish(),
+                CheckPolicy::StrictArena,
+                Some("RESERVED_QUOT_NAME"),
+                "axiom claiming reserved quotient name must reject",
+            );
+        }
+        // 2. Definition claiming reserved quotient name
+        {
+            let b = Builder::new();
+            let n = b.name(path);
+            b.push_decl(Decl::Definition {
+                name: n,
+                level_params: Box::new([]),
+                ty: b.type0(),
+                val: b.prop(),
+                hints: ReducibilityHints::Abbrev,
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n]),
+            });
+            assert_rejected_all_threads(
+                &b.finish(),
+                CheckPolicy::StrictArena,
+                Some("RESERVED_QUOT_NAME"),
+                "definition claiming reserved quotient name must reject",
+            );
+        }
     }
 }
 

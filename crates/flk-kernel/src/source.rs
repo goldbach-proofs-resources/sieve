@@ -842,14 +842,121 @@ fn intern_name_list(lists: &mut Lists, lvl_buf: &mut Vec<u32>, ns: &[NameId]) ->
     lists.intern(lvl_buf)
 }
 
+fn check_decl_all(arena: &GlobalArena, decl_name: NameId, all: &[NameId]) -> R<()> {
+    if all.is_empty() {
+        return Err(V2Error::invalid(
+            "INVALID_DECL_ALL",
+            format!(
+                "declaration group 'all' must not be empty in {}",
+                format_name(arena, decl_name)
+            ),
+        ));
+    }
+    let mut contains_self = false;
+    if all.len() <= 16 {
+        for (i, &member) in all.iter().enumerate() {
+            if (member.0 as usize) >= arena.names.len() {
+                return Err(V2Error::invalid(
+                    "INVALID_NAME",
+                    format!(
+                        "group member NameId({}) out of bounds in {}",
+                        member.0,
+                        format_name(arena, decl_name)
+                    ),
+                ));
+            }
+            if member == decl_name {
+                contains_self = true;
+            }
+            if all[..i].contains(&member) {
+                return Err(V2Error::invalid(
+                    "INVALID_DECL_ALL",
+                    format!(
+                        "duplicate member {} in declaration group 'all' of {}",
+                        format_name(arena, member),
+                        format_name(arena, decl_name)
+                    ),
+                ));
+            }
+        }
+    } else {
+        let mut seen = FxHashSet::default();
+        for &member in all {
+            if (member.0 as usize) >= arena.names.len() {
+                return Err(V2Error::invalid(
+                    "INVALID_NAME",
+                    format!(
+                        "group member NameId({}) out of bounds in {}",
+                        member.0,
+                        format_name(arena, decl_name)
+                    ),
+                ));
+            }
+            if member == decl_name {
+                contains_self = true;
+            }
+            if !seen.insert(member) {
+                return Err(V2Error::invalid(
+                    "INVALID_DECL_ALL",
+                    format!(
+                        "duplicate member {} in declaration group 'all' of {}",
+                        format_name(arena, member),
+                        format_name(arena, decl_name)
+                    ),
+                ));
+            }
+        }
+    }
+    if !contains_self {
+        return Err(V2Error::invalid(
+            "INVALID_DECL_ALL",
+            format!(
+                "declaration group 'all' must contain {} itself",
+                format_name(arena, decl_name)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[inline]
+fn is_reserved_quot_name(arena: &GlobalArena, name: NameId) -> bool {
+    let Some(crate::types::NameNode::Str { parent, s }) = arena.names.get(name.0 as usize) else {
+        return false;
+    };
+    if *parent == NameId::ANONYMOUS {
+        return s.as_ref() == "Quot";
+    }
+    if !matches!(s.as_ref(), "mk" | "lift" | "ind") {
+        return false;
+    }
+    matches!(
+        arena.names.get(parent.0 as usize),
+        Some(crate::types::NameNode::Str {
+            parent: NameId::ANONYMOUS,
+            s,
+        }) if s.as_ref() == "Quot"
+    )
+}
+
 #[inline]
 fn register_name(
     arena: &GlobalArena,
     by_name: &mut Vec<u32>,
     name: NameId,
     encoded_id: u32,
+    is_quot: bool,
     undo: &mut Option<&mut Vec<(u32, u32)>>,
 ) -> R<()> {
+    if !is_quot && is_reserved_quot_name(arena, name) {
+        return Err(V2Error::invalid(
+            "RESERVED_QUOT_NAME",
+            format!(
+                "quotient name {} is reserved for Decl::Quot",
+                format_name(arena, name)
+            ),
+        ));
+    }
     let ni = name.0 as usize;
     if ni >= by_name.len() {
         by_name.resize(ni + 1, u32::MAX);
@@ -1897,6 +2004,7 @@ impl OwnedProgram {
                                         &mut self.by_name,
                                         bd.name(),
                                         SKIPPED_UNSAFE,
+                                        false,
                                         &mut by_name_undo,
                                     )?;
                                 }
@@ -1914,7 +2022,14 @@ impl OwnedProgram {
                         let d = &arena.decls[raw_idx as usize];
                         let name = d.name();
                         let new_id = self.decls.len() as u32;
-                        register_name(arena, &mut self.by_name, name, new_id, &mut by_name_undo)?;
+                        register_name(
+                            arena,
+                            &mut self.by_name,
+                            name,
+                            new_id,
+                            false,
+                            &mut by_name_undo,
+                        )?;
                         let entry = match d {
                             Decl::Inductive(info) => {
                                 check_dup_level_params(arena, info.name, &info.level_params)?;
@@ -2097,6 +2212,7 @@ impl OwnedProgram {
                                     &mut self.by_name,
                                     *name,
                                     SKIPPED_UNSAFE,
+                                    false,
                                     &mut by_name_undo,
                                 )?;
                                 wave_unsafe_skipped += 1;
@@ -2106,7 +2222,14 @@ impl OwnedProgram {
                         }
                     }
                     let new_id = self.decls.len() as u32;
-                    register_name(arena, &mut self.by_name, *name, new_id, &mut by_name_undo)?;
+                    register_name(
+                        arena,
+                        &mut self.by_name,
+                        *name,
+                        new_id,
+                        false,
+                        &mut by_name_undo,
+                    )?;
                     check_dup_level_params(arena, *name, level_params)?;
                     let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
                     let params = intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
@@ -2130,7 +2253,7 @@ impl OwnedProgram {
                     val,
                     hints,
                     safety,
-                    all: _,
+                    all,
                 } => {
                     match (policy, *safety) {
                         (CheckPolicy::StrictArena, DefinitionSafety::Safe) => {}
@@ -2152,6 +2275,7 @@ impl OwnedProgram {
                                 &mut self.by_name,
                                 *name,
                                 SKIPPED_UNSAFE,
+                                false,
                                 &mut by_name_undo,
                             )?;
                             wave_unsafe_skipped += 1;
@@ -2172,6 +2296,7 @@ impl OwnedProgram {
                                     &mut self.by_name,
                                     *name,
                                     PARTIAL_BIT | pidx,
+                                    false,
                                     &mut by_name_undo,
                                 )?;
                                 check_dup_level_params(arena, *name, level_params)?;
@@ -2194,8 +2319,16 @@ impl OwnedProgram {
                         (CheckPolicy::OleanLibrary, DefinitionSafety::Safe) => {}
                     }
                     let new_id = self.decls.len() as u32;
-                    register_name(arena, &mut self.by_name, *name, new_id, &mut by_name_undo)?;
+                    register_name(
+                        arena,
+                        &mut self.by_name,
+                        *name,
+                        new_id,
+                        false,
+                        &mut by_name_undo,
+                    )?;
                     check_dup_level_params(arena, *name, level_params)?;
+                    check_decl_all(arena, *name, all)?;
                     let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
                     let val_src = check_decl_root_expr(arena, *name, level_params, *val)?;
                     let params = intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
@@ -2230,11 +2363,19 @@ impl OwnedProgram {
                     level_params,
                     ty,
                     val,
-                    all: _,
+                    all,
                 } => {
                     let new_id = self.decls.len() as u32;
-                    register_name(arena, &mut self.by_name, *name, new_id, &mut by_name_undo)?;
+                    register_name(
+                        arena,
+                        &mut self.by_name,
+                        *name,
+                        new_id,
+                        false,
+                        &mut by_name_undo,
+                    )?;
                     check_dup_level_params(arena, *name, level_params)?;
+                    check_decl_all(arena, *name, all)?;
                     let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
                     let kind = if ephemeral_theorem_slots.is_some_and(|set| set.contains(&decl_idx))
                     {
@@ -2263,7 +2404,7 @@ impl OwnedProgram {
                     ty,
                     val,
                     is_unsafe,
-                    all: _,
+                    all,
                 } => {
                     if *is_unsafe {
                         match policy {
@@ -2279,6 +2420,7 @@ impl OwnedProgram {
                                     &mut self.by_name,
                                     *name,
                                     SKIPPED_UNSAFE,
+                                    false,
                                     &mut by_name_undo,
                                 )?;
                                 wave_unsafe_skipped += 1;
@@ -2288,8 +2430,16 @@ impl OwnedProgram {
                         }
                     }
                     let new_id = self.decls.len() as u32;
-                    register_name(arena, &mut self.by_name, *name, new_id, &mut by_name_undo)?;
+                    register_name(
+                        arena,
+                        &mut self.by_name,
+                        *name,
+                        new_id,
+                        false,
+                        &mut by_name_undo,
+                    )?;
                     check_dup_level_params(arena, *name, level_params)?;
+                    check_decl_all(arena, *name, all)?;
                     let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
                     let val_src = check_decl_root_expr(arena, *name, level_params, *val)?;
                     let params = intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
@@ -2313,7 +2463,14 @@ impl OwnedProgram {
                     kind,
                 } => {
                     let new_id = self.decls.len() as u32;
-                    register_name(arena, &mut self.by_name, *name, new_id, &mut by_name_undo)?;
+                    register_name(
+                        arena,
+                        &mut self.by_name,
+                        *name,
+                        new_id,
+                        true,
+                        &mut by_name_undo,
+                    )?;
                     check_dup_level_params(arena, *name, level_params)?;
                     let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
                     let params = intern_name_list(&mut self.lists, &mut lvl_buf, level_params);

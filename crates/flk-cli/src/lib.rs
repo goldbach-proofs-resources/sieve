@@ -3890,13 +3890,19 @@ fn check_ndjson_parse_result_for_audit(
             let total_wall = wall_start.map_or(Duration::ZERO, |t| t.elapsed());
             (outcome, stats, audit, receipt_data, total_wall)
         }
-        Err(e) if e.code == "UNIMPLEMENTED" => (
-            KernelOutcome::Declined(e.detail),
-            CheckStats::default(),
-            empty_audit_report(allowed, check_axioms_of),
-            ReceiptData::default(),
-            wall_start.map_or(Duration::ZERO, |t| t.elapsed()),
-        ),
+        Err(e)
+            if e.code == "UNIMPLEMENTED"
+                || e.code == "DECLINED_LIMIT"
+                || e.code == "UNSUPPORTED_FORMAT" =>
+        {
+            (
+                KernelOutcome::Declined(e.detail),
+                CheckStats::default(),
+                empty_audit_report(allowed, check_axioms_of),
+                ReceiptData::default(),
+                wall_start.map_or(Duration::ZERO, |t| t.elapsed()),
+            )
+        }
         Err(e) => (
             KernelOutcome::Rejected(e),
             CheckStats::default(),
@@ -3944,7 +3950,11 @@ fn check_ndjson_direct_parse_result(
             }
             (outcome, stats)
         }
-        Err(e) if e.code == "UNIMPLEMENTED" || e.code == "DECLINED_LIMIT" => {
+        Err(e)
+            if e.code == "UNIMPLEMENTED"
+                || e.code == "DECLINED_LIMIT"
+                || e.code == "UNSUPPORTED_FORMAT" =>
+        {
             (KernelOutcome::Declined(e.detail), CheckStats::default())
         }
         Err(e) => (KernelOutcome::Rejected(e), CheckStats::default()),
@@ -5974,7 +5984,11 @@ fn check_ndjson_parse_result_plain(
             arena.drop_expr_intern_tables();
             check_arena_v2(&arena, config)
         }
-        Err(e) if e.code == "UNIMPLEMENTED" => {
+        Err(e)
+            if e.code == "UNIMPLEMENTED"
+                || e.code == "DECLINED_LIMIT"
+                || e.code == "UNSUPPORTED_FORMAT" =>
+        {
             (KernelOutcome::Declined(e.detail), CheckStats::default())
         }
         Err(e) => (KernelOutcome::Rejected(e), CheckStats::default()),

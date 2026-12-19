@@ -428,15 +428,21 @@ pub unsafe extern "C" fn flk_verify_ndjson_report(
                 axioms_slice,
             )
         }
-        Err(err) if err.code == "UNIMPLEMENTED" || err.code == "DECLINED_LIMIT" => finalize_report(
-            KernelOutcome::Declined(err.detail),
-            CheckStats::default(),
-            &[],
-            report_slot,
-            code_slice,
-            detail_slice,
-            axioms_slice,
-        ),
+        Err(err)
+            if err.code == "UNIMPLEMENTED"
+                || err.code == "DECLINED_LIMIT"
+                || err.code == "UNSUPPORTED_FORMAT" =>
+        {
+            finalize_report(
+                KernelOutcome::Declined(err.detail),
+                CheckStats::default(),
+                &[],
+                report_slot,
+                code_slice,
+                detail_slice,
+                axioms_slice,
+            )
+        }
         Err(err) => finalize_report(
             KernelOutcome::Rejected(err),
             CheckStats::default(),
@@ -880,7 +886,11 @@ pub unsafe extern "C" fn flk_session_from_ndjson_base(
     }
     let arena = match parse_ndjson(bytes) {
         Ok(arena) => arena,
-        Err(err) if err.code == "UNIMPLEMENTED" || err.code == "DECLINED_LIMIT" => {
+        Err(err)
+            if err.code == "UNIMPLEMENTED"
+                || err.code == "DECLINED_LIMIT"
+                || err.code == "UNSUPPORTED_FORMAT" =>
+        {
             let _ = map_outcome(KernelOutcome::Declined(err.detail), err_slice);
             return std::ptr::null_mut();
         }
@@ -1245,7 +1255,11 @@ pub unsafe extern "C" fn flk_ndjson_stream_push(
             write_err(err_slice, "");
             FLK_STATUS_ACCEPTED
         }
-        Err(err) if err.code == "UNIMPLEMENTED" || err.code == "DECLINED_LIMIT" => {
+        Err(err)
+            if err.code == "UNIMPLEMENTED"
+                || err.code == "DECLINED_LIMIT"
+                || err.code == "UNSUPPORTED_FORMAT" =>
+        {
             map_outcome(KernelOutcome::Declined(err.detail), err_slice)
         }
         Err(err) => map_outcome(KernelOutcome::Rejected(err), err_slice),
@@ -1355,15 +1369,21 @@ pub unsafe extern "C" fn flk_ndjson_stream_finish(
                 axioms_slice,
             )
         }
-        Err(err) if err.code == "UNIMPLEMENTED" || err.code == "DECLINED_LIMIT" => finalize_report(
-            KernelOutcome::Declined(err.detail),
-            CheckStats::default(),
-            &[],
-            report_slot,
-            code_slice,
-            detail_slice,
-            axioms_slice,
-        ),
+        Err(err)
+            if err.code == "UNIMPLEMENTED"
+                || err.code == "DECLINED_LIMIT"
+                || err.code == "UNSUPPORTED_FORMAT" =>
+        {
+            finalize_report(
+                KernelOutcome::Declined(err.detail),
+                CheckStats::default(),
+                &[],
+                report_slot,
+                code_slice,
+                detail_slice,
+                axioms_slice,
+            )
+        }
         Err(err) => finalize_report(
             KernelOutcome::Rejected(err),
             CheckStats::default(),

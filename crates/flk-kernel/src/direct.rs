@@ -175,6 +175,20 @@ impl CompactNames {
     }
 
     #[inline]
+    fn is_reserved_quot_name(&self, name: NameId) -> bool {
+        let Some((parent, seg)) = self.str_seg_bytes(name.0) else {
+            return false;
+        };
+        if parent == 0 {
+            return seg == b"Quot";
+        }
+        if !matches!(seg, b"mk" | b"lift" | b"ind") {
+            return false;
+        }
+        matches!(self.str_seg_bytes(parent), Some((0, b"Quot")))
+    }
+
+    #[inline]
     fn is_last_seg_str(&self, name: NameId, expected: &str) -> bool {
         let Some(&node) = self.nodes.get(name.0 as usize) else {
             return false;
@@ -2106,12 +2120,21 @@ impl DirectProgramBuilder {
     }
 
     #[inline]
-    fn register_name(&mut self, name: NameId, encoded_id: u32) -> R<()> {
+    fn register_name(&mut self, name: NameId, encoded_id: u32, is_quot: bool) -> R<()> {
         let ni = name.0 as usize;
         if ni >= self.names.len() {
             return Err(V2Error::invalid(
                 "INVALID_NAME",
                 format!("NameId({}) out of bounds in declaration", name.0),
+            ));
+        }
+        if !is_quot && self.names.is_reserved_quot_name(name) {
+            return Err(V2Error::invalid(
+                "RESERVED_QUOT_NAME",
+                format!(
+                    "quotient name {} is reserved for Decl::Quot",
+                    self.names.format_name(name.0)
+                ),
             ));
         }
         if ni >= self.owned.by_name.len() {
@@ -2125,6 +2148,83 @@ impl DirectProgramBuilder {
             ));
         }
         self.owned.by_name[ni] = encoded_id;
+        Ok(())
+    }
+
+    fn check_decl_all(&self, decl_name: NameId, all: &[NameId]) -> R<()> {
+        if all.is_empty() {
+            return Err(V2Error::invalid(
+                "INVALID_DECL_ALL",
+                format!(
+                    "declaration group 'all' must not be empty in {}",
+                    self.names.format_name(decl_name.0)
+                ),
+            ));
+        }
+        let mut contains_self = false;
+        if all.len() <= 16 {
+            for (i, &member) in all.iter().enumerate() {
+                if (member.0 as usize) >= self.names.len() {
+                    return Err(V2Error::invalid(
+                        "INVALID_NAME",
+                        format!(
+                            "group member NameId({}) out of bounds in {}",
+                            member.0,
+                            self.names.format_name(decl_name.0)
+                        ),
+                    ));
+                }
+                if member == decl_name {
+                    contains_self = true;
+                }
+                if all[..i].contains(&member) {
+                    return Err(V2Error::invalid(
+                        "INVALID_DECL_ALL",
+                        format!(
+                            "duplicate member {} in declaration group 'all' of {}",
+                            self.names.format_name(member.0),
+                            self.names.format_name(decl_name.0)
+                        ),
+                    ));
+                }
+            }
+        } else {
+            let mut seen = FxHashSet::default();
+            for &member in all {
+                if (member.0 as usize) >= self.names.len() {
+                    return Err(V2Error::invalid(
+                        "INVALID_NAME",
+                        format!(
+                            "group member NameId({}) out of bounds in {}",
+                            member.0,
+                            self.names.format_name(decl_name.0)
+                        ),
+                    ));
+                }
+                if member == decl_name {
+                    contains_self = true;
+                }
+                if !seen.insert(member) {
+                    return Err(V2Error::invalid(
+                        "INVALID_DECL_ALL",
+                        format!(
+                            "duplicate member {} in declaration group 'all' of {}",
+                            self.names.format_name(member.0),
+                            self.names.format_name(decl_name.0)
+                        ),
+                    ));
+                }
+            }
+        }
+        if !contains_self {
+            return Err(V2Error::invalid(
+                "INVALID_DECL_ALL",
+                format!(
+                    "declaration group 'all' must contain {} itself",
+                    self.names.format_name(decl_name.0)
+                ),
+            ));
+        }
         Ok(())
     }
 
@@ -2271,7 +2371,7 @@ impl DirectProgramBuilder {
                     return;
                 }
                 CheckPolicy::OleanLibrary => {
-                    if let Err(err) = self.register_name(name, SKIPPED_UNSAFE) {
+                    if let Err(err) = self.register_name(name, SKIPPED_UNSAFE, false) {
                         self.record_validation_err(err);
                     } else {
                         self.owned.unsafe_skipped += 1;
@@ -2282,7 +2382,7 @@ impl DirectProgramBuilder {
             }
         }
         let new_id = self.owned.decls.len() as u32;
-        if let Err(err) = self.register_name(name, new_id) {
+        if let Err(err) = self.register_name(name, new_id, false) {
             self.record_validation_err(err);
             return;
         }
@@ -2321,6 +2421,20 @@ impl DirectProgramBuilder {
         hints: ReducibilityHints,
         safety: DefinitionSafety,
     ) {
+        self.push_def_with_all(name, level_params, ty, val, hints, safety, &[name]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_def_with_all(
+        &mut self,
+        name: NameId,
+        level_params: &[NameId],
+        ty: ExprId,
+        val: ExprId,
+        hints: ReducibilityHints,
+        safety: DefinitionSafety,
+        all: &[NameId],
+    ) {
         self.total_decls += 1;
         if self.first_validation_err.is_some()
             || self.owned.first_decline.is_some()
@@ -2341,7 +2455,7 @@ impl DirectProgramBuilder {
                 return;
             }
             (CheckPolicy::OleanLibrary, DefinitionSafety::Unsafe) => {
-                if let Err(err) = self.register_name(name, SKIPPED_UNSAFE) {
+                if let Err(err) = self.register_name(name, SKIPPED_UNSAFE, false) {
                     self.record_validation_err(err);
                 } else {
                     self.owned.unsafe_skipped += 1;
@@ -2366,7 +2480,7 @@ impl DirectProgramBuilder {
                         ));
                         return;
                     }
-                    if let Err(err) = self.register_name(name, PARTIAL_BIT | pidx) {
+                    if let Err(err) = self.register_name(name, PARTIAL_BIT | pidx, false) {
                         self.record_validation_err(err);
                         return;
                     }
@@ -2403,11 +2517,15 @@ impl DirectProgramBuilder {
         }
 
         let new_id = self.owned.decls.len() as u32;
-        if let Err(err) = self.register_name(name, new_id) {
+        if let Err(err) = self.register_name(name, new_id, false) {
             self.record_validation_err(err);
             return;
         }
         if let Err(err) = self.check_dup_level_params(name, level_params) {
+            self.record_validation_err(err);
+            return;
+        }
+        if let Err(err) = self.check_decl_all(name, all) {
             self.record_validation_err(err);
             return;
         }
@@ -2454,6 +2572,17 @@ impl DirectProgramBuilder {
     }
 
     pub fn push_thm(&mut self, name: NameId, level_params: &[NameId], ty: ExprId, val: ExprId) {
+        self.push_thm_with_all(name, level_params, ty, val, &[name]);
+    }
+
+    pub fn push_thm_with_all(
+        &mut self,
+        name: NameId,
+        level_params: &[NameId],
+        ty: ExprId,
+        val: ExprId,
+        all: &[NameId],
+    ) {
         self.total_decls += 1;
         if self.first_validation_err.is_some()
             || self.owned.first_decline.is_some()
@@ -2462,11 +2591,15 @@ impl DirectProgramBuilder {
             return;
         }
         let new_id = self.owned.decls.len() as u32;
-        if let Err(err) = self.register_name(name, new_id) {
+        if let Err(err) = self.register_name(name, new_id, false) {
             self.record_validation_err(err);
             return;
         }
         if let Err(err) = self.check_dup_level_params(name, level_params) {
+            self.record_validation_err(err);
+            return;
+        }
+        if let Err(err) = self.check_decl_all(name, all) {
             self.record_validation_err(err);
             return;
         }
@@ -2507,6 +2640,18 @@ impl DirectProgramBuilder {
         val: ExprId,
         is_unsafe: bool,
     ) {
+        self.push_opaque_with_all(name, level_params, ty, val, is_unsafe, &[name]);
+    }
+
+    pub fn push_opaque_with_all(
+        &mut self,
+        name: NameId,
+        level_params: &[NameId],
+        ty: ExprId,
+        val: ExprId,
+        is_unsafe: bool,
+        all: &[NameId],
+    ) {
         self.total_decls += 1;
         if self.first_validation_err.is_some()
             || self.owned.first_decline.is_some()
@@ -2524,7 +2669,7 @@ impl DirectProgramBuilder {
                     return;
                 }
                 CheckPolicy::OleanLibrary => {
-                    if let Err(err) = self.register_name(name, SKIPPED_UNSAFE) {
+                    if let Err(err) = self.register_name(name, SKIPPED_UNSAFE, false) {
                         self.record_validation_err(err);
                     } else {
                         self.owned.unsafe_skipped += 1;
@@ -2534,11 +2679,15 @@ impl DirectProgramBuilder {
             }
         }
         let new_id = self.owned.decls.len() as u32;
-        if let Err(err) = self.register_name(name, new_id) {
+        if let Err(err) = self.register_name(name, new_id, false) {
             self.record_validation_err(err);
             return;
         }
         if let Err(err) = self.check_dup_level_params(name, level_params) {
+            self.record_validation_err(err);
+            return;
+        }
+        if let Err(err) = self.check_decl_all(name, all) {
             self.record_validation_err(err);
             return;
         }
@@ -2580,7 +2729,7 @@ impl DirectProgramBuilder {
             return;
         }
         let new_id = self.owned.decls.len() as u32;
-        if let Err(err) = self.register_name(name, new_id) {
+        if let Err(err) = self.register_name(name, new_id, true) {
             self.record_validation_err(err);
             return;
         }
@@ -2654,19 +2803,19 @@ impl DirectProgramBuilder {
                 }
                 CheckPolicy::OleanLibrary => {
                     for t in &types {
-                        if let Err(err) = self.register_name(t.name, SKIPPED_UNSAFE) {
+                        if let Err(err) = self.register_name(t.name, SKIPPED_UNSAFE, false) {
                             self.record_validation_err(err);
                             return;
                         }
                     }
                     for c in &ctors {
-                        if let Err(err) = self.register_name(c.name, SKIPPED_UNSAFE) {
+                        if let Err(err) = self.register_name(c.name, SKIPPED_UNSAFE, false) {
                             self.record_validation_err(err);
                             return;
                         }
                     }
                     for r in &recs {
-                        if let Err(err) = self.register_name(r.name, SKIPPED_UNSAFE) {
+                        if let Err(err) = self.register_name(r.name, SKIPPED_UNSAFE, false) {
                             self.record_validation_err(err);
                             return;
                         }
@@ -2682,7 +2831,7 @@ impl DirectProgramBuilder {
 
         for info in types {
             let new_id = self.owned.decls.len() as u32;
-            if let Err(err) = self.register_name(info.name, new_id) {
+            if let Err(err) = self.register_name(info.name, new_id, false) {
                 self.record_validation_err(err);
                 return;
             }
@@ -2727,7 +2876,7 @@ impl DirectProgramBuilder {
 
         for info in ctors {
             let new_id = self.owned.decls.len() as u32;
-            if let Err(err) = self.register_name(info.name, new_id) {
+            if let Err(err) = self.register_name(info.name, new_id, false) {
                 self.record_validation_err(err);
                 return;
             }
@@ -2761,7 +2910,7 @@ impl DirectProgramBuilder {
 
         for info in recs {
             let new_id = self.owned.decls.len() as u32;
-            if let Err(err) = self.register_name(info.name, new_id) {
+            if let Err(err) = self.register_name(info.name, new_id, false) {
                 self.record_validation_err(err);
                 return;
             }

@@ -7678,7 +7678,7 @@ mod tests {
                     val: prop, // invalid: `Prop : Type`, not `P`
                     hints: ReducibilityHints::Opaque,
                     safety: DefinitionSafety::Safe,
-                    all: Box::new([]),
+                    all: Box::new([name]),
                 });
             } else if i == 35 {
                 let mut e = a.push_uninterned_bvar(0);
@@ -7692,7 +7692,7 @@ mod tests {
                     val: e, // invalid heavy decl!
                     hints: ReducibilityHints::Opaque,
                     safety: DefinitionSafety::Safe,
-                    all: Box::new([]),
+                    all: Box::new([name]),
                 });
             } else {
                 let ty = a.push_uninterned_sort(if i % 2 == 0 { LevelId::ZERO } else { l1 });
@@ -7784,7 +7784,7 @@ mod tests {
                     val: body,
                     hints: ReducibilityHints::Opaque,
                     safety: DefinitionSafety::Safe,
-                    all: Box::new([]),
+                    all: Box::new([d10]),
                 });
             } else if i == 28 {
                 let mut body = a.push_uninterned_bvar(0);
@@ -7800,7 +7800,7 @@ mod tests {
                     val: body,
                     hints: ReducibilityHints::Opaque,
                     safety: DefinitionSafety::Safe,
-                    all: Box::new([]),
+                    all: Box::new([late_name]),
                 });
             } else {
                 let n = a.intern_name_str(NameId::ANONYMOUS, &format!("ok_{i}"));
@@ -7881,14 +7881,14 @@ mod tests {
             level_params: Box::new([]),
             ty: p_to_p,
             val: id_p,
-            all: Box::new([]),
+            all: Box::new([thm_name]),
         });
         a.extra_theorems.push(Decl::Theorem {
             name: thm_name,
             level_params: Box::new([]),
             ty: p_to_p,
             val: part_const,
-            all: Box::new([]),
+            all: Box::new([thm_name]),
         });
         a.finalize_readonly();
 

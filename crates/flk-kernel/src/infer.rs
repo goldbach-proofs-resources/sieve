@@ -546,12 +546,6 @@ impl Check<'_> {
                 "projection type is not inductive",
             ));
         };
-        if info.indices != 0 {
-            return Err(V2Error::invalid(
-                "PROJ_INDEXED",
-                "projection is forbidden on indexed inductive families",
-            ));
-        }
         if info.ctors.len() != 1 {
             return Err(V2Error::invalid(
                 "PROJ_NOT_STRUCT",

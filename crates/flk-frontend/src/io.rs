@@ -48,7 +48,11 @@ pub fn check_file_with_config(path: &str, config: CheckConfig) -> (KernelOutcome
             )
         }
         Ok(program) => check_direct_program(&program, config),
-        Err(e) if e.code == "UNIMPLEMENTED" || e.code == "DECLINED_LIMIT" => {
+        Err(e)
+            if e.code == "UNIMPLEMENTED"
+                || e.code == "DECLINED_LIMIT"
+                || e.code == "UNSUPPORTED_FORMAT" =>
+        {
             (KernelOutcome::Declined(e.detail), CheckStats::default())
         }
         Err(e) => (KernelOutcome::Rejected(e), CheckStats::default()),

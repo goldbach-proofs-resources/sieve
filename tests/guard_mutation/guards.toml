@@ -317,19 +317,34 @@ positive_test = "differential_v1_v2_on_ndjson_valid_and_invalid_cases"
 negative_test = "lam_dom_mismatch_fn_expected_and_quot_lift_reduction"
 
 [[guards]]
-id = "infer_proj_no_indices"
+id = "infer_proj_field_oob"
 category = "infer"
 file = "crates/flk-kernel/src/infer.rs"
-description = "Projection is forbidden on indexed inductive families"
-anchor = '''        if info.indices != 0 {
+description = "Projection field index must be strictly less than constructor field count"
+anchor = '''        if idx >= c.fields {
             return Err(V2Error::invalid(
-                "PROJ_INDEXED",'''
-replacement = '''        if false && info.indices != 0 {
+                "PROJ_OOB",'''
+replacement = '''        if idx > c.fields {
             return Err(V2Error::invalid(
-                "PROJ_INDEXED",'''
+                "PROJ_OOB",'''
 target = "redteam_soundness_m4"
 positive_test = "m4_proj_matrix_089_091_valid_prop_projs_accepted"
 negative_test = "m4_proj_indexed_mutual_and_recursive_rejected"
+
+[[guards]]
+id = "source_reserved_quot_name"
+category = "quot"
+file = "crates/flk-kernel/src/source.rs"
+description = "Reserved quotient names (Quot, Quot.mk, Quot.lift, Quot.ind) cannot be claimed by non-Quot declarations"
+anchor = '''    if !is_quot && is_reserved_quot_name(arena, name) {
+        return Err(V2Error::invalid(
+            "RESERVED_QUOT_NAME",'''
+replacement = '''    if false && !is_quot && is_reserved_quot_name(arena, name) {
+        return Err(V2Error::invalid(
+            "RESERVED_QUOT_NAME",'''
+target = "redteam_soundness_m4"
+positive_test = "m4_quot_reserved_names_allowed_siblings_accepted"
+negative_test = "m4_quot_reserved_names_rejected"
 
 [[guards]]
 id = "infer_proj_single_ctor"
