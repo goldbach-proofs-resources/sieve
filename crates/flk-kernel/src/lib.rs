@@ -800,6 +800,15 @@ pub(crate) struct Check<'a> {
     pub(crate) steps: u64,
     pub(crate) budget: u64,
     pub(crate) in_speculate: bool,
+    /// Tracks whether the current `eq()` derivation used any non-confluent / non-transitive
+    /// rule (proof irrelevance, `struct_eta`, `literal_eta`, `fun_eta`, unit-struct eta,
+    /// K-reduction, `compute`, iterative `eq_iter`, or an impure `EqCache` positive hit).
+    /// Only 100% pure reduction/congruence equalities (`!eq_impure`) may merge into `uf_parent`,
+    /// preserving Lean 4's non-transitive algorithmic DefEq invariant (Lean #14806/#14807).
+    pub(crate) eq_impure: bool,
+    /// Tracks whether the current `whnf_inner` / `eval_iter` invoked K-reduction (`r.k`),
+    /// preventing K-reduced WHNF steps from merging into `uf_parent`.
+    pub(crate) whnf_used_k: bool,
     pub(crate) transparency: TransparencyMode,
     /// Cold free-variable environment bound ONLY during `V2Transaction` elaborator/LSP queries.
     /// Always `None` during declaration/module checking so `TAG_FVAR` strictly fails with `LOOSE_FVAR`.
@@ -839,6 +848,8 @@ impl<'a> Check<'a> {
             steps: 0,
             budget: u64::MAX,
             in_speculate: false,
+            eq_impure: false,
+            whnf_used_k: false,
             transparency: TransparencyMode::All,
             fvar_vals: None,
             #[cfg(test)]
@@ -9201,17 +9212,30 @@ mod eval_workspace_tests {
         let v_fd2 = c.eval(f_d2.0, 0).unwrap();
         let v_fx = c.eval(f_x.0, 0).unwrap();
 
-        // 1. Prove `d1 ≡ x` and `d2 ≡ d1` under `All` -> transitivity merges all three in `uf_parent`.
+        // 1. Prove `d1 ≡ x` and `d2 ≡ d1` under `All`.
         assert!(c.eq(vd1, vx).unwrap());
         assert!(c.eq(vd2, vd1).unwrap());
-        assert_eq!(c.h.uf_find(vd2), c.h.uf_find(vx));
-        // Positive `All` equalities stay in `uf_parent` without polluting `EqCache`.
-        assert_eq!(c.h.equal.get(vd1, vx), None);
-        // Zero-fuel `args_uf_congruent` immediately proves `f d2 ≡ f x` in a single `start()` step
-        // with zero recursive argument comparisons or unfolding.
-        let steps_before = c.steps;
-        assert!(c.eq(v_fd2, v_fx).unwrap());
-        assert_eq!(c.steps, steps_before + 1);
+        #[cfg(not(feature = "force-iter"))]
+        {
+            // Pure reduction equalities merge in `uf_parent` without polluting `EqCache`.
+            assert_eq!(c.h.uf_find(vd2), c.h.uf_find(vx));
+            assert_eq!(c.h.equal.get(vd1, vx), None);
+            // Zero-fuel `args_uf_congruent` immediately proves `f d2 ≡ f x` in a single `start()`
+            // step with zero recursive argument comparisons or unfolding.
+            let steps_before = c.steps;
+            assert!(c.eq(v_fd2, v_fx).unwrap());
+            assert_eq!(c.steps, steps_before + 1);
+        }
+        #[cfg(feature = "force-iter")]
+        {
+            // Under `force-iter`, `eq_iter` stays conservatively pairwise in `EqCache`, while
+            // `whnf` still records pure WHNF reductions into `uf_parent`.
+            assert_eq!(c.h.equal.get(vd1, vx), Some(true));
+            assert_eq!(c.whnf(vd2).unwrap(), vx);
+            assert_eq!(c.h.uf_find(vd2), c.h.uf_find(vx));
+            assert!(c.eq(v_fd2, v_fx).unwrap());
+            c.h.equal.clear();
+        }
 
         // 2. Switching to `TransparencyMode::Reducible` MUST ignore `uf_parent` (soundness isolation!).
         c.transparency = TransparencyMode::Reducible;
@@ -9324,12 +9348,14 @@ mod eval_workspace_tests {
         let vx = c.eval(x_c.0, 0).unwrap();
         let vy = c.eval(y_c.0, 0).unwrap();
 
-        // 1. `PBox.mk pf ≡ x` succeeds via 1-field `struct_eta` + proof irrelevance and merges `{vc, vx}`.
+        // 1. `PBox.mk pf ≡ x` succeeds via 1-field `struct_eta` + proof irrelevance — impure,
+        //    so it records in pairwise `EqCache` and MUST NOT merge `{vc, vx}` into `uf_parent`.
         assert!(c.eq(vc, vx).unwrap());
-        assert_eq!(c.h.uf_find(vc), c.h.uf_find(vx));
+        assert_ne!(c.h.uf_find(vc), c.h.uf_find(vx));
+        assert_eq!(c.h.equal.get(vc, vx), Some(true));
 
         // 2. Comparing two stuck neutrals `(x, y)` fails `struct_eta` (neither side is a constructor)
-        //    and caches `false` on raw `(vx, vy)` — MUST NOT poison `(vc, vy)` via UF root aliasing!
+        //    and caches `false` on raw `(vx, vy)` — MUST NOT poison `(vc, vy)`!
         assert!(!c.eq(vx, vy).unwrap());
 
         // 3. `PBox.mk pf ≡ y` must still succeed (regression for Mathlib `normalizationDiagram._proof_5`).
@@ -9337,9 +9363,11 @@ mod eval_workspace_tests {
             c.eq(vc, vy).unwrap(),
             "negative EqCache entry on stuck neutrals must not poison constructor struct_eta pair"
         );
-        // 4. Once `vc ≡ vx` and `vc ≡ vy` are both merged in `uf_parent`, `uf_find` overrides the
-        //    earlier incomplete negative cache entry for `(vx, vy)`.
-        assert!(c.eq(vx, vy).unwrap());
+        assert_ne!(c.h.uf_find(vc), c.h.uf_find(vy));
+
+        // 4. Because both `vc ≡ vx` and `vc ≡ vy` used non-confluent `struct_eta` + proof irrelevance,
+        //    neither entered `uf_parent`, so `(vx, vy)` MUST remain `false` (no transitive UF pollution).
+        assert!(!c.eq(vx, vy).unwrap());
     }
 
     #[test]

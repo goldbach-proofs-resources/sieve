@@ -172,19 +172,40 @@ impl Check<'_> {
             return Ok(true);
         }
         if let Some(v) = self.h.equal.get(a, b) {
+            if v {
+                // Every positive entry in `equal` came from an impure derivation
+                // (proof irrelevance, eta, K-reduction, compute, or deep `eq_iter`).
+                // Propagate impurity so enclosing comparisons cannot merge into `uf_parent`.
+                self.eq_impure = true;
+            }
             return Ok(v);
         }
         if self.depth >= NATIVE_DEPTH_LIMIT {
-            return self.eq_iter(a, b);
+            let yes = self.eq_iter(a, b)?;
+            if yes {
+                self.eq_impure = true;
+            }
+            return Ok(yes);
         }
+        let saved_impure = self.eq_impure;
+        self.eq_impure = false;
         self.start()?;
         let res = self.compare(a, b);
         self.depth -= 1;
-        let yes = res?;
-        if use_uf && yes {
+        let child_impure = self.eq_impure;
+        let yes = match res {
+            Ok(v) => v,
+            Err(err) => {
+                self.eq_impure = saved_impure;
+                return Err(err);
+            }
+        };
+        if use_uf && yes && !child_impure {
             self.h.uf_union(a, b);
+            self.eq_impure = saved_impure;
         } else {
             self.h.equal.put(a, b, yes);
+            self.eq_impure = saved_impure || (yes && child_impure);
         }
         Ok(yes)
     }
@@ -385,26 +406,55 @@ impl Check<'_> {
             if !congr {
                 return Ok(None);
             }
-            return self.eq_args(a, b).map(Some);
+            let saved_impure = self.eq_impure;
+            self.eq_impure = false;
+            let res = self.eq_args(a, b);
+            let child_impure = self.eq_impure;
+            match res {
+                Ok(true) => {
+                    self.eq_impure = saved_impure || child_impure;
+                    return Ok(Some(true));
+                }
+                Ok(false) => {
+                    self.eq_impure = saved_impure;
+                    return Ok(Some(false));
+                }
+                Err(e) => {
+                    self.eq_impure = saved_impure;
+                    return Err(e);
+                }
+            }
         }
         let saved_steps = self.steps;
         let saved_depth = self.depth;
+        let saved_impure = self.eq_impure;
+        self.eq_impure = false;
         let (saved_budget, spec_budget) = self.begin_spec_frame();
         let res = if congr {
             self.eq_args(a, b)
         } else {
             self.eq(a, b)
         };
+        let child_impure = self.eq_impure;
         let expired = self.steps >= spec_budget;
         self.in_speculate = false;
         self.budget = saved_budget;
         self.depth = saved_depth;
         if self.steps >= saved_budget {
+            self.eq_impure = saved_impure;
             return Err(V2Error::BudgetExhausted);
         }
         match res {
-            Ok(v) if !expired => Ok(Some(v)),
+            Ok(true) if !expired => {
+                self.eq_impure = saved_impure || child_impure;
+                Ok(Some(true))
+            }
+            Ok(false) if !expired => {
+                self.eq_impure = saved_impure;
+                Ok(Some(false))
+            }
             Ok(_) | Err(V2Error::BudgetExhausted) => {
+                self.eq_impure = saved_impure;
                 // Abandoned speculation did not advance the outer comparison; charge a
                 // bounded slice so one failed trial cannot trip `steps >= 3072`, while
                 // repeated failed trials still escalate to `compute()` promptly.
@@ -414,7 +464,10 @@ impl Check<'_> {
                 }
                 Ok(None)
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                self.eq_impure = saved_impure;
+                Err(e)
+            }
         }
     }
 
@@ -512,10 +565,11 @@ impl Check<'_> {
         for i in 0..n {
             let x = self.h.args[sa + i];
             let y = self.h.args[sb + i];
-            if x == y
-                || (use_uf && self.h.uf_find(x) == self.h.uf_find(y))
-                || self.proof_argument(x)?
-            {
+            if x == y || (use_uf && self.h.uf_find(x) == self.h.uf_find(y)) {
+                continue;
+            }
+            if self.proof_argument(x)? {
+                self.eq_impure = true;
                 continue;
             }
             if !self.eq(x, y)? {
@@ -568,13 +622,6 @@ impl Check<'_> {
                     .any(|&(l, r)| l == b || r == a)
             {
                 return Ok(true);
-            }
-            if use_uf {
-                let wa = self.h.memo[a as usize].wh;
-                let wb = self.h.memo[b as usize].wh;
-                if wa != 0 && wb != 0 && (wa == wb || self.h.uf_find(wa) == self.h.uf_find(wb)) {
-                    return Ok(true);
-                }
             }
             match (self.node(a), self.node(b)) {
                 (Val::Sort(l), Val::Sort(r)) => return self.h.levels.eq(l, r),
@@ -699,6 +746,7 @@ impl Check<'_> {
                     observed = true;
                     if let Some(v) = self.compute(b)? {
                         if v != b {
+                            self.eq_impure = true;
                             b = v;
                             continue;
                         }
@@ -707,6 +755,7 @@ impl Check<'_> {
                     observed = true;
                     if let Some(v) = self.compute(a)? {
                         if v != a {
+                            self.eq_impure = true;
                             a = v;
                             continue;
                         }
@@ -727,6 +776,7 @@ impl Check<'_> {
                 proof_tested = true;
                 let t = self.known_type(a)?;
                 if self.prop(t)? {
+                    self.eq_impure = true;
                     let s = self.known_type(b)?;
                     return self.eq(t, s);
                 }
@@ -755,12 +805,19 @@ impl Check<'_> {
             if (ha.is_some() && self.literal_eta(b, a)?)
                 || (hb.is_some() && self.literal_eta(a, b)?)
             {
+                self.eq_impure = true;
                 return Ok(true);
             }
 
             match (self.node(a), self.node(b)) {
-                (Val::Lam(d, s), _) => return self.eta(d, s, b),
-                (_, Val::Lam(d, s)) => return self.eta(d, s, a),
+                (Val::Lam(d, s), _) => {
+                    self.eq_impure = true;
+                    return self.eta(d, s, b);
+                }
+                (_, Val::Lam(d, s)) => {
+                    self.eq_impure = true;
+                    return self.eta(d, s, a);
+                }
                 _ => {}
             }
 
@@ -820,6 +877,7 @@ impl Check<'_> {
                     if self.is_scalar(x) {
                         if let Some(y) = self.compute(b)? {
                             if self.is_scalar(y) {
+                                self.eq_impure = true;
                                 a = x;
                                 b = y;
                                 continue;
@@ -907,6 +965,7 @@ impl Check<'_> {
             }
 
             if self.struct_eta(a, b)? || self.struct_eta(b, a)? {
+                self.eq_impure = true;
                 return Ok(true);
             }
 
@@ -915,6 +974,7 @@ impl Check<'_> {
                 let w = self.whnf(ty)?;
                 if let Val::Const(n, _) = self.node(self.head(w)) {
                     if let Some((_, 0)) = self.structure(n) {
+                        self.eq_impure = true;
                         let t = self.known_type(b)?;
                         a = w;
                         b = t;
@@ -1158,14 +1218,6 @@ impl Check<'_> {
                         .any(|&(l, r)| l == b || r == a)
                 {
                     return Ok(EqDrive::Deliver(true));
-                }
-                if use_uf {
-                    let wa = self.h.memo[a as usize].wh;
-                    let wb = self.h.memo[b as usize].wh;
-                    if wa != 0 && wb != 0 && (wa == wb || self.h.uf_find(wa) == self.h.uf_find(wb))
-                    {
-                        return Ok(EqDrive::Deliver(true));
-                    }
                 }
                 match (self.node(a), self.node(b)) {
                     (Val::Sort(l), Val::Sort(r)) => {
@@ -1633,11 +1685,9 @@ impl Check<'_> {
         while let Some(frame) = stack.pop() {
             match frame {
                 EqFrame::Memo { a, b } => {
-                    if self.transparency == crate::TransparencyMode::All && result {
-                        self.h.uf_union(a, b);
-                    } else {
-                        self.h.equal.put(a, b, result);
-                    }
+                    // Deep iterative `eq_iter` always records into pairwise `equal` rather than
+                    // `uf_parent` (conservative: avoids tracking per-frame purity on deep stacks).
+                    self.h.equal.put(a, b, result);
                 }
                 EqFrame::SpecResume(spec) => {
                     if spec.owns_budget {

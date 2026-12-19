@@ -529,8 +529,13 @@ impl Check<'_> {
             }
         }
 
-        if r.k && major == item {
-            major = self.whnf(item)?;
+        if r.k {
+            if major == item {
+                major = self.whnf(item)?;
+            } else {
+                self.eq_impure = true;
+                self.whnf_used_k = true;
+            }
         }
 
         let Val::Const(k, _) = self.node(self.head(major)) else {
@@ -642,48 +647,57 @@ impl Check<'_> {
     #[inline(always)]
     fn record_whnf(&mut self, t: V, v: V) {
         self.h.memo[t as usize].wh = v;
-        if v != t && self.transparency == crate::TransparencyMode::All {
+        if v != t && !self.whnf_used_k && self.transparency == crate::TransparencyMode::All {
             self.h.uf_union(t, v);
         }
     }
 
     #[inline]
     fn whnf_inner(&mut self, t: V) -> R<V> {
-        let mut v = self.core_inner(t)?;
-        let mut anchor = v;
-        let mut steps = 0u64;
-        loop {
-            let prev = self.h.memo[v as usize].wh;
-            if prev != 0 {
-                v = prev;
-                break;
-            }
-            match self.reduce_nat(v)? {
-                NatStep::Reduced(n) => {
-                    v = n;
+        let saved_k = self.whnf_used_k;
+        self.whnf_used_k = false;
+        let res = (|| -> R<V> {
+            let mut v = self.core_inner(t)?;
+            let mut anchor = v;
+            let mut steps = 0u64;
+            loop {
+                let prev = self.h.memo[v as usize].wh;
+                if prev != 0 {
+                    if prev != v && self.h.uf_find(v) != self.h.uf_find(prev) {
+                        self.whnf_used_k = true;
+                    }
+                    v = prev;
                     break;
                 }
-                NatStep::DeferDelta => {
+                match self.reduce_nat(v)? {
+                    NatStep::Reduced(n) => {
+                        v = n;
+                        break;
+                    }
+                    NatStep::DeferDelta => {
+                        break;
+                    }
+                    NatStep::Fallback => {}
+                }
+                let next = self.delta(v)?;
+                if next == v {
                     break;
                 }
-                NatStep::Fallback => {}
+                self.charge_step()?;
+                v = self.core_inner(next)?;
+                if v == anchor {
+                    break;
+                }
+                steps += 1;
+                if steps.is_power_of_two() {
+                    anchor = v;
+                }
             }
-            let next = self.delta(v)?;
-            if next == v {
-                break;
-            }
-            self.charge_step()?;
-            v = self.core_inner(next)?;
-            if v == anchor {
-                break;
-            }
-            steps += 1;
-            if steps.is_power_of_two() {
-                anchor = v;
-            }
-        }
-        self.record_whnf(t, v);
-        Ok(v)
+            self.record_whnf(t, v);
+            Ok(v)
+        })();
+        self.whnf_used_k |= saved_k;
+        res
     }
 
     /// Finish a recursor application once its `major` premise has been reduced.
@@ -730,7 +744,11 @@ impl Check<'_> {
     /// Eliminates OS-stack recursion across arbitrarily deep `Proj` / `Quot` / `App` / `iota` / `whnf` chains.
     #[cold]
     fn reduce_iter(&mut self, root: V, want_whnf: bool) -> R<V> {
-        self.with_depth_guard(|this| this.reduce_iter_inner(root, want_whnf))
+        let saved_k = self.whnf_used_k;
+        self.whnf_used_k = false;
+        let res = self.with_depth_guard(|this| this.reduce_iter_inner(root, want_whnf));
+        self.whnf_used_k |= saved_k;
+        res
     }
 
     #[cold]
@@ -1099,6 +1117,9 @@ impl Check<'_> {
                         }
                         let prev = self.h.memo[v as usize].wh;
                         if prev != 0 {
+                            if prev != v && self.h.uf_find(v) != self.h.uf_find(prev) {
+                                self.whnf_used_k = true;
+                            }
                             self.record_whnf(orig, prev);
                             result = prev;
                             continue;
@@ -1407,6 +1428,8 @@ impl Check<'_> {
                                 let c = self.apps_from_span(ctor, ty_start, info.params as usize);
                                 let ct = self.known_type(c)?;
                                 if self.eq(ct, ty)? {
+                                    self.eq_impure = true;
+                                    self.whnf_used_k = true;
                                     major = c;
                                 }
                             }
