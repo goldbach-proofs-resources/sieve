@@ -495,10 +495,27 @@ struct EvalScratch {
     calls: Vec<u32>,
 }
 
+// Keep multi-thread `val_limit` strictly below `2^19` (`524_288`) so `val`/`memo`/`uf_parent`
+// stay in 524K-slot buffers (never doubling to 1M) and `DenseIndex` stays at 1M (`8 MiB`),
+// keeping 4 workers inside L3 cache and Peak RSS near `1.73 GiB` on Mathlib.
+const DEFAULT_HEAP_VAL_LIMIT: usize = 520_000;
+const DEFAULT_HEAP_ENV_LIMIT: usize = 950_000;
+const DEFAULT_HEAP_TABLE_CAP: usize = 1_048_576;
+
+// Single-thread mode owns the whole L3 budget; keep `val_limit` strictly below `2^20` (`1_048_576`)
+// so `val`/`memo`/`uf_parent` stay in 1M-slot buffers and `DenseIndex` stays at 2M (`16 MiB`).
+const SINGLE_THREAD_HEAP_VAL_LIMIT: usize = 1_040_000;
+const SINGLE_THREAD_HEAP_ENV_LIMIT: usize = 1_500_000;
+const SINGLE_THREAD_HEAP_TABLE_CAP: usize = 2_097_152;
+
 pub(crate) struct Heap {
     pub(crate) val: Vec<Val>,
     pub(crate) args: Vec<V>,
     pub(crate) memo: Vec<Memo>,
+    /// Pure-safe Union-Find parent array (`uf_parent[v] == v` for roots), parallel to `val`/`memo`.
+    /// Merges proven definitional equalities under `TransparencyMode::All` for O(α(n)) transitivity
+    /// and zero-fuel E-graph congruence closure.
+    pub(crate) uf_parent: Vec<V>,
     pub(crate) ids: DenseIndex,
     pub(crate) env: Vec<Binding>,
     pub(crate) roots: Vec<Env>,
@@ -516,6 +533,9 @@ pub(crate) struct Heap {
     /// kept out of hot `Memo` cache lines and only grown on `Lam`/`Pi` evaluation.
     pub(crate) memo_src: Vec<E>,
     pub(crate) clear_count: u64,
+    pub(crate) val_limit: usize,
+    pub(crate) env_limit: usize,
+    pub(crate) table_cap: usize,
     deep_eval: EvalScratch,
 }
 
@@ -527,10 +547,27 @@ impl Default for Heap {
 
 impl Heap {
     pub(crate) fn new() -> Self {
+        Self::with_limits(
+            DEFAULT_HEAP_VAL_LIMIT,
+            DEFAULT_HEAP_ENV_LIMIT,
+            DEFAULT_HEAP_TABLE_CAP,
+        )
+    }
+
+    pub(crate) fn new_single_thread() -> Self {
+        Self::with_limits(
+            SINGLE_THREAD_HEAP_VAL_LIMIT,
+            SINGLE_THREAD_HEAP_ENV_LIMIT,
+            SINGLE_THREAD_HEAP_TABLE_CAP,
+        )
+    }
+
+    fn with_limits(val_limit: usize, env_limit: usize, table_cap: usize) -> Self {
         let mut s = Self {
             val: Vec::with_capacity(4096),
             args: Vec::with_capacity(8192),
             memo: Vec::with_capacity(4096),
+            uf_parent: Vec::with_capacity(4096),
             ids: DenseIndex::default(),
             env: Vec::with_capacity(2048),
             roots: Vec::with_capacity(64),
@@ -546,16 +583,45 @@ impl Heap {
             unique: 0,
             memo_src: Vec::new(),
             clear_count: 0,
+            val_limit,
+            env_limit,
+            table_cap,
             deep_eval: EvalScratch::default(),
         };
         s.init();
         s
     }
 
+    #[inline(always)]
+    pub(crate) fn uf_find(&mut self, mut x: V) -> V {
+        let mut p = self.uf_parent[x as usize];
+        while p != x {
+            let gp = self.uf_parent[p as usize];
+            self.uf_parent[x as usize] = gp;
+            x = gp;
+            p = self.uf_parent[x as usize];
+        }
+        x
+    }
+
+    #[inline(always)]
+    pub(crate) fn uf_union(&mut self, a: V, b: V) {
+        let ra = self.uf_find(a);
+        let rb = self.uf_find(b);
+        if ra != rb {
+            if ra < rb {
+                self.uf_parent[rb as usize] = ra;
+            } else {
+                self.uf_parent[ra as usize] = rb;
+            }
+        }
+    }
+
     fn init(&mut self) {
         // ID 0: reserved empty sentinel (`Sort(0)` never returned by `v()`).
         self.val.push(Val::Sort(0));
         self.memo.push(Memo::default());
+        self.uf_parent.push(0);
         // ID 1: canonical `Sort(0)` (`Prop`), also used as the closed unused-slot pad.
         let _ = self.ids.insert(&self.val, Val::Sort(0));
         self.val.push(Val::Sort(0));
@@ -565,6 +631,7 @@ impl Heap {
             wh: 1,
             top: 0,
         });
+        self.uf_parent.push(1);
         // Env 0: empty root environment with empty universe substitution `sub = 0`.
         self.roots.push(0);
         self.env.push(Binding {
@@ -578,24 +645,29 @@ impl Heap {
 
     fn clear_tables(&mut self, ids_cap: usize, eids_cap: usize) {
         self.env.clear();
-        if self.env.capacity() > 1_048_576 {
-            self.env.shrink_to(131_072);
+        if self.env.capacity() > eids_cap {
+            self.env.shrink_to(eids_cap.min(262_144));
         }
         self.val.clear();
-        if self.val.capacity() > 524_288 {
-            self.val.shrink_to(131_072);
+        if self.val.capacity() > ids_cap {
+            self.val.shrink_to(ids_cap.min(262_144));
         }
         self.memo.clear();
-        if self.memo.capacity() > 524_288 {
-            self.memo.shrink_to(131_072);
+        if self.memo.capacity() > ids_cap {
+            self.memo.shrink_to(ids_cap.min(262_144));
+        }
+        self.uf_parent.clear();
+        if self.uf_parent.capacity() > ids_cap {
+            self.uf_parent.shrink_to(ids_cap.min(262_144));
         }
         self.memo_src.clear();
-        if self.memo_src.capacity() > 524_288 {
+        if self.memo_src.capacity() > ids_cap {
             self.memo_src = Vec::new();
         }
         self.args.clear();
-        if self.args.capacity() > 2_097_152 {
-            self.args.shrink_to(262_144);
+        let args_cap = ids_cap.saturating_mul(2);
+        if self.args.capacity() > args_cap {
+            self.args.shrink_to(args_cap.min(524_288));
         }
         self.ids.clear_and_shrink(ids_cap);
         self.eids.clear_and_shrink(eids_cap);
@@ -627,12 +699,14 @@ impl Heap {
 
     pub(crate) fn clear(&mut self) {
         let next_clear = self.clear_count.wrapping_add(1);
-        if self.val.len() > 700_000 || self.env.len() > 1_048_576 {
-            *self = Self::new();
+        let spike_vals = self.table_cap.saturating_mul(2);
+        let spike_envs = self.table_cap.saturating_mul(2);
+        if self.val.len() > spike_vals || self.env.len() > spike_envs {
+            *self = Self::with_limits(self.val_limit, self.env_limit, self.table_cap);
             self.clear_count = next_clear;
             return;
         }
-        self.clear_tables(1_048_576, 1_048_576);
+        self.clear_tables(self.table_cap, self.table_cap);
         self.clear_count = next_clear;
         self.init();
     }
@@ -641,12 +715,14 @@ impl Heap {
     /// may be reused against a mutated or rolled-back arena (`V2Transaction`).
     pub(crate) fn clear_for_new_program(&mut self) {
         let next_clear = self.clear_count.wrapping_add(1);
-        if self.val.len() > 700_000 || self.env.len() > 1_048_576 {
-            *self = Self::new();
+        let spike_vals = self.table_cap.saturating_mul(2);
+        let spike_envs = self.table_cap.saturating_mul(2);
+        if self.val.len() > spike_vals || self.env.len() > spike_envs {
+            *self = Self::with_limits(self.val_limit, self.env_limit, self.table_cap);
             self.clear_count = next_clear;
             return;
         }
-        self.clear_tables(1_048_576, 1_048_576);
+        self.clear_tables(self.table_cap, self.table_cap);
         if self.env.capacity() > 131_072 {
             self.env.shrink_to(65_536);
         }
@@ -666,8 +742,8 @@ impl Heap {
     /// allocations (especially the 4 MiB `ValueCache`) while shrinking large spikes.
     pub(crate) fn clear_for_reuse(&mut self) {
         let next_clear = self.clear_count.wrapping_add(1);
-        if self.val.len() > 700_000 || self.env.len() > 1_048_576 {
-            *self = Self::new();
+        if self.val.len() > self.table_cap || self.env.len() > self.table_cap {
+            *self = Self::with_limits(self.val_limit, self.env_limit, self.table_cap);
             self.clear_count = next_clear;
             return;
         }
@@ -677,6 +753,9 @@ impl Heap {
         }
         if self.memo.capacity() > 65_536 {
             self.memo.shrink_to(16_384);
+        }
+        if self.uf_parent.capacity() > 65_536 {
+            self.uf_parent.shrink_to(16_384);
         }
         if self.memo_src.capacity() > 65_536 {
             self.memo_src = Vec::new();
@@ -697,7 +776,10 @@ impl Heap {
 
     #[inline]
     pub(crate) fn maybe_clear(&mut self) {
-        if self.val.len() > 350_000 || self.env.len() > 700_000 || self.big_bytes > (24 << 20) {
+        if self.val.len() > self.val_limit
+            || self.env.len() > self.env_limit
+            || self.big_bytes > (24 << 20)
+        {
             self.clear();
         }
     }
@@ -852,6 +934,7 @@ impl<'a> Check<'a> {
             ..Default::default()
         });
         self.h.val.push(t);
+        self.h.uf_parent.push(id as V);
         id as V
     }
 
@@ -965,6 +1048,7 @@ impl<'a> Check<'a> {
                 top,
                 ..Default::default()
             });
+            self.h.uf_parent.push(id as V);
             return id as V;
         }
         self.reg(f, xs)
@@ -1006,6 +1090,7 @@ impl<'a> Check<'a> {
             top,
             ..Default::default()
         });
+        self.h.uf_parent.push(id as V);
         id as V
     }
 
@@ -1040,6 +1125,7 @@ impl<'a> Check<'a> {
             top,
             ..Default::default()
         });
+        self.h.uf_parent.push(id as V);
         id as V
     }
 
@@ -1135,6 +1221,7 @@ impl<'a> Check<'a> {
                 top,
                 ..Default::default()
             });
+            self.h.uf_parent.push(id as V);
             return id as V;
         }
         self.reg_from_span(f, span_start, span_len)
@@ -3223,7 +3310,13 @@ fn run_program_phases(
     }
     let eff = workers.min(max_work);
     if eff <= 1 {
-        let mut checker = Check::new(program, prim.clone(), naturals);
+        let mut checker = Check::with_heap(
+            program,
+            prim.clone(),
+            naturals,
+            Heap::new_single_thread(),
+            None,
+        );
         let mut checked = 0usize;
         for &g in program.groups.iter() {
             checked += checker.check_group(g)?;
@@ -8992,16 +9085,17 @@ mod eval_workspace_tests {
             pad: 0,
             top: 0,
         };
-        h.env.resize(700_001, dummy);
-        assert!(h.val.len() <= 350_000);
+        let env_trigger = h.env_limit + 1;
+        h.env.resize(env_trigger, dummy);
+        assert!(h.val.len() <= h.val_limit);
         h.maybe_clear();
         assert!(
             h.env.len() <= 4,
-            "Heap::maybe_clear must reset env when env.len() > 700_000 (got {})",
+            "Heap::maybe_clear must reset env when env.len() > env_limit (got {})",
             h.env.len()
         );
-        // Oversized `env` spike (> 1_048_576) must shrink in `Heap::clear()`.
-        h.env.reserve(1_200_000);
+        // Oversized `env` spike (> table_cap) must shrink in `Heap::clear()`.
+        h.env.reserve(h.table_cap + 200_000);
         h.clear();
         assert!(
             h.env.capacity() <= 262_144,
@@ -9009,10 +9103,12 @@ mod eval_workspace_tests {
             h.env.capacity()
         );
 
-        // 3. `Heap::clear()` must shrink peak capacities across `val`, `memo`, `roots`, `big`,
-        //    `replaced`, and `checked_binders` even when `val.len() <= 700_000`, and clear `equal`.
-        h.val.reserve(650_000);
-        h.memo.reserve(650_000);
+        // 3. `Heap::clear()` must shrink peak capacities across `val`, `memo`, `uf_parent`,
+        //    `roots`, `big`, `replaced`, and `checked_binders` on spikes above `table_cap`,
+        //    and clear `equal`.
+        h.val.reserve(h.table_cap + 200_000);
+        h.memo.reserve(h.table_cap + 200_000);
+        h.uf_parent.reserve(h.table_cap + 200_000);
         h.roots.reserve(4_096);
         h.big.reserve(4_096);
         h.replaced.reserve(65_536);
@@ -9021,11 +9117,229 @@ mod eval_workspace_tests {
         h.clear();
         assert!(h.val.capacity() <= 262_144);
         assert!(h.memo.capacity() <= 262_144);
+        assert!(h.uf_parent.capacity() <= 262_144);
         assert!(h.roots.capacity() <= 256);
         assert!(h.big.capacity() <= 256);
         assert_eq!(h.replaced.capacity(), 0);
         assert_eq!(h.equal.get(1, 2), None);
         assert_eq!(h.checked_binders.capacity(), 0);
+    }
+
+    #[test]
+    fn uf_parent_transitivity_congruence_transparency_isolation_and_clear() {
+        use crate::types::{DefinitionSafety, LevelId, ReducibilityHints};
+
+        let mut a = GlobalArena::new();
+        let l1 = a.intern_level(crate::types::LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_sort(l1);
+        let t_n = a.intern_name_str(NameId::ANONYMOUS, "T");
+        let x_n = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let f_n = a.intern_name_str(NameId::ANONYMOUS, "f");
+        let d1_n = a.intern_name_str(NameId::ANONYMOUS, "d1");
+        let d2_n = a.intern_name_str(NameId::ANONYMOUS, "d2");
+        let t_c = a.intern_const(t_n, &[]);
+        let x_c = a.intern_const(x_n, &[]);
+        let f_c = a.intern_const(f_n, &[]);
+        let d1_c = a.intern_const(d1_n, &[]);
+        let d2_c = a.intern_const(d2_n, &[]);
+        let f_ty = a.intern_expr(ExprInput::ForallE {
+            binder_name: x_n,
+            domain_ty: t_c,
+            body: t_c,
+            binder_info: crate::types::BinderInfo::Default,
+        });
+        a.push_decl(Decl::Axiom {
+            name: t_n,
+            level_params: Box::default(),
+            ty: type0,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: x_n,
+            level_params: Box::default(),
+            ty: t_c,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: f_n,
+            level_params: Box::default(),
+            ty: f_ty,
+            is_unsafe: false,
+        });
+        // Opaque-hint defs: equal under `TransparencyMode::All`, NOT under `TransparencyMode::Reducible`!
+        a.push_decl(Decl::Definition {
+            name: d1_n,
+            level_params: Box::default(),
+            ty: t_c,
+            val: x_c,
+            hints: ReducibilityHints::Opaque,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([d1_n]),
+        });
+        a.push_decl(Decl::Definition {
+            name: d2_n,
+            level_params: Box::default(),
+            ty: t_c,
+            val: d1_c,
+            hints: ReducibilityHints::Opaque,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([d2_n]),
+        });
+        let f_d2 = a.intern_app(f_c, d2_c);
+        let f_x = a.intern_app(f_c, x_c);
+        a.finalize_readonly();
+
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let p = owned.view(&a);
+        let ns = SharedNaturals::default();
+        let mut c = Check::new(&p, Primitives::new(&p), &ns);
+        c.limit = owned.decls.len() as u32;
+
+        let vx = c.eval(x_c.0, 0).unwrap();
+        let vd1 = c.eval(d1_c.0, 0).unwrap();
+        let vd2 = c.eval(d2_c.0, 0).unwrap();
+        let v_fd2 = c.eval(f_d2.0, 0).unwrap();
+        let v_fx = c.eval(f_x.0, 0).unwrap();
+
+        // 1. Prove `d1 ≡ x` and `d2 ≡ d1` under `All` -> transitivity merges all three in `uf_parent`.
+        assert!(c.eq(vd1, vx).unwrap());
+        assert!(c.eq(vd2, vd1).unwrap());
+        assert_eq!(c.h.uf_find(vd2), c.h.uf_find(vx));
+        // Positive `All` equalities stay in `uf_parent` without polluting `EqCache`.
+        assert_eq!(c.h.equal.get(vd1, vx), None);
+        // Zero-fuel `args_uf_congruent` immediately proves `f d2 ≡ f x` in a single `start()` step
+        // with zero recursive argument comparisons or unfolding.
+        let steps_before = c.steps;
+        assert!(c.eq(v_fd2, v_fx).unwrap());
+        assert_eq!(c.steps, steps_before + 1);
+
+        // 2. Switching to `TransparencyMode::Reducible` MUST ignore `uf_parent` (soundness isolation!).
+        c.transparency = TransparencyMode::Reducible;
+        c.h.memo[vd1 as usize] = Memo::default();
+        c.h.memo[vd2 as usize] = Memo::default();
+        assert!(
+            !c.eq(vd1, vx).unwrap(),
+            "Reducible query must not inherit TransparencyMode::All uf_parent union"
+        );
+        assert!(
+            !c.eq(v_fd2, v_fx).unwrap(),
+            "Reducible query must not inherit TransparencyMode::All args_uf_congruent"
+        );
+
+        // 3. `Heap::clear()` resets `uf_parent` cleanly.
+        c.h.clear();
+        assert_eq!(c.h.uf_parent.len(), c.h.val.len());
+        assert_eq!(c.h.uf_find(1), 1);
+    }
+
+    #[test]
+    fn uf_parent_negative_cache_not_poisoned_by_struct_eta_asymmetry() {
+        use crate::types::{BinderInfo, ConstructorInfo, InductiveInfo, LevelId};
+
+        let mut a = GlobalArena::new();
+        let prop = a.intern_sort(LevelId::ZERO);
+        let l1 = a.intern_level(crate::types::LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_sort(l1);
+
+        let p_n = a.intern_name_str(NameId::ANONYMOUS, "P");
+        let pf_n = a.intern_name_str(NameId::ANONYMOUS, "pf");
+        let box_n = a.intern_name_str(NameId::ANONYMOUS, "PBox");
+        let mk_n = a.intern_name_str(box_n, "mk");
+        let x_n = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let y_n = a.intern_name_str(NameId::ANONYMOUS, "y");
+
+        let p_c = a.intern_const(p_n, &[]);
+        let pf_c = a.intern_const(pf_n, &[]);
+        let box_c = a.intern_const(box_n, &[]);
+        let mk_c = a.intern_const(mk_n, &[]);
+        let x_c = a.intern_const(x_n, &[]);
+        let y_c = a.intern_const(y_n, &[]);
+        let mk_ty = a.intern_expr(ExprInput::ForallE {
+            binder_name: pf_n,
+            domain_ty: p_c,
+            body: box_c,
+            binder_info: BinderInfo::Default,
+        });
+        let c_expr = a.intern_app(mk_c, pf_c);
+
+        a.push_decl(Decl::Axiom {
+            name: p_n,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: pf_n,
+            level_params: Box::default(),
+            ty: p_c,
+            is_unsafe: false,
+        });
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: box_n,
+                level_params: Box::default(),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([box_n]),
+                ctors: Box::new([mk_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: mk_n,
+                level_params: Box::default(),
+                ty: mk_ty,
+                indep_ind: box_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }],
+            vec![],
+        );
+        a.push_decl(Decl::Axiom {
+            name: x_n,
+            level_params: Box::default(),
+            ty: box_c,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: y_n,
+            level_params: Box::default(),
+            ty: box_c,
+            is_unsafe: false,
+        });
+        a.finalize_readonly();
+
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let p = owned.view(&a);
+        let ns = SharedNaturals::default();
+        let mut c = Check::new(&p, Primitives::new(&p), &ns);
+        c.limit = owned.decls.len() as u32;
+
+        let vc = c.eval(c_expr.0, 0).unwrap();
+        let vx = c.eval(x_c.0, 0).unwrap();
+        let vy = c.eval(y_c.0, 0).unwrap();
+
+        // 1. `PBox.mk pf ≡ x` succeeds via 1-field `struct_eta` + proof irrelevance and merges `{vc, vx}`.
+        assert!(c.eq(vc, vx).unwrap());
+        assert_eq!(c.h.uf_find(vc), c.h.uf_find(vx));
+
+        // 2. Comparing two stuck neutrals `(x, y)` fails `struct_eta` (neither side is a constructor)
+        //    and caches `false` on raw `(vx, vy)` — MUST NOT poison `(vc, vy)` via UF root aliasing!
+        assert!(!c.eq(vx, vy).unwrap());
+
+        // 3. `PBox.mk pf ≡ y` must still succeed (regression for Mathlib `normalizationDiagram._proof_5`).
+        assert!(
+            c.eq(vc, vy).unwrap(),
+            "negative EqCache entry on stuck neutrals must not poison constructor struct_eta pair"
+        );
+        // 4. Once `vc ≡ vx` and `vc ≡ vy` are both merged in `uf_parent`, `uf_find` overrides the
+        //    earlier incomplete negative cache entry for `(vx, vy)`.
+        assert!(c.eq(vx, vy).unwrap());
     }
 
     #[test]
@@ -10162,14 +10476,17 @@ mod eval_workspace_tests {
             tx.infer_expr(&lctx, e_fv, &[n_u]).expect("re-prime infer"),
             e_p
         );
-        // Pre-fill `heap.val` to 260_000 (< 262_144 pre-check cap) and build a shallow (depth <= 18)
-        // balanced tree over 102,400 distinct `f2 h_i h_j` pairs so `check_group` crosses 350_000
-        // vals and fires `Heap::maybe_clear()` well within recursion depth limits.
+        // Pre-fill `heap.val` to 260_000 (< 262_144 pre-check cap) with `val_limit = 350_000` and
+        // build a shallow (depth <= 18) balanced tree over 102,400 distinct `f2 h_i h_j` pairs so
+        // `check_group` crosses `val_limit` and fires `Heap::maybe_clear()` within depth limits.
         let h = tx.query_cache.heap.as_mut().expect("warm heap");
+        h.val_limit = 350_000;
         let target_pre = 260_000usize;
         if h.val.len() < target_pre {
+            let start = h.val.len();
             h.val.resize(target_pre, Val::Sort(0));
             h.memo.resize(target_pre, Memo::default());
+            h.uf_parent.extend((start as u32)..(target_pre as u32));
         }
         let clears_before = h.clear_count;
         let e_f2 = tx.arena_mut().intern_const(n_f2, &[]);

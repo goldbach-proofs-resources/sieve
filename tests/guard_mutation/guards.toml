@@ -1579,9 +1579,12 @@ negative_test = "index::tests::index_sparse_next_id_does_not_bloat_table_and_tra
 id = "v2_heap_maybe_clear_bounds_env"
 category = "mod"
 file = "crates/flk-kernel/src/lib.rs"
-description = "Heap::maybe_clear must bound cross-declaration env growth when val.len() stays below 350_000"
-anchor = '''        if self.val.len() > 350_000 || self.env.len() > 700_000 || self.big_bytes > (24 << 20) {'''
-replacement = '''        if self.val.len() > 350_000 || self.big_bytes > (24 << 20) {'''
+description = "Heap::maybe_clear must bound cross-declaration env growth when val.len() stays below val_limit"
+anchor = '''        if self.val.len() > self.val_limit
+            || self.env.len() > self.env_limit
+            || self.big_bytes > (24 << 20)'''
+replacement = '''        if self.val.len() > self.val_limit
+            || self.big_bytes > (24 << 20)'''
 target = "lib"
 positive_test = "eval_workspace_tests::captures_free_cleared_on_program_invalidation"
 negative_test = "eval_workspace_tests::heap_lazy_captures_maybe_clear_env_bound_and_spike_shrink"

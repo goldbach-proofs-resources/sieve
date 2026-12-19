@@ -140,8 +140,35 @@ impl Check<'_> {
     }
 
     #[inline]
+    fn args_uf_congruent(&mut self, a: V, b: V) -> bool {
+        let (sa, n) = self.arg_span(a);
+        let (sb, nb) = self.arg_span(b);
+        if n != nb {
+            return false;
+        }
+        for i in 0..n {
+            let x = self.h.args[sa + i];
+            let y = self.h.args[sb + i];
+            if x != y && self.h.uf_find(x) != self.h.uf_find(y) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
     pub(crate) fn eq(&mut self, a: V, b: V) -> R<bool> {
         if a == b {
+            return Ok(true);
+        }
+        let use_uf = self.transparency == crate::TransparencyMode::All;
+        // Positive `All` equalities are closed under transitivity in `uf_parent` and
+        // checked *before* `equal` so a newly merged E-class overrides any earlier
+        // incomplete negative result. Negative entries MUST remain keyed on raw `(a, b)`
+        // (never canonical UF roots): `compare` is a sound semi-decision procedure with
+        // syntactic asymmetries (e.g. 1-field `struct_eta` succeeds on `(S.mk pf, y)`
+        // while returning `false` on two stuck neutrals `(x, y)` even when `x ≡ S.mk pf`).
+        if use_uf && self.h.uf_find(a) == self.h.uf_find(b) {
             return Ok(true);
         }
         if let Some(v) = self.h.equal.get(a, b) {
@@ -154,7 +181,11 @@ impl Check<'_> {
         let res = self.compare(a, b);
         self.depth -= 1;
         let yes = res?;
-        self.h.equal.put(a, b, yes);
+        if use_uf && yes {
+            self.h.uf_union(a, b);
+        } else {
+            self.h.equal.put(a, b, yes);
+        }
         Ok(yes)
     }
 
@@ -477,10 +508,14 @@ impl Check<'_> {
                 return Ok(false);
             }
         }
+        let use_uf = self.transparency == crate::TransparencyMode::All;
         for i in 0..n {
             let x = self.h.args[sa + i];
             let y = self.h.args[sb + i];
-            if x == y || self.proof_argument(x)? {
+            if x == y
+                || (use_uf && self.h.uf_find(x) == self.h.uf_find(y))
+                || self.proof_argument(x)?
+            {
                 continue;
             }
             if !self.eq(x, y)? {
@@ -523,14 +558,23 @@ impl Check<'_> {
         let mut prev_a: V = 0;
         let mut prev_b: V = 0;
 
+        let use_uf = self.transparency == crate::TransparencyMode::All;
         loop {
             if a == b
+                || (use_uf && self.h.uf_find(a) == self.h.uf_find(b))
                 || path_buf[..path_len]
                     .iter()
                     .rev()
                     .any(|&(l, r)| l == b || r == a)
             {
                 return Ok(true);
+            }
+            if use_uf {
+                let wa = self.h.memo[a as usize].wh;
+                let wb = self.h.memo[b as usize].wh;
+                if wa != 0 && wb != 0 && (wa == wb || self.h.uf_find(wa) == self.h.uf_find(wb)) {
+                    return Ok(true);
+                }
             }
             match (self.node(a), self.node(b)) {
                 (Val::Sort(l), Val::Sort(r)) => return self.h.levels.eq(l, r),
@@ -540,6 +584,18 @@ impl Check<'_> {
                 (Val::Big(i), Val::Big(j)) => return Ok(self.big(i) == self.big(j)),
                 (Val::Str(i), Val::Str(j)) => {
                     return Ok(self.p.strings[i as usize] == self.p.strings[j as usize]);
+                }
+                (Val::App(f, ..), Val::App(g, ..))
+                    if use_uf
+                        && (f == g || self.h.uf_find(f) == self.h.uf_find(g))
+                        && self.args_uf_congruent(a, b) =>
+                {
+                    return Ok(true);
+                }
+                (Val::Proj(n, i, x), Val::Proj(m, j, y))
+                    if n == m && i == j && use_uf && self.h.uf_find(x) == self.h.uf_find(y) =>
+                {
+                    return Ok(true);
                 }
                 (Val::App(f, ..), Val::App(g, ..))
                     if f == g
@@ -1035,6 +1091,10 @@ impl Check<'_> {
         if cur_a == cur_b {
             return Ok(EqDrive::Deliver(true));
         }
+        let use_uf = self.transparency == crate::TransparencyMode::All;
+        if use_uf && self.h.uf_find(cur_a) == self.h.uf_find(cur_b) {
+            return Ok(EqDrive::Deliver(true));
+        }
         if let Some(cached) = self.h.equal.get(cur_a, cur_b) {
             return Ok(EqDrive::Deliver(cached));
         }
@@ -1087,15 +1147,25 @@ impl Check<'_> {
                 (false, false, [(0u32, 0u32); 32], 0usize, SpecStage::Start)
             };
 
+        let use_uf = self.transparency == crate::TransparencyMode::All;
         loop {
             if matches!(stage, SpecStage::Start) {
                 if a == b
+                    || (use_uf && self.h.uf_find(a) == self.h.uf_find(b))
                     || path_buf[..path_len]
                         .iter()
                         .rev()
                         .any(|&(l, r)| l == b || r == a)
                 {
                     return Ok(EqDrive::Deliver(true));
+                }
+                if use_uf {
+                    let wa = self.h.memo[a as usize].wh;
+                    let wb = self.h.memo[b as usize].wh;
+                    if wa != 0 && wb != 0 && (wa == wb || self.h.uf_find(wa) == self.h.uf_find(wb))
+                    {
+                        return Ok(EqDrive::Deliver(true));
+                    }
                 }
                 match (self.node(a), self.node(b)) {
                     (Val::Sort(l), Val::Sort(r)) => {
@@ -1113,6 +1183,18 @@ impl Check<'_> {
                         return Ok(EqDrive::Deliver(
                             self.p.strings[i as usize] == self.p.strings[j as usize],
                         ));
+                    }
+                    (Val::App(f, ..), Val::App(g, ..))
+                        if use_uf
+                            && (f == g || self.h.uf_find(f) == self.h.uf_find(g))
+                            && self.args_uf_congruent(a, b) =>
+                    {
+                        return Ok(EqDrive::Deliver(true));
+                    }
+                    (Val::Proj(n, i, x), Val::Proj(m, j, y))
+                        if n == m && i == j && use_uf && self.h.uf_find(x) == self.h.uf_find(y) =>
+                    {
+                        return Ok(EqDrive::Deliver(true));
                     }
                     (Val::App(f, ..), Val::App(g, ..))
                         if f == g
@@ -1551,7 +1633,11 @@ impl Check<'_> {
         while let Some(frame) = stack.pop() {
             match frame {
                 EqFrame::Memo { a, b } => {
-                    self.h.equal.put(a, b, result);
+                    if self.transparency == crate::TransparencyMode::All && result {
+                        self.h.uf_union(a, b);
+                    } else {
+                        self.h.equal.put(a, b, result);
+                    }
                 }
                 EqFrame::SpecResume(spec) => {
                     if spec.owns_budget {

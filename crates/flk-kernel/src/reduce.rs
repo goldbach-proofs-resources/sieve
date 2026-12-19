@@ -639,6 +639,14 @@ impl Check<'_> {
         }
     }
 
+    #[inline(always)]
+    fn record_whnf(&mut self, t: V, v: V) {
+        self.h.memo[t as usize].wh = v;
+        if v != t && self.transparency == crate::TransparencyMode::All {
+            self.h.uf_union(t, v);
+        }
+    }
+
     #[inline]
     fn whnf_inner(&mut self, t: V) -> R<V> {
         let mut v = self.core_inner(t)?;
@@ -674,7 +682,7 @@ impl Check<'_> {
                 anchor = v;
             }
         }
-        self.h.memo[t as usize].wh = v;
+        self.record_whnf(t, v);
         Ok(v)
     }
 
@@ -1080,7 +1088,7 @@ impl Check<'_> {
                             anchor = v;
                         } else {
                             if v == anchor {
-                                self.h.memo[orig as usize].wh = v;
+                                self.record_whnf(orig, v);
                                 result = v;
                                 continue;
                             }
@@ -1091,18 +1099,18 @@ impl Check<'_> {
                         }
                         let prev = self.h.memo[v as usize].wh;
                         if prev != 0 {
-                            self.h.memo[orig as usize].wh = prev;
+                            self.record_whnf(orig, prev);
                             result = prev;
                             continue;
                         }
                         match self.reduce_nat(v)? {
                             NatStep::Reduced(n) => {
-                                self.h.memo[orig as usize].wh = n;
+                                self.record_whnf(orig, n);
                                 result = n;
                                 continue;
                             }
                             NatStep::DeferDelta => {
-                                self.h.memo[orig as usize].wh = v;
+                                self.record_whnf(orig, v);
                                 result = v;
                                 continue;
                             }
@@ -1110,7 +1118,7 @@ impl Check<'_> {
                         }
                         let next = self.delta(v)?;
                         if next == v {
-                            self.h.memo[orig as usize].wh = v;
+                            self.record_whnf(orig, v);
                             result = v;
                             continue;
                         }
