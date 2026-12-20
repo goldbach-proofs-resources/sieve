@@ -5,8 +5,9 @@
 
 use super::nat::NatStep;
 use super::source::{
-    DeclEntry, DeclKind, List, Name, RecEntry, RecRuleEntry, BVAR_MASK, E, NAME_FLAG_DEF,
-    NAME_FLAG_IND, NAME_FLAG_QUOT_ELIM, NAME_FLAG_REC, NAME_FLAG_THM, TAG_BVAR, TAG_LAM, TAG_PROJ,
+    DeclEntry, DeclKind, DefFast, List, Name, RecEntry, RecRuleEntry, BVAR_MASK, E, NAME_FLAG_DEF,
+    NAME_FLAG_IND, NAME_FLAG_QUOT_ELIM, NAME_FLAG_REC, NAME_FLAG_THM, OPEN_LEVELS, TAG_APP,
+    TAG_BVAR, TAG_LAM, TAG_PROJ,
 };
 use super::{
     Check, Env, SmallArgs, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V,
@@ -19,6 +20,79 @@ enum CoreStep {
 }
 
 impl Check<'_> {
+    /// Single-pass zero-`Binding` evaluator for build-time-classified binder-free `Def` RHS bodies.
+    ///
+    /// - `TAG_BVAR(k)` reads `self.h.args[start + arity - 1 - k]` directly (zero `Binding`).
+    /// - Closed subterms (`uses[e] & BVAR_MASK == 0`, including `Const`/`Sort`/`Nat`/`Str`/closed
+    ///   `App`/`Lam`) delegate to `self.eval(e, root)` so `ValueCache` hits in O(1).
+    /// - Open `TAG_PROJ` and `TAG_APP` nodes construct `Val` directly without polluting `Heap::env`
+    ///   or `ValueCache`.
+    fn eval_binder_free(&mut self, e: E, root: Env, start: usize, arity: usize) -> R<V> {
+        let node = self.p.expr(e);
+        match node.tag() {
+            TAG_BVAR => Ok(self.h.args[start + arity - 1 - node.b() as usize]),
+            TAG_PROJ => {
+                let (n, idx) = self.p.projs[node.a() as usize];
+                let inner = self.eval_binder_free(node.b(), root, start, arity)?;
+                Ok(self.v(Val::Proj(n, idx, inner)))
+            }
+            TAG_APP => {
+                let u = self.p.uses[e as usize];
+                if (u & BVAR_MASK) == 0 {
+                    return self.eval(e, if (u & OPEN_LEVELS) != 0 { root } else { 0 });
+                }
+                let last = self.eval_binder_free(node.b(), root, start, arity)?;
+                let mut f_e = node.a();
+                let mut cur = self.p.expr(f_e);
+                if cur.tag() != TAG_APP || (self.p.uses[f_e as usize] & BVAR_MASK) == 0 {
+                    let head = self.eval_binder_free(f_e, root, start, arity)?;
+                    return Ok(self.app(head, last));
+                }
+                let b = self.eval_binder_free(cur.b(), root, start, arity)?;
+                f_e = cur.a();
+                cur = self.p.expr(f_e);
+                if cur.tag() != TAG_APP || (self.p.uses[f_e as usize] & BVAR_MASK) == 0 {
+                    let head = self.eval_binder_free(f_e, root, start, arity)?;
+                    return Ok(self.app2(head, b, last));
+                }
+                let c = self.eval_binder_free(cur.b(), root, start, arity)?;
+                f_e = cur.a();
+                cur = self.p.expr(f_e);
+                if cur.tag() != TAG_APP || (self.p.uses[f_e as usize] & BVAR_MASK) == 0 {
+                    let head = self.eval_binder_free(f_e, root, start, arity)?;
+                    return Ok(self.fixed(head, &[c, b, last]));
+                }
+                let d = self.eval_binder_free(cur.b(), root, start, arity)?;
+                f_e = cur.a();
+                cur = self.p.expr(f_e);
+                if cur.tag() != TAG_APP || (self.p.uses[f_e as usize] & BVAR_MASK) == 0 {
+                    let head = self.eval_binder_free(f_e, root, start, arity)?;
+                    return Ok(self.fixed(head, &[d, c, b, last]));
+                }
+                let mut rev_args = SmallArgs::new();
+                rev_args.push(last);
+                rev_args.push(b);
+                rev_args.push(c);
+                rev_args.push(d);
+                loop {
+                    rev_args.push(self.eval_binder_free(cur.b(), root, start, arity)?);
+                    f_e = cur.a();
+                    cur = self.p.expr(f_e);
+                    if cur.tag() != TAG_APP || (self.p.uses[f_e as usize] & BVAR_MASK) == 0 {
+                        break;
+                    }
+                }
+                let head = self.eval_binder_free(f_e, root, start, arity)?;
+                rev_args.reverse();
+                Ok(self.apps(head, &rev_args))
+            }
+            _ => {
+                let u = self.p.uses[e as usize];
+                self.eval(e, if (u & OPEN_LEVELS) != 0 { root } else { 0 })
+            }
+        }
+    }
+
     /// Walk-first application of a checked source expression body directly to
     /// `self.h.args[start..start+len]`.
     ///
@@ -639,14 +713,69 @@ impl Check<'_> {
         };
         let d = self.decl(n)?;
         match d.kind {
-            DeclKind::Def { rhs, .. } | DeclKind::Thm(rhs) => {
+            DeclKind::Def { rhs, fast, .. } => {
                 // Only Def/Thm-headed values have `core(t) == t` identically, so only
                 // these variants may write the `ABS`-tagged `delta` slot in `Memo::step`.
                 if !self.can_unfold_kind(d.kind) {
                     self.h.memo[t as usize].set_delta(t);
                     return Ok(t);
                 }
-                let root = self.root(d.params, us);
+                let (args_start, args_len) = self.arg_span(t);
+                let fk = fast.kind();
+                let r = if fk != DefFast::KIND_NONE && args_len >= fast.arity() {
+                    let arity = fast.arity();
+                    match fk {
+                        DefFast::KIND_PROJ1 => {
+                            let (pn, pf) = self.p.projs[fast.payload() as usize];
+                            let arg = self.h.args[args_start + fast.arg_idx()];
+                            let pv = self.v(Val::Proj(pn, pf, arg));
+                            self.apps_from_span(pv, args_start + arity, args_len - arity)
+                        }
+                        DefFast::KIND_RET_ARG => {
+                            let arg = self.h.args[args_start + fast.arg_idx()];
+                            self.apps_from_span(arg, args_start + arity, args_len - arity)
+                        }
+                        _ if self.depth < NATIVE_DEPTH_LIMIT => {
+                            self.tick_step()?;
+                            let root = if fast.open_levels() {
+                                self.root(d.params, us)
+                            } else {
+                                0
+                            };
+                            let body =
+                                self.eval_binder_free(fast.payload(), root, args_start, arity)?;
+                            self.apps_from_span(body, args_start + arity, args_len - arity)
+                        }
+                        _ => {
+                            let root = if (self.p.uses[rhs as usize] & OPEN_LEVELS) != 0 {
+                                self.root(d.params, us)
+                            } else {
+                                0
+                            };
+                            self.apply_source_span(rhs, root, args_start, args_len)?
+                        }
+                    }
+                } else {
+                    let root = if (self.p.uses[rhs as usize] & OPEN_LEVELS) != 0 {
+                        self.root(d.params, us)
+                    } else {
+                        0
+                    };
+                    self.apply_source_span(rhs, root, args_start, args_len)?
+                };
+                self.h.memo[t as usize].set_delta(r);
+                Ok(r)
+            }
+            DeclKind::Thm(rhs) => {
+                if !self.can_unfold_kind(d.kind) {
+                    self.h.memo[t as usize].set_delta(t);
+                    return Ok(t);
+                }
+                let root = if (self.p.uses[rhs as usize] & OPEN_LEVELS) != 0 {
+                    self.root(d.params, us)
+                } else {
+                    0
+                };
                 let (args_start, args_len) = self.arg_span(t);
                 let r = self.apply_source_span(rhs, root, args_start, args_len)?;
                 self.h.memo[t as usize].set_delta(r);
@@ -1705,5 +1834,180 @@ mod tests {
             v_prop,
             "delta() on Rec must never clobber Memo::step and prevent iota reduction"
         );
+    }
+
+    #[test]
+    fn def_fast_templates_match_apply_source_span_with_zero_bindings() {
+        use crate::types::{
+            BinderInfo, Decl, DefinitionSafety, LevelId, NameId, ReducibilityHints,
+        };
+
+        let mut a = GlobalArena::new();
+        let prop = a.intern_sort(LevelId::ZERO);
+        let l1 = a.intern_level(crate::types::LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_sort(l1);
+        let u_name = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = a.intern_level(crate::types::LevelNode::Param(u_name));
+        let sort_u = a.intern_sort(lu);
+
+        let n_x = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let n_y = a.intern_name_str(NameId::ANONYMOUS, "y");
+        let n_f = a.intern_name_str(NameId::ANONYMOUS, "f");
+        let n_s = a.intern_name_str(NameId::ANONYMOUS, "S");
+        let n_k = a.intern_name_str(NameId::ANONYMOUS, "k");
+
+        // Axiom `k.{u} : Sort u -> Sort u -> Sort u`
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+        let b2 = a.intern_bvar(2);
+        let k_ty_1 = a.intern_forall(n_y, sort_u, sort_u, BinderInfo::Default);
+        let k_ty = a.intern_forall(n_x, sort_u, k_ty_1, BinderInfo::Default);
+        a.push_decl(Decl::Axiom {
+            name: n_k,
+            level_params: Box::new([u_name]),
+            ty: k_ty,
+            is_unsafe: false,
+        });
+
+        // 1. RetArg: `d_ret (x y : Prop) := x`
+        let n_ret = a.intern_name_str(NameId::ANONYMOUS, "d_ret");
+        let ret_body = a.intern_lam(n_y, prop, b1, BinderInfo::Default);
+        let ret_rhs = a.intern_lam(n_x, prop, ret_body, BinderInfo::Default);
+        a.push_decl(Decl::Definition {
+            name: n_ret,
+            level_params: Box::new([]),
+            ty: type0,
+            val: ret_rhs,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_ret]),
+        });
+
+        // 2. Proj1: `d_proj (x y : Prop) := S.0 y`
+        let n_proj = a.intern_name_str(NameId::ANONYMOUS, "d_proj");
+        let p_b0 = a.intern_proj(n_s, 0, b0);
+        let proj_body = a.intern_lam(n_y, prop, p_b0, BinderInfo::Default);
+        let proj_rhs = a.intern_lam(n_x, prop, proj_body, BinderInfo::Default);
+        a.push_decl(Decl::Definition {
+            name: n_proj,
+            level_params: Box::new([]),
+            ty: type0,
+            val: proj_rhs,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_proj]),
+        });
+
+        // 3. BinderFree with universe parameter, nested App, and nested Proj:
+        //    `d_bf.{u} (f x y : Sort u) := f (k.{u} (S.1 y) x) x`
+        let n_bf = a.intern_name_str(NameId::ANONYMOUS, "d_bf");
+        let e_ku = a.intern_const(n_k, &[lu]);
+        let p_y = a.intern_proj(n_s, 1, b0);
+        let k_app1 = a.intern_app(e_ku, p_y);
+        let k_app2 = a.intern_app(k_app1, b1);
+        let f_app1 = a.intern_app(b2, k_app2);
+        let f_app2 = a.intern_app(f_app1, b1);
+        let bf_l2 = a.intern_lam(n_y, sort_u, f_app2, BinderInfo::Default);
+        let bf_l1 = a.intern_lam(n_x, sort_u, bf_l2, BinderInfo::Default);
+        let bf_rhs = a.intern_lam(n_f, sort_u, bf_l1, BinderInfo::Default);
+        a.push_decl(Decl::Definition {
+            name: n_bf,
+            level_params: Box::new([u_name]),
+            ty: type0,
+            val: bf_rhs,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_bf]),
+        });
+
+        let e_bf_l1 = a.intern_const(n_bf, &[l1]);
+        a.finalize_readonly();
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        c.limit = view.decls.len() as u32;
+
+        // Verify build-time classification tags.
+        let DeclKind::Def { fast: f_ret, .. } = view.get(n_ret.0).unwrap().kind else {
+            panic!("expected Def");
+        };
+        assert_eq!(f_ret.kind(), DefFast::KIND_RET_ARG);
+        assert_eq!(f_ret.arity(), 2);
+        assert_eq!(f_ret.arg_idx(), 0);
+
+        let DeclKind::Def { fast: f_proj, .. } = view.get(n_proj.0).unwrap().kind else {
+            panic!("expected Def");
+        };
+        assert_eq!(f_proj.kind(), DefFast::KIND_PROJ1);
+        assert_eq!(f_proj.arity(), 2);
+        assert_eq!(f_proj.arg_idx(), 1);
+
+        let DeclKind::Def {
+            rhs: bf_rhs_e,
+            fast: f_bf,
+            ..
+        } = view.get(n_bf.0).unwrap().kind
+        else {
+            panic!("expected Def");
+        };
+        assert_eq!(f_bf.kind(), DefFast::KIND_BINDER_FREE);
+        assert_eq!(f_bf.arity(), 3);
+        assert!(f_bf.open_levels());
+
+        // Construct local arguments and compare `delta()` vs generic `apply_source_span()`.
+        let v_prop = c.v(Val::Sort(0));
+        let v_l1 = c.h.levels.succ(0);
+        let v_type0 = c.v(Val::Sort(v_l1));
+        let vx = c.local(v_prop);
+        let vy = c.local(v_prop);
+        let vf = c.local(v_type0);
+        let vz = c.local(v_prop);
+
+        // Saturated + over-saturated RetArg allocates zero `Binding`s.
+        let env_before = c.h.env.len();
+        let v_ret = c.v(Val::Const(n_ret.0, 0));
+        let app_ret = c.apps(v_ret, &[vx, vy, vz]);
+        assert_eq!(c.delta(app_ret).unwrap(), c.app(vx, vz));
+        assert_eq!(c.h.env.len(), env_before);
+
+        // Saturated + over-saturated Proj1 allocates zero `Binding`s.
+        let v_proj = c.v(Val::Const(n_proj.0, 0));
+        let app_proj = c.apps(v_proj, &[vx, vy, vz]);
+        let expected_proj = c.v(Val::Proj(n_s.0, 0, vy));
+        assert_eq!(c.delta(app_proj).unwrap(), c.app(expected_proj, vz));
+        assert_eq!(c.h.env.len(), env_before);
+
+        // Saturated + over-saturated BinderFree with universe level `l1` allocates only the
+        // universe-root `Binding` (zero per-argument `Binding`s) and matches `apply_source_span`.
+        let v_bf = c.eval(e_bf_l1.0, 0).unwrap();
+        let Val::Const(_, us) = c.node(v_bf) else {
+            panic!("expected Const");
+        };
+        let app_bf = c.apps(v_bf, &[vf, vx, vy, vz]);
+        let env_before_bf = c.h.env.len();
+        let fast_res = c.delta(app_bf).unwrap();
+        let env_after_bf = c.h.env.len();
+        if NATIVE_DEPTH_LIMIT > 0 {
+            assert!(
+                env_after_bf <= env_before_bf + 1,
+                "BinderFree delta must allocate at most the universe root Binding (grew by {})",
+                env_after_bf - env_before_bf
+            );
+        }
+
+        let d_bf = view.get(n_bf.0).unwrap();
+        let root = c.root(d_bf.params, us);
+        let (span_start, span_len) = c.arg_span(app_bf);
+        let ref_res = c
+            .apply_source_span(bf_rhs_e, root, span_start, span_len)
+            .unwrap();
+        assert_eq!(fast_res, ref_res);
+
+        // Undersaturated BinderFree falls back cleanly to `apply_source_span` producing a `Val::Lam`.
+        let under_bf = c.apps(v_bf, &[vf, vx]);
+        let under_res = c.delta(under_bf).unwrap();
+        assert!(matches!(c.node(under_res), Val::Lam(..)));
     }
 }
