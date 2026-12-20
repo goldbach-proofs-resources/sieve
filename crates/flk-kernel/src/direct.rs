@@ -1861,6 +1861,27 @@ impl DirectProgramBuilder {
     }
 
     #[inline(always)]
+    pub fn push_const_2_fast(&mut self, name: u32, l0: u32, l1: u32) -> Option<u32> {
+        let id = self.owned.exprs.len();
+        if id >= MAX_28BIT
+            || (name as usize) >= self.names.len()
+            || (l0 as usize) >= self.level_has_param.len()
+            || (l1 as usize) >= self.level_has_param.len()
+        {
+            return None;
+        }
+        let has_param = self.level_has_param[l0 as usize] || self.level_has_param[l1 as usize];
+        let list_id = self.owned.lists.intern(&[l0, l1]);
+        let uses = if has_param { OPEN_LEVELS } else { 0 };
+        self.owned
+            .exprs
+            .push(SrcExpr::new(TAG_CONST, name, list_id).raw());
+        self.uses.push(uses);
+        self.max_loose.push(0);
+        Some(id as u32)
+    }
+
+    #[inline(always)]
     pub fn push_app_fast(&mut self, fn_id: u32, arg_id: u32) -> Option<u32> {
         let id = self.owned.exprs.len();
         if self.has_mdata || id >= MAX_28BIT || (fn_id as usize) >= id || (arg_id as usize) >= id {
