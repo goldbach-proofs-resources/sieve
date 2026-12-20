@@ -3553,7 +3553,7 @@ fn estimate_group_weight(
     let mut bonus = 1u64;
     let mut thm_rhs: Option<E> = None;
     match first.kind {
-        DeclKind::Def { rhs, height } => {
+        DeclKind::Def { rhs, height, .. } => {
             cur_max_e = cur_max_e.max(rhs);
             bonus = (height as u64).saturating_mul(32).saturating_add(4);
         }

@@ -264,10 +264,202 @@ impl Lists {
     }
 }
 
+/// Pre-classified single-step `delta()` fast-path template for `DeclKind::Def`, computed
+/// once at `OwnedProgram` / `DirectProgramBuilder` build time so `delta()` skips `root()`,
+/// `TAG_LAM` peeling, `Binding` / `Heap::eids` allocation, and `ValueCache` pollution.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct DefFast {
+    /// - Bits `30..32`: kind (`0 = None`, `1 = Proj1`, `2 = RetArg`, `3 = BinderFree`)
+    /// - Bit `29`: `open_levels` (`uses[body_e] & OPEN_LEVELS != 0` for fast kinds)
+    /// - Bits `16..29`: `arity` (`0..=8191`, number of leading `TAG_LAM`s)
+    /// - Bits `0..16`: `arg_idx` (argument index `0..arity` for `Proj1`/`RetArg`)
+    meta: u32,
+    /// `proj_idx` into `projs` for `Proj1`, or `body_e: E` for `BinderFree`.
+    payload: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<DefFast>() == 8);
+
+impl DefFast {
+    pub(crate) const NONE: Self = Self {
+        meta: 0,
+        payload: 0,
+    };
+    pub(crate) const KIND_NONE: u32 = 0;
+    pub(crate) const KIND_PROJ1: u32 = 1;
+    pub(crate) const KIND_RET_ARG: u32 = 2;
+    pub(crate) const KIND_BINDER_FREE: u32 = 3;
+    const OPEN_BIT: u32 = 1 << 29;
+
+    #[inline(always)]
+    pub(crate) const fn kind(self) -> u32 {
+        self.meta >> 30
+    }
+
+    #[inline(always)]
+    pub(crate) const fn open_levels(self) -> bool {
+        (self.meta & Self::OPEN_BIT) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) const fn arity(self) -> usize {
+        ((self.meta >> 16) & 0x1fff) as usize
+    }
+
+    #[inline(always)]
+    pub(crate) const fn arg_idx(self) -> usize {
+        (self.meta & 0xffff) as usize
+    }
+
+    #[inline(always)]
+    pub(crate) const fn payload(self) -> u32 {
+        self.payload
+    }
+
+    #[inline]
+    const fn proj1(arity: u16, arg_idx: u16, proj_idx: u32) -> Self {
+        Self {
+            meta: (Self::KIND_PROJ1 << 30) | ((arity as u32) << 16) | (arg_idx as u32),
+            payload: proj_idx,
+        }
+    }
+
+    #[inline]
+    const fn ret_arg(arity: u16, arg_idx: u16) -> Self {
+        Self {
+            meta: (Self::KIND_RET_ARG << 30) | ((arity as u32) << 16) | (arg_idx as u32),
+            payload: 0,
+        }
+    }
+
+    #[inline]
+    const fn binder_free(arity: u16, body: E, open_levels: bool) -> Self {
+        let open = if open_levels { Self::OPEN_BIT } else { 0 };
+        Self {
+            meta: (Self::KIND_BINDER_FREE << 30) | open | ((arity as u32) << 16),
+            payload: body,
+        }
+    }
+}
+
+fn is_def_body_binder_free(
+    exprs: &[u64],
+    uses: &[u16],
+    e: E,
+    arity: usize,
+    depth: u8,
+    fuel: &mut u8,
+) -> bool {
+    if *fuel == 0 {
+        return false;
+    }
+    *fuel -= 1;
+    let Some(&u) = uses.get(e as usize) else {
+        return false;
+    };
+    if (u & BVAR_MASK) == 0 {
+        return true;
+    }
+    let Some(&raw) = exprs.get(e as usize) else {
+        return false;
+    };
+    let node = SrcExpr::from_raw(raw);
+    match node.tag() {
+        TAG_BVAR => (node.b() as usize) < arity,
+        TAG_PROJ => {
+            depth > 0 && is_def_body_binder_free(exprs, uses, node.b(), arity, depth - 1, fuel)
+        }
+        TAG_APP => {
+            if depth == 0 {
+                return false;
+            }
+            let mut cur = node;
+            loop {
+                if !is_def_body_binder_free(exprs, uses, cur.b(), arity, depth - 1, fuel) {
+                    return false;
+                }
+                let next_e = cur.a();
+                let Some(&nu) = uses.get(next_e as usize) else {
+                    return false;
+                };
+                if (nu & BVAR_MASK) == 0 {
+                    return true;
+                }
+                let Some(&nraw) = exprs.get(next_e as usize) else {
+                    return false;
+                };
+                let next = SrcExpr::from_raw(nraw);
+                if next.tag() == TAG_APP {
+                    if *fuel == 0 {
+                        return false;
+                    }
+                    *fuel -= 1;
+                    cur = next;
+                    continue;
+                }
+                return is_def_body_binder_free(exprs, uses, next_e, arity, depth - 1, fuel);
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Classify a `Def` RHS once at build time into a zero-overhead `DefFast` template.
+pub(crate) fn classify_def_fast(exprs: &[u64], uses: &[u16], rhs: E) -> DefFast {
+    const MAX_ARITY: usize = 8191;
+    let mut body_e = rhs;
+    let mut arity = 0usize;
+    while arity < MAX_ARITY {
+        let Some(&raw) = exprs.get(body_e as usize) else {
+            return DefFast::NONE;
+        };
+        let node = SrcExpr::from_raw(raw);
+        if node.tag() != TAG_LAM {
+            break;
+        }
+        body_e = node.b();
+        arity += 1;
+    }
+    if arity == 0 {
+        return DefFast::NONE;
+    }
+    let Some(&raw) = exprs.get(body_e as usize) else {
+        return DefFast::NONE;
+    };
+    let node = SrcExpr::from_raw(raw);
+    if node.tag() == TAG_BVAR {
+        let idx = node.b() as usize;
+        if idx < arity {
+            return DefFast::ret_arg(arity as u16, (arity - 1 - idx) as u16);
+        }
+        return DefFast::NONE;
+    }
+    if node.tag() == TAG_PROJ {
+        if let Some(&iraw) = exprs.get(node.b() as usize) {
+            let inner = SrcExpr::from_raw(iraw);
+            if inner.tag() == TAG_BVAR {
+                let idx = inner.b() as usize;
+                if idx < arity {
+                    return DefFast::proj1(arity as u16, (arity - 1 - idx) as u16, node.a());
+                }
+            }
+        }
+    }
+    let Some(&bu) = uses.get(body_e as usize) else {
+        return DefFast::NONE;
+    };
+    let open_levels = (bu & OPEN_LEVELS) != 0;
+    let mut fuel = 32u8;
+    if is_def_body_binder_free(exprs, uses, body_e, arity, 10, &mut fuel) {
+        return DefFast::binder_free(arity as u16, body_e, open_levels);
+    }
+    DefFast::NONE
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum DeclKind {
     Axiom,
-    Def { rhs: E, height: u32 },
+    Def { rhs: E, height: u32, fast: DefFast },
     Thm(E),
     Opaque(E),
     Quot(QuotKind),
@@ -2471,9 +2663,11 @@ impl OwnedProgram {
                             ReducibilityHints::Abbrev => u32::MAX,
                             ReducibilityHints::Regular(h) => h,
                         };
+                        let fast = classify_def_fast(&self.exprs, &arena.expr_uses, val_src);
                         DeclKind::Def {
                             rhs: val_src,
                             height,
+                            fast,
                         }
                     };
                     let group_id = self.groups.len() as u32;
@@ -3254,7 +3448,12 @@ impl OwnedProgram {
                             ReducibilityHints::Abbrev => u32::MAX,
                             ReducibilityHints::Regular(h) => h,
                         };
-                        DeclKind::Def { rhs: val_e, height }
+                        let fast = classify_def_fast(&owned.exprs, &uses, val_e);
+                        DeclKind::Def {
+                            rhs: val_e,
+                            height,
+                            fast,
+                        }
                     };
                     DeclEntry {
                         name: name.0,

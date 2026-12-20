@@ -16,11 +16,11 @@ use super::decl::{CheckConfig, CheckStats};
 use super::index::{fold, mix, Index};
 use super::nat::Primitives;
 use super::source::{
-    classify_ind_sort, detect_rec_rule_shape, ColdNames, CtorEntry, DeclEntry, DeclKind, Group,
-    IndEntry, List, Lists, Name, OwnedProgram, ProgramView, RecEntry, RecRuleEntry, SrcExpr,
-    BVAR_MASK, E, HIGH_USE, MAX_28BIT, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64, OPEN_LEVELS,
-    PARTIAL_BIT, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT,
-    TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
+    classify_def_fast, classify_ind_sort, detect_rec_rule_shape, ColdNames, CtorEntry, DeclEntry,
+    DeclKind, Group, IndEntry, List, Lists, Name, OwnedProgram, ProgramView, RecEntry,
+    RecRuleEntry, SrcExpr, BVAR_MASK, E, HIGH_USE, MAX_28BIT, NAT_COLD_BIG, NAT_INLINE_U32,
+    NAT_TABLE_U64, OPEN_LEVELS, PARTIAL_BIT, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_CONST,
+    TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
 };
 use super::{resolve_threads, run_program_phases, CheckPolicy, Timer, V2Error, R};
 use crate::arena::intern::{expr_uses, GlobalArena, WellKnownNames};
@@ -1200,7 +1200,7 @@ impl DirectProgram {
                         ty,
                         is_unsafe: false,
                     },
-                    DeclKind::Def { rhs, height } => {
+                    DeclKind::Def { rhs, height, .. } => {
                         let val = copy_expr(
                             rhs,
                             &mut expr_map,
@@ -2600,9 +2600,11 @@ impl DirectProgramBuilder {
                 ReducibilityHints::Abbrev => u32::MAX,
                 ReducibilityHints::Regular(h) => h,
             };
+            let fast = classify_def_fast(&self.owned.exprs, &self.uses, val_src);
             DeclKind::Def {
                 rhs: val_src,
                 height,
+                fast,
             }
         };
         let group_id = self.owned.groups.len() as u32;
