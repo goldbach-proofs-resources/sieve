@@ -1107,6 +1107,56 @@ fn v2_guard_level_app_and_quot_arity() {
             matches!(out, KernelOutcome::Rejected(ref e) if e.code == "TYPE_MISMATCH"),
             "ill-typed app argument must reject, got {out:?}"
         );
+
+        // 2b. Non-Const head (Local `f : P -> P`) application mismatch exercises the generic
+        //     `self.pi(ty)` loop in `infer_app::<true>` alongside the `Val::Const` fast path.
+        let mut a2 = GlobalArena::new();
+        let prop2 = a2.intern_sort(LevelId::ZERO);
+        let nx2 = a2.intern_name_str(NameId::ANONYMOUS, "x");
+        let nf2 = a2.intern_name_str(NameId::ANONYMOUS, "f");
+        let np2 = a2.intern_name_str(NameId::ANONYMOUS, "P");
+        let nq2 = a2.intern_name_str(NameId::ANONYMOUS, "Q");
+        let nhq2 = a2.intern_name_str(NameId::ANONYMOUS, "hq");
+        let nbad2 = a2.intern_name_str(NameId::ANONYMOUS, "bad_local_arg");
+        let ep2 = a2.intern_const(np2, &[]);
+        let eq2 = a2.intern_const(nq2, &[]);
+        let ehq2 = a2.intern_const(nhq2, &[]);
+        let f_ty2 = a2.intern_forall(nx2, ep2, ep2, BinderInfo::Default);
+        let b0 = a2.intern_bvar(0);
+        let local_call = a2.intern_app(b0, ehq2);
+        let lam_val = a2.intern_lam(nf2, f_ty2, local_call, BinderInfo::Default);
+        let thm_ty = a2.intern_forall(nf2, f_ty2, ep2, BinderInfo::Default);
+        a2.push_decl(Decl::Axiom {
+            name: np2,
+            level_params: Box::new([]),
+            ty: prop2,
+            is_unsafe: false,
+        });
+        a2.push_decl(Decl::Axiom {
+            name: nq2,
+            level_params: Box::new([]),
+            ty: prop2,
+            is_unsafe: false,
+        });
+        a2.push_decl(Decl::Axiom {
+            name: nhq2,
+            level_params: Box::new([]),
+            ty: eq2,
+            is_unsafe: false,
+        });
+        a2.push_decl(Decl::Theorem {
+            name: nbad2,
+            level_params: Box::new([]),
+            ty: thm_ty,
+            val: lam_val,
+            all: Box::new([nbad2]),
+        });
+        a2.finalize_readonly();
+        let (out2, _) = check_arena_v2(&a2, CheckConfig::default());
+        assert!(
+            matches!(out2, KernelOutcome::Rejected(ref e) if e.code == "TYPE_MISMATCH"),
+            "ill-typed non-Const app argument must reject, got {out2:?}"
+        );
     }
 
     // 3. `Quot.{u, v}` with 2 universe parameters (expected 1) must reject with BAD_QUOT_PARAMS.
