@@ -397,11 +397,16 @@ impl Binding {
 /// - `(step & ABS) == 0` (`step != 0`): `core(v) == step`, `delta(v)` uncached.
 /// - `(step & ABS) != 0`: `v` is `Def`/`Thm`-headed (so `core(v) == v` identically),
 ///   and `delta(v) == step & !ABS`.
+///
+/// `wh` caches weak-head normal form and encodes K/compute/non-`All` impurity in bit 31 (`ABS`):
+/// - `wh == 0`: uncached.
+/// - `(wh & ABS) == 0` (`wh != 0`): pure WHNF `wh` (already unioned into `uf_parent` if `wh != v`).
+/// - `(wh & ABS) != 0`: impure WHNF `wh & !ABS` (must propagate `whnf_used_k`/`eq_impure` on hit).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Memo {
     pub(crate) ty: V,
     pub(crate) step: V,
-    pub(crate) wh: V,
+    wh: V,
     pub(crate) top: u32,
 }
 
@@ -437,6 +442,29 @@ impl Memo {
     pub(crate) fn set_delta(&mut self, v: V) {
         debug_assert!(v != 0 && (v & ABS) == 0);
         self.step = v | ABS;
+    }
+
+    #[inline(always)]
+    pub(crate) fn wh_raw(self) -> V {
+        self.wh
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_wh_pure(&mut self, v: V) {
+        debug_assert!(v != 0 && (v & ABS) == 0);
+        self.wh = v;
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_wh_impure(&mut self, v: V) {
+        debug_assert!(v != 0 && (v & ABS) == 0);
+        self.wh = v | ABS;
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_wh_maybe_impure(&mut self, owner: V, v: V) {
+        debug_assert!(v != 0 && (v & ABS) == 0);
+        self.wh = if v != owner { v | ABS } else { v };
     }
 }
 
@@ -533,6 +561,10 @@ pub(crate) struct Heap {
     /// Cold lazy binder source map (`Val` -> enclosing `Lam`/`Pi` `ExprId`, `u32::MAX` if absent),
     /// kept out of hot `Memo` cache lines and only grown on `Lam`/`Pi` evaluation.
     pub(crate) memo_src: Vec<E>,
+    /// Rare values whose cached `Memo::step` (`core`) reduction used K-reduction, non-Prop
+    /// `struct_eta`, or non-`All` transparency. Empty on 99.9%+ of declarations so `check_core_hit`
+    /// reduces to a single `is_empty()` branch instead of two `uf_find()` probes.
+    pub(crate) k_impure_core: Set<V>,
     pub(crate) clear_count: u64,
     pub(crate) val_limit: usize,
     pub(crate) env_limit: usize,
@@ -583,6 +615,7 @@ impl Heap {
             levels: Levels::new(),
             unique: 0,
             memo_src: Vec::new(),
+            k_impure_core: Set::default(),
             clear_count: 0,
             val_limit,
             env_limit,
@@ -664,6 +697,11 @@ impl Heap {
         self.memo_src.clear();
         if self.memo_src.capacity() > ids_cap {
             self.memo_src = Vec::new();
+        }
+        if self.k_impure_core.capacity() > 1_024 {
+            self.k_impure_core = Set::default();
+        } else {
+            self.k_impure_core.clear();
         }
         self.args.clear();
         let args_cap = ids_cap.saturating_mul(2);
@@ -9648,9 +9686,18 @@ mod eval_workspace_tests {
         let vk = c.eval(k_app.0, 0).unwrap();
         let vprop = c.eval(prop.0, 0).unwrap();
         assert_eq!(c.core(vk).unwrap(), vprop);
-        assert_eq!(c.h.memo[vk as usize].wh, 0);
+        assert_eq!(c.h.memo[vk as usize].wh_raw(), 0);
+        assert!(
+            c.h.k_impure_core.contains(&vk),
+            "K-reduced core() must record vk in k_impure_core"
+        );
         assert_ne!(c.h.uf_find(vk), c.h.uf_find(vprop));
         assert_eq!(c.whnf(vk).unwrap(), vprop);
+        assert_eq!(
+            c.h.memo[vk as usize].wh_raw(),
+            vprop | ABS,
+            "whnf() hitting K-reduced core must tag Memo::wh with ABS"
+        );
         assert_ne!(
             c.h.uf_find(vk),
             c.h.uf_find(vprop),
@@ -9667,8 +9714,10 @@ mod eval_workspace_tests {
         let vbox = c.eval(box_app.0, 0).unwrap();
         let vbox_res = c.core(vbox).unwrap();
         assert_ne!(vbox_res, vbox);
+        assert!(c.h.k_impure_core.contains(&vbox));
         assert_ne!(c.h.uf_find(vbox), c.h.uf_find(vbox_res));
         assert_eq!(c.whnf(vbox).unwrap(), vbox_res);
+        assert_eq!(c.h.memo[vbox as usize].wh_raw(), vbox_res | ABS);
         assert_ne!(c.h.uf_find(vbox), c.h.uf_find(vbox_res));
         assert!(c.eq(vbox, vbox_res).unwrap());
         assert_ne!(c.h.uf_find(vbox), c.h.uf_find(vbox_res));
