@@ -107,8 +107,8 @@ impl WordMask {
     }
 }
 
-const FREE_TABLE_LEN: usize = 1 << 15;
-const FREE_TABLE_MASK: u32 = (FREE_TABLE_LEN - 1) as u32;
+const FREE_TABLE_BITS: u32 = 16;
+const FREE_TABLE_LEN: usize = 1 << FREE_TABLE_BITS;
 const FREE_DEPTH_LIMIT: u16 = 192;
 #[cfg(not(feature = "force-iter"))]
 pub(crate) const FREE_NATIVE_DEPTH: u16 = if cfg!(debug_assertions) {
@@ -118,7 +118,12 @@ pub(crate) const FREE_NATIVE_DEPTH: u16 = if cfg!(debug_assertions) {
 } else {
     64
 };
-const FREE_BUDGET_LIMIT: u32 = 4096;
+const FREE_BUDGET_LIMIT: u32 = 1024;
+
+#[inline(always)]
+fn free_bucket(e: E) -> usize {
+    (e.wrapping_mul(0x9e37_79b1) >> (32 - FREE_TABLE_BITS)) as usize
+}
 
 /// Packed 24-byte direct-mapped free-bvar entry (`(u64, u64, u32)` avoids the 12-byte
 /// `align_of::<u128>() == 16` padding wasted by `(E, u128)`, shrinking the 32K table
@@ -358,7 +363,7 @@ impl Check<'_> {
         if (small & HIGH_USE) == 0 {
             return Ok(u128::from(small));
         }
-        let bucket = (e & FREE_TABLE_MASK) as usize;
+        let bucket = free_bucket(e);
         if let Some(cached) = free[bucket].get(e) {
             return Ok(cached);
         }
@@ -458,7 +463,7 @@ impl Check<'_> {
                 let done = stack.pop().expect("non-empty free_stack");
                 let m = done.acc;
                 if (m & MASK_RETAIN_ENV) == 0 {
-                    let bucket = (done.e & FREE_TABLE_MASK) as usize;
+                    let bucket = free_bucket(done.e);
                     free[bucket].set(done.e, m);
                 }
                 if let Some(parent) = stack.last_mut() {
@@ -476,122 +481,148 @@ impl Check<'_> {
         MASK_RETAIN_ENV
     }
 
-    /// Bounded native recursion (`<= FREE_NATIVE_DEPTH`: 24 debug / 48 wasm32 / 64 release) with
-    /// left-spine `TAG_APP` / `TAG_PROJ` tail-looping (zero stack frames per left-leaning spine),
-    /// seamlessly falling back to `free_mask_iter_inner` on deeper trees so 1 MiB stacks
-    /// remain overflow-proof even when entered near `NATIVE_DEPTH_LIMIT`.
+    /// Bounded native recursion (`<= FREE_NATIVE_DEPTH`: 24 debug / 48 wasm32 / 64 release) that
+    /// memoizes every `TAG_APP` / `TAG_PI` / `TAG_LAM` / `TAG_LET` node on the way out so shared
+    /// DAG spines never re-walk subtrees quadratically, seamlessly falling back to
+    /// `free_mask_iter_inner` on deeper trees so 1 MiB stacks remain overflow-proof.
     #[cfg(not(feature = "force-iter"))]
     fn free_mask_rec(
         p: &ProgramView<'_>,
         captures: &mut Captures,
-        mut e: E,
-        mut rem_native: u16,
+        e: E,
+        rem_native: u16,
         budget: &mut u32,
     ) -> u128 {
-        let mut spine_acc = 0u128;
-        let orig_e = e;
-        let mut used_spine_loop = false;
-        let m = loop {
-            let small = p.uses[e as usize] & BVAR_MASK;
-            if (small & HIGH_USE) == 0 {
-                break spine_acc | u128::from(small);
-            }
-            let bucket = (e & FREE_TABLE_MASK) as usize;
-            if let Some(cached) = captures.free[bucket].get(e) {
-                break spine_acc | cached;
-            }
-            if *budget == 0 {
-                return MASK_RETAIN_ENV;
-            }
-            if rem_native == 0 {
-                let tail = Self::free_mask_iter_inner(
-                    p,
-                    captures,
-                    e,
-                    FREE_DEPTH_LIMIT - FREE_NATIVE_DEPTH,
-                    budget,
-                );
-                break spine_acc | tail;
-            }
-            *budget -= 1;
-            let node = p.expr(e);
-            let (a, b) = (node.a(), node.b());
-            match node.tag() {
-                TAG_BVAR => {
-                    let v = if b < 126 { 1u128 << b } else { MASK_WIDE_BVAR };
-                    captures.free[bucket].set(e, v);
-                    break spine_acc | v;
-                }
-                TAG_APP => {
-                    // Tail-loop left-leaning `TAG_APP` spines without growing the native stack
-                    // whenever the right argument `b` is `!HIGH_USE` (or cached).
-                    let small_b = p.uses[b as usize] & BVAR_MASK;
-                    if (small_b & HIGH_USE) == 0 {
-                        spine_acc |= u128::from(small_b);
-                        e = a;
-                        used_spine_loop = true;
-                        rem_native -= 1;
-                        continue;
-                    }
-                    let next_rem = rem_native - 1;
-                    let mb = Self::free_mask_rec(p, captures, b, next_rem, budget);
-                    if (mb & MASK_RETAIN_ENV) != 0 {
-                        return MASK_RETAIN_ENV;
-                    }
-                    spine_acc |= mb;
-                    e = a;
-                    used_spine_loop = true;
-                    rem_native = next_rem;
-                    continue;
-                }
-                TAG_PROJ => {
-                    e = b;
-                    used_spine_loop = true;
-                    rem_native -= 1;
-                    continue;
-                }
-                TAG_PI | TAG_LAM => {
-                    let next_rem = rem_native - 1;
-                    let ma = Self::free_mask_rec(p, captures, a, next_rem, budget);
-                    if (ma & MASK_RETAIN_ENV) != 0 {
-                        return MASK_RETAIN_ENV;
-                    }
-                    let mb = Self::free_mask_rec(p, captures, b, next_rem, budget);
-                    let v = ma | shift_under_binder(mb);
-                    if (v & MASK_RETAIN_ENV) == 0 {
-                        captures.free[bucket].set(e, v);
-                    }
-                    break spine_acc | v;
-                }
-                TAG_LET => {
-                    let next_rem = rem_native - 1;
-                    let (t, x) = p.lets[a as usize];
-                    let mt = Self::free_mask_rec(p, captures, t, next_rem, budget);
-                    if (mt & MASK_RETAIN_ENV) != 0 {
-                        return MASK_RETAIN_ENV;
-                    }
-                    let mx = Self::free_mask_rec(p, captures, x, next_rem, budget);
-                    if (mx & MASK_RETAIN_ENV) != 0 {
-                        return MASK_RETAIN_ENV;
-                    }
-                    let mb = Self::free_mask_rec(p, captures, b, next_rem, budget);
-                    let v = mt | mx | shift_under_binder(mb);
-                    if (v & MASK_RETAIN_ENV) == 0 {
-                        captures.free[bucket].set(e, v);
-                    }
-                    break spine_acc | v;
-                }
-                _ => {
-                    captures.free[bucket].set(e, 0);
-                    break spine_acc;
-                }
-            }
-        };
-        if used_spine_loop && (m & MASK_RETAIN_ENV) == 0 {
-            let orig_bucket = (orig_e & FREE_TABLE_MASK) as usize;
-            captures.free[orig_bucket].set(orig_e, m);
+        let small = p.uses[e as usize] & BVAR_MASK;
+        if (small & HIGH_USE) == 0 {
+            return u128::from(small);
         }
-        m
+        let bucket = free_bucket(e);
+        if let Some(cached) = captures.free[bucket].get(e) {
+            return cached;
+        }
+        if *budget == 0 {
+            return MASK_RETAIN_ENV;
+        }
+        if rem_native == 0 {
+            return Self::free_mask_iter_inner(
+                p,
+                captures,
+                e,
+                FREE_DEPTH_LIMIT - FREE_NATIVE_DEPTH,
+                budget,
+            );
+        }
+        *budget -= 1;
+        let node = p.expr(e);
+        let (a, b) = (node.a(), node.b());
+        let next_rem = rem_native - 1;
+        let v = match node.tag() {
+            TAG_BVAR => {
+                if b < 126 {
+                    1u128 << b
+                } else {
+                    MASK_WIDE_BVAR
+                }
+            }
+            TAG_APP => {
+                let sa = p.uses[a as usize] & BVAR_MASK;
+                let ma = if (sa & HIGH_USE) == 0 {
+                    u128::from(sa)
+                } else {
+                    let m = Self::free_mask_rec(p, captures, a, next_rem, budget);
+                    if (m & MASK_RETAIN_ENV) != 0 {
+                        return MASK_RETAIN_ENV;
+                    }
+                    m
+                };
+                let sb = p.uses[b as usize] & BVAR_MASK;
+                let mb = if (sb & HIGH_USE) == 0 {
+                    u128::from(sb)
+                } else {
+                    let m = Self::free_mask_rec(p, captures, b, next_rem, budget);
+                    if (m & MASK_RETAIN_ENV) != 0 {
+                        return MASK_RETAIN_ENV;
+                    }
+                    m
+                };
+                ma | mb
+            }
+            TAG_PROJ => {
+                let sb = p.uses[b as usize] & BVAR_MASK;
+                if (sb & HIGH_USE) == 0 {
+                    u128::from(sb)
+                } else {
+                    let m = Self::free_mask_rec(p, captures, b, next_rem, budget);
+                    if (m & MASK_RETAIN_ENV) != 0 {
+                        return MASK_RETAIN_ENV;
+                    }
+                    m
+                }
+            }
+            TAG_PI | TAG_LAM => {
+                let sa = p.uses[a as usize] & BVAR_MASK;
+                let ma = if (sa & HIGH_USE) == 0 {
+                    u128::from(sa)
+                } else {
+                    let m = Self::free_mask_rec(p, captures, a, next_rem, budget);
+                    if (m & MASK_RETAIN_ENV) != 0 {
+                        return MASK_RETAIN_ENV;
+                    }
+                    m
+                };
+                let sb = p.uses[b as usize] & BVAR_MASK;
+                let mb = if (sb & HIGH_USE) == 0 {
+                    u128::from(sb)
+                } else {
+                    let m = Self::free_mask_rec(p, captures, b, next_rem, budget);
+                    if (m & MASK_RETAIN_ENV) != 0 {
+                        return MASK_RETAIN_ENV;
+                    }
+                    m
+                };
+                ma | shift_under_binder(mb)
+            }
+            TAG_LET => {
+                let (t, x) = p.lets[a as usize];
+                let st = p.uses[t as usize] & BVAR_MASK;
+                let mt = if (st & HIGH_USE) == 0 {
+                    u128::from(st)
+                } else {
+                    let m = Self::free_mask_rec(p, captures, t, next_rem, budget);
+                    if (m & MASK_RETAIN_ENV) != 0 {
+                        return MASK_RETAIN_ENV;
+                    }
+                    m
+                };
+                let sx = p.uses[x as usize] & BVAR_MASK;
+                let mx = if (sx & HIGH_USE) == 0 {
+                    u128::from(sx)
+                } else {
+                    let m = Self::free_mask_rec(p, captures, x, next_rem, budget);
+                    if (m & MASK_RETAIN_ENV) != 0 {
+                        return MASK_RETAIN_ENV;
+                    }
+                    m
+                };
+                let sb = p.uses[b as usize] & BVAR_MASK;
+                let mb = if (sb & HIGH_USE) == 0 {
+                    u128::from(sb)
+                } else {
+                    let m = Self::free_mask_rec(p, captures, b, next_rem, budget);
+                    if (m & MASK_RETAIN_ENV) != 0 {
+                        return MASK_RETAIN_ENV;
+                    }
+                    m
+                };
+                mt | mx | shift_under_binder(mb)
+            }
+            _ => 0,
+        };
+        if (v & MASK_RETAIN_ENV) == 0 {
+            captures.free[bucket].set(e, v);
+        }
+        v
     }
 
     #[inline(never)]
@@ -618,7 +649,7 @@ impl Check<'_> {
         // sound) so repeated `capture(root, env)` calls return in O(1) instead of re-burning
         // 4,096 tree visits on every miss!
         if (mask & MASK_RETAIN_ENV) != 0 {
-            let bucket = (root & FREE_TABLE_MASK) as usize;
+            let bucket = free_bucket(root);
             self.h.captures.free[bucket].set(root, MASK_RETAIN_ENV);
         }
         mask
@@ -671,7 +702,7 @@ impl Check<'_> {
         if self.h.captures.free.is_empty() {
             self.h.captures.init_free_table();
         }
-        let bucket = (e & FREE_TABLE_MASK) as usize;
+        let bucket = free_bucket(e);
         let mask = match self.h.captures.free[bucket].get(e) {
             Some(cached) => cached,
             None => self.free_mask(e),

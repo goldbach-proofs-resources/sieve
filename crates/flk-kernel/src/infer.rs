@@ -6,7 +6,9 @@
 
 use super::level::U;
 use super::locals::merge;
-use super::source::{DeclEntry, DeclKind, List, Name, BVAR_MASK, E, TAG_BVAR, TAG_PI};
+use super::source::{
+    DeclEntry, DeclKind, List, Name, BVAR_MASK, E, OPEN_LEVELS, TAG_BVAR, TAG_LAM, TAG_PI,
+};
 use super::{
     Check, Env, Scope, SmallArgs, V2Error, Val, ABS, MAX_CHECKED_BINDERS, MAX_SEMANTIC_DEPTH,
     NATIVE_DEPTH_LIMIT, R, V,
@@ -148,19 +150,61 @@ impl Check<'_> {
         match self.node(v) {
             Val::App(..) => self.infer_app::<false>(v),
             Val::Pi(d, s) => {
-                let b = if (s.0 & ABS) == 0 && (self.p.uses[s.0 as usize] & BVAR_MASK) == 0 {
-                    let root = self.h.roots[self.h.env[s.1 as usize].sub as usize];
-                    self.eval(s.0, root)?
-                } else {
+                if (s.0 & ABS) != 0 {
                     let x = self.eigen(d, self.top(v));
-                    self.inst(s, x)?
+                    let b = self.inst(s, x)?;
+                    let w = self.known_sort(b)?;
+                    if w == 0 {
+                        return Ok(self.v(Val::Sort(0)));
+                    }
+                    let u = self.known_sort(d)?;
+                    let level = self.h.levels.imax(u, w);
+                    return Ok(self.v(Val::Sort(level)));
+                }
+                let x0 = if (self.p.uses[s.0 as usize] & 1) == 0 {
+                    1
+                } else {
+                    self.eigen(d, self.top(v))
                 };
-                let w = self.known_sort(b)?;
-                if w == 0 {
+                let mut e = s.0;
+                let mut env = self.extend(s.1, x0, e);
+                if self.p.expr(e).tag() != TAG_PI {
+                    let b = self.eval(e, env)?;
+                    let w = self.known_sort(b)?;
+                    if w == 0 {
+                        return Ok(self.v(Val::Sort(0)));
+                    }
+                    let u = self.known_sort(d)?;
+                    let level = self.h.levels.imax(u, w);
+                    return Ok(self.v(Val::Sort(level)));
+                }
+                // Peel contiguous raw `TAG_PI` spines without intermediate `Val::Pi` / `capture()`
+                // allocations, and skip all domain `known_sort` calls when the body is `Prop`.
+                let mut doms = SmallArgs::new();
+                doms.push(d);
+                while self.p.expr(e).tag() == TAG_PI {
+                    self.tick_step()?;
+                    let pi = self.p.expr(e);
+                    let dom = self.eval(pi.a(), env)?;
+                    doms.push(dom);
+                    let next_e = pi.b();
+                    let xk = if (self.p.uses[next_e as usize] & 1) == 0 {
+                        1
+                    } else {
+                        self.eigen(dom, self.h.env[env as usize].top)
+                    };
+                    e = next_e;
+                    env = self.extend(env, xk, e);
+                }
+                let tail = self.eval(e, env)?;
+                let mut level = self.known_sort(tail)?;
+                if level == 0 {
                     return Ok(self.v(Val::Sort(0)));
                 }
-                let u = self.known_sort(d)?;
-                let level = self.h.levels.imax(u, w);
+                for &dom in doms.iter().rev() {
+                    let uk = self.known_sort(dom)?;
+                    level = self.h.levels.imax(uk, level);
+                }
                 Ok(self.v(Val::Sort(level)))
             }
             Val::Lam(d, s) => {
@@ -218,11 +262,31 @@ impl Check<'_> {
                 Val::Sort(_) => return Ok(false),
                 Val::Pi(d, s) if pi_peeled < 64 => {
                     // For any well-typed `∀ x : d, body`, `Sort(imax(u, w)) == Prop` iff `w == 0`.
-                    // Peeling the `Pi` telescope avoids calling `known_sort(d)` on every domain.
+                    // Peeling raw `TAG_PI` telescopes avoids intermediate `Val::Pi` / `capture()`
+                    // allocations and skips evaluating unused non-dependent domains altogether.
                     pi_peeled += 1;
-                    if (s.0 & ABS) == 0 && (self.p.uses[s.0 as usize] & BVAR_MASK) == 0 {
-                        let root = self.h.roots[self.h.env[s.1 as usize].sub as usize];
-                        t = self.eval(s.0, root)?;
+                    if (s.0 & ABS) == 0 {
+                        let x0 = if (self.p.uses[s.0 as usize] & 1) == 0 {
+                            1
+                        } else {
+                            self.eigen(d, self.top(t))
+                        };
+                        let mut e = s.0;
+                        let mut env = self.extend(s.1, x0, e);
+                        while pi_peeled < 64 && self.p.expr(e).tag() == TAG_PI {
+                            pi_peeled += 1;
+                            let pi = self.p.expr(e);
+                            let next_e = pi.b();
+                            let xk = if (self.p.uses[next_e as usize] & 1) == 0 {
+                                1
+                            } else {
+                                let dom = self.eval(pi.a(), env)?;
+                                self.eigen(dom, self.h.env[env as usize].top)
+                            };
+                            e = next_e;
+                            env = self.extend(env, xk, e);
+                        }
+                        t = self.eval(e, env)?;
                     } else {
                         let x = self.eigen(d, self.top(t));
                         t = self.inst(s, x)?;
@@ -349,14 +413,72 @@ impl Check<'_> {
                                 ));
                             }
                         }
-                        let x = self.eigen(d, merge(self.top(v), self.top(t)));
-                        let rhs = self.inst(s, x)?;
-                        let out = self.inst(r, x)?;
                         if peeled_first.is_none() {
                             peeled_first = Some((v, t));
                         } else {
                             peeled_rest.push((v, t));
                         }
+                        if (s.0 & ABS) == 0 && (r.0 & ABS) == 0 {
+                            let x0 = if (self.p.uses[s.0 as usize] & 1) == 0
+                                && (self.p.uses[r.0 as usize] & 1) == 0
+                            {
+                                1
+                            } else {
+                                self.eigen(d, merge(self.top(v), self.top(t)))
+                            };
+                            let mut ve = s.0;
+                            let mut venv = self.extend(s.1, x0, ve);
+                            let mut te = r.0;
+                            let mut tenv = self.extend(r.1, x0, te);
+                            while self.p.expr(ve).tag() == TAG_LAM
+                                && self.p.expr(te).tag() == TAG_PI
+                            {
+                                self.tick_step()?;
+                                let vnode = self.p.expr(ve);
+                                let tnode = self.p.expr(te);
+                                let vd = self.eval(vnode.a(), venv)?;
+                                let td = self.eval(tnode.a(), tenv)?;
+                                if vd != td {
+                                    self.sort(vd)?;
+                                    if !self.eq(vd, td)? {
+                                        return Err(V2Error::invalid(
+                                            "LAM_DOM_MISMATCH",
+                                            format!(
+                                                "lambda domain mismatch {} vs {}",
+                                                self.describe(vd, 4),
+                                                self.describe(td, 4)
+                                            ),
+                                        ));
+                                    }
+                                }
+                                let next_ve = vnode.b();
+                                let next_te = tnode.b();
+                                let x = if (self.p.uses[next_ve as usize] & 1) == 0
+                                    && (self.p.uses[next_te as usize] & 1) == 0
+                                {
+                                    1
+                                } else {
+                                    let used_top = merge(
+                                        merge(
+                                            self.h.env[venv as usize].top,
+                                            self.h.env[tenv as usize].top,
+                                        ),
+                                        self.top(td),
+                                    );
+                                    self.eigen(vd, used_top)
+                                };
+                                ve = next_ve;
+                                venv = self.extend(venv, x, ve);
+                                te = next_te;
+                                tenv = self.extend(tenv, x, te);
+                            }
+                            v = self.eval(ve, venv)?;
+                            t = self.eval(te, tenv)?;
+                            continue;
+                        }
+                        let x = self.eigen(d, merge(self.top(v), self.top(t)));
+                        let rhs = self.inst(s, x)?;
+                        let out = self.inst(r, x)?;
                         v = rhs;
                         t = out;
                         continue;
@@ -446,8 +568,11 @@ impl Check<'_> {
         let mut i = start as usize;
         let end = i + n as usize;
         let mut ty: V = 0;
-        if !VERIFY {
-            if let Val::Const(cn, us) = self.node(f) {
+        if VERIFY {
+            let fm = self.h.memo[f as usize].ty;
+            if fm != 0 && (fm & ABS) == 0 {
+                ty = fm;
+            } else if let Val::Const(cn, us) = self.node(f) {
                 let d = self.decl(cn)?;
                 if self.p.lists.get(d.params).len() != self.h.levels.lists.get(us).len() {
                     return Err(V2Error::invalid(
@@ -458,17 +583,21 @@ impl Check<'_> {
                 let mut e = d.ty;
                 if self.p.expr(e).tag() == TAG_PI {
                     let start_i = i;
-                    let mut bodies = [0u32; 16];
+                    let mut env = self.root(d.params, us);
                     let mut peeled = 0usize;
                     while i < end {
                         let pi = self.p.expr(e);
                         if pi.tag() != TAG_PI {
                             break;
                         }
+                        let dom = self.eval(pi.a(), env)?;
+                        let x = self.h.args[i];
+                        self.check(x, dom)?;
                         e = pi.b();
-                        if peeled < 16 {
-                            bodies[peeled] = e;
+                        if peeled == 0 && (self.p.uses[e as usize] & OPEN_LEVELS) == 0 {
+                            env = 0;
                         }
+                        env = self.extend(env, x, e);
                         peeled += 1;
                         i += 1;
                     }
@@ -480,27 +609,63 @@ impl Check<'_> {
                         }
                     }
                     if ty == 0 {
-                        let root_env = self.root(d.params, us);
-                        if (self.p.uses[e as usize] & BVAR_MASK) == 0 {
-                            ty = self.eval(e, root_env)?;
-                        } else {
-                            let mut env = root_env;
-                            let cached = peeled.min(16);
-                            for (k, &next_e) in bodies.iter().enumerate().take(cached) {
+                        ty = self.eval(e, env)?;
+                    }
+                }
+            }
+        } else if let Val::Const(cn, us) = self.node(f) {
+            let d = self.decl(cn)?;
+            if self.p.lists.get(d.params).len() != self.h.levels.lists.get(us).len() {
+                return Err(V2Error::invalid(
+                    "LEVEL_ARITY",
+                    format!("wrong number of universes for {}", self.p.display_name(cn)),
+                ));
+            }
+            let mut e = d.ty;
+            if self.p.expr(e).tag() == TAG_PI {
+                let start_i = i;
+                let mut bodies = [0u32; 16];
+                let mut peeled = 0usize;
+                while i < end {
+                    let pi = self.p.expr(e);
+                    if pi.tag() != TAG_PI {
+                        break;
+                    }
+                    e = pi.b();
+                    if peeled < 16 {
+                        bodies[peeled] = e;
+                    }
+                    peeled += 1;
+                    i += 1;
+                }
+                let tail_node = self.p.expr(e);
+                if tail_node.tag() == TAG_BVAR {
+                    let idx = tail_node.b() as usize;
+                    if idx < peeled {
+                        ty = self.h.args[start_i + peeled - 1 - idx];
+                    }
+                }
+                if ty == 0 {
+                    let root_env = self.root(d.params, us);
+                    if (self.p.uses[e as usize] & BVAR_MASK) == 0 {
+                        ty = self.eval(e, root_env)?;
+                    } else {
+                        let mut env = root_env;
+                        let cached = peeled.min(16);
+                        for (k, &next_e) in bodies.iter().enumerate().take(cached) {
+                            let x = self.h.args[start_i + k];
+                            env = self.extend(env, x, next_e);
+                        }
+                        if peeled > 16 {
+                            let mut cur_e = bodies[15];
+                            for k in 16..peeled {
+                                let next_e = self.p.expr(cur_e).b();
                                 let x = self.h.args[start_i + k];
                                 env = self.extend(env, x, next_e);
+                                cur_e = next_e;
                             }
-                            if peeled > 16 {
-                                let mut cur_e = bodies[15];
-                                for k in 16..peeled {
-                                    let next_e = self.p.expr(cur_e).b();
-                                    let x = self.h.args[start_i + k];
-                                    env = self.extend(env, x, next_e);
-                                    cur_e = next_e;
-                                }
-                            }
-                            ty = self.eval(e, env)?;
                         }
+                        ty = self.eval(e, env)?;
                     }
                 }
             }
@@ -572,12 +737,54 @@ impl Check<'_> {
             Val::Const(n, us) => self.const_type(n, us)?,
             Val::App(..) => self.infer_app::<true>(v)?,
             Val::Pi(domain, s) => {
-                let u = self.sort(domain)?;
-                let x = self.eigen(domain, self.top(v));
-                let body = self.inst(s, x)?;
-                let w = self.sort(body)?;
-                let level = self.h.levels.imax(u, w);
-                self.v(Val::Sort(level))
+                let u0 = self.sort(domain)?;
+                if (s.0 & ABS) != 0 {
+                    let x = self.eigen(domain, self.top(v));
+                    let body = self.inst(s, x)?;
+                    let w = self.sort(body)?;
+                    let level = self.h.levels.imax(u0, w);
+                    self.v(Val::Sort(level))
+                } else {
+                    let x0 = if (self.p.uses[s.0 as usize] & 1) == 0 {
+                        1
+                    } else {
+                        self.eigen(domain, self.top(v))
+                    };
+                    let mut e = s.0;
+                    let mut env = self.extend(s.1, x0, e);
+                    if self.p.expr(e).tag() != TAG_PI {
+                        let body = self.eval(e, env)?;
+                        let w = self.sort(body)?;
+                        let level = self.h.levels.imax(u0, w);
+                        self.v(Val::Sort(level))
+                    } else {
+                        let mut dom_levels = SmallArgs::new();
+                        dom_levels.push(u0);
+                        while self.p.expr(e).tag() == TAG_PI {
+                            self.tick_step()?;
+                            let pi = self.p.expr(e);
+                            let dom = self.eval(pi.a(), env)?;
+                            let uk = self.sort(dom)?;
+                            dom_levels.push(uk);
+                            let next_e = pi.b();
+                            let xk = if (self.p.uses[next_e as usize] & 1) == 0 {
+                                1
+                            } else {
+                                self.eigen(dom, self.h.env[env as usize].top)
+                            };
+                            e = next_e;
+                            env = self.extend(env, xk, e);
+                        }
+                        let tail = self.eval(e, env)?;
+                        let mut level = self.sort(tail)?;
+                        if level != 0 {
+                            for &uk in dom_levels.iter().rev() {
+                                level = self.h.levels.imax(uk, level);
+                            }
+                        }
+                        self.v(Val::Sort(level))
+                    }
+                }
             }
             Val::Lam(domain, s) => {
                 self.sort(domain)?;

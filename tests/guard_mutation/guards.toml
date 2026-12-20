@@ -853,6 +853,20 @@ positive_test = "differential_v1_v2_on_ndjson_valid_and_invalid_cases"
 negative_test = "v2_guard_level_app_and_quot_arity"
 
 [[guards]]
+id = "v2_infer_app_const_raw_pi_verify_arg_type"
+category = "infer"
+file = "crates/flk-kernel/src/infer.rs"
+description = "infer_app::<true> Val::Const raw TAG_PI fast path must verify argument type against parameter domain"
+anchor = '''                        let dom = self.eval(pi.a(), env)?;
+                        let x = self.h.args[i];
+                        self.check(x, dom)?;'''
+replacement = '''                        let _dom = self.eval(pi.a(), env)?;
+                        let x = self.h.args[i];'''
+target = "unit_kernel_v2"
+positive_test = "differential_v1_v2_on_ndjson_valid_and_invalid_cases"
+negative_test = "v2_guard_level_app_and_quot_arity"
+
+[[guards]]
 id = "v2_infer_known_type_abs_tag"
 category = "infer"
 file = "crates/flk-kernel/src/infer.rs"
