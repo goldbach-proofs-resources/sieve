@@ -417,7 +417,7 @@ impl EqCache {
 
     #[inline(always)]
     pub(crate) fn get(&self, a: V, b: V) -> Option<bool> {
-        if self.slots.is_empty() || ((a | b) & Self::VAL_OOB_MASK) != 0 {
+        if !self.dirty || ((a | b) & Self::VAL_OOB_MASK) != 0 {
             return None;
         }
         let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
@@ -576,6 +576,12 @@ mod tests {
         // 4. O(1) generation clear + full 11-bit generation wraparound zeroing (2047 cycles + wrap).
         cache.clear();
         assert_eq!(cache.get(colliding[1].0, colliding[1].1), None);
+        // Re-dirtying EqCache with an unrelated pair must never resurrect pre-clear entries.
+        cache.put(42, 43, true);
+        assert_eq!(cache.get(42, 43), Some(true));
+        assert_eq!(cache.get(colliding[1].0, colliding[1].1), None);
+        cache.clear();
+        assert_eq!(cache.get(42, 43), None);
         for i in 1u32..=2050 {
             cache.put(7, 8 + (i & 3), i % 2 == 0);
             assert_eq!(cache.get(7, 8 + (i & 3)), Some(i % 2 == 0));

@@ -9647,8 +9647,8 @@ impl Check<'_> {
             Scalar::Big(b) => self.intern_big(b)?,
             Scalar::Bool(b) => self.boolean(b)?,
         };
-        if !short_probe && self.h.memo[root as usize].wh == 0 {
-            self.h.memo[root as usize].wh = v;
+        if !short_probe && self.h.memo[root as usize].wh_raw() == 0 {
+            self.h.memo[root as usize].set_wh_maybe_impure(root, v);
         }
         Ok(Some(v))
     }

@@ -317,15 +317,21 @@ impl Check<'_> {
     #[inline(always)]
     fn record_core(&mut self, t: V, v: V) {
         self.h.memo[t as usize].set_core(v);
-        if v != t && !self.whnf_used_k && self.transparency == crate::TransparencyMode::All {
-            self.h.uf_union(t, v);
+        if v != t {
+            if !self.whnf_used_k && self.transparency == crate::TransparencyMode::All {
+                self.h.uf_union(t, v);
+            } else {
+                self.h.k_impure_core.insert(t);
+            }
         }
     }
 
     #[inline(always)]
     fn check_core_hit(&mut self, t: V, c: V) {
         if c != t
+            && !self.h.k_impure_core.is_empty()
             && self.transparency == crate::TransparencyMode::All
+            && self.h.k_impure_core.contains(&t)
             && self.h.uf_find(t) != self.h.uf_find(c)
         {
             self.whnf_used_k = true;
@@ -334,13 +340,21 @@ impl Check<'_> {
     }
 
     #[inline(always)]
-    fn check_whnf_hit(&mut self, t: V, w: V) {
-        if w != t
-            && self.transparency == crate::TransparencyMode::All
-            && self.h.uf_find(t) != self.h.uf_find(w)
-        {
-            self.whnf_used_k = true;
-            self.eq_impure = true;
+    pub(crate) fn unpack_whnf_hit(&mut self, t: V, raw: V) -> V {
+        if (raw & ABS) != 0 {
+            let v = raw & !ABS;
+            if self.transparency == crate::TransparencyMode::All {
+                if self.h.uf_find(t) != self.h.uf_find(v) {
+                    self.whnf_used_k = true;
+                    self.eq_impure = true;
+                } else {
+                    // Pure E-graph subsequently proved `t ≡ v`; promote slot so future hits stay fast.
+                    self.h.memo[t as usize].set_wh_pure(v);
+                }
+            }
+            v
+        } else {
+            raw
         }
     }
 
@@ -792,10 +806,9 @@ impl Check<'_> {
 
     /// Full weak-head normal form (`core` + native `Nat` + `delta`), with Brent cycle detection.
     pub(crate) fn whnf(&mut self, t: V) -> R<V> {
-        let cached = self.h.memo[t as usize].wh;
+        let cached = self.h.memo[t as usize].wh_raw();
         if cached != 0 {
-            self.check_whnf_hit(t, cached);
-            return Ok(cached);
+            return Ok(self.unpack_whnf_hit(t, cached));
         }
         match self.node(t) {
             Val::Const(..) | Val::App(..) | Val::Let(..) | Val::Proj(..) => {
@@ -811,7 +824,7 @@ impl Check<'_> {
             | Val::Small(_)
             | Val::Big(_)
             | Val::Str(_) => {
-                self.h.memo[t as usize].wh = t;
+                self.h.memo[t as usize].set_wh_pure(t);
                 Ok(t)
             }
         }
@@ -819,9 +832,13 @@ impl Check<'_> {
 
     #[inline(always)]
     fn record_whnf(&mut self, t: V, v: V) {
-        self.h.memo[t as usize].wh = v;
-        if v != t && !self.whnf_used_k && self.transparency == crate::TransparencyMode::All {
-            self.h.uf_union(t, v);
+        if v != t && (self.whnf_used_k || self.transparency != crate::TransparencyMode::All) {
+            self.h.memo[t as usize].set_wh_impure(v);
+        } else {
+            self.h.memo[t as usize].set_wh_pure(v);
+            if v != t {
+                self.h.uf_union(t, v);
+            }
         }
     }
 
@@ -834,10 +851,9 @@ impl Check<'_> {
             let mut anchor = v;
             let mut steps = 0u64;
             loop {
-                let prev = self.h.memo[v as usize].wh;
+                let prev = self.h.memo[v as usize].wh_raw();
                 if prev != 0 {
-                    self.check_whnf_hit(v, prev);
-                    v = prev;
+                    v = self.unpack_whnf_hit(v, prev);
                     break;
                 }
                 match self.reduce_nat(v)? {
@@ -1005,15 +1021,14 @@ impl Check<'_> {
 
             match goal {
                 Goal::Whnf(t) => {
-                    let cached = self.h.memo[t as usize].wh;
+                    let cached = self.h.memo[t as usize].wh_raw();
                     if cached != 0 {
-                        self.check_whnf_hit(t, cached);
-                        result = cached;
+                        result = self.unpack_whnf_hit(t, cached);
                     } else if !matches!(
                         self.node(t),
                         Val::Const(..) | Val::App(..) | Val::Let(..) | Val::Proj(..)
                     ) {
-                        self.h.memo[t as usize].wh = t;
+                        self.h.memo[t as usize].set_wh_pure(t);
                         result = t;
                     } else {
                         stack.push(Frame::WhnfStep {
@@ -1290,11 +1305,11 @@ impl Check<'_> {
                                 anchor = v;
                             }
                         }
-                        let prev = self.h.memo[v as usize].wh;
+                        let prev = self.h.memo[v as usize].wh_raw();
                         if prev != 0 {
-                            self.check_whnf_hit(v, prev);
-                            self.record_whnf(orig, prev);
-                            result = prev;
+                            let pv = self.unpack_whnf_hit(v, prev);
+                            self.record_whnf(orig, pv);
+                            result = pv;
                             continue;
                         }
                         match self.reduce_nat(v)? {
