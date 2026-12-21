@@ -483,7 +483,6 @@ fn main() {
                     cold_bignats,
                     cold_strings,
                     inductive_blocks,
-                    decl_meta,
                     decl_by_name,
                     format_version
                 );

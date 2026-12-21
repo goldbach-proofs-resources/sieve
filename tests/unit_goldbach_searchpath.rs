@@ -2155,7 +2155,6 @@ fn real_mathlib_and_batteries_multi_root_discovery_and_toposort() {
         "expected `.olean.private` loads"
     );
     assert!(sum.upgraded_stubs > 0, "expected upgraded public stubs");
-    assert_eq!(arena.num_decls(), arena.decl_meta.len());
     for (i, d) in arena.decls.iter().enumerate() {
         assert_eq!(
             arena.get_decl_id(d.name()),

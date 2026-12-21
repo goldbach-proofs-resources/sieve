@@ -20,7 +20,7 @@
 //!   provenance and detects any drift or deletion of underlying `.olean` / `.olean.private` /
 //!   `.olean.server` / `.kproof` files.
 
-use crate::arena::intern::{DeclMeta, GlobalArena, InductiveBlockSpan, SnapshotArenaParts};
+use crate::arena::intern::{GlobalArena, InductiveBlockSpan, SnapshotArenaParts};
 use crate::kernel::CheckPolicy;
 use crate::receipt::Sha256;
 use crate::types::{
@@ -2475,13 +2475,9 @@ fn write_snapshot_sections_v1<S: SnapSink>(
         let start = payload.pos();
         let nd = u32::try_from(arena.decls.len()).map_err(|_| corrupt("decls exceed u32"))?;
         payload.push_u32(nd)?;
-        for (d, m) in arena.decls.iter().zip(arena.decl_meta.iter()) {
+        for d in &arena.decls {
             payload.push_decl(d)?;
-            let mut meta_buf = [0u8; 14];
-            meta_buf[0..2].copy_from_slice(&m.lam_arity.to_le_bytes());
-            meta_buf[2..10].copy_from_slice(&m.used_args.to_le_bytes());
-            meta_buf[10..14].copy_from_slice(&m.body_head.0.to_le_bytes());
-            payload.sink.write_bytes(&meta_buf)?;
+            payload.sink.write_bytes(&[0u8; 14])?;
         }
         toc.push((SEC_DECLS, start, payload.pos() - start));
     }
@@ -2537,11 +2533,6 @@ fn validate_encode_inputs(
     if arena.expr_hot.len() != arena.expr_uses.len() {
         return Err(corrupt(
             "arena expr_hot/expr_uses mismatch during snapshot encode",
-        ));
-    }
-    if arena.decls.len() != arena.decl_meta.len() {
-        return Err(corrupt(
-            "arena decls/decl_meta mismatch during snapshot encode",
         ));
     }
     let mut flags = opts.flags & KNOWN_SNAPSHOT_FLAGS_MASK;
@@ -3579,21 +3570,18 @@ fn decode_sec_cold<S: SnapSource>(r: &mut Reader<S>) -> Result<DecodedColdTables
 fn decode_sec_decls<S: SnapSource>(
     r: &mut Reader<S>,
     verified_decl_len: u64,
-) -> Result<(Vec<Decl>, Vec<DeclMeta>), KernelError> {
+) -> Result<Vec<Decl>, KernelError> {
     let nd = r.read_u32()? as usize;
     let mut ds = r.alloc_vec(nd, 16)?;
-    let mut ms = r.alloc_vec(nd, 16)?;
     for _ in 0..nd {
         let d = r.read_decl()?;
         let lam_arity = r.read_u16()?;
         let used_args = r.read_u64()?;
-        let body_head = NameId(r.read_u32()?);
+        let body_head = r.read_u32()?;
+        if lam_arity != 0 || used_args != 0 || body_head != 0 {
+            return Err(corrupt("snapshot decl_meta mismatch recomputed value"));
+        }
         ds.push(d);
-        ms.push(DeclMeta {
-            lam_arity,
-            used_args,
-            body_head,
-        });
     }
     r.finish()?;
     if ds.len() as u64 != verified_decl_len {
@@ -3602,7 +3590,7 @@ fn decode_sec_decls<S: SnapSource>(
             ds.len()
         )));
     }
-    Ok((ds, ms))
+    Ok(ds)
 }
 
 fn decode_sec_decls_v2<S: SnapSource>(
@@ -3820,7 +3808,6 @@ fn assemble_loaded_snapshot(
     cold_bignats: Vec<BigUint>,
     cold_strings: Vec<Box<str>>,
     decls: Vec<Decl>,
-    decl_meta: Vec<DeclMeta>,
     inductive_blocks: Vec<InductiveBlockSpan>,
     extra_theorems: Vec<Decl>,
     lazy_meta: Option<SnapshotLazyMeta>,
@@ -3835,7 +3822,6 @@ fn assemble_loaded_snapshot(
         cold_bignats,
         cold_strings,
         decls,
-        decl_meta,
         inductive_blocks,
         extra_theorems,
         uninterned_exprs: (hdr.flags & SNAPSHOT_FLAG_UNINTERNED_EXPRS) != 0,
@@ -3922,12 +3908,12 @@ pub fn decode_snapshot_bytes(bytes: &[u8], threads: usize) -> Result<LoadedSnaps
     let names = decode_sec_names(&mut Reader::new(section(SEC_NAMES)?))?;
     let levels = decode_sec_levels(&mut Reader::new(section(SEC_LEVELS)?))?;
     let cold = decode_sec_cold(&mut Reader::new(section(SEC_COLD)?))?;
-    let (expr_hot, expr_uses, decls, decl_meta, lazy_meta) = match hdr.version {
+    let (expr_hot, expr_uses, decls, lazy_meta) = match hdr.version {
         SNAPSHOT_FORMAT_VERSION => {
             let (eh, eu) = decode_sec_exprs(&mut Reader::new(section(SEC_EXPRS)?))?;
-            let (ds, ms) =
+            let ds =
                 decode_sec_decls(&mut Reader::new(section(SEC_DECLS)?), hdr.verified_decl_len)?;
-            (eh, eu, ds, ms, None)
+            (eh, eu, ds, None)
         }
         SNAPSHOT_FORMAT_VERSION_V2 => {
             let eh = decode_sec_exprs_v2(&mut Reader::new(section(SEC_EXPRS_V2)?))?;
@@ -3943,7 +3929,7 @@ pub fn decode_snapshot_bytes(bytes: &[u8], threads: usize) -> Result<LoadedSnaps
             } else {
                 None
             };
-            (eh, Vec::new(), ds, Vec::new(), lm)
+            (eh, Vec::new(), ds, lm)
         }
         _ => unreachable!(),
     };
@@ -3963,7 +3949,6 @@ pub fn decode_snapshot_bytes(bytes: &[u8], threads: usize) -> Result<LoadedSnaps
         cold.bignats,
         cold.strings,
         decls,
-        decl_meta,
         inductive_blocks,
         extra_theorems,
         lazy_meta,
@@ -4439,7 +4424,6 @@ struct DecodedSnapshotSections {
     expr_uses: Vec<u16>,
     cold: DecodedColdTables,
     decls: Vec<Decl>,
-    decl_meta: Vec<DeclMeta>,
     inductive_blocks: Vec<InductiveBlockSpan>,
     extra_theorems: Vec<Decl>,
     lazy_meta: Option<SnapshotLazyMeta>,
@@ -4457,7 +4441,7 @@ fn decode_sections_from_stream<P: StripePuller>(
     let mut exprs_v1: Option<(Vec<ExprHot>, Vec<u16>)> = None;
     let mut exprs_v2: Option<Vec<ExprHot>> = None;
     let mut cold_opt: Option<DecodedColdTables> = None;
-    let mut decls_v1: Option<(Vec<Decl>, Vec<DeclMeta>)> = None;
+    let mut decls_v1: Option<Vec<Decl>> = None;
     let mut decls_v2: Option<Vec<Decl>> = None;
     let mut inductive_blocks: Option<Vec<InductiveBlockSpan>> = None;
     let mut extra_theorems: Option<Vec<Decl>> = None;
@@ -4535,16 +4519,16 @@ fn decode_sections_from_stream<P: StripePuller>(
     let names = names.expect("SEC_NAMES decoded");
     let levels = levels.expect("SEC_LEVELS decoded");
     let cold = cold_opt.expect("SEC_COLD decoded");
-    let (expr_hot, expr_uses, decls, decl_meta) = match hdr.version {
+    let (expr_hot, expr_uses, decls) = match hdr.version {
         SNAPSHOT_FORMAT_VERSION => {
             let (eh, eu) = exprs_v1.expect("SEC_EXPRS decoded");
-            let (ds, ms) = decls_v1.expect("SEC_DECLS decoded");
-            (eh, eu, ds, ms)
+            let ds = decls_v1.expect("SEC_DECLS decoded");
+            (eh, eu, ds)
         }
         SNAPSHOT_FORMAT_VERSION_V2 => {
             let eh = exprs_v2.expect("SEC_EXPRS_V2 decoded");
             let ds = decls_v2.expect("SEC_DECLS_V2 decoded");
-            (eh, Vec::new(), ds, Vec::new())
+            (eh, Vec::new(), ds)
         }
         _ => unreachable!(),
     };
@@ -4560,7 +4544,6 @@ fn decode_sections_from_stream<P: StripePuller>(
         expr_uses,
         cold,
         decls,
-        decl_meta,
         inductive_blocks,
         extra_theorems,
         lazy_meta,
@@ -4862,7 +4845,6 @@ fn load_snapshot_file_inner(
         decoded.cold.bignats,
         decoded.cold.strings,
         decoded.decls,
-        decoded.decl_meta,
         decoded.inductive_blocks,
         decoded.extra_theorems,
         decoded.lazy_meta,
@@ -5354,7 +5336,6 @@ mod tests {
             assert_eq!(loaded.arena.cold_levels, arena.cold_levels);
             assert_eq!(loaded.arena.cold_bignats, arena.cold_bignats);
             assert_eq!(loaded.arena.cold_strings, arena.cold_strings);
-            assert_eq!(loaded.arena.decl_meta, arena.decl_meta);
             assert_eq!(loaded.arena.decl_by_name, arena.decl_by_name);
             assert_eq!(loaded.arena.inductive_blocks, arena.inductive_blocks);
             assert_eq!(
@@ -5601,16 +5582,36 @@ mod tests {
             assert!(err.detail.contains("flags"), "{err}");
         }
 
-        // 4. Tampered `decl_meta` (forge nonzero `used_args = 1` on `my_id`).
+        // 4. Tampered v1 `decl_meta` wire bytes (forge nonzero byte in legacy 14B tail of `SEC_DECLS`),
+        //    re-signed with valid stripe digest + integrity root.
         {
-            let mut arena = sample_rich_arena(true);
-            let def_idx = arena
-                .decls
-                .iter()
-                .position(|d| matches!(d, Decl::Definition { .. }))
-                .unwrap();
-            arena.decl_meta[def_idx].used_args = 1;
-            let (bytes, _) = encode_snapshot_bytes(&arena, &opts).unwrap();
+            let arena = sample_rich_arena(true);
+            let (mut bytes, _) = encode_snapshot_bytes(&arena, &opts).unwrap();
+            let mut hdr_bytes = [0u8; HEADER_LEN];
+            hdr_bytes.copy_from_slice(&bytes[..HEADER_LEN]);
+            let hdr = parse_snapshot_header(&hdr_bytes, bytes.len() as u64).unwrap();
+            let toc_slice = &bytes[hdr.toc_start..hdr.stripes_start];
+            let sec_spans = parse_toc_spans(toc_slice, &hdr).unwrap();
+            let (sec_off, sec_len) = sec_spans[SEC_DECLS as usize].unwrap();
+            // Last 14 bytes of SEC_DECLS are the legacy DeclMeta tail of the last declaration.
+            let target_pos = hdr.payload_start + sec_off + sec_len - 12;
+            bytes[target_pos] = 1;
+            let new_stripes = compute_stripe_digests(
+                &bytes[hdr.payload_start..hdr.expected_total as usize],
+                hdr.stripe_size,
+                1,
+            );
+            for (i, dig) in new_stripes.iter().enumerate() {
+                let off = hdr.stripes_start + i * 32;
+                bytes[off..off + 32].copy_from_slice(dig);
+            }
+            let new_root = compute_integrity_root(
+                hdr.version,
+                &hdr.header_prefix,
+                &bytes[hdr.toc_start..hdr.stripes_start],
+                &new_stripes,
+            );
+            bytes[48..80].copy_from_slice(&new_root);
             let err = decode_snapshot_bytes(&bytes, 1).unwrap_err();
             assert_eq!(err.code, "SNAPSHOT_CORRUPT");
             assert!(err.detail.contains("decl_meta"), "{err}");
@@ -5903,7 +5904,6 @@ mod tests {
         assert_eq!(decoded_v2.arena.cold_levels, arena.cold_levels);
         assert_eq!(decoded_v2.arena.cold_bignats, arena.cold_bignats);
         assert_eq!(decoded_v2.arena.cold_strings, arena.cold_strings);
-        assert_eq!(decoded_v2.arena.decl_meta, arena.decl_meta);
         assert_eq!(decoded_v2.arena.decl_by_name, arena.decl_by_name);
 
         // 2. Lazy v2 roundtrip with `SnapshotLazyMeta` (elided_proof_deps + demoted_theorem_slots + stripped_val_deps).

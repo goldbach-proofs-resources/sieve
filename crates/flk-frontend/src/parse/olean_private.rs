@@ -287,9 +287,8 @@ pub(super) fn reconcile(public: &mut GlobalArena, mut private: GlobalArena) -> R
         map.decl(&mut d);
         public.push_decl(d);
         if let Some(id) = existing {
-            // push_decl computes the definition metadata and retains the first name index.
+            // push_decl appends and retains the first name index.
             public.decls.swap_remove(id.0 as usize);
-            public.decl_meta.swap_remove(id.0 as usize);
         }
     }
     boundaries.push(public.num_decls() as u32);
@@ -880,18 +879,15 @@ mod tests {
     #[test]
     fn upgrades_keep_ids_metadata_and_new_block_members() {
         let (mut p, f) = views();
-        let meta = f.get_decl_meta(DeclId(1));
         assert_eq!(reconcile(&mut p, f).unwrap(), 3);
         assert!(matches!(p.get_decl(DeclId(0)), Decl::Theorem { .. }));
         assert!(matches!(p.get_decl(DeclId(1)), Decl::Definition { .. }));
         assert!(matches!(p.get_decl(DeclId(2)), Decl::Opaque { .. }));
-        assert_eq!(p.get_decl_meta(DeclId(1)), meta);
         let s = p.inductive_blocks[0];
         assert_eq!(
             (s.types_start, s.types_end, s.ctors_end, s.recs_end),
             (3, 4, 5, 5)
         );
-        assert_eq!(p.decl_meta.len(), p.num_decls());
         for (i, d) in p.decls.iter().enumerate() {
             assert_eq!(p.get_decl_id(d.name()), Some(DeclId(i as u32)))
         }

@@ -1593,7 +1593,6 @@ mod tests {
         merge_reexports(&mut a, 3, 0).unwrap();
         assert!(matches!(a.get_decl(DeclId(1)), Decl::Theorem { .. }));
         assert_eq!(a.num_decls(), 3);
-        assert_eq!(a.decl_meta.len(), 3);
         a.push_decl(axiom(th, sort));
         assert_eq!(
             merge_reexports(&mut a, 3, 0).unwrap_err().code,

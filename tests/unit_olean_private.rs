@@ -65,7 +65,6 @@ fn installed_init() {
     assert_eq!(s.modules, 668);
     assert_eq!(s.private_files_loaded, s.modules);
     assert!(s.upgraded_stubs >= 246);
-    assert_eq!(a.num_decls(), a.decl_meta.len());
     for (i, d) in a.decls.iter().enumerate() {
         assert_eq!(a.get_decl_id(d.name()).unwrap().0 as usize, i)
     }
@@ -677,7 +676,6 @@ fn parallel_range_merge_is_deterministic_and_preserves_reexport_semantics() {
         assert_eq!(arena.expr_hot, base_arena.expr_hot);
         assert_eq!(arena.cold_binders, base_arena.cold_binders);
         assert_eq!(arena.cold_levels, base_arena.cold_levels);
-        assert_eq!(arena.decl_meta, base_arena.decl_meta);
         assert_eq!(arena.decl_by_name, base_arena.decl_by_name);
         assert_eq!(arena.inductive_blocks, base_arena.inductive_blocks);
         let report = compare_common_decls(&base_arena, &arena).unwrap();
@@ -700,7 +698,6 @@ fn parallel_range_merge_is_deterministic_and_preserves_reexport_semantics() {
         assert_eq!(pub_par.names, pub_serial.names);
         assert_eq!(pub_par.levels, pub_serial.levels);
         assert_eq!(pub_par.expr_hot, pub_serial.expr_hot);
-        assert_eq!(pub_par.decl_meta, pub_serial.decl_meta);
         assert_eq!(pub_par.decl_by_name, pub_serial.decl_by_name);
     }
 

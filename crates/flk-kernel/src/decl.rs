@@ -93,6 +93,318 @@ pub fn check_arena_chunk_parallel(
     check_arena_v2(arena, config)
 }
 
+#[derive(Clone, Copy)]
+enum UnitSpan {
+    Single(u32),
+    Block(InductiveBlockSpan),
+}
+
+struct DirtyBitset {
+    bits: Vec<u64>,
+    dirty: Vec<u32>,
+}
+
+impl DirtyBitset {
+    fn new(len: usize, dirty_cap: usize) -> Self {
+        Self {
+            bits: vec![0u64; len.div_ceil(64)],
+            dirty: Vec::with_capacity(dirty_cap),
+        }
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        for w in self.dirty.drain(..) {
+            self.bits[w as usize] = 0;
+        }
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, idx: usize) -> bool {
+        let w = idx >> 6;
+        let m = 1u64 << (idx & 63);
+        let slot = &mut self.bits[w];
+        if (*slot & m) != 0 {
+            return false;
+        }
+        if *slot == 0 {
+            self.dirty.push(w as u32);
+        }
+        *slot |= m;
+        true
+    }
+}
+
+#[inline(always)]
+fn quot_kind_rank(kind: QuotKind) -> usize {
+    match kind {
+        QuotKind::Type => 0,
+        QuotKind::Ctor => 1,
+        QuotKind::Lift => 2,
+        QuotKind::Ind => 3,
+    }
+}
+
+#[inline(always)]
+fn wk_str_lit_names(wk: &WellKnownNames) -> [Option<NameId>; 7] {
+    [
+        wk.string,
+        wk.string_of_list,
+        wk.string_mk,
+        wk.list,
+        wk.char_,
+        wk.char_of_nat,
+        wk.nat,
+    ]
+}
+
+#[inline]
+fn lookup_decl_id_indexed(
+    arena: &GlobalArena,
+    arena_decl_by_name: Option<&[u32]>,
+    cname: NameId,
+) -> Option<usize> {
+    if let Some(by_name) = arena_decl_by_name {
+        let raw = by_name.get(cname.0 as usize).copied().unwrap_or(u32::MAX);
+        (raw != u32::MAX).then_some(raw as usize)
+    } else {
+        arena.get_decl_id(cname).map(|did| did.0 as usize)
+    }
+}
+
+#[inline]
+fn lookup_unit_start_indexed(
+    arena: &GlobalArena,
+    decl_unit_start: Option<&[u32]>,
+    did: usize,
+) -> usize {
+    if let Some(units) = decl_unit_start {
+        units[did] as usize
+    } else {
+        decl_unit_span(arena, did).0
+    }
+}
+
+fn push_decl_dep_roots(
+    arena: &GlobalArena,
+    decl: &Decl,
+    skip_theorem_val: bool,
+    stack: &mut Vec<ExprId>,
+) {
+    match decl {
+        Decl::Axiom { ty, is_unsafe, .. } => {
+            if !*is_unsafe {
+                stack.push(*ty);
+            }
+        }
+        Decl::Quot { ty, .. } => stack.push(*ty),
+        Decl::Definition {
+            ty, val, safety, ..
+        } => match safety {
+            DefinitionSafety::Safe => stack.extend([*ty, *val]),
+            DefinitionSafety::Partial if !is_compiler_partial(arena, decl) => {
+                stack.extend([*ty, *val]);
+            }
+            DefinitionSafety::Partial | DefinitionSafety::Unsafe => {}
+        },
+        Decl::Opaque {
+            ty, val, is_unsafe, ..
+        } => {
+            if !*is_unsafe {
+                stack.extend([*ty, *val]);
+            }
+        }
+        Decl::Theorem { ty, val, .. } => {
+            stack.push(*ty);
+            if !skip_theorem_val {
+                stack.push(*val);
+            }
+        }
+        Decl::Inductive(info) => {
+            if !info.is_unsafe {
+                stack.push(info.ty);
+            }
+        }
+        Decl::Constructor(info) => {
+            if !info.is_unsafe {
+                stack.push(info.ty);
+            }
+        }
+        Decl::Recursor(info) => {
+            if !info.is_unsafe {
+                stack.push(info.ty);
+                stack.extend(info.rules.iter().map(|r| r.rhs));
+            }
+        }
+    }
+}
+
+fn push_unit_dep_roots(arena: &GlobalArena, unit: UnitSpan, stack: &mut Vec<ExprId>) {
+    match unit {
+        UnitSpan::Single(d_idx) => {
+            let decl = &arena.decls[d_idx as usize];
+            if !matches!(
+                decl,
+                Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_)
+            ) {
+                push_decl_dep_roots(arena, decl, false, stack);
+            }
+        }
+        UnitSpan::Block(span) => {
+            let u_start = span.types_start as usize;
+            let u_end = span.recs_end as usize;
+            if !unit_is_unsafe_block(arena, u_start, u_end, true) {
+                for decl in &arena.decls[u_start..u_end] {
+                    push_decl_dep_roots(arena, decl, false, stack);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn visit_expr_dep_names(
+    arena: &GlobalArena,
+    wk: &WellKnownNames,
+    stack: &mut Vec<ExprId>,
+    mut mark_compound: impl FnMut(usize) -> bool,
+    mut on_name: impl FnMut(NameId),
+) -> (bool, bool, bool) {
+    let num_exprs = arena.expr_hot.len();
+    let mut saw_lit_nat = false;
+    let mut saw_lit_str = false;
+    let mut saw_nat_cmp = false;
+
+    while let Some(eid) = stack.pop() {
+        let idx = eid.0 as usize;
+        if idx >= num_exprs {
+            continue;
+        }
+        let e = arena.expr_hot[idx];
+        match e.tag {
+            ExprTag::BVar | ExprTag::Sort | ExprTag::FVar => {}
+            ExprTag::LitNat => saw_lit_nat = true,
+            ExprTag::LitStr => saw_lit_str = true,
+            ExprTag::Const => {
+                let cname = NameId(e.a);
+                on_name(cname);
+                if Some(cname) == wk.nat_beq || Some(cname) == wk.nat_ble {
+                    saw_nat_cmp = true;
+                }
+            }
+            ExprTag::Proj => {
+                if mark_compound(idx) {
+                    on_name(NameId(e.a));
+                    stack.push(ExprId(e.c));
+                }
+            }
+            ExprTag::MData => {
+                if mark_compound(idx) {
+                    stack.push(ExprId(e.a));
+                }
+            }
+            ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                if mark_compound(idx) {
+                    stack.push(ExprId(e.a));
+                    stack.push(ExprId(e.b));
+                }
+            }
+            ExprTag::LetE => {
+                if mark_compound(idx) {
+                    stack.push(ExprId(e.a));
+                    stack.push(ExprId(e.b));
+                    stack.push(ExprId(e.c));
+                }
+            }
+        }
+    }
+
+    (saw_lit_nat, saw_lit_str, saw_nat_cmp)
+}
+
+#[inline]
+fn emit_implicit_wk_deps(
+    wk: &WellKnownNames,
+    (saw_lit_nat, saw_lit_str, saw_nat_cmp): (bool, bool, bool),
+    mut on_name: impl FnMut(NameId),
+) {
+    if saw_lit_nat {
+        if let Some(n) = wk.nat {
+            on_name(n);
+        }
+    }
+    if saw_lit_str {
+        for n in wk_str_lit_names(wk).into_iter().flatten() {
+            on_name(n);
+        }
+    }
+    if saw_nat_cmp {
+        if let Some(n) = wk.bool_ {
+            on_name(n);
+        }
+    }
+}
+
+fn emit_reordered_units(
+    arena: &mut GlobalArena,
+    base_decl_len: usize,
+    first_block: usize,
+    units: &[UnitSpan],
+    emit_order: &[usize],
+) {
+    let mut decl_slots: Vec<Option<Decl>> = arena.decls.drain(base_decl_len..).map(Some).collect();
+    arena.inductive_blocks.truncate(first_block);
+
+    if base_decl_len == 0 {
+        arena.decl_by_name.clear();
+    } else {
+        for decl in decl_slots.iter().flatten() {
+            let name = decl.name();
+            if let Some(&existing) = arena.decl_by_name.get(&name) {
+                if (existing.0 as usize) >= base_decl_len {
+                    arena.decl_by_name.remove(&name);
+                }
+            }
+        }
+    }
+
+    for &u_idx in emit_order {
+        match units[u_idx] {
+            UnitSpan::Single(old_idx) => {
+                let new_id = DeclId(arena.decls.len() as u32);
+                let rel = old_idx as usize - base_decl_len;
+                let decl = decl_slots[rel].take().expect("single decl emitted once");
+                arena.decl_by_name.entry(decl.name()).or_insert(new_id);
+                arena.decls.push(decl);
+            }
+            UnitSpan::Block(span) => {
+                let types_start = arena.decls.len() as u32;
+                let types_len = span.types_end - span.types_start;
+                let ctors_len = span.ctors_end - span.ctors_start;
+                let recs_len = span.recs_end - span.recs_start;
+                for old_idx in span.types_start..span.recs_end {
+                    let new_id = DeclId(arena.decls.len() as u32);
+                    let rel = old_idx as usize - base_decl_len;
+                    let decl = decl_slots[rel].take().expect("block decl emitted once");
+                    arena.decl_by_name.entry(decl.name()).or_insert(new_id);
+                    arena.decls.push(decl);
+                }
+                let types_end = types_start + types_len;
+                let ctors_end = types_end + ctors_len;
+                let recs_end = ctors_end + recs_len;
+                arena.inductive_blocks.push(InductiveBlockSpan {
+                    types_start,
+                    types_end,
+                    ctors_start: types_end,
+                    ctors_end,
+                    recs_start: ctors_end,
+                    recs_end,
+                });
+            }
+        }
+    }
+}
+
 /// Reorder declarations in an `.olean`-loaded `GlobalArena` into a deterministic topological
 /// order over atomic declaration units (single decls and inductive blocks) in place.
 ///
@@ -106,12 +418,6 @@ pub fn topo_sort_olean_arena(arena: &mut GlobalArena) -> Result<(), KernelError>
     validate_inductive_block_spans(arena)?;
     if arena.decls.len() <= 1 {
         return Ok(());
-    }
-
-    #[derive(Clone, Copy)]
-    enum UnitSpan {
-        Single(u32),
-        Block(InductiveBlockSpan),
     }
 
     let mut units: Vec<UnitSpan> = Vec::with_capacity(arena.decls.len());
@@ -149,13 +455,7 @@ pub fn topo_sort_olean_arena(arena: &mut GlobalArena) -> Result<(), KernelError>
             }
         }
         if let Decl::Quot { kind, .. } = decl {
-            let qk = match kind {
-                QuotKind::Type => 0,
-                QuotKind::Ctor => 1,
-                QuotKind::Lift => 2,
-                QuotKind::Ind => 3,
-            };
-            quot_units[qk] = Some(u_idx);
+            quot_units[quot_kind_rank(*kind)] = Some(u_idx);
         }
         units.push(UnitSpan::Single(decl_idx as u32));
         decl_idx += 1;
@@ -170,19 +470,11 @@ pub fn topo_sort_olean_arena(arena: &mut GlobalArena) -> Result<(), KernelError>
     let nat_u = unit_enc(wk.nat);
     let bool_u = unit_enc(wk.bool_);
     let eq_u = unit_enc(wk.eq);
-    let str_max_u = [
-        wk.string,
-        wk.string_of_list,
-        wk.string_mk,
-        wk.list,
-        wk.char_,
-        wk.char_of_nat,
-        wk.nat,
-    ]
-    .into_iter()
-    .map(unit_enc)
-    .max()
-    .unwrap_or(0);
+    let str_max_u = wk_str_lit_names(&wk)
+        .into_iter()
+        .map(unit_enc)
+        .max()
+        .unwrap_or(0);
 
     // Tier 1: O(E) bottom-up `max_unit[i]` pass verifies whether the arena is already
     // topologically sorted (and computes the exact already-sorted prefix `0..first_bad`
@@ -265,12 +557,7 @@ pub fn topo_sort_olean_arena(arena: &mut GlobalArena) -> Result<(), KernelError>
                     } => *is_unsafe || (root_ok(*ty) && root_ok(*val)),
                     Decl::Theorem { ty, val, .. } => root_ok(*ty) && root_ok(*val),
                     Decl::Quot { ty, kind, .. } => {
-                        let rank = match kind {
-                            QuotKind::Type => 0,
-                            QuotKind::Ctor => 1,
-                            QuotKind::Lift => 2,
-                            QuotKind::Ind => 3,
-                        };
+                        let rank = quot_kind_rank(*kind);
                         root_ok(*ty)
                             && eq_u <= limit_enc
                             && quot_units[..rank]
@@ -281,28 +568,14 @@ pub fn topo_sort_olean_arena(arena: &mut GlobalArena) -> Result<(), KernelError>
                     Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => true,
                 },
                 UnitSpan::Block(span) => {
-                    let mut any_unsafe = false;
-                    for d in span.types_start..span.recs_end {
-                        match &arena.decls[d as usize] {
-                            Decl::Inductive(i) if i.is_unsafe => any_unsafe = true,
-                            Decl::Constructor(c) if c.is_unsafe => any_unsafe = true,
-                            Decl::Recursor(r) if r.is_unsafe => any_unsafe = true,
-                            Decl::Axiom { .. }
-                            | Decl::Definition { .. }
-                            | Decl::Theorem { .. }
-                            | Decl::Opaque { .. }
-                            | Decl::Quot { .. }
-                            | Decl::Inductive(_)
-                            | Decl::Constructor(_)
-                            | Decl::Recursor(_) => {}
-                        }
-                    }
-                    if any_unsafe {
+                    let u_start = span.types_start as usize;
+                    let u_end = span.recs_end as usize;
+                    if unit_is_unsafe_block(arena, u_start, u_end, true) {
                         true
                     } else {
                         let mut all_ok = true;
-                        for d in span.types_start..span.recs_end {
-                            match &arena.decls[d as usize] {
+                        for decl in &arena.decls[u_start..u_end] {
+                            match decl {
                                 Decl::Inductive(i) => all_ok &= root_ok(i.ty),
                                 Decl::Constructor(c) => all_ok &= root_ok(c.ty),
                                 Decl::Recursor(r) => {
@@ -362,161 +635,44 @@ pub fn topo_sort_olean_arena(arena: &mut GlobalArena) -> Result<(), KernelError>
             }
             deps.clear();
 
-            let add_opt = |opt: Option<NameId>, deps: &mut Vec<u32>| {
-                if let Some(n) = opt {
-                    let enc = unit_of_name.get(n.0 as usize).copied().unwrap_or(0);
-                    if enc != 0 {
-                        let dep = enc - 1;
-                        if dep >= first_bad_u32 && dep != u_u32 {
-                            deps.push(dep);
+            let unit = units[u_idx];
+            push_unit_dep_roots(arena, unit, &mut stack);
+            let mut quot_eq: Option<NameId> = None;
+            if let UnitSpan::Single(d_idx) = unit {
+                if let Decl::Quot { kind, .. } = &arena.decls[d_idx as usize] {
+                    quot_eq = wk.eq;
+                    for &prev in quot_units[..quot_kind_rank(*kind)].iter().flatten() {
+                        if prev >= first_bad_u32 && prev != u_u32 {
+                            deps.push(prev);
                         }
+                    }
+                }
+            }
+
+            let mut add_name = |n: NameId| {
+                let enc = unit_of_name.get(n.0 as usize).copied().unwrap_or(0);
+                if enc != 0 {
+                    let dep = enc - 1;
+                    if dep >= first_bad_u32 && dep != u_u32 {
+                        deps.push(dep);
                     }
                 }
             };
+            if let Some(eq_name) = quot_eq {
+                add_name(eq_name);
+            }
 
-            match units[u_idx] {
-                UnitSpan::Single(d_idx) => match &arena.decls[d_idx as usize] {
-                    Decl::Axiom { ty, is_unsafe, .. } => {
-                        if !*is_unsafe {
-                            stack.push(*ty);
-                        }
-                    }
-                    decl @ Decl::Definition {
-                        ty, val, safety, ..
-                    } => match safety {
-                        DefinitionSafety::Safe => stack.extend([*ty, *val]),
-                        DefinitionSafety::Partial if !is_compiler_partial(arena, decl) => {
-                            stack.extend([*ty, *val]);
-                        }
-                        DefinitionSafety::Partial | DefinitionSafety::Unsafe => {}
-                    },
-                    Decl::Opaque {
-                        ty, val, is_unsafe, ..
-                    } => {
-                        if !*is_unsafe {
-                            stack.extend([*ty, *val]);
-                        }
-                    }
-                    Decl::Theorem { ty, val, .. } => stack.extend([*ty, *val]),
-                    Decl::Quot { ty, kind, .. } => {
-                        stack.push(*ty);
-                        add_opt(wk.eq, &mut deps);
-                        let rank = match kind {
-                            QuotKind::Type => 0,
-                            QuotKind::Ctor => 1,
-                            QuotKind::Lift => 2,
-                            QuotKind::Ind => 3,
-                        };
-                        for &prev in quot_units[..rank].iter().flatten() {
-                            if prev >= first_bad_u32 && prev != u_u32 {
-                                deps.push(prev);
-                            }
-                        }
-                    }
-                    Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => {}
+            let lit_flags = visit_expr_dep_names(
+                arena,
+                &wk,
+                &mut stack,
+                |idx| {
+                    (prune_max_unit.is_empty() || prune_max_unit[idx] > first_bad_u32)
+                        && seen.insert(idx as u32)
                 },
-                UnitSpan::Block(span) => {
-                    let mut any_unsafe = false;
-                    for d in span.types_start..span.recs_end {
-                        match &arena.decls[d as usize] {
-                            Decl::Inductive(i) if i.is_unsafe => any_unsafe = true,
-                            Decl::Constructor(c) if c.is_unsafe => any_unsafe = true,
-                            Decl::Recursor(r) if r.is_unsafe => any_unsafe = true,
-                            Decl::Axiom { .. }
-                            | Decl::Definition { .. }
-                            | Decl::Theorem { .. }
-                            | Decl::Opaque { .. }
-                            | Decl::Quot { .. }
-                            | Decl::Inductive(_)
-                            | Decl::Constructor(_)
-                            | Decl::Recursor(_) => {}
-                        }
-                    }
-                    if !any_unsafe {
-                        for d in span.types_start..span.recs_end {
-                            match &arena.decls[d as usize] {
-                                Decl::Inductive(i) => stack.push(i.ty),
-                                Decl::Constructor(c) => stack.push(c.ty),
-                                Decl::Recursor(r) => {
-                                    stack.push(r.ty);
-                                    stack.extend(r.rules.iter().map(|rule| rule.rhs));
-                                }
-                                Decl::Axiom { .. }
-                                | Decl::Definition { .. }
-                                | Decl::Theorem { .. }
-                                | Decl::Opaque { .. }
-                                | Decl::Quot { .. } => {}
-                            }
-                        }
-                    }
-                }
-            }
-
-            let mut saw_lit_nat = false;
-            let mut saw_lit_str = false;
-            let mut saw_nat_cmp = false;
-
-            while let Some(eid) = stack.pop() {
-                let idx = eid.0 as usize;
-                if idx >= n_exprs {
-                    continue;
-                }
-                if !prune_max_unit.is_empty() && prune_max_unit[idx] <= first_bad_u32 {
-                    continue;
-                }
-                if !seen.insert(eid.0) {
-                    continue;
-                }
-                let e = arena.expr_hot[idx];
-                match e.tag {
-                    ExprTag::Const => {
-                        let enc = unit_of_name.get(e.a as usize).copied().unwrap_or(0);
-                        if enc != 0 {
-                            let dep = enc - 1;
-                            if dep >= first_bad_u32 && dep != u_u32 {
-                                deps.push(dep);
-                            }
-                        }
-                        if Some(NameId(e.a)) == wk.nat_beq || Some(NameId(e.a)) == wk.nat_ble {
-                            saw_nat_cmp = true;
-                        }
-                    }
-                    ExprTag::Proj => {
-                        let enc = unit_of_name.get(e.a as usize).copied().unwrap_or(0);
-                        if enc != 0 {
-                            let dep = enc - 1;
-                            if dep >= first_bad_u32 && dep != u_u32 {
-                                deps.push(dep);
-                            }
-                        }
-                        stack.push(ExprId(e.c));
-                    }
-                    ExprTag::MData => stack.push(ExprId(e.a)),
-                    ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                        stack.extend([ExprId(e.a), ExprId(e.b)]);
-                    }
-                    ExprTag::LetE => stack.extend([ExprId(e.a), ExprId(e.b), ExprId(e.c)]),
-                    ExprTag::LitNat => saw_lit_nat = true,
-                    ExprTag::LitStr => saw_lit_str = true,
-                    ExprTag::Sort | ExprTag::BVar | ExprTag::FVar => {}
-                }
-            }
-
-            if saw_lit_nat {
-                add_opt(wk.nat, &mut deps);
-            }
-            if saw_lit_str {
-                add_opt(wk.string, &mut deps);
-                add_opt(wk.string_of_list, &mut deps);
-                add_opt(wk.string_mk, &mut deps);
-                add_opt(wk.list, &mut deps);
-                add_opt(wk.char_, &mut deps);
-                add_opt(wk.char_of_nat, &mut deps);
-                add_opt(wk.nat, &mut deps);
-            }
-            if saw_nat_cmp {
-                add_opt(wk.bool_, &mut deps);
-            }
+                &mut add_name,
+            );
+            emit_implicit_wk_deps(&wk, lit_flags, &mut add_name);
 
             if !deps.is_empty() {
                 deps.sort_unstable();
@@ -626,68 +782,7 @@ pub fn topo_sort_olean_arena(arena: &mut GlobalArena) -> Result<(), KernelError>
         return Ok(());
     }
 
-    let old_decls = std::mem::take(&mut arena.decls);
-    let old_metas = std::mem::take(&mut arena.decl_meta);
-    let mut decl_slots: Vec<Option<Decl>> = old_decls.into_iter().map(Some).collect();
-    let mut meta_slots: Vec<Option<crate::arena::intern::DeclMeta>> =
-        old_metas.into_iter().map(Some).collect();
-
-    let mut new_decls = Vec::with_capacity(decl_slots.len());
-    let mut new_metas = Vec::with_capacity(meta_slots.len());
-    let mut new_blocks = Vec::with_capacity(arena.inductive_blocks.len());
-    let mut new_by_name: FxHashMap<NameId, DeclId> =
-        FxHashMap::with_capacity_and_hasher(decl_slots.len(), Default::default());
-
-    for u_idx in emit_order {
-        match units[u_idx] {
-            UnitSpan::Single(old_idx) => {
-                let new_id = DeclId(new_decls.len() as u32);
-                let decl = decl_slots[old_idx as usize]
-                    .take()
-                    .expect("single decl emitted once");
-                let meta = meta_slots[old_idx as usize]
-                    .take()
-                    .expect("single meta emitted once");
-                new_by_name.entry(decl.name()).or_insert(new_id);
-                new_decls.push(decl);
-                new_metas.push(meta);
-            }
-            UnitSpan::Block(span) => {
-                let types_start = new_decls.len() as u32;
-                let types_len = span.types_end - span.types_start;
-                let ctors_len = span.ctors_end - span.ctors_start;
-                let recs_len = span.recs_end - span.recs_start;
-                for old_idx in span.types_start..span.recs_end {
-                    let new_id = DeclId(new_decls.len() as u32);
-                    let decl = decl_slots[old_idx as usize]
-                        .take()
-                        .expect("block decl emitted once");
-                    let meta = meta_slots[old_idx as usize]
-                        .take()
-                        .expect("block meta emitted once");
-                    new_by_name.entry(decl.name()).or_insert(new_id);
-                    new_decls.push(decl);
-                    new_metas.push(meta);
-                }
-                let types_end = types_start + types_len;
-                let ctors_end = types_end + ctors_len;
-                let recs_end = ctors_end + recs_len;
-                new_blocks.push(InductiveBlockSpan {
-                    types_start,
-                    types_end,
-                    ctors_start: types_end,
-                    ctors_end,
-                    recs_start: ctors_end,
-                    recs_end,
-                });
-            }
-        }
-    }
-
-    arena.decls = new_decls;
-    arena.decl_meta = new_metas;
-    arena.decl_by_name = new_by_name;
-    arena.inductive_blocks = new_blocks;
+    emit_reordered_units(arena, 0, 0, &units, &emit_order);
     Ok(())
 }
 
@@ -726,11 +821,6 @@ pub fn topo_sort_arena_range_with_upgrades(
         return Ok(());
     }
 
-    enum UnitSpan {
-        Single(u32),
-        Block(InductiveBlockSpan),
-    }
-
     let first_block = arena
         .inductive_blocks
         .partition_point(|s| (s.types_start as usize) < base_decl_len);
@@ -760,13 +850,7 @@ pub fn topo_sort_arena_range_with_upgrades(
         let decl = &arena.decls[decl_idx];
         unit_of_name.entry(decl.name()).or_insert(u_idx);
         if let Decl::Quot { kind, .. } = decl {
-            let qk = match kind {
-                QuotKind::Type => 0,
-                QuotKind::Ctor => 1,
-                QuotKind::Lift => 2,
-                QuotKind::Ind => 3,
-            };
-            quot_units[qk] = Some(u_idx);
+            quot_units[quot_kind_rank(*kind)] = Some(u_idx);
         }
         units.push(UnitSpan::Single(decl_idx as u32));
         decl_idx += 1;
@@ -790,247 +874,69 @@ pub fn topo_sort_arena_range_with_upgrades(
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); num_units];
     let mut in_deg: Vec<usize> = vec![0; num_units];
     let mut stack: Vec<ExprId> = Vec::with_capacity(256);
-    let num_exprs = arena.num_exprs();
-    let mut seen_expr_bits: Vec<u64> = vec![0u64; num_exprs.div_ceil(64)];
-    let mut dirty_expr_words: Vec<u32> = Vec::with_capacity(256);
-    let mut seen_dep_bits: Vec<u64> = vec![0u64; num_units.div_ceil(64)];
-    let mut dirty_dep_words: Vec<u32> = Vec::with_capacity(64);
+    let mut seen_expr = DirtyBitset::new(arena.num_exprs(), 256);
+    let mut seen_dep = DirtyBitset::new(num_units, 64);
     let mut unit_deps: Vec<usize> = Vec::with_capacity(32);
 
-    #[inline(always)]
-    fn mark_bit_u32(bits: &mut [u64], dirty: &mut Vec<u32>, idx: usize) -> bool {
-        let w = idx >> 6;
-        let m = 1u64 << (idx & 63);
-        let slot = &mut bits[w];
-        if (*slot & m) != 0 {
-            return false;
-        }
-        if *slot == 0 {
-            dirty.push(w as u32);
-        }
-        *slot |= m;
-        true
-    }
-
-    for (u_idx, unit) in units.iter().enumerate() {
+    for (u_idx, &unit) in units.iter().enumerate() {
         stack.clear();
-        for w in dirty_expr_words.drain(..) {
-            seen_expr_bits[w as usize] = 0;
-        }
-        for w in dirty_dep_words.drain(..) {
-            seen_dep_bits[w as usize] = 0;
-        }
+        seen_expr.clear();
+        seen_dep.clear();
         unit_deps.clear();
 
         let mut add_dep = |dep: usize| {
-            if dep != u_idx && mark_bit_u32(&mut seen_dep_bits, &mut dirty_dep_words, dep) {
+            if dep != u_idx && seen_dep.insert(dep) {
                 unit_deps.push(dep);
             }
         };
 
-        match *unit {
-            UnitSpan::Single(d_idx) => match &arena.decls[d_idx as usize] {
-                Decl::Axiom { ty, is_unsafe, .. } => {
-                    if !*is_unsafe {
-                        stack.push(*ty);
-                    }
-                }
-                decl @ Decl::Definition {
-                    ty, val, safety, ..
-                } => match safety {
-                    DefinitionSafety::Safe => stack.extend([*ty, *val]),
-                    DefinitionSafety::Partial if !is_compiler_partial(arena, decl) => {
-                        stack.extend([*ty, *val]);
-                    }
-                    DefinitionSafety::Partial | DefinitionSafety::Unsafe => {}
-                },
-                Decl::Opaque {
-                    ty, val, is_unsafe, ..
-                } => {
-                    if !*is_unsafe {
-                        stack.extend([*ty, *val]);
-                    }
-                }
-                Decl::Theorem { ty, val, .. } => stack.extend([*ty, *val]),
-                Decl::Quot { ty, kind, .. } => {
-                    stack.push(*ty);
-                    if let Some(n) = wk.eq {
-                        if let Some(&dep) = unit_of_name.get(&n) {
-                            add_dep(dep);
-                        }
-                    }
-                    let rank = match kind {
-                        QuotKind::Type => 0,
-                        QuotKind::Ctor => 1,
-                        QuotKind::Lift => 2,
-                        QuotKind::Ind => 3,
-                    };
-                    for &prev in quot_units[..rank].iter().flatten() {
-                        add_dep(prev);
-                    }
-                }
-                Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => {}
-            },
-            UnitSpan::Block(span) => {
-                let mut any_unsafe = false;
-                for d in span.types_start..span.recs_end {
-                    match &arena.decls[d as usize] {
-                        Decl::Inductive(i) if i.is_unsafe => any_unsafe = true,
-                        Decl::Constructor(c) if c.is_unsafe => any_unsafe = true,
-                        Decl::Recursor(r) if r.is_unsafe => any_unsafe = true,
-                        Decl::Axiom { .. }
-                        | Decl::Definition { .. }
-                        | Decl::Theorem { .. }
-                        | Decl::Opaque { .. }
-                        | Decl::Quot { .. }
-                        | Decl::Inductive(_)
-                        | Decl::Constructor(_)
-                        | Decl::Recursor(_) => {}
-                    }
-                }
-                if !any_unsafe {
-                    for d in span.types_start..span.recs_end {
-                        match &arena.decls[d as usize] {
-                            Decl::Inductive(i) => stack.push(i.ty),
-                            Decl::Constructor(c) => stack.push(c.ty),
-                            Decl::Recursor(r) => {
-                                stack.push(r.ty);
-                                stack.extend(r.rules.iter().map(|rule| rule.rhs));
-                            }
-                            Decl::Axiom { .. }
-                            | Decl::Definition { .. }
-                            | Decl::Theorem { .. }
-                            | Decl::Opaque { .. }
-                            | Decl::Quot { .. } => {}
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut saw_lit_nat = false;
-        let mut saw_lit_str = false;
-        let mut saw_nat_cmp = false;
-
-        while let Some(eid) = stack.pop() {
-            let idx = eid.0 as usize;
-            if idx >= num_exprs {
-                continue;
-            }
-            let e = arena.get_expr(eid);
-            match e.tag {
-                ExprTag::Sort | ExprTag::BVar | ExprTag::FVar => {}
-                ExprTag::LitNat => saw_lit_nat = true,
-                ExprTag::LitStr => saw_lit_str = true,
-                ExprTag::Const => {
-                    let cname = NameId(e.a);
-                    if let Some(&dep) = unit_of_name.get(&cname) {
+        push_unit_dep_roots(arena, unit, &mut stack);
+        if let UnitSpan::Single(d_idx) = unit {
+            if let Decl::Quot { kind, .. } = &arena.decls[d_idx as usize] {
+                if let Some(n) = wk.eq {
+                    if let Some(&dep) = unit_of_name.get(&n) {
                         add_dep(dep);
-                    } else if min_upgraded_unit < base_decl_len {
-                        if let Some(did) = arena.get_decl_id(cname) {
-                            if (did.0 as usize) < base_decl_len {
-                                let (b_unit, _, _) = decl_unit_span(arena, did.0 as usize);
-                                if b_unit >= min_upgraded_unit {
-                                    for req_d in collect_delta_deps_through_base(
-                                        arena,
-                                        base_decl_len,
-                                        min_upgraded_unit,
-                                        &unit_of_name,
-                                        b_unit,
-                                        &mut base_to_delta_memo,
-                                        &mut base_visiting,
-                                    ) {
-                                        add_dep(req_d);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if Some(cname) == wk.nat_beq || Some(cname) == wk.nat_ble {
-                        saw_nat_cmp = true;
                     }
                 }
-                ExprTag::Proj => {
-                    if mark_bit_u32(&mut seen_expr_bits, &mut dirty_expr_words, idx) {
-                        let sname = NameId(e.a);
-                        if let Some(&dep) = unit_of_name.get(&sname) {
-                            add_dep(dep);
-                        } else if min_upgraded_unit < base_decl_len {
-                            if let Some(did) = arena.get_decl_id(sname) {
-                                if (did.0 as usize) < base_decl_len {
-                                    let (b_unit, _, _) = decl_unit_span(arena, did.0 as usize);
-                                    if b_unit >= min_upgraded_unit {
-                                        for req_d in collect_delta_deps_through_base(
-                                            arena,
-                                            base_decl_len,
-                                            min_upgraded_unit,
-                                            &unit_of_name,
-                                            b_unit,
-                                            &mut base_to_delta_memo,
-                                            &mut base_visiting,
-                                        ) {
-                                            add_dep(req_d);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        stack.push(ExprId(e.c));
-                    }
-                }
-                ExprTag::MData => {
-                    if mark_bit_u32(&mut seen_expr_bits, &mut dirty_expr_words, idx) {
-                        stack.push(ExprId(e.a));
-                    }
-                }
-                ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                    if mark_bit_u32(&mut seen_expr_bits, &mut dirty_expr_words, idx) {
-                        stack.push(ExprId(e.a));
-                        stack.push(ExprId(e.b));
-                    }
-                }
-                ExprTag::LetE => {
-                    if mark_bit_u32(&mut seen_expr_bits, &mut dirty_expr_words, idx) {
-                        stack.push(ExprId(e.a));
-                        stack.push(ExprId(e.b));
-                        stack.push(ExprId(e.c));
-                    }
+                for &prev in quot_units[..quot_kind_rank(*kind)].iter().flatten() {
+                    add_dep(prev);
                 }
             }
         }
 
-        if saw_lit_nat {
-            if let Some(n) = wk.nat {
-                if let Some(&dep) = unit_of_name.get(&n) {
-                    add_dep(dep);
+        let mut add_name_ref = |cname: NameId, resolve_base: bool| {
+            if let Some(&dep) = unit_of_name.get(&cname) {
+                add_dep(dep);
+            } else if resolve_base && min_upgraded_unit < base_decl_len {
+                if let Some(did) = arena.get_decl_id(cname) {
+                    if (did.0 as usize) < base_decl_len {
+                        let (b_unit, _, _) = decl_unit_span(arena, did.0 as usize);
+                        if b_unit >= min_upgraded_unit {
+                            for req_d in collect_delta_deps_through_base(
+                                arena,
+                                base_decl_len,
+                                min_upgraded_unit,
+                                &unit_of_name,
+                                b_unit,
+                                &mut base_to_delta_memo,
+                                &mut base_visiting,
+                            ) {
+                                add_dep(req_d);
+                            }
+                        }
+                    }
                 }
             }
-        }
-        if saw_lit_str {
-            for n in [
-                wk.string,
-                wk.string_of_list,
-                wk.string_mk,
-                wk.list,
-                wk.char_,
-                wk.char_of_nat,
-                wk.nat,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if let Some(&dep) = unit_of_name.get(&n) {
-                    add_dep(dep);
-                }
-            }
-        }
-        if saw_nat_cmp {
-            if let Some(n) = wk.bool_ {
-                if let Some(&dep) = unit_of_name.get(&n) {
-                    add_dep(dep);
-                }
-            }
-        }
+        };
+
+        let lit_flags = visit_expr_dep_names(
+            arena,
+            &wk,
+            &mut stack,
+            |idx| seen_expr.insert(idx),
+            |cname| add_name_ref(cname, true),
+        );
+        emit_implicit_wk_deps(&wk, lit_flags, |n| add_name_ref(n, false));
 
         in_deg[u_idx] = unit_deps.len();
         for &dep in &unit_deps {
@@ -1067,68 +973,7 @@ pub fn topo_sort_arena_range_with_upgrades(
         return Ok(());
     }
 
-    let mut decl_slots: Vec<Option<Decl>> = arena.decls.drain(base_decl_len..).map(Some).collect();
-    let mut meta_slots: Vec<Option<crate::arena::intern::DeclMeta>> =
-        arena.decl_meta.drain(base_decl_len..).map(Some).collect();
-    arena.inductive_blocks.truncate(first_block);
-
-    for decl in decl_slots.iter().flatten() {
-        let name = decl.name();
-        if let Some(&existing) = arena.decl_by_name.get(&name) {
-            if (existing.0 as usize) >= base_decl_len {
-                arena.decl_by_name.remove(&name);
-            }
-        }
-    }
-
-    for u_idx in emit_order {
-        match units[u_idx] {
-            UnitSpan::Single(old_idx) => {
-                let new_id = DeclId(arena.decls.len() as u32);
-                let rel = old_idx as usize - base_decl_len;
-                let decl = decl_slots[rel]
-                    .take()
-                    .expect("single delta decl emitted once");
-                let meta = meta_slots[rel]
-                    .take()
-                    .expect("single delta meta emitted once");
-                arena.decl_by_name.entry(decl.name()).or_insert(new_id);
-                arena.decls.push(decl);
-                arena.decl_meta.push(meta);
-            }
-            UnitSpan::Block(span) => {
-                let types_start = arena.decls.len() as u32;
-                let types_len = span.types_end - span.types_start;
-                let ctors_len = span.ctors_end - span.ctors_start;
-                let recs_len = span.recs_end - span.recs_start;
-                for old_idx in span.types_start..span.recs_end {
-                    let new_id = DeclId(arena.decls.len() as u32);
-                    let rel = old_idx as usize - base_decl_len;
-                    let decl = decl_slots[rel]
-                        .take()
-                        .expect("block delta decl emitted once");
-                    let meta = meta_slots[rel]
-                        .take()
-                        .expect("block delta meta emitted once");
-                    arena.decl_by_name.entry(decl.name()).or_insert(new_id);
-                    arena.decls.push(decl);
-                    arena.decl_meta.push(meta);
-                }
-                let types_end = types_start + types_len;
-                let ctors_end = types_end + ctors_len;
-                let recs_end = ctors_end + recs_len;
-                arena.inductive_blocks.push(InductiveBlockSpan {
-                    types_start,
-                    types_end,
-                    ctors_start: types_end,
-                    ctors_end,
-                    recs_start: ctors_end,
-                    recs_end,
-                });
-            }
-        }
-    }
-
+    emit_reordered_units(arena, base_decl_len, first_block, &units, &emit_order);
     Ok(())
 }
 
@@ -1136,27 +981,29 @@ fn validate_inductive_block_spans_range(
     arena: &GlobalArena,
     base_decl_len: usize,
 ) -> Result<(), KernelError> {
-    if base_decl_len == 0 {
-        return validate_inductive_block_spans(arena);
-    }
-    let first_block = arena
-        .inductive_blocks
-        .partition_point(|s| (s.types_start as usize) < base_decl_len);
-    if let Some(prev) = arena.inductive_blocks[..first_block]
-        .iter()
-        .rev()
-        .find(|s| s.recs_end > s.types_start)
-    {
-        if (prev.recs_end as usize) > base_decl_len {
-            return Err(KernelError::new(
-                "INVALID_BASE_DECL",
-                format!(
-                    "base_decl_len {base_decl_len} splits inductive block {}..{}",
-                    prev.types_start, prev.recs_end
-                ),
-            ));
+    let first_block = if base_decl_len == 0 {
+        0
+    } else {
+        let fb = arena
+            .inductive_blocks
+            .partition_point(|s| (s.types_start as usize) < base_decl_len);
+        if let Some(prev) = arena.inductive_blocks[..fb]
+            .iter()
+            .rev()
+            .find(|s| s.recs_end > s.types_start)
+        {
+            if (prev.recs_end as usize) > base_decl_len {
+                return Err(KernelError::new(
+                    "INVALID_BASE_DECL",
+                    format!(
+                        "base_decl_len {base_decl_len} splits inductive block {}..{}",
+                        prev.types_start, prev.recs_end
+                    ),
+                ));
+            }
         }
-    }
+        fb
+    };
     let mut block_idx = first_block;
     let mut decl_idx = base_decl_len;
     while decl_idx < arena.decls.len() {
@@ -1235,84 +1082,7 @@ fn validate_inductive_block_spans_range(
 }
 
 pub fn validate_inductive_block_spans(arena: &GlobalArena) -> Result<(), KernelError> {
-    let mut block_idx = 0usize;
-    let mut decl_idx = 0usize;
-
-    while decl_idx < arena.decls.len() {
-        if let Some(span) = arena.inductive_blocks.get(block_idx).copied() {
-            if span.types_start as usize == decl_idx {
-                if !(span.types_start <= span.types_end
-                    && span.types_end == span.ctors_start
-                    && span.ctors_start <= span.ctors_end
-                    && span.ctors_end == span.recs_start
-                    && span.recs_start <= span.recs_end
-                    && (span.recs_end as usize) <= arena.decls.len())
-                {
-                    return Err(KernelError::new(
-                        "INVALID_IND_BLOCK_SPAN",
-                        "malformed inductive block slice bounds",
-                    ));
-                }
-                if span.types_start == span.types_end {
-                    return Err(KernelError::new(
-                        "IND_EMPTY_BLOCK",
-                        "inductive block must contain at least one inductive type",
-                    ));
-                }
-                for idx in span.types_start..span.types_end {
-                    if !matches!(arena.decls[idx as usize], Decl::Inductive(_)) {
-                        return Err(KernelError::new(
-                            "INVALID_IND_BLOCK_SPAN",
-                            "expected Inductive decl in types slice",
-                        ));
-                    }
-                }
-                for idx in span.ctors_start..span.ctors_end {
-                    if !matches!(arena.decls[idx as usize], Decl::Constructor(_)) {
-                        return Err(KernelError::new(
-                            "INVALID_IND_BLOCK_SPAN",
-                            "expected Constructor decl in ctors slice",
-                        ));
-                    }
-                }
-                for idx in span.recs_start..span.recs_end {
-                    if !matches!(arena.decls[idx as usize], Decl::Recursor(_)) {
-                        return Err(KernelError::new(
-                            "INVALID_IND_BLOCK_SPAN",
-                            "expected Recursor decl in recs slice",
-                        ));
-                    }
-                }
-                decl_idx = span.recs_end as usize;
-                block_idx += 1;
-                continue;
-            } else if (span.types_start as usize) < decl_idx {
-                return Err(KernelError::new(
-                    "INVALID_IND_BLOCK_SPAN",
-                    "inductive block span out of order",
-                ));
-            }
-        }
-        if matches!(
-            arena.decls[decl_idx],
-            Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_)
-        ) {
-            return Err(KernelError::new(
-                "ORPHAN_IND_DECL",
-                "inductive/constructor/recursor declaration outside inductive block",
-            ));
-        }
-        decl_idx += 1;
-    }
-
-    if block_idx != arena.inductive_blocks.len() {
-        return Err(KernelError::new(
-            "INVALID_IND_BLOCK_SPAN",
-            "unconsumed inductive block spans",
-        ));
-    }
-
-    Ok(())
+    validate_inductive_block_spans_range(arena, 0)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1378,8 +1148,6 @@ pub(crate) fn collect_wave_theorem_deps_indexed(
     let wk = WellKnownNames::from_arena(arena);
     let num_decls = arena.decls.len();
     let num_exprs = arena.num_exprs();
-    let expr_words = num_exprs.div_ceil(64);
-    let decl_words = num_decls.div_ceil(64);
     type DepScanChunk = (
         Vec<(usize, Vec<u32>)>,
         Vec<(u32, u32)>,
@@ -1387,16 +1155,13 @@ pub(crate) fn collect_wave_theorem_deps_indexed(
     );
     let scan_slice = |slice: &[(usize, ExprId)]| -> DepScanChunk {
         let mut expr_stack: Vec<ExprId> = Vec::with_capacity(256);
-        let mut seen_expr_bits: Vec<u64> = vec![0u64; expr_words];
-        let mut dirty_expr_words: Vec<u32> = Vec::with_capacity(256);
-        let mut seen_unit_bits: Vec<u64> = vec![0u64; decl_words];
-        let mut dirty_unit_words: Vec<u32> = Vec::with_capacity(64);
-        let mut seen_decl_bits: Vec<u64> = if collect_exact_decl_deps {
-            vec![0u64; decl_words]
+        let mut seen_expr = DirtyBitset::new(num_exprs, 256);
+        let mut seen_unit = DirtyBitset::new(num_decls, 64);
+        let mut seen_decl = if collect_exact_decl_deps {
+            DirtyBitset::new(num_decls, 64)
         } else {
-            Vec::new()
+            DirtyBitset::new(0, 0)
         };
-        let mut dirty_decl_words: Vec<u32> = Vec::new();
         let mut out: Vec<(usize, Vec<u32>)> = Vec::with_capacity(slice.len());
         let mut upward_edges: Vec<(u32, u32)> = Vec::new();
         let mut exact_out: Vec<(usize, Vec<usize>)> = if collect_exact_decl_deps {
@@ -1405,53 +1170,12 @@ pub(crate) fn collect_wave_theorem_deps_indexed(
             Vec::new()
         };
 
-        let lookup_did = |cname: NameId| -> Option<usize> {
-            if let Some(by_name) = arena_decl_by_name {
-                let raw = by_name.get(cname.0 as usize).copied().unwrap_or(u32::MAX);
-                if raw != u32::MAX {
-                    Some(raw as usize)
-                } else {
-                    None
-                }
-            } else {
-                arena.get_decl_id(cname).map(|did| did.0 as usize)
-            }
-        };
-        let lookup_unit = |did: usize| -> u32 {
-            if let Some(units) = decl_unit_start {
-                units[did]
-            } else {
-                decl_unit_span(arena, did).0 as u32
-            }
-        };
-
-        #[inline(always)]
-        fn mark_bit(bits: &mut [u64], dirty: &mut Vec<u32>, idx: usize) -> bool {
-            let word_idx = idx >> 6;
-            let mask = 1u64 << (idx & 63);
-            let word = &mut bits[word_idx];
-            if (*word & mask) != 0 {
-                return false;
-            }
-            if *word == 0 {
-                dirty.push(word_idx as u32);
-            }
-            *word |= mask;
-            true
-        }
-
         for &(slot, val) in slice {
             expr_stack.clear();
-            for w in dirty_expr_words.drain(..) {
-                seen_expr_bits[w as usize] = 0;
-            }
-            for w in dirty_unit_words.drain(..) {
-                seen_unit_bits[w as usize] = 0;
-            }
+            seen_expr.clear();
+            seen_unit.clear();
             if collect_exact_decl_deps {
-                for w in dirty_decl_words.drain(..) {
-                    seen_decl_bits[w as usize] = 0;
-                }
+                seen_decl.clear();
             }
             let mut deps: Vec<u32> = Vec::new();
             let mut exact_deps: Vec<usize> = Vec::new();
@@ -1459,96 +1183,39 @@ pub(crate) fn collect_wave_theorem_deps_indexed(
             let slot_u32 = slot as u32;
 
             let mut add_name_dep = |cname: NameId, exact_only: bool| {
-                if let Some(did) = lookup_did(cname) {
+                if let Some(did) = lookup_decl_id_indexed(arena, arena_decl_by_name, cname) {
                     if !exact_only {
-                        let dep_u32 = lookup_unit(did);
-                        if mark_bit(&mut seen_unit_bits, &mut dirty_unit_words, dep_u32 as usize) {
+                        let dep_u32 = lookup_unit_start_indexed(arena, decl_unit_start, did) as u32;
+                        if seen_unit.insert(dep_u32 as usize) {
                             if dep_u32 >= slot_u32 {
                                 upward_edges.push((slot_u32, dep_u32));
                             }
                             deps.push(dep_u32);
                         }
                     }
-                    if collect_exact_decl_deps
-                        && mark_bit(&mut seen_decl_bits, &mut dirty_decl_words, did)
-                    {
+                    if collect_exact_decl_deps && seen_decl.insert(did) {
                         exact_deps.push(did);
                     }
                 }
             };
 
-            let mut saw_lit_nat = false;
-            let mut saw_lit_str = false;
-            let mut saw_nat_cmp = false;
-            while let Some(eid) = expr_stack.pop() {
-                let idx = eid.0 as usize;
-                if idx >= num_exprs {
-                    continue;
-                }
-                let e = arena.get_expr(eid);
-                match e.tag {
-                    ExprTag::BVar | ExprTag::Sort | ExprTag::FVar => {}
-                    ExprTag::LitNat => saw_lit_nat = true,
-                    ExprTag::LitStr => saw_lit_str = true,
-                    ExprTag::Const => {
-                        let cname = NameId(e.a);
-                        add_name_dep(cname, false);
-                        if Some(cname) == wk.nat_beq || Some(cname) == wk.nat_ble {
-                            saw_nat_cmp = true;
-                        }
-                    }
-                    ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                        if mark_bit(&mut seen_expr_bits, &mut dirty_expr_words, idx) {
-                            expr_stack.push(ExprId(e.a));
-                            expr_stack.push(ExprId(e.b));
-                        }
-                    }
-                    ExprTag::LetE => {
-                        if mark_bit(&mut seen_expr_bits, &mut dirty_expr_words, idx) {
-                            expr_stack.push(ExprId(e.a));
-                            expr_stack.push(ExprId(e.b));
-                            expr_stack.push(ExprId(e.c));
-                        }
-                    }
-                    ExprTag::Proj => {
-                        if mark_bit(&mut seen_expr_bits, &mut dirty_expr_words, idx) {
-                            add_name_dep(NameId(e.a), false);
-                            expr_stack.push(ExprId(e.c));
-                        }
-                    }
-                    ExprTag::MData => {
-                        if mark_bit(&mut seen_expr_bits, &mut dirty_expr_words, idx) {
-                            expr_stack.push(ExprId(e.a));
-                        }
-                    }
-                }
-            }
-            if saw_lit_nat {
-                if let Some(n) = wk.nat {
-                    add_name_dep(n, false);
-                }
-                if collect_exact_decl_deps {
+            let (saw_lit_nat, saw_lit_str, saw_nat_cmp) = visit_expr_dep_names(
+                arena,
+                &wk,
+                &mut expr_stack,
+                |idx| seen_expr.insert(idx),
+                |cname| add_name_dep(cname, false),
+            );
+            emit_implicit_wk_deps(&wk, (saw_lit_nat, saw_lit_str, saw_nat_cmp), |n| {
+                add_name_dep(n, false)
+            });
+            if collect_exact_decl_deps {
+                if saw_lit_nat {
                     for n in [wk.nat_zero, wk.nat_succ].into_iter().flatten() {
                         add_name_dep(n, true);
                     }
                 }
-            }
-            if saw_lit_str {
-                for n in [
-                    wk.string,
-                    wk.string_of_list,
-                    wk.string_mk,
-                    wk.list,
-                    wk.char_,
-                    wk.char_of_nat,
-                    wk.nat,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    add_name_dep(n, false);
-                }
-                if collect_exact_decl_deps {
+                if saw_lit_str {
                     for n in [wk.list_nil, wk.list_cons, wk.nat_zero, wk.nat_succ]
                         .into_iter()
                         .flatten()
@@ -1556,12 +1223,7 @@ pub(crate) fn collect_wave_theorem_deps_indexed(
                         add_name_dep(n, true);
                     }
                 }
-            }
-            if saw_nat_cmp {
-                if let Some(n) = wk.bool_ {
-                    add_name_dep(n, false);
-                }
-                if collect_exact_decl_deps {
+                if saw_nat_cmp {
                     for n in [wk.bool_true, wk.bool_false].into_iter().flatten() {
                         add_name_dep(n, true);
                     }
@@ -1656,6 +1318,27 @@ fn merge_sorted_intervals(raw: &mut [(u32, u32)]) -> Vec<(u32, u32)> {
 }
 
 impl ElidedProofDepGraph {
+    fn push_chunk(&mut self, slot: usize, deps: &[u32]) {
+        if deps.is_empty() {
+            return;
+        }
+        if slot >= self.heads.len() {
+            self.heads.resize(slot + 1, u32::MAX);
+        }
+        let start = self.pool.len() as u32;
+        let len = deps.len() as u32;
+        self.pool.extend_from_slice(deps);
+        let chunk_idx = self.chunks.len() as u32;
+        let prev = self.heads[slot];
+        self.chunks.push(ElidedDepChunk {
+            slot: slot as u32,
+            start,
+            len,
+            next: prev,
+        });
+        self.heads[slot] = chunk_idx;
+    }
+
     /// Record precomputed theorem proof dependencies from `collect_wave_theorem_deps`
     /// without re-traversing expression ASTs.
     pub(crate) fn record_precomputed(&mut self, wave: &WaveTheoremDeps) {
@@ -1675,27 +1358,10 @@ impl ElidedProofDepGraph {
             self.merged_upward_len = self.upward_edges.len();
         }
         for (slot, deps) in &wave.entries {
-            if deps.is_empty() {
-                continue;
-            }
-            let slot = *slot;
-            if slot >= self.heads.len() {
-                self.heads.resize(slot + 1, u32::MAX);
-            }
-            let start = self.pool.len() as u32;
-            let len = deps.len() as u32;
-            self.pool.extend_from_slice(deps);
-            let chunk_idx = self.chunks.len() as u32;
-            let prev = self.heads[slot];
-            self.chunks.push(ElidedDepChunk {
-                slot: slot as u32,
-                start,
-                len,
-                next: prev,
-            });
-            self.heads[slot] = chunk_idx;
+            self.push_chunk(*slot, deps);
         }
     }
+
     pub(crate) fn record_theorem_vals(
         &mut self,
         arena: &GlobalArena,
@@ -1707,7 +1373,7 @@ impl ElidedProofDepGraph {
         }
         let wk = WellKnownNames::from_arena(arena);
         let mut expr_stack: Vec<ExprId> = Vec::new();
-        let mut seen_exprs: FxHashSet<ExprId> = FxHashSet::default();
+        let mut seen_exprs: FxHashSet<usize> = FxHashSet::default();
         let mut seen_units: FxHashSet<u32> = FxHashSet::default();
         let mut deps: Vec<u32> = Vec::new();
 
@@ -1718,75 +1384,23 @@ impl ElidedProofDepGraph {
             deps.clear();
             expr_stack.push(val);
 
-            let add_name_dep =
-                |cname: NameId, seen_units: &mut FxHashSet<u32>, deps: &mut Vec<u32>| {
-                    if let Some(did) = arena.get_decl_id(cname) {
-                        let (dep_unit, _, _) = decl_unit_span(arena, did.0 as usize);
-                        let dep_u32 = dep_unit as u32;
-                        if seen_units.insert(dep_u32) {
-                            deps.push(dep_u32);
-                        }
+            let mut add_name_dep = |cname: NameId| {
+                if let Some(did) = arena.get_decl_id(cname) {
+                    let dep_u32 = decl_unit_span(arena, did.0 as usize).0 as u32;
+                    if seen_units.insert(dep_u32) {
+                        deps.push(dep_u32);
                     }
-                };
+                }
+            };
 
-            let mut saw_lit_nat = false;
-            let mut saw_lit_str = false;
-            let mut saw_nat_cmp = false;
-            while let Some(eid) = expr_stack.pop() {
-                if (eid.0 as usize) >= arena.num_exprs() || !seen_exprs.insert(eid) {
-                    continue;
-                }
-                let e = arena.get_expr(eid);
-                match e.tag {
-                    ExprTag::Const => {
-                        let cname = NameId(e.a);
-                        add_name_dep(cname, &mut seen_units, &mut deps);
-                        if Some(cname) == wk.nat_beq || Some(cname) == wk.nat_ble {
-                            saw_nat_cmp = true;
-                        }
-                    }
-                    ExprTag::Proj => {
-                        add_name_dep(NameId(e.a), &mut seen_units, &mut deps);
-                        expr_stack.push(ExprId(e.c));
-                    }
-                    ExprTag::MData => expr_stack.push(ExprId(e.a)),
-                    ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                        expr_stack.extend([ExprId(e.a), ExprId(e.b)]);
-                    }
-                    ExprTag::LetE => {
-                        expr_stack.extend([ExprId(e.a), ExprId(e.b), ExprId(e.c)]);
-                    }
-                    ExprTag::LitNat => saw_lit_nat = true,
-                    ExprTag::LitStr => saw_lit_str = true,
-                    ExprTag::BVar | ExprTag::Sort | ExprTag::FVar => {}
-                }
-            }
-            if saw_lit_nat {
-                if let Some(n) = wk.nat {
-                    add_name_dep(n, &mut seen_units, &mut deps);
-                }
-            }
-            if saw_lit_str {
-                for n in [
-                    wk.string,
-                    wk.string_of_list,
-                    wk.string_mk,
-                    wk.list,
-                    wk.char_,
-                    wk.char_of_nat,
-                    wk.nat,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    add_name_dep(n, &mut seen_units, &mut deps);
-                }
-            }
-            if saw_nat_cmp {
-                if let Some(n) = wk.bool_ {
-                    add_name_dep(n, &mut seen_units, &mut deps);
-                }
-            }
+            let lit_flags = visit_expr_dep_names(
+                arena,
+                &wk,
+                &mut expr_stack,
+                |idx| seen_exprs.insert(idx),
+                &mut add_name_dep,
+            );
+            emit_implicit_wk_deps(&wk, lit_flags, &mut add_name_dep);
 
             if deps.is_empty() {
                 return;
@@ -1797,21 +1411,7 @@ impl ElidedProofDepGraph {
                     self.upward_edges.push((slot_u32, dep));
                 }
             }
-            if slot >= self.heads.len() {
-                self.heads.resize(slot + 1, u32::MAX);
-            }
-            let start = self.pool.len() as u32;
-            let len = deps.len() as u32;
-            self.pool.extend_from_slice(&deps);
-            let chunk_idx = self.chunks.len() as u32;
-            let prev = self.heads[slot];
-            self.chunks.push(ElidedDepChunk {
-                slot: slot as u32,
-                start,
-                len,
-                next: prev,
-            });
-            self.heads[slot] = chunk_idx;
+            self.push_chunk(slot, &deps);
         };
 
         for &slot in slots {
@@ -2003,13 +1603,11 @@ impl ElidedProofDepGraph {
         }
     }
 
-    fn extend_deps_for_decl_bits(
+    fn extend_deps_for_decl_with(
         &self,
         decl_idx: usize,
         min_unit_start: usize,
-        seen_unit_bits: &mut [u64],
-        dirty_unit_words: &mut Vec<u32>,
-        out: &mut Vec<usize>,
+        mut on_dep: impl FnMut(usize),
     ) {
         let mut cur = self.heads.get(decl_idx).copied().unwrap_or(u32::MAX);
         while cur != u32::MAX {
@@ -2019,38 +1617,7 @@ impl ElidedProofDepGraph {
             for &dep_u32 in &self.pool[start..end] {
                 let dep = dep_u32 as usize;
                 if dep >= min_unit_start {
-                    let w = dep >> 6;
-                    let m = 1u64 << (dep & 63);
-                    let slot = &mut seen_unit_bits[w];
-                    if (*slot & m) == 0 {
-                        if *slot == 0 {
-                            dirty_unit_words.push(w as u32);
-                        }
-                        *slot |= m;
-                        out.push(dep);
-                    }
-                }
-            }
-            cur = chunk.next;
-        }
-    }
-
-    fn extend_deps_for_decl(
-        &self,
-        decl_idx: usize,
-        min_unit_start: usize,
-        seen_units: &mut FxHashSet<usize>,
-        out: &mut Vec<usize>,
-    ) {
-        let mut cur = self.heads.get(decl_idx).copied().unwrap_or(u32::MAX);
-        while cur != u32::MAX {
-            let chunk = self.chunks[cur as usize];
-            let start = chunk.start as usize;
-            let end = start + chunk.len as usize;
-            for &dep_u32 in &self.pool[start..end] {
-                let dep = dep_u32 as usize;
-                if dep >= min_unit_start && seen_units.insert(dep) {
-                    out.push(dep);
+                    on_dep(dep);
                 }
             }
             cur = chunk.next;
@@ -2153,54 +1720,15 @@ pub(crate) fn check_wave_theorem_cycles_with_deps(
     let mut color: Vec<u8> = vec![0u8; num_decls];
     let mut dfs_stack: Vec<(usize, Vec<usize>, usize)> = Vec::new();
     let mut expr_stack: Vec<ExprId> = Vec::with_capacity(128);
-    let mut seen_expr_bits: Vec<u64> = vec![0u64; num_exprs.div_ceil(64)];
-    let mut dirty_expr_words: Vec<u32> = Vec::with_capacity(128);
-    let mut seen_unit_bits: Vec<u64> = vec![0u64; num_decls.div_ceil(64)];
-    let mut dirty_unit_words: Vec<u32> = Vec::with_capacity(64);
-
-    #[inline(always)]
-    fn mark_bit_fast(bits: &mut [u64], dirty: &mut Vec<u32>, idx: usize) -> bool {
-        let w = idx >> 6;
-        let m = 1u64 << (idx & 63);
-        let slot = &mut bits[w];
-        if (*slot & m) != 0 {
-            return false;
-        }
-        if *slot == 0 {
-            dirty.push(w as u32);
-        }
-        *slot |= m;
-        true
-    }
-
-    let lookup_did = |cname: NameId| -> Option<usize> {
-        if let Some(by_name) = arena_decl_by_name {
-            let raw = by_name.get(cname.0 as usize).copied().unwrap_or(u32::MAX);
-            if raw != u32::MAX {
-                Some(raw as usize)
-            } else {
-                None
-            }
-        } else {
-            arena.get_decl_id(cname).map(|did| did.0 as usize)
-        }
-    };
-    let lookup_unit = |did: usize| -> usize {
-        if let Some(units) = decl_unit_start {
-            units[did] as usize
-        } else {
-            decl_unit_span(arena, did).0
-        }
-    };
+    let mut seen_expr = DirtyBitset::new(num_exprs, 128);
+    let mut seen_unit = DirtyBitset::new(num_decls, 64);
 
     for (lo, units) in groups {
         let min_unit_start = lo as usize;
         let mut collect_merged_unit_deps = |unit_start: usize| -> Vec<usize> {
             let (u_start, u_end, is_ind_block) = decl_unit_span(arena, unit_start);
             let skip_main_unit = unit_is_unsafe_block(arena, u_start, u_end, is_ind_block);
-            for w in dirty_unit_words.drain(..) {
-                seen_unit_bits[w as usize] = 0;
-            }
+            seen_unit.clear();
             let mut deps = Vec::new();
             for idx in u_start..u_end {
                 if !skip_main_unit {
@@ -2215,13 +1743,11 @@ pub(crate) fn check_wave_theorem_cycles_with_deps(
                         u_start,
                         is_ind_block,
                         min_unit_start,
-                        &lookup_did,
-                        &lookup_unit,
+                        arena_decl_by_name,
+                        decl_unit_start,
                         &mut expr_stack,
-                        &mut seen_expr_bits,
-                        &mut dirty_expr_words,
-                        &mut seen_unit_bits,
-                        &mut dirty_unit_words,
+                        &mut seen_expr,
+                        &mut seen_unit,
                         &mut deps,
                     );
                 }
@@ -2232,20 +1758,18 @@ pub(crate) fn check_wave_theorem_cycles_with_deps(
                         let dep = dep_u32 as usize;
                         if dep >= min_unit_start
                             && !(is_ind_block && dep == u_start)
-                            && mark_bit_fast(&mut seen_unit_bits, &mut dirty_unit_words, dep)
+                            && seen_unit.insert(dep)
                         {
                             deps.push(dep);
                         }
                     }
                     cur = wave_entry_next[cur as usize];
                 }
-                elided_proof_deps.extend_deps_for_decl_bits(
-                    idx,
-                    min_unit_start,
-                    &mut seen_unit_bits,
-                    &mut dirty_unit_words,
-                    &mut deps,
-                );
+                elided_proof_deps.extend_deps_for_decl_with(idx, min_unit_start, |dep| {
+                    if seen_unit.insert(dep) {
+                        deps.push(dep);
+                    }
+                });
                 if let Some(extras) = extra_by_idx.get(&idx) {
                     for extra in extras {
                         // `extra`'s `val` deps are already precomputed in `wave_deps.entries`;
@@ -2258,13 +1782,11 @@ pub(crate) fn check_wave_theorem_cycles_with_deps(
                             u_start,
                             false,
                             min_unit_start,
-                            &lookup_did,
-                            &lookup_unit,
+                            arena_decl_by_name,
+                            decl_unit_start,
                             &mut expr_stack,
-                            &mut seen_expr_bits,
-                            &mut dirty_expr_words,
-                            &mut seen_unit_bits,
-                            &mut dirty_unit_words,
+                            &mut seen_expr,
+                            &mut seen_unit,
                             &mut deps,
                         );
                     }
@@ -2319,80 +1841,25 @@ fn collect_decl_unit_deps_fast(
     unit_start: usize,
     is_inductive_block: bool,
     min_unit_start: usize,
-    lookup_did: &impl Fn(NameId) -> Option<usize>,
-    lookup_unit: &impl Fn(usize) -> usize,
+    arena_decl_by_name: Option<&[u32]>,
+    decl_unit_start: Option<&[u32]>,
     stack: &mut Vec<ExprId>,
-    seen_expr_bits: &mut [u64],
-    dirty_expr_words: &mut Vec<u32>,
-    seen_unit_bits: &mut [u64],
-    dirty_unit_words: &mut Vec<u32>,
+    seen_expr: &mut DirtyBitset,
+    seen_unit: &mut DirtyBitset,
     out: &mut Vec<usize>,
 ) {
     stack.clear();
-    for w in dirty_expr_words.drain(..) {
-        seen_expr_bits[w as usize] = 0;
-    }
-    match decl {
-        Decl::Axiom { ty, is_unsafe, .. } => {
-            if !*is_unsafe {
-                stack.push(*ty);
-            }
-        }
-        Decl::Quot { ty, .. } => stack.push(*ty),
-        Decl::Definition {
-            ty, val, safety, ..
-        } => match safety {
-            DefinitionSafety::Safe => stack.extend([*ty, *val]),
-            DefinitionSafety::Partial if !is_compiler_partial(arena, decl) => {
-                stack.extend([*ty, *val]);
-            }
-            DefinitionSafety::Partial | DefinitionSafety::Unsafe => {}
-        },
-        Decl::Opaque {
-            ty, val, is_unsafe, ..
-        } => {
-            if !*is_unsafe {
-                stack.extend([*ty, *val]);
-            }
-        }
-        Decl::Theorem { ty, val, .. } => {
-            stack.push(*ty);
-            if !skip_theorem_val {
-                stack.push(*val);
-            }
-        }
-        Decl::Inductive(info) => {
-            if !info.is_unsafe {
-                stack.push(info.ty);
-            }
-        }
-        Decl::Constructor(info) => {
-            if !info.is_unsafe {
-                stack.push(info.ty);
-            }
-        }
-        Decl::Recursor(info) => {
-            if !info.is_unsafe {
-                stack.push(info.ty);
-                stack.extend(info.rules.iter().map(|r| r.rhs));
-            }
-        }
-    }
+    seen_expr.clear();
+    push_decl_dep_roots(arena, decl, skip_theorem_val, stack);
 
     let mut add_name_dep = |cname: NameId| {
-        if let Some(did) = lookup_did(cname) {
-            let dep_unit = lookup_unit(did);
-            if dep_unit >= min_unit_start && !(is_inductive_block && dep_unit == unit_start) {
-                let w = dep_unit >> 6;
-                let m = 1u64 << (dep_unit & 63);
-                let slot = &mut seen_unit_bits[w];
-                if (*slot & m) == 0 {
-                    if *slot == 0 {
-                        dirty_unit_words.push(w as u32);
-                    }
-                    *slot |= m;
-                    out.push(dep_unit);
-                }
+        if let Some(did) = lookup_decl_id_indexed(arena, arena_decl_by_name, cname) {
+            let dep_unit = lookup_unit_start_indexed(arena, decl_unit_start, did);
+            if dep_unit >= min_unit_start
+                && !(is_inductive_block && dep_unit == unit_start)
+                && seen_unit.insert(dep_unit)
+            {
+                out.push(dep_unit);
             }
         }
     };
@@ -2403,95 +1870,14 @@ fn collect_decl_unit_deps_fast(
         }
     }
 
-    let num_exprs = arena.num_exprs();
-    let mut saw_lit_nat = false;
-    let mut saw_lit_str = false;
-    let mut saw_nat_cmp = false;
-    #[inline(always)]
-    fn mark_expr(bits: &mut [u64], dirty: &mut Vec<u32>, idx: usize) -> bool {
-        let w = idx >> 6;
-        let m = 1u64 << (idx & 63);
-        let slot = &mut bits[w];
-        if (*slot & m) != 0 {
-            return false;
-        }
-        if *slot == 0 {
-            dirty.push(w as u32);
-        }
-        *slot |= m;
-        true
-    }
-
-    while let Some(eid) = stack.pop() {
-        let idx = eid.0 as usize;
-        if idx >= num_exprs {
-            continue;
-        }
-        let e = arena.get_expr(eid);
-        match e.tag {
-            ExprTag::BVar | ExprTag::Sort | ExprTag::FVar => {}
-            ExprTag::LitNat => saw_lit_nat = true,
-            ExprTag::LitStr => saw_lit_str = true,
-            ExprTag::Const => {
-                let cname = NameId(e.a);
-                add_name_dep(cname);
-                if Some(cname) == wk.nat_beq || Some(cname) == wk.nat_ble {
-                    saw_nat_cmp = true;
-                }
-            }
-            ExprTag::Proj => {
-                if mark_expr(seen_expr_bits, dirty_expr_words, idx) {
-                    add_name_dep(NameId(e.a));
-                    stack.push(ExprId(e.c));
-                }
-            }
-            ExprTag::MData => {
-                if mark_expr(seen_expr_bits, dirty_expr_words, idx) {
-                    stack.push(ExprId(e.a));
-                }
-            }
-            ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                if mark_expr(seen_expr_bits, dirty_expr_words, idx) {
-                    stack.push(ExprId(e.a));
-                    stack.push(ExprId(e.b));
-                }
-            }
-            ExprTag::LetE => {
-                if mark_expr(seen_expr_bits, dirty_expr_words, idx) {
-                    stack.push(ExprId(e.a));
-                    stack.push(ExprId(e.b));
-                    stack.push(ExprId(e.c));
-                }
-            }
-        }
-    }
-
-    if saw_lit_nat {
-        if let Some(n) = wk.nat {
-            add_name_dep(n);
-        }
-    }
-    if saw_lit_str {
-        for n in [
-            wk.string,
-            wk.string_of_list,
-            wk.string_mk,
-            wk.list,
-            wk.char_,
-            wk.char_of_nat,
-            wk.nat,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            add_name_dep(n);
-        }
-    }
-    if saw_nat_cmp {
-        if let Some(n) = wk.bool_ {
-            add_name_dep(n);
-        }
-    }
+    let lit_flags = visit_expr_dep_names(
+        arena,
+        wk,
+        stack,
+        |idx| seen_expr.insert(idx),
+        &mut add_name_dep,
+    );
+    emit_implicit_wk_deps(wk, lit_flags, &mut add_name_dep);
 }
 
 pub(crate) fn check_wave_theorem_cycles(
@@ -2582,7 +1968,11 @@ fn run_wave_cycle_dfs(
                     &mut deps,
                 );
             }
-            elided_proof_deps.extend_deps_for_decl(idx, min_unit_start, &mut seen_units, &mut deps);
+            elided_proof_deps.extend_deps_for_decl_with(idx, min_unit_start, |dep| {
+                if seen_units.insert(dep) {
+                    deps.push(dep);
+                }
+            });
             if let Some(extras) = extra_by_idx.get(&idx) {
                 for extra in extras {
                     collect_decl_unit_deps(
@@ -2668,49 +2058,9 @@ fn collect_decl_unit_deps(
     out: &mut Vec<usize>,
 ) {
     let mut stack: Vec<ExprId> = Vec::new();
-    match decl {
-        Decl::Axiom { ty, is_unsafe, .. } => {
-            if !*is_unsafe {
-                stack.push(*ty);
-            }
-        }
-        Decl::Quot { ty, .. } => stack.push(*ty),
-        Decl::Definition {
-            ty, val, safety, ..
-        } => match safety {
-            DefinitionSafety::Safe => stack.extend([*ty, *val]),
-            DefinitionSafety::Partial if !is_compiler_partial(arena, decl) => {
-                stack.extend([*ty, *val]);
-            }
-            DefinitionSafety::Partial | DefinitionSafety::Unsafe => {}
-        },
-        Decl::Opaque {
-            ty, val, is_unsafe, ..
-        } => {
-            if !*is_unsafe {
-                stack.extend([*ty, *val]);
-            }
-        }
-        Decl::Theorem { ty, val, .. } => stack.extend([*ty, *val]),
-        Decl::Inductive(info) => {
-            if !info.is_unsafe {
-                stack.push(info.ty);
-            }
-        }
-        Decl::Constructor(info) => {
-            if !info.is_unsafe {
-                stack.push(info.ty);
-            }
-        }
-        Decl::Recursor(info) => {
-            if !info.is_unsafe {
-                stack.push(info.ty);
-                stack.extend(info.rules.iter().map(|r| r.rhs));
-            }
-        }
-    }
+    push_decl_dep_roots(arena, decl, false, &mut stack);
 
-    let add_name_dep = |cname: NameId, seen_units: &mut FxHashSet<usize>, out: &mut Vec<usize>| {
+    let mut add_name_dep = |cname: NameId| {
         if let Some(did) = arena.get_decl_id(cname) {
             let (dep_unit, _, _) = decl_unit_span(arena, did.0 as usize);
             if dep_unit >= min_unit_start
@@ -2725,68 +2075,19 @@ fn collect_decl_unit_deps(
     let wk = WellKnownNames::from_arena(arena);
     if matches!(decl, Decl::Quot { .. }) {
         if let Some(eq_name) = wk.eq {
-            add_name_dep(eq_name, seen_units, out);
+            add_name_dep(eq_name);
         }
     }
 
-    let mut saw_lit_nat = false;
-    let mut saw_lit_str = false;
-    let mut saw_nat_cmp = false;
-    let mut seen_exprs: FxHashSet<ExprId> = FxHashSet::default();
-    while let Some(eid) = stack.pop() {
-        if (eid.0 as usize) >= arena.num_exprs() || !seen_exprs.insert(eid) {
-            continue;
-        }
-        let e = arena.get_expr(eid);
-        match e.tag {
-            ExprTag::Const => {
-                let cname = NameId(e.a);
-                add_name_dep(cname, seen_units, out);
-                if Some(cname) == wk.nat_beq || Some(cname) == wk.nat_ble {
-                    saw_nat_cmp = true;
-                }
-            }
-            ExprTag::Proj => {
-                add_name_dep(NameId(e.a), seen_units, out);
-                stack.push(ExprId(e.c));
-            }
-            ExprTag::MData => stack.push(ExprId(e.a)),
-            ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                stack.extend([ExprId(e.a), ExprId(e.b)]);
-            }
-            ExprTag::LetE => stack.extend([ExprId(e.a), ExprId(e.b), ExprId(e.c)]),
-            ExprTag::LitNat => saw_lit_nat = true,
-            ExprTag::LitStr => saw_lit_str = true,
-            ExprTag::BVar | ExprTag::Sort | ExprTag::FVar => {}
-        }
-    }
-
-    if saw_lit_nat {
-        if let Some(n) = wk.nat {
-            add_name_dep(n, seen_units, out);
-        }
-    }
-    if saw_lit_str {
-        for n in [
-            wk.string,
-            wk.string_of_list,
-            wk.string_mk,
-            wk.list,
-            wk.char_,
-            wk.char_of_nat,
-            wk.nat,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            add_name_dep(n, seen_units, out);
-        }
-    }
-    if saw_nat_cmp {
-        if let Some(n) = wk.bool_ {
-            add_name_dep(n, seen_units, out);
-        }
-    }
+    let mut seen_exprs: FxHashSet<usize> = FxHashSet::default();
+    let lit_flags = visit_expr_dep_names(
+        arena,
+        &wk,
+        &mut stack,
+        |idx| seen_exprs.insert(idx),
+        &mut add_name_dep,
+    );
+    emit_implicit_wk_deps(&wk, lit_flags, &mut add_name_dep);
 }
 
 fn unit_is_unsafe_block(

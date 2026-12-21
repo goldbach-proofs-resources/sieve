@@ -7,10 +7,7 @@ use super::{
         OleanSearchPath, PropCheck, ResolveCache,
     },
 };
-use crate::{
-    arena::intern::{DeclMeta, GlobalArena},
-    types::*,
-};
+use crate::{arena::intern::GlobalArena, types::*};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::Cursor,
@@ -691,10 +688,6 @@ impl RemapBuf {
             }
         }
 
-        // `DeclMeta` is zero-initialized (unused by the v2 kernel); extend in O(n) without name remap.
-        let src_meta = std::mem::take(&mut src.decl_meta);
-        dst.decl_meta
-            .resize(dst.decl_meta.len() + src_meta.len(), DeclMeta::default());
         let src_decls = std::mem::take(&mut src.decls);
         dst.decls.reserve(src_decls.len());
         for mut d in src_decls {
@@ -1552,7 +1545,7 @@ mod tests {
             let identity_id = dst
                 .get_decl_id(dst.lookup_name_str(NameId::ANONYMOUS, "identity").unwrap())
                 .unwrap();
-            assert_eq!(dst.get_decl_meta(identity_id), DeclMeta::default());
+            assert!(matches!(dst.get_decl(identity_id), Decl::Definition { .. }));
             src = dst;
         }
     }

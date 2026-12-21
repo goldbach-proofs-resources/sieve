@@ -198,19 +198,16 @@ pub struct ReexportMergeDelta {
     /// proof body (`val`) that must still be type-checked and axiom-audited without mutating base.
     pub extra_theorems: Vec<Decl>,
     /// Base `Axiom` slots temporarily upgraded to `Theorem` by the overlay, stored as
-    /// `(base_decl_idx, original_decl, original_meta)` for exact restoration on rollback.
-    pub upgraded_base_undo: Vec<(usize, Decl, crate::arena::intern::DeclMeta)>,
+    /// `(base_decl_idx, original_decl)` for exact restoration on rollback.
+    pub upgraded_base_undo: Vec<(usize, Decl)>,
 }
 
 impl ReexportMergeDelta {
     /// Restore any temporarily upgraded base declarations back to their pre-overlay state.
     pub fn restore_base(&mut self, a: &mut GlobalArena) {
-        for (idx, decl, meta) in self.upgraded_base_undo.drain(..).rev() {
+        for (idx, decl) in self.upgraded_base_undo.drain(..).rev() {
             if idx < a.decls.len() {
                 a.decls[idx] = decl;
-            }
-            if idx < a.decl_meta.len() {
-                a.decl_meta[idx] = meta;
             }
         }
     }
@@ -219,7 +216,7 @@ impl ReexportMergeDelta {
     pub fn min_upgraded_decl_id(&self) -> Option<u32> {
         self.upgraded_base_undo
             .iter()
-            .map(|(idx, _, _)| *idx as u32)
+            .map(|(idx, _)| *idx as u32)
             .min()
     }
 }
@@ -354,25 +351,21 @@ pub(crate) fn merge_reexports_daemon_with_demoted(
             Step::Keep => {
                 let name = a.decls[read].name();
                 a.decls.swap(read, commit_write);
-                a.decl_meta.swap(read, commit_write);
                 a.decl_by_name.insert(name, DeclId(commit_write as u32));
                 commit_write += 1;
             }
             Step::Upgrade { orig_first } => {
                 let slot = if orig_first < start {
                     if upgraded_seen.insert(orig_first) {
-                        delta.upgraded_base_undo.push((
-                            orig_first,
-                            a.decls[orig_first].clone(),
-                            a.decl_meta[orig_first],
-                        ));
+                        delta
+                            .upgraded_base_undo
+                            .push((orig_first, a.decls[orig_first].clone()));
                     }
                     orig_first
                 } else {
                     boundaries[orig_first - start] as usize
                 };
                 a.decls.swap(slot, read);
-                a.decl_meta.swap(slot, read);
             }
             Step::ExtraThm => {
                 delta.extra_theorems.push(a.decls[read].clone());
@@ -382,7 +375,6 @@ pub(crate) fn merge_reexports_daemon_with_demoted(
     }
     debug_assert_eq!(commit_write, write);
     a.decls.truncate(write);
-    a.decl_meta.truncate(write);
     for span in &mut a.inductive_blocks[first_block..] {
         for edge in [
             &mut span.types_start,
@@ -454,7 +446,6 @@ pub(crate) fn merge_reexports(a: &mut GlobalArena, start: usize, first_block: us
             Step::Keep => {
                 let name = a.decls[read].name();
                 a.decls.swap(read, commit_write);
-                a.decl_meta.swap(read, commit_write);
                 a.decl_by_name.insert(name, DeclId(commit_write as u32));
                 commit_write += 1;
             }
@@ -465,7 +456,6 @@ pub(crate) fn merge_reexports(a: &mut GlobalArena, start: usize, first_block: us
                     boundaries[orig_first - start] as usize
                 };
                 a.decls.swap(slot, read);
-                a.decl_meta.swap(slot, read);
             }
             Step::ExtraThm => {
                 let extra = a.decls[read].clone();
@@ -478,7 +468,6 @@ pub(crate) fn merge_reexports(a: &mut GlobalArena, start: usize, first_block: us
     }
     debug_assert_eq!(commit_write, write);
     a.decls.truncate(write);
-    a.decl_meta.truncate(write);
     for span in &mut a.inductive_blocks[first_block..] {
         for edge in [
             &mut span.types_start,
@@ -532,7 +521,6 @@ pub(super) fn merge_reexports_range(
             .0 as usize;
         if first == read {
             a.decls.swap(read, write);
-            a.decl_meta.swap(read, write);
             a.decl_by_name.insert(name, DeclId(write as u32));
             write += 1;
         } else if subsumes(a, &a.decls[read], &a.decls[first], read) {
@@ -553,7 +541,6 @@ pub(super) fn merge_reexports_range(
                 });
             }
             a.decls.swap(first, read);
-            a.decl_meta.swap(first, read);
         } else if subsumes(a, &a.decls[first], &a.decls[read], read) {
             // Subsumed (identical proof body, theorem subsuming axiom, or matching Prop axiom).
         } else if same_theorem_signature(a, &a.decls[first], &a.decls[read]) {
@@ -598,7 +585,6 @@ pub(super) fn merge_reexports_range(
     }
     boundaries.push(write as u32);
     a.decls.truncate(write);
-    a.decl_meta.truncate(write);
     for span in &mut a.inductive_blocks[first_block..] {
         for edge in [
             &mut span.types_start,
