@@ -68,7 +68,7 @@
     - `#148`（`2c45a3f`）：`tests/bench_kernel_micro.rs`（2,752 行，零外部依赖、`#![forbid(unsafe_code)]`，常驻冒烟 `0.01s` + 5 维完整微基准 JSON 报表）
     - `#149`（`16e7438`）：`docs/arena/fast-lean-kernel.yaml`（通过 `verify_arena_yaml.py` 校验）与 `docs/arena/SUBMISSION_CHECKLIST.md`（10 项官方 Arena 提交机械清单）
   - **8 路 Junior Pool (`flash`，8/8 通过 `check_tier_b_pr.py` ≤200 行白名单)**：
-    - `#150` `scripts/inspect_ndjson.py`、`#151` `scripts/render_demo2_dashboard.py`、`#152` `docs/agents/ROLE_JUNIOR_POOL.md`（实现全仓 **0 missing references**）、`#153` `scripts/inspect_kproof.py`、`#154` `scripts/verify_arena_yaml.py`、`#155` `scripts/gen_dispatch_brief.py`、`#156` `scripts/diff_flamegraph_summary.py`、`#157` `scripts/sync_spot_dynamic.py`
+    - `#150` `scripts/inspect_ndjson.py`、`#151` `scripts/render_demo2_dashboard.py`、`#152` `ROLE_JUNIOR_POOL`（已并入 `docs/agents/TEAM_CHARTER.md`，实现全仓 **0 missing references**）、`#153` `scripts/inspect_kproof.py`、`#154` `scripts/verify_arena_yaml.py`、`#155` `gen_dispatch_brief`（已清理）、`#156` `scripts/diff_flamegraph_summary.py`、`#157` `sync_spot_dynamic`（已清理）
 - **CI 收紧与全量门禁**：
   - `.github/workflows/ci.yml` 收紧 `scripts/check_repo_docs.py` 为严格门禁（**57 Python scripts / 0 syntax errors / 19 docs / 97 refs / 0 missing**），并新增 `scripts/verify_arena_yaml.py docs/arena/fast-lean-kernel.yaml` 门禁
   - `scripts/run_scripts_selftest.py --strict`：**`54 / 54 PASS`**（`0 failed`, `2 skipped`）
