@@ -496,18 +496,56 @@ struct EvalScratch {
     calls: Vec<u32>,
 }
 
-// Keep multi-thread `val_limit` strictly below `2^19` (`524_288`) so `val`/`memo`/`uf_parent`
-// stay in 524K-slot buffers (never doubling to 1M) and `DenseIndex` stays at 1M (`8 MiB`),
-// keeping 4 workers inside L3 cache and Peak RSS near `1.73 GiB` on Mathlib.
+// Concurrency-tiered `Heap` retention limits strictly decoupled from the 75% `DenseIndex`/`Index`
+// grow threshold (`limit * 4 < table_cap * 3`) so neither `ids` nor `eids` ever doubles mid-cycle
+// and then gets dropped by `clear_and_shrink`, eliminating `munmap/mmap` thrashing while keeping
+// `ValueCache` at its monomorphic, zero-dispatch L3-friendly 18-bit (`4 MiB`) backing array.
+//
+// Tier 1 (Default / daemon `V2Session` / `workers > 4` / `wasm32`): keeps `val`/`memo`/`uf_parent`
+// in 524K buffers and `ids`/`eids` at 1M (`8 MiB` each; 75% grow threshold = `786_432`).
 const DEFAULT_HEAP_VAL_LIMIT: usize = 520_000;
-const DEFAULT_HEAP_ENV_LIMIT: usize = 950_000;
+const DEFAULT_HEAP_ENV_LIMIT: usize = 750_000;
 const DEFAULT_HEAP_TABLE_CAP: usize = 1_048_576;
 
-// Single-thread mode owns the whole L3 budget; keep `val_limit` strictly below `2^20` (`1_048_576`)
-// so `val`/`memo`/`uf_parent` stay in 1M-slot buffers and `DenseIndex` stays at 2M (`16 MiB`).
-const SINGLE_THREAD_HEAP_VAL_LIMIT: usize = 1_040_000;
-const SINGLE_THREAD_HEAP_ENV_LIMIT: usize = 1_500_000;
-const SINGLE_THREAD_HEAP_TABLE_CAP: usize = 2_097_152;
+// Tier 2 (Moderate parallel `2..=4` workers, e.g. `-j 4`): keeps `val`/`memo`/`uf_parent` in 1M
+// buffers (`< 2^20`) and `ids`/`eids` at 2M (`16 MiB` each; 75% grow threshold = `1_572_864`).
+const MODERATE_PARALLEL_HEAP_VAL_LIMIT: usize = 1_040_000;
+const MODERATE_PARALLEL_HEAP_ENV_LIMIT: usize = 1_500_000;
+const MODERATE_PARALLEL_HEAP_TABLE_CAP: usize = 2_097_152;
+
+// Tier 3 (Single-thread native `-j 1`): owns the full L3/RAM budget; keeps `val`/`memo`/`uf_parent`
+// in 4M buffers (`< 2^22`) and `ids`/`eids` at 8M (`64 MiB` each; 75% grow threshold = `6_291_456`),
+// balancing `-15G` Mathlib instruction savings with `< 1.9 GiB` Peak RSS and bounded medium-corpus
+// memory. On `wasm32`, stays at the compact default tier to protect linear memory.
+#[cfg(not(target_arch = "wasm32"))]
+const SINGLE_THREAD_HEAP_VAL_LIMIT: usize = 4_160_000;
+#[cfg(not(target_arch = "wasm32"))]
+const SINGLE_THREAD_HEAP_ENV_LIMIT: usize = 6_000_000;
+#[cfg(not(target_arch = "wasm32"))]
+const SINGLE_THREAD_HEAP_TABLE_CAP: usize = 8_388_608;
+
+#[cfg(target_arch = "wasm32")]
+const SINGLE_THREAD_HEAP_VAL_LIMIT: usize = DEFAULT_HEAP_VAL_LIMIT;
+#[cfg(target_arch = "wasm32")]
+const SINGLE_THREAD_HEAP_ENV_LIMIT: usize = DEFAULT_HEAP_ENV_LIMIT;
+#[cfg(target_arch = "wasm32")]
+const SINGLE_THREAD_HEAP_TABLE_CAP: usize = DEFAULT_HEAP_TABLE_CAP;
+
+// Compile-time zero-mid-cycle-grow & index-range invariants across all three tiers.
+const _: () = {
+    assert!(DEFAULT_HEAP_TABLE_CAP.is_power_of_two());
+    assert!(DEFAULT_HEAP_VAL_LIMIT * 4 < DEFAULT_HEAP_TABLE_CAP * 3);
+    assert!(DEFAULT_HEAP_ENV_LIMIT * 4 < DEFAULT_HEAP_TABLE_CAP * 3);
+    assert!(MODERATE_PARALLEL_HEAP_TABLE_CAP.is_power_of_two());
+    assert!(MODERATE_PARALLEL_HEAP_VAL_LIMIT * 4 < MODERATE_PARALLEL_HEAP_TABLE_CAP * 3);
+    assert!(MODERATE_PARALLEL_HEAP_ENV_LIMIT * 4 < MODERATE_PARALLEL_HEAP_TABLE_CAP * 3);
+    assert!(SINGLE_THREAD_HEAP_TABLE_CAP.is_power_of_two());
+    assert!(SINGLE_THREAD_HEAP_VAL_LIMIT * 4 < SINGLE_THREAD_HEAP_TABLE_CAP * 3);
+    assert!(SINGLE_THREAD_HEAP_ENV_LIMIT * 4 < SINGLE_THREAD_HEAP_TABLE_CAP * 3);
+    assert!(SINGLE_THREAD_HEAP_VAL_LIMIT < EqCache::MAX_VAL as usize);
+    assert!(SINGLE_THREAD_HEAP_VAL_LIMIT < MAX_HEAP_VALS);
+    assert!(SINGLE_THREAD_HEAP_ENV_LIMIT < MAX_HEAP_ENVS);
+};
 
 pub(crate) struct Heap {
     pub(crate) val: Vec<Val>,
@@ -561,6 +599,20 @@ impl Heap {
             SINGLE_THREAD_HEAP_ENV_LIMIT,
             SINGLE_THREAD_HEAP_TABLE_CAP,
         )
+    }
+
+    pub(crate) fn for_workers(workers: usize) -> Self {
+        if workers <= 1 {
+            Self::new_single_thread()
+        } else if workers <= 4 && !cfg!(target_arch = "wasm32") {
+            Self::with_limits(
+                MODERATE_PARALLEL_HEAP_VAL_LIMIT,
+                MODERATE_PARALLEL_HEAP_ENV_LIMIT,
+                MODERATE_PARALLEL_HEAP_TABLE_CAP,
+            )
+        } else {
+            Self::new()
+        }
     }
 
     fn with_limits(val_limit: usize, env_limit: usize, table_cap: usize) -> Self {
@@ -3325,13 +3377,8 @@ fn run_program_phases(
     }
     let eff = workers.min(max_work);
     if eff <= 1 {
-        let mut checker = Check::with_heap(
-            program,
-            prim.clone(),
-            naturals,
-            Heap::new_single_thread(),
-            None,
-        );
+        let mut checker =
+            Check::with_heap(program, prim.clone(), naturals, Heap::for_workers(1), None);
         let mut checked = 0usize;
         for &g in program.groups.iter() {
             checked += checker.check_group(g)?;
@@ -4077,7 +4124,8 @@ fn run_parallel_program_phases(
                         barrier,
                         armed: true,
                     };
-                    let mut checker = Check::new(program, prim, naturals);
+                    let mut checker =
+                        Check::with_heap(program, prim, naturals, Heap::for_workers(workers), None);
 
                     // Phase 1: Safe groups (Dual-Queue Heavy-LPT + Contiguous Equal-Weight Q2).
                     let (checked_g, err_g) = run_dual_queue_worker(
@@ -4222,7 +4270,8 @@ fn run_parallel_groups(
                 .name(format!("kernel-v2-{worker_id}"))
                 .stack_size(WORKER_STACK)
                 .spawn_scoped(scope, move || -> (usize, Option<(u32, V2Error)>) {
-                    let mut checker = Check::new(program, prim, naturals);
+                    let mut checker =
+                        Check::with_heap(program, prim, naturals, Heap::for_workers(workers), None);
                     run_dual_queue_worker(
                         &mut checker,
                         groups,
@@ -4289,7 +4338,8 @@ where
                 .name(format!("kernel-v2-e-{worker_id}"))
                 .stack_size(WORKER_STACK)
                 .spawn_scoped(scope, move || -> Option<(u32, V2Error)> {
-                    let mut checker = Check::new(program, prim, naturals);
+                    let mut checker =
+                        Check::with_heap(program, prim, naturals, Heap::for_workers(workers), None);
                     run_tapered_entries_worker(
                         &mut checker,
                         entries,
@@ -10903,6 +10953,35 @@ mod eval_workspace_tests {
             "canonical Val::Sort(0) must remain V=1 after clear_for_reuse"
         );
         assert_eq!(checker.h.val.len(), 2);
+    }
+
+    #[test]
+    fn issue408_heap_for_workers_tiers_and_zero_mid_cycle_grow_invariants() {
+        let h1 = Heap::for_workers(1);
+        let h4 = Heap::for_workers(4);
+        let h8 = Heap::for_workers(8);
+        let hdef = Heap::new();
+
+        for h in [&h1, &h4, &h8, &hdef] {
+            assert!(h.table_cap.is_power_of_two());
+            assert!(
+                h.val_limit * 4 < h.table_cap * 3,
+                "val_limit {} must stay strictly below 75% of table_cap {}",
+                h.val_limit,
+                h.table_cap
+            );
+            assert!(
+                h.env_limit * 4 < h.table_cap * 3,
+                "env_limit {} must stay strictly below 75% of table_cap {}",
+                h.env_limit,
+                h.table_cap
+            );
+        }
+        assert_eq!(hdef.val_limit, DEFAULT_HEAP_VAL_LIMIT);
+        assert_eq!(hdef.env_limit, DEFAULT_HEAP_ENV_LIMIT);
+        assert_eq!(h8.val_limit, DEFAULT_HEAP_VAL_LIMIT);
+        assert_eq!(h4.val_limit, MODERATE_PARALLEL_HEAP_VAL_LIMIT);
+        assert_eq!(h1.val_limit, SINGLE_THREAD_HEAP_VAL_LIMIT);
     }
 
     #[test]
