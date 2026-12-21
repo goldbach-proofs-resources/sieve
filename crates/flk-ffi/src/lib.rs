@@ -13,26 +13,14 @@
 use core::ffi::c_char;
 use core::mem::{align_of, MaybeUninit};
 
-use flk_builtins_audit::{
-    verify_builtins as audit_builtins, verify_builtins_direct as audit_builtins_direct,
-    BuiltinsPinWatchlist,
-};
-use flk_frontend::parse::kproof::{load_kproof_bytes, load_kproof_overlay_daemon_bytes};
-use flk_frontend::parse::ndjson::{
-    check_ndjson_bytes_with_config, parse_ndjson, parse_ndjson_direct, DirectNdjsonStream,
-};
+use flk_frontend::parse::ndjson::{check_ndjson_bytes_with_config, DirectNdjsonStream};
 use flk_frontend::parse::olean_loader::DEFAULT_MAX_NDJSON_FILE_BYTES;
-use flk_frontend::parse::reexport::{collect_arena_axioms, collect_transitive_axioms_for_roots};
-use flk_frontend::receipt::is_compiler_trust_axiom;
-use flk_frontend::snapshot::{decode_snapshot_bytes, SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS};
-use flk_ir::arena::intern::GlobalArena;
-use flk_ir::types::{KernelError, KernelOutcome, NameId};
-use flk_kernel::decl::{
-    topo_sort_arena_range_with_upgrades, topo_sort_olean_arena, CheckConfig, CheckStats,
-};
-use flk_kernel::{
-    check_arena_v2, check_arena_v2_consuming, check_direct_program, CheckPolicy, DirectProgram,
-    V2Session,
+use flk_frontend::snapshot::decode_snapshot_bytes;
+use flk_ir::types::KernelOutcome;
+use flk_kernel::decl::CheckStats;
+use flk_wasm::{
+    check_config, check_direct_and_collect_axioms, ndjson_error_to_outcome, policy_from_strict,
+    verify_kproof_outcome, verify_ndjson_direct_outcome, VerifySession,
 };
 
 pub const FLK_STATUS_ACCEPTED: i32 = 0;
@@ -66,12 +54,7 @@ pub struct FlkVerifyReport {
 
 /// Opaque stateful verification session holding a pre-verified base environment (`GlobalArena` +
 /// `V2Session`) so repeated `.kproof` overlays check in O(delta) time with atomic rollback.
-pub struct FlkSession {
-    arena: GlobalArena,
-    session: V2Session,
-    base_builtins_verified: bool,
-    watchlist: Option<BuiltinsPinWatchlist>,
-}
+pub struct FlkSession(VerifySession);
 
 /// Opaque incremental NDJSON stream parser lowering chunks directly into `DirectProgram`.
 pub struct FlkNdjsonStream {
@@ -122,14 +105,6 @@ fn resolve_snapshot_threads(threads: u32) -> usize {
         std::thread::available_parallelism().map_or(1, usize::from)
     } else {
         threads as usize
-    }
-}
-
-fn policy_from_strict(strict_arena: bool) -> CheckPolicy {
-    if strict_arena {
-        CheckPolicy::StrictArena
-    } else {
-        CheckPolicy::OleanLibrary
     }
 }
 
@@ -211,29 +186,152 @@ fn finalize_invalid_arg_report(
     FLK_STATUS_INVALID_ARG
 }
 
-fn check_direct_and_collect_axioms(
-    program: &DirectProgram,
-    strict_arena: bool,
-    verify_builtins: bool,
-    threads: u32,
-) -> (KernelOutcome, CheckStats, Vec<String>) {
-    let config = CheckConfig {
-        num_threads: threads as usize,
-        policy: policy_from_strict(strict_arena),
-        ..CheckConfig::default()
-    };
-    let (mut outcome, stats) = check_direct_program(program, config);
-    if verify_builtins && matches!(outcome, KernelOutcome::Accepted) {
-        if let Err(err) = audit_builtins_direct(program) {
-            outcome = KernelOutcome::Rejected(err);
+/// Validate a C error buffer `(err_buf, err_buf_len)` and convert it into an optional writable
+/// slice, returning `$on_invalid` early if `err_buf` is non-null with `len > isize::MAX`.
+macro_rules! ffi_err_slice {
+    ($err_buf:expr, $err_buf_len:expr, $on_invalid:expr) => {{
+        let buf = $err_buf;
+        let len = $err_buf_len;
+        if buf.is_null() || len == 0 {
+            None
+        } else if len > isize::MAX as usize {
+            return $on_invalid;
+        } else {
+            // SAFETY: Caller guarantees `err_buf` is valid for `err_buf_len` writable (possibly
+            // uninitialized) bytes and does not alias input buffers.
+            Some(unsafe { std::slice::from_raw_parts_mut(buf.cast::<MaybeUninit<u8>>(), len) })
         }
-    }
-    let axioms = if matches!(outcome, KernelOutcome::Accepted) {
-        program.collect_axioms()
-    } else {
-        Vec::new()
-    };
-    (outcome, stats, axioms)
+    }};
+}
+
+/// Validate a C input byte buffer `(data, len)` for entrypoints that report errors via `err_slice`.
+macro_rules! ffi_input_bytes {
+    ($data:expr, $len:expr, $err_slice:expr, $on_invalid:expr) => {{
+        let data = $data;
+        let len = $len;
+        if len == 0 {
+            &[][..]
+        } else if data.is_null() {
+            write_err(
+                $err_slice,
+                "INVALID_ARG: null data pointer with non-zero length",
+            );
+            return $on_invalid;
+        } else if len > isize::MAX as usize {
+            write_err($err_slice, "INVALID_ARG: data length exceeds isize::MAX");
+            return $on_invalid;
+        } else {
+            // SAFETY: Caller guarantees `data` is valid for `len` readable, immutable bytes.
+            unsafe { std::slice::from_raw_parts(data, len) }
+        }
+    }};
+}
+
+/// Validate structured report output pointers (`report_out`, `err_code_buf`, `err_detail_buf`,
+/// `axioms_buf`) and yield `(report_slot, code_slice, detail_slice, axioms_slice)`.
+macro_rules! ffi_report_outputs {
+    (
+        $report_out:expr,
+        $err_code_buf:expr,
+        $err_code_buf_len:expr,
+        $err_detail_buf:expr,
+        $err_detail_buf_len:expr,
+        $axioms_buf:expr,
+        $axioms_buf_len:expr
+    ) => {{
+        let report_out = $report_out;
+        let err_code_buf = $err_code_buf;
+        let err_code_buf_len = $err_code_buf_len;
+        let err_detail_buf = $err_detail_buf;
+        let err_detail_buf_len = $err_detail_buf_len;
+        let axioms_buf = $axioms_buf;
+        let axioms_buf_len = $axioms_buf_len;
+        if (!err_code_buf.is_null() && err_code_buf_len > isize::MAX as usize)
+            || (!err_detail_buf.is_null() && err_detail_buf_len > isize::MAX as usize)
+            || (!axioms_buf.is_null() && axioms_buf_len > isize::MAX as usize)
+            || (!report_out.is_null()
+                && !(report_out as usize).is_multiple_of(align_of::<FlkVerifyReport>()))
+        {
+            return FLK_STATUS_INVALID_ARG;
+        }
+        let code_slice = if err_code_buf.is_null() || err_code_buf_len == 0 {
+            None
+        } else {
+            // SAFETY: Caller guarantees valid writable output buffer not aliasing other buffers.
+            Some(unsafe {
+                std::slice::from_raw_parts_mut(
+                    err_code_buf.cast::<MaybeUninit<u8>>(),
+                    err_code_buf_len,
+                )
+            })
+        };
+        let detail_slice = if err_detail_buf.is_null() || err_detail_buf_len == 0 {
+            None
+        } else {
+            // SAFETY: Caller guarantees valid writable output buffer not aliasing other buffers.
+            Some(unsafe {
+                std::slice::from_raw_parts_mut(
+                    err_detail_buf.cast::<MaybeUninit<u8>>(),
+                    err_detail_buf_len,
+                )
+            })
+        };
+        let axioms_slice = if axioms_buf.is_null() || axioms_buf_len == 0 {
+            None
+        } else {
+            // SAFETY: Caller guarantees valid writable output buffer not aliasing other buffers.
+            Some(unsafe {
+                std::slice::from_raw_parts_mut(
+                    axioms_buf.cast::<MaybeUninit<u8>>(),
+                    axioms_buf_len,
+                )
+            })
+        };
+        let report_slot = if report_out.is_null() {
+            None
+        } else {
+            // SAFETY: `report_out` is non-null, properly aligned, and caller guarantees writable slot.
+            Some(
+                &mut unsafe {
+                    std::slice::from_raw_parts_mut(
+                        report_out.cast::<MaybeUninit<FlkVerifyReport>>(),
+                        1,
+                    )
+                }[0],
+            )
+        };
+        (report_slot, code_slice, detail_slice, axioms_slice)
+    }};
+}
+
+/// Validate a C input byte buffer `(data, len)` for structured report entrypoints.
+macro_rules! ffi_report_input_bytes {
+    ($data:expr, $len:expr, $report_slot:expr, $code_slice:expr, $detail_slice:expr, $axioms_slice:expr) => {{
+        let data = $data;
+        let len = $len;
+        if len == 0 {
+            &[][..]
+        } else if data.is_null() {
+            return finalize_invalid_arg_report(
+                "null data pointer with non-zero length",
+                $report_slot,
+                $code_slice,
+                $detail_slice,
+                $axioms_slice,
+            );
+        } else if len > isize::MAX as usize {
+            return finalize_invalid_arg_report(
+                "data length exceeds isize::MAX",
+                $report_slot,
+                $code_slice,
+                $detail_slice,
+                $axioms_slice,
+            );
+        } else {
+            // SAFETY: Caller guarantees `data` is valid for `len` readable, immutable bytes.
+            unsafe { std::slice::from_raw_parts(data, len) }
+        }
+    }};
 }
 
 /// Return a NUL-terminated static UTF-8 version string (`CARGO_PKG_VERSION`).
@@ -268,38 +366,10 @@ pub unsafe extern "C" fn flk_verify_ndjson(
     err_buf: *mut u8,
     err_buf_len: usize,
 ) -> i32 {
-    let err_slice = if err_buf.is_null() || err_buf_len == 0 {
-        None
-    } else if err_buf_len > isize::MAX as usize {
-        return FLK_STATUS_INVALID_ARG;
-    } else {
-        // SAFETY: Caller guarantees `err_buf` is valid for `err_buf_len` writable (possibly
-        // uninitialized) bytes and does not alias `data`.
-        Some(unsafe {
-            std::slice::from_raw_parts_mut(err_buf.cast::<MaybeUninit<u8>>(), err_buf_len)
-        })
-    };
-    let bytes = if len == 0 {
-        &[][..]
-    } else if data.is_null() {
-        write_err(
-            err_slice,
-            "INVALID_ARG: null data pointer with non-zero length",
-        );
-        return FLK_STATUS_INVALID_ARG;
-    } else if len > isize::MAX as usize {
-        write_err(err_slice, "INVALID_ARG: data length exceeds isize::MAX");
-        return FLK_STATUS_INVALID_ARG;
-    } else {
-        // SAFETY: Caller guarantees `data` is valid for `len` readable, immutable bytes.
-        unsafe { std::slice::from_raw_parts(data, len) }
-    };
-    let config = CheckConfig {
-        num_threads: threads as usize,
-        policy: policy_from_strict(strict_arena),
-        ..CheckConfig::default()
-    };
-    let (outcome, _) = check_ndjson_bytes_with_config(bytes, config);
+    let err_slice = ffi_err_slice!(err_buf, err_buf_len, FLK_STATUS_INVALID_ARG);
+    let bytes = ffi_input_bytes!(data, len, err_slice, FLK_STATUS_INVALID_ARG);
+    let (outcome, _) =
+        check_ndjson_bytes_with_config(bytes, check_config(strict_arena, threads as usize));
     map_outcome(outcome, err_slice)
 }
 
@@ -329,130 +399,34 @@ pub unsafe extern "C" fn flk_verify_ndjson_report(
     axioms_buf: *mut u8,
     axioms_buf_len: usize,
 ) -> i32 {
-    if (!err_code_buf.is_null() && err_code_buf_len > isize::MAX as usize)
-        || (!err_detail_buf.is_null() && err_detail_buf_len > isize::MAX as usize)
-        || (!axioms_buf.is_null() && axioms_buf_len > isize::MAX as usize)
-        || (!report_out.is_null()
-            && !(report_out as usize).is_multiple_of(align_of::<FlkVerifyReport>()))
-    {
-        return FLK_STATUS_INVALID_ARG;
-    }
-    let code_slice = if err_code_buf.is_null() || err_code_buf_len == 0 {
-        None
-    } else {
-        // SAFETY: Caller guarantees valid writable output buffer not aliasing other buffers.
-        Some(unsafe {
-            std::slice::from_raw_parts_mut(err_code_buf.cast::<MaybeUninit<u8>>(), err_code_buf_len)
-        })
-    };
-    let detail_slice = if err_detail_buf.is_null() || err_detail_buf_len == 0 {
-        None
-    } else {
-        // SAFETY: Caller guarantees valid writable output buffer not aliasing other buffers.
-        Some(unsafe {
-            std::slice::from_raw_parts_mut(
-                err_detail_buf.cast::<MaybeUninit<u8>>(),
-                err_detail_buf_len,
-            )
-        })
-    };
-    let axioms_slice = if axioms_buf.is_null() || axioms_buf_len == 0 {
-        None
-    } else {
-        // SAFETY: Caller guarantees valid writable output buffer not aliasing other buffers.
-        Some(unsafe {
-            std::slice::from_raw_parts_mut(axioms_buf.cast::<MaybeUninit<u8>>(), axioms_buf_len)
-        })
-    };
-    let report_slot = if report_out.is_null() {
-        None
-    } else {
-        // SAFETY: `report_out` is non-null, properly aligned, and caller guarantees writable slot.
-        Some(
-            &mut unsafe {
-                std::slice::from_raw_parts_mut(report_out.cast::<MaybeUninit<FlkVerifyReport>>(), 1)
-            }[0],
-        )
-    };
-
-    let bytes = if len == 0 {
-        &[][..]
-    } else if data.is_null() {
-        return finalize_invalid_arg_report(
-            "null data pointer with non-zero length",
-            report_slot,
-            code_slice,
-            detail_slice,
-            axioms_slice,
-        );
-    } else if len > isize::MAX as usize {
-        return finalize_invalid_arg_report(
-            "data length exceeds isize::MAX",
-            report_slot,
-            code_slice,
-            detail_slice,
-            axioms_slice,
-        );
-    } else {
-        // SAFETY: Caller guarantees `data` is valid for `len` readable, immutable bytes.
-        unsafe { std::slice::from_raw_parts(data, len) }
-    };
-
-    if bytes
-        .iter()
-        .all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-    {
-        return finalize_report(
-            KernelOutcome::Rejected(KernelError::new("EMPTY_INPUT", "empty ndjson input")),
-            CheckStats::default(),
-            &[],
-            report_slot,
-            code_slice,
-            detail_slice,
-            axioms_slice,
-        );
-    }
-
-    let policy = policy_from_strict(strict_arena);
-    match parse_ndjson_direct(bytes, policy) {
-        Ok(program) => {
-            let (outcome, stats, axioms) =
-                check_direct_and_collect_axioms(&program, strict_arena, verify_builtins, threads);
-            finalize_report(
-                outcome,
-                stats,
-                &axioms,
-                report_slot,
-                code_slice,
-                detail_slice,
-                axioms_slice,
-            )
-        }
-        Err(err)
-            if err.code == "UNIMPLEMENTED"
-                || err.code == "DECLINED_LIMIT"
-                || err.code == "UNSUPPORTED_FORMAT" =>
-        {
-            finalize_report(
-                KernelOutcome::Declined(err.detail),
-                CheckStats::default(),
-                &[],
-                report_slot,
-                code_slice,
-                detail_slice,
-                axioms_slice,
-            )
-        }
-        Err(err) => finalize_report(
-            KernelOutcome::Rejected(err),
-            CheckStats::default(),
-            &[],
-            report_slot,
-            code_slice,
-            detail_slice,
-            axioms_slice,
-        ),
-    }
+    let (report_slot, code_slice, detail_slice, axioms_slice) = ffi_report_outputs!(
+        report_out,
+        err_code_buf,
+        err_code_buf_len,
+        err_detail_buf,
+        err_detail_buf_len,
+        axioms_buf,
+        axioms_buf_len
+    );
+    let bytes = ffi_report_input_bytes!(
+        data,
+        len,
+        report_slot,
+        code_slice,
+        detail_slice,
+        axioms_slice
+    );
+    let (outcome, stats, axioms) =
+        verify_ndjson_direct_outcome(bytes, strict_arena, verify_builtins, threads as usize);
+    finalize_report(
+        outcome,
+        stats,
+        &axioms,
+        report_slot,
+        code_slice,
+        detail_slice,
+        axioms_slice,
+    )
 }
 
 /// Verify a standalone `KPRF\x01` binary proof bundle in memory.
@@ -481,54 +455,9 @@ pub unsafe extern "C" fn flk_verify_kproof(
     err_buf: *mut u8,
     err_buf_len: usize,
 ) -> i32 {
-    let err_slice = if err_buf.is_null() || err_buf_len == 0 {
-        None
-    } else if err_buf_len > isize::MAX as usize {
-        return FLK_STATUS_INVALID_ARG;
-    } else {
-        // SAFETY: Caller guarantees `err_buf` is valid for `err_buf_len` writable (possibly
-        // uninitialized) bytes and does not alias `data`.
-        Some(unsafe {
-            std::slice::from_raw_parts_mut(err_buf.cast::<MaybeUninit<u8>>(), err_buf_len)
-        })
-    };
-    let bytes = if len == 0 {
-        &[][..]
-    } else if data.is_null() {
-        write_err(
-            err_slice,
-            "INVALID_ARG: null data pointer with non-zero length",
-        );
-        return FLK_STATUS_INVALID_ARG;
-    } else if len > isize::MAX as usize {
-        write_err(err_slice, "INVALID_ARG: data length exceeds isize::MAX");
-        return FLK_STATUS_INVALID_ARG;
-    } else {
-        // SAFETY: Caller guarantees `data` is valid for `len` readable, immutable bytes.
-        unsafe { std::slice::from_raw_parts(data, len) }
-    };
-    let mut arena = GlobalArena::new_uninterned();
-    if let Err(err) = load_kproof_bytes(bytes, &mut arena) {
-        return map_outcome(KernelOutcome::Rejected(err), err_slice);
-    }
-    if let Err(err) = topo_sort_olean_arena(&mut arena) {
-        return map_outcome(KernelOutcome::Rejected(err), err_slice);
-    }
-    let config = CheckConfig {
-        num_threads: threads as usize,
-        policy: CheckPolicy::StrictArena,
-        ..CheckConfig::default()
-    };
-    let (mut outcome, _) = if verify_builtins {
-        check_arena_v2(&arena, config)
-    } else {
-        check_arena_v2_consuming(&mut arena, config)
-    };
-    if verify_builtins && matches!(outcome, KernelOutcome::Accepted) {
-        if let Err(err) = audit_builtins(&arena) {
-            outcome = KernelOutcome::Rejected(err);
-        }
-    }
+    let err_slice = ffi_err_slice!(err_buf, err_buf_len, FLK_STATUS_INVALID_ARG);
+    let bytes = ffi_input_bytes!(data, len, err_slice, FLK_STATUS_INVALID_ARG);
+    let (outcome, _, _) = verify_kproof_outcome(bytes, verify_builtins, threads as usize, false);
     map_outcome(outcome, err_slice)
 }
 
@@ -552,114 +481,25 @@ pub unsafe extern "C" fn flk_verify_kproof_report(
     axioms_buf: *mut u8,
     axioms_buf_len: usize,
 ) -> i32 {
-    if (!err_code_buf.is_null() && err_code_buf_len > isize::MAX as usize)
-        || (!err_detail_buf.is_null() && err_detail_buf_len > isize::MAX as usize)
-        || (!axioms_buf.is_null() && axioms_buf_len > isize::MAX as usize)
-        || (!report_out.is_null()
-            && !(report_out as usize).is_multiple_of(align_of::<FlkVerifyReport>()))
-    {
-        return FLK_STATUS_INVALID_ARG;
-    }
-    let code_slice = if err_code_buf.is_null() || err_code_buf_len == 0 {
-        None
-    } else {
-        // SAFETY: Caller guarantees valid writable output buffer not aliasing other buffers.
-        Some(unsafe {
-            std::slice::from_raw_parts_mut(err_code_buf.cast::<MaybeUninit<u8>>(), err_code_buf_len)
-        })
-    };
-    let detail_slice = if err_detail_buf.is_null() || err_detail_buf_len == 0 {
-        None
-    } else {
-        // SAFETY: Caller guarantees valid writable output buffer not aliasing other buffers.
-        Some(unsafe {
-            std::slice::from_raw_parts_mut(
-                err_detail_buf.cast::<MaybeUninit<u8>>(),
-                err_detail_buf_len,
-            )
-        })
-    };
-    let axioms_slice = if axioms_buf.is_null() || axioms_buf_len == 0 {
-        None
-    } else {
-        // SAFETY: Caller guarantees valid writable output buffer not aliasing other buffers.
-        Some(unsafe {
-            std::slice::from_raw_parts_mut(axioms_buf.cast::<MaybeUninit<u8>>(), axioms_buf_len)
-        })
-    };
-    let report_slot = if report_out.is_null() {
-        None
-    } else {
-        // SAFETY: `report_out` is non-null, properly aligned, and caller guarantees writable slot.
-        Some(
-            &mut unsafe {
-                std::slice::from_raw_parts_mut(report_out.cast::<MaybeUninit<FlkVerifyReport>>(), 1)
-            }[0],
-        )
-    };
-
-    let bytes = if len == 0 {
-        &[][..]
-    } else if data.is_null() {
-        return finalize_invalid_arg_report(
-            "null data pointer with non-zero length",
-            report_slot,
-            code_slice,
-            detail_slice,
-            axioms_slice,
-        );
-    } else if len > isize::MAX as usize {
-        return finalize_invalid_arg_report(
-            "data length exceeds isize::MAX",
-            report_slot,
-            code_slice,
-            detail_slice,
-            axioms_slice,
-        );
-    } else {
-        // SAFETY: Caller guarantees `data` is valid for `len` readable, immutable bytes.
-        unsafe { std::slice::from_raw_parts(data, len) }
-    };
-
-    let mut arena = GlobalArena::new_uninterned();
-    if let Err(err) = load_kproof_bytes(bytes, &mut arena) {
-        return finalize_report(
-            KernelOutcome::Rejected(err),
-            CheckStats::default(),
-            &[],
-            report_slot,
-            code_slice,
-            detail_slice,
-            axioms_slice,
-        );
-    }
-    if let Err(err) = topo_sort_olean_arena(&mut arena) {
-        return finalize_report(
-            KernelOutcome::Rejected(err),
-            CheckStats::default(),
-            &[],
-            report_slot,
-            code_slice,
-            detail_slice,
-            axioms_slice,
-        );
-    }
-    let axioms = collect_arena_axioms(&arena);
-    let config = CheckConfig {
-        num_threads: threads as usize,
-        policy: CheckPolicy::StrictArena,
-        ..CheckConfig::default()
-    };
-    let (mut outcome, stats) = if verify_builtins {
-        check_arena_v2(&arena, config)
-    } else {
-        check_arena_v2_consuming(&mut arena, config)
-    };
-    if verify_builtins && matches!(outcome, KernelOutcome::Accepted) {
-        if let Err(err) = audit_builtins(&arena) {
-            outcome = KernelOutcome::Rejected(err);
-        }
-    }
+    let (report_slot, code_slice, detail_slice, axioms_slice) = ffi_report_outputs!(
+        report_out,
+        err_code_buf,
+        err_code_buf_len,
+        err_detail_buf,
+        err_detail_buf_len,
+        axioms_buf,
+        axioms_buf_len
+    );
+    let bytes = ffi_report_input_bytes!(
+        data,
+        len,
+        report_slot,
+        code_slice,
+        detail_slice,
+        axioms_slice
+    );
+    let (outcome, stats, axioms) =
+        verify_kproof_outcome(bytes, verify_builtins, threads as usize, true);
     finalize_report(
         outcome,
         stats,
@@ -697,32 +537,8 @@ pub unsafe extern "C" fn flk_verify_snapshot(
     err_buf: *mut u8,
     err_buf_len: usize,
 ) -> i32 {
-    let err_slice = if err_buf.is_null() || err_buf_len == 0 {
-        None
-    } else if err_buf_len > isize::MAX as usize {
-        return FLK_STATUS_INVALID_ARG;
-    } else {
-        // SAFETY: Caller guarantees `err_buf` is valid for `err_buf_len` writable (possibly
-        // uninitialized) bytes and does not alias `data`.
-        Some(unsafe {
-            std::slice::from_raw_parts_mut(err_buf.cast::<MaybeUninit<u8>>(), err_buf_len)
-        })
-    };
-    let bytes = if len == 0 {
-        &[][..]
-    } else if data.is_null() {
-        write_err(
-            err_slice,
-            "INVALID_ARG: null data pointer with non-zero length",
-        );
-        return FLK_STATUS_INVALID_ARG;
-    } else if len > isize::MAX as usize {
-        write_err(err_slice, "INVALID_ARG: data length exceeds isize::MAX");
-        return FLK_STATUS_INVALID_ARG;
-    } else {
-        // SAFETY: Caller guarantees `data` is valid for `len` readable, immutable bytes.
-        unsafe { std::slice::from_raw_parts(data, len) }
-    };
+    let err_slice = ffi_err_slice!(err_buf, err_buf_len, FLK_STATUS_INVALID_ARG);
+    let bytes = ffi_input_bytes!(data, len, err_slice, FLK_STATUS_INVALID_ARG);
     match decode_snapshot_bytes(bytes, resolve_snapshot_threads(threads)) {
         Ok(_) => {
             write_err(err_slice, "");
@@ -735,21 +551,7 @@ pub unsafe extern "C" fn flk_verify_snapshot(
 /// Create an empty stateful [`FlkSession`]. Must be released with [`flk_session_free`].
 #[no_mangle]
 pub extern "C" fn flk_session_new_empty(strict_arena: bool) -> *mut FlkSession {
-    let arena = GlobalArena::new_uninterned();
-    let config = CheckConfig {
-        num_threads: 1,
-        policy: policy_from_strict(strict_arena),
-        ..CheckConfig::default()
-    };
-    let (res, _) = V2Session::from_arena(&arena, config);
-    let session = res.expect("empty GlobalArena must initialize V2Session");
-    let watchlist = BuiltinsPinWatchlist::from_arena(&arena);
-    Box::into_raw(Box::new(FlkSession {
-        arena,
-        session,
-        base_builtins_verified: true,
-        watchlist: Some(watchlist),
-    }))
+    Box::into_raw(Box::new(FlkSession(VerifySession::new_empty(strict_arena))))
 }
 
 /// Restore a stateful [`FlkSession`] from a pre-verified `FLKSNAP\x01` snapshot payload without
@@ -767,65 +569,19 @@ pub unsafe extern "C" fn flk_session_from_snapshot(
     err_buf: *mut u8,
     err_buf_len: usize,
 ) -> *mut FlkSession {
-    let err_slice = if err_buf.is_null() || err_buf_len == 0 {
-        None
-    } else if err_buf_len > isize::MAX as usize {
-        return std::ptr::null_mut();
-    } else {
-        // SAFETY: Caller guarantees valid writable `err_buf` not overlapping `data`.
-        Some(unsafe {
-            std::slice::from_raw_parts_mut(err_buf.cast::<MaybeUninit<u8>>(), err_buf_len)
-        })
-    };
-    let bytes = if len == 0 {
-        &[][..]
-    } else if data.is_null() {
-        write_err(
-            err_slice,
-            "INVALID_ARG: null data pointer with non-zero length",
-        );
-        return std::ptr::null_mut();
-    } else if len > isize::MAX as usize {
-        write_err(err_slice, "INVALID_ARG: data length exceeds isize::MAX");
-        return std::ptr::null_mut();
-    } else {
-        // SAFETY: Caller guarantees `data` is valid for `len` readable, immutable bytes.
-        unsafe { std::slice::from_raw_parts(data, len) }
-    };
-    let loaded = match decode_snapshot_bytes(bytes, resolve_snapshot_threads(threads)) {
-        Ok(loaded) => loaded,
-        Err(err) => {
-            let _ = map_outcome(KernelOutcome::Rejected(err), err_slice);
-            return std::ptr::null_mut();
-        }
-    };
-    if (loaded.meta.flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0 {
-        let _ = map_outcome(
-            KernelOutcome::Rejected(KernelError::new(
-                "SNAPSHOT_LAZY_UNSUPPORTED_IN_DAEMON",
-                "cannot create stateful session from a --lazy-proofs snapshot (elided proofs omit axiom dependencies)",
-            )),
-            err_slice,
-        );
-        return std::ptr::null_mut();
-    }
-    let config = CheckConfig {
-        num_threads: threads as usize,
-        policy: loaded.meta.policy,
-        ..CheckConfig::default()
-    };
-    let (res, _) = V2Session::from_verified_snapshot(&loaded.arena, config);
-    match res {
+    let err_slice = ffi_err_slice!(err_buf, err_buf_len, std::ptr::null_mut());
+    let bytes = ffi_input_bytes!(data, len, err_slice, std::ptr::null_mut());
+    match VerifySession::from_snapshot_bytes(
+        bytes,
+        resolve_snapshot_threads(threads),
+        threads as usize,
+    ) {
         Ok(session) => {
             write_err(err_slice, "");
-            Box::into_raw(Box::new(FlkSession {
-                arena: loaded.arena,
-                session,
-                base_builtins_verified: false,
-                watchlist: None,
-            }))
+            Box::into_raw(Box::new(FlkSession(session)))
         }
-        Err(outcome) => {
+        Err(err) => {
+            let (outcome, _) = *err;
             let _ = map_outcome(outcome, err_slice);
             std::ptr::null_mut()
         }
@@ -849,80 +605,15 @@ pub unsafe extern "C" fn flk_session_from_ndjson_base(
     err_buf: *mut u8,
     err_buf_len: usize,
 ) -> *mut FlkSession {
-    let err_slice = if err_buf.is_null() || err_buf_len == 0 {
-        None
-    } else if err_buf_len > isize::MAX as usize {
-        return std::ptr::null_mut();
-    } else {
-        // SAFETY: Caller guarantees valid writable `err_buf` not overlapping `data`.
-        Some(unsafe {
-            std::slice::from_raw_parts_mut(err_buf.cast::<MaybeUninit<u8>>(), err_buf_len)
-        })
-    };
-    let bytes = if len == 0 {
-        &[][..]
-    } else if data.is_null() {
-        write_err(
-            err_slice,
-            "INVALID_ARG: null data pointer with non-zero length",
-        );
-        return std::ptr::null_mut();
-    } else if len > isize::MAX as usize {
-        write_err(err_slice, "INVALID_ARG: data length exceeds isize::MAX");
-        return std::ptr::null_mut();
-    } else {
-        // SAFETY: Caller guarantees `data` is valid for `len` readable, immutable bytes.
-        unsafe { std::slice::from_raw_parts(data, len) }
-    };
-    if bytes
-        .iter()
-        .all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-    {
-        let _ = map_outcome(
-            KernelOutcome::Rejected(KernelError::new("EMPTY_INPUT", "empty ndjson input")),
-            err_slice,
-        );
-        return std::ptr::null_mut();
-    }
-    let arena = match parse_ndjson(bytes) {
-        Ok(arena) => arena,
-        Err(err)
-            if err.code == "UNIMPLEMENTED"
-                || err.code == "DECLINED_LIMIT"
-                || err.code == "UNSUPPORTED_FORMAT" =>
-        {
-            let _ = map_outcome(KernelOutcome::Declined(err.detail), err_slice);
-            return std::ptr::null_mut();
+    let err_slice = ffi_err_slice!(err_buf, err_buf_len, std::ptr::null_mut());
+    let bytes = ffi_input_bytes!(data, len, err_slice, std::ptr::null_mut());
+    match VerifySession::from_ndjson_bytes(bytes, strict_arena, verify_builtins, threads as usize) {
+        Ok(session) => {
+            write_err(err_slice, "");
+            Box::into_raw(Box::new(FlkSession(session)))
         }
         Err(err) => {
-            let _ = map_outcome(KernelOutcome::Rejected(err), err_slice);
-            return std::ptr::null_mut();
-        }
-    };
-    let config = CheckConfig {
-        num_threads: threads as usize,
-        policy: policy_from_strict(strict_arena),
-        ..CheckConfig::default()
-    };
-    let (res, _) = V2Session::from_arena(&arena, config);
-    match res {
-        Ok(session) => {
-            if verify_builtins {
-                if let Err(err) = audit_builtins(&arena) {
-                    let _ = map_outcome(KernelOutcome::Rejected(err), err_slice);
-                    return std::ptr::null_mut();
-                }
-            }
-            write_err(err_slice, "");
-            let watchlist = verify_builtins.then(|| BuiltinsPinWatchlist::from_arena(&arena));
-            Box::into_raw(Box::new(FlkSession {
-                arena,
-                session,
-                base_builtins_verified: verify_builtins,
-                watchlist,
-            }))
-        }
-        Err(outcome) => {
+            let (outcome, _) = *err;
             let _ = map_outcome(outcome, err_slice);
             std::ptr::null_mut()
         }
@@ -942,7 +633,7 @@ pub unsafe extern "C" fn flk_session_base_decls(session: *const FlkSession) -> u
     }
     // SAFETY: Caller guarantees `session` points to a valid live `FlkSession`.
     let sess = &unsafe { std::slice::from_raw_parts(session, 1) }[0];
-    sess.arena.decls.len() as u64
+    sess.0.base_decls() as u64
 }
 
 /// Verify a `KPRF\x01` proof bundle against a stateful [`FlkSession`] and unconditionally roll
@@ -968,52 +659,15 @@ pub unsafe extern "C" fn flk_session_check_kproof(
     axioms_buf: *mut u8,
     axioms_buf_len: usize,
 ) -> i32 {
-    if (!err_code_buf.is_null() && err_code_buf_len > isize::MAX as usize)
-        || (!err_detail_buf.is_null() && err_detail_buf_len > isize::MAX as usize)
-        || (!axioms_buf.is_null() && axioms_buf_len > isize::MAX as usize)
-        || (!report_out.is_null()
-            && !(report_out as usize).is_multiple_of(align_of::<FlkVerifyReport>()))
-    {
-        return FLK_STATUS_INVALID_ARG;
-    }
-    let code_slice = if err_code_buf.is_null() || err_code_buf_len == 0 {
-        None
-    } else {
-        // SAFETY: Caller guarantees valid writable output buffer not aliasing other buffers.
-        Some(unsafe {
-            std::slice::from_raw_parts_mut(err_code_buf.cast::<MaybeUninit<u8>>(), err_code_buf_len)
-        })
-    };
-    let detail_slice = if err_detail_buf.is_null() || err_detail_buf_len == 0 {
-        None
-    } else {
-        // SAFETY: Caller guarantees valid writable output buffer not aliasing other buffers.
-        Some(unsafe {
-            std::slice::from_raw_parts_mut(
-                err_detail_buf.cast::<MaybeUninit<u8>>(),
-                err_detail_buf_len,
-            )
-        })
-    };
-    let axioms_slice = if axioms_buf.is_null() || axioms_buf_len == 0 {
-        None
-    } else {
-        // SAFETY: Caller guarantees valid writable output buffer not aliasing other buffers.
-        Some(unsafe {
-            std::slice::from_raw_parts_mut(axioms_buf.cast::<MaybeUninit<u8>>(), axioms_buf_len)
-        })
-    };
-    let report_slot = if report_out.is_null() {
-        None
-    } else {
-        // SAFETY: `report_out` is non-null, properly aligned, and caller guarantees writable slot.
-        Some(
-            &mut unsafe {
-                std::slice::from_raw_parts_mut(report_out.cast::<MaybeUninit<FlkVerifyReport>>(), 1)
-            }[0],
-        )
-    };
-
+    let (report_slot, code_slice, detail_slice, axioms_slice) = ffi_report_outputs!(
+        report_out,
+        err_code_buf,
+        err_code_buf_len,
+        err_detail_buf,
+        err_detail_buf_len,
+        axioms_buf,
+        axioms_buf_len
+    );
     if session.is_null() || !(session as usize).is_multiple_of(align_of::<FlkSession>()) {
         return finalize_invalid_arg_report(
             "null or misaligned FlkSession handle",
@@ -1023,130 +677,19 @@ pub unsafe extern "C" fn flk_session_check_kproof(
             axioms_slice,
         );
     }
-    let bytes = if len == 0 {
-        &[][..]
-    } else if data.is_null() {
-        return finalize_invalid_arg_report(
-            "null data pointer with non-zero length",
-            report_slot,
-            code_slice,
-            detail_slice,
-            axioms_slice,
-        );
-    } else if len > isize::MAX as usize {
-        return finalize_invalid_arg_report(
-            "data length exceeds isize::MAX",
-            report_slot,
-            code_slice,
-            detail_slice,
-            axioms_slice,
-        );
-    } else {
-        // SAFETY: Caller guarantees `data` is valid for `len` readable, immutable bytes.
-        unsafe { std::slice::from_raw_parts(data, len) }
-    };
-
+    let bytes = ffi_report_input_bytes!(
+        data,
+        len,
+        report_slot,
+        code_slice,
+        detail_slice,
+        axioms_slice
+    );
     // SAFETY: `session` is non-null, properly aligned, and exclusively borrowed for this call.
     let sess = &mut unsafe { std::slice::from_raw_parts_mut(session, 1) }[0];
-
-    if verify_builtins && !sess.base_builtins_verified {
-        if let Err(err) = audit_builtins(&sess.arena) {
-            return finalize_report(
-                KernelOutcome::Rejected(err),
-                CheckStats::default(),
-                &[],
-                report_slot,
-                code_slice,
-                detail_slice,
-                axioms_slice,
-            );
-        }
-        sess.base_builtins_verified = true;
-        sess.watchlist = Some(BuiltinsPinWatchlist::from_arena(&sess.arena));
-    }
-
-    let base_ckpt = sess.arena.checkpoint();
-    let base_decl_len = sess.arena.num_decls();
-    let mut root_names: Vec<NameId> = Vec::new();
-    let mut merge_delta =
-        match load_kproof_overlay_daemon_bytes(bytes, &mut sess.arena, &mut root_names) {
-            Ok((_, delta)) => delta,
-            Err(err) => {
-                sess.arena.rollback(base_ckpt);
-                return finalize_report(
-                    KernelOutcome::Rejected(err),
-                    CheckStats::default(),
-                    &[],
-                    report_slot,
-                    code_slice,
-                    detail_slice,
-                    axioms_slice,
-                );
-            }
-        };
-
-    let upgraded_indices: Vec<usize> = merge_delta
-        .upgraded_base_undo
-        .iter()
-        .map(|(idx, _, _)| *idx)
-        .collect();
-
-    if let Err(err) =
-        topo_sort_arena_range_with_upgrades(&mut sess.arena, base_decl_len, &upgraded_indices)
-    {
-        merge_delta.restore_base(&mut sess.arena);
-        sess.arena.rollback(base_ckpt);
-        return finalize_report(
-            KernelOutcome::Rejected(err),
-            CheckStats::default(),
-            &[],
-            report_slot,
-            code_slice,
-            detail_slice,
-            axioms_slice,
-        );
-    }
-
-    let (mut outcome, stats) = sess.session.check_delta_with_policy(
-        &sess.arena,
-        threads as usize,
-        &merge_delta.extra_theorems,
-        &upgraded_indices,
-        CheckPolicy::StrictArena,
-    );
-
-    if verify_builtins && matches!(outcome, KernelOutcome::Accepted) {
-        let needs_check = sess.watchlist.as_ref().is_none_or(|wl| {
-            wl.delta_touches_builtins(
-                &sess.arena,
-                base_decl_len,
-                &upgraded_indices,
-                &merge_delta.extra_theorems,
-            )
-        });
-        if needs_check {
-            if let Err(err) = audit_builtins(&sess.arena) {
-                outcome = KernelOutcome::Rejected(err);
-            }
-        }
-    }
-
-    let mut axioms = if matches!(outcome, KernelOutcome::Accepted) {
-        collect_transitive_axioms_for_roots(&sess.arena, &root_names, &merge_delta.extra_theorems)
-    } else {
-        Vec::new()
-    };
-    if matches!(outcome, KernelOutcome::Accepted) {
-        if let Some(compiler_ax) = axioms.iter().find(|a| is_compiler_trust_axiom(a)).cloned() {
-            outcome = KernelOutcome::Declined(format!("unsupported compiler axiom: {compiler_ax}"));
-            axioms.clear();
-        }
-    }
-
-    sess.session.rollback_delta();
-    merge_delta.restore_base(&mut sess.arena);
-    sess.arena.rollback(base_ckpt);
-
+    let (outcome, stats, axioms) =
+        sess.0
+            .check_kproof_bytes_with_axioms(bytes, verify_builtins, threads as usize);
     finalize_report(
         outcome,
         stats,
@@ -1215,35 +758,12 @@ pub unsafe extern "C" fn flk_ndjson_stream_push(
     err_buf: *mut u8,
     err_buf_len: usize,
 ) -> i32 {
-    let err_slice = if err_buf.is_null() || err_buf_len == 0 {
-        None
-    } else if err_buf_len > isize::MAX as usize {
-        return FLK_STATUS_INVALID_ARG;
-    } else {
-        // SAFETY: Caller guarantees valid writable `err_buf` not overlapping `data`.
-        Some(unsafe {
-            std::slice::from_raw_parts_mut(err_buf.cast::<MaybeUninit<u8>>(), err_buf_len)
-        })
-    };
+    let err_slice = ffi_err_slice!(err_buf, err_buf_len, FLK_STATUS_INVALID_ARG);
     if stream.is_null() || !(stream as usize).is_multiple_of(align_of::<FlkNdjsonStream>()) {
         write_err(err_slice, "INVALID_ARG: null or misaligned FlkNdjsonStream");
         return FLK_STATUS_INVALID_ARG;
     }
-    let bytes = if len == 0 {
-        &[][..]
-    } else if data.is_null() {
-        write_err(
-            err_slice,
-            "INVALID_ARG: null data pointer with non-zero length",
-        );
-        return FLK_STATUS_INVALID_ARG;
-    } else if len > isize::MAX as usize {
-        write_err(err_slice, "INVALID_ARG: data length exceeds isize::MAX");
-        return FLK_STATUS_INVALID_ARG;
-    } else {
-        // SAFETY: Caller guarantees `data` is valid for `len` readable, immutable bytes.
-        unsafe { std::slice::from_raw_parts(data, len) }
-    };
+    let bytes = ffi_input_bytes!(data, len, err_slice, FLK_STATUS_INVALID_ARG);
     // SAFETY: `stream` is non-null, properly aligned, and exclusively borrowed for this call.
     let st = &mut unsafe { std::slice::from_raw_parts_mut(stream, 1) }[0];
     let Some(inner) = st.inner.as_mut() else {
@@ -1255,14 +775,7 @@ pub unsafe extern "C" fn flk_ndjson_stream_push(
             write_err(err_slice, "");
             FLK_STATUS_ACCEPTED
         }
-        Err(err)
-            if err.code == "UNIMPLEMENTED"
-                || err.code == "DECLINED_LIMIT"
-                || err.code == "UNSUPPORTED_FORMAT" =>
-        {
-            map_outcome(KernelOutcome::Declined(err.detail), err_slice)
-        }
-        Err(err) => map_outcome(KernelOutcome::Rejected(err), err_slice),
+        Err(err) => map_outcome(ndjson_error_to_outcome(err), err_slice),
     }
 }
 
@@ -1286,51 +799,15 @@ pub unsafe extern "C" fn flk_ndjson_stream_finish(
     axioms_buf: *mut u8,
     axioms_buf_len: usize,
 ) -> i32 {
-    if (!err_code_buf.is_null() && err_code_buf_len > isize::MAX as usize)
-        || (!err_detail_buf.is_null() && err_detail_buf_len > isize::MAX as usize)
-        || (!axioms_buf.is_null() && axioms_buf_len > isize::MAX as usize)
-        || (!report_out.is_null()
-            && !(report_out as usize).is_multiple_of(align_of::<FlkVerifyReport>()))
-    {
-        return FLK_STATUS_INVALID_ARG;
-    }
-    let code_slice = if err_code_buf.is_null() || err_code_buf_len == 0 {
-        None
-    } else {
-        // SAFETY: Caller guarantees valid writable output buffer not aliasing other buffers.
-        Some(unsafe {
-            std::slice::from_raw_parts_mut(err_code_buf.cast::<MaybeUninit<u8>>(), err_code_buf_len)
-        })
-    };
-    let detail_slice = if err_detail_buf.is_null() || err_detail_buf_len == 0 {
-        None
-    } else {
-        // SAFETY: Caller guarantees valid writable output buffer not aliasing other buffers.
-        Some(unsafe {
-            std::slice::from_raw_parts_mut(
-                err_detail_buf.cast::<MaybeUninit<u8>>(),
-                err_detail_buf_len,
-            )
-        })
-    };
-    let axioms_slice = if axioms_buf.is_null() || axioms_buf_len == 0 {
-        None
-    } else {
-        // SAFETY: Caller guarantees valid writable output buffer not aliasing other buffers.
-        Some(unsafe {
-            std::slice::from_raw_parts_mut(axioms_buf.cast::<MaybeUninit<u8>>(), axioms_buf_len)
-        })
-    };
-    let report_slot = if report_out.is_null() {
-        None
-    } else {
-        // SAFETY: `report_out` is non-null, properly aligned, and caller guarantees writable slot.
-        Some(
-            &mut unsafe {
-                std::slice::from_raw_parts_mut(report_out.cast::<MaybeUninit<FlkVerifyReport>>(), 1)
-            }[0],
-        )
-    };
+    let (report_slot, code_slice, detail_slice, axioms_slice) = ffi_report_outputs!(
+        report_out,
+        err_code_buf,
+        err_code_buf_len,
+        err_detail_buf,
+        err_detail_buf_len,
+        axioms_buf,
+        axioms_buf_len
+    );
     if stream.is_null() || !(stream as usize).is_multiple_of(align_of::<FlkNdjsonStream>()) {
         return finalize_invalid_arg_report(
             "null or misaligned FlkNdjsonStream handle",
@@ -1351,49 +828,28 @@ pub unsafe extern "C" fn flk_ndjson_stream_finish(
             axioms_slice,
         );
     };
-    match inner.finish() {
-        Ok(program) => {
-            let (outcome, stats, axioms) = check_direct_and_collect_axioms(
-                &program,
-                st.strict_arena,
-                st.verify_builtins,
-                st.threads,
-            );
-            finalize_report(
-                outcome,
-                stats,
-                &axioms,
-                report_slot,
-                code_slice,
-                detail_slice,
-                axioms_slice,
-            )
-        }
-        Err(err)
-            if err.code == "UNIMPLEMENTED"
-                || err.code == "DECLINED_LIMIT"
-                || err.code == "UNSUPPORTED_FORMAT" =>
-        {
-            finalize_report(
-                KernelOutcome::Declined(err.detail),
-                CheckStats::default(),
-                &[],
-                report_slot,
-                code_slice,
-                detail_slice,
-                axioms_slice,
-            )
-        }
-        Err(err) => finalize_report(
-            KernelOutcome::Rejected(err),
-            CheckStats::default(),
-            &[],
-            report_slot,
-            code_slice,
-            detail_slice,
-            axioms_slice,
+    let (outcome, stats, axioms) = match inner.finish() {
+        Ok(program) => check_direct_and_collect_axioms(
+            &program,
+            st.strict_arena,
+            st.verify_builtins,
+            st.threads as usize,
         ),
-    }
+        Err(err) => (
+            ndjson_error_to_outcome(err),
+            CheckStats::default(),
+            Vec::new(),
+        ),
+    };
+    finalize_report(
+        outcome,
+        stats,
+        &axioms,
+        report_slot,
+        code_slice,
+        detail_slice,
+        axioms_slice,
+    )
 }
 
 /// Destroy a [`FlkNdjsonStream`] returned by [`flk_ndjson_stream_new`]. Passing `NULL` is a safe
@@ -1414,6 +870,10 @@ pub unsafe extern "C" fn flk_ndjson_stream_free(stream: *mut FlkNdjsonStream) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flk_frontend::snapshot::SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS;
+    use flk_ir::arena::intern::GlobalArena;
+    use flk_ir::types::NameId;
+    use flk_kernel::CheckPolicy;
     use std::ffi::CStr;
 
     fn put_var_u64(out: &mut Vec<u8>, mut v: u64) {

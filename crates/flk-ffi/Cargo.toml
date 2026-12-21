@@ -14,3 +14,4 @@ flk-ir = { workspace = true }
 flk-kernel = { workspace = true, features = ["native-io"] }
 flk-builtins-audit = { workspace = true }
 flk-frontend = { workspace = true, features = ["native-io"] }
+flk-wasm = { path = "../flk-wasm" }

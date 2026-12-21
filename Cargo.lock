@@ -68,6 +68,7 @@ dependencies = [
  "flk-frontend",
  "flk-ir",
  "flk-kernel",
+ "flk-wasm",
 ]
 
 [[package]]
