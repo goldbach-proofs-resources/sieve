@@ -20,8 +20,9 @@ use super::{V2Error, R};
 use crate::arena::intern::{expr_uses, GlobalArena, WellKnownNames};
 use crate::decl::expr_has_loose_bvar_exact;
 use crate::types::{
-    expr_flags, BinderInfo, Decl, DeclId, DefinitionSafety, ExprId, ExprTag, LevelNode, NameId,
-    NameNode, QuotKind, ReducibilityHints,
+    expr_flags, BinderInfo, ConstructorInfo, Decl, DeclId, DefinitionSafety, ExprHot, ExprId,
+    ExprTag, InductiveInfo, LevelId, LevelNode, NameId, NameNode, QuotKind, RecursorInfo,
+    ReducibilityHints,
 };
 use crate::CheckPolicy;
 
@@ -888,7 +889,64 @@ fn strip_mdata(arena: &GlobalArena, mut id: u32) -> R<u32> {
     }
 }
 
-fn check_dup_level_params(arena: &GlobalArena, decl_name: NameId, params: &[NameId]) -> R<()> {
+/// Lightweight name-table interface shared by `GlobalArena` (`source.rs`) and
+/// `CompactNames` (`direct.rs`) so declaration registration, header validation,
+/// and inductive/recursor lowering live in a single canonical implementation.
+pub(crate) trait NameAccess {
+    fn name_count(&self) -> usize;
+    fn format_name_str(&self, name: NameId) -> String;
+    fn is_reserved_quot(&self, name: NameId) -> bool;
+}
+
+impl NameAccess for GlobalArena {
+    #[inline]
+    fn name_count(&self) -> usize {
+        self.names.len()
+    }
+
+    #[inline]
+    fn format_name_str(&self, name: NameId) -> String {
+        format_name(self, name)
+    }
+
+    #[inline]
+    fn is_reserved_quot(&self, name: NameId) -> bool {
+        let Some(NameNode::Str { parent, s }) = self.names.get(name.0 as usize) else {
+            return false;
+        };
+        if *parent == NameId::ANONYMOUS {
+            return s.as_ref() == "Quot";
+        }
+        if !matches!(s.as_ref(), "mk" | "lift" | "ind") {
+            return false;
+        }
+        matches!(
+            self.names.get(parent.0 as usize),
+            Some(NameNode::Str {
+                parent: NameId::ANONYMOUS,
+                s,
+            }) if s.as_ref() == "Quot"
+        )
+    }
+}
+
+pub(crate) fn check_dup_level_params(
+    names: &impl NameAccess,
+    decl_name: NameId,
+    params: &[NameId],
+) -> R<()> {
+    for &lp in params {
+        if (lp.0 as usize) >= names.name_count() {
+            return Err(V2Error::invalid(
+                "INVALID_NAME",
+                format!(
+                    "level parameter NameId({}) out of bounds in {}",
+                    lp.0,
+                    names.format_name_str(decl_name)
+                ),
+            ));
+        }
+    }
     if params.len() <= 1 {
         return Ok(());
     }
@@ -899,8 +957,8 @@ fn check_dup_level_params(arena: &GlobalArena, decl_name: NameId, params: &[Name
                     "DUP_LEVEL_PARAM",
                     format!(
                         "duplicate level parameter {} in {}",
-                        format_name(arena, lp),
-                        format_name(arena, decl_name)
+                        names.format_name_str(lp),
+                        names.format_name_str(decl_name)
                     ),
                 ));
             }
@@ -913,8 +971,8 @@ fn check_dup_level_params(arena: &GlobalArena, decl_name: NameId, params: &[Name
                     "DUP_LEVEL_PARAM",
                     format!(
                         "duplicate level parameter {} in {}",
-                        format_name(arena, lp),
-                        format_name(arena, decl_name)
+                        names.format_name_str(lp),
+                        names.format_name_str(decl_name)
                     ),
                 ));
             }
@@ -1149,7 +1207,13 @@ fn compute_uses_fallback(
 }
 
 #[inline]
-fn intern_name_list(lists: &mut Lists, lvl_buf: &mut Vec<u32>, ns: &[NameId]) -> List {
+pub(crate) fn intern_name_list(lists: &mut Lists, lvl_buf: &mut Vec<u32>, ns: &[NameId]) -> List {
+    if ns.is_empty() {
+        return 0;
+    }
+    if ns.len() == 1 {
+        return lists.intern(&[ns[0].0]);
+    }
     lvl_buf.clear();
     for &n in ns {
         lvl_buf.push(n.0);
@@ -1157,26 +1221,27 @@ fn intern_name_list(lists: &mut Lists, lvl_buf: &mut Vec<u32>, ns: &[NameId]) ->
     lists.intern(lvl_buf)
 }
 
-fn check_decl_all(arena: &GlobalArena, decl_name: NameId, all: &[NameId]) -> R<()> {
+pub(crate) fn check_decl_all(names: &impl NameAccess, decl_name: NameId, all: &[NameId]) -> R<()> {
     if all.is_empty() {
         return Err(V2Error::invalid(
             "INVALID_DECL_ALL",
             format!(
                 "declaration group 'all' must not be empty in {}",
-                format_name(arena, decl_name)
+                names.format_name_str(decl_name)
             ),
         ));
     }
+    let name_len = names.name_count();
     let mut contains_self = false;
     if all.len() <= 16 {
         for (i, &member) in all.iter().enumerate() {
-            if (member.0 as usize) >= arena.names.len() {
+            if (member.0 as usize) >= name_len {
                 return Err(V2Error::invalid(
                     "INVALID_NAME",
                     format!(
                         "group member NameId({}) out of bounds in {}",
                         member.0,
-                        format_name(arena, decl_name)
+                        names.format_name_str(decl_name)
                     ),
                 ));
             }
@@ -1188,8 +1253,8 @@ fn check_decl_all(arena: &GlobalArena, decl_name: NameId, all: &[NameId]) -> R<(
                     "INVALID_DECL_ALL",
                     format!(
                         "duplicate member {} in declaration group 'all' of {}",
-                        format_name(arena, member),
-                        format_name(arena, decl_name)
+                        names.format_name_str(member),
+                        names.format_name_str(decl_name)
                     ),
                 ));
             }
@@ -1197,13 +1262,13 @@ fn check_decl_all(arena: &GlobalArena, decl_name: NameId, all: &[NameId]) -> R<(
     } else {
         let mut seen = FxHashSet::default();
         for &member in all {
-            if (member.0 as usize) >= arena.names.len() {
+            if (member.0 as usize) >= name_len {
                 return Err(V2Error::invalid(
                     "INVALID_NAME",
                     format!(
                         "group member NameId({}) out of bounds in {}",
                         member.0,
-                        format_name(arena, decl_name)
+                        names.format_name_str(decl_name)
                     ),
                 ));
             }
@@ -1215,8 +1280,8 @@ fn check_decl_all(arena: &GlobalArena, decl_name: NameId, all: &[NameId]) -> R<(
                     "INVALID_DECL_ALL",
                     format!(
                         "duplicate member {} in declaration group 'all' of {}",
-                        format_name(arena, member),
-                        format_name(arena, decl_name)
+                        names.format_name_str(member),
+                        names.format_name_str(decl_name)
                     ),
                 ));
             }
@@ -1227,7 +1292,7 @@ fn check_decl_all(arena: &GlobalArena, decl_name: NameId, all: &[NameId]) -> R<(
             "INVALID_DECL_ALL",
             format!(
                 "declaration group 'all' must contain {} itself",
-                format_name(arena, decl_name)
+                names.format_name_str(decl_name)
             ),
         ));
     }
@@ -1235,52 +1300,44 @@ fn check_decl_all(arena: &GlobalArena, decl_name: NameId, all: &[NameId]) -> R<(
 }
 
 #[inline]
-fn is_reserved_quot_name(arena: &GlobalArena, name: NameId) -> bool {
-    let Some(crate::types::NameNode::Str { parent, s }) = arena.names.get(name.0 as usize) else {
-        return false;
-    };
-    if *parent == NameId::ANONYMOUS {
-        return s.as_ref() == "Quot";
-    }
-    if !matches!(s.as_ref(), "mk" | "lift" | "ind") {
-        return false;
-    }
-    matches!(
-        arena.names.get(parent.0 as usize),
-        Some(crate::types::NameNode::Str {
-            parent: NameId::ANONYMOUS,
-            s,
-        }) if s.as_ref() == "Quot"
-    )
+fn is_reserved_quot_name(names: &impl NameAccess, name: NameId) -> bool {
+    names.is_reserved_quot(name)
 }
 
 #[inline]
-fn register_name(
-    arena: &GlobalArena,
+pub(crate) fn register_name(
+    names: &impl NameAccess,
     by_name: &mut Vec<u32>,
     name: NameId,
     encoded_id: u32,
     is_quot: bool,
     undo: &mut Option<&mut Vec<(u32, u32)>>,
 ) -> R<()> {
-    if !is_quot && is_reserved_quot_name(arena, name) {
+    let ni = name.0 as usize;
+    if ni >= names.name_count() {
+        return Err(V2Error::invalid(
+            "INVALID_NAME",
+            format!("NameId({}) out of bounds in declaration", name.0),
+        ));
+    }
+    if !is_quot && is_reserved_quot_name(names, name) {
         return Err(V2Error::invalid(
             "RESERVED_QUOT_NAME",
             format!(
                 "quotient name {} is reserved for Decl::Quot",
-                format_name(arena, name)
+                names.format_name_str(name)
             ),
         ));
     }
-    let ni = name.0 as usize;
     if ni >= by_name.len() {
-        by_name.resize(ni + 1, u32::MAX);
+        let target = names.name_count().max(ni + 1);
+        by_name.resize(target, u32::MAX);
     }
     let prev = by_name[ni];
     if prev != u32::MAX {
         return Err(V2Error::invalid(
             "DUP_DECL",
-            format!("duplicate declaration: {}", format_name(arena, name)),
+            format!("duplicate declaration: {}", names.format_name_str(name)),
         ));
     }
     if let Some(log) = undo.as_deref_mut() {
@@ -1288,6 +1345,157 @@ fn register_name(
     }
     by_name[ni] = encoded_id;
     Ok(())
+}
+
+/// Sink trait parameterizing the unified `ExprHot -> SrcExpr` lowering across
+/// parallel chunked translation, sequential incremental sync, and subset extraction.
+trait ExprLowerSink {
+    fn intern_const_levels(
+        &mut self,
+        cold_levels: &[LevelId],
+        num_levels: usize,
+        start: usize,
+        count: usize,
+        idx: usize,
+    ) -> R<List>;
+    fn map_child(&self, child: u32, idx: usize, kind: &'static str) -> R<E>;
+    fn push_let(&mut self, ty: E, val: E, idx: usize) -> R<u32>;
+    fn push_proj(&mut self, sname: u32, fidx: u32, idx: usize) -> R<u32>;
+    fn push_nat64(&mut self, v: u64, idx: usize) -> R<u32>;
+    fn push_mdata(&mut self, idx: usize) -> R<SrcExpr>;
+}
+
+/// Validate a non-empty `Const` universe level slice from `cold_levels` into `lvl_buf`.
+#[inline]
+fn validate_const_level_slice(
+    cold_levels: &[LevelId],
+    num_levels: usize,
+    start: usize,
+    count: usize,
+    idx: usize,
+    lvl_buf: &mut Vec<u32>,
+) -> R<()> {
+    let end = start.saturating_add(count);
+    let Some(slice) = cold_levels.get(start..end) else {
+        return Err(V2Error::invalid(
+            "INVALID_LEVEL_SLICE",
+            format!("Const level slice out of bounds in expr {idx}"),
+        ));
+    };
+    lvl_buf.clear();
+    for &lid in slice {
+        if (lid.0 as usize) >= num_levels {
+            return Err(V2Error::invalid(
+                "INVALID_LEVEL",
+                format!("LevelId({}) out of bounds in Const expr {idx}", lid.0),
+            ));
+        }
+        lvl_buf.push(lid.0);
+    }
+    Ok(())
+}
+
+/// Single canonical `ExprHot -> SrcExpr` lowering shared by `translate_exprs_range_parallel_inner`,
+/// `sync_exprs_up_to_inner`, and `from_arena_subset`.
+#[inline(always)]
+fn lower_expr_hot<S: ExprLowerSink>(
+    arena: &GlobalArena,
+    hot: ExprHot,
+    idx: usize,
+    sink: &mut S,
+) -> R<SrcExpr> {
+    let num_names = arena.names.len();
+    let num_levels = arena.levels.len();
+    Ok(match hot.tag {
+        ExprTag::BVar => SrcExpr::new(TAG_BVAR, 0, hot.a),
+        ExprTag::Sort => {
+            if (hot.a as usize) >= num_levels {
+                return Err(V2Error::invalid(
+                    "INVALID_LEVEL",
+                    format!("LevelId({}) out of bounds in expr {idx}", hot.a),
+                ));
+            }
+            SrcExpr::new(TAG_SORT, 0, hot.a)
+        }
+        ExprTag::Const => {
+            if (hot.a as usize) >= num_names {
+                return Err(V2Error::invalid(
+                    "INVALID_NAME",
+                    format!("NameId({}) out of bounds in Const expr {idx}", hot.a),
+                ));
+            }
+            let list_id = if hot.c == 0 {
+                0
+            } else {
+                sink.intern_const_levels(
+                    &arena.cold_levels,
+                    num_levels,
+                    hot.b as usize,
+                    hot.c as usize,
+                    idx,
+                )?
+            };
+            SrcExpr::new(TAG_CONST, hot.a, list_id)
+        }
+        ExprTag::App => {
+            let a = sink.map_child(hot.a, idx, "App")?;
+            let b = sink.map_child(hot.b, idx, "App")?;
+            SrcExpr::new(TAG_APP, a, b)
+        }
+        ExprTag::Lam => {
+            let a = sink.map_child(hot.a, idx, "Lam")?;
+            let b = sink.map_child(hot.b, idx, "Lam")?;
+            SrcExpr::new(TAG_LAM, a, b)
+        }
+        ExprTag::ForallE => {
+            let a = sink.map_child(hot.a, idx, "ForallE")?;
+            let b = sink.map_child(hot.b, idx, "ForallE")?;
+            SrcExpr::new(TAG_PI, a, b)
+        }
+        ExprTag::LetE => {
+            let ty = sink.map_child(hot.a, idx, "LetE")?;
+            let val = sink.map_child(hot.b, idx, "LetE")?;
+            let body = sink.map_child(hot.c, idx, "LetE")?;
+            let let_idx = sink.push_let(ty, val, idx)?;
+            SrcExpr::new(TAG_LET, let_idx, body)
+        }
+        ExprTag::LitNat => {
+            if hot.c == 0 {
+                if hot.b == 0 {
+                    SrcExpr::new(TAG_NAT, NAT_INLINE_U32, hot.a)
+                } else {
+                    let v = u64::from(hot.a) | (u64::from(hot.b) << 32);
+                    let idx64 = sink.push_nat64(v, idx)?;
+                    SrcExpr::new(TAG_NAT, NAT_TABLE_U64, idx64)
+                }
+            } else {
+                let big_idx = hot.c - 1;
+                if (big_idx as usize) >= arena.cold_bignats.len() {
+                    return Err(V2Error::invalid(
+                        "INVALID_BIGNAT",
+                        format!("cold_bignats index {big_idx} out of bounds"),
+                    ));
+                }
+                SrcExpr::new(TAG_NAT, NAT_COLD_BIG, big_idx)
+            }
+        }
+        ExprTag::LitStr => {
+            if (hot.a as usize) >= arena.cold_strings.len() {
+                return Err(V2Error::invalid(
+                    "INVALID_STRING",
+                    format!("cold_strings index {} out of bounds", hot.a),
+                ));
+            }
+            SrcExpr::new(TAG_STR, 0, hot.a)
+        }
+        ExprTag::Proj => {
+            let obj = sink.map_child(hot.c, idx, "Proj")?;
+            let proj_idx = sink.push_proj(hot.a, hot.b, idx)?;
+            SrcExpr::new(TAG_PROJ, proj_idx, obj)
+        }
+        ExprTag::MData => sink.push_mdata(idx)?,
+        ExprTag::FVar => SrcExpr::new(TAG_FVAR, 0, hot.a),
+    })
 }
 
 impl OwnedProgram {
@@ -1506,11 +1714,7 @@ impl OwnedProgram {
         }
         let new_len = n - start;
         let n_u32 = n as u32;
-        let num_names = arena.names.len();
-        let num_levels = arena.levels.len();
-        let num_bignats = arena.cold_bignats.len();
-        let num_strings = arena.cold_strings.len();
-        self.lists.ensure_singletons(num_levels);
+        self.lists.ensure_singletons(arena.levels.len());
         let reserved_singletons = self.lists.singletons.len();
 
         // When starting from empty (`start == 0`), allocate via OS demand-zero CoW
@@ -1536,6 +1740,99 @@ impl OwnedProgram {
             mdata_pos: Vec<u32>,
         }
 
+        struct ParChunkSink {
+            out: ChunkOut,
+            lvl_buf: Vec<u32>,
+            n_u32: u32,
+            reserved_singletons: usize,
+            off: u32,
+        }
+
+        impl ExprLowerSink for ParChunkSink {
+            #[inline]
+            fn intern_const_levels(
+                &mut self,
+                cold_levels: &[LevelId],
+                num_levels: usize,
+                start: usize,
+                count: usize,
+                idx: usize,
+            ) -> R<List> {
+                if count == 1 {
+                    let Some(&lid) = cold_levels.get(start) else {
+                        return Err(V2Error::invalid(
+                            "INVALID_LEVEL_SLICE",
+                            format!("Const level slice out of bounds in expr {idx}"),
+                        ));
+                    };
+                    if (lid.0 as usize) >= num_levels {
+                        return Err(V2Error::invalid(
+                            "INVALID_LEVEL",
+                            format!("LevelId({}) out of bounds in Const expr {idx}", lid.0),
+                        ));
+                    }
+                    if (lid.0 as usize) < self.reserved_singletons {
+                        return Ok(SINGLETON_BIT | lid.0);
+                    }
+                    let local_id = self.out.lists.intern(&[lid.0]);
+                    self.out.const2_pos.push((self.off, local_id));
+                    return Ok(0);
+                }
+                validate_const_level_slice(
+                    cold_levels,
+                    num_levels,
+                    start,
+                    count,
+                    idx,
+                    &mut self.lvl_buf,
+                )?;
+                let local_id = self.out.lists.intern(&self.lvl_buf);
+                self.out.const2_pos.push((self.off, local_id));
+                Ok(0)
+            }
+
+            #[inline(always)]
+            fn map_child(&self, child: u32, idx: usize, kind: &'static str) -> R<E> {
+                if child >= self.n_u32 {
+                    return Err(V2Error::invalid(
+                        "INVALID_EXPR",
+                        format!("{kind} child out of bounds in expr {idx}"),
+                    ));
+                }
+                Ok(child)
+            }
+
+            #[inline]
+            fn push_let(&mut self, ty: E, val: E, _idx: usize) -> R<u32> {
+                let local_idx = self.out.lets.len() as u32;
+                self.out.lets.push((ty, val));
+                self.out.let_pos.push(self.off);
+                Ok(local_idx)
+            }
+
+            #[inline]
+            fn push_proj(&mut self, sname: u32, fidx: u32, _idx: usize) -> R<u32> {
+                let local_idx = self.out.projs.len() as u32;
+                self.out.projs.push((sname, fidx));
+                self.out.proj_pos.push(self.off);
+                Ok(local_idx)
+            }
+
+            #[inline]
+            fn push_nat64(&mut self, v: u64, _idx: usize) -> R<u32> {
+                let local_idx = self.out.nat64s.len() as u32;
+                self.out.nat64s.push(v);
+                self.out.nat64_pos.push(self.off);
+                Ok(local_idx)
+            }
+
+            #[inline]
+            fn push_mdata(&mut self, idx: usize) -> R<SrcExpr> {
+                self.out.mdata_pos.push(idx as u32);
+                Ok(SrcExpr::new(TAG_INVALID, 0, 0))
+            }
+        }
+
         let chunks_res: R<Vec<ChunkOut>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(eff);
             for (chunk_i, (hot_slice, out_slice)) in arena.expr_hot[start..n]
@@ -1544,193 +1841,30 @@ impl OwnedProgram {
                 .enumerate()
             {
                 let base_idx = start + chunk_i * chunk_len;
-                let cold_levels = &arena.cold_levels;
                 handles.push(scope.spawn(move || -> R<ChunkOut> {
-                    let mut out = ChunkOut {
-                        lets: Vec::new(),
-                        let_pos: Vec::new(),
-                        projs: Vec::new(),
-                        proj_pos: Vec::new(),
-                        nat64s: Vec::new(),
-                        nat64_pos: Vec::new(),
-                        lists: Lists::new(),
-                        const2_pos: Vec::new(),
-                        mdata_pos: Vec::new(),
+                    let mut sink = ParChunkSink {
+                        out: ChunkOut {
+                            lets: Vec::new(),
+                            let_pos: Vec::new(),
+                            projs: Vec::new(),
+                            proj_pos: Vec::new(),
+                            nat64s: Vec::new(),
+                            nat64_pos: Vec::new(),
+                            lists: Lists::new(),
+                            const2_pos: Vec::new(),
+                            mdata_pos: Vec::new(),
+                        },
+                        lvl_buf: Vec::with_capacity(8),
+                        n_u32,
+                        reserved_singletons,
+                        off: 0,
                     };
-                    let mut lvl_buf: Vec<u32> = Vec::with_capacity(8);
-
                     for (off, (&hot, dst)) in hot_slice.iter().zip(out_slice.iter_mut()).enumerate()
                     {
-                        let idx = base_idx + off;
-                        let src_expr = match hot.tag {
-                            ExprTag::BVar => SrcExpr::new(TAG_BVAR, 0, hot.a),
-                            ExprTag::Sort => {
-                                if (hot.a as usize) >= num_levels {
-                                    return Err(V2Error::invalid(
-                                        "INVALID_LEVEL",
-                                        format!("LevelId({}) out of bounds in expr {idx}", hot.a),
-                                    ));
-                                }
-                                SrcExpr::new(TAG_SORT, 0, hot.a)
-                            }
-                            ExprTag::Const => {
-                                if (hot.a as usize) >= num_names {
-                                    return Err(V2Error::invalid(
-                                        "INVALID_NAME",
-                                        format!(
-                                            "NameId({}) out of bounds in Const expr {idx}",
-                                            hot.a
-                                        ),
-                                    ));
-                                }
-                                let list_id = if hot.c == 0 {
-                                    0
-                                } else if hot.c == 1 {
-                                    let Some(&lid) = cold_levels.get(hot.b as usize) else {
-                                        return Err(V2Error::invalid(
-                                            "INVALID_LEVEL_SLICE",
-                                            format!(
-                                                "Const level slice out of bounds in expr {idx}"
-                                            ),
-                                        ));
-                                    };
-                                    if (lid.0 as usize) >= num_levels {
-                                        return Err(V2Error::invalid(
-                                            "INVALID_LEVEL",
-                                            format!(
-                                                "LevelId({}) out of bounds in Const expr {idx}",
-                                                lid.0
-                                            ),
-                                        ));
-                                    }
-                                    if (lid.0 as usize) < reserved_singletons {
-                                        SINGLETON_BIT | lid.0
-                                    } else {
-                                        let local_id = out.lists.intern(&[lid.0]);
-                                        out.const2_pos.push((off as u32, local_id));
-                                        0
-                                    }
-                                } else {
-                                    let ls = hot.b as usize;
-                                    let le = ls.saturating_add(hot.c as usize);
-                                    let Some(slice) = cold_levels.get(ls..le) else {
-                                        return Err(V2Error::invalid(
-                                            "INVALID_LEVEL_SLICE",
-                                            format!(
-                                                "Const level slice out of bounds in expr {idx}"
-                                            ),
-                                        ));
-                                    };
-                                    lvl_buf.clear();
-                                    for &lid in slice {
-                                        if (lid.0 as usize) >= num_levels {
-                                            return Err(V2Error::invalid(
-                                                "INVALID_LEVEL",
-                                                format!(
-                                                    "LevelId({}) out of bounds in Const expr {idx}",
-                                                    lid.0
-                                                ),
-                                            ));
-                                        }
-                                        lvl_buf.push(lid.0);
-                                    }
-                                    let local_id = out.lists.intern(&lvl_buf);
-                                    out.const2_pos.push((off as u32, local_id));
-                                    0
-                                };
-                                SrcExpr::new(TAG_CONST, hot.a, list_id)
-                            }
-                            ExprTag::App => {
-                                if hot.a >= n_u32 || hot.b >= n_u32 {
-                                    return Err(V2Error::invalid(
-                                        "INVALID_EXPR",
-                                        format!("App child out of bounds in expr {idx}"),
-                                    ));
-                                }
-                                SrcExpr::new(TAG_APP, hot.a, hot.b)
-                            }
-                            ExprTag::Lam => {
-                                if hot.a >= n_u32 || hot.b >= n_u32 {
-                                    return Err(V2Error::invalid(
-                                        "INVALID_EXPR",
-                                        format!("Lam child out of bounds in expr {idx}"),
-                                    ));
-                                }
-                                SrcExpr::new(TAG_LAM, hot.a, hot.b)
-                            }
-                            ExprTag::ForallE => {
-                                if hot.a >= n_u32 || hot.b >= n_u32 {
-                                    return Err(V2Error::invalid(
-                                        "INVALID_EXPR",
-                                        format!("ForallE child out of bounds in expr {idx}"),
-                                    ));
-                                }
-                                SrcExpr::new(TAG_PI, hot.a, hot.b)
-                            }
-                            ExprTag::LetE => {
-                                if hot.a >= n_u32 || hot.b >= n_u32 || hot.c >= n_u32 {
-                                    return Err(V2Error::invalid(
-                                        "INVALID_EXPR",
-                                        format!("LetE child out of bounds in expr {idx}"),
-                                    ));
-                                }
-                                let local_idx = out.lets.len() as u32;
-                                out.lets.push((hot.a, hot.b));
-                                out.let_pos.push(off as u32);
-                                SrcExpr::new(TAG_LET, local_idx, hot.c)
-                            }
-                            ExprTag::LitNat => {
-                                if hot.c == 0 {
-                                    if hot.b == 0 {
-                                        SrcExpr::new(TAG_NAT, NAT_INLINE_U32, hot.a)
-                                    } else {
-                                        let v = u64::from(hot.a) | (u64::from(hot.b) << 32);
-                                        let local_idx = out.nat64s.len() as u32;
-                                        out.nat64s.push(v);
-                                        out.nat64_pos.push(off as u32);
-                                        SrcExpr::new(TAG_NAT, NAT_TABLE_U64, local_idx)
-                                    }
-                                } else {
-                                    let big_idx = hot.c - 1;
-                                    if (big_idx as usize) >= num_bignats {
-                                        return Err(V2Error::invalid(
-                                            "INVALID_BIGNAT",
-                                            format!("cold_bignats index {big_idx} out of bounds"),
-                                        ));
-                                    }
-                                    SrcExpr::new(TAG_NAT, NAT_COLD_BIG, big_idx)
-                                }
-                            }
-                            ExprTag::LitStr => {
-                                if (hot.a as usize) >= num_strings {
-                                    return Err(V2Error::invalid(
-                                        "INVALID_STRING",
-                                        format!("cold_strings index {} out of bounds", hot.a),
-                                    ));
-                                }
-                                SrcExpr::new(TAG_STR, 0, hot.a)
-                            }
-                            ExprTag::Proj => {
-                                if hot.c >= n_u32 {
-                                    return Err(V2Error::invalid(
-                                        "INVALID_EXPR",
-                                        format!("Proj child out of bounds in expr {idx}"),
-                                    ));
-                                }
-                                let local_idx = out.projs.len() as u32;
-                                out.projs.push((hot.a, hot.b));
-                                out.proj_pos.push(off as u32);
-                                SrcExpr::new(TAG_PROJ, local_idx, hot.c)
-                            }
-                            ExprTag::MData => {
-                                out.mdata_pos.push(idx as u32);
-                                SrcExpr::new(TAG_INVALID, 0, 0)
-                            }
-                            ExprTag::FVar => SrcExpr::new(TAG_FVAR, 0, hot.a),
-                        };
-                        *dst = src_expr.raw();
+                        sink.off = off as u32;
+                        *dst = lower_expr_hot(arena, hot, base_idx + off, &mut sink)?.raw();
                     }
-                    Ok(out)
+                    Ok(sink.out)
                 }));
             }
             let mut results = Vec::with_capacity(handles.len());
@@ -1984,162 +2118,100 @@ impl OwnedProgram {
         let new_len = n - start;
         let let_start = self.lets.len();
         self.exprs.reserve(new_len);
-        let mut lvl_buf: Vec<u32> = Vec::with_capacity(8);
-        let mut mdata_indices: Vec<usize> = Vec::new();
 
-        for (offset, hot) in arena.expr_hot[start..n].iter().enumerate() {
-            let idx = start + offset;
-            let src = match hot.tag {
-                ExprTag::BVar => SrcExpr::new(TAG_BVAR, 0, hot.a),
-                ExprTag::Sort => {
-                    if (hot.a as usize) >= arena.levels.len() {
-                        return Err(V2Error::invalid(
-                            "INVALID_LEVEL",
-                            format!("LevelId({}) out of bounds in expr {idx}", hot.a),
-                        ));
-                    }
-                    SrcExpr::new(TAG_SORT, 0, hot.a)
-                }
-                ExprTag::Const => {
-                    if (hot.a as usize) >= arena.names.len() {
-                        return Err(V2Error::invalid(
-                            "INVALID_NAME",
-                            format!("NameId({}) out of bounds in Const expr {idx}", hot.a),
-                        ));
-                    }
-                    let list_id = if hot.c == 0 {
-                        0
-                    } else if hot.c == 1 {
-                        let Some(&lid) = arena.cold_levels.get(hot.b as usize) else {
-                            return Err(V2Error::invalid(
-                                "INVALID_LEVEL_SLICE",
-                                format!("Const level slice out of bounds in expr {idx}"),
-                            ));
-                        };
-                        if (lid.0 as usize) >= arena.levels.len() {
-                            return Err(V2Error::invalid(
-                                "INVALID_LEVEL",
-                                format!("LevelId({}) out of bounds in Const expr {idx}", lid.0),
-                            ));
-                        }
-                        self.lists.intern(&[lid.0])
-                    } else {
-                        let ls = hot.b as usize;
-                        let le = ls.saturating_add(hot.c as usize);
-                        let Some(slice) = arena.cold_levels.get(ls..le) else {
-                            return Err(V2Error::invalid(
-                                "INVALID_LEVEL_SLICE",
-                                format!("Const level slice out of bounds in expr {idx}"),
-                            ));
-                        };
-                        lvl_buf.clear();
-                        for &lid in slice {
-                            if (lid.0 as usize) >= arena.levels.len() {
-                                return Err(V2Error::invalid(
-                                    "INVALID_LEVEL",
-                                    format!("LevelId({}) out of bounds in Const expr {idx}", lid.0),
-                                ));
-                            }
-                            lvl_buf.push(lid.0);
-                        }
-                        self.lists.intern(&lvl_buf)
-                    };
-                    SrcExpr::new(TAG_CONST, hot.a, list_id)
-                }
-                ExprTag::App => {
-                    if hot.a >= n_u32 || hot.b >= n_u32 {
-                        return Err(V2Error::invalid(
-                            "INVALID_EXPR",
-                            format!("App child out of bounds in expr {idx}"),
-                        ));
-                    }
-                    SrcExpr::new(TAG_APP, hot.a, hot.b)
-                }
-                ExprTag::Lam => {
-                    if hot.a >= n_u32 || hot.b >= n_u32 {
-                        return Err(V2Error::invalid(
-                            "INVALID_EXPR",
-                            format!("Lam child out of bounds in expr {idx}"),
-                        ));
-                    }
-                    SrcExpr::new(TAG_LAM, hot.a, hot.b)
-                }
-                ExprTag::ForallE => {
-                    if hot.a >= n_u32 || hot.b >= n_u32 {
-                        return Err(V2Error::invalid(
-                            "INVALID_EXPR",
-                            format!("ForallE child out of bounds in expr {idx}"),
-                        ));
-                    }
-                    SrcExpr::new(TAG_PI, hot.a, hot.b)
-                }
-                ExprTag::LetE => {
-                    if hot.a >= n_u32 || hot.b >= n_u32 || hot.c >= n_u32 {
-                        return Err(V2Error::invalid(
-                            "INVALID_EXPR",
-                            format!("LetE child out of bounds in expr {idx}"),
-                        ));
-                    }
-                    let let_idx = self.lets.len();
-                    if let_idx >= MAX_28BIT {
-                        return Err(V2Error::declined("Let node count exceeds 28-bit limit"));
-                    }
-                    self.lets.push((hot.a, hot.b));
-                    SrcExpr::new(TAG_LET, let_idx as u32, hot.c)
-                }
-                ExprTag::LitNat => {
-                    if hot.c == 0 {
-                        if hot.b == 0 {
-                            SrcExpr::new(TAG_NAT, NAT_INLINE_U32, hot.a)
-                        } else {
-                            let v = u64::from(hot.a) | (u64::from(hot.b) << 32);
-                            let idx64 = u32::try_from(self.nat64s.len())
-                                .map_err(|_| V2Error::declined("nat64 literal table overflow"))?;
-                            self.nat64s.push(v);
-                            SrcExpr::new(TAG_NAT, NAT_TABLE_U64, idx64)
-                        }
-                    } else {
-                        let big_idx = hot.c - 1;
-                        if (big_idx as usize) >= arena.cold_bignats.len() {
-                            return Err(V2Error::invalid(
-                                "INVALID_BIGNAT",
-                                format!("cold_bignats index {big_idx} out of bounds"),
-                            ));
-                        }
-                        SrcExpr::new(TAG_NAT, NAT_COLD_BIG, big_idx)
-                    }
-                }
-                ExprTag::LitStr => {
-                    if (hot.a as usize) >= arena.cold_strings.len() {
-                        return Err(V2Error::invalid(
-                            "INVALID_STRING",
-                            format!("cold_strings index {} out of bounds", hot.a),
-                        ));
-                    }
-                    SrcExpr::new(TAG_STR, 0, hot.a)
-                }
-                ExprTag::Proj => {
-                    if hot.c >= n_u32 {
-                        return Err(V2Error::invalid(
-                            "INVALID_EXPR",
-                            format!("Proj child out of bounds in expr {idx}"),
-                        ));
-                    }
-                    let proj_idx = self.projs.len();
-                    if proj_idx >= MAX_28BIT {
-                        return Err(V2Error::declined("Proj node count exceeds 28-bit limit"));
-                    }
-                    self.projs.push((hot.a, hot.b));
-                    SrcExpr::new(TAG_PROJ, proj_idx as u32, hot.c)
-                }
-                ExprTag::MData => {
-                    mdata_indices.push(idx);
-                    SrcExpr::new(TAG_INVALID, 0, 0)
-                }
-                ExprTag::FVar => SrcExpr::new(TAG_FVAR, 0, hot.a),
-            };
-            self.exprs.push(src.raw());
+        struct SeqSyncSink<'a> {
+            lists: &'a mut Lists,
+            lets: &'a mut Vec<(E, E)>,
+            projs: &'a mut Vec<(Name, u32)>,
+            nat64s: &'a mut Vec<u64>,
+            lvl_buf: Vec<u32>,
+            mdata_indices: Vec<usize>,
+            n_u32: u32,
         }
+
+        impl ExprLowerSink for SeqSyncSink<'_> {
+            #[inline]
+            fn intern_const_levels(
+                &mut self,
+                cold_levels: &[LevelId],
+                num_levels: usize,
+                start: usize,
+                count: usize,
+                idx: usize,
+            ) -> R<List> {
+                validate_const_level_slice(
+                    cold_levels,
+                    num_levels,
+                    start,
+                    count,
+                    idx,
+                    &mut self.lvl_buf,
+                )?;
+                Ok(self.lists.intern(&self.lvl_buf))
+            }
+
+            #[inline(always)]
+            fn map_child(&self, child: u32, idx: usize, kind: &'static str) -> R<E> {
+                if child >= self.n_u32 {
+                    return Err(V2Error::invalid(
+                        "INVALID_EXPR",
+                        format!("{kind} child out of bounds in expr {idx}"),
+                    ));
+                }
+                Ok(child)
+            }
+
+            #[inline]
+            fn push_let(&mut self, ty: E, val: E, _idx: usize) -> R<u32> {
+                let let_idx = self.lets.len();
+                if let_idx >= MAX_28BIT {
+                    return Err(V2Error::declined("Let node count exceeds 28-bit limit"));
+                }
+                self.lets.push((ty, val));
+                Ok(let_idx as u32)
+            }
+
+            #[inline]
+            fn push_proj(&mut self, sname: u32, fidx: u32, _idx: usize) -> R<u32> {
+                let proj_idx = self.projs.len();
+                if proj_idx >= MAX_28BIT {
+                    return Err(V2Error::declined("Proj node count exceeds 28-bit limit"));
+                }
+                self.projs.push((sname, fidx));
+                Ok(proj_idx as u32)
+            }
+
+            #[inline]
+            fn push_nat64(&mut self, v: u64, _idx: usize) -> R<u32> {
+                let idx64 = u32::try_from(self.nat64s.len())
+                    .map_err(|_| V2Error::declined("nat64 literal table overflow"))?;
+                self.nat64s.push(v);
+                Ok(idx64)
+            }
+
+            #[inline]
+            fn push_mdata(&mut self, idx: usize) -> R<SrcExpr> {
+                self.mdata_indices.push(idx);
+                Ok(SrcExpr::new(TAG_INVALID, 0, 0))
+            }
+        }
+
+        let mdata_indices = {
+            let mut sink = SeqSyncSink {
+                lists: &mut self.lists,
+                lets: &mut self.lets,
+                projs: &mut self.projs,
+                nat64s: &mut self.nat64s,
+                lvl_buf: Vec::with_capacity(8),
+                mdata_indices: Vec::new(),
+                n_u32,
+            };
+            for (offset, &hot) in arena.expr_hot[start..n].iter().enumerate() {
+                let src = lower_expr_hot(arena, hot, start + offset, &mut sink)?;
+                self.exprs.push(src.raw());
+            }
+            sink.mdata_indices
+        };
 
         // Canonically rewrite children pointing to `MData` so `ExprId` pointer equality
         // and `ValueCache` keys never fragment across `MData` wrappers.
@@ -2203,6 +2275,160 @@ impl OwnedProgram {
 
         self.synced_exprs = n;
         Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn push_single_decl(&mut self, name: NameId, params: List, ty: E, kind: DeclKind) {
+        let new_id = self.decls.len() as u32;
+        let group_id = self.groups.len() as u32;
+        self.decls.push(DeclEntry {
+            name: name.0,
+            params,
+            ty,
+            kind,
+            group: group_id,
+        });
+        self.groups.push(Group {
+            first: new_id,
+            end: new_id + 1,
+        });
+    }
+
+    #[inline]
+    pub(crate) fn build_def_kind(
+        &self,
+        uses: &[u16],
+        val: E,
+        hints: ReducibilityHints,
+        safety: DefinitionSafety,
+    ) -> DeclKind {
+        if safety == DefinitionSafety::Partial {
+            DeclKind::Opaque(val)
+        } else {
+            let height = match hints {
+                ReducibilityHints::Opaque => 0,
+                ReducibilityHints::Abbrev => u32::MAX,
+                ReducibilityHints::Regular(h) => h,
+            };
+            let fast = classify_def_fast(&self.exprs, uses, val);
+            DeclKind::Def {
+                rhs: val,
+                height,
+                fast,
+            }
+        }
+    }
+
+    pub(crate) fn build_ind_entry(
+        &mut self,
+        levels: &[LevelNode],
+        info: &InductiveInfo,
+        ty: E,
+        params: List,
+        group: u32,
+    ) -> DeclEntry {
+        let ind_id = self.inds.len() as u32;
+        let (returns_prop, returns_type) = info
+            .num_params
+            .checked_add(info.num_indices)
+            .map_or((false, false), |n| {
+                classify_ind_sort(&self.exprs, levels, ty, n)
+            });
+        self.inds.push(IndEntry {
+            params: info.num_params,
+            indices: info.num_indices,
+            nested: info.num_nested,
+            rec: info.is_rec,
+            reflexive: info.is_reflexive,
+            returns_prop,
+            returns_type,
+            ctors: info.ctors.iter().map(|c| c.0).collect(),
+            all: info.all.iter().map(|a| a.0).collect(),
+        });
+        DeclEntry {
+            name: info.name.0,
+            params,
+            ty,
+            kind: DeclKind::Ind(ind_id),
+            group,
+        }
+    }
+
+    pub(crate) fn build_ctor_entry(
+        &mut self,
+        info: &ConstructorInfo,
+        ty: E,
+        params: List,
+        group: u32,
+    ) -> DeclEntry {
+        let ctor_id = self.ctors.len() as u32;
+        self.ctors.push(CtorEntry {
+            induct: info.indep_ind.0,
+            idx: info.cidx,
+            params: info.num_params,
+            fields: info.num_fields,
+        });
+        DeclEntry {
+            name: info.name.0,
+            params,
+            ty,
+            kind: DeclKind::Ctor(ctor_id),
+            group,
+        }
+    }
+
+    pub(crate) fn build_rec_entry(
+        &mut self,
+        levels: &[LevelNode],
+        info: &RecursorInfo,
+        ty: E,
+        params: List,
+        rule_rhss: &[E],
+        group: u32,
+    ) -> DeclEntry {
+        let n_prefix = info
+            .num_params
+            .saturating_add(info.num_motives)
+            .saturating_add(info.num_minors);
+        let mut rules = Vec::with_capacity(info.rules.len());
+        for (rule, &rhs) in info.rules.iter().zip(rule_rhss.iter()) {
+            let (simple_minor, rec_field) = detect_rec_rule_shape(
+                &self.exprs,
+                &self.lists,
+                levels,
+                info.name.0,
+                &info.level_params,
+                info.num_indices,
+                rhs,
+                n_prefix,
+                rule.nfields,
+            );
+            rules.push(RecRuleEntry {
+                ctor: rule.ctor.0,
+                fields: rule.nfields,
+                rhs,
+                simple_minor,
+                rec_field,
+            });
+        }
+        let rec_id = self.recs.len() as u32;
+        self.recs.push(RecEntry {
+            name: info.name.0,
+            params: info.num_params,
+            indices: info.num_indices,
+            motives: info.num_motives,
+            minors: info.num_minors,
+            k: info.k,
+            rules: rules.into_boxed_slice(),
+            all: info.all.iter().map(|a| a.0).collect(),
+        });
+        DeclEntry {
+            name: info.name.0,
+            params,
+            ty,
+            kind: DeclKind::Rec(rec_id),
+            group,
+        }
     }
 
     pub(crate) fn sync_decls(
@@ -2361,31 +2587,7 @@ impl OwnedProgram {
                                     &mut lvl_buf,
                                     &info.level_params,
                                 );
-                                let ind_id = self.inds.len() as u32;
-                                let (returns_prop, returns_type) = info
-                                    .num_params
-                                    .checked_add(info.num_indices)
-                                    .map_or((false, false), |n| {
-                                        classify_ind_sort(&self.exprs, &arena.levels, ty, n)
-                                    });
-                                self.inds.push(IndEntry {
-                                    params: info.num_params,
-                                    indices: info.num_indices,
-                                    nested: info.num_nested,
-                                    rec: info.is_rec,
-                                    reflexive: info.is_reflexive,
-                                    returns_prop,
-                                    returns_type,
-                                    ctors: info.ctors.iter().map(|c| c.0).collect(),
-                                    all: info.all.iter().map(|a| a.0).collect(),
-                                });
-                                DeclEntry {
-                                    name: info.name.0,
-                                    params,
-                                    ty,
-                                    kind: DeclKind::Ind(ind_id),
-                                    group: group_id,
-                                }
+                                self.build_ind_entry(&arena.levels, info, ty, params, group_id)
                             }
                             Decl::Constructor(info) => {
                                 check_dup_level_params(arena, info.name, &info.level_params)?;
@@ -2400,20 +2602,7 @@ impl OwnedProgram {
                                     &mut lvl_buf,
                                     &info.level_params,
                                 );
-                                let ctor_id = self.ctors.len() as u32;
-                                self.ctors.push(CtorEntry {
-                                    induct: info.indep_ind.0,
-                                    idx: info.cidx,
-                                    params: info.num_params,
-                                    fields: info.num_fields,
-                                });
-                                DeclEntry {
-                                    name: info.name.0,
-                                    params,
-                                    ty,
-                                    kind: DeclKind::Ctor(ctor_id),
-                                    group: group_id,
-                                }
+                                self.build_ctor_entry(info, ty, params, group_id)
                             }
                             Decl::Recursor(info) => {
                                 check_dup_level_params(arena, info.name, &info.level_params)?;
@@ -2428,55 +2617,23 @@ impl OwnedProgram {
                                     &mut lvl_buf,
                                     &info.level_params,
                                 );
-                                let mut rules = Vec::with_capacity(info.rules.len());
+                                let mut rule_rhss = Vec::with_capacity(info.rules.len());
                                 for rule in info.rules.iter() {
-                                    let rhs = check_decl_root_expr(
+                                    rule_rhss.push(check_decl_root_expr(
                                         arena,
                                         info.name,
                                         &info.level_params,
                                         rule.rhs,
-                                    )?;
-                                    let n_prefix = info
-                                        .num_params
-                                        .saturating_add(info.num_motives)
-                                        .saturating_add(info.num_minors);
-                                    let (simple_minor, rec_field) = detect_rec_rule_shape(
-                                        &self.exprs,
-                                        &self.lists,
-                                        &arena.levels,
-                                        info.name.0,
-                                        &info.level_params,
-                                        info.num_indices,
-                                        rhs,
-                                        n_prefix,
-                                        rule.nfields,
-                                    );
-                                    rules.push(RecRuleEntry {
-                                        ctor: rule.ctor.0,
-                                        fields: rule.nfields,
-                                        rhs,
-                                        simple_minor,
-                                        rec_field,
-                                    });
+                                    )?);
                                 }
-                                let rec_id = self.recs.len() as u32;
-                                self.recs.push(RecEntry {
-                                    name: info.name.0,
-                                    params: info.num_params,
-                                    indices: info.num_indices,
-                                    motives: info.num_motives,
-                                    minors: info.num_minors,
-                                    k: info.k,
-                                    rules: rules.into_boxed_slice(),
-                                    all: info.all.iter().map(|a| a.0).collect(),
-                                });
-                                DeclEntry {
-                                    name: info.name.0,
-                                    params,
+                                self.build_rec_entry(
+                                    &arena.levels,
+                                    info,
                                     ty,
-                                    kind: DeclKind::Rec(rec_id),
-                                    group: group_id,
-                                }
+                                    params,
+                                    &rule_rhss,
+                                    group_id,
+                                )
                             }
                             Decl::Axiom { .. }
                             | Decl::Definition { .. }
@@ -2557,18 +2714,7 @@ impl OwnedProgram {
                     check_dup_level_params(arena, *name, level_params)?;
                     let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
                     let params = intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
-                    let group_id = self.groups.len() as u32;
-                    self.decls.push(DeclEntry {
-                        name: name.0,
-                        params,
-                        ty: ty_src,
-                        kind: DeclKind::Axiom,
-                        group: group_id,
-                    });
-                    self.groups.push(Group {
-                        first: new_id,
-                        end: new_id + 1,
-                    });
+                    self.push_single_decl(*name, params, ty_src, DeclKind::Axiom);
                 }
                 Decl::Definition {
                     name,
@@ -2656,33 +2802,8 @@ impl OwnedProgram {
                     let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
                     let val_src = check_decl_root_expr(arena, *name, level_params, *val)?;
                     let params = intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
-                    let kind = if *safety == DefinitionSafety::Partial {
-                        DeclKind::Opaque(val_src)
-                    } else {
-                        let height = match *hints {
-                            ReducibilityHints::Opaque => 0,
-                            ReducibilityHints::Abbrev => u32::MAX,
-                            ReducibilityHints::Regular(h) => h,
-                        };
-                        let fast = classify_def_fast(&self.exprs, &arena.expr_uses, val_src);
-                        DeclKind::Def {
-                            rhs: val_src,
-                            height,
-                            fast,
-                        }
-                    };
-                    let group_id = self.groups.len() as u32;
-                    self.decls.push(DeclEntry {
-                        name: name.0,
-                        params,
-                        ty: ty_src,
-                        kind,
-                        group: group_id,
-                    });
-                    self.groups.push(Group {
-                        first: new_id,
-                        end: new_id + 1,
-                    });
+                    let kind = self.build_def_kind(&arena.expr_uses, val_src, *hints, *safety);
+                    self.push_single_decl(*name, params, ty_src, kind);
                 }
                 Decl::Theorem {
                     name,
@@ -2711,18 +2832,7 @@ impl OwnedProgram {
                         DeclKind::Thm(val_src)
                     };
                     let params = intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
-                    let group_id = self.groups.len() as u32;
-                    self.decls.push(DeclEntry {
-                        name: name.0,
-                        params,
-                        ty: ty_src,
-                        kind,
-                        group: group_id,
-                    });
-                    self.groups.push(Group {
-                        first: new_id,
-                        end: new_id + 1,
-                    });
+                    self.push_single_decl(*name, params, ty_src, kind);
                 }
                 Decl::Opaque {
                     name,
@@ -2769,18 +2879,7 @@ impl OwnedProgram {
                     let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
                     let val_src = check_decl_root_expr(arena, *name, level_params, *val)?;
                     let params = intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
-                    let group_id = self.groups.len() as u32;
-                    self.decls.push(DeclEntry {
-                        name: name.0,
-                        params,
-                        ty: ty_src,
-                        kind: DeclKind::Opaque(val_src),
-                        group: group_id,
-                    });
-                    self.groups.push(Group {
-                        first: new_id,
-                        end: new_id + 1,
-                    });
+                    self.push_single_decl(*name, params, ty_src, DeclKind::Opaque(val_src));
                 }
                 Decl::Quot {
                     name,
@@ -2800,18 +2899,7 @@ impl OwnedProgram {
                     check_dup_level_params(arena, *name, level_params)?;
                     let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
                     let params = intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
-                    let group_id = self.groups.len() as u32;
-                    self.decls.push(DeclEntry {
-                        name: name.0,
-                        params,
-                        ty: ty_src,
-                        kind: DeclKind::Quot(*kind),
-                        group: group_id,
-                    });
-                    self.groups.push(Group {
-                        first: new_id,
-                        end: new_id + 1,
-                    });
+                    self.push_single_decl(*name, params, ty_src, DeclKind::Quot(*kind));
                 }
                 Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => {
                     return Err(V2Error::invalid(
@@ -3265,119 +3353,93 @@ impl OwnedProgram {
                 } else {
                     visiting.remove(&id.0);
                 }
-                let src = match hot.tag {
-                    ExprTag::BVar => SrcExpr::new(TAG_BVAR, 0, hot.a),
-                    ExprTag::Sort => {
-                        if (hot.a as usize) >= arena.levels.len() {
-                            return Err(V2Error::invalid(
-                                "INVALID_LEVEL",
-                                format!("Sort level {} out of bounds", hot.a),
-                            ));
-                        }
-                        SrcExpr::new(TAG_SORT, 0, hot.a)
+                struct SubsetSink<'a> {
+                    arena: &'a GlobalArena,
+                    owned: &'a mut OwnedProgram,
+                    expr_map: &'a FxHashMap<u32, E>,
+                    lvl_buf: &'a mut Vec<u32>,
+                }
+
+                impl ExprLowerSink for SubsetSink<'_> {
+                    #[inline]
+                    fn intern_const_levels(
+                        &mut self,
+                        cold_levels: &[LevelId],
+                        num_levels: usize,
+                        start: usize,
+                        count: usize,
+                        idx: usize,
+                    ) -> R<List> {
+                        validate_const_level_slice(
+                            cold_levels,
+                            num_levels,
+                            start,
+                            count,
+                            idx,
+                            self.lvl_buf,
+                        )?;
+                        Ok(self.owned.lists.intern(self.lvl_buf))
                     }
-                    ExprTag::FVar => SrcExpr::new(TAG_FVAR, 0, hot.a),
-                    ExprTag::Const => {
-                        if (hot.a as usize) >= arena.names.len() {
-                            return Err(V2Error::invalid(
-                                "INVALID_NAME",
-                                format!("Const NameId({}) out of bounds", hot.a),
-                            ));
-                        }
-                        let lid = if hot.c == 0 {
-                            0
-                        } else {
-                            let ls = hot.b as usize;
-                            let le = ls.saturating_add(hot.c as usize);
-                            let Some(slice) = arena.cold_levels.get(ls..le) else {
-                                return Err(V2Error::invalid(
-                                    "INVALID_LEVEL",
-                                    format!("Const level slice {}..{} out of bounds", ls, le),
-                                ));
+
+                    #[inline]
+                    fn map_child(&self, child: u32, _idx: usize, _kind: &'static str) -> R<E> {
+                        let mut cur = ExprId(child);
+                        let mut hops = 0usize;
+                        while hops < 1024 {
+                            let Some(h) = self.arena.expr_hot.get(cur.0 as usize) else {
+                                break;
                             };
-                            lvl_buf.clear();
-                            for &l in slice {
-                                if (l.0 as usize) >= arena.levels.len() {
-                                    return Err(V2Error::invalid(
-                                        "INVALID_LEVEL",
-                                        format!("Const level {} out of bounds", l.0),
-                                    ));
-                                }
-                                lvl_buf.push(l.0);
+                            if h.tag == ExprTag::MData {
+                                cur = ExprId(h.a);
+                                hops += 1;
+                            } else {
+                                break;
                             }
-                            owned.lists.intern(lvl_buf)
-                        };
-                        SrcExpr::new(TAG_CONST, hot.a, lid)
+                        }
+                        Ok(self.expr_map[&cur.0])
                     }
-                    ExprTag::App => {
-                        let a = expr_map[&strip_mdata_local(ExprId(hot.a)).0];
-                        let b = expr_map[&strip_mdata_local(ExprId(hot.b)).0];
-                        SrcExpr::new(TAG_APP, a, b)
-                    }
-                    ExprTag::Lam => {
-                        let a = expr_map[&strip_mdata_local(ExprId(hot.a)).0];
-                        let b = expr_map[&strip_mdata_local(ExprId(hot.b)).0];
-                        SrcExpr::new(TAG_LAM, a, b)
-                    }
-                    ExprTag::ForallE => {
-                        let a = expr_map[&strip_mdata_local(ExprId(hot.a)).0];
-                        let b = expr_map[&strip_mdata_local(ExprId(hot.b)).0];
-                        SrcExpr::new(TAG_PI, a, b)
-                    }
-                    ExprTag::LetE => {
-                        let ty = expr_map[&strip_mdata_local(ExprId(hot.a)).0];
-                        let val = expr_map[&strip_mdata_local(ExprId(hot.b)).0];
-                        let body = expr_map[&strip_mdata_local(ExprId(hot.c)).0];
-                        let let_idx = owned.lets.len();
+
+                    #[inline]
+                    fn push_let(&mut self, ty: E, val: E, _idx: usize) -> R<u32> {
+                        let let_idx = self.owned.lets.len();
                         if let_idx >= MAX_28BIT {
                             return Err(V2Error::declined("Let node count exceeds 28-bit limit"));
                         }
-                        owned.lets.push((ty, val));
-                        SrcExpr::new(TAG_LET, let_idx as u32, body)
+                        self.owned.lets.push((ty, val));
+                        Ok(let_idx as u32)
                     }
-                    ExprTag::Proj => {
-                        let obj = expr_map[&strip_mdata_local(ExprId(hot.c)).0];
-                        let proj_idx = owned.projs.len();
+
+                    #[inline]
+                    fn push_proj(&mut self, sname: u32, fidx: u32, _idx: usize) -> R<u32> {
+                        let proj_idx = self.owned.projs.len();
                         if proj_idx >= MAX_28BIT {
                             return Err(V2Error::declined("Proj node count exceeds 28-bit limit"));
                         }
-                        owned.projs.push((hot.a, hot.b));
-                        SrcExpr::new(TAG_PROJ, proj_idx as u32, obj)
+                        self.owned.projs.push((sname, fidx));
+                        Ok(proj_idx as u32)
                     }
-                    ExprTag::LitNat => {
-                        if hot.c == 0 {
-                            if hot.b == 0 {
-                                SrcExpr::new(TAG_NAT, NAT_INLINE_U32, hot.a)
-                            } else {
-                                let v = u64::from(hot.a) | (u64::from(hot.b) << 32);
-                                let idx64 = u32::try_from(owned.nat64s.len()).map_err(|_| {
-                                    V2Error::declined("nat64 literal table overflow")
-                                })?;
-                                owned.nat64s.push(v);
-                                SrcExpr::new(TAG_NAT, NAT_TABLE_U64, idx64)
-                            }
-                        } else {
-                            let big_idx = hot.c - 1;
-                            if (big_idx as usize) >= arena.cold_bignats.len() {
-                                return Err(V2Error::invalid(
-                                    "INVALID_BIGNAT",
-                                    format!("cold_bignats index {big_idx} out of bounds"),
-                                ));
-                            }
-                            SrcExpr::new(TAG_NAT, NAT_COLD_BIG, big_idx)
-                        }
+
+                    #[inline]
+                    fn push_nat64(&mut self, v: u64, _idx: usize) -> R<u32> {
+                        let idx64 = u32::try_from(self.owned.nat64s.len())
+                            .map_err(|_| V2Error::declined("nat64 literal table overflow"))?;
+                        self.owned.nat64s.push(v);
+                        Ok(idx64)
                     }
-                    ExprTag::LitStr => {
-                        if (hot.a as usize) >= arena.cold_strings.len() {
-                            return Err(V2Error::invalid(
-                                "INVALID_STRING",
-                                format!("cold_strings index {} out of bounds", hot.a),
-                            ));
-                        }
-                        SrcExpr::new(TAG_STR, 0, hot.a)
+
+                    #[inline]
+                    fn push_mdata(&mut self, _idx: usize) -> R<SrcExpr> {
+                        unreachable!()
                     }
-                    ExprTag::MData => unreachable!(),
+                }
+
+                let mut sink = SubsetSink {
+                    arena,
+                    owned,
+                    expr_map,
+                    lvl_buf,
                 };
+                let src = lower_expr_hot(arena, hot, id.0 as usize, &mut sink)?;
                 if owned.exprs.len() >= MAX_28BIT {
                     return Err(V2Error::declined("subset expr count exceeds 28-bit limit"));
                 }
@@ -3441,21 +3503,7 @@ impl OwnedProgram {
                     let val_e =
                         translate_expr(*val, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
                     let params = intern_name_list(&mut owned.lists, &mut lvl_buf, level_params);
-                    let kind = if *safety == DefinitionSafety::Partial {
-                        DeclKind::Opaque(val_e)
-                    } else {
-                        let height = match *hints {
-                            ReducibilityHints::Opaque => 0,
-                            ReducibilityHints::Abbrev => u32::MAX,
-                            ReducibilityHints::Regular(h) => h,
-                        };
-                        let fast = classify_def_fast(&owned.exprs, &uses, val_e);
-                        DeclKind::Def {
-                            rhs: val_e,
-                            height,
-                            fast,
-                        }
-                    };
+                    let kind = owned.build_def_kind(&uses, val_e, *hints, *safety);
                     DeclEntry {
                         name: name.0,
                         params,
@@ -3536,31 +3584,7 @@ impl OwnedProgram {
                     )?;
                     let params =
                         intern_name_list(&mut owned.lists, &mut lvl_buf, &info.level_params);
-                    let ind_id = owned.inds.len() as u32;
-                    let (returns_prop, returns_type) = info
-                        .num_params
-                        .checked_add(info.num_indices)
-                        .map_or((false, false), |n| {
-                            classify_ind_sort(&owned.exprs, &arena.levels, ty_e, n)
-                        });
-                    owned.inds.push(IndEntry {
-                        params: info.num_params,
-                        indices: info.num_indices,
-                        nested: info.num_nested,
-                        rec: info.is_rec,
-                        reflexive: info.is_reflexive,
-                        returns_prop,
-                        returns_type,
-                        ctors: info.ctors.iter().map(|c| c.0).collect(),
-                        all: info.all.iter().map(|a| a.0).collect(),
-                    });
-                    DeclEntry {
-                        name: name.0,
-                        params,
-                        ty: ty_e,
-                        kind: DeclKind::Ind(ind_id),
-                        group: new_id,
-                    }
+                    owned.build_ind_entry(&arena.levels, info, ty_e, params, new_id)
                 }
                 Decl::Constructor(info) => {
                     if info.is_unsafe {
@@ -3575,20 +3599,7 @@ impl OwnedProgram {
                     )?;
                     let params =
                         intern_name_list(&mut owned.lists, &mut lvl_buf, &info.level_params);
-                    let ctor_id = owned.ctors.len() as u32;
-                    owned.ctors.push(CtorEntry {
-                        induct: info.indep_ind.0,
-                        idx: info.cidx,
-                        params: info.num_params,
-                        fields: info.num_fields,
-                    });
-                    DeclEntry {
-                        name: name.0,
-                        params,
-                        ty: ty_e,
-                        kind: DeclKind::Ctor(ctor_id),
-                        group: new_id,
-                    }
+                    owned.build_ctor_entry(info, ty_e, params, new_id)
                 }
                 Decl::Recursor(info) => {
                     if info.is_unsafe {
@@ -3603,56 +3614,17 @@ impl OwnedProgram {
                     )?;
                     let params =
                         intern_name_list(&mut owned.lists, &mut lvl_buf, &info.level_params);
-                    let n_prefix = info
-                        .num_params
-                        .saturating_add(info.num_motives)
-                        .saturating_add(info.num_minors);
-                    let mut rules = Vec::with_capacity(info.rules.len());
+                    let mut rule_rhss = Vec::with_capacity(info.rules.len());
                     for r in &info.rules {
-                        let rhs_e = translate_expr(
+                        rule_rhss.push(translate_expr(
                             r.rhs,
                             &mut owned,
                             &mut uses,
                             &mut expr_map,
                             &mut lvl_buf,
-                        )?;
-                        let (simple_minor, rec_field) = detect_rec_rule_shape(
-                            &owned.exprs,
-                            &owned.lists,
-                            &arena.levels,
-                            info.name.0,
-                            &info.level_params,
-                            info.num_indices,
-                            rhs_e,
-                            n_prefix,
-                            r.nfields,
-                        );
-                        rules.push(RecRuleEntry {
-                            ctor: r.ctor.0,
-                            fields: r.nfields,
-                            rhs: rhs_e,
-                            simple_minor,
-                            rec_field,
-                        });
+                        )?);
                     }
-                    let rec_id = owned.recs.len() as u32;
-                    owned.recs.push(RecEntry {
-                        name: info.name.0,
-                        params: info.num_params,
-                        indices: info.num_indices,
-                        motives: info.num_motives,
-                        minors: info.num_minors,
-                        k: info.k,
-                        rules: rules.into_boxed_slice(),
-                        all: info.all.iter().map(|a| a.0).collect(),
-                    });
-                    DeclEntry {
-                        name: name.0,
-                        params,
-                        ty: ty_e,
-                        kind: DeclKind::Rec(rec_id),
-                        group: new_id,
-                    }
+                    owned.build_rec_entry(&arena.levels, info, ty_e, params, &rule_rhss, new_id)
                 }
             };
             owned.by_name[ni] = new_id;
@@ -4103,5 +4075,17 @@ mod tests {
             assert!(owned.mdata_target.is_empty());
             assert!(owned.mdata_bits.iter().all(|&w| w == 0));
         }
+    }
+
+    #[test]
+    fn issue419_unified_decl_all_rejects_missing_self_and_duplicates() {
+        let mut a = GlobalArena::new();
+        let n_a = a.intern_name_str(NameId::ANONYMOUS, "A");
+        let n_b = a.intern_name_str(NameId::ANONYMOUS, "B");
+        assert!(check_decl_all(&a, n_a, &[n_a]).is_ok());
+        assert!(check_decl_all(&a, n_a, &[n_a, n_b]).is_ok());
+        assert!(check_decl_all(&a, n_a, &[]).is_err());
+        assert!(check_decl_all(&a, n_a, &[n_b]).is_err());
+        assert!(check_decl_all(&a, n_a, &[n_a, n_a]).is_err());
     }
 }

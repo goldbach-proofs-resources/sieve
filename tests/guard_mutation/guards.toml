@@ -336,10 +336,10 @@ id = "source_reserved_quot_name"
 category = "quot"
 file = "crates/flk-kernel/src/source.rs"
 description = "Reserved quotient names (Quot, Quot.mk, Quot.lift, Quot.ind) cannot be claimed by non-Quot declarations"
-anchor = '''    if !is_quot && is_reserved_quot_name(arena, name) {
+anchor = '''    if !is_quot && is_reserved_quot_name(names, name) {
         return Err(V2Error::invalid(
             "RESERVED_QUOT_NAME",'''
-replacement = '''    if false && !is_quot && is_reserved_quot_name(arena, name) {
+replacement = '''    if false && !is_quot && is_reserved_quot_name(names, name) {
         return Err(V2Error::invalid(
             "RESERVED_QUOT_NAME",'''
 target = "redteam_soundness_m4"
@@ -1412,52 +1412,40 @@ positive_test = "inductive_block_positivity_and_mdata_boundaries"
 negative_test = "ind205_reflexive_inductive_behind_abbrev_detected_after_whnf"
 
 [[guards]]
-id = "v2_src_const_name_bounds_parallel"
+id = "v2_src_const_name_bounds_unified"
 category = "source"
 file = "crates/flk-kernel/src/source.rs"
-description = "translate_exprs_parallel must validate ExprTag::Const NameId bounds before 28-bit SrcExpr packing"
-anchor = '''                                if (hot.a as usize) >= num_names {
-                                    return Err(V2Error::invalid(
-                                        "INVALID_NAME",
-                                        format!(
-                                            "NameId({}) out of bounds in Const expr {idx}",
-                                            hot.a
-                                        ),
-                                    ));
-                                }'''
-replacement = '''                                if false && (hot.a as usize) >= num_names {
-                                    return Err(V2Error::invalid(
-                                        "INVALID_NAME",
-                                        format!(
-                                            "NameId({}) out of bounds in Const expr {idx}",
-                                            hot.a
-                                        ),
-                                    ));
-                                }'''
+description = "Unified lower_expr_hot must validate ExprTag::Const NameId bounds before 28-bit SrcExpr packing across parallel, sync, and subset paths"
+anchor = '''            if (hot.a as usize) >= num_names {
+                return Err(V2Error::invalid(
+                    "INVALID_NAME",
+                    format!("NameId({}) out of bounds in Const expr {idx}", hot.a),
+                ));
+            }'''
+replacement = '''            if false && (hot.a as usize) >= num_names {
+                return Err(V2Error::invalid(
+                    "INVALID_NAME",
+                    format!("NameId({}) out of bounds in Const expr {idx}", hot.a),
+                ));
+            }'''
 target = "lib"
 positive_test = "eval_workspace_tests::ancestor_and_single_slot_keys_respect_free_variables"
 negative_test = "source::tests::ind205_const_name_out_of_bounds_28bit_alias_rejected"
 
 [[guards]]
-id = "v2_src_const_name_bounds_sync"
-category = "source"
+id = "v2_src_decl_all_contains_self"
+category = "decl"
 file = "crates/flk-kernel/src/source.rs"
-description = "sync_exprs_up_to must validate ExprTag::Const NameId bounds before 28-bit SrcExpr packing"
-anchor = '''                    if (hot.a as usize) >= arena.names.len() {
-                        return Err(V2Error::invalid(
-                            "INVALID_NAME",
-                            format!("NameId({}) out of bounds in Const expr {idx}", hot.a),
-                        ));
-                    }'''
-replacement = '''                    if false && (hot.a as usize) >= arena.names.len() {
-                        return Err(V2Error::invalid(
-                            "INVALID_NAME",
-                            format!("NameId({}) out of bounds in Const expr {idx}", hot.a),
-                        ));
-                    }'''
+description = "Unified check_decl_all must require declaration group 'all' to contain decl_name itself"
+anchor = '''    if !contains_self {
+        return Err(V2Error::invalid(
+            "INVALID_DECL_ALL",'''
+replacement = '''    if false && !contains_self {
+        return Err(V2Error::invalid(
+            "INVALID_DECL_ALL",'''
 target = "lib"
-positive_test = "eval_workspace_tests::ancestor_and_single_slot_keys_respect_free_variables"
-negative_test = "source::tests::ind205_const_name_out_of_bounds_28bit_alias_rejected"
+positive_test = "direct::tests::direct_builder_inflated_hint_and_partial_prealloc_shrink_all_tables"
+negative_test = "source::tests::issue419_unified_decl_all_rejects_missing_self_and_duplicates"
 
 [[guards]]
 id = "v2_src_subset_cycle_detection"
