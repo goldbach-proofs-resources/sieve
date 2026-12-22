@@ -756,7 +756,7 @@ negative_test = "check_axioms_of_missing_decl_returns_clean_reject_exit_one"
 [[guards]]
 id = "main_transitive_axiom_closure_let"
 category = "cli"
-file = "crates/flk-cli/src/lib.rs"
+file = "crates/flk-frontend/src/axiom_audit.rs"
 description = "Transitive axiom closure must traverse ExprTag::LetE value/type/body so axioms cannot hide in let bindings"
 anchor = '''            ExprTag::LetE => {
                 push(ExprId(hot.a), expr_stack);
@@ -767,8 +767,8 @@ replacement = '''            ExprTag::LetE => {
                 let _ = hot;
             }'''
 target = "lib"
-positive_test = "tests::format_json_report_includes_policy_modules_and_safe_floats"
-negative_test = "tests::transitive_axiom_closure_handles_cycles_proj_let_mdata_and_recursor_rules"
+positive_test = "axiom_audit::tests::recursor_rule_ctor_propagates_axioms_and_sorry_in_unified_engine"
+negative_test = "axiom_audit::tests::transitive_axiom_closure_traverses_let_bindings"
 
 [[guards]]
 id = "olean_header_flags"

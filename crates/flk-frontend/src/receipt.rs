@@ -11,278 +11,24 @@ use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 #[cfg(feature = "native-io")]
-use std::fs::{self, File};
+use std::fs;
+#[cfg(any(feature = "native-io", test))]
 use std::io::{self, Read};
 #[cfg(feature = "native-io")]
-use std::io::{BufReader, Write as _};
+use std::path::Path;
+
 #[cfg(feature = "native-io")]
-use std::path::{Path, PathBuf};
+pub use crate::fs_safe::write_atomic;
+pub use crate::json::json_escape;
+pub use crate::sha256::{
+    bytes_to_hex, hash_reader_streaming, is_valid_sha256_hex, sha256_bytes, sha256_hex, Sha256,
+};
 #[cfg(feature = "native-io")]
-use std::sync::atomic::{AtomicU64, Ordering};
+pub use crate::sha256::{hash_file_handle, hash_file_streaming};
 
 pub const RECEIPT_SCHEMA_VERSION: u32 = 1;
 pub const MAX_RECEIPT_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const STANDARD_LEAN_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
-
-// =============================================================================
-// Pure-Rust FIPS 180-4 SHA-256 (zero external deps, zero unsafe)
-// =============================================================================
-
-const SHA256_H0: [u32; 8] = [
-    0x6a09_e667,
-    0xbb67_ae85,
-    0x3c6e_f372,
-    0xa54f_f53a,
-    0x510e_527f,
-    0x9b05_688c,
-    0x1f83_d9ab,
-    0x5be0_cd19,
-];
-
-const SHA256_K: [u32; 64] = [
-    0x428a_2f98,
-    0x7137_4491,
-    0xb5c0_fbcf,
-    0xe9b5_dba5,
-    0x3956_c25b,
-    0x59f1_11f1,
-    0x923f_82a4,
-    0xab1c_5ed5,
-    0xd807_aa98,
-    0x1283_5b01,
-    0x2431_85be,
-    0x550c_7dc3,
-    0x72be_5d74,
-    0x80de_b1fe,
-    0x9bdc_06a7,
-    0xc19b_f174,
-    0xe49b_69c1,
-    0xefbe_4786,
-    0x0fc1_9dc6,
-    0x240c_a1cc,
-    0x2de9_2c6f,
-    0x4a74_84aa,
-    0x5cb0_a9dc,
-    0x76f9_88da,
-    0x983e_5152,
-    0xa831_c66d,
-    0xb003_27c8,
-    0xbf59_7fc7,
-    0xc6e0_0bf3,
-    0xd5a7_9147,
-    0x06ca_6351,
-    0x1429_2967,
-    0x27b7_0a85,
-    0x2e1b_2138,
-    0x4d2c_6dfc,
-    0x5338_0d13,
-    0x650a_7354,
-    0x766a_0abb,
-    0x81c2_c92e,
-    0x9272_2c85,
-    0xa2bf_e8a1,
-    0xa81a_664b,
-    0xc24b_8b70,
-    0xc76c_51a3,
-    0xd192_e819,
-    0xd699_0624,
-    0xf40e_3585,
-    0x106a_a070,
-    0x19a4_c116,
-    0x1e37_6c08,
-    0x2748_774c,
-    0x34b0_bcb5,
-    0x391c_0cb3,
-    0x4ed8_aa4a,
-    0x5b9c_ca4f,
-    0x682e_6ff3,
-    0x748f_82ee,
-    0x78a5_636f,
-    0x84c8_7814,
-    0x8cc7_0208,
-    0x90be_fffa,
-    0xa450_6ceb,
-    0xbef9_a3f7,
-    0xc671_78f2,
-];
-
-#[derive(Clone)]
-pub struct Sha256 {
-    state: [u32; 8],
-    block: [u8; 64],
-    block_len: usize,
-    total_bytes: u64,
-}
-
-impl Default for Sha256 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Sha256 {
-    pub fn new() -> Self {
-        Self {
-            state: SHA256_H0,
-            block: [0u8; 64],
-            block_len: 0,
-            total_bytes: 0,
-        }
-    }
-
-    #[inline]
-    fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for (i, word) in w[..16].iter_mut().enumerate() {
-            let off = i * 4;
-            *word =
-                u32::from_be_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(SHA256_K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
-    }
-
-    pub fn update(&mut self, mut data: &[u8]) {
-        self.total_bytes = self.total_bytes.saturating_add(data.len() as u64);
-        if self.block_len > 0 {
-            let need = 64 - self.block_len;
-            let take = data.len().min(need);
-            self.block[self.block_len..self.block_len + take].copy_from_slice(&data[..take]);
-            self.block_len += take;
-            data = &data[take..];
-            if self.block_len == 64 {
-                Self::compress_block(&mut self.state, &self.block);
-                self.block_len = 0;
-            }
-        }
-        let (blocks, rem) = data.as_chunks::<64>();
-        for block in blocks {
-            Self::compress_block(&mut self.state, block);
-        }
-        data = rem;
-        if !data.is_empty() {
-            self.block[..data.len()].copy_from_slice(data);
-            self.block_len = data.len();
-        }
-    }
-
-    pub fn finalize(mut self) -> [u8; 32] {
-        let bit_len = self.total_bytes.wrapping_mul(8);
-        self.block[self.block_len] = 0x80;
-        self.block_len += 1;
-        if self.block_len > 56 {
-            self.block[self.block_len..64].fill(0);
-            Self::compress_block(&mut self.state, &self.block);
-            self.block_len = 0;
-        }
-        self.block[self.block_len..56].fill(0);
-        self.block[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        Self::compress_block(&mut self.state, &self.block);
-
-        let mut out = [0u8; 32];
-        for (i, word) in self.state.iter().enumerate() {
-            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-        }
-        out
-    }
-}
-
-pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    h.finalize()
-}
-
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    bytes_to_hex(&sha256_bytes(bytes))
-}
-
-pub fn bytes_to_hex(digest: &[u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &b in digest {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-pub fn is_valid_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-pub fn hash_reader_streaming<R: Read>(mut reader: R) -> io::Result<(u64, String)> {
-    let mut hasher = Sha256::new();
-    let mut total = 0u64;
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        total = total.saturating_add(n as u64);
-        hasher.update(&buf[..n]);
-    }
-    Ok((total, bytes_to_hex(&hasher.finalize())))
-}
-
-#[cfg(feature = "native-io")]
-pub fn hash_file_handle(file: File) -> io::Result<(u64, String)> {
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "input is not a regular file",
-        ));
-    }
-    hash_reader_streaming(BufReader::with_capacity(64 * 1024, file))
-}
-
-#[cfg(feature = "native-io")]
-pub fn hash_file_streaming(path: &Path) -> io::Result<(u64, String)> {
-    let (file, _meta) =
-        crate::parse::olean_loader::open_regular_file_follow_symlinks(path, "receipt_io")
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.detail))?;
-    hash_file_handle(file)
-}
 
 // =============================================================================
 // Closed Taint Monoid & Receipt Enums
@@ -1350,9 +1096,8 @@ impl ReceiptV1 {
 
     #[cfg(feature = "native-io")]
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let (file, meta) =
-            crate::parse::olean_loader::open_regular_file_nofollow(path, "receipt_io")
-                .map_err(|e| format!("cannot open receipt {}: {}", path.display(), e.detail))?;
+        let (file, meta) = crate::fs_safe::open_regular_file_nofollow(path, "receipt_io")
+            .map_err(|e| format!("cannot open receipt {}: {}", path.display(), e.detail))?;
         if meta.len() > MAX_RECEIPT_FILE_BYTES {
             return Err(format!(
                 "receipt {} exceeds maximum size {} bytes",
@@ -1424,32 +1169,10 @@ fn safe_non_neg_f64(v: f64) -> f64 {
     }
 }
 
-pub fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 fn json_str_array(items: &[String], pretty: bool) -> String {
-    let sep = if pretty { ", " } else { "," };
-    let escaped: Vec<String> = items.iter().map(|s| json_escape(s)).collect();
-    format!("[{}]", escaped.join(sep))
+    let mut out = String::new();
+    crate::json::push_json_str_array(&mut out, items, if pretty { ", " } else { "," });
+    out
 }
 
 // =============================================================================
@@ -1498,86 +1221,10 @@ impl<'a> JsonReceiptParser<'a> {
         }
     }
 
-    fn parse_hex4(&mut self) -> Result<u32, String> {
-        let mut val = 0u32;
-        for _ in 0..4 {
-            let b = self
-                .peek()
-                .ok_or_else(|| "truncated \\u escape".to_string())?;
-            let digit = (b as char)
-                .to_digit(16)
-                .ok_or_else(|| format!("invalid hex digit in \\u escape at offset {}", self.pos))?;
-            val = (val << 4) | digit;
-            self.pos += 1;
-        }
-        Ok(val)
-    }
-
     fn parse_string(&mut self) -> Result<String, String> {
         self.expect(b'"')?;
-        let mut out = String::new();
-        loop {
-            let run_start = self.pos;
-            while self.pos < self.src.len() {
-                let b = self.src[self.pos];
-                if b == b'"' || b == b'\\' || b < 0x20 {
-                    break;
-                }
-                self.pos += 1;
-            }
-            if self.pos > run_start {
-                let chunk = std::str::from_utf8(&self.src[run_start..self.pos])
-                    .map_err(|e| e.to_string())?;
-                if out.is_empty() && self.peek() == Some(b'"') {
-                    self.pos += 1;
-                    return Ok(chunk.to_owned());
-                }
-                out.push_str(chunk);
-            }
-            let Some(b) = self.peek() else {
-                return Err("unterminated JSON string".to_string());
-            };
-            self.pos += 1;
-            match b {
-                b'"' => return Ok(out),
-                b'\\' => {
-                    let esc = self
-                        .peek()
-                        .ok_or_else(|| "unterminated JSON string escape".to_string())?;
-                    self.pos += 1;
-                    let ch = match esc {
-                        b'"' => '"',
-                        b'\\' => '\\',
-                        b'/' => '/',
-                        b'b' => '\u{08}',
-                        b'f' => '\u{0c}',
-                        b'n' => '\n',
-                        b'r' => '\r',
-                        b't' => '\t',
-                        b'u' => {
-                            let mut code = self.parse_hex4()?;
-                            if (0xd800..=0xdbff).contains(&code) {
-                                if !self.src[self.pos..].starts_with(b"\\u") {
-                                    return Err("missing low surrogate in JSON string".to_string());
-                                }
-                                self.pos += 2;
-                                let low = self.parse_hex4()?;
-                                if !(0xdc00..=0xdfff).contains(&low) {
-                                    return Err("invalid low surrogate in JSON string".to_string());
-                                }
-                                code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
-                            }
-                            char::from_u32(code)
-                                .ok_or_else(|| format!("invalid Unicode scalar {code:#x}"))?
-                        }
-                        other => return Err(format!("invalid JSON escape \\{other}")),
-                    };
-                    out.push(ch);
-                }
-                0..=31 => return Err("unescaped control character in JSON string".to_string()),
-                _ => unreachable!("non-control unescaped bytes consumed in run loop"),
-            }
-        }
+        crate::json::parse_json_string_after_open_quote(self.src, &mut self.pos)
+            .map_err(str::to_owned)
     }
 
     fn parse_u64(&mut self) -> Result<u64, String> {
@@ -2186,69 +1833,6 @@ pub fn pre_clean_output_path(path: &Path) -> Result<(), String> {
             path.display()
         )),
     }
-}
-
-#[cfg(feature = "native-io")]
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    if !parent.is_dir() {
-        return Err(format!(
-            "output parent directory does not exist: {}",
-            parent.display()
-        ));
-    }
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("invalid output file path: {}", path.display()))?;
-
-    let mut tmp_path: PathBuf;
-    let mut file = loop {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
-            Ok(f) => break f,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(format!(
-                    "failed to create temporary output {}: {e}",
-                    tmp_path.display()
-                ))
-            }
-        }
-    };
-
-    let write_res = (|| -> io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    drop(file);
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed to write temporary output {}: {e}",
-            tmp_path.display()
-        ));
-    }
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed to rename temporary output {} -> {}: {e}",
-            tmp_path.display(),
-            path.display()
-        ));
-    }
-    Ok(())
 }
 
 impl fmt::Display for VerificationTaint {

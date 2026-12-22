@@ -4,8 +4,18 @@
 use flk_builtins_audit::{
     extract_builtins_audit_subset, verify_builtins, verify_builtins_direct, BuiltinsPinWatchlist,
 };
+use flk_frontend::axiom_audit::{
+    arena_mentions_sorry_ax, collect_all_arena_axioms, collect_sorry_declarations_with_lazy,
+    collect_transitive_axioms_core, collect_transitive_axioms_with_lazy, ndjson_error_to_outcome,
+    LazyAxiomTracker, PagedBitset,
+};
 use flk_frontend::daemon::{serve_stdio, CheckOutcome, CheckRequest, CheckResponse, DaemonBackend};
+use flk_frontend::fs_safe::{
+    open_regular_file_nofollow, open_regular_file_within_roots, read_open_regular_file_bounded,
+    write_atomic,
+};
 use flk_frontend::io::check_file_v2;
+use flk_frontend::json::json_escape;
 use flk_frontend::parse::kproof::{
     decode_kproof_decls_detached_with_scratch, load_kproof_overlay_bytes,
     load_kproof_overlay_daemon_bytes_with_scratch, load_kproof_overlay_daemon_with_demoted_bytes,
@@ -19,11 +29,9 @@ use flk_frontend::parse::olean_fast::{
     load_module_closure_parallel, load_module_closure_parallel_with_digests,
 };
 use flk_frontend::parse::olean_lazy::{
-    load_closure_lazy_with_two_phase_hooks_and_digests, LazyLoadOptions, LazyWaveContext,
-    LazyWaveStage,
+    load_closure_lazy_with_two_phase_hooks_and_digests, LazyLoadOptions, LazyWaveStage,
 };
 use flk_frontend::parse::olean_loader::{
-    open_regular_file_nofollow, open_regular_file_within_roots, read_open_regular_file_bounded,
     LoadOptions, LoadedInputDigest, ModuleClosureSummary, OleanSearchPath, ReexportMergeDelta,
     DEFAULT_MAX_NDJSON_FILE_BYTES,
 };
@@ -32,10 +40,10 @@ use flk_frontend::parse::olean_private::{
 };
 use flk_frontend::receipt::{
     diff_receipts, is_compiler_trust_axiom, is_standard_lean_axiom, is_valid_sha256_hex,
-    pre_clean_output_path, sha256_hex, write_atomic, CanonicalExprHasher, FailureKind,
-    ReceiptInput, ReceiptTarget, ReceiptV1, TaintSet, TimingSidecarV1, Verdict, VerificationTaint,
-    VerifierInfo,
+    pre_clean_output_path, CanonicalExprHasher, FailureKind, ReceiptInput, ReceiptTarget,
+    ReceiptV1, TaintSet, TimingSidecarV1, Verdict, VerificationTaint, VerifierInfo,
 };
+use flk_frontend::sha256::sha256_hex;
 use flk_frontend::snapshot::{
     load_snapshot_file, load_snapshot_file_with_digest, save_snapshot_file, save_snapshot_v2_file,
     verify_snapshot_inputs_with_roots, SnapshotInputProvenance, SnapshotLazyMeta,
@@ -681,26 +689,6 @@ fn peak_rss_mib() -> f64 {
     }
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 fn json_str_array(items: &[String]) -> String {
     let escaped: Vec<String> = items.iter().map(|s| json_escape(s)).collect();
     format!("[{}]", escaped.join(", "))
@@ -1332,484 +1320,6 @@ fn resolve_explicit_roots(
     (roots, missing)
 }
 
-#[derive(Default)]
-struct ImplicitDepFlags {
-    lit_nat: bool,
-    lit_str: bool,
-    nat_cmp: bool,
-}
-
-fn enqueue_implicit_lit_nat(wk: &WellKnownNames, on_name: &mut impl FnMut(NameId)) {
-    for n in [wk.nat, wk.nat_zero, wk.nat_succ].into_iter().flatten() {
-        on_name(n);
-    }
-}
-
-fn enqueue_implicit_lit_str(wk: &WellKnownNames, on_name: &mut impl FnMut(NameId)) {
-    for n in [
-        wk.string,
-        wk.string_of_list,
-        wk.string_mk,
-        wk.list,
-        wk.list_nil,
-        wk.list_cons,
-        wk.char_,
-        wk.char_of_nat,
-        wk.nat,
-        wk.nat_zero,
-        wk.nat_succ,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        on_name(n);
-    }
-}
-
-fn enqueue_implicit_nat_cmp(wk: &WellKnownNames, on_name: &mut impl FnMut(NameId)) {
-    for n in [wk.bool_, wk.bool_true, wk.bool_false]
-        .into_iter()
-        .flatten()
-    {
-        on_name(n);
-    }
-}
-
-/// Unified expression-graph traversal for transitive axiom closure and lazy-proof dependency
-/// capture. Includes implicit kernel dependencies for `ExprTag::LitNat`, `ExprTag::LitStr`, and
-/// native `Nat.beq`/`Nat.ble` reductions (`Bool`/`Bool.true`/`Bool.false`).
-fn drain_expr_stack(
-    arena: &GlobalArena,
-    wk: &WellKnownNames,
-    expr_stack: &mut Vec<ExprId>,
-    implicit_seen: &mut ImplicitDepFlags,
-    mut mark_expr: impl FnMut(ExprId) -> bool,
-    mut on_name: impl FnMut(NameId),
-) {
-    let expr_len = arena.expr_hot.len();
-    let mut push = |eid: ExprId, stack: &mut Vec<ExprId>| {
-        if (eid.0 as usize) < expr_len && mark_expr(eid) {
-            stack.push(eid);
-        }
-    };
-    while let Some(eid) = expr_stack.pop() {
-        if (eid.0 as usize) >= expr_len {
-            continue;
-        }
-        let hot = arena.get_expr(eid);
-        match hot.tag {
-            ExprTag::Const => {
-                let cname = NameId(hot.a);
-                on_name(cname);
-                if !implicit_seen.nat_cmp
-                    && (Some(cname) == wk.nat_beq || Some(cname) == wk.nat_ble)
-                {
-                    implicit_seen.nat_cmp = true;
-                    enqueue_implicit_nat_cmp(wk, &mut on_name);
-                }
-            }
-            ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                push(ExprId(hot.a), expr_stack);
-                push(ExprId(hot.b), expr_stack);
-            }
-            ExprTag::LetE => {
-                push(ExprId(hot.a), expr_stack);
-                push(ExprId(hot.b), expr_stack);
-                push(ExprId(hot.c), expr_stack);
-            }
-            ExprTag::Proj => {
-                on_name(NameId(hot.a));
-                push(ExprId(hot.c), expr_stack);
-            }
-            ExprTag::MData => {
-                push(ExprId(hot.a), expr_stack);
-            }
-            ExprTag::LitNat => {
-                if !implicit_seen.lit_nat {
-                    implicit_seen.lit_nat = true;
-                    enqueue_implicit_lit_nat(wk, &mut on_name);
-                }
-            }
-            ExprTag::LitStr => {
-                if !implicit_seen.lit_str {
-                    implicit_seen.lit_str = true;
-                    enqueue_implicit_lit_str(wk, &mut on_name);
-                }
-            }
-            ExprTag::BVar | ExprTag::Sort | ExprTag::FVar => {}
-        }
-    }
-}
-
-struct LazyAxiomTracker {
-    track_theorem_val_deps: bool,
-    demoted_theorem_slots: FxHashSet<usize>,
-    stripped_val_deps: FxHashMap<usize, Vec<usize>>,
-}
-
-impl LazyAxiomTracker {
-    fn new(track_theorem_val_deps: bool) -> Self {
-        Self {
-            track_theorem_val_deps,
-            demoted_theorem_slots: FxHashSet::default(),
-            stripped_val_deps: FxHashMap::default(),
-        }
-    }
-
-    /// Capture verified theorem slots and (when subgraph auditing is active) merge the exact
-    /// per-theorem declaration-index dependencies precomputed in parallel during
-    /// `V2Session::verify_wave_theorems_with_extras_and_deps`.
-    fn record_wave_precomputed(
-        &mut self,
-        arena: &GlobalArena,
-        ctx: &LazyWaveContext<'_>,
-        exact_deps: Vec<(usize, Vec<usize>)>,
-    ) {
-        for &slot in ctx.materialized_theorem_slots {
-            self.demoted_theorem_slots.insert(slot);
-        }
-        for extra in ctx.extra_theorems {
-            if let Some(did) = arena.get_decl_id(extra.name()) {
-                self.demoted_theorem_slots.insert(did.0 as usize);
-            }
-        }
-        if !self.track_theorem_val_deps {
-            return;
-        }
-        for (slot, mut deps) in exact_deps {
-            if deps.is_empty() {
-                continue;
-            }
-            let entry = self.stripped_val_deps.entry(slot).or_default();
-            if entry.is_empty() {
-                deps.sort_unstable();
-                deps.dedup();
-                *entry = deps;
-            } else {
-                entry.extend(deps);
-                entry.sort_unstable();
-                entry.dedup();
-            }
-        }
-    }
-
-    fn export_snapshot_meta(&self, elided_proof_deps: Vec<(u32, Vec<u32>)>) -> SnapshotLazyMeta {
-        let mut demoted_theorem_slots: Vec<u32> = self
-            .demoted_theorem_slots
-            .iter()
-            .map(|&s| u32::try_from(s).expect("decl slot fits in u32"))
-            .collect();
-        demoted_theorem_slots.sort_unstable();
-        demoted_theorem_slots.dedup();
-
-        let mut stripped_val_deps: Vec<(u32, Vec<u32>)> = self
-            .stripped_val_deps
-            .iter()
-            .filter_map(|(&slot, deps)| {
-                if deps.is_empty() {
-                    return None;
-                }
-                let mut out: Vec<u32> = deps
-                    .iter()
-                    .map(|&d| u32::try_from(d).expect("dep slot fits in u32"))
-                    .collect();
-                out.sort_unstable();
-                out.dedup();
-                Some((u32::try_from(slot).expect("decl slot fits in u32"), out))
-            })
-            .collect();
-        stripped_val_deps.sort_unstable_by_key(|(slot, _)| *slot);
-
-        SnapshotLazyMeta {
-            demoted_theorem_slots,
-            elided_proof_deps,
-            stripped_val_deps,
-        }
-    }
-
-    fn from_snapshot_meta(meta: &SnapshotLazyMeta) -> Self {
-        let mut demoted_theorem_slots = FxHashSet::with_capacity_and_hasher(
-            meta.demoted_theorem_slots.len(),
-            Default::default(),
-        );
-        for &slot in &meta.demoted_theorem_slots {
-            demoted_theorem_slots.insert(slot as usize);
-        }
-        let mut stripped_val_deps =
-            FxHashMap::with_capacity_and_hasher(meta.stripped_val_deps.len(), Default::default());
-        for (slot, deps) in &meta.stripped_val_deps {
-            stripped_val_deps.insert(
-                *slot as usize,
-                deps.iter().map(|&d| d as usize).collect::<Vec<usize>>(),
-            );
-        }
-        Self {
-            track_theorem_val_deps: true,
-            demoted_theorem_slots,
-            stripped_val_deps,
-        }
-    }
-}
-
-/// Sparse two-level paged bitset (4096 bits / 512 B per page) with O(touched) reset.
-/// Eliminates the O(arena.expr_hot.len()) (~400 MiB on Mathlib) per-daemon / per-worker
-/// generation-array allocation while keeping dense local traversals cache-hot.
-#[derive(Default)]
-struct PagedBitset {
-    /// Maps `page_idx = idx >> 12` -> slot in `pages` (`u32::MAX` = untouched).
-    dir: Vec<u32>,
-    /// Reusable pool of 4096-bit pages (`[u64; 64]`).
-    pages: Vec<[u64; 64]>,
-    /// `(dir_idx, page_slot)` entries dirtied during the current traversal.
-    dirty: Vec<(u32, u32)>,
-    /// Distinct elements inserted since the last reset.
-    count: usize,
-}
-
-impl PagedBitset {
-    #[inline]
-    fn insert(&mut self, idx: usize) -> bool {
-        let page_idx = idx >> 12;
-        let word_idx = (idx >> 6) & 63;
-        let bit = 1u64 << (idx & 63);
-        if page_idx >= self.dir.len() {
-            self.dir.resize(page_idx + 1, u32::MAX);
-        }
-        let slot = match self.dir[page_idx] {
-            u32::MAX => {
-                let s = self.dirty.len();
-                if s == self.pages.len() {
-                    self.pages.push([0u64; 64]);
-                }
-                self.dir[page_idx] = s as u32;
-                self.dirty.push((page_idx as u32, s as u32));
-                s
-            }
-            s => s as usize,
-        };
-        let w = &mut self.pages[slot][word_idx];
-        if (*w & bit) != 0 {
-            return false;
-        }
-        *w |= bit;
-        self.count += 1;
-        true
-    }
-
-    fn clear_and_cap(&mut self) {
-        for &(dir_idx, slot) in &self.dirty {
-            self.pages[slot as usize] = [0u64; 64];
-            self.dir[dir_idx as usize] = u32::MAX;
-        }
-        self.dirty.clear();
-        self.count = 0;
-        const MAX_POOLED_PAGES: usize = 256; // 128 KiB warm cap
-        if self.pages.len() > MAX_POOLED_PAGES {
-            self.pages.truncate(MAX_POOLED_PAGES);
-            self.pages.shrink_to(MAX_POOLED_PAGES);
-        }
-        const MAX_DIR_CAP: usize = 65_536; // covers 268M exprs in 256 KiB
-        if self.dir.capacity() > MAX_DIR_CAP {
-            self.dir.clear();
-            self.dir.shrink_to(0);
-        }
-    }
-}
-
-/// Single shared transitive axiom-closure engine used by one-shot CLI (`--kproof`,
-/// `--olean`, `--lazy-proofs`, NDJSON), incremental `--serve-kproof` daemon auditing, and
-/// parallel `check_batch` workers.
-///
-/// `extra_decls` optionally supplies detached candidate declarations indexed virtually at
-/// `arena.decls.len() .. arena.decls.len() + extra_decls.len()` without mutating `arena.decls`.
-#[allow(clippy::too_many_arguments)]
-fn collect_transitive_axioms_core(
-    arena: &GlobalArena,
-    extra_decls: &[Decl],
-    wk: &WellKnownNames,
-    roots: &[usize],
-    lazy_axioms: Option<&LazyAxiomTracker>,
-    visited_decls: &mut PagedBitset,
-    visited_exprs: &mut PagedBitset,
-    mut for_each_decl_by_name: impl FnMut(NameId, &mut dyn FnMut(usize)),
-    mut for_each_extra_theorem: impl FnMut(NameId, &mut dyn FnMut(ExprId, ExprId)),
-) -> Vec<String> {
-    let base_decls_len = arena.decls.len();
-    let total_decls_len = base_decls_len + extra_decls.len();
-    let expr_len = arena.expr_hot.len();
-
-    let mut decl_stack: Vec<usize> = Vec::with_capacity(roots.len());
-    let mut expr_stack: Vec<ExprId> = Vec::new();
-    let mut implicit_seen = ImplicitDepFlags::default();
-    let mut used_axioms = Vec::new();
-    let mut seen_axiom_names = HashSet::new();
-
-    let push_decl = |idx: usize, visited: &mut PagedBitset, stack: &mut Vec<usize>| {
-        if idx < total_decls_len && visited.insert(idx) {
-            stack.push(idx);
-        }
-    };
-
-    let push_expr = |eid: ExprId, visited: &mut PagedBitset, stack: &mut Vec<ExprId>| {
-        let idx = eid.0 as usize;
-        if idx < expr_len && visited.insert(idx) {
-            stack.push(eid);
-        }
-    };
-
-    for &root in roots {
-        push_decl(root, visited_decls, &mut decl_stack);
-    }
-
-    while let Some(decl_idx) = decl_stack.pop() {
-        let decl = if decl_idx < base_decls_len {
-            &arena.decls[decl_idx]
-        } else {
-            &extra_decls[decl_idx - base_decls_len]
-        };
-        match decl {
-            Decl::Axiom { name, ty, .. } => {
-                let is_demoted_theorem =
-                    lazy_axioms.is_some_and(|la| la.demoted_theorem_slots.contains(&decl_idx));
-                if is_demoted_theorem {
-                    push_expr(*ty, visited_exprs, &mut expr_stack);
-                    if let Some(deps) =
-                        lazy_axioms.and_then(|la| la.stripped_val_deps.get(&decl_idx))
-                    {
-                        for &dep_idx in deps {
-                            push_decl(dep_idx, visited_decls, &mut decl_stack);
-                        }
-                    }
-                    for_each_extra_theorem(*name, &mut |extra_ty, extra_val| {
-                        push_expr(extra_ty, visited_exprs, &mut expr_stack);
-                        push_expr(extra_val, visited_exprs, &mut expr_stack);
-                    });
-                } else {
-                    let formatted = arena.format_name(*name);
-                    if seen_axiom_names.insert(formatted.clone()) {
-                        used_axioms.push(formatted);
-                    }
-                    push_expr(*ty, visited_exprs, &mut expr_stack);
-                }
-            }
-            Decl::Theorem { name, ty, val, .. } => {
-                push_expr(*ty, visited_exprs, &mut expr_stack);
-                push_expr(*val, visited_exprs, &mut expr_stack);
-                if let Some(deps) = lazy_axioms.and_then(|la| la.stripped_val_deps.get(&decl_idx)) {
-                    for &dep_idx in deps {
-                        push_decl(dep_idx, visited_decls, &mut decl_stack);
-                    }
-                }
-                for_each_extra_theorem(*name, &mut |extra_ty, extra_val| {
-                    push_expr(extra_ty, visited_exprs, &mut expr_stack);
-                    push_expr(extra_val, visited_exprs, &mut expr_stack);
-                });
-            }
-            Decl::Definition { ty, val, .. } | Decl::Opaque { ty, val, .. } => {
-                push_expr(*ty, visited_exprs, &mut expr_stack);
-                push_expr(*val, visited_exprs, &mut expr_stack);
-            }
-            Decl::Quot { ty, .. } => {
-                push_expr(*ty, visited_exprs, &mut expr_stack);
-            }
-            Decl::Inductive(info) => {
-                push_expr(info.ty, visited_exprs, &mut expr_stack);
-                for &sibling_name in &info.all {
-                    for_each_decl_by_name(sibling_name, &mut |idx| {
-                        push_decl(idx, visited_decls, &mut decl_stack);
-                    });
-                }
-                for &ctor_name in &info.ctors {
-                    for_each_decl_by_name(ctor_name, &mut |idx| {
-                        push_decl(idx, visited_decls, &mut decl_stack);
-                    });
-                }
-            }
-            Decl::Constructor(info) => {
-                push_expr(info.ty, visited_exprs, &mut expr_stack);
-                for_each_decl_by_name(info.indep_ind, &mut |idx| {
-                    push_decl(idx, visited_decls, &mut decl_stack);
-                });
-            }
-            Decl::Recursor(info) => {
-                push_expr(info.ty, visited_exprs, &mut expr_stack);
-                for &ind_name in &info.all {
-                    for_each_decl_by_name(ind_name, &mut |idx| {
-                        push_decl(idx, visited_decls, &mut decl_stack);
-                    });
-                }
-                for rule in &info.rules {
-                    push_expr(rule.rhs, visited_exprs, &mut expr_stack);
-                }
-            }
-        }
-
-        drain_expr_stack(
-            arena,
-            wk,
-            &mut expr_stack,
-            &mut implicit_seen,
-            |eid| {
-                let idx = eid.0 as usize;
-                idx < expr_len && visited_exprs.insert(idx)
-            },
-            |name| {
-                for_each_decl_by_name(name, &mut |idx| {
-                    push_decl(idx, visited_decls, &mut decl_stack);
-                });
-            },
-        );
-    }
-
-    used_axioms.sort();
-    used_axioms
-}
-
-fn collect_transitive_axioms_with_lazy(
-    arena: &GlobalArena,
-    name_to_decls: &FxHashMap<NameId, Vec<usize>>,
-    roots: &[usize],
-    lazy_axioms: Option<&LazyAxiomTracker>,
-    extra_theorems: &[Decl],
-) -> Vec<String> {
-    let mut extra_theorems_by_name: FxHashMap<NameId, Vec<(ExprId, ExprId)>> = FxHashMap::default();
-    for extra in arena.extra_theorems.iter().chain(extra_theorems.iter()) {
-        if let Decl::Theorem { name, ty, val, .. } = extra {
-            extra_theorems_by_name
-                .entry(*name)
-                .or_default()
-                .push((*ty, *val));
-        }
-    }
-
-    let wk = WellKnownNames::from_arena(arena);
-    let mut visited_decls = PagedBitset::default();
-    let mut visited_exprs = PagedBitset::default();
-    collect_transitive_axioms_core(
-        arena,
-        &[],
-        &wk,
-        roots,
-        lazy_axioms,
-        &mut visited_decls,
-        &mut visited_exprs,
-        |name, push| {
-            if let Some(indices) = name_to_decls.get(&name) {
-                for &idx in indices {
-                    push(idx);
-                }
-            }
-        },
-        |name, push| {
-            if let Some(extras) = extra_theorems_by_name.get(&name) {
-                for &(extra_ty, extra_val) in extras {
-                    push(extra_ty, extra_val);
-                }
-            }
-        },
-    )
-}
-
 fn is_compiler_trust_axiom_name(name: &str) -> bool {
     is_compiler_trust_axiom(name)
 }
@@ -1825,27 +1335,6 @@ struct ReceiptData {
 struct ReceiptCollectOpts {
     include_targets: bool,
     skip_sorry_scan: bool,
-}
-
-fn collect_all_arena_axioms(
-    arena: &GlobalArena,
-    lazy_axioms: Option<&LazyAxiomTracker>,
-) -> Vec<String> {
-    let mut used = Vec::new();
-    let mut seen = HashSet::new();
-    for (idx, decl) in arena.decls.iter().enumerate() {
-        let is_demoted = lazy_axioms.is_some_and(|la| la.demoted_theorem_slots.contains(&idx));
-        if !is_demoted {
-            if let Decl::Axiom { name, .. } = decl {
-                let formatted = arena.format_name(*name);
-                if seen.insert(formatted.clone()) {
-                    used.push(formatted);
-                }
-            }
-        }
-    }
-    used.sort();
-    used
 }
 
 fn resolve_scope_roots(
@@ -1877,239 +1366,6 @@ fn resolve_scope_roots(
     roots.sort_unstable();
     roots.dedup();
     (roots, missing_roots)
-}
-
-/// O(E) linear scan checking whether ANY expression in `arena.expr_hot` (or any stripped
-/// lazy theorem dependency) actually references `sorryAx`. In real libraries importing
-/// `Init.Prelude` (which defines `sorryAx` without using it), this avoids building an
-/// 800k-node reverse dependency graph and walking ~80M expressions on every `--json` run.
-fn arena_mentions_sorry_ax(arena: &GlobalArena, lazy_axioms: Option<&LazyAxiomTracker>) -> bool {
-    let mut sorry_slots: Vec<usize> = Vec::new();
-    let mut sorry_name_ids: Vec<u32> = Vec::new();
-    for (idx, decl) in arena.decls.iter().enumerate() {
-        let is_demoted = lazy_axioms.is_some_and(|la| la.demoted_theorem_slots.contains(&idx));
-        if !is_demoted {
-            if let Decl::Axiom { name, .. } = decl {
-                if arena.format_name(*name) == "sorryAx" {
-                    sorry_slots.push(idx);
-                    if !sorry_name_ids.contains(&name.0) {
-                        sorry_name_ids.push(name.0);
-                    }
-                }
-            }
-        }
-    }
-    if sorry_slots.is_empty() {
-        return false;
-    }
-    if arena.expr_hot.iter().any(|e| {
-        (e.tag == ExprTag::Const || e.tag == ExprTag::Proj) && sorry_name_ids.contains(&e.a)
-    }) {
-        return true;
-    }
-    if let Some(la) = lazy_axioms {
-        if la
-            .stripped_val_deps
-            .values()
-            .any(|deps| deps.iter().any(|d| sorry_slots.contains(d)))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn collect_sorry_declarations_with_lazy(
-    arena: &GlobalArena,
-    name_to_decls: &FxHashMap<NameId, Vec<usize>>,
-    scope_roots: &[usize],
-    lazy_axioms: Option<&LazyAxiomTracker>,
-    extra_theorems: &[Decl],
-) -> Vec<String> {
-    if arena.decls.is_empty()
-        || scope_roots.is_empty()
-        || !arena_mentions_sorry_ax(arena, lazy_axioms)
-    {
-        return Vec::new();
-    }
-
-    let mut sorry_ax_indices = Vec::new();
-    let mut is_sorry_ax = vec![false; arena.decls.len()];
-    for (idx, decl) in arena.decls.iter().enumerate() {
-        let is_demoted = lazy_axioms.is_some_and(|la| la.demoted_theorem_slots.contains(&idx));
-        if !is_demoted {
-            if let Decl::Axiom { name, .. } = decl {
-                if arena.format_name(*name) == "sorryAx" {
-                    is_sorry_ax[idx] = true;
-                    sorry_ax_indices.push(idx);
-                }
-            }
-        }
-    }
-    if sorry_ax_indices.is_empty() {
-        return Vec::new();
-    }
-
-    let mut extra_theorems_by_name: FxHashMap<NameId, Vec<(ExprId, ExprId)>> = FxHashMap::default();
-    for extra in arena.extra_theorems.iter().chain(extra_theorems.iter()) {
-        if let Decl::Theorem { name, ty, val, .. } = extra {
-            extra_theorems_by_name
-                .entry(*name)
-                .or_default()
-                .push((*ty, *val));
-        }
-    }
-
-    let wk = WellKnownNames::from_arena(arena);
-    let mut rev_adj: Vec<Vec<usize>> = vec![Vec::new(); arena.decls.len()];
-    let mut expr_stamp = vec![0u32; arena.expr_hot.len()];
-    let mut dep_stamp = vec![0u32; arena.decls.len()];
-    let mut expr_stack: Vec<ExprId> = Vec::new();
-
-    for (idx, decl) in arena.decls.iter().enumerate() {
-        let stamp = (idx as u32).saturating_add(1);
-        expr_stack.clear();
-
-        let push_expr = |eid: ExprId, stamps: &mut [u32], stack: &mut Vec<ExprId>| {
-            if let Some(slot) = stamps.get_mut(eid.0 as usize) {
-                if *slot != stamp {
-                    *slot = stamp;
-                    stack.push(eid);
-                }
-            }
-        };
-        let add_name_deps = |target: NameId, rev: &mut [Vec<usize>], dstamp: &mut [u32]| {
-            if let Some(indices) = name_to_decls.get(&target) {
-                for &dep_idx in indices {
-                    if dep_idx != idx && dep_idx < rev.len() && dstamp[dep_idx] != stamp {
-                        dstamp[dep_idx] = stamp;
-                        rev[dep_idx].push(idx);
-                    }
-                }
-            }
-        };
-
-        match decl {
-            Decl::Axiom { name, ty, .. } => {
-                let is_demoted =
-                    lazy_axioms.is_some_and(|la| la.demoted_theorem_slots.contains(&idx));
-                push_expr(*ty, &mut expr_stamp, &mut expr_stack);
-                if is_demoted {
-                    if let Some(deps) = lazy_axioms.and_then(|la| la.stripped_val_deps.get(&idx)) {
-                        for &dep_idx in deps {
-                            if dep_idx != idx
-                                && dep_idx < rev_adj.len()
-                                && dep_stamp[dep_idx] != stamp
-                            {
-                                dep_stamp[dep_idx] = stamp;
-                                rev_adj[dep_idx].push(idx);
-                            }
-                        }
-                    }
-                    if let Some(extras) = extra_theorems_by_name.get(name) {
-                        for &(ety, eval) in extras {
-                            push_expr(ety, &mut expr_stamp, &mut expr_stack);
-                            push_expr(eval, &mut expr_stamp, &mut expr_stack);
-                        }
-                    }
-                }
-            }
-            Decl::Theorem { name, ty, val, .. } => {
-                push_expr(*ty, &mut expr_stamp, &mut expr_stack);
-                push_expr(*val, &mut expr_stamp, &mut expr_stack);
-                if let Some(deps) = lazy_axioms.and_then(|la| la.stripped_val_deps.get(&idx)) {
-                    for &dep_idx in deps {
-                        if dep_idx != idx && dep_idx < rev_adj.len() && dep_stamp[dep_idx] != stamp
-                        {
-                            dep_stamp[dep_idx] = stamp;
-                            rev_adj[dep_idx].push(idx);
-                        }
-                    }
-                }
-                if let Some(extras) = extra_theorems_by_name.get(name) {
-                    for &(ety, eval) in extras {
-                        push_expr(ety, &mut expr_stamp, &mut expr_stack);
-                        push_expr(eval, &mut expr_stamp, &mut expr_stack);
-                    }
-                }
-            }
-            Decl::Definition { ty, val, .. } | Decl::Opaque { ty, val, .. } => {
-                push_expr(*ty, &mut expr_stamp, &mut expr_stack);
-                push_expr(*val, &mut expr_stamp, &mut expr_stack);
-            }
-            Decl::Quot { ty, .. } => {
-                push_expr(*ty, &mut expr_stamp, &mut expr_stack);
-            }
-            Decl::Inductive(info) => {
-                push_expr(info.ty, &mut expr_stamp, &mut expr_stack);
-                for &sib in &info.all {
-                    add_name_deps(sib, &mut rev_adj, &mut dep_stamp);
-                }
-                for &ctor in &info.ctors {
-                    add_name_deps(ctor, &mut rev_adj, &mut dep_stamp);
-                }
-            }
-            Decl::Constructor(info) => {
-                push_expr(info.ty, &mut expr_stamp, &mut expr_stack);
-                add_name_deps(info.indep_ind, &mut rev_adj, &mut dep_stamp);
-            }
-            Decl::Recursor(info) => {
-                push_expr(info.ty, &mut expr_stamp, &mut expr_stack);
-                for &ind_n in &info.all {
-                    add_name_deps(ind_n, &mut rev_adj, &mut dep_stamp);
-                }
-                for rule in &info.rules {
-                    push_expr(rule.rhs, &mut expr_stamp, &mut expr_stack);
-                }
-            }
-        }
-
-        let mut implicit_seen = ImplicitDepFlags::default();
-        drain_expr_stack(
-            arena,
-            &wk,
-            &mut expr_stack,
-            &mut implicit_seen,
-            |eid| match expr_stamp.get_mut(eid.0 as usize) {
-                Some(slot) if *slot != stamp => {
-                    *slot = stamp;
-                    true
-                }
-                _ => false,
-            },
-            |target_name| {
-                add_name_deps(target_name, &mut rev_adj, &mut dep_stamp);
-            },
-        );
-    }
-
-    let mut reaches_sorry = vec![false; arena.decls.len()];
-    let mut queue = Vec::new();
-    for &s_idx in &sorry_ax_indices {
-        reaches_sorry[s_idx] = true;
-        queue.push(s_idx);
-    }
-    while let Some(cur) = queue.pop() {
-        for &parent in &rev_adj[cur] {
-            if !reaches_sorry[parent] {
-                reaches_sorry[parent] = true;
-                queue.push(parent);
-            }
-        }
-    }
-
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for &root in scope_roots {
-        if root < reaches_sorry.len() && reaches_sorry[root] && !is_sorry_ax[root] {
-            let formatted = arena.format_name(arena.decls[root].name());
-            if seen.insert(formatted.clone()) {
-                out.push(formatted);
-            }
-        }
-    }
-    out.sort();
-    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3890,21 +3146,8 @@ fn check_ndjson_parse_result_for_audit(
             let total_wall = wall_start.map_or(Duration::ZERO, |t| t.elapsed());
             (outcome, stats, audit, receipt_data, total_wall)
         }
-        Err(e)
-            if e.code == "UNIMPLEMENTED"
-                || e.code == "DECLINED_LIMIT"
-                || e.code == "UNSUPPORTED_FORMAT" =>
-        {
-            (
-                KernelOutcome::Declined(e.detail),
-                CheckStats::default(),
-                empty_audit_report(allowed, check_axioms_of),
-                ReceiptData::default(),
-                wall_start.map_or(Duration::ZERO, |t| t.elapsed()),
-            )
-        }
         Err(e) => (
-            KernelOutcome::Rejected(e),
+            ndjson_error_to_outcome(e),
             CheckStats::default(),
             empty_audit_report(allowed, check_axioms_of),
             ReceiptData::default(),
@@ -3950,14 +3193,7 @@ fn check_ndjson_direct_parse_result(
             }
             (outcome, stats)
         }
-        Err(e)
-            if e.code == "UNIMPLEMENTED"
-                || e.code == "DECLINED_LIMIT"
-                || e.code == "UNSUPPORTED_FORMAT" =>
-        {
-            (KernelOutcome::Declined(e.detail), CheckStats::default())
-        }
-        Err(e) => (KernelOutcome::Rejected(e), CheckStats::default()),
+        Err(e) => (ndjson_error_to_outcome(e), CheckStats::default()),
     }
 }
 
@@ -4589,7 +3825,7 @@ impl<'a> DaemonAuditBase<'a> {
                     }
                 },
             );
-            (used, v_decls.count)
+            (used, v_decls.len())
         };
 
         let (used_axioms, touched_main) = run_collect(&roots, visited_decls, visited_exprs);
@@ -5984,14 +5220,7 @@ fn check_ndjson_parse_result_plain(
             arena.drop_expr_intern_tables();
             check_arena_v2(&arena, config)
         }
-        Err(e)
-            if e.code == "UNIMPLEMENTED"
-                || e.code == "DECLINED_LIMIT"
-                || e.code == "UNSUPPORTED_FORMAT" =>
-        {
-            (KernelOutcome::Declined(e.detail), CheckStats::default())
-        }
-        Err(e) => (KernelOutcome::Rejected(e), CheckStats::default()),
+        Err(e) => (ndjson_error_to_outcome(e), CheckStats::default()),
     }
 }
 

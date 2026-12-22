@@ -87,18 +87,7 @@ pub fn check_config(strict_arena: bool, threads: usize) -> CheckConfig {
     }
 }
 
-/// Classify a `parse_ndjson*` / `DirectNdjsonStream` error into a `KernelOutcome`.
-#[inline]
-pub fn ndjson_error_to_outcome(err: KernelError) -> KernelOutcome {
-    if err.code == "UNIMPLEMENTED"
-        || err.code == "DECLINED_LIMIT"
-        || err.code == "UNSUPPORTED_FORMAT"
-    {
-        KernelOutcome::Declined(err.detail)
-    } else {
-        KernelOutcome::Rejected(err)
-    }
-}
+pub use flk_frontend::axiom_audit::ndjson_error_to_outcome;
 
 /// Check a pre-parsed `DirectProgram`, optionally verify built-ins, and collect its axioms.
 pub fn check_direct_and_collect_axioms(

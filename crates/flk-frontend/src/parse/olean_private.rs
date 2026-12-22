@@ -45,50 +45,32 @@ impl Deref for PrivateClosureSummary {
 // A missing optional part is normal. A dangling link or an unreadable part is an error.
 pub(crate) fn open_sibling(public: &Path, extension: &str) -> Result<Option<(File, u64)>> {
     let path = public.with_extension(extension);
-    // Linux O_PATH pins the referent without opening special files for I/O.
-    // procfs gives its resolved location and lets us read that same inode even
-    // if the directory entry changes between validation and opening for read.
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    {
-        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
-        const O_PATH: i32 = 0o10000000;
-        match fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(O_PATH)
-            .open(&path)
-        {
-            Ok(handle) => {
-                let fd = std::path::PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
-                if let Ok(resolved) = fs::read_link(&fd) {
-                    if resolved.parent() != public.parent() {
-                        return Err(KernelError::new(
-                            "olean_path_escape",
-                            path.display().to_string(),
-                        ));
-                    }
-                    let meta = handle.metadata().map_err(io_error)?;
-                    if !meta.is_file() {
-                        return Err(KernelError::new(
-                            "olean_io",
-                            "sidecar is not a regular file",
-                        ));
-                    }
-                    if meta.len() > DEFAULT_MAX_OLEAN_FILE_BYTES {
-                        return Err(invalid(&format!(
-                            "{extension} sidecar size {} exceeds limit {DEFAULT_MAX_OLEAN_FILE_BYTES} bytes",
-                            meta.len()
-                        )));
-                    }
-                    let file = File::open(fd).map_err(io_error)?;
-                    return Ok(Some((file, meta.len())));
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io_error(e)),
+    match crate::fs_safe::try_open_linux_opath(&path, io_error, io_error, |resolved, meta| {
+        if resolved.parent() != public.parent() {
+            return Err(KernelError::new(
+                "olean_path_escape",
+                path.display().to_string(),
+            ));
         }
+        if !meta.is_file() {
+            return Err(KernelError::new(
+                "olean_io",
+                "sidecar is not a regular file",
+            ));
+        }
+        if meta.len() > DEFAULT_MAX_OLEAN_FILE_BYTES {
+            return Err(invalid(&format!(
+                "{extension} sidecar size {} exceeds limit {DEFAULT_MAX_OLEAN_FILE_BYTES} bytes",
+                meta.len()
+            )));
+        }
+        Ok(())
+    })? {
+        crate::fs_safe::LinuxPinnedOpen::Opened(_resolved, file, meta) => {
+            return Ok(Some((file, meta.len())));
+        }
+        crate::fs_safe::LinuxPinnedOpen::NotFound => return Ok(None),
+        crate::fs_safe::LinuxPinnedOpen::Fallback => {}
     }
     match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),

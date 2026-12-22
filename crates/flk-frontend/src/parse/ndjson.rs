@@ -4212,18 +4212,8 @@ pub fn check_ndjson_bytes_with_config(
     }
     match parse_ndjson_direct(bytes, config.policy) {
         Ok(program) => check_direct_program(&program, config),
-        Err(e)
-            if e.code == "UNIMPLEMENTED"
-                || e.code == "DECLINED_LIMIT"
-                || e.code == "UNSUPPORTED_FORMAT" =>
-        {
-            (
-                crate::types::KernelOutcome::Declined(e.detail),
-                crate::kernel::decl::CheckStats::default(),
-            )
-        }
         Err(e) => (
-            crate::types::KernelOutcome::Rejected(e),
+            crate::axiom_audit::ndjson_error_to_outcome(e),
             crate::kernel::decl::CheckStats::default(),
         ),
     }

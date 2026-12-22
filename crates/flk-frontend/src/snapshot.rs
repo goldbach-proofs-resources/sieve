@@ -22,7 +22,7 @@
 
 use crate::arena::intern::{GlobalArena, InductiveBlockSpan, SnapshotArenaParts};
 use crate::kernel::CheckPolicy;
-use crate::receipt::Sha256;
+use crate::sha256::Sha256;
 use crate::types::{
     expr_flags, BinderInfo, ColdBinder, ConstructorInfo, Decl, DefinitionSafety, ExprHot, ExprId,
     ExprTag, InductiveInfo, KernelError, LevelId, LevelNode, NameId, NameNode, QuotKind,
@@ -32,16 +32,17 @@ use num_bigint::BigUint;
 use std::fmt::Write as _;
 
 #[cfg(feature = "native-io")]
+use crate::fs_safe::{open_regular_file_nofollow, open_regular_file_within_roots};
+#[cfg(feature = "native-io")]
 use crate::parse::kproof::DEFAULT_MAX_KPROOF_FILE_BYTES;
 #[cfg(feature = "native-io")]
 use crate::parse::olean_loader::{
-    open_regular_file_nofollow, open_regular_file_within_roots, LoadedInputDigest, OleanSearchPath,
-    ResolveCache, DEFAULT_MAX_OLEAN_FILE_BYTES,
+    LoadedInputDigest, OleanSearchPath, ResolveCache, DEFAULT_MAX_OLEAN_FILE_BYTES,
 };
 #[cfg(feature = "native-io")]
 use crate::parse::olean_private::open_sibling;
 #[cfg(feature = "native-io")]
-use crate::receipt::sha256_bytes;
+use crate::sha256::sha256_bytes;
 #[cfg(feature = "native-io")]
 use std::fs::{self, File};
 #[cfg(feature = "native-io")]
@@ -49,7 +50,7 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 #[cfg(feature = "native-io")]
 use std::path::{Component, Path, PathBuf};
 #[cfg(feature = "native-io")]
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(feature = "native-io")]
 use std::sync::{mpsc, Mutex};
 
@@ -3961,51 +3962,7 @@ pub fn decode_snapshot_bytes(bytes: &[u8], threads: usize) -> Result<LoadedSnaps
 
 #[cfg(feature = "native-io")]
 fn create_atomic_temp_file(path: &Path) -> Result<(PathBuf, File), KernelError> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    if !parent.is_dir() {
-        return Err(KernelError::new(
-            "SNAPSHOT_IO",
-            format!(
-                "output parent directory does not exist: {}",
-                parent.display()
-            ),
-        ));
-    }
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            KernelError::new(
-                "SNAPSHOT_IO",
-                format!("invalid snapshot output path: {}", path.display()),
-            )
-        })?;
-    loop {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
-            Ok(f) => return Ok((tmp_path, f)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(KernelError::new(
-                    "SNAPSHOT_IO",
-                    format!(
-                        "failed to create temporary snapshot {}: {e}",
-                        tmp_path.display()
-                    ),
-                ));
-            }
-        }
-    }
+    crate::fs_safe::create_atomic_temp_file(path, "SNAPSHOT_IO", "snapshot")
 }
 
 /// Atomically save a verified `GlobalArena` to a `FLKSNAP\x01` file on disk using bounded
