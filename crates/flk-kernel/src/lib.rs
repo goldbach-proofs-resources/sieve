@@ -23,7 +23,6 @@ pub(crate) use flk_ir::types;
 
 pub use self::direct::{check_direct_program, DirectProgram, DirectProgramBuilder};
 pub use self::readback::{format_level, pretty_print_expr, PrettyPrinter};
-mod bignat_slab;
 mod capture;
 mod compute;
 pub mod decl;

@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 description = "CLI entrypoint and Linux seccomp/landlock sandbox for fast-lean-kernel"
 
+[features]
+default = ["compute-accel"]
+compute-accel = ["flk-kernel/compute-accel"]
+
 [dependencies]
 flk-ir = { workspace = true }
 flk-kernel = { workspace = true, features = ["native-io"] }

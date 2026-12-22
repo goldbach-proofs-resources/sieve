@@ -11,7 +11,7 @@ use std::cmp::Ordering;
 
 use num_bigint::BigUint;
 
-use super::nat::MAX_BITS;
+use crate::nat::MAX_BITS;
 
 /// Maximum `u64` limbs allowed per `BigNat` (`MAX_BITS / 64`, 2 MiB per value).
 pub(crate) const MAX_LIMBS: usize = (MAX_BITS as usize).div_ceil(64);

@@ -21,7 +21,7 @@ flk-ir = { path = "crates/flk-ir" }
 flk-kernel = { path = "crates/flk-kernel", default-features = false }
 flk-builtins-audit = { path = "crates/flk-builtins-audit" }
 flk-frontend = { path = "crates/flk-frontend", default-features = false }
-flk-cli = { path = "crates/flk-cli" }
+flk-cli = { path = "crates/flk-cli", default-features = false }
 memchr = "2.7"
 rustc-hash = "2.0"
 num-bigint = "0.4"
@@ -37,8 +37,9 @@ license.workspace = true
 description = "High-performance parallel Lean 4 independent proof checker in Rust (Unified Val Kernel + Dual Frontend)"
 
 [features]
-default = ["native-io", "mimalloc"]
+default = ["native-io", "mimalloc", "compute-accel"]
 native-io = ["flk-kernel/native-io", "flk-frontend/native-io", "dep:flk-cli"]
+compute-accel = ["flk-kernel/compute-accel"]
 mimalloc = ["dep:mimalloc"]
 force-iter = ["flk-kernel/force-iter"]
 
