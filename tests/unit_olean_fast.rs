@@ -45,7 +45,6 @@ fn equivalent(
     for (i, (x, y)) in left.decls.iter().zip(&right.decls).enumerate() {
         assert_eq!(format!("{x:?}"), format!("{y:?}"), "declaration {i}")
     }
-    assert_eq!(left.decl_meta, right.decl_meta);
 }
 #[test]
 #[ignore = "requires LEAN_INIT_LIB pointing at Lean 4.36.0 lib/lean"]

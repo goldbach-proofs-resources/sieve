@@ -728,7 +728,6 @@ fn load_kproof_into(
         append_decls_with_inductive_blocks(arena, &mut scratch.decls)?;
     } else {
         arena.decls.reserve(scratch.decls.len());
-        arena.decl_meta.reserve(scratch.decls.len());
         for decl in scratch.decls.drain(..) {
             arena.push_decl(decl);
         }

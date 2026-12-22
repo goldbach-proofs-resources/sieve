@@ -5375,7 +5375,6 @@ fn incremental_upgraded_base_theorem_unfolded_by_delta_and_ordering_parity() {
     let mut session = sess_res.expect("base with Box + h_base + wrap_h verifies");
     let base_ckpt = b.arena.checkpoint();
     let orig_h_base = b.arena.decls[h_base_idx].clone();
-    let orig_h_meta = b.arena.decl_meta[h_base_idx];
 
     // Delta in REVERSE order:
     //   base+0: `delta_use` projects `Box` through `wrap_h -> h_base -> Box.mk delta_dep`
@@ -5430,7 +5429,6 @@ fn incremental_upgraded_base_theorem_unfolded_by_delta_and_ordering_parity() {
     // delta declaration executes or unfolds it.
     session.rollback_delta();
     b.arena.decls[h_base_idx] = orig_h_base;
-    b.arena.decl_meta[h_base_idx] = orig_h_meta;
     b.arena.rollback(base_ckpt);
 
     let bad_delta_n = b.name(&["bad_delta_consumer"]);

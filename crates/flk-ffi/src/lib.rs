@@ -1088,7 +1088,7 @@ pub unsafe extern "C" fn flk_session_check_kproof(
     let upgraded_indices: Vec<usize> = merge_delta
         .upgraded_base_undo
         .iter()
-        .map(|(idx, _, _)| *idx)
+        .map(|(idx, _)| *idx)
         .collect();
 
     if let Err(err) =
