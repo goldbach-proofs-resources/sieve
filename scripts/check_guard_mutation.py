@@ -460,13 +460,16 @@ FAIL_CLOSED_FILES = {
     "crates/flk-ir/src/nat_fast.rs",
     "crates/flk-kernel/Cargo.toml",
     "crates/flk-kernel/src/lib.rs",
+    "crates/flk-kernel/src/audit_support.rs",
     "crates/flk-kernel/src/capture.rs",
     "crates/flk-kernel/src/compute.rs",
     "crates/flk-kernel/src/decl.rs",
+    "crates/flk-kernel/src/error.rs",
     "crates/flk-kernel/src/index.rs",
     "crates/flk-kernel/src/locals.rs",
     "crates/flk-kernel/src/nat.rs",
     "crates/flk-kernel/src/readback.rs",
+    "crates/flk-kernel/src/session.rs",
     "crates/flk-builtins-audit/Cargo.toml",
     "crates/flk-builtins-audit/src/lib.rs",
     "crates/flk-frontend/Cargo.toml",
@@ -544,11 +547,19 @@ def find_test_module_start_line(root: Path, rs_path: Path) -> int | None:
     inline = find_mod_tests_start_line(rs_path.read_text(encoding="utf-8", errors="replace"))
     if inline is not None:
         return inline
-    if rs_path.name == "tests.rs":
-        for parent_mod in (rs_path.parent.with_suffix(".rs"), rs_path.parent / "mod.rs"):
+    stem = rs_path.stem
+    if stem and stem.isidentifier() and rs_path.name not in ("lib.rs", "main.rs", "mod.rs"):
+        cfg_mod_re = re.compile(
+            rf"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+{re.escape(stem)}\s*;"
+        )
+        for parent_mod in (
+            rs_path.parent.with_suffix(".rs"),
+            rs_path.parent / "mod.rs",
+            rs_path.parent / "lib.rs",
+        ):
             if parent_mod.is_file():
                 parent_txt = parent_mod.read_text(encoding="utf-8", errors="replace")
-                if _CFG_TEST_MOD_TESTS_RE.search(parent_txt):
+                if cfg_mod_re.search(parent_txt):
                     return 1
     return None
 
@@ -1937,6 +1948,29 @@ line2\'\'\'
         _check(
             find_test_module_start_line(root, ext_prod_rs) is None,
             "production submodule file must not be treated as tests.rs",
+        )
+        root_lib_rs = root / "src" / "lib.rs"
+        root_lib_rs.write_text(
+            "#[cfg(test)]\nmod tests;\n#[cfg(test)]\nmod extra_ws_tests;\nmod prod_mod;\n",
+            encoding="utf-8",
+        )
+        root_tests_rs = root / "src" / "tests.rs"
+        root_tests_rs.write_text("#[test]\nfn root_t() { assert!(true); }\n", encoding="utf-8")
+        root_extra_rs = root / "src" / "extra_ws_tests.rs"
+        root_extra_rs.write_text("#[test]\nfn extra_t() { assert!(true); }\n", encoding="utf-8")
+        root_prod_rs = root / "src" / "prod_mod.rs"
+        root_prod_rs.write_text("pub fn p() {}\n", encoding="utf-8")
+        _check(
+            find_test_module_start_line(root, root_tests_rs) == 1,
+            "crate-root #[cfg(test)] mod tests; file must resolve test start line to 1",
+        )
+        _check(
+            find_test_module_start_line(root, root_extra_rs) == 1,
+            "crate-root #[cfg(test)] mod <name>; file must resolve test start line to 1",
+        )
+        _check(
+            find_test_module_start_line(root, root_prod_rs) is None,
+            "crate-root production module must not be treated as a test module",
         )
 
         # 14. Newly added unguarded core workspace kernel files are fail-closed

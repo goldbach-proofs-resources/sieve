@@ -1,0 +1,536 @@
+//! Unified persistent `Val`-domain heap, 16-byte `Memo` table, and tiered retention limits.
+
+use num_bigint::BigUint;
+use rustc_hash::{FxHashMap as Map, FxHashSet as Set};
+
+use crate::capture::Captures;
+use crate::index::{DenseIndex, EqCache, Index, ValueCache};
+use crate::level::{Levels, U};
+use crate::source::{List, Name, E};
+use crate::{Env, ABS, MAX_HEAP_ENVS, MAX_HEAP_VALS, V};
+
+/// Either a delayed source closure `Scope(body_src_e, env)` (`0 & ABS == 0`),
+/// or a checked value abstracted over a local `Scope(ABS | local_v, body_v)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Scope(pub(crate) u32, pub(crate) u32);
+
+/// Unified hash-consed kernel value node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Val {
+    Sort(U),
+    Local(u32, V),
+    Const(Name, List),
+    App(V, u32, u32),
+    Pi(V, Scope),
+    Lam(V, Scope),
+    Let(V, V, V),
+    Proj(Name, u32, V),
+    Small(u64),
+    Big(u32),
+    Str(u32),
+}
+
+/// Lexical environment binding with 8-step ancestor skip pointers (`jump[0] = self`,
+/// `jump[1] = parent`, ..., `jump[8] = 8th ancestor`) for branchless O(1) near `BVar` lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Binding {
+    pub(crate) slot: V,
+    pub(crate) sub: u32,
+    pub(crate) jump: [Env; 9],
+    pub(crate) pad: Env,
+    pub(crate) top: u32,
+}
+
+impl Binding {
+    #[inline(always)]
+    pub(crate) fn parent(self) -> Env {
+        self.jump[1]
+    }
+}
+
+/// Zero-hash flat 16-byte per-value memoization slot indexed directly by `V`,
+/// co-locating `top` with `ty`/`step`/`wh` in one cache-line-aligned Vec (4 slots per 64B line).
+///
+/// `step` merges `core` and `delta` via the `ABS` bit (`1 << 31`):
+/// - `step == 0`: neither `core` nor `delta` is cached.
+/// - `(step & ABS) == 0` (`step != 0`): `core(v) == step`, `delta(v)` uncached.
+/// - `(step & ABS) != 0`: `v` is `Def`/`Thm`-headed (so `core(v) == v` identically),
+///   and `delta(v) == step & !ABS`.
+///
+/// `wh` caches weak-head normal form and encodes K/compute/non-`All` impurity in bit 31 (`ABS`):
+/// - `wh == 0`: uncached.
+/// - `(wh & ABS) == 0` (`wh != 0`): pure WHNF `wh` (already unioned into `uf_parent` if `wh != v`).
+/// - `(wh & ABS) != 0`: impure WHNF `wh & !ABS` (must propagate `whnf_used_k`/`eq_impure` on hit).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Memo {
+    pub(crate) ty: V,
+    pub(crate) step: V,
+    pub(crate) wh: V,
+    pub(crate) top: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<Memo>() == 16);
+
+impl Memo {
+    #[inline(always)]
+    pub(crate) fn core(self, self_v: V) -> V {
+        if (self.step & ABS) != 0 {
+            self_v
+        } else {
+            self.step
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn delta(self) -> V {
+        if (self.step & ABS) != 0 {
+            self.step & !ABS
+        } else {
+            0
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_core(&mut self, v: V) {
+        if (self.step & ABS) == 0 {
+            self.step = v;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_delta(&mut self, v: V) {
+        debug_assert!(v != 0 && (v & ABS) == 0);
+        self.step = v | ABS;
+    }
+
+    #[inline(always)]
+    pub(crate) fn wh_raw(self) -> V {
+        self.wh
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_wh_pure(&mut self, v: V) {
+        debug_assert!(v != 0 && (v & ABS) == 0);
+        self.wh = v;
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_wh_impure(&mut self, v: V) {
+        debug_assert!(v != 0 && (v & ABS) == 0);
+        self.wh = v | ABS;
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_wh_maybe_impure(&mut self, owner: V, v: V) {
+        debug_assert!(v != 0 && (v & ABS) == 0);
+        self.wh = if v != owner { v | ABS } else { v };
+    }
+}
+
+pub(crate) const MAX_CHECKED_BINDERS: usize = 65_536;
+
+pub(crate) enum EvalFrame {
+    App {
+        e: E,
+        key: Env,
+        env: Env,
+        start: usize,
+        next: usize,
+    },
+    Lam {
+        e: E,
+        key: Env,
+        env: Env,
+        body: E,
+    },
+    Pi {
+        e: E,
+        key: Env,
+        env: Env,
+        body: E,
+    },
+    LetTy {
+        e: E,
+        key: Env,
+        env: Env,
+        val_e: E,
+        body_e: E,
+    },
+    LetVal {
+        e: E,
+        key: Env,
+        env: Env,
+        ty_v: V,
+        body_e: E,
+    },
+    LetBody {
+        e: E,
+        key: Env,
+        ty_v: V,
+        val_v: V,
+    },
+    Proj {
+        e: E,
+        key: Env,
+        name: Name,
+        idx: u32,
+    },
+}
+
+#[derive(Default)]
+pub(crate) struct EvalScratch {
+    pub(crate) stack: Vec<EvalFrame>,
+    pub(crate) calls: Vec<u32>,
+}
+
+// Concurrency-tiered `Heap` retention limits strictly decoupled from the 75% `DenseIndex`/`Index`
+// grow threshold (`limit * 4 < table_cap * 3`) so neither `ids` nor `eids` ever doubles mid-cycle
+// and then gets dropped by `clear_and_shrink`, eliminating `munmap/mmap` thrashing while keeping
+// `ValueCache` at its monomorphic, zero-dispatch L3-friendly 18-bit (`4 MiB`) backing array.
+//
+// Tier 1 (Default / daemon `V2Session` / `workers > 4` / `wasm32`): keeps `val`/`memo`/`uf_parent`
+// in 524K buffers and `ids`/`eids` at 1M (`8 MiB` each; 75% grow threshold = `786_432`).
+pub(crate) const DEFAULT_HEAP_VAL_LIMIT: usize = 520_000;
+pub(crate) const DEFAULT_HEAP_ENV_LIMIT: usize = 750_000;
+const DEFAULT_HEAP_TABLE_CAP: usize = 1_048_576;
+
+// Tier 2 (Moderate parallel `2..=4` workers, e.g. `-j 4`): keeps `val`/`memo`/`uf_parent` in 1M
+// buffers (`< 2^20`) and `ids`/`eids` at 2M (`16 MiB` each; 75% grow threshold = `1_572_864`).
+pub(crate) const MODERATE_PARALLEL_HEAP_VAL_LIMIT: usize = 1_040_000;
+const MODERATE_PARALLEL_HEAP_ENV_LIMIT: usize = 1_500_000;
+const MODERATE_PARALLEL_HEAP_TABLE_CAP: usize = 2_097_152;
+
+// Tier 3 (Single-thread native `-j 1`): owns the full L3/RAM budget; keeps `val`/`memo`/`uf_parent`
+// in 4M buffers (`< 2^22`) and `ids`/`eids` at 8M (`64 MiB` each; 75% grow threshold = `6_291_456`),
+// balancing `-15G` Mathlib instruction savings with `< 1.9 GiB` Peak RSS and bounded medium-corpus
+// memory. On `wasm32`, stays at the compact default tier to protect linear memory.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const SINGLE_THREAD_HEAP_VAL_LIMIT: usize = 4_160_000;
+#[cfg(not(target_arch = "wasm32"))]
+const SINGLE_THREAD_HEAP_ENV_LIMIT: usize = 6_000_000;
+#[cfg(not(target_arch = "wasm32"))]
+const SINGLE_THREAD_HEAP_TABLE_CAP: usize = 8_388_608;
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) const SINGLE_THREAD_HEAP_VAL_LIMIT: usize = DEFAULT_HEAP_VAL_LIMIT;
+#[cfg(target_arch = "wasm32")]
+const SINGLE_THREAD_HEAP_ENV_LIMIT: usize = DEFAULT_HEAP_ENV_LIMIT;
+#[cfg(target_arch = "wasm32")]
+const SINGLE_THREAD_HEAP_TABLE_CAP: usize = DEFAULT_HEAP_TABLE_CAP;
+
+// Compile-time zero-mid-cycle-grow & index-range invariants across all three tiers.
+const _: () = {
+    assert!(DEFAULT_HEAP_TABLE_CAP.is_power_of_two());
+    assert!(DEFAULT_HEAP_VAL_LIMIT * 4 < DEFAULT_HEAP_TABLE_CAP * 3);
+    assert!(DEFAULT_HEAP_ENV_LIMIT * 4 < DEFAULT_HEAP_TABLE_CAP * 3);
+    assert!(MODERATE_PARALLEL_HEAP_TABLE_CAP.is_power_of_two());
+    assert!(MODERATE_PARALLEL_HEAP_VAL_LIMIT * 4 < MODERATE_PARALLEL_HEAP_TABLE_CAP * 3);
+    assert!(MODERATE_PARALLEL_HEAP_ENV_LIMIT * 4 < MODERATE_PARALLEL_HEAP_TABLE_CAP * 3);
+    assert!(SINGLE_THREAD_HEAP_TABLE_CAP.is_power_of_two());
+    assert!(SINGLE_THREAD_HEAP_VAL_LIMIT * 4 < SINGLE_THREAD_HEAP_TABLE_CAP * 3);
+    assert!(SINGLE_THREAD_HEAP_ENV_LIMIT * 4 < SINGLE_THREAD_HEAP_TABLE_CAP * 3);
+    assert!(SINGLE_THREAD_HEAP_VAL_LIMIT < EqCache::MAX_VAL as usize);
+    assert!(SINGLE_THREAD_HEAP_VAL_LIMIT < MAX_HEAP_VALS);
+    assert!(SINGLE_THREAD_HEAP_ENV_LIMIT < MAX_HEAP_ENVS);
+};
+
+pub(crate) struct Heap {
+    pub(crate) val: Vec<Val>,
+    pub(crate) args: Vec<V>,
+    pub(crate) memo: Vec<Memo>,
+    /// Pure-safe Union-Find parent array (`uf_parent[v] == v` for roots), parallel to `val`/`memo`.
+    /// Merges proven definitional equalities under `TransparencyMode::All` for O(α(n)) transitivity
+    /// and zero-fuel E-graph congruence closure.
+    pub(crate) uf_parent: Vec<V>,
+    pub(crate) ids: DenseIndex,
+    pub(crate) env: Vec<Binding>,
+    pub(crate) roots: Vec<Env>,
+    pub(crate) captures: Captures,
+    pub(crate) eids: Index,
+    pub(crate) eval: ValueCache,
+    pub(crate) replaced: Map<(V, V, V), V>,
+    pub(crate) big: Vec<BigUint>,
+    pub(crate) big_bytes: usize,
+    pub(crate) equal: EqCache,
+    pub(crate) checked_binders: Map<V, V>,
+    pub(crate) levels: Levels,
+    pub(crate) unique: u32,
+    /// Cold lazy binder source map (`Val` -> enclosing `Lam`/`Pi` `ExprId`, `u32::MAX` if absent),
+    /// kept out of hot `Memo` cache lines and only grown on `Lam`/`Pi` evaluation.
+    pub(crate) memo_src: Vec<E>,
+    /// Rare values whose cached `Memo::step` (`core`) reduction used K-reduction, non-Prop
+    /// `struct_eta`, or non-`All` transparency. Empty on 99.9%+ of declarations so `check_core_hit`
+    /// reduces to a single `is_empty()` branch instead of two `uf_find()` probes.
+    pub(crate) k_impure_core: Set<V>,
+    pub(crate) clear_count: u64,
+    pub(crate) val_limit: usize,
+    pub(crate) env_limit: usize,
+    pub(crate) table_cap: usize,
+    pub(crate) deep_eval: EvalScratch,
+}
+
+impl Default for Heap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Heap {
+    pub(crate) fn new() -> Self {
+        Self::with_limits(
+            DEFAULT_HEAP_VAL_LIMIT,
+            DEFAULT_HEAP_ENV_LIMIT,
+            DEFAULT_HEAP_TABLE_CAP,
+        )
+    }
+
+    pub(crate) fn new_single_thread() -> Self {
+        Self::with_limits(
+            SINGLE_THREAD_HEAP_VAL_LIMIT,
+            SINGLE_THREAD_HEAP_ENV_LIMIT,
+            SINGLE_THREAD_HEAP_TABLE_CAP,
+        )
+    }
+
+    pub(crate) fn for_workers(workers: usize) -> Self {
+        if workers <= 1 {
+            Self::new_single_thread()
+        } else if workers <= 4 && !cfg!(target_arch = "wasm32") {
+            Self::with_limits(
+                MODERATE_PARALLEL_HEAP_VAL_LIMIT,
+                MODERATE_PARALLEL_HEAP_ENV_LIMIT,
+                MODERATE_PARALLEL_HEAP_TABLE_CAP,
+            )
+        } else {
+            Self::new()
+        }
+    }
+
+    fn with_limits(val_limit: usize, env_limit: usize, table_cap: usize) -> Self {
+        let mut s = Self {
+            val: Vec::with_capacity(4096),
+            args: Vec::with_capacity(8192),
+            memo: Vec::with_capacity(4096),
+            uf_parent: Vec::with_capacity(4096),
+            ids: DenseIndex::default(),
+            env: Vec::with_capacity(2048),
+            roots: Vec::with_capacity(64),
+            captures: Captures::default(),
+            eids: Index::default(),
+            eval: ValueCache::default(),
+            replaced: Map::default(),
+            big: Vec::new(),
+            big_bytes: 0,
+            equal: EqCache::default(),
+            checked_binders: Map::default(),
+            levels: Levels::new(),
+            unique: 0,
+            memo_src: Vec::new(),
+            k_impure_core: Set::default(),
+            clear_count: 0,
+            val_limit,
+            env_limit,
+            table_cap,
+            deep_eval: EvalScratch::default(),
+        };
+        s.init();
+        s
+    }
+
+    #[inline(always)]
+    pub(crate) fn uf_find(&mut self, mut x: V) -> V {
+        let mut p = self.uf_parent[x as usize];
+        while p != x {
+            let gp = self.uf_parent[p as usize];
+            self.uf_parent[x as usize] = gp;
+            x = gp;
+            p = self.uf_parent[x as usize];
+        }
+        x
+    }
+
+    #[inline(always)]
+    pub(crate) fn uf_union(&mut self, a: V, b: V) {
+        let ra = self.uf_find(a);
+        let rb = self.uf_find(b);
+        if ra != rb {
+            if ra < rb {
+                self.uf_parent[rb as usize] = ra;
+            } else {
+                self.uf_parent[ra as usize] = rb;
+            }
+        }
+    }
+
+    fn init(&mut self) {
+        // ID 0: reserved empty sentinel (`Sort(0)` never returned by `v()`).
+        self.val.push(Val::Sort(0));
+        self.memo.push(Memo::default());
+        self.uf_parent.push(0);
+        // ID 1: canonical `Sort(0)` (`Prop`), also used as the closed unused-slot pad.
+        let _ = self.ids.insert(&self.val, Val::Sort(0));
+        self.val.push(Val::Sort(0));
+        self.memo.push(Memo {
+            ty: 0,
+            step: 1,
+            wh: 1,
+            top: 0,
+        });
+        self.uf_parent.push(1);
+        // Env 0: empty root environment with empty universe substitution `sub = 0`.
+        self.roots.push(0);
+        self.env.push(Binding {
+            slot: 0,
+            jump: [0; 9],
+            sub: 0,
+            pad: 0,
+            top: 0,
+        });
+    }
+
+    fn clear_tables(&mut self, ids_cap: usize, eids_cap: usize) {
+        self.env.clear();
+        if self.env.capacity() > eids_cap {
+            self.env.shrink_to(eids_cap.min(262_144));
+        }
+        self.val.clear();
+        if self.val.capacity() > ids_cap {
+            self.val.shrink_to(ids_cap.min(262_144));
+        }
+        self.memo.clear();
+        if self.memo.capacity() > ids_cap {
+            self.memo.shrink_to(ids_cap.min(262_144));
+        }
+        self.uf_parent.clear();
+        if self.uf_parent.capacity() > ids_cap {
+            self.uf_parent.shrink_to(ids_cap.min(262_144));
+        }
+        self.memo_src.clear();
+        if self.memo_src.capacity() > ids_cap {
+            self.memo_src = Vec::new();
+        }
+        if self.k_impure_core.capacity() > 1_024 {
+            self.k_impure_core = Set::default();
+        } else {
+            self.k_impure_core.clear();
+        }
+        self.args.clear();
+        let args_cap = ids_cap.saturating_mul(2);
+        if self.args.capacity() > args_cap {
+            self.args.shrink_to(args_cap.min(524_288));
+        }
+        self.ids.clear_and_shrink(ids_cap);
+        self.eids.clear_and_shrink(eids_cap);
+        self.eval.clear();
+        self.roots.clear();
+        if self.roots.capacity() > 1_024 {
+            self.roots.shrink_to(64);
+        }
+        self.captures.clear_sparse();
+        if self.replaced.capacity() > 32_768 {
+            self.replaced = Map::default();
+        } else {
+            self.replaced.clear();
+        }
+        self.big_bytes = 0;
+        self.big.clear();
+        if self.big.capacity() > 1_024 {
+            self.big.shrink_to(64);
+        }
+        self.equal.clear();
+        if self.checked_binders.capacity() > MAX_CHECKED_BINDERS {
+            self.checked_binders = Map::default();
+        } else {
+            self.checked_binders.clear();
+        }
+        self.levels.clear();
+        self.unique = 0;
+    }
+
+    pub(crate) fn clear(&mut self) {
+        let next_clear = self.clear_count.wrapping_add(1);
+        let spike_vals = self.table_cap.saturating_mul(2);
+        let spike_envs = self.table_cap.saturating_mul(2);
+        if self.val.len() > spike_vals || self.env.len() > spike_envs {
+            *self = Self::with_limits(self.val_limit, self.env_limit, self.table_cap);
+            self.clear_count = next_clear;
+            return;
+        }
+        self.clear_tables(self.table_cap, self.table_cap);
+        self.clear_count = next_clear;
+        self.init();
+    }
+
+    /// Clear all worker state including `SrcExpr`-keyed capture masks when a `Heap`
+    /// may be reused against a mutated or rolled-back arena (`V2Transaction`).
+    pub(crate) fn clear_for_new_program(&mut self) {
+        let next_clear = self.clear_count.wrapping_add(1);
+        let spike_vals = self.table_cap.saturating_mul(2);
+        let spike_envs = self.table_cap.saturating_mul(2);
+        if self.val.len() > spike_vals || self.env.len() > spike_envs {
+            *self = Self::with_limits(self.val_limit, self.env_limit, self.table_cap);
+            self.clear_count = next_clear;
+            return;
+        }
+        self.clear_tables(self.table_cap, self.table_cap);
+        if self.env.capacity() > 131_072 {
+            self.env.shrink_to(65_536);
+        }
+        self.captures.clear_all();
+        self.clear_count = next_clear;
+        self.init();
+    }
+
+    /// Compact reset for `V2Session` cross-wave `WorkerSlot` reuse: retains modest L2-friendly
+    /// capacities (~6 MiB total per worker) so large proof-wave spikes do not stay pinned in RSS
+    /// or inflate per-wave table clearing overhead.
+    pub(crate) fn clear_for_wave_reuse(&mut self) {
+        self.clear_for_reuse();
+    }
+
+    /// Compact reset for `V2Session` reusable daemon/batch worker heaps: keeps warm backing
+    /// allocations (especially the 4 MiB `ValueCache`) while shrinking large spikes.
+    pub(crate) fn clear_for_reuse(&mut self) {
+        let next_clear = self.clear_count.wrapping_add(1);
+        if self.val.len() > self.table_cap || self.env.len() > self.table_cap {
+            *self = Self::with_limits(self.val_limit, self.env_limit, self.table_cap);
+            self.clear_count = next_clear;
+            return;
+        }
+        self.clear_tables(131_072, 131_072);
+        if self.val.capacity() > 65_536 {
+            self.val.shrink_to(16_384);
+        }
+        if self.memo.capacity() > 65_536 {
+            self.memo.shrink_to(16_384);
+        }
+        if self.uf_parent.capacity() > 65_536 {
+            self.uf_parent.shrink_to(16_384);
+        }
+        if self.memo_src.capacity() > 65_536 {
+            self.memo_src = Vec::new();
+        }
+        if self.env.capacity() > 32_768 {
+            self.env.shrink_to(16_384);
+        }
+        if self.args.capacity() > 131_072 {
+            self.args.shrink_to(32_768);
+        }
+        if self.checked_binders.capacity() > 16_384 {
+            self.checked_binders = Map::default();
+        }
+        self.captures.clear_all();
+        self.clear_count = next_clear;
+        self.init();
+    }
+
+    #[inline]
+    pub(crate) fn maybe_clear(&mut self) {
+        if self.val.len() > self.val_limit
+            || self.env.len() > self.env_limit
+            || self.big_bytes > (24 << 20)
+        {
+            self.clear();
+        }
+    }
+}

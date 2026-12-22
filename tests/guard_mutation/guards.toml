@@ -99,7 +99,7 @@ negative_test = "nat_fast::tests::test_07_mod_by_zero_returns_dividend"
 [[guards]]
 id = "mod_decl_prefix_cutoff"
 category = "decl"
-file = "crates/flk-kernel/src/lib.rs"
+file = "crates/flk-kernel/src/check.rs"
 description = "Check::decl prefix visibility must reject declarations at or after self.limit"
 anchor = '''        if ix >= self.limit {
             return Err(V2Error::invalid(
@@ -1021,7 +1021,7 @@ negative_test = "v2_guard_level_app_and_quot_arity"
 [[guards]]
 id = "v2_mod_replace_capture_avoidance"
 category = "mod"
-file = "crates/flk-kernel/src/lib.rs"
+file = "crates/flk-kernel/src/replace.rs"
 description = "Check::replace_scope must alpha-rename binders to prevent variable capture"
 anchor = '''            if !self.captures(a, y) {
                 return Ok(Scope(s.0, self.replace(s.1, x, a)?));
@@ -1291,7 +1291,7 @@ negative_test = "equality::tests::same_syntax_does_not_capture_abs_binder"
 [[guards]]
 id = "v2_mod_replace_scope_capture_uses_authoritative_domain"
 category = "mod"
-file = "crates/flk-kernel/src/lib.rs"
+file = "crates/flk-kernel/src/replace.rs"
 description = "Check::replace_scope capture-avoidance must mint renamed binder from authoritative substituted domain nd, not stale y.ty"
 anchor = '''            let z = self.local(nd);
             let t = self.replace(s.1, y, z)?;'''
@@ -1482,7 +1482,7 @@ negative_test = "source::tests::ind205_from_arena_subset_rejects_cycles_and_acce
 [[guards]]
 id = "v2_tx_validate_expr_u16_max_exact_fallback"
 category = "mod"
-file = "crates/flk-kernel/src/lib.rs"
+file = "crates/flk-kernel/src/tx.rs"
 description = "validate_tx_expr must fall back to expr_has_loose_bvar_exact when loose_bvar_range saturates at u16::MAX"
 anchor = '''    if hot.loose_bvar_range > 0
         && (hot.loose_bvar_range != u16::MAX || expr_has_loose_bvar_exact(arena, expr))
@@ -1592,7 +1592,7 @@ negative_test = "index::tests::index_sparse_next_id_does_not_bloat_table_and_tra
 [[guards]]
 id = "v2_heap_maybe_clear_bounds_env"
 category = "mod"
-file = "crates/flk-kernel/src/lib.rs"
+file = "crates/flk-kernel/src/heap.rs"
 description = "Heap::maybe_clear must bound cross-declaration env growth when val.len() stays below val_limit"
 anchor = '''        if self.val.len() > self.val_limit
             || self.env.len() > self.env_limit
@@ -1606,7 +1606,7 @@ negative_test = "eval_workspace_tests::heap_lazy_captures_maybe_clear_env_bound_
 [[guards]]
 id = "v2_start_checks_heap_capacity"
 category = "mod"
-file = "crates/flk-kernel/src/lib.rs"
+file = "crates/flk-kernel/src/check.rs"
 description = "Check::start must enforce check_heap_capacity() so recursive eval/infer/replace decline cleanly on heap cap"
 anchor = '''        self.check_heap_capacity()?;
         if self.depth >= MAX_NATIVE_OS_DEPTH {'''
@@ -1618,14 +1618,14 @@ negative_test = "eval_workspace_tests::start_eval_app_and_evaluate_enforce_heap_
 [[guards]]
 id = "v2_eval_app_checks_heap_capacity"
 category = "mod"
-file = "crates/flk-kernel/src/lib.rs"
+file = "crates/flk-kernel/src/eval.rs"
 description = "Check::eval_app must call tick_step() (including check_heap_capacity) so native shallow App trees cannot bypass heap soft limits"
-anchor = '''    fn eval_app(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> R<V> {
+anchor = '''    pub(crate) fn eval_app(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> R<V> {
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return self.eval_iter(e, env);
         }
         self.tick_step()?;'''
-replacement = '''    fn eval_app(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> R<V> {
+replacement = '''    pub(crate) fn eval_app(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> R<V> {
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return self.eval_iter(e, env);
         }
@@ -1705,7 +1705,7 @@ negative_test = "reduce::tests::memo_16b_core_and_delta_do_not_clobber_rec_or_de
 [[guards]]
 id = "v2_q2_backward_steal_monotonicity"
 category = "mod"
-file = "crates/flk-kernel/src/lib.rs"
+file = "crates/flk-kernel/src/scheduler.rs"
 description = "Contiguous Queue 2 tail work-stealing must clear checker.h whenever stealing backward below q2_max_decl"
 anchor = '''        if first_decl < q2_max_decl {
             checker.h.clear();

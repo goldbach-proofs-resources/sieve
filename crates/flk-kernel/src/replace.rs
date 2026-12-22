@@ -1,0 +1,490 @@
+//! Capture-avoiding substitution (`replace` / `replace_iter`) and local-capture checks.
+
+use rustc_hash::FxHashSet as Set;
+
+use crate::locals::absent;
+use crate::source::{Name, E};
+use crate::{Check, Env, Scope, SmallArgs, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V};
+
+impl Check<'_> {
+    /// Capture-avoiding substitution `v[local := arg]` in the `Val` domain.
+    pub(crate) fn replace(&mut self, v: V, local: V, arg: V) -> R<V> {
+        if v == local {
+            return Ok(arg);
+        }
+        if v < local || arg == local {
+            return Ok(v);
+        }
+        if let Val::Local(i, _) = self.node(local) {
+            if absent(self.top(v), i) {
+                return Ok(v);
+            }
+        }
+        if let Some(&r) = self.h.replaced.get(&(v, local, arg)) {
+            return Ok(r);
+        }
+        if self.depth >= NATIVE_DEPTH_LIMIT {
+            return self.replace_iter(v, local, arg);
+        }
+        let r = self.with_native_frame(|this| match this.node(v) {
+            Val::App(f, ..) => {
+                let mut xs = this.args(v);
+                let g = this.replace(f, local, arg)?;
+                for x in xs.iter_mut() {
+                    *x = this.replace(*x, local, arg)?;
+                }
+                Ok(this.apps(g, &xs))
+            }
+            Val::Proj(n, i, x) => {
+                let nx = this.replace(x, local, arg)?;
+                Ok(this.v(Val::Proj(n, i, nx)))
+            }
+            Val::Lam(d, s) => {
+                let nd = this.replace(d, local, arg)?;
+                let ns = this.replace_scope(s, local, arg, nd)?;
+                Ok(this.v(Val::Lam(nd, ns)))
+            }
+            Val::Pi(d, s) => {
+                let nd = this.replace(d, local, arg)?;
+                let ns = this.replace_scope(s, local, arg, nd)?;
+                Ok(this.v(Val::Pi(nd, ns)))
+            }
+            Val::Let(d, x, b) => {
+                let nd = this.replace(d, local, arg)?;
+                let nx = this.replace(x, local, arg)?;
+                let nb = this.replace(b, local, arg)?;
+                Ok(this.v(Val::Let(nd, nx, nb)))
+            }
+            Val::Sort(_)
+            | Val::Local(..)
+            | Val::Const(..)
+            | Val::Small(_)
+            | Val::Big(_)
+            | Val::Str(_) => Ok(v),
+        })?;
+        self.h.replaced.insert((v, local, arg), r);
+        Ok(r)
+    }
+
+    #[cold]
+    fn replace_iter(&mut self, root: V, local: V, arg: V) -> R<V> {
+        self.with_depth_guard(|this| this.replace_iter_inner(root, local, arg))
+    }
+
+    #[cold]
+    fn replace_iter_inner(&mut self, root: V, local: V, arg: V) -> R<V> {
+        enum Frame {
+            App {
+                orig: V,
+                pending: Vec<V>,
+                done: Vec<V>,
+            },
+            Proj {
+                orig: V,
+                name: Name,
+                idx: u32,
+            },
+            Let1 {
+                orig: V,
+                x: V,
+                b: V,
+            },
+            Let2 {
+                orig: V,
+                nd: V,
+                b: V,
+            },
+            Let3 {
+                orig: V,
+                nd: V,
+                nx: V,
+            },
+            BinderDom {
+                orig: V,
+                is_pi: bool,
+                scope: Scope,
+            },
+            BinderAbsBody {
+                orig: V,
+                is_pi: bool,
+                nd: V,
+                bound: V,
+            },
+            BinderEnv {
+                orig: V,
+                is_pi: bool,
+                nd: V,
+                body_e: E,
+                root_env: Env,
+                pending: Vec<V>,
+                done: Vec<V>,
+            },
+        }
+
+        let local_id = match self.node(local) {
+            Val::Local(i, _) => Some(i),
+            Val::Sort(_)
+            | Val::Const(..)
+            | Val::App(..)
+            | Val::Pi(..)
+            | Val::Lam(..)
+            | Val::Let(..)
+            | Val::Proj(..)
+            | Val::Small(_)
+            | Val::Big(_)
+            | Val::Str(_) => None,
+        };
+
+        let mut stack: Vec<Frame> = Vec::with_capacity(64);
+        let mut cur = root;
+        let mut result: V;
+
+        'dispatch: loop {
+            if stack.len() as u32 + self.depth >= MAX_SEMANTIC_DEPTH {
+                return Err(self.semantic_depth_exceeded());
+            }
+            self.tick_step()?;
+            if cur == local {
+                result = arg;
+            } else if cur < local
+                || arg == local
+                || local_id.is_some_and(|i| absent(self.top(cur), i))
+            {
+                result = cur;
+            } else if let Some(&cached) = self.h.replaced.get(&(cur, local, arg)) {
+                result = cached;
+            } else {
+                match self.node(cur) {
+                    Val::App(f, ..) => {
+                        let slice = self.slice(cur);
+                        let mut pending = Vec::with_capacity(slice.len());
+                        for &x in slice.iter().rev() {
+                            pending.push(x);
+                        }
+                        let cap = slice.len() + 1;
+                        stack.push(Frame::App {
+                            orig: cur,
+                            pending,
+                            done: Vec::with_capacity(cap),
+                        });
+                        cur = f;
+                        continue 'dispatch;
+                    }
+                    Val::Proj(name, idx, x) => {
+                        stack.push(Frame::Proj {
+                            orig: cur,
+                            name,
+                            idx,
+                        });
+                        cur = x;
+                        continue 'dispatch;
+                    }
+                    Val::Let(d, x, b) => {
+                        stack.push(Frame::Let1 { orig: cur, x, b });
+                        cur = d;
+                        continue 'dispatch;
+                    }
+                    Val::Lam(d, scope) => {
+                        stack.push(Frame::BinderDom {
+                            orig: cur,
+                            is_pi: false,
+                            scope,
+                        });
+                        cur = d;
+                        continue 'dispatch;
+                    }
+                    Val::Pi(d, scope) => {
+                        stack.push(Frame::BinderDom {
+                            orig: cur,
+                            is_pi: true,
+                            scope,
+                        });
+                        cur = d;
+                        continue 'dispatch;
+                    }
+                    Val::Sort(_)
+                    | Val::Local(..)
+                    | Val::Const(..)
+                    | Val::Small(_)
+                    | Val::Big(_)
+                    | Val::Str(_) => {
+                        result = cur;
+                    }
+                }
+            }
+
+            while let Some(frame) = stack.pop() {
+                match frame {
+                    Frame::App {
+                        orig,
+                        mut pending,
+                        mut done,
+                    } => {
+                        done.push(result);
+                        if let Some(next_v) = pending.pop() {
+                            stack.push(Frame::App {
+                                orig,
+                                pending,
+                                done,
+                            });
+                            cur = next_v;
+                            continue 'dispatch;
+                        }
+                        let r = self.apps(done[0], &done[1..]);
+                        self.h.replaced.insert((orig, local, arg), r);
+                        result = r;
+                    }
+                    Frame::Proj { orig, name, idx } => {
+                        let r = self.v(Val::Proj(name, idx, result));
+                        self.h.replaced.insert((orig, local, arg), r);
+                        result = r;
+                    }
+                    Frame::Let1 { orig, x, b } => {
+                        stack.push(Frame::Let2 {
+                            orig,
+                            nd: result,
+                            b,
+                        });
+                        cur = x;
+                        continue 'dispatch;
+                    }
+                    Frame::Let2 { orig, nd, b } => {
+                        stack.push(Frame::Let3 {
+                            orig,
+                            nd,
+                            nx: result,
+                        });
+                        cur = b;
+                        continue 'dispatch;
+                    }
+                    Frame::Let3 { orig, nd, nx } => {
+                        let r = self.v(Val::Let(nd, nx, result));
+                        self.h.replaced.insert((orig, local, arg), r);
+                        result = r;
+                    }
+                    Frame::BinderDom { orig, is_pi, scope } => {
+                        let nd = result;
+                        if (scope.0 & ABS) != 0 {
+                            let y = scope.0 & !ABS;
+                            if y == local {
+                                let node = if is_pi {
+                                    Val::Pi(nd, scope)
+                                } else {
+                                    Val::Lam(nd, scope)
+                                };
+                                let r = self.v(node);
+                                self.h.replaced.insert((orig, local, arg), r);
+                                result = r;
+                            } else if !self.captures(arg, y) {
+                                stack.push(Frame::BinderAbsBody {
+                                    orig,
+                                    is_pi,
+                                    nd,
+                                    bound: y,
+                                });
+                                cur = scope.1;
+                                continue 'dispatch;
+                            } else {
+                                // Rare capture-avoiding alpha rename: delegate to `replace_scope`
+                                // with the authoritative substituted outer domain `nd`.
+                                let ns = self.replace_scope(scope, local, arg, nd)?;
+                                let node = if is_pi {
+                                    Val::Pi(nd, ns)
+                                } else {
+                                    Val::Lam(nd, ns)
+                                };
+                                let r = self.v(node);
+                                self.h.replaced.insert((orig, local, arg), r);
+                                result = r;
+                            }
+                        } else {
+                            let mut env = scope.1;
+                            let mut slots = Vec::new();
+                            while self.h.env[env as usize].slot != 0 {
+                                let row = self.h.env[env as usize];
+                                slots.push(row.slot);
+                                env = row.parent();
+                            }
+                            if let Some(first_slot) = slots.pop() {
+                                let cap = slots.len() + 1;
+                                stack.push(Frame::BinderEnv {
+                                    orig,
+                                    is_pi,
+                                    nd,
+                                    body_e: scope.0,
+                                    root_env: env,
+                                    pending: slots,
+                                    done: Vec::with_capacity(cap),
+                                });
+                                cur = first_slot;
+                                continue 'dispatch;
+                            } else {
+                                let node = if is_pi {
+                                    Val::Pi(nd, scope)
+                                } else {
+                                    Val::Lam(nd, scope)
+                                };
+                                let r = self.v(node);
+                                self.h.replaced.insert((orig, local, arg), r);
+                                result = r;
+                            }
+                        }
+                    }
+                    Frame::BinderAbsBody {
+                        orig,
+                        is_pi,
+                        nd,
+                        bound,
+                    } => {
+                        let ns = Scope(ABS | bound, result);
+                        let node = if is_pi {
+                            Val::Pi(nd, ns)
+                        } else {
+                            Val::Lam(nd, ns)
+                        };
+                        let r = self.v(node);
+                        self.h.replaced.insert((orig, local, arg), r);
+                        result = r;
+                    }
+                    Frame::BinderEnv {
+                        orig,
+                        is_pi,
+                        nd,
+                        body_e,
+                        root_env,
+                        mut pending,
+                        mut done,
+                    } => {
+                        done.push(result);
+                        if let Some(next_slot) = pending.pop() {
+                            stack.push(Frame::BinderEnv {
+                                orig,
+                                is_pi,
+                                nd,
+                                body_e,
+                                root_env,
+                                pending,
+                                done,
+                            });
+                            cur = next_slot;
+                            continue 'dispatch;
+                        }
+                        let mut env = root_env;
+                        for &slot in &done {
+                            env = self.push(env, slot);
+                        }
+                        let ns = Scope(body_e, env);
+                        let node = if is_pi {
+                            Val::Pi(nd, ns)
+                        } else {
+                            Val::Lam(nd, ns)
+                        };
+                        let r = self.v(node);
+                        self.h.replaced.insert((orig, local, arg), r);
+                        result = r;
+                    }
+                }
+            }
+            return Ok(result);
+        }
+    }
+
+    pub(crate) fn captures(&self, v: V, y: V) -> bool {
+        if v <= y {
+            return v == y;
+        }
+        let Val::Local(i, _) = self.node(y) else {
+            unreachable!("captures expects Local")
+        };
+        if absent(self.top(v), i) {
+            return false;
+        }
+        let mut todo: Vec<V> = vec![v];
+        let mut seen: Set<V> = Set::default();
+        while let Some(t) = todo.pop() {
+            if t == y {
+                return true;
+            }
+            if t < y || !seen.insert(t) {
+                continue;
+            }
+            match self.node(t) {
+                Val::App(f, ..) => {
+                    todo.push(f);
+                    todo.extend_from_slice(self.slice(t));
+                }
+                Val::Proj(_, _, a) => todo.push(a),
+                Val::Let(d, x, b) => {
+                    todo.push(d);
+                    todo.push(x);
+                    todo.push(b);
+                }
+                Val::Lam(d, s) | Val::Pi(d, s) => {
+                    todo.push(d);
+                    if (s.0 & ABS) != 0 {
+                        if (s.0 & !ABS) != y {
+                            todo.push(s.1);
+                        }
+                    } else {
+                        let mut env = s.1;
+                        while self.h.env[env as usize].slot != 0 {
+                            let row = self.h.env[env as usize];
+                            todo.push(row.slot);
+                            env = row.parent();
+                        }
+                    }
+                }
+                Val::Sort(_)
+                | Val::Local(..)
+                | Val::Const(..)
+                | Val::Small(_)
+                | Val::Big(_)
+                | Val::Str(_) => {}
+            }
+        }
+        false
+    }
+
+    /// Substitute `x := a` into binder scope `s`, given the already-substituted outer
+    /// domain `nd` of the enclosing `Val::Pi(nd, s)` / `Val::Lam(nd, s)`.
+    ///
+    /// # Binder Domain Invariant (`ABS` scopes)
+    /// For `Scope(ABS | y, body)`, the enclosing `Val::Pi(d, s)` / `Val::Lam(d, s)` owns
+    /// the sole authoritative binder domain `d`. The abstracted token `y` is strictly an
+    /// opaque binder placeholder that is never extracted as a typed local (`same_syntax`,
+    /// `infer`, `equality`, `inductive`, and `readback` always open scopes via `inst` with
+    /// a fresh local of type `d` or a checked argument of type `d`).
+    ///
+    /// Leaving `y` unrefreshed on the non-capturing path preserves O(N) linear substitution
+    /// on deep dependent telescopes (eagerly refreshing `y` on every dependent binder causes
+    /// O(2^N) blowup because `replace(s.1, y, z)` triggers recursive re-renaming at every
+    /// nested binder). On the capture-avoiding path (`self.captures(a, y)`), the fresh
+    /// binder `z` is created directly from the authoritative substituted domain `nd` rather
+    /// than `y`'s original stored type, so chained non-capturing + capturing substitutions
+    /// always keep `local_type(z) == nd`.
+    pub(crate) fn replace_scope(&mut self, s: Scope, x: V, a: V, nd: V) -> R<Scope> {
+        if (s.0 & ABS) != 0 {
+            let y = s.0 & !ABS;
+            if x == y {
+                return Ok(s);
+            }
+            if !self.captures(a, y) {
+                return Ok(Scope(s.0, self.replace(s.1, x, a)?));
+            }
+            let z = self.local(nd);
+            let t = self.replace(s.1, y, z)?;
+            return Ok(Scope(ABS | z, self.replace(t, x, a)?));
+        }
+        let mut env = s.1;
+        let mut args = SmallArgs::new();
+        while self.h.env[env as usize].slot != 0 {
+            let row = self.h.env[env as usize];
+            args.push(self.replace(row.slot, x, a)?);
+            env = row.parent();
+        }
+        for &k in args.iter().rev() {
+            env = self.push(env, k);
+        }
+        Ok(Scope(s.0, env))
+    }
+}
