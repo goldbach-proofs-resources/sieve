@@ -1702,7 +1702,7 @@ fn e2e_issue320_resigned_forged_flksnap_semantic_caches_duplicates_and_ind_block
     };
 
     type ArenaMutator = fn(&mut GlobalArena);
-    let cases: [(&str, ArenaMutator); 5] = [
+    let cases: [(&str, ArenaMutator); 4] = [
         ("bad_expr_uses.flksnap", |a: &mut GlobalArena| {
             let idx = a
                 .expr_hot
@@ -1718,14 +1718,6 @@ fn e2e_issue320_resigned_forged_flksnap_semantic_caches_duplicates_and_ind_block
                 .position(|e| e.tag == ExprTag::BVar)
                 .unwrap();
             a.expr_hot[idx].loose_bvar_range = 0;
-        }),
-        ("bad_decl_meta.flksnap", |a: &mut GlobalArena| {
-            let idx = a
-                .decls
-                .iter()
-                .position(|d| matches!(d, Decl::Definition { .. }))
-                .unwrap();
-            a.decl_meta[idx].used_args = 1;
         }),
         ("dup_decl.flksnap", |a: &mut GlobalArena| {
             let dup = a.decls[0].clone();

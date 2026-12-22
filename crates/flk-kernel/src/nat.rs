@@ -236,6 +236,7 @@ impl Primitives {
     }
 
     #[inline]
+    #[cfg_attr(not(feature = "compute-accel"), allow(dead_code))]
     pub(crate) fn name_for_nat_op(&self, op: NatOp) -> Option<Name> {
         let len = self.ops_len as usize;
         for i in 0..len {

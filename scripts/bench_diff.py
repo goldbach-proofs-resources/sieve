@@ -10,7 +10,7 @@ Usage:
 Each input is what run_arena_bench.py writes: {"summary": {"bad": {status: count},
 "good": {status: count}, "total_wall_s": float, "total_tests": int}, "unsound": [path]},
 where total_tests is the sum of every status count (the bench counts each case once).
-Every `CRASH(rc)` collapses into one `CRASH` bucket, as in render_bench_report.py.
+Every `CRASH(rc)` collapses into one `CRASH` bucket.
 
 Regression rule. The candidate regresses when it has any false accept (bad
 UNSOUND_FALSE_ACCEPT count, or a non-empty `unsound` list), or when per category its PASS
@@ -27,7 +27,7 @@ Exit status: 0 = no regression, 1 = false accept, regression, or not comparable 
 regression" cannot be certified), 2 = an input file is unreadable or violates the schema.
 Conventions, not quoted issue text: the issue body was truncated before spelling out the
 exit status for "no regression" (0 is inferred from context), and 2 for bad input follows
-arena_manifest.py and render_bench_report.py.
+arena_manifest.py.
 """
 import argparse, json, math, pathlib, subprocess, sys, tempfile
 

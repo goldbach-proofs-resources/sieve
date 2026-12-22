@@ -3517,7 +3517,10 @@ fn redteam_cat6_partial_interning_failure_leaves_arena_checkpoint_intact() {
     );
     assert_eq!(arena.lookup_name_path(&["PartialIntern"]), None);
     assert_eq!(arena.lookup_name_path(&["PartialIntern", "sym_0"]), None);
-    assert_eq!(arena.lookup_str("payload_str_0"), None);
+    assert!(!arena
+        .cold_strings
+        .iter()
+        .any(|s| s.as_ref() == "payload_str_0"));
     assert_eq!(arena.lookup_name_path(&["BaseProp"]), Some(n_base));
 
     // Also explicitly verify manual `GlobalArena::rollback(ckpt)` after partial direct interning.
@@ -3534,7 +3537,10 @@ fn redteam_cat6_partial_interning_failure_leaves_arena_checkpoint_intact() {
     assert_eq!(arena.checkpoint(), ckpt);
     assert_eq!(arena.lookup_name_path(&["PartialIntern"]), None);
     assert_eq!(arena.lookup_name_path(&["PartialIntern", "sym_0"]), None);
-    assert_eq!(arena.lookup_str("payload_str_0"), None);
+    assert!(!arena
+        .cold_strings
+        .iter()
+        .any(|s| s.as_ref() == "payload_str_0"));
     assert_eq!(arena.lookup_name_path(&["BaseProp"]), Some(n_base));
 
     // Re-interning a fresh valid `.kproof` using the same name/string must succeed cleanly.

@@ -60,4 +60,4 @@
 ### [Task-J1 ~ J3] J 号池（菜逼模型安全任务池，`agent:junior-pool`, `tier:B-junior-safe`）
 * **`[#J1]` `tests/unit/level_props.rs`**：为 `src/kernel/level.rs` 编写 40+ 组宇宙层级化简与 `imax` 边界单元测试（只允许改该单测文件）；
 * **`[#J2]` `tests/unit/nat_fast_props.rs`**：为 `src/kernel/nat_fast.rs` 编写 `0 / 1 / u64::MAX / 2^128` 边界算术单测；
-* **`[#J3]` `scripts/render_bench_report.py`**：将 `run_arena_bench.py` 输出的 JSON 渲染成 GitHub Markdown 记分板（含相对官方内核加速倍数）。
+* **`[#J3]` `render_bench_report`（已于 `#418` 清理）**：将 `run_arena_bench.py` 输出的 JSON 渲染成 GitHub Markdown 记分板（含相对官方内核加速倍数）。

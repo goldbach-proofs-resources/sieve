@@ -23,7 +23,6 @@ pub(crate) use flk_ir::types;
 
 pub use self::direct::{check_direct_program, DirectProgram, DirectProgramBuilder};
 pub use self::readback::{format_level, pretty_print_expr, PrettyPrinter};
-mod bignat_slab;
 mod capture;
 mod compute;
 pub mod decl;
@@ -6919,7 +6918,6 @@ impl<'a> V2Transaction<'a> {
             && a.cold_bignats.len() >= c.cold_bignats_len
             && a.cold_strings.len() >= c.cold_strings_len
             && a.decls.len() >= c.decls_len
-            && a.decl_meta.len() >= c.decls_len
             && a.inductive_blocks.len() >= c.inductive_blocks_len
             && a.extra_theorems.len() >= c.extra_theorems_len
     }

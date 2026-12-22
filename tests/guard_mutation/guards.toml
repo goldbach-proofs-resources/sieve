@@ -976,7 +976,7 @@ negative_test = "nat::tests::eq_refl_rejects_forged_shape"
 [[guards]]
 id = "v2_compute_nat_div_by_zero_total"
 category = "compute"
-file = "crates/flk-kernel/src/compute.rs"
+file = "crates/flk-kernel/src/compute/nat_ops.rs"
 description = "Scalar compute machine must enforce total Nat.div n 0 = 0 semantics"
 anchor = "                NatOp::Div => Some(x.checked_div(y).unwrap_or(0)),"
 replacement = "                NatOp::Div => Some(x.checked_div(y).unwrap_or(1)),"
@@ -1036,7 +1036,7 @@ negative_test = "tests::replace_scope_avoids_variable_capture"
 [[guards]]
 id = "v2_compute_shared_naturals_rollback"
 category = "compute"
-file = "crates/flk-kernel/src/compute.rs"
+file = "crates/flk-kernel/src/compute/state.rs"
 description = "SharedNaturals::retain_names_below must evict ephemeral NameIds >= cutoff on rollback"
 anchor = '''        guard.1.retain(|&name, val| {
             if name < cutoff {
@@ -1057,7 +1057,7 @@ negative_test = "compute::tests::shared_naturals_retain_names_below_evicts_ephem
 [[guards]]
 id = "v2_compute_same_endpoint_zero_sentinel"
 category = "compute"
-file = "crates/flk-kernel/src/compute.rs"
+file = "crates/flk-kernel/src/compute/nat_ops.rs"
 description = "Machine::same_endpoint must never equate erased proof / empty sentinel 0 with 0"
 anchor = '''        // Soundness guard: erased proof / empty sentinel `0` MUST NEVER equate with `0`.
         if a == 0 || b == 0 {
@@ -1094,7 +1094,7 @@ negative_test = "m4_issue249_forged_nat_add_proves_false_and_requires_verify_bui
 [[guards]]
 id = "v2_compute_closed_cache_open_levels_def"
 category = "compute"
-file = "crates/flk-kernel/src/compute.rs"
+file = "crates/flk-kernel/src/compute/machine.rs"
 description = "dispatch_const must exclude OPEN_LEVELS RHS from self.s.closed so distinct universe instantiations never share a thunk"
 anchor = "                    if (self.p.uses[rhs as usize] & (BVAR_MASK | HIGH_USE | OPEN_LEVELS)) == 0 {"
 replacement = "                    if (self.p.uses[rhs as usize] & (BVAR_MASK | HIGH_USE)) == 0 {"
@@ -1105,7 +1105,7 @@ negative_test = "ind002_dispatch_const_closed_cache_rejects_distinct_open_levels
 [[guards]]
 id = "v2_compute_closed_cache_open_levels_thunk"
 category = "compute"
-file = "crates/flk-kernel/src/compute.rs"
+file = "crates/flk-kernel/src/compute/machine.rs"
 description = "make_thunk must exclude OPEN_LEVELS subexpressions from self.s.closed while keeping env trimming on closed value bindings"
 anchor = "                    if !SYMBOLIC && (self.p.uses[e as usize] & OPEN_LEVELS) == 0 {"
 replacement = "                    if !SYMBOLIC {"
@@ -1226,7 +1226,7 @@ negative_test = "issue366_forged_list_cons_fields_cannot_prove_false_with_zero_a
 [[guards]]
 id = "v2_compute_disjoint_bool_canonical_gate"
 category = "compute"
-file = "crates/flk-kernel/src/compute.rs"
+file = "crates/flk-kernel/src/compute/disjoint.rs"
 description = "Machine::disjoint must gate its Bool constructor shortcut on has_canonical_bool()"
 anchor = '''            // 2. Concrete `Bool` comparison (only when `Bool : Type 0` is canonical).
             if self.has_canonical_bool() {'''
@@ -1309,7 +1309,7 @@ negative_test = "tests::replace_scope_chained_capture_uses_authoritative_domain_
 [[guards]]
 id = "v2_compute_captured_cache_open_levels"
 category = "compute"
-file = "crates/flk-kernel/src/compute.rs"
+file = "crates/flk-kernel/src/compute/machine.rs"
 description = "make_thunk single-free-var captured cache must exclude OPEN_LEVELS expressions so distinct universe instantiations never share a thunk"
 anchor = '''                        if (self.p.uses[e as usize] & (HIGH_USE | OPEN_LEVELS)) == 0
                             && uses.is_power_of_two()'''

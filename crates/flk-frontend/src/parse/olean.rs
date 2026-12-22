@@ -2482,7 +2482,6 @@ fn lower_shared(
             }
             l.arena.push_decl(d);
             l.arena.decls.swap_remove(id.0 as usize);
-            l.arena.decl_meta.swap_remove(id.0 as usize);
             upgraded += 1;
         } else {
             // New members linked to an existing group need the full partition check.

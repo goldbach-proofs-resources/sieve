@@ -1794,7 +1794,6 @@ impl NdjsonParser<GlobalArena> {
             && try_res(arena.cold_binders.try_reserve(est_exprs / 6))
             && try_res(arena.cold_levels.try_reserve(est_exprs / 12))
             && try_res(arena.decls.try_reserve(est_decls))
-            && try_res(arena.decl_meta.try_reserve(est_decls))
             && try_res(arena.decl_by_name.try_reserve(est_decls));
 
         let (id_names, id_levels) = if prealloc_failed {

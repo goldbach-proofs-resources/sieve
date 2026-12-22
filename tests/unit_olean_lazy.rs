@@ -692,7 +692,6 @@ fn streaming_session_rollback_expr_id_reuse_isolates_session_cache() {
             is_unsafe: false,
         };
         let t0_slot = arena.push_decl(stub_t0.clone()).0 as usize;
-        let t0_stub_meta = arena.decl_meta[t0_slot];
 
         // Checkpoint BEFORE materializing Wave 0 theorem proof expressions!
         let proof_ckpt = arena.checkpoint();
@@ -727,7 +726,6 @@ fn streaming_session_rollback_expr_id_reuse_isolates_session_cache() {
 
         // Phase D: Demote `t0` back to stub and roll back `proof_ckpt`.
         arena.decls[t0_slot] = stub_t0;
-        arena.decl_meta[t0_slot] = t0_stub_meta;
         arena.rollback(proof_ckpt);
 
         // Wave 1: Intern `idP Q` — MUST reuse the EXACT SAME `ExprId` slot `e_ephem_id_p`!
@@ -1115,7 +1113,6 @@ fn two_phase_streaming_preserves_durable_session_cache_across_waves() {
         is_unsafe: false,
     };
     let t0_slot = arena.push_decl(stub_t0.clone()).0 as usize;
-    let t0_stub_meta = arena.decl_meta[t0_slot];
 
     let proof_ckpt = arena.checkpoint();
     let mut session = StreamingOleanSession::new(CheckConfig {
@@ -1150,7 +1147,6 @@ fn two_phase_streaming_preserves_durable_session_cache_across_waves() {
     ));
     // Phase D: demote `t0` and reclaim all ephemeral theorem proof expressions.
     arena.decls[t0_slot] = stub_t0;
-    arena.decl_meta[t0_slot] = t0_stub_meta;
     arena.rollback(proof_ckpt);
 
     // Wave 1: durable def `d1` and theorem `t1` reuse Wave 0's durable term `idP P` AFTER Wave 0's
@@ -1172,7 +1168,6 @@ fn two_phase_streaming_preserves_durable_session_cache_across_waves() {
         is_unsafe: false,
     };
     let t1_slot = arena.push_decl(stub_t1.clone()).0 as usize;
-    let t1_stub_meta = arena.decl_meta[t1_slot];
 
     let proof_ckpt_w1 = arena.checkpoint();
     assert!(matches!(
@@ -1196,7 +1191,6 @@ fn two_phase_streaming_preserves_durable_session_cache_across_waves() {
         KernelOutcome::Accepted
     ));
     arena.decls[t1_slot] = stub_t1;
-    arena.decl_meta[t1_slot] = t1_stub_meta;
     arena.rollback(proof_ckpt_w1);
     assert_eq!(session.waves_verified(), 2);
 }
@@ -1264,7 +1258,6 @@ fn two_phase_streaming_rollback_expr_id_reuse_isolates_session_cache() {
             is_unsafe: false,
         };
         let t0_slot = arena.push_decl(stub_t0.clone()).0 as usize;
-        let t0_stub_meta = arena.decl_meta[t0_slot];
 
         let proof_ckpt = arena.checkpoint();
         let mut session = StreamingOleanSession::new(CheckConfig {
@@ -1299,7 +1292,6 @@ fn two_phase_streaming_rollback_expr_id_reuse_isolates_session_cache() {
 
         // Phase D: demote `t0` and roll back `proof_ckpt`.
         arena.decls[t0_slot] = stub_t0;
-        arena.decl_meta[t0_slot] = t0_stub_meta;
         arena.rollback(proof_ckpt);
         assert_eq!(arena.num_exprs(), proof_ckpt.exprs_len);
 
@@ -2795,7 +2787,6 @@ fn issue267_two_phase_wave_omega_theorem_with_dependent_sibling_rejects_without_
             // Split before `slot_t2`: Wave 0 = `0..slot_t2` (includes `T1` stub and durable `D`),
             // Wave 1 = `slot_t2..` (adds `T2` stub, then materializes upgraded `T1` + `T2`).
             let t2_stub = arena.decls.pop().expect("T2 stub");
-            let t2_meta = arena.decl_meta.pop().expect("T2 meta");
             arena.decl_by_name.remove(&t2_stub.name());
             let wave1_start = arena.num_decls();
             assert_eq!(wave1_start, slot_t2);
@@ -2817,7 +2808,6 @@ fn issue267_two_phase_wave_omega_theorem_with_dependent_sibling_rejects_without_
             // Wave 1 durable: append `T2` stub.
             let t2_name = t2_stub.name();
             arena.decls.push(t2_stub);
-            arena.decl_meta.push(t2_meta);
             arena
                 .decl_by_name
                 .insert(t2_name, fast_lean_kernel::types::DeclId(slot_t2 as u32));

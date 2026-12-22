@@ -2369,7 +2369,6 @@ fn differential_kproof_loader_matches_direct_arena_construction() {
     assert_eq!(arena_wire.expr_hot, arena_direct.expr_hot);
     assert_eq!(arena_wire.cold_binders, arena_direct.cold_binders);
     assert_eq!(arena_wire.cold_levels, arena_direct.cold_levels);
-    assert_eq!(arena_wire.decl_meta, arena_direct.decl_meta);
     assert_eq!(arena_wire.decls.len(), arena_direct.decls.len());
     for (i, (w, d)) in arena_wire.decls.iter().zip(&arena_direct.decls).enumerate() {
         assert_eq!(format!("{w:?}"), format!("{d:?}"), "decl {i}");
@@ -2959,7 +2958,6 @@ fn issue269_kproof_non_empty_arena_and_overlay_rollback_atomically_on_failure() 
     let snap_levels = arena.levels.clone();
     let snap_exprs = arena.expr_hot.clone();
     let snap_decls = format!("{:?}", arena.decls);
-    let snap_meta = arena.decl_meta.clone();
     let snap_by_name = arena.decl_by_name.clone();
     let snap_blocks = arena.inductive_blocks.clone();
     let snap_extras = format!("{:?}", arena.extra_theorems);
@@ -2973,7 +2971,6 @@ fn issue269_kproof_non_empty_arena_and_overlay_rollback_atomically_on_failure() 
             snap_decls,
             "{label}: decls corrupted"
         );
-        assert_eq!(a.decl_meta, snap_meta, "{label}: decl_meta corrupted");
         assert_eq!(
             a.decl_by_name, snap_by_name,
             "{label}: decl_by_name corrupted"

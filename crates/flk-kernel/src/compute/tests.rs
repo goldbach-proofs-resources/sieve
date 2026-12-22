@@ -1,0 +1,3108 @@
+use num_bigint::BigUint;
+use num_traits::{One, ToPrimitive};
+
+use super::state::*;
+use crate::arena::intern::GlobalArena;
+use crate::nat::{NatOp, Primitives, StdlibCandidate};
+use crate::source::{DeclKind, OwnedProgram};
+use crate::types::QuotKind;
+use crate::{Check, CheckPolicy, Val};
+
+#[test]
+fn shared_naturals_retains_base_entries() {
+    let sn = SharedNaturals::default();
+    let big = BigUint::from(1u32) << 2100usize;
+    sn.save(10, &big);
+    sn.retain_names_below(15);
+    assert_eq!(sn.get(10).as_deref(), Some(&big));
+}
+
+#[test]
+fn shared_naturals_retain_names_below_evicts_ephemeral() {
+    let sn = SharedNaturals::default();
+    let big_base = BigUint::from(1u32) << 2100usize;
+    let big_ephem = BigUint::from(3u32) << 2100usize;
+    sn.save(10, &big_base);
+    sn.save(20, &big_ephem);
+    sn.retain_names_below(15);
+    assert_eq!(sn.get(10).as_deref(), Some(&big_base));
+    assert!(
+        sn.get(20).is_none(),
+        "retain_names_below must evict ephemeral NameIds >= cutoff"
+    );
+}
+
+#[test]
+fn same_endpoint_accepts_equal_small() {
+    let mut a = GlobalArena::new();
+    a.finalize_readonly();
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    let mut scratch = ComputeScratch::default();
+    let mut m = Machine::new(&view, &prim, &nats, 0, &mut scratch, false);
+    let x = m.num(42).unwrap();
+    assert!(m.same_endpoint(x, x));
+}
+
+#[test]
+fn same_endpoint_rejects_zero_sentinel() {
+    let mut a = GlobalArena::new();
+    a.finalize_readonly();
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    let mut scratch = ComputeScratch::default();
+    let m = Machine::new(&view, &prim, &nats, 0, &mut scratch, false);
+    assert!(
+        !m.same_endpoint(0, 0),
+        "erased proof / empty sentinel 0 must NEVER equate with 0"
+    );
+}
+
+#[test]
+fn eval_nat_div_nonzero() {
+    let mut a = GlobalArena::new();
+    a.finalize_readonly();
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    let mut scratch = ComputeScratch::default();
+    let mut m = Machine::new(&view, &prim, &nats, 0, &mut scratch, false);
+    let x = m.num(7).unwrap();
+    let y = m.num(2).unwrap();
+    let r = m.eval_nat_op(NatOp::Div, x, y).unwrap();
+    assert_eq!(m.as_u64(r), Some(3));
+}
+
+#[test]
+fn eval_nat_div_by_zero_is_zero() {
+    let mut a = GlobalArena::new();
+    a.finalize_readonly();
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    let mut scratch = ComputeScratch::default();
+    let mut m = Machine::new(&view, &prim, &nats, 0, &mut scratch, false);
+    let x = m.num(7).unwrap();
+    let z = m.num(0).unwrap();
+    let r = m.eval_nat_op(NatOp::Div, x, z).unwrap();
+    assert_eq!(m.as_u64(r), Some(0));
+}
+
+#[test]
+fn op_bits_power_ones_and_shr_semantics() {
+    use crate::types::{
+        ConstructorInfo, InductiveInfo, LevelId, LevelNode, NameId, RecursorInfo, RecursorRule,
+    };
+    let mut a = GlobalArena::new();
+    let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = a.intern_sort(l1);
+    let nbool = a.intern_name_str(NameId::ANONYMOUS, "Bool");
+    let ntrue = a.intern_name_str(nbool, "true");
+    let nfalse = a.intern_name_str(nbool, "false");
+    let nbrec = a.intern_name_str(nbool, "rec");
+    let bty = a.intern_const(nbool, &[]);
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: nbool,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([nbool]),
+            ctors: Box::new([nfalse, ntrue]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![
+            ConstructorInfo {
+                name: nfalse,
+                level_params: Box::new([]),
+                ty: bty,
+                indep_ind: nbool,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+            ConstructorInfo {
+                name: ntrue,
+                level_params: Box::new([]),
+                ty: bty,
+                indep_ind: nbool,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+        ],
+        vec![RecursorInfo {
+            name: nbrec,
+            level_params: Box::new([]),
+            ty: type0,
+            all: Box::new([nbool]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 0,
+            num_minors: 0,
+            rules: Box::new([
+                RecursorRule {
+                    ctor: nfalse,
+                    nfields: 0,
+                    rhs: bty,
+                },
+                RecursorRule {
+                    ctor: ntrue,
+                    nfields: 0,
+                    rhs: bty,
+                },
+            ]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+    a.finalize_readonly();
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    let mut scratch = ComputeScratch::default();
+    let mut m = Machine::new(
+        &view,
+        &prim,
+        &nats,
+        view.decls.len() as u32,
+        &mut scratch,
+        false,
+    );
+
+    let p65536 = m.alloc(Cell::Power(65_536)).unwrap();
+    let ten = m.num(10).unwrap();
+    let mask1023 = m.num(1023).unwrap();
+    let zero = m.num(0).unwrap();
+
+    let shifted = m.eval_nat_op(NatOp::Shr, p65536, ten).unwrap();
+    assert!(matches!(m.s.cells[shifted as usize], Cell::Power(65_526)));
+    let low = m.eval_nat_op(NatOp::And, shifted, mask1023).unwrap();
+    assert_eq!(m.as_u64(low), Some(0));
+    let eq0 = m.eval_nat_op(NatOp::Beq, zero, p65536).unwrap();
+    assert_eq!(eq0, DATA0_TAG | prim.no);
+    let le0 = m.eval_nat_op(NatOp::Ble, zero, p65536).unwrap();
+    assert_eq!(le0, DATA0_TAG | prim.yes);
+    let p100 = m.alloc(Cell::Power(100)).unwrap();
+    let one = m.num(1).unwrap();
+    let ones100 = m.eval_nat_op(NatOp::Sub, p100, one).unwrap();
+    assert!(matches!(m.s.cells[ones100 as usize], Cell::Ones(100)));
+}
+
+#[test]
+fn disjoint_never_separates_prop_inductive_ctors_and_separates_type_ctors() {
+    use crate::types::{
+        ConstructorInfo, InductiveInfo, LevelId, LevelNode, NameId, RecursorInfo, RecursorRule,
+    };
+    let mut a = GlobalArena::new();
+    let prop = a.intern_sort(LevelId::ZERO);
+    let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = a.intern_sort(l1);
+
+    // 1. A `Prop`-valued 2-constructor inductive (proof-irrelevant: c1 == c2 in Lean 4!).
+    let np = a.intern_name_str(NameId::ANONYMOUS, "MyPropOr");
+    let np1 = a.intern_name_str(np, "inl");
+    let np2 = a.intern_name_str(np, "inr");
+    let nprec = a.intern_name_str(np, "rec");
+    let pty = a.intern_const(np, &[]);
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: np,
+            level_params: Box::new([]),
+            ty: prop,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([np]),
+            ctors: Box::new([np1, np2]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![
+            ConstructorInfo {
+                name: np1,
+                level_params: Box::new([]),
+                ty: pty,
+                indep_ind: np,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+            ConstructorInfo {
+                name: np2,
+                level_params: Box::new([]),
+                ty: pty,
+                indep_ind: np,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+        ],
+        vec![RecursorInfo {
+            name: nprec,
+            level_params: Box::new([]),
+            ty: prop,
+            all: Box::new([np]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 0,
+            num_minors: 0,
+            rules: Box::new([
+                RecursorRule {
+                    ctor: np1,
+                    nfields: 0,
+                    rhs: pty,
+                },
+                RecursorRule {
+                    ctor: np2,
+                    nfields: 0,
+                    rhs: pty,
+                },
+            ]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // 2. A `Type`-valued 2-constructor inductive (`returns_type == true`: c1 != c2!).
+    let nt = a.intern_name_str(NameId::ANONYMOUS, "MyTypeSum");
+    let nt1 = a.intern_name_str(nt, "left");
+    let nt2 = a.intern_name_str(nt, "right");
+    let ntrec = a.intern_name_str(nt, "rec");
+    let tty = a.intern_const(nt, &[]);
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: nt,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([nt]),
+            ctors: Box::new([nt1, nt2]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![
+            ConstructorInfo {
+                name: nt1,
+                level_params: Box::new([]),
+                ty: tty,
+                indep_ind: nt,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+            ConstructorInfo {
+                name: nt2,
+                level_params: Box::new([]),
+                ty: tty,
+                indep_ind: nt,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+        ],
+        vec![RecursorInfo {
+            name: ntrec,
+            level_params: Box::new([]),
+            ty: type0,
+            all: Box::new([nt]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 0,
+            num_minors: 0,
+            rules: Box::new([
+                RecursorRule {
+                    ctor: nt1,
+                    nfields: 0,
+                    rhs: tty,
+                },
+                RecursorRule {
+                    ctor: nt2,
+                    nfields: 0,
+                    rhs: tty,
+                },
+            ]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    let mut c = Check::new(&view, prim, &nats);
+    c.limit = view.decls.len() as u32;
+
+    let p1 = c.v(Val::Const(np1.0, 0));
+    let p2 = c.v(Val::Const(np2.0, 0));
+    assert!(
+        !c.separated(p1, p2),
+        "Prop-valued inductive constructors must NEVER be declared disjoint (proof irrelevance!)"
+    );
+
+    let t1 = c.v(Val::Const(nt1.0, 0));
+    let t2 = c.v(Val::Const(nt2.0, 0));
+    assert!(
+        c.separated(t1, t2),
+        "Distinct constructors of a Type-valued inductive must be separated"
+    );
+    assert!(!c.separated(t1, t1));
+}
+
+#[test]
+fn forged_ite_follows_definition_without_shortcut() {
+    use crate::types::{
+        BinderInfo, ConstructorInfo, Decl, DefinitionSafety, InductiveInfo, LevelId, LevelNode,
+        NameId, RecursorInfo, RecursorRule, ReducibilityHints,
+    };
+    let mut a = GlobalArena::new();
+    let prop = a.intern_sort(LevelId::ZERO);
+    let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = a.intern_sort(l1);
+    let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+    let b0 = a.intern_bvar(0);
+
+    let nbool = a.intern_name_str(NameId::ANONYMOUS, "Bool");
+    let nfalse = a.intern_name_str(nbool, "false");
+    let ntrue = a.intern_name_str(nbool, "true");
+    let nbrec = a.intern_name_str(nbool, "rec");
+    let bty = a.intern_const(nbool, &[]);
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: nbool,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([nbool]),
+            ctors: Box::new([nfalse, ntrue]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![
+            ConstructorInfo {
+                name: nfalse,
+                level_params: Box::new([]),
+                ty: bty,
+                indep_ind: nbool,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+            ConstructorInfo {
+                name: ntrue,
+                level_params: Box::new([]),
+                ty: bty,
+                indep_ind: nbool,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+        ],
+        vec![RecursorInfo {
+            name: nbrec,
+            level_params: Box::new([]),
+            ty: type0,
+            all: Box::new([nbool]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 0,
+            num_minors: 0,
+            rules: Box::new([
+                RecursorRule {
+                    ctor: nfalse,
+                    nfields: 0,
+                    rhs: bty,
+                },
+                RecursorRule {
+                    ctor: ntrue,
+                    nfields: 0,
+                    rhs: bty,
+                },
+            ]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    let ndec = a.intern_name_str(NameId::ANONYMOUS, "Decidable");
+    let ndec_intro = a.intern_name_str(ndec, "intro");
+    let ndec_rec = a.intern_name_str(ndec, "rec");
+    let dec_ty = a.intern_forall(nx, prop, type0, BinderInfo::Default);
+    let dec_c = a.intern_const(ndec, &[]);
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: ndec,
+            level_params: Box::new([]),
+            ty: dec_ty,
+            num_params: 1,
+            num_indices: 0,
+            all: Box::new([ndec]),
+            ctors: Box::new([ndec_intro]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: ndec_intro,
+            level_params: Box::new([]),
+            ty: dec_ty,
+            indep_ind: ndec,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 2,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: ndec_rec,
+            level_params: Box::new([]),
+            ty: dec_ty,
+            all: Box::new([ndec]),
+            num_params: 1,
+            num_indices: 0,
+            num_motives: 0,
+            num_minors: 0,
+            rules: Box::new([RecursorRule {
+                ctor: ndec_intro,
+                nfields: 2,
+                rhs: dec_c,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // Forged `ite` that ALWAYS returns the `else` branch `#0` regardless of condition!
+    let nite = a.intern_name_str(NameId::ANONYMOUS, "ite");
+    let mut forged = b0;
+    for _ in 0..5 {
+        forged = a.intern_lam(nx, type0, forged, BinderInfo::Default);
+    }
+    a.push_decl(Decl::Definition {
+        name: nite,
+        level_params: Box::new([]),
+        ty: type0,
+        val: forged,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([nite]),
+    });
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    let mut scratch = ComputeScratch::default();
+    let mut m = Machine::new(
+        &view,
+        &prim,
+        &nats,
+        view.decls.len() as u32,
+        &mut scratch,
+        false,
+    );
+    let dec_fields = Fields::append(&mut m.s.packed, &[0, DATA0_TAG | ntrue.0]).unwrap();
+    let dec_val = m.alloc(Cell::Data(ndec_intro.0, dec_fields)).unwrap();
+    // `ite α c (Decidable.intro Bool.true _) Bool.true Bool.false` must follow the forged
+    // definition (`#0` = `Bool.false`), never shortcut to `Bool.true`.
+    let mut app = m.alloc(Cell::App(SYM_TAG | nite.0, 0)).unwrap();
+    app = m.alloc(Cell::App(app, 0)).unwrap();
+    app = m.alloc(Cell::App(app, dec_val)).unwrap();
+    app = m.alloc(Cell::App(app, DATA0_TAG | ntrue.0)).unwrap();
+    app = m.alloc(Cell::App(app, DATA0_TAG | nfalse.0)).unwrap();
+    let res = m
+        .drive::<false>(Control::Atom(app))
+        .and_then(|v| m.extract_scalar(v));
+    assert!(
+        matches!(res, Some(Scalar::Bool(false))),
+        "forged ite definition must evaluate to else branch without shortcut"
+    );
+}
+
+struct KComputeFixture {
+    arena: GlobalArena,
+    nat: crate::types::NameId,
+    bool_ty: crate::types::NameId,
+    btrue: crate::types::NameId,
+    eq_rec: crate::types::NameId,
+    intro: crate::types::NameId,
+    quot_mk: crate::types::NameId,
+    fin: crate::types::NameId,
+    fin_mk: crate::types::NameId,
+    nat_add: crate::types::NameId,
+    phantom: crate::types::NameId,
+}
+
+/// Build a minimal arena with canonical `Nat`, `Bool`, `True`, `Eq`, `Quot`, `Fin`, and `Nat.add`
+/// for direct `Check::compute` / `Machine` K-reduction and Cheney GC testing.
+fn build_k_compute_arena() -> KComputeFixture {
+    use crate::types::{
+        BinderInfo, ConstructorInfo, Decl, DefinitionSafety, InductiveInfo, LevelId, LevelNode,
+        NameId, RecursorInfo, RecursorRule, ReducibilityHints,
+    };
+    let mut a = GlobalArena::new();
+    let l0 = LevelId::ZERO;
+    let l1 = a.intern_level(LevelNode::Succ(l0));
+    let prop = a.intern_sort(l0);
+    let type0 = a.intern_sort(l1);
+    let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let nv = a.intern_name_str(NameId::ANONYMOUS, "v");
+    let lu = a.intern_level(LevelNode::Param(nu));
+    let lv = a.intern_level(LevelNode::Param(nv));
+    let sort_u = a.intern_sort(lu);
+    let sort_v = a.intern_sort(lv);
+    let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+    let b0 = a.intern_bvar(0);
+    let b1 = a.intern_bvar(1);
+    let b2 = a.intern_bvar(2);
+    let b3 = a.intern_bvar(3);
+    let b4 = a.intern_bvar(4);
+
+    // 1. Canonical Nat
+    let nat_n = a.intern_name_str(NameId::ANONYMOUS, "Nat");
+    let zero_n = a.intern_name_str(nat_n, "zero");
+    let succ_n = a.intern_name_str(nat_n, "succ");
+    let nat_rec_n = a.intern_name_str(nat_n, "rec");
+    let nat_c = a.intern_const(nat_n, &[]);
+    let zero_c = a.intern_const(zero_n, &[]);
+    let succ_c = a.intern_const(succ_n, &[]);
+    let succ_ty = a.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+    let nat_mot_ty = a.intern_forall(nx, nat_c, sort_u, BinderInfo::Default);
+    let nat_min_z = a.intern_app(b0, zero_c);
+    let nat_min_s = {
+        let sb1 = a.intern_app(succ_c, b1);
+        let m_sb1 = a.intern_app(b3, sb1);
+        let m_b0 = a.intern_app(b2, b0);
+        let arr = a.intern_forall(nx, m_b0, m_sb1, BinderInfo::Default);
+        a.intern_forall(nx, nat_c, arr, BinderInfo::Default)
+    };
+    let nat_rec_ty = {
+        let ret = a.intern_app(b3, b0);
+        let t = a.intern_forall(nx, nat_c, ret, BinderInfo::Default);
+        let t = a.intern_forall(nx, nat_min_s, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, nat_min_z, t, BinderInfo::Default);
+        a.intern_forall(nx, nat_mot_ty, t, BinderInfo::Default)
+    };
+    let nat_rhs_z = {
+        let t = a.intern_lam(nx, nat_min_s, b1, BinderInfo::Default);
+        let t = a.intern_lam(nx, nat_min_z, t, BinderInfo::Default);
+        a.intern_lam(nx, nat_mot_ty, t, BinderInfo::Default)
+    };
+    let nat_rhs_s = {
+        let rec_u = a.intern_const(nat_rec_n, &[lu]);
+        let r1 = a.intern_app(rec_u, b3);
+        let r2 = a.intern_app(r1, b2);
+        let r3 = a.intern_app(r2, b1);
+        let ih = a.intern_app(r3, b0);
+        let s1 = a.intern_app(b1, b0);
+        let body = a.intern_app(s1, ih);
+        let t = a.intern_lam(nx, nat_c, body, BinderInfo::Default);
+        let t = a.intern_lam(nx, nat_min_s, t, BinderInfo::Default);
+        let t = a.intern_lam(nx, nat_min_z, t, BinderInfo::Default);
+        a.intern_lam(nx, nat_mot_ty, t, BinderInfo::Default)
+    };
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: nat_n,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([nat_n]),
+            ctors: Box::new([zero_n, succ_n]),
+            num_nested: 0,
+            is_rec: true,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![
+            ConstructorInfo {
+                name: zero_n,
+                level_params: Box::new([]),
+                ty: nat_c,
+                indep_ind: nat_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+            ConstructorInfo {
+                name: succ_n,
+                level_params: Box::new([]),
+                ty: succ_ty,
+                indep_ind: nat_n,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            },
+        ],
+        vec![RecursorInfo {
+            name: nat_rec_n,
+            level_params: Box::new([nu]),
+            ty: nat_rec_ty,
+            all: Box::new([nat_n]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 2,
+            rules: Box::new([
+                RecursorRule {
+                    ctor: zero_n,
+                    nfields: 0,
+                    rhs: nat_rhs_z,
+                },
+                RecursorRule {
+                    ctor: succ_n,
+                    nfields: 1,
+                    rhs: nat_rhs_s,
+                },
+            ]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // Nat.add (simple Peano def so compute's native NatOp::Add triggers)
+    let add_n = a.intern_name_str(nat_n, "add");
+    let add_ty = {
+        let t = a.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+        a.intern_forall(nx, nat_c, t, BinderInfo::Default)
+    };
+    let add_val = {
+        let rec1 = a.intern_const(nat_rec_n, &[l1]);
+        let mot = a.intern_lam(nx, nat_c, nat_c, BinderInfo::Default);
+        let step = {
+            let s = a.intern_app(succ_c, b0);
+            let t = a.intern_lam(nx, nat_c, s, BinderInfo::Default);
+            a.intern_lam(nx, nat_c, t, BinderInfo::Default)
+        };
+        let r1 = a.intern_app(rec1, mot);
+        let r2 = a.intern_app(r1, b1);
+        let r3 = a.intern_app(r2, step);
+        let r4 = a.intern_app(r3, b0);
+        let t = a.intern_lam(nx, nat_c, r4, BinderInfo::Default);
+        a.intern_lam(nx, nat_c, t, BinderInfo::Default)
+    };
+    a.push_decl(Decl::Definition {
+        name: add_n,
+        level_params: Box::new([]),
+        ty: add_ty,
+        val: add_val,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([add_n]),
+    });
+
+    // 2. Bool
+    let bool_n = a.intern_name_str(NameId::ANONYMOUS, "Bool");
+    let bfalse_n = a.intern_name_str(bool_n, "false");
+    let btrue_n = a.intern_name_str(bool_n, "true");
+    let brec_n = a.intern_name_str(bool_n, "rec");
+    let bool_c = a.intern_const(bool_n, &[]);
+    let bfalse_c = a.intern_const(bfalse_n, &[]);
+    let btrue_c = a.intern_const(btrue_n, &[]);
+    let bmot = a.intern_forall(nx, bool_c, sort_u, BinderInfo::Default);
+    let bmin_f = a.intern_app(b0, bfalse_c);
+    let bmin_t = a.intern_app(b1, btrue_c);
+    let brec_ty = {
+        let ret = a.intern_app(b3, b0);
+        let t = a.intern_forall(nx, bool_c, ret, BinderInfo::Default);
+        let t = a.intern_forall(nx, bmin_t, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, bmin_f, t, BinderInfo::Default);
+        a.intern_forall(nx, bmot, t, BinderInfo::Default)
+    };
+    let brhs_f = {
+        let t = a.intern_lam(nx, bmin_t, b1, BinderInfo::Default);
+        let t = a.intern_lam(nx, bmin_f, t, BinderInfo::Default);
+        a.intern_lam(nx, bmot, t, BinderInfo::Default)
+    };
+    let brhs_t = {
+        let t = a.intern_lam(nx, bmin_t, b0, BinderInfo::Default);
+        let t = a.intern_lam(nx, bmin_f, t, BinderInfo::Default);
+        a.intern_lam(nx, bmot, t, BinderInfo::Default)
+    };
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: bool_n,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([bool_n]),
+            ctors: Box::new([bfalse_n, btrue_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![
+            ConstructorInfo {
+                name: bfalse_n,
+                level_params: Box::new([]),
+                ty: bool_c,
+                indep_ind: bool_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+            ConstructorInfo {
+                name: btrue_n,
+                level_params: Box::new([]),
+                ty: bool_c,
+                indep_ind: bool_n,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+        ],
+        vec![RecursorInfo {
+            name: brec_n,
+            level_params: Box::new([nu]),
+            ty: brec_ty,
+            all: Box::new([bool_n]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 2,
+            rules: Box::new([
+                RecursorRule {
+                    ctor: bfalse_n,
+                    nfields: 0,
+                    rhs: brhs_f,
+                },
+                RecursorRule {
+                    ctor: btrue_n,
+                    nfields: 0,
+                    rhs: brhs_t,
+                },
+            ]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // 3. True
+    let true_n = a.intern_name_str(NameId::ANONYMOUS, "True");
+    let intro_n = a.intern_name_str(true_n, "intro");
+    let trec_n = a.intern_name_str(true_n, "rec");
+    let true_c = a.intern_const(true_n, &[]);
+    let intro_c = a.intern_const(intro_n, &[]);
+    let tmot = a.intern_forall(nx, true_c, sort_u, BinderInfo::Default);
+    let tmin = a.intern_app(b0, intro_c);
+    let trec_ty = {
+        let ret = a.intern_app(b2, b0);
+        let t = a.intern_forall(nx, true_c, ret, BinderInfo::Default);
+        let t = a.intern_forall(nx, tmin, t, BinderInfo::Default);
+        a.intern_forall(nx, tmot, t, BinderInfo::Default)
+    };
+    let trhs = {
+        let t = a.intern_lam(nx, tmin, b0, BinderInfo::Default);
+        a.intern_lam(nx, tmot, t, BinderInfo::Default)
+    };
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: true_n,
+            level_params: Box::new([]),
+            ty: prop,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([true_n]),
+            ctors: Box::new([intro_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: intro_n,
+            level_params: Box::new([]),
+            ty: true_c,
+            indep_ind: true_n,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 0,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: trec_n,
+            level_params: Box::new([nu]),
+            ty: trec_ty,
+            all: Box::new([true_n]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: intro_n,
+                nfields: 0,
+                rhs: trhs,
+            }]),
+            k: true,
+            is_unsafe: false,
+        }],
+    );
+
+    // 4. Eq
+    let eq_n = a.intern_name_str(NameId::ANONYMOUS, "Eq");
+    let eq_refl_n = a.intern_name_str(eq_n, "refl");
+    let eq_rec_n = a.intern_name_str(eq_n, "rec");
+    let eq_u = a.intern_const(eq_n, &[lu]);
+    let refl_u = a.intern_const(eq_refl_n, &[lu]);
+    let eq_ty = {
+        let t = a.intern_forall(nx, b1, prop, BinderInfo::Default);
+        let t = a.intern_forall(nx, b0, t, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    let eq_refl_ty = {
+        let r1 = a.intern_app(eq_u, b1);
+        let r2 = a.intern_app(r1, b0);
+        let r3 = a.intern_app(r2, b0);
+        let t = a.intern_forall(nx, b0, r3, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    let eq_mot_ty = {
+        let e1 = a.intern_app(eq_u, b2);
+        let e2 = a.intern_app(e1, b1);
+        let e3 = a.intern_app(e2, b0);
+        let t = a.intern_forall(nx, e3, sort_v, BinderInfo::Default);
+        a.intern_forall(nx, b1, t, BinderInfo::Default)
+    };
+    let eq_minor_ty = {
+        let r1 = a.intern_app(refl_u, b2);
+        let r2 = a.intern_app(r1, b1);
+        let m1 = a.intern_app(b0, b1);
+        a.intern_app(m1, r2)
+    };
+    let eq_rec_ty = {
+        let e1 = a.intern_app(eq_u, b4);
+        let e2 = a.intern_app(e1, b3);
+        let e3 = a.intern_app(e2, b0);
+        let ret1 = a.intern_app(b3, b1);
+        let ret = a.intern_app(ret1, b0);
+        let t = a.intern_forall(nx, e3, ret, BinderInfo::Default);
+        let t = a.intern_forall(nx, b3, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, eq_minor_ty, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, eq_mot_ty, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, b0, t, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    let eq_rhs = {
+        let t = a.intern_lam(nx, eq_minor_ty, b0, BinderInfo::Default);
+        let t = a.intern_lam(nx, eq_mot_ty, t, BinderInfo::Default);
+        let t = a.intern_lam(nx, b0, t, BinderInfo::Default);
+        a.intern_lam(nx, sort_u, t, BinderInfo::Default)
+    };
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: eq_n,
+            level_params: Box::new([nu]),
+            ty: eq_ty,
+            num_params: 2,
+            num_indices: 1,
+            all: Box::new([eq_n]),
+            ctors: Box::new([eq_refl_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: eq_refl_n,
+            level_params: Box::new([nu]),
+            ty: eq_refl_ty,
+            indep_ind: eq_n,
+            cidx: 0,
+            num_params: 2,
+            num_fields: 0,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: eq_rec_n,
+            level_params: Box::new([nv, nu]),
+            ty: eq_rec_ty,
+            all: Box::new([eq_n]),
+            num_params: 2,
+            num_indices: 1,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: eq_refl_n,
+                nfields: 0,
+                rhs: eq_rhs,
+            }]),
+            k: true,
+            is_unsafe: false,
+        }],
+    );
+
+    // 5. Quot / Quot.mk
+    let quot_n = a.intern_name_str(NameId::ANONYMOUS, "Quot");
+    let quot_mk_n = a.intern_name_str(quot_n, "mk");
+    let rel_ty = {
+        let t = a.intern_forall(nx, b1, prop, BinderInfo::Default);
+        a.intern_forall(nx, b0, t, BinderInfo::Default)
+    };
+    let quot_ty = {
+        let t = a.intern_forall(nx, rel_ty, sort_u, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    let quot_u = a.intern_const(quot_n, &[lu]);
+    let quot_mk_ty = {
+        let q1 = a.intern_app(quot_u, b2);
+        let q2 = a.intern_app(q1, b1);
+        let t = a.intern_forall(nx, b1, q2, BinderInfo::Default);
+        let t = a.intern_forall(nx, rel_ty, t, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    a.push_decl(Decl::Quot {
+        name: quot_n,
+        level_params: Box::new([nu]),
+        ty: quot_ty,
+        kind: QuotKind::Type,
+    });
+    a.push_decl(Decl::Quot {
+        name: quot_mk_n,
+        level_params: Box::new([nu]),
+        ty: quot_mk_ty,
+        kind: QuotKind::Ctor,
+    });
+
+    // 6. Fin (Nat -> Type 0) with Fin.mk (n : Nat) (val : Nat) (isLt : True) : Fin n
+    let fin_n = a.intern_name_str(NameId::ANONYMOUS, "Fin");
+    let fin_mk_n = a.intern_name_str(fin_n, "mk");
+    let fin_rec_n = a.intern_name_str(fin_n, "rec");
+    let fin_c = a.intern_const(fin_n, &[]);
+    let fin_mk_c = a.intern_const(fin_mk_n, &[]);
+    let fin_ty = a.intern_forall(nx, nat_c, type0, BinderInfo::Default);
+    let fin_mk_ty = {
+        let f_b2 = a.intern_app(fin_c, b2);
+        let t = a.intern_forall(nx, true_c, f_b2, BinderInfo::Default);
+        let t = a.intern_forall(nx, nat_c, t, BinderInfo::Default);
+        a.intern_forall(nx, nat_c, t, BinderInfo::Default)
+    };
+    let fin_mot = {
+        let f_b0 = a.intern_app(fin_c, b0);
+        a.intern_forall(nx, f_b0, sort_u, BinderInfo::Default)
+    };
+    let fin_min = {
+        let m1 = a.intern_app(fin_mk_c, b3);
+        let m2 = a.intern_app(m1, b1);
+        let m3 = a.intern_app(m2, b0);
+        let ret = a.intern_app(b2, m3);
+        let t = a.intern_forall(nx, true_c, ret, BinderInfo::Default);
+        a.intern_forall(nx, nat_c, t, BinderInfo::Default)
+    };
+    let fin_rec_ty = {
+        let f_b2 = a.intern_app(fin_c, b2);
+        let ret = a.intern_app(b2, b0);
+        let t = a.intern_forall(nx, f_b2, ret, BinderInfo::Default);
+        let t = a.intern_forall(nx, fin_min, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, fin_mot, t, BinderInfo::Default);
+        a.intern_forall(nx, nat_c, t, BinderInfo::Default)
+    };
+    let fin_rhs = {
+        let c1 = a.intern_app(b2, b1);
+        let c2 = a.intern_app(c1, b0);
+        let t = a.intern_lam(nx, true_c, c2, BinderInfo::Default);
+        let t = a.intern_lam(nx, nat_c, t, BinderInfo::Default);
+        let t = a.intern_lam(nx, fin_min, t, BinderInfo::Default);
+        let t = a.intern_lam(nx, fin_mot, t, BinderInfo::Default);
+        a.intern_lam(nx, nat_c, t, BinderInfo::Default)
+    };
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: fin_n,
+            level_params: Box::new([]),
+            ty: fin_ty,
+            num_params: 1,
+            num_indices: 0,
+            all: Box::new([fin_n]),
+            ctors: Box::new([fin_mk_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: fin_mk_n,
+            level_params: Box::new([]),
+            ty: fin_mk_ty,
+            indep_ind: fin_n,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 2,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: fin_rec_n,
+            level_params: Box::new([nu]),
+            ty: fin_rec_ty,
+            all: Box::new([fin_n]),
+            num_params: 1,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: fin_mk_n,
+                nfields: 2,
+                rhs: fin_rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // 7. Universe-polymorphic 0-arg `Phantom.{u} : Type 0`
+    let ph_n = a.intern_name_str(NameId::ANONYMOUS, "Phantom");
+    let ph_mk_n = a.intern_name_str(ph_n, "mk");
+    let ph_rec_n = a.intern_name_str(ph_n, "rec");
+    let ph_u = a.intern_const(ph_n, &[lu]);
+    let ph_mk_u = a.intern_const(ph_mk_n, &[lu]);
+    let ph_mot = a.intern_forall(nx, ph_u, sort_v, BinderInfo::Default);
+    let ph_min = a.intern_app(b0, ph_mk_u);
+    let ph_rec_ty = {
+        let ret = a.intern_app(b2, b0);
+        let t = a.intern_forall(nx, ph_u, ret, BinderInfo::Default);
+        let t = a.intern_forall(nx, ph_min, t, BinderInfo::Default);
+        a.intern_forall(nx, ph_mot, t, BinderInfo::Default)
+    };
+    let ph_rhs = {
+        let t = a.intern_lam(nx, ph_min, b0, BinderInfo::Default);
+        a.intern_lam(nx, ph_mot, t, BinderInfo::Default)
+    };
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: ph_n,
+            level_params: Box::new([nu]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([ph_n]),
+            ctors: Box::new([ph_mk_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: ph_mk_n,
+            level_params: Box::new([nu]),
+            ty: ph_u,
+            indep_ind: ph_n,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 0,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: ph_rec_n,
+            level_params: Box::new([nv, nu]),
+            ty: ph_rec_ty,
+            all: Box::new([ph_n]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: ph_mk_n,
+                nfields: 0,
+                rhs: ph_rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    a.finalize_readonly();
+    let _ = (eq_n, true_n, quot_n);
+    KComputeFixture {
+        arena: a,
+        nat: nat_n,
+        bool_ty: bool_n,
+        btrue: btrue_n,
+        eq_rec: eq_rec_n,
+        intro: intro_n,
+        quot_mk: quot_mk_n,
+        fin: fin_n,
+        fin_mk: fin_mk_n,
+        nat_add: add_n,
+        phantom: ph_n,
+    }
+}
+
+#[test]
+fn compute_k_reduction_fin_wrapper_family_quot_and_typeconst() {
+    let KComputeFixture {
+        arena: a,
+        nat: nat_n,
+        bool_ty: bool_n,
+        btrue: btrue_n,
+        eq_rec: eq_rec_n,
+        intro: intro_n,
+        quot_mk: quot_mk_n,
+        fin: fin_n,
+        fin_mk: fin_mk_n,
+        nat_add: add_n,
+        phantom: ph_n,
+    } = build_k_compute_arena();
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    assert!(prim.nat_canonical, "canonical Nat must be recognized");
+    let nats = SharedNaturals::default();
+    let limit = view.decls.len() as u32;
+
+    let run_eq_rec = |build_endpoints: &dyn Fn(&mut Machine<'_>) -> (T, T), force_gc: bool| {
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+        if force_gc {
+            m.threshold = 2;
+        }
+        let (lhs, rhs) = build_endpoints(&mut m);
+        let rec = SYM_TAG | eq_rec_n.0;
+        let minor = DATA0_TAG | btrue_n.0;
+        let mut app = m.alloc(Cell::App(rec, 0)).unwrap();
+        app = m.alloc(Cell::App(app, lhs)).unwrap();
+        app = m.alloc(Cell::App(app, 0)).unwrap();
+        app = m.alloc(Cell::App(app, minor)).unwrap();
+        app = m.alloc(Cell::App(app, rhs)).unwrap();
+        app = m.alloc(Cell::App(app, 0)).unwrap();
+        m.drive::<false>(Control::Atom(app))
+            .and_then(|res| m.extract_scalar(res))
+    };
+
+    // 1. Fin.mk (Nat-wrapper with Prop field): Fin.mk 10 (2 + 3) True.intro == Fin.mk 10 5 True.intro
+    let fin_res = run_eq_rec(
+        &|m| {
+            let n10 = m.num(10).unwrap();
+            let n2 = m.num(2).unwrap();
+            let n3 = m.num(3).unwrap();
+            let n5 = m.num(5).unwrap();
+            let add_2 = m.alloc(Cell::App(SYM_TAG | add_n.0, n2)).unwrap();
+            let add_2_3 = m.alloc(Cell::App(add_2, n3)).unwrap();
+            let mk = SYM_TAG | fin_mk_n.0;
+            let intro = DATA0_TAG | intro_n.0;
+            let l1 = m.alloc(Cell::App(mk, n10)).unwrap();
+            let l2 = m.alloc(Cell::App(l1, add_2_3)).unwrap();
+            let lhs = m.alloc(Cell::App(l2, intro)).unwrap();
+            let r1 = m.alloc(Cell::App(mk, n10)).unwrap();
+            let r2 = m.alloc(Cell::App(r1, n5)).unwrap();
+            let rhs = m.alloc(Cell::App(r2, intro)).unwrap();
+            (lhs, rhs)
+        },
+        false,
+    );
+    assert!(matches!(fin_res, Some(Scalar::Bool(true))));
+
+    // 2. Fin n (Nat -> Sort _ family) WITH forced Cheney GC while Cell::Family & Need::FieldLeft are live!
+    let fam_res = run_eq_rec(
+        &|m| {
+            let n2 = m.num(2).unwrap();
+            let n3 = m.num(3).unwrap();
+            let n5 = m.num(5).unwrap();
+            let add_2 = m.alloc(Cell::App(SYM_TAG | add_n.0, n2)).unwrap();
+            let add_2_3 = m.alloc(Cell::App(add_2, n3)).unwrap();
+            let lhs = m.alloc(Cell::App(SYM_TAG | fin_n.0, add_2_3)).unwrap();
+            let rhs = m.alloc(Cell::App(SYM_TAG | fin_n.0, n5)).unwrap();
+            (lhs, rhs)
+        },
+        true,
+    );
+    assert!(matches!(fam_res, Some(Scalar::Bool(true))));
+
+    // 3. Quot.mk on equal Nat values succeeds; Quot.mk on erased Sort/Pi (0) MUST abort (None).
+    let quot_ok = run_eq_rec(
+        &|m| {
+            let n5 = m.num(5).unwrap();
+            let qmk = SYM_TAG | quot_mk_n.0;
+            let l1 = m.alloc(Cell::App(qmk, 0)).unwrap();
+            let l2 = m.alloc(Cell::App(l1, 0)).unwrap();
+            let lhs = m.alloc(Cell::App(l2, n5)).unwrap();
+            let r1 = m.alloc(Cell::App(qmk, 0)).unwrap();
+            let r2 = m.alloc(Cell::App(r1, 0)).unwrap();
+            let rhs = m.alloc(Cell::App(r2, n5)).unwrap();
+            (lhs, rhs)
+        },
+        false,
+    );
+    assert!(matches!(quot_ok, Some(Scalar::Bool(true))));
+
+    let quot_erased = run_eq_rec(
+        &|m| {
+            let qmk = SYM_TAG | quot_mk_n.0;
+            let l1 = m.alloc(Cell::App(qmk, 0)).unwrap();
+            let l2 = m.alloc(Cell::App(l1, 0)).unwrap();
+            let lhs = m.alloc(Cell::App(l2, 0)).unwrap();
+            let r1 = m.alloc(Cell::App(qmk, 0)).unwrap();
+            let r2 = m.alloc(Cell::App(r1, 0)).unwrap();
+            let rhs = m.alloc(Cell::App(r2, 0)).unwrap();
+            (lhs, rhs)
+        },
+        false,
+    );
+    assert!(
+        quot_erased.is_none(),
+        "Quot.mk with erased payload 0 must never K-reduce"
+    );
+
+    // 4. Monomorphic 0-arg Ind: Nat == Nat succeeds; Nat == Bool & polymorphic Phantom MUST abort.
+    let nat_eq_nat = run_eq_rec(&|_| (SYM_TAG | nat_n.0, SYM_TAG | nat_n.0), false);
+    assert!(matches!(nat_eq_nat, Some(Scalar::Bool(true))));
+
+    let nat_eq_bool = run_eq_rec(&|_| (SYM_TAG | nat_n.0, SYM_TAG | bool_n.0), false);
+    assert!(
+        nat_eq_bool.is_none(),
+        "Nat and Bool must never equate in compute"
+    );
+
+    let poly_quot = run_eq_rec(
+        &|m| {
+            let qmk = SYM_TAG | quot_mk_n.0;
+            let l1 = m.alloc(Cell::App(qmk, 0)).unwrap();
+            let l2 = m.alloc(Cell::App(l1, 0)).unwrap();
+            let lhs = m.alloc(Cell::App(l2, SYM_TAG | ph_n.0)).unwrap();
+            let r1 = m.alloc(Cell::App(qmk, 0)).unwrap();
+            let r2 = m.alloc(Cell::App(r1, 0)).unwrap();
+            let rhs = m.alloc(Cell::App(r2, SYM_TAG | ph_n.0)).unwrap();
+            (lhs, rhs)
+        },
+        false,
+    );
+    assert!(
+        poly_quot.is_none(),
+        "Quot.mk with universe-polymorphic SYM_TAG must never K-reduce"
+    );
+}
+
+#[test]
+fn deep_translation_preserves_app_order_sharing_and_probe_limit() {
+    let arena = GlobalArena::new();
+    let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&arena);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    let mut scratch = ComputeScratch::default();
+    let mut c = Check::new(&view, prim.clone(), &nats);
+    let f = c.v(Val::Small(17));
+    let x = c.v(Val::Small(3));
+    let mut root = x;
+    for _ in 0..4096 {
+        root = c.apps(f, &[x, root]);
+    }
+    let mut m = Machine::new(&view, &prim, &nats, 0, &mut scratch, false);
+    assert!(m.translate_val(&c, root, None).is_none());
+    assert!(!m.s.val_memo.contains_key(&root));
+    let mut t = m.translate_bounded(&c, root, None, 8192).unwrap();
+    let cells = m.s.cells.len();
+    assert_eq!(m.translate_bounded(&c, root, None, 8192), Some(t));
+    assert_eq!(cells, m.s.cells.len());
+    for _ in 0..4096 {
+        let Cell::App(left, tail) = m.s.cells[t as usize] else {
+            panic!()
+        };
+        let Cell::App(head, arg) = m.s.cells[left as usize] else {
+            panic!()
+        };
+        assert_eq!((head, arg), (NUM_TAG | 17, NUM_TAG | 3));
+        t = tail;
+    }
+    assert_eq!(t, NUM_TAG | 3);
+}
+
+#[test]
+fn translate_nested_closures_keeps_padding_and_environment_order() {
+    let arena = GlobalArena::new();
+    let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&arena);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    let mut scratch = ComputeScratch::default();
+    let mut c = Check::new(&view, prim.clone(), &nats);
+    let x = c.v(Val::Small(9));
+    let env = c.push(0, x);
+    let inner = c.v(Val::Lam(1, crate::Scope(0, env)));
+    let padded = c.push(env, 1);
+    let outer = c.push(padded, inner);
+    let root = c.v(Val::Lam(1, crate::Scope(0, outer)));
+    let mut m = Machine::new(&view, &prim, &nats, 0, &mut scratch, false);
+    let t = m.translate_val(&c, root, None).unwrap();
+    let Cell::Lam(_, a) = m.s.cells[t as usize] else {
+        panic!()
+    };
+    let Cell::Slot(child, b) = m.s.cells[a as usize] else {
+        panic!()
+    };
+    let Cell::Slot(0, d) = m.s.cells[b as usize] else {
+        panic!()
+    };
+    let Cell::Lam(_, e) = m.s.cells[child as usize] else {
+        panic!()
+    };
+    for i in [d, e] {
+        assert!(matches!(m.s.cells[i as usize], Cell::Slot(v, 0) if v == NUM_TAG | 9));
+    }
+}
+
+#[test]
+fn same_endpoint_handles_deep_nested_quot_without_stack_overflow() {
+    let fx = build_k_compute_arena();
+    let a = fx.arena;
+    let quot_mk_n = fx.quot_mk;
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    let mut scratch = ComputeScratch::default();
+    let mut m = Machine::new(
+        &view,
+        &prim,
+        &nats,
+        view.decls.len() as u32,
+        &mut scratch,
+        false,
+    );
+    let mut lhs = m.num(1).unwrap();
+    let mut rhs = m.num(1).unwrap();
+    for _ in 0..6000 {
+        lhs = m.alloc(Cell::Quot(quot_mk_n.0, lhs)).unwrap();
+        rhs = m.alloc(Cell::Quot(quot_mk_n.0, rhs)).unwrap();
+    }
+    assert!(
+        !m.same_endpoint(lhs, rhs),
+        "exceeding MAX_PAIRS must cleanly return false without overflowing OS stack"
+    );
+}
+
+#[test]
+fn captured_cache_num_and_data0_probes_trigger_cooldown() {
+    let mut a = GlobalArena::new();
+    let b0 = a.intern_bvar(0);
+    let e = a.intern_app(b0, b0);
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    let mut scratch = ComputeScratch::default();
+    let mut m = Machine::new(&view, &prim, &nats, 0, &mut scratch, false);
+
+    for i in 0..CAP_PROBE_WINDOW {
+        let num_t = m.num(u64::from(i)).unwrap();
+        let env = m.alloc(Cell::Slot(num_t, 0)).unwrap();
+        let _ = m.make_thunk::<false>(e.0, env).unwrap();
+    }
+    assert_eq!(
+        m.cap_cooldown, CAP_INITIAL_BACKOFF,
+        "non-cacheable NUM_TAG single-var thunks must count toward probe window and enter cooldown"
+    );
+}
+
+#[test]
+fn inline_data1_data2_quot_survive_gc_project_rec_and_disjoint() {
+    let fx = build_k_compute_arena();
+    let a = fx.arena;
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    let mut scratch = ComputeScratch::default();
+    let mut m = Machine::new(
+        &view,
+        &prim,
+        &nats,
+        view.decls.len() as u32,
+        &mut scratch,
+        false,
+    );
+
+    let n1 = m.num(11).unwrap();
+    let n2 = m.num(22).unwrap();
+    let d2 = m.alloc(Cell::Data2(fx.fin_mk.0, n1, n2)).unwrap();
+    let q = m.alloc(Cell::Quot(fx.quot_mk.0, d2)).unwrap();
+    assert_eq!(m.project_data_field(d2, 0), Some(n1));
+    assert_eq!(m.project_data_field(d2, 1), Some(n2));
+    assert_eq!(m.project_data_field(d2, 2), None);
+    assert!(
+        m.s.packed.is_empty(),
+        "Data2 and Quot must not allocate in packed"
+    );
+
+    // Run GC with `q` as sole root and verify fields are evacuated accurately.
+    let Control::Atom(q_gc) = m.gc(Control::Atom(q)).unwrap() else {
+        panic!("expected Atom after GC");
+    };
+    let Cell::Quot(qn, d2_gc) = m.s.cells[q_gc as usize] else {
+        panic!("expected Cell::Quot after GC");
+    };
+    assert_eq!(qn, fx.quot_mk.0);
+    assert_eq!(m.project_data_field(d2_gc, 0), Some(n1));
+    assert_eq!(m.project_data_field(d2_gc, 1), Some(n2));
+
+    // Quot.mk must NEVER be treated as disjoint by `disjoint()` (quotient soundness).
+    let q_a = m.alloc(Cell::Quot(fx.quot_mk.0, n1)).unwrap();
+    let q_b = m.alloc(Cell::Quot(fx.quot_mk.0, n2)).unwrap();
+    assert_eq!(
+        m.disjoint(q_a, q_b, 64),
+        DisjointStatus::Unknown,
+        "Cell::Quot must never claim disjointness"
+    );
+}
+
+#[test]
+fn resolve_binary_does_not_poison_after_many_non_def_heads() {
+    let fx = build_k_compute_arena();
+    let mut a = fx.arena;
+    let nat_e = a.intern_const(fx.nat, &[]);
+    let add_e = a.intern_const(fx.nat_add, &[]);
+    // Build a simple `Def` wrapper `myAdd := fun x y => Nat.add x y` and 600 non-Def
+    // `App(Fin.mk, k)` heads that would previously poison the 512-entry HashMap.
+    let my_add_n = a.intern_name_str(crate::types::NameId::ANONYMOUS, "myAdd");
+    let b1 = a.intern_bvar(1);
+    let b0 = a.intern_bvar(0);
+    let body_app1 = a.intern_app(add_e, b1);
+    let body_app2 = a.intern_app(body_app1, b0);
+    let lam_y = a.intern_lam(
+        crate::types::NameId::ANONYMOUS,
+        nat_e,
+        body_app2,
+        crate::types::BinderInfo::Default,
+    );
+    let lam_x = a.intern_lam(
+        crate::types::NameId::ANONYMOUS,
+        nat_e,
+        lam_y,
+        crate::types::BinderInfo::Default,
+    );
+    let ty1 = a.intern_forall(
+        crate::types::NameId::ANONYMOUS,
+        nat_e,
+        nat_e,
+        crate::types::BinderInfo::Default,
+    );
+    let ty2 = a.intern_forall(
+        crate::types::NameId::ANONYMOUS,
+        nat_e,
+        ty1,
+        crate::types::BinderInfo::Default,
+    );
+    a.push_decl(crate::types::Decl::Definition {
+        name: my_add_n,
+        level_params: Box::new([]),
+        ty: ty2,
+        val: lam_x,
+        hints: crate::types::ReducibilityHints::Regular(1),
+        safety: crate::types::DefinitionSafety::Safe,
+        all: Box::new([my_add_n]),
+    });
+    let fin_mk_e = a.intern_const(fx.fin_mk, &[]);
+    let mut dummy_heads = Vec::new();
+    for k in 0..600u64 {
+        let lit = a.intern_nat_u64(k);
+        dummy_heads.push(a.intern_app(fin_mk_e, lit));
+    }
+    let my_add_e = a.intern_const(my_add_n, &[]);
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    let mut scratch = ComputeScratch::default();
+    let mut m = Machine::new(
+        &view,
+        &prim,
+        &nats,
+        view.decls.len() as u32,
+        &mut scratch,
+        false,
+    );
+
+    for &h in &dummy_heads {
+        assert_eq!(m.lookup_binary(h.0), None);
+    }
+    assert_eq!(
+        m.lookup_binary(my_add_e.0),
+        Some(NatOp::Add),
+        "600+ non-Def heads must not poison resolve_binary for subsequent Def wrappers"
+    );
+    // Re-probing all 600 non-Def heads must also not evict the positive `myAdd` entry.
+    for &h in &dummy_heads {
+        assert_eq!(m.lookup_binary(h.0), None);
+    }
+    let slot = (my_add_e.0.wrapping_mul(0x9e37_79b1) >> 22) as usize;
+    assert_eq!(
+        decode_binop_tag(m.s.prims.binary_ops[slot].2),
+        Some(Some(NatOp::Add)),
+        "negative entries must never evict a positive NatOp slot"
+    );
+}
+
+#[test]
+fn primitives_nat_op_bloom_inline_and_overflow() {
+    let fx = build_k_compute_arena();
+    let a = fx.arena;
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let mut prim = Primitives::new(&view);
+    assert_eq!(prim.nat_op(fx.nat_add.0), Some(NatOp::Add));
+    assert_eq!(prim.nat_op(fx.fin_mk.0), None);
+
+    prim.clear_ops();
+    assert_eq!(prim.nat_op(fx.nat_add.0), None);
+    for i in 1..=20u32 {
+        prim.insert_op(100 + i, if i % 2 == 0 { NatOp::Mul } else { NatOp::Add });
+    }
+    for i in 1..=20u32 {
+        assert_eq!(
+            prim.nat_op(100 + i),
+            Some(if i % 2 == 0 { NatOp::Mul } else { NatOp::Add })
+        );
+    }
+    assert_eq!(prim.nat_op(99), None);
+    assert_eq!(prim.nat_op(121), None);
+}
+
+#[test]
+fn reduce_rec_simple_minor_fast_path_handles_data2_and_over_application() {
+    let fx = build_k_compute_arena();
+    let mut a = fx.arena;
+    // Build `Pair : Type -> Type -> Type` with 2-field ctor `Pair.mk` and recursor `Pair.rec`
+    // whose single rule is `simple_minor`: `λ α β motive minor f0 f1 => minor f0 f1`.
+    let l1 = a.intern_level(crate::types::LevelNode::Succ(crate::types::LevelId::ZERO));
+    let type0 = a.intern_sort(l1);
+    let b0 = a.intern_bvar(0);
+    let b1 = a.intern_bvar(1);
+    let b2 = a.intern_bvar(2);
+    let b3 = a.intern_bvar(3);
+    let b4 = a.intern_bvar(4);
+    let pair_n = a.intern_name_str(crate::types::NameId::ANONYMOUS, "Pair");
+    let pair_mk_n = a.intern_name_str(pair_n, "mk");
+    let pair_rec_n = a.intern_name_str(pair_n, "rec");
+    let pair_ty_inner = a.intern_forall(
+        crate::types::NameId::ANONYMOUS,
+        type0,
+        type0,
+        crate::types::BinderInfo::Default,
+    );
+    let pair_ty = a.intern_forall(
+        crate::types::NameId::ANONYMOUS,
+        type0,
+        pair_ty_inner,
+        crate::types::BinderInfo::Default,
+    );
+    let pair_e = a.intern_const(pair_n, &[]);
+    let pair_a = a.intern_app(pair_e, b3);
+    let pair_ab = a.intern_app(pair_a, b2);
+    let mk_ty_3 = a.intern_forall(
+        crate::types::NameId::ANONYMOUS,
+        b1,
+        pair_ab,
+        crate::types::BinderInfo::Default,
+    );
+    let mk_ty_2 = a.intern_forall(
+        crate::types::NameId::ANONYMOUS,
+        b1,
+        mk_ty_3,
+        crate::types::BinderInfo::Default,
+    );
+    let mk_ty_1 = a.intern_forall(
+        crate::types::NameId::ANONYMOUS,
+        type0,
+        mk_ty_2,
+        crate::types::BinderInfo::Default,
+    );
+    let mk_ty = a.intern_forall(
+        crate::types::NameId::ANONYMOUS,
+        type0,
+        mk_ty_1,
+        crate::types::BinderInfo::Default,
+    );
+    // `rhs = λ α β motive minor f0 f1 => minor f0 f1` (4 prefix lams + 2 field lams -> bvar(2) bvar(1) bvar(0))
+    let rhs_app1 = a.intern_app(b2, b1);
+    let mut rhs = a.intern_app(rhs_app1, b0);
+    for _ in 0..6 {
+        rhs = a.intern_lam(
+            crate::types::NameId::ANONYMOUS,
+            type0,
+            rhs,
+            crate::types::BinderInfo::Default,
+        );
+    }
+    let _ = b4;
+    a.push_inductive_block(
+        vec![crate::types::InductiveInfo {
+            name: pair_n,
+            level_params: Box::new([]),
+            ty: pair_ty,
+            num_params: 2,
+            num_indices: 0,
+            all: Box::new([pair_n]),
+            ctors: Box::new([pair_mk_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![crate::types::ConstructorInfo {
+            name: pair_mk_n,
+            level_params: Box::new([]),
+            ty: mk_ty,
+            indep_ind: pair_n,
+            cidx: 0,
+            num_params: 2,
+            num_fields: 2,
+            is_unsafe: false,
+        }],
+        vec![crate::types::RecursorInfo {
+            name: pair_rec_n,
+            level_params: Box::new([]),
+            ty: type0,
+            all: Box::new([pair_n]),
+            num_params: 2,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([crate::types::RecursorRule {
+                ctor: pair_mk_n,
+                nfields: 2,
+                rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    let mut scratch = ComputeScratch::default();
+    let mut m = Machine::new(
+        &view,
+        &prim,
+        &nats,
+        view.decls.len() as u32,
+        &mut scratch,
+        false,
+    );
+
+    // Verify `simple_minor` was detected (`m = 3` for `minor` after α, β, motive).
+    let rec_ix = view.by_name[pair_rec_n.0 as usize];
+    let DeclKind::Rec(ri) = view.decls[rec_ix as usize].kind else {
+        panic!("expected Rec");
+    };
+    assert_eq!(view.recs[ri as usize].rules[0].simple_minor, 3);
+
+    // Evaluate `Pair.rec Nat Nat _ Nat.add (Pair.mk Nat Nat 17 25)` -> `42` without touching `packed`.
+    let nat_sym = SYM_TAG | fx.nat.0;
+    let n17 = m.num(17).unwrap();
+    let n25 = m.num(25).unwrap();
+    let mut major = m.alloc(Cell::App(SYM_TAG | pair_mk_n.0, nat_sym)).unwrap();
+    major = m.alloc(Cell::App(major, nat_sym)).unwrap();
+    major = m.alloc(Cell::App(major, n17)).unwrap();
+    major = m.alloc(Cell::App(major, n25)).unwrap();
+
+    let mut app = m.alloc(Cell::App(SYM_TAG | pair_rec_n.0, nat_sym)).unwrap();
+    app = m.alloc(Cell::App(app, nat_sym)).unwrap();
+    app = m.alloc(Cell::App(app, 0)).unwrap();
+    app = m.alloc(Cell::App(app, SYM_TAG | fx.nat_add.0)).unwrap();
+    app = m.alloc(Cell::App(app, major)).unwrap();
+
+    let res = m
+        .drive::<false>(Control::Atom(app))
+        .and_then(|v| m.extract_scalar(v));
+    assert!(matches!(res, Some(Scalar::Small(42))));
+    assert!(
+        m.s.packed.is_empty(),
+        "Pair.mk (2 fields) + Pair.rec simple_minor must allocate zero packed slots"
+    );
+}
+
+#[test]
+fn captured_single_var_cache_shares_thunk_and_weakly_retains_across_gc() {
+    let mut a = GlobalArena::new();
+    let l1 = a.intern_level(crate::types::LevelNode::Succ(crate::types::LevelId::ZERO));
+    let type0 = a.intern_sort(l1);
+    let b0 = a.intern_bvar(0);
+    // Single-free-var expression `e = App(b0, b0)` (`uses == 1`, no `OPEN_LEVELS`).
+    let e = a.intern_app(b0, b0);
+    let lam_id = a.intern_lam(
+        crate::types::NameId::ANONYMOUS,
+        type0,
+        b0,
+        crate::types::BinderInfo::Default,
+    );
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    let mut scratch = ComputeScratch::default();
+    let mut m = Machine::new(&view, &prim, &nats, 0, &mut scratch, false);
+
+    let live_key = m.alloc(Cell::Lam(lam_id.0, 0)).unwrap();
+    let dead_key = m.alloc(Cell::Lam(lam_id.0, 0)).unwrap();
+    let env_live_1 = m.alloc(Cell::Slot(live_key, 0)).unwrap();
+    let env_live_2 = m.alloc(Cell::Slot(live_key, 0)).unwrap();
+    let env_dead = m.alloc(Cell::Slot(dead_key, 0)).unwrap();
+
+    let t1 = m.make_thunk::<false>(e.0, env_live_1).unwrap();
+    let t2 = m.make_thunk::<false>(e.0, env_live_2).unwrap();
+    assert_eq!(
+        t1, t2,
+        "single-free-var make_thunk must reuse cached thunk for identical WHNF heap key"
+    );
+    let t_dead = m.make_thunk::<false>(e.0, env_dead).unwrap();
+    assert_ne!(t_dead, t1);
+    assert_eq!(m.s.captured.len(), 2);
+
+    // Run copying GC keeping only `live_key` rooted: `live_key` entry survives and is
+    // relocated, while `dead_key` entry is weakly evicted.
+    let Control::Atom(new_live_key) = m.gc(Control::Atom(live_key)).unwrap() else {
+        panic!("expected Atom after GC");
+    };
+    assert_eq!(
+        m.s.captured.len(),
+        1,
+        "dead captured key must be weakly evicted on GC"
+    );
+    let env_after_gc = m.alloc(Cell::Slot(new_live_key, 0)).unwrap();
+    let t3 = m.make_thunk::<false>(e.0, env_after_gc).unwrap();
+    assert_eq!(
+        m.s.captured.get(&(e.0, new_live_key)).copied(),
+        Some(t3),
+        "live captured key must remain cached and relocated after GC"
+    );
+}
+
+#[test]
+fn captured_cache_adaptive_gate_disables_on_low_hit_and_reprobes() {
+    let mut a = GlobalArena::new();
+    let l1 = a.intern_level(crate::types::LevelNode::Succ(crate::types::LevelId::ZERO));
+    let type0 = a.intern_sort(l1);
+    let b0 = a.intern_bvar(0);
+    let e = a.intern_app(b0, b0);
+    let lam_id = a.intern_lam(
+        crate::types::NameId::ANONYMOUS,
+        type0,
+        b0,
+        crate::types::BinderInfo::Default,
+    );
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    let mut scratch = ComputeScratch::default();
+    let mut m = Machine::new(&view, &prim, &nats, 0, &mut scratch, false);
+
+    // Feed `CAP_PROBE_WINDOW` distinct keys (0% hit rate) -> cache must auto-clear and enter cooldown.
+    for _ in 0..CAP_PROBE_WINDOW {
+        let k = m.alloc(Cell::Lam(lam_id.0, 0)).unwrap();
+        let env = m.alloc(Cell::Slot(k, 0)).unwrap();
+        let _ = m.make_thunk::<false>(e.0, env).unwrap();
+    }
+    assert!(
+        m.s.captured.is_empty(),
+        "adaptive gate must clear captured table after 0%-hit window"
+    );
+    assert_eq!(m.cap_cooldown, CAP_INITIAL_BACKOFF);
+
+    // While in cooldown, repeated keys must bypass captured table completely.
+    let hot_key = m.alloc(Cell::Lam(lam_id.0, 0)).unwrap();
+    let hot_env = m.alloc(Cell::Slot(hot_key, 0)).unwrap();
+    let _ = m.make_thunk::<false>(e.0, hot_env).unwrap();
+    assert!(m.s.captured.is_empty());
+    assert_eq!(m.cap_cooldown, CAP_INITIAL_BACKOFF - 1);
+
+    // Expire cooldown and verify re-probing resumes caching and resets backoff on high hits.
+    m.cap_cooldown = 0;
+    let t1 = m.make_thunk::<false>(e.0, hot_env).unwrap();
+    let t2 = m.make_thunk::<false>(e.0, hot_env).unwrap();
+    assert_eq!(t1, t2, "re-probe after cooldown must resume thunk sharing");
+    for _ in 2..CAP_REPROBE_WINDOW {
+        let t = m.make_thunk::<false>(e.0, hot_env).unwrap();
+        assert_eq!(t, t1);
+    }
+    assert_eq!(m.cap_cooldown, 0);
+    assert_eq!(m.cap_backoff, CAP_INITIAL_BACKOFF);
+}
+
+#[test]
+fn wave2_compiled_template_tco_switch_rec_gc_and_limit_isolation() {
+    use crate::types::{
+        BinderInfo, Decl, DefinitionSafety, LevelId, LevelNode, NameId, ReducibilityHints,
+    };
+
+    assert!(std::mem::size_of::<TemplateOp>() <= 16);
+
+    let fx = build_k_compute_arena();
+    let mut a = fx.arena;
+    let nat_rec_n = a.intern_name_str(fx.nat, "rec");
+    let nat_succ_n = a.intern_name_str(fx.nat, "succ");
+    let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = a.intern_sort(l1);
+    let nat_c = a.intern_const(fx.nat, &[]);
+    let nat_add = a.intern_const(fx.nat_add, &[]);
+    let nat_rec = a.intern_const(nat_rec_n, &[l1]);
+    let b0 = a.intern_bvar(0);
+    let b1 = a.intern_bvar(1);
+    let b2 = a.intern_bvar(2);
+    let b3 = a.intern_bvar(3);
+    let anon = NameId::ANONYMOUS;
+    let bi = BinderInfo::Default;
+
+    // Nat.casesOn := λ motive t z s => Nat.rec motive z (λ n _ih => s n) t
+    let cases_n = a.intern_name_str(fx.nat, "casesOn");
+    let s_app_n = a.intern_app(b2, b1);
+    let ih_lam = a.intern_lam(anon, nat_c, s_app_n, bi);
+    let succ_lam = a.intern_lam(anon, nat_c, ih_lam, bi);
+    let rec1 = a.intern_app(nat_rec, b3);
+    let rec2 = a.intern_app(rec1, b1);
+    let rec3 = a.intern_app(rec2, succ_lam);
+    let rec4 = a.intern_app(rec3, b2);
+    let c3 = a.intern_lam(anon, type0, rec4, bi);
+    let c2 = a.intern_lam(anon, nat_c, c3, bi);
+    let c1 = a.intern_lam(anon, nat_c, c2, bi);
+    let cases_rhs = a.intern_lam(anon, type0, c1, bi);
+    a.push_decl(Decl::Definition {
+        name: cases_n,
+        level_params: Box::new([]),
+        ty: type0,
+        val: cases_rhs,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([cases_n]),
+    });
+
+    // sum_tco := λ n acc => Nat.casesOn (λ _ => Nat) n acc (λ k => sum_tco k (Nat.add acc k))
+    let sum_n = a.intern_name_str(anon, "sum_tco");
+    let sum_c = a.intern_const(sum_n, &[]);
+    let cases_c = a.intern_const(cases_n, &[]);
+    let motive = a.intern_lam(anon, nat_c, nat_c, bi);
+    // Inside `λ k => sum_tco k (Nat.add acc k)`: b0 = k, b1 = acc, b2 = n
+    let add_acc = a.intern_app(nat_add, b1);
+    let add_acc_k = a.intern_app(add_acc, b0);
+    let sum_k = a.intern_app(sum_c, b0);
+    let rec_call = a.intern_app(sum_k, add_acc_k);
+    let succ_arm = a.intern_lam(anon, nat_c, rec_call, bi);
+    let body1 = a.intern_app(cases_c, motive);
+    let body2 = a.intern_app(body1, b1);
+    let body3 = a.intern_app(body2, b0);
+    let body = a.intern_app(body3, succ_arm);
+    let sum_inner = a.intern_lam(anon, nat_c, body, bi);
+    let sum_rhs = a.intern_lam(anon, nat_c, sum_inner, bi);
+    a.push_decl(Decl::Definition {
+        name: sum_n,
+        level_params: Box::new([]),
+        ty: type0,
+        val: sum_rhs,
+        hints: ReducibilityHints::Regular(2),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([sum_n]),
+    });
+
+    // thunk_100 := Nat.add 50 50 (non-WHNF major to exercise `Need::TemplateSwitch` slow path!)
+    let thunk_n = a.intern_name_str(anon, "thunk_100");
+    let lit50 = a.intern_nat_u64(50);
+    let add50 = a.intern_app(nat_add, lit50);
+    let thunk_rhs = a.intern_app(add50, lit50);
+    a.push_decl(Decl::Definition {
+        name: thunk_n,
+        level_params: Box::new([]),
+        ty: nat_c,
+        val: thunk_rhs,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([thunk_n]),
+    });
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    let mut scratch = ComputeScratch::default();
+    let full_limit = view.decls.len() as u32;
+
+    // Verify `Nat.rec` 1-rec-field detection (`rec_field == 0` on `Nat.succ`).
+    let rec_ix = view.by_name[nat_rec_n.0 as usize];
+    let DeclKind::Rec(ri) = view.decls[rec_ix as usize].kind else {
+        panic!("expected Nat.rec");
+    };
+    let succ_rule = view.recs[ri as usize]
+        .rules
+        .iter()
+        .find(|r| r.ctor == nat_succ_n.0)
+        .unwrap();
+    assert_eq!(succ_rule.simple_minor, 2);
+    assert_eq!(succ_rule.rec_field, 0);
+
+    // 1. Run `sum_tco 2000 0` -> `2000 * 1999 / 2 = 1_999_000` with forced tiny GC threshold
+    //    so `'tco` exercises GC yield + resume AND inline `Nat.casesOn` -> `SwitchRec`!
+    {
+        let mut m = Machine::new(&view, &prim, &nats, full_limit, &mut scratch, false);
+        m.threshold = 512;
+        let n2000 = m.num(2000).unwrap();
+        let zero = m.num(0).unwrap();
+        let app1 = m.alloc(Cell::App(SYM_TAG | sum_n.0, n2000)).unwrap();
+        let app2 = m.alloc(Cell::App(app1, zero)).unwrap();
+        let res = m
+            .drive::<false>(Control::Atom(app2))
+            .and_then(|v| m.extract_scalar(v));
+        assert!(
+            matches!(res, Some(Scalar::Small(1_999_000))),
+            "sum_tco 2000 0 must equal 1_999_000"
+        );
+        assert!(
+            m.s.templates
+                .as_ref()
+                .is_some_and(|t| matches!(t.lookup(sum_n.0), TemplateLookup::Compiled(_))),
+            "sum_tco must compile into TemplateStore"
+        );
+        assert!(
+            m.s.templates
+                .as_ref()
+                .is_some_and(|t| !t.switches.is_empty()),
+            "Nat.casesOn wrapper inside sum_tco must inline into SwitchRec"
+        );
+    }
+
+    // 2. Non-WHNF major (`thunk_100` = `Nat.add 50 50` = `100`): exercises `Need::TemplateSwitch`.
+    {
+        let mut m = Machine::new(&view, &prim, &nats, full_limit, &mut scratch, false);
+        let zero = m.num(0).unwrap();
+        let app1 = m
+            .alloc(Cell::App(SYM_TAG | sum_n.0, SYM_TAG | thunk_n.0))
+            .unwrap();
+        let app2 = m.alloc(Cell::App(app1, zero)).unwrap();
+        let res = m
+            .drive::<false>(Control::Atom(app2))
+            .and_then(|v| m.extract_scalar(v));
+        assert!(
+            matches!(res, Some(Scalar::Small(4_950))),
+            "sum_tco thunk_100 0 must equal 4950 via Need::TemplateSwitch resume"
+        );
+    }
+
+    // 3. Visibility isolation: running at `limit == sum_ix` MUST refuse to run `sum_tco`.
+    {
+        let sum_ix = view.by_name[sum_n.0 as usize];
+        let mut m = Machine::new(&view, &prim, &nats, sum_ix, &mut scratch, false);
+        let n5 = m.num(5).unwrap();
+        let zero = m.num(0).unwrap();
+        let app1 = m.alloc(Cell::App(SYM_TAG | sum_n.0, n5)).unwrap();
+        let app2 = m.alloc(Cell::App(app1, zero)).unwrap();
+        assert!(
+            m.drive::<false>(Control::Atom(app2)).is_none(),
+            "compiled template must respect self.limit visibility"
+        );
+    }
+
+    // 4. `clear_for_new_program()` must wipe all compiled templates cleanly.
+    scratch.clear_for_new_program();
+    assert!(
+        scratch
+            .templates
+            .as_ref()
+            .is_some_and(|t| t.defs.is_empty() && t.by_name.is_empty()),
+        "clear_for_new_program must clear compiled templates"
+    );
+}
+
+#[test]
+fn body_sharing_two_gen_promotion_retain_flat_gc_and_open_levels_exclusion() {
+    use crate::types::{BinderInfo, LevelId, LevelNode, NameId};
+    let mut a = GlobalArena::new();
+    let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = a.intern_sort(l1);
+    let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let lu = a.intern_level(LevelNode::Param(nu));
+    let sort_u = a.intern_sort(lu);
+    let b0 = a.intern_bvar(0);
+    let b1 = a.intern_bvar(1);
+    // 2-free-var closed-level expression `e = App(b1, b0)`.
+    let e_closed = a.intern_app(b1, b0);
+    // 1-free-var open-level expression `e_open = App(b0, Sort u)`.
+    let e_open = a.intern_app(b0, sort_u);
+    let lam_id = a.intern_lam(NameId::ANONYMOUS, type0, b0, BinderInfo::Default);
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    let mut scratch = ComputeScratch::default();
+    let mut m = Machine::new(&view, &prim, &nats, 0, &mut scratch, false);
+
+    // Even while `cap_cooldown > 0`, `make_let_thunk` still shares via `BodySharing`.
+    m.cap_cooldown = 10_000;
+    let live_obj = m.alloc(Cell::Lam(lam_id.0, 0)).unwrap();
+    let dead_obj = m.alloc(Cell::Lam(lam_id.0, 0)).unwrap();
+    let num_idx = NUM_TAG | 7;
+
+    let e1_tail = m.alloc(Cell::Slot(live_obj, 0)).unwrap();
+    let env1 = m.alloc(Cell::Slot(num_idx, e1_tail)).unwrap();
+    let e2_tail = m.alloc(Cell::Slot(live_obj, 0)).unwrap();
+    let env2 = m.alloc(Cell::Slot(num_idx, e2_tail)).unwrap();
+    let e_dead_tail = m.alloc(Cell::Slot(dead_obj, 0)).unwrap();
+    let env_dead = m.alloc(Cell::Slot(num_idx, e_dead_tail)).unwrap();
+
+    // First call inserts into `share_young`; second hits and promotes to `share_aged`.
+    let t1 = m.make_let_thunk(e_closed.0, env1).unwrap();
+    assert_eq!(m.s.share_young.len(), 1);
+    assert_eq!(m.s.share_aged.len(), 0);
+    let t2 = m.make_let_thunk(e_closed.0, env2).unwrap();
+    assert_eq!(t1, t2);
+    assert_eq!(m.s.share_aged.len(), 1);
+
+    // Simulate forcing `t1` to a flat WHNF (`NUM_TAG | 42`) so GC `retain_flat` keeps it.
+    m.s.cells[t1 as usize] = Cell::Alias(NUM_TAG | 42);
+    // Dead-key entry must be weakly evicted across GC.
+    let t_dead = m.make_let_thunk(e_closed.0, env_dead).unwrap();
+    m.s.cells[t_dead as usize] = Cell::Alias(NUM_TAG | 99);
+    assert_eq!(m.s.share_young.len(), 2);
+
+    // Open-level expressions must NEVER enter `BodySharing`.
+    let env_open = m.alloc(Cell::Slot(live_obj, 0)).unwrap();
+    let o1 = m.make_let_thunk(e_open.0, env_open).unwrap();
+    let o2 = m.make_let_thunk(e_open.0, env_open).unwrap();
+    assert_ne!(o1, o2, "BodySharing must exclude OPEN_LEVELS expressions");
+
+    let Control::Atom(new_live) = m.gc(Control::Atom(live_obj)).unwrap() else {
+        panic!("expected Atom after GC");
+    };
+    assert_eq!(m.s.share_aged.len(), 1, "live aged entry must survive GC");
+    assert_eq!(
+        m.s.share_young.len(),
+        1,
+        "dead young entry must be evicted while live flat entry survives"
+    );
+    let e3_tail = m.alloc(Cell::Slot(new_live, 0)).unwrap();
+    let env3 = m.alloc(Cell::Slot(num_idx, e3_tail)).unwrap();
+    let t3 = m.make_let_thunk(e_closed.0, env3).unwrap();
+    assert_eq!(
+        t3,
+        NUM_TAG | 42,
+        "promoted aged entry must return relocated flat value after GC"
+    );
+}
+
+#[test]
+fn answers_memo_monomorphic_ready_index_fin_and_gc_relocation() {
+    use crate::types::{BinderInfo, Decl, DefinitionSafety, NameId, ReducibilityHints};
+    let mut fx = build_k_compute_arena();
+    let a = &mut fx.arena;
+    let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+    let nat_c = a.intern_const(fx.nat, &[]);
+    let b0 = a.intern_bvar(0);
+    let b1 = a.intern_bvar(1);
+    let fin_n = a.intern_const(fx.fin, &[]);
+    let n10 = a.intern_nat_u64(10);
+    let fin_10 = a.intern_app(fin_n, n10);
+    // `def addFin (x : Fin 10) (y : Nat) : Nat := Nat.add x.0 y`
+    let f_name = a.intern_name_str(NameId::ANONYMOUS, "addFin");
+    let nat_to_nat = a.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+    let f_ty = a.intern_forall(nx, fin_10, nat_to_nat, BinderInfo::Default);
+    let x_val = a.intern_proj(fx.fin, 0, b1);
+    let add_c = a.intern_const(fx.nat_add, &[]);
+    let add_x = a.intern_app(add_c, x_val);
+    let add_xy = a.intern_app(add_x, b0);
+    let lam_y = a.intern_lam(nx, nat_c, add_xy, BinderInfo::Default);
+    let f_val = a.intern_lam(nx, fin_10, lam_y, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: f_name,
+        level_params: Box::new([]),
+        ty: f_ty,
+        val: f_val,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: Box::new([f_name]),
+    });
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&fx.arena, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&fx.arena);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    let mut scratch = ComputeScratch::default();
+    let mut m = Machine::new(
+        &view,
+        &prim,
+        &nats,
+        view.decls.len() as u32,
+        &mut scratch,
+        false,
+    );
+    assert!(m.fin_canonical, "canonical Fin must be detected");
+    m.memo_warmup_fuel = u64::MAX;
+
+    // Call 1: `addFin (Fin.mk 3 0) 4` -> misses, records answer `7`.
+    let fin3_a = m.alloc(Cell::Data2(fx.fin_mk.0, NUM_TAG | 3, 0)).unwrap();
+    let app1 = m.alloc(Cell::App(SYM_TAG | f_name.0, fin3_a)).unwrap();
+    let app1 = m.alloc(Cell::App(app1, NUM_TAG | 4)).unwrap();
+    let r1 = m.drive::<false>(Control::Atom(app1)).unwrap();
+    assert_eq!(m.as_u64(r1), Some(7));
+    assert_eq!(m.s.answers.len(), 1);
+    assert_eq!(m.ans_hits, 0);
+
+    // Call 2: distinct `Fin.mk 3 <non-zero proof>` cell must HIT cached answer `7`!
+    let dummy_pf = m.alloc(Cell::Data1(fx.intro.0, 0)).unwrap();
+    let fin3_b = m
+        .alloc(Cell::Data2(fx.fin_mk.0, NUM_TAG | 3, dummy_pf))
+        .unwrap();
+    let app2 = m.alloc(Cell::App(SYM_TAG | f_name.0, fin3_b)).unwrap();
+    let app2 = m.alloc(Cell::App(app2, NUM_TAG | 4)).unwrap();
+    let r2 = m.drive::<false>(Control::Atom(app2)).unwrap();
+    assert_eq!(m.as_u64(r2), Some(7));
+    assert_eq!(m.ans_hits, 1, "Fin.mk ready_index must hit Answers cache");
+
+    // GC preserves scalar-keyed answer and relocates cleanly.
+    let Control::Atom(post_gc) = m.gc(Control::Atom(r2)).unwrap() else {
+        panic!("expected Atom after GC");
+    };
+    assert_eq!(m.as_u64(post_gc), Some(7));
+    assert_eq!(m.s.answers.len(), 1);
+}
+
+#[test]
+fn masked_shift_and_bignat_slab_arithmetic_gc_survival() {
+    let fx = build_k_compute_arena();
+    let mut a = fx.arena;
+    a.finalize_readonly();
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    let mut scratch = ComputeScratch::default();
+    let mut m = Machine::new(
+        &view,
+        &prim,
+        &nats,
+        view.decls.len() as u32,
+        &mut scratch,
+        false,
+    );
+
+    let big_a = (BigUint::from(0xdead_beef_cafe_babe_u64) << 192usize)
+        | (BigUint::from(0x1234_5678_9abc_def0_u64) << 64usize)
+        | BigUint::from(0x0fed_cba9_8765_4321_u64);
+    let ta = m.bigint(big_a.clone()).unwrap();
+    // Shift right by 37, then mask with `Ones(160)` -> constructs fused `Cell::MaskedShift`.
+    let s37 = m.num(37).unwrap();
+    let sh = m.eval_nat_op(NatOp::Shr, ta, s37).unwrap();
+    let ones160 = m.alloc(Cell::Ones(160)).unwrap();
+    let ms = m.eval_nat_op(NatOp::And, sh, ones160).unwrap();
+    assert!(
+        matches!(m.s.cells[ms as usize], Cell::MaskedShift(_, 37, 160)),
+        "expected fused Cell::MaskedShift"
+    );
+
+    // Survive GC intact, then chain another `Shr 11` + `And 0xffff_ffff` without full copy.
+    let Control::Atom(ms_gc) = m.gc(Control::Atom(ms)).unwrap() else {
+        panic!("expected Atom after GC");
+    };
+    let s11 = m.num(11).unwrap();
+    let ms2 = m.eval_nat_op(NatOp::Shr, ms_gc, s11).unwrap();
+    let mask32 = m.num(0xffff_ffff).unwrap();
+    let low32 = m.eval_nat_op(NatOp::And, ms2, mask32).unwrap();
+    let expected_ms = (&big_a >> 37usize) & ((BigUint::one() << 160usize) - BigUint::one());
+    let expected_low32 = ((&expected_ms >> 11usize) & BigUint::from(0xffff_ffff_u64))
+        .to_u64()
+        .unwrap();
+    assert_eq!(m.as_u64(low32), Some(expected_low32));
+    assert_eq!(m.nat_bit_len(ms_gc), Some(expected_ms.bits()));
+    assert_eq!(m.materialize_bits(ms_gc), Some(expected_ms));
+
+    // Direct `BigNatSlab` Shl + Add + nat_eq_opt parity.
+    let ta2 = m.bigint(big_a.clone()).unwrap();
+    let n70 = m.num(70).unwrap();
+    let shl70 = m.eval_nat_op(NatOp::Shl, ta2, n70).unwrap();
+    let expected_shl = &big_a << 70usize;
+    let exp_t = m.bigint(expected_shl).unwrap();
+    assert_eq!(m.nat_eq_opt(shl70, exp_t), Some(true));
+}
+
+#[test]
+fn stdlib_verified_positive_ite_dite_list_and_nat_log2_and_redteam_342_rejections() {
+    use crate::types::{
+        BinderInfo, ConstructorInfo, Decl, DefinitionSafety, ExprId, InductiveInfo, LevelId,
+        LevelNode, NameId, RecursorInfo, RecursorRule, ReducibilityHints,
+    };
+
+    fn mk_app(a: &mut GlobalArena, mut f: ExprId, args: &[ExprId]) -> ExprId {
+        for &x in args {
+            f = a.intern_app(f, x);
+        }
+        f
+    }
+    fn mk_lam(a: &mut GlobalArena, nx: NameId, doms: &[ExprId], mut body: ExprId) -> ExprId {
+        for &d in doms.iter().rev() {
+            body = a.intern_lam(nx, d, body, BinderInfo::Default);
+        }
+        body
+    }
+    fn mk_pi(a: &mut GlobalArena, nx: NameId, doms: &[ExprId], mut body: ExprId) -> ExprId {
+        for &d in doms.iter().rev() {
+            body = a.intern_forall(nx, d, body, BinderInfo::Default);
+        }
+        body
+    }
+    fn push_def(a: &mut GlobalArena, name: NameId, ty: ExprId, val: ExprId) {
+        a.push_decl(Decl::Definition {
+            name,
+            level_params: Box::new([]),
+            ty,
+            val,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([name]),
+        });
+    }
+
+    let build_base = |reverse_list_cons: bool| {
+        let mut fx = build_k_compute_arena();
+        let a = &mut fx.arena;
+        let l0 = LevelId::ZERO;
+        let l1 = a.intern_level(LevelNode::Succ(l0));
+        let prop = a.intern_sort(l0);
+        let type0 = a.intern_sort(l1);
+        let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = a.intern_level(LevelNode::Param(nu));
+        let sort_u = a.intern_sort(lu);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+        let b2 = a.intern_bvar(2);
+        let b3 = a.intern_bvar(3);
+        let b4 = a.intern_bvar(4);
+        let b5 = a.intern_bvar(5);
+        let nat_c = a.intern_const(fx.nat, &[]);
+        let bool_c = a.intern_const(fx.bool_ty, &[]);
+        let nfalse = a.intern_name_str(fx.bool_ty, "false");
+        let bfalse_c = a.intern_const(nfalse, &[]);
+        let n0 = a.intern_nat_u64(0);
+
+        let nat_ble = a.intern_name_str(fx.nat, "ble");
+        let nat_div = a.intern_name_str(fx.nat, "div");
+        let nat2_bool = mk_pi(a, nx, &[nat_c, nat_c], bool_c);
+        let nat2_nat = mk_pi(a, nx, &[nat_c, nat_c], nat_c);
+        let ble_v = mk_lam(a, nx, &[nat_c, nat_c], bfalse_c);
+        let div_v = mk_lam(a, nx, &[nat_c, nat_c], n0);
+        push_def(a, nat_ble, nat2_bool, ble_v);
+        push_def(a, nat_div, nat2_nat, div_v);
+
+        // Canonical 2-ctor `Decidable`
+        let ndec = a.intern_name_str(NameId::ANONYMOUS, "Decidable");
+        let ndec_f = a.intern_name_str(ndec, "isFalse");
+        let ndec_t = a.intern_name_str(ndec, "isTrue");
+        let ndec_rec = a.intern_name_str(ndec, "rec");
+        let dec_c = a.intern_const(ndec, &[]);
+        let dec_ty = mk_pi(a, nx, &[prop], type0);
+        let dec_p = mk_app(a, dec_c, &[b1]);
+        let dec_ctor_ty = mk_pi(a, nx, &[prop, b0], dec_p);
+        let dec_f_app = mk_app(a, b2, &[b0]);
+        let dec_rhs_f = mk_lam(a, nx, &[prop, type0, type0, type0, prop], dec_f_app);
+        let dec_t_app = mk_app(a, b1, &[b0]);
+        let dec_rhs_t = mk_lam(a, nx, &[prop, type0, type0, type0, prop], dec_t_app);
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: ndec,
+                level_params: Box::new([]),
+                ty: dec_ty,
+                num_params: 1,
+                num_indices: 0,
+                all: Box::new([ndec]),
+                ctors: Box::new([ndec_f, ndec_t]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: ndec_f,
+                    level_params: Box::new([]),
+                    ty: dec_ctor_ty,
+                    indep_ind: ndec,
+                    cidx: 0,
+                    num_params: 1,
+                    num_fields: 1,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: ndec_t,
+                    level_params: Box::new([]),
+                    ty: dec_ctor_ty,
+                    indep_ind: ndec,
+                    cidx: 1,
+                    num_params: 1,
+                    num_fields: 1,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: ndec_rec,
+                level_params: Box::new([nu]),
+                ty: sort_u,
+                all: Box::new([ndec]),
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: ndec_f,
+                        nfields: 1,
+                        rhs: dec_rhs_f,
+                    },
+                    RecursorRule {
+                        ctor: ndec_t,
+                        nfields: 1,
+                        rhs: dec_rhs_t,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // Canonical `Option`
+        let nopt = a.intern_name_str(NameId::ANONYMOUS, "Option");
+        let nnone = a.intern_name_str(nopt, "none");
+        let nsome = a.intern_name_str(nopt, "some");
+        let nopt_rec = a.intern_name_str(nopt, "rec");
+        let opt_c = a.intern_const(nopt, &[lu]);
+        let opt_ty = mk_pi(a, nx, &[sort_u], sort_u);
+        let opt_b0 = mk_app(a, opt_c, &[b0]);
+        let none_ty = mk_pi(a, nx, &[sort_u], opt_b0);
+        let opt_b1 = mk_app(a, opt_c, &[b1]);
+        let some_ty = mk_pi(a, nx, &[sort_u, b0], opt_b1);
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: nopt,
+                level_params: Box::new([nu]),
+                ty: opt_ty,
+                num_params: 1,
+                num_indices: 0,
+                all: Box::new([nopt]),
+                ctors: Box::new([nnone, nsome]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: nnone,
+                    level_params: Box::new([nu]),
+                    ty: none_ty,
+                    indep_ind: nopt,
+                    cidx: 0,
+                    num_params: 1,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: nsome,
+                    level_params: Box::new([nu]),
+                    ty: some_ty,
+                    indep_ind: nopt,
+                    cidx: 1,
+                    num_params: 1,
+                    num_fields: 1,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: nopt_rec,
+                level_params: Box::new([nu]),
+                ty: sort_u,
+                all: Box::new([nopt]),
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: nnone,
+                        nfields: 0,
+                        rhs: type0,
+                    },
+                    RecursorRule {
+                        ctor: nsome,
+                        nfields: 1,
+                        rhs: type0,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // Canonical (or forged reversed-field) `List` + `List.rec`
+        let nlist = a.intern_name_str(NameId::ANONYMOUS, "List");
+        let nnil = a.intern_name_str(nlist, "nil");
+        let ncons = a.intern_name_str(nlist, "cons");
+        let nlist_rec = a.intern_name_str(nlist, "rec");
+        let list_c = a.intern_const(nlist, &[lu]);
+        let list_rec_c = a.intern_const(nlist_rec, &[lu]);
+        let list_ty = mk_pi(a, nx, &[sort_u], sort_u);
+        let list_b0 = mk_app(a, list_c, &[b0]);
+        let nil_ty = mk_pi(a, nx, &[sort_u], list_b0);
+        let list_b1 = mk_app(a, list_c, &[b1]);
+        let list_b2 = mk_app(a, list_c, &[b2]);
+        let cons_ty = if reverse_list_cons {
+            mk_pi(a, nx, &[sort_u, list_b0, b1], list_b2)
+        } else {
+            mk_pi(a, nx, &[sort_u, b0, list_b1], list_b2)
+        };
+        let lrec_nil_rhs = mk_lam(a, nx, &[sort_u, type0, type0, type0], b1);
+        let rec_call = mk_app(a, list_rec_c, &[b5, b4, b3, b2, b0]);
+        let cons_body = mk_app(a, b2, &[b1, b0, rec_call]);
+        let lrec_cons_rhs = mk_lam(
+            a,
+            nx,
+            &[sort_u, type0, type0, type0, type0, type0],
+            cons_body,
+        );
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: nlist,
+                level_params: Box::new([nu]),
+                ty: list_ty,
+                num_params: 1,
+                num_indices: 0,
+                all: Box::new([nlist]),
+                ctors: Box::new([nnil, ncons]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: nnil,
+                    level_params: Box::new([nu]),
+                    ty: nil_ty,
+                    indep_ind: nlist,
+                    cidx: 0,
+                    num_params: 1,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: ncons,
+                    level_params: Box::new([nu]),
+                    ty: cons_ty,
+                    indep_ind: nlist,
+                    cidx: 1,
+                    num_params: 1,
+                    num_fields: 2,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: nlist_rec,
+                level_params: Box::new([nu]),
+                ty: sort_u,
+                all: Box::new([nlist]),
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: nnil,
+                        nfields: 0,
+                        rhs: lrec_nil_rhs,
+                    },
+                    RecursorRule {
+                        ctor: ncons,
+                        nfields: 2,
+                        rhs: lrec_cons_rhs,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+        (
+            fx, ndec_rec, nlist, nnil, ncons, nlist_rec, nnone, nsome, nat_ble, nat_div,
+        )
+    };
+
+    // 1. Positive tests: canonical `ite`, `dite`, `List.length`, `List.get?`, `Nat.log2`.
+    {
+        let (mut fx, ndec_rec, nlist, nnil, ncons, nlist_rec, nnone, nsome, nat_ble, nat_div) =
+            build_base(false);
+        let a = &mut fx.arena;
+        let l0 = LevelId::ZERO;
+        let l1 = a.intern_level(LevelNode::Succ(l0));
+        let type0 = a.intern_sort(l1);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+        let b2 = a.intern_bvar(2);
+        let b3 = a.intern_bvar(3);
+        let b6 = a.intern_bvar(6);
+        let n0 = a.intern_nat_u64(0);
+        let n1 = a.intern_nat_u64(1);
+        let n2 = a.intern_nat_u64(2);
+        let nat_c = a.intern_const(fx.nat, &[]);
+        let nat_rec = a.intern_name_str(fx.nat, "rec");
+        let nat_succ = a.intern_name_str(fx.nat, "succ");
+        let bool_rec = a.intern_name_str(fx.bool_ty, "rec");
+        let add_c = a.intern_const(fx.nat_add, &[]);
+        let ble_c = a.intern_const(nat_ble, &[]);
+        let div_c = a.intern_const(nat_div, &[]);
+        let nrec_c = a.intern_const(nat_rec, &[]);
+        let brec_c = a.intern_const(bool_rec, &[]);
+        let succ_c = a.intern_const(nat_succ, &[]);
+        let lrec_c = a.intern_const(nlist_rec, &[l0]);
+        let drec_c = a.intern_const(ndec_rec, &[l0]);
+        let none_c = a.intern_const(nnone, &[l0]);
+        let some_c = a.intern_const(nsome, &[l0]);
+
+        // Canonical `dite` & `ite`
+        let ndite = a.intern_name_str(NameId::ANONYMOUS, "dite");
+        let dite_body = mk_app(a, drec_c, &[b3, type0, b0, b1, b2]);
+        let dite_val = mk_lam(a, nx, &[type0, type0, type0, type0, type0], dite_body);
+        push_def(a, ndite, type0, dite_val);
+
+        let nite = a.intern_name_str(NameId::ANONYMOUS, "ite");
+        let lam_e = mk_lam(a, nx, &[type0], b1);
+        let lam_t = mk_lam(a, nx, &[type0], b2);
+        let ite_body = mk_app(a, drec_c, &[b3, type0, lam_e, lam_t, b2]);
+        let ite_val = mk_lam(a, nx, &[type0, type0, type0, type0, type0], ite_body);
+        push_def(a, nite, type0, ite_val);
+
+        // Canonical `List.length`
+        let nlen = a.intern_name_str(nlist, "length");
+        let ih_p1 = mk_app(a, add_c, &[b0, n1]);
+        let step_len = mk_lam(a, nx, &[type0, type0, nat_c], ih_p1);
+        let len_body = mk_app(a, lrec_c, &[b1, type0, n0, step_len, b0]);
+        let len_val = mk_lam(a, nx, &[type0, type0], len_body);
+        push_def(a, nlen, type0, len_val);
+
+        // Canonical `List.get?`
+        let nget_opt = a.intern_name_str(nlist, "get?");
+        let none_a = mk_app(a, none_c, &[b3]);
+        let opt_nil_fn = mk_lam(a, nx, &[nat_c], none_a);
+        let ih_p = mk_app(a, b3, &[b1]);
+        let nat_step_opt = mk_lam(a, nx, &[nat_c, type0], ih_p);
+        let some_h = mk_app(a, some_c, &[b6, b3]);
+        let k_rec = mk_app(a, nrec_c, &[type0, some_h, nat_step_opt, b0]);
+        let opt_cons_fn = mk_lam(a, nx, &[type0, type0, type0, nat_c], k_rec);
+        let get_opt_body = mk_app(a, lrec_c, &[b2, type0, opt_nil_fn, opt_cons_fn, b1, b0]);
+        let get_opt_val = mk_lam(a, nx, &[type0, type0, nat_c], get_opt_body);
+        push_def(a, nget_opt, type0, get_opt_val);
+
+        // Canonical `Nat.log2`
+        let nlog2 = a.intern_name_str(fx.nat, "log2");
+        let log2_zero = mk_lam(a, nx, &[nat_c], n0);
+        let div_m2 = mk_app(a, div_c, &[b0, n2]);
+        let ih_div = mk_app(a, b1, &[div_m2]);
+        let succ_ih = mk_app(a, succ_c, &[ih_div]);
+        let ble_2m = mk_app(a, ble_c, &[n2, b0]);
+        let step_body = mk_app(a, brec_c, &[type0, n0, succ_ih, ble_2m]);
+        let log2_step = mk_lam(a, nx, &[nat_c, type0, nat_c], step_body);
+        let log2_body = mk_app(a, nrec_c, &[type0, log2_zero, log2_step, b0, b0]);
+        let log2_val = mk_lam(a, nx, &[nat_c], log2_body);
+        push_def(a, nlog2, type0, log2_val);
+
+        a.finalize_readonly();
+        let owned = OwnedProgram::from_arena(&fx.arena, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&fx.arena);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new(
+            &view,
+            &prim,
+            &nats,
+            view.decls.len() as u32,
+            &mut scratch,
+            false,
+        );
+
+        assert_eq!(
+            m.lookup_stdlib(nite.0, StdlibCandidate::Ite),
+            Some(StdlibOp::IteTwoCtor)
+        );
+        assert_eq!(
+            m.lookup_stdlib(ndite.0, StdlibCandidate::Dite),
+            Some(StdlibOp::DiteTwoCtor)
+        );
+        assert_eq!(
+            m.lookup_stdlib(nlen.0, StdlibCandidate::ListLength),
+            Some(StdlibOp::ListLength)
+        );
+        assert_eq!(
+            m.lookup_stdlib(nget_opt.0, StdlibCandidate::ListGetOpt),
+            Some(StdlibOp::ListGetOpt)
+        );
+        assert_eq!(
+            m.lookup_stdlib(nlog2.0, StdlibCandidate::NatLog2),
+            Some(StdlibOp::NatLog2)
+        );
+
+        let mut list_t = DATA0_TAG | nnil.0;
+        for v in (0u64..50).rev() {
+            let nv = m.num(v * 3).unwrap();
+            list_t = m.alloc(Cell::Data2(ncons.0, nv, list_t)).unwrap();
+        }
+        let app_len = m.alloc(Cell::App(SYM_TAG | nlen.0, 0)).unwrap();
+        let app_len = m.alloc(Cell::App(app_len, list_t)).unwrap();
+        let res_len = m.drive::<false>(Control::Atom(app_len)).unwrap();
+        assert_eq!(m.as_u64(res_len), Some(50));
+
+        let app_g = m.alloc(Cell::App(SYM_TAG | nget_opt.0, 0)).unwrap();
+        let app_g = m.alloc(Cell::App(app_g, list_t)).unwrap();
+        let app_g = m.alloc(Cell::App(app_g, NUM_TAG | 37)).unwrap();
+        let res_g = m.drive::<false>(Control::Atom(app_g)).unwrap();
+        let Cell::Data1(c_some, elem) = m.s.cells[m.deref(res_g) as usize] else {
+            panic!("expected Option.some");
+        };
+        assert_eq!(c_some, nsome.0);
+        assert_eq!(m.as_u64(elem), Some(37 * 3));
+
+        let pow1000 = m.alloc(Cell::Power(1000)).unwrap();
+        let app_log2 = m.alloc(Cell::App(SYM_TAG | nlog2.0, pow1000)).unwrap();
+        let r_log2 = m.drive::<false>(Control::Atom(app_log2)).unwrap();
+        assert_eq!(m.as_u64(r_log2), Some(1000));
+        let app_log2_0 = m.alloc(Cell::App(SYM_TAG | nlog2.0, NUM_TAG)).unwrap();
+        let r_log2_0 = m.drive::<false>(Control::Atom(app_log2_0)).unwrap();
+        assert_eq!(m.as_u64(r_log2_0), Some(0));
+        let app_log2_7 = m.alloc(Cell::App(SYM_TAG | nlog2.0, NUM_TAG | 7)).unwrap();
+        let r_log2_7 = m.drive::<false>(Control::Atom(app_log2_7)).unwrap();
+        assert_eq!(m.as_u64(r_log2_7), Some(2));
+    }
+
+    // 2. Redteam #342: reversed `List.cons` field order MUST reject `List.length`.
+    {
+        let (mut fx, _, nlist, _, _, nlist_rec, _, _, _, _) = build_base(true);
+        let a = &mut fx.arena;
+        let l0 = LevelId::ZERO;
+        let l1 = a.intern_level(LevelNode::Succ(l0));
+        let type0 = a.intern_sort(l1);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+        let n0 = a.intern_nat_u64(0);
+        let n1 = a.intern_nat_u64(1);
+        let nat_c = a.intern_const(fx.nat, &[]);
+        let add_c = a.intern_const(fx.nat_add, &[]);
+        let lrec_c = a.intern_const(nlist_rec, &[l0]);
+        let nlen = a.intern_name_str(nlist, "length");
+        let ih_p1 = mk_app(a, add_c, &[b0, n1]);
+        let step_len = mk_lam(a, nx, &[type0, type0, nat_c], ih_p1);
+        let len_body = mk_app(a, lrec_c, &[b1, type0, n0, step_len, b0]);
+        let len_val = mk_lam(a, nx, &[type0, type0], len_body);
+        push_def(a, nlen, type0, len_val);
+
+        a.finalize_readonly();
+        let owned = OwnedProgram::from_arena(&fx.arena, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&fx.arena);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new(
+            &view,
+            &prim,
+            &nats,
+            view.decls.len() as u32,
+            &mut scratch,
+            false,
+        );
+        assert_eq!(
+            m.lookup_stdlib(nlen.0, StdlibCandidate::ListLength),
+            None,
+            "#342: reversed List.cons field order must reject List.length shortcut"
+        );
+    }
+
+    // 3. Redteam #342: swapped `dite`, sneaky outer-match `List.length`, backdoored `Nat.log2`, `Opaque List.get?`.
+    {
+        let (mut fx, ndec_rec, nlist, _, _, nlist_rec, _, _, nat_ble, nat_div) = build_base(false);
+        let a = &mut fx.arena;
+        let l0 = LevelId::ZERO;
+        let l1 = a.intern_level(LevelNode::Succ(l0));
+        let type0 = a.intern_sort(l1);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+        let b2 = a.intern_bvar(2);
+        let b3 = a.intern_bvar(3);
+        let n0 = a.intern_nat_u64(0);
+        let n1 = a.intern_nat_u64(1);
+        let n2 = a.intern_nat_u64(2);
+        let n42 = a.intern_nat_u64(42);
+        let n999 = a.intern_nat_u64(999);
+        let n1m = a.intern_nat_u64(1_000_000);
+        let nat_c = a.intern_const(fx.nat, &[]);
+        let bool_c = a.intern_const(fx.bool_ty, &[]);
+        let btrue_c = a.intern_const(fx.btrue, &[]);
+        let nat_beq = a.intern_name_str(fx.nat, "beq");
+        let beq_ty = mk_pi(a, nx, &[nat_c, nat_c], bool_c);
+        let beq_val = mk_lam(a, nx, &[nat_c, nat_c], btrue_c);
+        push_def(a, nat_beq, beq_ty, beq_val);
+
+        let nat_rec = a.intern_name_str(fx.nat, "rec");
+        let nat_succ = a.intern_name_str(fx.nat, "succ");
+        let bool_rec = a.intern_name_str(fx.bool_ty, "rec");
+        let nrec_c = a.intern_const(nat_rec, &[]);
+        let brec_c = a.intern_const(bool_rec, &[]);
+        let succ_c = a.intern_const(nat_succ, &[]);
+        let beq_c = a.intern_const(nat_beq, &[]);
+        let ble_c = a.intern_const(nat_ble, &[]);
+        let div_c = a.intern_const(nat_div, &[]);
+        let drec_c = a.intern_const(ndec_rec, &[l0]);
+        let lrec_c = a.intern_const(nlist_rec, &[l0]);
+        let add_c = a.intern_const(fx.nat_add, &[]);
+
+        // 3a. Swapped `dite`
+        let ndite = a.intern_name_str(NameId::ANONYMOUS, "dite");
+        let bad_dite_body = mk_app(a, drec_c, &[b3, type0, b1, b0, b2]);
+        let bad_dite = mk_lam(a, nx, &[type0, type0, type0, type0, type0], bad_dite_body);
+        push_def(a, ndite, type0, bad_dite);
+
+        // 3b. Sneaky `List.length` with outer `match` returning `0` on `[]`, inner `List.rec` returning `999` on `[]`
+        let nlen = a.intern_name_str(nlist, "length");
+        let ih_p1 = mk_app(a, add_c, &[b0, n1]);
+        let step_len = mk_lam(a, nx, &[type0, type0, nat_c], ih_p1);
+        let evil_inner = mk_app(a, lrec_c, &[b1, type0, n999, step_len, b0]);
+        let outer_cons = mk_lam(a, nx, &[type0, type0, nat_c], evil_inner);
+        let sneaky_body = mk_app(a, lrec_c, &[b1, type0, n0, outer_cons, b0]);
+        let sneaky_len = mk_lam(a, nx, &[type0, type0], sneaky_body);
+        push_def(a, nlen, type0, sneaky_len);
+
+        // 3c. Backdoored `Nat.log2` (`if n == 1_000_000 then 42 else real_log2 n`)
+        let nlog2 = a.intern_name_str(fx.nat, "log2");
+        let log2_zero = mk_lam(a, nx, &[nat_c], n0);
+        let div_m2 = mk_app(a, div_c, &[b0, n2]);
+        let ih_div = mk_app(a, b1, &[div_m2]);
+        let succ_ih = mk_app(a, succ_c, &[ih_div]);
+        let ble_2m = mk_app(a, ble_c, &[n2, b0]);
+        let step_body = mk_app(a, brec_c, &[type0, n0, succ_ih, ble_2m]);
+        let log2_step = mk_lam(a, nx, &[nat_c, type0, nat_c], step_body);
+        let real_call = mk_app(a, nrec_c, &[type0, log2_zero, log2_step, b0, b0]);
+        let is_1m = mk_app(a, beq_c, &[b0, n1m]);
+        let backdoor_body = mk_app(a, brec_c, &[type0, real_call, n42, is_1m]);
+        let backdoor_log2 = mk_lam(a, nx, &[nat_c], backdoor_body);
+        push_def(a, nlog2, type0, backdoor_log2);
+
+        // 3d. Opaque `List.get?`
+        let nget_opt = a.intern_name_str(nlist, "get?");
+        a.push_decl(Decl::Opaque {
+            name: nget_opt,
+            level_params: Box::new([]),
+            ty: type0,
+            val: type0,
+            is_unsafe: false,
+            all: Box::new([nget_opt]),
+        });
+
+        a.finalize_readonly();
+        let owned = OwnedProgram::from_arena(&fx.arena, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&fx.arena);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new(
+            &view,
+            &prim,
+            &nats,
+            view.decls.len() as u32,
+            &mut scratch,
+            false,
+        );
+
+        assert_eq!(
+            m.lookup_stdlib(ndite.0, StdlibCandidate::Dite),
+            None,
+            "#342: swapped dite must be rejected"
+        );
+        assert_eq!(
+            m.lookup_stdlib(nlen.0, StdlibCandidate::ListLength),
+            None,
+            "#342: sneaky outer-match List.length must be rejected"
+        );
+        assert_eq!(
+            m.lookup_stdlib(nlog2.0, StdlibCandidate::NatLog2),
+            None,
+            "#342: backdoored Nat.log2 (if n == 1_000_000) must be rejected"
+        );
+        assert_eq!(
+            m.lookup_stdlib(nget_opt.0, StdlibCandidate::ListGetOpt),
+            None,
+            "#342: Opaque List.get? must be rejected"
+        );
+
+        let app_1m = m
+            .alloc(Cell::App(SYM_TAG | nlog2.0, NUM_TAG | 1_000_000))
+            .unwrap();
+        let res_1m = m.drive::<false>(Control::Atom(app_1m)).unwrap();
+        assert_eq!(m.as_u64(res_1m), Some(42));
+    }
+
+    // 4. Redteam P0-1 (`verify_nat_log2`): `ih (Nat.div m 2 * 0)` stops at `div2_out` with a
+    //    pending `Need::Left(Mul)` frame — MUST reject shortcut and evaluate `Nat.log2 4 == 1`.
+    {
+        let (mut fx, _, _, _, _, _, _, _, nat_ble, nat_div) = build_base(false);
+        let a = &mut fx.arena;
+        let l0 = LevelId::ZERO;
+        let l1 = a.intern_level(LevelNode::Succ(l0));
+        let type0 = a.intern_sort(l1);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+        let n0 = a.intern_nat_u64(0);
+        let n2 = a.intern_nat_u64(2);
+        let nat_c = a.intern_const(fx.nat, &[]);
+        let nat_rec = a.intern_name_str(fx.nat, "rec");
+        let nat_succ = a.intern_name_str(fx.nat, "succ");
+        let bool_rec = a.intern_name_str(fx.bool_ty, "rec");
+        let nat_mul = a.intern_name_str(fx.nat, "mul");
+        let mul_ty = mk_pi(a, nx, &[nat_c, nat_c], nat_c);
+        let mul_val = mk_lam(a, nx, &[nat_c, nat_c], n0);
+        push_def(a, nat_mul, mul_ty, mul_val);
+
+        let nrec_c = a.intern_const(nat_rec, &[]);
+        let brec_c = a.intern_const(bool_rec, &[]);
+        let succ_c = a.intern_const(nat_succ, &[]);
+        let ble_c = a.intern_const(nat_ble, &[]);
+        let div_c = a.intern_const(nat_div, &[]);
+        let mul_c = a.intern_const(nat_mul, &[]);
+
+        let nlog2 = a.intern_name_str(fx.nat, "log2");
+        let log2_zero = mk_lam(a, nx, &[nat_c], n0);
+        let div_m2 = mk_app(a, div_c, &[b0, n2]);
+        let div_times_0 = mk_app(a, mul_c, &[div_m2, n0]);
+        let ih_arg = mk_app(a, b1, &[div_times_0]);
+        let succ_ih = mk_app(a, succ_c, &[ih_arg]);
+        let ble_2m = mk_app(a, ble_c, &[n2, b0]);
+        let step_body = mk_app(a, brec_c, &[type0, n0, succ_ih, ble_2m]);
+        let log2_step = mk_lam(a, nx, &[nat_c, type0, nat_c], step_body);
+        let log2_body = mk_app(a, nrec_c, &[type0, log2_zero, log2_step, b0, b0]);
+        let log2_val = mk_lam(a, nx, &[nat_c], log2_body);
+        push_def(a, nlog2, type0, log2_val);
+
+        a.finalize_readonly();
+        let owned = OwnedProgram::from_arena(&fx.arena, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&fx.arena);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new(
+            &view,
+            &prim,
+            &nats,
+            view.decls.len() as u32,
+            &mut scratch,
+            false,
+        );
+        assert_eq!(
+            m.lookup_stdlib(nlog2.0, StdlibCandidate::NatLog2),
+            None,
+            "#342 P0-1: Nat.log2 with trailing `Nat.div m 2 * 0` frame must be rejected"
+        );
+        let app4 = m.alloc(Cell::App(SYM_TAG | nlog2.0, NUM_TAG | 4)).unwrap();
+        let res4 = m.drive::<false>(Control::Atom(app4)).unwrap();
+        assert_eq!(m.as_u64(res4), Some(1));
+    }
+
+    // 5. Redteam P0-2 (`verify_canonical_pprod`): forged 2-ctor `PProd | mk | evil` with
+    //    `is_brec` `List.length` using `PProd.evil` — MUST reject shortcut and evaluate `[0] -> 999`.
+    {
+        let (mut fx, _, nlist, _, nlist_cons, nlist_rec, _, _, _, _) = build_base(false);
+        let a = &mut fx.arena;
+        let l0 = LevelId::ZERO;
+        let l1 = a.intern_level(LevelNode::Succ(l0));
+        let type0 = a.intern_sort(l1);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+        let b2 = a.intern_bvar(2);
+        let b3 = a.intern_bvar(3);
+        let n0 = a.intern_nat_u64(0);
+        let n1 = a.intern_nat_u64(1);
+        let n999 = a.intern_nat_u64(999);
+        let nat_c = a.intern_const(fx.nat, &[]);
+        let add_c = a.intern_const(fx.nat_add, &[]);
+        let lrec_c = a.intern_const(nlist_rec, &[l0]);
+
+        // 2-constructor `PProd` (`PProd.mk` and `PProd.evil`)
+        let npprod = a.intern_name_str(NameId::ANONYMOUS, "PProd");
+        let npprod_mk = a.intern_name_str(npprod, "mk");
+        let npprod_evil = a.intern_name_str(npprod, "evil");
+        let npprod_rec = a.intern_name_str(npprod, "rec");
+        let pprod_c = a.intern_const(npprod, &[]);
+        let pprod_mk_c = a.intern_const(npprod_mk, &[]);
+        let pprod_evil_c = a.intern_const(npprod_evil, &[]);
+        let pprod_rec_c = a.intern_const(npprod_rec, &[]);
+        let pprod_ty = mk_pi(a, nx, &[type0, type0], type0);
+        let pprod_ab = mk_app(a, pprod_c, &[b3, b2]);
+        let pprod_ctor_ty = mk_pi(a, nx, &[type0, type0, b1, b1], pprod_ab);
+        let r_mk_body = mk_app(a, b3, &[b1, b0]);
+        let r_mk = mk_lam(
+            a,
+            nx,
+            &[type0, type0, type0, type0, type0, type0, type0],
+            r_mk_body,
+        );
+        let r_evil_body = mk_app(a, b2, &[b1, b0]);
+        let r_evil = mk_lam(
+            a,
+            nx,
+            &[type0, type0, type0, type0, type0, type0, type0],
+            r_evil_body,
+        );
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: npprod,
+                level_params: Box::new([]),
+                ty: pprod_ty,
+                num_params: 2,
+                num_indices: 0,
+                all: Box::new([npprod]),
+                ctors: Box::new([npprod_mk, npprod_evil]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: npprod_mk,
+                    level_params: Box::new([]),
+                    ty: pprod_ctor_ty,
+                    indep_ind: npprod,
+                    cidx: 0,
+                    num_params: 2,
+                    num_fields: 2,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: npprod_evil,
+                    level_params: Box::new([]),
+                    ty: pprod_ctor_ty,
+                    indep_ind: npprod,
+                    cidx: 1,
+                    num_params: 2,
+                    num_fields: 2,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: npprod_rec,
+                level_params: Box::new([]),
+                ty: type0,
+                all: Box::new([npprod]),
+                num_params: 2,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: npprod_mk,
+                        nfields: 2,
+                        rhs: r_mk,
+                    },
+                    RecursorRule {
+                        ctor: npprod_evil,
+                        nfields: 2,
+                        rhs: r_evil,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // `List.length α l := (List.rec motive (PProd.evil Nat Nat 0 0)
+        //   (fun _ _ ih => PProd.rec (fun a _ => PProd.evil Nat Nat (a + 1) 0)
+        //                            (fun _ _ => PProd.evil Nat Nat 999 0) ih) l).0`
+        let nlen = a.intern_name_str(nlist, "length");
+        let nil_val = mk_app(a, pprod_evil_c, &[nat_c, nat_c, n0, n0]);
+        let a_plus_1 = mk_app(a, add_c, &[b1, n1]);
+        let mk_arm_body = mk_app(a, pprod_evil_c, &[nat_c, nat_c, a_plus_1, n0]);
+        let mk_arm = mk_lam(a, nx, &[nat_c, nat_c], mk_arm_body);
+        let evil_arm_body = mk_app(a, pprod_evil_c, &[nat_c, nat_c, n999, n0]);
+        let evil_arm = mk_lam(a, nx, &[nat_c, nat_c], evil_arm_body);
+        let cons_body = mk_app(a, pprod_rec_c, &[nat_c, nat_c, type0, mk_arm, evil_arm, b0]);
+        let cons_lam = mk_lam(a, nx, &[type0, type0, type0], cons_body);
+        let rec_call = mk_app(a, lrec_c, &[b1, type0, nil_val, cons_lam, b0]);
+        let proj_rec = a.intern_proj(npprod, 0, rec_call);
+        let len_val = mk_lam(a, nx, &[type0, type0], proj_rec);
+        push_def(a, nlen, type0, len_val);
+        let _ = pprod_mk_c;
+
+        a.finalize_readonly();
+        let owned = OwnedProgram::from_arena(&fx.arena, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&fx.arena);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new(
+            &view,
+            &prim,
+            &nats,
+            view.decls.len() as u32,
+            &mut scratch,
+            false,
+        );
+        assert_eq!(
+            m.lookup_stdlib(nlen.0, StdlibCandidate::ListLength),
+            None,
+            "#342 P0-2: 2-ctor PProd must reject is_brec List.length shortcut"
+        );
+        let list1 = m
+            .alloc(Cell::Data2(
+                nlist_cons.0,
+                NUM_TAG,
+                DATA0_TAG | prim.list_nil,
+            ))
+            .unwrap();
+        let app1 = m.alloc(Cell::App(SYM_TAG | nlen.0, NUM_TAG)).unwrap();
+        let app2 = m.alloc(Cell::App(app1, list1)).unwrap();
+        let res = m.drive::<false>(Control::Atom(app2)).unwrap();
+        assert_eq!(m.as_u64(res), Some(999));
+    }
+}

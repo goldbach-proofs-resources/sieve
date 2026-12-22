@@ -25,7 +25,7 @@ use super::{
         inspect_module_metadata_with_sidecars, read_sibling_bytes_matching_identity, FileIdentity,
     },
 };
-use crate::arena::intern::{DeclMeta, GlobalArena, InductiveBlockSpan};
+use crate::arena::intern::{GlobalArena, InductiveBlockSpan};
 use crate::types::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
@@ -1537,7 +1537,6 @@ struct PendingTheoremProof {
 struct UndoTheoremSlot {
     slot: usize,
     stub_decl: Decl,
-    stub_meta: DeclMeta,
     name: NameId,
     all: Option<Box<[NameId]>>,
 }
@@ -2007,15 +2006,13 @@ fn materialize_wave_proofs(
                 val: r_val,
                 all: thm_all,
             };
-            // Push computes exact DeclMeta without modifying decl_by_name (already mapped to `slot`),
+            // Push appends without modifying decl_by_name (already mapped to `slot`),
             // then swap_remove moves the old stub into the undo log without cloning its levels.
             arena.push_decl(thm_decl);
             let stub_decl = arena.decls.swap_remove(slot);
-            let stub_meta = arena.decl_meta.swap_remove(slot);
             undo_slots.push(UndoTheoremSlot {
                 slot,
                 stub_decl,
-                stub_meta,
                 name: pt.name,
                 all: pt.all,
             });
@@ -2366,7 +2363,6 @@ where
             let theorems_materialized = undo_slots.len();
             for u in undo_slots {
                 arena.decls[u.slot] = u.stub_decl;
-                arena.decl_meta[u.slot] = u.stub_meta;
                 if verify_res.is_ok() {
                     verified_theorem_all.insert_compact(u.name, u.all);
                 }
@@ -2467,7 +2463,7 @@ mod tests {
         let checkpoint = dst.checkpoint();
         let mapped_proof = remap.copy_expr(&src, &mut dst, proof);
         assert_eq!(remap.copy_expr(&src, &mut dst, proof), mapped_proof);
-        assert!(dst.lookup_str("unreachable").is_none());
+        assert!(!dst.cold_strings.iter().any(|s| s.as_ref() == "unreachable"));
         let copied = dst.num_exprs();
         // Rebuilding in the destination must hit the same interned nodes.
         assert_eq!(roots(&mut dst), (mapped_sig, mapped_proof));

@@ -8,118 +8,45 @@
 //!    and `compute.rs` (`Nat` / `Bool` shortcuts and `collect_closed_scalar_locals`) MUST
 //!    gate on `nat_canonical` / `bool_canonical` (IND-205(a)).
 
-use std::cell::RefCell;
-
 use fast_lean_kernel::arena::intern::GlobalArena;
 use fast_lean_kernel::kernel::check_arena_v2;
 use fast_lean_kernel::kernel::decl::CheckConfig;
 use fast_lean_kernel::kernel::CheckPolicy;
 use fast_lean_kernel::types::{
-    BinderInfo, ConstructorInfo, Decl, DefinitionSafety, ExprId, InductiveInfo, KernelOutcome,
-    LevelId, LevelNode, NameId, RecursorInfo, RecursorRule, ReducibilityHints,
+    ConstructorInfo, Decl, DefinitionSafety, InductiveInfo, KernelOutcome, LevelId, NameId,
+    RecursorInfo, RecursorRule, ReducibilityHints,
 };
 
-struct Builder(RefCell<GlobalArena>);
+mod common;
+use common::arena_builder::ArenaBuilder;
+use std::ops::Deref;
+
+struct Builder(ArenaBuilder);
+
+impl Deref for Builder {
+    type Target = ArenaBuilder;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 impl Builder {
     fn new() -> Self {
-        Self(RefCell::new(GlobalArena::new()))
+        Self(ArenaBuilder::new())
     }
 
     fn finish(self) -> GlobalArena {
-        let mut arena = self.0.into_inner();
-        arena.finalize_readonly();
-        arena
+        self.0.finish()
     }
 
-    fn name(&self, path: &[&str]) -> NameId {
-        let mut arena = self.0.borrow_mut();
-        let mut cur = NameId::ANONYMOUS;
-        for &seg in path {
-            cur = arena.intern_name_str(cur, seg);
-        }
-        cur
+    fn add_eq(&self) -> (NameId, NameId) {
+        let (eq_n, refl_n, _) = self.0.add_eq();
+        (eq_n, refl_n)
     }
 
-    fn l_param(&self, n: NameId) -> LevelId {
-        self.0.borrow_mut().intern_level(LevelNode::Param(n))
-    }
-
-    fn l_succ(&self, l: LevelId) -> LevelId {
-        self.0.borrow_mut().intern_level(LevelNode::Succ(l))
-    }
-
-    fn sort(&self, l: LevelId) -> ExprId {
-        self.0.borrow_mut().intern_sort(l)
-    }
-
-    fn prop(&self) -> ExprId {
-        self.sort(LevelId::ZERO)
-    }
-
-    fn type0(&self) -> ExprId {
-        let l1 = self.l_succ(LevelId::ZERO);
-        self.sort(l1)
-    }
-
-    fn bvar(&self, idx: u32) -> ExprId {
-        self.0.borrow_mut().intern_bvar(idx)
-    }
-
-    fn cnst(&self, n: NameId, ls: &[LevelId]) -> ExprId {
-        self.0.borrow_mut().intern_const(n, ls)
-    }
-
-    fn app(&self, f: ExprId, args: &[ExprId]) -> ExprId {
-        let mut arena = self.0.borrow_mut();
-        let mut cur = f;
-        for &a in args {
-            cur = arena.intern_app(cur, a);
-        }
-        cur
-    }
-
-    fn pi(&self, doms: &[ExprId], body: ExprId) -> ExprId {
-        let mut arena = self.0.borrow_mut();
-        let mut cur = body;
-        for &d in doms.iter().rev() {
-            cur = arena.intern_forall(NameId::ANONYMOUS, d, cur, BinderInfo::Default);
-        }
-        cur
-    }
-
-    fn lam(&self, doms: &[ExprId], body: ExprId) -> ExprId {
-        let mut arena = self.0.borrow_mut();
-        let mut cur = body;
-        for &d in doms.iter().rev() {
-            cur = arena.intern_lam(NameId::ANONYMOUS, d, cur, BinderInfo::Default);
-        }
-        cur
-    }
-
-    fn proj(&self, struct_name: NameId, idx: u32, inner: ExprId) -> ExprId {
-        self.0.borrow_mut().intern_proj(struct_name, idx, inner)
-    }
-
-    fn nat_u64(&self, v: u64) -> ExprId {
-        self.0.borrow_mut().intern_nat_u64(v)
-    }
-
-    fn lit_str(&self, s: &str) -> ExprId {
-        self.0.borrow_mut().intern_str(s)
-    }
-
-    fn push_decl(&self, decl: Decl) {
-        self.0.borrow_mut().push_decl(decl);
-    }
-
-    fn push_inductive_block(
-        &self,
-        types: Vec<InductiveInfo>,
-        ctors: Vec<ConstructorInfo>,
-        recs: Vec<RecursorInfo>,
-    ) {
-        self.0.borrow_mut().push_inductive_block(types, ctors, recs);
+    fn add_nat(&self) -> (NameId, NameId, NameId) {
+        let (nat_n, zero_n, succ_n, _) = self.0.add_nat();
+        (nat_n, zero_n, succ_n)
     }
 
     fn add_true_and_false(&self) -> (NameId, NameId, NameId) {
@@ -217,202 +144,6 @@ impl Builder {
             }],
         );
         (true_n, intro_n, false_n)
-    }
-
-    fn add_eq(&self) -> (NameId, NameId) {
-        let u_n = self.name(&["u"]);
-        let v_n = self.name(&["v"]);
-        let lu = self.l_param(u_n);
-        let lv = self.l_param(v_n);
-        let sort_u = self.sort(lu);
-        let sort_v = self.sort(lv);
-        let prop = self.prop();
-
-        let eq_n = self.name(&["Eq"]);
-        let refl_n = self.name(&["Eq", "refl"]);
-        let rec_n = self.name(&["Eq", "rec"]);
-        let eq_u = self.cnst(eq_n, &[lu]);
-
-        let eq_ty = self.pi(&[sort_u, self.bvar(0), self.bvar(1)], prop);
-        let refl_ty = self.pi(
-            &[sort_u, self.bvar(0)],
-            self.app(eq_u, &[self.bvar(1), self.bvar(0), self.bvar(0)]),
-        );
-        let motive_ty = self.pi(
-            &[
-                self.bvar(1),
-                self.app(eq_u, &[self.bvar(2), self.bvar(1), self.bvar(0)]),
-            ],
-            sort_v,
-        );
-        let minor_ty = self.app(
-            self.bvar(0),
-            &[
-                self.bvar(1),
-                self.app(self.cnst(refl_n, &[lu]), &[self.bvar(2), self.bvar(1)]),
-            ],
-        );
-        let major_ty = self.app(eq_u, &[self.bvar(4), self.bvar(3), self.bvar(0)]);
-        let ret_ty = self.app(self.bvar(3), &[self.bvar(1), self.bvar(0)]);
-        let rec_ty = self.pi(
-            &[
-                sort_u,
-                self.bvar(0),
-                motive_ty,
-                minor_ty,
-                self.bvar(3),
-                major_ty,
-            ],
-            ret_ty,
-        );
-        let rhs = self.lam(&[sort_u, self.bvar(0), motive_ty, minor_ty], self.bvar(0));
-
-        self.push_inductive_block(
-            vec![InductiveInfo {
-                name: eq_n,
-                level_params: Box::new([u_n]),
-                ty: eq_ty,
-                num_params: 2,
-                num_indices: 1,
-                all: Box::new([eq_n]),
-                ctors: Box::new([refl_n]),
-                num_nested: 0,
-                is_rec: false,
-                is_unsafe: false,
-                is_reflexive: false,
-            }],
-            vec![ConstructorInfo {
-                name: refl_n,
-                level_params: Box::new([u_n]),
-                ty: refl_ty,
-                indep_ind: eq_n,
-                cidx: 0,
-                num_params: 2,
-                num_fields: 0,
-                is_unsafe: false,
-            }],
-            vec![RecursorInfo {
-                name: rec_n,
-                level_params: Box::new([v_n, u_n]),
-                ty: rec_ty,
-                all: Box::new([eq_n]),
-                num_params: 2,
-                num_indices: 1,
-                num_motives: 1,
-                num_minors: 1,
-                rules: Box::new([RecursorRule {
-                    ctor: refl_n,
-                    nfields: 0,
-                    rhs,
-                }]),
-                k: true,
-                is_unsafe: false,
-            }],
-        );
-        (eq_n, refl_n)
-    }
-
-    fn add_nat(&self) -> (NameId, NameId, NameId) {
-        let u_n = self.name(&["u"]);
-        let lu = self.l_param(u_n);
-        let sort_u = self.sort(lu);
-        let type0 = self.type0();
-
-        let nat_n = self.name(&["Nat"]);
-        let zero_n = self.name(&["Nat", "zero"]);
-        let succ_n = self.name(&["Nat", "succ"]);
-        let rec_n = self.name(&["Nat", "rec"]);
-        let nat_c = self.cnst(nat_n, &[]);
-        let zero_c = self.cnst(zero_n, &[]);
-        let succ_c = self.cnst(succ_n, &[]);
-
-        let motive_ty = self.pi(&[nat_c], sort_u);
-        let m0 = self.app(self.bvar(0), &[zero_c]);
-        let ms = self.pi(
-            &[nat_c, self.app(self.bvar(2), &[self.bvar(0)])],
-            self.app(self.bvar(3), &[self.app(succ_c, &[self.bvar(1)])]),
-        );
-        let rec_ty = self.pi(
-            &[motive_ty, m0, ms, nat_c],
-            self.app(self.bvar(3), &[self.bvar(0)]),
-        );
-        let rhs_zero = self.lam(&[motive_ty, m0, ms], self.bvar(1));
-        let rhs_succ = self.lam(
-            &[motive_ty, m0, ms, nat_c],
-            self.app(
-                self.bvar(1),
-                &[
-                    self.bvar(0),
-                    self.app(
-                        self.cnst(rec_n, &[lu]),
-                        &[self.bvar(3), self.bvar(2), self.bvar(1), self.bvar(0)],
-                    ),
-                ],
-            ),
-        );
-
-        self.push_inductive_block(
-            vec![InductiveInfo {
-                name: nat_n,
-                level_params: Box::new([]),
-                ty: type0,
-                num_params: 0,
-                num_indices: 0,
-                all: Box::new([nat_n]),
-                ctors: Box::new([zero_n, succ_n]),
-                num_nested: 0,
-                is_rec: true,
-                is_unsafe: false,
-                is_reflexive: false,
-            }],
-            vec![
-                ConstructorInfo {
-                    name: zero_n,
-                    level_params: Box::new([]),
-                    ty: nat_c,
-                    indep_ind: nat_n,
-                    cidx: 0,
-                    num_params: 0,
-                    num_fields: 0,
-                    is_unsafe: false,
-                },
-                ConstructorInfo {
-                    name: succ_n,
-                    level_params: Box::new([]),
-                    ty: self.pi(&[nat_c], nat_c),
-                    indep_ind: nat_n,
-                    cidx: 1,
-                    num_params: 0,
-                    num_fields: 1,
-                    is_unsafe: false,
-                },
-            ],
-            vec![RecursorInfo {
-                name: rec_n,
-                level_params: Box::new([u_n]),
-                ty: rec_ty,
-                all: Box::new([nat_n]),
-                num_params: 0,
-                num_indices: 0,
-                num_motives: 1,
-                num_minors: 2,
-                rules: Box::new([
-                    RecursorRule {
-                        ctor: zero_n,
-                        nfields: 0,
-                        rhs: rhs_zero,
-                    },
-                    RecursorRule {
-                        ctor: succ_n,
-                        nfields: 1,
-                        rhs: rhs_succ,
-                    },
-                ]),
-                k: false,
-                is_unsafe: false,
-            }],
-        );
-        (nat_n, zero_n, succ_n)
     }
 
     fn add_list(&self) -> (NameId, NameId, NameId) {
@@ -947,37 +678,6 @@ impl Builder {
             }],
         );
         (fake_n, mk_n)
-    }
-
-    fn add_axiom(&self, name: NameId, level_params: Box<[NameId]>, ty: ExprId) {
-        self.push_decl(Decl::Axiom {
-            name,
-            level_params,
-            ty,
-            is_unsafe: false,
-        });
-    }
-
-    fn add_def(&self, name: NameId, ty: ExprId, val: ExprId) {
-        self.push_decl(Decl::Definition {
-            name,
-            level_params: Box::new([]),
-            ty,
-            val,
-            hints: ReducibilityHints::Regular(1),
-            safety: DefinitionSafety::Safe,
-            all: Box::new([name]),
-        });
-    }
-
-    fn add_thm(&self, name: NameId, ty: ExprId, val: ExprId) {
-        self.push_decl(Decl::Theorem {
-            name,
-            level_params: Box::new([]),
-            ty,
-            val,
-            all: Box::new([name]),
-        });
     }
 }
 

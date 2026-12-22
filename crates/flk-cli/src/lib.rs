@@ -3108,7 +3108,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 let upgraded_indices: Vec<usize> = merge_delta
                     .upgraded_base_undo
                     .iter()
-                    .map(|(idx, _, _)| *idx)
+                    .map(|(idx, _)| *idx)
                     .collect();
                 for &u in &upgraded_indices {
                     if u < delta_decl_start && !all_upgraded_indices.contains(&u) {
@@ -3415,7 +3415,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     Ok((kp_stats, merge_delta)) => {
                         kproof_modules.push(kp_stats.header.module_name);
                         kproof_parse_ms += kp_stats.parse_ms;
-                        for (idx, _, _) in merge_delta.upgraded_base_undo {
+                        for (idx, _) in merge_delta.upgraded_base_undo {
                             if idx < base_decl_len && !all_upgraded_indices.contains(&idx) {
                                 all_upgraded_indices.push(idx);
                             }
@@ -5118,7 +5118,7 @@ impl KProofDaemonBackend {
         let upgraded_indices: Vec<usize> = merge_delta
             .upgraded_base_undo
             .iter()
-            .map(|(idx, _, _)| *idx)
+            .map(|(idx, _)| *idx)
             .collect();
         self.pending_merge_delta = Some(merge_delta);
 

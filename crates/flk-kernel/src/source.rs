@@ -725,6 +725,7 @@ pub(crate) fn detect_rec_rule_shape(
 
 #[derive(Clone, Debug)]
 pub(crate) struct RecEntry {
+    #[cfg_attr(not(feature = "compute-accel"), allow(dead_code))]
     pub(crate) name: Name,
     pub(crate) params: u32,
     pub(crate) indices: u32,

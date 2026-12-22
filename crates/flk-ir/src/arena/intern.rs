@@ -474,20 +474,6 @@ fn hash_expr_str(s: &str) -> u64 {
     mix64(h.finish())
 }
 
-/// Precomputed per-declaration metadata for fast Lazy NbE evaluation.
-#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
-pub struct DeclMeta {
-    /// Number of leading `Lam` binders in the declaration's value (0 if none).
-    pub lam_arity: u16,
-    /// Bit `i` (`0 <= i < lam_arity.min(64)`) is 1 iff outer lambda parameter `i` may occur
-    /// free in the inner body after peeling `lam_arity.min(64)` leading `Lam`s.
-    /// A `0` bit guarantees the argument is dead when applied to `>= lam_arity.min(64)` args.
-    pub used_args: u64,
-    /// Head constant name of the declaration's body after peeling all leading `Lam`/`MData`
-    /// and stripping `MData`/`App` spines, or `NameId::ANONYMOUS` if the head is not `Const`.
-    pub body_head: NameId,
-}
-
 /// Exact slice bounds in `GlobalArena::decls` corresponding to one atomic NDJSON `inductive` block.
 /// Enables Role 3 to validate mutual/nested inductive blocks, forged `all` lists, and orphan recursors.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -546,267 +532,103 @@ pub enum ExprInput<'a> {
     FVar(FVarId),
 }
 
-/// Exact Lean 4 kernel native binary `Nat` reduction operations (14 ops; strictly excludes `Nat.log2`/`Nat.pred`).
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
-pub enum NativeNatBinOp {
-    Add,
-    Sub,
-    Mul,
-    Pow,
-    Gcd,
-    Mod,
-    Div,
-    Beq,
-    Ble,
-    Land,
-    Lor,
-    Xor,
-    ShiftLeft,
-    ShiftRight,
-}
+macro_rules! for_each_well_known {
+    ($mac:ident) => {
+        $mac! {
+            nat => &["Nat"],
+            nat_zero => &["Nat", "zero"],
+            nat_succ => &["Nat", "succ"],
+            nat_add => &["Nat", "add"],
+            nat_sub => &["Nat", "sub"],
+            nat_mul => &["Nat", "mul"],
+            nat_pow => &["Nat", "pow"],
+            nat_gcd => &["Nat", "gcd"],
+            nat_mod => &["Nat", "mod"],
+            nat_div => &["Nat", "div"],
+            nat_beq => &["Nat", "beq"],
+            nat_ble => &["Nat", "ble"],
+            nat_land => &["Nat", "land"],
+            nat_lor => &["Nat", "lor"],
+            nat_xor => &["Nat", "xor"],
+            nat_shift_left => &["Nat", "shiftLeft"],
+            nat_shift_right => &["Nat", "shiftRight"],
 
-/// Pre-resolved `NameId` table for Lean 4 kernel well-known constants (O(1) lookup, zero arena mutation).
-#[derive(Copy, Clone, Debug, Default)]
-pub struct WellKnownNames {
-    pub nat: Option<NameId>,
-    pub nat_zero: Option<NameId>,
-    pub nat_succ: Option<NameId>,
-    pub nat_add: Option<NameId>,
-    pub nat_sub: Option<NameId>,
-    pub nat_mul: Option<NameId>,
-    pub nat_pow: Option<NameId>,
-    pub nat_gcd: Option<NameId>,
-    pub nat_mod: Option<NameId>,
-    pub nat_div: Option<NameId>,
-    pub nat_beq: Option<NameId>,
-    pub nat_ble: Option<NameId>,
-    pub nat_land: Option<NameId>,
-    pub nat_lor: Option<NameId>,
-    pub nat_xor: Option<NameId>,
-    pub nat_shift_left: Option<NameId>,
-    pub nat_shift_right: Option<NameId>,
+            bool_ => &["Bool"],
+            bool_true => &["Bool", "true"],
+            bool_false => &["Bool", "false"],
 
-    pub bool_: Option<NameId>,
-    pub bool_true: Option<NameId>,
-    pub bool_false: Option<NameId>,
+            string => &["String"],
+            string_of_list => &["String", "ofList"],
+            string_mk => &["String", "mk"],
+            list => &["List"],
+            list_nil => &["List", "nil"],
+            list_cons => &["List", "cons"],
+            char_ => &["Char"],
+            char_of_nat => &["Char", "ofNat"],
 
-    pub string: Option<NameId>,
-    pub string_of_list: Option<NameId>,
-    pub string_mk: Option<NameId>,
-    pub list: Option<NameId>,
-    pub list_nil: Option<NameId>,
-    pub list_cons: Option<NameId>,
-    pub char_: Option<NameId>,
-    pub char_of_nat: Option<NameId>,
-    pub uint32: Option<NameId>,
+            eq => &["Eq"],
+            eq_refl => &["Eq", "refl"],
 
-    pub quot: Option<NameId>,
-    pub quot_mk: Option<NameId>,
-    pub quot_lift: Option<NameId>,
-    pub quot_ind: Option<NameId>,
-    pub eq: Option<NameId>,
-    pub eq_refl: Option<NameId>,
+            decidable => &["Decidable"],
+            decidable_intro => &["Decidable", "intro"],
+            fin_mk => &["Fin", "mk"],
+            option_none => &["Option", "none"],
+            option_some => &["Option", "some"],
+            list_rec => &["List", "rec"],
+            list_brec_on => &["List", "brecOn"],
+            pprod_mk => &["PProd", "mk"],
+            punit_unit => &["PUnit", "unit"],
 
-    pub decidable: Option<NameId>,
-    pub decidable_intro: Option<NameId>,
-    pub ite: Option<NameId>,
-    pub dite: Option<NameId>,
-    pub fin_mk: Option<NameId>,
-    pub option_none: Option<NameId>,
-    pub option_some: Option<NameId>,
-    pub list_rec: Option<NameId>,
-    pub list_brec_on: Option<NameId>,
-    pub list_length: Option<NameId>,
-    pub list_get: Option<NameId>,
-    pub list_get_opt_internal: Option<NameId>,
-    pub list_get_bang_internal: Option<NameId>,
-    pub pprod_mk: Option<NameId>,
-    pub punit_unit: Option<NameId>,
-
-    pub lean_of_reduce_bool: Option<NameId>,
-    pub lean_of_reduce_nat: Option<NameId>,
-    pub lean_trust_compiler: Option<NameId>,
-}
-
-impl WellKnownNames {
-    /// Resolve all well-known names via a generic hierarchical path lookup closure.
-    pub fn from_lookup(mut lookup: impl FnMut(&[&str]) -> Option<NameId>) -> Self {
-        Self {
-            nat: lookup(&["Nat"]),
-            nat_zero: lookup(&["Nat", "zero"]),
-            nat_succ: lookup(&["Nat", "succ"]),
-            nat_add: lookup(&["Nat", "add"]),
-            nat_sub: lookup(&["Nat", "sub"]),
-            nat_mul: lookup(&["Nat", "mul"]),
-            nat_pow: lookup(&["Nat", "pow"]),
-            nat_gcd: lookup(&["Nat", "gcd"]),
-            nat_mod: lookup(&["Nat", "mod"]),
-            nat_div: lookup(&["Nat", "div"]),
-            nat_beq: lookup(&["Nat", "beq"]),
-            nat_ble: lookup(&["Nat", "ble"]),
-            nat_land: lookup(&["Nat", "land"]),
-            nat_lor: lookup(&["Nat", "lor"]),
-            nat_xor: lookup(&["Nat", "xor"]),
-            nat_shift_left: lookup(&["Nat", "shiftLeft"]),
-            nat_shift_right: lookup(&["Nat", "shiftRight"]),
-
-            bool_: lookup(&["Bool"]),
-            bool_true: lookup(&["Bool", "true"]),
-            bool_false: lookup(&["Bool", "false"]),
-
-            string: lookup(&["String"]),
-            string_of_list: lookup(&["String", "ofList"]),
-            string_mk: lookup(&["String", "mk"]),
-            list: lookup(&["List"]),
-            list_nil: lookup(&["List", "nil"]),
-            list_cons: lookup(&["List", "cons"]),
-            char_: lookup(&["Char"]),
-            char_of_nat: lookup(&["Char", "ofNat"]),
-            uint32: lookup(&["UInt32"]),
-
-            quot: lookup(&["Quot"]),
-            quot_mk: lookup(&["Quot", "mk"]),
-            quot_lift: lookup(&["Quot", "lift"]),
-            quot_ind: lookup(&["Quot", "ind"]),
-            eq: lookup(&["Eq"]),
-            eq_refl: lookup(&["Eq", "refl"]),
-
-            decidable: lookup(&["Decidable"]),
-            decidable_intro: lookup(&["Decidable", "intro"]),
-            ite: lookup(&["ite"]),
-            dite: lookup(&["dite"]),
-            fin_mk: lookup(&["Fin", "mk"]),
-            option_none: lookup(&["Option", "none"]),
-            option_some: lookup(&["Option", "some"]),
-            list_rec: lookup(&["List", "rec"]),
-            list_brec_on: lookup(&["List", "brecOn"]),
-            list_length: lookup(&["List", "length"]),
-            list_get: lookup(&["List", "get"]),
-            list_get_opt_internal: lookup(&["List", "get?Internal"]),
-            list_get_bang_internal: lookup(&["List", "get!Internal"]),
-            pprod_mk: lookup(&["PProd", "mk"]),
-            punit_unit: lookup(&["PUnit", "unit"]),
-
-            lean_of_reduce_bool: lookup(&["Lean", "ofReduceBool"]),
-            lean_of_reduce_nat: lookup(&["Lean", "ofReduceNat"]),
-            lean_trust_compiler: lookup(&["Lean", "trustCompiler"]),
+            lean_of_reduce_bool => &["Lean", "ofReduceBool"],
+            lean_of_reduce_nat => &["Lean", "ofReduceNat"],
+            lean_trust_compiler => &["Lean", "trustCompiler"],
         }
-    }
+    };
+}
 
-    /// Resolve all well-known names against `arena` using read-only O(1) hash lookups.
-    pub fn from_arena(arena: &GlobalArena) -> Self {
-        Self::from_lookup(|path| arena.lookup_name_path(path))
-    }
+macro_rules! define_well_known_struct {
+    ($($field:ident => $path:expr,)*) => {
+        /// Pre-resolved `NameId` table for Lean 4 kernel well-known constants (O(1) lookup, zero arena mutation).
+        #[derive(Copy, Clone, Debug, Default)]
+        pub struct WellKnownNames {
+            $(pub $field: Option<NameId>,)*
+        }
 
-    /// Incrementally fill only missing (`None`) well-known names from `arena`.
-    /// Once a prelude has populated these entries, subsequent waves perform zero lookups.
-    pub fn refresh_from_arena(&mut self, arena: &GlobalArena) {
-        macro_rules! fill {
-            ($field:ident, $path:expr) => {
-                if self.$field.is_none() {
-                    self.$field = arena.lookup_name_path($path);
+        impl WellKnownNames {
+            /// Resolve all well-known names via a generic hierarchical path lookup closure.
+            pub fn from_lookup(mut lookup: impl FnMut(&[&str]) -> Option<NameId>) -> Self {
+                Self {
+                    $($field: lookup($path),)*
                 }
-            };
-        }
-        fill!(nat, &["Nat"]);
-        fill!(nat_zero, &["Nat", "zero"]);
-        fill!(nat_succ, &["Nat", "succ"]);
-        fill!(nat_add, &["Nat", "add"]);
-        fill!(nat_sub, &["Nat", "sub"]);
-        fill!(nat_mul, &["Nat", "mul"]);
-        fill!(nat_pow, &["Nat", "pow"]);
-        fill!(nat_gcd, &["Nat", "gcd"]);
-        fill!(nat_mod, &["Nat", "mod"]);
-        fill!(nat_div, &["Nat", "div"]);
-        fill!(nat_beq, &["Nat", "beq"]);
-        fill!(nat_ble, &["Nat", "ble"]);
-        fill!(nat_land, &["Nat", "land"]);
-        fill!(nat_lor, &["Nat", "lor"]);
-        fill!(nat_xor, &["Nat", "xor"]);
-        fill!(nat_shift_left, &["Nat", "shiftLeft"]);
-        fill!(nat_shift_right, &["Nat", "shiftRight"]);
-        fill!(bool_, &["Bool"]);
-        fill!(bool_true, &["Bool", "true"]);
-        fill!(bool_false, &["Bool", "false"]);
-        fill!(string, &["String"]);
-        fill!(string_of_list, &["String", "ofList"]);
-        fill!(string_mk, &["String", "mk"]);
-        fill!(list, &["List"]);
-        fill!(list_nil, &["List", "nil"]);
-        fill!(list_cons, &["List", "cons"]);
-        fill!(char_, &["Char"]);
-        fill!(char_of_nat, &["Char", "ofNat"]);
-        fill!(uint32, &["UInt32"]);
-        fill!(quot, &["Quot"]);
-        fill!(quot_mk, &["Quot", "mk"]);
-        fill!(quot_lift, &["Quot", "lift"]);
-        fill!(quot_ind, &["Quot", "ind"]);
-        fill!(eq, &["Eq"]);
-        fill!(eq_refl, &["Eq", "refl"]);
-        fill!(decidable, &["Decidable"]);
-        fill!(decidable_intro, &["Decidable", "intro"]);
-        fill!(ite, &["ite"]);
-        fill!(dite, &["dite"]);
-        fill!(fin_mk, &["Fin", "mk"]);
-        fill!(option_none, &["Option", "none"]);
-        fill!(option_some, &["Option", "some"]);
-        fill!(list_rec, &["List", "rec"]);
-        fill!(list_brec_on, &["List", "brecOn"]);
-        fill!(list_length, &["List", "length"]);
-        fill!(list_get, &["List", "get"]);
-        fill!(list_get_opt_internal, &["List", "get?Internal"]);
-        fill!(list_get_bang_internal, &["List", "get!Internal"]);
-        fill!(pprod_mk, &["PProd", "mk"]);
-        fill!(punit_unit, &["PUnit", "unit"]);
-        fill!(lean_of_reduce_bool, &["Lean", "ofReduceBool"]);
-        fill!(lean_of_reduce_nat, &["Lean", "ofReduceNat"]);
-        fill!(lean_trust_compiler, &["Lean", "trustCompiler"]);
-    }
+            }
 
-    #[inline]
-    pub fn nat_bin_op(&self, name: NameId) -> Option<NativeNatBinOp> {
-        let n = Some(name);
-        if n == self.nat_add {
-            Some(NativeNatBinOp::Add)
-        } else if n == self.nat_sub {
-            Some(NativeNatBinOp::Sub)
-        } else if n == self.nat_mul {
-            Some(NativeNatBinOp::Mul)
-        } else if n == self.nat_pow {
-            Some(NativeNatBinOp::Pow)
-        } else if n == self.nat_gcd {
-            Some(NativeNatBinOp::Gcd)
-        } else if n == self.nat_mod {
-            Some(NativeNatBinOp::Mod)
-        } else if n == self.nat_div {
-            Some(NativeNatBinOp::Div)
-        } else if n == self.nat_beq {
-            Some(NativeNatBinOp::Beq)
-        } else if n == self.nat_ble {
-            Some(NativeNatBinOp::Ble)
-        } else if n == self.nat_land {
-            Some(NativeNatBinOp::Land)
-        } else if n == self.nat_lor {
-            Some(NativeNatBinOp::Lor)
-        } else if n == self.nat_xor {
-            Some(NativeNatBinOp::Xor)
-        } else if n == self.nat_shift_left {
-            Some(NativeNatBinOp::ShiftLeft)
-        } else if n == self.nat_shift_right {
-            Some(NativeNatBinOp::ShiftRight)
-        } else {
-            None
-        }
-    }
+            /// Resolve all well-known names against `arena` using read-only O(1) hash lookups.
+            pub fn from_arena(arena: &GlobalArena) -> Self {
+                Self::from_lookup(|path| arena.lookup_name_path(path))
+            }
 
-    #[inline]
-    pub fn is_decline_axiom(&self, name: NameId) -> bool {
-        let n = Some(name);
-        n == self.lean_of_reduce_bool
-            || n == self.lean_of_reduce_nat
-            || n == self.lean_trust_compiler
-    }
+            /// Incrementally fill only missing (`None`) well-known names from `arena`.
+            /// Once a prelude has populated these entries, subsequent waves perform zero lookups.
+            pub fn refresh_from_arena(&mut self, arena: &GlobalArena) {
+                $(
+                    if self.$field.is_none() {
+                        self.$field = arena.lookup_name_path($path);
+                    }
+                )*
+            }
+
+            #[inline]
+            pub fn is_decline_axiom(&self, name: NameId) -> bool {
+                let n = Some(name);
+                n == self.lean_of_reduce_bool
+                    || n == self.lean_of_reduce_nat
+                    || n == self.lean_trust_compiler
+            }
+        }
+    };
 }
+
+for_each_well_known!(define_well_known_struct);
 
 /// These constructors are identified by their tag and two ordered child
 /// IDs. Binder annotations are retained only on the first insertion.
@@ -886,7 +708,6 @@ pub struct SnapshotArenaParts {
     pub cold_bignats: Vec<BigUint>,
     pub cold_strings: Vec<Box<str>>,
     pub decls: Vec<Decl>,
-    pub decl_meta: Vec<DeclMeta>,
     pub inductive_blocks: Vec<InductiveBlockSpan>,
     pub extra_theorems: Vec<Decl>,
     pub uninterned_exprs: bool,
@@ -908,8 +729,6 @@ pub struct GlobalArena {
     pub decl_by_name: FxHashMap<NameId, DeclId>,
     /// Per-level flag: true iff the `LevelNode` transitively contains any `LevelNode::Param`.
     pub level_has_param: Vec<bool>,
-    /// Per-declaration precomputed metadata (parallel to `decls`).
-    pub decl_meta: Vec<DeclMeta>,
     /// Block grouping spans for atomic `inductive` declarations (parallel to NDJSON inductive lines).
     pub inductive_blocks: Vec<InductiveBlockSpan>,
     /// Re-exported `Decl::Theorem` copies with identical signature to a primary declaration in
@@ -926,14 +745,6 @@ pub struct GlobalArena {
     // implicit slot. Only trust positions assigned by intern_pair or push_uninterned_*,
     // never a raw record appended to the public expr_hot vector.
     adjacent_pairs: Vec<u64>,
-    /// O(1) direct index from `NameId` to the first zero-universe-arg `ExprTag::Const(name, [])`
-    /// in `expr_hot` (`u32::MAX` = absent). Keeps `lookup_const(name, &[])` O(1) even in
-    /// uninterned NDJSON mode without an `expr_table`.
-    const0_expr: Vec<u32>,
-    /// O(1) direct index for `Sort(LevelId(0..8))` (`u32::MAX` = absent).
-    sort_expr: [u32; 8],
-    /// O(1) direct index for `BVar(0..32)` (`u32::MAX` = absent).
-    bvar_expr: [u32; 32],
     /// Monotonically assigned, non-reusable identity for cross-arena cache isolation.
     arena_id: u64,
     /// Monotonically incremented on rollback/replacement so cross-call caches invalidate stale IDs.
@@ -942,9 +753,9 @@ pub struct GlobalArena {
     /// `expr_table`. Any subsequent `intern_*` call lazily indexes `expr_table` on demand so
     /// structural hash-consing holds even on arenas produced by uninterned NDJSON parsing.
     has_uninterned_exprs: bool,
-    /// `true` when constructed in pure uninterned expression mode (skipping `expr_table`,
-    /// `adjacent_pairs`, and `bvar_expr`/`sort_expr`/`const0_expr` side caches so expression
-    /// pushes and ephemeral proof rollbacks run in strict O(1) `Vec::truncate`).
+    /// `true` when constructed in pure uninterned expression mode (skipping `expr_table` and
+    /// `adjacent_pairs` so expression pushes and ephemeral proof rollbacks run in strict O(1)
+    /// `Vec::truncate`).
     skip_expr_side_caches: bool,
 }
 
@@ -981,117 +792,18 @@ impl GlobalArena {
         name_map: &[NameId],
         level_map: &[LevelId],
     ) -> Result<u32, crate::types::KernelError> {
-        debug_assert!(self.skip_expr_side_caches);
-        let new_expr_len = self
-            .expr_hot
-            .len()
-            .checked_add(src.expr_hot.len())
-            .ok_or_else(|| {
-                crate::types::KernelError::new("olean_format", "expression count overflow")
-            })?;
-        if new_expr_len >= MAX_GLOBAL_EXPR_ID {
-            return Err(crate::types::KernelError::new(
-                "olean_format",
-                "GlobalArena ExprId space exhausted (>= 2^31)",
-            ));
-        }
-        let base_expr = self.expr_hot.len() as u32;
-        let base_binder = u32::try_from(self.cold_binders.len())
-            .map_err(|_| crate::types::KernelError::new("olean_format", "cold_binders overflow"))?;
-        let base_level = u32::try_from(self.cold_levels.len())
-            .map_err(|_| crate::types::KernelError::new("olean_format", "cold_levels overflow"))?;
-        let base_bignat = u32::try_from(self.cold_bignats.len())
-            .map_err(|_| crate::types::KernelError::new("olean_format", "cold_bignats overflow"))?;
-        let base_str = u32::try_from(self.cold_strings.len())
-            .map_err(|_| crate::types::KernelError::new("olean_format", "cold_strings overflow"))?;
-        if self
-            .cold_binders
-            .len()
-            .checked_add(src.cold_binders.len())
-            .is_none_or(|n| n > u32::MAX as usize)
-            || self
-                .cold_levels
-                .len()
-                .checked_add(src.cold_levels.len())
-                .is_none_or(|n| n > u32::MAX as usize)
-            || self
-                .cold_bignats
-                .len()
-                .checked_add(src.cold_bignats.len())
-                .is_none_or(|n| n >= u32::MAX as usize)
-            || self
-                .cold_strings
-                .len()
-                .checked_add(src.cold_strings.len())
-                .is_none_or(|n| n > u32::MAX as usize)
-        {
-            return Err(crate::types::KernelError::new(
-                "olean_format",
-                "cold table index space exhausted",
-            ));
-        }
-
-        for b in &mut src.cold_binders {
-            b.name = name_map[b.name.0 as usize];
-        }
-        self.cold_binders.append(&mut src.cold_binders);
-
-        for l in &mut src.cold_levels {
-            *l = level_map[l.0 as usize];
-        }
-        self.cold_levels.append(&mut src.cold_levels);
-
-        self.cold_bignats.append(&mut src.cold_bignats);
-        self.cold_strings.append(&mut src.cold_strings);
-
-        for e in &mut src.expr_hot {
-            match e.tag {
-                ExprTag::BVar | ExprTag::FVar => {}
-                ExprTag::Sort => {
-                    e.a = level_map[e.a as usize].0;
-                }
-                ExprTag::Const => {
-                    e.a = name_map[e.a as usize].0;
-                    if e.c > 0 {
-                        e.b += base_level;
-                    }
-                }
-                ExprTag::App => {
-                    e.a += base_expr;
-                    e.b += base_expr;
-                }
-                ExprTag::Lam | ExprTag::ForallE => {
-                    e.a += base_expr;
-                    e.b += base_expr;
-                    e.c += base_binder;
-                }
-                ExprTag::LetE => {
-                    e.a += base_expr;
-                    e.b += base_expr;
-                    e.c += base_expr;
-                }
-                ExprTag::LitNat => {
-                    if e.c > 0 {
-                        e.c += base_bignat;
-                    }
-                }
-                ExprTag::LitStr => {
-                    e.a += base_str;
-                }
-                ExprTag::MData => {
-                    e.a += base_expr;
-                }
-                ExprTag::Proj => {
-                    e.a = name_map[e.a as usize].0;
-                    e.c += base_expr;
-                }
-            }
-        }
-        self.expr_hot.append(&mut src.expr_hot);
-        self.expr_uses.extend_from_slice(&src.expr_uses);
-        src.expr_uses.clear();
-        self.has_uninterned_exprs = true;
-        Ok(base_expr)
+        self.append_uninterned_exprs_split_bulk(
+            &mut src.expr_hot,
+            &mut src.expr_uses,
+            &mut src.cold_binders,
+            &mut src.cold_levels,
+            &mut src.cold_bignats,
+            &mut src.cold_strings,
+            0,
+            0,
+            name_map,
+            level_map,
+        )
     }
 
     /// Bulk-append a pre-split proof-tail expression chunk into an uninterned `self` with zero
@@ -1329,23 +1041,12 @@ impl GlobalArena {
             if parts.expr_hot.len() != parts.expr_uses.len() {
                 return Err(bad("snapshot expr_hot/expr_uses length mismatch"));
             }
-            if parts.decls.len() != parts.decl_meta.len() {
-                return Err(bad("snapshot decls/decl_meta length mismatch"));
-            }
         } else {
             parts.expr_uses.clear();
             parts
                 .expr_uses
                 .try_reserve_exact(parts.expr_hot.len())
                 .map_err(|_| bad("snapshot expr_uses allocation failed"))?;
-            parts.decl_meta.clear();
-            parts
-                .decl_meta
-                .try_reserve_exact(parts.decls.len())
-                .map_err(|_| bad("snapshot decl_meta allocation failed"))?;
-            parts
-                .decl_meta
-                .resize(parts.decls.len(), DeclMeta::default());
         }
 
         // Validate & index names (`parent < i` guarantees acyclic names).
@@ -1698,12 +1399,6 @@ impl GlobalArena {
             FxHashMap::with_capacity_and_hasher(parts.decls.len(), Default::default());
         for (i, d) in parts.decls.iter().enumerate() {
             validate_decl(d)?;
-            if (parts.decl_meta[i].body_head.0 as usize) >= n_names {
-                return Err(bad("invalid decl_meta body_head index in snapshot"));
-            }
-            if parts.decl_meta[i] != DeclMeta::default() {
-                return Err(bad("snapshot decl_meta mismatch recomputed value"));
-            }
             if decl_by_name.insert(d.name(), DeclId(i as u32)).is_some() {
                 return Err(bad("duplicate declaration name in snapshot"));
             }
@@ -1767,7 +1462,6 @@ impl GlobalArena {
             decls: parts.decls,
             decl_by_name,
             level_has_param,
-            decl_meta: parts.decl_meta,
             inductive_blocks: parts.inductive_blocks,
             extra_theorems: parts.extra_theorems,
             format_version: None,
@@ -1775,9 +1469,6 @@ impl GlobalArena {
             level_table,
             expr_table: InternTable::default(),
             adjacent_pairs: Vec::new(),
-            const0_expr: Vec::new(),
-            sort_expr: [u32::MAX; 8],
-            bvar_expr: [u32::MAX; 32],
             arena_id: alloc_arena_id(),
             mutation_epoch: 0,
             has_uninterned_exprs: true,
@@ -1795,7 +1486,6 @@ impl GlobalArena {
         self.cold_levels = Vec::new();
         self.decls = Vec::new();
         self.decl_by_name = FxHashMap::default();
-        self.decl_meta = Vec::new();
         self.inductive_blocks = Vec::new();
         self.extra_theorems = Vec::new();
     }
@@ -1954,7 +1644,6 @@ impl GlobalArena {
             decls: Vec::with_capacity(decls_cap),
             decl_by_name: FxHashMap::with_capacity_and_hasher(decls_cap, Default::default()),
             level_has_param,
-            decl_meta: Vec::with_capacity(decls_cap),
             inductive_blocks: Vec::new(),
             extra_theorems: Vec::new(),
             format_version: None,
@@ -1972,9 +1661,6 @@ impl GlobalArena {
             } else {
                 Vec::new()
             },
-            const0_expr: Vec::new(),
-            sort_expr: [u32::MAX; 8],
-            bvar_expr: [u32::MAX; 32],
             arena_id: alloc_arena_id(),
             mutation_epoch: 0,
             has_uninterned_exprs: false,
@@ -2371,7 +2057,6 @@ impl GlobalArena {
         shrink_vec(&mut self.levels);
         shrink_vec(&mut self.level_has_param);
         shrink_vec(&mut self.decls);
-        shrink_vec(&mut self.decl_meta);
         let map_slack = (self.decl_by_name.len() / 8).max(1024);
         if self.decl_by_name.capacity() > self.decl_by_name.len().saturating_add(map_slack) {
             self.decl_by_name.shrink_to_fit();
@@ -2385,13 +2070,12 @@ impl GlobalArena {
         self.level_table.drop_storage();
     }
 
-    /// Drop expression-level interning lookup tables (`expr_table`, `adjacent_pairs`,
-    /// `const0_expr`) that are never queried by `kernel_v2`, `audit_axioms`, or receipt
-    /// collection once parsing is complete.
+    /// Drop expression-level interning lookup tables (`expr_table`, `adjacent_pairs`)
+    /// that are never queried by `kernel_v2`, `audit_axioms`, or receipt collection
+    /// once parsing is complete.
     pub fn drop_expr_intern_tables(&mut self) {
         self.expr_table.drop_storage();
         self.adjacent_pairs = Vec::new();
-        self.const0_expr = Vec::new();
     }
 
     /// Free-bvar & open-level bitmask (`expr_uses::*`) for `id`, with conservative fallback
@@ -2409,17 +2093,6 @@ impl GlobalArena {
     // -------------------------------------------------------------------------
 
     #[inline]
-    fn record_const0(&mut self, name: NameId, id: ExprId) {
-        let nidx = name.0 as usize;
-        if nidx >= self.const0_expr.len() {
-            self.const0_expr.resize(nidx + 1, u32::MAX);
-        }
-        if self.const0_expr[nidx] == u32::MAX {
-            self.const0_expr[nidx] = id.0;
-        }
-    }
-
-    #[inline]
     fn mark_adjacent_if_next(&mut self, left: ExprId, right: ExprId, id: ExprId) {
         let next = left.0.max(right.0) as usize + 1;
         let idx = id.0 as usize;
@@ -2435,7 +2108,7 @@ impl GlobalArena {
     #[inline]
     pub fn push_uninterned_bvar(&mut self, idx: u32) -> ExprId {
         let loose = idx.saturating_add(1).min(u16::MAX as u32) as u16;
-        let id = self.push_raw_expr(
+        self.push_raw_expr(
             ExprHot {
                 tag: ExprTag::BVar,
                 flags: 0,
@@ -2445,14 +2118,7 @@ impl GlobalArena {
                 c: 0,
             },
             expr_uses::bvar(idx),
-        );
-        if !self.skip_expr_side_caches
-            && (idx as usize) < self.bvar_expr.len()
-            && self.bvar_expr[idx as usize] == u32::MAX
-        {
-            self.bvar_expr[idx as usize] = id.0;
-        }
-        id
+        )
     }
 
     #[inline]
@@ -2465,7 +2131,7 @@ impl GlobalArena {
             0
         };
         let uses = if has_param { expr_uses::OPEN_LEVELS } else { 0 };
-        let id = self.push_raw_expr(
+        self.push_raw_expr(
             ExprHot {
                 tag: ExprTag::Sort,
                 flags,
@@ -2475,14 +2141,7 @@ impl GlobalArena {
                 c: 0,
             },
             uses,
-        );
-        if !self.skip_expr_side_caches
-            && (level.0 as usize) < self.sort_expr.len()
-            && self.sort_expr[level.0 as usize] == u32::MAX
-        {
-            self.sort_expr[level.0 as usize] = id.0;
-        }
-        id
+        )
     }
 
     #[inline]
@@ -2512,7 +2171,7 @@ impl GlobalArena {
             self.cold_levels.extend_from_slice(levels);
             (start, len)
         };
-        let id = self.push_raw_expr(
+        self.push_raw_expr(
             ExprHot {
                 tag: ExprTag::Const,
                 flags: if has_param {
@@ -2526,11 +2185,7 @@ impl GlobalArena {
                 c: len,
             },
             if has_param { expr_uses::OPEN_LEVELS } else { 0 },
-        );
-        if levels.is_empty() && !self.skip_expr_side_caches {
-            self.record_const0(name, id);
-        }
-        id
+        )
     }
 
     #[inline(always)]
@@ -2874,7 +2529,7 @@ impl GlobalArena {
             Err(idx) => idx,
         };
         let loose = idx.saturating_add(1).min(u16::MAX as u32) as u16;
-        let id = self.push_new_expr_at(
+        self.push_new_expr_at(
             empty_idx,
             h,
             ExprHot {
@@ -2886,11 +2541,7 @@ impl GlobalArena {
                 c: 0,
             },
             expr_uses::bvar(idx),
-        );
-        if (idx as usize) < self.bvar_expr.len() && self.bvar_expr[idx as usize] == u32::MAX {
-            self.bvar_expr[idx as usize] = id.0;
-        }
-        id
+        )
     }
 
     pub fn intern_sort(&mut self, level: LevelId) -> ExprId {
@@ -2914,7 +2565,7 @@ impl GlobalArena {
             0
         };
         let uses = if has_param { expr_uses::OPEN_LEVELS } else { 0 };
-        let id = self.push_new_expr_at(
+        self.push_new_expr_at(
             empty_idx,
             h,
             ExprHot {
@@ -2926,12 +2577,7 @@ impl GlobalArena {
                 c: 0,
             },
             uses,
-        );
-        if (level.0 as usize) < self.sort_expr.len() && self.sort_expr[level.0 as usize] == u32::MAX
-        {
-            self.sort_expr[level.0 as usize] = id.0;
-        }
-        id
+        )
     }
 
     pub fn intern_const(&mut self, name: NameId, levels: &[LevelId]) -> ExprId {
@@ -2978,7 +2624,7 @@ impl GlobalArena {
         } else {
             0
         };
-        let id = self.push_new_expr_at(
+        self.push_new_expr_at(
             empty_idx,
             h,
             ExprHot {
@@ -2990,11 +2636,7 @@ impl GlobalArena {
                 c: len,
             },
             uses,
-        );
-        if levels.is_empty() {
-            self.record_const0(name, id);
-        }
-        id
+        )
     }
 
     #[inline]
@@ -3360,247 +3002,6 @@ impl GlobalArena {
     }
 
     // -------------------------------------------------------------------------
-    // Read-Only Global Expression Lookup Methods (Zero Mutation)
-    // -------------------------------------------------------------------------
-
-    #[inline]
-    pub fn lookup_bvar(&self, idx: u32) -> Option<ExprId> {
-        if let Some(&slot) = self.bvar_expr.get(idx as usize) {
-            if slot != u32::MAX {
-                return Some(ExprId(slot));
-            }
-        }
-        if self.expr_table.len == 0 {
-            return None;
-        }
-        let h = hash_expr_u32_1(ExprTag::BVar, idx);
-        let expr_hot = &self.expr_hot;
-        self.expr_table
-            .find(h, |slot| {
-                let e = expr_hot[slot as usize];
-                e.tag == ExprTag::BVar && e.a == idx
-            })
-            .map(ExprId)
-    }
-
-    #[inline]
-    pub fn lookup_sort(&self, level: LevelId) -> Option<ExprId> {
-        if (level.0 as usize) >= self.levels.len() {
-            return None;
-        }
-        if let Some(&slot) = self.sort_expr.get(level.0 as usize) {
-            if slot != u32::MAX {
-                return Some(ExprId(slot));
-            }
-        }
-        if self.expr_table.len == 0 {
-            return None;
-        }
-        let h = hash_expr_u32_1(ExprTag::Sort, level.0);
-        let expr_hot = &self.expr_hot;
-        self.expr_table
-            .find(h, |slot| {
-                let e = expr_hot[slot as usize];
-                e.tag == ExprTag::Sort && e.a == level.0
-            })
-            .map(ExprId)
-    }
-
-    #[inline]
-    pub fn lookup_const(&self, name: NameId, levels: &[LevelId]) -> Option<ExprId> {
-        if (name.0 as usize) >= self.names.len()
-            || levels.iter().any(|l| (l.0 as usize) >= self.levels.len())
-        {
-            return None;
-        }
-        if levels.is_empty() {
-            if let Some(&slot) = self.const0_expr.get(name.0 as usize) {
-                if slot != u32::MAX {
-                    return Some(ExprId(slot));
-                }
-            }
-        }
-        if self.expr_table.len == 0 {
-            return None;
-        }
-        let h = hash_expr_const(name, levels);
-        let expr_hot = &self.expr_hot;
-        let cold_levels = &self.cold_levels;
-        self.expr_table
-            .find(h, |slot| {
-                let e = expr_hot[slot as usize];
-                if e.tag != ExprTag::Const || e.a != name.0 || (e.c as usize) != levels.len() {
-                    return false;
-                }
-                let start = e.b as usize;
-                &cold_levels[start..start + levels.len()] == levels
-            })
-            .map(ExprId)
-    }
-
-    #[inline]
-    #[doc(hidden)]
-    pub fn lookup_pair(&self, tag: ExprTag, left: ExprId, right: ExprId) -> Option<ExprId> {
-        let child = left.0.max(right.0) as usize;
-        if child >= self.expr_hot.len().saturating_sub(1) {
-            return None;
-        }
-        if let Some(id) = self.adjacent_pair(child + 1, tag, left, right) {
-            return Some(id);
-        }
-        if self.expr_table.len == 0 {
-            return None;
-        }
-        let h = hash_expr_u32_2(tag, left.0, right.0);
-        self.expr_table
-            .find(h, |slot| {
-                let e = self.expr_hot[slot as usize];
-                e.tag == tag && e.a == left.0 && e.b == right.0
-            })
-            .map(ExprId)
-    }
-
-    #[inline]
-    pub fn lookup_app(&self, fn_id: ExprId, arg_id: ExprId) -> Option<ExprId> {
-        self.lookup_pair(ExprTag::App, fn_id, arg_id)
-    }
-
-    /// Read-only structural alpha-equivalence lookup for `Lam`, ignoring binder metadata.
-    #[inline]
-    pub fn lookup_lam(&self, domain_ty: ExprId, body: ExprId) -> Option<ExprId> {
-        self.lookup_pair(ExprTag::Lam, domain_ty, body)
-    }
-
-    /// Read-only structural alpha-equivalence lookup for `ForallE`, ignoring binder metadata.
-    #[inline]
-    pub fn lookup_forall(&self, domain_ty: ExprId, body: ExprId) -> Option<ExprId> {
-        self.lookup_pair(ExprTag::ForallE, domain_ty, body)
-    }
-
-    /// Read-only lookup for `LetE` (ignores `binder_name`; preserves `non_dep`).
-    #[inline]
-    pub fn lookup_let(
-        &self,
-        ty: ExprId,
-        value: ExprId,
-        body: ExprId,
-        non_dep: bool,
-    ) -> Option<ExprId> {
-        if self.expr_table.len == 0
-            || (ty.0 as usize) >= self.expr_hot.len()
-            || (value.0 as usize) >= self.expr_hot.len()
-            || (body.0 as usize) >= self.expr_hot.len()
-        {
-            return None;
-        }
-        let h = hash_expr_let(ty, value, body, non_dep);
-        let expr_hot = &self.expr_hot;
-        self.expr_table
-            .find(h, |slot| {
-                let e = expr_hot[slot as usize];
-                e.tag == ExprTag::LetE
-                    && e.a == ty.0
-                    && e.b == value.0
-                    && e.c == body.0
-                    && ((e.flags & expr_flags::NON_DEP_LET) != 0) == non_dep
-            })
-            .map(ExprId)
-    }
-
-    #[inline]
-    pub fn lookup_proj(
-        &self,
-        struct_name: NameId,
-        field_idx: u32,
-        struct_expr: ExprId,
-    ) -> Option<ExprId> {
-        if self.expr_table.len == 0
-            || (struct_name.0 as usize) >= self.names.len()
-            || (struct_expr.0 as usize) >= self.expr_hot.len()
-        {
-            return None;
-        }
-        let h = hash_expr_u32_3(ExprTag::Proj, struct_name.0, field_idx, struct_expr.0);
-        let expr_hot = &self.expr_hot;
-        self.expr_table
-            .find(h, |slot| {
-                let e = expr_hot[slot as usize];
-                e.tag == ExprTag::Proj
-                    && e.a == struct_name.0
-                    && e.b == field_idx
-                    && e.c == struct_expr.0
-            })
-            .map(ExprId)
-    }
-
-    #[inline]
-    pub fn lookup_mdata(&self, inner: ExprId) -> Option<ExprId> {
-        if self.expr_table.len == 0 || (inner.0 as usize) >= self.expr_hot.len() {
-            return None;
-        }
-        let h = hash_expr_u32_1(ExprTag::MData, inner.0);
-        let expr_hot = &self.expr_hot;
-        self.expr_table
-            .find(h, |slot| {
-                let e = expr_hot[slot as usize];
-                e.tag == ExprTag::MData && e.a == inner.0
-            })
-            .map(ExprId)
-    }
-
-    #[inline]
-    pub fn lookup_nat_u64(&self, v: u64) -> Option<ExprId> {
-        if self.expr_table.len == 0 {
-            return None;
-        }
-        let lo = v as u32;
-        let hi = (v >> 32) as u32;
-        let h = hash_expr_nat_u64(v);
-        let expr_hot = &self.expr_hot;
-        self.expr_table
-            .find(h, |slot| {
-                let e = expr_hot[slot as usize];
-                e.tag == ExprTag::LitNat && e.c == 0 && e.a == lo && e.b == hi
-            })
-            .map(ExprId)
-    }
-
-    #[inline]
-    pub fn lookup_nat_big(&self, v: &BigUint) -> Option<ExprId> {
-        if self.expr_table.len == 0 {
-            return None;
-        }
-        if let Some(small) = v.to_u64() {
-            return self.lookup_nat_u64(small);
-        }
-        let h = hash_expr_nat_big(v);
-        let expr_hot = &self.expr_hot;
-        let cold_bignats = &self.cold_bignats;
-        self.expr_table
-            .find(h, |slot| {
-                let e = expr_hot[slot as usize];
-                e.tag == ExprTag::LitNat && e.c != 0 && &cold_bignats[(e.c - 1) as usize] == v
-            })
-            .map(ExprId)
-    }
-
-    #[inline]
-    pub fn lookup_str(&self, s: &str) -> Option<ExprId> {
-        if self.expr_table.len == 0 {
-            return None;
-        }
-        let h = hash_expr_str(s);
-        let expr_hot = &self.expr_hot;
-        let cold_strings = &self.cold_strings;
-        self.expr_table
-            .find(h, |slot| {
-                let e = expr_hot[slot as usize];
-                e.tag == ExprTag::LitStr && cold_strings[e.a as usize].as_ref() == s
-            })
-            .map(ExprId)
-    }
-
-    // -------------------------------------------------------------------------
     // Fast Hot/Cold Expression Query Methods
     // -------------------------------------------------------------------------
 
@@ -3698,12 +3099,10 @@ impl GlobalArena {
     // -------------------------------------------------------------------------
 
     /// Append a declaration and index its first occurrence in `decl_by_name`.
-    /// `DeclMeta` is zero-initialized (unused by the unified v2 kernel).
     pub fn push_decl(&mut self, decl: Decl) -> DeclId {
         let id = DeclId(self.decls.len() as u32);
         let name = decl.name();
         self.decls.push(decl);
-        self.decl_meta.push(DeclMeta::default());
         // Keep the first occurrence so Role 3 (`decl.rs`) can detect duplicate decl names cleanly.
         self.decl_by_name.entry(name).or_insert(id);
         id
@@ -3760,11 +3159,6 @@ impl GlobalArena {
     pub fn get_decl_by_name(&self, name: NameId) -> Option<(DeclId, &Decl)> {
         let id = self.decl_by_name.get(&name).copied()?;
         Some((id, &self.decls[id.0 as usize]))
-    }
-
-    #[inline]
-    pub fn get_decl_meta(&self, id: DeclId) -> DeclMeta {
-        self.decl_meta[id.0 as usize]
     }
 
     #[inline]
@@ -3856,7 +3250,7 @@ impl GlobalArena {
             self.cold_strings.len()
         );
         assert!(
-            ckpt.decls_len <= self.decls.len() && ckpt.decls_len <= self.decl_meta.len(),
+            ckpt.decls_len <= self.decls.len(),
             "ArenaCheckpoint decls_len ({}) out of bounds (<= {})",
             ckpt.decls_len,
             self.decls.len()
@@ -3901,7 +3295,6 @@ impl GlobalArena {
         {
             // Pure uninterned mode: O(1) rollback with zero hash-table or side-cache scanning.
             debug_assert!(self.adjacent_pairs.is_empty());
-            debug_assert!(self.const0_expr.is_empty());
         } else {
             let expr_hot = &self.expr_hot;
             let cold_levels = &self.cold_levels;
@@ -3924,25 +3317,6 @@ impl GlobalArena {
             adjacent.truncate(ckpt.exprs_len.div_ceil(64));
             if let Some(word) = adjacent.get_mut(ckpt.exprs_len / 64) {
                 *word &= (1 << (ckpt.exprs_len % 64)) - 1;
-            }
-            let cutoff_expr = ckpt.exprs_len as u32;
-            for slot in &mut self.bvar_expr {
-                if *slot != u32::MAX && *slot >= cutoff_expr {
-                    *slot = u32::MAX;
-                }
-            }
-            for slot in &mut self.sort_expr {
-                if *slot != u32::MAX && *slot >= cutoff_expr {
-                    *slot = u32::MAX;
-                }
-            }
-            if self.const0_expr.len() > ckpt.names_len {
-                self.const0_expr.truncate(ckpt.names_len);
-            }
-            for slot in &mut self.const0_expr {
-                if *slot != u32::MAX && *slot >= cutoff_expr {
-                    *slot = u32::MAX;
-                }
             }
         }
 
@@ -3978,7 +3352,6 @@ impl GlobalArena {
         self.cold_bignats.truncate(ckpt.cold_bignats_len);
         self.cold_strings.truncate(ckpt.cold_strings_len);
         self.decls.truncate(ckpt.decls_len);
-        self.decl_meta.truncate(ckpt.decls_len);
         self.inductive_blocks.truncate(ckpt.inductive_blocks_len);
         self.extra_theorems.truncate(ckpt.extra_theorems_len);
         #[inline]
@@ -4003,7 +3376,6 @@ impl GlobalArena {
         maybe_shrink_vec(&mut self.cold_bignats, ckpt.cold_bignats_len, 4_096);
         maybe_shrink_vec(&mut self.cold_strings, ckpt.cold_strings_len, 4_096);
         maybe_shrink_vec(&mut self.decls, ckpt.decls_len, 4_096);
-        maybe_shrink_vec(&mut self.decl_meta, ckpt.decls_len, 4_096);
         maybe_shrink_vec(&mut self.inductive_blocks, ckpt.inductive_blocks_len, 4_096);
         maybe_shrink_vec(&mut self.extra_theorems, ckpt.extra_theorems_len, 4_096);
 
@@ -4102,12 +3474,10 @@ mod tests {
         }
         let mark = arena.checkpoint();
         for (b, lam, pi, app, rev) in pairs.into_iter().rev() {
-            assert_eq!(arena.lookup_lam(dom, b), Some(lam));
-            assert_eq!(arena.lookup_forall(dom, b), Some(pi));
-            assert_eq!(arena.lookup_app(dom, b), Some(app));
-            assert_eq!(arena.lookup_app(b, dom), Some(rev));
             assert_eq!(arena.intern_lam(y, dom, b, BinderInfo::Implicit), lam);
             assert_eq!(arena.intern_forall(x, dom, b, BinderInfo::Default), pi);
+            assert_eq!(arena.intern_app(dom, b), app);
+            assert_eq!(arena.intern_app(b, dom), rev);
             assert_eq!(arena.get_expr_binder(lam).unwrap().name, x);
             assert_eq!(
                 arena.get_expr_binder(pi).unwrap().info,
@@ -4138,20 +3508,27 @@ mod tests {
                     let _ = arena.intern_nat_u64(i as u64);
                 }
                 arena.rollback(mark);
-                assert_eq!(arena.lookup_app(first, first), Some(kept));
-                assert_eq!(arena.lookup_app(first, kept), Some(other));
-                assert_eq!(arena.lookup_app(kept, first), Some(hashed));
-                assert_eq!(arena.lookup_app(first, tail), None);
-                assert_eq!(arena.lookup_app(tail, first), None);
+                assert_eq!(arena.intern_app(first, first), kept);
+                assert_eq!(arena.intern_app(first, kept), other);
+                assert_eq!(arena.intern_app(kept, first), hashed);
+                assert_eq!(arena.checkpoint(), mark);
                 assert_eq!(arena.expr_table.len, 2);
-                // A public vector append must not inherit a discarded bit.
+                // A public vector append must not inherit a discarded adjacent_pairs bit.
                 arena.expr_hot.push(raw);
-                assert_eq!(arena.lookup_app(tail, first), None);
+                assert!(arena
+                    .adjacent_pair(gone.0 as usize, ExprTag::App, tail, first)
+                    .is_none());
                 arena.expr_hot.pop();
                 let new = arena.intern_forall(NameId::ANONYMOUS, tail, first, BinderInfo::Default);
                 assert_eq!(new, gone);
-                assert_eq!(arena.lookup_app(tail, first), None);
-                assert_eq!(arena.lookup_forall(tail, first), Some(new));
+                assert_eq!(
+                    arena.adjacent_pair(gone.0 as usize, ExprTag::App, tail, first),
+                    None
+                );
+                assert_eq!(
+                    arena.adjacent_pair(gone.0 as usize, ExprTag::ForallE, tail, first),
+                    Some(new)
+                );
                 arena.rollback(mark);
             }
         }
@@ -4408,8 +3785,6 @@ mod tests {
             safety: DefinitionSafety::Safe,
             all: Box::new([nf]),
         });
-        let meta = arena.get_decl_meta(did);
-        assert_eq!(meta, DeclMeta::default());
         assert_eq!(arena.get_decl_id(nf), Some(did));
         assert_eq!(arena.get_decl(did).name(), nf);
     }
@@ -4424,99 +3799,6 @@ mod tests {
         for i in 0..500u32 {
             assert_eq!(arena.intern_bvar(i), ids[i as usize]);
         }
-    }
-
-    #[test]
-    fn lookup_methods_match_all_interned_kinds_and_miss_cleanly() {
-        let mut arena = GlobalArena::new();
-        let nu = arena.intern_name_str(NameId::ANONYMOUS, "u");
-        let nf = arena.intern_name_str(NameId::ANONYMOUS, "f");
-        let ns = arena.intern_name_str(NameId::ANONYMOUS, "S");
-        let lu = arena.intern_level(LevelNode::Param(nu));
-        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
-
-        assert_eq!(arena.lookup_bvar(0), None);
-        let b0 = arena.intern_bvar(0);
-        assert_eq!(arena.lookup_bvar(0), Some(b0));
-        assert_eq!(arena.lookup_bvar(1), None);
-
-        assert_eq!(arena.lookup_sort(LevelId::ZERO), None);
-        let prop = arena.intern_sort(LevelId::ZERO);
-        assert_eq!(arena.lookup_sort(LevelId::ZERO), Some(prop));
-        assert_eq!(arena.lookup_sort(l1), None);
-        assert_eq!(arena.lookup_sort(LevelId(999)), None);
-
-        let c_f = arena.intern_const(nf, &[LevelId::ZERO, lu]);
-        assert_eq!(arena.lookup_const(nf, &[LevelId::ZERO, lu]), Some(c_f));
-        assert_eq!(arena.lookup_const(nf, &[lu]), None);
-        assert_eq!(arena.lookup_const(ns, &[LevelId::ZERO, lu]), None);
-        assert_eq!(arena.lookup_const(NameId(999), &[]), None);
-
-        let app = arena.intern_app(c_f, prop);
-        assert_eq!(arena.lookup_app(c_f, prop), Some(app));
-        assert_eq!(arena.lookup_app(prop, c_f), None);
-
-        let lam = arena.intern_lam(nu, prop, b0, BinderInfo::Implicit);
-        assert_eq!(arena.lookup_lam(prop, b0), Some(lam));
-        assert_eq!(arena.lookup_lam(b0, prop), None);
-
-        let pi = arena.intern_forall(nu, prop, b0, BinderInfo::StrictImplicit);
-        assert_eq!(arena.lookup_forall(prop, b0), Some(pi));
-        assert_eq!(arena.lookup_forall(b0, prop), None);
-
-        let let_dep = arena.intern_let(nu, prop, prop, b0, false);
-        assert_eq!(arena.lookup_let(prop, prop, b0, false), Some(let_dep));
-        assert_eq!(arena.lookup_let(prop, prop, b0, true), None);
-
-        let proj = arena.intern_proj(ns, 2, c_f);
-        assert_eq!(arena.lookup_proj(ns, 2, c_f), Some(proj));
-        assert_eq!(arena.lookup_proj(ns, 1, c_f), None);
-
-        let md = arena.intern_mdata(app);
-        assert_eq!(arena.lookup_mdata(app), Some(md));
-        assert_eq!(arena.lookup_mdata(c_f), None);
-
-        let n42 = arena.intern_nat_u64(42);
-        assert_eq!(arena.lookup_nat_u64(42), Some(n42));
-        assert_eq!(arena.lookup_nat_u64(43), None);
-        assert_eq!(arena.lookup_nat_big(&BigUint::from(42u64)), Some(n42));
-        assert_eq!(arena.lookup_nat_big(&BigUint::from(43u64)), None);
-
-        let huge = BigUint::parse_bytes(b"1844674407370955161600", 10).unwrap();
-        let huge_other = BigUint::parse_bytes(b"1844674407370955161601", 10).unwrap();
-        let n_huge = arena.intern_nat_big(&huge);
-        assert_eq!(arena.lookup_nat_big(&huge), Some(n_huge));
-        assert_eq!(arena.lookup_nat_big(&huge_other), None);
-
-        let s = arena.intern_str("abc");
-        assert_eq!(arena.lookup_str("abc"), Some(s));
-        assert_eq!(arena.lookup_str("def"), None);
-    }
-
-    #[test]
-    fn decl_meta_is_zero_initialized_in_v2() {
-        let mut arena = GlobalArena::new();
-        let n_d1 = arena.intern_name_str(NameId::ANONYMOUS, "d1");
-        let n_d4 = arena.intern_name_str(NameId::ANONYMOUS, "d4");
-        let prop = arena.intern_sort(LevelId::ZERO);
-        let d1 = arena.push_decl(Decl::Definition {
-            name: n_d1,
-            level_params: Box::new([]),
-            ty: prop,
-            val: prop,
-            hints: ReducibilityHints::Regular(1),
-            safety: DefinitionSafety::Safe,
-            all: Box::new([n_d1]),
-        });
-        assert_eq!(arena.get_decl_meta(d1), DeclMeta::default());
-        let d4 = arena.push_decl(Decl::Axiom {
-            name: n_d4,
-            level_params: Box::new([]),
-            ty: prop,
-            is_unsafe: false,
-        });
-        assert_eq!(arena.get_decl_meta(d4), DeclMeta::default());
-        assert_eq!(DeclMeta::default().body_head, NameId::ANONYMOUS);
     }
 
     #[test]
@@ -4679,7 +3961,6 @@ mod tests {
             assert_eq!(arena.cold_bignats.len(), ckpt.cold_bignats_len);
             assert_eq!(arena.cold_strings.len(), ckpt.cold_strings_len);
             assert_eq!(arena.decls.len(), ckpt.decls_len);
-            assert_eq!(arena.decl_meta.len(), ckpt.decls_len);
             assert_eq!(arena.inductive_blocks.len(), ckpt.inductive_blocks_len);
             assert_eq!(arena.name_table.len, ckpt.names_len - 1);
             assert_eq!(arena.level_table.len, ckpt.levels_len - 1);
@@ -4689,9 +3970,11 @@ mod tests {
             // Rolled-back names/exprs/decls must be invisible (no dangling slots).
             assert_eq!(arena.lookup_name_path(&["Lean", "trustCompiler"]), None);
             assert_eq!(arena.lookup_name_str(NameId::ANONYMOUS, "TmpLemma"), None);
-            assert_eq!(arena.lookup_str("ephemeral_kproof_str"), None);
-            assert_eq!(arena.lookup_nat_big(&big_new_val), None);
-            assert_eq!(arena.lookup_const(n_tmp_num, &[l_tmp, l2]), None);
+            assert!(!arena
+                .cold_strings
+                .iter()
+                .any(|s| s.as_ref() == "ephemeral_kproof_str"));
+            assert!(!arena.cold_bignats.contains(&big_new_val));
             assert_eq!(arena.get_decl_id(n_tmp_num), None);
             assert_eq!(arena.get_decl_id(n_add), Some(base_decl_id));
             let wk_after = WellKnownNames::from_arena(&arena);
@@ -4699,21 +3982,28 @@ mod tests {
             assert_eq!(wk_after.nat, base_wk.nat);
             assert_eq!(wk_after.nat_add, base_wk.nat_add);
 
-            // All base entries must remain intact and resolve to their original IDs.
+            // All base entries must remain intact and resolve to their original IDs without growing.
             assert_eq!(arena.lookup_name_path(&["Nat", "add"]), Some(n_add));
             assert_eq!(arena.intern_name_num(n_nat, 42), n_base_42);
             assert_eq!(arena.intern_level(LevelNode::Max(l1, lu)), lmax);
-            assert_eq!(arena.lookup_const(n_nat, &[l1]), Some(c_nat));
-            assert_eq!(arena.lookup_app(c_nat, sort_0), Some(app_base));
-            assert_eq!(arena.lookup_lam(sort_0, b0), Some(lam_base));
-            assert_eq!(arena.lookup_forall(sort_0, b0), Some(pi_base));
-            assert_eq!(arena.lookup_let(sort_0, sort_0, b0, true), Some(let_base));
-            assert_eq!(arena.lookup_nat_u64(77), Some(nat_u64_base));
-            assert_eq!(arena.lookup_nat_big(&big_base_val), Some(nat_big_base));
-            assert_eq!(arena.lookup_str("base_str"), Some(str_base));
-            assert_eq!(arena.lookup_proj(n_nat, 0, c_nat), Some(proj_base));
-            assert_eq!(arena.lookup_mdata(app_base), Some(mdata_base));
+            assert_eq!(arena.intern_const(n_nat, &[l1]), c_nat);
+            assert_eq!(arena.intern_app(c_nat, sort_0), app_base);
+            assert_eq!(
+                arena.intern_lam(n_u, sort_0, b0, BinderInfo::Default),
+                lam_base
+            );
+            assert_eq!(
+                arena.intern_forall(n_u, sort_0, b0, BinderInfo::Implicit),
+                pi_base
+            );
+            assert_eq!(arena.intern_let(n_u, sort_0, sort_0, b0, true), let_base);
+            assert_eq!(arena.intern_nat_u64(77), nat_u64_base);
+            assert_eq!(arena.intern_nat_big(&big_base_val), nat_big_base);
+            assert_eq!(arena.intern_str("base_str"), str_base);
+            assert_eq!(arena.intern_proj(n_nat, 0, c_nat), proj_base);
+            assert_eq!(arena.intern_mdata(app_base), mdata_base);
             assert_eq!(arena.get_expr(fvar_base).tag, ExprTag::FVar);
+            assert_eq!(arena.checkpoint(), ckpt);
         }
 
         // Idempotent rollback when already at checkpoint.
@@ -4736,7 +4026,6 @@ mod tests {
         assert_eq!(empty_arena.name_table.len, 0);
         assert_eq!(empty_arena.level_table.len, 0);
         assert_eq!(empty_arena.expr_table.len, 0);
-        assert_eq!(empty_arena.lookup_bvar(0), None);
         assert_eq!(
             empty_arena.lookup_name_str(NameId::ANONYMOUS, "bulk_0"),
             None
@@ -4765,14 +4054,15 @@ mod tests {
                 arena.lookup_name_str(NameId::ANONYMOUS, &format!("keep_{i}")),
                 Some(n)
             );
-            assert_eq!(arena.lookup_nat_u64(i as u64), Some(e));
+            assert_eq!(arena.intern_nat_u64(i as u64), e);
         }
+        assert_eq!(arena.checkpoint(), ckpt);
         for i in 300..360u32 {
             assert_eq!(
                 arena.lookup_name_str(NameId::ANONYMOUS, &format!("drop_{i}")),
                 None
             );
-            assert_eq!(arena.lookup_nat_u64(i as u64), None);
         }
+        assert_eq!(arena.intern_nat_u64(300), ExprId(300));
     }
 }
