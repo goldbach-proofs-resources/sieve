@@ -13,24 +13,12 @@ TIER_S_FORBIDDEN = {
     "Cargo.lock",
     "NOTICE",
     "LICENSE",
-    "src/types.rs",
+    "src/lib.rs",
     "src/main.rs",
-    "src/daemon.rs",
     "scripts/check_tier_b_pr.py",
     "scripts/audit_repo_hygiene.py",
-    "src/kernel/inductive.rs",
-    "src/kernel/equality.rs",
-    "src/kernel/reduce.rs",
-    "src/kernel/compute.rs",
-    "src/kernel/source.rs",
-    "src/kernel/infer.rs",
-    "src/kernel/quot.rs",
-    "src/kernel/decl.rs",
-    "src/kernel/level.rs",
 }
 TIER_S_FORBIDDEN_PREFIXES = (
-    "src/kernel/",
-    "src/parse/",
     "crates/flk-ir/",
     "crates/flk-kernel/",
     "crates/flk-frontend/",
@@ -146,7 +134,7 @@ def self_test():
         root = Path(tmp)
         issue = root / "issue.md"
         issue.write_text(
-            "## ALLOWED_FILES\n- `scripts/foo.py`\n- 禁止修改：`src/types.rs`\n",
+            "## ALLOWED_FILES\n- `scripts/foo.py`\n- 禁止修改：`src/lib.rs`\n",
             encoding="utf-8",
         )
         allowed = parse_allowed_files(issue.resolve().read_text(encoding="utf-8"))
@@ -175,11 +163,8 @@ def self_test():
             "Cargo.lock",
             "NOTICE",
             "LICENSE",
-            "src/types.rs",
+            "src/lib.rs",
             "src/main.rs",
-            "src/daemon.rs",
-            "src/kernel/reduce.rs",
-            "src/parse/ndjson.rs",
             "crates/flk-kernel/src/reduce.rs",
             "crates/flk-ir/src/types.rs",
             "crates/flk-frontend/src/parse/ndjson.rs",
@@ -227,7 +212,8 @@ def self_test():
         _git(repo, "config", "user.email", "test@example.com")
         _git(repo, "config", "commit.gpgsign", "false")
         (repo / "scripts").mkdir()
-        (repo / "src" / "parse").mkdir(parents=True)
+        (repo / "crates" / "flk-frontend" / "src").mkdir(parents=True)
+        (repo / "src").mkdir()
         (repo / "scripts" / "foo.py").write_text("x = 1\n", encoding="utf-8")
         (repo / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
         _git(repo, "add", ".")
@@ -263,9 +249,9 @@ def self_test():
 
         # Adding a Tier-S file on the PR branch must FAIL
         _git(repo, "checkout", "junior/test-pr")
-        (repo / "src" / "parse" / "bad.rs").write_text("// forbidden\n", encoding="utf-8")
-        _git(repo, "add", "src/parse/bad.rs")
-        _git(repo, "commit", "-m", "touch Tier-S parse dir")
+        (repo / "crates" / "flk-frontend" / "src" / "bad.rs").write_text("// forbidden\n", encoding="utf-8")
+        _git(repo, "add", "crates/flk-frontend/src/bad.rs")
+        _git(repo, "commit", "-m", "touch Tier-S frontend dir")
         r_three_dot_fail = subprocess.run(
             [
                 sys.executable, __file__,
@@ -280,7 +266,7 @@ def self_test():
         )
         assert r_three_dot_fail.returncode == 1
         fail_data = json.loads(r_three_dot_fail.stdout)
-        assert any("Tier-S" in v and "src/parse/bad.rs" in v for v in fail_data["violations"])
+        assert any("Tier-S" in v and "crates/flk-frontend/src/bad.rs" in v for v in fail_data["violations"])
     print("Self-test passed")
 
 
