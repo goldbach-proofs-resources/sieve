@@ -1087,6 +1087,27 @@ target = "redteam_soundness_m4"
 positive_test = "m4_nat_1_plus_14_u64_and_biguint_positive_accepts"
 negative_test = "m4_issue249_forged_nat_add_proves_false_and_requires_verify_builtins"
 
+[[guards]]
+id = "v2_builtins_spec_ind_meta_gate"
+category = "builtins_pin"
+file = "crates/flk-builtins-audit/src/spec.rs"
+description = "check_ind_spec must reject inductive declarations whose constructor list or metadata violates canonical spec"
+anchor = '''    if !meta_ok {
+        return Err(pin_err(format!(
+            "`{}` inductive metadata does not match canonical specification",
+            spec.label
+        )));
+    }'''
+replacement = '''    if false && !meta_ok {
+        return Err(pin_err(format!(
+            "`{}` inductive metadata does not match canonical specification",
+            spec.label
+        )));
+    }'''
+target = "lib"
+positive_test = "tests::issue423_canonical_bool_and_nat_specs_accepted"
+negative_test = "tests::issue423_declarative_spec_rejects_swapped_bool_ctors_and_bad_nat_succ"
+
 # ============================================================================
 # 10. Phase 0 Soundness Guards (64..)
 # ============================================================================

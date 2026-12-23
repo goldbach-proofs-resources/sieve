@@ -476,6 +476,17 @@ FAIL_CLOSED_FILES = {
     "crates/flk-cli/Cargo.toml",
 }
 
+FAIL_CLOSED_DIR_PREFIXES = (
+    "crates/flk-builtins-audit/src/",
+)
+
+
+def is_fail_closed_path(rel_path: str, fail_closed_set: set[str]) -> bool:
+    return rel_path in fail_closed_set or any(
+        rel_path.startswith(prefix) and rel_path.endswith(".rs")
+        for prefix in FAIL_CLOSED_DIR_PREFIXES
+    )
+
 TEST_PASS_RE = re.compile(r"test result: ok\. (\d+) passed; (\d+) failed;")
 TEST_FAIL_RE = re.compile(r"test result: FAILED\. (\d+) passed; (\d+) failed;")
 PANIC_LOC_RE = re.compile(r"panicked at ([^:\s]+):(\d+):(\d+):")
@@ -1397,8 +1408,8 @@ def select_guards_for_diff(
     }
     fail_closed_set = set(FAIL_CLOSED_FILES)
     fail_closed_set.add(guards_rel.replace("\\", "/"))
-    if changed & fail_closed_set:
-        triggers = sorted(changed & fail_closed_set)
+    triggers = sorted(p for p in changed if is_fail_closed_path(p, fail_closed_set))
+    if triggers:
         return guards, f"fail-closed-all (changed: {', '.join(triggers)})"
 
     selected: list[GuardSpec] = []
@@ -1973,7 +1984,7 @@ line2\'\'\'
             "crate-root production module must not be treated as a test module",
         )
 
-        # 14. Newly added unguarded core workspace kernel files are fail-closed
+        # 14. Newly added unguarded core workspace kernel files & fail-closed crate prefixes
         for fc_file in (
             "crates/flk-ir/src/arena/intern.rs",
             "crates/flk-builtins-audit/src/lib.rs",
@@ -1982,6 +1993,36 @@ line2\'\'\'
             "crates/flk-kernel/src/nat.rs",
         ):
             _check(fc_file in FAIL_CLOSED_FILES, f"missing fail-closed file: {fc_file}")
+
+        for sub_file in (
+            "crates/flk-builtins-audit/src/spec.rs",
+            "crates/flk-builtins-audit/src/families.rs",
+            "crates/flk-builtins-audit/src/nat_ops.rs",
+            "crates/flk-builtins-audit/src/string_ops.rs",
+            "crates/flk-builtins-audit/src/subset.rs",
+            "crates/flk-builtins-audit/src/future_submodule.rs",
+        ):
+            _check(
+                is_fail_closed_path(sub_file, FAIL_CLOSED_FILES),
+                f"flk-builtins-audit submodule must be fail-closed: {sub_file}",
+            )
+        _check(
+            not is_fail_closed_path("crates/flk-builtins-audit/README.md", FAIL_CLOSED_FILES),
+            "non-Rust file under fail-closed dir prefix must not falsely trigger",
+        )
+        # End-to-end git diff check: modifying a new submodule under crates/flk-builtins-audit/src/
+        # triggers fail-closed-all in select_guards_for_diff even when not listed in guards.toml.
+        subprocess.run(["git", "checkout", "--", "Cargo.toml"], cwd=root, check=True)
+        audit_sub = root / "crates" / "flk-builtins-audit" / "src" / "spec.rs"
+        audit_sub.parent.mkdir(parents=True, exist_ok=True)
+        audit_sub.write_text("pub fn check() {}\n", encoding="utf-8")
+        sel_sub, mode_sub = select_guards_for_diff(
+            root, load_guards(g_ok), "HEAD", "tests/guard_mutation/ok.toml"
+        )
+        _check(
+            len(sel_sub) == 2 and "fail-closed-all" in mode_sub and "spec.rs" in mode_sub,
+            f"expected fail-closed-all for flk-builtins-audit submodule: {mode_sub}",
+        )
 
     print("Self-test passed")
 
