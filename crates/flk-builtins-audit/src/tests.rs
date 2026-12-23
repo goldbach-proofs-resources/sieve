@@ -449,6 +449,92 @@ fn issue391_verify_builtins_direct_accepts_canonical_and_rejects_forged_and_unsa
 }
 
 #[test]
+fn issue423_canonical_bool_and_nat_specs_accepted() {
+    let mut arena = GlobalArena::new();
+    let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = arena.intern_sort(l1);
+    let n_bool = arena.intern_name_str(NameId::ANONYMOUS, "Bool");
+    let n_false = arena.intern_name_str(n_bool, "false");
+    let n_true = arena.intern_name_str(n_bool, "true");
+    let e_bool = arena.intern_const(n_bool, &[]);
+    arena.push_decl(Decl::Inductive(InductiveInfo {
+        name: n_bool,
+        level_params: Box::default(),
+        ty: type0,
+        num_params: 0,
+        num_indices: 0,
+        all: vec![n_bool].into(),
+        ctors: vec![n_false, n_true].into(),
+        num_nested: 0,
+        is_rec: false,
+        is_unsafe: false,
+        is_reflexive: false,
+    }));
+    arena.push_decl(Decl::Constructor(ConstructorInfo {
+        name: n_false,
+        level_params: Box::default(),
+        ty: e_bool,
+        indep_ind: n_bool,
+        cidx: 0,
+        num_params: 0,
+        num_fields: 0,
+        is_unsafe: false,
+    }));
+    arena.push_decl(Decl::Constructor(ConstructorInfo {
+        name: n_true,
+        level_params: Box::default(),
+        ty: e_bool,
+        indep_ind: n_bool,
+        cidx: 1,
+        num_params: 0,
+        num_fields: 0,
+        is_unsafe: false,
+    }));
+
+    let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+    let n_zero = arena.intern_name_str(n_nat, "zero");
+    let n_succ = arena.intern_name_str(n_nat, "succ");
+    let e_nat = arena.intern_const(n_nat, &[]);
+    let n_to_n = arena.intern_forall(NameId::ANONYMOUS, e_nat, e_nat, BinderInfo::Default);
+    arena.push_decl(Decl::Inductive(InductiveInfo {
+        name: n_nat,
+        level_params: Box::default(),
+        ty: type0,
+        num_params: 0,
+        num_indices: 0,
+        all: vec![n_nat].into(),
+        ctors: vec![n_zero, n_succ].into(),
+        num_nested: 0,
+        is_rec: true,
+        is_unsafe: false,
+        is_reflexive: false,
+    }));
+    arena.push_decl(Decl::Constructor(ConstructorInfo {
+        name: n_zero,
+        level_params: Box::default(),
+        ty: e_nat,
+        indep_ind: n_nat,
+        cidx: 0,
+        num_params: 0,
+        num_fields: 0,
+        is_unsafe: false,
+    }));
+    arena.push_decl(Decl::Constructor(ConstructorInfo {
+        name: n_succ,
+        level_params: Box::default(),
+        ty: n_to_n,
+        indep_ind: n_nat,
+        cidx: 1,
+        num_params: 0,
+        num_fields: 1,
+        is_unsafe: false,
+    }));
+
+    let report = verify_builtins(&arena).expect("canonical Bool and Nat must pass");
+    assert_eq!(report.verified_count, 6);
+}
+
+#[test]
 fn issue423_declarative_spec_rejects_swapped_bool_ctors_and_bad_nat_succ() {
     // 1. Bool with swapped constructors (`[true, false]`) must be rejected.
     let mut arena = GlobalArena::new();
@@ -538,5 +624,49 @@ fn issue423_declarative_spec_rejects_swapped_bool_ctors_and_bad_nat_succ() {
         is_unsafe: false,
     }));
     let err = verify_builtins(&arena2).expect_err("forged Nat.succ signature must fail");
+    assert_eq!(err.code, ERR_CODE);
+
+    // 3. Bool marked `is_rec = true` (with canonical ctors) must be rejected solely by `check_ind_spec`.
+    let mut arena3 = GlobalArena::new();
+    let l1 = arena3.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = arena3.intern_sort(l1);
+    let n_bool = arena3.intern_name_str(NameId::ANONYMOUS, "Bool");
+    let n_false = arena3.intern_name_str(n_bool, "false");
+    let n_true = arena3.intern_name_str(n_bool, "true");
+    let e_bool = arena3.intern_const(n_bool, &[]);
+    arena3.push_decl(Decl::Inductive(InductiveInfo {
+        name: n_bool,
+        level_params: Box::default(),
+        ty: type0,
+        num_params: 0,
+        num_indices: 0,
+        all: vec![n_bool].into(),
+        ctors: vec![n_false, n_true].into(),
+        num_nested: 0,
+        is_rec: true,
+        is_unsafe: false,
+        is_reflexive: false,
+    }));
+    arena3.push_decl(Decl::Constructor(ConstructorInfo {
+        name: n_false,
+        level_params: Box::default(),
+        ty: e_bool,
+        indep_ind: n_bool,
+        cidx: 0,
+        num_params: 0,
+        num_fields: 0,
+        is_unsafe: false,
+    }));
+    arena3.push_decl(Decl::Constructor(ConstructorInfo {
+        name: n_true,
+        level_params: Box::default(),
+        ty: e_bool,
+        indep_ind: n_bool,
+        cidx: 1,
+        num_params: 0,
+        num_fields: 0,
+        is_unsafe: false,
+    }));
+    let err = verify_builtins(&arena3).expect_err("Bool with is_rec=true must fail check_ind_spec");
     assert_eq!(err.code, ERR_CODE);
 }
