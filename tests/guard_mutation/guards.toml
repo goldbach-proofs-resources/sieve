@@ -728,7 +728,7 @@ negative_test = "quot_signatures_and_environment_gates"
 [[guards]]
 id = "main_allowed_axioms_whitelist"
 category = "cli"
-file = "crates/flk-cli/src/lib.rs"
+file = "crates/flk-cli/src/report.rs"
 description = "--allowed-axioms whitelist must reject sorryAx and unlisted axioms"
 anchor = '''            if !disallowed.is_empty() {
                 *outcome = disallowed_axioms_error(disallowed);'''
@@ -742,7 +742,7 @@ negative_test = "disallowed_axiom_sorry_or_evil_is_rejected_with_diagnostic_and_
 [[guards]]
 id = "main_check_axioms_missing_root"
 category = "cli"
-file = "crates/flk-cli/src/lib.rs"
+file = "crates/flk-cli/src/report.rs"
 description = "--check-axioms-of must reject missing declaration roots cleanly instead of passing"
 anchor = '''        if !missing_roots.is_empty() {
             *outcome = unknown_decl_roots_error(&missing_roots);'''
@@ -1200,7 +1200,7 @@ negative_test = "non_canonical_nat_add_zero_cannot_prove_false_with_zero_axioms"
 [[guards]]
 id = "main_standalone_kproof_compiler_axiom_gate"
 category = "cli"
-file = "crates/flk-cli/src/lib.rs"
+file = "crates/flk-cli/src/runner.rs"
 description = "Standalone --kproof --allow-unsafe must enforce enforce_kproof_compiler_axiom_gate to decline Lean.trustCompiler/ofReduceBool/ofReduceNat"
 anchor = '''            let mut pre_audit_outcome = KernelOutcome::Accepted;
             if mode == RunMode::KProof {
@@ -1343,7 +1343,7 @@ negative_test = "captured_cache_rejects_distinct_open_levels"
 [[guards]]
 id = "main_standalone_kproof_non_consuming_compiler_axiom_gate"
 category = "cli"
-file = "crates/flk-cli/src/lib.rs"
+file = "crates/flk-cli/src/runner.rs"
 description = "Non-consuming standalone --kproof --allow-unsafe (--snapshot-out) must enforce enforce_kproof_compiler_axiom_gate to decline compiler axioms"
 anchor = '''            let (mut outcome, stats) = check_arena_v2(&arena, config);
             enforce_builtins_pin(&arena, cli.verify_builtins, &mut outcome);
@@ -1358,7 +1358,7 @@ negative_test = "ind202_standalone_kproof_allow_unsafe_declines_compiler_axioms"
 [[guards]]
 id = "main_consuming_verify_builtins_pin_gate"
 category = "cli"
-file = "crates/flk-cli/src/lib.rs"
+file = "crates/flk-cli/src/runner.rs"
 description = "Consuming-mode CLI verification must enforce enforce_builtins_pin on the verified builtin subset after check_arena_v2_consuming returns Accepted"
 anchor = '''            if let Some(mini_arena) = builtins_mini.as_ref() {
                 enforce_builtins_pin(mini_arena, cli.verify_builtins, &mut outcome);
@@ -1373,7 +1373,7 @@ negative_test = "issue387_verify_builtins_consuming_mode_preserves_error_precede
 [[guards]]
 id = "main_ndjson_consuming_verify_builtins_pin_gate"
 category = "cli"
-file = "crates/flk-cli/src/lib.rs"
+file = "crates/flk-cli/src/ndjson.rs"
 description = "Consuming-mode NDJSON audit verification must enforce enforce_builtins_pin on the verified builtin subset after check_arena_v2_consuming returns Accepted"
 anchor = '''                if let Some(mini_arena) = builtins_mini.as_ref() {
                     enforce_builtins_pin(mini_arena, verify_builtins_flag, &mut o);

@@ -1,0 +1,1035 @@
+//! One-shot `.olean`, `.kproof`, `.flksnap`, and `--lazy-proofs` verification orchestration.
+
+use std::path::Path;
+use std::process;
+use std::time::{Duration, Instant};
+
+use flk_builtins_audit::extract_builtins_audit_subset;
+use flk_frontend::axiom_audit::{
+    arena_mentions_sorry_ax, collect_all_arena_axioms, collect_sorry_declarations_with_lazy,
+    LazyAxiomTracker,
+};
+use flk_frontend::parse::kproof::{
+    load_kproof_overlay_bytes, load_kproof_overlay_daemon_with_demoted_bytes,
+    read_kproof_file_bounded, DEFAULT_MAX_KPROOF_FILE_BYTES,
+};
+use flk_frontend::parse::olean_lazy::{
+    load_closure_lazy_with_two_phase_hooks_and_digests, LazyLoadOptions, LazyWaveStage,
+};
+use flk_frontend::parse::olean_loader::{LoadOptions, LoadedInputDigest, ModuleClosureSummary};
+use flk_frontend::receipt::ReceiptInput;
+use flk_frontend::sha256::sha256_hex;
+use flk_frontend::snapshot::{
+    save_snapshot_file, save_snapshot_v2_file, SnapshotInputProvenance, SnapshotLazyMeta,
+    SnapshotSaveOptions, SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS, SNAPSHOT_FLAG_PUBLIC_ONLY,
+};
+use flk_ir::arena::intern::GlobalArena;
+use flk_ir::types::{Decl, KernelError, KernelOutcome};
+use flk_kernel::decl::{topo_sort_arena_range_with_upgrades, CheckConfig, CheckStats};
+use flk_kernel::{
+    check_arena_v2, check_arena_v2_consuming, CheckPolicy, StreamingV2Session, V2Session,
+};
+
+use crate::args::{
+    build_search_path, effective_thread_count, CliArgs, RunMode, DEFAULT_LAZY_WAVE_BUDGET_MIB,
+};
+use crate::base_env::{
+    load_olean_base, load_snapshot_base, loader_error_outcome, prepare_olean_arena_order,
+};
+use crate::daemon::canonicalize_kproof_roots;
+use crate::report::{
+    append_olean_digests_to_receipt, audit_axioms, audit_axioms_with_lazy, build_name_to_decls,
+    build_run_label, build_verifier_flags, collect_receipt_data, empty_audit_report,
+    enforce_builtins_pin, enforce_kproof_compiler_axiom_gate, fail_loaded_arena,
+    finalize_audit_and_receipt, finish_run, peak_rss_mib, record_kproof_bytes_input,
+    snapshot_kproof_provenance_path, LazyRunStats, ReceiptCollectOpts, ReceiptData, RunReport,
+};
+use crate::sandbox_linux;
+
+pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
+    let verify_kproof_roots = if cli.verify_snapshot_inputs {
+        match canonicalize_kproof_roots(&cli.kproof_roots) {
+            Ok(roots) => roots,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                process::exit(2);
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let has_base_env = !cli.olean_modules.is_empty() || cli.snapshot_in.is_some();
+    let mode = match (has_base_env, !cli.kproof_files.is_empty()) {
+        (true, false) => RunMode::Olean,
+        (false, true) => RunMode::KProof,
+        (true, true) => RunMode::OleanAndKProof,
+        (false, false) => unreachable!("NDJSON mode handled separately"),
+    };
+    let req_threads = cli.threads.unwrap_or(0);
+    let eff_threads = effective_thread_count(req_threads);
+    let mut policy = cli.policy.unwrap_or(if !has_base_env {
+        CheckPolicy::StrictArena
+    } else {
+        CheckPolicy::OleanLibrary
+    });
+    let full_receipt = cli.receipt_out.is_some();
+    let capture_olean_digests = full_receipt || cli.snapshot_out.is_some();
+    let receipt_summary_needed = full_receipt || cli.json;
+    let target_hashing_needed = full_receipt || !cli.check_axioms_of.is_empty();
+    let track_theorem_val_deps = receipt_summary_needed
+        || !cli.check_axioms_of.is_empty()
+        || !cli.kproof_files.is_empty()
+        || cli.snapshot_out.is_some();
+    let receipt_opts = ReceiptCollectOpts {
+        include_targets: target_hashing_needed,
+        skip_sorry_scan: cli.lazy_proofs && !track_theorem_val_deps,
+    };
+    let verifier_flags = build_verifier_flags(cli, mode);
+    let wall_start = Instant::now();
+
+    let mut arena = GlobalArena::new();
+    let mut load_summary: Option<ModuleClosureSummary> = None;
+    let mut lazy_stats: Option<LazyRunStats> = None;
+    let mut kproof_modules = Vec::with_capacity(cli.kproof_files.len());
+    let mut kproof_parse_ms = 0.0f64;
+    let mut receipt_inputs: Vec<ReceiptInput> = Vec::new();
+    let olean_search = (!cli.olean_modules.is_empty()).then(|| build_search_path(&cli.lean_paths));
+    let mut olean_digests: Vec<LoadedInputDigest> = Vec::new();
+    let mut effective_modules: Vec<String> = cli.olean_modules.clone();
+    let mut snapshot_provenance: Vec<SnapshotInputProvenance> = Vec::new();
+    let mut kproof_provenance: Vec<SnapshotInputProvenance> = Vec::new();
+    let mut loaded_snapshot_policy: Option<CheckPolicy> = None;
+    let mut loaded_snapshot_flags: u32 = 0;
+    let mut lazy_snapshot_meta: Option<SnapshotLazyMeta> = None;
+
+    let (mut outcome, stats, audit, receipt_data, total_wall) = (|| {
+        if let Some(snap_path) = cli.snapshot_in.as_deref() {
+            let loaded_snap = match load_snapshot_base(
+                snap_path,
+                cli,
+                eff_threads,
+                &verify_kproof_roots,
+                full_receipt.then_some(&mut receipt_inputs),
+                |flags, lazy_meta| {
+                    let is_legacy_lazy =
+                        (flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0 && lazy_meta.is_none();
+                    if is_legacy_lazy && !cli.kproof_files.is_empty() {
+                        return Err(KernelError::new(
+                            "SNAPSHOT_LAZY_UNSUPPORTED_WITH_KPROOF",
+                            "cannot overlay --kproof onto a legacy v1 --lazy-proofs .flksnap (elided proof dependency graph is not preserved in v1 snapshots)",
+                        ));
+                    }
+                    if is_legacy_lazy
+                        && (cli.allowed_axioms.is_some() || !cli.check_axioms_of.is_empty())
+                    {
+                        return Err(KernelError::new(
+                            "SNAPSHOT_LAZY_UNSUPPORTED_WITH_AXIOM_AUDIT",
+                            "cannot run --allowed-axioms or --check-axioms-of on a legacy v1 --lazy-proofs .flksnap (elided proof dependency graph is not preserved in v1 snapshots)",
+                        ));
+                    }
+                    Ok(())
+                },
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    return (
+                        KernelOutcome::Rejected(err),
+                        CheckStats::default(),
+                        empty_audit_report(cli.allowed_axioms.as_deref(), &cli.check_axioms_of),
+                        ReceiptData::default(),
+                        wall_start.elapsed(),
+                    );
+                }
+            };
+            let is_legacy_lazy_snapshot = (loaded_snap.flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS)
+                != 0
+                && loaded_snap.lazy_meta.is_none();
+            policy = loaded_snap.policy;
+            loaded_snapshot_policy = Some(loaded_snap.meta_policy);
+            loaded_snapshot_flags = loaded_snap.flags;
+            effective_modules = loaded_snap.modules;
+            snapshot_provenance = loaded_snap.provenance;
+            arena = loaded_snap.arena;
+            lazy_snapshot_meta = loaded_snap.lazy_meta;
+
+            if cli.kproof_files.is_empty() {
+                if cli.sandbox_strict {
+                    if let Err(msg) = sandbox_linux::apply_strict_sandbox() {
+                        eprintln!("error: {msg}");
+                        process::exit(2);
+                    }
+                }
+                let loaded_lazy_tracker = lazy_snapshot_meta
+                    .as_ref()
+                    .map(LazyAxiomTracker::from_snapshot_meta);
+                let base_config = CheckConfig {
+                    num_threads: eff_threads,
+                    policy,
+                    ..CheckConfig::default()
+                };
+                let elided_deps_slice: &[(u32, Vec<u32>)] = lazy_snapshot_meta
+                    .as_ref()
+                    .map_or(&[], |m| m.elided_proof_deps.as_slice());
+                let (session_res, stats) = V2Session::from_verified_snapshot_with_elided_deps(
+                    &arena,
+                    base_config,
+                    elided_deps_slice,
+                );
+                let mut outcome = match session_res {
+                    Ok(_) => KernelOutcome::Accepted,
+                    Err(out) => out,
+                };
+                enforce_builtins_pin(&arena, cli.verify_builtins, &mut outcome);
+                let audit = if is_legacy_lazy_snapshot {
+                    None
+                } else {
+                    audit_axioms_with_lazy(
+                        &arena,
+                        mode,
+                        &[],
+                        None,
+                        &[],
+                        cli.allowed_axioms.as_deref(),
+                        &cli.check_axioms_of,
+                        loaded_lazy_tracker.as_ref(),
+                        &[],
+                        None,
+                        &mut outcome,
+                    )
+                };
+                let total_wall = wall_start.elapsed();
+                let receipt_data = if receipt_summary_needed {
+                    if is_legacy_lazy_snapshot {
+                        // A legacy v1 `--lazy-proofs` snapshot does not preserve `LazyAxiomTracker`
+                        // edges or demoted-theorem slot indices:
+                        // - Withhold `targets` rather than attesting unaudited target hashes.
+                        // - Conservatively retain all `Decl::Axiom` entries (including genuine
+                        //   `sorryAx`, compiler-trust, and custom axioms) and un-elided sorry
+                        //   dependencies so no axiom/sorry taint is ever silently dropped.
+                        let axioms = collect_all_arena_axioms(&arena, None);
+                        let sorry_declarations = if arena_mentions_sorry_ax(&arena, None) {
+                            let name_to_decls = build_name_to_decls(&arena);
+                            let all_roots: Vec<usize> = (0..arena.decls.len()).collect();
+                            collect_sorry_declarations_with_lazy(
+                                &arena,
+                                &name_to_decls,
+                                &all_roots,
+                                None,
+                                &[],
+                            )
+                        } else {
+                            Vec::new()
+                        };
+                        ReceiptData {
+                            targets: Vec::new(),
+                            axioms,
+                            sorry_declarations,
+                        }
+                    } else {
+                        collect_receipt_data(
+                            &arena,
+                            mode,
+                            &[],
+                            None,
+                            &[],
+                            &cli.check_axioms_of,
+                            loaded_lazy_tracker.as_ref(),
+                            &[],
+                            audit.as_ref(),
+                            receipt_opts,
+                        )
+                    }
+                } else {
+                    ReceiptData::default()
+                };
+                return (outcome, stats, audit, receipt_data, total_wall);
+            }
+        }
+
+        if cli.lazy_proofs {
+            let search = olean_search.as_ref().expect("lazy_proofs requires --olean");
+            let wave_budget_mib = cli.wave_budget_mib.unwrap_or(DEFAULT_LAZY_WAVE_BUDGET_MIB);
+            let lazy_opts = LazyLoadOptions {
+                base: LoadOptions::default(),
+                wave_budget_bytes: wave_budget_mib * 1024 * 1024,
+                include_private: true,
+                prefetch_next_wave: eff_threads >= 2,
+            };
+            let config = CheckConfig {
+                num_threads: eff_threads,
+                policy,
+                ..CheckConfig::default()
+            };
+            let mut session = StreamingV2Session::new(config);
+            let audit_needed = cli.allowed_axioms.is_some() || !cli.check_axioms_of.is_empty();
+            let mut axiom_tracker = (receipt_summary_needed
+                || audit_needed
+                || !cli.kproof_files.is_empty()
+                || cli.snapshot_out.is_some())
+            .then(|| LazyAxiomTracker::new(track_theorem_val_deps));
+            let mut hook_outcome: Option<KernelOutcome> = None;
+            let mut partial_waves = 0usize;
+            let mut partial_modules = 0usize;
+            let mut partial_thms_stripped = 0usize;
+            let mut partial_peak_exprs = 0usize;
+            let mut partial_retained_exprs = 0usize;
+            let mut partial_reclaimed_exprs = 0usize;
+
+            let lazy_res = load_closure_lazy_with_two_phase_hooks_and_digests(
+                search,
+                &cli.olean_modules,
+                &lazy_opts,
+                eff_threads,
+                capture_olean_digests.then_some(&mut olean_digests),
+                |wave_arena, stage| match stage {
+                    LazyWaveStage::Durable(dctx) => {
+                        partial_waves = dctx.wave_index + 1;
+                        partial_modules += dctx.module_names.len();
+                        partial_retained_exprs = wave_arena.num_exprs();
+                        partial_peak_exprs = partial_peak_exprs.max(partial_retained_exprs);
+
+                        let durable_outcome =
+                            session.verify_wave_durable(wave_arena, dctx.wave_decl_start);
+                        if !matches!(durable_outcome, KernelOutcome::Accepted) {
+                            hook_outcome = Some(durable_outcome);
+                            return Err(KernelError::new(
+                                "WAVE_VERIFICATION_FAILED",
+                                "streaming durable wave verification failed",
+                            ));
+                        }
+                        Ok(())
+                    }
+                    LazyWaveStage::Theorems(ctx) => {
+                        let wave_peak = wave_arena.num_exprs();
+                        partial_peak_exprs = partial_peak_exprs.max(wave_peak);
+                        partial_retained_exprs = ctx.proof_ckpt_exprs;
+                        partial_reclaimed_exprs += wave_peak.saturating_sub(ctx.proof_ckpt_exprs);
+
+                        let mut wave_exact_deps = Vec::new();
+                        let need_exact_deps = axiom_tracker
+                            .as_ref()
+                            .is_some_and(|t| t.track_theorem_val_deps);
+                        let wave_outcome = session.verify_wave_theorems_with_extras_and_deps(
+                            wave_arena,
+                            ctx.wave_decl_start,
+                            ctx.materialized_theorem_slots,
+                            ctx.extra_theorems,
+                            need_exact_deps.then_some(&mut wave_exact_deps),
+                        );
+                        if !matches!(wave_outcome, KernelOutcome::Accepted) {
+                            hook_outcome = Some(wave_outcome);
+                            return Err(KernelError::new(
+                                "WAVE_VERIFICATION_FAILED",
+                                "streaming theorem wave verification failed",
+                            ));
+                        }
+                        partial_thms_stripped += ctx.materialized_theorem_slots.len();
+                        if let Some(tracker) = axiom_tracker.as_mut() {
+                            tracker.record_wave_precomputed(wave_arena, &ctx, wave_exact_deps);
+                        }
+                        Ok(())
+                    }
+                },
+            );
+
+            match lazy_res {
+                Ok((loaded, sum)) => {
+                    arena = loaded;
+                    lazy_stats = Some(LazyRunStats {
+                        modules: sum.modules,
+                        waves: sum.waves,
+                        wave_budget_mib,
+                        total_bytes: sum.total_bytes,
+                        theorems_verified_and_stripped: sum.theorems_verified_and_stripped,
+                        reclaimed_exprs: sum.total_exprs_reclaimed,
+                        retained_exprs: sum.retained_expr_nodes,
+                        peak_exprs: sum.peak_expr_nodes,
+                        discovery_time: sum.discovery_time,
+                        loading_time: sum.loading_time,
+                    });
+                }
+                Err(err) => {
+                    let total_wall = wall_start.elapsed();
+                    let stats = session.stats();
+                    lazy_stats = Some(LazyRunStats {
+                        modules: partial_modules,
+                        waves: partial_waves,
+                        wave_budget_mib,
+                        total_bytes: 0,
+                        theorems_verified_and_stripped: partial_thms_stripped,
+                        reclaimed_exprs: partial_reclaimed_exprs,
+                        retained_exprs: partial_retained_exprs,
+                        peak_exprs: partial_peak_exprs,
+                        discovery_time: Duration::ZERO,
+                        loading_time: total_wall.saturating_sub(stats.dag_time + stats.check_time),
+                    });
+                    let outcome = hook_outcome.unwrap_or_else(|| loader_error_outcome(err));
+                    return (
+                        outcome,
+                        stats,
+                        empty_audit_report(cli.allowed_axioms.as_deref(), &cli.check_axioms_of),
+                        ReceiptData::default(),
+                        total_wall,
+                    );
+                }
+            }
+
+            let delta_decl_start = arena.num_decls();
+            let mut all_upgraded_indices = Vec::new();
+            let mut kproof_root_names = Vec::new();
+            let mut extra_theorems = Vec::new();
+            let mut outcome = KernelOutcome::Accepted;
+            for path in &cli.kproof_files {
+                let kproof_start = arena.num_decls();
+                let kproof_bytes = match read_kproof_file_bounded(
+                    Path::new(path),
+                    DEFAULT_MAX_KPROOF_FILE_BYTES,
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        outcome = loader_error_outcome(err);
+                        break;
+                    }
+                };
+                if full_receipt {
+                    record_kproof_bytes_input(path, &kproof_bytes, &mut receipt_inputs);
+                }
+                if cli.snapshot_out.is_some() {
+                    kproof_provenance.push(SnapshotInputProvenance {
+                        module: snapshot_kproof_provenance_path(path),
+                        kind: "kproof".to_string(),
+                        ext: "kproof".to_string(),
+                        bytes: kproof_bytes.len() as u64,
+                        sha256: sha256_hex(&kproof_bytes),
+                    });
+                }
+                let (kp_stats, merge_delta) = match load_kproof_overlay_daemon_with_demoted_bytes(
+                    &kproof_bytes,
+                    &mut arena,
+                    &mut kproof_root_names,
+                    axiom_tracker.as_ref().map(|t| &t.demoted_theorem_slots),
+                ) {
+                    Ok(loaded) => loaded,
+                    Err(err) => {
+                        outcome = loader_error_outcome(err);
+                        break;
+                    }
+                };
+                kproof_modules.push(kp_stats.header.module_name);
+                kproof_parse_ms += kp_stats.parse_ms;
+                let upgraded_indices: Vec<usize> = merge_delta
+                    .upgraded_base_undo
+                    .iter()
+                    .map(|(idx, _)| *idx)
+                    .collect();
+                for &u in &upgraded_indices {
+                    if u < delta_decl_start && !all_upgraded_indices.contains(&u) {
+                        all_upgraded_indices.push(u);
+                    }
+                }
+                if let Err(err) =
+                    topo_sort_arena_range_with_upgrades(&mut arena, kproof_start, &upgraded_indices)
+                {
+                    outcome = KernelOutcome::Rejected(err);
+                    break;
+                }
+                let kp_outcome = session.verify_wave_with_extras_and_policy(
+                    &arena,
+                    kproof_start,
+                    &upgraded_indices,
+                    &merge_delta.extra_theorems,
+                    CheckPolicy::StrictArena,
+                );
+                extra_theorems.extend(merge_delta.extra_theorems);
+                if !matches!(kp_outcome, KernelOutcome::Accepted) {
+                    outcome = kp_outcome;
+                    break;
+                }
+            }
+
+            enforce_builtins_pin(&arena, cli.verify_builtins, &mut outcome);
+            let need_name_map = !kproof_root_names.is_empty()
+                || delta_decl_start < arena.num_decls()
+                || !all_upgraded_indices.is_empty()
+                || cli.allowed_axioms.is_some()
+                || !cli.check_axioms_of.is_empty();
+            let name_to_decls = need_name_map.then(|| build_name_to_decls(&arena));
+            if let Some(ref map) = name_to_decls {
+                enforce_kproof_compiler_axiom_gate(
+                    &arena,
+                    map,
+                    &kproof_root_names,
+                    Some(delta_decl_start),
+                    &all_upgraded_indices,
+                    axiom_tracker.as_ref(),
+                    &extra_theorems,
+                    &mut outcome,
+                );
+            }
+            let (audit, receipt_data, total_wall) = finalize_audit_and_receipt(
+                &arena,
+                mode,
+                &kproof_root_names,
+                Some(delta_decl_start),
+                &all_upgraded_indices,
+                cli.allowed_axioms.as_deref(),
+                &cli.check_axioms_of,
+                axiom_tracker.as_ref(),
+                &extra_theorems,
+                name_to_decls.as_ref(),
+                receipt_summary_needed,
+                receipt_opts,
+                wall_start,
+                &mut outcome,
+            );
+            if cli.snapshot_out.is_some() && matches!(outcome, KernelOutcome::Accepted) {
+                if !extra_theorems.is_empty() {
+                    arena.extra_theorems.extend(extra_theorems);
+                }
+                if let Some(tracker) = axiom_tracker.as_ref() {
+                    lazy_snapshot_meta =
+                        Some(tracker.export_snapshot_meta(session.export_elided_proof_deps()));
+                }
+            }
+            return (outcome, session.stats(), audit, receipt_data, total_wall);
+        }
+
+        if let Some(search) = olean_search.as_ref() {
+            let load_res = load_olean_base(
+                search,
+                &cli.olean_modules,
+                cli.public_only,
+                eff_threads,
+                capture_olean_digests.then_some(&mut olean_digests),
+            );
+            match load_res {
+                Ok((loaded, summary)) => {
+                    arena = loaded;
+                    load_summary = Some(summary);
+                }
+                Err(err) => {
+                    let total_wall = wall_start.elapsed();
+                    return (
+                        loader_error_outcome(err),
+                        CheckStats::default(),
+                        empty_audit_report(cli.allowed_axioms.as_deref(), &cli.check_axioms_of),
+                        ReceiptData::default(),
+                        total_wall,
+                    );
+                }
+            }
+        }
+
+        let mut kproof_root_names = Vec::new();
+        if mode == RunMode::OleanAndKProof {
+            // Under `--sandbox-strict`, pre-read all `.kproof` inputs into memory BEFORE activating
+            // the zero-filesystem Landlock+seccomp sandbox so neither base verification nor `.kproof`
+            // overlay decoding/verification can perform any `open`/`openat` syscall.
+            let mut preloaded_kproofs: Option<Vec<Result<Vec<u8>, KernelError>>> =
+                if cli.sandbox_strict {
+                    let loaded: Vec<Result<Vec<u8>, KernelError>> = cli
+                        .kproof_files
+                        .iter()
+                        .map(|path| {
+                            read_kproof_file_bounded(Path::new(path), DEFAULT_MAX_KPROOF_FILE_BYTES)
+                        })
+                        .collect();
+                    if let Err(msg) = sandbox_linux::apply_strict_sandbox() {
+                        eprintln!("error: {msg}");
+                        process::exit(2);
+                    }
+                    Some(loaded)
+                } else {
+                    None
+                };
+
+            // Layered policy: verify base `.olean` closure under `policy` (default `OleanLibrary`)
+            // OR restore pre-verified `.flksnap` snapshot directly without re-checking base decls,
+            // then strictly verify every untrusted `.kproof` delta declaration and upgraded base
+            // theorem under `CheckPolicy::StrictArena`.
+            let base_config = CheckConfig {
+                num_threads: eff_threads,
+                policy,
+                ..CheckConfig::default()
+            };
+            let loaded_lazy_tracker = lazy_snapshot_meta
+                .as_ref()
+                .map(LazyAxiomTracker::from_snapshot_meta);
+            let mut session = if loaded_snapshot_policy.is_some() {
+                let elided_deps_slice: &[(u32, Vec<u32>)] = lazy_snapshot_meta
+                    .as_ref()
+                    .map_or(&[], |m| m.elided_proof_deps.as_slice());
+                let (session_res, base_stats) = V2Session::from_verified_snapshot_with_elided_deps(
+                    &arena,
+                    base_config,
+                    elided_deps_slice,
+                );
+                match session_res {
+                    Ok(v2) => v2,
+                    Err(mut base_outcome) => {
+                        let (audit, receipt_data, total_wall) = finalize_audit_and_receipt(
+                            &arena,
+                            mode,
+                            &kproof_root_names,
+                            None,
+                            &[],
+                            cli.allowed_axioms.as_deref(),
+                            &cli.check_axioms_of,
+                            loaded_lazy_tracker.as_ref(),
+                            &[],
+                            None,
+                            receipt_summary_needed,
+                            receipt_opts,
+                            wall_start,
+                            &mut base_outcome,
+                        );
+                        return (base_outcome, base_stats, audit, receipt_data, total_wall);
+                    }
+                }
+            } else {
+                if let Err(err) = prepare_olean_arena_order(
+                    &mut arena,
+                    load_summary.as_ref(),
+                    cli.olean_modules.len() == 1,
+                ) {
+                    let total_wall = wall_start.elapsed();
+                    let (outcome, stats, audit, receipt_data) = fail_loaded_arena(
+                        &arena,
+                        mode,
+                        &kproof_root_names,
+                        None,
+                        &[],
+                        cli.allowed_axioms.as_deref(),
+                        &cli.check_axioms_of,
+                        None,
+                        &[],
+                        receipt_summary_needed,
+                        receipt_opts,
+                        err,
+                    );
+                    return (outcome, stats, audit, receipt_data, total_wall);
+                }
+                let mut v2 = StreamingV2Session::new(base_config);
+                let base_outcome = v2.verify_wave_with_extras_and_policy(
+                    &arena,
+                    0,
+                    &[],
+                    &arena.extra_theorems,
+                    policy,
+                );
+                let base_stats = v2.stats();
+                if !matches!(base_outcome, KernelOutcome::Accepted) {
+                    let mut base_outcome = base_outcome;
+                    let (audit, receipt_data, total_wall) = finalize_audit_and_receipt(
+                        &arena,
+                        mode,
+                        &kproof_root_names,
+                        None,
+                        &[],
+                        cli.allowed_axioms.as_deref(),
+                        &cli.check_axioms_of,
+                        None,
+                        &[],
+                        None,
+                        receipt_summary_needed,
+                        receipt_opts,
+                        wall_start,
+                        &mut base_outcome,
+                    );
+                    return (base_outcome, base_stats, audit, receipt_data, total_wall);
+                }
+                v2
+            };
+
+            let base_decl_len = arena.num_decls();
+            let mut all_upgraded_indices: Vec<usize> = Vec::new();
+            let mut all_extra_theorems: Vec<Decl> = Vec::new();
+            let mut preloaded_iter = preloaded_kproofs.take().map(Vec::into_iter);
+            for path in &cli.kproof_files {
+                let raw_res = if let Some(iter) = preloaded_iter.as_mut() {
+                    iter.next()
+                        .expect("preloaded kproof count matches cli.kproof_files")
+                } else {
+                    read_kproof_file_bounded(Path::new(path), DEFAULT_MAX_KPROOF_FILE_BYTES)
+                };
+                let load_res = raw_res.and_then(|kproof_bytes| {
+                    if full_receipt {
+                        record_kproof_bytes_input(path, &kproof_bytes, &mut receipt_inputs);
+                    }
+                    if cli.snapshot_out.is_some() {
+                        kproof_provenance.push(SnapshotInputProvenance {
+                            module: snapshot_kproof_provenance_path(path),
+                            kind: "kproof".to_string(),
+                            ext: "kproof".to_string(),
+                            bytes: kproof_bytes.len() as u64,
+                            sha256: sha256_hex(&kproof_bytes),
+                        });
+                    }
+                    load_kproof_overlay_daemon_with_demoted_bytes(
+                        &kproof_bytes,
+                        &mut arena,
+                        &mut kproof_root_names,
+                        loaded_lazy_tracker
+                            .as_ref()
+                            .map(|t| &t.demoted_theorem_slots),
+                    )
+                });
+                match load_res {
+                    Ok((kp_stats, merge_delta)) => {
+                        kproof_modules.push(kp_stats.header.module_name);
+                        kproof_parse_ms += kp_stats.parse_ms;
+                        for (idx, _) in merge_delta.upgraded_base_undo {
+                            if idx < base_decl_len && !all_upgraded_indices.contains(&idx) {
+                                all_upgraded_indices.push(idx);
+                            }
+                        }
+                        all_extra_theorems.extend(merge_delta.extra_theorems);
+                    }
+                    Err(err) => {
+                        let total_wall = wall_start.elapsed();
+                        let (outcome, stats, audit, receipt_data) = fail_loaded_arena(
+                            &arena,
+                            mode,
+                            &kproof_root_names,
+                            Some(base_decl_len),
+                            &all_upgraded_indices,
+                            cli.allowed_axioms.as_deref(),
+                            &cli.check_axioms_of,
+                            loaded_lazy_tracker.as_ref(),
+                            &all_extra_theorems,
+                            receipt_summary_needed,
+                            receipt_opts,
+                            err,
+                        );
+                        return (outcome, stats, audit, receipt_data, total_wall);
+                    }
+                }
+            }
+
+            if let Err(err) = topo_sort_arena_range_with_upgrades(
+                &mut arena,
+                base_decl_len,
+                &all_upgraded_indices,
+            ) {
+                let total_wall = wall_start.elapsed();
+                let (outcome, stats, audit, receipt_data) = fail_loaded_arena(
+                    &arena,
+                    mode,
+                    &kproof_root_names,
+                    Some(base_decl_len),
+                    &all_upgraded_indices,
+                    cli.allowed_axioms.as_deref(),
+                    &cli.check_axioms_of,
+                    loaded_lazy_tracker.as_ref(),
+                    &all_extra_theorems,
+                    receipt_summary_needed,
+                    receipt_opts,
+                    err,
+                );
+                return (outcome, stats, audit, receipt_data, total_wall);
+            }
+
+            let mut outcome = session.verify_wave_with_extras_and_policy(
+                &arena,
+                base_decl_len,
+                &all_upgraded_indices,
+                &all_extra_theorems,
+                CheckPolicy::StrictArena,
+            );
+            let stats = session.stats();
+            enforce_builtins_pin(&arena, cli.verify_builtins, &mut outcome);
+            let name_to_decls = build_name_to_decls(&arena);
+            enforce_kproof_compiler_axiom_gate(
+                &arena,
+                &name_to_decls,
+                &kproof_root_names,
+                Some(base_decl_len),
+                &all_upgraded_indices,
+                loaded_lazy_tracker.as_ref(),
+                &all_extra_theorems,
+                &mut outcome,
+            );
+            let (audit, receipt_data, total_wall) = finalize_audit_and_receipt(
+                &arena,
+                mode,
+                &kproof_root_names,
+                Some(base_decl_len),
+                &all_upgraded_indices,
+                cli.allowed_axioms.as_deref(),
+                &cli.check_axioms_of,
+                loaded_lazy_tracker.as_ref(),
+                &all_extra_theorems,
+                Some(&name_to_decls),
+                receipt_summary_needed,
+                receipt_opts,
+                wall_start,
+                &mut outcome,
+            );
+            if matches!(outcome, KernelOutcome::Accepted) && cli.snapshot_out.is_some() {
+                if !all_extra_theorems.is_empty() {
+                    arena.extra_theorems.extend(all_extra_theorems);
+                }
+                if let Some(tracker) = loaded_lazy_tracker.as_ref() {
+                    lazy_snapshot_meta =
+                        Some(tracker.export_snapshot_meta(session.export_elided_proof_deps()));
+                }
+            }
+            return (outcome, stats, audit, receipt_data, total_wall);
+        }
+
+        for path in &cli.kproof_files {
+            let load_res = read_kproof_file_bounded(Path::new(path), DEFAULT_MAX_KPROOF_FILE_BYTES)
+                .and_then(|kproof_bytes| {
+                    if full_receipt {
+                        record_kproof_bytes_input(path, &kproof_bytes, &mut receipt_inputs);
+                    }
+                    load_kproof_overlay_bytes(&kproof_bytes, &mut arena, &mut kproof_root_names)
+                });
+            match load_res {
+                Ok(kp_stats) => {
+                    kproof_modules.push(kp_stats.header.module_name);
+                    kproof_parse_ms += kp_stats.parse_ms;
+                }
+                Err(err) => {
+                    let total_wall = wall_start.elapsed();
+                    let (outcome, stats, audit, receipt_data) = fail_loaded_arena(
+                        &arena,
+                        mode,
+                        &kproof_root_names,
+                        None,
+                        &[],
+                        cli.allowed_axioms.as_deref(),
+                        &cli.check_axioms_of,
+                        None,
+                        &[],
+                        receipt_summary_needed,
+                        receipt_opts,
+                        err,
+                    );
+                    return (outcome, stats, audit, receipt_data, total_wall);
+                }
+            }
+        }
+
+        if let Err(err) = prepare_olean_arena_order(
+            &mut arena,
+            load_summary.as_ref(),
+            mode == RunMode::Olean && cli.olean_modules.len() == 1,
+        ) {
+            let total_wall = wall_start.elapsed();
+            let (outcome, stats, audit, receipt_data) = fail_loaded_arena(
+                &arena,
+                mode,
+                &kproof_root_names,
+                None,
+                &[],
+                cli.allowed_axioms.as_deref(),
+                &cli.check_axioms_of,
+                None,
+                &[],
+                receipt_summary_needed,
+                receipt_opts,
+                err,
+            );
+            return (outcome, stats, audit, receipt_data, total_wall);
+        }
+
+        arena.finalize_readonly();
+        arena.drop_expr_intern_tables();
+        if cli.sandbox_strict {
+            if let Err(msg) = sandbox_linux::apply_strict_sandbox() {
+                eprintln!("error: {msg}");
+                process::exit(2);
+            }
+        }
+        let config = CheckConfig {
+            num_threads: eff_threads,
+            policy,
+            ..CheckConfig::default()
+        };
+        // When `--verify-builtins` is active in consuming mode, extract ONLY the pure-structural
+        // watched-builtins declaration subgraph (< 1 MiB, zero symbolic evaluation) BEFORE
+        // consuming `arena`, then run `enforce_builtins_pin(&mini_arena, ...)` STRICTLY AFTER
+        // `check_arena_v2_consuming` returns `Accepted`. This guarantees `AuditEval` NEVER touches
+        // an unverified arena (preventing Ω infinite loops, OOMs, and malformed-RecEntry aborts).
+        let builtins_mini = if cli.snapshot_out.is_none() && cli.verify_builtins {
+            extract_builtins_audit_subset(&arena)
+        } else {
+            None
+        };
+        let can_consume =
+            cli.snapshot_out.is_none() && (!cli.verify_builtins || builtins_mini.is_some());
+        if can_consume {
+            let mut pre_audit_outcome = KernelOutcome::Accepted;
+            if mode == RunMode::KProof {
+                let name_to_decls = build_name_to_decls(&arena);
+                enforce_kproof_compiler_axiom_gate(
+                    &arena,
+                    &name_to_decls,
+                    &kproof_root_names,
+                    Some(0),
+                    &[],
+                    None,
+                    &[],
+                    &mut pre_audit_outcome,
+                );
+            }
+            let audit = audit_axioms(
+                &arena,
+                mode,
+                &kproof_root_names,
+                cli.allowed_axioms.as_deref(),
+                &cli.check_axioms_of,
+                &mut pre_audit_outcome,
+            );
+            let receipt_data = if receipt_summary_needed {
+                collect_receipt_data(
+                    &arena,
+                    mode,
+                    &kproof_root_names,
+                    None,
+                    &[],
+                    &cli.check_axioms_of,
+                    None,
+                    &[],
+                    audit.as_ref(),
+                    receipt_opts,
+                )
+            } else {
+                ReceiptData::default()
+            };
+            let (mut outcome, stats) = check_arena_v2_consuming(&mut arena, config);
+            if let Some(mini_arena) = builtins_mini.as_ref() {
+                enforce_builtins_pin(mini_arena, cli.verify_builtins, &mut outcome);
+            }
+            if matches!(outcome, KernelOutcome::Accepted) {
+                outcome = pre_audit_outcome;
+            }
+            let total_wall = wall_start.elapsed();
+            (outcome, stats, audit, receipt_data, total_wall)
+        } else {
+            let (mut outcome, stats) = check_arena_v2(&arena, config);
+            enforce_builtins_pin(&arena, cli.verify_builtins, &mut outcome);
+            if mode == RunMode::KProof {
+                let name_to_decls = build_name_to_decls(&arena);
+                enforce_kproof_compiler_axiom_gate(
+                    &arena,
+                    &name_to_decls,
+                    &kproof_root_names,
+                    Some(0),
+                    &[],
+                    None,
+                    &[],
+                    &mut outcome,
+                );
+            }
+            let (audit, receipt_data, total_wall) = finalize_audit_and_receipt(
+                &arena,
+                mode,
+                &kproof_root_names,
+                None,
+                &[],
+                cli.allowed_axioms.as_deref(),
+                &cli.check_axioms_of,
+                None,
+                &[],
+                None,
+                receipt_summary_needed,
+                receipt_opts,
+                wall_start,
+                &mut outcome,
+            );
+            (outcome, stats, audit, receipt_data, total_wall)
+        }
+    })();
+
+    let effective_public_only =
+        cli.public_only || (loaded_snapshot_flags & SNAPSHOT_FLAG_PUBLIC_ONLY) != 0;
+    let effective_lazy_proofs =
+        cli.lazy_proofs || (loaded_snapshot_flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0;
+
+    if let Some(out_path) = cli.snapshot_out.as_deref() {
+        if matches!(outcome, KernelOutcome::Accepted) {
+            let mut prov: Vec<SnapshotInputProvenance> = if !snapshot_provenance.is_empty() {
+                snapshot_provenance
+            } else {
+                olean_digests
+                    .iter()
+                    .map(SnapshotInputProvenance::from)
+                    .collect()
+            };
+            prov.extend(kproof_provenance);
+            let snap_modules: Vec<String> = if effective_modules.is_empty() {
+                kproof_modules.clone()
+            } else {
+                effective_modules.clone()
+            };
+            let mut snap_flags = loaded_snapshot_flags
+                & (SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS | SNAPSHOT_FLAG_PUBLIC_ONLY);
+            if effective_lazy_proofs {
+                snap_flags |= SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS;
+            }
+            if effective_public_only {
+                snap_flags |= SNAPSHOT_FLAG_PUBLIC_ONLY;
+            }
+            let save_opts = SnapshotSaveOptions {
+                policy,
+                flags: snap_flags,
+                modules: &snap_modules,
+                provenance: &prov,
+                threads: eff_threads,
+            };
+            let save_res = if (snap_flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0
+                && lazy_snapshot_meta.is_none()
+            {
+                // Preserve legacy v1 lazy-snapshot fail-closed guard when re-saving a v1 lazy snapshot.
+                save_snapshot_file(Path::new(out_path), &arena, &save_opts)
+            } else {
+                save_snapshot_v2_file(
+                    Path::new(out_path),
+                    &arena,
+                    &save_opts,
+                    lazy_snapshot_meta.as_ref(),
+                )
+            };
+            if let Err(err) = save_res {
+                outcome = KernelOutcome::Rejected(err);
+            }
+        }
+    }
+
+    if full_receipt {
+        append_olean_digests_to_receipt(olean_digests, &mut receipt_inputs);
+    }
+
+    let label = build_run_label(mode, &effective_modules, &cli.kproof_files, &kproof_modules);
+    let report = RunReport {
+        mode,
+        label: &label,
+        modules: &effective_modules,
+        kproof_files: &cli.kproof_files,
+        kproof_modules: &kproof_modules,
+        kproof_parse_ms,
+        threads: eff_threads,
+        policy,
+        public_only: effective_public_only,
+        lazy_proofs: effective_lazy_proofs,
+        snapshot_loaded: cli.snapshot_in.is_some(),
+        verifier_flags: &verifier_flags,
+        load_summary: load_summary.as_ref(),
+        lazy_stats: lazy_stats.as_ref(),
+        stats: &stats,
+        total_wall,
+        rss_mib: peak_rss_mib(),
+        outcome: &outcome,
+        allowed_axioms: cli.allowed_axioms.as_deref(),
+        used_axioms: audit.as_ref().map(|a| a.used_axioms.as_slice()),
+        disallowed_axioms: audit.as_ref().and_then(|a| a.disallowed_axioms.as_deref()),
+        checked_axiom_roots: audit.as_ref().map(|a| a.checked_axiom_roots),
+        receipt_inputs: &receipt_inputs,
+        receipt_targets: &receipt_data.targets,
+        receipt_axioms: &receipt_data.axioms,
+        receipt_sorry_declarations: &receipt_data.sorry_declarations,
+    };
+    finish_run(cli, &report);
+}

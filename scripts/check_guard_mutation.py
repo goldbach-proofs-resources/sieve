@@ -478,6 +478,7 @@ FAIL_CLOSED_FILES = {
 
 FAIL_CLOSED_DIR_PREFIXES = (
     "crates/flk-builtins-audit/src/",
+    "crates/flk-cli/src/",
 )
 
 
@@ -2001,10 +2002,16 @@ line2\'\'\'
             "crates/flk-builtins-audit/src/string_ops.rs",
             "crates/flk-builtins-audit/src/subset.rs",
             "crates/flk-builtins-audit/src/future_submodule.rs",
+            "crates/flk-cli/src/args.rs",
+            "crates/flk-cli/src/base_env.rs",
+            "crates/flk-cli/src/daemon.rs",
+            "crates/flk-cli/src/ndjson.rs",
+            "crates/flk-cli/src/report.rs",
+            "crates/flk-cli/src/runner.rs",
         ):
             _check(
                 is_fail_closed_path(sub_file, FAIL_CLOSED_FILES),
-                f"flk-builtins-audit submodule must be fail-closed: {sub_file}",
+                f"fail-closed crate submodule must be fail-closed: {sub_file}",
             )
         _check(
             not is_fail_closed_path("crates/flk-builtins-audit/README.md", FAIL_CLOSED_FILES),
