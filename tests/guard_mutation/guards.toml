@@ -1202,14 +1202,14 @@ id = "main_standalone_kproof_compiler_axiom_gate"
 category = "cli"
 file = "crates/flk-cli/src/runner.rs"
 description = "Standalone --kproof --allow-unsafe must enforce enforce_kproof_compiler_axiom_gate to decline Lean.trustCompiler/ofReduceBool/ofReduceNat"
-anchor = '''            let mut pre_audit_outcome = KernelOutcome::Accepted;
-            if mode == RunMode::KProof {
-                let name_to_decls = build_name_to_decls(&arena);
-                enforce_kproof_compiler_axiom_gate('''
-replacement = '''            let mut pre_audit_outcome = KernelOutcome::Accepted;
-            if false && mode == RunMode::KProof {
-                let name_to_decls = build_name_to_decls(&arena);
-                enforce_kproof_compiler_axiom_gate('''
+anchor = '''        let mut pre_kproof_outcome = KernelOutcome::Accepted;
+        if mode == RunMode::KProof {
+            let name_to_decls = build_name_to_decls(&arena);
+            enforce_kproof_compiler_axiom_gate('''
+replacement = '''        let mut pre_kproof_outcome = KernelOutcome::Accepted;
+        if false && mode == RunMode::KProof {
+            let name_to_decls = build_name_to_decls(&arena);
+            enforce_kproof_compiler_axiom_gate('''
 target = "unit_kproof_cli"
 positive_test = "valid_kproof_with_propext_and_id_thm_passes_and_emits_json"
 negative_test = "ind202_standalone_kproof_allow_unsafe_declines_compiler_axioms"
@@ -1341,31 +1341,39 @@ positive_test = "ind002_positive_same_level_and_monomorphic_k_reduction_accepted
 negative_test = "captured_cache_rejects_distinct_open_levels"
 
 [[guards]]
-id = "main_standalone_kproof_non_consuming_compiler_axiom_gate"
+id = "main_non_consuming_verify_builtins_pin_gate"
 category = "cli"
 file = "crates/flk-cli/src/runner.rs"
-description = "Non-consuming standalone --kproof --allow-unsafe (--snapshot-out) must enforce enforce_kproof_compiler_axiom_gate to decline compiler axioms"
+description = "Non-consuming --snapshot-out --verify-builtins must enforce enforce_builtins_pin after check_arena_v2 returns Accepted"
 anchor = '''            let (mut outcome, stats) = check_arena_v2(&arena, config);
-            enforce_builtins_pin(&arena, cli.verify_builtins, &mut outcome);
-            if mode == RunMode::KProof {'''
+            enforce_builtins_pin(&arena, cli.verify_builtins, &mut outcome);'''
 replacement = '''            let (mut outcome, stats) = check_arena_v2(&arena, config);
-            enforce_builtins_pin(&arena, cli.verify_builtins, &mut outcome);
-            if false && mode == RunMode::KProof {'''
+            enforce_builtins_pin(&arena, false, &mut outcome);'''
 target = "unit_kproof_cli"
 positive_test = "valid_kproof_with_propext_and_id_thm_passes_and_emits_json"
-negative_test = "ind202_standalone_kproof_allow_unsafe_declines_compiler_axioms"
+negative_test = "issue419_snapshot_out_verify_builtins_rejects_forged_nat"
 
 [[guards]]
 id = "main_consuming_verify_builtins_pin_gate"
 category = "cli"
 file = "crates/flk-cli/src/runner.rs"
-description = "Consuming-mode CLI verification must enforce enforce_builtins_pin on the verified builtin subset after check_arena_v2_consuming returns Accepted"
-anchor = '''            if let Some(mini_arena) = builtins_mini.as_ref() {
-                enforce_builtins_pin(mini_arena, cli.verify_builtins, &mut outcome);
-            }'''
-replacement = '''            if let Some(mini_arena) = builtins_mini.as_ref() {
-                enforce_builtins_pin(mini_arena, false, &mut outcome);
-            }'''
+description = "Consuming-mode CLI verification must enforce zero-copy verify_builtins_view inside check_arena_v2_consuming_with_post_check after kernel checking returns Accepted"
+anchor = '''            let (mut outcome, stats) =
+                check_arena_v2_consuming_with_post_check(&mut arena, config, |view| {
+                    if verify_builtins_flag {
+                        verify_builtins_view(view).map(|_| ())
+                    } else {
+                        Ok(())
+                    }
+                });'''
+replacement = '''            let (mut outcome, stats) =
+                check_arena_v2_consuming_with_post_check(&mut arena, config, |_view| {
+                    if false && verify_builtins_flag {
+                        Ok(())
+                    } else {
+                        Ok(())
+                    }
+                });'''
 target = "unit_kproof_cli"
 positive_test = "valid_kproof_with_propext_and_id_thm_passes_and_emits_json"
 negative_test = "issue387_verify_builtins_consuming_mode_preserves_error_precedence"
@@ -1374,13 +1382,23 @@ negative_test = "issue387_verify_builtins_consuming_mode_preserves_error_precede
 id = "main_ndjson_consuming_verify_builtins_pin_gate"
 category = "cli"
 file = "crates/flk-cli/src/ndjson.rs"
-description = "Consuming-mode NDJSON audit verification must enforce enforce_builtins_pin on the verified builtin subset after check_arena_v2_consuming returns Accepted"
-anchor = '''                if let Some(mini_arena) = builtins_mini.as_ref() {
-                    enforce_builtins_pin(mini_arena, verify_builtins_flag, &mut o);
-                }'''
-replacement = '''                if let Some(mini_arena) = builtins_mini.as_ref() {
-                    enforce_builtins_pin(mini_arena, false, &mut o);
-                }'''
+description = "Consuming-mode NDJSON audit verification must enforce zero-copy verify_builtins_view inside check_arena_v2_consuming_with_post_check after kernel checking returns Accepted"
+anchor = '''            let (mut outcome, stats) =
+                check_arena_v2_consuming_with_post_check(&mut arena, config, |view| {
+                    if verify_builtins_flag {
+                        verify_builtins_view(view).map(|_| ())
+                    } else {
+                        Ok(())
+                    }
+                });'''
+replacement = '''            let (mut outcome, stats) =
+                check_arena_v2_consuming_with_post_check(&mut arena, config, |_view| {
+                    if false && verify_builtins_flag {
+                        Ok(())
+                    } else {
+                        Ok(())
+                    }
+                });'''
 target = "unit_kproof_cli"
 positive_test = "valid_kproof_with_propext_and_id_thm_passes_and_emits_json"
 negative_test = "issue387_verify_builtins_consuming_mode_preserves_error_precedence"

@@ -5,7 +5,7 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use flk_builtins_audit::{extract_builtins_audit_subset, verify_builtins_direct};
+use flk_builtins_audit::{verify_builtins_direct, verify_builtins_view};
 use flk_frontend::axiom_audit::ndjson_error_to_outcome;
 use flk_frontend::io::check_file_v2;
 use flk_frontend::parse::ndjson::{
@@ -18,14 +18,14 @@ use flk_ir::arena::intern::GlobalArena;
 use flk_ir::types::{KernelError, KernelOutcome};
 use flk_kernel::decl::{CheckConfig, CheckStats};
 use flk_kernel::{
-    check_arena_v2, check_arena_v2_consuming, check_direct_program, CheckPolicy, DirectProgram,
+    check_arena_v2_consuming_with_post_check, check_direct_program, CheckPolicy, DirectProgram,
 };
 
 use crate::args::{effective_thread_count, CliArgs, RunMode};
 use crate::report::{
     audit_axioms, build_verifier_flags, canonical_input_file_path, collect_receipt_data,
-    empty_audit_report, enforce_builtins_pin, finish_run, peak_rss_mib, AxiomAuditReport,
-    ReceiptCollectOpts, ReceiptData, RunReport,
+    empty_audit_report, finish_run, peak_rss_mib, AxiomAuditReport, ReceiptCollectOpts,
+    ReceiptData, RunReport,
 };
 use crate::sandbox_linux;
 
@@ -118,11 +118,6 @@ pub(crate) fn check_ndjson_parse_result_for_audit(
                     );
                 }
             }
-            let builtins_mini = if verify_builtins_flag {
-                extract_builtins_audit_subset(&arena)
-            } else {
-                None
-            };
             let mut pre_audit_outcome = KernelOutcome::Accepted;
             let audit = audit_axioms(
                 &arena,
@@ -148,17 +143,14 @@ pub(crate) fn check_ndjson_parse_result_for_audit(
             } else {
                 ReceiptData::default()
             };
-            let (mut outcome, stats) = if !verify_builtins_flag || builtins_mini.is_some() {
-                let (mut o, s) = check_arena_v2_consuming(&mut arena, config);
-                if let Some(mini_arena) = builtins_mini.as_ref() {
-                    enforce_builtins_pin(mini_arena, verify_builtins_flag, &mut o);
-                }
-                (o, s)
-            } else {
-                let (mut o, s) = check_arena_v2(&arena, config);
-                enforce_builtins_pin(&arena, verify_builtins_flag, &mut o);
-                (o, s)
-            };
+            let (mut outcome, stats) =
+                check_arena_v2_consuming_with_post_check(&mut arena, config, |view| {
+                    if verify_builtins_flag {
+                        verify_builtins_view(view).map(|_| ())
+                    } else {
+                        Ok(())
+                    }
+                });
             if matches!(outcome, KernelOutcome::Accepted) {
                 outcome = pre_audit_outcome;
             }

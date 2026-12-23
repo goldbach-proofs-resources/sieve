@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process;
 use std::time::{Duration, Instant};
 
-use flk_builtins_audit::extract_builtins_audit_subset;
+use flk_builtins_audit::verify_builtins_view;
 use flk_frontend::axiom_audit::{
     arena_mentions_sorry_ax, collect_all_arena_axioms, collect_sorry_declarations_with_lazy,
     LazyAxiomTracker,
@@ -27,7 +27,8 @@ use flk_ir::arena::intern::GlobalArena;
 use flk_ir::types::{Decl, KernelError, KernelOutcome};
 use flk_kernel::decl::{topo_sort_arena_range_with_upgrades, CheckConfig, CheckStats};
 use flk_kernel::{
-    check_arena_v2, check_arena_v2_consuming, CheckPolicy, StreamingV2Session, V2Session,
+    check_arena_v2, check_arena_v2_consuming_with_post_check, CheckPolicy, StreamingV2Session,
+    V2Session,
 };
 
 use crate::args::{
@@ -847,33 +848,29 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             policy,
             ..CheckConfig::default()
         };
-        // When `--verify-builtins` is active in consuming mode, extract ONLY the pure-structural
-        // watched-builtins declaration subgraph (< 1 MiB, zero symbolic evaluation) BEFORE
-        // consuming `arena`, then run `enforce_builtins_pin(&mini_arena, ...)` STRICTLY AFTER
-        // `check_arena_v2_consuming` returns `Accepted`. This guarantees `AuditEval` NEVER touches
-        // an unverified arena (preventing Ω infinite loops, OOMs, and malformed-RecEntry aborts).
-        let builtins_mini = if cli.snapshot_out.is_none() && cli.verify_builtins {
-            extract_builtins_audit_subset(&arena)
-        } else {
-            None
-        };
-        let can_consume =
-            cli.snapshot_out.is_none() && (!cli.verify_builtins || builtins_mini.is_some());
+        // Standalone `--kproof` enforces the compiler-axiom decline gate once up front so both
+        // consuming and non-consuming (`--snapshot-out`) paths share a single source of truth.
+        let mut pre_kproof_outcome = KernelOutcome::Accepted;
+        if mode == RunMode::KProof {
+            let name_to_decls = build_name_to_decls(&arena);
+            enforce_kproof_compiler_axiom_gate(
+                &arena,
+                &name_to_decls,
+                &kproof_root_names,
+                Some(0),
+                &[],
+                None,
+                &[],
+                &mut pre_kproof_outcome,
+            );
+        }
+        // When `--snapshot-out` is not requested, always verify in consuming mode and run
+        // zero-copy `verify_builtins_view` strictly inside the post-check callback (after kernel
+        // verification returns `Accepted` and `first_decline.is_none()`), so `AuditEval` never
+        // touches an unverified arena and no temporary `GlobalArena` copy is allocated.
+        let can_consume = cli.snapshot_out.is_none();
         if can_consume {
-            let mut pre_audit_outcome = KernelOutcome::Accepted;
-            if mode == RunMode::KProof {
-                let name_to_decls = build_name_to_decls(&arena);
-                enforce_kproof_compiler_axiom_gate(
-                    &arena,
-                    &name_to_decls,
-                    &kproof_root_names,
-                    Some(0),
-                    &[],
-                    None,
-                    &[],
-                    &mut pre_audit_outcome,
-                );
-            }
+            let mut pre_audit_outcome = pre_kproof_outcome;
             let audit = audit_axioms(
                 &arena,
                 mode,
@@ -898,10 +895,15 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             } else {
                 ReceiptData::default()
             };
-            let (mut outcome, stats) = check_arena_v2_consuming(&mut arena, config);
-            if let Some(mini_arena) = builtins_mini.as_ref() {
-                enforce_builtins_pin(mini_arena, cli.verify_builtins, &mut outcome);
-            }
+            let verify_builtins_flag = cli.verify_builtins;
+            let (mut outcome, stats) =
+                check_arena_v2_consuming_with_post_check(&mut arena, config, |view| {
+                    if verify_builtins_flag {
+                        verify_builtins_view(view).map(|_| ())
+                    } else {
+                        Ok(())
+                    }
+                });
             if matches!(outcome, KernelOutcome::Accepted) {
                 outcome = pre_audit_outcome;
             }
@@ -910,18 +912,8 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
         } else {
             let (mut outcome, stats) = check_arena_v2(&arena, config);
             enforce_builtins_pin(&arena, cli.verify_builtins, &mut outcome);
-            if mode == RunMode::KProof {
-                let name_to_decls = build_name_to_decls(&arena);
-                enforce_kproof_compiler_axiom_gate(
-                    &arena,
-                    &name_to_decls,
-                    &kproof_root_names,
-                    Some(0),
-                    &[],
-                    None,
-                    &[],
-                    &mut outcome,
-                );
+            if matches!(outcome, KernelOutcome::Accepted) {
+                outcome = pre_kproof_outcome;
             }
             let (audit, receipt_data, total_wall) = finalize_audit_and_receipt(
                 &arena,

@@ -28,9 +28,7 @@ use flk_kernel::audit_support::{
 };
 use flk_kernel::DirectProgram;
 
-pub use crate::subset::{
-    extract_builtins_audit_subset, is_pinned_or_companion_name, BuiltinsPinWatchlist,
-};
+pub use crate::subset::{is_pinned_or_companion_name, BuiltinsPinWatchlist};
 
 use crate::families::{
     check_bool_family, check_eq_and_quot_family, check_list_family, check_nat_family,

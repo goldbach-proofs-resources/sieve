@@ -4203,9 +4203,9 @@ fn ind202_standalone_kproof_allow_unsafe_declines_compiler_axioms() {
             Some("declined")
         );
 
-        // Non-consuming path (`can_consume == false`: `--kproof --allow-unsafe --verify-builtins`
-        // when the watched-builtins transitive closure exceeds `MAX_AUDIT_SUBSET_DECLS = 16_384`,
-        // forcing fallback to `check_arena_v2` + post-check `enforce_kproof_compiler_axiom_gate`).
+        // Large watched-builtins transitive closure (> 16_384 decls) now stays on the zero-copy
+        // consuming path (`check_arena_v2_consuming_with_post_check`) and must still decline
+        // compiler axioms cleanly.
         if label == "trust" {
             let mut b_nc = KProofBuilder::new();
             let n_mod_nc = b_nc.name_path(&["CompilerModNonConsuming"]);
@@ -4252,6 +4252,50 @@ fn ind202_standalone_kproof_allow_unsafe_declines_compiler_axioms() {
             );
         }
     }
+}
+
+#[test]
+fn issue419_snapshot_out_verify_builtins_rejects_forged_nat() {
+    let dir = TempDir::new("issue419-snap-out-verify-builtins");
+    dir.write_file(
+        "ForgedNat.olean",
+        &OleanBuilder::build_axioms_module(&[], [("Nat", None)]),
+    );
+    let snap_path = dir.path().join("should_not_exist.flksnap");
+    let out = run_bin(
+        &[
+            "--olean",
+            "ForgedNat",
+            "--lean-path",
+            dir.path().to_str().unwrap(),
+            "--snapshot-out",
+            snap_path.to_str().unwrap(),
+            "--verify-builtins",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "non-consuming --snapshot-out --verify-builtins must reject forged Nat, stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let (_, run) = parse_first_run(&out);
+    assert_eq!(
+        run.get("outcome").and_then(JsonVal::as_str),
+        Some("rejected")
+    );
+    let err = run.get("error").and_then(JsonVal::as_str).unwrap_or("");
+    assert!(
+        err.contains("BUILTIN_PIN_VIOLATION"),
+        "expected BUILTIN_PIN_VIOLATION, got {err:?}"
+    );
+    assert!(
+        !snap_path.exists(),
+        "rejected --snapshot-out run must not materialize snapshot file"
+    );
 }
 
 #[test]
