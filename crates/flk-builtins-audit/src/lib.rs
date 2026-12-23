@@ -1,13 +1,13 @@
-//! Canonical Lean 4 built-in primitive verification (`--verify-builtins`, Issue #249).
+//! Canonical Lean 4 built-in primitive verification (`--verify-builtins`, Issues #249 & #423).
 //!
 //! Validates every canonical built-in primitive present in a `ProgramView` (`DirectProgram` or
 //! `GlobalArena`) using:
-//! 1. Declarative structural specifications (`spec.rs`, `families.rs`) for inductive, constructor,
-//!    and recursor metadata and types.
-//! 2. Pure non-native symbolic reduction (`PinTc`, `nat_ops.rs`, `string_ops.rs`) verifying
-//!    complete Peano / fuel-recursive / well-founded fixpoint equations for all 14 `Nat`
-//!    operators plus `UInt32`, `Char`, `Char.ofNat`, `ByteArray`, `ByteArray.IsValidUTF8`,
-//!    `String`, `String.ofList`, and `String.mk`.
+//! 1. Declarative `FamilySpec` (`spec.rs`, `families.rs`) for inductive, constructor, and
+//!    recursor metadata and types.
+//! 2. Shared pure non-native symbolic certification (`nat_ops.rs` via `flk-kernel::prim_cert`)
+//!    for all 14 `Nat.*` operators, plus `PinTc` symbolic reduction (`string_ops.rs`) for
+//!    `UInt32`, `Char`, `Char.ofNat`, `ByteArray`, `ByteArray.{size,getAsNat!,IsValidUTF8}`,
+//!    `String`, `String.ofByteArray`, `String.ofList`, and `String.mk`.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
@@ -19,6 +19,8 @@ mod string_ops;
 mod subset;
 #[cfg(test)]
 mod tests;
+
+use std::ops::{Deref, DerefMut};
 
 use flk_ir::arena::intern::GlobalArena;
 use flk_ir::types::{KernelError, NameId};
@@ -112,6 +114,21 @@ pub(crate) struct PinTc<'a> {
     ev: AuditEval<'a>,
 }
 
+impl<'a> Deref for PinTc<'a> {
+    type Target = AuditEval<'a>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.ev
+    }
+}
+
+impl DerefMut for PinTc<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.ev
+    }
+}
+
 pub(crate) struct BoolBranch {
     pub(crate) major: V,
     pub(crate) false_branch: V,
@@ -142,26 +159,6 @@ impl<'a> PinTc<'a> {
     }
 
     #[inline]
-    pub(crate) fn level_one(&mut self) -> U {
-        self.ev.level_one()
-    }
-
-    #[inline]
-    pub(crate) fn mk_sort(&mut self, u: U) -> V {
-        self.ev.mk_sort(u)
-    }
-
-    #[inline]
-    pub(crate) fn mk_const(&mut self, name: NameId, levels: &[U]) -> V {
-        self.ev.mk_const(name, levels)
-    }
-
-    #[inline]
-    pub(crate) fn mk_app(&mut self, f: V, a: V) -> V {
-        self.ev.mk_app(f, a)
-    }
-
-    #[inline]
     pub(crate) fn apps(&mut self, mut head: V, args: &[V]) -> V {
         for &a in args {
             head = self.ev.mk_app(head, a);
@@ -171,56 +168,20 @@ impl<'a> PinTc<'a> {
 
     #[inline]
     pub(crate) fn call(&mut self, f_n: NameId, args: &[V]) -> V {
-        let f = self.mk_const(f_n, &[]);
+        let f = self.ev.mk_const(f_n, &[]);
         self.apps(f, args)
     }
 
     #[inline]
     pub(crate) fn call_lvls(&mut self, f_n: NameId, lvls: &[U], args: &[V]) -> V {
-        let f = self.mk_const(f_n, lvls);
+        let f = self.ev.mk_const(f_n, lvls);
         self.apps(f, args)
     }
 
     #[inline]
-    pub(crate) fn mk_proj(&mut self, struct_n: NameId, idx: u32, obj: V) -> V {
-        self.ev.mk_proj(struct_n, idx, obj)
-    }
-
-    #[inline]
-    pub(crate) fn mk_nat_u64(&mut self, k: u64) -> V {
-        self.ev.mk_nat_u64(k)
-    }
-
-    #[inline]
-    pub(crate) fn push_local(&mut self, ty: V) -> V {
-        self.ev.push_local(ty)
-    }
-
-    #[inline]
-    pub(crate) fn mk_pi(&mut self, local_v: V, body: V) -> V {
-        self.ev.mk_pi(local_v, body)
-    }
-
-    #[inline]
-    pub(crate) fn mk_lam(&mut self, local_v: V, body: V) -> V {
-        self.ev.mk_lam(local_v, body)
-    }
-
-    #[inline]
     pub(crate) fn mk_arrow(&mut self, dom: V, body: V) -> V {
-        let x = self.push_local(dom);
-        self.mk_pi(x, body)
-    }
-
-    #[inline]
-    pub(crate) fn mk_const_lam(&mut self, dom: V, body: V) -> V {
-        let x = self.push_local(dom);
-        self.mk_lam(x, body)
-    }
-
-    #[inline]
-    pub(crate) fn expect_forall(&self, ty: V) -> Option<(V, Scope)> {
-        self.ev.expect_forall(ty)
+        let x = self.ev.push_local(dom);
+        self.ev.mk_pi(x, body)
     }
 
     #[inline]
@@ -239,19 +200,9 @@ impl<'a> PinTc<'a> {
     }
 
     #[inline]
-    pub(crate) fn infer_type(&mut self, v: V) -> Result<V, KernelError> {
-        self.ev.infer_type(v).map_err(|e| pin_err(e.detail))
-    }
-
-    #[inline]
     pub(crate) fn infer_whnf(&mut self, v: V) -> Result<V, KernelError> {
-        let ty = self.infer_type(v)?;
+        let ty = self.ev.infer_type(v).map_err(|e| pin_err(e.detail))?;
         self.whnf(ty)
-    }
-
-    #[inline]
-    pub(crate) fn is_prop_type(&mut self, ty: V) -> bool {
-        self.ev.is_prop_type(ty)
     }
 
     #[inline]
@@ -264,28 +215,13 @@ impl<'a> PinTc<'a> {
         self.ev.def_eq_ok(lhs, rhs)
     }
 
-    #[inline]
-    pub(crate) fn unwrap_spine(&self, v: V, out: &mut Vec<V>) -> V {
-        self.ev.unwrap_spine(v, out)
-    }
-
-    #[inline]
-    pub(crate) fn head_const_name(&self, v: V) -> Option<NameId> {
-        self.ev.head_const_name(v)
-    }
-
-    #[inline]
-    pub(crate) fn head_const_no_levels(&self, v: V) -> Option<NameId> {
-        self.ev.head_const_no_levels(v)
-    }
-
     /// WHNF `ty`, peel one Pi binder, create a fresh local of its domain, and instantiate body.
     pub(crate) fn peel_pi_any(&mut self, ty: V) -> Result<Option<(V, V, V)>, KernelError> {
         let w = self.whnf(ty)?;
-        let Some((dom, body)) = self.expect_forall(w) else {
+        let Some((dom, body)) = self.ev.expect_forall(w) else {
             return Ok(None);
         };
-        let v = self.push_local(dom);
+        let v = self.ev.push_local(dom);
         let next = self.inst(body, v)?;
         Ok(Some((dom, v, next)))
     }
@@ -297,43 +233,15 @@ impl<'a> PinTc<'a> {
         expected_dom: V,
     ) -> Result<Option<(V, V)>, KernelError> {
         let w = self.whnf(ty)?;
-        let Some((dom, body)) = self.expect_forall(w) else {
+        let Some((dom, body)) = self.ev.expect_forall(w) else {
             return Ok(None);
         };
         if !self.def_eq_ok(dom, expected_dom) {
             return Ok(None);
         }
-        let v = self.push_local(expected_dom);
+        let v = self.ev.push_local(expected_dom);
         let next = self.inst(body, v)?;
         Ok(Some((v, next)))
-    }
-
-    /// WHNF `ty`, peel one Pi binder whose domain lives in `Prop`, returning `(local, next_ty)`.
-    pub(crate) fn peel_pi_prop(&mut self, ty: V) -> Result<Option<(V, V)>, KernelError> {
-        let w = self.whnf(ty)?;
-        let Some((dom, body)) = self.expect_forall(w) else {
-            return Ok(None);
-        };
-        if !self.is_prop_type(dom) {
-            return Ok(None);
-        }
-        let v = self.push_local(dom);
-        let next = self.inst(body, v)?;
-        Ok(Some((v, next)))
-    }
-
-    /// WHNF `ty`, peel one Pi binder and instantiate its body with concrete `arg`, returning `(dom, next_ty)`.
-    pub(crate) fn peel_pi_with_arg(
-        &mut self,
-        ty: V,
-        arg: V,
-    ) -> Result<Option<(V, V)>, KernelError> {
-        let w = self.whnf(ty)?;
-        let Some((dom, body)) = self.expect_forall(w) else {
-            return Ok(None);
-        };
-        let next = self.inst(body, arg)?;
-        Ok(Some((dom, next)))
     }
 
     pub(crate) fn extract_bool_branch(
@@ -343,58 +251,29 @@ impl<'a> PinTc<'a> {
     ) -> Result<Option<BoolBranch>, KernelError> {
         let reduced = self.whnf(expr)?;
         let mut spine = Vec::new();
-        let head = self.unwrap_spine(reduced, &mut spine);
-        if self.head_const_name(head) != Some(bool_rec_n) || spine.len() < 4 {
+        let head = self.ev.unwrap_spine(reduced, &mut spine);
+        if self.ev.head_const_name(head) != Some(bool_rec_n) || spine.len() < 4 {
             return Ok(None);
         }
-        let mut false_branch = spine[1];
-        let mut true_branch = spine[2];
-        let major = spine[3];
+        let (mut false_branch, mut true_branch, major) = (spine[1], spine[2], spine[3]);
         for _ in 4..spine.len() {
-            let f_ty = self.infer_whnf(false_branch)?;
-            let Some((f_dom, _)) = self.expect_forall(f_ty) else {
-                return Ok(None);
-            };
-            if !self.is_prop_type(f_dom) {
-                return Ok(None);
+            for br in [&mut false_branch, &mut true_branch] {
+                let b_ty = self.infer_whnf(*br)?;
+                let Some((dom, _)) = self.ev.expect_forall(b_ty) else {
+                    return Ok(None);
+                };
+                if !self.ev.is_prop_type(dom) {
+                    return Ok(None);
+                }
+                let e = self.ev.push_local(dom);
+                *br = self.ev.mk_app(*br, e);
             }
-            let ef = self.push_local(f_dom);
-            false_branch = self.mk_app(false_branch, ef);
-
-            let t_ty = self.infer_whnf(true_branch)?;
-            let Some((t_dom, _)) = self.expect_forall(t_ty) else {
-                return Ok(None);
-            };
-            if !self.is_prop_type(t_dom) {
-                return Ok(None);
-            }
-            let et = self.push_local(t_dom);
-            true_branch = self.mk_app(true_branch, et);
         }
         Ok(Some(BoolBranch {
             major,
             false_branch,
             true_branch,
         }))
-    }
-
-    /// True if `expr ≡ expected` directly, or if `expr` is a `Bool.rec` whose BOTH branches equal `expected`.
-    pub(crate) fn expr_always_eq(
-        &mut self,
-        expr: V,
-        expected: V,
-        bool_rec_n: Option<NameId>,
-    ) -> bool {
-        if self.def_eq_ok(expr, expected) {
-            return true;
-        }
-        let Some(brec) = bool_rec_n else {
-            return false;
-        };
-        let Ok(Some(br)) = self.extract_bool_branch(expr, brec) else {
-            return false;
-        };
-        self.def_eq_ok(br.false_branch, expected) && self.def_eq_ok(br.true_branch, expected)
     }
 
     pub(crate) fn check_bool_bin_truth_table(
@@ -405,14 +284,18 @@ impl<'a> PinTc<'a> {
         expected: [(bool, bool, bool); 4],
         label: &str,
     ) -> Result<(), KernelError> {
-        let false_c = self.mk_const(false_n, &[]);
-        let true_c = self.mk_const(true_n, &[]);
+        let false_c = self.ev.mk_const(false_n, &[]);
+        let true_c = self.ev.mk_const(true_n, &[]);
         for (a, b, exp) in expected {
-            let arg_a = if a { true_c } else { false_c };
-            let arg_b = if b { true_c } else { false_c };
-            let app = self.apps(op_expr, &[arg_a, arg_b]);
+            let app = self.apps(
+                op_expr,
+                &[
+                    if a { true_c } else { false_c },
+                    if b { true_c } else { false_c },
+                ],
+            );
             let reduced = self.whnf(app)?;
-            let got = self.head_const_no_levels(reduced).and_then(|c| {
+            let got = self.ev.head_const_no_levels(reduced).and_then(|c| {
                 if c == false_n {
                     Some(false)
                 } else if c == true_n {
@@ -446,7 +329,9 @@ pub fn verify_builtins_view(view: &AuditProgramView<'_>) -> Result<BuiltinsPinRe
     let eq_n = check_eq_and_quot_family(view, &idx, &mut pool)?;
     check_type_annotations(view, &idx, &mut pool)?;
 
-    const SYMBOLIC_TRIGGERS: &[&[&str]] = &[
+    let verified_nat = check_nat_ops(view, &idx, &mut pool, nat_family, bool_family)?;
+
+    const STRING_TRIGGERS: &[&[&str]] = &[
         &["UInt32"],
         &["Char"],
         &["Char", "ofNat"],
@@ -458,30 +343,14 @@ pub fn verify_builtins_view(view: &AuditProgramView<'_>) -> Result<BuiltinsPinRe
         &["String", "ofByteArray"],
         &["String", "ofList"],
         &["String", "mk"],
-        &["Nat", "add"],
-        &["Nat", "sub"],
-        &["Nat", "mul"],
-        &["Nat", "pow"],
-        &["Nat", "gcd"],
-        &["Nat", "mod"],
-        &["Nat", "div"],
-        &["Nat", "beq"],
-        &["Nat", "ble"],
-        &["Nat", "land"],
-        &["Nat", "lor"],
-        &["Nat", "xor"],
-        &["Nat", "shiftLeft"],
-        &["Nat", "shiftRight"],
     ];
 
-    if SYMBOLIC_TRIGGERS
+    if STRING_TRIGGERS
         .iter()
         .any(|p| idx.get_path(view, p).is_some())
     {
         view.with_eval(|ev| -> Result<(), KernelError> {
             let mut tc = PinTc::new(ev);
-            let verified_nat =
-                check_nat_ops(view, &idx, &mut pool, &mut tc, nat_family, bool_family)?;
             tc.enable_verified_nat_ops(&verified_nat);
 
             let u32_repr =
@@ -508,10 +377,14 @@ pub fn verify_builtins_view(view: &AuditProgramView<'_>) -> Result<BuiltinsPinRe
                     char_info.map(|c| c.0),
                     eq_n,
                 )?
-            } else if idx.get_path(view, &["ByteArray"]).is_some()
-                || idx.get_path(view, &["ByteArray", "size"]).is_some()
-                || idx.get_path(view, &["ByteArray", "getAsNat!"]).is_some()
-                || idx.get_path(view, &["ByteArray", "IsValidUTF8"]).is_some()
+            } else if [
+                &["ByteArray"][..],
+                &["ByteArray", "size"],
+                &["ByteArray", "getAsNat!"],
+                &["ByteArray", "IsValidUTF8"],
+            ]
+            .iter()
+            .any(|p| idx.get_path(view, p).is_some())
             {
                 return Err(pin_err(
                     "`ByteArray` requires pinned built-ins `Nat` and `List`",

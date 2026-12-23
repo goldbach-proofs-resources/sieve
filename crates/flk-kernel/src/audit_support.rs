@@ -2,21 +2,20 @@
 //! declarations/expressions and run pure non-native symbolic reduction directly over
 //! `ProgramView<'a>` without copying into temporary `GlobalArena`s or exposing kernel internals.
 
-use rustc_hash::FxHashSet;
-
 use crate::arena::intern::GlobalArena;
 use crate::compute::SharedNaturals;
 use crate::nat::Primitives;
 use crate::source::{
-    ColdNames, DeclEntry, DeclKind, OwnedProgram, ProgramView, RecRuleEntry, SrcExpr, BVAR_MASK, E,
-    HIGH_USE, PARTIAL_BIT, SKIPPED_PARTIAL, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_BYTES,
-    TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
+    ColdNames, DeclEntry, DeclKind, OwnedProgram, ProgramView, RecRuleEntry, SrcExpr, E,
+    PARTIAL_BIT, SKIPPED_PARTIAL, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM, TAG_PI,
+    TAG_SORT,
 };
 use crate::types::{DeclId, KernelError, LevelId, LevelNode, NameId, NameNode, QuotKind};
 use crate::{Check, Scope, Val, ABS, V};
 
 pub use crate::level::{Levels, U};
 pub use crate::nat::NatOp;
+pub use crate::prim_cert::CertifiedNatOps;
 
 pub fn format_name(arena: &GlobalArena, name: NameId) -> String {
     crate::readback::format_name(arena, name)
@@ -291,59 +290,22 @@ impl<'a> AuditProgramView<'a> {
 
     /// True iff `e` contains no loose bound variables (`loose_bvar_range == 0`).
     pub fn expr_is_closed_bvars(&self, e: AuditExpr) -> bool {
-        let Some(&u) = self.program.uses.get(e.0 as usize) else {
-            return false;
-        };
-        if (u & BVAR_MASK) == 0 {
-            return true;
-        }
-        if (u & HIGH_USE) == 0 {
-            return false;
-        }
-        let mut stack: Vec<(E, u32)> = vec![(e.0, 0)];
-        let mut seen: FxHashSet<(E, u32)> = FxHashSet::default();
-        while let Some((cur, depth)) = stack.pop() {
-            if !seen.insert((cur, depth)) {
-                continue;
-            }
-            let Some(&raw) = self.program.exprs.get(cur as usize) else {
-                return false;
-            };
-            let node = SrcExpr::from_raw(raw);
-            match node.tag() {
-                TAG_BVAR => {
-                    if node.b() >= depth {
-                        return false;
-                    }
-                }
-                TAG_APP => {
-                    stack.push((node.a(), depth));
-                    stack.push((node.b(), depth));
-                }
-                TAG_LAM | TAG_PI => {
-                    stack.push((node.a(), depth));
-                    stack.push((node.b(), depth.saturating_add(1)));
-                }
-                TAG_LET => {
-                    let Some(&(ty, val)) = self.program.owned.lets.get(node.a() as usize) else {
-                        return false;
-                    };
-                    stack.push((ty, depth));
-                    stack.push((val, depth));
-                    stack.push((node.b(), depth.saturating_add(1)));
-                }
-                TAG_PROJ => {
-                    stack.push((node.b(), depth));
-                }
-                TAG_SORT | TAG_CONST | TAG_NAT | TAG_STR | TAG_BYTES | TAG_FVAR => {}
-                _ => return false,
-            }
-        }
-        true
+        crate::prim_cert::expr_is_closed_bvars(self.program, e.0)
+    }
+
+    /// Run pure non-native symbolic certification over all present `Nat.*` binary operators.
+    pub fn certify_nat_ops(&self) -> CertifiedNatOps {
+        let mut prim = Primitives::new_uncertified(self.program);
+        crate::prim_cert::certify_primitives(
+            self.program,
+            &mut prim,
+            2_000_000,
+            crate::MAX_HEAP_VALS,
+        )
     }
 
     pub fn with_eval<R>(&self, f: impl FnOnce(AuditEval<'_>) -> R) -> R {
-        let mut prim = Primitives::new(self.program);
+        let mut prim = Primitives::new_uncertified(self.program);
         prim.clear_ops();
         let naturals = SharedNaturals::default();
         let mut c = Check::new(self.program, prim, &naturals);

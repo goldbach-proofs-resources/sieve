@@ -303,6 +303,17 @@ impl Primitives {
     }
 
     pub(crate) fn new(p: &ProgramView<'_>) -> Self {
+        let mut prim = Self::new_uncertified(p);
+        crate::prim_cert::certify_primitives(
+            p,
+            &mut prim,
+            crate::prim_cert::DEFAULT_CERT_STEP_BUDGET,
+            crate::prim_cert::DEFAULT_CERT_HEAP_CAP,
+        );
+        prim
+    }
+
+    pub(crate) fn new_uncertified(p: &ProgramView<'_>) -> Self {
         let wk = &p.well_known;
         let id = |opt: Option<crate::types::NameId>| opt.map_or(0, |n| n.0);
 
@@ -459,20 +470,19 @@ impl Primitives {
                 || info.indices != 0
                 || info.nested != 0
                 || info.all.as_ref() != [bool_ty]
-                || info.ctors.len() != 2
-                || !info.ctors.contains(&yes)
-                || !info.ctors.contains(&no)
+                || info.ctors.as_ref() != [no, yes]
                 || !is_type0_sort(d.ty)
             {
                 return None;
             }
-            for ctor_n in [yes, no] {
+            for (ctor_n, exp_idx) in [(no, 0u32), (yes, 1u32)] {
                 let dc = p.get(ctor_n)?;
                 let c = p.ctor(ctor_n)?;
                 if dc.params != 0
                     || c.induct != bool_ty
                     || c.params != 0
                     || c.fields != 0
+                    || c.idx != exp_idx
                     || !is_const_no_levels(dc.ty, bool_ty)
                 {
                     return None;
@@ -1906,7 +1916,16 @@ impl Check<'_> {
             return Ok(NatStep::Fallback);
         };
         match (self.node(f), len) {
-            (Val::Const(n, 0), 1) if self.p.v320 && n == self.prim.byte_array_size && n != 0 => {
+            (Val::Const(n, 0), 1)
+                if self.p.v320
+                    && n == self.prim.byte_array_size
+                    && n != 0
+                    && self
+                        .p
+                        .by_name
+                        .get(n as usize)
+                        .is_some_and(|&ix| ix < self.limit) =>
+            {
                 let arg = self.whnf(self.slice(v)[0])?;
                 if let Val::Bytes(bi) = self.node(arg) {
                     let sz = self.p_bytes(bi).len() as u64;
@@ -1952,7 +1971,14 @@ impl Check<'_> {
                 Ok(NatStep::Reduced(self.intern_big(big)?))
             }
             (Val::Const(n, 0), 2)
-                if self.p.v320 && n == self.prim.byte_array_get_as_nat && n != 0 =>
+                if self.p.v320
+                    && n == self.prim.byte_array_get_as_nat
+                    && n != 0
+                    && self
+                        .p
+                        .by_name
+                        .get(n as usize)
+                        .is_some_and(|&ix| ix < self.limit) =>
             {
                 let a = self.slice(v)[0];
                 let b = self.slice(v)[1];
@@ -1981,6 +2007,14 @@ impl Check<'_> {
                 let Some(op) = self.prim.nat_op(n) else {
                     return Ok(NatStep::Fallback);
                 };
+                if !self
+                    .p
+                    .by_name
+                    .get(n as usize)
+                    .is_some_and(|&ix| ix < self.limit)
+                {
+                    return Ok(NatStep::Fallback);
+                }
                 if matches!(op, NatOp::Beq | NatOp::Ble) && !self.prim.bool_canonical {
                     return Ok(NatStep::Fallback);
                 }
@@ -2243,7 +2277,14 @@ impl Check<'_> {
                     };
                     match (self.node(f), len) {
                         (Val::Const(n, 0), 1)
-                            if self.p.v320 && n == self.prim.byte_array_size && n != 0 =>
+                            if self.p.v320
+                                && n == self.prim.byte_array_size
+                                && n != 0
+                                && self
+                                    .p
+                                    .by_name
+                                    .get(n as usize)
+                                    .is_some_and(|&ix| ix < self.limit) =>
                         {
                             let arg = self.whnf(self.slice(nat_v)[0])?;
                             if let Val::Bytes(bi) = self.node(arg) {
@@ -2284,7 +2325,14 @@ impl Check<'_> {
                             };
                         }
                         (Val::Const(n, 0), 2)
-                            if self.p.v320 && n == self.prim.byte_array_get_as_nat && n != 0 =>
+                            if self.p.v320
+                                && n == self.prim.byte_array_get_as_nat
+                                && n != 0
+                                && self
+                                    .p
+                                    .by_name
+                                    .get(n as usize)
+                                    .is_some_and(|&ix| ix < self.limit) =>
                         {
                             let a = self.slice(nat_v)[0];
                             let b = self.slice(nat_v)[1];
@@ -2310,7 +2358,12 @@ impl Check<'_> {
                             let a = self.slice(nat_v)[0];
                             let b = self.slice(nat_v)[1];
                             let Some(op) = self.prim.nat_op(n).filter(|op| {
-                                self.prim.bool_canonical || !matches!(op, NatOp::Beq | NatOp::Ble)
+                                (self.prim.bool_canonical || !matches!(op, NatOp::Beq | NatOp::Ble))
+                                    && self
+                                        .p
+                                        .by_name
+                                        .get(n as usize)
+                                        .is_some_and(|&ix| ix < self.limit)
                             }) else {
                                 if orig == 0 {
                                     return Ok(NatStep::Fallback);
@@ -3188,7 +3241,8 @@ mod tests {
 
         let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
         let view = owned.view(&a);
-        let prim = Primitives::new(&view);
+        // Synthetic stub `Nat.add`/`Nat.sub` bodies test `reduce_nat` mechanics directly.
+        let prim = Primitives::new_uncertified(&view);
         let nats = SharedNaturals::default();
         let mut c = Check::new(&view, prim, &nats);
         c.limit = view.decls.len() as u32;

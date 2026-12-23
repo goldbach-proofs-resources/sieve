@@ -38,6 +38,7 @@ mod infer;
 pub mod level;
 mod locals;
 mod nat;
+mod prim_cert;
 mod quot;
 mod readback;
 mod reduce;

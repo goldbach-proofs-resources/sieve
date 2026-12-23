@@ -2586,7 +2586,7 @@ impl<'a> Machine<'a> {
             }
             DeclKind::Rec(ri) => {
                 let rec = &self.p.recs[ri as usize];
-                let pos = rec.major();
+                let pos = rec.checked_major()?;
                 if arity <= pos {
                     return None;
                 }

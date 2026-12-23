@@ -120,37 +120,378 @@ impl Builder {
     }
 
     fn add_nat_14_ops(&self, nat_n: NameId, bool_n: NameId) -> NatOps {
+        let nat_zero = self.name(&["Nat", "zero"]);
+        let nat_succ = self.name(&["Nat", "succ"]);
+        let nat_rec = self.name(&["Nat", "rec"]);
+        let bool_false = self.name(&["Bool", "false"]);
+        let bool_true = self.name(&["Bool", "true"]);
+        let bool_rec = self.name(&["Bool", "rec"]);
+
+        let l1 = self.l_succ(LevelId::ZERO);
+        let prop = self.prop();
         let nat_c = self.cnst(nat_n, &[]);
+        let zero_c = self.cnst(nat_zero, &[]);
+        let succ_c = self.cnst(nat_succ, &[]);
+        let one_c = self.app(succ_c, &[zero_c]);
+        let two_c = self.app(succ_c, &[one_c]);
+        let nat_rec1 = self.cnst(nat_rec, &[l1]);
         let bool_c = self.cnst(bool_n, &[]);
+        let false_c = self.cnst(bool_false, &[]);
+        let true_c = self.cnst(bool_true, &[]);
+        let bool_rec1 = self.cnst(bool_rec, &[l1]);
+
+        let b0 = self.bvar(0);
+        let b1 = self.bvar(1);
+        let b2 = self.bvar(2);
+        let b3 = self.bvar(3);
+        let b4 = self.bvar(4);
+        let b5 = self.bvar(5);
+        let b7 = self.bvar(7);
+        let b9 = self.bvar(9);
+        let b11 = self.bvar(11);
+
+        let nat_un_ty = self.pi(&[nat_c], nat_c);
         let nat_bin_ty = self.pi(&[nat_c, nat_c], nat_c);
         let nat_cmp_ty = self.pi(&[nat_c, nat_c], bool_c);
+        let nat_to_bool = self.pi(&[nat_c], bool_c);
+        let nat_mot = self.lam(&[nat_c], nat_c);
+        let bool_mot_nat = self.lam(&[nat_c], bool_c);
+        let bool_mot_bool = self.lam(&[bool_c], bool_c);
+        let nat_mot_bool = self.lam(&[bool_c], nat_c);
 
-        let push_bin = |seg: &str, ty: ExprId| -> NameId {
+        let push_def = |seg: &str, ty: ExprId, val: ExprId| -> NameId {
             let n = self.name(&["Nat", seg]);
-            self.push_decl(Decl::Axiom {
+            self.push_decl(Decl::Definition {
                 name: n,
                 level_params: Box::new([]),
                 ty,
-                is_unsafe: false,
+                val,
+                hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n]),
             });
             n
         };
 
+        // Nat.pred (n : Nat) : Nat := Nat.rec (fun _ => Nat) 0 (fun k _ => k) n
+        let pred_val = self.lam(
+            &[nat_c],
+            self.app(
+                nat_rec1,
+                &[nat_mot, zero_c, self.lam(&[nat_c, nat_c], b1), b0],
+            ),
+        );
+        let pred = push_def("pred", nat_un_ty, pred_val);
+        let pred_c = self.cnst(pred, &[]);
+
+        // Nat.add (a b : Nat) : Nat := Nat.rec (fun _ => Nat) a (fun _ ih => Nat.succ ih) b
+        let add_step = self.lam(&[nat_c, nat_c], self.app(succ_c, &[b0]));
+        let add_val = self.lam(
+            &[nat_c, nat_c],
+            self.app(nat_rec1, &[nat_mot, b1, add_step, b0]),
+        );
+        let add = push_def("add", nat_bin_ty, add_val);
+        let add_c = self.cnst(add, &[]);
+
+        // Nat.sub (a b : Nat) : Nat := Nat.rec (fun _ => Nat) a (fun _ ih => Nat.pred ih) b
+        let sub_step = self.lam(&[nat_c, nat_c], self.app(pred_c, &[b0]));
+        let sub_val = self.lam(
+            &[nat_c, nat_c],
+            self.app(nat_rec1, &[nat_mot, b1, sub_step, b0]),
+        );
+        let sub = push_def("sub", nat_bin_ty, sub_val);
+        let sub_c = self.cnst(sub, &[]);
+
+        // Nat.mul (a b : Nat) : Nat := Nat.rec (fun _ => Nat) 0 (fun _ ih => Nat.add ih a) b
+        let mul_step = self.lam(&[nat_c, nat_c], self.app(add_c, &[b0, b3]));
+        let mul_val = self.lam(
+            &[nat_c, nat_c],
+            self.app(nat_rec1, &[nat_mot, zero_c, mul_step, b0]),
+        );
+        let mul = push_def("mul", nat_bin_ty, mul_val);
+        let mul_c = self.cnst(mul, &[]);
+
+        // Nat.pow (a b : Nat) : Nat := Nat.rec (fun _ => Nat) 1 (fun _ ih => Nat.mul ih a) b
+        let pow_step = self.lam(&[nat_c, nat_c], self.app(mul_c, &[b0, b3]));
+        let pow_val = self.lam(
+            &[nat_c, nat_c],
+            self.app(nat_rec1, &[nat_mot, one_c, pow_step, b0]),
+        );
+        let pow = push_def("pow", nat_bin_ty, pow_val);
+
+        // Nat.ble / Nat.beq via double Nat.rec
+        let cmp_mot = self.lam(&[nat_c], nat_to_bool);
+        let cmp_step = self.lam(
+            &[nat_c, nat_to_bool, nat_c],
+            self.app(
+                nat_rec1,
+                &[
+                    bool_mot_nat,
+                    false_c,
+                    self.lam(&[nat_c, bool_c], self.app(b3, &[b1])),
+                    b0,
+                ],
+            ),
+        );
+        let ble_val = self.lam(
+            &[nat_c, nat_c],
+            self.app(
+                nat_rec1,
+                &[cmp_mot, self.lam(&[nat_c], true_c), cmp_step, b1, b0],
+            ),
+        );
+        let ble = push_def("ble", nat_cmp_ty, ble_val);
+        let ble_c = self.cnst(ble, &[]);
+
+        let beq_z = self.lam(
+            &[nat_c],
+            self.app(
+                nat_rec1,
+                &[
+                    bool_mot_nat,
+                    true_c,
+                    self.lam(&[nat_c, bool_c], false_c),
+                    b0,
+                ],
+            ),
+        );
+        let beq_val = self.lam(
+            &[nat_c, nat_c],
+            self.app(nat_rec1, &[cmp_mot, beq_z, cmp_step, b1, b0]),
+        );
+        let beq = push_def("beq", nat_cmp_ty, beq_val);
+        let beq_c = self.cnst(beq, &[]);
+
+        // Nat.shiftLeft (a b : Nat) : Nat := Nat.rec (fun _ => Nat) a (fun _ ih => Nat.mul 2 ih) b
+        let shl_step = self.lam(&[nat_c, nat_c], self.app(mul_c, &[two_c, b0]));
+        let shl_val = self.lam(
+            &[nat_c, nat_c],
+            self.app(nat_rec1, &[nat_mot, b1, shl_step, b0]),
+        );
+        let shift_left = push_def("shiftLeft", nat_bin_ty, shl_val);
+
+        // Nat.div / Nat.mod via canonical fuel Nat.rec (zero axioms)
+        let divmod_mot = self.lam(&[nat_c], nat_un_ty);
+        let stuck_succ_b3 = self.app(
+            bool_rec1,
+            &[
+                nat_mot_bool,
+                self.app(succ_c, &[b3]),
+                self.app(succ_c, &[b3]),
+                self.app(ble_c, &[b3, zero_c]),
+            ],
+        );
+        let div_step = self.lam(&[nat_c, nat_un_ty, nat_c], {
+            let succ_bp = self.app(succ_c, &[b4]);
+            let cond = self.app(ble_c, &[succ_bp, b0]);
+            let rec_call = self.app(b1, &[self.app(sub_c, &[b0, succ_bp])]);
+            self.app(
+                bool_rec1,
+                &[nat_mot_bool, zero_c, self.app(succ_c, &[rec_call]), cond],
+            )
+        });
+        let div_val = self.lam(
+            &[nat_c, nat_c],
+            self.app(
+                nat_rec1,
+                &[
+                    nat_mot,
+                    zero_c,
+                    self.lam(
+                        &[nat_c, nat_c],
+                        self.app(
+                            nat_rec1,
+                            &[
+                                divmod_mot,
+                                self.lam(&[nat_c], zero_c),
+                                div_step,
+                                stuck_succ_b3,
+                                b3,
+                            ],
+                        ),
+                    ),
+                    b0,
+                ],
+            ),
+        );
+        let div = push_def("div", nat_bin_ty, div_val);
+        let div_c = self.cnst(div, &[]);
+
+        let mod_step = self.lam(&[nat_c, nat_un_ty, nat_c], {
+            let succ_bp = self.app(succ_c, &[b4]);
+            let cond = self.app(ble_c, &[succ_bp, b0]);
+            let rec_call = self.app(b1, &[self.app(sub_c, &[b0, succ_bp])]);
+            self.app(bool_rec1, &[nat_mot_bool, b0, rec_call, cond])
+        });
+        let mod_val = self.lam(
+            &[nat_c, nat_c],
+            self.app(
+                nat_rec1,
+                &[
+                    nat_mot,
+                    b1,
+                    self.lam(
+                        &[nat_c, nat_c],
+                        self.app(
+                            nat_rec1,
+                            &[
+                                divmod_mot,
+                                self.lam(&[nat_c], b0),
+                                mod_step,
+                                stuck_succ_b3,
+                                b3,
+                            ],
+                        ),
+                    ),
+                    b0,
+                ],
+            ),
+        );
+        let mod_ = push_def("mod", nat_bin_ty, mod_val);
+        let mod_c = self.cnst(mod_, &[]);
+
+        // Nat.shiftRight (a b : Nat) : Nat := Nat.rec (fun _ => Nat) a (fun _ ih => Nat.div ih 2) b
+        let shr_step = self.lam(&[nat_c, nat_c], self.app(div_c, &[b0, two_c]));
+        let shr_val = self.lam(
+            &[nat_c, nat_c],
+            self.app(nat_rec1, &[nat_mot, b1, shr_step, b0]),
+        );
+        let shift_right = push_def("shiftRight", nat_bin_ty, shr_val);
+
+        // Zero-axiom canonical Prop `∀ P : Prop, P -> P` for curried fuel recursion (Nat.gcd & Nat.bitwise).
+        let triv_prop = self.pi(&[prop, b0], b1);
+        let triv_pf = self.lam(&[prop, b0], b0);
+        let pair_fn_ty = self.pi(&[nat_c, triv_prop, nat_c], nat_c);
+        let pair_mot = self.lam(&[nat_c], pair_fn_ty);
+
+        // Nat.gcd via curried fuel Nat.rec
+        let gcd_mz = self.lam(&[nat_c, triv_prop, nat_c], b0);
+        let gcd_ms = self.lam(
+            &[nat_c, pair_fn_ty, nat_c, triv_prop, nat_c],
+            self.app(
+                nat_rec1,
+                &[
+                    nat_mot,
+                    b0,
+                    self.lam(&[nat_c, nat_c], {
+                        let sm = self.app(succ_c, &[b1]);
+                        self.app(b5, &[self.app(mod_c, &[b2, sm]), triv_pf, sm])
+                    }),
+                    b2,
+                ],
+            ),
+        );
+        let stuck_succ_b1 = self.app(
+            bool_rec1,
+            &[
+                nat_mot_bool,
+                self.app(succ_c, &[b1]),
+                self.app(succ_c, &[b1]),
+                self.app(ble_c, &[b1, zero_c]),
+            ],
+        );
+        let gcd_val = self.lam(
+            &[nat_c, nat_c],
+            self.app(
+                nat_rec1,
+                &[pair_mot, gcd_mz, gcd_ms, stuck_succ_b1, b1, triv_pf, b0],
+            ),
+        );
+        let gcd = push_def("gcd", nat_bin_ty, gcd_val);
+
+        // Nat.bitwise via curried fuel Nat.rec
+        let b2b2b = self.pi(&[bool_c, bool_c], bool_c);
+        let bw_mz = self.lam(&[nat_c, triv_prop, nat_c], zero_c);
+        let bw_ms = self.lam(&[nat_c, pair_fn_ty, nat_c, triv_prop, nat_c], {
+            let br_m0 = self.app(
+                bool_rec1,
+                &[nat_mot_bool, zero_c, b0, self.app(b7, &[false_c, true_c])],
+            );
+            let br_ns = self.lam(&[nat_c, nat_c], {
+                let sm = self.app(succ_c, &[b3]);
+                let sn = self.app(succ_c, &[b1]);
+                let r = self.app(
+                    b7,
+                    &[
+                        self.app(div_c, &[sm, two_c]),
+                        triv_pf,
+                        self.app(div_c, &[sn, two_c]),
+                    ],
+                );
+                let r2 = self.app(add_c, &[r, r]);
+                let bm = self.app(beq_c, &[self.app(mod_c, &[sm, two_c]), one_c]);
+                let bn = self.app(beq_c, &[self.app(mod_c, &[sn, two_c]), one_c]);
+                let cond = self.app(b11, &[bm, bn]);
+                self.app(
+                    bool_rec1,
+                    &[nat_mot_bool, r2, self.app(succ_c, &[r2]), cond],
+                )
+            });
+            let br_ms = self.lam(&[nat_c, nat_c], {
+                let sm = self.app(succ_c, &[b1]);
+                let br_n0 = self.app(
+                    bool_rec1,
+                    &[nat_mot_bool, zero_c, sm, self.app(b9, &[true_c, false_c])],
+                );
+                self.app(nat_rec1, &[nat_mot, br_n0, br_ns, b2])
+            });
+            self.app(nat_rec1, &[nat_mot, br_m0, br_ms, b2])
+        });
+        let bw_val = self.lam(
+            &[b2b2b, nat_c, nat_c],
+            self.app(
+                nat_rec1,
+                &[pair_mot, bw_mz, bw_ms, stuck_succ_b1, b1, triv_pf, b0],
+            ),
+        );
+        let bw = push_def("bitwise", self.pi(&[b2b2b, nat_c, nat_c], nat_c), bw_val);
+        let bw_c = self.cnst(bw, &[]);
+
+        let f_and = self.lam(
+            &[bool_c, bool_c],
+            self.app(bool_rec1, &[bool_mot_bool, false_c, b0, b1]),
+        );
+        let f_or = self.lam(
+            &[bool_c, bool_c],
+            self.app(bool_rec1, &[bool_mot_bool, b0, true_c, b1]),
+        );
+        let not_y = self.app(bool_rec1, &[bool_mot_bool, true_c, false_c, b0]);
+        let f_xor = self.lam(
+            &[bool_c, bool_c],
+            self.app(bool_rec1, &[bool_mot_bool, b0, not_y, b1]),
+        );
+
+        let land = push_def(
+            "land",
+            nat_bin_ty,
+            self.lam(&[nat_c, nat_c], self.app(bw_c, &[f_and, b1, b0])),
+        );
+        let lor = push_def(
+            "lor",
+            nat_bin_ty,
+            self.lam(&[nat_c, nat_c], self.app(bw_c, &[f_or, b1, b0])),
+        );
+        let xor = push_def(
+            "xor",
+            nat_bin_ty,
+            self.lam(&[nat_c, nat_c], self.app(bw_c, &[f_xor, b1, b0])),
+        );
+
         NatOps {
-            add: push_bin("add", nat_bin_ty),
-            sub: push_bin("sub", nat_bin_ty),
-            mul: push_bin("mul", nat_bin_ty),
-            pow: push_bin("pow", nat_bin_ty),
-            gcd: push_bin("gcd", nat_bin_ty),
-            mod_: push_bin("mod", nat_bin_ty),
-            div: push_bin("div", nat_bin_ty),
-            land: push_bin("land", nat_bin_ty),
-            lor: push_bin("lor", nat_bin_ty),
-            xor: push_bin("xor", nat_bin_ty),
-            shift_left: push_bin("shiftLeft", nat_bin_ty),
-            shift_right: push_bin("shiftRight", nat_bin_ty),
-            beq: push_bin("beq", nat_cmp_ty),
-            ble: push_bin("ble", nat_cmp_ty),
+            add,
+            sub,
+            mul,
+            pow,
+            gcd,
+            mod_,
+            div,
+            land,
+            lor,
+            xor,
+            shift_left,
+            shift_right,
+            beq,
+            ble,
         }
     }
 
@@ -3378,7 +3719,18 @@ fn m4_nat_ndjson_bignat_and_arithmetic_roundtrip() {
         "{\"inductive\":{\"ctors\":[{\"cidx\":0,\"induct\":1,\"isUnsafe\":false,\"levelParams\":[],\"name\":2,\"numFields\":0,\"numParams\":0,\"type\":2},{\"cidx\":1,\"induct\":1,\"isUnsafe\":false,\"levelParams\":[],\"name\":3,\"numFields\":1,\"numParams\":0,\"type\":6}],\"recs\":[{\"all\":[1],\"isUnsafe\":false,\"k\":false,\"levelParams\":[5],\"name\":4,\"numIndices\":0,\"numMinors\":2,\"numMotives\":1,\"numParams\":0,\"rules\":[{\"ctor\":2,\"nfields\":0,\"rhs\":25},{\"ctor\":3,\"nfields\":1,\"rhs\":35}],\"type\":22}],\"types\":[{\"all\":[1],\"ctors\":[2,3],\"isRec\":true,\"isReflexive\":false,\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"numIndices\":0,\"numNested\":0,\"numParams\":0,\"type\":1}]}}\n",
         "{\"in\":6,\"str\":{\"pre\":1,\"str\":\"add\"}}\n",
         "{\"forallE\":{\"binderInfo\":\"default\",\"body\":6,\"name\":5,\"type\":2},\"ie\":36}\n",
-        "{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[],\"name\":6,\"type\":36}}\n",
+        "{\"const\":{\"name\":4,\"us\":[2]},\"ie\":91}\n",
+        "{\"ie\":92,\"lam\":{\"binderInfo\":\"default\",\"body\":2,\"name\":5,\"type\":2}}\n",
+        "{\"app\":{\"arg\":8,\"fn\":4},\"ie\":93}\n",
+        "{\"ie\":94,\"lam\":{\"binderInfo\":\"default\",\"body\":93,\"name\":5,\"type\":2}}\n",
+        "{\"ie\":95,\"lam\":{\"binderInfo\":\"default\",\"body\":94,\"name\":5,\"type\":2}}\n",
+        "{\"app\":{\"arg\":92,\"fn\":91},\"ie\":96}\n",
+        "{\"app\":{\"arg\":9,\"fn\":96},\"ie\":97}\n",
+        "{\"app\":{\"arg\":95,\"fn\":97},\"ie\":98}\n",
+        "{\"app\":{\"arg\":8,\"fn\":98},\"ie\":99}\n",
+        "{\"ie\":100,\"lam\":{\"binderInfo\":\"default\",\"body\":99,\"name\":5,\"type\":2}}\n",
+        "{\"ie\":101,\"lam\":{\"binderInfo\":\"default\",\"body\":100,\"name\":5,\"type\":2}}\n",
+        "{\"def\":{\"all\":[6],\"hints\":{\"regular\":1},\"levelParams\":[],\"name\":6,\"safety\":\"safe\",\"type\":36,\"value\":101}}\n",
         "{\"in\":7,\"str\":{\"pre\":0,\"str\":\"Eq\"}}\n",
         "{\"in\":8,\"str\":{\"pre\":7,\"str\":\"refl\"}}\n",
         "{\"in\":9,\"str\":{\"pre\":7,\"str\":\"rec\"}}\n",
@@ -7209,11 +7561,12 @@ fn m4_issue249_forged_nat_add_proves_false_and_requires_verify_builtins() {
     });
 
     let arena = b.finish();
-    // Without `--verify-builtins`, native `Nat.add 1 1 ≡ 2` vs delta `Nat.add x 1 ≡ 0` lets `evil : False` pass!
+    // Since #423 (always-on primitive certification), forged `def Nat.add _ _ := 0` disables its
+    // native shortcut by default so `evil : False` is REJECTED even without `--verify-builtins`!
     let unpinned_outcome = check_arena(&arena);
     assert!(
-        matches!(unpinned_outcome, KernelOutcome::Accepted),
-        "sanity: unpinned kernel demonstrates the Finding 1 exploit, got {unpinned_outcome:?}"
+        matches!(unpinned_outcome, KernelOutcome::Rejected(ref e) if e.code == "TYPE_MISMATCH"),
+        "default mode must reject forged Nat.add -> False with TYPE_MISMATCH, got {unpinned_outcome:?}"
     );
 
     // Direct `verify_builtins` MUST reject this poisoned `Nat.add` environment!
@@ -7221,9 +7574,11 @@ fn m4_issue249_forged_nat_add_proves_false_and_requires_verify_builtins() {
         .expect_err("forged def Nat.add _ _ := 0 must fail verify_builtins");
     assert_eq!(pin_err.code, "BUILTIN_PIN_VIOLATION", "err={pin_err:?}");
 
-    // End-to-end CLI check 1: full NDJSON serialization of `def Nat.add _ _ := Nat.zero` proving `False`!
-    // Without `--verify-builtins` -> exit 0; with `--verify-builtins` -> exit 1 (Rejected).
-    let forged_nat_add_false_ndjson = concat!(
+    // End-to-end CLI check 1: full NDJSON serialization of `def Nat.add _ _ := Nat.zero`:
+    // (a) With `evil : False`: rejected in BOTH default mode (exit 1, TYPE_MISMATCH) and `--verify-builtins` (exit 1).
+    // (b) Benign prefix without `evil` (`zero_eq_add_one` holds by delta unfolding of custom `Nat.add`):
+    //     ACCEPTED in default mode (exit 0, 0 false reject / 0 decline), REJECTED with `BUILTIN_PIN_VIOLATION` under `--verify-builtins`!
+    let benign_nat_add_ndjson = concat!(
         "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
         "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"False\"}}\n",
         "{\"in\":2,\"str\":{\"pre\":1,\"str\":\"rec\"}}\n",
@@ -7376,22 +7731,27 @@ fn m4_issue249_forged_nat_add_proves_false_and_requires_verify_builtins() {
         "{\"ie\":114,\"app\":{\"fn\":113,\"arg\":104}}\n",
         "{\"ie\":115,\"lam\":{\"name\":0,\"type\":58,\"body\":114,\"binderInfo\":\"default\"}}\n",
         "{\"thm\":{\"name\":15,\"levelParams\":[],\"type\":112,\"value\":115,\"all\":[15]}}\n",
-        // `evil : False`
-        "{\"ie\":116,\"const\":{\"name\":8,\"us\":[0,1]}}\n",
-        "{\"ie\":117,\"const\":{\"name\":14,\"us\":[]}}\n",
-        "{\"ie\":118,\"const\":{\"name\":15,\"us\":[]}}\n",
-        "{\"ie\":119,\"app\":{\"fn\":110,\"arg\":4}}\n",
-        "{\"ie\":120,\"app\":{\"fn\":117,\"arg\":5}}\n",
-        "{\"ie\":121,\"lam\":{\"name\":0,\"type\":119,\"body\":120,\"binderInfo\":\"default\"}}\n",
-        "{\"ie\":122,\"lam\":{\"name\":0,\"type\":58,\"body\":121,\"binderInfo\":\"default\"}}\n",
-        "{\"ie\":123,\"app\":{\"fn\":118,\"arg\":105}}\n",
-        "{\"ie\":124,\"app\":{\"fn\":116,\"arg\":58}}\n",
-        "{\"ie\":125,\"app\":{\"fn\":124,\"arg\":104}}\n",
-        "{\"ie\":126,\"app\":{\"fn\":125,\"arg\":122}}\n",
-        "{\"ie\":127,\"app\":{\"fn\":126,\"arg\":15}}\n",
-        "{\"ie\":128,\"app\":{\"fn\":127,\"arg\":106}}\n",
-        "{\"ie\":129,\"app\":{\"fn\":128,\"arg\":123}}\n",
-        "{\"thm\":{\"name\":16,\"levelParams\":[],\"type\":9,\"value\":129,\"all\":[16]}}\n",
+    );
+    let forged_nat_add_false_ndjson = format!(
+        "{benign_nat_add_ndjson}{}",
+        concat!(
+            // `evil : False`
+            "{\"ie\":116,\"const\":{\"name\":8,\"us\":[0,1]}}\n",
+            "{\"ie\":117,\"const\":{\"name\":14,\"us\":[]}}\n",
+            "{\"ie\":118,\"const\":{\"name\":15,\"us\":[]}}\n",
+            "{\"ie\":119,\"app\":{\"fn\":110,\"arg\":4}}\n",
+            "{\"ie\":120,\"app\":{\"fn\":117,\"arg\":5}}\n",
+            "{\"ie\":121,\"lam\":{\"name\":0,\"type\":119,\"body\":120,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":122,\"lam\":{\"name\":0,\"type\":58,\"body\":121,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":123,\"app\":{\"fn\":118,\"arg\":105}}\n",
+            "{\"ie\":124,\"app\":{\"fn\":116,\"arg\":58}}\n",
+            "{\"ie\":125,\"app\":{\"fn\":124,\"arg\":104}}\n",
+            "{\"ie\":126,\"app\":{\"fn\":125,\"arg\":122}}\n",
+            "{\"ie\":127,\"app\":{\"fn\":126,\"arg\":15}}\n",
+            "{\"ie\":128,\"app\":{\"fn\":127,\"arg\":106}}\n",
+            "{\"ie\":129,\"app\":{\"fn\":128,\"arg\":123}}\n",
+            "{\"thm\":{\"name\":16,\"levelParams\":[],\"type\":9,\"value\":129,\"all\":[16]}}\n",
+        )
     );
 
     let bin = env!("CARGO_BIN_EXE_fast-lean-kernel");
@@ -7407,24 +7767,38 @@ fn m4_issue249_forged_nat_add_proves_false_and_requires_verify_builtins() {
         child.wait_with_output().expect("wait fast-lean-kernel")
     };
 
-    // Without `--verify-builtins`, the exploit passes (exit 0), confirming it's a live exploit.
+    // (a) Default mode MUST reject `evil : False` (exit 1, TYPE_MISMATCH).
     let unpinned_cli = run_stdin(&["--strict-arena"], forged_nat_add_false_ndjson.as_bytes());
     assert_eq!(
         unpinned_cli.status.code(),
-        Some(0),
-        "unpinned baseline should accept exploit, stderr={}",
+        Some(1),
+        "default mode must reject forged Nat.add -> False, stderr={}",
+        String::from_utf8_lossy(&unpinned_cli.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&unpinned_cli.stderr).contains("TYPE_MISMATCH"),
+        "expected TYPE_MISMATCH on evil : False, got stderr={}",
         String::from_utf8_lossy(&unpinned_cli.stderr)
     );
 
-    // With `--verify-builtins`, the exploit MUST be rejected with exit 1 (`BUILTIN_PIN_VIOLATION`).
+    // (b) Default mode MUST accept the benign theorem over custom `Nat.add` (0 false reject, 0 decline).
+    let benign_default_cli = run_stdin(&["--strict-arena"], benign_nat_add_ndjson.as_bytes());
+    assert_eq!(
+        benign_default_cli.status.code(),
+        Some(0),
+        "default mode must accept benign theorem over custom Nat.add, stderr={}",
+        String::from_utf8_lossy(&benign_default_cli.stderr)
+    );
+
+    // (c) With `--verify-builtins`, the benign forged `Nat.add` MUST be rejected with exit 1 (`BUILTIN_PIN_VIOLATION`).
     let pinned_cli = run_stdin(
         &["--strict-arena", "--verify-builtins"],
-        forged_nat_add_false_ndjson.as_bytes(),
+        benign_nat_add_ndjson.as_bytes(),
     );
     assert_eq!(
         pinned_cli.status.code(),
         Some(1),
-        "forged Nat.add -> False under --verify-builtins must exit 1, stderr={}",
+        "forged Nat.add under --verify-builtins must exit 1, stderr={}",
         String::from_utf8_lossy(&pinned_cli.stderr)
     );
     assert!(
@@ -7992,14 +8366,15 @@ fn m4_issue249_critical1_acc_rec_stuck_head_forged_nat_div_proves_false() {
     });
 
     let arena = b.finish();
-    // 1. Without `--verify-builtins`, the 0-axiom `False` exploit passes strict typechecking!
+    // 1. Since #423, even without `--verify-builtins`, the 0-axiom `False` exploit MUST reject!
     assert!(
         arena.decls.iter().all(|d| !matches!(d, Decl::Axiom { .. })),
         "exploit must use strictly zero axioms"
     );
+    let default_out = check_arena(&arena);
     assert!(
-        matches!(check_arena(&arena), KernelOutcome::Accepted),
-        "unpinned check_arena should accept the 0-axiom Acc.rec Nat.div exploit"
+        matches!(default_out, KernelOutcome::Rejected(ref e) if e.code == "TYPE_MISMATCH"),
+        "default mode must reject the 0-axiom Acc.rec Nat.div exploit, got {default_out:?}"
     );
     // 2. With `--verify-builtins`, `verify_builtins` MUST reject with `BUILTIN_PIN_VIOLATION`!
     let err = verify_builtins(&arena)
@@ -8295,9 +8670,10 @@ fn m4_issue249_critical2_lookup_table_forged_nat_mod_proves_false() {
         arena.decls.iter().all(|d| !matches!(d, Decl::Axiom { .. })),
         "exploit must use strictly zero axioms"
     );
+    let default_out = check_arena(&arena);
     assert!(
-        matches!(check_arena(&arena), KernelOutcome::Accepted),
-        "unpinned check_arena should accept the 0-axiom lookup-table Nat.mod exploit"
+        matches!(default_out, KernelOutcome::Rejected(ref e) if e.code == "TYPE_MISMATCH"),
+        "default mode must reject the 0-axiom lookup-table Nat.mod exploit, got {default_out:?}"
     );
     let err = verify_builtins(&arena)
         .expect_err("CRITICAL-2: verify_builtins must reject lookup-table forged Nat.mod");
@@ -10183,4 +10559,300 @@ fn m4_ind001_reversed_list_cons_length_cannot_forge_false() {
         Some("TYPE_MISMATCH"),
         "IND-001: reversed List.cons must never let List.length shortcut forge False",
     );
+}
+
+#[test]
+fn m4_issue423_default_prim_cert_across_all_entrypoints_and_benign_fallback() {
+    use fast_lean_kernel::kernel::{check_arena_v2_consuming, check_direct_program, V2Session};
+    use fast_lean_kernel::parse::ndjson::parse_ndjson_direct;
+    use fast_lean_kernel::snapshot::{
+        decode_snapshot_bytes, encode_snapshot_bytes, SnapshotSaveOptions,
+    };
+
+    // Build a forged `def Nat.add _ _ := 0` arena with:
+    // - benign base: `zero_eq_add_one : ∀ x, Eq Nat 0 (Nat.add x 1)` (valid by delta unfolding!)
+    // - evil theorem: `evil : False` (only typechecked if native `Nat.add 1 1 = 2` wrongly fires!)
+    let build_forged = |include_evil: bool| -> (GlobalArena, String) {
+        let benign_ndjson = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"False\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":1,\"str\":\"rec\"}}\n",
+            "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"True\"}}\n",
+            "{\"in\":4,\"str\":{\"pre\":3,\"str\":\"intro\"}}\n",
+            "{\"in\":5,\"str\":{\"pre\":3,\"str\":\"rec\"}}\n",
+            "{\"in\":6,\"str\":{\"pre\":0,\"str\":\"Eq\"}}\n",
+            "{\"in\":7,\"str\":{\"pre\":6,\"str\":\"refl\"}}\n",
+            "{\"in\":8,\"str\":{\"pre\":6,\"str\":\"rec\"}}\n",
+            "{\"in\":9,\"str\":{\"pre\":0,\"str\":\"Nat\"}}\n",
+            "{\"in\":10,\"str\":{\"pre\":9,\"str\":\"zero\"}}\n",
+            "{\"in\":11,\"str\":{\"pre\":9,\"str\":\"succ\"}}\n",
+            "{\"in\":12,\"str\":{\"pre\":9,\"str\":\"rec\"}}\n",
+            "{\"in\":13,\"str\":{\"pre\":9,\"str\":\"add\"}}\n",
+            "{\"in\":14,\"str\":{\"pre\":0,\"str\":\"isZero\"}}\n",
+            "{\"in\":15,\"str\":{\"pre\":0,\"str\":\"zero_eq_add_one\"}}\n",
+            "{\"in\":16,\"str\":{\"pre\":0,\"str\":\"evil\"}}\n",
+            "{\"in\":17,\"str\":{\"pre\":0,\"str\":\"u\"}}\n",
+            "{\"in\":18,\"str\":{\"pre\":0,\"str\":\"u_1\"}}\n",
+            "{\"il\":1,\"succ\":0}\n",
+            "{\"il\":2,\"param\":17}\n",
+            "{\"il\":3,\"param\":18}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"ie\":1,\"sort\":1}\n",
+            "{\"ie\":2,\"sort\":2}\n",
+            "{\"ie\":3,\"sort\":3}\n",
+            "{\"ie\":4,\"bvar\":0}\n",
+            "{\"ie\":5,\"bvar\":1}\n",
+            "{\"ie\":6,\"bvar\":2}\n",
+            "{\"ie\":7,\"bvar\":3}\n",
+            "{\"ie\":8,\"bvar\":4}\n",
+            "{\"ie\":9,\"const\":{\"name\":1,\"us\":[]}}\n",
+            "{\"ie\":10,\"forallE\":{\"name\":0,\"type\":9,\"body\":2,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":11,\"app\":{\"fn\":5,\"arg\":4}}\n",
+            "{\"ie\":12,\"forallE\":{\"name\":0,\"type\":9,\"body\":11,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":13,\"forallE\":{\"name\":0,\"type\":10,\"body\":12,\"binderInfo\":\"default\"}}\n",
+            "{\"inductive\":{\"types\":[{\"name\":1,\"levelParams\":[],\"type\":0,\"numParams\":0,\"numIndices\":0,\"all\":[1],\"ctors\":[],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[],\"recs\":[{\"name\":2,\"levelParams\":[17],\"type\":13,\"all\":[1],\"numParams\":0,\"numIndices\":0,\"numMotives\":1,\"numMinors\":0,\"rules\":[],\"k\":false,\"isUnsafe\":false}]}}\n",
+            "{\"ie\":14,\"const\":{\"name\":3,\"us\":[]}}\n",
+            "{\"ie\":15,\"const\":{\"name\":4,\"us\":[]}}\n",
+            "{\"ie\":16,\"forallE\":{\"name\":0,\"type\":14,\"body\":2,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":17,\"app\":{\"fn\":4,\"arg\":15}}\n",
+            "{\"ie\":18,\"app\":{\"fn\":6,\"arg\":4}}\n",
+            "{\"ie\":19,\"forallE\":{\"name\":0,\"type\":14,\"body\":18,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":20,\"forallE\":{\"name\":0,\"type\":17,\"body\":19,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":21,\"forallE\":{\"name\":0,\"type\":16,\"body\":20,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":22,\"lam\":{\"name\":0,\"type\":17,\"body\":4,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":23,\"lam\":{\"name\":0,\"type\":16,\"body\":22,\"binderInfo\":\"default\"}}\n",
+            "{\"inductive\":{\"types\":[{\"name\":3,\"levelParams\":[],\"type\":0,\"numParams\":0,\"numIndices\":0,\"all\":[3],\"ctors\":[4],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":4,\"levelParams\":[],\"type\":14,\"induct\":3,\"cidx\":0,\"numParams\":0,\"numFields\":0,\"isUnsafe\":false}],\"recs\":[{\"name\":5,\"levelParams\":[17],\"type\":21,\"all\":[3],\"numParams\":0,\"numIndices\":0,\"numMotives\":1,\"numMinors\":1,\"rules\":[{\"ctor\":4,\"nfields\":0,\"rhs\":23}],\"k\":true,\"isUnsafe\":false}]}}\n",
+            "{\"ie\":24,\"const\":{\"name\":6,\"us\":[2]}}\n",
+            "{\"ie\":25,\"const\":{\"name\":7,\"us\":[2]}}\n",
+            "{\"ie\":26,\"forallE\":{\"name\":0,\"type\":5,\"body\":0,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":27,\"forallE\":{\"name\":0,\"type\":4,\"body\":26,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":28,\"forallE\":{\"name\":0,\"type\":2,\"body\":27,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":29,\"app\":{\"fn\":24,\"arg\":5}}\n",
+            "{\"ie\":30,\"app\":{\"fn\":29,\"arg\":4}}\n",
+            "{\"ie\":31,\"app\":{\"fn\":30,\"arg\":4}}\n",
+            "{\"ie\":32,\"forallE\":{\"name\":0,\"type\":4,\"body\":31,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":33,\"forallE\":{\"name\":0,\"type\":2,\"body\":32,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":34,\"app\":{\"fn\":24,\"arg\":6}}\n",
+            "{\"ie\":35,\"app\":{\"fn\":34,\"arg\":5}}\n",
+            "{\"ie\":36,\"app\":{\"fn\":35,\"arg\":4}}\n",
+            "{\"ie\":37,\"forallE\":{\"name\":0,\"type\":36,\"body\":3,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":38,\"forallE\":{\"name\":0,\"type\":5,\"body\":37,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":39,\"app\":{\"fn\":25,\"arg\":6}}\n",
+            "{\"ie\":40,\"app\":{\"fn\":39,\"arg\":5}}\n",
+            "{\"ie\":41,\"app\":{\"fn\":4,\"arg\":5}}\n",
+            "{\"ie\":42,\"app\":{\"fn\":41,\"arg\":40}}\n",
+            "{\"ie\":43,\"app\":{\"fn\":24,\"arg\":8}}\n",
+            "{\"ie\":44,\"app\":{\"fn\":43,\"arg\":7}}\n",
+            "{\"ie\":45,\"app\":{\"fn\":44,\"arg\":4}}\n",
+            "{\"ie\":46,\"app\":{\"fn\":7,\"arg\":5}}\n",
+            "{\"ie\":47,\"app\":{\"fn\":46,\"arg\":4}}\n",
+            "{\"ie\":48,\"forallE\":{\"name\":0,\"type\":45,\"body\":47,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":49,\"forallE\":{\"name\":0,\"type\":7,\"body\":48,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":50,\"forallE\":{\"name\":0,\"type\":42,\"body\":49,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":51,\"forallE\":{\"name\":0,\"type\":38,\"body\":50,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":52,\"forallE\":{\"name\":0,\"type\":4,\"body\":51,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":53,\"forallE\":{\"name\":0,\"type\":2,\"body\":52,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":54,\"lam\":{\"name\":0,\"type\":42,\"body\":4,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":55,\"lam\":{\"name\":0,\"type\":38,\"body\":54,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":56,\"lam\":{\"name\":0,\"type\":4,\"body\":55,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":57,\"lam\":{\"name\":0,\"type\":2,\"body\":56,\"binderInfo\":\"default\"}}\n",
+            "{\"inductive\":{\"types\":[{\"name\":6,\"levelParams\":[17],\"type\":28,\"numParams\":2,\"numIndices\":1,\"all\":[6],\"ctors\":[7],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":7,\"levelParams\":[17],\"type\":33,\"induct\":6,\"cidx\":0,\"numParams\":2,\"numFields\":0,\"isUnsafe\":false}],\"recs\":[{\"name\":8,\"levelParams\":[18,17],\"type\":53,\"all\":[6],\"numParams\":2,\"numIndices\":1,\"numMotives\":1,\"numMinors\":1,\"rules\":[{\"ctor\":7,\"nfields\":0,\"rhs\":57}],\"k\":true,\"isUnsafe\":false}]}}\n",
+            "{\"ie\":58,\"const\":{\"name\":9,\"us\":[]}}\n",
+            "{\"ie\":59,\"const\":{\"name\":10,\"us\":[]}}\n",
+            "{\"ie\":60,\"const\":{\"name\":11,\"us\":[]}}\n",
+            "{\"ie\":61,\"const\":{\"name\":12,\"us\":[2]}}\n",
+            "{\"ie\":62,\"forallE\":{\"name\":0,\"type\":58,\"body\":58,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":63,\"forallE\":{\"name\":0,\"type\":58,\"body\":2,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":64,\"app\":{\"fn\":4,\"arg\":59}}\n",
+            "{\"ie\":65,\"app\":{\"fn\":6,\"arg\":4}}\n",
+            "{\"ie\":66,\"app\":{\"fn\":60,\"arg\":5}}\n",
+            "{\"ie\":67,\"app\":{\"fn\":7,\"arg\":66}}\n",
+            "{\"ie\":68,\"forallE\":{\"name\":0,\"type\":65,\"body\":67,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":69,\"forallE\":{\"name\":0,\"type\":58,\"body\":68,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":70,\"app\":{\"fn\":7,\"arg\":4}}\n",
+            "{\"ie\":71,\"forallE\":{\"name\":0,\"type\":58,\"body\":70,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":72,\"forallE\":{\"name\":0,\"type\":69,\"body\":71,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":73,\"forallE\":{\"name\":0,\"type\":64,\"body\":72,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":74,\"forallE\":{\"name\":0,\"type\":63,\"body\":73,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":75,\"lam\":{\"name\":0,\"type\":69,\"body\":5,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":76,\"lam\":{\"name\":0,\"type\":64,\"body\":75,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":77,\"lam\":{\"name\":0,\"type\":63,\"body\":76,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":78,\"app\":{\"fn\":61,\"arg\":7}}\n",
+            "{\"ie\":79,\"app\":{\"fn\":78,\"arg\":6}}\n",
+            "{\"ie\":80,\"app\":{\"fn\":79,\"arg\":5}}\n",
+            "{\"ie\":81,\"app\":{\"fn\":80,\"arg\":4}}\n",
+            "{\"ie\":82,\"app\":{\"fn\":5,\"arg\":4}}\n",
+            "{\"ie\":83,\"app\":{\"fn\":82,\"arg\":81}}\n",
+            "{\"ie\":84,\"lam\":{\"name\":0,\"type\":58,\"body\":83,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":85,\"lam\":{\"name\":0,\"type\":69,\"body\":84,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":86,\"lam\":{\"name\":0,\"type\":64,\"body\":85,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":87,\"lam\":{\"name\":0,\"type\":63,\"body\":86,\"binderInfo\":\"default\"}}\n",
+            "{\"inductive\":{\"types\":[{\"name\":9,\"levelParams\":[],\"type\":1,\"numParams\":0,\"numIndices\":0,\"all\":[9],\"ctors\":[10,11],\"numNested\":0,\"isRec\":true,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":10,\"levelParams\":[],\"type\":58,\"induct\":9,\"cidx\":0,\"numParams\":0,\"numFields\":0,\"isUnsafe\":false},{\"name\":11,\"levelParams\":[],\"type\":62,\"induct\":9,\"cidx\":1,\"numParams\":0,\"numFields\":1,\"isUnsafe\":false}],\"recs\":[{\"name\":12,\"levelParams\":[17],\"type\":74,\"all\":[9],\"numParams\":0,\"numIndices\":0,\"numMotives\":1,\"numMinors\":2,\"rules\":[{\"ctor\":10,\"nfields\":0,\"rhs\":77},{\"ctor\":11,\"nfields\":1,\"rhs\":87}],\"k\":false,\"isUnsafe\":false}]}}\n",
+            "{\"ie\":88,\"forallE\":{\"name\":0,\"type\":58,\"body\":62,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":89,\"lam\":{\"name\":0,\"type\":58,\"body\":59,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":90,\"lam\":{\"name\":0,\"type\":58,\"body\":89,\"binderInfo\":\"default\"}}\n",
+            "{\"def\":{\"name\":13,\"levelParams\":[],\"type\":88,\"value\":90,\"hints\":{\"regular\":1},\"safety\":\"safe\",\"all\":[13]}}\n",
+            "{\"ie\":91,\"const\":{\"name\":12,\"us\":[1]}}\n",
+            "{\"ie\":92,\"forallE\":{\"name\":0,\"type\":58,\"body\":0,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":93,\"lam\":{\"name\":0,\"type\":58,\"body\":0,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":94,\"lam\":{\"name\":0,\"type\":0,\"body\":9,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":95,\"lam\":{\"name\":0,\"type\":58,\"body\":94,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":96,\"app\":{\"fn\":91,\"arg\":93}}\n",
+            "{\"ie\":97,\"app\":{\"fn\":96,\"arg\":14}}\n",
+            "{\"ie\":98,\"app\":{\"fn\":97,\"arg\":95}}\n",
+            "{\"ie\":99,\"app\":{\"fn\":98,\"arg\":4}}\n",
+            "{\"ie\":100,\"lam\":{\"name\":0,\"type\":58,\"body\":99,\"binderInfo\":\"default\"}}\n",
+            "{\"def\":{\"name\":14,\"levelParams\":[],\"type\":92,\"value\":100,\"hints\":{\"regular\":2},\"safety\":\"safe\",\"all\":[14]}}\n",
+            "{\"ie\":101,\"const\":{\"name\":6,\"us\":[1]}}\n",
+            "{\"ie\":102,\"const\":{\"name\":7,\"us\":[1]}}\n",
+            "{\"ie\":103,\"const\":{\"name\":13,\"us\":[]}}\n",
+            "{\"ie\":104,\"natVal\":\"0\"}\n",
+            "{\"ie\":105,\"natVal\":\"1\"}\n",
+            "{\"ie\":106,\"natVal\":\"2\"}\n",
+            "{\"ie\":107,\"app\":{\"fn\":103,\"arg\":4}}\n",
+            "{\"ie\":108,\"app\":{\"fn\":107,\"arg\":105}}\n",
+            "{\"ie\":109,\"app\":{\"fn\":101,\"arg\":58}}\n",
+            "{\"ie\":110,\"app\":{\"fn\":109,\"arg\":104}}\n",
+            "{\"ie\":111,\"app\":{\"fn\":110,\"arg\":108}}\n",
+            "{\"ie\":112,\"forallE\":{\"name\":0,\"type\":58,\"body\":111,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":113,\"app\":{\"fn\":102,\"arg\":58}}\n",
+            "{\"ie\":114,\"app\":{\"fn\":113,\"arg\":104}}\n",
+            "{\"ie\":115,\"lam\":{\"name\":0,\"type\":58,\"body\":114,\"binderInfo\":\"default\"}}\n",
+            "{\"thm\":{\"name\":15,\"levelParams\":[],\"type\":112,\"value\":115,\"all\":[15]}}\n",
+        );
+        let evil_suffix = concat!(
+            "{\"ie\":116,\"const\":{\"name\":8,\"us\":[0,1]}}\n",
+            "{\"ie\":117,\"const\":{\"name\":14,\"us\":[]}}\n",
+            "{\"ie\":118,\"const\":{\"name\":15,\"us\":[]}}\n",
+            "{\"ie\":119,\"app\":{\"fn\":110,\"arg\":4}}\n",
+            "{\"ie\":120,\"app\":{\"fn\":117,\"arg\":5}}\n",
+            "{\"ie\":121,\"lam\":{\"name\":0,\"type\":119,\"body\":120,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":122,\"lam\":{\"name\":0,\"type\":58,\"body\":121,\"binderInfo\":\"default\"}}\n",
+            "{\"ie\":123,\"app\":{\"fn\":118,\"arg\":105}}\n",
+            "{\"ie\":124,\"app\":{\"fn\":116,\"arg\":58}}\n",
+            "{\"ie\":125,\"app\":{\"fn\":124,\"arg\":104}}\n",
+            "{\"ie\":126,\"app\":{\"fn\":125,\"arg\":122}}\n",
+            "{\"ie\":127,\"app\":{\"fn\":126,\"arg\":15}}\n",
+            "{\"ie\":128,\"app\":{\"fn\":127,\"arg\":106}}\n",
+            "{\"ie\":129,\"app\":{\"fn\":128,\"arg\":123}}\n",
+            "{\"thm\":{\"name\":16,\"levelParams\":[],\"type\":9,\"value\":129,\"all\":[16]}}\n",
+        );
+        let text = if include_evil {
+            format!("{benign_ndjson}{evil_suffix}")
+        } else {
+            benign_ndjson.to_string()
+        };
+        let arena = parse_ndjson(text.as_bytes()).expect("parse forged ndjson");
+        (arena, text)
+    };
+
+    let (benign_arena, benign_text) = build_forged(false);
+    let (evil_arena, evil_text) = build_forged(true);
+    let evil_decl = evil_arena.decls.last().expect("evil decl").clone();
+
+    // 1. DirectProgram NDJSON path (1T and 4T)
+    for threads in [1usize, 4] {
+        let cfg = CheckConfig {
+            num_threads: threads,
+            policy: CheckPolicy::StrictArena,
+            ..CheckConfig::default()
+        };
+        let direct_evil = parse_ndjson_direct(evil_text.as_bytes(), CheckPolicy::StrictArena)
+            .expect("direct evil");
+        let (out_e, _) = check_direct_program(&direct_evil, cfg);
+        assert!(
+            matches!(out_e, KernelOutcome::Rejected(ref e) if e.code == "TYPE_MISMATCH"),
+            "DirectProgram ({threads}T) must reject forged Nat.add -> False, got {out_e:?}"
+        );
+        let direct_ok = parse_ndjson_direct(benign_text.as_bytes(), CheckPolicy::StrictArena)
+            .expect("direct benign");
+        let (out_b, _) = check_direct_program(&direct_ok, cfg);
+        assert!(
+            matches!(out_b, KernelOutcome::Accepted),
+            "DirectProgram ({threads}T) must accept benign custom Nat.add, got {out_b:?}"
+        );
+    }
+
+    // 2. GlobalArena / .olean path: both `check_arena_v2` and `check_arena_v2_consuming`
+    assert_rejected_all_threads(
+        &evil_arena,
+        CheckPolicy::StrictArena,
+        Some("TYPE_MISMATCH"),
+        "GlobalArena default mode rejects forged Nat.add -> False",
+    );
+    assert_accepted_all_threads(
+        &benign_arena,
+        CheckPolicy::StrictArena,
+        "GlobalArena default mode accepts benign custom Nat.add",
+    );
+    let (mut cons_evil_arena, _) = build_forged(true);
+    let (cons_evil, _) = check_arena_v2_consuming(&mut cons_evil_arena, CheckConfig::default());
+    assert!(matches!(cons_evil, KernelOutcome::Rejected(_)));
+    let (mut cons_ok_arena, _) = build_forged(false);
+    let (cons_ok, _) = check_arena_v2_consuming(&mut cons_ok_arena, CheckConfig::default());
+    assert!(matches!(cons_ok, KernelOutcome::Accepted));
+
+    // 3. `.flksnap` snapshot round-trip + `V2Session::from_verified_snapshot` + `.kproof` delta
+    //    + `V2Transaction::add_decl` + `V2Session::check_batch_theorems_parallel`
+    let (mut snap_base, _) = build_forged(true);
+    let evil_for_snap = snap_base.decls.pop().expect("pop evil decl");
+    let snap_opts = SnapshotSaveOptions {
+        policy: CheckPolicy::StrictArena,
+        flags: 0,
+        modules: &[],
+        provenance: &[],
+        threads: 1,
+    };
+    let (snap_bytes, _) =
+        encode_snapshot_bytes(&snap_base, &snap_opts).expect("encode benign snapshot");
+    let mut decoded = decode_snapshot_bytes(&snap_bytes, 1).expect("decode benign snapshot");
+    let cfg1 = CheckConfig {
+        num_threads: 1,
+        policy: CheckPolicy::StrictArena,
+        ..CheckConfig::default()
+    };
+    let (sess_res, _) = V2Session::from_verified_snapshot(&decoded.arena, cfg1);
+    let mut sess = sess_res.expect("restore V2Session from benign snapshot");
+
+    // 3a. `.kproof` delta (`check_delta_with_policy`) injecting `evil : False` into snapshot session MUST REJECT!
+    let base_ckpt = decoded.arena.checkpoint();
+    decoded.arena.push_decl(evil_for_snap.clone());
+    let (out_delta, _) =
+        sess.check_delta_with_policy(&decoded.arena, 2, &[], &[], CheckPolicy::StrictArena);
+    assert!(
+        matches!(out_delta, KernelOutcome::Rejected(ref e) if e.code == "TYPE_MISMATCH"),
+        "snapshot + kproof delta must reject forged Nat.add -> False, got {out_delta:?}"
+    );
+    sess.rollback_delta();
+    decoded.arena.rollback(base_ckpt);
+
+    // 3b. `V2Transaction::add_decl` injecting `evil : False` MUST REJECT!
+    {
+        let (mut tx_arena, _) = build_forged(true);
+        tx_arena.decls.pop();
+        let (tx_sess_res, _) = V2Session::from_arena(&tx_arena, cfg1);
+        let mut tx_sess = tx_sess_res.expect("base session accepts benign forged Nat.add");
+        let mut tx = tx_sess.begin_tx(&mut tx_arena);
+        let tx_res = tx.add_decl(evil_decl.clone());
+        assert!(
+            matches!(tx_res, Err(ref e) if e.code == "TYPE_MISMATCH"),
+            "V2Transaction must reject forged Nat.add -> False, got {tx_res:?}"
+        );
+    }
+
+    // 3c. `V2Session::check_batch_theorems_parallel` checking `[evil]` MUST REJECT!
+    {
+        let (mut batch_arena, _) = build_forged(true);
+        batch_arena.decls.pop();
+        let (batch_sess_res, _) = V2Session::from_arena(&batch_arena, cfg1);
+        let mut batch_sess =
+            batch_sess_res.expect("batch base session accepts benign forged Nat.add");
+        let outcomes = batch_sess.check_batch_theorems_parallel(&batch_arena, &[evil_decl], 2);
+        assert_eq!(outcomes.len(), 1);
+        assert!(
+            matches!(outcomes[0], KernelOutcome::Rejected(ref e) if e.code == "TYPE_MISMATCH"),
+            "batch parallel checker must reject forged Nat.add -> False, got {:?}",
+            outcomes[0]
+        );
+    }
 }

@@ -4103,8 +4103,115 @@ fn issue158_ground_nat_div_before_unfold_and_regular_arg_shortcut() {
         let lit_2p32_m1 = b.arena.intern_nat_u64(4_294_967_295);
         let lit_20m = b.arena.intern_nat_u64(20_000_000);
 
+        let fn_nat1 = b.pi(&[nat_c], nat_c);
         let fn_nat2 = b.pi(&[nat_c, nat_c], nat_c);
         let nat_mot = b.lam(&[nat_c], nat_c);
+
+        // Canonical Bool inductive for canonical Nat.ble / Nat.div
+        let (bool_n, bool_false, bool_true, bool_rec) = {
+            let bn = b.name(&["Bool"]);
+            let bf = b.name(&["Bool", "false"]);
+            let bt = b.name(&["Bool", "true"]);
+            let br = b.name(&["Bool", "rec"]);
+            let u = b.name(&["u"]);
+            let lu = b.l_param(u);
+            let su = b.sort(lu);
+            let bc = b.cnst(bn, &[]);
+            let fc = b.cnst(bf, &[]);
+            let tc = b.cnst(bt, &[]);
+            let mot = b.pi(&[bc], su);
+            let mf = b.app(b0, &[fc]);
+            let mt = b.app(b1, &[tc]);
+            let b3_bool = b.bvar(3);
+            let ret = b.app(b3_bool, &[b0]);
+            let rec_ty = b.pi(&[mot, mf, mt, bc], ret);
+            let rhs_f = b.lam(&[mot, mf, mt], b1);
+            let rhs_t = b.lam(&[mot, mf, mt], b0);
+            b.arena.push_inductive_block(
+                vec![InductiveInfo {
+                    name: bn,
+                    level_params: Box::new([]),
+                    ty: type0,
+                    num_params: 0,
+                    num_indices: 0,
+                    all: Box::new([bn]),
+                    ctors: Box::new([bf, bt]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }],
+                vec![
+                    ConstructorInfo {
+                        name: bf,
+                        level_params: Box::new([]),
+                        ty: bc,
+                        indep_ind: bn,
+                        cidx: 0,
+                        num_params: 0,
+                        num_fields: 0,
+                        is_unsafe: false,
+                    },
+                    ConstructorInfo {
+                        name: bt,
+                        level_params: Box::new([]),
+                        ty: bc,
+                        indep_ind: bn,
+                        cidx: 1,
+                        num_params: 0,
+                        num_fields: 0,
+                        is_unsafe: false,
+                    },
+                ],
+                vec![RecursorInfo {
+                    name: br,
+                    level_params: Box::new([u]),
+                    ty: rec_ty,
+                    all: Box::new([bn]),
+                    num_params: 0,
+                    num_indices: 0,
+                    num_motives: 1,
+                    num_minors: 2,
+                    rules: Box::new([
+                        RecursorRule {
+                            ctor: bf,
+                            nfields: 0,
+                            rhs: rhs_f,
+                        },
+                        RecursorRule {
+                            ctor: bt,
+                            nfields: 0,
+                            rhs: rhs_t,
+                        },
+                    ]),
+                    k: false,
+                    is_unsafe: false,
+                }],
+            );
+            (bn, bf, bt, br)
+        };
+        let bool_c = b.cnst(bool_n, &[]);
+        let false_c = b.cnst(bool_false, &[]);
+        let true_c = b.cnst(bool_true, &[]);
+        let bool_rec_1 = b.cnst(bool_rec, &[l1]);
+        let b3 = b.bvar(3);
+        let b4 = b.bvar(4);
+
+        let nat_pred = b.name(&["Nat", "pred"]);
+        let pred_step = b.lam(&[nat_c, nat_c], b1);
+        let pred_body = b.app(nat_rec_1, &[nat_mot, lit0, pred_step, b0]);
+        let pred_val = b.lam(&[nat_c], pred_body);
+        b.arena.push_decl(Decl::Definition {
+            name: nat_pred,
+            level_params: Box::new([]),
+            ty: fn_nat1,
+            val: pred_val,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([nat_pred]),
+        });
+        let nat_pred_c = b.cnst(nat_pred, &[]);
+
         let nat_add = b.name(&["Nat", "add"]);
         let succ_b0 = b.app(succ_c, &[b0]);
         let add_step = b.lam(&[nat_c, nat_c], succ_b0);
@@ -4121,9 +4228,41 @@ fn issue158_ground_nat_div_before_unfold_and_regular_arg_shortcut() {
         });
         let nat_add_c = b.cnst(nat_add, &[]);
 
+        let nat_sub = b.name(&["Nat", "sub"]);
+        let pred_b0 = b.app(nat_pred_c, &[b0]);
+        let sub_step = b.lam(&[nat_c, nat_c], pred_b0);
+        let sub_body = b.app(nat_rec_1, &[nat_mot, b1, sub_step, b0]);
+        let sub_val = b.lam(&[nat_c, nat_c], sub_body);
+        b.arena.push_decl(Decl::Definition {
+            name: nat_sub,
+            level_params: Box::new([]),
+            ty: fn_nat2,
+            val: sub_val,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([nat_sub]),
+        });
+        let nat_sub_c = b.cnst(nat_sub, &[]);
+
+        let nat_mul = b.name(&["Nat", "mul"]);
+        let mul_add = b.app(nat_add_c, &[b0, b3]);
+        let mul_step = b.lam(&[nat_c, nat_c], mul_add);
+        let mul_body = b.app(nat_rec_1, &[nat_mot, lit0, mul_step, b0]);
+        let mul_val = b.lam(&[nat_c, nat_c], mul_body);
+        b.arena.push_decl(Decl::Definition {
+            name: nat_mul,
+            level_params: Box::new([]),
+            ty: fn_nat2,
+            val: mul_val,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([nat_mul]),
+        });
+        let nat_mul_c = b.cnst(nat_mul, &[]);
+
         let nat_pow = b.name(&["Nat", "pow"]);
-        let add_ih = b.app(nat_add_c, &[b0, b0]);
-        let pow_step = b.lam(&[nat_c, nat_c], add_ih);
+        let pow_mul = b.app(nat_mul_c, &[b0, b3]);
+        let pow_step = b.lam(&[nat_c, nat_c], pow_mul);
         let pow_rec = b.app(nat_rec_1, &[nat_mot, lit1, pow_step, b0]);
         let nat_pow_val = b.lam(&[nat_c, nat_c], pow_rec);
         b.arena.push_decl(Decl::Definition {
@@ -4137,10 +4276,51 @@ fn issue158_ground_nat_div_before_unfold_and_regular_arg_shortcut() {
         });
         let nat_pow_c = b.cnst(nat_pow, &[]);
 
+        let nat_to_bool = b.pi(&[nat_c], bool_c);
+        let bool_mot_nat = b.lam(&[nat_c], bool_c);
+        let cmp_mot = b.lam(&[nat_c], nat_to_bool);
+        let ih_b1 = b.app(b3, &[b1]);
+        let cmp_inner_step = b.lam(&[nat_c, bool_c], ih_b1);
+        let cmp_inner = b.app(nat_rec_1, &[bool_mot_nat, false_c, cmp_inner_step, b0]);
+        let cmp_step = b.lam(&[nat_c, nat_to_bool, nat_c], cmp_inner);
+        let nat_ble = b.name(&["Nat", "ble"]);
+        let ble_z = b.lam(&[nat_c], true_c);
+        let ble_body = b.app(nat_rec_1, &[cmp_mot, ble_z, cmp_step, b1, b0]);
+        let ble_val = b.lam(&[nat_c, nat_c], ble_body);
+        let fn_nat2_bool = b.pi(&[nat_c, nat_c], bool_c);
+        b.arena.push_decl(Decl::Definition {
+            name: nat_ble,
+            level_params: Box::new([]),
+            ty: fn_nat2_bool,
+            val: ble_val,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([nat_ble]),
+        });
+        let nat_ble_c = b.cnst(nat_ble, &[]);
+
         let nat_div = b.name(&["Nat", "div"]);
         let keep_ih = b.lam(&[nat_c, nat_c], b0);
-        let div_rec = b.app(nat_rec_1, &[nat_mot, lit0, keep_ih, b1]);
-        let nat_div_val = b.lam(&[nat_c, nat_c], div_rec);
+        let divmod_mot = b.lam(&[nat_c], fn_nat1);
+        let nat_mot_bool = b.lam(&[bool_c], nat_c);
+        let succ_bp = b.app(succ_c, &[b4]);
+        let div_cond = b.app(nat_ble_c, &[succ_bp, b0]);
+        let div_sub = b.app(nat_sub_c, &[b0, succ_bp]);
+        let div_rc = b.app(b1, &[div_sub]);
+        let div_true_br = b.app(succ_c, &[div_rc]);
+        let div_br = b.app(bool_rec_1, &[nat_mot_bool, lit0, div_true_br, div_cond]);
+        let div_step = b.lam(&[nat_c, fn_nat1, nat_c], div_br);
+        let div_mz = b.lam(&[nat_c], lit0);
+        let succ_b3 = b.app(succ_c, &[b3]);
+        let ble_b3_0 = b.app(nat_ble_c, &[b3, lit0]);
+        let stuck_succ_b3 = b.app(bool_rec_1, &[nat_mot_bool, succ_b3, succ_b3, ble_b3_0]);
+        let div_inner = b.app(
+            nat_rec_1,
+            &[divmod_mot, div_mz, div_step, stuck_succ_b3, b3],
+        );
+        let div_outer_step = b.lam(&[nat_c, nat_c], div_inner);
+        let div_outer = b.app(nat_rec_1, &[nat_mot, lit0, div_outer_step, b0]);
+        let nat_div_val = b.lam(&[nat_c, nat_c], div_outer);
         b.arena.push_decl(Decl::Definition {
             name: nat_div,
             level_params: Box::new([]),
@@ -5711,38 +5891,18 @@ fn repro_int32_min_value_div_neg_one() {
     });
     let nat_pow_c = b.cnst(nat_pow, &[]);
 
-    // Nat.div & Nat.mod & Nat.ble & Nat.beq with Peano Nat.rec bodies on major
-    let nat_div = b.name(&["Nat", "div"]);
-    let div_body = b.app(nat_rec_1, &[nat_mot, lit0, keep_ih, b1]);
-    let div_val = b.lam(&[nat_c, nat_c], div_body);
-    b.arena.push_decl(Decl::Definition {
-        name: nat_div,
-        level_params: Box::new([]),
-        ty: fn_nat2,
-        val: div_val,
-        hints: ReducibilityHints::Regular(0),
-        safety: DefinitionSafety::Safe,
-        all: Box::new([nat_div]),
-    });
-    let nat_div_c = b.cnst(nat_div, &[]);
-
-    let nat_mod = b.name(&["Nat", "mod"]);
-    let mod_body = b.app(nat_rec_1, &[nat_mot, lit0, keep_ih, b0]);
-    let mod_val = b.lam(&[nat_c, nat_c], mod_body);
-    b.arena.push_decl(Decl::Definition {
-        name: nat_mod,
-        level_params: Box::new([]),
-        ty: fn_nat2,
-        val: mod_val,
-        hints: ReducibilityHints::Regular(0),
-        safety: DefinitionSafety::Safe,
-        all: Box::new([nat_mod]),
-    });
-    let nat_mod_c = b.cnst(nat_mod, &[]);
-
+    // Canonical Nat.ble, Nat.beq, Nat.div, Nat.mod (certified by prim_cert)
+    let bool_rec_1 = b.cnst(bool_rec, &[l1]);
+    let b4 = b.bvar(4);
+    let nat_to_bool = b.pi(&[nat_c], bool_c);
+    let cmp_mot = b.lam(&[nat_c], nat_to_bool);
+    let ih_b1 = b.app(b3, &[b1]);
+    let cmp_inner_step = b.lam(&[nat_c, bool_c], ih_b1);
+    let cmp_inner = b.app(nat_rec_1, &[bool_mot, false_c, cmp_inner_step, b0]);
+    let cmp_step = b.lam(&[nat_c, nat_to_bool, nat_c], cmp_inner);
     let nat_ble = b.name(&["Nat", "ble"]);
-    let bool_keep_ih = b.lam(&[nat_c, bool_c], b0);
-    let ble_body = b.app(nat_rec_1, &[bool_mot, false_c, bool_keep_ih, b0]);
+    let ble_z = b.lam(&[nat_c], btrue_c);
+    let ble_body = b.app(nat_rec_1, &[cmp_mot, ble_z, cmp_step, b1, b0]);
     let ble_val = b.lam(&[nat_c, nat_c], ble_body);
     b.arena.push_decl(Decl::Definition {
         name: nat_ble,
@@ -5756,7 +5916,10 @@ fn repro_int32_min_value_div_neg_one() {
     let nat_ble_c = b.cnst(nat_ble, &[]);
 
     let nat_beq = b.name(&["Nat", "beq"]);
-    let beq_body = b.app(nat_rec_1, &[bool_mot, false_c, bool_keep_ih, b0]);
+    let beq_z_step = b.lam(&[nat_c, bool_c], false_c);
+    let beq_z_inner = b.app(nat_rec_1, &[bool_mot, btrue_c, beq_z_step, b0]);
+    let beq_z = b.lam(&[nat_c], beq_z_inner);
+    let beq_body = b.app(nat_rec_1, &[cmp_mot, beq_z, cmp_step, b1, b0]);
     let beq_val = b.lam(&[nat_c, nat_c], beq_body);
     b.arena.push_decl(Decl::Definition {
         name: nat_beq,
@@ -5768,6 +5931,62 @@ fn repro_int32_min_value_div_neg_one() {
         all: Box::new([nat_beq]),
     });
     let nat_beq_c = b.cnst(nat_beq, &[]);
+
+    let _ = keep_ih;
+    let divmod_mot = b.lam(&[nat_c], fn_nat1);
+    let nat_mot_bool = b.lam(&[bool_c], nat_c);
+    let succ_bp = b.app(succ_c, &[b4]);
+    let dm_cond = b.app(nat_ble_c, &[succ_bp, b0]);
+    let dm_sub = b.app(nat_sub_c, &[b0, succ_bp]);
+    let dm_rc = b.app(b1, &[dm_sub]);
+    let succ_b3 = b.app(succ_c, &[b3]);
+    let ble_b3_0 = b.app(nat_ble_c, &[b3, lit0]);
+    let stuck_succ_b3 = b.app(bool_rec_1, &[nat_mot_bool, succ_b3, succ_b3, ble_b3_0]);
+
+    let nat_div = b.name(&["Nat", "div"]);
+    let div_true_br = b.app(succ_c, &[dm_rc]);
+    let div_br = b.app(bool_rec_1, &[nat_mot_bool, lit0, div_true_br, dm_cond]);
+    let div_step = b.lam(&[nat_c, fn_nat1, nat_c], div_br);
+    let div_mz = b.lam(&[nat_c], lit0);
+    let div_inner = b.app(
+        nat_rec_1,
+        &[divmod_mot, div_mz, div_step, stuck_succ_b3, b3],
+    );
+    let div_outer_step = b.lam(&[nat_c, nat_c], div_inner);
+    let div_outer = b.app(nat_rec_1, &[nat_mot, lit0, div_outer_step, b0]);
+    let div_val = b.lam(&[nat_c, nat_c], div_outer);
+    b.arena.push_decl(Decl::Definition {
+        name: nat_div,
+        level_params: Box::new([]),
+        ty: fn_nat2,
+        val: div_val,
+        hints: ReducibilityHints::Regular(0),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([nat_div]),
+    });
+    let nat_div_c = b.cnst(nat_div, &[]);
+
+    let nat_mod = b.name(&["Nat", "mod"]);
+    let mod_br = b.app(bool_rec_1, &[nat_mot_bool, b0, dm_rc, dm_cond]);
+    let mod_step = b.lam(&[nat_c, fn_nat1, nat_c], mod_br);
+    let mod_mz = b.lam(&[nat_c], b0);
+    let mod_inner = b.app(
+        nat_rec_1,
+        &[divmod_mot, mod_mz, mod_step, stuck_succ_b3, b3],
+    );
+    let mod_outer_step = b.lam(&[nat_c, nat_c], mod_inner);
+    let mod_outer = b.app(nat_rec_1, &[nat_mot, b1, mod_outer_step, b0]);
+    let mod_val = b.lam(&[nat_c, nat_c], mod_outer);
+    b.arena.push_decl(Decl::Definition {
+        name: nat_mod,
+        level_params: Box::new([]),
+        ty: fn_nat2,
+        val: mod_val,
+        hints: ReducibilityHints::Regular(0),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([nat_mod]),
+    });
+    let nat_mod_c = b.cnst(nat_mod, &[]);
 
     // Fin (n : Nat) | mk (val : Nat) (isLt : True) : Fin n
     let fin_n = b.name(&["Fin"]);
@@ -6337,9 +6556,11 @@ fn repro_int32_min_value_div_neg_one() {
         all: Box::new([thm3]),
     });
 
-    // Nat.shiftLeft / Nat.shiftRight / Nat.land + Nat.casesOn + Int.negOfNat + LetE + non-ground RHS
+    // Canonical Nat.shiftLeft / Nat.shiftRight / Nat.land + Nat.casesOn + Int.negOfNat + LetE + non-ground RHS
     let nat_shl = b.name(&["Nat", "shiftLeft"]);
-    let shl_body = b.app(nat_rec_1, &[nat_mot, b1, keep_ih, b0]);
+    let mul_2_b0 = b.app(nat_mul_c, &[lit2, b0]);
+    let shl_step = b.lam(&[nat_c, nat_c], mul_2_b0);
+    let shl_body = b.app(nat_rec_1, &[nat_mot, b1, shl_step, b0]);
     let shl_val = b.lam(&[nat_c, nat_c], shl_body);
     b.arena.push_decl(Decl::Definition {
         name: nat_shl,
@@ -6353,7 +6574,9 @@ fn repro_int32_min_value_div_neg_one() {
     let nat_shl_c = b.cnst(nat_shl, &[]);
 
     let nat_shr = b.name(&["Nat", "shiftRight"]);
-    let shr_body = b.app(nat_rec_1, &[nat_mot, b1, keep_ih, b0]);
+    let div_b0_2 = b.app(nat_div_c, &[b0, lit2]);
+    let shr_step = b.lam(&[nat_c, nat_c], div_b0_2);
+    let shr_body = b.app(nat_rec_1, &[nat_mot, b1, shr_step, b0]);
     let shr_val = b.lam(&[nat_c, nat_c], shr_body);
     b.arena.push_decl(Decl::Definition {
         name: nat_shr,
@@ -6366,8 +6589,71 @@ fn repro_int32_min_value_div_neg_one() {
     });
     let nat_shr_c = b.cnst(nat_shr, &[]);
 
+    let nat_bw = b.name(&["Nat", "bitwise"]);
+    let b2b2b = b.pi(&[bool_c, bool_c], bool_c);
+    let pair_fn_ty = b.pi(&[nat_c, true_c, nat_c], nat_c);
+    let pair_mot = b.lam(&[nat_c], pair_fn_ty);
+    let bw_mz = b.lam(&[nat_c, true_c, nat_c], lit0);
+    let b5 = b.bvar(5);
+    let b7 = b.bvar(7);
+    let b9 = b.bvar(9);
+    let b11 = b.bvar(11);
+    let f_ft = b.app(b7, &[false_c, btrue_c]);
+    let br_m0 = b.app(bool_rec_1, &[nat_mot_bool, lit0, b0, f_ft]);
+    let sm_ns = b.app(succ_c, &[b3]);
+    let sn_ns = b.app(succ_c, &[b1]);
+    let sm_d2 = b.app(nat_div_c, &[sm_ns, lit2]);
+    let sn_d2 = b.app(nat_div_c, &[sn_ns, lit2]);
+    let r_bw = b.app(b7, &[sm_d2, trivial_proof_c, sn_d2]);
+    let r2_bw = b.app(nat_add_c, &[r_bw, r_bw]);
+    let sr2_bw = b.app(succ_c, &[r2_bw]);
+    let sm_m2 = b.app(nat_mod_c, &[sm_ns, lit2]);
+    let sn_m2 = b.app(nat_mod_c, &[sn_ns, lit2]);
+    let bm_bw = b.app(nat_beq_c, &[sm_m2, lit1]);
+    let bn_bw = b.app(nat_beq_c, &[sn_m2, lit1]);
+    let cond_bw = b.app(b11, &[bm_bw, bn_bw]);
+    let br_ns_body = b.app(bool_rec_1, &[nat_mot_bool, r2_bw, sr2_bw, cond_bw]);
+    let br_ns = b.lam(&[nat_c, nat_c], br_ns_body);
+    let sm_ms = b.app(succ_c, &[b1]);
+    let f_tf = b.app(b9, &[btrue_c, false_c]);
+    let br_n0 = b.app(bool_rec_1, &[nat_mot_bool, lit0, sm_ms, f_tf]);
+    let br_ms_inner = b.app(nat_rec_1, &[nat_mot, br_n0, br_ns, b2]);
+    let br_ms = b.lam(&[nat_c, nat_c], br_ms_inner);
+    let bw_ms_body = b.app(nat_rec_1, &[nat_mot, br_m0, br_ms, b2]);
+    let bw_ms = b.lam(&[nat_c, pair_fn_ty, nat_c, true_c, nat_c], bw_ms_body);
+    let succ_b1 = b.app(succ_c, &[b1]);
+    let ble_b1_0 = b.app(nat_ble_c, &[b1, lit0]);
+    let stuck_succ_b1 = b.app(bool_rec_1, &[nat_mot_bool, succ_b1, succ_b1, ble_b1_0]);
+    let bw_body = b.app(
+        nat_rec_1,
+        &[
+            pair_mot,
+            bw_mz,
+            bw_ms,
+            stuck_succ_b1,
+            b1,
+            trivial_proof_c,
+            b0,
+        ],
+    );
+    let bw_val = b.lam(&[b2b2b, nat_c, nat_c], bw_body);
+    let bw_ty = b.pi(&[b2b2b, nat_c, nat_c], nat_c);
+    b.arena.push_decl(Decl::Definition {
+        name: nat_bw,
+        level_params: Box::new([]),
+        ty: bw_ty,
+        val: bw_val,
+        hints: ReducibilityHints::Regular(0),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([nat_bw]),
+    });
+    let nat_bw_c = b.cnst(nat_bw, &[]);
+
     let nat_land = b.name(&["Nat", "land"]);
-    let land_body = b.app(nat_rec_1, &[nat_mot, b1, keep_ih, b0]);
+    let bool_mot_bool = b.lam(&[bool_c], bool_c);
+    let f_and_body = b.app(bool_rec_1, &[bool_mot_bool, false_c, b0, b1]);
+    let f_and = b.lam(&[bool_c, bool_c], f_and_body);
+    let land_body = b.app(nat_bw_c, &[f_and, b1, b0]);
     let land_val = b.lam(&[nat_c, nat_c], land_body);
     b.arena.push_decl(Decl::Definition {
         name: nat_land,
@@ -6379,6 +6665,7 @@ fn repro_int32_min_value_div_neg_one() {
         all: Box::new([nat_land]),
     });
     let nat_land_c = b.cnst(nat_land, &[]);
+    let _ = b5;
 
     // Int.negOfNat (k : Nat) : Int := Nat.rec (fun _ => Int) (Int.ofNat 0) (fun n _ => Int.negSucc n) k
     let int_neg_of_nat = b.name(&["Int", "negOfNat"]);
