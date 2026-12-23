@@ -376,6 +376,7 @@ fn collect_watched_closure(arena: &GlobalArena) -> ClosureResult {
                 | ExprTag::Sort
                 | ExprTag::LitNat
                 | ExprTag::LitStr
+                | ExprTag::LitBytes
                 | ExprTag::FVar => {}
             }
         }

@@ -234,6 +234,7 @@ pub(super) trait NdjsonSink {
     fn push_nat_u64(&mut self, v: u64) -> Result<ExprId, KernelError>;
     fn push_nat_big(&mut self, v: &BigUint) -> Result<ExprId, KernelError>;
     fn push_str(&mut self, s: &str) -> Result<ExprId, KernelError>;
+    fn push_bytes(&mut self, b: &[u8]) -> Result<ExprId, KernelError>;
     fn push_proj(
         &mut self,
         struct_name: NameId,
@@ -274,6 +275,7 @@ pub(super) trait NdjsonSink {
     fn push_inductive_block(
         &mut self,
         types: Vec<InductiveInfo>,
+        type_flags: &[u8],
         ctors: Vec<ConstructorInfo>,
         recs: Vec<RecursorInfo>,
     );
@@ -421,6 +423,11 @@ impl NdjsonSink for GlobalArena {
     }
 
     #[inline]
+    fn push_bytes(&mut self, b: &[u8]) -> Result<ExprId, KernelError> {
+        Ok(self.push_uninterned_bytes(b))
+    }
+
+    #[inline]
     fn push_proj(
         &mut self,
         struct_name: NameId,
@@ -519,9 +526,15 @@ impl NdjsonSink for GlobalArena {
     fn push_inductive_block(
         &mut self,
         types: Vec<InductiveInfo>,
+        type_flags: &[u8],
         ctors: Vec<ConstructorInfo>,
         recs: Vec<RecursorInfo>,
     ) {
+        for (info, &flags) in types.iter().zip(type_flags.iter()) {
+            if flags != 0 {
+                self.set_ind_v320_flags(info.name, flags);
+            }
+        }
         GlobalArena::push_inductive_block(self, types, ctors, recs);
     }
 }
@@ -659,6 +672,11 @@ impl NdjsonSink for DirectProgramBuilder {
     }
 
     #[inline]
+    fn push_bytes(&mut self, b: &[u8]) -> Result<ExprId, KernelError> {
+        DirectProgramBuilder::push_bytes(self, b)
+    }
+
+    #[inline]
     fn push_proj(
         &mut self,
         struct_name: NameId,
@@ -743,9 +761,10 @@ impl NdjsonSink for DirectProgramBuilder {
     fn push_inductive_block(
         &mut self,
         types: Vec<InductiveInfo>,
+        type_flags: &[u8],
         ctors: Vec<ConstructorInfo>,
         recs: Vec<RecursorInfo>,
     ) {
-        DirectProgramBuilder::push_inductive_block(self, types, ctors, recs);
+        DirectProgramBuilder::push_inductive_block_with_flags(self, types, type_flags, ctors, recs);
     }
 }

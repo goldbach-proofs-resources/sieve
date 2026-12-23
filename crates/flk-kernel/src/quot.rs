@@ -87,7 +87,14 @@ impl Check<'_> {
         let expected = match kind {
             QuotKind::Type => {
                 self.quotient_eq()?;
-                self.pis(&[a, r], su)
+                let ret_sort = if self.p.v320 {
+                    let one = self.h.levels.succ(0);
+                    let m = self.h.levels.max(one, u);
+                    self.v(Val::Sort(m))
+                } else {
+                    su
+                };
+                self.pis(&[a, r], ret_sort)
             }
             QuotKind::Ctor => {
                 let q = self.quotient_name(&["Quot"], "Quot", QuotKind::Type)?;

@@ -378,7 +378,12 @@ fn decls_have_internal_const_ref(arena: &GlobalArena, decls: &[Decl]) -> bool {
                     stack.push(a);
                 }
             }
-            ExprTag::BVar | ExprTag::Sort | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {}
+            ExprTag::BVar
+            | ExprTag::Sort
+            | ExprTag::LitNat
+            | ExprTag::LitStr
+            | ExprTag::LitBytes
+            | ExprTag::FVar => {}
         }
     }
     false

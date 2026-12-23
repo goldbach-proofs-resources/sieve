@@ -60,7 +60,8 @@ impl Check<'_> {
             | Val::Const(..)
             | Val::Small(_)
             | Val::Big(_)
-            | Val::Str(_) => Ok(v),
+            | Val::Str(_)
+            | Val::Bytes(_) => Ok(v),
         })?;
         self.h.replaced.insert((v, local, arg), r);
         Ok(r)
@@ -132,7 +133,8 @@ impl Check<'_> {
             | Val::Proj(..)
             | Val::Small(_)
             | Val::Big(_)
-            | Val::Str(_) => None,
+            | Val::Str(_)
+            | Val::Bytes(_) => None,
         };
 
         let mut stack: Vec<Frame> = Vec::with_capacity(64);
@@ -207,7 +209,8 @@ impl Check<'_> {
                     | Val::Const(..)
                     | Val::Small(_)
                     | Val::Big(_)
-                    | Val::Str(_) => {
+                    | Val::Str(_)
+                    | Val::Bytes(_) => {
                         result = cur;
                     }
                 }
@@ -439,7 +442,8 @@ impl Check<'_> {
                 | Val::Const(..)
                 | Val::Small(_)
                 | Val::Big(_)
-                | Val::Str(_) => {}
+                | Val::Str(_)
+                | Val::Bytes(_) => {}
             }
         }
         false

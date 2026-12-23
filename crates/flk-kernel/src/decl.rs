@@ -158,6 +158,18 @@ fn wk_str_lit_names(wk: &WellKnownNames) -> [Option<NameId>; 7] {
     ]
 }
 
+#[inline(always)]
+fn wk_bytes_lit_names(wk: &WellKnownNames) -> [Option<NameId>; 6] {
+    [
+        wk.byte_array,
+        wk.array_mk,
+        wk.uint8,
+        wk.uint8_of_nat,
+        wk.list,
+        wk.nat,
+    ]
+}
+
 #[inline]
 fn lookup_decl_id_indexed(
     arena: &GlobalArena,
@@ -269,10 +281,11 @@ fn visit_expr_dep_names(
     stack: &mut Vec<ExprId>,
     mut mark_compound: impl FnMut(usize) -> bool,
     mut on_name: impl FnMut(NameId),
-) -> (bool, bool, bool) {
+) -> (bool, bool, bool, bool) {
     let num_exprs = arena.expr_hot.len();
     let mut saw_lit_nat = false;
     let mut saw_lit_str = false;
+    let mut saw_lit_bytes = false;
     let mut saw_nat_cmp = false;
 
     while let Some(eid) = stack.pop() {
@@ -285,6 +298,7 @@ fn visit_expr_dep_names(
             ExprTag::BVar | ExprTag::Sort | ExprTag::FVar => {}
             ExprTag::LitNat => saw_lit_nat = true,
             ExprTag::LitStr => saw_lit_str = true,
+            ExprTag::LitBytes => saw_lit_bytes = true,
             ExprTag::Const => {
                 let cname = NameId(e.a);
                 on_name(cname);
@@ -319,13 +333,13 @@ fn visit_expr_dep_names(
         }
     }
 
-    (saw_lit_nat, saw_lit_str, saw_nat_cmp)
+    (saw_lit_nat, saw_lit_str, saw_lit_bytes, saw_nat_cmp)
 }
 
 #[inline]
 fn emit_implicit_wk_deps(
     wk: &WellKnownNames,
-    (saw_lit_nat, saw_lit_str, saw_nat_cmp): (bool, bool, bool),
+    (saw_lit_nat, saw_lit_str, saw_lit_bytes, saw_nat_cmp): (bool, bool, bool, bool),
     mut on_name: impl FnMut(NameId),
 ) {
     if saw_lit_nat {
@@ -335,6 +349,11 @@ fn emit_implicit_wk_deps(
     }
     if saw_lit_str {
         for n in wk_str_lit_names(wk).into_iter().flatten() {
+            on_name(n);
+        }
+    }
+    if saw_lit_bytes {
+        for n in wk_bytes_lit_names(wk).into_iter().flatten() {
             on_name(n);
         }
     }
@@ -475,6 +494,11 @@ pub fn topo_sort_olean_arena(arena: &mut GlobalArena) -> Result<(), KernelError>
         .map(unit_enc)
         .max()
         .unwrap_or(0);
+    let bytes_max_u = wk_bytes_lit_names(&wk)
+        .into_iter()
+        .map(unit_enc)
+        .max()
+        .unwrap_or(0);
 
     // Tier 1: O(E) bottom-up `max_unit[i]` pass verifies whether the arena is already
     // topologically sorted (and computes the exact already-sorted prefix `0..first_bad`
@@ -525,6 +549,7 @@ pub fn topo_sort_olean_arena(arena: &mut GlobalArena) -> Result<(), KernelError>
             }
             ExprTag::LitNat => nat_u,
             ExprTag::LitStr => str_max_u,
+            ExprTag::LitBytes => bytes_max_u,
             ExprTag::Sort | ExprTag::BVar | ExprTag::FVar => 0,
         };
         max_unit[i] = m;
@@ -1199,23 +1224,25 @@ pub(crate) fn collect_wave_theorem_deps_indexed(
                 }
             };
 
-            let (saw_lit_nat, saw_lit_str, saw_nat_cmp) = visit_expr_dep_names(
+            let (saw_lit_nat, saw_lit_str, saw_lit_bytes, saw_nat_cmp) = visit_expr_dep_names(
                 arena,
                 &wk,
                 &mut expr_stack,
                 |idx| seen_expr.insert(idx),
                 |cname| add_name_dep(cname, false),
             );
-            emit_implicit_wk_deps(&wk, (saw_lit_nat, saw_lit_str, saw_nat_cmp), |n| {
-                add_name_dep(n, false)
-            });
+            emit_implicit_wk_deps(
+                &wk,
+                (saw_lit_nat, saw_lit_str, saw_lit_bytes, saw_nat_cmp),
+                |n| add_name_dep(n, false),
+            );
             if collect_exact_decl_deps {
                 if saw_lit_nat {
                     for n in [wk.nat_zero, wk.nat_succ].into_iter().flatten() {
                         add_name_dep(n, true);
                     }
                 }
-                if saw_lit_str {
+                if saw_lit_str || saw_lit_bytes {
                     for n in [wk.list_nil, wk.list_cons, wk.nat_zero, wk.nat_succ]
                         .into_iter()
                         .flatten()
@@ -2473,7 +2500,12 @@ pub(crate) fn expr_has_loose_bvar_exact(arena: &GlobalArena, root: ExprId) -> bo
                     return true;
                 }
             }
-            ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {}
+            ExprTag::Sort
+            | ExprTag::Const
+            | ExprTag::LitNat
+            | ExprTag::LitStr
+            | ExprTag::LitBytes
+            | ExprTag::FVar => {}
             ExprTag::App => {
                 stack.push((ExprId(hot.a), depth));
                 stack.push((ExprId(hot.b), depth));

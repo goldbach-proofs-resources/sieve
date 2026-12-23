@@ -389,6 +389,14 @@ impl CanonicalExprHasher {
                             h.update(s.as_bytes());
                             self.expr_store(arena, cur, h.finalize());
                         }
+                        ExprTag::LitBytes => {
+                            let b = arena.get_lit_bytes(cur);
+                            let mut h = Sha256::new();
+                            h.update(b"FLK_EXPR_LIT_BYTES");
+                            h.update(&(b.len() as u64).to_le_bytes());
+                            h.update(b);
+                            self.expr_store(arena, cur, h.finalize());
+                        }
                         ExprTag::FVar => {
                             let mut h = Sha256::new();
                             h.update(b"FLK_EXPR_FVAR");
@@ -479,6 +487,7 @@ impl CanonicalExprHasher {
                         | ExprTag::Const
                         | ExprTag::LitNat
                         | ExprTag::LitStr
+                        | ExprTag::LitBytes
                         | ExprTag::FVar
                         | ExprTag::MData => unreachable!(),
                     };

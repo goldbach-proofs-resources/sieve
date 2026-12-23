@@ -253,7 +253,8 @@ id = "infer_sort_reject_non_sort"
 category = "infer"
 file = "crates/flk-kernel/src/infer.rs"
 description = "Check::sort must reject stuck or non-Sort types instead of forging Prop"
-anchor = '''            | Val::Str(_) => Err(V2Error::invalid(
+anchor = '''            | Val::Str(_)
+            | Val::Bytes(_) => Err(V2Error::invalid(
                 "NOT_A_SORT",
                 format!(
                     "expected a type, got {} : {}",
@@ -261,7 +262,8 @@ anchor = '''            | Val::Str(_) => Err(V2Error::invalid(
                     self.describe(w, 4)
                 ),
             )),'''
-replacement = '''            | Val::Str(_) => Ok(0),'''
+replacement = '''            | Val::Str(_)
+            | Val::Bytes(_) => Ok(0),'''
 target = "redteam_soundness_m4"
 positive_test = "m4_genuine_out_and_opt_param_accepted"
 negative_test = "m4_is_prop_and_ensure_sort_reject_stuck_sort_14807"
@@ -271,11 +273,13 @@ id = "infer_function_expected"
 category = "infer"
 file = "crates/flk-kernel/src/infer.rs"
 description = "Applying an argument to a non-Pi head must fail with FUNCTION_EXPECTED"
-anchor = '''            | Val::Str(_) => Err(V2Error::invalid(
+anchor = '''            | Val::Str(_)
+            | Val::Bytes(_) => Err(V2Error::invalid(
                 "FUNCTION_EXPECTED",
                 format!("expected function type, got {}", self.describe(ty, 5)),
             )),'''
-replacement = '''            | Val::Str(_) => Ok((ty, Scope(0, 0))),'''
+replacement = '''            | Val::Str(_)
+            | Val::Bytes(_) => Ok((ty, Scope(0, 0))),'''
 target = "unit_kernel_v2"
 positive_test = "differential_v1_v2_on_ndjson_valid_and_invalid_cases"
 negative_test = "lam_dom_mismatch_fn_expected_and_quot_lift_reduction"
@@ -351,10 +355,10 @@ id = "infer_proj_single_ctor"
 category = "infer"
 file = "crates/flk-kernel/src/infer.rs"
 description = "Projection requires an inductive type with exactly one constructor"
-anchor = '''        if info.ctors.len() != 1 {
+anchor = '''        } else if info.ctors.len() != 1 {
             return Err(V2Error::invalid(
                 "PROJ_NOT_STRUCT",'''
-replacement = '''        if info.ctors.is_empty() {
+replacement = '''        } else if info.ctors.is_empty() {
             return Err(V2Error::invalid(
                 "PROJ_NOT_STRUCT",'''
 target = "redteam_soundness_m4"
@@ -552,10 +556,20 @@ id = "inductive_field_universe_constraint"
 category = "inductive"
 file = "crates/flk-kernel/src/inductive.rs"
 description = "Non-Prop inductive constructor fields must fit within the inductive result universe"
-anchor = '''                if b.level != 0 && !self.h.levels.leq(l, b.level)? {
+anchor = '''                let universe_ok = if self.p.v320 {
+                    b.is_impredicative || self.h.levels.leq(l, b.level)?
+                } else {
+                    b.level == 0 || self.h.levels.leq(l, b.level)?
+                };
+                if !universe_ok {
                     return Err(V2Error::invalid(
                         "CTOR_UNIVERSE_TOO_HIGH",'''
-replacement = '''                if false && b.level != 0 && !self.h.levels.leq(l, b.level)? {
+replacement = '''                let universe_ok = if self.p.v320 {
+                    b.is_impredicative || self.h.levels.leq(l, b.level)?
+                } else {
+                    b.level == 0 || self.h.levels.leq(l, b.level)?
+                };
+                if false && !universe_ok {
                     return Err(V2Error::invalid(
                         "CTOR_UNIVERSE_TOO_HIGH",'''
 target = "unit_quot_inductive"
@@ -601,10 +615,16 @@ id = "inductive_compute_is_k_zero_level"
 category = "inductive"
 file = "crates/flk-kernel/src/inductive.rs"
 description = "Only Sort 0 (Prop) single-ctor 0-field inductives may set is_k = true"
-anchor = '''        let k = b.level == 0
-            && b.families.len() == 1'''
-replacement = '''        let k = true
-            && b.families.len() == 1'''
+anchor = '''        let k = if self.p.v320 {
+            b.is_k
+        } else {
+            b.level == 0
+                && b.families.len() == 1'''
+replacement = '''        let k = if self.p.v320 {
+            b.is_k
+        } else {
+            true
+                && b.families.len() == 1'''
 target = "redteam_soundness_m4"
 positive_test = "m4_genuine_out_and_opt_param_accepted"
 negative_test = "m4_inductive_forged_is_k_rejected"
@@ -627,12 +647,12 @@ id = "inductive_validate_rec_rule_nfields"
 category = "inductive"
 file = "crates/flk-kernel/src/inductive.rs"
 description = "Recursor rule.fields must match constructor field count"
-anchor = '''                if rule.ctor != c.name || rule.fields as usize != c.fields.len() {
-                    return Err(V2Error::invalid(
-                        "INVALID_REC_RULE_META",'''
-replacement = '''                if rule.ctor != c.name {
-                    return Err(V2Error::invalid(
-                        "INVALID_REC_RULE_META",'''
+anchor = '''                    if rule.ctor != c.name || rule.fields as usize != c.fields.len() {
+                        return Err(V2Error::invalid(
+                            "INVALID_REC_RULE_META",'''
+replacement = '''                    if rule.ctor != c.name {
+                        return Err(V2Error::invalid(
+                            "INVALID_REC_RULE_META",'''
 target = "redteam_soundness_m4"
 positive_test = "m4_genuine_out_and_opt_param_accepted"
 negative_test = "m4_inductive_forged_nfields_ctor_fields_and_rule_proof_irrel_rejected"
@@ -642,14 +662,14 @@ id = "inductive_strict_alpha_eq_rule_rhs"
 category = "inductive"
 file = "crates/flk-kernel/src/inductive.rs"
 description = "Recursor rule RHS must pass strict syntactic alpha-eq (no proof-irrel poisoning)"
-anchor = '''                let rhs = self.eval(rule.rhs, env)?;
-                if !self.same_syntax(expected, rhs)? {
-                    return Err(V2Error::invalid(
-                        "INVALID_IOTA_RULE",'''
-replacement = '''                let rhs = self.eval(rule.rhs, env)?;
-                if false && !self.same_syntax(expected, rhs)? {
-                    return Err(V2Error::invalid(
-                        "INVALID_IOTA_RULE",'''
+anchor = '''                    let rhs = self.eval(rule.rhs, env)?;
+                    if !self.same_syntax(expected, rhs)? {
+                        return Err(V2Error::invalid(
+                            "INVALID_IOTA_RULE",'''
+replacement = '''                    let rhs = self.eval(rule.rhs, env)?;
+                    if false && !self.same_syntax(expected, rhs)? {
+                        return Err(V2Error::invalid(
+                            "INVALID_IOTA_RULE",'''
 target = "redteam_soundness_m4"
 positive_test = "m4_genuine_out_and_opt_param_accepted"
 negative_test = "m4_inductive_forged_nfields_ctor_fields_and_rule_proof_irrel_rejected"
@@ -682,10 +702,24 @@ file = "crates/flk-kernel/src/quot.rs"
 description = "Quot type declaration requires Eq to already be registered"
 anchor = '''            QuotKind::Type => {
                 self.quotient_eq()?;
-                self.pis(&[a, r], su)
+                let ret_sort = if self.p.v320 {
+                    let one = self.h.levels.succ(0);
+                    let m = self.h.levels.max(one, u);
+                    self.v(Val::Sort(m))
+                } else {
+                    su
+                };
+                self.pis(&[a, r], ret_sort)
             }'''
 replacement = '''            QuotKind::Type => {
-                self.pis(&[a, r], su)
+                let ret_sort = if self.p.v320 {
+                    let one = self.h.levels.succ(0);
+                    let m = self.h.levels.max(one, u);
+                    self.v(Val::Sort(m))
+                } else {
+                    su
+                };
+                self.pis(&[a, r], ret_sort)
             }'''
 target = "unit_parallel_kernel"
 positive_test = "valid_rich_arena_equivalent_across_1_4_8_threads"
@@ -912,12 +946,12 @@ id = "v2_eq_struct_eta_type_check"
 category = "equality"
 file = "crates/flk-kernel/src/equality.rs"
 description = "Structure eta expansion must require both terms to have definitionally equal types"
-anchor = '''        let t = self.known_type(v)?;
+anchor = '''        let mut t = self.known_type(v)?;
         let s = self.known_type(x)?;
         if !self.eq(t, s)? {
             return Ok(false);
         }'''
-replacement = '''        let t = self.known_type(v)?;
+replacement = '''        let mut t = self.known_type(v)?;
         let s = self.known_type(x)?;
         if false && !self.eq(t, s)? {
             return Ok(false);
@@ -931,12 +965,12 @@ id = "v2_reduce_structure_eta_gates"
 category = "reduce"
 file = "crates/flk-kernel/src/reduce.rs"
 description = "structure() eligibility must forbid recursive and indexed inductive families"
-anchor = '''        if info.all.len() != 1
+anchor = '''        } else if info.all.len() != 1
             || info.nested != 0
             || info.rec
             || info.indices != 0
             || info.ctors.len() != 1'''
-replacement = '''        if info.all.len() != 1
+replacement = '''        } else if info.all.len() != 1
             || info.nested != 0
             || info.ctors.len() != 1'''
 target = "unit_kernel_v2"
@@ -948,7 +982,7 @@ id = "v2_reduce_iota_struct_eta_non_prop"
 category = "reduce"
 file = "crates/flk-kernel/src/reduce.rs"
 description = "iota() structure-eta major expansion must reject Prop structures (Sort 0)"
-anchor = '''                        } else if !self.prop(ty)? {
+anchor = '''                        } else if self.p.v320 || !self.prop(ty)? {
                             for i in 0..info.fields {
                                 let p = self.v(Val::Proj(ind, i, major));'''
 replacement = '''                        } else if { let _ = self.prop(ty)?; true } {
@@ -1745,3 +1779,133 @@ replacement = '''        if false && first_decl < q2_max_decl {
 target = "lib"
 positive_test = "tests::dual_queue_deterministic_earliest_error_across_threads"
 negative_test = "eval_workspace_tests::contiguous_q2_backward_steal_monotonicity_prevents_visibility_leak"
+
+# ============================================================================
+# 14. Lean v4.38 (lean4export 3.2.0) Kernel Semantics (#422)
+# ============================================================================
+
+[[guards]]
+id = "v320_impredicative_requires_prop"
+category = "inductive"
+file = "crates/flk-kernel/src/inductive.rs"
+description = "Format 3.2.0 impredicative inductives must live in Prop (Sort 0)"
+anchor = '''                if self.p.v320 && b.is_impredicative && !self.h.levels.leq(b.level, 0)? {
+                    return Err(V2Error::invalid(
+                        "BAD_IND_FLAGS",'''
+replacement = '''                if false && self.p.v320 && b.is_impredicative && !self.h.levels.leq(b.level, 0)? {
+                    return Err(V2Error::invalid(
+                        "BAD_IND_FLAGS",'''
+target = "unit_lean438_v320"
+positive_test = "v320_inductive_flags_valid_suite"
+negative_test = "v320_inductive_forged_flags_rejected"
+
+[[guards]]
+id = "v320_has_eta_requires_nonrec_and_proj"
+category = "inductive"
+file = "crates/flk-kernel/src/inductive.rs"
+description = "Format 3.2.0 recursive inductives cannot claim hasEta"
+anchor = '''                    if ind.has_eta() && b.rec {
+                        return Err(V2Error::invalid(
+                            "BAD_IND_FLAGS",'''
+replacement = '''                    if false && ind.has_eta() && b.rec {
+                        return Err(V2Error::invalid(
+                            "BAD_IND_FLAGS",'''
+target = "unit_lean438_v320"
+positive_test = "v320_inductive_flags_valid_suite"
+negative_test = "v320_inductive_forged_flags_rejected"
+
+[[guards]]
+id = "v320_large_elim_rejects_impredicative"
+category = "inductive"
+file = "crates/flk-kernel/src/inductive.rs"
+description = "Format 3.2.0 impredicative inductives cannot claim hasLargeElim"
+anchor = '''                if b.is_impredicative {
+                    return Err(V2Error::invalid(
+                        "BAD_IND_FLAGS",'''
+replacement = '''                if false && b.is_impredicative {
+                    return Err(V2Error::invalid(
+                        "BAD_IND_FLAGS",'''
+target = "unit_lean438_v320"
+positive_test = "v320_inductive_flags_valid_suite"
+negative_test = "v320_inductive_forged_flags_rejected"
+
+[[guards]]
+id = "v320_small_elim_requires_empty_rules"
+category = "inductive"
+file = "crates/flk-kernel/src/inductive.rs"
+description = "Format 3.2.0 small-eliminating recursors (!hasLargeElim) must have 0 iota rules"
+anchor = '''            let expected_rules_len = if self.p.v320 && !large {
+                0
+            } else {
+                f.constructors.len()
+            };'''
+replacement = '''            let expected_rules_len = if false && self.p.v320 && !large {
+                0
+            } else {
+                f.constructors.len()
+            };'''
+target = "unit_lean438_v320"
+positive_test = "v320_maybe_prop_projection"
+negative_test = "v320_inductive_forged_flags_rejected"
+
+[[guards]]
+id = "v320_quot_sort_max_1_u"
+category = "quot"
+file = "crates/flk-kernel/src/quot.rs"
+description = "Format 3.2.0 Quot type must live in Sort (max 1 u), not Sort u"
+anchor = '''                let ret_sort = if self.p.v320 {
+                    let one = self.h.levels.succ(0);
+                    let m = self.h.levels.max(one, u);
+                    self.v(Val::Sort(m))
+                } else {
+                    su
+                };'''
+replacement = '''                let ret_sort = if false && self.p.v320 {
+                    let one = self.h.levels.succ(0);
+                    let m = self.h.levels.max(one, u);
+                    self.v(Val::Sort(m))
+                } else {
+                    su
+                };'''
+target = "unit_lean438_v320"
+positive_test = "v320_inductive_flags_valid_suite"
+negative_test = "v320_quot_max_1_u_and_no_prop_irrel"
+
+[[guards]]
+id = "v320_proj_requires_has_projections"
+category = "infer"
+file = "crates/flk-kernel/src/infer.rs"
+description = "Format 3.2.0 projection must reject inductives with hasProjections = false"
+anchor = '''            if !info.has_projections() {
+                return Err(V2Error::invalid(
+                    "PROJ_NOT_ALLOWED",'''
+replacement = '''            if false && !info.has_projections() {
+                return Err(V2Error::invalid(
+                    "PROJ_NOT_ALLOWED",'''
+target = "unit_lean438_v320"
+positive_test = "v320_maybe_prop_projection"
+negative_test = "v320_inductive_forged_flags_rejected"
+
+[[guards]]
+id = "v320_byte_array_reject_uppercase_hex"
+category = "parse"
+file = "crates/flk-frontend/src/parse/ndjson/schema.rs"
+description = "Format 3.2.0 byteArrayVal must reject uppercase hexadecimal digits"
+anchor = '''        fn lower_hex_nibble(b: u8) -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                _ => None,
+            }
+        }'''
+replacement = '''        fn lower_hex_nibble(b: u8) -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            }
+        }'''
+target = "unit_lean438_v320"
+positive_test = "v320_inductive_flags_valid_suite"
+negative_test = "v320_byte_array_literals_and_string_utf8"

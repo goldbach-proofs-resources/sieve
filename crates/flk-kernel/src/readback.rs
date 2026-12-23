@@ -533,6 +533,13 @@ impl<'a> PrettyPrinter<'a> {
                     out.push_str("<str?>");
                 }
             }
+            ExprTag::LitBytes => {
+                if (hot.a as usize) < self.arena.cold_bytes.len() {
+                    out.push_str(&format!("b{:?}", self.arena.get_lit_bytes(id)));
+                } else {
+                    out.push_str("<bytes?>");
+                }
+            }
             ExprTag::Proj => {
                 let need_parens = prec >= Prec::AppArg;
                 if need_parens {
@@ -628,6 +635,7 @@ impl Check<'_> {
             Val::Small(k) => k.to_string(),
             Val::Big(i) => self.big(i).to_string(),
             Val::Str(i) => format!("{:?}", self.p.strings[i as usize]),
+            Val::Bytes(i) => format!("b{:?}", self.p_bytes(i)),
         }
     }
 
@@ -755,6 +763,7 @@ impl Check<'_> {
             Val::Small(k) => k.to_string(),
             Val::Big(i) => self.big(i).to_string(),
             Val::Str(i) => format!("{:?}", self.p.strings[i as usize]),
+            Val::Bytes(i) => format!("b{:?}", self.p_bytes(i)),
         }
     }
 }
@@ -940,6 +949,12 @@ impl Check<'_> {
                     Val::Str(i) => {
                         let s = self.p.strings[i as usize].to_string();
                         let idx = push_expr(&mut graph.exprs, RbExprNode::LitStr(s))?;
+                        expr_memo.insert(memo_key, idx);
+                        idx
+                    }
+                    Val::Bytes(i) => {
+                        let b: Box<[u8]> = self.p_bytes(i).into();
+                        let idx = push_expr(&mut graph.exprs, RbExprNode::LitBytes(b))?;
                         expr_memo.insert(memo_key, idx);
                         idx
                     }
@@ -1197,6 +1212,7 @@ enum RbExprNode {
     LitNatU64(u64),
     LitNatBig(BigUint),
     LitStr(String),
+    LitBytes(Box<[u8]>),
     Proj(NameId, u32, u32),
     FVar(FVarId),
 }
@@ -1317,6 +1333,13 @@ impl ReadbackGraph {
                         arena.push_uninterned_str(s)
                     } else {
                         arena.intern_str(s)
+                    }
+                }
+                RbExprNode::LitBytes(b) => {
+                    if uninterned {
+                        arena.push_uninterned_bytes(b)
+                    } else {
+                        arena.intern_bytes(b)
                     }
                 }
                 RbExprNode::Proj(name, idx, inner) => {

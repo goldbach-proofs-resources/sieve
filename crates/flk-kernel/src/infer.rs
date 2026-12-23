@@ -106,7 +106,8 @@ impl Check<'_> {
             | Val::Proj(..)
             | Val::Small(_)
             | Val::Big(_)
-            | Val::Str(_) => Err(V2Error::invalid(
+            | Val::Str(_)
+            | Val::Bytes(_) => Err(V2Error::invalid(
                 "NOT_A_SORT",
                 format!(
                     "expected a type, got {} : {}",
@@ -137,6 +138,7 @@ impl Check<'_> {
             Val::Const(n, us) => self.const_type(n, us)?,
             Val::Small(_) | Val::Big(_) => self.v(Val::Const(self.prim.nat, 0)),
             Val::Str(_) => self.v(Val::Const(self.prim.string, 0)),
+            Val::Bytes(_) => self.v(Val::Const(self.prim.byte_array, 0)),
             Val::App(..) | Val::Pi(..) | Val::Lam(..) | Val::Let(..) | Val::Proj(..) => {
                 self.with_depth_guard(|this| this.known_type_inner(v))?
             }
@@ -229,7 +231,8 @@ impl Check<'_> {
             | Val::Const(..)
             | Val::Small(_)
             | Val::Big(_)
-            | Val::Str(_) => unreachable!("leaf cases handled in known_type"),
+            | Val::Str(_)
+            | Val::Bytes(_) => unreachable!("leaf cases handled in known_type"),
         }
     }
 
@@ -250,7 +253,8 @@ impl Check<'_> {
             | Val::Proj(..)
             | Val::Small(_)
             | Val::Big(_)
-            | Val::Str(_) => Err(V2Error::invalid("NOT_A_SORT", "expected a sort")),
+            | Val::Str(_)
+            | Val::Bytes(_) => Err(V2Error::invalid("NOT_A_SORT", "expected a sort")),
         }
     }
 
@@ -339,7 +343,8 @@ impl Check<'_> {
                 | Val::Proj(..)
                 | Val::Small(_)
                 | Val::Big(_)
-                | Val::Str(_) => {}
+                | Val::Str(_)
+                | Val::Bytes(_) => {}
             }
             return Ok(self.known_sort(t)? == 0);
         }
@@ -504,7 +509,8 @@ impl Check<'_> {
                     | Val::Proj(..)
                     | Val::Small(_)
                     | Val::Big(_)
-                    | Val::Str(_) => {}
+                    | Val::Str(_)
+                    | Val::Bytes(_) => {}
                 }
             }
             self.check_inferred(v, t)?;
@@ -540,7 +546,8 @@ impl Check<'_> {
             | Val::Proj(..)
             | Val::Small(_)
             | Val::Big(_)
-            | Val::Str(_) => Err(V2Error::invalid(
+            | Val::Str(_)
+            | Val::Bytes(_) => Err(V2Error::invalid(
                 "FUNCTION_EXPECTED",
                 format!("expected function type, got {}", self.describe(ty, 5)),
             )),
@@ -807,6 +814,10 @@ impl Check<'_> {
                 self.validate_string()?;
                 self.v(Val::Const(self.prim.string, 0))
             }
+            Val::Bytes(_) => {
+                self.validate_byte_array()?;
+                self.v(Val::Const(self.prim.byte_array, 0))
+            }
         };
         Ok(ty)
     }
@@ -840,7 +851,20 @@ impl Check<'_> {
                 "projection type is not inductive",
             ));
         };
-        if info.ctors.len() != 1 {
+        if self.p.v320 {
+            if !info.has_projections() {
+                return Err(V2Error::invalid(
+                    "PROJ_NOT_ALLOWED",
+                    "projection is not enabled for this inductive type",
+                ));
+            }
+            if info.ctors.len() != 1 || info.indices != 0 {
+                return Err(V2Error::invalid(
+                    "PROJ_NOT_STRUCT",
+                    "projection requires a non-indexed single-constructor inductive",
+                ));
+            }
+        } else if info.ctors.len() != 1 {
             return Err(V2Error::invalid(
                 "PROJ_NOT_STRUCT",
                 "projection requires exactly one constructor",
@@ -863,7 +887,7 @@ impl Check<'_> {
                 "unsaturated projection type",
             ));
         }
-        let proof = self.prop(ty)?;
+        let proof = if self.p.v320 { false } else { self.prop(ty)? };
         let ctor_decl = self.decl(ctor)?;
         if self.p.lists.get(ctor_decl.params).len() != self.h.levels.lists.get(levels).len() {
             return Err(V2Error::invalid(
@@ -1128,6 +1152,11 @@ impl Check<'_> {
                         self.h.memo[cur as usize].ty = ty | ABS;
                         result = ty;
                     }
+                    Val::Bytes(_) => {
+                        let ty = self.v(Val::Const(self.prim.byte_array, 0));
+                        self.h.memo[cur as usize].ty = ty | ABS;
+                        result = ty;
+                    }
                     Val::App(f, start, n) => {
                         let st = start as usize;
                         stack.push(KFrame::AppHead {
@@ -1223,7 +1252,8 @@ impl Check<'_> {
                             | Val::Proj(..)
                             | Val::Small(_)
                             | Val::Big(_)
-                            | Val::Str(_) => {
+                            | Val::Str(_)
+                            | Val::Bytes(_) => {
                                 let w = self.whnf(result)?;
                                 let Val::Sort(l) = self.node(w) else {
                                     return Err(V2Error::invalid("NOT_A_SORT", "expected a sort"));
@@ -1247,7 +1277,8 @@ impl Check<'_> {
                             | Val::Proj(..)
                             | Val::Small(_)
                             | Val::Big(_)
-                            | Val::Str(_) => {
+                            | Val::Str(_)
+                            | Val::Bytes(_) => {
                                 let w = self.whnf(result)?;
                                 let Val::Sort(l) = self.node(w) else {
                                     return Err(V2Error::invalid("NOT_A_SORT", "expected a sort"));
@@ -1436,7 +1467,8 @@ impl Check<'_> {
                                     | Val::Proj(..)
                                     | Val::Small(_)
                                     | Val::Big(_)
-                                    | Val::Str(_) => {}
+                                    | Val::Str(_)
+                                    | Val::Bytes(_) => {}
                                 }
                             }
                         }
@@ -1477,6 +1509,12 @@ impl Check<'_> {
                             Val::Str(_) => {
                                 self.validate_string()?;
                                 let ty = self.v(Val::Const(self.prim.string, 0));
+                                self.h.memo[v as usize].ty = ty;
+                                result = ty;
+                            }
+                            Val::Bytes(_) => {
+                                self.validate_byte_array()?;
+                                let ty = self.v(Val::Const(self.prim.byte_array, 0));
                                 self.h.memo[v as usize].ty = ty;
                                 result = ty;
                             }
@@ -1784,7 +1822,8 @@ impl Check<'_> {
             | Val::Proj(..)
             | Val::Small(_)
             | Val::Big(_)
-            | Val::Str(_) => Err(V2Error::invalid(
+            | Val::Str(_)
+            | Val::Bytes(_) => Err(V2Error::invalid(
                 "NOT_A_SORT",
                 format!(
                     "expected a type, got {} : {}",

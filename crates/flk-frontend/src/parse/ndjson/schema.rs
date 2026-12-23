@@ -14,7 +14,7 @@ use rustc_hash::FxHashSet;
 pub enum ExportVersion {
     /// `lean4export` 3.1.0 (Lean 4.20–4.36 Arena baseline).
     V3_1_0,
-    /// `lean4export` 3.2.0 (Lean 4.38+ — gated on kernel 3.2.0 semantic support).
+    /// `lean4export` 3.2.0 (Lean 4.38+ kernel semantics, explicit inductive flags, `byteArrayVal`).
     V3_2_0,
 }
 
@@ -669,6 +669,7 @@ enum TopPayload {
 pub(super) struct NdjsonParser<S: NdjsonSink> {
     pub(super) sink: S,
     pub(super) prealloc_failed: bool,
+    pub(super) format_version: Option<ExportVersion>,
     pub(super) name_map: IdMap,
     pub(super) level_map: IdMap,
     pub(super) expr_map: ExprIdMap,
@@ -746,6 +747,7 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         Self {
             sink,
             prealloc_failed,
+            format_version: None,
             name_map: IdMap::new("name", est_names, Some(NameId::ANONYMOUS.0)),
             level_map: IdMap::new("level", est_levels, Some(LevelId::ZERO.0)),
             expr_map: ExprIdMap::new(),
@@ -812,6 +814,7 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                 ExprProj,
                 ExprNatVal,
                 ExprStrVal,
+                ExprByteArrayVal,
                 ExprMData,
                 Meta,
                 Axiom,
@@ -842,6 +845,7 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                 "proj" => TopKey::ExprProj,
                 "natVal" => TopKey::ExprNatVal,
                 "strVal" => TopKey::ExprStrVal,
+                "byteArrayVal" => TopKey::ExprByteArrayVal,
                 "mdata" => TopKey::ExprMData,
                 "meta" => TopKey::Meta,
                 "axiom" => TopKey::Axiom,
@@ -930,6 +934,10 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                     let s_ref = cursor.parse_str_into(&mut self.val_scratch)?;
                     let s = s_ref.as_str(&self.val_scratch);
                     payload = TopPayload::Expr(self.sink.push_str(s)?);
+                }
+                TopKey::ExprByteArrayVal => {
+                    Self::ensure_no_payload(&payload, &cursor)?;
+                    payload = TopPayload::Expr(self.parse_expr_byte_array_val(&mut cursor)?);
                 }
                 TopKey::ExprMData => {
                     Self::ensure_no_payload(&payload, &cursor)?;
@@ -1250,6 +1258,54 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         self.sink.push_nat_big(&big)
     }
 
+    fn parse_expr_byte_array_val(
+        &mut self,
+        cursor: &mut JsonCursor<'_>,
+    ) -> Result<ExprId, KernelError> {
+        /// Maximum allowed hex character length for a `byteArrayVal` literal (32 MiB decoded).
+        const MAX_BYTE_ARRAY_HEX_LEN: usize = 64 * 1024 * 1024;
+
+        if self.format_version != Some(ExportVersion::V3_2_0) {
+            return Err(cursor.err("byteArrayVal requires format version 3.2.0"));
+        }
+        let s_ref = cursor.parse_str_into(&mut self.val_scratch)?;
+        let s = s_ref.as_str(&self.val_scratch);
+        let raw = s.as_bytes();
+        if (raw.len() & 1) != 0 {
+            return Err(cursor.err("byteArrayVal hex string must have even length"));
+        }
+        if raw.len() > MAX_BYTE_ARRAY_HEX_LEN {
+            return Err(KernelError::new(
+                "DECLINED_LIMIT",
+                format!(
+                    "byteArrayVal hex length {} exceeds {MAX_BYTE_ARRAY_HEX_LEN}-char limit",
+                    raw.len()
+                ),
+            ));
+        }
+        #[inline]
+        fn lower_hex_nibble(b: u8) -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                _ => None,
+            }
+        }
+        let mut out = Vec::with_capacity(raw.len() / 2);
+        let mut i = 0usize;
+        while i < raw.len() {
+            let Some(hi) = lower_hex_nibble(raw[i]) else {
+                return Err(cursor.err("byteArrayVal must be lowercase hex (0-9, a-f)"));
+            };
+            let Some(lo) = lower_hex_nibble(raw[i + 1]) else {
+                return Err(cursor.err("byteArrayVal must be lowercase hex (0-9, a-f)"));
+            };
+            out.push((hi << 4) | lo);
+            i += 2;
+        }
+        self.sink.push_bytes(&out)
+    }
+
     fn parse_expr_mdata(&mut self, cursor: &mut JsonCursor<'_>) -> Result<ExprId, KernelError> {
         let mut expr_ext: Option<u64> = None;
         let mut has_data = false;
@@ -1311,13 +1367,24 @@ impl<S: NdjsonSink> NdjsonParser<S> {
 
         if let Some(ver) = version {
             match ExportVersion::parse(ver.as_ref()) {
-                Some(ExportVersion::V3_1_0) => {
+                Some(parsed @ (ExportVersion::V3_1_0 | ExportVersion::V3_2_0)) => {
+                    if let Some(prev) = self.format_version {
+                        if prev != parsed {
+                            return Err(cursor.err(format!(
+                                "conflicting NDJSON format version '{ver}' (previously '{}')",
+                                prev.as_str()
+                            )));
+                        }
+                    }
+                    self.format_version = Some(parsed);
                     self.sink.set_format_version(ver);
                 }
-                Some(ExportVersion::V3_2_0) | None => {
+                None => {
                     return Err(KernelError::new(
                         "UNSUPPORTED_FORMAT",
-                        format!("unsupported NDJSON format version '{ver}', expected '3.1.0'"),
+                        format!(
+                            "unsupported NDJSON format version '{ver}', expected '3.1.0' or '3.2.0'"
+                        ),
                     ));
                 }
             }
@@ -1568,10 +1635,11 @@ impl<S: NdjsonSink> NdjsonParser<S> {
     }
 
     fn parse_inductive(&mut self, cursor: &mut JsonCursor<'_>) -> Result<(), KernelError> {
-        let mut types: Option<Vec<InductiveInfo>> = None;
+        let mut types: Option<(Vec<InductiveInfo>, Vec<u8>)> = None;
         let mut ctors: Option<Vec<ConstructorInfo>> = None;
         let mut recs: Option<Vec<RecursorInfo>> = None;
 
+        let version = self.format_version.unwrap_or(ExportVersion::V3_1_0);
         let name_map = &self.name_map;
         let expr_map = &self.expr_map;
         let names_scratch = &mut self.names_scratch;
@@ -1581,8 +1649,10 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         cursor.for_each_object_field(&mut self.key_scratch, |c, k| match k {
             "types" => {
                 let mut list = Vec::new();
+                let mut flags_list = Vec::new();
                 c.for_each_array_elem(|c2| {
-                    let info = Self::parse_induct_info(
+                    let (info, v320_flags) = Self::parse_induct_info(
+                        version,
                         name_map,
                         expr_map,
                         names_scratch,
@@ -1590,9 +1660,10 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                         c2,
                     )?;
                     list.push(info);
+                    flags_list.push(v320_flags);
                     Ok(())
                 })?;
-                set_once(&mut types, list, "types", c)
+                set_once(&mut types, (list, flags_list), "types", c)
             }
             "ctors" => {
                 let mut list = Vec::new();
@@ -1628,20 +1699,22 @@ impl<S: NdjsonSink> NdjsonParser<S> {
             other => Err(c.err(format!("unknown field '{other}' in inductive"))),
         })?;
 
-        let types = require(types, "types", cursor)?;
+        let (types, type_flags) = require(types, "types", cursor)?;
         let ctors = require(ctors, "ctors", cursor)?;
         let recs = require(recs, "recs", cursor)?;
-        self.sink.push_inductive_block(types, ctors, recs);
+        self.sink
+            .push_inductive_block(types, &type_flags, ctors, recs);
         Ok(())
     }
 
     fn parse_induct_info(
+        version: ExportVersion,
         name_map: &IdMap,
         expr_map: &ExprIdMap,
         names_scratch: &mut Vec<NameId>,
         key_scratch: &mut String,
         cursor: &mut JsonCursor<'_>,
-    ) -> Result<InductiveInfo, KernelError> {
+    ) -> Result<(InductiveInfo, u8), KernelError> {
         let mut name_ext: Option<u64> = None;
         let mut level_params: Option<Box<[NameId]>> = None;
         let mut type_ext: Option<u64> = None;
@@ -1653,6 +1726,11 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         let mut is_rec: Option<bool> = None;
         let mut is_unsafe: Option<bool> = None;
         let mut is_reflexive: Option<bool> = None;
+        let mut is_impredicative: Option<bool> = None;
+        let mut is_k: Option<bool> = None;
+        let mut has_projections: Option<bool> = None;
+        let mut has_eta: Option<bool> = None;
+        let mut has_large_elim: Option<bool> = None;
 
         cursor.for_each_object_field(key_scratch, |c, k| match k {
             "name" => set_once(&mut name_ext, c.parse_u64()?, "name", c),
@@ -1674,34 +1752,118 @@ impl<S: NdjsonSink> NdjsonParser<S> {
             "numNested" => set_once(&mut num_nested, c.parse_u32()?, "numNested", c),
             "isRec" => set_once(&mut is_rec, c.parse_bool()?, "isRec", c),
             "isUnsafe" => set_once(&mut is_unsafe, c.parse_bool()?, "isUnsafe", c),
-            "isReflexive" => set_once(&mut is_reflexive, c.parse_bool()?, "isReflexive", c),
+            "isReflexive" => {
+                if version == ExportVersion::V3_2_0 {
+                    return Err(c.err("unexpected field 'isReflexive' in format 3.2.0 inductive"));
+                }
+                set_once(&mut is_reflexive, c.parse_bool()?, "isReflexive", c)
+            }
+            "isImpredicative" => {
+                let b = c.parse_bool()?;
+                if version != ExportVersion::V3_2_0 {
+                    return Err(KernelError::new(
+                        "UNSUPPORTED_FORMAT",
+                        format!(
+                            "line {}: inductive flag 'isImpredicative' requires format 3.2.0",
+                            c.line_no
+                        ),
+                    ));
+                }
+                set_once(&mut is_impredicative, b, "isImpredicative", c)
+            }
             "isK" => {
-                let _ = c.parse_bool()?;
-                Err(KernelError::new(
-                    "UNSUPPORTED_FORMAT",
-                    format!(
-                        "line {}: unsupported future inductive flag 'isK'",
-                        c.line_no
-                    ),
-                ))
+                let b = c.parse_bool()?;
+                if version != ExportVersion::V3_2_0 {
+                    return Err(KernelError::new(
+                        "UNSUPPORTED_FORMAT",
+                        format!(
+                            "line {}: unsupported future inductive flag 'isK'",
+                            c.line_no
+                        ),
+                    ));
+                }
+                set_once(&mut is_k, b, "isK", c)
+            }
+            "hasProjections" => {
+                let b = c.parse_bool()?;
+                if version != ExportVersion::V3_2_0 {
+                    return Err(KernelError::new(
+                        "UNSUPPORTED_FORMAT",
+                        format!(
+                            "line {}: inductive flag 'hasProjections' requires format 3.2.0",
+                            c.line_no
+                        ),
+                    ));
+                }
+                set_once(&mut has_projections, b, "hasProjections", c)
+            }
+            "hasEta" => {
+                let b = c.parse_bool()?;
+                if version != ExportVersion::V3_2_0 {
+                    return Err(KernelError::new(
+                        "UNSUPPORTED_FORMAT",
+                        format!(
+                            "line {}: inductive flag 'hasEta' requires format 3.2.0",
+                            c.line_no
+                        ),
+                    ));
+                }
+                set_once(&mut has_eta, b, "hasEta", c)
+            }
+            "hasLargeElim" => {
+                let b = c.parse_bool()?;
+                if version != ExportVersion::V3_2_0 {
+                    return Err(KernelError::new(
+                        "UNSUPPORTED_FORMAT",
+                        format!(
+                            "line {}: inductive flag 'hasLargeElim' requires format 3.2.0",
+                            c.line_no
+                        ),
+                    ));
+                }
+                set_once(&mut has_large_elim, b, "hasLargeElim", c)
             }
             other => Err(c.err(format!("unknown field '{other}' in inductive.types[]"))),
         })?;
 
         let line_no = cursor.line_no;
-        Ok(InductiveInfo {
-            name: NameId(name_map.get(require(name_ext, "name", cursor)?, line_no)?),
-            level_params: require(level_params, "levelParams", cursor)?,
-            ty: ExprId(expr_map.get(require(type_ext, "type", cursor)?, line_no)?),
-            num_params: require(num_params, "numParams", cursor)?,
-            num_indices: require(num_indices, "numIndices", cursor)?,
-            all: require(all, "all", cursor)?,
-            ctors: require(ctors, "ctors", cursor)?,
-            num_nested: require(num_nested, "numNested", cursor)?,
-            is_rec: require(is_rec, "isRec", cursor)?,
-            is_unsafe: require(is_unsafe, "isUnsafe", cursor)?,
-            is_reflexive: require(is_reflexive, "isReflexive", cursor)?,
-        })
+        let (is_reflexive_val, v320_flags) = if version == ExportVersion::V3_2_0 {
+            let mut flags = ind_flags::HAS_EXPLICIT_V320;
+            if require(is_impredicative, "isImpredicative", cursor)? {
+                flags |= ind_flags::IS_IMPREDICATIVE;
+            }
+            if require(is_k, "isK", cursor)? {
+                flags |= ind_flags::IS_K;
+            }
+            if require(has_projections, "hasProjections", cursor)? {
+                flags |= ind_flags::HAS_PROJECTIONS;
+            }
+            if require(has_eta, "hasEta", cursor)? {
+                flags |= ind_flags::HAS_ETA;
+            }
+            if require(has_large_elim, "hasLargeElim", cursor)? {
+                flags |= ind_flags::HAS_LARGE_ELIM;
+            }
+            (false, flags)
+        } else {
+            (require(is_reflexive, "isReflexive", cursor)?, 0u8)
+        };
+        Ok((
+            InductiveInfo {
+                name: NameId(name_map.get(require(name_ext, "name", cursor)?, line_no)?),
+                level_params: require(level_params, "levelParams", cursor)?,
+                ty: ExprId(expr_map.get(require(type_ext, "type", cursor)?, line_no)?),
+                num_params: require(num_params, "numParams", cursor)?,
+                num_indices: require(num_indices, "numIndices", cursor)?,
+                all: require(all, "all", cursor)?,
+                ctors: require(ctors, "ctors", cursor)?,
+                num_nested: require(num_nested, "numNested", cursor)?,
+                is_rec: require(is_rec, "isRec", cursor)?,
+                is_unsafe: require(is_unsafe, "isUnsafe", cursor)?,
+                is_reflexive: is_reflexive_val,
+            },
+            v320_flags,
+        ))
     }
 
     fn parse_ctor_info(

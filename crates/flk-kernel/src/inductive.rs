@@ -54,6 +54,9 @@ struct Block {
     families: Vec<Family>,
     rec: bool,
     reflexive: bool,
+    is_impredicative: bool,
+    is_k: bool,
+    has_large_elim: bool,
 }
 
 impl Check<'_> {
@@ -195,7 +198,9 @@ impl Check<'_> {
 
     fn occurs(&mut self, b: &Block, root: V, restrict_locals: bool) -> R<bool> {
         match self.node(root) {
-            Val::Sort(_) | Val::Small(_) | Val::Big(_) | Val::Str(_) => return Ok(false),
+            Val::Sort(_) | Val::Small(_) | Val::Big(_) | Val::Str(_) | Val::Bytes(_) => {
+                return Ok(false)
+            }
             Val::Local(_, _) => {
                 if !restrict_locals || b.params.contains(&root) {
                     return Ok(false);
@@ -282,7 +287,8 @@ impl Check<'_> {
                 | Val::App(..)
                 | Val::Small(_)
                 | Val::Big(_)
-                | Val::Str(_) => {}
+                | Val::Str(_)
+                | Val::Bytes(_) => {}
             }
         }
         Ok(any)
@@ -314,6 +320,19 @@ impl Check<'_> {
                     "MISSING_RECURSOR",
                     "missing or extra recursor",
                 ));
+            }
+            if self.p.v320 {
+                if let Some(j_info) = self.p.ind(d.name) {
+                    if j_info.is_k() || (b.is_impredicative && j_info.has_projections()) {
+                        return Err(V2Error::invalid(
+                            "BAD_IND_FLAGS",
+                            format!(
+                                "nested inductive {} incompatible with outer impredicative/K flags",
+                                self.p.display_name(d.name)
+                            ),
+                        ));
+                    }
+                }
             }
             let (f, l) = self.family(d, us, SmallArgs::from_slice(params), false, false)?;
             if !self.h.levels.eq(l, b.level)? {
@@ -546,7 +565,12 @@ impl Check<'_> {
             let mut children = Vec::new();
             while let Val::Pi(domain, s) = self.node(ty) {
                 let l = self.sort(domain)?;
-                if b.level != 0 && !self.h.levels.leq(l, b.level)? {
+                let universe_ok = if self.p.v320 {
+                    b.is_impredicative || self.h.levels.leq(l, b.level)?
+                } else {
+                    b.level == 0 || self.h.levels.leq(l, b.level)?
+                };
+                if !universe_ok {
                     return Err(V2Error::invalid(
                         "CTOR_UNIVERSE_TOO_HIGH",
                         "constructor field in too high a universe",
@@ -675,11 +699,19 @@ impl Check<'_> {
             return Err(V2Error::invalid("REC_COUNT", "missing or extra recursor"));
         }
         let params = self.p.lists.get(self.p.decls[b.first as usize].params);
-        let large = self.eliminates_into_type(&b)?;
-        let k = b.level == 0
-            && b.families.len() == 1
-            && b.families[0].constructors.len() == 1
-            && b.families[0].constructors[0].fields.is_empty();
+        let large = if self.p.v320 {
+            b.has_large_elim
+        } else {
+            self.eliminates_into_type(&b)?
+        };
+        let k = if self.p.v320 {
+            b.is_k
+        } else {
+            b.level == 0
+                && b.families.len() == 1
+                && b.families[0].constructors.len() == 1
+                && b.families[0].constructors[0].fields.is_empty()
+        };
         let rec_params = self.p.lists.get(ds[0].params);
         if rec_params.get(usize::from(large)..) != Some(params) {
             return Err(V2Error::invalid(
@@ -745,13 +777,18 @@ impl Check<'_> {
                     ),
                 ));
             }
+            let expected_rules_len = if self.p.v320 && !large {
+                0
+            } else {
+                f.constructors.len()
+            };
             if d.params != ds[0].params
                 || r.k != k
                 || r.params as usize != b.params.len()
                 || r.indices as usize != f.indices.len()
                 || r.motives as usize != motives.len()
                 || r.minors as usize != minors.len()
-                || r.rules.len() != f.constructors.len()
+                || r.rules.len() != expected_rules_len
             {
                 return Err(V2Error::invalid(
                     "BAD_REC_META",
@@ -780,24 +817,26 @@ impl Check<'_> {
             entries.push(r);
         }
 
-        let mut next = 0usize;
-        for (r, f) in entries.iter().zip(&b.families) {
-            for (rule, c) in r.rules.iter().zip(&f.constructors) {
-                if rule.ctor != c.name || rule.fields as usize != c.fields.len() {
-                    return Err(V2Error::invalid(
-                        "INVALID_REC_RULE_META",
-                        "invalid rule metadata",
-                    ));
+        if !(self.p.v320 && !large) {
+            let mut next = 0usize;
+            for (r, f) in entries.iter().zip(&b.families) {
+                for (rule, c) in r.rules.iter().zip(&f.constructors) {
+                    if rule.ctor != c.name || rule.fields as usize != c.fields.len() {
+                        return Err(V2Error::invalid(
+                            "INVALID_REC_RULE_META",
+                            "invalid rule metadata",
+                        ));
+                    }
+                    let expected = self.rule_rhs(c, minors[next], &binders, &recursors);
+                    let rhs = self.eval(rule.rhs, env)?;
+                    if !self.same_syntax(expected, rhs)? {
+                        return Err(V2Error::invalid(
+                            "INVALID_IOTA_RULE",
+                            format!("invalid iota rule for {}", self.p.display_name(c.name)),
+                        ));
+                    }
+                    next += 1;
                 }
-                let expected = self.rule_rhs(c, minors[next], &binders, &recursors);
-                let rhs = self.eval(rule.rhs, env)?;
-                if !self.same_syntax(expected, rhs)? {
-                    return Err(V2Error::invalid(
-                        "INVALID_IOTA_RULE",
-                        format!("invalid iota rule for {}", self.p.display_name(c.name)),
-                    ));
-                }
-                next += 1;
             }
         }
         Ok(())
@@ -813,7 +852,10 @@ impl Check<'_> {
             return Err(V2Error::invalid("EMPTY_IND_BLOCK", "empty inductive block"));
         }
         let block_names: Vec<Name> = ds[..count].iter().map(|d| d.name).collect();
-        for &d in &ds[..count] {
+        let mut block_impredicative = false;
+        let mut block_is_k = false;
+        let mut block_large_elim = false;
+        for (i, &d) in ds[..count].iter().enumerate() {
             let ind = self
                 .p
                 .ind(d.name)
@@ -826,6 +868,33 @@ impl Check<'_> {
                         self.p.display_name(d.name)
                     ),
                 ));
+            }
+            if self.p.v320 {
+                if !ind.has_explicit_v320() {
+                    return Err(V2Error::invalid(
+                        "BAD_IND_FLAGS",
+                        format!(
+                            "missing format 3.2.0 inductive flags for {}",
+                            self.p.display_name(d.name)
+                        ),
+                    ));
+                }
+                if i == 0 {
+                    block_impredicative = ind.is_impredicative();
+                    block_is_k = ind.is_k();
+                    block_large_elim = ind.has_large_elim();
+                } else if ind.is_impredicative() != block_impredicative
+                    || ind.is_k() != block_is_k
+                    || ind.has_large_elim() != block_large_elim
+                {
+                    return Err(V2Error::invalid(
+                        "BAD_IND_FLAGS",
+                        format!(
+                            "mutually defined inductive {} disagrees on isImpredicative/isK/hasLargeElim",
+                            self.p.display_name(d.name)
+                        ),
+                    ));
+                }
             }
         }
 
@@ -844,6 +913,9 @@ impl Check<'_> {
             families: Vec::with_capacity(count),
             rec: false,
             reflexive: false,
+            is_impredicative: block_impredicative,
+            is_k: block_is_k,
+            has_large_elim: block_large_elim,
         };
 
         for (i, &d) in ds[..count].iter().enumerate() {
@@ -857,6 +929,15 @@ impl Check<'_> {
             if i == 0 {
                 b.params = f.params.clone();
                 b.level = l;
+                if self.p.v320 && b.is_impredicative && !self.h.levels.leq(b.level, 0)? {
+                    return Err(V2Error::invalid(
+                        "BAD_IND_FLAGS",
+                        format!(
+                            "impredicative inductive {} must live in Prop",
+                            self.p.display_name(d.name)
+                        ),
+                    ));
+                }
             } else if !self.h.levels.eq(b.level, l)? {
                 return Err(V2Error::invalid(
                     "MUTUAL_UNIVERSE_MISMATCH",
@@ -881,9 +962,8 @@ impl Check<'_> {
             let ind = self.p.ind(d.name).ok_or_else(|| {
                 V2Error::invalid("MISSING_IND_META", "inductive metadata missing")
             })?;
-            if ind.nested as usize != b.families.len() - count
-                || b.rec != ind.rec
-                || b.reflexive != ind.reflexive
+            let reflexive_bad = !self.p.v320 && b.reflexive != ind.reflexive;
+            if ind.nested as usize != b.families.len() - count || b.rec != ind.rec || reflexive_bad
             {
                 return Err(V2Error::invalid(
                     "BAD_IND_FLAGS",
@@ -895,6 +975,84 @@ impl Check<'_> {
                         b.reflexive
                     ),
                 ));
+            }
+            if self.p.v320 {
+                if !ind.has_projections() {
+                    if ind.has_eta() {
+                        return Err(V2Error::invalid(
+                            "BAD_IND_FLAGS",
+                            format!(
+                                "inductive {} cannot have eta without projections",
+                                self.p.display_name(d.name)
+                            ),
+                        ));
+                    }
+                } else {
+                    if ind.ctors.len() != 1 || ind.indices != 0 || b.is_impredicative {
+                        return Err(V2Error::invalid(
+                            "BAD_IND_FLAGS",
+                            format!(
+                                "inductive {} is ineligible for hasProjections",
+                                self.p.display_name(d.name)
+                            ),
+                        ));
+                    }
+                    if ind.has_eta() && b.rec {
+                        return Err(V2Error::invalid(
+                            "BAD_IND_FLAGS",
+                            format!(
+                                "recursive inductive {} cannot have hasEta",
+                                self.p.display_name(d.name)
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
+        if self.p.v320 {
+            if b.is_k {
+                let k_valid = b.families.len() == 1
+                    && self.h.levels.leq(b.level, 0)?
+                    && b.families[0].constructors.len() == 1
+                    && b.families[0].constructors[0].fields.is_empty();
+                if !k_valid {
+                    return Err(V2Error::invalid(
+                        "BAD_IND_FLAGS",
+                        format!(
+                            "inductive {} is ineligible for isK",
+                            self.p.display_name(ds[0].name)
+                        ),
+                    ));
+                }
+            }
+            if b.has_large_elim {
+                if b.is_impredicative {
+                    return Err(V2Error::invalid(
+                        "BAD_IND_FLAGS",
+                        format!(
+                            "impredicative inductive {} cannot have large elimination",
+                            self.p.display_name(ds[0].name)
+                        ),
+                    ));
+                }
+                if !self.h.levels.nonzero(b.level) {
+                    let first_ind = self.p.ind(ds[0].name).ok_or_else(|| {
+                        V2Error::invalid("MISSING_IND_META", "inductive metadata missing")
+                    })?;
+                    let nctors = b.families[0].constructors.len();
+                    let ok = b.families.len() == 1
+                        && (nctors == 0 || (nctors == 1 && (first_ind.has_eta() || b.is_k)));
+                    if !ok {
+                        return Err(V2Error::invalid(
+                            "BAD_IND_FLAGS",
+                            format!(
+                                "inductive {} is ineligible for hasLargeElim",
+                                self.p.display_name(ds[0].name)
+                            ),
+                        ));
+                    }
+                }
             }
         }
 

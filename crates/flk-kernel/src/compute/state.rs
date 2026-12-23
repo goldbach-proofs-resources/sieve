@@ -1086,7 +1086,8 @@ impl Check<'_> {
                         | Val::Proj(..)
                         | Val::Small(_)
                         | Val::Big(_)
-                        | Val::Str(_) => return None,
+                        | Val::Str(_)
+                        | Val::Bytes(_) => return None,
                     };
                     if !locals.iter().any(|&(lv, _)| lv == v) {
                         if locals.len() >= 8 {
@@ -1119,7 +1120,12 @@ impl Check<'_> {
                         env = row.parent();
                     }
                 }
-                Val::Str(_) | Val::Sort(_) | Val::Const(..) | Val::Small(_) | Val::Big(_) => {}
+                Val::Str(_)
+                | Val::Bytes(_)
+                | Val::Sort(_)
+                | Val::Const(..)
+                | Val::Small(_)
+                | Val::Big(_) => {}
             }
         }
         Some(locals)

@@ -138,11 +138,16 @@ fn wave0_decl_all_reserved_quot_and_future_format_declined() {
 
     let meta = "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n";
 
-    // 1. Future export version 3.2.0 must Decline (not Reject).
-    let ver_out = check_ndjson_bytes(b"{\"meta\":{\"format\":{\"version\":\"3.2.0\"}}}\n");
+    // 1. Export version 3.2.0 is supported (Lean v4.38+); future version 3.3.0 must Decline.
+    let v320_out = check_ndjson_bytes(b"{\"meta\":{\"format\":{\"version\":\"3.2.0\"}}}\n");
     assert!(
-        matches!(ver_out, KernelOutcome::Declined(ref msg) if msg.contains("3.2.0")),
-        "version 3.2.0 should Decline, got {ver_out:?}"
+        matches!(v320_out, KernelOutcome::Accepted),
+        "version 3.2.0 should be Accepted, got {v320_out:?}"
+    );
+    let ver_out = check_ndjson_bytes(b"{\"meta\":{\"format\":{\"version\":\"3.3.0\"}}}\n");
+    assert!(
+        matches!(ver_out, KernelOutcome::Declined(ref msg) if msg.contains("3.3.0")),
+        "version 3.3.0 should Decline, got {ver_out:?}"
     );
 
     // 2. Future inductive flag `isK` must Decline when bool, Reject when malformed.

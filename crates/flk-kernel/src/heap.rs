@@ -28,7 +28,12 @@ pub(crate) enum Val {
     Small(u64),
     Big(u32),
     Str(u32),
+    /// ByteArray literal value: `(i & ABS) == 0` indexes `ProgramView::byte_arrays[i]`,
+    /// `(i & ABS) != 0` aliases `ProgramView::strings[i & !ABS].as_bytes()` (from `String.toByteArray` / `proj% String 0`).
+    Bytes(u32),
 }
+
+const _: () = assert!(std::mem::size_of::<Val>() == 16);
 
 /// Lexical environment binding with 8-step ancestor skip pointers (`jump[0] = self`,
 /// `jump[1] = parent`, ..., `jump[8] = 8th ancestor`) for branchless O(1) near `BVar` lookup.
@@ -253,6 +258,9 @@ pub(crate) struct Heap {
     pub(crate) big_bytes: usize,
     pub(crate) equal: EqCache,
     pub(crate) checked_binders: Map<V, V>,
+    /// Memoized Lean `v4.38` (`#16896`) `is_unit_like` results (`type_val -> bool`) for
+    /// recursive unit-like eta without exponential blowup on deeply nested structs.
+    pub(crate) unit_like: Map<V, bool>,
     pub(crate) levels: Levels,
     pub(crate) unique: u32,
     /// Cold lazy binder source map (`Val` -> enclosing `Lam`/`Pi` `ExprId`, `u32::MAX` if absent),
@@ -323,6 +331,7 @@ impl Heap {
             big_bytes: 0,
             equal: EqCache::default(),
             checked_binders: Map::default(),
+            unit_like: Map::default(),
             levels: Levels::new(),
             unique: 0,
             memo_src: Vec::new(),
@@ -442,6 +451,11 @@ impl Heap {
             self.checked_binders = Map::default();
         } else {
             self.checked_binders.clear();
+        }
+        if self.unit_like.capacity() > 4_096 {
+            self.unit_like = Map::default();
+        } else {
+            self.unit_like.clear();
         }
         self.levels.clear();
         self.unique = 0;

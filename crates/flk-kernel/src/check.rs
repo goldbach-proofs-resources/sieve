@@ -26,6 +26,7 @@ pub(crate) struct Check<'a> {
     pub(crate) nat_valid_after: u32,
     pub(crate) string_valid_after: u32,
     pub(crate) string_expand_valid_after: u32,
+    pub(crate) byte_array_valid_after: u32,
     pub(crate) naturals: &'a SharedNaturals,
     pub(crate) depth: u32,
     pub(crate) steps: u64,
@@ -74,6 +75,7 @@ impl<'a> Check<'a> {
             nat_valid_after: u32::MAX,
             string_valid_after: u32::MAX,
             string_expand_valid_after: u32::MAX,
+            byte_array_valid_after: u32::MAX,
             naturals,
             depth: 0,
             steps: 0,
@@ -114,6 +116,15 @@ impl<'a> Check<'a> {
             &self.p.big[(i & !ABS) as usize]
         } else {
             &self.h.big[i as usize]
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn p_bytes(&self, i: u32) -> &'a [u8] {
+        if (i & ABS) != 0 {
+            self.p.strings[(i & !ABS) as usize].as_bytes()
+        } else {
+            &self.p.byte_arrays[i as usize]
         }
     }
 
@@ -168,7 +179,12 @@ impl<'a> Check<'a> {
             Val::Proj(_, _, x) => (0, self.top(x)),
             Val::Pi(d, s) | Val::Lam(d, s) => (0, merge(self.top(d), self.scope_top(s))),
             Val::Let(d, x, b) => (0, merge(merge(self.top(d), self.top(x)), self.top(b))),
-            Val::Sort(_) | Val::Const(..) | Val::Small(_) | Val::Big(_) | Val::Str(_) => (0, 0),
+            Val::Sort(_)
+            | Val::Const(..)
+            | Val::Small(_)
+            | Val::Big(_)
+            | Val::Str(_)
+            | Val::Bytes(_) => (0, 0),
         };
         self.h.memo.push(Memo {
             ty,

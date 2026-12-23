@@ -227,6 +227,7 @@ pub(crate) fn compute_durable_expr_hi(
             | ExprTag::Const
             | ExprTag::LitNat
             | ExprTag::LitStr
+            | ExprTag::LitBytes
             | ExprTag::FVar => {}
         }
     }

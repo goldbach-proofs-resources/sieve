@@ -481,7 +481,11 @@ fn split_lazy_module(mut raw: GlobalArena) -> (PersistShard, Option<ProofTailSha
             expr_state[idx] = state;
             let e = raw.expr_hot[idx];
             match e.tag {
-                ExprTag::BVar | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {}
+                ExprTag::BVar
+                | ExprTag::LitNat
+                | ExprTag::LitStr
+                | ExprTag::LitBytes
+                | ExprTag::FVar => {}
                 ExprTag::Sort => {
                     mark_level(
                         &raw.names,
@@ -782,6 +786,7 @@ fn split_lazy_module(mut raw: GlobalArena) -> (PersistShard, Option<ProofTailSha
                 | ExprTag::ForallE
                 | ExprTag::LetE
                 | ExprTag::LitNat
+                | ExprTag::LitBytes
                 | ExprTag::Proj
                 | ExprTag::MData
                 | ExprTag::FVar => {}
@@ -890,7 +895,7 @@ fn split_lazy_module(mut raw: GlobalArena) -> (PersistShard, Option<ProofTailSha
             )
         };
         match e.tag {
-            ExprTag::BVar | ExprTag::FVar => {}
+            ExprTag::BVar | ExprTag::FVar | ExprTag::LitBytes => {}
             ExprTag::Sort => {
                 e.a = level_remap[e.a as usize];
             }

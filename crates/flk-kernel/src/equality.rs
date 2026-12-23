@@ -107,6 +107,12 @@ impl Check<'_> {
                                 }
                                 break;
                             }
+                            (Val::Bytes(m), Val::Bytes(n)) => {
+                                if self.p_bytes(m) != self.p_bytes(n) {
+                                    return Ok(false);
+                                }
+                                break;
+                            }
                             (Val::Big(m), Val::Big(n)) => {
                                 if self.big(m) != self.big(n) {
                                     return Ok(false);
@@ -130,7 +136,8 @@ impl Check<'_> {
                             | (Val::Proj(..), _)
                             | (Val::Small(_), _)
                             | (Val::Big(_), _)
-                            | (Val::Str(_), _) => return Ok(false),
+                            | (Val::Str(_), _)
+                            | (Val::Bytes(_), _) => return Ok(false),
                         }
                     }
                 }
@@ -307,7 +314,8 @@ impl Check<'_> {
             | Val::Proj(..)
             | Val::Small(_)
             | Val::Big(_)
-            | Val::Str(_) => false,
+            | Val::Str(_)
+            | Val::Bytes(_) => false,
         }
     }
 
@@ -482,7 +490,12 @@ impl Check<'_> {
                     return Ok(false);
                 }
             }
-            Val::Sort(_) | Val::Small(_) | Val::Big(_) | Val::Str(_) | Val::Pi(..) => {
+            Val::Sort(_)
+            | Val::Small(_)
+            | Val::Big(_)
+            | Val::Str(_)
+            | Val::Bytes(_)
+            | Val::Pi(..) => {
                 return Ok(false);
             }
             Val::Local(..) | Val::App(..) | Val::Lam(..) | Val::Let(..) | Val::Proj(..) => {}
@@ -632,6 +645,9 @@ impl Check<'_> {
                 (Val::Str(i), Val::Str(j)) => {
                     return Ok(self.p.strings[i as usize] == self.p.strings[j as usize]);
                 }
+                (Val::Bytes(i), Val::Bytes(j)) => {
+                    return Ok(self.p_bytes(i) == self.p_bytes(j));
+                }
                 (Val::App(f, ..), Val::App(g, ..))
                     if use_uf
                         && (f == g || self.h.uf_find(f) == self.h.uf_find(g))
@@ -740,7 +756,8 @@ impl Check<'_> {
                     | Val::Lam(..)
                     | Val::Small(_)
                     | Val::Big(_)
-                    | Val::Str(_) => false,
+                    | Val::Str(_)
+                    | Val::Bytes(_) => false,
                 };
                 if self.is_scalar(a) && candidate(self, b, a) {
                     observed = true;
@@ -766,11 +783,21 @@ impl Check<'_> {
             if !proof_tested
                 && !matches!(
                     self.node(a),
-                    Val::Sort(_) | Val::Pi(..) | Val::Small(_) | Val::Big(_) | Val::Str(_)
+                    Val::Sort(_)
+                        | Val::Pi(..)
+                        | Val::Small(_)
+                        | Val::Big(_)
+                        | Val::Str(_)
+                        | Val::Bytes(_)
                 )
                 && !matches!(
                     self.node(b),
-                    Val::Sort(_) | Val::Pi(..) | Val::Small(_) | Val::Big(_) | Val::Str(_)
+                    Val::Sort(_)
+                        | Val::Pi(..)
+                        | Val::Small(_)
+                        | Val::Big(_)
+                        | Val::Str(_)
+                        | Val::Bytes(_)
                 )
             {
                 proof_tested = true;
@@ -901,7 +928,7 @@ impl Check<'_> {
             let closed = (na || nb) && self.top(a) == 0 && self.top(b) == 0;
             let try_nat_a = na
                 && ((closed && self.allow_reduce_nat(a, b))
-                    || matches!(self.node(self.head(a)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub)));
+                    || matches!(self.node(self.head(a)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub) || (self.p.v320 && k != 0 && (k == self.prim.byte_array_size || k == self.prim.byte_array_get_as_nat))));
             if try_nat_a {
                 match self.reduce_nat(a)? {
                     NatStep::Reduced(v) if v != a => {
@@ -916,7 +943,7 @@ impl Check<'_> {
             }
             let try_nat_b = nb
                 && ((closed && self.allow_reduce_nat(b, a))
-                    || matches!(self.node(self.head(b)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub)));
+                    || matches!(self.node(self.head(b)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub) || (self.p.v320 && k != 0 && (k == self.prim.byte_array_size || k == self.prim.byte_array_get_as_nat))));
             if try_nat_b {
                 match self.reduce_nat(b)? {
                     NatStep::Reduced(v) if v != b => {
@@ -945,7 +972,7 @@ impl Check<'_> {
             }
 
             match (self.node(a), self.node(b)) {
-                (Val::Small(_) | Val::Big(_) | Val::Str(_), _) => {
+                (Val::Small(_) | Val::Big(_), _) => {
                     let x = self.expand_literal(a)?;
                     return if x == a {
                         Ok(false)
@@ -953,7 +980,23 @@ impl Check<'_> {
                         self.eq_args(x, b)
                     };
                 }
-                (_, Val::Small(_) | Val::Big(_) | Val::Str(_)) => {
+                (Val::Str(_), _) if !self.p.v320 => {
+                    let x = self.expand_literal(a)?;
+                    return if x == a {
+                        Ok(false)
+                    } else {
+                        self.eq_args(x, b)
+                    };
+                }
+                (_, Val::Small(_) | Val::Big(_)) => {
+                    let y = self.expand_literal(b)?;
+                    return if y == b {
+                        Ok(false)
+                    } else {
+                        self.eq_args(a, y)
+                    };
+                }
+                (_, Val::Str(_)) if !self.p.v320 => {
                     let y = self.expand_literal(b)?;
                     return if y == b {
                         Ok(false)
@@ -964,6 +1007,21 @@ impl Check<'_> {
                 _ => {}
             }
 
+            if self.p.v320 {
+                if let Some(new_b) = self.eta_expand_iota_reduce_recursor(b)? {
+                    self.eq_impure = true;
+                    if self.eq(a, new_b)? {
+                        return Ok(true);
+                    }
+                }
+                if let Some(new_a) = self.eta_expand_iota_reduce_recursor(a)? {
+                    self.eq_impure = true;
+                    if self.eq(new_a, b)? {
+                        return Ok(true);
+                    }
+                }
+            }
+
             if self.struct_eta(a, b)? || self.struct_eta(b, a)? {
                 self.eq_impure = true;
                 return Ok(true);
@@ -972,17 +1030,22 @@ impl Check<'_> {
             if !matches!(self.node(a), Val::Sort(_) | Val::Pi(..)) {
                 let ty = self.known_type(a)?;
                 let w = self.whnf(ty)?;
-                if let Val::Const(n, _) = self.node(self.head(w)) {
-                    if let Some((_, 0)) = self.structure(n) {
-                        self.eq_impure = true;
-                        let t = self.known_type(b)?;
-                        a = w;
-                        b = t;
-                        proof_tested = false;
-                        observed = false;
-                        path_len = 0;
-                        continue;
-                    }
+                let is_unit = if self.p.v320 {
+                    self.is_unit_like(w)?
+                } else if let Val::Const(n, _) = self.node(self.head(w)) {
+                    matches!(self.structure(n), Some((_, 0)))
+                } else {
+                    false
+                };
+                if is_unit {
+                    self.eq_impure = true;
+                    let t = self.known_type(b)?;
+                    a = w;
+                    b = t;
+                    proof_tested = false;
+                    observed = false;
+                    path_len = 0;
+                    continue;
                 }
             }
 
@@ -1037,7 +1100,200 @@ impl Check<'_> {
         self.same_syntax(t, s)
     }
 
-    fn struct_eta(&mut self, v: V, x: V) -> R<bool> {
+    /// Partial recursor eta-expansion + iota-reduction (`lean4#15374` / `3.2.0`):
+    /// if `s` is a partial application of a K-like or `has_eta` structure recursor that
+    /// can reduce on a neutral major, returns `Some(fun x_0 ... x_{k-1} => red)`.
+    fn eta_expand_iota_reduce_recursor(&mut self, s: V) -> R<Option<V>> {
+        if !self.p.v320 {
+            return Ok(None);
+        }
+        let head = self.head(s);
+        let Val::Const(n, us) = self.node(head) else {
+            return Ok(None);
+        };
+        if (self.p.name_flag(n) & NAME_FLAG_REC) == 0 {
+            return Ok(None);
+        }
+        let d = self.decl(n)?;
+        let DeclKind::Rec(ri) = d.kind else {
+            return Ok(None);
+        };
+        let r = &self.p.recs[ri as usize];
+        if r.rules.is_empty() {
+            return Ok(None);
+        }
+        let s_args_len = self.slice(s).len();
+        if s_args_len > r.major() {
+            return Ok(None);
+        }
+        let major_ind = self.p.ctor(r.rules[0].ctor).map(|c| c.induct).unwrap_or(0);
+        if !r.k && self.structure(major_ind).is_none() {
+            return Ok(None);
+        }
+        let n_exps = r.major() + 1 - s_args_len;
+        let s_ty_raw = self.known_type(s)?;
+        let mut s_type = self.whnf(s_ty_raw)?;
+        let mut fvars = crate::SmallArgs::new();
+        for _ in 0..n_exps {
+            let Val::Pi(dom, body) = self.node(s_type) else {
+                return Ok(None);
+            };
+            let x = self.local(dom);
+            fvars.push(x);
+            let next_ty = self.inst(body, x)?;
+            s_type = self.whnf(next_ty)?;
+        }
+        let full = self.apps(s, &fvars);
+        match self.iota(full, d, r, us)? {
+            crate::reduce::CoreStep::Continue(red) => Ok(Some(self.lams(&fvars, red))),
+            crate::reduce::CoreStep::Done(_) => Ok(None),
+        }
+    }
+
+    /// Iterative, memoized Lean `v4.38` (`#16896`) unit-like type recognizer:
+    /// returns `true` iff `root` reduces (after peeling `Pi` arrows) to a `has_eta`
+    /// structure whose every instantiated field type is either a `Prop` or itself unit-like.
+    fn is_unit_like(&mut self, root: V) -> R<bool> {
+        const MAX_UNIT_LIKE_CACHE: usize = 65_536;
+        let cache_ok = self.transparency == crate::TransparencyMode::All;
+        if cache_ok {
+            if let Some(&res) = self.h.unit_like.get(&root) {
+                return Ok(res);
+            }
+        }
+        struct Frame {
+            orig: V,
+            wh: V,
+            ctor_ty: V,
+        }
+        let mut stack: Vec<Frame> = Vec::new();
+        let mut visiting: rustc_hash::FxHashSet<V> = rustc_hash::FxHashSet::default();
+        let mut cur_query = root;
+
+        'dispatch: loop {
+            if stack.len() as u32 + self.depth >= MAX_SEMANTIC_DEPTH {
+                return Err(self.semantic_depth_exceeded());
+            }
+            self.tick_step()?;
+            let orig = cur_query;
+            let resolved: Option<bool> = if let Some(&res) =
+                cache_ok.then(|| self.h.unit_like.get(&orig)).flatten()
+            {
+                Some(res)
+            } else {
+                let mut wh = self.whnf(orig)?;
+                while let Val::Pi(dom, body) = self.node(wh) {
+                    self.tick_step()?;
+                    let x = if (body.0 & crate::ABS) == 0 && (self.p.uses[body.0 as usize] & 1) == 0
+                    {
+                        1
+                    } else {
+                        self.eigen(dom, self.top(wh))
+                    };
+                    let next = self.inst(body, x)?;
+                    wh = self.whnf(next)?;
+                }
+                if let Some(&res) = cache_ok.then(|| self.h.unit_like.get(&wh)).flatten() {
+                    if self.h.unit_like.len() < MAX_UNIT_LIKE_CACHE {
+                        self.h.unit_like.insert(orig, res);
+                    }
+                    Some(res)
+                } else if !visiting.insert(wh) {
+                    Some(false)
+                } else {
+                    let mut immediate: Option<bool> = None;
+                    if let Val::Const(n, us) = self.node(self.head(wh)) {
+                        if let Some((ctor_name, nfields)) = self.structure(n) {
+                            if nfields == 0 {
+                                immediate = Some(true);
+                            } else if let Some(info) = self.p.ind(n) {
+                                let (arg_start, arg_len) = self.arg_span(wh);
+                                if arg_len == info.params as usize {
+                                    let mut ctor_ty = self.const_type(ctor_name, us)?;
+                                    let mut ok_params = true;
+                                    for pi in 0..arg_len {
+                                        let p = self.h.args[arg_start + pi];
+                                        let w_ct = self.whnf(ctor_ty)?;
+                                        if let Val::Pi(_, s) = self.node(w_ct) {
+                                            ctor_ty = self.inst(s, p)?;
+                                        } else {
+                                            ok_params = false;
+                                            break;
+                                        }
+                                    }
+                                    if ok_params {
+                                        ctor_ty = self.whnf(ctor_ty)?;
+                                        stack.push(Frame { orig, wh, ctor_ty });
+                                    } else {
+                                        immediate = Some(false);
+                                    }
+                                } else {
+                                    immediate = Some(false);
+                                }
+                            } else {
+                                immediate = Some(false);
+                            }
+                        } else {
+                            immediate = Some(false);
+                        }
+                    } else {
+                        immediate = Some(false);
+                    }
+                    if let Some(res) = immediate {
+                        visiting.remove(&wh);
+                        if cache_ok && self.h.unit_like.len() < MAX_UNIT_LIKE_CACHE {
+                            self.h.unit_like.insert(orig, res);
+                            self.h.unit_like.insert(wh, res);
+                        }
+                    }
+                    immediate
+                }
+            };
+
+            let mut child_res = resolved.unwrap_or(true);
+            while let Some(mut frame) = stack.pop() {
+                if !child_res {
+                    visiting.remove(&frame.wh);
+                    if cache_ok && self.h.unit_like.len() < MAX_UNIT_LIKE_CACHE {
+                        self.h.unit_like.insert(frame.orig, false);
+                        self.h.unit_like.insert(frame.wh, false);
+                    }
+                    continue;
+                }
+                while let Val::Pi(hd, s) = self.node(frame.ctor_ty) {
+                    self.tick_step()?;
+                    let x = if (s.0 & crate::ABS) == 0 && (self.p.uses[s.0 as usize] & 1) == 0 {
+                        1
+                    } else {
+                        self.eigen(hd, self.top(frame.ctor_ty))
+                    };
+                    let next_ct = self.inst(s, x)?;
+                    frame.ctor_ty = self.whnf(next_ct)?;
+                    if self.prop(hd)? {
+                        continue;
+                    }
+                    if let Some(&cached) = cache_ok.then(|| self.h.unit_like.get(&hd)).flatten() {
+                        if cached {
+                            continue;
+                        }
+                        child_res = false;
+                        break;
+                    }
+                    stack.push(frame);
+                    cur_query = hd;
+                    continue 'dispatch;
+                }
+                visiting.remove(&frame.wh);
+                if cache_ok && self.h.unit_like.len() < MAX_UNIT_LIKE_CACHE {
+                    self.h.unit_like.insert(frame.orig, child_res);
+                    self.h.unit_like.insert(frame.wh, child_res);
+                }
+            }
+            return Ok(child_res);
+        }
+    }
+
+    fn struct_eta(&mut self, mut v: V, mut x: V) -> R<bool> {
         let Val::Const(n, _) = self.node(self.head(v)) else {
             return Ok(false);
         };
@@ -1048,14 +1304,35 @@ impl Check<'_> {
         if self.structure(owner).is_none() {
             return Ok(false);
         }
-        let (arg_start, arg_len) = self.arg_span(v);
-        if arg_len != (c.params + c.fields) as usize {
+        let num_ctor_args = (c.params + c.fields) as usize;
+        let (mut arg_start, arg_len) = self.arg_span(v);
+        if self.p.v320 {
+            if arg_len > num_ctor_args {
+                return Ok(false);
+            }
+        } else if arg_len != num_ctor_args {
             return Ok(false);
         }
-        let t = self.known_type(v)?;
+        let mut t = self.known_type(v)?;
         let s = self.known_type(x)?;
         if !self.eq(t, s)? {
             return Ok(false);
+        }
+        if self.p.v320 && arg_len < num_ctor_args {
+            let mut fvars = crate::SmallArgs::new();
+            t = self.core(t)?;
+            while let Val::Pi(dom, body) = self.node(t) {
+                let fv = self.local(dom);
+                fvars.push(fv);
+                let next = self.inst(body, fv)?;
+                t = self.core(next)?;
+            }
+            if arg_len + fvars.len() != num_ctor_args {
+                return Ok(false);
+            }
+            v = self.apps(v, &fvars);
+            x = self.apps(x, &fvars);
+            arg_start = self.arg_span(v).0;
         }
         for i in 0..c.fields {
             let p = self.v(Val::Proj(owner, i, x));
@@ -1235,6 +1512,9 @@ impl Check<'_> {
                         return Ok(EqDrive::Deliver(
                             self.p.strings[i as usize] == self.p.strings[j as usize],
                         ));
+                    }
+                    (Val::Bytes(i), Val::Bytes(j)) => {
+                        return Ok(EqDrive::Deliver(self.p_bytes(i) == self.p_bytes(j)));
                     }
                     (Val::App(f, ..), Val::App(g, ..))
                         if use_uf
@@ -1466,7 +1746,8 @@ impl Check<'_> {
                     | Val::Lam(..)
                     | Val::Small(_)
                     | Val::Big(_)
-                    | Val::Str(_) => false,
+                    | Val::Str(_)
+                    | Val::Bytes(_) => false,
                 };
                 if self.is_scalar(a) && candidate(self, b, a) {
                     observed = true;
@@ -1491,11 +1772,21 @@ impl Check<'_> {
             if !proof_tested
                 && !matches!(
                     self.node(a),
-                    Val::Sort(_) | Val::Pi(..) | Val::Small(_) | Val::Big(_) | Val::Str(_)
+                    Val::Sort(_)
+                        | Val::Pi(..)
+                        | Val::Small(_)
+                        | Val::Big(_)
+                        | Val::Str(_)
+                        | Val::Bytes(_)
                 )
                 && !matches!(
                     self.node(b),
-                    Val::Sort(_) | Val::Pi(..) | Val::Small(_) | Val::Big(_) | Val::Str(_)
+                    Val::Sort(_)
+                        | Val::Pi(..)
+                        | Val::Small(_)
+                        | Val::Big(_)
+                        | Val::Str(_)
+                        | Val::Bytes(_)
                 )
             {
                 proof_tested = true;
@@ -1597,7 +1888,7 @@ impl Check<'_> {
             let closed = (na || nb) && self.top(a) == 0 && self.top(b) == 0;
             let try_nat_a = na
                 && ((closed && self.allow_reduce_nat(a, b))
-                    || matches!(self.node(self.head(a)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub)));
+                    || matches!(self.node(self.head(a)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub) || (self.p.v320 && k != 0 && (k == self.prim.byte_array_size || k == self.prim.byte_array_get_as_nat))));
             if try_nat_a {
                 match self.reduce_nat(a)? {
                     NatStep::Reduced(v) if v != a => {
@@ -1613,7 +1904,7 @@ impl Check<'_> {
             }
             let try_nat_b = nb
                 && ((closed && self.allow_reduce_nat(b, a))
-                    || matches!(self.node(self.head(b)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub)));
+                    || matches!(self.node(self.head(b)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub) || (self.p.v320 && k != 0 && (k == self.prim.byte_array_size || k == self.prim.byte_array_get_as_nat))));
             if try_nat_b {
                 match self.reduce_nat(b)? {
                     NatStep::Reduced(v) if v != b => {
@@ -1814,6 +2105,28 @@ impl Check<'_> {
                     }
                     result = true;
                 }
+                EqFrame::AfterRecEtaFirst { a, b } => {
+                    if result {
+                        continue;
+                    }
+                    if let Some(new_a) = self.eta_expand_iota_reduce_recursor(a)? {
+                        stack.push(EqFrame::AfterRecEtaSecond { a, b });
+                        return Ok(EqDrive::Pair(new_a, b));
+                    }
+                    if let Some((na, nb)) = self.iter_post_rec_eta_fallback(a, b, stack)? {
+                        return Ok(EqDrive::Pair(na, nb));
+                    }
+                    result = false;
+                }
+                EqFrame::AfterRecEtaSecond { a, b } => {
+                    if result {
+                        continue;
+                    }
+                    if let Some((na, nb)) = self.iter_post_rec_eta_fallback(a, b, stack)? {
+                        return Ok(EqDrive::Pair(na, nb));
+                    }
+                    result = false;
+                }
                 EqFrame::AfterStructEtaFirst { a, b } => {
                     if result {
                         continue;
@@ -1847,14 +2160,28 @@ impl Check<'_> {
         stack: &mut Vec<EqFrame>,
     ) -> R<Option<(V, V)>> {
         match (self.node(a), self.node(b)) {
-            (Val::Small(_) | Val::Big(_) | Val::Str(_), _) => {
+            (Val::Small(_) | Val::Big(_), _) => {
                 let x = self.expand_literal(a)?;
                 if x == a {
                     return Ok(None);
                 }
                 return self.iter_push_strict_eq_args(x, b, stack);
             }
-            (_, Val::Small(_) | Val::Big(_) | Val::Str(_)) => {
+            (Val::Str(_), _) if !self.p.v320 => {
+                let x = self.expand_literal(a)?;
+                if x == a {
+                    return Ok(None);
+                }
+                return self.iter_push_strict_eq_args(x, b, stack);
+            }
+            (_, Val::Small(_) | Val::Big(_)) => {
+                let y = self.expand_literal(b)?;
+                if y == b {
+                    return Ok(None);
+                }
+                return self.iter_push_strict_eq_args(a, y, stack);
+            }
+            (_, Val::Str(_)) if !self.p.v320 => {
                 let y = self.expand_literal(b)?;
                 if y == b {
                     return Ok(None);
@@ -1863,6 +2190,25 @@ impl Check<'_> {
             }
             _ => {}
         }
+        if self.p.v320 {
+            if let Some(new_b) = self.eta_expand_iota_reduce_recursor(b)? {
+                stack.push(EqFrame::AfterRecEtaFirst { a, b });
+                return Ok(Some((a, new_b)));
+            }
+            if let Some(new_a) = self.eta_expand_iota_reduce_recursor(a)? {
+                stack.push(EqFrame::AfterRecEtaSecond { a, b });
+                return Ok(Some((new_a, b)));
+            }
+        }
+        self.iter_post_rec_eta_fallback(a, b, stack)
+    }
+
+    fn iter_post_rec_eta_fallback(
+        &mut self,
+        a: V,
+        b: V,
+        stack: &mut Vec<EqFrame>,
+    ) -> R<Option<(V, V)>> {
         if let Some(pair) = self.iter_try_struct_eta(a, b, Some((a, b)), stack, false)? {
             return Ok(Some(pair));
         }
@@ -1935,12 +2281,36 @@ impl Check<'_> {
             return Ok(None);
         };
         let owner = c.induct;
-        if self.structure(owner).is_none() || self.slice(v).len() != (c.params + c.fields) as usize
-        {
+        let num_ctor_args = (c.params + c.fields) as usize;
+        let arg_len = self.slice(v).len();
+        if self.structure(owner).is_none() {
+            return Ok(None);
+        }
+        if self.p.v320 {
+            if arg_len > num_ctor_args {
+                return Ok(None);
+            }
+        } else if arg_len != num_ctor_args {
             return Ok(None);
         }
         let t = self.known_type(v)?;
         let s = self.known_type(x)?;
+        let (v_full, x_full) = if self.p.v320 && arg_len < num_ctor_args {
+            let mut cur_t = self.core(t)?;
+            let mut fvars = crate::SmallArgs::new();
+            while let Val::Pi(dom, body) = self.node(cur_t) {
+                let fv = self.local(dom);
+                fvars.push(fv);
+                let next = self.inst(body, fv)?;
+                cur_t = self.core(next)?;
+            }
+            if arg_len + fvars.len() != num_ctor_args {
+                return Ok(None);
+            }
+            (self.apps(v, &fvars), self.apps(x, &fvars))
+        } else {
+            (v, x)
+        };
         if is_second {
             stack.push(EqFrame::AfterStructEtaSecond { a: x, b: v });
         }
@@ -1949,8 +2319,8 @@ impl Check<'_> {
             params: c.params,
             nfields: c.fields,
             next_i: 0,
-            v,
-            x,
+            v: v_full,
+            x: x_full,
             fallback_swap: first_fallback,
         });
         Ok(Some((t, s)))
@@ -1962,11 +2332,16 @@ impl Check<'_> {
         }
         let ty = self.known_type(a)?;
         let w = self.whnf(ty)?;
-        if let Val::Const(n, _) = self.node(self.head(w)) {
-            if let Some((_, 0)) = self.structure(n) {
-                let t = self.known_type(b)?;
-                return Ok(Some((w, t)));
-            }
+        let is_unit = if self.p.v320 {
+            self.is_unit_like(w)?
+        } else if let Val::Const(n, _) = self.node(self.head(w)) {
+            matches!(self.structure(n), Some((_, 0)))
+        } else {
+            false
+        };
+        if is_unit {
+            let t = self.known_type(b)?;
+            return Ok(Some((w, t)));
         }
         Ok(None)
     }
@@ -2037,6 +2412,14 @@ enum EqFrame {
         v: V,
         x: V,
         fallback_swap: Option<(V, V)>,
+    },
+    AfterRecEtaFirst {
+        a: V,
+        b: V,
+    },
+    AfterRecEtaSecond {
+        a: V,
+        b: V,
     },
     AfterStructEtaFirst {
         a: V,

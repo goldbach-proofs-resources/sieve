@@ -35,6 +35,7 @@ pub fn ndjson_error_to_outcome(err: KernelError) -> KernelOutcome {
 pub struct ImplicitDepFlags {
     pub lit_nat: bool,
     pub lit_str: bool,
+    pub lit_bytes: bool,
     pub nat_cmp: bool,
 }
 
@@ -49,11 +50,35 @@ fn enqueue_implicit_lit_str(wk: &WellKnownNames, on_name: &mut impl FnMut(NameId
         wk.string,
         wk.string_of_list,
         wk.string_mk,
+        wk.byte_array,
+        wk.array_mk,
+        wk.uint8,
+        wk.uint8_of_nat,
         wk.list,
         wk.list_nil,
         wk.list_cons,
         wk.char_,
         wk.char_of_nat,
+        wk.nat,
+        wk.nat_zero,
+        wk.nat_succ,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        on_name(n);
+    }
+}
+
+fn enqueue_implicit_lit_bytes(wk: &WellKnownNames, on_name: &mut impl FnMut(NameId)) {
+    for n in [
+        wk.byte_array,
+        wk.array_mk,
+        wk.uint8,
+        wk.uint8_of_nat,
+        wk.list,
+        wk.list_nil,
+        wk.list_cons,
         wk.nat,
         wk.nat_zero,
         wk.nat_succ,
@@ -133,6 +158,12 @@ pub fn drain_expr_stack(
                 if !implicit_seen.lit_str {
                     implicit_seen.lit_str = true;
                     enqueue_implicit_lit_str(wk, &mut on_name);
+                }
+            }
+            ExprTag::LitBytes => {
+                if !implicit_seen.lit_bytes {
+                    implicit_seen.lit_bytes = true;
+                    enqueue_implicit_lit_bytes(wk, &mut on_name);
                 }
             }
             ExprTag::BVar | ExprTag::Sort | ExprTag::FVar => {}

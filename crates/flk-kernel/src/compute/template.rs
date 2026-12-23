@@ -1021,6 +1021,9 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                 _ => None,
             },
             TAG_STR => {
+                if self.m.p.v320 {
+                    return None;
+                }
                 self.need_string_canonical = true;
                 self.emit_op(block_ops, base_reg, TemplateOp::Closed(e))
             }
