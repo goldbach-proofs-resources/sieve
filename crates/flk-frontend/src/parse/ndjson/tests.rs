@@ -1,0 +1,1019 @@
+use super::compact::{AsciiIe, Compact};
+use super::schema::ExportVersion;
+use super::sink::IdMap;
+use super::*;
+use crate::types::*;
+use num_bigint::BigUint;
+
+#[test]
+fn parse_full_v310_features_and_arbitrary_key_order() {
+    // Deliberately scrambles top-level & nested JSON key order, uses sparse/out-of-order IDs,
+    // UTF-8 escapes + surrogate pair, inline u64 & >u64::MAX natVal, mdata, and all decl kinds.
+    let ndjson = concat!(
+        "{\"meta\":{\"lean\":{\"version\":\"4.35.0\",\"githash\":\"abc\"},\"format\":{\"version\":\"3.1.0\"},\"exporter\":{\"name\":\"lean4export\",\"version\":\"3.1.0\"}}}\n",
+        "{\"str\":{\"str\":\"u\",\"pre\":0},\"in\":10}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"My\\u03b1\\n\\uD83D\\uDE00\"}}\n",
+        "{\"num\":{\"i\":4283319217,\"pre\":2},\"in\":5}\n",
+        "{\"in\":1000000,\"str\":{\"pre\":0,\"str\":\"SparseName\"}}\n",
+        "{\"in\":3,\"str\":{\"pre\":2,\"str\":\"mk\"}}\n",
+        "{\"in\":4,\"str\":{\"pre\":2,\"str\":\"rec\"}}\n",
+        "{\"in\":6,\"str\":{\"pre\":0,\"str\":\"Q\"}}\n",
+        "{\"il\":2,\"succ\":0}\n",
+        "{\"il\":1,\"succ\":2}\n",
+        "{\"param\":10,\"il\":3}\n",
+        "{\"max\":[1,3],\"il\":4}\n",
+        "{\"il\":5,\"imax\":[3,0]}\n",
+        "{\"sort\":0,\"ie\":0}\n",
+        "{\"ie\":1,\"sort\":4}\n",
+        "{\"bvar\":0,\"ie\":2}\n",
+        "{\"const\":{\"us\":[3],\"name\":2},\"ie\":3}\n",
+        "{\"app\":{\"arg\":0,\"fn\":3},\"ie\":4}\n",
+        "{\"lam\":{\"body\":2,\"binderInfo\":\"implicit\",\"type\":0,\"name\":10},\"ie\":5}\n",
+        "{\"ie\":6,\"lam\":{\"name\":2,\"type\":0,\"body\":2,\"binderInfo\":\"default\"}}\n",
+        "{\"forallE\":{\"type\":0,\"body\":2,\"name\":10,\"binderInfo\":\"strictImplicit\"},\"ie\":7}\n",
+        "{\"letE\":{\"nondep\":false,\"body\":2,\"value\":0,\"type\":0,\"name\":10},\"ie\":8}\n",
+        "{\"proj\":{\"struct\":4,\"idx\":1,\"typeName\":2},\"ie\":9}\n",
+        "{\"natVal\":\"42\",\"ie\":10}\n",
+        "{\"ie\":11,\"natVal\":\"18446744073709551616\"}\n",
+        "{\"strVal\":\"hello\\t\\\"world\\\"\\u0021\",\"ie\":12}\n",
+        "{\"mdata\":{\"data\":{\"nested\":[1,true,null,-3.5e2]},\"expr\":12},\"ie\":13}\n",
+        "{\"axiom\":{\"type\":0,\"isUnsafe\":false,\"name\":1000000,\"levelParams\":[10]}}\n",
+        "{\"def\":{\"value\":5,\"type\":7,\"safety\":\"safe\",\"name\":5,\"levelParams\":[10],\"hints\":{\"regular\":7},\"all\":[5]}}\n",
+        "{\"thm\":{\"all\":[10],\"value\":6,\"type\":7,\"name\":10,\"levelParams\":[]}}\n",
+        "{\"opaque\":{\"all\":[3],\"value\":5,\"type\":7,\"name\":3,\"levelParams\":[],\"isUnsafe\":false}}\n",
+        "{\"quot\":{\"type\":0,\"name\":6,\"levelParams\":[10],\"kind\":\"type\"}}\n",
+        "{\"inductive\":{\"recs\":[{\"type\":7,\"rules\":[{\"rhs\":5,\"nfields\":1,\"ctor\":3}],\"numParams\":0,\"numMotives\":1,\"numMinors\":1,\"numIndices\":0,\"name\":4,\"levelParams\":[10],\"k\":false,\"isUnsafe\":false,\"all\":[2]}],\"types\":[{\"type\":1,\"numParams\":0,\"numNested\":0,\"numIndices\":0,\"name\":2,\"levelParams\":[10],\"isUnsafe\":false,\"isReflexive\":false,\"isRec\":false,\"ctors\":[3],\"all\":[2]}],\"ctors\":[{\"type\":7,\"numParams\":0,\"numFields\":1,\"name\":3,\"levelParams\":[10],\"isUnsafe\":false,\"induct\":2,\"cidx\":0}]}}\n"
+    );
+
+    let arena = parse_ndjson(ndjson.as_bytes()).expect("valid v3.1.0 ndjson should parse");
+    assert_eq!(arena.format_version.as_deref(), Some("3.1.0"));
+    assert_eq!(arena.num_decls(), 8); // axiom + def + thm + opaque + quot + ind + ctor + rec
+    assert_eq!(arena.inductive_blocks.len(), 1);
+
+    let block = arena.inductive_blocks[0];
+    assert_eq!((block.types_start, block.types_end), (5, 6));
+    assert_eq!((block.ctors_start, block.ctors_end), (6, 7));
+    assert_eq!((block.recs_start, block.recs_end), (7, 8));
+
+    // Verify both ie:5 (implicit Lam) and ie:6 (default Lam) are parsed and preserved as
+    // distinct uninterned Lam nodes sharing the same domain/body structure.
+    let def_decl = arena.get_decl(DeclId(1));
+    let thm_decl = arena.get_decl(DeclId(2));
+    match (def_decl, thm_decl) {
+        (
+            Decl::Definition {
+                val: def_val,
+                hints,
+                safety,
+                ..
+            },
+            Decl::Theorem { val: thm_val, .. },
+        ) => {
+            assert_ne!(def_val, thm_val);
+            let def_hot = arena.get_expr(*def_val);
+            let thm_hot = arena.get_expr(*thm_val);
+            assert_eq!(def_hot.tag, ExprTag::Lam);
+            assert_eq!(thm_hot.tag, ExprTag::Lam);
+            assert_eq!((def_hot.a, def_hot.b), (thm_hot.a, thm_hot.b));
+            assert_eq!(*hints, ReducibilityHints::Regular(7));
+            assert_eq!(*safety, DefinitionSafety::Safe);
+        }
+        _ => panic!("unexpected decl kinds"),
+    }
+
+    // Verify escaped UTF-8 + surrogate pair name & string literal.
+    let mut found_unicode_name = false;
+    for n in &arena.names {
+        if let NameNode::Str { s, .. } = n {
+            if s.as_ref() == "My\u{03b1}\n\u{1F600}" {
+                found_unicode_name = true;
+            }
+        }
+    }
+    assert!(found_unicode_name, "decoded unicode + surrogate name");
+    assert!(arena
+        .cold_strings
+        .iter()
+        .any(|s| s.as_ref() == "hello\t\"world\"!"));
+
+    // Verify >u64::MAX BigUint literal was stored in cold_bignats.
+    let expected_big = BigUint::parse_bytes(b"18446744073709551616", 10).unwrap();
+    assert_eq!(arena.cold_bignats, vec![expected_big]);
+}
+
+#[test]
+fn rejects_malformed_ndjson_and_duplicate_or_missing_ids() {
+    // Undefined expr reference
+    let err = parse_ndjson(b"{\"ie\":0,\"app\":{\"fn\":99,\"arg\":0}}\n").unwrap_err();
+    assert_eq!(err.code, "PARSE_ERROR");
+
+    // Duplicate top-level ID key
+    let err = parse_ndjson(b"{\"ie\":0,\"bvar\":0,\"ie\":1}\n").unwrap_err();
+    assert_eq!(err.code, "PARSE_ERROR");
+
+    // Duplicate top-level payload key
+    let err = parse_ndjson(b"{\"ie\":0,\"bvar\":0,\"sort\":0}\n").unwrap_err();
+    assert_eq!(err.code, "PARSE_ERROR");
+
+    // Trailing comma
+    let err = parse_ndjson(b"{\"ie\":0,\"bvar\":0,}\n").unwrap_err();
+    assert_eq!(err.code, "PARSE_ERROR");
+
+    // Unpaired UTF-16 surrogate
+    let err = parse_ndjson(b"{\"ie\":0,\"strVal\":\"\\uD800\"}\n").unwrap_err();
+    assert_eq!(err.code, "PARSE_ERROR");
+
+    // Mismatched ID tag and payload
+    let err = parse_ndjson(b"{\"in\":1,\"bvar\":0}\n").unwrap_err();
+    assert_eq!(err.code, "PARSE_ERROR");
+
+    // Unsupported NDJSON format version
+    let err = parse_ndjson(b"{\"meta\":{\"format\":{\"version\":\"2.0.0\"}}}\n").unwrap_err();
+    assert_eq!(err.code, "UNSUPPORTED_FORMAT");
+}
+
+#[test]
+fn wave0_decl_all_reserved_quot_and_future_format_declined() {
+    use crate::types::KernelOutcome;
+
+    let meta = "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n";
+
+    // 1. Future export version 3.2.0 must Decline (not Reject).
+    let ver_out = check_ndjson_bytes(b"{\"meta\":{\"format\":{\"version\":\"3.2.0\"}}}\n");
+    assert!(
+        matches!(ver_out, KernelOutcome::Declined(ref msg) if msg.contains("3.2.0")),
+        "version 3.2.0 should Decline, got {ver_out:?}"
+    );
+
+    // 2. Future inductive flag `isK` must Decline when bool, Reject when malformed.
+    let base_ind = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"T\"}}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"inductive\":{\"ctors\":[],\"recs\":[],\"types\":[{\"all\":[1],\"ctors\":[],\"isK\":false,\"isRec\":false,\"isReflexive\":false,\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"numIndices\":0,\"numNested\":0,\"numParams\":0,\"type\":0}]}}\n"
+    );
+    let isk_out = check_ndjson_bytes(base_ind.as_bytes());
+    assert!(
+        matches!(isk_out, KernelOutcome::Declined(ref msg) if msg.contains("isK")),
+        "isK flag should Decline, got {isk_out:?}"
+    );
+    let isk_bad = base_ind.replace("\"isK\":false", "\"isK\":\"bad\"");
+    let isk_bad_out = check_ndjson_bytes(isk_bad.as_bytes());
+    assert!(
+        matches!(isk_bad_out, KernelOutcome::Rejected(ref e) if e.code == "PARSE_ERROR"),
+        "malformed isK value should Reject with PARSE_ERROR, got {isk_bad_out:?}"
+    );
+
+    // 3. Declaration group `all` validation across canonical fast-path and fallback paths.
+    let hdr = format!(
+        "{meta}\
+         {{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"D\"}}}}\n\
+         {{\"in\":2,\"str\":{{\"pre\":0,\"str\":\"E\"}}}}\n\
+         {{\"il\":1,\"succ\":0}}\n\
+         {{\"ie\":0,\"sort\":0}}\n\
+         {{\"ie\":1,\"sort\":1}}\n"
+    );
+    for bad_all in ["[]", "[2]", "[1,1]"] {
+        // Canonical fast def
+        let def_fast = format!(
+            "{hdr}{{\"def\":{{\"all\":{bad_all},\"hints\":\"abbrev\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":1,\"value\":0}}}}\n"
+        );
+        let out = check_ndjson_bytes(def_fast.as_bytes());
+        assert!(
+            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "INVALID_DECL_ALL"),
+            "fast def all={bad_all} should reject with INVALID_DECL_ALL, got {out:?}"
+        );
+        // General-path def (scrambled keys)
+        let def_gen = format!(
+            "{hdr}{{\"def\":{{\"name\":1,\"all\":{bad_all},\"hints\":\"abbrev\",\"levelParams\":[],\"safety\":\"safe\",\"type\":1,\"value\":0}}}}\n"
+        );
+        let out = check_ndjson_bytes(def_gen.as_bytes());
+        assert!(
+            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "INVALID_DECL_ALL"),
+            "general def all={bad_all} should reject with INVALID_DECL_ALL, got {out:?}"
+        );
+        // Canonical fast thm
+        let thm_fast = format!(
+            "{hdr}{{\"thm\":{{\"all\":{bad_all},\"levelParams\":[],\"name\":1,\"type\":0,\"value\":0}}}}\n"
+        );
+        let out = check_ndjson_bytes(thm_fast.as_bytes());
+        assert!(
+            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "INVALID_DECL_ALL"),
+            "fast thm all={bad_all} should reject with INVALID_DECL_ALL, got {out:?}"
+        );
+        // Opaque
+        let opq = format!(
+            "{hdr}{{\"opaque\":{{\"all\":{bad_all},\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"type\":1,\"value\":0}}}}\n"
+        );
+        let out = check_ndjson_bytes(opq.as_bytes());
+        assert!(
+            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "INVALID_DECL_ALL"),
+            "opaque all={bad_all} should reject with INVALID_DECL_ALL, got {out:?}"
+        );
+    }
+    // Valid mutual group containing self without duplicates must accept.
+    let def_mut_ok = format!(
+        "{hdr}{{\"def\":{{\"all\":[1,2],\"hints\":\"abbrev\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":1,\"value\":0}}}}\n"
+    );
+    assert!(
+        matches!(
+            check_ndjson_bytes(def_mut_ok.as_bytes()),
+            KernelOutcome::Accepted
+        ),
+        "valid mutual all=[1,2] containing self must accept"
+    );
+
+    // 4. Reserved quotient names rejected as plain axioms in DirectProgram NDJSON path; siblings allowed.
+    let qhdr = format!(
+        "{meta}\
+         {{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"Quot\"}}}}\n\
+         {{\"in\":2,\"str\":{{\"pre\":1,\"str\":\"mk\"}}}}\n\
+         {{\"in\":3,\"str\":{{\"pre\":1,\"str\":\"lift\"}}}}\n\
+         {{\"in\":4,\"str\":{{\"pre\":1,\"str\":\"ind\"}}}}\n\
+         {{\"in\":5,\"str\":{{\"pre\":1,\"str\":\"other\"}}}}\n\
+         {{\"ie\":0,\"sort\":0}}\n"
+    );
+    for id in [1u32, 2, 3, 4] {
+        let s = format!(
+            "{qhdr}{{\"axiom\":{{\"isUnsafe\":false,\"levelParams\":[],\"name\":{id},\"type\":0}}}}\n"
+        );
+        let out = check_ndjson_bytes(s.as_bytes());
+        assert!(
+            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "RESERVED_QUOT_NAME"),
+            "reserved quot name id={id} as axiom should reject with RESERVED_QUOT_NAME, got {out:?}"
+        );
+    }
+    let ok_other = format!(
+        "{qhdr}{{\"axiom\":{{\"isUnsafe\":false,\"levelParams\":[],\"name\":5,\"type\":0}}}}\n"
+    );
+    assert!(
+        matches!(
+            check_ndjson_bytes(ok_other.as_bytes()),
+            KernelOutcome::Accepted
+        ),
+        "Quot.other as axiom must accept"
+    );
+}
+
+#[test]
+fn rejects_duplicate_ids_across_sparse_dense_boundary() {
+    // Minimal repro: ie:32768 starts in sparse (max_dense_idx == 32768),
+    // then count becomes 1 so max_dense_idx == 32776 and the second ie:32768
+    // takes the dense branch.
+    let minimal = concat!(
+        "{\"il\":1,\"succ\":0}\n",
+        "{\"ie\":32768,\"sort\":0}\n",
+        "{\"ie\":32768,\"sort\":1}\n",
+    );
+    let err = parse_ndjson(minimal.as_bytes()).unwrap_err();
+    assert_eq!(err.code, "PARSE_ERROR");
+    assert!(
+        err.detail.contains("duplicate expr id 32768"),
+        "unexpected error: {}",
+        err.detail
+    );
+
+    // Larger repro: ie:50000 goes into sparse, then ie:0..2160 grow count so
+    // 50000 falls under max_dense_idx (50056) and within MAX_DENSE_GAP, then
+    // ie:50000 is inserted again into dense.
+    let mut sparse_to_dense = String::from("{\"ie\":50000,\"bvar\":0}\n");
+    for i in 0..2160u64 {
+        use std::fmt::Write;
+        let _ = writeln!(sparse_to_dense, "{{\"ie\":{i},\"bvar\":0}}");
+    }
+    sparse_to_dense.push_str("{\"ie\":50000,\"bvar\":1}\n");
+    let err = parse_ndjson(sparse_to_dense.as_bytes()).unwrap_err();
+    assert_eq!(err.code, "PARSE_ERROR");
+    assert!(
+        err.detail.contains("duplicate expr id 50000"),
+        "unexpected error: {}",
+        err.detail
+    );
+
+    // Also cover the idx == dense.len() and idx < dense.len() (UNSET_ID hole)
+    // dense branches colliding with an earlier sparse insert.
+    let mut map_eq = IdMap::new("expr", 0, None);
+    map_eq.set(32768, 10, 1).unwrap();
+    for i in 0..32768u64 {
+        map_eq.set(i, i as u32, (i + 2) as usize).unwrap();
+    }
+    let err = map_eq.set(32768, 11, 32770).unwrap_err();
+    assert_eq!(err.code, "PARSE_ERROR");
+    assert_eq!(map_eq.get(32768, 32771).unwrap(), 10);
+
+    let mut map_hole = IdMap::new("expr", 0, None);
+    map_hole.set(32768, 10, 1).unwrap();
+    for i in 0..32768u64 {
+        map_hole.set(i, i as u32, (i + 2) as usize).unwrap();
+    }
+    map_hole.set(32769, 99, 32770).unwrap();
+    let err = map_hole.set(32768, 11, 32771).unwrap_err();
+    assert_eq!(err.code, "PARSE_ERROR");
+    assert_eq!(map_hole.get(32768, 32772).unwrap(), 10);
+}
+
+#[test]
+fn parse_all_real_corpus_files_if_present() {
+    use std::path::{Path, PathBuf};
+
+    fn collect_ndjson(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                collect_ndjson(&p, out);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("ndjson") {
+                out.push(p);
+            }
+        }
+    }
+
+    let roots = [
+        Path::new("/home/ubuntu/arena-assets"),
+        Path::new("/root/fast-lean-kernel-assets"),
+    ];
+    let Some(root) = roots.into_iter().find(|p| p.exists()) else {
+        return;
+    };
+
+    let mut files = Vec::new();
+    collect_ndjson(&root.join("good"), &mut files);
+    collect_ndjson(&root.join("bad"), &mut files);
+    collect_ndjson(&root.join("lean-kernel-arena"), &mut files);
+    files.sort();
+    assert!(!files.is_empty(), "expected ndjson assets under {:?}", root);
+
+    // Preload all files into memory so timing reflects pure in-memory parse throughput.
+    let blobs: Vec<(PathBuf, Vec<u8>)> = files
+        .into_iter()
+        .map(|path| {
+            let bytes = std::fs::read(&path)
+                .unwrap_or_else(|e| panic!("failed reading {}: {e}", path.display()));
+            (path, bytes)
+        })
+        .collect();
+
+    let total_bytes: usize = blobs.iter().map(|(_, b)| b.len()).sum();
+    let mut total_decls: usize = 0;
+    let t0 = std::time::Instant::now();
+    for (path, bytes) in &blobs {
+        let arena = parse_ndjson(bytes)
+            .unwrap_or_else(|e| panic!("failed parsing {}: {e}", path.display()));
+        total_decls += arena.num_decls();
+    }
+    let elapsed = t0.elapsed();
+    let mb_s = (total_bytes as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64().max(1e-9);
+    eprintln!(
+        "[ndjson corpus] parsed {} files ({:.2} MiB, {} decls) in {:.3}s ({:.1} MiB/s pure parse)",
+        blobs.len(),
+        total_bytes as f64 / (1024.0 * 1024.0),
+        total_decls,
+        elapsed.as_secs_f64(),
+        mb_s
+    );
+}
+
+#[test]
+fn issue241_ndjson_natval_cap_leading_zero_meta_dup_and_opaque_is_unsafe() {
+    // 1. Leading zeros in natVal must be rejected ("0" stays valid).
+    let valid_zero = b"{\"ie\":0,\"natVal\":\"0\"}\n";
+    assert!(parse_ndjson(valid_zero).is_ok());
+
+    for bad_nat in [
+        b"{\"ie\":0,\"natVal\":\"00\"}\n".as_slice(),
+        b"{\"ie\":0,\"natVal\":\"007\"}\n".as_slice(),
+    ] {
+        let err = parse_ndjson(bad_nat).unwrap_err();
+        assert_eq!(
+            err.code, "PARSE_ERROR",
+            "leading-zero natVal must be rejected"
+        );
+    }
+
+    // 2. Oversized natVal (> 138_098 digits) must be rejected in O(1) without BigUint parse DoS.
+    let mut huge = Vec::with_capacity(150_050);
+    huge.extend_from_slice(b"{\"ie\":0,\"natVal\":\"1");
+    huge.resize(huge.len() + 149_999, b'0');
+    huge.extend_from_slice(b"\"}\n");
+    let t0 = std::time::Instant::now();
+    let err_huge = parse_ndjson(&huge).unwrap_err();
+    assert_eq!(err_huge.code, "PARSE_ERROR");
+    assert!(
+        t0.elapsed().as_millis() < 200,
+        "oversized natVal rejected too slowly"
+    );
+
+    // 3. Duplicate keys inside `meta` or `meta.format` must be rejected.
+    for dup_meta in [
+        b"{\"meta\":{\"format\":{\"version\":\"3.1.0\",\"version\":\"3.1.0\"}}}\n".as_slice(),
+        b"{\"meta\":{\"format\":{\"version\":\"3.1.0\"},\"format\":{\"version\":\"3.1.0\"}}}\n"
+            .as_slice(),
+    ] {
+        let err = parse_ndjson(dup_meta).unwrap_err();
+        assert_eq!(
+            err.code, "PARSE_ERROR",
+            "duplicate key in meta must be rejected"
+        );
+    }
+
+    // 4. Missing `isUnsafe` on `opaque` must be rejected rather than silently defaulting false.
+    let opaque_no_unsafe = concat!(
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Op\"}}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"opaque\":{\"name\":1,\"levelParams\":[],\"type\":0,\"value\":0,\"all\":[1]}}\n"
+    );
+    let err_op = parse_ndjson(opaque_no_unsafe.as_bytes()).unwrap_err();
+    assert_eq!(
+        err_op.code, "PARSE_ERROR",
+        "opaque missing required isUnsafe must be rejected"
+    );
+}
+
+#[test]
+fn issue269_ndjson_20_digit_u64_external_ids_in_compact_lines() {
+    // 20-digit u64 IDs (e.g. u64::MAX = 18446744073709551615 and 10^19 + 1) inside
+    // compact `const.us`, `thm.levelParams`, and `thm.all` must fall back from
+    // Compact::number() to JsonCursor rather than truncating to 19 digits and failing
+    // on immediate get_level/get_name lookup.
+    let doc = concat!(
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"BigThm\"}}\n",
+        "{\"in\":10000000000000000001,\"str\":{\"pre\":0,\"str\":\"u\"}}\n",
+        "{\"in\":18446744073709551615,\"str\":{\"pre\":0,\"str\":\"BigAll\"}}\n",
+        "{\"il\":18446744073709551615,\"param\":10000000000000000001}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"const\":{\"name\":1,\"us\":[18446744073709551615]},\"ie\":1}\n",
+        "{\"thm\":{\"name\":1,\"levelParams\":[10000000000000000001],\"type\":0,\"value\":1,\"all\":[18446744073709551615]}}\n",
+    );
+    let arena = parse_ndjson(doc.as_bytes())
+        .expect("valid 20-digit u64 external IDs must parse via fallback");
+    assert_eq!(arena.num_decls(), 1);
+    let thm_name = arena.lookup_name_path(&["BigThm"]).expect("BigThm name");
+    let did = arena.get_decl_id(thm_name).expect("BigThm decl");
+    assert!(matches!(arena.get_decl(did), Decl::Theorem { .. }));
+}
+
+#[test]
+fn issue249_rejects_duplicate_json_keys_in_skip_value_and_escaped_aliases() {
+    // 1. Duplicate keys inside skipped `meta.*` sub-objects (`meta.lean`, `meta.exporter`, `meta.format.extra`).
+    for (label, doc) in [
+        (
+            "meta.lean duplicate version",
+            r#"{"meta":{"lean":{"version":"4.35.0","version":"4.36.0"}}}"#,
+        ),
+        (
+            "meta.exporter duplicate key via unicode escape alias",
+            r#"{"meta":{"exporter":{"name":"a","\u006eame":"b"}}}"#,
+        ),
+        (
+            "meta.format nested extra object duplicate key",
+            r#"{"meta":{"format":{"version":"3.1.0","extra":{"k":1,"k":2}}}}"#,
+        ),
+        (
+            "meta duplicate key via unicode escape alias",
+            r#"{"meta":{"format":{"version":"3.1.0"},"for\u006dat":{"version":"3.1.0"}}}"#,
+        ),
+    ] {
+        let mut bytes = doc.as_bytes().to_vec();
+        bytes.push(b'\n');
+        let err = parse_ndjson(&bytes).unwrap_err();
+        assert_eq!(err.code, "PARSE_ERROR", "case={label}: {err:?}");
+    }
+
+    // 2. Duplicate keys inside `mdata.data` objects and nested arrays of objects.
+    for (label, mdata_line) in [
+        (
+            "mdata.data top-level duplicate key",
+            r#"{"ie":1,"mdata":{"data":{"a":1,"a":2},"expr":0}}"#,
+        ),
+        (
+            "mdata.data nested array object escaped duplicate key",
+            r#"{"ie":1,"mdata":{"data":[{"x":1,"\u0078":2}],"expr":0}}"#,
+        ),
+        (
+            "mdata.data deeply nested object duplicate key",
+            r#"{"ie":1,"mdata":{"data":{"outer":{"inner":{"dup":true,"dup":false}}},"expr":0}}"#,
+        ),
+    ] {
+        let doc = format!("{{\"ie\":0,\"sort\":0}}\n{mdata_line}\n");
+        let err = parse_ndjson(doc.as_bytes()).unwrap_err();
+        assert_eq!(err.code, "PARSE_ERROR", "case={label}: {err:?}");
+    }
+}
+
+#[test]
+fn compact_crlf_strings_and_apps_preserve_record_boundaries() {
+    let doc = concat!(
+        "{\"ie\":0,\"strVal\":\"α 🦀\"}\r\n",
+        "{\"ie\":1,\"sort\":0}\r\n",
+        "{\"app\":{\"arg\":0,\"fn\":1},\"ie\":2}\r\n",
+        "{\"ie\":3,\"strVal\":\"\"}"
+    );
+    let mut parser = NdjsonParser::with_input_len(doc.len());
+    let mut rest = doc.as_bytes();
+    for line in 1..=4 {
+        rest = parser
+            .compact_line(rest, line)
+            .expect("compact record")
+            .unwrap();
+    }
+    assert!(rest.is_empty());
+    assert_eq!(parser.sink.num_exprs(), 4);
+    assert_eq!(parser.sink.get_lit_str(ExprId(0)), "α 🦀");
+    assert_eq!(parser.sink.get_lit_str(ExprId(3)), "");
+
+    for invalid in [
+        b"{\"ie\":4,\"strVal\":\"bad\nline\"}\r\n".as_slice(),
+        b"{\"ie\":4,\"strVal\":\"\xff\"}\r\n",
+        b"{\"ie\":4,\"strVal\":\"x\",\"ie\":5}\r\n",
+        b"{\"ie\":4,\"strVal\":\"x\"}\rx\n",
+        b"{\"ie\":4,\"strVal\":\"\\uD800\"}\r\n",
+    ] {
+        assert!(parser.compact_line(invalid, 5).is_none());
+        assert_eq!(parse_ndjson(invalid).unwrap_err().code, "PARSE_ERROR");
+    }
+    assert_eq!(parser.sink.num_exprs(), 4);
+    let escaped = b"{\"ie\":4,\"strVal\":\"a\\u000ab\"}\r\n";
+    assert!(parser.compact_line(escaped, 5).is_none());
+    assert_eq!(
+        parse_ndjson(escaped).unwrap().get_lit_str(ExprId(0)),
+        "a\nb"
+    );
+}
+
+#[test]
+fn streaming_short_reads_preserve_partial_records_and_digest() {
+    struct ShortReads<'a>(&'a [u8]);
+    impl std::io::Read for ShortReads<'_> {
+        fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+            let n = dst.len().min(7).min(self.0.len());
+            dst[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+    let payload = "α".repeat(65_536);
+    let doc = format!(
+        "{{\"ie\":0,\"sort\":0}}\r\n{{\"ie\":1,\"strVal\":\"{payload}\"}}\r\n{{\"ie\":2,\"sort\":0}}"
+    );
+    let raw = doc.as_bytes();
+    let (result, summary) = parse_ndjson_reader_inner(
+        &mut ShortReads(raw),
+        0,
+        raw.len() as u64,
+        "<short>",
+        true,
+        128,
+    )
+    .unwrap();
+    let arena = result.unwrap();
+    // Direct uninterned NDJSON indexing preserves 1:1 `ie` -> `ExprId` mapping without
+    // global `expr_table` hash-consing during parse.
+    assert_eq!(arena.num_exprs(), 3);
+    assert_eq!(arena.get_expr(ExprId(0)), arena.get_expr(ExprId(2)));
+    assert_eq!(arena.get_lit_str(ExprId(1)), payload);
+    assert_eq!(summary.bytes_read, raw.len() as u64);
+    assert_eq!(summary.sha256, Some(crate::receipt::sha256_hex(raw)));
+}
+
+#[test]
+fn p1_expr_uses_bitmask_and_swar_number_edges() {
+    use crate::arena::intern::expr_uses;
+    let doc = concat!(
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"u\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"x\"}}\n",
+        "{\"il\":1,\"param\":1}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"ie\":1,\"sort\":1}\n",
+        "{\"bvar\":0,\"ie\":2}\n",
+        "{\"bvar\":3,\"ie\":3}\n",
+        "{\"bvar\":14,\"ie\":4}\n",
+        "{\"app\":{\"arg\":3,\"fn\":2},\"ie\":5}\n",
+        "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":2,\"type\":0}}\n",
+        "{\"ie\":7,\"lam\":{\"binderInfo\":\"default\",\"body\":4,\"name\":2,\"type\":1}}\n",
+    );
+    let arena = parse_ndjson(doc.as_bytes()).unwrap();
+    assert_eq!(arena.get_expr_uses(ExprId(0)), 0);
+    assert_eq!(arena.get_expr_uses(ExprId(1)), expr_uses::OPEN_LEVELS);
+    assert_eq!(arena.get_expr_uses(ExprId(2)), 1 << 0);
+    assert_eq!(arena.get_expr_uses(ExprId(3)), 1 << 3);
+    assert_eq!(arena.get_expr_uses(ExprId(4)), expr_uses::HIGH);
+    assert_eq!(arena.get_expr_uses(ExprId(5)), (1 << 0) | (1 << 3));
+    // Under one binder: BVar(0) is bound, BVar(3) becomes BVar(2).
+    assert_eq!(arena.get_expr_uses(ExprId(6)), 1 << 2);
+    // Under one binder: HIGH shifts down to set bit 13 AND stays sticky; domain sets OPEN_LEVELS.
+    assert_eq!(
+        arena.get_expr_uses(ExprId(7)),
+        (1 << 13) | expr_uses::HIGH | expr_uses::OPEN_LEVELS
+    );
+
+    // SWAR number parser boundary cases (0..=19 digits, leading zeros, <8 bytes).
+    for (raw, expected) in [
+        (b"0,12345678".as_slice(), Some(0u64)),
+        (b"7}".as_slice(), Some(7)),
+        (b"12345678,".as_slice(), Some(12_345_678)),
+        (b"123456789,".as_slice(), Some(123_456_789)),
+        (
+            b"9999999999999999999,".as_slice(),
+            Some(9_999_999_999_999_999_999),
+        ),
+        (b"01,12345678".as_slice(), None),
+        (b"01}".as_slice(), None),
+        (b"18446744073709551615,".as_slice(), None),
+    ] {
+        let mut c = Compact(raw);
+        assert_eq!(c.number(), expected, "raw={:?}", std::str::from_utf8(raw));
+    }
+}
+
+#[test]
+fn issue296_streaming_ndjson_matches_in_memory_across_chunk_boundaries() {
+    // Mix compact exporter-ordered lines, reordered lines, CRLF, blank lines, and EOF without '\n'.
+    let doc = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\r\n",
+        "\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"A\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"x\"}}\n",
+        "{\"il\":1,\"succ\":0}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"ie\":1,\"sort\":1}\n",
+        "{\"bvar\":0,\"ie\":2}\n",
+        "{\"app\":{\"arg\":0,\"fn\":0},\"ie\":3}\n",
+        "{\"lam\":{\"binderInfo\":\"default\",\"body\":2,\"name\":2,\"type\":0},\"ie\":4}\n",
+        "{\"forallE\":{\"binderInfo\":\"implicit\",\"body\":0,\"name\":2,\"type\":0},\"ie\":5}\n",
+        "   \t  \r\n",
+        "{\"def\":{\"all\":[1],\"hints\":{\"regular\":1},\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":5,\"value\":4}}"
+    );
+    let raw = doc.as_bytes();
+    let expected = parse_ndjson(raw).expect("in-memory parse must succeed");
+    let expected_sha = crate::receipt::sha256_hex(raw);
+
+    for chunk_size in [1usize, 2, 7, 13, 31, 64, 256, 4096] {
+        let mut cursor = std::io::Cursor::new(raw);
+        let (arena_res, summary) = parse_ndjson_reader_inner(
+            &mut cursor,
+            raw.len(),
+            raw.len() as u64,
+            "<test>",
+            true,
+            chunk_size,
+        )
+        .unwrap_or_else(|e| panic!("chunk_size={chunk_size}: {e:?}"));
+        let arena =
+            arena_res.unwrap_or_else(|e| panic!("chunk_size={chunk_size} parse error: {e:?}"));
+        assert_eq!(
+            arena.num_names(),
+            expected.num_names(),
+            "chunk_size={chunk_size}"
+        );
+        assert_eq!(
+            arena.num_levels(),
+            expected.num_levels(),
+            "chunk_size={chunk_size}"
+        );
+        assert_eq!(
+            arena.num_exprs(),
+            expected.num_exprs(),
+            "chunk_size={chunk_size}"
+        );
+        assert_eq!(
+            arena.num_decls(),
+            expected.num_decls(),
+            "chunk_size={chunk_size}"
+        );
+        assert_eq!(summary.bytes_read, raw.len() as u64);
+        assert!(summary.has_records);
+        assert_eq!(summary.sha256.as_deref(), Some(expected_sha.as_str()));
+    }
+}
+
+#[test]
+fn issue296_streaming_ndjson_long_line_empty_limit_and_error_digest() {
+    // 1. Single line significantly longer than chunk_size must grow, parse, and shrink cleanly.
+    let payload_str = "z".repeat(512);
+    let long_doc = format!("{{\"ie\":0,\"strVal\":\"{payload_str}\"}}\n{{\"ie\":1,\"sort\":0}}\n");
+    let long_bytes = long_doc.as_bytes();
+    let mut cursor = std::io::Cursor::new(long_bytes);
+    let (arena_res, summary) =
+        parse_ndjson_reader_inner(&mut cursor, 0, long_bytes.len() as u64, "<long>", true, 16)
+            .expect("long line within max_bytes should succeed");
+    let arena = arena_res.expect("long line must parse");
+    assert_eq!(arena.num_exprs(), 2);
+    assert_eq!(arena.cold_strings.len(), 1);
+    assert_eq!(arena.cold_strings[0].as_ref(), payload_str);
+    assert_eq!(summary.bytes_read, long_bytes.len() as u64);
+    assert_eq!(
+        summary.sha256.as_deref(),
+        Some(crate::receipt::sha256_hex(long_bytes).as_str())
+    );
+
+    // 2. Empty and whitespace-only streams report has_records = false with exact digest.
+    for empty in [b"".as_slice(), b"  \t\r\n \n".as_slice()] {
+        let mut cur = std::io::Cursor::new(empty);
+        let (res, sum) = parse_ndjson_reader_inner(&mut cur, 0, 1024, "<empty>", true, 4)
+            .expect("empty stream should not be transport error");
+        assert!(res.is_ok());
+        assert!(!sum.has_records);
+        assert_eq!(sum.bytes_read, empty.len() as u64);
+        assert_eq!(
+            sum.sha256.as_deref(),
+            Some(crate::receipt::sha256_hex(empty).as_str())
+        );
+    }
+
+    // 3. Exceeding max_bytes by even 1 byte mid-stream triggers NDJSON_LIMIT.
+    let mut over_cur = std::io::Cursor::new(long_bytes);
+    let err_lim = parse_ndjson_reader_inner(
+        &mut over_cur,
+        0,
+        (long_bytes.len() - 1) as u64,
+        "<limit>",
+        true,
+        16,
+    )
+    .expect_err("stream exceeding max_bytes must fail");
+    assert_eq!(err_lim.code, "NDJSON_LIMIT", "got {err_lim:?}");
+
+    // 4. Mid-stream parse error with compute_sha256=true drains to compute full-stream digest,
+    //    while compute_sha256=false stops early without reading the tail.
+    let bad_doc = b"{\"ie\":0,\"bvar\":0,\"ie\":1}\n{\"ie\":2,\"sort\":0}\n{\"ie\":3,\"sort\":0}\n";
+    let mut bad_cur_hash = std::io::Cursor::new(bad_doc.as_slice());
+    let (bad_res_hash, bad_sum_hash) =
+        parse_ndjson_reader_inner(&mut bad_cur_hash, 0, 1024, "<bad>", true, 16)
+            .expect("parse error should not be transport error");
+    assert_eq!(bad_res_hash.unwrap_err().code, "PARSE_ERROR");
+    assert_eq!(bad_sum_hash.bytes_read, bad_doc.len() as u64);
+    assert_eq!(
+        bad_sum_hash.sha256.as_deref(),
+        Some(crate::receipt::sha256_hex(bad_doc).as_str())
+    );
+
+    let mut bad_cur_fast = std::io::Cursor::new(bad_doc.as_slice());
+    let (bad_res_fast, bad_sum_fast) =
+        parse_ndjson_reader_inner(&mut bad_cur_fast, 0, 1024, "<bad>", false, 16)
+            .expect("parse error should not be transport error");
+    assert_eq!(bad_res_fast.unwrap_err().code, "PARSE_ERROR");
+    assert!(bad_sum_fast.sha256.is_none());
+    assert!(
+        bad_sum_fast.bytes_read < bad_doc.len() as u64,
+        "compute_sha256=false should short-circuit on first parse error"
+    );
+
+    // 5. Parse error followed by tail exceeding max_bytes still enforces NDJSON_LIMIT when hashing.
+    let mut bad_cur_over = std::io::Cursor::new(bad_doc.as_slice());
+    let err_bad_over = parse_ndjson_reader_inner(
+        &mut bad_cur_over,
+        0,
+        (bad_doc.len() - 1) as u64,
+        "<bad_over>",
+        true,
+        16,
+    )
+    .expect_err("draining oversized bad stream must still enforce NDJSON_LIMIT");
+    assert_eq!(err_bad_over.code, "NDJSON_LIMIT", "got {err_bad_over:?}");
+}
+
+#[test]
+fn issue302_compact_line_new_branches_and_seen_keys_overflow_parity() {
+    let doc = concat!(
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"u\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"D\"}}\n",
+        "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"T\"}}\n",
+        "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"x\"}}\n",
+        "{\"il\":1,\"param\":1}\n",
+        "{\"il\":2,\"succ\":1}\n",
+        "{\"il\":3,\"max\":[1,2]}\n",
+        "{\"il\":4,\"imax\":[2,0]}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"ie\":1,\"sort\":4}\n",
+        "{\"bvar\":0,\"ie\":2}\n",
+        "{\"ie\":3,\"letE\":{\"body\":2,\"name\":4,\"nondep\":false,\"type\":0,\"value\":0}}\n",
+        "{\"ie\":4,\"letE\":{\"body\":2,\"name\":4,\"nondep\":true,\"type\":0,\"value\":0}}\n",
+        "{\"ie\":5,\"proj\":{\"idx\":1,\"struct\":2,\"typeName\":2}}\n",
+        "{\"ie\":6,\"natVal\":\"0\"}\n",
+        "{\"ie\":7,\"natVal\":\"1234567890123456789\"}\n",
+        "{\"ie\":8,\"natVal\":\"18446744073709551616\"}\n",
+        "{\"ie\":9,\"mdata\":{\"data\":{\"k1\":1,\"k2\":2,\"k3\":3,\"k4\":4,\"k5\":5,\"k6\":6,\"k7\":7,\"k8\":8,\"k9\":9,\"k10\":10},\"expr\":7}}\n",
+        "{\"def\":{\"all\":[2],\"hints\":{\"regular\":5},\"levelParams\":[1],\"name\":2,\"safety\":\"safe\",\"type\":0,\"value\":3}}\n",
+        "{\"def\":{\"all\":[4],\"hints\":\"abbrev\",\"levelParams\":[],\"name\":4,\"safety\":\"partial\",\"type\":0,\"value\":4}}\n",
+        "{\"thm\":{\"all\":[3],\"levelParams\":[1],\"name\":3,\"type\":0,\"value\":5}}\n",
+    );
+    let mut arena = parse_ndjson(doc.as_bytes()).expect("all new compact_line branches must parse");
+    assert_eq!(arena.num_decls(), 3);
+    assert_eq!(arena.cold_bignats.len(), 1);
+    arena.finalize_readonly();
+    assert_eq!(arena.num_decls(), 3);
+
+    // Verify SeenKeys Small->Large transition still rejects duplicates beyond 8 keys.
+    let dup_10 = "{\"ie\":0,\"sort\":0}\n{\"ie\":1,\"mdata\":{\"data\":{\"k1\":1,\"k2\":2,\"k3\":3,\"k4\":4,\"k5\":5,\"k6\":6,\"k7\":7,\"k8\":8,\"k9\":9,\"k1\":10},\"expr\":0}}\n";
+    assert_eq!(
+        parse_ndjson(dup_10.as_bytes()).unwrap_err().code,
+        "PARSE_ERROR"
+    );
+
+    // Leading zero in compact natVal must still fall back and reject.
+    assert_eq!(
+        parse_ndjson(b"{\"ie\":0,\"natVal\":\"01\"}\n")
+            .unwrap_err()
+            .code,
+        "PARSE_ERROR"
+    );
+}
+
+#[test]
+fn ndjson_fast_const_lam_forall_and_unescaped_str_parity() {
+    let long_name = "long_identifier_exceeding_32_bytes_for_simd_tail_check";
+    assert!(long_name.len() > 32);
+    let doc = format!(
+        concat!(
+            "{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"u\"}}}}\n",
+            "{{\"in\":2,\"str\":{{\"pre\":0,\"str\":\"{long}\"}}}}\n",
+            "{{\"in\":3,\"str\":{{\"pre\":0,\"str\":\"αβγ\"}}}}\n",
+            "{{\"in\":4,\"num\":{{\"i\":42,\"pre\":2}}}}\n",
+            "{{\"il\":1,\"param\":1}}\n",
+            "{{\"il\":2,\"succ\":0}}\n",
+            "{{\"ie\":0,\"sort\":0}}\n",
+            "{{\"ie\":1,\"sort\":2}}\n",
+            "{{\"const\":{{\"name\":2,\"us\":[]}},\"ie\":2}}\n",
+            "{{\"const\":{{\"name\":3,\"us\":[0]}},\"ie\":3}}\n",
+            "{{\"bvar\":0,\"ie\":4}}\n",
+            "{{\"forallE\":{{\"binderInfo\":\"default\",\"body\":3,\"name\":4,\"type\":3}},\"ie\":5}}\n",
+            "{{\"ie\":6,\"lam\":{{\"binderInfo\":\"default\",\"body\":4,\"name\":4,\"type\":3}}}}\n",
+            "{{\"app\":{{\"arg\":2,\"fn\":6}},\"ie\":7}}\n",
+            "{{\"axiom\":{{\"isUnsafe\":false,\"levelParams\":[],\"name\":2,\"type\":1}}}}\n",
+            "{{\"axiom\":{{\"isUnsafe\":false,\"levelParams\":[1],\"name\":3,\"type\":0}}}}\n",
+            "{{\"thm\":{{\"all\":[4],\"levelParams\":[],\"name\":4,\"type\":5,\"value\":6}}}}\n",
+        ),
+        long = long_name
+    );
+    let arena = parse_ndjson(doc.as_bytes()).expect("GlobalArena parse must succeed");
+    let direct = parse_ndjson_direct(doc.as_bytes(), CheckPolicy::StrictArena)
+        .expect("DirectProgram parse must succeed");
+    assert_eq!(arena.num_decls(), 3);
+    let (o_arena, _) = flk_kernel::check_arena_v2(&arena, flk_kernel::decl::CheckConfig::default());
+    let (o_direct, _) =
+        flk_kernel::check_direct_program(&direct, flk_kernel::decl::CheckConfig::default());
+    assert!(matches!(o_arena, flk_ir::types::KernelOutcome::Accepted));
+    assert!(matches!(o_direct, flk_ir::types::KernelOutcome::Accepted));
+
+    // `unescaped_str` edge cases: empty, <=32B ASCII, >32B ASCII, UTF-8, escape, control char.
+    for (raw, expected) in [
+        (b"\"rest".as_slice(), Some("")),
+        (b"abc\"rest".as_slice(), Some("abc")),
+        (
+            b"0123456789012345678901234567890123456789\"rest".as_slice(),
+            Some("0123456789012345678901234567890123456789"),
+        ),
+        ("αβγ\"rest".as_bytes(), Some("αβγ")),
+        (b"ab\\nc\"rest".as_slice(), None),
+        (b"ab\x01c\"rest".as_slice(), None),
+        (
+            b"0123456789012345678901234567890123\x07\"rest".as_slice(),
+            None,
+        ),
+        (b"unterminated".as_slice(), None),
+    ] {
+        let mut c = Compact(raw);
+        assert_eq!(c.unescaped_str(), expected);
+    }
+
+    // Unknown name ID inside fast_const / fast_forall / fast_ie_lam must fall back and reject cleanly.
+    for bad in [
+        "{\"const\":{\"name\":999,\"us\":[]},\"ie\":0}\n",
+        "{\"ie\":0,\"sort\":0}\n{\"forallE\":{\"binderInfo\":\"default\",\"body\":0,\"name\":999,\"type\":0},\"ie\":1}\n",
+        "{\"ie\":0,\"sort\":0}\n{\"ie\":1,\"lam\":{\"binderInfo\":\"default\",\"body\":0,\"name\":999,\"type\":0}}\n",
+    ] {
+        assert_eq!(
+            parse_ndjson(bad.as_bytes()).unwrap_err().code,
+            "PARSE_ERROR"
+        );
+    }
+}
+
+#[test]
+fn swar_number_u32_9digit_and_ascii_ie_boundaries() {
+    // 1..=9 digit exactness, leading-zero rejection, and >=10 digit fallback.
+    for (raw, exp, rem) in [
+        ("0,x", Some(0u32), ",x"),
+        ("0}\n", Some(0), "}\n"),
+        ("0,xxxxxxxx", Some(0), ",xxxxxxxx"),
+        ("00,x", None, ""),
+        ("00,xxxxxxx", None, ""),
+        ("01234567,x", None, ""),
+        ("7,x", Some(7), ",x"),
+        ("99999,x", Some(99_999), ",x"),
+        ("100000,x", Some(100_000), ",x"),
+        ("99999999,x", Some(99_999_999), ",x"),
+        ("100000000,x", Some(100_000_000), ",x"),
+        ("107037711}\n", Some(107_037_711), "}\n"),
+        ("268435455,x", Some(268_435_455), ",x"),
+        ("999999999,x", Some(999_999_999), ",x"),
+        ("1000000000,x", None, ""),
+        (",xxxxxxxxx", None, ""),
+    ] {
+        let mut c = Compact(raw.as_bytes());
+        assert_eq!(c.number_u32(), exp, "input={raw:?}");
+        if exp.is_some() {
+            assert_eq!(c.0, rem.as_bytes(), "rem for input={raw:?}");
+        }
+    }
+
+    // `AsciiIe` carry boundaries across 5->6, 6->7, 7->8, 8->9, 9->10 digits.
+    let mut ie = AsciiIe::new();
+    for start in [
+        0u32,
+        8,
+        99_998,
+        999_998,
+        9_999_998,
+        99_999_998,
+        107_037_705,
+        999_999_998,
+        u32::MAX - 2,
+    ] {
+        ie.sync(start);
+        for step in 0..=2u32 {
+            let v = start + step;
+            let with_end = format!("{v}}}\ntail");
+            let digits = format!("{v},\"lam\":{{}}}}\n");
+            let wrong = format!("{}}}\ntail", v.wrapping_add(1));
+            assert_eq!(
+                ie.match_with_end(with_end.as_bytes()),
+                Some(b"tail".as_slice())
+            );
+            assert_eq!(ie.match_with_end(wrong.as_bytes()), None);
+            assert_eq!(
+                ie.match_digits(digits.as_bytes()),
+                Some(b",\"lam\":{}}\n".as_slice())
+            );
+            assert_eq!(ie.match_digits(wrong.as_bytes()), None);
+            if let Some(next) = v.checked_add(1) {
+                ie.inc(next);
+            }
+        }
+    }
+
+    // `const` with 2 universe args (`const2`) parity between GlobalArena and DirectProgram.
+    let doc = concat!(
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"u\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"v\"}}\n",
+        "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
+        "{\"il\":1,\"param\":1}\n",
+        "{\"il\":2,\"param\":2}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"const\":{\"name\":3,\"us\":[1,2]},\"ie\":1}\n",
+        "{\"const\":{\"name\":3,\"us\":[0,0]},\"ie\":2}\n",
+        "{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[1,2],\"name\":3,\"type\":0}}\n",
+    );
+    let arena = parse_ndjson(doc.as_bytes()).expect("GlobalArena parse");
+    let direct =
+        parse_ndjson_direct(doc.as_bytes(), CheckPolicy::StrictArena).expect("DirectProgram parse");
+    let (o1, _) = flk_kernel::check_arena_v2(&arena, flk_kernel::decl::CheckConfig::default());
+    let (o2, _) =
+        flk_kernel::check_direct_program(&direct, flk_kernel::decl::CheckConfig::default());
+    assert!(matches!(o1, flk_ir::types::KernelOutcome::Accepted));
+    assert!(matches!(o2, flk_ir::types::KernelOutcome::Accepted));
+}
+
+#[test]
+fn issue422_export_version_and_unified_line_framer_parity() {
+    assert_eq!(ExportVersion::parse("3.1.0"), Some(ExportVersion::V3_1_0));
+    assert_eq!(ExportVersion::parse("3.2.0"), Some(ExportVersion::V3_2_0));
+    assert_eq!(ExportVersion::parse("9.9.9"), None);
+    assert_eq!(ExportVersion::V3_1_0.as_str(), "3.1.0");
+    assert_eq!(ExportVersion::V3_2_0.as_str(), "3.2.0");
+
+    // Push-based DirectNdjsonStream and Read-based parse_ndjson_reader_direct_with_summary
+    // share LineFramer and must agree across arbitrary byte-by-byte chunking.
+    let doc = b"{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n{\"in\":1,\"str\":{\"pre\":0,\"str\":\"P\"}}\n{\"ie\":0,\"sort\":0}\n{\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}\n";
+    let mut stream = DirectNdjsonStream::new(CheckPolicy::StrictArena, doc.len() as u64);
+    for chunk in doc.chunks(7) {
+        stream.push(chunk).unwrap();
+    }
+    let direct_stream = stream.finish().unwrap();
+    let mut cur = std::io::Cursor::new(doc.as_slice());
+    let (direct_reader, summary) = parse_ndjson_reader_direct_with_summary(
+        &mut cur,
+        0,
+        doc.len() as u64,
+        "<framer>",
+        true,
+        CheckPolicy::StrictArena,
+    )
+    .unwrap();
+    let direct_reader = direct_reader.unwrap();
+    let (o1, s1) =
+        check_direct_program(&direct_stream, crate::kernel::decl::CheckConfig::default());
+    let (o2, s2) =
+        check_direct_program(&direct_reader, crate::kernel::decl::CheckConfig::default());
+    assert!(matches!(o1, KernelOutcome::Accepted));
+    assert!(matches!(o2, KernelOutcome::Accepted));
+    assert_eq!(s1.total_decls, s2.total_decls);
+    assert_eq!(summary.bytes_read, doc.len() as u64);
+    assert!(summary.has_records);
+    assert_eq!(
+        summary.sha256.as_deref(),
+        Some(crate::receipt::sha256_hex(doc).as_str())
+    );
+}
