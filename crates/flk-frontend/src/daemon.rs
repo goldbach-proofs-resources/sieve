@@ -229,48 +229,11 @@ fn append_id(output: &mut String, id: Option<&str>) {
 }
 
 fn write_json_string(output: &mut String, value: &str) {
-    use std::fmt::Write as _;
-    output.push('"');
-    let bytes = value.as_bytes();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' || b == b'\\' || b < 0x20 {
-            if start < i {
-                output.push_str(&value[start..i]);
-            }
-            match b {
-                b'"' => output.push_str("\\\""),
-                b'\\' => output.push_str("\\\\"),
-                b'\n' => output.push_str("\\n"),
-                b'\r' => output.push_str("\\r"),
-                b'\t' => output.push_str("\\t"),
-                0x08 => output.push_str("\\b"),
-                0x0c => output.push_str("\\f"),
-                control => {
-                    let _ = write!(output, "\\u{:04x}", u32::from(control));
-                }
-            }
-            start = i + 1;
-        }
-        i += 1;
-    }
-    if start < bytes.len() {
-        output.push_str(&value[start..]);
-    }
-    output.push('"');
+    crate::json::push_json_escaped(output, value);
 }
 
 fn write_json_strings(output: &mut String, values: &[String]) {
-    output.push('[');
-    for (idx, value) in values.iter().enumerate() {
-        if idx > 0 {
-            output.push(',');
-        }
-        write_json_string(output, value);
-    }
-    output.push(']');
+    crate::json::push_json_str_array(output, values, ",");
 }
 
 struct Parser<'a> {
@@ -319,74 +282,9 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn hex_quad(&mut self) -> ParseResult<u32> {
-        let mut value = 0;
-        for _ in 0..4 {
-            let digit = self
-                .peek()
-                .and_then(|byte| (byte as char).to_digit(16))
-                .ok_or("invalid Unicode escape")?;
-            value = (value << 4) | digit;
-            self.offset += 1;
-        }
-        Ok(value)
-    }
-
     fn string(&mut self) -> ParseResult<String> {
         self.expect(b'"')?;
-        let mut value = String::new();
-        let bytes = self.input.as_bytes();
-        loop {
-            let rest = &bytes[self.offset..];
-            let Some(rel) = memchr::memchr2(b'"', b'\\', rest) else {
-                if rest.iter().any(|&b| b < 0x20) {
-                    return Err("unescaped control character");
-                }
-                return Err("unterminated string");
-            };
-            let run = &rest[..rel];
-            if run.iter().any(|&b| b < 0x20) {
-                return Err("unescaped control character");
-            }
-            if rel > 0 {
-                value.push_str(&self.input[self.offset..self.offset + rel]);
-                self.offset += rel;
-            }
-            if bytes[self.offset] == b'"' {
-                self.offset += 1;
-                return Ok(value);
-            }
-            // Escape sequence (`bytes[self.offset] == b'\\'`).
-            self.offset += 1;
-            let escaped = self.peek().ok_or("unterminated escape")?;
-            self.offset += 1;
-            value.push(match escaped {
-                b'"' => '"',
-                b'\\' => '\\',
-                b'/' => '/',
-                b'b' => '\u{08}',
-                b'f' => '\u{0c}',
-                b'n' => '\n',
-                b'r' => '\r',
-                b't' => '\t',
-                b'u' => {
-                    let mut code = self.hex_quad()?;
-                    if (0xd800..=0xdbff).contains(&code) {
-                        if !self.input[self.offset..].starts_with("\\u") {
-                            return Err("missing low surrogate");
-                        }
-                        self.offset += 2;
-                        let low = self.hex_quad()?;
-                        if !(0xdc00..=0xdfff).contains(&low) {
-                            return Err("invalid low surrogate");
-                        }
-                        code = 0x10000 + ((code - 0xd800) << 10) + low - 0xdc00;
-                    }
-                    char::from_u32(code).ok_or("invalid Unicode scalar")?
-                }
-                _ => return Err("invalid string escape"),
-            });
-        }
+        crate::json::parse_json_string_after_open_quote(self.input.as_bytes(), &mut self.offset)
     }
 
     fn strings(&mut self) -> ParseResult<Vec<String>> {
