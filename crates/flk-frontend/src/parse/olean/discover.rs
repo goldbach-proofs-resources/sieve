@@ -701,7 +701,7 @@ fn read_region_header<R: Read + Seek>(
     let mut buf = [0u8; 96];
     stream.read_exact_at(len, 0, &mut buf[..prefix_len])?;
     let (hdr, header_len) = super::header::OleanHeader::read_prefix(&buf[..prefix_len], len)?;
-    let root_bytes: [u8; 8] = buf
+    let root_bytes: [u8; 8] = buf[..prefix_len]
         .get(header_len..header_len + 8)
         .and_then(|s| s.try_into().ok())
         .ok_or_else(|| format_error("truncated import metadata"))?;
@@ -1600,5 +1600,48 @@ mod tests {
         assert!(delta2.extra_theorems.is_empty());
         assert!(delta2.upgraded_base_undo.is_empty());
         assert_eq!(a.num_decls(), start2);
+    }
+
+    #[test]
+    fn pr438_truncated_header_without_root_ptr_rejected() {
+        let base = 0x10000u64;
+        // v1 header is 56 bytes; root_ptr occupies bytes 56..64.
+        for len in 56usize..64 {
+            let mut b = vec![0u8; len];
+            b[..6].copy_from_slice(b"olean\x01");
+            b[6..46].fill(b'a');
+            b[48..56].copy_from_slice(&base.to_le_bytes());
+            if len > 56 {
+                // Non-zero byte at offset 56 would fabricate `root_ptr = 1` if tail were over-read.
+                b[56] = 1;
+            }
+            let err = metadata(Cursor::new(b.as_slice()), len as u64)
+                .expect_err(&format!("v1 len={len} missing root_ptr must fail"));
+            assert_eq!(err.code, "olean_format", "v1 len={len}: {err:?}");
+            assert!(
+                err.detail.contains("truncated import metadata"),
+                "v1 len={len}: {err:?}"
+            );
+        }
+
+        // v2 header is 88 bytes; root_ptr occupies bytes 88..96.
+        for len in 88usize..96 {
+            let mut b = vec![0u8; len];
+            b[..6].copy_from_slice(b"olean\x02");
+            b[6] = 1;
+            b[7..13].copy_from_slice(b"4.36.0");
+            b[40..80].fill(b'a');
+            b[80..88].copy_from_slice(&base.to_le_bytes());
+            if len > 88 {
+                b[88] = 1;
+            }
+            let err = metadata(Cursor::new(b.as_slice()), len as u64)
+                .expect_err(&format!("v2 len={len} missing root_ptr must fail"));
+            assert_eq!(err.code, "olean_format", "v2 len={len}: {err:?}");
+            assert!(
+                err.detail.contains("truncated import metadata"),
+                "v2 len={len}: {err:?}"
+            );
+        }
     }
 }

@@ -479,6 +479,7 @@ FAIL_CLOSED_FILES = {
 FAIL_CLOSED_DIR_PREFIXES = (
     "crates/flk-builtins-audit/src/",
     "crates/flk-cli/src/",
+    "crates/flk-frontend/src/parse/olean/",
 )
 
 
@@ -2008,6 +2009,13 @@ line2\'\'\'
             "crates/flk-cli/src/ndjson.rs",
             "crates/flk-cli/src/report.rs",
             "crates/flk-cli/src/runner.rs",
+            "crates/flk-frontend/src/parse/olean/mod.rs",
+            "crates/flk-frontend/src/parse/olean/header.rs",
+            "crates/flk-frontend/src/parse/olean/discover.rs",
+            "crates/flk-frontend/src/parse/olean/fast.rs",
+            "crates/flk-frontend/src/parse/olean/remap.rs",
+            "crates/flk-frontend/src/parse/olean/private.rs",
+            "crates/flk-frontend/src/parse/olean/lazy.rs",
         ):
             _check(
                 is_fail_closed_path(sub_file, FAIL_CLOSED_FILES),
