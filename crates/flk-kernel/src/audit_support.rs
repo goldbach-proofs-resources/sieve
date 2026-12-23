@@ -9,8 +9,8 @@ use crate::compute::SharedNaturals;
 use crate::nat::Primitives;
 use crate::source::{
     ColdNames, DeclEntry, DeclKind, OwnedProgram, ProgramView, RecRuleEntry, SrcExpr, BVAR_MASK, E,
-    HIGH_USE, PARTIAL_BIT, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_CONST, TAG_FVAR, TAG_LAM,
-    TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
+    HIGH_USE, PARTIAL_BIT, SKIPPED_PARTIAL, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_CONST, TAG_FVAR,
+    TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
 };
 use crate::types::{DeclId, KernelError, LevelId, LevelNode, NameId, NameNode, QuotKind};
 use crate::{Check, Scope, Val, ABS, V};
@@ -207,7 +207,7 @@ impl<'a> AuditProgramView<'a> {
         if slot == SKIPPED_UNSAFE {
             return AuditSlot::Unsafe;
         }
-        if (slot & PARTIAL_BIT) != 0 {
+        if slot == SKIPPED_PARTIAL || (slot & PARTIAL_BIT) != 0 {
             return AuditSlot::Partial;
         }
         let Some(entry) = self.program.decls.get(slot as usize) else {

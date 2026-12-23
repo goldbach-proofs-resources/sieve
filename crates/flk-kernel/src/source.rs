@@ -36,6 +36,11 @@ pub(crate) const PARTIAL_BIT: u32 = 1 << 31;
 /// Sentinel in `by_name` denoting a duplicate-checked unsafe declaration skipped under
 /// `CheckPolicy::OleanLibrary` (invisible to all verification passes).
 pub(crate) const SKIPPED_UNSAFE: u32 = u32::MAX - 1;
+/// Sentinel in `by_name` denoting a `DefinitionSafety::Partial` declaration omitted from
+/// subset `OwnedProgram`s (`from_arena_subset`) without adding a `compiler_partials` entry.
+/// Preserves the invariant that any `(raw & PARTIAL_BIT) != 0` slot outside `{u32::MAX,
+/// SKIPPED_UNSAFE, SKIPPED_PARTIAL}` holds a valid `compiler_partials` index.
+pub(crate) const SKIPPED_PARTIAL: u32 = u32::MAX - 2;
 
 pub(crate) const TAG_BVAR: u32 = 0;
 pub(crate) const TAG_SORT: u32 = 1;
@@ -807,10 +812,11 @@ pub(crate) struct OwnedProgram {
     pub(crate) ctors: Vec<CtorEntry>,
     pub(crate) recs: Vec<RecEntry>,
     pub(crate) groups: Vec<Group>,
-    /// 4-state dense lookup indexed by `NameId`:
+    /// 5-state dense lookup indexed by `NameId`:
     /// - `u32::MAX`: unseen / unregistered
     /// - `SKIPPED_UNSAFE`: duplicate-checked unsafe decl skipped under `OleanLibrary`
-    /// - `PARTIAL_BIT | pidx`: `compiler_partials[pidx]`
+    /// - `SKIPPED_PARTIAL`: partial decl omitted from subset programs (`from_arena_subset`)
+    /// - `PARTIAL_BIT | pidx`: `compiler_partials[pidx]` (`pidx < SKIPPED_PARTIAL & !PARTIAL_BIT`)
     /// - `0..PARTIAL_BIT`: logical `decls[idx]`
     pub(crate) by_name: Vec<u32>,
     /// 1-byte declaration class flags indexed by `Name`, kept strictly synced with `by_name`.
@@ -2755,7 +2761,7 @@ impl OwnedProgram {
                         (CheckPolicy::OleanLibrary, DefinitionSafety::Partial) => {
                             if is_compiler_partial(arena, d) {
                                 let pidx = self.compiler_partials.len() as u32;
-                                if pidx >= PARTIAL_BIT {
+                                if pidx >= (SKIPPED_PARTIAL & !PARTIAL_BIT) {
                                     return Err(V2Error::invalid(
                                         "TOO_MANY_DECLS",
                                         "compiler partial count exceeds 31-bit capacity",
@@ -3118,7 +3124,7 @@ impl OwnedProgram {
 
     #[inline]
     fn flag_for_encoded(&self, encoded: u32) -> u8 {
-        if encoded == u32::MAX || encoded == SKIPPED_UNSAFE {
+        if encoded == u32::MAX || encoded == SKIPPED_UNSAFE || encoded == SKIPPED_PARTIAL {
             return 0;
         }
         let kind = if (encoded & PARTIAL_BIT) != 0 {
@@ -3501,7 +3507,7 @@ impl OwnedProgram {
                         continue;
                     }
                     if *safety == DefinitionSafety::Partial {
-                        owned.by_name[ni] = PARTIAL_BIT;
+                        owned.by_name[ni] = SKIPPED_PARTIAL;
                         continue;
                     }
                     let ty_e =
@@ -4097,5 +4103,71 @@ mod tests {
         assert!(check_decl_all(&a, n_a, &[]).is_err());
         assert!(check_decl_all(&a, n_a, &[n_b]).is_err());
         assert!(check_decl_all(&a, n_a, &[n_a, n_a]).is_err());
+    }
+
+    #[test]
+    fn pr436_subset_partial_sentinel_preserves_by_name_and_check_invariants() {
+        use crate::audit_support::{AuditProgramView, AuditSlot};
+        use crate::check::Check;
+        use crate::nat::Primitives;
+        use crate::SharedNaturals;
+
+        let mut a = GlobalArena::new();
+        let prop = a.intern_sort(LevelId::ZERO);
+        let n_part = a.intern_name_str(NameId::ANONYMOUS, "PartialWatched");
+        let n_unsf = a.intern_name_str(NameId::ANONYMOUS, "UnsafeWatched");
+        let d_part = a.push_decl(Decl::Definition {
+            name: n_part,
+            level_params: Box::default(),
+            ty: prop,
+            val: prop,
+            hints: ReducibilityHints::Opaque,
+            safety: DefinitionSafety::Partial,
+            all: vec![n_part].into(),
+        });
+        let d_unsf = a.push_decl(Decl::Definition {
+            name: n_unsf,
+            level_params: Box::default(),
+            ty: prop,
+            val: prop,
+            hints: ReducibilityHints::Opaque,
+            safety: DefinitionSafety::Unsafe,
+            all: vec![n_unsf].into(),
+        });
+
+        let (mut owned, uses) = OwnedProgram::from_arena_subset(&a, &[d_part, d_unsf])
+            .expect("subset with partial and unsafe decls must succeed");
+        assert!(owned.compiler_partials.is_empty());
+        assert_eq!(owned.by_name[n_part.0 as usize], SKIPPED_PARTIAL);
+        assert_eq!(owned.by_name[n_unsf.0 as usize], SKIPPED_UNSAFE);
+
+        // `flag_for_encoded` and `rebuild_name_flags` must not index empty `compiler_partials`.
+        assert_eq!(owned.flag_for_encoded(SKIPPED_PARTIAL), 0);
+        assert_eq!(owned.flag_for_encoded(SKIPPED_UNSAFE), 0);
+        owned.rebuild_name_flags();
+        assert_eq!(owned.name_flags[n_part.0 as usize], 0);
+        assert_eq!(owned.name_flags[n_unsf.0 as usize], 0);
+
+        let view = owned.view_with_uses(&a, &uses);
+        // `Check::decl` with `allow_partials = true` must return UNKNOWN_CONST, never panic OOB.
+        let naturals = SharedNaturals::default();
+        let prim = Primitives::new(&view);
+        let mut check = Check::new(&view, prim, &naturals);
+        check.limit = u32::MAX;
+        check.allow_partials = true;
+        for name in [n_part, n_unsf] {
+            let err = check
+                .decl(name.0)
+                .expect_err("skipped partial/unsafe must return UNKNOWN_CONST");
+            assert!(matches!(
+                err.into_outcome(),
+                KernelOutcome::Rejected(ref e) if e.code == "UNKNOWN_CONST"
+            ));
+        }
+
+        // `AuditProgramView::get_slot` still distinguishes Partial vs Unsafe accurately.
+        let audit_view = AuditProgramView::new(&view);
+        assert!(matches!(audit_view.get_slot(n_part), AuditSlot::Partial));
+        assert!(matches!(audit_view.get_slot(n_unsf), AuditSlot::Unsafe));
     }
 }

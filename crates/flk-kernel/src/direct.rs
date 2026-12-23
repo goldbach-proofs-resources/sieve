@@ -20,8 +20,8 @@ use super::source::{
     check_decl_all, check_dup_level_params, intern_name_list, register_name, ColdNames, DeclEntry,
     DeclKind, Group, List, Lists, Name, NameAccess, OwnedProgram, ProgramView, SrcExpr, BVAR_MASK,
     E, HIGH_USE, MAX_28BIT, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64, OPEN_LEVELS, PARTIAL_BIT,
-    SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ,
-    TAG_SORT, TAG_STR,
+    SKIPPED_PARTIAL, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM, TAG_LET, TAG_NAT,
+    TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
 };
 use super::{resolve_threads, run_program_phases, CheckPolicy, Timer, V2Error, R};
 use crate::arena::intern::{expr_uses, WellKnownNames};
@@ -1728,7 +1728,7 @@ impl DirectProgramBuilder {
                         );
                     if is_compiler {
                         let pidx = s.owned.compiler_partials.len() as u32;
-                        if pidx >= PARTIAL_BIT {
+                        if pidx >= (SKIPPED_PARTIAL & !PARTIAL_BIT) {
                             return Err(V2Error::invalid(
                                 "TOO_MANY_DECLS",
                                 "compiler partial count exceeds 31-bit capacity",

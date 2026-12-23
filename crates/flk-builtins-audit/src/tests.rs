@@ -769,3 +769,47 @@ fn issue419_audit_program_view_consuming_post_check_accepts_rejects_and_skips_on
         assert!(matches!(outcome, KernelOutcome::Rejected(_)));
     }
 }
+
+#[test]
+fn pr436_verify_builtins_rejects_unsafe_and_partial_watched_decls() {
+    for (label, safety) in [
+        ("unsafe", DefinitionSafety::Unsafe),
+        ("partial", DefinitionSafety::Partial),
+    ] {
+        let mut arena = GlobalArena::new();
+        let u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = arena.intern_level(LevelNode::Param(u));
+        let sort_u = arena.intern_sort(lu);
+        let b0 = arena.intern_bvar(0);
+        let n_out = arena.intern_name_str(NameId::ANONYMOUS, "outParam");
+        let ty = arena.intern_forall(NameId::ANONYMOUS, sort_u, sort_u, BinderInfo::Default);
+        let val = arena.intern_lam(NameId::ANONYMOUS, sort_u, b0, BinderInfo::Default);
+        arena.push_decl(Decl::Definition {
+            name: n_out,
+            level_params: vec![u].into(),
+            ty,
+            val,
+            hints: ReducibilityHints::Abbrev,
+            safety,
+            all: vec![n_out].into(),
+        });
+        let err = crate::verify_builtins(&arena)
+            .expect_err(&format!("{label} watched builtin must be rejected"));
+        assert_eq!(err.code, ERR_CODE, "{label} error: {err:?}");
+    }
+
+    // Also verify unsafe watched Axiom is rejected cleanly via subset audit.
+    {
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        arena.push_decl(Decl::Axiom {
+            name: n_nat,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: true,
+        });
+        let err = crate::verify_builtins(&arena).expect_err("unsafe Nat axiom must be rejected");
+        assert_eq!(err.code, ERR_CODE);
+    }
+}

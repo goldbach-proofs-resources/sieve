@@ -8,7 +8,8 @@ use crate::index::{fold, mix};
 use crate::locals::{self, mark, merge};
 use crate::nat::Primitives;
 use crate::source::{
-    self, DeclEntry, DeclKind, List, Name, ProgramView, BVAR_MASK, E, PARTIAL_BIT, SKIPPED_UNSAFE,
+    self, DeclEntry, DeclKind, List, Name, ProgramView, BVAR_MASK, E, PARTIAL_BIT, SKIPPED_PARTIAL,
+    SKIPPED_UNSAFE,
 };
 use crate::{
     Binding, Env, Heap, Memo, Scope, SmallArgs, TransparencyMode, V2Error, Val, ABS, MAX_HEAP_ARGS,
@@ -785,7 +786,7 @@ impl<'a> Check<'a> {
                 format!("unknown constant {}", self.p.display_name(n)),
             ));
         };
-        if ix == u32::MAX || ix == SKIPPED_UNSAFE {
+        if ix == u32::MAX || ix == SKIPPED_UNSAFE || ix == SKIPPED_PARTIAL {
             return Err(V2Error::invalid(
                 "UNKNOWN_CONST",
                 format!("unknown constant {}", self.p.display_name(n)),
