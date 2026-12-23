@@ -513,6 +513,7 @@ impl<'a> V2Transaction<'a> {
             && a.cold_levels.len() >= c.cold_levels_len
             && a.cold_bignats.len() >= c.cold_bignats_len
             && a.cold_strings.len() >= c.cold_strings_len
+            && a.cold_bytes.len() >= c.cold_bytes_len
             && a.decls.len() >= c.decls_len
             && a.inductive_blocks.len() >= c.inductive_blocks_len
             && a.extra_theorems.len() >= c.extra_theorems_len
@@ -778,6 +779,7 @@ impl<'a> V2Transaction<'a> {
                 } else {
                     heap.eval.clear();
                     heap.equal.clear();
+                    heap.unit_like.clear();
                 }
                 let mut checker = Check::with_heap(
                     &program,

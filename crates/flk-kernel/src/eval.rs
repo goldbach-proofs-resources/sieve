@@ -2,8 +2,8 @@
 
 use crate::heap::{EvalFrame, EvalScratch};
 use crate::source::{
-    self, BVAR_MASK, E, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64, TAG_APP, TAG_BVAR, TAG_CONST,
-    TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
+    self, BVAR_MASK, E, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64, TAG_APP, TAG_BVAR, TAG_BYTES,
+    TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
 };
 use crate::{
     Check, Env, SmallArgs, V2Error, Val, ABS, MAX_CALL_ARITY, MAX_SEMANTIC_DEPTH,
@@ -197,6 +197,7 @@ impl Check<'_> {
                 _ => Err(V2Error::invalid("INVALID_NAT", "invalid nat encoding")),
             },
             TAG_STR => Ok(Val::Str(b)),
+            TAG_BYTES => Ok(Val::Bytes(b)),
             TAG_PROJ => {
                 let (n, idx) = self.p.projs[a as usize];
                 let inner = self.eval(b, env)?;
@@ -414,6 +415,11 @@ impl Check<'_> {
                         }
                         TAG_STR => {
                             let v = self.v(Val::Str(node.b()));
+                            self.h.eval.put(cur_e, key, v);
+                            result = v;
+                        }
+                        TAG_BYTES => {
+                            let v = self.v(Val::Bytes(node.b()));
                             self.h.eval.put(cur_e, key, v);
                             result = v;
                         }

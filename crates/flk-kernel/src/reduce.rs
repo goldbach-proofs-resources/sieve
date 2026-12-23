@@ -14,7 +14,7 @@ use super::{
 };
 use crate::types::QuotKind;
 
-enum CoreStep {
+pub(crate) enum CoreStep {
     Done(V),
     Continue(V),
 }
@@ -307,7 +307,8 @@ impl Check<'_> {
             | Val::Lam(..)
             | Val::Small(_)
             | Val::Big(_)
-            | Val::Str(_) => {
+            | Val::Str(_)
+            | Val::Bytes(_) => {
                 self.h.memo[root as usize].set_core(root);
                 Ok(root)
             }
@@ -387,8 +388,32 @@ impl Check<'_> {
                         t = b;
                         continue;
                     }
-                    Val::Proj(_, i, x) => {
+                    Val::Proj(sname, i, x) => {
                         let a = self.whnf(x)?;
+                        if self.p.v320 {
+                            if let Val::Str(si) = self.node(a) {
+                                if sname == self.prim.string && i == 0 {
+                                    self.validate_string()?;
+                                    self.steps += 1;
+                                    if self.steps >= self.budget {
+                                        return Err(V2Error::BudgetExhausted);
+                                    }
+                                    t = self.v(Val::Bytes(si | ABS));
+                                    continue;
+                                }
+                                break t;
+                            } else if let Val::Bytes(bi) = self.node(a) {
+                                if sname == self.prim.byte_array && i == 0 {
+                                    self.steps += 1;
+                                    if self.steps >= self.budget {
+                                        return Err(V2Error::BudgetExhausted);
+                                    }
+                                    t = self.byte_array_lit_data(bi)?;
+                                    continue;
+                                }
+                                break t;
+                            }
+                        }
                         let a = self.expand_literal(a)?;
                         match self.node(self.head(a)) {
                             Val::Const(k, _) => {
@@ -418,7 +443,8 @@ impl Check<'_> {
                             | Val::Proj(..)
                             | Val::Small(_)
                             | Val::Big(_)
-                            | Val::Str(_) => break t,
+                            | Val::Str(_)
+                            | Val::Bytes(_) => break t,
                         }
                     }
                     Val::App(..) => match self.reduce_app(t)? {
@@ -439,7 +465,8 @@ impl Check<'_> {
                     | Val::Lam(..)
                     | Val::Small(_)
                     | Val::Big(_)
-                    | Val::Str(_) => break t,
+                    | Val::Str(_)
+                    | Val::Bytes(_) => break t,
                 }
             };
             self.record_core(root, v);
@@ -525,7 +552,8 @@ impl Check<'_> {
                         | Val::Proj(..)
                         | Val::Small(_)
                         | Val::Big(_)
-                        | Val::Str(_) => {
+                        | Val::Str(_)
+                        | Val::Bytes(_) => {
                             let r = self.apps_from_span(f, xs_start + i, xs_len - i);
                             if r == t {
                                 return Ok(CoreStep::Done(t));
@@ -542,7 +570,8 @@ impl Check<'_> {
             | Val::Pi(..)
             | Val::Small(_)
             | Val::Big(_)
-            | Val::Str(_) => Ok(CoreStep::Done(t)),
+            | Val::Str(_)
+            | Val::Bytes(_) => Ok(CoreStep::Done(t)),
         }
     }
 
@@ -554,7 +583,11 @@ impl Check<'_> {
             return None;
         }
         let info = self.p.ind(n)?;
-        if info.all.len() != 1
+        if self.p.v320 {
+            if !info.has_eta() || info.ctors.len() != 1 {
+                return None;
+            }
+        } else if info.all.len() != 1
             || info.nested != 0
             || info.rec
             || info.indices != 0
@@ -566,7 +599,10 @@ impl Check<'_> {
         Some((ctor, self.p.ctor(ctor)?.fields))
     }
 
-    fn iota(&mut self, t: V, d: DeclEntry, r: &RecEntry, us: List) -> R<CoreStep> {
+    pub(crate) fn iota(&mut self, t: V, d: DeclEntry, r: &RecEntry, us: List) -> R<CoreStep> {
+        if r.rules.is_empty() {
+            return Ok(CoreStep::Done(t));
+        }
         let (xs_start, xs_len) = self.arg_span(t);
         let pos = r.major();
         if pos >= xs_len {
@@ -574,8 +610,8 @@ impl Check<'_> {
         }
         let item = self.h.args[xs_start + pos];
 
-        // Fast structure-eta shortcut for non-Prop non-recursive structures:
-        // avoids normalizing `major` when its family syntactically lives in `Type`.
+        // Fast structure-eta shortcut for non-recursive structures:
+        // avoids normalizing `major` when its family is eligible (`has_eta` in 3.2.0 or `Type` in 3.1.0).
         if let [rule] = r.rules.as_ref() {
             let already_ctor =
                 matches!(self.node(self.head(item)), Val::Const(k, _) if k == rule.ctor);
@@ -583,7 +619,8 @@ impl Check<'_> {
                 if let Some(c) = self.p.ctor(rule.ctor) {
                     if self.structure(c.induct).is_some() {
                         if let Some(fam) = self.p.get(c.induct) {
-                            if self.p.returns_type(fam.ty) && d.group == fam.group {
+                            if (self.p.v320 || self.p.returns_type(fam.ty)) && d.group == fam.group
+                            {
                                 self.eq_impure = true;
                                 self.whnf_used_k = true;
                                 let mut fields = SmallArgs::new();
@@ -605,8 +642,13 @@ impl Check<'_> {
             }
         }
 
-        // For K-reduction, inspect the major's type before forcing the proof term.
-        let mut major = if r.k {
+        // For K-reduction (and Prop majors in Lean 4.38 / #15371), do NOT whnf proof majors.
+        let skip_major_whnf = r.k
+            || (self.p.v320 && {
+                let ty = self.known_type(item)?;
+                self.prop(ty)?
+            });
+        let mut major = if skip_major_whnf {
             item
         } else {
             let m = self.whnf(item)?;
@@ -646,7 +688,7 @@ impl Check<'_> {
                             if self.eq(ct, ty)? {
                                 major = c;
                             }
-                        } else if !self.prop(ty)? {
+                        } else if self.p.v320 || !self.prop(ty)? {
                             for i in 0..info.fields {
                                 let p = self.v(Val::Proj(ind, i, major));
                                 projs.push(p);
@@ -662,7 +704,9 @@ impl Check<'_> {
 
         if r.k {
             if major == item {
-                major = self.whnf(item)?;
+                if !self.p.v320 {
+                    major = self.whnf(item)?;
+                }
             } else {
                 self.eq_impure = true;
                 self.whnf_used_k = true;
@@ -823,7 +867,8 @@ impl Check<'_> {
             | Val::Lam(..)
             | Val::Small(_)
             | Val::Big(_)
-            | Val::Str(_) => {
+            | Val::Str(_)
+            | Val::Bytes(_) => {
                 self.h.memo[t as usize].set_wh_pure(t);
                 Ok(t)
             }
@@ -955,6 +1000,7 @@ impl Check<'_> {
             CoreProj {
                 root: V,
                 cur: V,
+                sname: Name,
                 idx: u32,
             },
             CoreQuot {
@@ -1061,10 +1107,11 @@ impl Check<'_> {
                                 cur = b;
                                 continue;
                             }
-                            Val::Proj(_, idx, x) => {
+                            Val::Proj(sname, idx, x) => {
                                 stack.push(Frame::CoreProj {
                                     root: croot,
                                     cur,
+                                    sname,
                                     idx,
                                 });
                                 goal = Goal::Whnf(x);
@@ -1080,7 +1127,7 @@ impl Check<'_> {
                                                 let r = &self.p.recs[rec_idx as usize];
                                                 let pos = r.major();
                                                 let (xs_start, xs_len) = self.arg_span(cur);
-                                                if pos >= xs_len {
+                                                if r.rules.is_empty() || pos >= xs_len {
                                                     self.record_core(croot, cur);
                                                     if cur != croot {
                                                         self.h.memo[cur as usize].set_core(cur);
@@ -1100,7 +1147,10 @@ impl Check<'_> {
                                                                 if let Some(fam) =
                                                                     self.p.get(c.induct)
                                                                 {
-                                                                    if self.p.returns_type(fam.ty)
+                                                                    if (self.p.v320
+                                                                        || self
+                                                                            .p
+                                                                            .returns_type(fam.ty))
                                                                         && d.group == fam.group
                                                                     {
                                                                         self.eq_impure = true;
@@ -1154,6 +1204,63 @@ impl Check<'_> {
                                                     }
                                                 }
                                                 if !r.k {
+                                                    let skip_whnf = self.p.v320 && {
+                                                        let ty = self.known_type(item)?;
+                                                        self.prop(ty)?
+                                                    };
+                                                    if skip_whnf {
+                                                        if r.rules.len() == 1
+                                                            && !matches!(
+                                                                self.node(self.head(item)),
+                                                                Val::Const(n, _) if self.p.ctor(n).is_some()
+                                                            )
+                                                        {
+                                                            let ctor_name = r.rules[0].ctor;
+                                                            let info =
+                                                                self.p.ctor(ctor_name).ok_or_else(
+                                                                    || {
+                                                                        V2Error::invalid(
+                                                                            "BAD_REC_CTOR",
+                                                                            "recursor for non-constructor",
+                                                                        )
+                                                                    },
+                                                                )?;
+                                                            if self.structure(info.induct).is_some()
+                                                            {
+                                                                let ty = self.known_type(item)?;
+                                                                stack.push(
+                                                                    Frame::CoreIotaStructType {
+                                                                        root: croot,
+                                                                        cur,
+                                                                        d,
+                                                                        rec_idx,
+                                                                        us,
+                                                                        pos,
+                                                                        major: item,
+                                                                        ctor_name,
+                                                                    },
+                                                                );
+                                                                goal = Goal::Whnf(ty);
+                                                                continue 'dispatch;
+                                                            }
+                                                        }
+                                                        match self
+                                                            .finish_iota(cur, d, r, us, pos, item)?
+                                                        {
+                                                            CoreStep::Done(res) => {
+                                                                self.record_core(croot, res);
+                                                                if cur != croot {
+                                                                    self.record_core(cur, res);
+                                                                }
+                                                                break res;
+                                                            }
+                                                            CoreStep::Continue(next) => {
+                                                                self.charge_step()?;
+                                                                cur = next;
+                                                                continue;
+                                                            }
+                                                        }
+                                                    }
                                                     stack.push(Frame::CoreIotaMajor {
                                                         root: croot,
                                                         cur,
@@ -1254,7 +1361,8 @@ impl Check<'_> {
                                     | Val::Pi(..)
                                     | Val::Small(_)
                                     | Val::Big(_)
-                                    | Val::Str(_) => {
+                                    | Val::Str(_)
+                                    | Val::Bytes(_) => {
                                         self.record_core(croot, cur);
                                         if cur != croot {
                                             self.h.memo[cur as usize].set_core(cur);
@@ -1270,7 +1378,8 @@ impl Check<'_> {
                             | Val::Lam(..)
                             | Val::Small(_)
                             | Val::Big(_)
-                            | Val::Str(_) => {
+                            | Val::Str(_)
+                            | Val::Bytes(_) => {
                                 self.record_core(croot, cur);
                                 if cur != croot {
                                     self.h.memo[cur as usize].set_core(cur);
@@ -1347,8 +1456,45 @@ impl Check<'_> {
                     Frame::CoreProj {
                         root: croot,
                         cur,
+                        sname,
                         idx,
                     } => {
+                        if self.p.v320 {
+                            if let Val::Str(si) = self.node(result) {
+                                if sname == self.prim.string && idx == 0 {
+                                    self.validate_string()?;
+                                    let next = self.v(Val::Bytes(si | ABS));
+                                    self.charge_step()?;
+                                    goal = Goal::Core {
+                                        root: croot,
+                                        cur: next,
+                                    };
+                                    continue 'dispatch;
+                                }
+                                self.record_core(croot, cur);
+                                if cur != croot {
+                                    self.h.memo[cur as usize].set_core(cur);
+                                }
+                                result = cur;
+                                continue;
+                            } else if let Val::Bytes(bi) = self.node(result) {
+                                if sname == self.prim.byte_array && idx == 0 {
+                                    let next = self.byte_array_lit_data(bi)?;
+                                    self.charge_step()?;
+                                    goal = Goal::Core {
+                                        root: croot,
+                                        cur: next,
+                                    };
+                                    continue 'dispatch;
+                                }
+                                self.record_core(croot, cur);
+                                if cur != croot {
+                                    self.h.memo[cur as usize].set_core(cur);
+                                }
+                                result = cur;
+                                continue;
+                            }
+                        }
                         let a = self.expand_literal(result)?;
                         if let Val::Const(k, _) = self.node(self.head(a)) {
                             if let Some(ctor) = self.p.ctor(k) {
@@ -1459,7 +1605,8 @@ impl Check<'_> {
                             | Val::Proj(..)
                             | Val::Small(_)
                             | Val::Big(_)
-                            | Val::Str(_) => {
+                            | Val::Str(_)
+                            | Val::Bytes(_) => {
                                 let r = self.apps_from_span(result, xs_start + idx, xs_len - idx);
                                 if r == cur {
                                     self.record_core(croot, cur);
@@ -1559,7 +1706,7 @@ impl Check<'_> {
                                     ));
                                 }
                                 let c = self.apps_from_span(ctor, ty_start, info.params as usize);
-                                if !self.prop(ty)? {
+                                if self.p.v320 || !self.prop(ty)? {
                                     self.eq_impure = true;
                                     self.whnf_used_k = true;
                                     let mut projs = SmallArgs::new();
@@ -1624,7 +1771,7 @@ impl Check<'_> {
                                 }
                             }
                         }
-                        if major == item {
+                        if major == item && !self.p.v320 {
                             stack.push(Frame::CoreIotaKMajor {
                                 root: croot,
                                 cur,

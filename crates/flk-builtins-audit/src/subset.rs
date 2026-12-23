@@ -171,6 +171,8 @@ pub(crate) const WATCHED_STATIC_PATHS: &[&[&str]] = &[
     &["Array", "mk"],
     &["ByteArray"],
     &["ByteArray", "mk"],
+    &["ByteArray", "size"],
+    &["ByteArray", "getAsNat!"],
     &["ByteArray", "IsValidUTF8"],
     &["ByteArray", "IsValidUTF8", "intro"],
     &["String"],
@@ -265,6 +267,8 @@ pub(crate) fn is_watched_leaf_segment(leaf: &str) -> bool {
             | "utf8Encode"
             | "Array"
             | "ByteArray"
+            | "size"
+            | "getAsNat!"
             | "IsValidUTF8"
             | "String"
             | "ofByteArray"
@@ -376,6 +380,7 @@ fn collect_watched_closure(arena: &GlobalArena) -> ClosureResult {
                 | ExprTag::Sort
                 | ExprTag::LitNat
                 | ExprTag::LitStr
+                | ExprTag::LitBytes
                 | ExprTag::FVar => {}
             }
         }

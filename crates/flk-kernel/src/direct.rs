@@ -20,8 +20,8 @@ use super::source::{
     check_decl_all, check_dup_level_params, intern_name_list, register_name, ColdNames, DeclEntry,
     DeclKind, Group, List, Lists, Name, NameAccess, OwnedProgram, ProgramView, SrcExpr, BVAR_MASK,
     E, HIGH_USE, MAX_28BIT, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64, OPEN_LEVELS, PARTIAL_BIT,
-    SKIPPED_PARTIAL, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM, TAG_LET, TAG_NAT,
-    TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
+    SKIPPED_PARTIAL, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_BYTES, TAG_CONST, TAG_LAM, TAG_LET,
+    TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
 };
 use super::{resolve_threads, run_program_phases, CheckPolicy, Timer, V2Error, R};
 use crate::arena::intern::{expr_uses, WellKnownNames};
@@ -88,7 +88,13 @@ const SPECIAL_PATHS: &[&[&str]] = &[
     &["Quot", "ind"],
     &["String", "ofByteArray"],
     &["ByteArray"],
+    &["ByteArray", "size"],
+    &["ByteArray", "getAsNat!"],
     &["ByteArray", "IsValidUTF8"],
+    &["Array"],
+    &["Array", "mk"],
+    &["UInt8"],
+    &["UInt8", "ofNat"],
     &["of_decide_eq_true"],
     &["Decidable", "decide"],
     &["Std", "Tactic", "BVDecide", "Reflect", "Bool", "verifyCert"],
@@ -525,6 +531,7 @@ pub(crate) struct DirectCold {
     pub(crate) levels: Vec<LevelNode>,
     pub(crate) bignats: Vec<BigUint>,
     pub(crate) strings: Vec<Box<str>>,
+    pub(crate) byte_arrays: Vec<Box<[u8]>>,
     pub(crate) well_known: WellKnownNames,
     pub(crate) type_anns: [Option<Name>; 4],
 }
@@ -604,6 +611,7 @@ impl DirectProgram {
             uses: Cow::Borrowed(&self.uses),
             big: &self.cold.bignats,
             strings: &self.cold.strings,
+            byte_arrays: &self.cold.byte_arrays,
             levels: &self.cold.levels,
             well_known: self.cold.well_known,
             type_anns: self.cold.type_anns,
@@ -921,6 +929,7 @@ pub struct DirectProgramBuilder {
     level_index: Index,
     bignats: Vec<BigUint>,
     strings: Vec<Box<str>>,
+    byte_arrays: Vec<Box<[u8]>>,
     mdata_alias: FxHashMap<u32, u32>,
     has_mdata: bool,
     lvl_buf: Vec<u32>,
@@ -1024,6 +1033,7 @@ impl DirectProgramBuilder {
             level_index,
             bignats: Vec::new(),
             strings: Vec::new(),
+            byte_arrays: Vec::new(),
             mdata_alias: FxHashMap::default(),
             has_mdata: false,
             lvl_buf: Vec::with_capacity(16),
@@ -1046,6 +1056,7 @@ impl DirectProgramBuilder {
 
     #[inline]
     pub fn set_format_version(&mut self, ver: Box<str>) {
+        self.owned.v320 = ver.as_ref() == "3.2.0";
         self.format_version = Some(ver);
     }
 
@@ -1478,6 +1489,15 @@ impl DirectProgramBuilder {
     }
 
     #[inline]
+    pub fn push_bytes(&mut self, b: &[u8]) -> Result<ExprId, KernelError> {
+        let bytes_idx = u32::try_from(self.byte_arrays.len())
+            .map_err(|_| KernelError::new("DECLINED_LIMIT", "byteArray literal table overflow"))?;
+        let id = self.push_expr_raw(SrcExpr::new(TAG_BYTES, 0, bytes_idx), 0, 0)?;
+        self.byte_arrays.push(b.into());
+        Ok(id)
+    }
+
+    #[inline]
     pub fn push_proj(
         &mut self,
         struct_name: NameId,
@@ -1856,6 +1876,16 @@ impl DirectProgramBuilder {
         ctors: Vec<ConstructorInfo>,
         recs: Vec<RecursorInfo>,
     ) {
+        self.push_inductive_block_with_flags(types, &[], ctors, recs);
+    }
+
+    pub fn push_inductive_block_with_flags(
+        &mut self,
+        types: Vec<InductiveInfo>,
+        type_flags: &[u8],
+        ctors: Vec<ConstructorInfo>,
+        recs: Vec<RecursorInfo>,
+    ) {
         let block_len = types.len() + ctors.len() + recs.len();
         self.total_decls = self.total_decls.saturating_add(block_len);
         if types.is_empty() {
@@ -1873,7 +1903,7 @@ impl DirectProgramBuilder {
         {
             return;
         }
-        if let Err(err) = self.try_push_inductive_block(types, ctors, recs, block_len) {
+        if let Err(err) = self.try_push_inductive_block(types, type_flags, ctors, recs, block_len) {
             self.record_validation_err(err);
         }
     }
@@ -1881,6 +1911,7 @@ impl DirectProgramBuilder {
     fn try_push_inductive_block(
         &mut self,
         types: Vec<InductiveInfo>,
+        type_flags: &[u8],
         ctors: Vec<ConstructorInfo>,
         recs: Vec<RecursorInfo>,
         block_len: usize,
@@ -1918,15 +1949,16 @@ impl DirectProgramBuilder {
         let group_id = self.owned.groups.len() as u32;
         let group_first = self.owned.decls.len() as u32;
 
-        for info in &types {
+        for (ti, info) in types.iter().enumerate() {
             let new_id = self.owned.decls.len() as u32;
             self.register_name(info.name, new_id, false)?;
             check_dup_level_params(&self.names, info.name, &info.level_params)?;
             let ty = self.check_decl_root_expr(info.name, &info.level_params, info.ty)?;
             let params = self.intern_name_list(&info.level_params);
+            let flags = type_flags.get(ti).copied().unwrap_or(0);
             let entry = self
                 .owned
-                .build_ind_entry(&self.levels, info, ty, params, group_id);
+                .build_ind_entry(&self.levels, info, ty, params, group_id, flags);
             self.owned.decls.push(entry);
         }
         for info in &ctors {
@@ -2036,6 +2068,7 @@ impl DirectProgramBuilder {
             levels: self.levels,
             bignats: self.bignats,
             strings: self.strings,
+            byte_arrays: self.byte_arrays,
             well_known,
             type_anns,
         };

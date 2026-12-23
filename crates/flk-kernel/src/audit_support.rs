@@ -9,8 +9,8 @@ use crate::compute::SharedNaturals;
 use crate::nat::Primitives;
 use crate::source::{
     ColdNames, DeclEntry, DeclKind, OwnedProgram, ProgramView, RecRuleEntry, SrcExpr, BVAR_MASK, E,
-    HIGH_USE, PARTIAL_BIT, SKIPPED_PARTIAL, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_CONST, TAG_FVAR,
-    TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
+    HIGH_USE, PARTIAL_BIT, SKIPPED_PARTIAL, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_BYTES,
+    TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
 };
 use crate::types::{DeclId, KernelError, LevelId, LevelNode, NameId, NameNode, QuotKind};
 use crate::{Check, Scope, Val, ABS, V};
@@ -335,7 +335,7 @@ impl<'a> AuditProgramView<'a> {
                 TAG_PROJ => {
                     stack.push((node.b(), depth));
                 }
-                TAG_SORT | TAG_CONST | TAG_NAT | TAG_STR | TAG_FVAR => {}
+                TAG_SORT | TAG_CONST | TAG_NAT | TAG_STR | TAG_BYTES | TAG_FVAR => {}
                 _ => return false,
             }
         }

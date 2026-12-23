@@ -33,6 +33,7 @@ impl Fingerprint for Val {
             Val::Big(i) => (2, i),
             Val::Str(i) => (3, i),
             Val::Sort(u) => (4, u),
+            Val::Bytes(i) => (5, i),
         };
         mix(x, y)
     }

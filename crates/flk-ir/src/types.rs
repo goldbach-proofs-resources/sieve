@@ -95,6 +95,18 @@ pub enum ExprTag {
     Proj = 9,
     MData = 10,
     FVar = 11,
+    LitBytes = 12,
+}
+
+/// Per-inductive feature flags introduced by `lean4export` 3.2.0 (Lean v4.38, PR #16595).
+pub mod ind_flags {
+    /// Set iff explicit 3.2.0 per-inductive feature flags were provided (as opposed to 3.1.0).
+    pub const HAS_EXPLICIT_V320: u8 = 1 << 0;
+    pub const IS_IMPREDICATIVE: u8 = 1 << 1;
+    pub const IS_K: u8 = 1 << 2;
+    pub const HAS_PROJECTIONS: u8 = 1 << 3;
+    pub const HAS_ETA: u8 = 1 << 4;
+    pub const HAS_LARGE_ELIM: u8 = 1 << 5;
 }
 
 /// Bitflags packed into `ExprHot::flags`.
@@ -127,6 +139,7 @@ pub enum BinderInfo {
 /// - `LetE`:    `a = ty ExprId.0`, `b = value ExprId.0`, `c = body ExprId.0` (nonDep in flags)
 /// - `LitNat`:  `a = low32`, `b = high32` (if `c == 0` inline u64; else `c - 1` = cold BigNat idx)
 /// - `LitStr`:  `a = cold_str_idx`
+/// - `LitBytes`:`a = cold_bytes_idx`
 /// - `Proj`:    `a = struct_name NameId.0`, `b = field_idx`, `c = struct_expr ExprId.0`
 /// - `MData`:   `a = inner ExprId.0` (transparent to kernel!)
 /// - `FVar`:    `a = FVarId.0` (kernel-internal local free variable, `flags |= HAS_FVAR`)

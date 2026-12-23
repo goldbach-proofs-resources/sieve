@@ -212,6 +212,7 @@ impl RemapBuf {
                     }
                 }
                 ExprTag::LitStr => dst.intern_str(&src.cold_strings[e.a as usize]),
+                ExprTag::LitBytes => dst.intern_bytes(&src.cold_bytes[e.a as usize]),
                 ExprTag::MData => dst.intern_mdata(self.exprs[e.a as usize]),
                 ExprTag::Proj => {
                     dst.intern_proj(self.name(NameId(e.a)), e.b, self.exprs[e.c as usize])
@@ -292,6 +293,7 @@ impl RemapBuf {
                         ),
                     },
                     ExprTag::LitStr => dst.push_uninterned_str(src.get_lit_str(id)),
+                    ExprTag::LitBytes => dst.push_uninterned_bytes(src.get_lit_bytes(id)),
                     ExprTag::MData => dst.push_uninterned_mdata(self.exprs[e.a as usize]),
                     ExprTag::Proj => dst.push_uninterned_proj(
                         self.name(NameId(e.a)),

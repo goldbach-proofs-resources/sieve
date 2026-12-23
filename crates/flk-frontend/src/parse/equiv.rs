@@ -160,11 +160,15 @@ impl<'a> Comparison<'a> {
                 ExprTag::LitStr if self.a.get_lit_str(x) != self.b.get_lit_str(y) => {
                     return Err(diff("different string literals"))
                 }
+                ExprTag::LitBytes if self.a.get_lit_bytes(x) != self.b.get_lit_bytes(y) => {
+                    return Err(diff("different byteArray literals"))
+                }
                 ExprTag::MData
                 | ExprTag::FVar
                 | ExprTag::BVar
                 | ExprTag::Sort
-                | ExprTag::LitStr => {}
+                | ExprTag::LitStr
+                | ExprTag::LitBytes => {}
             }
         }
         Ok(())

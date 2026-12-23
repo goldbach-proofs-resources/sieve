@@ -474,6 +474,14 @@ fn hash_expr_str(s: &str) -> u64 {
     mix64(h.finish())
 }
 
+#[inline]
+fn hash_expr_bytes(b: &[u8]) -> u64 {
+    let mut h = FxHasher::default();
+    (ExprTag::LitBytes as u8).hash(&mut h);
+    b.hash(&mut h);
+    mix64(h.finish())
+}
+
 /// Exact slice bounds in `GlobalArena::decls` corresponding to one atomic NDJSON `inductive` block.
 /// Enables Role 3 to validate mutual/nested inductive blocks, forged `all` lists, and orphan recursors.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -521,6 +529,7 @@ pub enum ExprInput<'a> {
     LitNatU64(u64),
     LitNatBig(&'a BigUint),
     LitStr(&'a str),
+    LitBytes(&'a [u8]),
     Proj {
         struct_name: NameId,
         field_idx: u32,
@@ -560,6 +569,12 @@ macro_rules! for_each_well_known {
             string => &["String"],
             string_of_list => &["String", "ofList"],
             string_mk => &["String", "mk"],
+            byte_array => &["ByteArray"],
+            byte_array_size => &["ByteArray", "size"],
+            byte_array_get_as_nat => &["ByteArray", "getAsNat!"],
+            array_mk => &["Array", "mk"],
+            uint8 => &["UInt8"],
+            uint8_of_nat => &["UInt8", "ofNat"],
             list => &["List"],
             list_nil => &["List", "nil"],
             list_cons => &["List", "cons"],
@@ -690,6 +705,7 @@ pub struct ArenaCheckpoint {
     pub cold_levels_len: usize,
     pub cold_bignats_len: usize,
     pub cold_strings_len: usize,
+    pub cold_bytes_len: usize,
     pub decls_len: usize,
     pub inductive_blocks_len: usize,
     pub extra_theorems_len: usize,
@@ -725,12 +741,15 @@ pub struct GlobalArena {
     pub cold_levels: Vec<LevelId>,
     pub cold_bignats: Vec<BigUint>,
     pub cold_strings: Vec<Box<str>>,
+    pub cold_bytes: Vec<Box<[u8]>>,
     pub decls: Vec<Decl>,
     pub decl_by_name: FxHashMap<NameId, DeclId>,
     /// Per-level flag: true iff the `LevelNode` transitively contains any `LevelNode::Param`.
     pub level_has_param: Vec<bool>,
     /// Block grouping spans for atomic `inductive` declarations (parallel to NDJSON inductive lines).
     pub inductive_blocks: Vec<InductiveBlockSpan>,
+    /// Optional per-inductive 3.2.0 feature flags (`ind_flags::*`) keyed by inductive `NameId`.
+    pub ind_v320_flags: FxHashMap<NameId, u8>,
     /// Re-exported `Decl::Theorem` copies with identical signature to a primary declaration in
     /// `decls` but a distinct proof body (`val`) that must still be type-checked and axiom-audited.
     pub extra_theorems: Vec<Decl>,
@@ -946,6 +965,12 @@ impl GlobalArena {
                 }
                 ExprTag::LitStr => {
                     e.a += base_str;
+                }
+                ExprTag::LitBytes => {
+                    return Err(crate::types::KernelError::new(
+                        "olean_format",
+                        "LitBytes unsupported in split bulk append",
+                    ));
                 }
                 ExprTag::MData => {
                     e.a = remap_split_expr(e.a, persist_exprs_len, persist_base, tail_base);
@@ -1245,6 +1270,9 @@ impl GlobalArena {
                     }
                     (0u8, 0u16, 0u16)
                 }
+                ExprTag::LitBytes => {
+                    return Err(bad("LitBytes unsupported in snapshot arena parts"));
+                }
                 ExprTag::MData => {
                     if (e.a as usize) >= i {
                         return Err(bad("invalid MData child index in snapshot"));
@@ -1459,10 +1487,12 @@ impl GlobalArena {
             cold_levels: parts.cold_levels,
             cold_bignats: parts.cold_bignats,
             cold_strings: parts.cold_strings,
+            cold_bytes: Vec::new(),
             decls: parts.decls,
             decl_by_name,
             level_has_param,
             inductive_blocks: parts.inductive_blocks,
+            ind_v320_flags: FxHashMap::default(),
             extra_theorems: parts.extra_theorems,
             format_version: None,
             name_table,
@@ -1487,6 +1517,7 @@ impl GlobalArena {
         self.decls = Vec::new();
         self.decl_by_name = FxHashMap::default();
         self.inductive_blocks = Vec::new();
+        self.ind_v320_flags = FxHashMap::default();
         self.extra_theorems = Vec::new();
     }
 
@@ -1584,6 +1615,17 @@ impl GlobalArena {
                         return false;
                     }
                 }
+                ExprTag::LitBytes => {
+                    let Some(ba) = self.cold_bytes.get(ea.a as usize) else {
+                        return false;
+                    };
+                    let Some(bb) = self.cold_bytes.get(eb.a as usize) else {
+                        return false;
+                    };
+                    if ba != bb {
+                        return false;
+                    }
+                }
                 ExprTag::Proj => {
                     if ea.a != eb.a || ea.b != eb.b {
                         return false;
@@ -1641,10 +1683,12 @@ impl GlobalArena {
             cold_levels: Vec::with_capacity(exprs_cap / 12),
             cold_bignats: Vec::new(),
             cold_strings: Vec::new(),
+            cold_bytes: Vec::new(),
             decls: Vec::with_capacity(decls_cap),
             decl_by_name: FxHashMap::with_capacity_and_hasher(decls_cap, Default::default()),
             level_has_param,
             inductive_blocks: Vec::new(),
+            ind_v320_flags: FxHashMap::default(),
             extra_theorems: Vec::new(),
             format_version: None,
             name_table: InternTable::with_capacity(names_cap),
@@ -1885,6 +1929,7 @@ impl GlobalArena {
         cold_levels: &[LevelId],
         cold_bignats: &[BigUint],
         cold_strings: &[Box<str>],
+        cold_bytes: &[Box<[u8]>],
         slot: u32,
     ) -> u64 {
         let hot = expr_hot[slot as usize];
@@ -1915,6 +1960,7 @@ impl GlobalArena {
                 }
             }
             ExprTag::LitStr => hash_expr_str(&cold_strings[hot.a as usize]),
+            ExprTag::LitBytes => hash_expr_bytes(&cold_bytes[hot.a as usize]),
             ExprTag::Proj => hash_expr_u32_3(ExprTag::Proj, hot.a, hot.b, hot.c),
             ExprTag::MData => hash_expr_u32_1(ExprTag::MData, hot.a),
             ExprTag::FVar => hash_expr_u32_1(ExprTag::FVar, hot.a),
@@ -1934,9 +1980,17 @@ impl GlobalArena {
         let cold_levels = &self.cold_levels;
         let cold_bignats = &self.cold_bignats;
         let cold_strings = &self.cold_strings;
+        let cold_bytes = &self.cold_bytes;
         self.expr_table
             .insert_at_or_grow(empty_idx, hash, id, |slot| {
-                Self::rehash_expr_slot(expr_hot, cold_levels, cold_bignats, cold_strings, slot)
+                Self::rehash_expr_slot(
+                    expr_hot,
+                    cold_levels,
+                    cold_bignats,
+                    cold_strings,
+                    cold_bytes,
+                    slot,
+                )
             });
         ExprId(id)
     }
@@ -1947,6 +2001,7 @@ impl GlobalArena {
         cold_levels: &[LevelId],
         cold_bignats: &[BigUint],
         cold_strings: &[Box<str>],
+        cold_bytes: &[Box<[u8]>],
         s1: u32,
         s2: u32,
     ) -> bool {
@@ -1984,6 +2039,7 @@ impl GlobalArena {
                 }
             }
             ExprTag::LitStr => cold_strings[e1.a as usize] == cold_strings[e2.a as usize],
+            ExprTag::LitBytes => cold_bytes[e1.a as usize] == cold_bytes[e2.a as usize],
             ExprTag::Proj => e1.a == e2.a && e1.b == e2.b && e1.c == e2.c,
         }
     }
@@ -1997,6 +2053,7 @@ impl GlobalArena {
         let cold_levels = &self.cold_levels;
         let cold_bignats = &self.cold_bignats;
         let cold_strings = &self.cold_strings;
+        let cold_bytes = &self.cold_bytes;
         for id in 0..expr_hot.len() as u32 {
             let idx = id as usize;
             let is_adj = self
@@ -2006,19 +2063,34 @@ impl GlobalArena {
             if is_adj {
                 continue;
             }
-            let h = Self::rehash_expr_slot(expr_hot, cold_levels, cold_bignats, cold_strings, id);
+            let h = Self::rehash_expr_slot(
+                expr_hot,
+                cold_levels,
+                cold_bignats,
+                cold_strings,
+                cold_bytes,
+                id,
+            );
             if let Err(empty_idx) = self.expr_table.find_or_slot(h, |slot| {
                 Self::expr_slots_struct_eq(
                     expr_hot,
                     cold_levels,
                     cold_bignats,
                     cold_strings,
+                    cold_bytes,
                     slot,
                     id,
                 )
             }) {
                 self.expr_table.insert_at_or_grow(empty_idx, h, id, |slot| {
-                    Self::rehash_expr_slot(expr_hot, cold_levels, cold_bignats, cold_strings, slot)
+                    Self::rehash_expr_slot(
+                        expr_hot,
+                        cold_levels,
+                        cold_bignats,
+                        cold_strings,
+                        cold_bytes,
+                        slot,
+                    )
                 });
             }
         }
@@ -2405,6 +2477,23 @@ impl GlobalArena {
     }
 
     #[inline]
+    pub fn push_uninterned_bytes(&mut self, b: &[u8]) -> ExprId {
+        let idx = self.cold_bytes.len() as u32;
+        self.cold_bytes.push(b.into());
+        self.push_raw_expr(
+            ExprHot {
+                tag: ExprTag::LitBytes,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: idx,
+                b: 0,
+                c: 0,
+            },
+            0,
+        )
+    }
+
+    #[inline]
     pub fn push_uninterned_proj(
         &mut self,
         struct_name: NameId,
@@ -2505,6 +2594,7 @@ impl GlobalArena {
             ExprInput::LitNatU64(v) => self.intern_nat_u64(v),
             ExprInput::LitNatBig(v) => self.intern_nat_big(v),
             ExprInput::LitStr(s) => self.intern_str(s),
+            ExprInput::LitBytes(b) => self.intern_bytes(b),
             ExprInput::Proj {
                 struct_name,
                 field_idx,
@@ -2904,6 +2994,38 @@ impl GlobalArena {
         )
     }
 
+    /// Zero-allocation-on-hit interning for byte array literal expressions (`lean4export` 3.2.0).
+    pub fn intern_bytes(&mut self, b: &[u8]) -> ExprId {
+        if self.has_uninterned_exprs {
+            self.ensure_expr_table_indexed();
+        }
+        let h = hash_expr_bytes(b);
+        let expr_hot = &self.expr_hot;
+        let cold_bytes = &self.cold_bytes;
+        let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
+            let e = expr_hot[slot as usize];
+            e.tag == ExprTag::LitBytes && cold_bytes[e.a as usize].as_ref() == b
+        }) {
+            Ok(id) => return ExprId(id),
+            Err(idx) => idx,
+        };
+        let idx = self.cold_bytes.len() as u32;
+        self.cold_bytes.push(b.into());
+        self.push_new_expr_at(
+            empty_idx,
+            h,
+            ExprHot {
+                tag: ExprTag::LitBytes,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: idx,
+                b: 0,
+                c: 0,
+            },
+            0,
+        )
+    }
+
     pub fn intern_proj(
         &mut self,
         struct_name: NameId,
@@ -3046,6 +3168,7 @@ impl GlobalArena {
             | ExprTag::LetE
             | ExprTag::LitNat
             | ExprTag::LitStr
+            | ExprTag::LitBytes
             | ExprTag::Proj
             | ExprTag::MData
             | ExprTag::FVar => None,
@@ -3077,6 +3200,25 @@ impl GlobalArena {
         let hot = self.expr_hot[id.0 as usize];
         debug_assert_eq!(hot.tag, ExprTag::LitStr);
         &self.cold_strings[hot.a as usize]
+    }
+
+    #[inline]
+    pub fn get_lit_bytes(&self, id: ExprId) -> &[u8] {
+        let hot = self.expr_hot[id.0 as usize];
+        debug_assert_eq!(hot.tag, ExprTag::LitBytes);
+        &self.cold_bytes[hot.a as usize]
+    }
+
+    #[inline]
+    pub fn set_ind_v320_flags(&mut self, name: NameId, flags: u8) {
+        if flags != 0 {
+            self.ind_v320_flags.insert(name, flags);
+        }
+    }
+
+    #[inline]
+    pub fn ind_v320_flags(&self, name: NameId) -> u8 {
+        self.ind_v320_flags.get(&name).copied().unwrap_or(0)
     }
 
     #[inline]
@@ -3196,6 +3338,7 @@ impl GlobalArena {
             cold_levels_len: self.cold_levels.len(),
             cold_bignats_len: self.cold_bignats.len(),
             cold_strings_len: self.cold_strings.len(),
+            cold_bytes_len: self.cold_bytes.len(),
             decls_len: self.decls.len(),
             inductive_blocks_len: self.inductive_blocks.len(),
             extra_theorems_len: self.extra_theorems.len(),
@@ -3250,6 +3393,12 @@ impl GlobalArena {
             self.cold_strings.len()
         );
         assert!(
+            ckpt.cold_bytes_len <= self.cold_bytes.len(),
+            "ArenaCheckpoint cold_bytes_len ({}) out of bounds (<= {})",
+            ckpt.cold_bytes_len,
+            self.cold_bytes.len()
+        );
+        assert!(
             ckpt.decls_len <= self.decls.len(),
             "ArenaCheckpoint decls_len ({}) out of bounds (<= {})",
             ckpt.decls_len,
@@ -3300,6 +3449,7 @@ impl GlobalArena {
             let cold_levels = &self.cold_levels;
             let cold_bignats = &self.cold_bignats;
             let cold_strings = &self.cold_strings;
+            let cold_bytes = &self.cold_bytes;
             let adjacent = &mut self.adjacent_pairs;
             self.expr_table.rollback_range(
                 0,
@@ -3311,7 +3461,14 @@ impl GlobalArena {
                         .is_some_and(|word| word & (1 << (id % 64)) != 0)
                 },
                 |slot| {
-                    Self::rehash_expr_slot(expr_hot, cold_levels, cold_bignats, cold_strings, slot)
+                    Self::rehash_expr_slot(
+                        expr_hot,
+                        cold_levels,
+                        cold_bignats,
+                        cold_strings,
+                        cold_bytes,
+                        slot,
+                    )
                 },
             );
             adjacent.truncate(ckpt.exprs_len.div_ceil(64));
@@ -3324,17 +3481,24 @@ impl GlobalArena {
         if old_decls_len > ckpt.decls_len {
             if ckpt.decls_len == 0 {
                 self.decl_by_name.clear();
+                self.ind_v320_flags.clear();
             } else {
                 let delta = old_decls_len - ckpt.decls_len;
                 if delta.saturating_mul(2) >= self.decl_by_name.len() {
                     self.decl_by_name
                         .retain(|_, did| (did.0 as usize) < ckpt.decls_len);
+                    if !self.ind_v320_flags.is_empty() {
+                        let decl_by_name = &self.decl_by_name;
+                        self.ind_v320_flags
+                            .retain(|name, _| decl_by_name.contains_key(name));
+                    }
                 } else {
                     for idx in ckpt.decls_len..old_decls_len {
                         let name = self.decls[idx].name();
                         if let Some(&did) = self.decl_by_name.get(&name) {
                             if (did.0 as usize) >= ckpt.decls_len {
                                 self.decl_by_name.remove(&name);
+                                self.ind_v320_flags.remove(&name);
                             }
                         }
                     }
@@ -3351,6 +3515,7 @@ impl GlobalArena {
         self.cold_levels.truncate(ckpt.cold_levels_len);
         self.cold_bignats.truncate(ckpt.cold_bignats_len);
         self.cold_strings.truncate(ckpt.cold_strings_len);
+        self.cold_bytes.truncate(ckpt.cold_bytes_len);
         self.decls.truncate(ckpt.decls_len);
         self.inductive_blocks.truncate(ckpt.inductive_blocks_len);
         self.extra_theorems.truncate(ckpt.extra_theorems_len);
@@ -3375,6 +3540,7 @@ impl GlobalArena {
         maybe_shrink_vec(&mut self.cold_levels, ckpt.cold_levels_len, 16_384);
         maybe_shrink_vec(&mut self.cold_bignats, ckpt.cold_bignats_len, 4_096);
         maybe_shrink_vec(&mut self.cold_strings, ckpt.cold_strings_len, 4_096);
+        maybe_shrink_vec(&mut self.cold_bytes, ckpt.cold_bytes_len, 4_096);
         maybe_shrink_vec(&mut self.decls, ckpt.decls_len, 4_096);
         maybe_shrink_vec(&mut self.inductive_blocks, ckpt.inductive_blocks_len, 4_096);
         maybe_shrink_vec(&mut self.extra_theorems, ckpt.extra_theorems_len, 4_096);

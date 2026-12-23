@@ -20,8 +20,8 @@ use super::{V2Error, R};
 use crate::arena::intern::{expr_uses, GlobalArena, WellKnownNames};
 use crate::decl::expr_has_loose_bvar_exact;
 use crate::types::{
-    expr_flags, BinderInfo, ConstructorInfo, Decl, DeclId, DefinitionSafety, ExprHot, ExprId,
-    ExprTag, InductiveInfo, LevelId, LevelNode, NameId, NameNode, QuotKind, RecursorInfo,
+    expr_flags, ind_flags, BinderInfo, ConstructorInfo, Decl, DeclId, DefinitionSafety, ExprHot,
+    ExprId, ExprTag, InductiveInfo, LevelId, LevelNode, NameId, NameNode, QuotKind, RecursorInfo,
     ReducibilityHints,
 };
 use crate::CheckPolicy;
@@ -53,6 +53,7 @@ pub(crate) const TAG_NAT: u32 = 7;
 pub(crate) const TAG_STR: u32 = 8;
 pub(crate) const TAG_PROJ: u32 = 9;
 pub(crate) const TAG_FVAR: u32 = 10;
+pub(crate) const TAG_BYTES: u32 = 11;
 pub(crate) const TAG_INVALID: u32 = 15;
 
 pub(crate) const NAT_INLINE_U32: u32 = 0;
@@ -490,12 +491,46 @@ pub(crate) struct IndEntry {
     pub(crate) nested: u32,
     pub(crate) rec: bool,
     pub(crate) reflexive: bool,
+    /// Explicit Lean `v4.38` (`lean4export 3.2.0`) inductive flags bitmask (`ind_flags::*`).
+    pub(crate) v320_flags: u8,
     /// True iff `ty` is syntactically `∀ (params + indices binders), Sort(0)`.
     pub(crate) returns_prop: bool,
     /// True iff `ty` is syntactically `∀ (params + indices binders), Sort(l)` with `l` syntactically non-zero.
     pub(crate) returns_type: bool,
     pub(crate) ctors: Box<[Name]>,
     pub(crate) all: Box<[Name]>,
+}
+
+impl IndEntry {
+    #[inline(always)]
+    pub(crate) fn has_explicit_v320(&self) -> bool {
+        (self.v320_flags & ind_flags::HAS_EXPLICIT_V320) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_impredicative(&self) -> bool {
+        (self.v320_flags & ind_flags::IS_IMPREDICATIVE) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_k(&self) -> bool {
+        (self.v320_flags & ind_flags::IS_K) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_projections(&self) -> bool {
+        (self.v320_flags & ind_flags::HAS_PROJECTIONS) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_eta(&self) -> bool {
+        (self.v320_flags & ind_flags::HAS_ETA) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_large_elim(&self) -> bool {
+        (self.v320_flags & ind_flags::HAS_LARGE_ELIM) != 0
+    }
 }
 
 pub(crate) fn level_syntactically_nonzero(levels: &[LevelNode], l: u32, depth: usize) -> bool {
@@ -838,6 +873,8 @@ pub(crate) struct OwnedProgram {
     pub(crate) cached_well_known: WellKnownNames,
     pub(crate) cached_type_anns: [Option<Name>; 4],
     pub(crate) cached_wk_names_len: usize,
+    /// True when the program uses Lean `v4.38` (`lean4export 3.2.0`) semantics.
+    pub(crate) v320: bool,
 }
 
 /// Cold name/metadata backend for `ProgramView`: either a full `GlobalArena`
@@ -860,6 +897,7 @@ pub(crate) struct ProgramView<'a> {
     pub(crate) uses: Cow<'a, [u16]>,
     pub(crate) big: &'a [BigUint],
     pub(crate) strings: &'a [Box<str>],
+    pub(crate) byte_arrays: &'a [Box<[u8]>],
     pub(crate) levels: &'a [LevelNode],
     pub(crate) well_known: WellKnownNames,
     pub(crate) type_anns: [Option<Name>; 4],
@@ -1078,7 +1116,12 @@ fn expr_mentions_const(arena: &GlobalArena, root: ExprId, target: NameId) -> boo
                 stack.push(ExprId(e.b));
                 stack.push(ExprId(e.c));
             }
-            ExprTag::BVar | ExprTag::Sort | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {}
+            ExprTag::BVar
+            | ExprTag::Sort
+            | ExprTag::LitNat
+            | ExprTag::LitStr
+            | ExprTag::LitBytes
+            | ExprTag::FVar => {}
         }
     }
     false
@@ -1494,6 +1537,15 @@ fn lower_expr_hot<S: ExprLowerSink>(
             }
             SrcExpr::new(TAG_STR, 0, hot.a)
         }
+        ExprTag::LitBytes => {
+            if (hot.a as usize) >= arena.cold_bytes.len() {
+                return Err(V2Error::invalid(
+                    "INVALID_BYTES",
+                    format!("cold_bytes index {} out of bounds", hot.a),
+                ));
+            }
+            SrcExpr::new(TAG_BYTES, 0, hot.a)
+        }
         ExprTag::Proj => {
             let obj = sink.map_child(hot.c, idx, "Proj")?;
             let proj_idx = sink.push_proj(hot.a, hot.b, idx)?;
@@ -1534,6 +1586,7 @@ impl OwnedProgram {
             cached_well_known: WellKnownNames::default(),
             cached_type_anns: [None; 4],
             cached_wk_names_len: 0,
+            v320: false,
         }
     }
 
@@ -1588,6 +1641,7 @@ impl OwnedProgram {
         freeze: bool,
     ) -> R<Self> {
         let mut owned = Self::new();
+        owned.v320 = arena.format_version.as_deref() == Some("3.2.0");
         owned.lists = Lists::with_singletons(arena.levels.len());
         owned.decls.reserve(arena.decls.len());
         owned.groups.reserve(arena.decls.len());
@@ -2332,6 +2386,7 @@ impl OwnedProgram {
         ty: E,
         params: List,
         group: u32,
+        v320_flags: u8,
     ) -> DeclEntry {
         let ind_id = self.inds.len() as u32;
         let (returns_prop, returns_type) = info
@@ -2346,6 +2401,7 @@ impl OwnedProgram {
             nested: info.num_nested,
             rec: info.is_rec,
             reflexive: info.is_reflexive,
+            v320_flags,
             returns_prop,
             returns_type,
             ctors: info.ctors.iter().map(|c| c.0).collect(),
@@ -2478,6 +2534,9 @@ impl OwnedProgram {
         if self.by_name.len() < target_names {
             self.by_name.resize(target_names, u32::MAX);
         }
+        if arena.format_version.as_deref() == Some("3.2.0") {
+            self.v320 = true;
+        }
 
         self.refresh_well_known(arena);
         let well_known = self.cached_well_known;
@@ -2593,7 +2652,14 @@ impl OwnedProgram {
                                     &mut lvl_buf,
                                     &info.level_params,
                                 );
-                                self.build_ind_entry(&arena.levels, info, ty, params, group_id)
+                                self.build_ind_entry(
+                                    &arena.levels,
+                                    info,
+                                    ty,
+                                    params,
+                                    group_id,
+                                    arena.ind_v320_flags(info.name),
+                                )
                             }
                             Decl::Constructor(info) => {
                                 check_dup_level_params(arena, info.name, &info.level_params)?;
@@ -3240,6 +3306,7 @@ impl OwnedProgram {
             uses,
             big: &arena.cold_bignats,
             strings: &arena.cold_strings,
+            byte_arrays: &arena.cold_bytes,
             levels: &arena.levels,
             well_known,
             type_anns,
@@ -3259,6 +3326,7 @@ impl OwnedProgram {
             )));
         }
         let mut owned = Self::new();
+        owned.v320 = arena.format_version.as_deref() == Some("3.2.0");
         owned.lists = Lists::with_singletons(arena.levels.len());
         owned.by_name.resize(arena.names.len().max(1), u32::MAX);
         let mut uses: Vec<u16> = Vec::new();
@@ -3354,7 +3422,8 @@ impl OwnedProgram {
                         | ExprTag::Const
                         | ExprTag::FVar
                         | ExprTag::LitNat
-                        | ExprTag::LitStr => {}
+                        | ExprTag::LitStr
+                        | ExprTag::LitBytes => {}
                     }
                 } else {
                     visiting.remove(&id.0);
@@ -3598,7 +3667,14 @@ impl OwnedProgram {
                     )?;
                     let params =
                         intern_name_list(&mut owned.lists, &mut lvl_buf, &info.level_params);
-                    owned.build_ind_entry(&arena.levels, info, ty_e, params, new_id)
+                    owned.build_ind_entry(
+                        &arena.levels,
+                        info,
+                        ty_e,
+                        params,
+                        new_id,
+                        arena.ind_v320_flags(info.name),
+                    )
                 }
                 Decl::Constructor(info) => {
                     if info.is_unsafe {
@@ -3673,6 +3749,7 @@ impl OwnedProgram {
             uses: Cow::Borrowed(uses),
             big: &arena.cold_bignats,
             strings: &arena.cold_strings,
+            byte_arrays: &arena.cold_bytes,
             levels: &arena.levels,
             well_known,
             type_anns,

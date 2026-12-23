@@ -541,6 +541,7 @@ fn tag_to_u8(tag: ExprTag) -> u8 {
         ExprTag::Proj => 9,
         ExprTag::MData => 10,
         ExprTag::FVar => 11,
+        ExprTag::LitBytes => 12,
     }
 }
 
@@ -558,6 +559,7 @@ fn u8_to_tag(raw: u8) -> Result<ExprTag, KernelError> {
         9 => Ok(ExprTag::Proj),
         10 => Ok(ExprTag::MData),
         11 => Ok(ExprTag::FVar),
+        12 => Ok(ExprTag::LitBytes),
         _ => Err(corrupt(format!("invalid ExprTag byte {raw} in snapshot"))),
     }
 }
@@ -1017,6 +1019,11 @@ fn write_sec_exprs_v2<S: SnapSink>(
                 batch[used + 1..used + 5].copy_from_slice(&e.a.to_le_bytes());
                 used += 5;
             }
+            ExprTag::LitBytes => {
+                batch[used] = 16;
+                batch[used + 1..used + 5].copy_from_slice(&e.a.to_le_bytes());
+                used += 5;
+            }
         }
     }
     if used > 0 {
@@ -1030,6 +1037,15 @@ fn write_sec_cold<S: SnapSink>(
     arena: &GlobalArena,
     cached_bignats: &[Vec<u8>],
 ) -> Result<(u32, u64, u64), KernelError> {
+    if !arena.cold_bytes.is_empty()
+        || !arena.ind_v320_flags.is_empty()
+        || arena.format_version.as_deref() == Some("3.2.0")
+    {
+        return Err(KernelError::new(
+            "UNSUPPORTED_SNAPSHOT",
+            "flksnap does not yet serialize Lean 4.38 (3.2.0) byteArrayVal or v320 inductive flags",
+        ));
+    }
     let start = payload.pos();
     let nb =
         u32::try_from(arena.cold_binders.len()).map_err(|_| corrupt("cold_binders exceed u32"))?;
@@ -1427,7 +1443,7 @@ fn u32_at(slice: &[u8], off: usize) -> u32 {
 
 const MAX_GLOBAL_EXPR_ID: usize = 0x8000_0000;
 
-const V2_EXPR_LEN: [u8; 16] = [2, 5, 5, 5, 13, 9, 13, 13, 13, 13, 5, 13, 5, 13, 5, 5];
+const V2_EXPR_LEN: [u8; 17] = [2, 5, 5, 5, 13, 9, 13, 13, 13, 13, 5, 13, 5, 13, 5, 5, 5];
 
 #[inline(always)]
 fn decode_v2_expr_slice(buf: &[u8]) -> Result<(ExprHot, usize), KernelError> {
@@ -1555,6 +1571,14 @@ fn decode_v2_expr_slice(buf: &[u8]) -> Result<(ExprHot, usize), KernelError> {
         },
         15 => ExprHot {
             tag: ExprTag::FVar,
+            flags: 0,
+            loose_bvar_range: 0,
+            a: u32_at(buf, 1),
+            b: 0,
+            c: 0,
+        },
+        16 => ExprHot {
+            tag: ExprTag::LitBytes,
             flags: 0,
             loose_bvar_range: 0,
             a: u32_at(buf, 1),

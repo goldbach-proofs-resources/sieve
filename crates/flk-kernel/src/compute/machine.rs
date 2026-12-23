@@ -425,7 +425,7 @@ impl<'a> Machine<'a> {
     /// `String.ofList (List.cons (Char.ofNat c_0) ... List.nil)` strictly under
     /// verified canonical `String` / `List` / `Char` declarations.
     pub(super) fn build_string_literal(&mut self, str_idx: u32) -> Option<T> {
-        if !self.string_canonical {
+        if self.p.v320 || !self.string_canonical {
             return None;
         }
         let of_list = self.prim.string_of_list;
@@ -1072,6 +1072,7 @@ impl<'a> Machine<'a> {
                         }
                     }
                     Val::Str(i) => self.build_string_literal(i)?,
+                    Val::Bytes(_) => return None,
                     Val::Const(n, _) => {
                         let ix = *self.p.by_name.get(n as usize)?;
                         if ix >= self.limit || n > ID_MASK {

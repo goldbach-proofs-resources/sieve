@@ -70,6 +70,8 @@ pub const CANONICAL_BUILTIN_NAMES: &[&str] = &[
     "String.ofList",
     "String.mk",
     "ByteArray",
+    "ByteArray.size",
+    "ByteArray.getAsNat!",
     "ByteArray.IsValidUTF8",
     "List",
     "List.nil",
@@ -449,6 +451,8 @@ pub fn verify_builtins_view(view: &AuditProgramView<'_>) -> Result<BuiltinsPinRe
         &["Char"],
         &["Char", "ofNat"],
         &["ByteArray"],
+        &["ByteArray", "size"],
+        &["ByteArray", "getAsNat!"],
         &["ByteArray", "IsValidUTF8"],
         &["String"],
         &["String", "ofByteArray"],
@@ -505,6 +509,8 @@ pub fn verify_builtins_view(view: &AuditProgramView<'_>) -> Result<BuiltinsPinRe
                     eq_n,
                 )?
             } else if idx.get_path(view, &["ByteArray"]).is_some()
+                || idx.get_path(view, &["ByteArray", "size"]).is_some()
+                || idx.get_path(view, &["ByteArray", "getAsNat!"]).is_some()
                 || idx.get_path(view, &["ByteArray", "IsValidUTF8"]).is_some()
             {
                 return Err(pin_err(
