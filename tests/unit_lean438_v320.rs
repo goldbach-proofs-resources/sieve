@@ -1049,6 +1049,21 @@ impl ExportBuilder {
         forged_get: bool,
         forged_u8_of_nat: bool,
     ) -> ByteArrayPrelude {
+        self.add_byte_array_and_string_prelude_opts(
+            forged_size,
+            forged_get,
+            forged_u8_of_nat,
+            false,
+        )
+    }
+
+    fn add_byte_array_and_string_prelude_opts(
+        &self,
+        forged_size: bool,
+        forged_get: bool,
+        forged_u8_of_nat: bool,
+        defer_u8_of_nat_after_get: bool,
+    ) -> ByteArrayPrelude {
         let (eq, refl, eq_rec) = self.add_eq();
         let (tr, tr_intro, _) = self.add_true();
         let (bool_n, bf, bt, brec) = self.add_bool();
@@ -1544,7 +1559,9 @@ impl ExportBuilder {
                 ),
             ),
         );
-        self.add_def(uint8_of_nat, &[], u8_on_ty, u8_on_val, "\"abbrev\"");
+        if !defer_u8_of_nat_after_get {
+            self.add_def(uint8_of_nat, &[], u8_on_ty, u8_on_val, "\"abbrev\"");
+        }
 
         // ByteArray : Type 0 | mk (data : Array.{0} UInt8)
         let ba = self.name(&["ByteArray"]);
@@ -1667,6 +1684,26 @@ impl ExportBuilder {
             )
         };
         self.add_def(ba_get, &[], ba_get_ty, ba_get_val, "\"abbrev\"");
+        if defer_u8_of_nat_after_get {
+            // Insert a theorem between `ByteArray.getAsNat!` and `UInt8.ofNat` to ensure native
+            // `getAsNat!` is NOT certified when `UInt8.ofNat` is declared later.
+            let eq1 = self.cnst(eq, &[l1]);
+            let refl1 = self.cnst(refl, &[l1]);
+            let b_a = self.byte_array_val(b"a");
+            let n0 = self.nat_val("0");
+            let n97 = self.nat_val("97");
+            let mid_thm = self.name(&["betweenGetAndUInt8OfNat"]);
+            self.add_thm(
+                mid_thm,
+                &[],
+                self.apps(
+                    eq1,
+                    &[nc, self.apps(self.cnst(ba_get, &[]), &[b_a, n0]), n97],
+                ),
+                self.apps(refl1, &[nc, n97]),
+            );
+            self.add_def(uint8_of_nat, &[], u8_on_ty, u8_on_val, "\"abbrev\"");
+        }
 
         // ByteArray.IsValidUTF8 : ByteArray -> Prop
         let is_utf8 = self.name(&["ByteArray", "IsValidUTF8"]);
@@ -4607,5 +4644,19 @@ fn v320_issue423_forged_byte_array_and_uint8_of_nat_disabled_in_default_mode() {
             b_delta.apps(refl1, &[nc, n0]),
         );
         assert_accepted_all("forged_uint8_of_nat_delta_fallback", &b_delta.finish());
+    }
+
+    // 4. Canonical `ByteArray.getAsNat!` declared BEFORE `UInt8.ofNat`:
+    //    `certify_byte_array_ops` must enforce `u8_of_nat_ix < get_ix` so native `getAsNat!` does
+    //    not fire at declarations between `ByteArray.getAsNat!` and `UInt8.ofNat` (where non-native
+    //    `byteArrayVal` expansion must fail with `UNKNOWN_CONST UInt8.ofNat`).
+    {
+        let b_late = ExportBuilder::new(true);
+        let _ = b_late.add_byte_array_and_string_prelude_opts(false, false, false, true);
+        assert_rejected_all(
+            "late_uint8_of_nat_blocks_ba_get_shortcut",
+            &b_late.finish(),
+            Some("UNKNOWN_CONST"),
+        );
     }
 }

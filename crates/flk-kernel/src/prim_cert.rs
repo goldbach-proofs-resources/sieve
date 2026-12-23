@@ -257,7 +257,10 @@ impl<'a> CertTc<'a> {
 
     #[inline]
     fn set_limit(&mut self, limit: u32) {
-        self.c.limit = limit;
+        if self.c.limit != limit {
+            self.c.h.equal.clear();
+            self.c.limit = limit;
+        }
     }
 
     #[inline]
@@ -266,13 +269,6 @@ impl<'a> CertTc<'a> {
         self.c.depth = 0;
         self.c.budget = self.step_budget;
         self.c.in_speculate = false;
-    }
-
-    #[inline]
-    fn maybe_clear_heap(&mut self) {
-        if self.c.h.val.len() > 65_536 || self.c.h.env.len() > 65_536 {
-            self.c.h.clear();
-        }
     }
 
     #[inline]
@@ -904,49 +900,51 @@ impl<'a> CertTc<'a> {
             }
             let saved_lim = self.c.limit;
             self.set_limit(acc_ix.max(intro_ix).max(rec_ix) + 1);
-            let l1 = self.lvl1();
-            let type0 = self.c.v(Val::Sort(l1));
-            let prop = self.c.v(Val::Sort(0));
-            let va = self.push_local(type0);
-            let r_ty = {
-                let inner = self.mk_arrow(va, prop);
-                self.mk_arrow(va, inner)
-            };
-            let vr = self.push_local(r_ty);
-            let acc_ar = self.call_lvls(acc, &[l1], &[va, vr]);
-            let vy_mot = self.push_local(va);
-            let acc_ar_y = self.c.app(acc_ar, vy_mot);
-            let mot_inner = self.mk_arrow(acc_ar_y, type0);
-            let mot_ty = self.c.abstract_pi(vy_mot, mot_inner);
-            let vmot = self.push_local(mot_ty);
-            let vx = self.push_local(va);
-            let vy_h = self.push_local(va);
-            let ryx = self.c.apps(vr, &[vy_h, vx]);
-            let acc_ar_yh = self.c.app(acc_ar, vy_h);
-            let h_inner = self.mk_arrow(ryx, acc_ar_yh);
-            let h_ty = self.c.abstract_pi(vy_h, h_inner);
-            let vh = self.push_local(h_ty);
+            let res = (|| -> Option<Name> {
+                let l1 = self.lvl1();
+                let type0 = self.c.v(Val::Sort(l1));
+                let prop = self.c.v(Val::Sort(0));
+                let va = self.push_local(type0);
+                let r_ty = {
+                    let inner = self.mk_arrow(va, prop);
+                    self.mk_arrow(va, inner)
+                };
+                let vr = self.push_local(r_ty);
+                let acc_ar = self.call_lvls(acc, &[l1], &[va, vr]);
+                let vy_mot = self.push_local(va);
+                let acc_ar_y = self.c.app(acc_ar, vy_mot);
+                let mot_inner = self.mk_arrow(acc_ar_y, type0);
+                let mot_ty = self.c.abstract_pi(vy_mot, mot_inner);
+                let vmot = self.push_local(mot_ty);
+                let vx = self.push_local(va);
+                let vy_h = self.push_local(va);
+                let ryx = self.c.apps(vr, &[vy_h, vx]);
+                let acc_ar_yh = self.c.app(acc_ar, vy_h);
+                let h_inner = self.mk_arrow(ryx, acc_ar_yh);
+                let h_ty = self.c.abstract_pi(vy_h, h_inner);
+                let vh = self.push_local(h_ty);
 
-            let rec_arm = self.call_lvls(rec, &[l1, l1], &[va, vr, vmot]);
-            let rec_arm_ty = self.infer_whnf(rec_arm)?;
-            let (step_ty, _) = self.expect_forall(rec_arm_ty)?;
-            let vstep = self.push_local(step_ty);
-            let acc_pf = self.call_lvls(intro, &[l1], &[va, vr, vx, vh]);
-            let rec_arms = self.c.app(rec_arm, vstep);
-            let lhs = self.c.apps(rec_arms, &[vx, acc_pf]);
+                let rec_arm = self.call_lvls(rec, &[l1, l1], &[va, vr, vmot]);
+                let rec_arm_ty = self.infer_whnf(rec_arm)?;
+                let (step_ty, _) = self.expect_forall(rec_arm_ty)?;
+                let vstep = self.push_local(step_ty);
+                let acc_pf = self.call_lvls(intro, &[l1], &[va, vr, vx, vh]);
+                let rec_arms = self.c.app(rec_arm, vstep);
+                let lhs = self.c.apps(rec_arms, &[vx, acc_pf]);
 
-            let vy_lam = self.push_local(va);
-            let ryx_lam = self.c.apps(vr, &[vy_lam, vx]);
-            let vhr_lam = self.push_local(ryx_lam);
-            let hyhr = self.c.apps(vh, &[vy_lam, vhr_lam]);
-            let rec_call = self.c.apps(rec_arms, &[vy_lam, hyhr]);
-            let ih_inner = self.c.abstract_lam(vhr_lam, rec_call);
-            let ih_lam = self.c.abstract_lam(vy_lam, ih_inner);
-            let rhs = self.c.apps(vstep, &[vx, vh, ih_lam]);
+                let vy_lam = self.push_local(va);
+                let ryx_lam = self.c.apps(vr, &[vy_lam, vx]);
+                let vhr_lam = self.push_local(ryx_lam);
+                let hyhr = self.c.apps(vh, &[vy_lam, vhr_lam]);
+                let rec_call = self.c.apps(rec_arms, &[vy_lam, hyhr]);
+                let ih_inner = self.c.abstract_lam(vhr_lam, rec_call);
+                let ih_lam = self.c.abstract_lam(vy_lam, ih_inner);
+                let rhs = self.c.apps(vstep, &[vx, vh, ih_lam]);
 
-            let iota_ok = self.eq_ok(lhs, rhs);
+                self.eq_ok(lhs, rhs).then_some(rec)
+            })();
             self.set_limit(saved_lim);
-            iota_ok.then_some(rec)
+            res
         })();
         self.acc_state = Some(ok);
         ok
@@ -1550,7 +1548,7 @@ impl<'a> CertTc<'a> {
             if !is_bin_sig(p, decl.ty, nat, nat, ret_ty) {
                 continue;
             }
-            self.maybe_clear_heap();
+            self.c.h.clear();
             self.set_limit(op_ix + 1);
 
             let nat_c = self.mk_const(nat, &[]);
@@ -1701,6 +1699,7 @@ impl<'a> CertTc<'a> {
                             if !self.eq_ok(br.true_branch, exp_core) {
                                 return Some(false);
                             }
+                            self.c.h.clear();
                             self.set_limit(mc_ix + 1);
                             let core_ok = self.verify_div_mod_core(
                                 mc_n,
@@ -1711,6 +1710,7 @@ impl<'a> CertTc<'a> {
                                 ble_n,
                                 DivModKind::Mod,
                             );
+                            self.c.h.clear();
                             self.set_limit(op_ix + 1);
                             Some(core_ok)
                         })()
@@ -1946,7 +1946,7 @@ impl<'a> CertTc<'a> {
                     && is_const0(p, ty.a(), ba)
                     && is_const0(p, ty.b(), self.c.prim.nat)
                 {
-                    self.maybe_clear_heap();
+                    self.c.h.clear();
                     self.set_limit(size_ix + 1);
                     let u8_c = self.mk_const(u8_n, &[]);
                     let list_u8 = self.call_lvls(list, &[0], &[u8_c]);
@@ -2030,11 +2030,14 @@ impl<'a> CertTc<'a> {
                 // Guard against forged `UInt8.ofNat` combined with `byteArrayVal` struct-eta.
                 let u8_of_nat = self.c.prim.uint8_of_nat;
                 let (u8_of_nat_ix, _, _) = safe_def0(p, u8_of_nat)?;
+                if u8_of_nat_ix >= get_ix {
+                    return Some(false);
+                }
                 let mod_n = cert_nat.mod_n?.0;
                 if decl_ix(p, mod_n)? >= u8_of_nat_ix {
                     return Some(false);
                 }
-                self.maybe_clear_heap();
+                self.c.h.clear();
                 self.set_limit(u8_of_nat_ix + 1);
                 let nat_c = self.mk_const(self.c.prim.nat, &[]);
                 let vn = self.push_local(nat_c);
@@ -2059,7 +2062,9 @@ impl<'a> CertTc<'a> {
                     return Some(false);
                 }
 
+                self.c.h.clear();
                 self.set_limit(get_ix + 1);
+                let nat_c = self.mk_const(self.c.prim.nat, &[]);
                 let u8_c = self.mk_const(u8_n, &[]);
                 let list_u8 = self.call_lvls(list, &[0], &[u8_c]);
                 let nil_u8 = self.call_lvls(list_nil, &[0], &[u8_c]);
@@ -2430,5 +2435,296 @@ mod tests {
                 "swapped Bool constructor order must disable bool_canonical"
             );
         }
+    }
+
+    #[test]
+    fn issue423_unverified_rec_guards_in_iter_reduce_and_equality() {
+        let bi = BinderInfo::Default;
+        // 1. Unverified single-ctor structure recursor with `rule.fields = u32::MAX` (and another
+        //    with matching `c.fields == rule.fields == 200_000 > DEFAULT_CERT_HEAP_CAP`) reached
+        //    past `NATIVE_DEPTH_LIMIT` (`> 64` nested `Proj`s) inside `Nat.add` must NOT OOM in
+        //    iterative `reduce_iter_inner` or recursive `iota`, and must leave `Nat.add` uncertified.
+        for (ctor_fields, rule_fields) in [(0u32, u32::MAX), (200_000u32, 200_000u32)] {
+            let mut a = GlobalArena::new();
+            let (nat, zero, _, _) = add_canonical_nat(&mut a);
+            let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+            let type0 = a.intern_sort(l1);
+            let nc = a.intern_const(nat, &[]);
+            let zc = a.intern_const(zero, &[]);
+            let b0 = a.intern_bvar(0);
+
+            let box_s = a.intern_name_str(NameId::ANONYMOUS, "BoxS");
+            let box_mk = a.intern_name_str(box_s, "mk");
+            let box_rec = a.intern_name_str(box_s, "rec");
+            let box_c = a.intern_const(box_s, &[]);
+            let box_rec_c = a.intern_const(box_rec, &[]);
+            a.push_inductive_block(
+                vec![InductiveInfo {
+                    name: box_s,
+                    level_params: Box::new([]),
+                    ty: type0,
+                    num_params: 0,
+                    num_indices: 0,
+                    all: Box::new([box_s]),
+                    ctors: Box::new([box_mk]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }],
+                vec![ConstructorInfo {
+                    name: box_mk,
+                    level_params: Box::new([]),
+                    ty: box_c,
+                    indep_ind: box_s,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: ctor_fields,
+                    is_unsafe: false,
+                }],
+                vec![RecursorInfo {
+                    name: box_rec,
+                    level_params: Box::new([]),
+                    ty: nc,
+                    all: Box::new([box_s]),
+                    num_params: 0,
+                    num_indices: 0,
+                    num_motives: 1,
+                    num_minors: 1,
+                    rules: Box::new([RecursorRule {
+                        ctor: box_mk,
+                        nfields: rule_fields,
+                        rhs: zc,
+                    }]),
+                    k: false,
+                    is_unsafe: false,
+                }],
+            );
+
+            // Wrap `BoxS.rec nc b0 b0` inside 72 nested `Proj`s to exceed `NATIVE_DEPTH_LIMIT = 64`.
+            let mut body_core = a.intern_app(box_rec_c, nc);
+            body_core = a.intern_app(body_core, b0);
+            body_core = a.intern_app(body_core, b0);
+            for _ in 0..72 {
+                body_core = a.intern_proj(box_s, 0, body_core);
+            }
+            let add = a.intern_name_str(nat, "add");
+            let inner_ty = a.intern_forall(NameId::ANONYMOUS, nc, nc, bi);
+            let ty = a.intern_forall(NameId::ANONYMOUS, nc, inner_ty, bi);
+            let inner_b = a.intern_lam(NameId::ANONYMOUS, nc, body_core, bi);
+            let body = a.intern_lam(NameId::ANONYMOUS, nc, inner_b, bi);
+            a.push_decl(Decl::Definition {
+                name: add,
+                level_params: Box::new([]),
+                ty,
+                val: body,
+                hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([add]),
+            });
+            a.finalize_readonly();
+            let prog = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1)
+                .expect("lower unverified structure rec arena");
+            let view = prog.view(&a);
+            let prim = Primitives::new(&view);
+            assert_eq!(
+                prim.nat_op(add.0),
+                None,
+                "unverified RecRule fields ({ctor_fields}, {rule_fields}) must not OOM or certify"
+            );
+        }
+
+        // 2. Unverified `RecEntry` with `num_params = u32::MAX, num_motives = 1` and
+        //    `ConstructorInfo` with `num_params = u32::MAX, num_fields = 1` must not panic/wrap on
+        //    `major() + 1` or `params + fields` during `Check::whnf` / `Check::eq` (including v320).
+        for v320 in [false, true] {
+            let mut a = GlobalArena::new();
+            if v320 {
+                a.format_version = Some("3.2.0".into());
+            }
+            let (nat, zero, _, _) = add_canonical_nat(&mut a);
+            let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+            let type0 = a.intern_sort(l1);
+            let nc = a.intern_const(nat, &[]);
+            let zc = a.intern_const(zero, &[]);
+            let b0 = a.intern_bvar(0);
+
+            let ov_s = a.intern_name_str(NameId::ANONYMOUS, "OvS");
+            if v320 {
+                a.set_ind_v320_flags(
+                    ov_s,
+                    crate::types::ind_flags::HAS_EXPLICIT_V320
+                        | crate::types::ind_flags::HAS_ETA
+                        | crate::types::ind_flags::IS_K
+                        | crate::types::ind_flags::HAS_LARGE_ELIM,
+                );
+            }
+            let ov_mk = a.intern_name_str(ov_s, "mk");
+            let ov_rec = a.intern_name_str(ov_s, "rec");
+            let ov_c = a.intern_const(ov_s, &[]);
+            let ov_rec_c = a.intern_const(ov_rec, &[]);
+            let ov_mk_c = a.intern_const(ov_mk, &[]);
+            a.push_inductive_block(
+                vec![InductiveInfo {
+                    name: ov_s,
+                    level_params: Box::new([]),
+                    ty: type0,
+                    num_params: 0,
+                    num_indices: 0,
+                    all: Box::new([ov_s]),
+                    ctors: Box::new([ov_mk]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }],
+                vec![ConstructorInfo {
+                    name: ov_mk,
+                    level_params: Box::new([]),
+                    ty: ov_c,
+                    indep_ind: ov_s,
+                    cidx: 0,
+                    num_params: u32::MAX,
+                    num_fields: 1,
+                    is_unsafe: false,
+                }],
+                vec![RecursorInfo {
+                    name: ov_rec,
+                    level_params: Box::new([]),
+                    ty: nc,
+                    all: Box::new([ov_s]),
+                    num_params: u32::MAX,
+                    num_indices: 0,
+                    num_motives: 1,
+                    num_minors: 0,
+                    rules: Box::new([RecursorRule {
+                        ctor: ov_mk,
+                        nfields: 0,
+                        rhs: zc,
+                    }]),
+                    k: true,
+                    is_unsafe: false,
+                }],
+            );
+            let add = a.intern_name_str(nat, "add");
+            let inner_ty = a.intern_forall(NameId::ANONYMOUS, nc, nc, bi);
+            let ty = a.intern_forall(NameId::ANONYMOUS, nc, inner_ty, bi);
+            let call_rec = a.intern_app(ov_rec_c, b0);
+            let call_mk = a.intern_app(ov_mk_c, call_rec);
+            let inner_b = a.intern_lam(NameId::ANONYMOUS, nc, call_mk, bi);
+            let body = a.intern_lam(NameId::ANONYMOUS, nc, inner_b, bi);
+            a.push_decl(Decl::Definition {
+                name: add,
+                level_params: Box::new([]),
+                ty,
+                val: body,
+                hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([add]),
+            });
+            a.finalize_readonly();
+            let prog = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1)
+                .expect("lower overflow rec arena");
+            let view = prog.view(&a);
+            let prim = Primitives::new(&view);
+            assert_eq!(
+                prim.nat_op(add.0),
+                None,
+                "v320={v320}: overflowing RecEntry/Ctor metadata must not panic or certify"
+            );
+        }
+    }
+
+    #[test]
+    fn issue423_certified_acc_rec_restores_limit_and_set_limit_clears_eq_cache() {
+        let mut a = GlobalArena::new();
+        let (nat, zero, _, _) = add_canonical_nat(&mut a);
+        let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_sort(l1);
+        let nc = a.intern_const(nat, &[]);
+        let zc = a.intern_const(zero, &[]);
+        let u = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let v = a.intern_name_str(NameId::ANONYMOUS, "v");
+
+        // Malformed `Acc.rec` passing structural metadata checks but with non-Forall `ty = Nat`
+        // so `expect_forall(rec_arm_ty)?` fails early inside `certified_acc_rec`.
+        let acc = a.intern_name_str(NameId::ANONYMOUS, "Acc");
+        let acc_intro = a.intern_name_str(acc, "intro");
+        let acc_rec = a.intern_name_str(acc, "rec");
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: acc,
+                level_params: Box::new([u]),
+                ty: type0,
+                num_params: 2,
+                num_indices: 1,
+                all: Box::new([acc]),
+                ctors: Box::new([acc_intro]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: acc_intro,
+                level_params: Box::new([u]),
+                ty: nc,
+                indep_ind: acc,
+                cidx: 0,
+                num_params: 2,
+                num_fields: 2,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: acc_rec,
+                level_params: Box::new([v, u]),
+                ty: nc,
+                all: Box::new([acc]),
+                num_params: 2,
+                num_indices: 1,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: acc_intro,
+                    nfields: 2,
+                    rhs: zc,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+        a.finalize_readonly();
+        let prog = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1)
+            .expect("lower malformed Acc arena");
+        let view = prog.view(&a);
+        let base_prim = Primitives::new_uncertified(&view);
+        let naturals = SharedNaturals::default();
+        let mut tc = CertTc::new(
+            &view,
+            base_prim,
+            &naturals,
+            DEFAULT_CERT_STEP_BUDGET,
+            DEFAULT_CERT_HEAP_CAP,
+        );
+        tc.set_limit(99);
+        let zero_v = tc.mk_const(zero.0, &[]);
+        let nat_v = tc.mk_const(nat.0, &[]);
+        tc.c.h.equal.put(zero_v, nat_v, false);
+        assert_eq!(tc.c.h.equal.get(zero_v, nat_v), Some(false));
+
+        assert_eq!(
+            tc.certified_acc_rec(99),
+            None,
+            "malformed Acc.rec must fail certification"
+        );
+        assert_eq!(
+            tc.c.limit, 99,
+            "certified_acc_rec early return must restore self.c.limit"
+        );
+        assert_eq!(
+            tc.c.h.equal.get(zero_v, nat_v),
+            None,
+            "set_limit must clear EqCache when limit changes"
+        );
     }
 }

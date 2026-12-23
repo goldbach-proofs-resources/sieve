@@ -254,7 +254,7 @@ impl Check<'_> {
             return None;
         };
         match self.p.get(k)?.kind {
-            DeclKind::Rec(i) => Some(self.p.recs[i as usize].major()),
+            DeclKind::Rec(i) => self.p.recs[i as usize].checked_major(),
             DeclKind::Def { rhs, .. } => {
                 let mut e = self.p.expr(rhs);
                 let mut binders = 0usize;
@@ -276,8 +276,14 @@ impl Check<'_> {
                 }
                 if e.tag() == TAG_CONST {
                     if let DeclKind::Rec(i) = self.p.get(e.a())?.kind {
-                        if arity == self.p.recs[i as usize].major() + 1 {
-                            return binders.checked_sub(arg.b() as usize + 1);
+                        if self.p.recs[i as usize]
+                            .checked_major()
+                            .and_then(|m| m.checked_add(1))
+                            == Some(arity)
+                        {
+                            return (arg.b() as usize)
+                                .checked_add(1)
+                                .and_then(|n| binders.checked_sub(n));
                         }
                     }
                 }
@@ -346,7 +352,9 @@ impl Check<'_> {
             if (self.p.name_flag(n) & NAME_FLAG_REC) != 0 {
                 if let Some(DeclKind::Rec(i)) = self.p.get(n).map(|d| d.kind) {
                     let rec = &self.p.recs[i as usize];
-                    let pos = rec.major();
+                    let Some(pos) = rec.checked_major() else {
+                        return false;
+                    };
                     if self.slice(a).get(pos) != self.slice(b).get(pos)
                         && !rec
                             .rules
@@ -1076,14 +1084,15 @@ impl Check<'_> {
             return Ok(false);
         };
         let owner = c.induct;
-        if c.fields == 0
-            || self.structure(owner).is_none()
-            || self.slice(v).len() != (c.params + c.fields) as usize
+        let Some(num_ctor_args) = (c.params as usize).checked_add(c.fields as usize) else {
+            return Ok(false);
+        };
+        if c.fields == 0 || self.structure(owner).is_none() || self.slice(v).len() != num_ctor_args
         {
             return Ok(false);
         }
         for i in 0..c.fields {
-            let field = self.slice(v)[(c.params + i) as usize];
+            let field = self.slice(v)[c.params as usize + i as usize];
             let r = if matches!(self.node(field), Val::Proj(..)) {
                 field
             } else if self.slice(field).last() == Some(&x) {
@@ -1122,15 +1131,21 @@ impl Check<'_> {
         if r.rules.is_empty() {
             return Ok(None);
         }
+        let Some(major) = r.checked_major() else {
+            return Ok(None);
+        };
+        let Some(full_arity) = major.checked_add(1) else {
+            return Ok(None);
+        };
         let s_args_len = self.slice(s).len();
-        if s_args_len > r.major() {
+        if s_args_len > major {
             return Ok(None);
         }
         let major_ind = self.p.ctor(r.rules[0].ctor).map(|c| c.induct).unwrap_or(0);
         if !r.k && self.structure(major_ind).is_none() {
             return Ok(None);
         }
-        let n_exps = r.major() + 1 - s_args_len;
+        let n_exps = full_arity - s_args_len;
         let s_ty_raw = self.known_type(s)?;
         let mut s_type = self.whnf(s_ty_raw)?;
         let mut fvars = crate::SmallArgs::new();
@@ -1304,7 +1319,9 @@ impl Check<'_> {
         if self.structure(owner).is_none() {
             return Ok(false);
         }
-        let num_ctor_args = (c.params + c.fields) as usize;
+        let Some(num_ctor_args) = (c.params as usize).checked_add(c.fields as usize) else {
+            return Ok(false);
+        };
         let (mut arg_start, arg_len) = self.arg_span(v);
         if self.p.v320 {
             if arg_len > num_ctor_args {
@@ -1337,7 +1354,7 @@ impl Check<'_> {
         }
         for i in 0..c.fields {
             let p = self.v(Val::Proj(owner, i, x));
-            let field_val = self.h.args[arg_start + (c.params + i) as usize];
+            let field_val = self.h.args[arg_start + c.params as usize + i as usize];
             if !self.eq(field_val, p)? {
                 return Ok(false);
             }
@@ -2091,7 +2108,7 @@ impl Check<'_> {
                         continue;
                     }
                     if next_i < nfields {
-                        let arg_i = self.slice(v)[(params + next_i) as usize];
+                        let arg_i = self.slice(v)[params as usize + next_i as usize];
                         let proj_i = self.v(Val::Proj(owner, next_i, x));
                         stack.push(EqFrame::StructEtaFields {
                             owner,
@@ -2282,7 +2299,9 @@ impl Check<'_> {
             return Ok(None);
         };
         let owner = c.induct;
-        let num_ctor_args = (c.params + c.fields) as usize;
+        let Some(num_ctor_args) = (c.params as usize).checked_add(c.fields as usize) else {
+            return Ok(None);
+        };
         let arg_len = self.slice(v).len();
         if self.structure(owner).is_none() {
             return Ok(None);

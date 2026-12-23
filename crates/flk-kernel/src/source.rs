@@ -779,14 +779,6 @@ pub(crate) struct RecEntry {
 
 impl RecEntry {
     #[inline(always)]
-    pub(crate) fn major(&self) -> usize {
-        (self.params as usize)
-            .saturating_add(self.motives as usize)
-            .saturating_add(self.minors as usize)
-            .saturating_add(self.indices as usize)
-    }
-
-    #[inline(always)]
     pub(crate) fn checked_major(&self) -> Option<usize> {
         usize::try_from(self.params)
             .ok()?

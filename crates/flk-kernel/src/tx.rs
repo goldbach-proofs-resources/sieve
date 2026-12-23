@@ -440,7 +440,21 @@ impl<'a> V2Transaction<'a> {
         let program = self.session.owned.view(self.arena);
         let prim = match self.query_cache.prim.take() {
             Some((_, _, p)) => p,
-            None => Primitives::new(&program),
+            None => {
+                if arena_epoch == self.expected_arena_epoch {
+                    if let Some((s_len, ref s_prim)) = self.session.cached_prim {
+                        if s_len == decl_len {
+                            s_prim.clone()
+                        } else {
+                            Primitives::new(&program)
+                        }
+                    } else {
+                        Primitives::new(&program)
+                    }
+                } else {
+                    Primitives::new(&program)
+                }
+            }
         };
 
         let mut heap = self.query_cache.heap.take().unwrap_or_default();
@@ -729,6 +743,7 @@ impl<'a> V2Transaction<'a> {
                 .owned
                 .sync_exprs(self.arena)
                 .map_err(V2Error::into_kernel_error)?;
+            let owned_decls_before = self.session.owned.decls.len();
             let delta = self
                 .session
                 .owned
@@ -744,16 +759,53 @@ impl<'a> V2Transaction<'a> {
             let arena_epoch = self.arena.mutation_epoch();
             let (checked, new_prim, out_heap, out_compute, cleared_after) = {
                 let program = self.session.owned.view(self.arena);
-                let new_prim = Primitives::new(&program);
-                let prim_or_epoch_changed = match self.query_cache.prim.as_ref() {
-                    Some((_, cached_epoch, old)) => {
-                        *old != new_prim || *cached_epoch != arena_epoch
-                    }
-                    None => true,
-                };
-                let delta_touches_prim = self.arena.decls[decl_start..]
-                    .iter()
-                    .any(|d| new_prim.tracks_name(d.name().0));
+                let (new_prim, prim_or_epoch_changed, delta_touches_prim) =
+                    match self.query_cache.prim.as_ref() {
+                        Some((cached_len, cached_epoch, old))
+                            if *cached_len == owned_decls_before
+                                && *cached_epoch == arena_epoch =>
+                        {
+                            let unc = Primitives::new_uncertified(&program);
+                            let touches = self.arena.decls[decl_start..]
+                                .iter()
+                                .any(|d| unc.tracks_name(d.name().0));
+                            if !touches {
+                                (old.clone(), false, false)
+                            } else {
+                                let fresh = Primitives::new(&program);
+                                let changed = *old != fresh;
+                                (fresh, changed, true)
+                            }
+                        }
+                        _ => {
+                            let unc = Primitives::new_uncertified(&program);
+                            let touches = self.arena.decls[decl_start..]
+                                .iter()
+                                .any(|d| unc.tracks_name(d.name().0));
+                            let fresh = if !touches
+                                && arena_epoch == self.expected_arena_epoch
+                                && matches!(
+                                    self.session.cached_prim.as_ref(),
+                                    Some((s_len, _)) if *s_len == owned_decls_before
+                                ) {
+                                self.session
+                                    .cached_prim
+                                    .as_ref()
+                                    .expect("checked cached_prim")
+                                    .1
+                                    .clone()
+                            } else {
+                                Primitives::new(&program)
+                            };
+                            let changed = match self.query_cache.prim.as_ref() {
+                                Some((_, cached_epoch, old)) => {
+                                    *old != fresh || *cached_epoch != arena_epoch
+                                }
+                                None => true,
+                            };
+                            (fresh, changed, touches)
+                        }
+                    };
 
                 let mut heap = self.query_cache.heap.take().unwrap_or_default();
                 let mut compute = self.query_cache.compute.take();
@@ -1063,6 +1115,13 @@ impl<'a> V2Transaction<'a> {
         self.by_name_undo.clear();
         self.decl_upgrade_undo.clear();
         self.query_cache.transparency = self.transparency;
+        if let Some((cached_len, cached_epoch, ref p)) = self.query_cache.prim {
+            if cached_len == self.session.owned.decls.len()
+                && cached_epoch == self.arena.mutation_epoch()
+            {
+                self.session.cached_prim = Some((cached_len, p.clone()));
+            }
+        }
         let cache = std::mem::take(&mut self.query_cache);
         self.session.tx_cache = Some(Box::new(cache));
         self.committed = true;

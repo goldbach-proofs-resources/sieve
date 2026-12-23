@@ -596,7 +596,8 @@ impl Check<'_> {
             return None;
         }
         let ctor = info.ctors[0];
-        Some((ctor, self.p.ctor(ctor)?.fields))
+        let fields = self.p.ctor(ctor)?.fields;
+        ((fields as usize) <= crate::MAX_CALL_ARITY).then_some((ctor, fields))
     }
 
     pub(crate) fn iota(&mut self, t: V, d: DeclEntry, r: &RecEntry, us: List) -> R<CoreStep> {
@@ -626,6 +627,12 @@ impl Check<'_> {
                         if let Some(fam) = self.p.get(c.induct) {
                             if (self.p.v320 || self.p.returns_type(fam.ty)) && d.group == fam.group
                             {
+                                let nfields = rule.fields as usize;
+                                if self.h.val.len().saturating_add(nfields) >= self.heap_cap
+                                    || self.h.args.len().saturating_add(nfields) >= self.heap_cap
+                                {
+                                    return Err(V2Error::BudgetExhausted);
+                                }
                                 self.eq_impure = true;
                                 self.whnf_used_k = true;
                                 let mut fields = SmallArgs::new();
@@ -673,7 +680,10 @@ impl Check<'_> {
                 .ctor(name)
                 .ok_or_else(|| V2Error::invalid("BAD_REC_CTOR", "recursor for non-constructor"))?;
             let ind = info.induct;
-            if r.k || self.structure(ind).is_some() {
+            if r.k
+                || ((info.fields as usize) <= crate::MAX_CALL_ARITY
+                    && self.structure(ind).is_some())
+            {
                 let ty = self.known_type(item)?;
                 let ty = self.whnf(ty)?;
                 if let Val::Const(owner, ls) = self.node(self.head(ty)) {
@@ -687,6 +697,14 @@ impl Check<'_> {
                             ));
                         }
                         let c = self.apps_from_span(ctor, ty_start, info.params as usize);
+                        if !r.k {
+                            let nfields = info.fields as usize;
+                            if self.h.val.len().saturating_add(nfields) >= self.heap_cap
+                                || self.h.args.len().saturating_add(nfields) >= self.heap_cap
+                            {
+                                return Err(V2Error::BudgetExhausted);
+                            }
+                        }
                         let mut projs = SmallArgs::new();
                         if r.k {
                             let ct = self.known_type(c)?;
@@ -1130,15 +1148,17 @@ impl Check<'_> {
                                         match d.kind {
                                             DeclKind::Rec(rec_idx) => {
                                                 let r = &self.p.recs[rec_idx as usize];
-                                                let pos = r.major();
                                                 let (xs_start, xs_len) = self.arg_span(cur);
-                                                if r.rules.is_empty() || pos >= xs_len {
+                                                let Some(pos) = r
+                                                    .checked_major()
+                                                    .filter(|&p| !r.rules.is_empty() && p < xs_len)
+                                                else {
                                                     self.record_core(croot, cur);
                                                     if cur != croot {
                                                         self.h.memo[cur as usize].set_core(cur);
                                                     }
                                                     break cur;
-                                                }
+                                                };
                                                 let item = self.h.args[xs_start + pos];
                                                 // Fast structure-eta shortcut (identical to `iota`).
                                                 if let [rule] = r.rules.as_ref() {
@@ -1148,7 +1168,13 @@ impl Check<'_> {
                                                     );
                                                     if !r.k && !already_ctor {
                                                         if let Some(c) = self.p.ctor(rule.ctor) {
-                                                            if self.structure(c.induct).is_some() {
+                                                            if rule.fields == c.fields
+                                                                && (c.fields as usize)
+                                                                    <= crate::MAX_CALL_ARITY
+                                                                && self
+                                                                    .structure(c.induct)
+                                                                    .is_some()
+                                                            {
                                                                 if let Some(fam) =
                                                                     self.p.get(c.induct)
                                                                 {
@@ -1158,6 +1184,25 @@ impl Check<'_> {
                                                                             .returns_type(fam.ty))
                                                                         && d.group == fam.group
                                                                     {
+                                                                        let nfields =
+                                                                            rule.fields as usize;
+                                                                        if self
+                                                                            .h
+                                                                            .val
+                                                                            .len()
+                                                                            .saturating_add(nfields)
+                                                                            >= self.heap_cap
+                                                                            || self
+                                                                                .h
+                                                                                .args
+                                                                                .len()
+                                                                                .saturating_add(
+                                                                                    nfields,
+                                                                                )
+                                                                                >= self.heap_cap
+                                                                        {
+                                                                            return Err(V2Error::BudgetExhausted);
+                                                                        }
                                                                         self.eq_impure = true;
                                                                         self.whnf_used_k = true;
                                                                         let mut fields =
@@ -1230,7 +1275,11 @@ impl Check<'_> {
                                                                         )
                                                                     },
                                                                 )?;
-                                                            if self.structure(info.induct).is_some()
+                                                            if (info.fields as usize)
+                                                                <= crate::MAX_CALL_ARITY
+                                                                && self
+                                                                    .structure(info.induct)
+                                                                    .is_some()
                                                             {
                                                                 let ty = self.known_type(item)?;
                                                                 stack.push(
@@ -1711,7 +1760,16 @@ impl Check<'_> {
                                     ));
                                 }
                                 let c = self.apps_from_span(ctor, ty_start, info.params as usize);
-                                if self.p.v320 || !self.prop(ty)? {
+                                if (info.fields as usize) <= crate::MAX_CALL_ARITY
+                                    && (self.p.v320 || !self.prop(ty)?)
+                                {
+                                    let nfields = info.fields as usize;
+                                    if self.h.val.len().saturating_add(nfields) >= self.heap_cap
+                                        || self.h.args.len().saturating_add(nfields)
+                                            >= self.heap_cap
+                                    {
+                                        return Err(V2Error::BudgetExhausted);
+                                    }
                                     self.eq_impure = true;
                                     self.whnf_used_k = true;
                                     let mut projs = SmallArgs::new();

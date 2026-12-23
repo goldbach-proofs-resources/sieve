@@ -960,7 +960,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
             DeclKind::Rec(ri) => {
                 let rec = &self.m.p.recs[ri as usize];
                 !rec.k
-                    && spine_args > rec.major()
+                    && rec.checked_major().is_some_and(|m| spine_args > m)
                     && rec.rules.len() <= 16
                     && rec.rules.iter().all(|r| r.simple_minor != u32::MAX)
             }
@@ -1810,8 +1810,10 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         inline_depth: u8,
     ) -> Option<u32> {
         let rec = &self.m.p.recs[ri as usize];
-        let major_pos = rec.major();
-        let keep = (rec.params + rec.motives + rec.minors) as usize;
+        let major_pos = rec.checked_major()?;
+        let keep = (rec.params as usize)
+            .checked_add(rec.motives as usize)?
+            .checked_add(rec.minors as usize)?;
         if rec.k
             || spine.len() <= major_pos
             || rec.rules.is_empty()
