@@ -896,7 +896,7 @@ pub(super) fn stream_write_payload_pipelined(
 pub(super) struct DecodedSnapshotSections {
     pub(super) modules: Vec<String>,
     pub(super) provenance: Vec<SnapshotInputProvenance>,
-    pub(super) names: Vec<NameNode>,
+    pub(super) names: CompactNames,
     pub(super) levels: Vec<LevelNode>,
     pub(super) expr_hot: Vec<ExprHot>,
     pub(super) expr_uses: Vec<u16>,
@@ -914,7 +914,7 @@ pub(super) fn decode_sections_from_stream<P: StripePuller>(
     hdr: &ParsedHeader,
 ) -> Result<DecodedSnapshotSections, KernelError> {
     let mut modules_and_prov: Option<(Vec<String>, Vec<SnapshotInputProvenance>)> = None;
-    let mut names: Option<Vec<NameNode>> = None;
+    let mut names: Option<CompactNames> = None;
     let mut levels: Option<Vec<LevelNode>> = None;
     let mut exprs_v1: Option<(Vec<ExprHot>, Vec<u16>)> = None;
     let mut exprs_v2: Option<Vec<ExprHot>> = None;

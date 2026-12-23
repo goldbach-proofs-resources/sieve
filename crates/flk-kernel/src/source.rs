@@ -21,7 +21,7 @@ use crate::arena::intern::{expr_uses, GlobalArena, WellKnownNames};
 use crate::decl::expr_has_loose_bvar_exact;
 use crate::types::{
     expr_flags, ind_flags, BinderInfo, ConstructorInfo, Decl, DeclId, DefinitionSafety, ExprHot,
-    ExprId, ExprTag, InductiveInfo, LevelId, LevelNode, NameId, NameNode, QuotKind, RecursorInfo,
+    ExprId, ExprTag, InductiveInfo, LevelId, LevelNode, NameId, QuotKind, RecursorInfo,
     ReducibilityHints,
 };
 use crate::CheckPolicy;
@@ -956,22 +956,7 @@ impl NameAccess for GlobalArena {
 
     #[inline]
     fn is_reserved_quot(&self, name: NameId) -> bool {
-        let Some(NameNode::Str { parent, s }) = self.names.get(name.0 as usize) else {
-            return false;
-        };
-        if *parent == NameId::ANONYMOUS {
-            return s.as_ref() == "Quot";
-        }
-        if !matches!(s.as_ref(), "mk" | "lift" | "ind") {
-            return false;
-        }
-        matches!(
-            self.names.get(parent.0 as usize),
-            Some(NameNode::Str {
-                parent: NameId::ANONYMOUS,
-                s,
-            }) if s.as_ref() == "Quot"
-        )
+        self.names.is_reserved_quot_name(name)
     }
 }
 
@@ -1136,10 +1121,8 @@ pub(crate) fn is_compiler_partial(arena: &GlobalArena, decl: &Decl) -> bool {
             val,
             safety: DefinitionSafety::Partial,
             ..
-        } if matches!(
-            arena.names.get(name.0 as usize),
-            Some(NameNode::Str { s, .. }) if s.as_ref() == "_unsafe_rec"
-        ) || expr_mentions_const(arena, *val, *name)
+        } if arena.names.is_last_seg_str(*name, "_unsafe_rec")
+            || expr_mentions_const(arena, *val, *name)
     )
 }
 

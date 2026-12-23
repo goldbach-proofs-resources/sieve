@@ -10,7 +10,7 @@ use crate::source::{
     PARTIAL_BIT, SKIPPED_PARTIAL, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM, TAG_PI,
     TAG_SORT,
 };
-use crate::types::{DeclId, KernelError, LevelId, LevelNode, NameId, NameNode, QuotKind};
+use crate::types::{DeclId, KernelError, LevelId, LevelNode, NameId, QuotKind};
 use crate::{Check, Scope, Val, ABS, V};
 
 pub use crate::level::{Levels, U};
@@ -151,21 +151,7 @@ impl<'a> AuditProgramView<'a> {
 
     pub fn name_matches_str_path(&self, name: NameId, path: &[&str]) -> bool {
         match self.program.cold {
-            ColdNames::Arena(arena) => {
-                let mut cur = name;
-                for seg in path.iter().rev() {
-                    let Some(node) = arena.names.get(cur.0 as usize) else {
-                        return false;
-                    };
-                    match node {
-                        NameNode::Str { parent, s } if s.as_ref() == *seg => cur = *parent,
-                        NameNode::Anonymous | NameNode::Str { .. } | NameNode::Num { .. } => {
-                            return false;
-                        }
-                    }
-                }
-                matches!(arena.names.get(cur.0 as usize), Some(NameNode::Anonymous))
-            }
+            ColdNames::Arena(arena) => arena.names.matches_str_path(name.0, path),
             ColdNames::Direct(cold) => cold.names.matches_str_path(name.0, path),
         }
     }

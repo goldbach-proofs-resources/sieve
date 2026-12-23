@@ -1,7 +1,8 @@
 //! Canonical MData/binder-invariant expression and declaration type hashing.
 use crate::arena::intern::GlobalArena;
+use crate::arena::names::NameRef;
 use crate::sha256::{bytes_to_hex, sha256_bytes, Sha256};
-use crate::types::{Decl, ExprId, ExprTag, LevelId, LevelNode, NameId, NameNode};
+use crate::types::{Decl, ExprId, ExprTag, LevelId, LevelNode, NameId};
 use rustc_hash::FxHashMap;
 
 // =============================================================================
@@ -92,13 +93,13 @@ impl CanonicalExprHasher {
                     if self.name_cache[idx].is_some() {
                         continue;
                     }
-                    match &arena.names[idx] {
-                        NameNode::Anonymous => {
+                    match arena.names.get(cur) {
+                        Some(NameRef::Anonymous) | None => {
                             self.name_cache[idx] = Some(sha256_bytes(b"FLK_NAME_ANON"));
                         }
-                        NameNode::Str { parent, .. } | NameNode::Num { parent, .. } => {
+                        Some(NameRef::Str { parent, .. }) | Some(NameRef::Num { parent, .. }) => {
                             stack.push(NameFrame::Finish(cur));
-                            stack.push(NameFrame::Visit(*parent));
+                            stack.push(NameFrame::Visit(parent));
                         }
                     }
                 }
@@ -107,9 +108,9 @@ impl CanonicalExprHasher {
                     if idx >= arena.names.len() || self.name_cache[idx].is_some() {
                         continue;
                     }
-                    let digest = match &arena.names[idx] {
-                        NameNode::Anonymous => sha256_bytes(b"FLK_NAME_ANON"),
-                        NameNode::Str { parent, s } => {
+                    let digest = match arena.names.get(cur) {
+                        Some(NameRef::Anonymous) | None => sha256_bytes(b"FLK_NAME_ANON"),
+                        Some(NameRef::Str { parent, s }) => {
                             let p_dig = self
                                 .name_cache
                                 .get(parent.0 as usize)
@@ -122,7 +123,7 @@ impl CanonicalExprHasher {
                             h.update(s.as_bytes());
                             h.finalize()
                         }
-                        NameNode::Num { parent, n } => {
+                        Some(NameRef::Num { parent, n }) => {
                             let p_dig = self
                                 .name_cache
                                 .get(parent.0 as usize)

@@ -52,8 +52,9 @@ fn string_decoding_escaped_keys_surrogate_pairs_and_raw_utf8() {
         "{\"strVal\":\"\\uD800\\uDC00A\\uDBFF\\uDFFF\\u0000\\\"\\\\\\/\\b\\f\\n\\r\\t\",\"ie\":5}\n",
     );
     let arena = parse_ndjson(ndjson.as_bytes()).expect("escaped keys and pairs are legal");
+    let decoded_names: Vec<_> = arena.names.iter().skip(1).map(|n| n.to_node()).collect();
     assert_eq!(
-        arena.names[1..],
+        decoded_names,
         [
             NameNode::Str {
                 parent: NameId::ANONYMOUS,

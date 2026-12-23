@@ -7,34 +7,13 @@
 use super::level::{LevelView, U};
 use super::{Check, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, R, V};
 use crate::arena::intern::GlobalArena;
-use crate::types::{BinderInfo, ExprId, ExprTag, FVarId, LevelId, LevelNode, NameId, NameNode};
+use crate::types::{BinderInfo, ExprId, ExprTag, FVarId, LevelId, LevelNode, NameId};
 use num_bigint::BigUint;
 use rustc_hash::FxHashMap as Map;
 
 /// Format a `NameId` from `GlobalArena` as a dotted Lean name string.
 pub(crate) fn format_name(arena: &GlobalArena, id: NameId) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    let mut cur = id;
-    let mut guard = 0usize;
-    while cur != NameId::ANONYMOUS && guard < 1024 {
-        guard += 1;
-        match arena.names.get(cur.0 as usize) {
-            Some(NameNode::Anonymous) | None => break,
-            Some(NameNode::Str { parent, s }) => {
-                parts.push(s.to_string());
-                cur = *parent;
-            }
-            Some(NameNode::Num { parent, n }) => {
-                parts.push(n.to_string());
-                cur = *parent;
-            }
-        }
-    }
-    if parts.is_empty() {
-        return "[anonymous]".to_string();
-    }
-    parts.reverse();
-    parts.join(".")
+    arena.names.format_name(id)
 }
 
 /// Format a `LevelId` from `GlobalArena` into human-readable Lean universe syntax.

@@ -519,6 +519,7 @@ impl<'a> V2Transaction<'a> {
         let a = &*self.arena;
         c.names_len >= 1
             && a.names.len() >= c.names_len
+            && a.names.bytes_len() >= c.names_bytes_len
             && c.levels_len >= 1
             && a.levels.len() >= c.levels_len
             && a.level_has_param.len() >= c.levels_len

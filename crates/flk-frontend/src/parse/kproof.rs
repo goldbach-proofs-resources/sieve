@@ -1322,8 +1322,9 @@ fn append_decls_with_inductive_blocks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arena::names::NameRef;
     use crate::kernel::decl::{check_arena, topo_sort_olean_arena};
-    use crate::types::{DeclId, ExprTag, KernelOutcome, NameNode};
+    use crate::types::{DeclId, ExprTag, KernelOutcome};
 
     fn put_var_u64(buf: &mut Vec<u8>, mut n: u64) {
         while n >= 128 {
@@ -1813,11 +1814,11 @@ mod tests {
         assert!(arena
             .names
             .iter()
-            .any(|n| matches!(n, NameNode::Str { s, .. } if s.as_ref() == "α_β_🚀")));
+            .any(|n| matches!(n, NameRef::Str { s, .. } if s == "α_β_🚀")));
         assert!(arena
             .names
             .iter()
-            .any(|n| matches!(n, NameNode::Num { n: 42, .. })));
+            .any(|n| matches!(n, NameRef::Num { n: 42, .. })));
 
         // Verify inductive block grouping placed induct, sorted ctors [cidx=0, cidx=1], rec contiguously.
         let span = arena.inductive_blocks[0];

@@ -1,7 +1,8 @@
 use fast_lean_kernel::{
     arena::intern::GlobalArena,
+    arena::names::NameRef,
     parse::olean::{load_olean_into_arena, parse_olean_bytes},
-    types::{Decl, ExprTag, NameNode},
+    types::{Decl, ExprTag},
 };
 use num_bigint::BigUint;
 const BASE: u64 = 0x10000;
@@ -1110,7 +1111,7 @@ fn malformed_invalid_utf8_and_string_layouts() {
         else {
             panic!("expected axiom");
         };
-        assert!(matches!(arena.get_name(*name), NameNode::Str { s, .. } if s.as_ref() == sample));
+        assert!(matches!(arena.get_name(*name), NameRef::Str { s, .. } if s == sample));
         assert_eq!(arena.get_expr(*ty).tag, ExprTag::LitStr);
         assert_eq!(arena.get_lit_str(*ty), sample);
     }

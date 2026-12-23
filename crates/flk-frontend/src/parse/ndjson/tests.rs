@@ -84,8 +84,8 @@ fn parse_full_v310_features_and_arbitrary_key_order() {
     // Verify escaped UTF-8 + surrogate pair name & string literal.
     let mut found_unicode_name = false;
     for n in &arena.names {
-        if let NameNode::Str { s, .. } = n {
-            if s.as_ref() == "My\u{03b1}\n\u{1F600}" {
+        if let crate::arena::names::NameRef::Str { s, .. } = n {
+            if s == "My\u{03b1}\n\u{1F600}" {
                 found_unicode_name = true;
             }
         }

@@ -13,7 +13,7 @@ use fast_lean_kernel::parse::kproof::{
 };
 use fast_lean_kernel::types::{
     BinderInfo, Decl, DeclId, DefinitionSafety, ExprId, ExprTag, KernelOutcome, LevelId, LevelNode,
-    NameId, NameNode, ReducibilityHints,
+    NameId, ReducibilityHints,
 };
 use std::path::Path;
 
@@ -1007,7 +1007,7 @@ fn rejects_leb128_u64_10th_byte_overflow_and_overlong_streams() {
     assert_eq!(stats.header.module_name, u64::MAX.to_string());
     assert!(matches!(
         arena.get_name(stats.header.module),
-        NameNode::Num { n, .. } if *n == u64::MAX
+        fast_lean_kernel::arena::names::NameRef::Num { n, .. } if n == u64::MAX
     ));
 }
 

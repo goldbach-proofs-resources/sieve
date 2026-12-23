@@ -743,6 +743,13 @@ impl NdjsonParser<DirectProgramBuilder> {
 }
 
 impl<S: NdjsonSink> NdjsonParser<S> {
+    /// Extract `(sink, prealloc_failed)` and immediately drop `name_map`, `level_map`,
+    /// `expr_map`, and parser scratch buffers strictly before finalization (`finish()`).
+    #[inline]
+    pub(super) fn into_sink(self) -> (S, bool) {
+        (self.sink, self.prealloc_failed)
+    }
+
     fn with_sink(sink: S, prealloc_failed: bool, est_names: usize, est_levels: usize) -> Self {
         Self {
             sink,

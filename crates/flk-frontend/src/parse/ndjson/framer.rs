@@ -331,9 +331,10 @@ where
         has_records: saw_non_ws,
         sha256,
     };
+    let (sink, prealloc_failed) = parser.into_sink();
     let result = match parse_err {
         Some(err) => Err(err),
-        None => Ok(finish(parser.sink, parser.prealloc_failed)),
+        None => Ok(finish(sink, prealloc_failed)),
     };
     Ok((result, summary))
 }
@@ -396,18 +397,21 @@ impl DirectNdjsonStream {
         if let Some(err) = self.failed.take() {
             return Err(err);
         }
-        let parser = &mut self.parser;
-        let line_no = &mut self.line_no;
         let mut saw_non_ws = self.saw_non_ws;
-        let (parse_err, _, _) = self
-            .framer
-            .finish(&mut |slice| parse_complete_slice(parser, slice, line_no, &mut saw_non_ws))?;
+        let (parse_err, _, _) = {
+            let parser = &mut self.parser;
+            let line_no = &mut self.line_no;
+            self.framer.finish(&mut |slice| {
+                parse_complete_slice(parser, slice, line_no, &mut saw_non_ws)
+            })?
+        };
+        let (sink, _) = self.parser.into_sink();
         if let Some(err) = parse_err {
             return Err(err);
         }
         if !saw_non_ws {
             return Err(KernelError::new("EMPTY_INPUT", "empty ndjson input"));
         }
-        Ok(self.parser.sink.finish())
+        Ok(sink.finish())
     }
 }

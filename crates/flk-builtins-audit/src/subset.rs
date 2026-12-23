@@ -4,25 +4,14 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use flk_ir::arena::intern::GlobalArena;
-use flk_ir::types::{
-    Decl, DeclId, ExprId, ExprTag, KernelError, LevelId, LevelNode, NameId, NameNode,
-};
+use flk_ir::arena::names::NameRef;
+use flk_ir::types::{Decl, DeclId, ExprId, ExprTag, KernelError, LevelId, LevelNode, NameId};
 use flk_kernel::audit_support::{format_name, AuditDecl, AuditProgramView, AuditSlot, Levels, U};
 
 use crate::pin_err;
 
 pub(crate) fn name_matches_str_path(arena: &GlobalArena, name: NameId, path: &[&str]) -> bool {
-    let mut cur = name;
-    for seg in path.iter().rev() {
-        let Some(NameNode::Str { parent, s }) = arena.names.get(cur.0 as usize) else {
-            return false;
-        };
-        if s.as_ref() != *seg {
-            return false;
-        }
-        cur = *parent;
-    }
-    matches!(arena.names.get(cur.0 as usize), Some(NameNode::Anonymous))
+    arena.names.matches_str_path(name.0, path)
 }
 
 /// Lightweight level evaluator backed directly by `flk_kernel::level::Levels` over a slice.
@@ -219,10 +208,10 @@ pub(crate) fn is_watched_leaf_segment(leaf: &str) -> bool {
 
 /// Return `true` iff `nid` matches any canonical built-in or structural companion name path.
 pub fn is_pinned_or_companion_name(arena: &GlobalArena, nid: NameId) -> bool {
-    let Some(NameNode::Str { s, .. }) = arena.names.get(nid.0 as usize) else {
+    let Some(NameRef::Str { s, .. }) = arena.names.get(nid) else {
         return false;
     };
-    is_watched_leaf_segment(s.as_ref())
+    is_watched_leaf_segment(s)
         && WATCHED_STATIC_PATHS
             .iter()
             .any(|path| name_matches_str_path(arena, nid, path))

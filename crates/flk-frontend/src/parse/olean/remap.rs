@@ -4,7 +4,7 @@
 //! reconciliation (`olean::mod` / `olean::private`) without duplicating `Decl`, `NameId`,
 //! `LevelId`, or `ExprId` remapping tables.
 use crate::{
-    arena::intern::GlobalArena,
+    arena::{intern::GlobalArena, names::NameRef},
     parse::{equiv::compare_common_decls, reexport::DeferredPropCheck},
     types::*,
 };
@@ -230,9 +230,9 @@ impl RemapBuf {
         self.names.reserve(src.num_names());
         for n in &src.names {
             let id = match n {
-                NameNode::Anonymous => NameId::ANONYMOUS,
-                NameNode::Num { parent, n } => dst.intern_name_num(self.name(*parent), *n),
-                NameNode::Str { parent, s } => dst.intern_name_str(self.name(*parent), s),
+                NameRef::Anonymous => NameId::ANONYMOUS,
+                NameRef::Num { parent, n } => dst.intern_name_num(self.name(parent), n),
+                NameRef::Str { parent, s } => dst.intern_name_str(self.name(parent), s),
             };
             self.names.push(id);
         }
@@ -323,17 +323,13 @@ impl RemapBuf {
         }
         let first_block = dst.inductive_blocks.len();
 
-        let src_names = std::mem::take(&mut src.names);
         self.names.clear();
-        self.names.reserve(src_names.len());
-        for n in src_names {
+        self.names.reserve(src.names.len());
+        for n in &src.names {
             let id = match n {
-                NameNode::Anonymous => NameId::ANONYMOUS,
-                NameNode::Num { parent, n } => dst.intern_name_num(self.name(parent), n),
-                NameNode::Str { parent, s } => dst.intern_name(NameNode::Str {
-                    parent: self.name(parent),
-                    s,
-                }),
+                NameRef::Anonymous => NameId::ANONYMOUS,
+                NameRef::Num { parent, n } => dst.intern_name_num(self.name(parent), n),
+                NameRef::Str { parent, s } => dst.intern_name_str(self.name(parent), s),
             };
             self.names.push(id);
         }

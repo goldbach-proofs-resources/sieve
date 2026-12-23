@@ -1556,20 +1556,26 @@ negative_test = "eval_workspace_tests::ind205_validate_tx_expr_saturated_u16_max
 [[guards]]
 id = "v2_direct_compact_name_dedup"
 category = "parse"
-file = "crates/flk-kernel/src/direct.rs"
-description = "CompactNames::intern_str must deduplicate identical (parent, segment) names across distinct external NDJSON IDs"
-anchor = '''        if let Some(existing) = self.index.register_small(next_id, hash, |id| {
-            let n = nodes[id];
+file = "crates/flk-ir/src/arena/names.rs"
+description = "CompactNames::try_intern_str must deduplicate identical (parent, segment) names across distinct external NDJSON IDs"
+anchor = '''        let empty_idx = match self.table.find_or_slot(hash, |slot| {
+            let n = nodes[slot as usize];
             n.parent_and_tag == parent.0
                 && n.b as usize == sb.len()
                 && &bytes[n.a as usize..n.a as usize + n.b as usize] == sb
         }) {
-            return Ok(NameId(existing));
-        }'''
-replacement = '''        let _ = (nodes, bytes, hash);
-        if false {
-            return Ok(NameId(0));
-        }'''
+            Ok(existing) => return Ok(NameId(existing)),
+            Err(idx) => idx,
+        };'''
+replacement = '''        let empty_idx = match self.table.find_or_slot(hash, |slot| {
+            let n = nodes[slot as usize];
+            n.parent_and_tag == parent.0
+                && n.b as usize == sb.len()
+                && &bytes[n.a as usize..n.a as usize + n.b as usize] == sb
+        }) {
+            Ok(_) => usize::MAX,
+            Err(idx) => idx,
+        };'''
 target = "unit_kernel_v2"
 positive_test = "direct_ndjson_positive_full_feature_parity"
 negative_test = "direct_ndjson_adversarial_dedup_bvar_level_policy_parity"

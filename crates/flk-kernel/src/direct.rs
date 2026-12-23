@@ -25,47 +25,11 @@ use super::source::{
 };
 use super::{resolve_threads, run_program_phases, CheckPolicy, Timer, V2Error, R};
 use crate::arena::intern::{expr_uses, WellKnownNames};
+use crate::arena::names::CompactNames;
 use crate::types::{
     ConstructorInfo, DefinitionSafety, ExprId, InductiveInfo, KernelError, KernelOutcome, LevelId,
     LevelNode, NameId, QuotKind, RecursorInfo, ReducibilityHints,
 };
-
-const NAME_NUM_BIT: u32 = 1 << 31;
-const NAME_PARENT_MASK: u32 = !NAME_NUM_BIT;
-
-/// 12-byte packed hierarchical Lean name node backed by a single flat UTF-8 buffer.
-///
-/// - Slot `0` is always `NameId::ANONYMOUS`.
-/// - Bit 31 of `parent_and_tag` == `0`: `Str` segment `&bytes[a..a+b]`.
-/// - Bit 31 of `parent_and_tag` == `1`: `Num` segment `u64::from(a) | (u64::from(b) << 32)`.
-#[derive(Clone, Copy, Debug)]
-struct CompactName {
-    parent_and_tag: u32,
-    a: u32,
-    b: u32,
-}
-
-const _: () = assert!(std::mem::size_of::<CompactName>() == 12);
-
-#[inline]
-fn hash_name_str(parent: u32, bytes: &[u8]) -> u32 {
-    let mut h = parent.wrapping_mul(0x9e37_79b1) ^ (bytes.len() as u32);
-    let (chunks, remainder) = bytes.as_chunks::<4>();
-    for &chunk in chunks {
-        h = fold(h, u32::from_le_bytes(chunk));
-    }
-    let mut tail = 0u32;
-    for (i, &b) in remainder.iter().enumerate() {
-        tail |= u32::from(b) << (i * 8);
-    }
-    mix(h ^ 0x517c_c1b7, tail)
-}
-
-#[inline]
-fn hash_name_num(parent: u32, n: u64) -> u32 {
-    let h = fold(parent | NAME_NUM_BIT, n as u32);
-    mix(h ^ 0x7feb_352d, (n >> 32) as u32)
-}
 
 #[inline]
 fn hash_level_node(node: LevelNode) -> u32 {
@@ -144,401 +108,6 @@ const SPECIAL_PATHS: &[&[&str]] = &[
     &["PUnit", "unit"],
 ];
 
-/// Compact flat-buffer name table with exact parse-time `(parent, seg)` deduplication.
-///
-/// After `finalize()`, the parse-time full dedup index (~64 MiB on Mathlib) is dropped
-/// and replaced by a tiny index (~128 KiB) containing only inductive recursor children
-/// (`rec` / `rec_*`) and the fixed kernel `SPECIAL_PATHS`.
-pub(crate) struct CompactNames {
-    nodes: Vec<CompactName>,
-    bytes: Vec<u8>,
-    index: Index,
-    lean_root: Option<u32>,
-    lean_of_reduce_bool: Option<u32>,
-    lean_of_reduce_nat: Option<u32>,
-    lean_trust_compiler: Option<u32>,
-}
-
-impl CompactNames {
-    fn with_capacity(est_names: usize, preallocate_index: bool) -> (Self, bool) {
-        let mut prealloc_failed = false;
-        let mut nodes = Vec::new();
-        if est_names > 0 && nodes.try_reserve(est_names).is_err() {
-            prealloc_failed = true;
-        }
-        nodes.push(CompactName {
-            parent_and_tag: 0,
-            a: 0,
-            b: 0,
-        });
-        let mut bytes = Vec::new();
-        if !prealloc_failed
-            && est_names > 0
-            && bytes.try_reserve(est_names.saturating_mul(6)).is_err()
-        {
-            prealloc_failed = true;
-        }
-        let index = if !prealloc_failed && preallocate_index {
-            let idx = Index::with_capacity(est_names);
-            if est_names > 0 && idx.is_empty_storage() {
-                prealloc_failed = true;
-            }
-            idx
-        } else {
-            Index::default()
-        };
-        (
-            Self {
-                nodes,
-                bytes,
-                index,
-                lean_root: None,
-                lean_of_reduce_bool: None,
-                lean_of_reduce_nat: None,
-                lean_trust_compiler: None,
-            },
-            prealloc_failed,
-        )
-    }
-
-    #[inline]
-    fn has_excess_capacity(&self) -> bool {
-        self.nodes.capacity() > self.nodes.len().saturating_mul(4).max(4_096)
-            || self.bytes.capacity() > self.bytes.len().saturating_mul(4).max(16_384)
-    }
-
-    #[inline]
-    pub(crate) fn len(&self) -> usize {
-        self.nodes.len()
-    }
-
-    #[inline]
-    fn is_decline_axiom(&self, name: NameId) -> bool {
-        let id = Some(name.0);
-        id == self.lean_of_reduce_bool
-            || id == self.lean_of_reduce_nat
-            || id == self.lean_trust_compiler
-    }
-
-    #[inline]
-    fn is_reserved_quot_name(&self, name: NameId) -> bool {
-        let Some((parent, seg)) = self.str_seg_bytes(name.0) else {
-            return false;
-        };
-        if parent == 0 {
-            return seg == b"Quot";
-        }
-        if !matches!(seg, b"mk" | b"lift" | b"ind") {
-            return false;
-        }
-        matches!(self.str_seg_bytes(parent), Some((0, b"Quot")))
-    }
-
-    #[inline]
-    fn is_last_seg_str(&self, name: NameId, expected: &str) -> bool {
-        let Some(&node) = self.nodes.get(name.0 as usize) else {
-            return false;
-        };
-        if name.0 == 0 || (node.parent_and_tag & NAME_NUM_BIT) != 0 {
-            return false;
-        }
-        let eb = expected.as_bytes();
-        node.b as usize == eb.len()
-            && &self.bytes[node.a as usize..node.a as usize + node.b as usize] == eb
-    }
-
-    #[inline]
-    fn str_seg_bytes(&self, id: u32) -> Option<(u32, &[u8])> {
-        let &node = self.nodes.get(id as usize)?;
-        if id == 0 || (node.parent_and_tag & NAME_NUM_BIT) != 0 {
-            return None;
-        }
-        let start = node.a as usize;
-        let len = node.b as usize;
-        Some((node.parent_and_tag, &self.bytes[start..start + len]))
-    }
-
-    #[inline]
-    fn lookup_str_in(&self, idx: &Index, parent: u32, s: &str, hash: u32) -> Option<u32> {
-        let sb = s.as_bytes();
-        let nodes = &self.nodes;
-        let bytes = &self.bytes;
-        idx.lookup(hash, |id| {
-            let n = nodes[id];
-            n.parent_and_tag == parent
-                && n.b as usize == sb.len()
-                && &bytes[n.a as usize..n.a as usize + n.b as usize] == sb
-        })
-    }
-
-    #[inline]
-    fn lookup_str(&self, parent: u32, s: &str) -> Option<u32> {
-        let hash = hash_name_str(parent, s.as_bytes());
-        self.lookup_str_in(&self.index, parent, s, hash)
-    }
-
-    #[inline]
-    fn lookup_path(&self, path: &[&str]) -> Option<u32> {
-        let mut cur = 0u32;
-        for &seg in path {
-            cur = self.lookup_str(cur, seg)?;
-        }
-        Some(cur)
-    }
-
-    #[inline]
-    fn intern_str(&mut self, parent: NameId, s: &str) -> Result<NameId, KernelError> {
-        if (parent.0 as usize) >= self.nodes.len() {
-            return Err(KernelError::new(
-                "INVALID_NAME",
-                format!("parent NameId({}) out of bounds", parent.0),
-            ));
-        }
-        let sb = s.as_bytes();
-        let hash = hash_name_str(parent.0, sb);
-        let next_id = self.nodes.len();
-        let can_append_bytes = self
-            .bytes
-            .len()
-            .checked_add(sb.len())
-            .is_some_and(|end| end <= u32::MAX as usize)
-            && u32::try_from(sb.len()).is_ok();
-        if next_id >= MAX_28BIT || !can_append_bytes {
-            if let Some(existing) = self.lookup_str_in(&self.index, parent.0, s, hash) {
-                return Ok(NameId(existing));
-            }
-            return Err(KernelError::new(
-                "DECLINED_LIMIT",
-                if next_id >= MAX_28BIT {
-                    format!("name count {next_id} exceeds 28-bit index limit")
-                } else {
-                    "name string buffer exceeds 32-bit byte offset limit".to_string()
-                },
-            ));
-        }
-
-        let nodes = &self.nodes;
-        let bytes = &self.bytes;
-        if let Some(existing) = self.index.register_small(next_id, hash, |id| {
-            let n = nodes[id];
-            n.parent_and_tag == parent.0
-                && n.b as usize == sb.len()
-                && &bytes[n.a as usize..n.a as usize + n.b as usize] == sb
-        }) {
-            return Ok(NameId(existing));
-        }
-
-        let start = self.bytes.len() as u32;
-        let len = sb.len() as u32;
-        self.bytes.extend_from_slice(sb);
-        self.nodes.push(CompactName {
-            parent_and_tag: parent.0,
-            a: start,
-            b: len,
-        });
-        let id = next_id as u32;
-        if parent.0 == 0 && s == "Lean" {
-            self.lean_root = Some(id);
-        } else if self.lean_root == Some(parent.0) {
-            if s == "ofReduceBool" {
-                self.lean_of_reduce_bool = Some(id);
-            } else if s == "ofReduceNat" {
-                self.lean_of_reduce_nat = Some(id);
-            } else if s == "trustCompiler" {
-                self.lean_trust_compiler = Some(id);
-            }
-        }
-        Ok(NameId(id))
-    }
-
-    #[inline]
-    fn intern_num(&mut self, parent: NameId, n: u64) -> Result<NameId, KernelError> {
-        if (parent.0 as usize) >= self.nodes.len() {
-            return Err(KernelError::new(
-                "INVALID_NAME",
-                format!("parent NameId({}) out of bounds", parent.0),
-            ));
-        }
-        let tagged_parent = parent.0 | NAME_NUM_BIT;
-        let lo = n as u32;
-        let hi = (n >> 32) as u32;
-        let hash = hash_name_num(parent.0, n);
-        let next_id = self.nodes.len();
-        if next_id >= MAX_28BIT {
-            let nodes = &self.nodes;
-            if let Some(existing) = self.index.lookup(hash, |id| {
-                let node = nodes[id];
-                node.parent_and_tag == tagged_parent && node.a == lo && node.b == hi
-            }) {
-                return Ok(NameId(existing));
-            }
-            return Err(KernelError::new(
-                "DECLINED_LIMIT",
-                format!("name count {next_id} exceeds 28-bit index limit"),
-            ));
-        }
-
-        let nodes = &self.nodes;
-        if let Some(existing) = self.index.register_small(next_id, hash, |id| {
-            let node = nodes[id];
-            node.parent_and_tag == tagged_parent && node.a == lo && node.b == hi
-        }) {
-            return Ok(NameId(existing));
-        }
-
-        self.nodes.push(CompactName {
-            parent_and_tag: tagged_parent,
-            a: lo,
-            b: hi,
-        });
-        Ok(NameId(next_id as u32))
-    }
-
-    fn finalize(
-        &mut self,
-        decls: &[DeclEntry],
-        shrink_excess: bool,
-    ) -> (WellKnownNames, [Option<Name>; 4]) {
-        let well_known = WellKnownNames::from_lookup(|path| self.lookup_path(path).map(NameId));
-        let type_anns = [
-            self.lookup_path(&["outParam"]),
-            self.lookup_path(&["semiOutParam"]),
-            self.lookup_path(&["optParam"]),
-            self.lookup_path(&["autoParam"]),
-        ];
-
-        // Collect all inductive-block declaration names whose leaf segment is `"rec"` or `"rec_*"`
-        // plus every prefix along `SPECIAL_PATHS`.
-        let mut keep_ids: Vec<u32> = Vec::with_capacity(64);
-        for &path in SPECIAL_PATHS {
-            let mut cur = 0u32;
-            for &seg in path {
-                let Some(next) = self.lookup_str(cur, seg) else {
-                    break;
-                };
-                keep_ids.push(next);
-                cur = next;
-            }
-        }
-        for d in decls {
-            if matches!(
-                d.kind,
-                DeclKind::Ind(_) | DeclKind::Ctor(_) | DeclKind::Rec(_)
-            ) {
-                if let Some((_, seg)) = self.str_seg_bytes(d.name) {
-                    if seg == b"rec" || seg.starts_with(b"rec_") {
-                        keep_ids.push(d.name);
-                    }
-                }
-            }
-        }
-
-        let mut special_index = if keep_ids.is_empty() {
-            Index::default()
-        } else {
-            Index::with_capacity(keep_ids.len())
-        };
-        for id in keep_ids {
-            if let Some((parent, seg)) = self.str_seg_bytes(id) {
-                let hash = hash_name_str(parent, seg);
-                let _ = special_index
-                    .register_small(id as usize, hash, |existing| existing == id as usize);
-            }
-        }
-        // Release the full parse-time name deduplication index before verification starts.
-        self.index = special_index;
-
-        if shrink_excess {
-            self.nodes.shrink_to_fit();
-            self.bytes.shrink_to_fit();
-        }
-        (well_known, type_anns)
-    }
-
-    #[inline]
-    pub(crate) fn matches_str_path(&self, id: u32, path: &[&str]) -> bool {
-        let mut cur = id;
-        for &seg in path.iter().rev() {
-            let Some((parent, bytes)) = self.str_seg_bytes(cur) else {
-                return false;
-            };
-            if bytes != seg.as_bytes() {
-                return false;
-            }
-            cur = parent;
-        }
-        cur == 0
-    }
-
-    /// Single-pass leaf-prefiltered lookup of all `paths` against `self.nodes` without requiring
-    /// the dropped parse-time full name index.
-    pub(crate) fn find_str_paths_indexed(&self, paths: &[&[&str]]) -> Vec<(usize, u32)> {
-        let mut leaf_buckets: FxHashMap<&[u8], Vec<usize>> = FxHashMap::default();
-        let mut len_mask = 0u64;
-        for (pi, &path) in paths.iter().enumerate() {
-            if let Some(&leaf) = path.last() {
-                let lb = leaf.as_bytes();
-                len_mask |= 1u64 << lb.len().min(63);
-                leaf_buckets.entry(lb).or_default().push(pi);
-            }
-        }
-        let mut matched = Vec::with_capacity(paths.len());
-        for id in 1..self.nodes.len() {
-            let node = self.nodes[id];
-            if (node.parent_and_tag & NAME_NUM_BIT) != 0 {
-                continue;
-            }
-            let len = node.b as usize;
-            if (len_mask & (1u64 << len.min(63))) == 0 {
-                continue;
-            }
-            let start = node.a as usize;
-            let seg = &self.bytes[start..start + len];
-            if let Some(candidates) = leaf_buckets.get(seg) {
-                for &pi in candidates {
-                    if self.matches_str_path(id as u32, paths[pi]) {
-                        matched.push((pi, id as u32));
-                        break;
-                    }
-                }
-            }
-        }
-        matched
-    }
-
-    #[cold]
-    pub(crate) fn format_name(&self, id: u32) -> String {
-        let mut parts: Vec<String> = Vec::new();
-        let mut cur = id;
-        let mut guard = 0usize;
-        while cur != 0 && guard < 1024 {
-            guard += 1;
-            let Some(&node) = self.nodes.get(cur as usize) else {
-                break;
-            };
-            let parent = node.parent_and_tag & NAME_PARENT_MASK;
-            if (node.parent_and_tag & NAME_NUM_BIT) != 0 {
-                let val = u64::from(node.a) | (u64::from(node.b) << 32);
-                parts.push(val.to_string());
-            } else {
-                let start = node.a as usize;
-                let end = start + (node.b as usize);
-                if let Some(slice) = self.bytes.get(start..end) {
-                    if let Ok(s) = std::str::from_utf8(slice) {
-                        parts.push(s.to_string());
-                    }
-                }
-            }
-            cur = parent;
-        }
-        if parts.is_empty() {
-            return "[anonymous]".to_string();
-        }
-        parts.reverse();
-        parts.join(".")
-    }
-}
-
 /// Compact cold tables paired with `OwnedProgram` for direct NDJSON verification.
 pub(crate) struct DirectCold {
     pub(crate) names: CompactNames,
@@ -553,17 +122,17 @@ pub(crate) struct DirectCold {
 impl DirectCold {
     #[inline]
     pub(crate) fn lookup_child_str(&self, parent: Name, s: &str) -> Option<Name> {
-        self.names.lookup_str(parent, s)
+        self.names.lookup_str(NameId(parent), s).map(|n| n.0)
     }
 
     #[inline]
     pub(crate) fn lookup_path(&self, path: &[&str]) -> Option<Name> {
-        self.names.lookup_path(path)
+        self.names.lookup_path(path).map(|n| n.0)
     }
 
     #[cold]
     pub(crate) fn format_name(&self, id: Name) -> String {
-        self.names.format_name(id)
+        self.names.format_name(NameId(id))
     }
 }
 
@@ -652,7 +221,7 @@ impl DirectProgram {
                 "DECLINED",
                 format!(
                     "unsupported compiler axiom: {}",
-                    self.cold.names.format_name(decline_name.0)
+                    self.cold.names.format_name(decline_name)
                 ),
             ));
         }
@@ -669,11 +238,11 @@ impl DirectProgram {
             .decls
             .iter()
             .filter(|d| matches!(d.kind, DeclKind::Axiom))
-            .map(|d| self.cold.names.format_name(d.name))
+            .map(|d| self.cold.names.format_name(NameId(d.name)))
             .chain(
                 self.skipped_unsafe_axioms
                     .iter()
-                    .map(|&n| self.cold.names.format_name(n)),
+                    .map(|&n| self.cold.names.format_name(NameId(n))),
             )
             .collect();
         axioms.sort_unstable();
@@ -963,12 +532,12 @@ pub struct DirectProgramBuilder {
 impl NameAccess for CompactNames {
     #[inline]
     fn name_count(&self) -> usize {
-        self.nodes.len()
+        self.len()
     }
 
     #[inline]
     fn format_name_str(&self, name: NameId) -> String {
-        self.format_name(name.0)
+        self.format_name(name)
     }
 
     #[inline]
@@ -1019,9 +588,10 @@ impl DirectProgramBuilder {
         level_has_param.push(false);
 
         let names = if prealloc_failed {
-            CompactNames::with_capacity(0, false).0
+            CompactNames::try_with_capacity(0, false).0
         } else {
-            let (names, names_failed) = CompactNames::with_capacity(est_names, byte_len >= 65_536);
+            let (names, names_failed) =
+                CompactNames::try_with_capacity(est_names, byte_len >= 65_536);
             if names_failed {
                 prealloc_failed = true;
             }
@@ -1089,12 +659,12 @@ impl DirectProgramBuilder {
 
     #[inline]
     pub fn intern_name_str(&mut self, parent: NameId, s: &str) -> Result<NameId, KernelError> {
-        self.names.intern_str(parent, s)
+        self.names.try_intern_str(parent, s, MAX_28BIT)
     }
 
     #[inline]
     pub fn intern_name_num(&mut self, parent: NameId, n: u64) -> Result<NameId, KernelError> {
-        self.names.intern_num(parent, n)
+        self.names.try_intern_num(parent, n, MAX_28BIT)
     }
 
     #[inline]
@@ -1612,7 +1182,7 @@ impl DirectProgramBuilder {
                 format!(
                     "ExprId({}) out of bounds in {}",
                     expr.0,
-                    self.names.format_name(decl_name.0)
+                    self.names.format_name(decl_name)
                 ),
             ));
         };
@@ -1623,7 +1193,7 @@ impl DirectProgramBuilder {
                     "LOOSE_BVAR",
                     format!(
                         "expression in {} contains loose BVar",
-                        self.names.format_name(decl_name.0)
+                        self.names.format_name(decl_name)
                     ),
                 ));
             }
@@ -1637,7 +1207,7 @@ impl DirectProgramBuilder {
                 "UNDECLARED_LEVEL_PARAM",
                 format!(
                     "expression in {} references undeclared universe parameter",
-                    self.names.format_name(decl_name.0)
+                    self.names.format_name(decl_name)
                 ),
             ));
         }
@@ -1686,7 +1256,7 @@ impl DirectProgramBuilder {
                 return match s.policy {
                     CheckPolicy::StrictArena => Err(V2Error::invalid(
                         "UNSAFE_AXIOM",
-                        format!("unsafe axiom: {}", s.names.format_name(name.0)),
+                        format!("unsafe axiom: {}", s.names.format_name(name)),
                     )),
                     CheckPolicy::OleanLibrary => {
                         s.register_name(name, SKIPPED_UNSAFE, false)?;
@@ -1742,7 +1312,7 @@ impl DirectProgramBuilder {
                         "UNSAFE_DEF",
                         format!(
                             "non-safe definition {} ({safety:?})",
-                            s.names.format_name(name.0)
+                            s.names.format_name(name)
                         ),
                     ));
                 }
@@ -1849,7 +1419,7 @@ impl DirectProgramBuilder {
                 return match s.policy {
                     CheckPolicy::StrictArena => Err(V2Error::invalid(
                         "UNSAFE_OPAQUE",
-                        format!("unsafe opaque: {}", s.names.format_name(name.0)),
+                        format!("unsafe opaque: {}", s.names.format_name(name)),
                     )),
                     CheckPolicy::OleanLibrary => {
                         s.register_name(name, SKIPPED_UNSAFE, false)?;
@@ -1942,7 +1512,7 @@ impl DirectProgramBuilder {
                     "UNSAFE_IND",
                     format!(
                         "unsafe inductive declaration: {}",
-                        self.names.format_name(uname.0)
+                        self.names.format_name(uname)
                     ),
                 )),
                 CheckPolicy::OleanLibrary => {
@@ -2038,7 +1608,39 @@ impl DirectProgramBuilder {
         let shrink_levels = self.prealloc_failed
             || self.levels.capacity() > self.levels.len().saturating_mul(4).max(4_096);
 
-        let (well_known, type_anns) = self.names.finalize(&self.owned.decls, shrink_names);
+        let well_known = WellKnownNames::from_lookup(|path| self.names.lookup_path(path));
+        let type_anns = [
+            self.names.lookup_path(&["outParam"]).map(|n| n.0),
+            self.names.lookup_path(&["semiOutParam"]).map(|n| n.0),
+            self.names.lookup_path(&["optParam"]).map(|n| n.0),
+            self.names.lookup_path(&["autoParam"]).map(|n| n.0),
+        ];
+        // Collect all inductive-block declaration names whose leaf segment is `"rec"` or `"rec_*"`
+        // plus every prefix along `SPECIAL_PATHS`, then drop the full parse-time dedup table.
+        let mut keep_ids: Vec<u32> = Vec::with_capacity(64);
+        for &path in SPECIAL_PATHS {
+            let mut cur = NameId::ANONYMOUS;
+            for &seg in path {
+                let Some(next) = self.names.lookup_str(cur, seg) else {
+                    break;
+                };
+                keep_ids.push(next.0);
+                cur = next;
+            }
+        }
+        for d in &self.owned.decls {
+            if matches!(
+                d.kind,
+                DeclKind::Ind(_) | DeclKind::Ctor(_) | DeclKind::Rec(_)
+            ) {
+                if let Some((_, seg)) = self.names.str_seg_bytes(d.name) {
+                    if seg == b"rec" || seg.starts_with(b"rec_") {
+                        keep_ids.push(d.name);
+                    }
+                }
+            }
+        }
+        self.names.finalize_special_index(&keep_ids, shrink_names);
 
         // Ensure `by_name` covers every interned name ID so `ProgramView::get` stays dense.
         let target_names = self.names.len().max(1);
@@ -2214,14 +1816,14 @@ mod tests {
             prog.uses.capacity()
         );
         assert!(
-            prog.cold.names.nodes.capacity() <= 1024,
+            prog.cold.names.capacity() <= 1024,
             "names.nodes capacity not shrunk: {}",
-            prog.cold.names.nodes.capacity()
+            prog.cold.names.capacity()
         );
         assert!(
-            prog.cold.names.bytes.capacity() <= 1024,
+            prog.cold.names.bytes_capacity() <= 1024,
             "names.bytes capacity not shrunk: {}",
-            prog.cold.names.bytes.capacity()
+            prog.cold.names.bytes_capacity()
         );
         assert!(
             prog.owned.decls.capacity() <= 1024,
@@ -2252,8 +1854,7 @@ mod tests {
         b2.owned.groups.reserve(16_384);
         b2.owned.decls.reserve(16_384);
         b2.owned.by_name.reserve(16_384);
-        b2.names.nodes.reserve(16_384);
-        b2.names.bytes.reserve(65_536);
+        b2.names.reserve(16_384, 65_536);
         let n2 = b2.intern_name_str(NameId::ANONYMOUS, "B").unwrap();
         let prop2 = b2.push_sort(LevelId::ZERO).unwrap();
         b2.push_axiom(n2, &[], prop2, false);
@@ -2262,8 +1863,8 @@ mod tests {
         assert!(prog2.owned.groups.capacity() <= 1024);
         assert!(prog2.owned.decls.capacity() <= 1024);
         assert!(prog2.owned.by_name.capacity() <= 1024);
-        assert!(prog2.cold.names.nodes.capacity() <= 1024);
-        assert!(prog2.cold.names.bytes.capacity() <= 1024);
+        assert!(prog2.cold.names.capacity() <= 1024);
+        assert!(prog2.cold.names.bytes_capacity() <= 1024);
     }
 
     #[test]

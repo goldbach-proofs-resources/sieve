@@ -8,37 +8,74 @@ use rustc_hash::FxHashMap;
 
 /// Hybrid external-ID (`u64`) -> internal arena ID (`u32`) mapper.
 ///
-/// Sequential / dense / mildly-gapped IDs hit a flat `Vec<u32>` at array-index speed;
-/// huge sparse external IDs fall back to `FxHashMap` without risking OOM.
+/// When `direct_len == Some(n)`, sequential external IDs `0..n` map identically to
+/// internal IDs `0..n` with zero `Vec<u32>` allocation (eliminating `name_map.dense`
+/// and `level_map.dense` on canonical `lean4export` streams). Falls back lazily to
+/// dense `Vec<u32>` / sparse `FxHashMap` on any gap, deduplicated internal ID, or
+/// sparse external ID.
 pub(super) struct IdMap {
+    direct_len: Option<u32>,
     dense: Vec<u32>,
     sparse: FxHashMap<u64, u32>,
     count: usize,
+    initial_cap: usize,
     kind: &'static str,
 }
 
 impl IdMap {
     pub(super) fn new(kind: &'static str, initial_cap: usize, pre_zero: Option<u32>) -> Self {
-        let mut dense = Vec::new();
-        let min_cap = usize::from(pre_zero.is_some());
-        if dense.try_reserve(initial_cap.max(min_cap)).is_err() {
-            dense.reserve(min_cap);
+        match pre_zero {
+            Some(0) => Self {
+                direct_len: Some(1),
+                dense: Vec::new(),
+                sparse: FxHashMap::default(),
+                count: 1,
+                initial_cap,
+                kind,
+            },
+            None => Self {
+                direct_len: Some(0),
+                dense: Vec::new(),
+                sparse: FxHashMap::default(),
+                count: 0,
+                initial_cap,
+                kind,
+            },
+            Some(z) => {
+                let mut dense = Vec::new();
+                if dense.try_reserve(initial_cap.max(1)).is_err() {
+                    dense.reserve(1);
+                }
+                dense.push(z);
+                Self {
+                    direct_len: None,
+                    dense,
+                    sparse: FxHashMap::default(),
+                    count: 1,
+                    initial_cap: 0,
+                    kind,
+                }
+            }
         }
-        let mut count = 0;
-        if let Some(z) = pre_zero {
-            dense.push(z);
-            count = 1;
+    }
+
+    #[cold]
+    fn materialize_direct(&mut self, len: usize) {
+        debug_assert!(self.dense.is_empty() && self.sparse.is_empty());
+        let cap = len.max(self.initial_cap);
+        if self.dense.try_reserve(cap).is_err() {
+            self.dense.reserve(len);
         }
-        Self {
-            dense,
-            sparse: FxHashMap::default(),
-            count,
-            kind,
-        }
+        self.dense.extend(0..len as u32);
+        self.count = len;
+        self.direct_len = None;
     }
 
     #[inline(always)]
     pub(super) fn get_dense(&self, ext: u64) -> Option<u32> {
+        if let Some(n) = self.direct_len {
+            return (ext < u64::from(n)).then_some(ext as u32);
+        }
         if ext < self.dense.len() as u64 {
             let v = self.dense[ext as usize];
             if v != UNSET_ID {
@@ -50,6 +87,15 @@ impl IdMap {
 
     #[inline]
     pub(super) fn get(&self, ext: u64, line_no: usize) -> Result<u32, KernelError> {
+        if let Some(n) = self.direct_len {
+            if ext < u64::from(n) {
+                return Ok(ext as u32);
+            }
+            return Err(KernelError::new(
+                "PARSE_ERROR",
+                format!("line {line_no}: undefined {} id {ext}", self.kind),
+            ));
+        }
         if ext < self.dense.len() as u64 {
             let v = self.dense[ext as usize];
             if v != UNSET_ID {
@@ -77,6 +123,7 @@ impl IdMap {
 
     pub(super) fn init_dense_identity(&mut self, len: usize) {
         debug_assert!(self.dense.is_empty() && self.sparse.is_empty());
+        self.direct_len = None;
         self.dense.reserve(len);
         self.dense.extend(0..len as u32);
         self.count = len;
@@ -89,6 +136,17 @@ impl IdMap {
         internal: u32,
         line_no: usize,
     ) -> Result<(), KernelError> {
+        if let Some(n) = self.direct_len {
+            if ext == u64::from(n) && internal == n && n < UNSET_ID {
+                self.direct_len = Some(n + 1);
+                self.count = (n as usize) + 1;
+                return Ok(());
+            }
+            if ext < u64::from(n) {
+                return Err(self.duplicate_err(ext, line_no));
+            }
+            self.materialize_direct(n as usize);
+        }
         if ext < DENSE_ID_LIMIT as u64 {
             let idx = ext as usize;
             if idx == self.dense.len() {
@@ -766,5 +824,88 @@ impl NdjsonSink for DirectProgramBuilder {
         recs: Vec<RecursorInfo>,
     ) {
         DirectProgramBuilder::push_inductive_block_with_flags(self, types, type_flags, ctors, recs);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn id_map_identity_fast_path_allocates_zero_and_enforces_errors() {
+        let mut map = IdMap::new("name", 65_536, Some(0));
+        assert_eq!(map.direct_len, Some(1));
+        assert_eq!(map.dense.capacity(), 0);
+        assert_eq!(map.get(0, 1).unwrap(), 0);
+        assert_eq!(map.get_dense(0), Some(0));
+        assert_eq!(map.get_dense(1), None);
+        assert_eq!(map.get(1, 2).unwrap_err().code, "PARSE_ERROR");
+
+        // Duplicate pre-populated ID 0 must fail cleanly without leaving identity mode.
+        let dup0 = map.set(0, 0, 3).unwrap_err();
+        assert_eq!(dup0.code, "PARSE_ERROR");
+        assert!(dup0.detail.contains("duplicate name id 0"));
+        assert_eq!(map.direct_len, Some(1));
+        assert_eq!(map.dense.capacity(), 0);
+
+        for i in 1..256u32 {
+            map.set(u64::from(i), i, i as usize + 1).unwrap();
+        }
+        assert_eq!(map.direct_len, Some(256));
+        assert_eq!(map.dense.capacity(), 0);
+        assert_eq!(map.get(255, 10).unwrap(), 255);
+        assert_eq!(map.get_dense(255), Some(255));
+        assert_eq!(map.get(256, 10).unwrap_err().code, "PARSE_ERROR");
+        assert!(map
+            .set(42, 42, 11)
+            .unwrap_err()
+            .detail
+            .contains("duplicate name id 42"));
+        assert_eq!(map.direct_len, Some(256));
+        assert_eq!(map.dense.capacity(), 0);
+    }
+
+    #[test]
+    fn id_map_fallback_on_dedup_gap_and_sparse_ids() {
+        // 1. Semantic deduplication (`ext == n`, `internal != n`) materializes dense table cleanly.
+        let mut dedup = IdMap::new("name", 0, Some(0));
+        dedup.set(1, 1, 1).unwrap();
+        dedup.set(2, 2, 2).unwrap();
+        assert_eq!(dedup.direct_len, Some(3));
+        dedup.set(3, 1, 3).unwrap();
+        assert_eq!(dedup.direct_len, None);
+        assert_eq!(dedup.get(0, 4).unwrap(), 0);
+        assert_eq!(dedup.get(1, 4).unwrap(), 1);
+        assert_eq!(dedup.get(2, 4).unwrap(), 2);
+        assert_eq!(dedup.get(3, 4).unwrap(), 1);
+        assert_eq!(dedup.get_dense(3), Some(1));
+        assert_eq!(dedup.set(3, 1, 5).unwrap_err().code, "PARSE_ERROR");
+        assert_eq!(dedup.set(1, 9, 5).unwrap_err().code, "PARSE_ERROR");
+
+        // 2. Gapped external IDs materialize with UNSET_ID holes that can be filled once.
+        let mut gapped = IdMap::new("level", 0, Some(0));
+        gapped.set(1, 1, 1).unwrap();
+        gapped.set(5, 2, 2).unwrap();
+        assert_eq!(gapped.direct_len, None);
+        assert_eq!(gapped.get(0, 3).unwrap(), 0);
+        assert_eq!(gapped.get(1, 3).unwrap(), 1);
+        assert_eq!(gapped.get(3, 3).unwrap_err().code, "PARSE_ERROR");
+        assert_eq!(gapped.get_dense(3), None);
+        assert_eq!(gapped.get(5, 3).unwrap(), 2);
+        gapped.set(3, 3, 4).unwrap();
+        assert_eq!(gapped.get(3, 5).unwrap(), 3);
+        assert_eq!(gapped.set(3, 4, 6).unwrap_err().code, "PARSE_ERROR");
+
+        // 3. Huge sparse external IDs fall back to `sparse` map cleanly without dense OOM.
+        let mut sparse = IdMap::new("name", 0, Some(0));
+        sparse.set(1, 1, 1).unwrap();
+        sparse.set(u64::MAX, 2, 2).unwrap();
+        assert_eq!(sparse.direct_len, None);
+        assert_eq!(sparse.get(0, 3).unwrap(), 0);
+        assert_eq!(sparse.get(1, 3).unwrap(), 1);
+        assert_eq!(sparse.get(u64::MAX, 3).unwrap(), 2);
+        assert_eq!(sparse.get_dense(u64::MAX), None);
+        assert_eq!(sparse.set(u64::MAX, 3, 4).unwrap_err().code, "PARSE_ERROR");
+        assert_eq!(sparse.set(1, 4, 5).unwrap_err().code, "PARSE_ERROR");
     }
 }
