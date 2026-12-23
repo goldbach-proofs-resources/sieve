@@ -773,7 +773,7 @@ negative_test = "axiom_audit::tests::transitive_axiom_closure_traverses_let_bind
 [[guards]]
 id = "olean_header_flags"
 category = "parse"
-file = "crates/flk-frontend/src/parse/olean.rs"
+file = "crates/flk-frontend/src/parse/olean/header.rs"
 description = ".olean v2 parser must validate header flags (b[6] & !1 == 0)"
 anchor = "            Some(2) if b.len() >= 88 && b[6] & !1 == 0 => ("
 replacement = "            Some(2) if b.len() >= 88 => ("
@@ -1217,7 +1217,7 @@ negative_test = "ind202_standalone_kproof_allow_unsafe_declines_compiler_axioms"
 [[guards]]
 id = "olean_lazy_file_identity_toctou_gate"
 category = "parse"
-file = "crates/flk-frontend/src/parse/olean_lazy.rs"
+file = "crates/flk-frontend/src/parse/olean/lazy.rs"
 description = "Lazy .olean decode must enforce FileIdentity equality against discovery metadata to reject same-size cross-wave TOCTOU swaps"
 anchor = '''    if resolved != entry.public_path
         || pub_len != entry.public_bytes
@@ -1388,7 +1388,7 @@ negative_test = "issue387_verify_builtins_consuming_mode_preserves_error_precede
 [[guards]]
 id = "olean_lazy_sidecar_file_identity_toctou_gate"
 category = "parse"
-file = "crates/flk-frontend/src/parse/olean_private.rs"
+file = "crates/flk-frontend/src/parse/olean/private.rs"
 description = "Lazy .olean.private/.olean.server sidecar decode must verify FileIdentity against discovery metadata before reading bytes"
 anchor = '''    let ident = FileIdentity::from_metadata(&meta);
     if expected != Some(ident) {'''

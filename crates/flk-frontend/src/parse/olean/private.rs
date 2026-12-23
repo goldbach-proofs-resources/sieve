@@ -1,13 +1,14 @@
 //! Load the public and private constant tables of each module as one environment.
+#[cfg(test)]
+use super::remap::reconcile;
 use super::{
-    equiv::compare_common_decls,
-    olean::{load_olean_into_arena, lower_private_parts},
-    olean_fast::{discover, load_and_merge_ranges, postorder, Buffered, DecodedShard, Remap},
-    olean_loader::{
+    discover::{
         clamp_loader_threads, metadata_with_private, metadata_with_private_reader,
         open_regular_contained_file, read_exact_file, LoadOptions, LoadedInputDigest, Metadata,
         ModuleClosureSummary, OleanSearchPath, ResolveCache, DEFAULT_MAX_OLEAN_FILE_BYTES,
     },
+    fast::{discover, load_and_merge_ranges, postorder, Buffered, DecodedShard},
+    load_olean_into_arena, lower_private_parts,
 };
 use crate::{arena::intern::GlobalArena, types::*};
 use rustc_hash::FxHashMap;
@@ -91,7 +92,7 @@ pub(crate) fn open_sibling(public: &Path, extension: &str) -> Result<Option<(Fil
         use std::os::unix::fs::OpenOptionsExt;
         fs::OpenOptions::new()
             .read(true)
-            .custom_flags(super::olean_loader::unix_open_flags(true))
+            .custom_flags(super::discover::unix_open_flags(true))
             .open(&resolved)
             .map_err(io_error)?
     };
@@ -194,107 +195,6 @@ pub(super) fn read_sibling_bytes_matching_identity(
     Ok(Some(bytes))
 }
 
-pub(super) fn stub_signature(d: &Decl) -> Option<(ExprId, &[NameId], bool)> {
-    let (level_params, ty, is_unsafe) = match d {
-        Decl::Theorem {
-            level_params, ty, ..
-        } => (level_params, ty, false),
-        Decl::Definition {
-            level_params,
-            ty,
-            safety,
-            ..
-        } => (level_params, ty, *safety != DefinitionSafety::Safe),
-        Decl::Opaque {
-            level_params,
-            ty,
-            is_unsafe,
-            ..
-        } => (level_params, ty, *is_unsafe),
-        Decl::Axiom { .. }
-        | Decl::Quot { .. }
-        | Decl::Inductive(_)
-        | Decl::Constructor(_)
-        | Decl::Recursor(_) => return None,
-    };
-    Some((*ty, level_params, is_unsafe))
-}
-
-pub(super) fn reconcile(public: &mut GlobalArena, mut private: GlobalArena) -> Result<usize> {
-    let map = Remap::new(&private, public);
-    let mut upgrades = Vec::new();
-    // Compare each candidate's own signature in its own arena. Restore bodies only
-    // after all common declarations and block memberships have passed.
-    for (index, d) in private.decls.iter_mut().enumerate() {
-        if public
-            .get_decl_id(map.name(d.name()))
-            .is_some_and(|id| matches!(public.get_decl(id), Decl::Axiom { .. }))
-        {
-            if let Some((ty, params, is_unsafe)) = stub_signature(d) {
-                let stub = Decl::Axiom {
-                    name: d.name(),
-                    ty,
-                    level_params: params.into(),
-                    is_unsafe,
-                };
-                upgrades.push((index, std::mem::replace(d, stub)))
-            }
-        }
-    }
-    compare_common_decls(public, &private)
-        .map_err(|e| KernelError::new("olean_private_conflict", e.to_string()))?;
-    let count = upgrades.len();
-    for (i, full) in upgrades {
-        private.decls[i] = full
-    }
-    if public
-        .num_decls()
-        .checked_add(private.num_decls())
-        .is_none_or(|v| v > u32::MAX as usize)
-    {
-        return Err(invalid("too many declarations"));
-    }
-    let mut boundaries = Vec::with_capacity(private.num_decls() + 1);
-    for mut d in private.decls {
-        boundaries.push(public.num_decls() as u32);
-        let existing = public.get_decl_id(map.name(d.name()));
-        if let Some(id) = existing {
-            if !matches!(public.get_decl(id), Decl::Axiom { .. })
-                || !matches!(
-                    d,
-                    Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. }
-                )
-            {
-                continue;
-            }
-        }
-        map.decl(&mut d);
-        public.push_decl(d);
-        if let Some(id) = existing {
-            // push_decl appends and retains the first name index.
-            public.decls.swap_remove(id.0 as usize);
-        }
-    }
-    boundaries.push(public.num_decls() as u32);
-    for mut s in private.inductive_blocks {
-        if boundaries[s.types_start as usize] == boundaries[s.recs_end as usize] {
-            continue;
-        }
-        for edge in [
-            &mut s.types_start,
-            &mut s.types_end,
-            &mut s.ctors_start,
-            &mut s.ctors_end,
-            &mut s.recs_start,
-            &mut s.recs_end,
-        ] {
-            *edge = boundaries[*edge as usize]
-        }
-        public.inductive_blocks.push(s);
-    }
-    Ok(count)
-}
-
 #[derive(Clone, Debug, Default)]
 pub(super) struct SidecarExpectation {
     pub(super) canonical_root: PathBuf,
@@ -374,10 +274,8 @@ pub(super) fn inspect_module_metadata_with_sidecars(
                 server_id,
             )
         } else {
-            let meta = super::olean_loader::metadata(
-                BufReader::with_capacity(8192, pub_file),
-                public_bytes,
-            )?;
+            let meta =
+                super::discover::metadata(BufReader::with_capacity(8192, pub_file), public_bytes)?;
             (meta, false, false, 0, 0, None, None)
         };
     let sidecar = SidecarExpectation {
