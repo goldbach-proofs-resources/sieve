@@ -3,15 +3,12 @@
 //! `gcd`, `land`, `lor`, `xor`) via Peano equations, unified `DivMod` step checks,
 //! and a single `PairRecHarness` covering both `Nat.rec` fuel and `Acc.rec`.
 
-use flk_ir::arena::intern::GlobalArena;
-use flk_ir::types::{Decl, DefinitionSafety, KernelError, NameId};
-use flk_kernel::audit_support::AuditVal as V;
+use flk_ir::types::{KernelError, NameId};
+use flk_kernel::audit_support::{AuditDeclKind, AuditProgramView, AuditVal as V};
 
 use crate::families::{check_acc_canonical, check_psigma_canonical, BoolFamily, NatFamily};
-use crate::spec::{
-    expect_app, expect_lam, is_const_no_levels, match_ty_pat, pat_c0, pat_pis, strip_mdata,
-};
-use crate::subset::{name_matches_str_path, DeclIndex, LevelPool};
+use crate::spec::{expect_app, expect_lam, is_const_no_levels, match_ty_pat, pat_c0, pat_pis};
+use crate::subset::{AuditDeclIndex, LevelPool};
 use crate::{pin_err, PinTc};
 
 /// Verified `Nat.*` operator names available to downstream checks (`Char.ofNat`, `String.utf8EncodeChar`).
@@ -80,8 +77,8 @@ fn verify_div_mod_step_body(
 /// Symbolically verify a fuel-recursive or well-founded `Nat.div` / `Nat.modCore` function `op_n`.
 #[allow(clippy::too_many_arguments)]
 fn verify_div_or_mod_core(
-    arena: &GlobalArena,
-    idx: &DeclIndex,
+    view: &AuditProgramView<'_>,
+    idx: &AuditDeclIndex,
     pool: &mut LevelPool<'_>,
     tc: &mut PinTc<'_>,
     nat: NatFamily,
@@ -120,19 +117,9 @@ fn verify_div_or_mod_core(
         DivModKind::Div => &["Nat", "div", "go"],
         DivModKind::Mod => &["Nat", "modCore", "go"],
     };
-    if let Some((
-        go_n,
-        _,
-        Decl::Definition {
-            level_params,
-            ty: go_ty,
-            safety: DefinitionSafety::Safe,
-            ..
-        },
-    )) = idx.get_path(arena, go_path)
-    {
-        if level_params.is_empty() {
-            let go_ty_v = tc.eval_arena_expr(arena, *go_ty)?;
+    if let Some((go_n, go_d)) = idx.get_path(view, go_path) {
+        if matches!(go_d.kind, AuditDeclKind::Def { .. }) && go_d.level_params.is_empty() {
+            let go_ty_v = tc.eval_expr(go_d.ty)?;
             if verify_div_mod_fuel_go(
                 tc, nat, bool_rec_n, add_n, sub_n, ble_n, go_n, go_ty_v, one_c, kind,
             )? && verify_div_mod_calls_fuel_go(tc, op_n, go_n, go_ty_v, var_a, succ_a, succ_b)?
@@ -166,8 +153,8 @@ fn verify_div_or_mod_core(
     }
 
     // Path C: canonical `Acc.rec` (strictly pinning `Acc`/`Acc.intro`/`Acc.rec` first).
-    if name_matches_str_path(arena, head_n, &["Acc", "rec"]) && spine.len() == 6 {
-        let (_, _, acc_rec_n) = check_acc_canonical(arena, idx, pool, tc)?;
+    if view.name_matches_str_path(head_n, &["Acc", "rec"]) && spine.len() == 6 {
+        let (_, _, acc_rec_n) = check_acc_canonical(view, idx, pool, tc)?;
         if head_n == acc_rec_n
             && tc.eq_ok(spine[4], var_a)
             && verify_div_mod_acc_step(
@@ -487,8 +474,8 @@ impl PairRecHarness {
 
 #[allow(clippy::too_many_arguments)]
 fn extract_pair_rec_harness(
-    arena: &GlobalArena,
-    idx: &DeclIndex,
+    view: &AuditProgramView<'_>,
+    idx: &AuditDeclIndex,
     pool: &mut LevelPool<'_>,
     tc: &mut PinTc<'_>,
     nat: NatFamily,
@@ -508,7 +495,7 @@ fn extract_pair_rec_harness(
     };
 
     let check_psigma = |pool: &mut LevelPool<'_>, tc: &mut PinTc<'_>, arg: V| -> Option<V> {
-        let (_, ps_mk_n) = check_psigma_canonical(arena, idx, pool).ok()?;
+        let (_, ps_mk_n) = check_psigma_canonical(view, idx, pool).ok()?;
         let l1 = tc.level_one();
         let const_nat = tc.mk_const_lam(nat_c, nat_c);
         let psigma_mk = tc.call_lvls(ps_mk_n, &[l1, l1], &[nat_c, const_nat]);
@@ -578,8 +565,8 @@ fn extract_pair_rec_harness(
     }
 
     // Case 2: Canonical `Acc.rec`.
-    if name_matches_str_path(arena, head_n, &["Acc", "rec"]) && spine.len() >= 6 {
-        let (_, _, acc_rec_n) = check_acc_canonical(arena, idx, pool, tc)?;
+    if view.name_matches_str_path(head_n, &["Acc", "rec"]) && spine.len() >= 6 {
+        let (_, _, acc_rec_n) = check_acc_canonical(view, idx, pool, tc)?;
         if head_n != acc_rec_n {
             return Ok(None);
         }
@@ -616,8 +603,8 @@ fn extract_pair_rec_harness(
 
 #[allow(clippy::too_many_arguments)]
 fn verify_gcd_symbolic(
-    arena: &GlobalArena,
-    idx: &DeclIndex,
+    view: &AuditProgramView<'_>,
+    idx: &AuditDeclIndex,
     pool: &mut LevelPool<'_>,
     tc: &mut PinTc<'_>,
     nat: NatFamily,
@@ -633,7 +620,7 @@ fn verify_gcd_symbolic(
 
     let call = tc.call(gcd_n, &[var_a, var_b]);
     let Some(harness) =
-        extract_pair_rec_harness(arena, idx, pool, tc, nat, bool_rec_n, call, var_a, var_b)?
+        extract_pair_rec_harness(view, idx, pool, tc, nat, bool_rec_n, call, var_a, var_b)?
     else {
         return Err(pin_err(
             "`Nat.gcd` does not match a symbolically verifiable fuel-recursive or canonical `Acc.rec` Euclidean recursion",
@@ -660,8 +647,8 @@ fn verify_gcd_symbolic(
 
 #[allow(clippy::too_many_arguments)]
 fn verify_bitwise_symbolic(
-    arena: &GlobalArena,
-    idx: &DeclIndex,
+    view: &AuditProgramView<'_>,
+    idx: &AuditDeclIndex,
     pool: &mut LevelPool<'_>,
     tc: &mut PinTc<'_>,
     nat: NatFamily,
@@ -692,7 +679,7 @@ fn verify_bitwise_symbolic(
 
     let call = tc.call(bw_n, &[vf, var_a, var_b]);
     let Some(harness) = extract_pair_rec_harness(
-        arena,
+        view,
         idx,
         pool,
         tc,
@@ -770,8 +757,8 @@ fn verify_bitwise_symbolic(
 }
 
 pub(crate) fn check_nat_ops(
-    arena: &GlobalArena,
-    idx: &DeclIndex,
+    view: &AuditProgramView<'_>,
+    idx: &AuditDeclIndex,
     pool: &mut LevelPool<'_>,
     tc: &mut PinTc<'_>,
     nat_family: Option<NatFamily>,
@@ -800,19 +787,13 @@ pub(crate) fn check_nat_ops(
 
     let mut present: Vec<(&'static str, NameId)> = Vec::new();
     for &(seg, returns_bool) in OPS {
-        let Some((nid, _, decl)) = idx.get_path(arena, &["Nat", seg]) else {
+        let Some((nid, decl)) = idx.get_path(view, &["Nat", seg]) else {
             continue;
         };
-        let Decl::Definition {
-            level_params,
-            ty,
-            safety,
-            ..
-        } = decl
-        else {
+        if !matches!(decl.kind, AuditDeclKind::Def { .. }) {
             return Err(pin_err(format!("`Nat.{seg}` must be a safe definition")));
-        };
-        if *safety != DefinitionSafety::Safe || !level_params.is_empty() {
+        }
+        if !decl.level_params.is_empty() {
             return Err(pin_err(format!(
                 "`Nat.{seg}` must be a safe definition with 0 universe parameters"
             )));
@@ -834,7 +815,7 @@ pub(crate) fn check_nat_ops(
             nat.nat
         };
         let sig_pat = pat_pis(vec![pat_c0(nat.nat), pat_c0(nat.nat)], pat_c0(ret_ty));
-        if !match_ty_pat(arena, pool, &[], *ty, &sig_pat) {
+        if !match_ty_pat(view, pool, &[], decl.ty, &sig_pat) {
             return Err(pin_err(format!(
                 "`Nat.{seg}` must have canonical binary signature"
             )));
@@ -892,8 +873,8 @@ pub(crate) fn check_nat_ops(
                 };
                 let via_pred = !direct
                     && idx
-                        .get_path(arena, &["Nat", "pred"])
-                        .is_some_and(|(pred_n, _, _)| {
+                        .get_path(view, &["Nat", "pred"])
+                        .is_some_and(|(pred_n, _)| {
                             let p0 = tc.call(pred_n, &[zero_c]);
                             let ps = tc.call(pred_n, &[succ_a]);
                             let lhs = tc.call(op_n, &[var_a, succ_b]);
@@ -1031,7 +1012,7 @@ pub(crate) fn check_nat_ops(
                     pin_err("`Nat.div` verification requires canonical `Bool.rec`")
                 })?;
                 verify_div_or_mod_core(
-                    arena,
+                    view,
                     idx,
                     pool,
                     tc,
@@ -1065,28 +1046,21 @@ pub(crate) fn check_nat_ops(
                     if let Some(br) = tc.extract_bool_branch(mod_sa_b, bool_rec_n)? {
                         let expected_cond = tc.call(ble_n, &[var_b, succ_a]);
                         if tc.eq_ok(br.major, expected_cond) && tc.eq_ok(br.false_branch, succ_a) {
-                            if let Some((
-                                mod_core_n,
-                                _,
-                                Decl::Definition {
-                                    level_params,
-                                    ty,
-                                    safety: DefinitionSafety::Safe,
-                                    ..
-                                },
-                            )) = idx.get_path(arena, &["Nat", "modCore"])
+                            if let Some((mod_core_n, mod_core_d)) =
+                                idx.get_path(view, &["Nat", "modCore"])
                             {
                                 let sig = pat_pis(
                                     vec![pat_c0(nat.nat), pat_c0(nat.nat)],
                                     pat_c0(nat.nat),
                                 );
                                 let expected_core = tc.call(mod_core_n, &[succ_a, var_b]);
-                                if level_params.is_empty()
-                                    && match_ty_pat(arena, pool, &[], *ty, &sig)
+                                if matches!(mod_core_d.kind, AuditDeclKind::Def { .. })
+                                    && mod_core_d.level_params.is_empty()
+                                    && match_ty_pat(view, pool, &[], mod_core_d.ty, &sig)
                                     && tc.eq_ok(br.true_branch, expected_core)
                                 {
                                     verify_div_or_mod_core(
-                                        arena,
+                                        view,
                                         idx,
                                         pool,
                                         tc,
@@ -1107,7 +1081,7 @@ pub(crate) fn check_nat_ops(
                 }
                 if !mod_ok {
                     verify_div_or_mod_core(
-                        arena,
+                        view,
                         idx,
                         pool,
                         tc,
@@ -1144,7 +1118,7 @@ pub(crate) fn check_nat_ops(
                     .mod_n
                     .ok_or_else(|| pin_err("`Nat.gcd` verification requires verified `Nat.mod`"))?;
                 verify_gcd_symbolic(
-                    arena,
+                    view,
                     idx,
                     pool,
                     tc,
@@ -1187,48 +1161,41 @@ pub(crate) fn check_nat_ops(
                         (true, true, false),
                     ],
                 };
-                let (bw_n, _, bw_d) = idx.require_path(arena, &["Nat", "bitwise"], seg)?;
-                let Decl::Definition {
-                    level_params: bw_lp,
-                    safety: DefinitionSafety::Safe,
-                    ..
-                } = bw_d
-                else {
+                let (bw_n, bw_d) = idx.require_path(view, &["Nat", "bitwise"], seg)?;
+                if !matches!(bw_d.kind, AuditDeclKind::Def { .. }) {
                     return Err(pin_err("`Nat.bitwise` must be a safe definition"));
-                };
-                if !bw_lp.is_empty() {
+                }
+                if !bw_d.level_params.is_empty() {
                     return Err(pin_err("`Nat.bitwise` must have 0 universe parameters"));
                 }
                 if !bitwise_verified {
                     verify_bitwise_symbolic(
-                        arena, idx, pool, tc, nat, bf, bool_rec_n, add_n, div_n, mod_n, beq_n, bw_n,
+                        view, idx, pool, tc, nat, bf, bool_rec_n, add_n, div_n, mod_n, beq_n, bw_n,
                     )?;
                     bitwise_verified = true;
                 }
-                let Some((_, _, Decl::Definition { val: op_val, .. })) =
-                    idx.get_path(arena, &["Nat", seg])
-                else {
+                let Some((_, op_decl)) = idx.get_path(view, &["Nat", seg]) else {
                     return Err(pin_err(format!("`Nat.{seg}` declaration missing")));
                 };
-                let mut body = *op_val;
+                let AuditDeclKind::Def { rhs: op_val } = op_decl.kind else {
+                    return Err(pin_err(format!("`Nat.{seg}` declaration missing")));
+                };
+                let mut body = op_val;
                 for _ in 0..2 {
-                    if let Some((_, inner)) = expect_lam(arena, body) {
+                    if let Some((_, inner)) = expect_lam(view, body) {
                         body = inner;
                     }
                 }
                 let mut sp = Vec::new();
-                let mut cur = strip_mdata(arena, body);
-                while let Some((f, a)) = expect_app(arena, cur) {
+                let mut cur = body;
+                while let Some((f, a)) = expect_app(view, cur) {
                     sp.push(a);
-                    cur = strip_mdata(arena, f);
+                    cur = f;
                 }
                 sp.reverse();
-                let f_arena = if is_const_no_levels(arena, cur, bw_n)
+                let f_src = if is_const_no_levels(view, cur, bw_n)
                     && !sp.is_empty()
-                    && arena
-                        .expr_hot
-                        .get(strip_mdata(arena, sp[0]).0 as usize)
-                        .is_some_and(|fh| fh.loose_bvar_range == 0)
+                    && view.expr_is_closed_bvars(sp[0])
                 {
                     sp[0]
                 } else {
@@ -1236,7 +1203,7 @@ pub(crate) fn check_nat_ops(
                         "`Nat.{seg}` body does not apply `Nat.bitwise` to a closed `Bool -> Bool -> Bool` function"
                     )));
                 };
-                let f_expr = tc.eval_arena_expr(arena, f_arena)?;
+                let f_expr = tc.eval_expr(f_src)?;
                 tc.check_bool_bin_truth_table(
                     f_expr,
                     bf.false_n,

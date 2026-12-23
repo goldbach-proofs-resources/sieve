@@ -1,5 +1,5 @@
-//! Watched primitive tables, single-pass `DeclIndex`, `LevelPool`, incremental
-//! `BuiltinsPinWatchlist`, `PinProgram`, and pure-structural `extract_builtins_audit_subset`.
+//! Watched primitive tables, zero-copy `AuditDeclIndex`, `LevelPool`, incremental
+//! `BuiltinsPinWatchlist`, and arena subset helpers.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -8,7 +8,7 @@ use flk_ir::types::{
     ConstructorInfo, Decl, DeclId, ExprId, ExprTag, FVarId, InductiveInfo, KernelError, LevelId,
     LevelNode, NameId, NameNode, RecursorInfo, RecursorRule,
 };
-use flk_kernel::audit_support::{format_name, AuditProgram, Levels, U};
+use flk_kernel::audit_support::{format_name, AuditDecl, AuditProgramView, AuditSlot, Levels, U};
 
 use crate::pin_err;
 
@@ -30,16 +30,16 @@ pub(crate) fn name_matches_str_path(arena: &GlobalArena, name: NameId, path: &[&
     matches!(arena.names.get(cur.0 as usize), Some(NameNode::Anonymous))
 }
 
-/// Lightweight arena level checker backed directly by `flk_kernel::level::Levels`.
+/// Lightweight level evaluator backed directly by `flk_kernel::level::Levels` over a slice.
 pub(crate) struct LevelPool<'a> {
-    arena: &'a GlobalArena,
+    level_nodes: &'a [LevelNode],
     pub(crate) levels: Levels,
 }
 
 impl<'a> LevelPool<'a> {
-    pub(crate) fn from_arena(arena: &'a GlobalArena) -> Self {
+    pub(crate) fn new(level_nodes: &'a [LevelNode]) -> Self {
         Self {
-            arena,
+            level_nodes,
             levels: Levels::new(),
         }
     }
@@ -51,7 +51,7 @@ impl<'a> LevelPool<'a> {
             if vals.contains_key(&cur) {
                 continue;
             }
-            let node = *self.arena.levels.get(cur.0 as usize)?;
+            let node = *self.level_nodes.get(cur.0 as usize)?;
             if !done {
                 match node {
                     LevelNode::Zero => {
@@ -514,87 +514,115 @@ impl BuiltinsPinWatchlist {
     }
 }
 
-pub(crate) struct PinProgram {
-    pub(crate) program: AuditProgram,
-}
-
-impl PinProgram {
-    pub(crate) fn from_arena(arena: &GlobalArena) -> Result<Self, KernelError> {
-        let closure = collect_watched_closure(arena, None, None)
-            .expect("uncapped closure collection cannot fail");
-        let program =
-            AuditProgram::from_arena_subset(arena, &closure.ordered_decls).map_err(|e| {
-                pin_err(format!(
-                    "failed to build builtins audit subset: {}",
-                    e.detail
-                ))
-            })?;
-        Ok(Self { program })
+/// Validate uniqueness of all watched built-in and transitive helper declarations in `arena`
+/// and return the minimal ordered `DeclId` subset required for [`crate::verify_builtins`], or
+/// `Ok(None)` when no watched built-ins are declared.
+pub(crate) fn collect_checked_arena_subset(
+    arena: &GlobalArena,
+) -> Result<Option<Vec<DeclId>>, KernelError> {
+    if !WATCHED_STATIC_PATHS
+        .iter()
+        .any(|p| arena.lookup_name_path(p).is_some())
+    {
+        return Ok(None);
     }
+    let closure = collect_watched_closure(arena, None, None)
+        .expect("uncapped closure collection cannot fail");
+    if closure.ordered_decls.is_empty() {
+        return Ok(None);
+    }
+
+    let mut bloom = [0u64; 4];
+    let mut min_id = u32::MAX;
+    let mut max_id = 0u32;
+    for &nid in &closure.watched_names {
+        min_id = min_id.min(nid.0);
+        max_id = max_id.max(nid.0);
+        let h = nid.0.wrapping_mul(0x9e37_79b9) >> 24;
+        bloom[(h >> 6) as usize & 3] |= 1u64 << (h & 63);
+    }
+    let mut seen: FxHashSet<NameId> = FxHashSet::default();
+    seen.reserve(closure.watched_names.len());
+    for decl in &arena.decls {
+        let nid = decl.name();
+        if nid.0 < min_id || nid.0 > max_id {
+            continue;
+        }
+        let h = nid.0.wrapping_mul(0x9e37_79b9) >> 24;
+        if (bloom[(h >> 6) as usize & 3] & (1u64 << (h & 63))) == 0 {
+            continue;
+        }
+        if closure.watched_names.contains(&nid) && !seen.insert(nid) {
+            return Err(pin_err(format!(
+                "duplicate declaration for pinned built-in `{}`",
+                name_to_string(arena, nid)
+            )));
+        }
+    }
+    Ok(Some(closure.ordered_decls))
 }
 
-/// Single-pass lookup index for all watched built-in / companion declarations in `arena`.
-pub(crate) struct DeclIndex {
-    pub(crate) by_name: FxHashMap<NameId, DeclId>,
+/// Zero-copy lookup index for all watched built-in / companion declarations in an
+/// [`AuditProgramView`].
+pub(crate) struct AuditDeclIndex {
+    by_path: FxHashMap<&'static [&'static str], NameId>,
 }
 
-impl DeclIndex {
-    pub(crate) fn build(arena: &GlobalArena) -> Result<Self, KernelError> {
-        let mut target_names: FxHashSet<NameId> = FxHashSet::default();
-        target_names.reserve(WATCHED_STATIC_PATHS.len());
-        let mut bloom = [0u64; 4];
-        let mut min_id = u32::MAX;
-        let mut max_id = 0u32;
-        for &path in WATCHED_STATIC_PATHS {
-            if let Some(nid) = arena.lookup_name_path(path) {
-                target_names.insert(nid);
-                min_id = min_id.min(nid.0);
-                max_id = max_id.max(nid.0);
-                let h = nid.0.wrapping_mul(0x9e37_79b9) >> 24;
-                bloom[(h >> 6) as usize & 3] |= 1u64 << (h & 63);
+impl AuditDeclIndex {
+    pub(crate) fn build(view: &AuditProgramView<'_>) -> Result<Self, KernelError> {
+        let matched = view.find_str_paths(WATCHED_STATIC_PATHS);
+        let mut by_path: FxHashMap<&'static [&'static str], NameId> = FxHashMap::default();
+        if matched.is_empty() {
+            return Ok(Self { by_path });
+        }
+        by_path.reserve(matched.len());
+        for (pi, nid) in matched {
+            match view.get_slot(nid) {
+                AuditSlot::Missing => {}
+                AuditSlot::Unsafe => {
+                    return Err(pin_err(format!(
+                        "pinned built-in `{}` must be safe (found unsafe declaration)",
+                        view.format_name(nid)
+                    )));
+                }
+                AuditSlot::Partial => {
+                    return Err(pin_err(format!(
+                        "pinned built-in `{}` must be safe (found partial declaration)",
+                        view.format_name(nid)
+                    )));
+                }
+                AuditSlot::Decl(_) => {
+                    by_path.insert(WATCHED_STATIC_PATHS[pi], nid);
+                }
             }
         }
-        let mut by_name: FxHashMap<NameId, DeclId> = FxHashMap::default();
-        if target_names.is_empty() {
-            return Ok(Self { by_name });
-        }
-        by_name.reserve(target_names.len());
-        for (idx, decl) in arena.decls.iter().enumerate() {
-            let nid = decl.name();
-            if nid.0 < min_id || nid.0 > max_id {
-                continue;
-            }
-            let h = nid.0.wrapping_mul(0x9e37_79b9) >> 24;
-            if (bloom[(h >> 6) as usize & 3] & (1u64 << (h & 63))) == 0 {
-                continue;
-            }
-            if target_names.contains(&nid) && by_name.insert(nid, DeclId(idx as u32)).is_some() {
-                return Err(pin_err(format!(
-                    "duplicate declaration for pinned built-in `{}`",
-                    name_to_string(arena, nid)
-                )));
-            }
-        }
-        Ok(Self { by_name })
+        Ok(Self { by_path })
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_path.is_empty()
     }
 
     pub(crate) fn get_path<'a>(
         &self,
-        arena: &'a GlobalArena,
+        view: &'a AuditProgramView<'a>,
         path: &[&str],
-    ) -> Option<(NameId, DeclId, &'a Decl)> {
-        let nid = arena.lookup_name_path(path)?;
-        let did = *self.by_name.get(&nid)?;
-        Some((nid, did, arena.get_decl(did)))
+    ) -> Option<(NameId, AuditDecl<'a>)> {
+        let &nid = self.by_path.get(path)?;
+        match view.get_slot(nid) {
+            AuditSlot::Decl(d) => Some((nid, d)),
+            AuditSlot::Missing | AuditSlot::Unsafe | AuditSlot::Partial => None,
+        }
     }
 
     pub(crate) fn require_path<'a>(
         &self,
-        arena: &'a GlobalArena,
+        view: &'a AuditProgramView<'a>,
         path: &[&str],
         requester: &str,
-    ) -> Result<(NameId, DeclId, &'a Decl), KernelError> {
-        self.get_path(arena, path).ok_or_else(|| {
+    ) -> Result<(NameId, AuditDecl<'a>), KernelError> {
+        self.get_path(view, path).ok_or_else(|| {
             pin_err(format!(
                 "`{requester}` requires pinned built-in `{}` to be declared",
                 path.join(".")
@@ -602,24 +630,23 @@ impl DeclIndex {
         })
     }
 
-    pub(crate) fn get_or_scan_unique<'a>(
+    pub(crate) fn get_unique_decl<'a>(
         &self,
-        arena: &'a GlobalArena,
+        view: &'a AuditProgramView<'a>,
         nid: NameId,
-    ) -> Result<Option<(DeclId, &'a Decl)>, KernelError> {
-        if let Some(&did) = self.by_name.get(&nid) {
-            return Ok(Some((did, arena.get_decl(did))));
+    ) -> Result<Option<AuditDecl<'a>>, KernelError> {
+        match view.get_slot(nid) {
+            AuditSlot::Missing => Ok(None),
+            AuditSlot::Unsafe => Err(pin_err(format!(
+                "pinned built-in `{}` must be safe (found unsafe declaration)",
+                view.format_name(nid)
+            ))),
+            AuditSlot::Partial => Err(pin_err(format!(
+                "pinned built-in `{}` must be safe (found partial declaration)",
+                view.format_name(nid)
+            ))),
+            AuditSlot::Decl(d) => Ok(Some(d)),
         }
-        let Some(first_did) = arena.get_decl_id(nid) else {
-            return Ok(None);
-        };
-        if arena.decls.iter().filter(|d| d.name() == nid).count() > 1 {
-            return Err(pin_err(format!(
-                "duplicate declaration for built-in helper `{}`",
-                name_to_string(arena, nid)
-            )));
-        }
-        Ok(Some((first_did, arena.get_decl(first_did))))
     }
 }
 

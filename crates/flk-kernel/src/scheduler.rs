@@ -494,6 +494,19 @@ pub fn check_arena_v2_consuming(
     arena: &mut GlobalArena,
     config: CheckConfig,
 ) -> (KernelOutcome, CheckStats) {
+    check_arena_v2_consuming_with_post_check(arena, config, |_| Ok(()))
+}
+
+/// Like [`check_arena_v2_consuming`], additionally running a zero-copy read-only `post_check`
+/// over the live [`crate::audit_support::AuditProgramView`] **strictly after** kernel verification
+/// returns `Accepted` and `first_decline.is_none()`.
+pub fn check_arena_v2_consuming_with_post_check(
+    arena: &mut GlobalArena,
+    config: CheckConfig,
+    post_check: impl FnOnce(
+        &crate::audit_support::AuditProgramView<'_>,
+    ) -> Result<(), crate::types::KernelError>,
+) -> (KernelOutcome, CheckStats) {
     let mut stats = CheckStats {
         total_decls: arena.decls.len(),
         ..CheckStats::default()
@@ -546,6 +559,10 @@ pub fn check_arena_v2_consuming(
                     )),
                     stats,
                 );
+            }
+            let audit_view = crate::audit_support::AuditProgramView::new(&program);
+            if let Err(err) = post_check(&audit_view) {
+                return (KernelOutcome::Rejected(err), stats);
             }
             (KernelOutcome::Accepted, stats)
         }

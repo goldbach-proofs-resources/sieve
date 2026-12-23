@@ -1,9 +1,8 @@
 //! Strict constructor and symbolic body pinning for `UInt32`, `Char`, `Char.ofNat`,
 //! `UInt8`, `Array`, `ByteArray`, `ByteArray.IsValidUTF8`, `List.utf8Encode`, and `String`.
 
-use flk_ir::arena::intern::GlobalArena;
-use flk_ir::types::{Decl, DefinitionSafety, KernelError, NameId};
-use flk_kernel::audit_support::AuditVal as V;
+use flk_ir::types::{KernelError, NameId};
+use flk_kernel::audit_support::{AuditDeclKind, AuditProgramView, AuditVal as V};
 
 use crate::families::{
     check_bitvec_canonical, check_fin_canonical, check_nat_le_canonical, check_or_and_canonical,
@@ -14,7 +13,7 @@ use crate::spec::{
     check_ctor_spec, check_ind_spec, match_ty_pat, pat_app, pat_bv, pat_c0, pat_cp, pat_cz, pat_pi,
     pat_pis, pat_prop, pat_type0, pat_type_p, CtorSpec, IndSpec,
 };
-use crate::subset::{name_matches_str_path, name_to_string, DeclIndex, LevelPool};
+use crate::subset::{AuditDeclIndex, LevelPool};
 use crate::{pin_err, PinTc};
 
 #[derive(Copy, Clone)]
@@ -80,51 +79,52 @@ enum StringCtorKind {
 }
 
 pub(crate) fn check_uint32_strict(
-    arena: &GlobalArena,
-    idx: &DeclIndex,
+    view: &AuditProgramView<'_>,
+    idx: &AuditDeclIndex,
     pool: &mut LevelPool<'_>,
     tc: &mut PinTc<'_>,
     nat_family: Option<NatFamily>,
     verified_nat: &VerifiedNatOps,
 ) -> Result<Option<UInt32Repr>, KernelError> {
-    let Some((u32_n, _, decl)) = idx.get_path(arena, &["UInt32"]) else {
+    let Some((u32_n, decl)) = idx.get_path(view, &["UInt32"]) else {
         return Ok(None);
     };
     let nat = nat_family.ok_or_else(|| pin_err("`UInt32` requires pinned built-in `Nat`"))?;
-    let Decl::Inductive(ind) = decl else {
+    let AuditDeclKind::Ind(ind) = decl.kind else {
         return Err(pin_err(
             "`UInt32` must be an inductive structure (`UInt32 : Type 0`)",
         ));
     };
-    let ctor_n = *ind
-        .ctors
-        .first()
-        .ok_or_else(|| pin_err("`UInt32` missing constructor"))?;
+    let ctor_n = NameId(
+        *ind.ctors
+            .first()
+            .ok_or_else(|| pin_err("`UInt32` missing constructor"))?,
+    );
     check_ind_spec(
-        arena,
+        view,
         pool,
         decl,
         &IndSpec::struct0(u32_n, "UInt32", &[ctor_n]),
     )?;
 
-    let is_of_bitvec = name_matches_str_path(arena, ctor_n, &["UInt32", "ofBitVec"]);
-    let is_mk = name_matches_str_path(arena, ctor_n, &["UInt32", "mk"]);
+    let is_of_bitvec = view.name_matches_str_path(ctor_n, &["UInt32", "ofBitVec"]);
+    let is_mk = view.name_matches_str_path(ctor_n, &["UInt32", "mk"]);
     if !is_of_bitvec && !is_mk {
         return Err(pin_err(format!(
             "`UInt32` constructor must be `UInt32.ofBitVec` or `UInt32.mk`, got `{}`",
-            name_to_string(arena, ctor_n)
+            view.format_name(ctor_n)
         )));
     }
-    let Some((_, ctor_decl)) = idx.get_or_scan_unique(arena, ctor_n)? else {
+    let Some(ctor_decl) = idx.get_unique_decl(view, ctor_n)? else {
         return Err(pin_err("`UInt32` constructor declaration missing"));
     };
-    let c = check_ctor_spec(
-        arena,
+    let (c, _) = check_ctor_spec(
+        view,
         pool,
         ctor_decl,
         &CtorSpec::new(ctor_n, u32_n, "UInt32 ctor", 0, 0, 1, 0, None),
     )?;
-    let c_ty_v = tc.eval_arena_expr(arena, c.ty)?;
+    let c_ty_v = tc.eval_expr(c.ty)?;
     let Some((d_field, _, ret_v)) = tc.peel_pi_any(c_ty_v)? else {
         return Err(pin_err("`UInt32` constructor type must be a function"));
     };
@@ -133,13 +133,13 @@ pub(crate) fn check_uint32_strict(
         return Err(pin_err("`UInt32` constructor must return `UInt32`"));
     }
 
-    let nat_le_n = check_nat_le_canonical(arena, idx, pool, nat.nat, nat.succ)?;
-    let fin_n = check_fin_canonical(arena, idx, pool, tc, nat, nat_le_n)?;
+    let nat_le_n = check_nat_le_canonical(view, idx, pool, nat.nat, nat.succ)?;
+    let fin_n = check_fin_canonical(view, idx, pool, tc, nat, nat_le_n)?;
     if is_of_bitvec {
         let pow_n = verified_nat.pow.ok_or_else(|| {
             pin_err("`UInt32.ofBitVec` requires verified `Nat.pow` for `BitVec 32`")
         })?;
-        let bitvec_n = check_bitvec_canonical(arena, idx, pool, tc, nat, pow_n, fin_n)?;
+        let bitvec_n = check_bitvec_canonical(view, idx, pool, tc, nat, pow_n, fin_n)?;
         let n32 = tc.mk_nat_u64(32);
         let expected_field = tc.call(bitvec_n, &[n32]);
         if !tc.eq_ok(d_field, expected_field) {
@@ -164,8 +164,8 @@ pub(crate) fn check_uint32_strict(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_char_family_strict(
-    arena: &GlobalArena,
-    idx: &DeclIndex,
+    view: &AuditProgramView<'_>,
+    idx: &AuditDeclIndex,
     pool: &mut LevelPool<'_>,
     tc: &mut PinTc<'_>,
     nat_family: Option<NatFamily>,
@@ -173,45 +173,46 @@ pub(crate) fn check_char_family_strict(
     verified_nat: &VerifiedNatOps,
     u32_repr: Option<UInt32Repr>,
 ) -> Result<Option<(NameId, NameId)>, KernelError> {
-    let of_nat_decl = idx.get_path(arena, &["Char", "ofNat"]);
-    if idx.get_path(arena, &["Char"]).is_none() && of_nat_decl.is_none() {
+    let of_nat_decl = idx.get_path(view, &["Char", "ofNat"]);
+    if idx.get_path(view, &["Char"]).is_none() && of_nat_decl.is_none() {
         return Ok(None);
     }
 
-    let (char_n, _, char_d) = idx.require_path(arena, &["Char"], "Char family")?;
+    let (char_n, char_d) = idx.require_path(view, &["Char"], "Char family")?;
     let nat = nat_family.ok_or_else(|| pin_err("`Char` requires pinned built-in `Nat`"))?;
     let u32_r = u32_repr.ok_or_else(|| pin_err("`Char` requires pinned built-in `UInt32`"))?;
-    let Decl::Inductive(ind) = char_d else {
+    let AuditDeclKind::Ind(ind) = char_d.kind else {
         return Err(pin_err("`Char` must be an inductive structure"));
     };
-    let ctor_n = *ind
-        .ctors
-        .first()
-        .ok_or_else(|| pin_err("`Char` missing constructor"))?;
+    let ctor_n = NameId(
+        *ind.ctors
+            .first()
+            .ok_or_else(|| pin_err("`Char` missing constructor"))?,
+    );
     check_ind_spec(
-        arena,
+        view,
         pool,
         char_d,
         &IndSpec::struct0(char_n, "Char", &[ctor_n]),
     )?;
-    if !name_matches_str_path(arena, ctor_n, &["Char", "mk"]) {
+    if !view.name_matches_str_path(ctor_n, &["Char", "mk"]) {
         return Err(pin_err(format!(
             "`Char` constructor must be `Char.mk`, got `{}`",
-            name_to_string(arena, ctor_n)
+            view.format_name(ctor_n)
         )));
     }
-    let Some((_, ctor_decl)) = idx.get_or_scan_unique(arena, ctor_n)? else {
+    let Some(ctor_decl) = idx.get_unique_decl(view, ctor_n)? else {
         return Err(pin_err("`Char.mk` declaration missing"));
     };
-    let c = check_ctor_spec(
-        arena,
+    let (c, _) = check_ctor_spec(
+        view,
         pool,
         ctor_decl,
         &CtorSpec::new(ctor_n, char_n, "Char.mk", 0, 0, 2, 0, None),
     )?;
 
-    let nat_le_n = check_nat_le_canonical(arena, idx, pool, nat.nat, nat.succ)?;
-    let (or_n, and_n) = check_or_and_canonical(arena, idx, pool)?;
+    let nat_le_n = check_nat_le_canonical(view, idx, pool, nat.nat, nat.succ)?;
+    let (or_n, and_n) = check_or_and_canonical(view, idx, pool)?;
     let u32_c = tc.mk_const(u32_r.u32_name(), &[]);
     let char_c = tc.mk_const(char_n, &[]);
     let c_d800 = tc.mk_nat_u64(0xd800);
@@ -221,7 +222,7 @@ pub(crate) fn check_char_family_strict(
     };
     let c_110000 = tc.mk_nat_u64(0x110000);
 
-    let c_ty_v = tc.eval_arena_expr(arena, c.ty)?;
+    let c_ty_v = tc.eval_expr(c.ty)?;
     let ctor_ok = (|| -> Result<bool, KernelError> {
         let Some((vv, r1)) = tc.peel_pi_eq(c_ty_v, u32_c)? else {
             return Ok(false);
@@ -247,25 +248,18 @@ pub(crate) fn check_char_family_strict(
         ));
     }
 
-    if let Some((of_nat_n, _, of_nat_d)) = of_nat_decl {
-        let Decl::Definition {
-            level_params,
-            ty,
-            safety,
-            ..
-        } = of_nat_d
-        else {
+    if let Some((of_nat_n, of_nat_d)) = of_nat_decl {
+        if !matches!(of_nat_d.kind, AuditDeclKind::Def { .. }) {
             return Err(pin_err(
                 "`Char.ofNat` must be a safe definition `Nat -> Char`",
             ));
-        };
-        if *safety != DefinitionSafety::Safe
-            || !level_params.is_empty()
+        }
+        if !of_nat_d.level_params.is_empty()
             || !match_ty_pat(
-                arena,
+                view,
                 pool,
                 &[],
-                *ty,
+                of_nat_d.ty,
                 &pat_pi(pat_c0(nat.nat), pat_c0(char_n)),
             )
         {
@@ -281,8 +275,8 @@ pub(crate) fn check_char_family_strict(
         let ble_n = verified_nat
             .ble
             .ok_or_else(|| pin_err("`Char.ofNat` body verification requires verified `Nat.ble`"))?;
-        let (or_b_n, _, _) = idx.require_path(arena, &["Bool", "or"], "Char.ofNat")?;
-        let (and_b_n, _, _) = idx.require_path(arena, &["Bool", "and"], "Char.ofNat")?;
+        let (or_b_n, _) = idx.require_path(view, &["Bool", "or"], "Char.ofNat")?;
+        let (and_b_n, _) = idx.require_path(view, &["Bool", "and"], "Char.ofNat")?;
         let or_b_c = tc.mk_const(or_b_n, &[]);
         let and_b_c = tc.mk_const(and_b_n, &[]);
         tc.check_bool_bin_truth_table(
@@ -350,8 +344,8 @@ pub(crate) fn check_char_family_strict(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_uint8_array_bytearray_strict(
-    arena: &GlobalArena,
-    idx: &DeclIndex,
+    view: &AuditProgramView<'_>,
+    idx: &AuditDeclIndex,
     pool: &mut LevelPool<'_>,
     tc: &mut PinTc<'_>,
     nat: NatFamily,
@@ -360,15 +354,15 @@ pub(crate) fn check_uint8_array_bytearray_strict(
     char_n: Option<NameId>,
     eq_n: Option<NameId>,
 ) -> Result<Option<ByteArrayFamily>, KernelError> {
-    let utf8_decl = idx.get_path(arena, &["ByteArray", "IsValidUTF8"]);
-    if idx.get_path(arena, &["ByteArray"]).is_none() && utf8_decl.is_none() {
+    let utf8_decl = idx.get_path(view, &["ByteArray", "IsValidUTF8"]);
+    if idx.get_path(view, &["ByteArray"]).is_none() && utf8_decl.is_none() {
         return Ok(None);
     }
 
-    let (ba_n, _, ba_d) = idx.require_path(arena, &["ByteArray"], "ByteArray family")?;
-    let (ba_mk_n, _, ba_mk_d) = idx.require_path(arena, &["ByteArray", "mk"], "ByteArray")?;
+    let (ba_n, ba_d) = idx.require_path(view, &["ByteArray"], "ByteArray family")?;
+    let (ba_mk_n, ba_mk_d) = idx.require_path(view, &["ByteArray", "mk"], "ByteArray")?;
     check_ind_spec(
-        arena,
+        view,
         pool,
         ba_d,
         &IndSpec::struct0(ba_n, "ByteArray", &[ba_mk_n]),
@@ -377,26 +371,26 @@ pub(crate) fn check_uint8_array_bytearray_strict(
     let pow_n = verified_nat
         .pow
         .ok_or_else(|| pin_err("`ByteArray` pinning requires verified `Nat.pow`"))?;
-    let nat_le_n = check_nat_le_canonical(arena, idx, pool, nat.nat, nat.succ)?;
-    let fin_n = check_fin_canonical(arena, idx, pool, tc, nat, nat_le_n)?;
-    let bitvec_n = check_bitvec_canonical(arena, idx, pool, tc, nat, pow_n, fin_n)?;
+    let nat_le_n = check_nat_le_canonical(view, idx, pool, nat.nat, nat.succ)?;
+    let fin_n = check_fin_canonical(view, idx, pool, tc, nat, nat_le_n)?;
+    let bitvec_n = check_bitvec_canonical(view, idx, pool, tc, nat, pow_n, fin_n)?;
 
     // `UInt8` + `UInt8.ofBitVec : BitVec 8 -> UInt8`
-    let (u8_n, _, u8_d) = idx.require_path(arena, &["UInt8"], "ByteArray")?;
-    let (u8_ctor_n, _, u8_ctor_d) = idx.require_path(arena, &["UInt8", "ofBitVec"], "UInt8")?;
+    let (u8_n, u8_d) = idx.require_path(view, &["UInt8"], "ByteArray")?;
+    let (u8_ctor_n, u8_ctor_d) = idx.require_path(view, &["UInt8", "ofBitVec"], "UInt8")?;
     check_ind_spec(
-        arena,
+        view,
         pool,
         u8_d,
         &IndSpec::new(u8_n, "UInt8", 0, 0, 0, &[u8_ctor_n], Some(pat_type0())).rec(false),
     )?;
-    let u8_c = check_ctor_spec(
-        arena,
+    let (u8_c, _) = check_ctor_spec(
+        view,
         pool,
         u8_ctor_d,
         &CtorSpec::new(u8_ctor_n, u8_n, "UInt8.ofBitVec", 0, 0, 1, 0, None),
     )?;
-    let u8_ty_v = tc.eval_arena_expr(arena, u8_c.ty)?;
+    let u8_ty_v = tc.eval_expr(u8_c.ty)?;
     let n8 = tc.mk_nat_u64(8);
     let bv8 = tc.call(bitvec_n, &[n8]);
     let u8_ty = tc.mk_const(u8_n, &[]);
@@ -410,10 +404,10 @@ pub(crate) fn check_uint8_array_bytearray_strict(
     }
 
     // `Array` + `Array.mk : {α : Type u} -> List α -> Array α`
-    let (arr_n, _, arr_d) = idx.require_path(arena, &["Array"], "ByteArray")?;
-    let (arr_mk_n, _, arr_mk_d) = idx.require_path(arena, &["Array", "mk"], "Array")?;
+    let (arr_n, arr_d) = idx.require_path(view, &["Array"], "ByteArray")?;
+    let (arr_mk_n, arr_mk_d) = idx.require_path(view, &["Array", "mk"], "Array")?;
     check_ind_spec(
-        arena,
+        view,
         pool,
         arr_d,
         &IndSpec::new(
@@ -428,7 +422,7 @@ pub(crate) fn check_uint8_array_bytearray_strict(
         .rec(false),
     )?;
     check_ctor_spec(
-        arena,
+        view,
         pool,
         arr_mk_d,
         &CtorSpec::new(
@@ -448,7 +442,7 @@ pub(crate) fn check_uint8_array_bytearray_strict(
 
     // `ByteArray.mk : Array.{0} UInt8 -> ByteArray`
     check_ctor_spec(
-        arena,
+        view,
         pool,
         ba_mk_d,
         &CtorSpec::new(
@@ -464,14 +458,14 @@ pub(crate) fn check_uint8_array_bytearray_strict(
     )?;
 
     // `ByteArray.IsValidUTF8` + `ByteArray.IsValidUTF8.intro`
-    let utf8_n = if let Some((un, _, ud)) = utf8_decl {
-        let (intro_n, _, intro_d) = idx.require_path(
-            arena,
+    let utf8_n = if let Some((un, ud)) = utf8_decl {
+        let (intro_n, intro_d) = idx.require_path(
+            view,
             &["ByteArray", "IsValidUTF8", "intro"],
             "ByteArray.IsValidUTF8",
         )?;
         check_ind_spec(
-            arena,
+            view,
             pool,
             ud,
             &IndSpec::new(
@@ -484,8 +478,8 @@ pub(crate) fn check_uint8_array_bytearray_strict(
                 Some(pat_pi(pat_c0(ba_n), pat_prop())),
             ),
         )?;
-        let ic = check_ctor_spec(
-            arena,
+        let (ic, _) = check_ctor_spec(
+            view,
             pool,
             intro_d,
             &CtorSpec::new(intro_n, un, "ByteArray.IsValidUTF8.intro", 0, 1, 2, 0, None),
@@ -495,16 +489,13 @@ pub(crate) fn check_uint8_array_bytearray_strict(
                 "`ByteArray.IsValidUTF8.intro` requires pinned `Char` and `Eq`",
             ));
         };
-        let (utf8_enc_n, _, _) = idx.require_path(
-            arena,
-            &["List", "utf8Encode"],
-            "ByteArray.IsValidUTF8.intro",
-        )?;
+        let (utf8_enc_n, _) =
+            idx.require_path(view, &["List", "utf8Encode"], "ByteArray.IsValidUTF8.intro")?;
         let l1 = tc.level_one();
         let ba_c = tc.mk_const(ba_n, &[]);
         let char_c = tc.mk_const(char_id, &[]);
         let list_char = tc.call_lvls(list.list, &[0], &[char_c]);
-        let ic_ty_v = tc.eval_arena_expr(arena, ic.ty)?;
+        let ic_ty_v = tc.eval_expr(ic.ty)?;
         let intro_ok = (|| -> Result<bool, KernelError> {
             let Some((vb, r1)) = tc.peel_pi_eq(ic_ty_v, ba_c)? else {
                 return Ok(false);
@@ -541,8 +532,8 @@ pub(crate) fn check_uint8_array_bytearray_strict(
 
 #[allow(clippy::too_many_arguments)]
 fn verify_utf8_encode_chain(
-    arena: &GlobalArena,
-    idx: &DeclIndex,
+    view: &AuditProgramView<'_>,
+    idx: &AuditDeclIndex,
     tc: &mut PinTc<'_>,
     nat: NatFamily,
     bf: BoolFamily,
@@ -570,18 +561,18 @@ fn verify_utf8_encode_chain(
         ));
     };
 
-    let (u8_of_nat_n, _, _) = idx.require_path(arena, &["UInt8", "ofNat"], "List.utf8Encode")?;
-    let (enc_char_n, _, _) =
-        idx.require_path(arena, &["String", "utf8EncodeChar"], "List.utf8Encode")?;
-    let (append_n, _, _) = idx.require_path(arena, &["List", "append"], "List.utf8Encode")?;
-    let (concat_n, _, _) = idx.require_path(arena, &["List", "concat"], "List.utf8Encode")?;
-    let (flat_map_n, _, _) = idx.require_path(arena, &["List", "flatMap"], "List.utf8Encode")?;
-    let (to_ba_n, _, _) = idx.require_path(arena, &["List", "toByteArray"], "List.utf8Encode")?;
-    let (to_ba_loop_n, _, _) =
-        idx.require_path(arena, &["List", "toByteArray", "loop"], "List.utf8Encode")?;
-    let (utf8_enc_n, _, _) = idx.require_path(arena, &["List", "utf8Encode"], "String.ofList")?;
-    let (arr_mk_n, _, _) = idx.require_path(arena, &["Array", "mk"], "List.utf8Encode")?;
-    let (ba_mk_n, _, _) = idx.require_path(arena, &["ByteArray", "mk"], "List.utf8Encode")?;
+    let (u8_of_nat_n, _) = idx.require_path(view, &["UInt8", "ofNat"], "List.utf8Encode")?;
+    let (enc_char_n, _) =
+        idx.require_path(view, &["String", "utf8EncodeChar"], "List.utf8Encode")?;
+    let (append_n, _) = idx.require_path(view, &["List", "append"], "List.utf8Encode")?;
+    let (concat_n, _) = idx.require_path(view, &["List", "concat"], "List.utf8Encode")?;
+    let (flat_map_n, _) = idx.require_path(view, &["List", "flatMap"], "List.utf8Encode")?;
+    let (to_ba_n, _) = idx.require_path(view, &["List", "toByteArray"], "List.utf8Encode")?;
+    let (to_ba_loop_n, _) =
+        idx.require_path(view, &["List", "toByteArray", "loop"], "List.utf8Encode")?;
+    let (utf8_enc_n, _) = idx.require_path(view, &["List", "utf8Encode"], "String.ofList")?;
+    let (arr_mk_n, _) = idx.require_path(view, &["Array", "mk"], "List.utf8Encode")?;
+    let (ba_mk_n, _) = idx.require_path(view, &["ByteArray", "mk"], "List.utf8Encode")?;
 
     let nat_c = tc.mk_const(nat.nat, &[]);
     let u8_c = tc.mk_const(u8_n, &[]);
@@ -807,8 +798,8 @@ fn verify_utf8_encode_chain(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_string_family_strict(
-    arena: &GlobalArena,
-    idx: &DeclIndex,
+    view: &AuditProgramView<'_>,
+    idx: &AuditDeclIndex,
     pool: &mut LevelPool<'_>,
     tc: &mut PinTc<'_>,
     nat_family: Option<NatFamily>,
@@ -819,10 +810,10 @@ pub(crate) fn check_string_family_strict(
     char_info: Option<(NameId, NameId)>,
     ba_info: Option<ByteArrayFamily>,
 ) -> Result<(), KernelError> {
-    let oba_decl = idx.get_path(arena, &["String", "ofByteArray"]);
-    let of_list_decl = idx.get_path(arena, &["String", "ofList"]);
-    let mk_decl = idx.get_path(arena, &["String", "mk"]);
-    if idx.get_path(arena, &["String"]).is_none()
+    let oba_decl = idx.get_path(view, &["String", "ofByteArray"]);
+    let of_list_decl = idx.get_path(view, &["String", "ofList"]);
+    let mk_decl = idx.get_path(view, &["String", "mk"]);
+    if idx.get_path(view, &["String"]).is_none()
         && oba_decl.is_none()
         && of_list_decl.is_none()
         && mk_decl.is_none()
@@ -830,30 +821,31 @@ pub(crate) fn check_string_family_strict(
         return Ok(());
     }
 
-    let (str_n, _, str_d) = idx.require_path(arena, &["String"], "String family")?;
-    let Decl::Inductive(ind) = str_d else {
+    let (str_n, str_d) = idx.require_path(view, &["String"], "String family")?;
+    let AuditDeclKind::Ind(ind) = str_d.kind else {
         return Err(pin_err(
             "`String` must be an inductive type (`String : Type 0`)",
         ));
     };
-    let ctor_n = *ind
-        .ctors
-        .first()
-        .ok_or_else(|| pin_err("`String` missing constructor"))?;
+    let ctor_n = NameId(
+        *ind.ctors
+            .first()
+            .ok_or_else(|| pin_err("`String` missing constructor"))?,
+    );
     check_ind_spec(
-        arena,
+        view,
         pool,
         str_d,
         &IndSpec::struct0(str_n, "String", &[ctor_n]),
     )?;
 
-    let Some((_, ctor_decl)) = idx.get_or_scan_unique(arena, ctor_n)? else {
+    let Some(ctor_decl) = idx.get_unique_decl(view, ctor_n)? else {
         return Err(pin_err("`String` constructor declaration missing"));
     };
-    let Decl::Constructor(ctor) = ctor_decl else {
+    let AuditDeclKind::Ctor(ctor) = ctor_decl.kind else {
         return Err(pin_err("`String` constructor is not a `Decl::Constructor`"));
     };
-    let ctor_kind = if name_matches_str_path(arena, ctor_n, &["String", "ofByteArray"])
+    let ctor_kind = if view.name_matches_str_path(ctor_n, &["String", "ofByteArray"])
         && ctor.num_fields == 2
     {
         let Some(ByteArrayFamily {
@@ -870,7 +862,7 @@ pub(crate) fn check_string_family_strict(
             ));
         };
         check_ctor_spec(
-            arena,
+            view,
             pool,
             ctor_decl,
             &CtorSpec::new(
@@ -894,8 +886,8 @@ pub(crate) fn check_string_family_strict(
             bitvec_n,
             fin_n,
         }
-    } else if (name_matches_str_path(arena, ctor_n, &["String", "mk"])
-        || name_matches_str_path(arena, ctor_n, &["String", "ofList"]))
+    } else if (view.name_matches_str_path(ctor_n, &["String", "mk"])
+        || view.name_matches_str_path(ctor_n, &["String", "ofList"]))
         && ctor.num_fields == 1
     {
         let (Some(lf), Some((char_n, _))) = (list_family, char_info) else {
@@ -904,7 +896,7 @@ pub(crate) fn check_string_family_strict(
             ));
         };
         check_ctor_spec(
-            arena,
+            view,
             pool,
             ctor_decl,
             &CtorSpec::new(
@@ -928,7 +920,7 @@ pub(crate) fn check_string_family_strict(
         ));
     };
 
-    if let Some((oba_n, _, _)) = oba_decl {
+    if let Some((oba_n, _)) = oba_decl {
         if oba_n != ctor_n {
             return Err(pin_err(
                 "`String.ofByteArray` must be the constructor of `String`",
@@ -952,7 +944,7 @@ pub(crate) fn check_string_family_strict(
             ));
         };
         Some(verify_utf8_encode_chain(
-            arena,
+            view,
             idx,
             tc,
             nat,
@@ -971,7 +963,7 @@ pub(crate) fn check_string_family_strict(
     };
 
     for (label, maybe_decl) in [("String.ofList", of_list_decl), ("String.mk", mk_decl)] {
-        let Some((dn, _, decl)) = maybe_decl else {
+        let Some((dn, decl)) = maybe_decl else {
             continue;
         };
         if dn == ctor_n {
@@ -982,22 +974,13 @@ pub(crate) fn check_string_family_strict(
                 "`{label}` requires pinned built-ins `List` and `Char`"
             )));
         };
-        let Decl::Definition {
-            level_params,
-            ty,
-            safety,
-            ..
-        } = decl
-        else {
+        if !matches!(decl.kind, AuditDeclKind::Def { .. }) {
             return Err(pin_err(format!(
                 "`{label}` must be a safe definition or constructor of `String`"
             )));
-        };
+        }
         let sig_pat = pat_pi(pat_app(pat_cz(lf.list), pat_c0(char_n)), pat_c0(str_n));
-        if *safety != DefinitionSafety::Safe
-            || !level_params.is_empty()
-            || !match_ty_pat(arena, pool, &[], *ty, &sig_pat)
-        {
+        if !decl.level_params.is_empty() || !match_ty_pat(view, pool, &[], decl.ty, &sig_pat) {
             return Err(pin_err(format!(
                 "`{label}` must have canonical signature `List.{{0}} Char -> String` with no level params"
             )));
