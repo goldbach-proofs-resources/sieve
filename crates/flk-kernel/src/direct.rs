@@ -16,11 +16,11 @@ use super::decl::{CheckConfig, CheckStats};
 use super::index::{fold, mix, Index};
 use super::nat::Primitives;
 use super::source::{
-    classify_def_fast, classify_ind_sort, detect_rec_rule_shape, ColdNames, CtorEntry, DeclEntry,
-    DeclKind, Group, IndEntry, List, Lists, Name, OwnedProgram, ProgramView, RecEntry,
-    RecRuleEntry, SrcExpr, BVAR_MASK, E, HIGH_USE, MAX_28BIT, NAT_COLD_BIG, NAT_INLINE_U32,
-    NAT_TABLE_U64, OPEN_LEVELS, PARTIAL_BIT, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_CONST,
-    TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
+    check_decl_all, check_dup_level_params, intern_name_list, register_name, ColdNames, DeclEntry,
+    DeclKind, Group, List, Lists, Name, NameAccess, OwnedProgram, ProgramView, SrcExpr, BVAR_MASK,
+    E, HIGH_USE, MAX_28BIT, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64, OPEN_LEVELS, PARTIAL_BIT,
+    SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI,
+    TAG_PROJ, TAG_SORT, TAG_STR,
 };
 use super::{resolve_threads, run_program_phases, CheckPolicy, Timer, V2Error, R};
 use crate::arena::intern::{expr_uses, GlobalArena, WellKnownNames};
@@ -1569,6 +1569,23 @@ pub struct DirectProgramBuilder {
     format_version: Option<Box<str>>,
 }
 
+impl NameAccess for CompactNames {
+    #[inline]
+    fn name_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[inline]
+    fn format_name_str(&self, name: NameId) -> String {
+        self.format_name(name.0)
+    }
+
+    #[inline]
+    fn is_reserved_quot(&self, name: NameId) -> bool {
+        self.is_reserved_quot_name(name)
+    }
+}
+
 impl DirectProgramBuilder {
     pub fn with_input_len(byte_len: usize, policy: CheckPolicy) -> Self {
         // Heuristic pre-sizing: lean4export NDJSON averages 56.2–61.4 B/expr across
@@ -2169,158 +2186,14 @@ impl DirectProgramBuilder {
 
     #[inline]
     fn register_name(&mut self, name: NameId, encoded_id: u32, is_quot: bool) -> R<()> {
-        let ni = name.0 as usize;
-        if ni >= self.names.len() {
-            return Err(V2Error::invalid(
-                "INVALID_NAME",
-                format!("NameId({}) out of bounds in declaration", name.0),
-            ));
-        }
-        if !is_quot && self.names.is_reserved_quot_name(name) {
-            return Err(V2Error::invalid(
-                "RESERVED_QUOT_NAME",
-                format!(
-                    "quotient name {} is reserved for Decl::Quot",
-                    self.names.format_name(name.0)
-                ),
-            ));
-        }
-        if ni >= self.owned.by_name.len() {
-            let target = self.names.len().max(ni + 1);
-            self.owned.by_name.resize(target, u32::MAX);
-        }
-        if self.owned.by_name[ni] != u32::MAX {
-            return Err(V2Error::invalid(
-                "DUP_DECL",
-                format!("duplicate declaration: {}", self.names.format_name(name.0)),
-            ));
-        }
-        self.owned.by_name[ni] = encoded_id;
-        Ok(())
-    }
-
-    fn check_decl_all(&self, decl_name: NameId, all: &[NameId]) -> R<()> {
-        if all.is_empty() {
-            return Err(V2Error::invalid(
-                "INVALID_DECL_ALL",
-                format!(
-                    "declaration group 'all' must not be empty in {}",
-                    self.names.format_name(decl_name.0)
-                ),
-            ));
-        }
-        let mut contains_self = false;
-        if all.len() <= 16 {
-            for (i, &member) in all.iter().enumerate() {
-                if (member.0 as usize) >= self.names.len() {
-                    return Err(V2Error::invalid(
-                        "INVALID_NAME",
-                        format!(
-                            "group member NameId({}) out of bounds in {}",
-                            member.0,
-                            self.names.format_name(decl_name.0)
-                        ),
-                    ));
-                }
-                if member == decl_name {
-                    contains_self = true;
-                }
-                if all[..i].contains(&member) {
-                    return Err(V2Error::invalid(
-                        "INVALID_DECL_ALL",
-                        format!(
-                            "duplicate member {} in declaration group 'all' of {}",
-                            self.names.format_name(member.0),
-                            self.names.format_name(decl_name.0)
-                        ),
-                    ));
-                }
-            }
-        } else {
-            let mut seen = FxHashSet::default();
-            for &member in all {
-                if (member.0 as usize) >= self.names.len() {
-                    return Err(V2Error::invalid(
-                        "INVALID_NAME",
-                        format!(
-                            "group member NameId({}) out of bounds in {}",
-                            member.0,
-                            self.names.format_name(decl_name.0)
-                        ),
-                    ));
-                }
-                if member == decl_name {
-                    contains_self = true;
-                }
-                if !seen.insert(member) {
-                    return Err(V2Error::invalid(
-                        "INVALID_DECL_ALL",
-                        format!(
-                            "duplicate member {} in declaration group 'all' of {}",
-                            self.names.format_name(member.0),
-                            self.names.format_name(decl_name.0)
-                        ),
-                    ));
-                }
-            }
-        }
-        if !contains_self {
-            return Err(V2Error::invalid(
-                "INVALID_DECL_ALL",
-                format!(
-                    "declaration group 'all' must contain {} itself",
-                    self.names.format_name(decl_name.0)
-                ),
-            ));
-        }
-        Ok(())
-    }
-
-    fn check_dup_level_params(&self, decl_name: NameId, params: &[NameId]) -> R<()> {
-        for &lp in params {
-            if (lp.0 as usize) >= self.names.len() {
-                return Err(V2Error::invalid(
-                    "INVALID_NAME",
-                    format!(
-                        "level parameter NameId({}) out of bounds in {}",
-                        lp.0,
-                        self.names.format_name(decl_name.0)
-                    ),
-                ));
-            }
-        }
-        if params.len() <= 1 {
-            return Ok(());
-        }
-        if params.len() <= 16 {
-            for (i, &lp) in params.iter().enumerate() {
-                if params[..i].contains(&lp) {
-                    return Err(V2Error::invalid(
-                        "DUP_LEVEL_PARAM",
-                        format!(
-                            "duplicate level parameter {} in {}",
-                            self.names.format_name(lp.0),
-                            self.names.format_name(decl_name.0)
-                        ),
-                    ));
-                }
-            }
-        } else {
-            let mut seen = FxHashSet::with_capacity_and_hasher(params.len(), Default::default());
-            for &lp in params {
-                if !seen.insert(lp) {
-                    return Err(V2Error::invalid(
-                        "DUP_LEVEL_PARAM",
-                        format!(
-                            "duplicate level parameter {} in {}",
-                            self.names.format_name(lp.0),
-                            self.names.format_name(decl_name.0)
-                        ),
-                    ));
-                }
-            }
-        }
-        Ok(())
+        register_name(
+            &self.names,
+            &mut self.owned.by_name,
+            name,
+            encoded_id,
+            is_quot,
+            &mut None,
+        )
     }
 
     #[inline]
@@ -2371,17 +2244,21 @@ impl DirectProgramBuilder {
 
     #[inline]
     fn intern_name_list(&mut self, ns: &[NameId]) -> List {
-        if ns.is_empty() {
-            return 0;
+        intern_name_list(&mut self.owned.lists, &mut self.lvl_buf, ns)
+    }
+
+    #[inline]
+    fn run_decl_push(&mut self, f: impl FnOnce(&mut Self) -> R<()>) {
+        self.total_decls += 1;
+        if self.first_validation_err.is_some()
+            || self.owned.first_decline.is_some()
+            || !self.check_decl_capacity()
+        {
+            return;
         }
-        if ns.len() == 1 {
-            return self.owned.lists.intern(&[ns[0].0]);
+        if let Err(err) = f(self) {
+            self.record_validation_err(err);
         }
-        self.lvl_buf.clear();
-        for &n in ns {
-            self.lvl_buf.push(n.0);
-        }
-        self.owned.lists.intern(&self.lvl_buf)
     }
 
     pub fn push_axiom(
@@ -2391,72 +2268,40 @@ impl DirectProgramBuilder {
         ty: ExprId,
         is_unsafe: bool,
     ) {
-        self.total_decls += 1;
-        if self.first_validation_err.is_some()
-            || self.owned.first_decline.is_some()
-            || !self.check_decl_capacity()
-        {
-            return;
-        }
-        if self.names.is_decline_axiom(name) {
-            match self.policy {
-                CheckPolicy::StrictArena => {
-                    self.owned.first_decline = Some(name);
-                    return;
-                }
-                CheckPolicy::OleanLibrary => {
-                    self.owned.trust_axioms += 1;
-                }
-            }
-        }
-        if is_unsafe {
-            match self.policy {
-                CheckPolicy::StrictArena => {
-                    self.record_validation_err(V2Error::invalid(
-                        "UNSAFE_AXIOM",
-                        format!("unsafe axiom: {}", self.names.format_name(name.0)),
-                    ));
-                    return;
-                }
-                CheckPolicy::OleanLibrary => {
-                    if let Err(err) = self.register_name(name, SKIPPED_UNSAFE, false) {
-                        self.record_validation_err(err);
-                    } else {
-                        self.owned.unsafe_skipped += 1;
-                        self.skipped_unsafe_axioms.push(name.0);
+        self.run_decl_push(|s| {
+            if s.names.is_decline_axiom(name) {
+                match s.policy {
+                    CheckPolicy::StrictArena => {
+                        s.owned.first_decline = Some(name);
+                        return Ok(());
                     }
-                    return;
+                    CheckPolicy::OleanLibrary => {
+                        s.owned.trust_axioms += 1;
+                    }
                 }
             }
-        }
-        let new_id = self.owned.decls.len() as u32;
-        if let Err(err) = self.register_name(name, new_id, false) {
-            self.record_validation_err(err);
-            return;
-        }
-        if let Err(err) = self.check_dup_level_params(name, level_params) {
-            self.record_validation_err(err);
-            return;
-        }
-        let ty_src = match self.check_decl_root_expr(name, level_params, ty) {
-            Ok(e) => e,
-            Err(err) => {
-                self.record_validation_err(err);
-                return;
+            if is_unsafe {
+                return match s.policy {
+                    CheckPolicy::StrictArena => Err(V2Error::invalid(
+                        "UNSAFE_AXIOM",
+                        format!("unsafe axiom: {}", s.names.format_name(name.0)),
+                    )),
+                    CheckPolicy::OleanLibrary => {
+                        s.register_name(name, SKIPPED_UNSAFE, false)?;
+                        s.owned.unsafe_skipped += 1;
+                        s.skipped_unsafe_axioms.push(name.0);
+                        Ok(())
+                    }
+                };
             }
-        };
-        let params = self.intern_name_list(level_params);
-        let group_id = self.owned.groups.len() as u32;
-        self.owned.decls.push(DeclEntry {
-            name: name.0,
-            params,
-            ty: ty_src,
-            kind: DeclKind::Axiom,
-            group: group_id,
-        });
-        self.owned.groups.push(Group {
-            first: new_id,
-            end: new_id + 1,
+            let new_id = s.owned.decls.len() as u32;
+            s.register_name(name, new_id, false)?;
+            check_dup_level_params(&s.names, name, level_params)?;
+            let ty_src = s.check_decl_root_expr(name, level_params, ty)?;
+            let params = s.intern_name_list(level_params);
+            s.owned
+                .push_single_decl(name, params, ty_src, DeclKind::Axiom);
+            Ok(())
         });
     }
 
@@ -2483,141 +2328,71 @@ impl DirectProgramBuilder {
         safety: DefinitionSafety,
         all: &[NameId],
     ) {
-        self.total_decls += 1;
-        if self.first_validation_err.is_some()
-            || self.owned.first_decline.is_some()
-            || !self.check_decl_capacity()
-        {
-            return;
-        }
-        match (self.policy, safety) {
-            (CheckPolicy::StrictArena, DefinitionSafety::Safe) => {}
-            (CheckPolicy::StrictArena, DefinitionSafety::Unsafe | DefinitionSafety::Partial) => {
-                self.record_validation_err(V2Error::invalid(
-                    "UNSAFE_DEF",
-                    format!(
-                        "non-safe definition {} ({safety:?})",
-                        self.names.format_name(name.0)
-                    ),
-                ));
-                return;
-            }
-            (CheckPolicy::OleanLibrary, DefinitionSafety::Unsafe) => {
-                if let Err(err) = self.register_name(name, SKIPPED_UNSAFE, false) {
-                    self.record_validation_err(err);
-                } else {
-                    self.owned.unsafe_skipped += 1;
+        self.run_decl_push(|s| {
+            match (s.policy, safety) {
+                (CheckPolicy::StrictArena, DefinitionSafety::Safe)
+                | (CheckPolicy::OleanLibrary, DefinitionSafety::Safe) => {}
+                (
+                    CheckPolicy::StrictArena,
+                    DefinitionSafety::Unsafe | DefinitionSafety::Partial,
+                ) => {
+                    return Err(V2Error::invalid(
+                        "UNSAFE_DEF",
+                        format!(
+                            "non-safe definition {} ({safety:?})",
+                            s.names.format_name(name.0)
+                        ),
+                    ));
                 }
-                return;
-            }
-            (CheckPolicy::OleanLibrary, DefinitionSafety::Partial) => {
-                let val_resolved = self.resolve_mdata(val.0);
-                let is_compiler = self.names.is_last_seg_str(name, "_unsafe_rec")
-                    || src_expr_mentions_const(
-                        &self.owned.exprs,
-                        &self.owned.lets,
-                        val_resolved,
-                        name.0,
-                    );
-                if is_compiler {
-                    let pidx = self.owned.compiler_partials.len() as u32;
-                    if pidx >= PARTIAL_BIT {
-                        self.record_validation_err(V2Error::invalid(
-                            "TOO_MANY_DECLS",
-                            "compiler partial count exceeds 31-bit capacity",
-                        ));
-                        return;
-                    }
-                    if let Err(err) = self.register_name(name, PARTIAL_BIT | pidx, false) {
-                        self.record_validation_err(err);
-                        return;
-                    }
-                    if let Err(err) = self.check_dup_level_params(name, level_params) {
-                        self.record_validation_err(err);
-                        return;
-                    }
-                    let ty_src = match self.check_decl_root_expr(name, level_params, ty) {
-                        Ok(e) => e,
-                        Err(err) => {
-                            self.record_validation_err(err);
-                            return;
+                (CheckPolicy::OleanLibrary, DefinitionSafety::Unsafe) => {
+                    s.register_name(name, SKIPPED_UNSAFE, false)?;
+                    s.owned.unsafe_skipped += 1;
+                    return Ok(());
+                }
+                (CheckPolicy::OleanLibrary, DefinitionSafety::Partial) => {
+                    let val_resolved = s.resolve_mdata(val.0);
+                    let is_compiler = s.names.is_last_seg_str(name, "_unsafe_rec")
+                        || src_expr_mentions_const(
+                            &s.owned.exprs,
+                            &s.owned.lets,
+                            val_resolved,
+                            name.0,
+                        );
+                    if is_compiler {
+                        let pidx = s.owned.compiler_partials.len() as u32;
+                        if pidx >= PARTIAL_BIT {
+                            return Err(V2Error::invalid(
+                                "TOO_MANY_DECLS",
+                                "compiler partial count exceeds 31-bit capacity",
+                            ));
                         }
-                    };
-                    let val_src = match self.check_decl_root_expr(name, level_params, val) {
-                        Ok(e) => e,
-                        Err(err) => {
-                            self.record_validation_err(err);
-                            return;
-                        }
-                    };
-                    let params = self.intern_name_list(level_params);
-                    self.owned.compiler_partials.push(DeclEntry {
-                        name: name.0,
-                        params,
-                        ty: ty_src,
-                        kind: DeclKind::Opaque(val_src),
-                        group: u32::MAX,
-                    });
-                    return;
+                        s.register_name(name, PARTIAL_BIT | pidx, false)?;
+                        check_dup_level_params(&s.names, name, level_params)?;
+                        let ty_src = s.check_decl_root_expr(name, level_params, ty)?;
+                        let val_src = s.check_decl_root_expr(name, level_params, val)?;
+                        let params = s.intern_name_list(level_params);
+                        s.owned.compiler_partials.push(DeclEntry {
+                            name: name.0,
+                            params,
+                            ty: ty_src,
+                            kind: DeclKind::Opaque(val_src),
+                            group: u32::MAX,
+                        });
+                        return Ok(());
+                    }
                 }
             }
-            (CheckPolicy::OleanLibrary, DefinitionSafety::Safe) => {}
-        }
 
-        let new_id = self.owned.decls.len() as u32;
-        if let Err(err) = self.register_name(name, new_id, false) {
-            self.record_validation_err(err);
-            return;
-        }
-        if let Err(err) = self.check_dup_level_params(name, level_params) {
-            self.record_validation_err(err);
-            return;
-        }
-        if let Err(err) = self.check_decl_all(name, all) {
-            self.record_validation_err(err);
-            return;
-        }
-        let ty_src = match self.check_decl_root_expr(name, level_params, ty) {
-            Ok(e) => e,
-            Err(err) => {
-                self.record_validation_err(err);
-                return;
-            }
-        };
-        let val_src = match self.check_decl_root_expr(name, level_params, val) {
-            Ok(e) => e,
-            Err(err) => {
-                self.record_validation_err(err);
-                return;
-            }
-        };
-        let params = self.intern_name_list(level_params);
-        let kind = if safety == DefinitionSafety::Partial {
-            DeclKind::Opaque(val_src)
-        } else {
-            let height = match hints {
-                ReducibilityHints::Opaque => 0,
-                ReducibilityHints::Abbrev => u32::MAX,
-                ReducibilityHints::Regular(h) => h,
-            };
-            let fast = classify_def_fast(&self.owned.exprs, &self.uses, val_src);
-            DeclKind::Def {
-                rhs: val_src,
-                height,
-                fast,
-            }
-        };
-        let group_id = self.owned.groups.len() as u32;
-        self.owned.decls.push(DeclEntry {
-            name: name.0,
-            params,
-            ty: ty_src,
-            kind,
-            group: group_id,
-        });
-        self.owned.groups.push(Group {
-            first: new_id,
-            end: new_id + 1,
+            let new_id = s.owned.decls.len() as u32;
+            s.register_name(name, new_id, false)?;
+            check_dup_level_params(&s.names, name, level_params)?;
+            check_decl_all(&s.names, name, all)?;
+            let ty_src = s.check_decl_root_expr(name, level_params, ty)?;
+            let val_src = s.check_decl_root_expr(name, level_params, val)?;
+            let params = s.intern_name_list(level_params);
+            let kind = s.owned.build_def_kind(&s.uses, val_src, hints, safety);
+            s.owned.push_single_decl(name, params, ty_src, kind);
+            Ok(())
         });
     }
 
@@ -2633,52 +2408,17 @@ impl DirectProgramBuilder {
         val: ExprId,
         all: &[NameId],
     ) {
-        self.total_decls += 1;
-        if self.first_validation_err.is_some()
-            || self.owned.first_decline.is_some()
-            || !self.check_decl_capacity()
-        {
-            return;
-        }
-        let new_id = self.owned.decls.len() as u32;
-        if let Err(err) = self.register_name(name, new_id, false) {
-            self.record_validation_err(err);
-            return;
-        }
-        if let Err(err) = self.check_dup_level_params(name, level_params) {
-            self.record_validation_err(err);
-            return;
-        }
-        if let Err(err) = self.check_decl_all(name, all) {
-            self.record_validation_err(err);
-            return;
-        }
-        let ty_src = match self.check_decl_root_expr(name, level_params, ty) {
-            Ok(e) => e,
-            Err(err) => {
-                self.record_validation_err(err);
-                return;
-            }
-        };
-        let val_src = match self.check_decl_root_expr(name, level_params, val) {
-            Ok(e) => e,
-            Err(err) => {
-                self.record_validation_err(err);
-                return;
-            }
-        };
-        let params = self.intern_name_list(level_params);
-        let group_id = self.owned.groups.len() as u32;
-        self.owned.decls.push(DeclEntry {
-            name: name.0,
-            params,
-            ty: ty_src,
-            kind: DeclKind::Thm(val_src),
-            group: group_id,
-        });
-        self.owned.groups.push(Group {
-            first: new_id,
-            end: new_id + 1,
+        self.run_decl_push(|s| {
+            let new_id = s.owned.decls.len() as u32;
+            s.register_name(name, new_id, false)?;
+            check_dup_level_params(&s.names, name, level_params)?;
+            check_decl_all(&s.names, name, all)?;
+            let ty_src = s.check_decl_root_expr(name, level_params, ty)?;
+            let val_src = s.check_decl_root_expr(name, level_params, val)?;
+            let params = s.intern_name_list(level_params);
+            s.owned
+                .push_single_decl(name, params, ty_src, DeclKind::Thm(val_src));
+            Ok(())
         });
     }
 
@@ -2702,110 +2442,43 @@ impl DirectProgramBuilder {
         is_unsafe: bool,
         all: &[NameId],
     ) {
-        self.total_decls += 1;
-        if self.first_validation_err.is_some()
-            || self.owned.first_decline.is_some()
-            || !self.check_decl_capacity()
-        {
-            return;
-        }
-        if is_unsafe {
-            match self.policy {
-                CheckPolicy::StrictArena => {
-                    self.record_validation_err(V2Error::invalid(
+        self.run_decl_push(|s| {
+            if is_unsafe {
+                return match s.policy {
+                    CheckPolicy::StrictArena => Err(V2Error::invalid(
                         "UNSAFE_OPAQUE",
-                        format!("unsafe opaque: {}", self.names.format_name(name.0)),
-                    ));
-                    return;
-                }
-                CheckPolicy::OleanLibrary => {
-                    if let Err(err) = self.register_name(name, SKIPPED_UNSAFE, false) {
-                        self.record_validation_err(err);
-                    } else {
-                        self.owned.unsafe_skipped += 1;
+                        format!("unsafe opaque: {}", s.names.format_name(name.0)),
+                    )),
+                    CheckPolicy::OleanLibrary => {
+                        s.register_name(name, SKIPPED_UNSAFE, false)?;
+                        s.owned.unsafe_skipped += 1;
+                        Ok(())
                     }
-                    return;
-                }
+                };
             }
-        }
-        let new_id = self.owned.decls.len() as u32;
-        if let Err(err) = self.register_name(name, new_id, false) {
-            self.record_validation_err(err);
-            return;
-        }
-        if let Err(err) = self.check_dup_level_params(name, level_params) {
-            self.record_validation_err(err);
-            return;
-        }
-        if let Err(err) = self.check_decl_all(name, all) {
-            self.record_validation_err(err);
-            return;
-        }
-        let ty_src = match self.check_decl_root_expr(name, level_params, ty) {
-            Ok(e) => e,
-            Err(err) => {
-                self.record_validation_err(err);
-                return;
-            }
-        };
-        let val_src = match self.check_decl_root_expr(name, level_params, val) {
-            Ok(e) => e,
-            Err(err) => {
-                self.record_validation_err(err);
-                return;
-            }
-        };
-        let params = self.intern_name_list(level_params);
-        let group_id = self.owned.groups.len() as u32;
-        self.owned.decls.push(DeclEntry {
-            name: name.0,
-            params,
-            ty: ty_src,
-            kind: DeclKind::Opaque(val_src),
-            group: group_id,
-        });
-        self.owned.groups.push(Group {
-            first: new_id,
-            end: new_id + 1,
+            let new_id = s.owned.decls.len() as u32;
+            s.register_name(name, new_id, false)?;
+            check_dup_level_params(&s.names, name, level_params)?;
+            check_decl_all(&s.names, name, all)?;
+            let ty_src = s.check_decl_root_expr(name, level_params, ty)?;
+            let val_src = s.check_decl_root_expr(name, level_params, val)?;
+            let params = s.intern_name_list(level_params);
+            s.owned
+                .push_single_decl(name, params, ty_src, DeclKind::Opaque(val_src));
+            Ok(())
         });
     }
 
     pub fn push_quot(&mut self, name: NameId, level_params: &[NameId], ty: ExprId, kind: QuotKind) {
-        self.total_decls += 1;
-        if self.first_validation_err.is_some()
-            || self.owned.first_decline.is_some()
-            || !self.check_decl_capacity()
-        {
-            return;
-        }
-        let new_id = self.owned.decls.len() as u32;
-        if let Err(err) = self.register_name(name, new_id, true) {
-            self.record_validation_err(err);
-            return;
-        }
-        if let Err(err) = self.check_dup_level_params(name, level_params) {
-            self.record_validation_err(err);
-            return;
-        }
-        let ty_src = match self.check_decl_root_expr(name, level_params, ty) {
-            Ok(e) => e,
-            Err(err) => {
-                self.record_validation_err(err);
-                return;
-            }
-        };
-        let params = self.intern_name_list(level_params);
-        let group_id = self.owned.groups.len() as u32;
-        self.owned.decls.push(DeclEntry {
-            name: name.0,
-            params,
-            ty: ty_src,
-            kind: DeclKind::Quot(kind),
-            group: group_id,
-        });
-        self.owned.groups.push(Group {
-            first: new_id,
-            end: new_id + 1,
+        self.run_decl_push(|s| {
+            let new_id = s.owned.decls.len() as u32;
+            s.register_name(name, new_id, true)?;
+            check_dup_level_params(&s.names, name, level_params)?;
+            let ty_src = s.check_decl_root_expr(name, level_params, ty)?;
+            let params = s.intern_name_list(level_params);
+            s.owned
+                .push_single_decl(name, params, ty_src, DeclKind::Quot(kind));
+            Ok(())
         });
     }
 
@@ -2832,7 +2505,18 @@ impl DirectProgramBuilder {
         {
             return;
         }
+        if let Err(err) = self.try_push_inductive_block(types, ctors, recs, block_len) {
+            self.record_validation_err(err);
+        }
+    }
 
+    fn try_push_inductive_block(
+        &mut self,
+        types: Vec<InductiveInfo>,
+        ctors: Vec<ConstructorInfo>,
+        recs: Vec<RecursorInfo>,
+        block_len: usize,
+    ) -> R<()> {
         let first_unsafe = types
             .iter()
             .find(|t| t.is_unsafe)
@@ -2840,192 +2524,70 @@ impl DirectProgramBuilder {
             .or_else(|| ctors.iter().find(|c| c.is_unsafe).map(|c| c.name))
             .or_else(|| recs.iter().find(|r| r.is_unsafe).map(|r| r.name));
         if let Some(uname) = first_unsafe {
-            match self.policy {
-                CheckPolicy::StrictArena => {
-                    self.record_validation_err(V2Error::invalid(
-                        "UNSAFE_IND",
-                        format!(
-                            "unsafe inductive declaration: {}",
-                            self.names.format_name(uname.0)
-                        ),
-                    ));
-                    return;
-                }
+            return match self.policy {
+                CheckPolicy::StrictArena => Err(V2Error::invalid(
+                    "UNSAFE_IND",
+                    format!(
+                        "unsafe inductive declaration: {}",
+                        self.names.format_name(uname.0)
+                    ),
+                )),
                 CheckPolicy::OleanLibrary => {
-                    for t in &types {
-                        if let Err(err) = self.register_name(t.name, SKIPPED_UNSAFE, false) {
-                            self.record_validation_err(err);
-                            return;
-                        }
-                    }
-                    for c in &ctors {
-                        if let Err(err) = self.register_name(c.name, SKIPPED_UNSAFE, false) {
-                            self.record_validation_err(err);
-                            return;
-                        }
-                    }
-                    for r in &recs {
-                        if let Err(err) = self.register_name(r.name, SKIPPED_UNSAFE, false) {
-                            self.record_validation_err(err);
-                            return;
-                        }
+                    for name in types
+                        .iter()
+                        .map(|t| t.name)
+                        .chain(ctors.iter().map(|c| c.name))
+                        .chain(recs.iter().map(|r| r.name))
+                    {
+                        self.register_name(name, SKIPPED_UNSAFE, false)?;
                     }
                     self.owned.unsafe_skipped += block_len;
-                    return;
+                    Ok(())
                 }
-            }
+            };
         }
 
         let group_id = self.owned.groups.len() as u32;
         let group_first = self.owned.decls.len() as u32;
 
-        for info in types {
+        for info in &types {
             let new_id = self.owned.decls.len() as u32;
-            if let Err(err) = self.register_name(info.name, new_id, false) {
-                self.record_validation_err(err);
-                return;
-            }
-            if let Err(err) = self.check_dup_level_params(info.name, &info.level_params) {
-                self.record_validation_err(err);
-                return;
-            }
-            let ty = match self.check_decl_root_expr(info.name, &info.level_params, info.ty) {
-                Ok(e) => e,
-                Err(err) => {
-                    self.record_validation_err(err);
-                    return;
-                }
-            };
+            self.register_name(info.name, new_id, false)?;
+            check_dup_level_params(&self.names, info.name, &info.level_params)?;
+            let ty = self.check_decl_root_expr(info.name, &info.level_params, info.ty)?;
             let params = self.intern_name_list(&info.level_params);
-            let ind_id = self.owned.inds.len() as u32;
-            let (returns_prop, returns_type) = info
-                .num_params
-                .checked_add(info.num_indices)
-                .map_or((false, false), |n| {
-                    classify_ind_sort(&self.owned.exprs, &self.levels, ty, n)
-                });
-            self.owned.inds.push(IndEntry {
-                params: info.num_params,
-                indices: info.num_indices,
-                nested: info.num_nested,
-                rec: info.is_rec,
-                reflexive: info.is_reflexive,
-                returns_prop,
-                returns_type,
-                ctors: info.ctors.iter().map(|c| c.0).collect(),
-                all: info.all.iter().map(|a| a.0).collect(),
-            });
-            self.owned.decls.push(DeclEntry {
-                name: info.name.0,
-                params,
-                ty,
-                kind: DeclKind::Ind(ind_id),
-                group: group_id,
-            });
+            let entry = self
+                .owned
+                .build_ind_entry(&self.levels, info, ty, params, group_id);
+            self.owned.decls.push(entry);
         }
-
-        for info in ctors {
+        for info in &ctors {
             let new_id = self.owned.decls.len() as u32;
-            if let Err(err) = self.register_name(info.name, new_id, false) {
-                self.record_validation_err(err);
-                return;
-            }
-            if let Err(err) = self.check_dup_level_params(info.name, &info.level_params) {
-                self.record_validation_err(err);
-                return;
-            }
-            let ty = match self.check_decl_root_expr(info.name, &info.level_params, info.ty) {
-                Ok(e) => e,
-                Err(err) => {
-                    self.record_validation_err(err);
-                    return;
-                }
-            };
+            self.register_name(info.name, new_id, false)?;
+            check_dup_level_params(&self.names, info.name, &info.level_params)?;
+            let ty = self.check_decl_root_expr(info.name, &info.level_params, info.ty)?;
             let params = self.intern_name_list(&info.level_params);
-            let ctor_id = self.owned.ctors.len() as u32;
-            self.owned.ctors.push(CtorEntry {
-                induct: info.indep_ind.0,
-                idx: info.cidx,
-                params: info.num_params,
-                fields: info.num_fields,
-            });
-            self.owned.decls.push(DeclEntry {
-                name: info.name.0,
-                params,
-                ty,
-                kind: DeclKind::Ctor(ctor_id),
-                group: group_id,
-            });
+            let entry = self.owned.build_ctor_entry(info, ty, params, group_id);
+            self.owned.decls.push(entry);
         }
-
-        for info in recs {
+        for info in &recs {
             let new_id = self.owned.decls.len() as u32;
-            if let Err(err) = self.register_name(info.name, new_id, false) {
-                self.record_validation_err(err);
-                return;
-            }
-            if let Err(err) = self.check_dup_level_params(info.name, &info.level_params) {
-                self.record_validation_err(err);
-                return;
-            }
-            let ty = match self.check_decl_root_expr(info.name, &info.level_params, info.ty) {
-                Ok(e) => e,
-                Err(err) => {
-                    self.record_validation_err(err);
-                    return;
-                }
-            };
+            self.register_name(info.name, new_id, false)?;
+            check_dup_level_params(&self.names, info.name, &info.level_params)?;
+            let ty = self.check_decl_root_expr(info.name, &info.level_params, info.ty)?;
             let params = self.intern_name_list(&info.level_params);
-            let n_prefix = info
-                .num_params
-                .saturating_add(info.num_motives)
-                .saturating_add(info.num_minors);
-            let mut rules = Vec::with_capacity(info.rules.len());
+            let mut rule_rhss = Vec::with_capacity(info.rules.len());
             for rule in info.rules.iter() {
-                let rhs = match self.check_decl_root_expr(info.name, &info.level_params, rule.rhs) {
-                    Ok(e) => e,
-                    Err(err) => {
-                        self.record_validation_err(err);
-                        return;
-                    }
-                };
-                let (simple_minor, rec_field) = detect_rec_rule_shape(
-                    &self.owned.exprs,
-                    &self.owned.lists,
-                    &self.levels,
-                    info.name.0,
+                rule_rhss.push(self.check_decl_root_expr(
+                    info.name,
                     &info.level_params,
-                    info.num_indices,
-                    rhs,
-                    n_prefix,
-                    rule.nfields,
-                );
-                rules.push(RecRuleEntry {
-                    ctor: rule.ctor.0,
-                    fields: rule.nfields,
-                    rhs,
-                    simple_minor,
-                    rec_field,
-                });
+                    rule.rhs,
+                )?);
             }
-            let rec_id = self.owned.recs.len() as u32;
-            self.owned.recs.push(RecEntry {
-                name: info.name.0,
-                params: info.num_params,
-                indices: info.num_indices,
-                motives: info.num_motives,
-                minors: info.num_minors,
-                k: info.k,
-                rules: rules.into_boxed_slice(),
-                all: info.all.iter().map(|a| a.0).collect(),
-            });
-            self.owned.decls.push(DeclEntry {
-                name: info.name.0,
-                params,
-                ty,
-                kind: DeclKind::Rec(rec_id),
-                group: group_id,
-            });
+            let entry =
+                self.owned
+                    .build_rec_entry(&self.levels, info, ty, params, &rule_rhss, group_id);
+            self.owned.decls.push(entry);
         }
 
         let group_end = self.owned.decls.len() as u32;
@@ -3034,6 +2596,7 @@ impl DirectProgramBuilder {
             end: group_end,
         });
         self.owned.inductive_block_count += 1;
+        Ok(())
     }
 
     pub fn finish(mut self) -> DirectProgram {
