@@ -116,6 +116,7 @@ pub(crate) struct Primitives {
     pub(crate) byte_array: Name,
     pub(crate) byte_array_size: Name,
     pub(crate) byte_array_get_as_nat: Name,
+    pub(crate) array: Name,
     pub(crate) array_mk: Name,
     pub(crate) uint8: Name,
     pub(crate) uint8_of_nat: Name,
@@ -186,6 +187,7 @@ impl Primitives {
             || n == self.byte_array
             || n == self.byte_array_size
             || n == self.byte_array_get_as_nat
+            || n == self.array
             || n == self.array_mk
             || n == self.uint8
             || n == self.uint8_of_nat
@@ -270,6 +272,8 @@ impl Primitives {
         self.ops_bloom = 0;
         self.ops_len = 0;
         self.ops_overflow.clear();
+        self.byte_array_size = 0;
+        self.byte_array_get_as_nat = 0;
     }
 
     pub(crate) fn insert_op(&mut self, n: Name, op: NatOp) {
@@ -636,6 +640,7 @@ impl Primitives {
             byte_array,
             byte_array_size,
             byte_array_get_as_nat,
+            array: p.lookup_path(&["Array"]).unwrap_or(0),
             array_mk: p.lookup_path(&["Array", "mk"]).unwrap_or(0),
             uint8: p.lookup_path(&["UInt8"]).unwrap_or(0),
             uint8_of_nat: p.lookup_path(&["UInt8", "ofNat"]).unwrap_or(0),
@@ -772,6 +777,32 @@ impl Check<'_> {
             && self.src_is_list_app_bvar(p2.b(), list_n, cons_d.params, 2)
     }
 
+    /// True iff `array_d` has canonical signature `Array.{u} : Type u -> Type u`.
+    fn src_is_canonical_array_ty(&self, array_d: super::source::DeclEntry) -> bool {
+        let ty = self.p.expr(array_d.ty);
+        ty.tag() == TAG_PI
+            && self.src_is_type_param(ty.a(), array_d.params)
+            && self.src_is_type_param(ty.b(), array_d.params)
+    }
+
+    /// True iff `mk_d` has canonical signature
+    /// `Array.mk.{u} : (α : Type u) -> List.{u} α -> Array.{u} α`.
+    fn src_is_canonical_array_mk_ty(
+        &self,
+        array_n: Name,
+        list_n: Name,
+        mk_d: super::source::DeclEntry,
+    ) -> bool {
+        let ty = self.p.expr(mk_d.ty);
+        if ty.tag() != TAG_PI || !self.src_is_type_param(ty.a(), mk_d.params) {
+            return false;
+        }
+        let p1 = self.p.expr(ty.b());
+        p1.tag() == TAG_PI
+            && self.src_is_list_app_bvar(p1.a(), list_n, mk_d.params, 0)
+            && self.src_is_list_app_bvar(p1.b(), array_n, mk_d.params, 1)
+    }
+
     pub(crate) fn validate_nat(&mut self) -> R<()> {
         if self.limit > self.nat_valid_after {
             return Ok(());
@@ -903,25 +934,31 @@ impl Check<'_> {
                         && self.src_is_const_no_levels(dom1.a(), utf8_n)
                         && self.p.expr(dom1.b()) == SrcExpr::new(TAG_BVAR, 0, 0);
                     if arg_ok {
-                        let ba_ok = self.decl(ba_n).ok().is_some_and(|bd| match bd.kind {
-                            DeclKind::Ind(idx) => {
-                                let bi = &self.p.inds[idx as usize];
-                                bd.params == 0
-                                    && bi.params == 0
-                                    && bi.indices == 0
-                                    && bi.nested == 0
-                                    && bi.all.as_ref() == [ba_n]
-                                    && bi.ctors.len() == 1
-                                    && self.src_is_sort_level(bd.ty, 1)
-                            }
-                            DeclKind::Axiom => bd.params == 0 && self.src_is_sort_level(bd.ty, 1),
-                            DeclKind::Def { .. }
-                            | DeclKind::Thm(_)
-                            | DeclKind::Opaque(_)
-                            | DeclKind::Quot(_)
-                            | DeclKind::Ctor(_)
-                            | DeclKind::Rec(_) => false,
-                        });
+                        let ba_ok = if self.p.v320 {
+                            self.validate_byte_array().is_ok()
+                        } else {
+                            self.decl(ba_n).ok().is_some_and(|bd| match bd.kind {
+                                DeclKind::Ind(idx) => {
+                                    let bi = &self.p.inds[idx as usize];
+                                    bd.params == 0
+                                        && bi.params == 0
+                                        && bi.indices == 0
+                                        && bi.nested == 0
+                                        && bi.all.as_ref() == [ba_n]
+                                        && bi.ctors.len() == 1
+                                        && self.src_is_sort_level(bd.ty, 1)
+                                }
+                                DeclKind::Axiom => {
+                                    bd.params == 0 && self.src_is_sort_level(bd.ty, 1)
+                                }
+                                DeclKind::Def { .. }
+                                | DeclKind::Thm(_)
+                                | DeclKind::Opaque(_)
+                                | DeclKind::Quot(_)
+                                | DeclKind::Ctor(_)
+                                | DeclKind::Rec(_) => false,
+                            })
+                        };
                         let utf8_ok = self.decl(utf8_n).ok().is_some_and(|ud| {
                             let uty = self.p.expr(ud.ty);
                             let ty_ok = uty.tag() == TAG_PI
@@ -948,17 +985,21 @@ impl Check<'_> {
                             }
                         });
                         if ba_ok && utf8_ok {
-                            let max_ix = self.p.by_name[self.prim.string as usize]
+                            let mut max_ix = self.p.by_name[self.prim.string as usize]
                                 .max(self.p.by_name[ctor_name as usize])
                                 .max(self.p.by_name[ba_n as usize])
                                 .max(self.p.by_name[utf8_n as usize]);
+                            if self.p.v320 && self.byte_array_valid_after < self.limit {
+                                max_ix = max_ix.max(self.byte_array_valid_after);
+                            }
                             self.string_valid_after = max_ix;
                             return Ok(());
                         }
                     }
                 }
             }
-        } else if (ctor_name == self.prim.string_mk || ctor_name == self.prim.string_of_list)
+        } else if !self.p.v320
+            && (ctor_name == self.prim.string_mk || ctor_name == self.prim.string_of_list)
             && ctor.fields == 1
         {
             // Canonical pre-4.28 shape: `String.mk : List.{0} Char -> String`
@@ -1092,6 +1133,9 @@ impl Check<'_> {
 
     /// Verify that `ByteArray : Type 0` is declared in scope with canonical Lean 4 shape
     /// before assigning type `ByteArray` to a `Val::Bytes` literal (`lean4export 3.2.0`).
+    ///
+    /// When `ByteArray` is an inductive, verifies its single constructor has canonical
+    /// signature `Array.{0} UInt8 -> ByteArray` so `proj% ByteArray 0` preserves subject reduction.
     pub(crate) fn validate_byte_array(&mut self) -> R<()> {
         if self.limit > self.byte_array_valid_after {
             return Ok(());
@@ -1104,16 +1148,102 @@ impl Check<'_> {
             ));
         }
         let bd = self.decl(ba_n)?;
+        let mut max_ix = self.p.by_name[ba_n as usize];
         let ba_ok = match bd.kind {
             DeclKind::Ind(idx) => {
                 let bi = &self.p.inds[idx as usize];
-                bd.params == 0
+                let head_ok = bd.params == 0
                     && bi.params == 0
                     && bi.indices == 0
                     && bi.nested == 0
                     && bi.all.as_ref() == [ba_n]
                     && bi.ctors.len() == 1
-                    && self.src_is_sort_level(bd.ty, 1)
+                    && self.src_is_sort_level(bd.ty, 1);
+                if !head_ok {
+                    false
+                } else {
+                    let ctor_n = bi.ctors[0];
+                    let arr_n = self.prim.array;
+                    let u8_n = self.prim.uint8;
+                    let ctor_ok = arr_n != 0
+                        && u8_n != 0
+                        && self.decl(ctor_n).ok().is_some_and(|cd| {
+                            let meta_ok = cd.params == 0
+                                && self.p.ctor(ctor_n).is_some_and(|c| {
+                                    c.induct == ba_n && c.params == 0 && c.fields == 1 && c.idx == 0
+                                });
+                            if !meta_ok {
+                                return false;
+                            }
+                            let cty = self.p.expr(cd.ty);
+                            if cty.tag() != TAG_PI || !self.src_is_const_no_levels(cty.b(), ba_n) {
+                                return false;
+                            }
+                            let dom = self.p.expr(cty.a());
+                            if dom.tag() != TAG_APP || !self.src_is_const_no_levels(dom.b(), u8_n) {
+                                return false;
+                            }
+                            let arr_h = self.p.expr(dom.a());
+                            arr_h.tag() == TAG_CONST
+                                && arr_h.a() == arr_n
+                                && self.p.lists.get(arr_h.b()).len() == 1
+                                && self
+                                    .h
+                                    .levels
+                                    .instantiate(self.p, self.p.lists.get(arr_h.b())[0], 0)
+                                    .ok()
+                                    .is_some_and(|lv| self.h.levels.eq(lv, 0).unwrap_or(false))
+                        });
+                    let arr_ok = arr_n != 0
+                        && self.decl(arr_n).ok().is_some_and(|ad| match ad.kind {
+                            DeclKind::Ind(aidx) => {
+                                let ai = &self.p.inds[aidx as usize];
+                                self.p.lists.get(ad.params).len() == 1
+                                    && ai.params == 1
+                                    && ai.indices == 0
+                                    && ai.nested == 0
+                                    && ai.all.as_ref() == [arr_n]
+                                    && ai.ctors.len() == 1
+                                    && self.src_is_canonical_array_ty(ad)
+                            }
+                            DeclKind::Axiom => self.src_is_canonical_array_ty(ad),
+                            DeclKind::Def { .. }
+                            | DeclKind::Thm(_)
+                            | DeclKind::Opaque(_)
+                            | DeclKind::Quot(_)
+                            | DeclKind::Ctor(_)
+                            | DeclKind::Rec(_) => false,
+                        });
+                    let u8_ok = u8_n != 0
+                        && self.decl(u8_n).ok().is_some_and(|ud| match ud.kind {
+                            DeclKind::Ind(uidx) => {
+                                let ui = &self.p.inds[uidx as usize];
+                                ud.params == 0
+                                    && ui.params == 0
+                                    && ui.indices == 0
+                                    && ui.nested == 0
+                                    && ui.all.as_ref() == [u8_n]
+                                    && ui.ctors.len() == 1
+                                    && self.src_is_sort_level(ud.ty, 1)
+                            }
+                            DeclKind::Axiom => ud.params == 0 && self.src_is_sort_level(ud.ty, 1),
+                            DeclKind::Def { .. }
+                            | DeclKind::Thm(_)
+                            | DeclKind::Opaque(_)
+                            | DeclKind::Quot(_)
+                            | DeclKind::Ctor(_)
+                            | DeclKind::Rec(_) => false,
+                        });
+                    if ctor_ok && arr_ok && u8_ok {
+                        max_ix = max_ix
+                            .max(self.p.by_name[ctor_n as usize])
+                            .max(self.p.by_name[arr_n as usize])
+                            .max(self.p.by_name[u8_n as usize]);
+                        true
+                    } else {
+                        false
+                    }
+                }
             }
             DeclKind::Axiom => bd.params == 0 && self.src_is_sort_level(bd.ty, 1),
             DeclKind::Def { .. }
@@ -1126,12 +1256,11 @@ impl Check<'_> {
         if !ba_ok {
             return Err(V2Error::invalid(
                 "INVALID_BYTE_ARRAY",
-                "ByteArray must be a canonical Type 0 single-constructor inductive",
+                "ByteArray must be a canonical Type 0 single-constructor inductive (`Array.{0} UInt8 -> ByteArray`)",
             ));
         }
-        let ix = self.p.by_name[ba_n as usize];
-        if ix < self.limit {
-            self.byte_array_valid_after = ix;
+        if max_ix < self.limit {
+            self.byte_array_valid_after = max_ix;
         }
         Ok(())
     }
@@ -1141,14 +1270,23 @@ impl Check<'_> {
     pub(crate) fn byte_array_lit_data(&mut self, bi: u32) -> R<V> {
         self.validate_byte_array()?;
         self.validate_nat()?;
+        let ba_d = self.decl(self.prim.byte_array)?;
+        if !matches!(ba_d.kind, DeclKind::Ind(_)) {
+            return Err(V2Error::invalid(
+                "INVALID_BYTE_ARRAY",
+                "ByteArray literal projection requires inductive ByteArray",
+            ));
+        }
         let uint8_n = self.prim.uint8;
         let uint8_of_nat_n = self.prim.uint8_of_nat;
+        let array_n = self.prim.array;
         let array_mk_n = self.prim.array_mk;
         let list_n = self.prim.list;
         let nil_n = self.prim.list_nil;
         let cons_n = self.prim.list_cons;
         if uint8_n == 0
             || uint8_of_nat_n == 0
+            || array_n == 0
             || array_mk_n == 0
             || list_n == 0
             || nil_n == 0
@@ -1156,7 +1294,7 @@ impl Check<'_> {
         {
             return Err(V2Error::invalid(
                 "MISSING_PRIMITIVE",
-                "ByteArray literal projection requires UInt8, UInt8.ofNat, Array.mk, and List",
+                "ByteArray literal projection requires UInt8, UInt8.ofNat, Array, Array.mk, and List",
             ));
         }
         let u8_d = self.decl(uint8_n)?;
@@ -1188,16 +1326,70 @@ impl Check<'_> {
         let list_d = self.decl(list_n)?;
         let nil_d = self.decl(nil_n)?;
         let cons_d = self.decl(cons_n)?;
-        let list_ok = self.src_is_canonical_list_ty(list_d)
+        let ba_list_sigs_ok = self.src_is_canonical_list_ty(list_d)
             && self.src_is_canonical_list_nil_ty(list_n, nil_d)
             && self.src_is_canonical_list_cons_ty(list_n, cons_d);
+        let list_ok = ba_list_sigs_ok
+            && match list_d.kind {
+                DeclKind::Ind(idx) => {
+                    let li = &self.p.inds[idx as usize];
+                    let nil_ok = self
+                        .p
+                        .ctor(nil_n)
+                        .is_some_and(|c| c.induct == list_n && c.params == 1 && c.fields == 0);
+                    let cons_ok = self
+                        .p
+                        .ctor(cons_n)
+                        .is_some_and(|c| c.induct == list_n && c.params == 1 && c.fields == 2);
+                    li.params == 1
+                        && li.indices == 0
+                        && li.nested == 0
+                        && li.all.as_ref() == [list_n]
+                        && li.ctors.len() == 2
+                        && li.ctors.contains(&nil_n)
+                        && li.ctors.contains(&cons_n)
+                        && nil_ok
+                        && cons_ok
+                }
+                DeclKind::Axiom => {
+                    matches!(nil_d.kind, DeclKind::Axiom) && matches!(cons_d.kind, DeclKind::Axiom)
+                }
+                DeclKind::Def { .. }
+                | DeclKind::Thm(_)
+                | DeclKind::Opaque(_)
+                | DeclKind::Quot(_)
+                | DeclKind::Ctor(_)
+                | DeclKind::Rec(_) => false,
+            };
+        let arr_d = self.decl(array_n)?;
         let amk_d = self.decl(array_mk_n)?;
-        let amk_ok = self.p.lists.get(amk_d.params).len() == 1
-            && matches!(amk_d.kind, DeclKind::Ctor(_) | DeclKind::Axiom);
-        if !u8_ok || !u8_on_ok || !list_ok || !amk_ok {
+        let arr_ok = self.src_is_canonical_array_ty(arr_d)
+            && self.src_is_canonical_array_mk_ty(array_n, list_n, amk_d)
+            && match arr_d.kind {
+                DeclKind::Ind(idx) => {
+                    let ai = &self.p.inds[idx as usize];
+                    let mk_ctor_ok = self.p.ctor(array_mk_n).is_some_and(|c| {
+                        c.induct == array_n && c.params == 1 && c.fields == 1 && c.idx == 0
+                    });
+                    ai.params == 1
+                        && ai.indices == 0
+                        && ai.nested == 0
+                        && ai.all.as_ref() == [array_n]
+                        && ai.ctors.as_ref() == [array_mk_n]
+                        && mk_ctor_ok
+                }
+                DeclKind::Axiom => matches!(amk_d.kind, DeclKind::Axiom),
+                DeclKind::Def { .. }
+                | DeclKind::Thm(_)
+                | DeclKind::Opaque(_)
+                | DeclKind::Quot(_)
+                | DeclKind::Ctor(_)
+                | DeclKind::Rec(_) => false,
+            };
+        if !u8_ok || !u8_on_ok || !list_ok || !arr_ok {
             return Err(V2Error::invalid(
                 "INVALID_BYTE_ARRAY",
-                "ByteArray literal projection requires canonical UInt8, UInt8.ofNat, Array.mk, and List",
+                "ByteArray literal projection requires canonical UInt8, UInt8.ofNat, Array, Array.mk, and List",
             ));
         }
         let uint8 = self.require_builtin(uint8_n, "UInt8", 0)?;

@@ -91,6 +91,7 @@ const SPECIAL_PATHS: &[&[&str]] = &[
     &["ByteArray", "size"],
     &["ByteArray", "getAsNat!"],
     &["ByteArray", "IsValidUTF8"],
+    &["Array"],
     &["Array", "mk"],
     &["UInt8"],
     &["UInt8", "ofNat"],

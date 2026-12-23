@@ -355,7 +355,13 @@ pub(crate) fn check_uint8_array_bytearray_strict(
     eq_n: Option<NameId>,
 ) -> Result<Option<ByteArrayFamily>, KernelError> {
     let utf8_decl = idx.get_path(view, &["ByteArray", "IsValidUTF8"]);
-    if idx.get_path(view, &["ByteArray"]).is_none() && utf8_decl.is_none() {
+    let ba_size_decl = idx.get_path(view, &["ByteArray", "size"]);
+    let ba_get_decl = idx.get_path(view, &["ByteArray", "getAsNat!"]);
+    if idx.get_path(view, &["ByteArray"]).is_none()
+        && utf8_decl.is_none()
+        && ba_size_decl.is_none()
+        && ba_get_decl.is_none()
+    {
         return Ok(None);
     }
 
@@ -520,6 +526,113 @@ pub(crate) fn check_uint8_array_bytearray_strict(
     } else {
         None
     };
+
+    // `ByteArray.size : ByteArray -> Nat` symbolic pinning (pure non-native reduction)
+    if let Some((size_n, size_d)) = ba_size_decl {
+        if !matches!(size_d.kind, AuditDeclKind::Def { .. })
+            || !size_d.level_params.is_empty()
+            || !match_ty_pat(
+                view,
+                pool,
+                &[],
+                size_d.ty,
+                &pat_pi(pat_c0(ba_n), pat_c0(nat.nat)),
+            )
+        {
+            return Err(pin_err(
+                "`ByteArray.size` must be a safe definition with signature `ByteArray -> Nat` and no level params",
+            ));
+        }
+        let u8_c = tc.mk_const(u8_n, &[]);
+        let list_u8 = tc.call_lvls(list.list, &[0], &[u8_c]);
+        let nil_u8 = tc.call_lvls(list.nil, &[0], &[u8_c]);
+        let zero_c = tc.mk_const(nat.zero, &[]);
+        let arr_nil = tc.call_lvls(arr_mk_n, &[0], &[u8_c, nil_u8]);
+        let ba_nil = tc.call(ba_mk_n, &[arr_nil]);
+        let size_nil = tc.call(size_n, &[ba_nil]);
+        if !tc.eq_ok(size_nil, zero_c) {
+            return Err(pin_err(
+                "`ByteArray.size` violates base equation `size (ByteArray.mk (Array.mk [])) = 0`",
+            ));
+        }
+        let vb = tc.push_local(u8_c);
+        let vbs = tc.push_local(list_u8);
+        let cons_b_bs = tc.call_lvls(list.cons, &[0], &[u8_c, vb, vbs]);
+        let arr_bs = tc.call_lvls(arr_mk_n, &[0], &[u8_c, vbs]);
+        let ba_bs = tc.call(ba_mk_n, &[arr_bs]);
+        let arr_cons = tc.call_lvls(arr_mk_n, &[0], &[u8_c, cons_b_bs]);
+        let ba_cons = tc.call(ba_mk_n, &[arr_cons]);
+        let size_cons = tc.call(size_n, &[ba_cons]);
+        let size_bs = tc.call(size_n, &[ba_bs]);
+        let succ_size_bs = tc.call(nat.succ, &[size_bs]);
+        let step_ok = tc.eq_ok(size_cons, succ_size_bs)
+            || verified_nat.add.is_some_and(|add_n| {
+                let one = tc.call(nat.succ, &[zero_c]);
+                let rhs_add = tc.call(add_n, &[size_bs, one]);
+                tc.eq_ok(size_cons, rhs_add)
+            });
+        if !step_ok {
+            return Err(pin_err(
+                "`ByteArray.size` violates step equation `size (ByteArray.mk (Array.mk (b :: bs))) = Nat.succ (size (ByteArray.mk (Array.mk bs)))`",
+            ));
+        }
+    }
+
+    // `ByteArray.getAsNat! : ByteArray -> Nat -> Nat` symbolic pinning (pure non-native reduction)
+    if let Some((get_n, get_d)) = ba_get_decl {
+        if !matches!(get_d.kind, AuditDeclKind::Def { .. })
+            || !get_d.level_params.is_empty()
+            || !match_ty_pat(
+                view,
+                pool,
+                &[],
+                get_d.ty,
+                &pat_pis(vec![pat_c0(ba_n), pat_c0(nat.nat)], pat_c0(nat.nat)),
+            )
+        {
+            return Err(pin_err(
+                "`ByteArray.getAsNat!` must be a safe definition with signature `ByteArray -> Nat -> Nat` and no level params",
+            ));
+        }
+        let nat_c = tc.mk_const(nat.nat, &[]);
+        let u8_c = tc.mk_const(u8_n, &[]);
+        let list_u8 = tc.call_lvls(list.list, &[0], &[u8_c]);
+        let nil_u8 = tc.call_lvls(list.nil, &[0], &[u8_c]);
+        let zero_c = tc.mk_const(nat.zero, &[]);
+        let vi = tc.push_local(nat_c);
+        let arr_nil = tc.call_lvls(arr_mk_n, &[0], &[u8_c, nil_u8]);
+        let ba_nil = tc.call(ba_mk_n, &[arr_nil]);
+        let get_nil = tc.call(get_n, &[ba_nil, vi]);
+        if !tc.eq_ok(get_nil, zero_c) {
+            return Err(pin_err(
+                "`ByteArray.getAsNat!` violates nil equation `getAsNat! (ByteArray.mk (Array.mk [])) i = 0`",
+            ));
+        }
+        let vb = tc.push_local(u8_c);
+        let vbs = tc.push_local(list_u8);
+        let cons_b_bs = tc.call_lvls(list.cons, &[0], &[u8_c, vb, vbs]);
+        let arr_bs = tc.call_lvls(arr_mk_n, &[0], &[u8_c, vbs]);
+        let ba_bs = tc.call(ba_mk_n, &[arr_bs]);
+        let arr_cons = tc.call_lvls(arr_mk_n, &[0], &[u8_c, cons_b_bs]);
+        let ba_cons = tc.call(ba_mk_n, &[arr_cons]);
+        let get_cons_0 = tc.call(get_n, &[ba_cons, zero_c]);
+        let b_bv = tc.mk_proj(u8_n, 0, vb);
+        let b_fin = tc.mk_proj(bitvec_n, 0, b_bv);
+        let b_nat = tc.mk_proj(fin_n, 0, b_fin);
+        if !tc.eq_ok(get_cons_0, b_nat) {
+            return Err(pin_err(
+                "`ByteArray.getAsNat!` violates head equation `getAsNat! (ByteArray.mk (Array.mk (b :: bs))) 0 = b.toBitVec.toNat`",
+            ));
+        }
+        let succ_vi = tc.call(nat.succ, &[vi]);
+        let get_cons_succ = tc.call(get_n, &[ba_cons, succ_vi]);
+        let get_bs_i = tc.call(get_n, &[ba_bs, vi]);
+        if !tc.eq_ok(get_cons_succ, get_bs_i) {
+            return Err(pin_err(
+                "`ByteArray.getAsNat!` violates step equation `getAsNat! (ByteArray.mk (Array.mk (b :: bs))) (Nat.succ i) = getAsNat! (ByteArray.mk (Array.mk bs)) i`",
+            ));
+        }
+    }
 
     Ok(Some(ByteArrayFamily {
         ba_n,

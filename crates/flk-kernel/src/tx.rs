@@ -779,6 +779,7 @@ impl<'a> V2Transaction<'a> {
                 } else {
                     heap.eval.clear();
                     heap.equal.clear();
+                    heap.unit_like.clear();
                 }
                 let mut checker = Check::with_heap(
                     &program,

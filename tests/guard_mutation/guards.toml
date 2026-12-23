@@ -1909,3 +1909,77 @@ replacement = '''        fn lower_hex_nibble(b: u8) -> Option<u8> {
 target = "unit_lean438_v320"
 positive_test = "v320_inductive_flags_valid_suite"
 negative_test = "v320_byte_array_literals_and_string_utf8"
+
+[[guards]]
+id = "v320_validate_string_rejects_legacy_string_mk"
+category = "nat"
+file = "crates/flk-kernel/src/nat.rs"
+description = "Format 3.2.0 validate_string must reject legacy String.mk / String.ofList constructors"
+anchor = '''        } else if !self.p.v320
+            && (ctor_name == self.prim.string_mk || ctor_name == self.prim.string_of_list)'''
+replacement = '''        } else if (ctor_name == self.prim.string_mk || ctor_name == self.prim.string_of_list)'''
+target = "unit_lean438_v320"
+positive_test = "v320_byte_array_literals_and_string_utf8"
+negative_test = "v320_forged_string_mk_and_byte_array_proj_rejected"
+
+[[guards]]
+id = "v320_validate_byte_array_checks_ctor_signature"
+category = "nat"
+file = "crates/flk-kernel/src/nat.rs"
+description = "validate_byte_array must verify ByteArray constructor signature Array.{0} UInt8 -> ByteArray"
+anchor = '''                    if ctor_ok && arr_ok && u8_ok {
+                        max_ix = max_ix'''
+replacement = '''                    if true {
+                        let _ = (ctor_ok, arr_ok, u8_ok);
+                        max_ix = max_ix'''
+target = "unit_lean438_v320"
+positive_test = "v320_byte_array_literals_and_string_utf8"
+negative_test = "v320_forged_string_mk_and_byte_array_proj_rejected"
+
+[[guards]]
+id = "v320_tx_warm_heap_clears_unit_like"
+category = "mod"
+file = "crates/flk-kernel/src/tx.rs"
+description = "V2Transaction warm-heap reuse must clear heap.unit_like across add_decl"
+anchor = '''                } else {
+                    heap.eval.clear();
+                    heap.equal.clear();
+                    heap.unit_like.clear();
+                }'''
+replacement = '''                } else {
+                    heap.eval.clear();
+                    heap.equal.clear();
+                }'''
+target = "lib"
+positive_test = "eval_workspace_tests::issue390_r2_p1_tx_add_decl_clears_stale_eq_cache_for_new_def"
+negative_test = "eval_workspace_tests::pr442_tx_warm_heap_reuse_clears_unit_like_cache"
+
+[[guards]]
+id = "v320_audit_pins_byte_array_size_step"
+category = "builtins_audit"
+file = "crates/flk-builtins-audit/src/string_ops.rs"
+description = "flk-builtins-audit must verify ByteArray.size step equation via pure non-native reduction"
+anchor = '''        if !step_ok {
+            return Err(pin_err(
+                "`ByteArray.size` violates step equation'''
+replacement = '''        if false && !step_ok {
+            return Err(pin_err(
+                "`ByteArray.size` violates step equation'''
+target = "unit_lean438_v320"
+positive_test = "v320_byte_array_literals_and_string_utf8"
+negative_test = "v320_verify_builtins_pins_byte_array_size_and_get_as_nat"
+
+[[guards]]
+id = "v320_audit_pins_byte_array_get_as_nat_head"
+category = "builtins_audit"
+file = "crates/flk-builtins-audit/src/string_ops.rs"
+description = "flk-builtins-audit must verify ByteArray.getAsNat! head equation via pure non-native reduction"
+anchor = '''        if !tc.eq_ok(get_cons_0, b_nat) {
+            return Err(pin_err(
+                "`ByteArray.getAsNat!` violates head equation'''
+replacement = '''        if false && !tc.eq_ok(get_cons_0, b_nat) {
+            return Err(pin_err(
+                "`ByteArray.getAsNat!` violates head equation'''
+target = "unit_lean438_v320"
+positive_test = "v320_byte_array_literals_and_string_utf8"
+negative_test = "v320_verify_builtins_pins_byte_array_size_and_get_as_nat"

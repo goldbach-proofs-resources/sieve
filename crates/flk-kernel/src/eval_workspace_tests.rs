@@ -2499,3 +2499,163 @@ fn issue390_r2_p1_tx_query_rejects_oob_level_param_after_external_arena_rollback
     assert_eq!(err.code, "INVALID_LEVEL_PARAM");
     tx2.rollback();
 }
+
+#[test]
+fn pr442_tx_warm_heap_reuse_clears_unit_like_cache() {
+    use crate::types::{
+        ind_flags, BinderInfo, ConstructorInfo, DefinitionSafety, InductiveInfo, LevelId,
+        LevelNode, RecursorInfo, RecursorRule, ReducibilityHints,
+    };
+
+    let mut arena = GlobalArena::new();
+    arena.format_version = Some(Box::from("3.2.0"));
+    let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = arena.intern_sort(l1);
+    let n_u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+    let lvl_u = arena.intern_level(LevelNode::Param(n_u));
+    let sort_u = arena.intern_sort(lvl_u);
+    let b0 = arena.intern_bvar(0);
+    let b2 = arena.intern_bvar(2);
+
+    let n_unit = arena.intern_name_str(NameId::ANONYMOUS, "Unit");
+    let n_unit_mk = arena.intern_name_str(n_unit, "mk");
+    let n_unit_rec = arena.intern_name_str(n_unit, "rec");
+    let e_unit = arena.intern_const(n_unit, &[]);
+    let e_unit_mk = arena.intern_const(n_unit_mk, &[]);
+    let mot_ty = arena.intern_forall(NameId::ANONYMOUS, e_unit, sort_u, BinderInfo::Default);
+    let min_ty = arena.intern_app(b0, e_unit_mk);
+    let ret = arena.intern_app(b2, b0);
+    let r2 = arena.intern_forall(NameId::ANONYMOUS, e_unit, ret, BinderInfo::Default);
+    let r1 = arena.intern_forall(NameId::ANONYMOUS, min_ty, r2, BinderInfo::Default);
+    let rec_ty = arena.intern_forall(NameId::ANONYMOUS, mot_ty, r1, BinderInfo::Default);
+    let rhs1 = arena.intern_lam(NameId::ANONYMOUS, min_ty, b0, BinderInfo::Default);
+    let rhs = arena.intern_lam(NameId::ANONYMOUS, mot_ty, rhs1, BinderInfo::Default);
+    arena.set_ind_v320_flags(
+        n_unit,
+        ind_flags::HAS_EXPLICIT_V320
+            | ind_flags::HAS_PROJECTIONS
+            | ind_flags::HAS_ETA
+            | ind_flags::HAS_LARGE_ELIM,
+    );
+    arena.push_inductive_block(
+        vec![InductiveInfo {
+            name: n_unit,
+            level_params: Box::default(),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([n_unit]),
+            ctors: Box::new([n_unit_mk]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: n_unit_mk,
+            level_params: Box::default(),
+            ty: e_unit,
+            indep_ind: n_unit,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 0,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: n_unit_rec,
+            level_params: Box::new([n_u]),
+            ty: rec_ty,
+            all: Box::new([n_unit]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: n_unit_mk,
+                nfields: 0,
+                rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    let n_tag = arena.intern_name_str(NameId::ANONYMOUS, "Tag");
+    let n_t1 = arena.intern_name_str(NameId::ANONYMOUS, "t1");
+    let n_t2 = arena.intern_name_str(NameId::ANONYMOUS, "t2");
+    let e_tag = arena.intern_const(n_tag, &[]);
+    let e_t1 = arena.intern_const(n_t1, &[]);
+    let e_t2 = arena.intern_const(n_t2, &[]);
+    arena.push_decl(Decl::Axiom {
+        name: n_tag,
+        level_params: Box::default(),
+        ty: type0,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Axiom {
+        name: n_t1,
+        level_params: Box::default(),
+        ty: e_tag,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Axiom {
+        name: n_t2,
+        level_params: Box::default(),
+        ty: e_tag,
+        is_unsafe: false,
+    });
+
+    let (sess_res, _) = V2Session::from_arena(
+        &arena,
+        CheckConfig {
+            num_threads: 1,
+            policy: CheckPolicy::StrictArena,
+            ..CheckConfig::default()
+        },
+    );
+    let mut sess = sess_res.expect("3.2.0 base session accepted");
+    let mut tx = sess.begin_tx(&mut arena);
+
+    // 1. Trigger `is_unit_like(Tag)` via `is_def_eq(t1, t2)` on the 3.2.0 session.
+    assert!(
+        !tx.is_def_eq(&LocalCtx::new(), e_t1, e_t2, &[])
+            .expect("is_def_eq(t1, t2) returns false"),
+        "distinct axioms of non-unit Tag must not be defeq"
+    );
+    assert!(
+        !tx.query_cache
+            .heap
+            .as_ref()
+            .expect("warm heap")
+            .unit_like
+            .is_empty(),
+        "is_def_eq(t1, t2) under 3.2.0 must populate heap.unit_like"
+    );
+
+    // 2. Append an unrelated non-primitive definition taking the warm-heap reuse branch.
+    let n_keep = tx
+        .arena_mut()
+        .intern_name_str(NameId::ANONYMOUS, "KeepUnit");
+    tx.add_decl(Decl::Definition {
+        name: n_keep,
+        level_params: Box::default(),
+        ty: e_unit,
+        val: e_unit_mk,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([n_keep]),
+    })
+    .expect("KeepUnit accepted on warm-heap reuse path");
+
+    // 3. `verify_appended_tx_slice` MUST clear `heap.unit_like` alongside `eval`/`equal`.
+    assert!(
+        tx.query_cache
+            .heap
+            .as_ref()
+            .expect("warm heap")
+            .unit_like
+            .is_empty(),
+        "warm-heap reuse across add_decl must clear heap.unit_like"
+    );
+    tx.rollback();
+}

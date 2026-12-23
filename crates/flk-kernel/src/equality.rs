@@ -1319,16 +1319,17 @@ impl Check<'_> {
             return Ok(false);
         }
         if self.p.v320 && arg_len < num_ctor_args {
+            let n_exps = num_ctor_args - arg_len;
             let mut fvars = crate::SmallArgs::new();
-            t = self.core(t)?;
-            while let Val::Pi(dom, body) = self.node(t) {
+            t = self.whnf(t)?;
+            for _ in 0..n_exps {
+                let Val::Pi(dom, body) = self.node(t) else {
+                    return Ok(false);
+                };
                 let fv = self.local(dom);
                 fvars.push(fv);
                 let next = self.inst(body, fv)?;
-                t = self.core(next)?;
-            }
-            if arg_len + fvars.len() != num_ctor_args {
-                return Ok(false);
+                t = self.whnf(next)?;
             }
             v = self.apps(v, &fvars);
             x = self.apps(x, &fvars);
@@ -2296,16 +2297,17 @@ impl Check<'_> {
         let t = self.known_type(v)?;
         let s = self.known_type(x)?;
         let (v_full, x_full) = if self.p.v320 && arg_len < num_ctor_args {
-            let mut cur_t = self.core(t)?;
+            let n_exps = num_ctor_args - arg_len;
+            let mut cur_t = self.whnf(t)?;
             let mut fvars = crate::SmallArgs::new();
-            while let Val::Pi(dom, body) = self.node(cur_t) {
+            for _ in 0..n_exps {
+                let Val::Pi(dom, body) = self.node(cur_t) else {
+                    return Ok(None);
+                };
                 let fv = self.local(dom);
                 fvars.push(fv);
                 let next = self.inst(body, fv)?;
-                cur_t = self.core(next)?;
-            }
-            if arg_len + fvars.len() != num_ctor_args {
-                return Ok(None);
+                cur_t = self.whnf(next)?;
             }
             (self.apps(v, &fvars), self.apps(x, &fvars))
         } else {

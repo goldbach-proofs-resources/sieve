@@ -393,6 +393,7 @@ impl Check<'_> {
                         if self.p.v320 {
                             if let Val::Str(si) = self.node(a) {
                                 if sname == self.prim.string && i == 0 {
+                                    self.validate_string()?;
                                     self.steps += 1;
                                     if self.steps >= self.budget {
                                         return Err(V2Error::BudgetExhausted);
@@ -1461,6 +1462,7 @@ impl Check<'_> {
                         if self.p.v320 {
                             if let Val::Str(si) = self.node(result) {
                                 if sname == self.prim.string && idx == 0 {
+                                    self.validate_string()?;
                                     let next = self.v(Val::Bytes(si | ABS));
                                     self.charge_step()?;
                                     goal = Goal::Core {
