@@ -69,8 +69,10 @@ pub(crate) fn open_sibling(public: &Path, extension: &str) -> Result<Option<(Fil
         crate::fs_safe::LinuxPinnedOpen::Opened(_resolved, file, meta) => {
             return Ok(Some((file, meta.len())));
         }
-        crate::fs_safe::LinuxPinnedOpen::NotFound => return Ok(None),
-        crate::fs_safe::LinuxPinnedOpen::Fallback => {}
+        // Fall through to `fs::symlink_metadata` on `NotFound`: `open(path, O_PATH)` follows
+        // dangling symlinks and returns `ENOENT`, whereas `lstat` distinguishes a genuinely
+        // absent sidecar (`Ok(None)`) from a dangling link (which must fail closed).
+        crate::fs_safe::LinuxPinnedOpen::NotFound | crate::fs_safe::LinuxPinnedOpen::Fallback => {}
     }
     match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),

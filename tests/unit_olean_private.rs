@@ -1662,3 +1662,61 @@ fn issue301_zero_toctou_digests_and_extreme_threads_in_olean_loaders() {
         .iter()
         .any(|d| d.kind == "olean_private" && d.sha256 == priv_sha));
 }
+
+#[cfg(unix)]
+#[test]
+fn dangling_private_and_server_sidecar_symlinks_are_rejected_not_ignored() {
+    use fast_lean_kernel::parse::olean_lazy::{
+        load_closure_lazy_with_two_phase_hooks_and_digests, LazyLoadOptions,
+    };
+
+    let dir = TempDir::new();
+    let search = OleanSearchPath::new([&dir.0]);
+    write_module_file(&dir.0, "DanglePriv", "olean", &simple_module(&[], "dp"));
+    let missing_target = dir.0.join("does_not_exist.olean.private");
+    std::os::unix::fs::symlink(&missing_target, dir.0.join("DanglePriv.olean.private")).unwrap();
+
+    // Eager private loader must fail closed on dangling `.olean.private` symlink.
+    let err = load_module_closure_with_private(&search, &["DanglePriv"], LoadOptions::default(), 2)
+        .unwrap_err();
+    assert_eq!(
+        err.code, "olean_io",
+        "dangling .olean.private symlink must fail closed with olean_io, got: {err}"
+    );
+
+    // Lazy loader with `include_private: true` must likewise fail closed.
+    let lazy_opts = LazyLoadOptions {
+        base: LoadOptions::default(),
+        wave_budget_bytes: 64 * 1024,
+        include_private: true,
+        prefetch_next_wave: false,
+    };
+    let lazy_err = load_closure_lazy_with_two_phase_hooks_and_digests(
+        &search,
+        &["DanglePriv"],
+        &lazy_opts,
+        2,
+        None,
+        |_, _| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(
+        lazy_err.code, "olean_io",
+        "lazy loader must fail closed on dangling .olean.private symlink, got: {lazy_err}"
+    );
+
+    // Dangling `.olean.server` symlink must also fail closed rather than be ignored.
+    write_module_file(&dir.0, "DangleSrv", "olean", &simple_module(&[], "ds"));
+    std::os::unix::fs::symlink(
+        dir.0.join("does_not_exist.olean.server"),
+        dir.0.join("DangleSrv.olean.server"),
+    )
+    .unwrap();
+    let srv_err =
+        load_module_closure_with_private(&search, &["DangleSrv"], LoadOptions::default(), 2)
+            .unwrap_err();
+    assert_eq!(
+        srv_err.code, "olean_io",
+        "dangling .olean.server symlink must fail closed with olean_io, got: {srv_err}"
+    );
+}
