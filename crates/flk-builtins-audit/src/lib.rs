@@ -1,7 +1,7 @@
 //! Canonical Lean 4 built-in primitive verification (`--verify-builtins`, Issue #249).
 //!
-//! Validates every canonical built-in primitive present in a `GlobalArena` (and its required
-//! companion primitives) using:
+//! Validates every canonical built-in primitive present in a `ProgramView` (`DirectProgram` or
+//! `GlobalArena`) using:
 //! 1. Declarative structural specifications (`spec.rs`, `families.rs`) for inductive, constructor,
 //!    and recursor metadata and types.
 //! 2. Pure non-native symbolic reduction (`PinTc`, `nat_ops.rs`, `string_ops.rs`) verifying
@@ -21,8 +21,11 @@ mod subset;
 mod tests;
 
 use flk_ir::arena::intern::GlobalArena;
-use flk_ir::types::{ExprId, KernelError, NameId};
-use flk_kernel::audit_support::{AuditEval, AuditScope as Scope, AuditVal as V, NatOp, U};
+use flk_ir::types::{KernelError, NameId};
+use flk_kernel::audit_support::{
+    AuditEval, AuditExpr, AuditProgram, AuditProgramView, AuditScope as Scope, AuditVal as V,
+    NatOp, U,
+};
 use flk_kernel::DirectProgram;
 
 pub use crate::subset::{
@@ -34,12 +37,11 @@ use crate::families::{
     check_type_annotations,
 };
 use crate::nat_ops::{check_nat_ops, VerifiedNatOps};
-use crate::spec::strip_mdata;
 use crate::string_ops::{
     check_char_family_strict, check_string_family_strict, check_uint32_strict,
     check_uint8_array_bytearray_strict,
 };
-use crate::subset::{DeclIndex, LevelPool, PinProgram, WATCHED_STATIC_PATHS};
+use crate::subset::{collect_checked_arena_subset, AuditDeclIndex, LevelPool};
 
 /// Canonical list of all Lean 4 built-in primitive names audited under `--verify-builtins`.
 pub const CANONICAL_BUILTIN_NAMES: &[&str] = &[
@@ -227,13 +229,8 @@ impl<'a> PinTc<'a> {
     }
 
     #[inline]
-    pub(crate) fn eval_arena_expr(
-        &mut self,
-        arena: &GlobalArena,
-        e: ExprId,
-    ) -> Result<V, KernelError> {
-        let clean = strip_mdata(arena, e);
-        self.ev.eval_expr(clean).map_err(|e| pin_err(e.detail))
+    pub(crate) fn eval_expr(&mut self, e: AuditExpr) -> Result<V, KernelError> {
+        self.ev.eval_expr(e).map_err(|e| pin_err(e.detail))
     }
 
     #[inline]
@@ -434,31 +431,20 @@ impl<'a> PinTc<'a> {
     }
 }
 
-/// Verify canonical Lean 4 built-in primitives directly from a [`DirectProgram`] without
-/// constructing a full `GlobalArena` copy (extracts only the transitive built-in subgraph).
-pub fn verify_builtins_direct(program: &DirectProgram) -> Result<BuiltinsPinReport, KernelError> {
-    let sub_arena = program.extract_builtins_audit_arena(WATCHED_STATIC_PATHS)?;
-    if sub_arena.decls.is_empty() {
-        return Ok(BuiltinsPinReport::default());
-    }
-    verify_builtins(&sub_arena)
-}
-
-/// Verify every canonical Lean 4 built-in primitive present in `arena` against its expected
-/// structural signature, inductive/constructor/recursor layout, and pure non-native symbolic
-/// definitional semantics.
-pub fn verify_builtins(arena: &GlobalArena) -> Result<BuiltinsPinReport, KernelError> {
-    let idx = DeclIndex::build(arena)?;
-    if idx.by_name.is_empty() {
+/// Verify canonical Lean 4 built-in primitives directly over a read-only [`AuditProgramView`]
+/// with zero intermediate `GlobalArena` copying.
+pub fn verify_builtins_view(view: &AuditProgramView<'_>) -> Result<BuiltinsPinReport, KernelError> {
+    let idx = AuditDeclIndex::build(view)?;
+    if idx.is_empty() {
         return Ok(BuiltinsPinReport::default());
     }
 
-    let mut pool = LevelPool::from_arena(arena);
-    let nat_family = check_nat_family(arena, &idx, &mut pool)?;
-    let bool_family = check_bool_family(arena, &idx, &mut pool)?;
-    let list_family = check_list_family(arena, &idx, &mut pool)?;
-    let eq_n = check_eq_and_quot_family(arena, &idx, &mut pool)?;
-    check_type_annotations(arena, &idx, &mut pool)?;
+    let mut pool = LevelPool::new(view.levels());
+    let nat_family = check_nat_family(view, &idx, &mut pool)?;
+    let bool_family = check_bool_family(view, &idx, &mut pool)?;
+    let list_family = check_list_family(view, &idx, &mut pool)?;
+    let eq_n = check_eq_and_quot_family(view, &idx, &mut pool)?;
+    check_type_annotations(view, &idx, &mut pool)?;
 
     const SYMBOLIC_TRIGGERS: &[&[&str]] = &[
         &["UInt32"],
@@ -488,76 +474,67 @@ pub fn verify_builtins(arena: &GlobalArena) -> Result<BuiltinsPinReport, KernelE
 
     if SYMBOLIC_TRIGGERS
         .iter()
-        .any(|p| idx.get_path(arena, p).is_some())
+        .any(|p| idx.get_path(view, p).is_some())
     {
-        let pin_prog = PinProgram::from_arena(arena)?;
-        pin_prog
-            .program
-            .with_eval(arena, |ev| -> Result<(), KernelError> {
-                let mut tc = PinTc::new(ev);
-                let verified_nat =
-                    check_nat_ops(arena, &idx, &mut pool, &mut tc, nat_family, bool_family)?;
-                tc.enable_verified_nat_ops(&verified_nat);
+        view.with_eval(|ev| -> Result<(), KernelError> {
+            let mut tc = PinTc::new(ev);
+            let verified_nat =
+                check_nat_ops(view, &idx, &mut pool, &mut tc, nat_family, bool_family)?;
+            tc.enable_verified_nat_ops(&verified_nat);
 
-                let u32_repr = check_uint32_strict(
-                    arena,
+            let u32_repr =
+                check_uint32_strict(view, &idx, &mut pool, &mut tc, nat_family, &verified_nat)?;
+            let char_info = check_char_family_strict(
+                view,
+                &idx,
+                &mut pool,
+                &mut tc,
+                nat_family,
+                bool_family,
+                &verified_nat,
+                u32_repr,
+            )?;
+            let ba_info = if let (Some(nat), Some(lf)) = (nat_family, list_family) {
+                check_uint8_array_bytearray_strict(
+                    view,
                     &idx,
                     &mut pool,
                     &mut tc,
-                    nat_family,
+                    nat,
+                    lf,
                     &verified_nat,
-                )?;
-                let char_info = check_char_family_strict(
-                    arena,
-                    &idx,
-                    &mut pool,
-                    &mut tc,
-                    nat_family,
-                    bool_family,
-                    &verified_nat,
-                    u32_repr,
-                )?;
-                let ba_info = if let (Some(nat), Some(lf)) = (nat_family, list_family) {
-                    check_uint8_array_bytearray_strict(
-                        arena,
-                        &idx,
-                        &mut pool,
-                        &mut tc,
-                        nat,
-                        lf,
-                        &verified_nat,
-                        char_info.map(|c| c.0),
-                        eq_n,
-                    )?
-                } else if idx.get_path(arena, &["ByteArray"]).is_some()
-                    || idx.get_path(arena, &["ByteArray", "IsValidUTF8"]).is_some()
-                {
-                    return Err(pin_err(
-                        "`ByteArray` requires pinned built-ins `Nat` and `List`",
-                    ));
-                } else {
-                    None
-                };
-                check_string_family_strict(
-                    arena,
-                    &idx,
-                    &mut pool,
-                    &mut tc,
-                    nat_family,
-                    bool_family,
-                    list_family,
-                    &verified_nat,
-                    u32_repr,
-                    char_info,
-                    ba_info,
-                )
-            })?;
+                    char_info.map(|c| c.0),
+                    eq_n,
+                )?
+            } else if idx.get_path(view, &["ByteArray"]).is_some()
+                || idx.get_path(view, &["ByteArray", "IsValidUTF8"]).is_some()
+            {
+                return Err(pin_err(
+                    "`ByteArray` requires pinned built-ins `Nat` and `List`",
+                ));
+            } else {
+                None
+            };
+            check_string_family_strict(
+                view,
+                &idx,
+                &mut pool,
+                &mut tc,
+                nat_family,
+                bool_family,
+                list_family,
+                &verified_nat,
+                u32_repr,
+                char_info,
+                ba_info,
+            )
+        })?;
     }
 
     let mut verified_names = Vec::new();
     for &dotted in CANONICAL_BUILTIN_NAMES {
         let segs: Vec<&str> = dotted.split('.').collect();
-        if idx.get_path(arena, &segs).is_some() {
+        if idx.get_path(view, &segs).is_some() {
             verified_names.push(dotted);
         }
     }
@@ -566,4 +543,26 @@ pub fn verify_builtins(arena: &GlobalArena) -> Result<BuiltinsPinReport, KernelE
         verified_count: verified_names.len(),
         verified_names,
     })
+}
+
+/// Verify canonical Lean 4 built-in primitives directly from a [`DirectProgram`] with zero
+/// intermediate `GlobalArena` copying.
+pub fn verify_builtins_direct(program: &DirectProgram) -> Result<BuiltinsPinReport, KernelError> {
+    program.with_audit_view(verify_builtins_view)
+}
+
+/// Verify every canonical Lean 4 built-in primitive present in `arena` against its expected
+/// structural signature, inductive/constructor/recursor layout, and pure non-native symbolic
+/// definitional semantics.
+pub fn verify_builtins(arena: &GlobalArena) -> Result<BuiltinsPinReport, KernelError> {
+    let Some(ordered_decls) = collect_checked_arena_subset(arena)? else {
+        return Ok(BuiltinsPinReport::default());
+    };
+    let audit_prog = AuditProgram::from_arena_subset(arena, &ordered_decls).map_err(|e| {
+        pin_err(format!(
+            "failed to build builtins audit subset: {}",
+            e.detail
+        ))
+    })?;
+    audit_prog.with_view(arena, verify_builtins_view)
 }

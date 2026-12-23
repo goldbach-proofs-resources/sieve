@@ -670,3 +670,102 @@ fn issue423_declarative_spec_rejects_swapped_bool_ctors_and_bad_nat_succ() {
     let err = verify_builtins(&arena3).expect_err("Bool with is_rec=true must fail check_ind_spec");
     assert_eq!(err.code, ERR_CODE);
 }
+
+#[test]
+fn issue419_audit_program_view_consuming_post_check_accepts_rejects_and_skips_on_error() {
+    use flk_ir::types::KernelOutcome;
+    use flk_kernel::check_arena_v2_consuming_with_post_check;
+    use flk_kernel::decl::CheckConfig;
+
+    // 1. Canonical `outParam` passes consuming verification + zero-copy `verify_builtins_view`.
+    {
+        let mut arena = GlobalArena::new();
+        let u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = arena.intern_level(LevelNode::Param(u));
+        let sort_u = arena.intern_sort(lu);
+        let n_out = arena.intern_name_str(NameId::ANONYMOUS, "outParam");
+        let ty = arena.intern_forall(NameId::ANONYMOUS, sort_u, sort_u, BinderInfo::Default);
+        let b0 = arena.intern_bvar(0);
+        let val = arena.intern_lam(NameId::ANONYMOUS, sort_u, b0, BinderInfo::Default);
+        arena.push_decl(Decl::Definition {
+            name: n_out,
+            level_params: vec![u].into(),
+            ty,
+            val,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: vec![n_out].into(),
+        });
+        let mut called = false;
+        let (outcome, _) =
+            check_arena_v2_consuming_with_post_check(&mut arena, CheckConfig::default(), |view| {
+                called = true;
+                let report = crate::verify_builtins_view(view)?;
+                assert_eq!(report.verified_names, vec!["outParam"]);
+                Ok(())
+            });
+        assert!(called, "post_check must run after Accepted");
+        assert!(matches!(outcome, KernelOutcome::Accepted));
+    }
+
+    // 2. Well-typed but forged `outParam` (constant `Prop` instead of identity) passes kernel
+    //    checking, then fails closed in zero-copy `verify_builtins_view`.
+    {
+        let mut arena = GlobalArena::new();
+        let u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = arena.intern_level(LevelNode::Param(u));
+        let sort_u = arena.intern_sort(lu);
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = arena.intern_sort(l1);
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let n_out = arena.intern_name_str(NameId::ANONYMOUS, "outParam");
+        let ty = arena.intern_forall(NameId::ANONYMOUS, sort_u, type0, BinderInfo::Default);
+        let val = arena.intern_lam(NameId::ANONYMOUS, sort_u, prop, BinderInfo::Default);
+        arena.push_decl(Decl::Definition {
+            name: n_out,
+            level_params: vec![u].into(),
+            ty,
+            val,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: vec![n_out].into(),
+        });
+        let (outcome, _) =
+            check_arena_v2_consuming_with_post_check(&mut arena, CheckConfig::default(), |view| {
+                crate::verify_builtins_view(view).map(|_| ())
+            });
+        match outcome {
+            KernelOutcome::Rejected(err) => assert_eq!(err.code, ERR_CODE),
+            other => panic!("expected BUILTIN_PIN_VIOLATION, got {other:?}"),
+        }
+    }
+
+    // 3. Ill-typed arena MUST fail kernel checking WITHOUT invoking `post_check`.
+    {
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = arena.intern_sort(l1);
+        let n_bad = arena.intern_name_str(NameId::ANONYMOUS, "BadDef");
+        arena.push_decl(Decl::Definition {
+            name: n_bad,
+            level_params: Box::default(),
+            ty: prop,
+            val: type0, // type mismatch: Type 0 : Type 1 != Prop
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: vec![n_bad].into(),
+        });
+        let mut called = false;
+        let (outcome, _) =
+            check_arena_v2_consuming_with_post_check(&mut arena, CheckConfig::default(), |_view| {
+                called = true;
+                Ok(())
+            });
+        assert!(
+            !called,
+            "post_check must NEVER run on an unverified/rejected arena"
+        );
+        assert!(matches!(outcome, KernelOutcome::Rejected(_)));
+    }
+}

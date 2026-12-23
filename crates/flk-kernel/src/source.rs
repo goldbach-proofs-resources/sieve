@@ -3245,7 +3245,7 @@ impl OwnedProgram {
     pub(crate) fn from_arena_subset(
         arena: &GlobalArena,
         ordered_decls: &[DeclId],
-    ) -> R<(Self, Vec<u16>, FxHashMap<u32, E>)> {
+    ) -> R<(Self, Vec<u16>)> {
         if arena.names.len() >= MAX_28BIT {
             return Err(V2Error::declined(format!(
                 "name count {} exceeds 28-bit index limit",
@@ -3474,6 +3474,7 @@ impl OwnedProgram {
                     ..
                 } => {
                     if *is_unsafe {
+                        owned.by_name[ni] = SKIPPED_UNSAFE;
                         continue;
                     }
                     let ty_e =
@@ -3496,6 +3497,11 @@ impl OwnedProgram {
                     ..
                 } => {
                     if *safety == DefinitionSafety::Unsafe {
+                        owned.by_name[ni] = SKIPPED_UNSAFE;
+                        continue;
+                    }
+                    if *safety == DefinitionSafety::Partial {
+                        owned.by_name[ni] = PARTIAL_BIT;
                         continue;
                     }
                     let ty_e =
@@ -3539,6 +3545,7 @@ impl OwnedProgram {
                     ..
                 } => {
                     if *is_unsafe {
+                        owned.by_name[ni] = SKIPPED_UNSAFE;
                         continue;
                     }
                     let ty_e =
@@ -3573,6 +3580,7 @@ impl OwnedProgram {
                 }
                 Decl::Inductive(info) => {
                     if info.is_unsafe {
+                        owned.by_name[ni] = SKIPPED_UNSAFE;
                         continue;
                     }
                     let ty_e = translate_expr(
@@ -3588,6 +3596,7 @@ impl OwnedProgram {
                 }
                 Decl::Constructor(info) => {
                     if info.is_unsafe {
+                        owned.by_name[ni] = SKIPPED_UNSAFE;
                         continue;
                     }
                     let ty_e = translate_expr(
@@ -3603,6 +3612,7 @@ impl OwnedProgram {
                 }
                 Decl::Recursor(info) => {
                     if info.is_unsafe {
+                        owned.by_name[ni] = SKIPPED_UNSAFE;
                         continue;
                     }
                     let ty_e = translate_expr(
@@ -3632,7 +3642,7 @@ impl OwnedProgram {
         }
 
         owned.rebuild_name_flags();
-        Ok((owned, uses, expr_map))
+        Ok((owned, uses))
     }
 
     pub(crate) fn view_with_uses<'a>(
@@ -3906,10 +3916,10 @@ mod tests {
                 ty: d2,
                 is_unsafe: false,
             });
-            let (owned, _, map) = OwnedProgram::from_arena_subset(&a, &[did])
+            let (owned, _) = OwnedProgram::from_arena_subset(&a, &[did])
                 .expect("valid shared DAG diamond must succeed");
-            assert!(map.contains_key(&d2.0));
             assert_eq!(owned.decls.len(), 1);
+            assert!((owned.decls[0].ty as usize) < owned.exprs.len());
         }
 
         // 2. Direct self-cycle: `e = App(e, e)`.

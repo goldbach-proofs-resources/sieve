@@ -2,15 +2,15 @@
 //! (`Nat`, `Bool`, `List`, `Eq`, `Quot`, type annotations, `Nat.le`, `Or`, `And`, `PSigma`,
 //! `Acc`, `Fin`, `BitVec`).
 
-use flk_ir::arena::intern::GlobalArena;
-use flk_ir::types::{Decl, DefinitionSafety, KernelError, NameId, QuotKind};
+use flk_ir::types::{KernelError, NameId, QuotKind};
+use flk_kernel::audit_support::{AuditDeclKind, AuditProgramView};
 
 use crate::spec::{
     check_ctor_spec, check_ind_spec, check_rec_spec, match_ty_pat, pat_any, pat_app, pat_apps,
     pat_bv, pat_c0, pat_cp, pat_lams, pat_pi, pat_pis, pat_prop, pat_sort_p, pat_type0, pat_type_p,
     CtorSpec, IndSpec, RecSpec,
 };
-use crate::subset::{name_matches_str_path, DeclIndex, LevelPool, PinProgram};
+use crate::subset::{AuditDeclIndex, LevelPool};
 use crate::{pin_err, PinTc};
 
 #[derive(Copy, Clone)]
@@ -37,25 +37,25 @@ pub(crate) struct ListFamily {
 }
 
 pub(crate) fn check_nat_family(
-    arena: &GlobalArena,
-    idx: &DeclIndex,
+    view: &AuditProgramView<'_>,
+    idx: &AuditDeclIndex,
     pool: &mut LevelPool<'_>,
 ) -> Result<Option<NatFamily>, KernelError> {
-    let rec_decl = idx.get_path(arena, &["Nat", "rec"]);
-    if idx.get_path(arena, &["Nat"]).is_none()
-        && idx.get_path(arena, &["Nat", "zero"]).is_none()
-        && idx.get_path(arena, &["Nat", "succ"]).is_none()
+    let rec_decl = idx.get_path(view, &["Nat", "rec"]);
+    if idx.get_path(view, &["Nat"]).is_none()
+        && idx.get_path(view, &["Nat", "zero"]).is_none()
+        && idx.get_path(view, &["Nat", "succ"]).is_none()
         && rec_decl.is_none()
     {
         return Ok(None);
     }
 
-    let (nat, _, nat_d) = idx.require_path(arena, &["Nat"], "Nat family")?;
-    let (zero, _, zero_d) = idx.require_path(arena, &["Nat", "zero"], "Nat")?;
-    let (succ, _, succ_d) = idx.require_path(arena, &["Nat", "succ"], "Nat")?;
+    let (nat, nat_d) = idx.require_path(view, &["Nat"], "Nat family")?;
+    let (zero, zero_d) = idx.require_path(view, &["Nat", "zero"], "Nat")?;
+    let (succ, succ_d) = idx.require_path(view, &["Nat", "succ"], "Nat")?;
 
     check_ind_spec(
-        arena,
+        view,
         pool,
         nat_d,
         &IndSpec::new(nat, "Nat", 0, 0, 0, &[zero, succ], Some(pat_type0()))
@@ -63,13 +63,13 @@ pub(crate) fn check_nat_family(
             .reflexive(false),
     )?;
     check_ctor_spec(
-        arena,
+        view,
         pool,
         zero_d,
         &CtorSpec::new(zero, nat, "Nat.zero", 0, 0, 0, 0, Some(pat_c0(nat))),
     )?;
     check_ctor_spec(
-        arena,
+        view,
         pool,
         succ_d,
         &CtorSpec::new(
@@ -84,7 +84,7 @@ pub(crate) fn check_nat_family(
         ),
     )?;
 
-    let rec = if let Some((rn, _, rec_d)) = rec_decl {
+    let rec = if let Some((rn, rec_d)) = rec_decl {
         // `(m : Nat -> Sort u) -> m zero -> ((n : Nat) -> m n -> m (succ n)) -> (t : Nat) -> m t`
         let motive = pat_pi(pat_c0(nat), pat_sort_p(0));
         let minor_z = pat_app(pat_bv(0), pat_c0(zero));
@@ -97,7 +97,7 @@ pub(crate) fn check_nat_family(
             pat_app(pat_bv(3), pat_bv(0)),
         );
         check_rec_spec(
-            arena,
+            view,
             pool,
             rec_d,
             &RecSpec {
@@ -127,25 +127,25 @@ pub(crate) fn check_nat_family(
 }
 
 pub(crate) fn check_bool_family(
-    arena: &GlobalArena,
-    idx: &DeclIndex,
+    view: &AuditProgramView<'_>,
+    idx: &AuditDeclIndex,
     pool: &mut LevelPool<'_>,
 ) -> Result<Option<BoolFamily>, KernelError> {
-    let rec_decl = idx.get_path(arena, &["Bool", "rec"]);
-    if idx.get_path(arena, &["Bool"]).is_none()
-        && idx.get_path(arena, &["Bool", "false"]).is_none()
-        && idx.get_path(arena, &["Bool", "true"]).is_none()
+    let rec_decl = idx.get_path(view, &["Bool", "rec"]);
+    if idx.get_path(view, &["Bool"]).is_none()
+        && idx.get_path(view, &["Bool", "false"]).is_none()
+        && idx.get_path(view, &["Bool", "true"]).is_none()
         && rec_decl.is_none()
     {
         return Ok(None);
     }
 
-    let (bool_n, _, bool_d) = idx.require_path(arena, &["Bool"], "Bool family")?;
-    let (false_n, _, false_d) = idx.require_path(arena, &["Bool", "false"], "Bool")?;
-    let (true_n, _, true_d) = idx.require_path(arena, &["Bool", "true"], "Bool")?;
+    let (bool_n, bool_d) = idx.require_path(view, &["Bool"], "Bool family")?;
+    let (false_n, false_d) = idx.require_path(view, &["Bool", "false"], "Bool")?;
+    let (true_n, true_d) = idx.require_path(view, &["Bool", "true"], "Bool")?;
 
     check_ind_spec(
-        arena,
+        view,
         pool,
         bool_d,
         &IndSpec::struct0(bool_n, "Bool", &[false_n, true_n]),
@@ -155,14 +155,14 @@ pub(crate) fn check_bool_family(
         (true_n, true_d, 1, "Bool.true"),
     ] {
         check_ctor_spec(
-            arena,
+            view,
             pool,
             decl,
             &CtorSpec::new(name, bool_n, label, 0, 0, 0, cidx, Some(pat_c0(bool_n))),
         )?;
     }
 
-    let rec = if let Some((rn, _, rec_d)) = rec_decl {
+    let rec = if let Some((rn, rec_d)) = rec_decl {
         let rec_ty = pat_pis(
             vec![
                 pat_pi(pat_c0(bool_n), pat_sort_p(0)),
@@ -173,7 +173,7 @@ pub(crate) fn check_bool_family(
             pat_app(pat_bv(3), pat_bv(0)),
         );
         check_rec_spec(
-            arena,
+            view,
             pool,
             rec_d,
             &RecSpec {
@@ -203,23 +203,23 @@ pub(crate) fn check_bool_family(
 }
 
 pub(crate) fn check_list_family(
-    arena: &GlobalArena,
-    idx: &DeclIndex,
+    view: &AuditProgramView<'_>,
+    idx: &AuditDeclIndex,
     pool: &mut LevelPool<'_>,
 ) -> Result<Option<ListFamily>, KernelError> {
-    if idx.get_path(arena, &["List"]).is_none()
-        && idx.get_path(arena, &["List", "nil"]).is_none()
-        && idx.get_path(arena, &["List", "cons"]).is_none()
+    if idx.get_path(view, &["List"]).is_none()
+        && idx.get_path(view, &["List", "nil"]).is_none()
+        && idx.get_path(view, &["List", "cons"]).is_none()
     {
         return Ok(None);
     }
 
-    let (list, _, list_d) = idx.require_path(arena, &["List"], "List family")?;
-    let (nil, _, nil_d) = idx.require_path(arena, &["List", "nil"], "List")?;
-    let (cons, _, cons_d) = idx.require_path(arena, &["List", "cons"], "List")?;
+    let (list, list_d) = idx.require_path(view, &["List"], "List family")?;
+    let (nil, nil_d) = idx.require_path(view, &["List", "nil"], "List")?;
+    let (cons, cons_d) = idx.require_path(view, &["List", "cons"], "List")?;
 
     check_ind_spec(
-        arena,
+        view,
         pool,
         list_d,
         &IndSpec::new(
@@ -235,7 +235,7 @@ pub(crate) fn check_list_family(
         .reflexive(false),
     )?;
     check_ctor_spec(
-        arena,
+        view,
         pool,
         nil_d,
         &CtorSpec::new(
@@ -250,7 +250,7 @@ pub(crate) fn check_list_family(
         ),
     )?;
     check_ctor_spec(
-        arena,
+        view,
         pool,
         cons_d,
         &CtorSpec::new(
@@ -276,64 +276,61 @@ pub(crate) fn check_list_family(
 }
 
 pub(crate) fn check_eq_and_quot_family(
-    arena: &GlobalArena,
-    idx: &DeclIndex,
+    view: &AuditProgramView<'_>,
+    idx: &AuditDeclIndex,
     pool: &mut LevelPool<'_>,
 ) -> Result<Option<NameId>, KernelError> {
-    let eq_rec_decl = idx.get_path(arena, &["Eq", "rec"]);
+    let eq_rec_decl = idx.get_path(view, &["Eq", "rec"]);
     let q_slots = [
-        (QuotKind::Type, "Quot", idx.get_path(arena, &["Quot"])),
+        (QuotKind::Type, "Quot", idx.get_path(view, &["Quot"])),
         (
             QuotKind::Ctor,
             "Quot.mk",
-            idx.get_path(arena, &["Quot", "mk"]),
+            idx.get_path(view, &["Quot", "mk"]),
         ),
         (
             QuotKind::Lift,
             "Quot.lift",
-            idx.get_path(arena, &["Quot", "lift"]),
+            idx.get_path(view, &["Quot", "lift"]),
         ),
         (
             QuotKind::Ind,
             "Quot.ind",
-            idx.get_path(arena, &["Quot", "ind"]),
+            idx.get_path(view, &["Quot", "ind"]),
         ),
     ];
     let has_any_quot = q_slots.iter().any(|(_, _, s)| s.is_some());
-    if idx.get_path(arena, &["Eq"]).is_none()
-        && idx.get_path(arena, &["Eq", "refl"]).is_none()
+    if idx.get_path(view, &["Eq"]).is_none()
+        && idx.get_path(view, &["Eq", "refl"]).is_none()
         && eq_rec_decl.is_none()
         && !has_any_quot
     {
         return Ok(None);
     }
 
-    let (eq_n, _, eq_d) = idx.require_path(arena, &["Eq"], "Eq/Quot family")?;
-    let (refl_n, _, refl_d) = idx.require_path(arena, &["Eq", "refl"], "Eq")?;
+    let (eq_n, eq_d) = idx.require_path(view, &["Eq"], "Eq/Quot family")?;
+    let (refl_n, refl_d) = idx.require_path(view, &["Eq", "refl"], "Eq")?;
     check_ind_spec(
-        arena,
+        view,
         pool,
         eq_d,
         &IndSpec::new(eq_n, "Eq", 1, 2, 1, &[refl_n], None),
     )?;
-    let Decl::Inductive(eq_ind) = eq_d else {
-        unreachable!()
-    };
-    let refl_c = check_ctor_spec(
-        arena,
+    let (refl_decl, _) = check_ctor_spec(
+        view,
         pool,
         refl_d,
         &CtorSpec::new(refl_n, eq_n, "Eq.refl", 1, 2, 0, 0, None),
     )?;
-    if refl_c.level_params != eq_ind.level_params
-        || !name_matches_str_path(arena, refl_n, &["Eq", "refl"])
+    if refl_decl.level_params != eq_d.level_params
+        || !view.name_matches_str_path(refl_n, &["Eq", "refl"])
     {
         return Err(pin_err(
             "`Eq.refl` constructor metadata does not match canonical Eq.refl",
         ));
     }
 
-    if let Some((_, _, eq_rec_d)) = eq_rec_decl {
+    if let Some((_, eq_rec_d)) = eq_rec_decl {
         // `Eq.rec.{u_motive=0, u_alpha=1}`
         let motive = pat_pis(
             vec![
@@ -365,7 +362,7 @@ pub(crate) fn check_eq_and_quot_family(
             pat_bv(0),
         );
         check_rec_spec(
-            arena,
+            view,
             pool,
             eq_rec_d,
             &RecSpec {
@@ -383,50 +380,45 @@ pub(crate) fn check_eq_and_quot_family(
         )?;
     }
 
-    let pin_prog = PinProgram::from_arena(arena)?;
-    pin_prog
-        .program
-        .with_eval(arena, |mut ev| -> Result<(), KernelError> {
-            ev.check_quotient_eq()
-                .map_err(|e| pin_err(format!("`Eq` failed pin check: {}", e.detail)))?;
-            if !has_any_quot {
-                return Ok(());
+    view.with_eval(|mut ev| -> Result<(), KernelError> {
+        ev.check_quotient_eq()
+            .map_err(|e| pin_err(format!("`Eq` failed pin check: {}", e.detail)))?;
+        if !has_any_quot {
+            return Ok(());
+        }
+        for (expected_kind, label, slot) in q_slots {
+            let Some((name, decl)) = slot else {
+                continue;
+            };
+            let AuditDeclKind::Quot(kind) = decl.kind else {
+                return Err(pin_err(format!(
+                    "`{label}` must be a `Decl::Quot` ({expected_kind:?})"
+                )));
+            };
+            if kind != expected_kind {
+                return Err(pin_err(format!(
+                    "`{label}` has wrong QuotKind {kind:?}, expected {expected_kind:?}"
+                )));
             }
-            for (expected_kind, label, slot) in q_slots {
-                let Some((name, _, decl)) = slot else {
-                    continue;
-                };
-                let Decl::Quot {
-                    level_params, kind, ..
-                } = decl
-                else {
-                    return Err(pin_err(format!(
-                        "`{label}` must be a `Decl::Quot` ({expected_kind:?})"
-                    )));
-                };
-                if *kind != expected_kind {
-                    return Err(pin_err(format!(
-                        "`{label}` has wrong QuotKind {kind:?}, expected {expected_kind:?}"
-                    )));
-                }
-                if (0..level_params.len()).any(|i| level_params[i + 1..].contains(&level_params[i]))
-                {
-                    return Err(pin_err(format!(
-                        "`{label}` has duplicate universe parameters"
-                    )));
-                }
-                ev.check_quot_decl(name, *kind, label)
-                    .map_err(|e| pin_err(e.detail))?;
+            if (0..decl.level_params.len())
+                .any(|i| decl.level_params[i + 1..].contains(&decl.level_params[i]))
+            {
+                return Err(pin_err(format!(
+                    "`{label}` has duplicate universe parameters"
+                )));
             }
-            Ok(())
-        })?;
+            ev.check_quot_decl(name, kind, label)
+                .map_err(|e| pin_err(e.detail))?;
+        }
+        Ok(())
+    })?;
 
     Ok(Some(eq_n))
 }
 
 pub(crate) fn check_type_annotations(
-    arena: &GlobalArena,
-    idx: &DeclIndex,
+    view: &AuditProgramView<'_>,
+    idx: &AuditDeclIndex,
     pool: &mut LevelPool<'_>,
 ) -> Result<(), KernelError> {
     for (name, extra_arg) in [
@@ -435,20 +427,13 @@ pub(crate) fn check_type_annotations(
         ("optParam", true),
         ("autoParam", true),
     ] {
-        let Some((_, _, decl)) = idx.get_path(arena, &[name]) else {
+        let Some((_, decl)) = idx.get_path(view, &[name]) else {
             continue;
         };
-        let Decl::Definition {
-            level_params,
-            ty,
-            val,
-            safety,
-            ..
-        } = decl
-        else {
+        let AuditDeclKind::Def { rhs: val } = decl.kind else {
             return Err(pin_err(format!("`{name}` must be a safe definition")));
         };
-        if *safety != DefinitionSafety::Safe || level_params.len() != 1 {
+        if decl.level_params.len() != 1 {
             return Err(pin_err(format!(
                 "`{name}` must be a safe definition with 1 universe parameter"
             )));
@@ -464,8 +449,8 @@ pub(crate) fn check_type_annotations(
                 pat_lams(vec![pat_sort_p(0)], pat_bv(0)),
             )
         };
-        if !match_ty_pat(arena, pool, level_params, *ty, &ty_pat)
-            || !match_ty_pat(arena, pool, level_params, *val, &val_pat)
+        if !match_ty_pat(view, pool, decl.level_params, decl.ty, &ty_pat)
+            || !match_ty_pat(view, pool, decl.level_params, val, &val_pat)
         {
             return Err(pin_err(format!(
                 "`{name}` must be a canonical identity type annotation"
@@ -476,18 +461,18 @@ pub(crate) fn check_type_annotations(
 }
 
 pub(crate) fn check_nat_le_canonical(
-    arena: &GlobalArena,
-    idx: &DeclIndex,
+    view: &AuditProgramView<'_>,
+    idx: &AuditDeclIndex,
     pool: &mut LevelPool<'_>,
     nat_n: NameId,
     succ_n: NameId,
 ) -> Result<NameId, KernelError> {
-    let (le_n, _, le_d) = idx.require_path(arena, &["Nat", "le"], "Nat.le")?;
-    let (refl_n, _, refl_d) = idx.require_path(arena, &["Nat", "le", "refl"], "Nat.le")?;
-    let (step_n, _, step_d) = idx.require_path(arena, &["Nat", "le", "step"], "Nat.le")?;
+    let (le_n, le_d) = idx.require_path(view, &["Nat", "le"], "Nat.le")?;
+    let (refl_n, refl_d) = idx.require_path(view, &["Nat", "le", "refl"], "Nat.le")?;
+    let (step_n, step_d) = idx.require_path(view, &["Nat", "le", "step"], "Nat.le")?;
 
     check_ind_spec(
-        arena,
+        view,
         pool,
         le_d,
         &IndSpec::new(
@@ -503,7 +488,7 @@ pub(crate) fn check_nat_le_canonical(
         .reflexive(false),
     )?;
     check_ctor_spec(
-        arena,
+        view,
         pool,
         refl_d,
         &CtorSpec::new(
@@ -521,7 +506,7 @@ pub(crate) fn check_nat_le_canonical(
         ),
     )?;
     check_ctor_spec(
-        arena,
+        view,
         pool,
         step_d,
         &CtorSpec::new(
@@ -549,17 +534,17 @@ pub(crate) fn check_nat_le_canonical(
 }
 
 pub(crate) fn check_or_and_canonical(
-    arena: &GlobalArena,
-    idx: &DeclIndex,
+    view: &AuditProgramView<'_>,
+    idx: &AuditDeclIndex,
     pool: &mut LevelPool<'_>,
 ) -> Result<(NameId, NameId), KernelError> {
-    let (or_n, _, or_d) = idx.require_path(arena, &["Or"], "Char")?;
-    let (inl_n, _, inl_d) = idx.require_path(arena, &["Or", "inl"], "Or")?;
-    let (inr_n, _, inr_d) = idx.require_path(arena, &["Or", "inr"], "Or")?;
+    let (or_n, or_d) = idx.require_path(view, &["Or"], "Char")?;
+    let (inl_n, inl_d) = idx.require_path(view, &["Or", "inl"], "Or")?;
+    let (inr_n, inr_d) = idx.require_path(view, &["Or", "inr"], "Or")?;
 
     let prop2_prop = pat_pis(vec![pat_prop(), pat_prop()], pat_prop());
     check_ind_spec(
-        arena,
+        view,
         pool,
         or_d,
         &IndSpec::new(
@@ -577,7 +562,7 @@ pub(crate) fn check_or_and_canonical(
         (inr_n, inr_d, 1, 0, "Or.inr"),
     ] {
         check_ctor_spec(
-            arena,
+            view,
             pool,
             decl,
             &CtorSpec::new(
@@ -596,16 +581,16 @@ pub(crate) fn check_or_and_canonical(
         )?;
     }
 
-    let (and_n, _, and_d) = idx.require_path(arena, &["And"], "Char")?;
-    let (intro_n, _, intro_d) = idx.require_path(arena, &["And", "intro"], "And")?;
+    let (and_n, and_d) = idx.require_path(view, &["And"], "Char")?;
+    let (intro_n, intro_d) = idx.require_path(view, &["And", "intro"], "And")?;
     check_ind_spec(
-        arena,
+        view,
         pool,
         and_d,
         &IndSpec::new(and_n, "And", 0, 2, 0, &[intro_n], Some(prop2_prop)),
     )?;
     check_ctor_spec(
-        arena,
+        view,
         pool,
         intro_d,
         &CtorSpec::new(
@@ -626,15 +611,15 @@ pub(crate) fn check_or_and_canonical(
 }
 
 pub(crate) fn check_psigma_canonical(
-    arena: &GlobalArena,
-    idx: &DeclIndex,
+    view: &AuditProgramView<'_>,
+    idx: &AuditDeclIndex,
     pool: &mut LevelPool<'_>,
 ) -> Result<(NameId, NameId), KernelError> {
-    let (ps_n, _, ps_d) = idx.require_path(arena, &["PSigma"], "PSigma")?;
-    let (mk_n, _, mk_d) = idx.require_path(arena, &["PSigma", "mk"], "PSigma")?;
+    let (ps_n, ps_d) = idx.require_path(view, &["PSigma"], "PSigma")?;
+    let (mk_n, mk_d) = idx.require_path(view, &["PSigma", "mk"], "PSigma")?;
 
     check_ind_spec(
-        arena,
+        view,
         pool,
         ps_d,
         &IndSpec::new(
@@ -653,7 +638,7 @@ pub(crate) fn check_psigma_canonical(
         .reflexive(false),
     )?;
     check_ctor_spec(
-        arena,
+        view,
         pool,
         mk_d,
         &CtorSpec::new(mk_n, ps_n, "PSigma.mk", 2, 2, 2, 0, None),
@@ -663,18 +648,18 @@ pub(crate) fn check_psigma_canonical(
 
 /// Strictly pin canonical `Acc`, `Acc.intro`, and non-K `Acc.rec`.
 pub(crate) fn check_acc_canonical<'a>(
-    arena: &GlobalArena,
-    idx: &DeclIndex,
+    view: &AuditProgramView<'_>,
+    idx: &AuditDeclIndex,
     pool: &mut LevelPool<'_>,
     tc: &mut PinTc<'a>,
 ) -> Result<(NameId, NameId, NameId), KernelError> {
-    let (acc_n, _, acc_d) = idx.require_path(arena, &["Acc"], "Acc")?;
-    let (intro_n, _, intro_d) = idx.require_path(arena, &["Acc", "intro"], "Acc")?;
-    let (rec_n, _, rec_d) = idx.require_path(arena, &["Acc", "rec"], "Acc")?;
+    let (acc_n, acc_d) = idx.require_path(view, &["Acc"], "Acc")?;
+    let (intro_n, intro_d) = idx.require_path(view, &["Acc", "intro"], "Acc")?;
+    let (rec_n, rec_d) = idx.require_path(view, &["Acc", "rec"], "Acc")?;
 
     let rel_pat = pat_pis(vec![pat_bv(0), pat_bv(1)], pat_prop());
     check_ind_spec(
-        arena,
+        view,
         pool,
         acc_d,
         &IndSpec::new(
@@ -697,7 +682,7 @@ pub(crate) fn check_acc_canonical<'a>(
         pat_apps(pat_cp(acc_n, 0), vec![pat_bv(4), pat_bv(3), pat_bv(1)]),
     );
     check_ctor_spec(
-        arena,
+        view,
         pool,
         intro_d,
         &CtorSpec::new(
@@ -715,7 +700,7 @@ pub(crate) fn check_acc_canonical<'a>(
         ),
     )?;
     check_rec_spec(
-        arena,
+        view,
         pool,
         rec_d,
         &RecSpec {
@@ -789,17 +774,17 @@ pub(crate) fn check_acc_canonical<'a>(
 }
 
 pub(crate) fn check_fin_canonical<'a>(
-    arena: &GlobalArena,
-    idx: &DeclIndex,
+    view: &AuditProgramView<'_>,
+    idx: &AuditDeclIndex,
     pool: &mut LevelPool<'_>,
     tc: &mut PinTc<'a>,
     nat: NatFamily,
     nat_le_n: NameId,
 ) -> Result<NameId, KernelError> {
-    let (fin_n, _, fin_d) = idx.require_path(arena, &["Fin"], "Fin")?;
-    let (mk_n, _, mk_d) = idx.require_path(arena, &["Fin", "mk"], "Fin")?;
+    let (fin_n, fin_d) = idx.require_path(view, &["Fin"], "Fin")?;
+    let (mk_n, mk_d) = idx.require_path(view, &["Fin", "mk"], "Fin")?;
     check_ind_spec(
-        arena,
+        view,
         pool,
         fin_d,
         &IndSpec::new(
@@ -814,15 +799,15 @@ pub(crate) fn check_fin_canonical<'a>(
         .rec(false)
         .reflexive(false),
     )?;
-    let c_mk = check_ctor_spec(
-        arena,
+    let (c_mk, _) = check_ctor_spec(
+        view,
         pool,
         mk_d,
         &CtorSpec::new(mk_n, fin_n, "Fin.mk", 0, 1, 2, 0, None),
     )?;
 
     let nat_c = tc.mk_const(nat.nat, &[]);
-    let c_ty_v = tc.eval_arena_expr(arena, c_mk.ty)?;
+    let c_ty_v = tc.eval_expr(c_mk.ty)?;
     let ok = (|| -> Result<bool, KernelError> {
         let Some((vn, r1)) = tc.peel_pi_eq(c_ty_v, nat_c)? else {
             return Ok(false);
@@ -847,18 +832,18 @@ pub(crate) fn check_fin_canonical<'a>(
 }
 
 pub(crate) fn check_bitvec_canonical<'a>(
-    arena: &GlobalArena,
-    idx: &DeclIndex,
+    view: &AuditProgramView<'_>,
+    idx: &AuditDeclIndex,
     pool: &mut LevelPool<'_>,
     tc: &mut PinTc<'a>,
     nat: NatFamily,
     pow_n: NameId,
     fin_n: NameId,
 ) -> Result<NameId, KernelError> {
-    let (bv_n, _, bv_d) = idx.require_path(arena, &["BitVec"], "BitVec")?;
-    let (of_fin_n, _, of_fin_d) = idx.require_path(arena, &["BitVec", "ofFin"], "BitVec")?;
+    let (bv_n, bv_d) = idx.require_path(view, &["BitVec"], "BitVec")?;
+    let (of_fin_n, of_fin_d) = idx.require_path(view, &["BitVec", "ofFin"], "BitVec")?;
     check_ind_spec(
-        arena,
+        view,
         pool,
         bv_d,
         &IndSpec::new(
@@ -873,8 +858,8 @@ pub(crate) fn check_bitvec_canonical<'a>(
         .rec(false)
         .reflexive(false),
     )?;
-    let c = check_ctor_spec(
-        arena,
+    let (c, _) = check_ctor_spec(
+        view,
         pool,
         of_fin_d,
         &CtorSpec::new(of_fin_n, bv_n, "BitVec.ofFin", 0, 1, 1, 0, None),
@@ -882,7 +867,7 @@ pub(crate) fn check_bitvec_canonical<'a>(
 
     let nat_c = tc.mk_const(nat.nat, &[]);
     let two_c = tc.mk_nat_u64(2);
-    let c_ty_v = tc.eval_arena_expr(arena, c.ty)?;
+    let c_ty_v = tc.eval_expr(c.ty)?;
     let ok = (|| -> Result<bool, KernelError> {
         let Some((vw, r1)) = tc.peel_pi_eq(c_ty_v, nat_c)? else {
             return Ok(false);

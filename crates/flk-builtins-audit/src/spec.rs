@@ -1,8 +1,11 @@
 //! Declarative structural specification engine (`LvlPat`, `TyPat`, `IndSpec`, `CtorSpec`, `RecSpec`)
-//! for canonical Lean 4 inductive, constructor, and recursor signatures.
+//! for canonical Lean 4 inductive, constructor, and recursor signatures directly over
+//! [`AuditProgramView`].
 
-use flk_ir::arena::intern::GlobalArena;
-use flk_ir::types::{Decl, ExprId, ExprTag, KernelError, LevelId, NameId};
+use flk_ir::types::{KernelError, LevelId, NameId};
+use flk_kernel::audit_support::{
+    AuditCtor, AuditDecl, AuditDeclKind, AuditExpr, AuditExprKind, AuditProgramView,
+};
 
 use crate::pin_err;
 use crate::subset::LevelPool;
@@ -91,35 +94,44 @@ pub(crate) fn pat_lams(doms: Vec<TyPat>, mut body: TyPat) -> TyPat {
     body
 }
 
-pub(crate) fn strip_mdata(arena: &GlobalArena, mut e: ExprId) -> ExprId {
-    let limit = arena.expr_hot.len().saturating_add(1);
-    for _ in 0..limit {
-        match arena.expr_hot.get(e.0 as usize) {
-            Some(hot) if hot.tag == ExprTag::MData => e = ExprId(hot.a),
-            _ => break,
-        }
+pub(crate) fn expect_lam(
+    view: &AuditProgramView<'_>,
+    e: AuditExpr,
+) -> Option<(AuditExpr, AuditExpr)> {
+    match view.expr_kind(e)? {
+        AuditExprKind::Lam(a, b) => Some((a, b)),
+        AuditExprKind::Sort(_)
+        | AuditExprKind::BVar(_)
+        | AuditExprKind::Const { .. }
+        | AuditExprKind::App(_, _)
+        | AuditExprKind::Pi(_, _)
+        | AuditExprKind::Other => None,
     }
-    e
 }
 
-pub(crate) fn expect_lam(arena: &GlobalArena, e: ExprId) -> Option<(ExprId, ExprId)> {
-    let hot = arena.expr_hot.get(strip_mdata(arena, e).0 as usize)?;
-    (hot.tag == ExprTag::Lam).then_some((ExprId(hot.a), ExprId(hot.b)))
+pub(crate) fn expect_app(
+    view: &AuditProgramView<'_>,
+    e: AuditExpr,
+) -> Option<(AuditExpr, AuditExpr)> {
+    match view.expr_kind(e)? {
+        AuditExprKind::App(a, b) => Some((a, b)),
+        AuditExprKind::Sort(_)
+        | AuditExprKind::BVar(_)
+        | AuditExprKind::Const { .. }
+        | AuditExprKind::Pi(_, _)
+        | AuditExprKind::Lam(_, _)
+        | AuditExprKind::Other => None,
+    }
 }
 
-pub(crate) fn expect_app(arena: &GlobalArena, e: ExprId) -> Option<(ExprId, ExprId)> {
-    let hot = arena.expr_hot.get(strip_mdata(arena, e).0 as usize)?;
-    (hot.tag == ExprTag::App).then_some((ExprId(hot.a), ExprId(hot.b)))
+pub(crate) fn is_const_no_levels(view: &AuditProgramView<'_>, e: AuditExpr, name: NameId) -> bool {
+    matches!(
+        view.expr_kind(e),
+        Some(AuditExprKind::Const { name: n, levels }) if n == name && levels.is_empty()
+    )
 }
 
-pub(crate) fn is_const_no_levels(arena: &GlobalArena, e: ExprId, name: NameId) -> bool {
-    arena
-        .expr_hot
-        .get(strip_mdata(arena, e).0 as usize)
-        .is_some_and(|hot| hot.tag == ExprTag::Const && hot.a == name.0 && hot.c == 0)
-}
-
-fn match_lvl_pat(pool: &mut LevelPool<'_>, lps: &[NameId], l: LevelId, pat: LvlPat) -> bool {
+fn match_lvl_pat(pool: &mut LevelPool<'_>, lps: &[u32], l: LevelId, pat: LvlPat) -> bool {
     let Some(lu) = pool.eval_level(l) else {
         return false;
     };
@@ -130,13 +142,13 @@ fn match_lvl_pat(pool: &mut LevelPool<'_>, lps: &[NameId], l: LevelId, pat: LvlP
             let Some(&p) = lps.get(i) else {
                 return false;
             };
-            pool.levels.param(p.0)
+            pool.levels.param(p)
         }
         LvlPat::ParamSucc(i) => {
             let Some(&p) = lps.get(i) else {
                 return false;
             };
-            let pu = pool.levels.param(p.0);
+            let pu = pool.levels.param(p);
             pool.levels.succ(pu)
         }
     };
@@ -144,52 +156,50 @@ fn match_lvl_pat(pool: &mut LevelPool<'_>, lps: &[NameId], l: LevelId, pat: LvlP
 }
 
 pub(crate) fn match_ty_pat(
-    arena: &GlobalArena,
+    view: &AuditProgramView<'_>,
     pool: &mut LevelPool<'_>,
-    lps: &[NameId],
-    e: ExprId,
+    lps: &[u32],
+    e: AuditExpr,
     pat: &TyPat,
 ) -> bool {
-    let clean = strip_mdata(arena, e);
-    let Some(hot) = arena.expr_hot.get(clean.0 as usize) else {
+    let Some(kind) = view.expr_kind(e) else {
         return false;
     };
     match pat {
         TyPat::Any => true,
         TyPat::Sort(lp) => {
-            hot.tag == ExprTag::Sort && match_lvl_pat(pool, lps, LevelId(hot.a), *lp)
+            matches!(kind, AuditExprKind::Sort(l) if match_lvl_pat(pool, lps, l, *lp))
         }
-        TyPat::BVar(idx) => hot.tag == ExprTag::BVar && hot.a == *idx,
+        TyPat::BVar(idx) => matches!(kind, AuditExprKind::BVar(b) if b == *idx),
         TyPat::Const(name, lvls) => {
-            if hot.tag != ExprTag::Const || hot.a != name.0 || hot.c as usize != lvls.len() {
-                return false;
-            }
-            if lvls.is_empty() {
-                return true;
-            }
-            let start = hot.b as usize;
-            let Some(slice) = arena.cold_levels.get(start..start + lvls.len()) else {
+            let AuditExprKind::Const { name: n, levels } = kind else {
                 return false;
             };
-            slice
+            if n != *name || levels.len() != lvls.len() {
+                return false;
+            }
+            levels
                 .iter()
                 .zip(lvls.iter())
-                .all(|(&l, &p)| match_lvl_pat(pool, lps, l, p))
+                .all(|(&l, &p)| match_lvl_pat(pool, lps, LevelId(l), p))
         }
         TyPat::App(f, a) => {
-            hot.tag == ExprTag::App
-                && match_ty_pat(arena, pool, lps, ExprId(hot.a), f)
-                && match_ty_pat(arena, pool, lps, ExprId(hot.b), a)
+            let AuditExprKind::App(fa, fb) = kind else {
+                return false;
+            };
+            match_ty_pat(view, pool, lps, fa, f) && match_ty_pat(view, pool, lps, fb, a)
         }
         TyPat::Pi(d, b) => {
-            hot.tag == ExprTag::ForallE
-                && match_ty_pat(arena, pool, lps, ExprId(hot.a), d)
-                && match_ty_pat(arena, pool, lps, ExprId(hot.b), b)
+            let AuditExprKind::Pi(da, db) = kind else {
+                return false;
+            };
+            match_ty_pat(view, pool, lps, da, d) && match_ty_pat(view, pool, lps, db, b)
         }
         TyPat::Lam(d, b) => {
-            hot.tag == ExprTag::Lam
-                && match_ty_pat(arena, pool, lps, ExprId(hot.a), d)
-                && match_ty_pat(arena, pool, lps, ExprId(hot.b), b)
+            let AuditExprKind::Lam(da, db) = kind else {
+                return false;
+            };
+            match_ty_pat(view, pool, lps, da, d) && match_ty_pat(view, pool, lps, db, b)
         }
     }
 }
@@ -296,26 +306,31 @@ pub(crate) struct RecSpec<'a> {
 }
 
 pub(crate) fn check_ind_spec(
-    arena: &GlobalArena,
+    view: &AuditProgramView<'_>,
     pool: &mut LevelPool<'_>,
-    decl: &Decl,
+    decl: AuditDecl<'_>,
     spec: &IndSpec<'_>,
 ) -> Result<(), KernelError> {
-    let Decl::Inductive(ind) = decl else {
+    let AuditDeclKind::Ind(ind) = decl.kind else {
         return Err(pin_err(format!(
             "`{}` must be an inductive type",
             spec.label
         )));
     };
-    let meta_ok = !ind.is_unsafe
-        && ind.level_params.len() == spec.level_params
+    let ctors_ok = ind.ctors.len() == spec.ctors.len()
+        && ind
+            .ctors
+            .iter()
+            .zip(spec.ctors.iter())
+            .all(|(&got, exp)| got == exp.0);
+    let meta_ok = decl.level_params.len() == spec.level_params
         && ind.num_params == spec.num_params
         && ind.num_indices == spec.num_indices
         && ind.num_nested == 0
         && spec.is_rec.is_none_or(|r| ind.is_rec == r)
         && spec.is_reflexive.is_none_or(|r| ind.is_reflexive == r)
-        && ind.all.as_ref() == [spec.name]
-        && ind.ctors.as_ref() == spec.ctors;
+        && ind.all == [spec.name.0]
+        && ctors_ok;
     if !meta_ok {
         return Err(pin_err(format!(
             "`{}` inductive metadata does not match canonical specification",
@@ -323,7 +338,7 @@ pub(crate) fn check_ind_spec(
         )));
     }
     if let Some(pat) = &spec.ty {
-        if !match_ty_pat(arena, pool, &ind.level_params, ind.ty, pat) {
+        if !match_ty_pat(view, pool, decl.level_params, decl.ty, pat) {
             return Err(pin_err(format!(
                 "`{}` type does not match canonical signature",
                 spec.label
@@ -334,18 +349,17 @@ pub(crate) fn check_ind_spec(
 }
 
 pub(crate) fn check_ctor_spec<'a>(
-    arena: &GlobalArena,
+    view: &AuditProgramView<'_>,
     pool: &mut LevelPool<'_>,
-    decl: &'a Decl,
+    decl: AuditDecl<'a>,
     spec: &CtorSpec<'_>,
-) -> Result<&'a flk_ir::types::ConstructorInfo, KernelError> {
-    let Decl::Constructor(c) = decl else {
+) -> Result<(AuditDecl<'a>, AuditCtor), KernelError> {
+    let AuditDeclKind::Ctor(c) = decl.kind else {
         return Err(pin_err(format!("`{}` must be a constructor", spec.label)));
     };
-    let meta_ok = !c.is_unsafe
-        && c.name == spec.name
-        && c.indep_ind == spec.ind
-        && c.level_params.len() == spec.level_params
+    let meta_ok = decl.name == spec.name
+        && c.induct == spec.ind
+        && decl.level_params.len() == spec.level_params
         && c.num_params == spec.num_params
         && c.num_fields == spec.num_fields
         && c.cidx == spec.cidx;
@@ -356,41 +370,40 @@ pub(crate) fn check_ctor_spec<'a>(
         )));
     }
     if let Some(pat) = &spec.ty {
-        if !match_ty_pat(arena, pool, &c.level_params, c.ty, pat) {
+        if !match_ty_pat(view, pool, decl.level_params, decl.ty, pat) {
             return Err(pin_err(format!(
                 "`{}` type does not match canonical signature",
                 spec.label
             )));
         }
     }
-    Ok(c)
+    Ok((decl, c))
 }
 
 pub(crate) fn check_rec_spec(
-    arena: &GlobalArena,
+    view: &AuditProgramView<'_>,
     pool: &mut LevelPool<'_>,
-    decl: &Decl,
+    decl: AuditDecl<'_>,
     spec: &RecSpec<'_>,
 ) -> Result<(), KernelError> {
-    let Decl::Recursor(r) = decl else {
+    let AuditDeclKind::Rec(r) = decl.kind else {
         return Err(pin_err(format!("`{}` must be a recursor", spec.label)));
     };
     let lps_distinct = !spec.distinct_level_params
-        || (0..r.level_params.len()).all(|i| !r.level_params[i + 1..].contains(&r.level_params[i]));
-    let rules_meta_ok = r.rules.len() == spec.rules.len()
-        && r.rules
-            .iter()
+        || (0..decl.level_params.len())
+            .all(|i| !decl.level_params[i + 1..].contains(&decl.level_params[i]));
+    let rules_meta_ok = r.rule_count() == spec.rules.len()
+        && r.rules_iter()
             .zip(spec.rules.iter())
             .all(|(got, (ctor, nfields, _))| got.ctor == *ctor && got.nfields == *nfields);
-    let meta_ok = !r.is_unsafe
-        && r.k == spec.k
-        && r.level_params.len() == spec.level_params
+    let meta_ok = r.k == spec.k
+        && decl.level_params.len() == spec.level_params
         && lps_distinct
         && r.num_params == spec.num_params
         && r.num_indices == spec.num_indices
         && r.num_motives == spec.num_motives
         && r.num_minors as usize == spec.rules.len()
-        && r.all.as_ref() == [spec.ind]
+        && r.all == [spec.ind.0]
         && rules_meta_ok;
     if !meta_ok {
         return Err(pin_err(format!(
@@ -399,16 +412,16 @@ pub(crate) fn check_rec_spec(
         )));
     }
     if let Some(pat) = &spec.ty {
-        if !match_ty_pat(arena, pool, &r.level_params, r.ty, pat) {
+        if !match_ty_pat(view, pool, decl.level_params, decl.ty, pat) {
             return Err(pin_err(format!(
                 "`{}` type does not match canonical eliminator signature",
                 spec.label
             )));
         }
     }
-    for (rule, (_, _, rhs_pat)) in r.rules.iter().zip(spec.rules.iter()) {
+    for (rule, (_, _, rhs_pat)) in r.rules_iter().zip(spec.rules.iter()) {
         if let Some(pat) = rhs_pat {
-            if !match_ty_pat(arena, pool, &r.level_params, rule.rhs, pat) {
+            if !match_ty_pat(view, pool, decl.level_params, rule.rhs, pat) {
                 return Err(pin_err(format!(
                     "`{}` recursor rule RHS does not match canonical specification",
                     spec.label
