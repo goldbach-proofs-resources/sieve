@@ -45,6 +45,9 @@ pub(crate) struct Check<'a> {
     /// Cold free-variable environment bound ONLY during `V2Transaction` elaborator/LSP queries.
     /// Always `None` during declaration/module checking so `TAG_FVAR` strictly fails with `LOOSE_FVAR`.
     pub(crate) fvar_vals: Option<Map<u32, V>>,
+    /// Optional per-instance heap capacity cap enforced in both debug and release builds
+    /// (used by bounded primitive certification to bound worst-case memory on untrusted inputs).
+    pub(crate) heap_cap: usize,
     #[cfg(test)]
     pub(crate) heap_cap_override: Option<usize>,
 }
@@ -85,6 +88,7 @@ impl<'a> Check<'a> {
             whnf_used_k: false,
             transparency: TransparencyMode::All,
             fvar_vals: None,
+            heap_cap: usize::MAX,
             #[cfg(test)]
             heap_cap_override: None,
         }
@@ -718,6 +722,12 @@ impl<'a> Check<'a> {
             if self.h.val.len() >= cap || self.h.args.len() >= cap || self.h.env.len() >= cap {
                 return Err(V2Error::declined("checker heap capacity limit"));
             }
+        }
+        if self.h.val.len() >= self.heap_cap
+            || self.h.args.len() >= self.heap_cap
+            || self.h.env.len() >= self.heap_cap
+        {
+            return Err(V2Error::BudgetExhausted);
         }
         if self.h.val.len() >= MAX_HEAP_VALS
             || self.h.args.len() >= MAX_HEAP_ARGS

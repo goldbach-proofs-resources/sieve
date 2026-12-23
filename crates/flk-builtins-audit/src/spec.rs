@@ -29,106 +29,56 @@ pub(crate) enum TyPat {
     Lam(Box<TyPat>, Box<TyPat>),
 }
 
-pub(crate) fn pat_any() -> TyPat {
-    TyPat::Any
-}
-
-pub(crate) fn pat_prop() -> TyPat {
-    TyPat::Sort(LvlPat::Zero)
-}
-
-pub(crate) fn pat_type0() -> TyPat {
-    TyPat::Sort(LvlPat::One)
-}
-
-pub(crate) fn pat_sort_p(i: usize) -> TyPat {
-    TyPat::Sort(LvlPat::Param(i))
-}
-
-pub(crate) fn pat_type_p(i: usize) -> TyPat {
-    TyPat::Sort(LvlPat::ParamSucc(i))
-}
-
-pub(crate) fn pat_bv(idx: u32) -> TyPat {
-    TyPat::BVar(idx)
-}
-
-pub(crate) fn pat_c0(name: NameId) -> TyPat {
-    TyPat::Const(name, Vec::new())
-}
-
-pub(crate) fn pat_cp(name: NameId, lp_idx: usize) -> TyPat {
-    TyPat::Const(name, vec![LvlPat::Param(lp_idx)])
-}
-
-pub(crate) fn pat_cz(name: NameId) -> TyPat {
-    TyPat::Const(name, vec![LvlPat::Zero])
-}
-
-pub(crate) fn pat_app(f: TyPat, a: TyPat) -> TyPat {
-    TyPat::App(Box::new(f), Box::new(a))
-}
-
-pub(crate) fn pat_apps(mut f: TyPat, args: Vec<TyPat>) -> TyPat {
-    for a in args {
-        f = pat_app(f, a);
+impl TyPat {
+    pub(crate) fn any() -> Self {
+        Self::Any
     }
-    f
-}
-
-pub(crate) fn pat_pi(dom: TyPat, body: TyPat) -> TyPat {
-    TyPat::Pi(Box::new(dom), Box::new(body))
-}
-
-pub(crate) fn pat_pis(doms: Vec<TyPat>, mut ret: TyPat) -> TyPat {
-    for d in doms.into_iter().rev() {
-        ret = pat_pi(d, ret);
+    pub(crate) fn prop() -> Self {
+        Self::Sort(LvlPat::Zero)
     }
-    ret
-}
-
-pub(crate) fn pat_lams(doms: Vec<TyPat>, mut body: TyPat) -> TyPat {
-    for d in doms.into_iter().rev() {
-        body = TyPat::Lam(Box::new(d), Box::new(body));
+    pub(crate) fn type0() -> Self {
+        Self::Sort(LvlPat::One)
     }
-    body
-}
-
-pub(crate) fn expect_lam(
-    view: &AuditProgramView<'_>,
-    e: AuditExpr,
-) -> Option<(AuditExpr, AuditExpr)> {
-    match view.expr_kind(e)? {
-        AuditExprKind::Lam(a, b) => Some((a, b)),
-        AuditExprKind::Sort(_)
-        | AuditExprKind::BVar(_)
-        | AuditExprKind::Const { .. }
-        | AuditExprKind::App(_, _)
-        | AuditExprKind::Pi(_, _)
-        | AuditExprKind::Other => None,
+    pub(crate) fn sort_p(i: usize) -> Self {
+        Self::Sort(LvlPat::Param(i))
     }
-}
-
-pub(crate) fn expect_app(
-    view: &AuditProgramView<'_>,
-    e: AuditExpr,
-) -> Option<(AuditExpr, AuditExpr)> {
-    match view.expr_kind(e)? {
-        AuditExprKind::App(a, b) => Some((a, b)),
-        AuditExprKind::Sort(_)
-        | AuditExprKind::BVar(_)
-        | AuditExprKind::Const { .. }
-        | AuditExprKind::Pi(_, _)
-        | AuditExprKind::Lam(_, _)
-        | AuditExprKind::Other => None,
+    pub(crate) fn type_p(i: usize) -> Self {
+        Self::Sort(LvlPat::ParamSucc(i))
     }
-}
-
-pub(crate) fn is_const_no_levels(view: &AuditProgramView<'_>, e: AuditExpr, name: NameId) -> bool {
-    matches!(
-        view.expr_kind(e),
-        Some(AuditExprKind::Const { name: n, levels }) if n == name && levels.is_empty()
-    )
+    pub(crate) fn bv(idx: u32) -> Self {
+        Self::BVar(idx)
+    }
+    pub(crate) fn c0(name: NameId) -> Self {
+        Self::Const(name, Vec::new())
+    }
+    pub(crate) fn cp(name: NameId, lp: usize) -> Self {
+        Self::Const(name, vec![LvlPat::Param(lp)])
+    }
+    pub(crate) fn cz(name: NameId) -> Self {
+        Self::Const(name, vec![LvlPat::Zero])
+    }
+    pub(crate) fn app(self, a: Self) -> Self {
+        Self::App(Box::new(self), Box::new(a))
+    }
+    pub(crate) fn apps(mut self, args: impl IntoIterator<Item = Self>) -> Self {
+        for a in args {
+            self = self.app(a);
+        }
+        self
+    }
+    pub(crate) fn pi(d: Self, b: Self) -> Self {
+        Self::Pi(Box::new(d), Box::new(b))
+    }
+    pub(crate) fn pis(doms: impl IntoIterator<Item = Self>, ret: Self) -> Self {
+        let ds: Vec<_> = doms.into_iter().collect();
+        ds.into_iter().rev().fold(ret, |acc, d| Self::pi(d, acc))
+    }
+    pub(crate) fn lams(doms: impl IntoIterator<Item = Self>, body: Self) -> Self {
+        let ds: Vec<_> = doms.into_iter().collect();
+        ds.into_iter()
+            .rev()
+            .fold(body, |acc, d| Self::Lam(Box::new(d), Box::new(acc)))
+    }
 }
 
 fn match_lvl_pat(pool: &mut LevelPool<'_>, lps: &[u32], l: LevelId, pat: LvlPat) -> bool {
@@ -138,19 +88,17 @@ fn match_lvl_pat(pool: &mut LevelPool<'_>, lps: &[u32], l: LevelId, pat: LvlPat)
     let expected = match pat {
         LvlPat::Zero => 0,
         LvlPat::One => pool.levels.succ(0),
-        LvlPat::Param(i) => {
-            let Some(&p) = lps.get(i) else {
-                return false;
-            };
-            pool.levels.param(p)
-        }
-        LvlPat::ParamSucc(i) => {
-            let Some(&p) = lps.get(i) else {
-                return false;
-            };
-            let pu = pool.levels.param(p);
-            pool.levels.succ(pu)
-        }
+        LvlPat::Param(i) => match lps.get(i) {
+            Some(&p) => pool.levels.param(p),
+            None => return false,
+        },
+        LvlPat::ParamSucc(i) => match lps.get(i) {
+            Some(&p) => {
+                let pu = pool.levels.param(p);
+                pool.levels.succ(pu)
+            }
+            None => return false,
+        },
     };
     pool.levels.is_eq(lu, expected).unwrap_or(false)
 }
@@ -172,35 +120,17 @@ pub(crate) fn match_ty_pat(
         }
         TyPat::BVar(idx) => matches!(kind, AuditExprKind::BVar(b) if b == *idx),
         TyPat::Const(name, lvls) => {
-            let AuditExprKind::Const { name: n, levels } = kind else {
-                return false;
-            };
-            if n != *name || levels.len() != lvls.len() {
-                return false;
-            }
-            levels
-                .iter()
-                .zip(lvls.iter())
-                .all(|(&l, &p)| match_lvl_pat(pool, lps, LevelId(l), p))
+            matches!(kind, AuditExprKind::Const { name: n, levels }
+                if n == *name
+                    && levels.len() == lvls.len()
+                    && levels.iter().zip(lvls).all(|(&l, &p)| match_lvl_pat(pool, lps, LevelId(l), p)))
         }
-        TyPat::App(f, a) => {
-            let AuditExprKind::App(fa, fb) = kind else {
-                return false;
-            };
-            match_ty_pat(view, pool, lps, fa, f) && match_ty_pat(view, pool, lps, fb, a)
-        }
-        TyPat::Pi(d, b) => {
-            let AuditExprKind::Pi(da, db) = kind else {
-                return false;
-            };
-            match_ty_pat(view, pool, lps, da, d) && match_ty_pat(view, pool, lps, db, b)
-        }
-        TyPat::Lam(d, b) => {
-            let AuditExprKind::Lam(da, db) = kind else {
-                return false;
-            };
-            match_ty_pat(view, pool, lps, da, d) && match_ty_pat(view, pool, lps, db, b)
-        }
+        TyPat::App(f, a) => matches!(kind, AuditExprKind::App(fa, fb)
+            if match_ty_pat(view, pool, lps, fa, f) && match_ty_pat(view, pool, lps, fb, a)),
+        TyPat::Pi(d, b) => matches!(kind, AuditExprKind::Pi(da, db)
+            if match_ty_pat(view, pool, lps, da, d) && match_ty_pat(view, pool, lps, db, b)),
+        TyPat::Lam(d, b) => matches!(kind, AuditExprKind::Lam(da, db)
+            if match_ty_pat(view, pool, lps, da, d) && match_ty_pat(view, pool, lps, db, b)),
     }
 }
 
@@ -212,35 +142,33 @@ pub(crate) struct IndSpec<'a> {
     pub num_indices: u32,
     pub is_rec: Option<bool>,
     pub is_reflexive: Option<bool>,
-    pub ctors: &'a [NameId],
+    pub ctors: Vec<NameId>,
     pub ty: Option<TyPat>,
 }
 
 impl<'a> IndSpec<'a> {
-    pub(crate) fn new(
+    pub(crate) fn of(
         name: NameId,
         label: &'a str,
-        level_params: usize,
-        num_params: u32,
-        num_indices: u32,
-        ctors: &'a [NameId],
+        arity: (usize, u32, u32),
+        ctors: &[NameId],
         ty: Option<TyPat>,
     ) -> Self {
         Self {
             name,
             label,
-            level_params,
-            num_params,
-            num_indices,
+            level_params: arity.0,
+            num_params: arity.1,
+            num_indices: arity.2,
             is_rec: None,
             is_reflexive: None,
-            ctors,
+            ctors: ctors.to_vec(),
             ty,
         }
     }
 
     pub(crate) fn struct0(name: NameId, label: &'a str, ctors: &'a [NameId]) -> Self {
-        Self::new(name, label, 0, 0, 0, ctors, Some(pat_type0()))
+        Self::of(name, label, (0, 0, 0), ctors, Some(TyPat::type0()))
             .rec(false)
             .reflexive(false)
     }
@@ -268,25 +196,21 @@ pub(crate) struct CtorSpec<'a> {
 }
 
 impl<'a> CtorSpec<'a> {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub(crate) fn of(
         name: NameId,
         ind: NameId,
         label: &'a str,
-        level_params: usize,
-        num_params: u32,
-        num_fields: u32,
-        cidx: u32,
+        shape: (usize, u32, u32, u32),
         ty: Option<TyPat>,
     ) -> Self {
         Self {
             name,
             ind,
             label,
-            level_params,
-            num_params,
-            num_fields,
-            cidx,
+            level_params: shape.0,
+            num_params: shape.1,
+            num_fields: shape.2,
+            cidx: shape.3,
             ty,
         }
     }
@@ -305,6 +229,47 @@ pub(crate) struct RecSpec<'a> {
     pub ty: Option<TyPat>,
 }
 
+impl<'a> RecSpec<'a> {
+    pub(crate) fn of(
+        ind: NameId,
+        label: &'a str,
+        k: bool,
+        shape: (usize, bool, u32, u32, u32),
+        rules: &'a [(NameId, u32, Option<TyPat>)],
+        ty: Option<TyPat>,
+    ) -> Self {
+        Self {
+            ind,
+            label,
+            k,
+            level_params: shape.0,
+            distinct_level_params: shape.1,
+            num_params: shape.2,
+            num_indices: shape.3,
+            num_motives: shape.4,
+            rules,
+            ty,
+        }
+    }
+}
+
+pub(crate) fn check_family(
+    view: &AuditProgramView<'_>,
+    pool: &mut LevelPool<'_>,
+    ind: (AuditDecl<'_>, IndSpec<'_>),
+    ctors: &[(AuditDecl<'_>, CtorSpec<'_>)],
+    rec: Option<(AuditDecl<'_>, RecSpec<'_>)>,
+) -> Result<(), KernelError> {
+    check_ind_spec(view, pool, ind.0, &ind.1)?;
+    for (decl, spec) in ctors {
+        check_ctor_spec(view, pool, *decl, spec)?;
+    }
+    if let Some((decl, spec)) = rec {
+        check_rec_spec(view, pool, decl, &spec)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn check_ind_spec(
     view: &AuditProgramView<'_>,
     pool: &mut LevelPool<'_>,
@@ -318,11 +283,7 @@ pub(crate) fn check_ind_spec(
         )));
     };
     let ctors_ok = ind.ctors.len() == spec.ctors.len()
-        && ind
-            .ctors
-            .iter()
-            .zip(spec.ctors.iter())
-            .all(|(&got, exp)| got == exp.0);
+        && ind.ctors.iter().zip(&spec.ctors).all(|(&g, e)| g == e.0);
     let meta_ok = decl.level_params.len() == spec.level_params
         && ind.num_params == spec.num_params
         && ind.num_indices == spec.num_indices
@@ -392,10 +353,10 @@ pub(crate) fn check_rec_spec(
     let lps_distinct = !spec.distinct_level_params
         || (0..decl.level_params.len())
             .all(|i| !decl.level_params[i + 1..].contains(&decl.level_params[i]));
-    let rules_meta_ok = r.rule_count() == spec.rules.len()
+    let rules_ok = r.rule_count() == spec.rules.len()
         && r.rules_iter()
-            .zip(spec.rules.iter())
-            .all(|(got, (ctor, nfields, _))| got.ctor == *ctor && got.nfields == *nfields);
+            .zip(spec.rules)
+            .all(|(g, (c, nf, _))| g.ctor == *c && g.nfields == *nf);
     let meta_ok = r.k == spec.k
         && decl.level_params.len() == spec.level_params
         && lps_distinct
@@ -404,7 +365,7 @@ pub(crate) fn check_rec_spec(
         && r.num_motives == spec.num_motives
         && r.num_minors as usize == spec.rules.len()
         && r.all == [spec.ind.0]
-        && rules_meta_ok;
+        && rules_ok;
     if !meta_ok {
         return Err(pin_err(format!(
             "`{}` recursor metadata does not match canonical specification",
@@ -419,7 +380,7 @@ pub(crate) fn check_rec_spec(
             )));
         }
     }
-    for (rule, (_, _, rhs_pat)) in r.rules_iter().zip(spec.rules.iter()) {
+    for (rule, (_, _, rhs_pat)) in r.rules_iter().zip(spec.rules) {
         if let Some(pat) = rhs_pat {
             if !match_ty_pat(view, pool, decl.level_params, rule.rhs, pat) {
                 return Err(pin_err(format!(

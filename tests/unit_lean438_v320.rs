@@ -1037,9 +1037,21 @@ impl ExportBuilder {
         (nm, mk, rec)
     }
 
-    /// Add `List.{u}`, `Array.{u}`, `UInt8`, `ByteArray`, `ByteArray.IsValidUTF8`, `String`.
+    /// Add `List.{u}`, `Array.{u}`, canonical `Fin`/`BitVec`/`UInt8`/`UInt8.ofNat`,
+    /// `ByteArray`, `ByteArray.{size,getAsNat!}`, `ByteArray.IsValidUTF8`, `String`.
     fn add_byte_array_and_string_prelude(&self) -> ByteArrayPrelude {
+        self.add_byte_array_and_string_prelude_with(false, false, false)
+    }
+
+    fn add_byte_array_and_string_prelude_with(
+        &self,
+        forged_size: bool,
+        forged_get: bool,
+        forged_u8_of_nat: bool,
+    ) -> ByteArrayPrelude {
         let (eq, refl, eq_rec) = self.add_eq();
+        let (tr, tr_intro, _) = self.add_true();
+        let (bool_n, bf, bt, brec) = self.add_bool();
         let (nat, zero, succ, nat_rec) = self.add_nat();
         let u = self.name(&["u"]);
         let v = self.name(&["v"]);
@@ -1056,6 +1068,127 @@ impl ExportBuilder {
         let b3 = self.bvar(3);
         let b4 = self.bvar(4);
         let b5 = self.bvar(5);
+        let nc = self.cnst(nat, &[]);
+        let zc = self.cnst(zero, &[]);
+        let sc = self.cnst(succ, &[]);
+        let nrec1 = self.cnst(nat_rec, &[l1]);
+        let bc = self.cnst(bool_n, &[]);
+        let bfc = self.cnst(bf, &[]);
+        let btc = self.cnst(bt, &[]);
+        let brec1 = self.cnst(brec, &[l1]);
+        let trc = self.cnst(tr, &[]);
+        let tric = self.cnst(tr_intro, &[]);
+        let nat_un = self.forall(nc, nc);
+        let nat_bin = self.pis(&[nc, nc], nc);
+        let nat_mot = self.lam(nc, nc);
+        let bool_mot = self.lam(nc, bc);
+        let nat_to_bool = self.forall(nc, bc);
+
+        // Canonical `Nat.pred`, `Nat.sub`, `Nat.ble`, `Nat.mod` (needed to certify `UInt8.ofNat` & `ByteArray.getAsNat!`)
+        let pred = self.name(&["Nat", "pred"]);
+        self.add_def(
+            pred,
+            &[],
+            nat_un,
+            self.lam(
+                nc,
+                self.apps(nrec1, &[nat_mot, zc, self.lams(&[nc, nc], b1), b0]),
+            ),
+            "\"abbrev\"",
+        );
+        let pred_c = self.cnst(pred, &[]);
+
+        let sub = self.name(&["Nat", "sub"]);
+        self.add_def(
+            sub,
+            &[],
+            nat_bin,
+            self.lams(
+                &[nc, nc],
+                self.apps(
+                    nrec1,
+                    &[nat_mot, b1, self.lams(&[nc, nc], self.app(pred_c, b0)), b0],
+                ),
+            ),
+            "\"abbrev\"",
+        );
+        let sub_c = self.cnst(sub, &[]);
+
+        let ble = self.name(&["Nat", "ble"]);
+        let ble_step = self.lams(
+            &[nc, nat_to_bool, nc],
+            self.apps(
+                nrec1,
+                &[bool_mot, bfc, self.lams(&[nc, bc], self.app(b3, b1)), b0],
+            ),
+        );
+        self.add_def(
+            ble,
+            &[],
+            self.pis(&[nc, nc], bc),
+            self.lams(
+                &[nc, nc],
+                self.apps(
+                    nrec1,
+                    &[
+                        self.lam(nc, nat_to_bool),
+                        self.lam(nc, btc),
+                        ble_step,
+                        b1,
+                        b0,
+                    ],
+                ),
+            ),
+            "\"abbrev\"",
+        );
+        let ble_c = self.cnst(ble, &[]);
+
+        let mod_n = self.name(&["Nat", "mod"]);
+        let mod_step = self.lams(&[nc, nat_un, nc], {
+            let sbp = self.app(sc, b4);
+            let cond = self.apps(ble_c, &[sbp, b0]);
+            let rc = self.app(b1, self.apps(sub_c, &[b0, sbp]));
+            self.apps(brec1, &[self.lam(bc, nc), b0, rc, cond])
+        });
+        self.add_def(
+            mod_n,
+            &[],
+            nat_bin,
+            self.lams(
+                &[nc, nc],
+                self.apps(
+                    nrec1,
+                    &[
+                        nat_mot,
+                        b1,
+                        self.lams(
+                            &[nc, nc],
+                            self.apps(
+                                nrec1,
+                                &[
+                                    self.lam(nc, nat_un),
+                                    self.lam(nc, b0),
+                                    mod_step,
+                                    self.apps(
+                                        brec1,
+                                        &[
+                                            self.lam(bc, nc),
+                                            self.app(sc, b3),
+                                            self.app(sc, b3),
+                                            self.apps(ble_c, &[b3, zc]),
+                                        ],
+                                    ),
+                                    b3,
+                                ],
+                            ),
+                        ),
+                        b0,
+                    ],
+                ),
+            ),
+            "\"abbrev\"",
+        );
+        let mod_c = self.cnst(mod_n, &[]);
 
         // List.{u} (α : Type u) : Type u
         let list = self.name(&["List"]);
@@ -1219,14 +1352,199 @@ impl ExportBuilder {
             }],
         );
 
-        // UInt8 : Type 0, UInt8.ofNat : Nat -> UInt8
+        // Canonical `Fin (n : Nat) | mk (val : Nat) (isLt : True) : Fin n`
+        let fin = self.name(&["Fin"]);
+        let fin_mk = self.name(&["Fin", "mk"]);
+        let fin_rec = self.name(&["Fin", "rec"]);
+        let fin_c = self.cnst(fin, &[]);
+        let fin_mk_c = self.cnst(fin_mk, &[]);
+        let fin_mk_ty = self.pis(&[nc, nc, trc], self.app(fin_c, b2));
+        let fin_m_ty = self.forall(self.app(fin_c, b0), su);
+        let fin_min_ty = self.pis(&[nc, trc], self.app(b2, self.apps(fin_mk_c, &[b3, b1, b0])));
+        let fin_rec_ty = self.pis(
+            &[nc, fin_m_ty, fin_min_ty, self.app(fin_c, b2)],
+            self.app(b2, b0),
+        );
+        let fin_rhs = self.lams(
+            &[nc, fin_m_ty, fin_min_ty, nc, trc],
+            self.apps(b2, &[b1, b0]),
+        );
+        self.add_inductive(
+            &[IndTypeSpec {
+                name: fin,
+                lparams: vec![],
+                ty: self.forall(nc, type0),
+                num_params: 1,
+                num_indices: 0,
+                all: vec![fin],
+                ctors: vec![fin_mk],
+                num_nested: 0,
+                flags: IndFlags {
+                    has_projections: true,
+                    has_eta: true,
+                    has_large_elim: true,
+                    ..Default::default()
+                },
+            }],
+            &[CtorSpec {
+                name: fin_mk,
+                lparams: vec![],
+                ty: fin_mk_ty,
+                induct: fin,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 2,
+            }],
+            &[RecSpec {
+                name: fin_rec,
+                lparams: vec![u],
+                ty: fin_rec_ty,
+                all: vec![fin],
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: vec![RecRuleSpec {
+                    ctor: fin_mk,
+                    nfields: 2,
+                    rhs: fin_rhs,
+                }],
+                k: false,
+            }],
+        );
+
+        // Canonical `BitVec (w : Nat) | ofFin (toFin : Fin 256) : BitVec w`
+        let bv = self.name(&["BitVec"]);
+        let bv_of_fin = self.name(&["BitVec", "ofFin"]);
+        let bv_rec = self.name(&["BitVec", "rec"]);
+        let bv_c = self.cnst(bv, &[]);
+        let bv_of_fin_c = self.cnst(bv_of_fin, &[]);
+        let n256 = self.nat_val("256");
+        let n8 = self.nat_val("8");
+        let fin256 = self.app(fin_c, n256);
+        let bv_m_ty = self.forall(self.app(bv_c, b0), su);
+        let bv_min_ty = self.forall(fin256, self.app(b1, self.apps(bv_of_fin_c, &[b2, b0])));
+        let bv_rec_ty = self.pis(
+            &[nc, bv_m_ty, bv_min_ty, self.app(bv_c, b2)],
+            self.app(b2, b0),
+        );
+        let bv_rhs = self.lams(&[nc, bv_m_ty, bv_min_ty, fin256], self.app(b1, b0));
+        self.add_inductive(
+            &[IndTypeSpec {
+                name: bv,
+                lparams: vec![],
+                ty: self.forall(nc, type0),
+                num_params: 1,
+                num_indices: 0,
+                all: vec![bv],
+                ctors: vec![bv_of_fin],
+                num_nested: 0,
+                flags: IndFlags {
+                    has_projections: true,
+                    has_eta: true,
+                    has_large_elim: true,
+                    ..Default::default()
+                },
+            }],
+            &[CtorSpec {
+                name: bv_of_fin,
+                lparams: vec![],
+                ty: self.pis(&[nc, fin256], self.app(bv_c, b1)),
+                induct: bv,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 1,
+            }],
+            &[RecSpec {
+                name: bv_rec,
+                lparams: vec![u],
+                ty: bv_rec_ty,
+                all: vec![bv],
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: vec![RecRuleSpec {
+                    ctor: bv_of_fin,
+                    nfields: 1,
+                    rhs: bv_rhs,
+                }],
+                k: false,
+            }],
+        );
+
+        // Canonical `UInt8 : Type 0 | ofBitVec (toBitVec : BitVec 8) : UInt8` + `UInt8.ofNat`
         let uint8 = self.name(&["UInt8"]);
+        let u8_of_bv = self.name(&["UInt8", "ofBitVec"]);
+        let u8_rec = self.name(&["UInt8", "rec"]);
         let uint8_of_nat = self.name(&["UInt8", "ofNat"]);
-        self.add_axiom(uint8, &[], type0);
-        let nc = self.cnst(nat, &[]);
         let u8c = self.cnst(uint8, &[]);
+        let u8_of_bv_c = self.cnst(u8_of_bv, &[]);
+        let bv8 = self.app(bv_c, n8);
+        let u8_m_ty = self.forall(u8c, su);
+        let u8_min_ty = self.forall(bv8, self.app(b1, self.app(u8_of_bv_c, b0)));
+        let u8_rec_ty = self.pis(&[u8_m_ty, u8_min_ty, u8c], self.app(b2, b0));
+        let u8_rhs = self.lams(&[u8_m_ty, u8_min_ty, bv8], self.app(b1, b0));
+        self.add_inductive(
+            &[IndTypeSpec {
+                name: uint8,
+                lparams: vec![],
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: vec![uint8],
+                ctors: vec![u8_of_bv],
+                num_nested: 0,
+                flags: IndFlags {
+                    has_projections: true,
+                    has_eta: true,
+                    has_large_elim: true,
+                    ..Default::default()
+                },
+            }],
+            &[CtorSpec {
+                name: u8_of_bv,
+                lparams: vec![],
+                ty: self.forall(bv8, u8c),
+                induct: uint8,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+            }],
+            &[RecSpec {
+                name: u8_rec,
+                lparams: vec![u],
+                ty: u8_rec_ty,
+                all: vec![uint8],
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: vec![RecRuleSpec {
+                    ctor: u8_of_bv,
+                    nfields: 1,
+                    rhs: u8_rhs,
+                }],
+                k: false,
+            }],
+        );
         let u8_on_ty = self.forall(nc, u8c);
-        self.add_axiom(uint8_of_nat, &[], u8_on_ty);
+        let u8_on_nat_arg = if forged_u8_of_nat {
+            zc
+        } else {
+            self.apps(mod_c, &[b0, n256])
+        };
+        let u8_on_val = self.lam(
+            nc,
+            self.app(
+                u8_of_bv_c,
+                self.apps(
+                    bv_of_fin_c,
+                    &[n8, self.apps(fin_mk_c, &[n256, u8_on_nat_arg, tric])],
+                ),
+            ),
+        );
+        self.add_def(uint8_of_nat, &[], u8_on_ty, u8_on_val, "\"abbrev\"");
 
         // ByteArray : Type 0 | mk (data : Array.{0} UInt8)
         let ba = self.name(&["ByteArray"]);
@@ -1286,13 +1604,69 @@ impl ExportBuilder {
             }],
         );
 
-        // ByteArray.size : ByteArray -> Nat, ByteArray.getAsNat! : ByteArray -> Nat -> Nat
+        // Canonical (or forged) `ByteArray.size : ByteArray -> Nat` & `ByteArray.getAsNat! : ByteArray -> Nat -> Nat`
         let ba_size = self.name(&["ByteArray", "size"]);
         let ba_get = self.name(&["ByteArray", "getAsNat!"]);
         let ba_size_ty = self.forall(ba_c, nc);
         let ba_get_ty = self.pis(&[ba_c, nc], nc);
-        self.add_axiom(ba_size, &[], ba_size_ty);
-        self.add_axiom(ba_get, &[], ba_get_ty);
+        let list0_u8 = self.app(self.cnst(list, &[0]), u8c);
+        let list_rec_10 = self.cnst(list_rec, &[l1, 0]);
+        let ba_to_list = self.proj(array, 0, self.proj(ba, 0, b0));
+        let ba_size_val = if forged_size {
+            self.lam(ba_c, zc)
+        } else {
+            self.lam(
+                ba_c,
+                self.apps(
+                    list_rec_10,
+                    &[
+                        u8c,
+                        self.lam(list0_u8, nc),
+                        zc,
+                        self.lams(&[u8c, list0_u8, nc], self.app(sc, b0)),
+                        ba_to_list,
+                    ],
+                ),
+            )
+        };
+        self.add_def(ba_size, &[], ba_size_ty, ba_size_val, "\"abbrev\"");
+
+        let ba_get_val = if forged_get {
+            self.lams(&[ba_c, nc], zc)
+        } else {
+            self.lam(
+                ba_c,
+                self.apps(
+                    list_rec_10,
+                    &[
+                        u8c,
+                        self.lam(list0_u8, nat_un),
+                        self.lam(nc, zc),
+                        self.lams(
+                            &[u8c, list0_u8, nat_un],
+                            self.lam(
+                                nc,
+                                self.apps(
+                                    nrec1,
+                                    &[
+                                        nat_mot,
+                                        self.proj(
+                                            fin,
+                                            0,
+                                            self.proj(bv, 0, self.proj(uint8, 0, b3)),
+                                        ),
+                                        self.lams(&[nc, nc], self.app(b3, b1)),
+                                        b0,
+                                    ],
+                                ),
+                            ),
+                        ),
+                        ba_to_list,
+                    ],
+                ),
+            )
+        };
+        self.add_def(ba_get, &[], ba_get_ty, ba_get_val, "\"abbrev\"");
 
         // ByteArray.IsValidUTF8 : ByteArray -> Prop
         let is_utf8 = self.name(&["ByteArray", "IsValidUTF8"]);
@@ -4100,4 +4474,138 @@ fn v320_partial_ctor_eta_through_def_wrapped_pi() {
         b.lam(wrapped_c, b.apps(refl1, &[wrapped_c, b0])),
     );
     assert_accepted_all("v320_partial_ctor_eta_wrapped_pi", &b.finish());
+}
+
+#[test]
+fn v320_issue423_forged_byte_array_and_uint8_of_nat_disabled_in_default_mode() {
+    // 1. Forged `def ByteArray.size _ := 0`:
+    //    - Trying to use native shortcut (`ByteArray.size b"abc" = 3`) MUST REJECT in default mode.
+    //    - Benign theorem following delta unfolding (`ByteArray.size b"abc" = 0`) MUST ACCEPT in default mode!
+    {
+        let b_evil = ExportBuilder::new(true);
+        let p = b_evil.add_byte_array_and_string_prelude_with(true, false, false);
+        let l1 = b_evil.l_succ(0);
+        let eq1 = b_evil.cnst(p.eq, &[l1]);
+        let refl1 = b_evil.cnst(p.refl, &[l1]);
+        let nc = b_evil.cnst(p.nat, &[]);
+        let b_abc = b_evil.byte_array_val(b"abc");
+        let n3 = b_evil.nat_val("3");
+        let thm = b_evil.name(&["forgedSizeNativeMustFail"]);
+        b_evil.add_thm(
+            thm,
+            &[],
+            b_evil.apps(
+                eq1,
+                &[nc, b_evil.app(b_evil.cnst(p.ba_size, &[]), b_abc), n3],
+            ),
+            b_evil.apps(refl1, &[nc, n3]),
+        );
+        assert_rejected_all(
+            "forged_ba_size_native",
+            &b_evil.finish(),
+            Some("TYPE_MISMATCH"),
+        );
+
+        let b_benign = ExportBuilder::new(true);
+        let p = b_benign.add_byte_array_and_string_prelude_with(true, false, false);
+        let l1 = b_benign.l_succ(0);
+        let eq1 = b_benign.cnst(p.eq, &[l1]);
+        let refl1 = b_benign.cnst(p.refl, &[l1]);
+        let nc = b_benign.cnst(p.nat, &[]);
+        let b_abc = b_benign.byte_array_val(b"abc");
+        let n0 = b_benign.nat_val("0");
+        let thm = b_benign.name(&["forgedSizeDeltaFallbackOk"]);
+        b_benign.add_thm(
+            thm,
+            &[],
+            b_benign.apps(
+                eq1,
+                &[nc, b_benign.app(b_benign.cnst(p.ba_size, &[]), b_abc), n0],
+            ),
+            b_benign.apps(refl1, &[nc, n0]),
+        );
+        assert_accepted_all("forged_ba_size_delta_fallback", &b_benign.finish());
+    }
+
+    // 2. Forged `def ByteArray.getAsNat! _ _ := 0`: native shortcut (`= 97`) MUST REJECT, delta (`= 0`) ACCEPTS.
+    {
+        let b_evil = ExportBuilder::new(true);
+        let p = b_evil.add_byte_array_and_string_prelude_with(false, true, false);
+        let l1 = b_evil.l_succ(0);
+        let eq1 = b_evil.cnst(p.eq, &[l1]);
+        let refl1 = b_evil.cnst(p.refl, &[l1]);
+        let nc = b_evil.cnst(p.nat, &[]);
+        let b_a = b_evil.byte_array_val(b"a");
+        let n0 = b_evil.nat_val("0");
+        let n97 = b_evil.nat_val("97");
+        let thm = b_evil.name(&["forgedGetNativeMustFail"]);
+        b_evil.add_thm(
+            thm,
+            &[],
+            b_evil.apps(
+                eq1,
+                &[nc, b_evil.apps(b_evil.cnst(p.ba_get, &[]), &[b_a, n0]), n97],
+            ),
+            b_evil.apps(refl1, &[nc, n97]),
+        );
+        assert_rejected_all(
+            "forged_ba_get_native",
+            &b_evil.finish(),
+            Some("TYPE_MISMATCH"),
+        );
+    }
+
+    // 3. Canonical `ByteArray.getAsNat!` + FORGED `def UInt8.ofNat _ := 0`:
+    //    `byteArrayVal "61"` expands via `UInt8.ofNat 97` which unfolds to 0; native `ByteArray.getAsNat!`
+    //    MUST be disabled so `97 = 0` CANNOT be proved in default mode (while delta `= 0` accepts)!
+    {
+        let b_evil = ExportBuilder::new(true);
+        let p = b_evil.add_byte_array_and_string_prelude_with(false, false, true);
+        let l1 = b_evil.l_succ(0);
+        let eq1 = b_evil.cnst(p.eq, &[l1]);
+        let refl1 = b_evil.cnst(p.refl, &[l1]);
+        let nc = b_evil.cnst(p.nat, &[]);
+        let b_a = b_evil.byte_array_val(b"a");
+        let n0 = b_evil.nat_val("0");
+        let n97 = b_evil.nat_val("97");
+        let thm = b_evil.name(&["forgedUInt8OfNatGetMustFail"]);
+        b_evil.add_thm(
+            thm,
+            &[],
+            b_evil.apps(
+                eq1,
+                &[nc, b_evil.apps(b_evil.cnst(p.ba_get, &[]), &[b_a, n0]), n97],
+            ),
+            b_evil.apps(refl1, &[nc, n97]),
+        );
+        assert_rejected_all(
+            "forged_uint8_of_nat_blocks_ba_get_shortcut",
+            &b_evil.finish(),
+            Some("TYPE_MISMATCH"),
+        );
+
+        let b_delta = ExportBuilder::new(true);
+        let p = b_delta.add_byte_array_and_string_prelude_with(false, false, true);
+        let l1 = b_delta.l_succ(0);
+        let eq1 = b_delta.cnst(p.eq, &[l1]);
+        let refl1 = b_delta.cnst(p.refl, &[l1]);
+        let nc = b_delta.cnst(p.nat, &[]);
+        let b_a = b_delta.byte_array_val(b"a");
+        let n0 = b_delta.nat_val("0");
+        let thm = b_delta.name(&["forgedUInt8OfNatDeltaOk"]);
+        b_delta.add_thm(
+            thm,
+            &[],
+            b_delta.apps(
+                eq1,
+                &[
+                    nc,
+                    b_delta.apps(b_delta.cnst(p.ba_get, &[]), &[b_a, n0]),
+                    n0,
+                ],
+            ),
+            b_delta.apps(refl1, &[nc, n0]),
+        );
+        assert_accepted_all("forged_uint8_of_nat_delta_fallback", &b_delta.finish());
+    }
 }

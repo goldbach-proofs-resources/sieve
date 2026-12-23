@@ -604,7 +604,9 @@ impl Check<'_> {
             return Ok(CoreStep::Done(t));
         }
         let (xs_start, xs_len) = self.arg_span(t);
-        let pos = r.major();
+        let Some(pos) = r.checked_major() else {
+            return Ok(CoreStep::Done(t));
+        };
         if pos >= xs_len {
             return Ok(CoreStep::Done(t));
         }
@@ -617,7 +619,10 @@ impl Check<'_> {
                 matches!(self.node(self.head(item)), Val::Const(k, _) if k == rule.ctor);
             if !r.k && !already_ctor {
                 if let Some(c) = self.p.ctor(rule.ctor) {
-                    if self.structure(c.induct).is_some() {
+                    if rule.fields == c.fields
+                        && (c.fields as usize) <= crate::MAX_CALL_ARITY
+                        && self.structure(c.induct).is_some()
+                    {
                         if let Some(fam) = self.p.get(c.induct) {
                             if (self.p.v320 || self.p.returns_type(fam.ty)) && d.group == fam.group
                             {
@@ -727,7 +732,7 @@ impl Check<'_> {
             rule,
             us,
             d,
-            (xs_start, pos - r.indices as usize),
+            (xs_start, pos.saturating_sub(r.indices as usize)),
             (f_start + f_off, rule.fields as usize),
             (xs_start + pos + 1, xs_len - pos - 1),
         )

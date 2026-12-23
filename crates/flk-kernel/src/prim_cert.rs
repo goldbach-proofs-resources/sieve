@@ -1,0 +1,2434 @@
+//! Always-on, O(1)-prefiltered symbolic certification for kernel native primitive shortcuts.
+//!
+//! Runs pure non-native conversion checks (strictly budgeted in steps and heap nodes, with
+//! topological declaration visibility `limit = op_ix + 1`) before enabling native shortcuts
+//! in [`Primitives`]:
+//! - All 14 native binary `Nat.*` operators (`add`, `sub`, `mul`, `pow`, `beq`, `ble`,
+//!   `shiftLeft`, `div`, `mod`, `shiftRight`, `gcd`, `land`, `lor`, `xor`), and
+//! - Lean 4.38 (`3.2.0`) `ByteArray.size` and `ByteArray.getAsNat!` (including `UInt8.ofNat`).
+//!
+//! Any candidate that fails certification (forged body, wrong signature, axiom/opaque/unsafe,
+//! cyclic/forward reference, or step/heap budget exhaustion) simply has its native shortcut
+//! disabled and falls back faithfully to ordinary kernel delta unfolding — achieving
+//! 0 false accepts, 0 false rejects, and 0 declines on forged preludes (`bad-prelude/*`).
+//!
+//! Reused directly by `flk-builtins-audit` via `audit_support` so default mode and
+//! `--verify-builtins` share one single source of truth with zero drift.
+
+use rustc_hash::FxHashSet;
+
+use crate::compute::SharedNaturals;
+use crate::nat::{NatOp, Primitives};
+use crate::source::{
+    DeclEntry, DeclKind, Name, ProgramView, SrcExpr, BVAR_MASK, E, HIGH_USE, TAG_APP, TAG_BVAR,
+    TAG_BYTES, TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
+};
+use crate::types::{LevelNode, NameId};
+use crate::{Check, Scope, Val, ABS, V};
+
+/// Default per-check step budget when certifying untrusted programs in `Primitives::new`.
+pub(crate) const DEFAULT_CERT_STEP_BUDGET: u64 = 250_000;
+/// Default heap node cap when certifying untrusted programs in `Primitives::new`.
+pub(crate) const DEFAULT_CERT_HEAP_CAP: usize = 131_072;
+
+/// Set of `Nat.*` binary operators that passed pure non-native symbolic certification.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CertifiedNatOps {
+    pub add: Option<NameId>,
+    pub sub: Option<NameId>,
+    pub mul: Option<NameId>,
+    pub pow: Option<NameId>,
+    pub beq: Option<NameId>,
+    pub ble: Option<NameId>,
+    pub shift_left: Option<NameId>,
+    pub div: Option<NameId>,
+    pub mod_n: Option<NameId>,
+    pub shift_right: Option<NameId>,
+    pub gcd: Option<NameId>,
+    pub land: Option<NameId>,
+    pub lor: Option<NameId>,
+    pub xor: Option<NameId>,
+}
+
+impl CertifiedNatOps {
+    pub fn get_by_seg(&self, seg: &str) -> Option<NameId> {
+        match seg {
+            "add" => self.add,
+            "sub" => self.sub,
+            "mul" => self.mul,
+            "pow" => self.pow,
+            "beq" => self.beq,
+            "ble" => self.ble,
+            "shiftLeft" => self.shift_left,
+            "div" => self.div,
+            "mod" => self.mod_n,
+            "shiftRight" => self.shift_right,
+            "gcd" => self.gcd,
+            "land" => self.land,
+            "lor" => self.lor,
+            "xor" => self.xor,
+            _ => None,
+        }
+    }
+}
+
+/// True iff source expression `e` in `p` contains no loose bound variables.
+pub(crate) fn expr_is_closed_bvars(p: &ProgramView<'_>, e: E) -> bool {
+    let Some(&u) = p.uses.get(e as usize) else {
+        return false;
+    };
+    if (u & BVAR_MASK) == 0 {
+        return true;
+    }
+    if (u & HIGH_USE) == 0 {
+        return false;
+    }
+    let mut stack: Vec<(E, u32)> = vec![(e, 0)];
+    let mut seen: FxHashSet<(E, u32)> = FxHashSet::default();
+    while let Some((cur, depth)) = stack.pop() {
+        if !seen.insert((cur, depth)) {
+            continue;
+        }
+        let Some(&raw) = p.exprs.get(cur as usize) else {
+            return false;
+        };
+        let node = SrcExpr::from_raw(raw);
+        match node.tag() {
+            TAG_BVAR => {
+                if node.b() >= depth {
+                    return false;
+                }
+            }
+            TAG_APP => {
+                stack.push((node.a(), depth));
+                stack.push((node.b(), depth));
+            }
+            TAG_LAM | TAG_PI => {
+                stack.push((node.a(), depth));
+                stack.push((node.b(), depth.saturating_add(1)));
+            }
+            TAG_LET => {
+                let Some(&(ty, val)) = p.lets.get(node.a() as usize) else {
+                    return false;
+                };
+                stack.push((ty, depth));
+                stack.push((val, depth));
+                stack.push((node.b(), depth.saturating_add(1)));
+            }
+            TAG_PROJ => stack.push((node.b(), depth)),
+            TAG_SORT | TAG_CONST | TAG_NAT | TAG_STR | TAG_BYTES | TAG_FVAR => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[inline]
+fn is_const0(p: &ProgramView<'_>, e: E, target: Name) -> bool {
+    let node = p.expr(e);
+    node.tag() == TAG_CONST && node.a() == target && node.b() == 0
+}
+
+#[inline]
+fn is_bin_sig(p: &ProgramView<'_>, ty: E, a: Name, b: Name, ret: Name) -> bool {
+    let n1 = p.expr(ty);
+    if n1.tag() != TAG_PI || !is_const0(p, n1.a(), a) {
+        return false;
+    }
+    let n2 = p.expr(n1.b());
+    n2.tag() == TAG_PI && is_const0(p, n2.a(), b) && is_const0(p, n2.b(), ret)
+}
+
+#[inline]
+fn is_type0_sort(p: &ProgramView<'_>, e: E) -> bool {
+    let node = p.expr(e);
+    node.tag() == TAG_SORT
+        && matches!(
+            p.levels.get(node.b() as usize),
+            Some(LevelNode::Succ(inner)) if inner.0 == 0
+        )
+}
+
+#[inline]
+fn decl_ix(p: &ProgramView<'_>, n: Name) -> Option<u32> {
+    if n == 0 {
+        return None;
+    }
+    let &ix = p.by_name.get(n as usize)?;
+    ((ix as usize) < p.decls.len()).then_some(ix)
+}
+
+#[inline]
+fn safe_def0(p: &ProgramView<'_>, n: Name) -> Option<(u32, DeclEntry, E)> {
+    let ix = decl_ix(p, n)?;
+    let d = p.decls[ix as usize];
+    if d.params != 0 {
+        return None;
+    }
+    match d.kind {
+        DeclKind::Def { rhs, .. } => Some((ix, d, rhs)),
+        DeclKind::Axiom
+        | DeclKind::Thm(_)
+        | DeclKind::Opaque(_)
+        | DeclKind::Quot(_)
+        | DeclKind::Ind(_)
+        | DeclKind::Ctor(_)
+        | DeclKind::Rec(_) => None,
+    }
+}
+
+struct BoolBranch {
+    major: V,
+    false_branch: V,
+    true_branch: V,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum DivModKind {
+    Div,
+    Mod,
+}
+
+#[derive(Copy, Clone)]
+enum PairPack {
+    PSigma(V),
+    Curried,
+}
+
+#[derive(Copy, Clone)]
+enum PairRecKind {
+    Fuel {
+        step_prefix: V,
+        ih_fvar: V,
+        ih_ty: V,
+        needs_hq_prop: bool,
+    },
+    Acc {
+        minor: V,
+    },
+}
+
+struct PairRecHarness {
+    pack: PairPack,
+    kind: PairRecKind,
+}
+
+struct IhHandle {
+    pack: PairPack,
+    ih_fvar: V,
+    ih_ty: V,
+}
+
+struct CertTc<'a> {
+    c: Check<'a>,
+    step_budget: u64,
+    next_tok: u32,
+    nat_rec_state: Option<Option<Name>>,
+    bool_rec_state: Option<Option<Name>>,
+    dec_rec_state: Option<Option<Name>>,
+    psigma_state: Option<Option<Name>>,
+    acc_state: Option<Option<Name>>,
+    bitwise_state: Option<Option<Name>>,
+}
+
+impl<'a> CertTc<'a> {
+    fn new(
+        p: &'a ProgramView<'a>,
+        base_prim: Primitives,
+        naturals: &'a SharedNaturals,
+        step_budget: u64,
+        heap_cap: usize,
+    ) -> Self {
+        let mut c = Check::new(p, base_prim, naturals);
+        c.heap_cap = heap_cap;
+        c.allow_partials = false;
+        Self {
+            c,
+            step_budget,
+            next_tok: 1,
+            nat_rec_state: None,
+            bool_rec_state: None,
+            dec_rec_state: None,
+            psigma_state: None,
+            acc_state: None,
+            bitwise_state: None,
+        }
+    }
+
+    #[inline]
+    fn set_limit(&mut self, limit: u32) {
+        self.c.limit = limit;
+    }
+
+    #[inline]
+    fn reset_step(&mut self) {
+        self.c.steps = 0;
+        self.c.depth = 0;
+        self.c.budget = self.step_budget;
+        self.c.in_speculate = false;
+    }
+
+    #[inline]
+    fn maybe_clear_heap(&mut self) {
+        if self.c.h.val.len() > 65_536 || self.c.h.env.len() > 65_536 {
+            self.c.h.clear();
+        }
+    }
+
+    #[inline]
+    fn lvl1(&mut self) -> u32 {
+        self.c.h.levels.succ(0)
+    }
+
+    #[inline]
+    fn mk_const(&mut self, n: Name, lvls: &[u32]) -> V {
+        let us = if lvls.is_empty() {
+            0
+        } else {
+            self.c.h.levels.lists.intern(lvls)
+        };
+        self.c.v(Val::Const(n, us))
+    }
+
+    #[inline]
+    fn call(&mut self, n: Name, args: &[V]) -> V {
+        let f = self.mk_const(n, &[]);
+        self.c.apps(f, args)
+    }
+
+    #[inline]
+    fn call_lvls(&mut self, n: Name, lvls: &[u32], args: &[V]) -> V {
+        let f = self.mk_const(n, lvls);
+        self.c.apps(f, args)
+    }
+
+    #[inline]
+    fn push_local(&mut self, ty: V) -> V {
+        let tok = self.next_tok;
+        self.next_tok = self.next_tok.wrapping_add(1).max(1);
+        self.c.v(Val::Local(ABS | tok, ty))
+    }
+
+    #[inline]
+    fn mk_arrow(&mut self, dom: V, body: V) -> V {
+        let x = self.push_local(dom);
+        self.c.abstract_pi(x, body)
+    }
+
+    #[inline]
+    fn mk_const_lam(&mut self, dom: V, body: V) -> V {
+        let x = self.push_local(dom);
+        self.c.abstract_lam(x, body)
+    }
+
+    #[inline]
+    fn eval(&mut self, e: E) -> Option<V> {
+        self.reset_step();
+        self.c.eval(e, 0).ok()
+    }
+
+    #[inline]
+    fn whnf(&mut self, v: V) -> Option<V> {
+        self.reset_step();
+        self.c.whnf(v).ok()
+    }
+
+    #[inline]
+    fn infer_type(&mut self, v: V) -> Option<V> {
+        self.reset_step();
+        self.c.known_type(v).ok()
+    }
+
+    #[inline]
+    fn infer_whnf(&mut self, v: V) -> Option<V> {
+        let ty = self.infer_type(v)?;
+        self.whnf(ty)
+    }
+
+    #[inline]
+    fn is_prop(&mut self, ty: V) -> bool {
+        self.reset_step();
+        self.c.prop(ty).unwrap_or(false)
+    }
+
+    #[inline]
+    fn eq_ok(&mut self, a: V, b: V) -> bool {
+        self.reset_step();
+        self.c.eq(a, b).unwrap_or(false)
+    }
+
+    #[inline]
+    fn inst(&mut self, scope: Scope, arg: V) -> Option<V> {
+        self.reset_step();
+        self.c.inst(scope, arg).ok()
+    }
+
+    #[inline]
+    fn expect_forall(&self, ty: V) -> Option<(V, Scope)> {
+        if let Val::Pi(d, s) = self.c.node(ty) {
+            Some((d, s))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn head_const(&self, v: V) -> Option<Name> {
+        if let Val::Const(n, _) = self.c.node(v) {
+            Some(n)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn head_const0(&self, v: V) -> Option<Name> {
+        if let Val::Const(n, 0) = self.c.node(v) {
+            Some(n)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn unwrap_spine(&self, v: V, out: &mut Vec<V>) -> V {
+        out.clear();
+        if let Val::App(f, ..) = self.c.node(v) {
+            out.extend_from_slice(self.c.slice(v));
+            f
+        } else {
+            v
+        }
+    }
+
+    fn peel_pi_any(&mut self, ty: V) -> Option<(V, V, V)> {
+        let w = self.whnf(ty)?;
+        let (dom, body) = self.expect_forall(w)?;
+        let v = self.push_local(dom);
+        let next = self.inst(body, v)?;
+        Some((dom, v, next))
+    }
+
+    fn peel_pi_eq(&mut self, ty: V, expected_dom: V) -> Option<(V, V)> {
+        let w = self.whnf(ty)?;
+        let (dom, body) = self.expect_forall(w)?;
+        if !self.eq_ok(dom, expected_dom) {
+            return None;
+        }
+        let v = self.push_local(expected_dom);
+        let next = self.inst(body, v)?;
+        Some((v, next))
+    }
+
+    fn peel_pi_prop(&mut self, ty: V) -> Option<(V, V)> {
+        let w = self.whnf(ty)?;
+        let (dom, body) = self.expect_forall(w)?;
+        if !self.is_prop(dom) {
+            return None;
+        }
+        let v = self.push_local(dom);
+        let next = self.inst(body, v)?;
+        Some((v, next))
+    }
+
+    fn peel_pi_with(&mut self, ty: V, arg: V) -> Option<(V, V)> {
+        let w = self.whnf(ty)?;
+        let (dom, body) = self.expect_forall(w)?;
+        let next = self.inst(body, arg)?;
+        Some((dom, next))
+    }
+
+    fn extract_bool_branch(&mut self, expr: V, bool_rec: Name) -> Option<BoolBranch> {
+        let limit = self.c.limit;
+        self.extract_bool_branch_rec(expr, bool_rec, limit, 0)
+    }
+
+    fn extract_bool_branch_rec(
+        &mut self,
+        expr: V,
+        bool_rec: Name,
+        limit: u32,
+        depth: u8,
+    ) -> Option<BoolBranch> {
+        if depth > 4 {
+            return None;
+        }
+        let reduced = self.whnf(expr)?;
+        let mut sp = Vec::new();
+        let head = self.unwrap_spine(reduced, &mut sp);
+        if self.head_const(head) == Some(bool_rec) && sp.len() >= 4 {
+            let mut false_branch = sp[1];
+            let mut true_branch = sp[2];
+            let major = sp[3];
+            for _ in 4..sp.len() {
+                let f_ty = self.infer_whnf(false_branch)?;
+                let (fd, _) = self.expect_forall(f_ty)?;
+                if !self.is_prop(fd) {
+                    return None;
+                }
+                let ef = self.push_local(fd);
+                false_branch = self.c.app(false_branch, ef);
+
+                let t_ty = self.infer_whnf(true_branch)?;
+                let (td, _) = self.expect_forall(t_ty)?;
+                if !self.is_prop(td) {
+                    return None;
+                }
+                let et = self.push_local(td);
+                true_branch = self.c.app(true_branch, et);
+            }
+            return Some(BoolBranch {
+                major,
+                false_branch,
+                true_branch,
+            });
+        }
+        // Commute through certified canonical `Decidable.rec` (e.g. `dite`/`ite` over
+        // `Nat.decLe` -> `dite (Nat.ble y x = true)` -> `Bool.decEq (Nat.ble y x) true`).
+        if sp.len() >= 5
+            && self
+                .certified_decidable_rec(limit)
+                .is_some_and(|drec| self.head_const(head) == Some(drec))
+        {
+            let sub = self.extract_bool_branch_rec(sp[4], bool_rec, limit, depth + 1)?;
+            let prefix = self.c.apps(head, &sp[..4]);
+            let mut false_branch = self.c.app(prefix, sub.false_branch);
+            let mut true_branch = self.c.app(prefix, sub.true_branch);
+            for _ in 5..sp.len() {
+                let f_ty = self.infer_whnf(false_branch)?;
+                let (fd, _) = self.expect_forall(f_ty)?;
+                if !self.is_prop(fd) {
+                    return None;
+                }
+                let ef = self.push_local(fd);
+                false_branch = self.c.app(false_branch, ef);
+
+                let t_ty = self.infer_whnf(true_branch)?;
+                let (td, _) = self.expect_forall(t_ty)?;
+                if !self.is_prop(td) {
+                    return None;
+                }
+                let et = self.push_local(td);
+                true_branch = self.c.app(true_branch, et);
+            }
+            return Some(BoolBranch {
+                major: sub.major,
+                false_branch,
+                true_branch,
+            });
+        }
+        None
+    }
+
+    fn expr_always_eq(&mut self, expr: V, expected: V, bool_rec: Option<Name>) -> bool {
+        if self.eq_ok(expr, expected) {
+            return true;
+        }
+        let Some(brec) = bool_rec else {
+            return false;
+        };
+        let Some(br) = self.extract_bool_branch(expr, brec) else {
+            return false;
+        };
+        self.eq_ok(br.false_branch, expected) && self.eq_ok(br.true_branch, expected)
+    }
+
+    /// True iff `lhs` is definitionally equal to `rhs`, or commutes through certified
+    /// `Decidable.rec`/`Bool.rec` as the `Bool` identity (`false => false`, `true => true`)
+    /// over `rhs` (e.g. `Decidable.decide (a % 2 = 1)` reducing to `Nat.beq (a % 2) 1`).
+    fn bool_eq_or_eta(&mut self, lhs: V, rhs: V, bool_rec: Name) -> bool {
+        if self.eq_ok(lhs, rhs) {
+            return true;
+        }
+        let Some(br) = self.extract_bool_branch(lhs, bool_rec) else {
+            return false;
+        };
+        let fc = self.mk_const(self.c.prim.no, &[]);
+        let tc = self.mk_const(self.c.prim.yes, &[]);
+        self.eq_ok(br.false_branch, fc)
+            && self.eq_ok(br.true_branch, tc)
+            && self.eq_ok(br.major, rhs)
+    }
+
+    fn check_bool_truth_table(&mut self, op_expr: V, expected: [(bool, bool, bool); 4]) -> bool {
+        let false_n = self.c.prim.no;
+        let true_n = self.c.prim.yes;
+        let fc = self.mk_const(false_n, &[]);
+        let tc = self.mk_const(true_n, &[]);
+        for (a, b, exp) in expected {
+            let app = self
+                .c
+                .apps(op_expr, &[if a { tc } else { fc }, if b { tc } else { fc }]);
+            let Some(red) = self.whnf(app) else {
+                return false;
+            };
+            let got = self.head_const0(red).and_then(|c| {
+                if c == false_n {
+                    Some(false)
+                } else if c == true_n {
+                    Some(true)
+                } else {
+                    None
+                }
+            });
+            if got != Some(exp) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Lazily verify canonical non-K `Nat.rec` (metadata + iota equations at level 1).
+    fn certified_nat_rec(&mut self, limit: u32) -> Option<Name> {
+        let n = self.c.prim.nat_rec;
+        if decl_ix(self.c.p, n)? >= limit {
+            return None;
+        }
+        if let Some(cached) = self.nat_rec_state {
+            return cached;
+        }
+        let ok = (|| -> Option<Name> {
+            let p = self.c.p;
+            let ix = decl_ix(p, n)?;
+            let d = p.decls[ix as usize];
+            let DeclKind::Rec(ri) = d.kind else {
+                return None;
+            };
+            let r = &p.recs[ri as usize];
+            let (nat, zero, succ) = (self.c.prim.nat, self.c.prim.zero, self.c.prim.succ);
+            if r.k
+                || p.lists.get(d.params).len() != 1
+                || r.params != 0
+                || r.indices != 0
+                || r.motives != 1
+                || r.minors != 2
+                || r.all.as_ref() != [nat]
+                || r.rules.len() != 2
+                || r.rules[0].ctor != zero
+                || r.rules[0].fields != 0
+                || r.rules[1].ctor != succ
+                || r.rules[1].fields != 1
+            {
+                return None;
+            }
+            let saved_lim = self.c.limit;
+            self.set_limit(ix + 1);
+            let l1 = self.lvl1();
+            let type0 = self.c.v(Val::Sort(l1));
+            let nat_c = self.mk_const(nat, &[]);
+            let zero_c = self.mk_const(zero, &[]);
+            let mot_ty = self.mk_arrow(nat_c, type0);
+            let vmot = self.push_local(mot_ty);
+            let vz_ty = self.c.app(vmot, zero_c);
+            let vz = self.push_local(vz_ty);
+            let vn = self.push_local(nat_c);
+            let vmn = self.c.app(vmot, vn);
+            let sn = self.call(succ, &[vn]);
+            let vmsn = self.c.app(vmot, sn);
+            let vs_inner = self.mk_arrow(vmn, vmsn);
+            let vs_ty = self.c.abstract_pi(vn, vs_inner);
+            let vs = self.push_local(vs_ty);
+            let rec0 = self.call_lvls(n, &[l1], &[vmot, vz, vs, zero_c]);
+            let rec_s = self.call_lvls(n, &[l1], &[vmot, vz, vs, sn]);
+            let rec_n = self.call_lvls(n, &[l1], &[vmot, vz, vs, vn]);
+            let rhs_s = self.c.apps(vs, &[vn, rec_n]);
+            let iota_ok = self.eq_ok(rec0, vz) && self.eq_ok(rec_s, rhs_s);
+            self.set_limit(saved_lim);
+            iota_ok.then_some(n)
+        })();
+        self.nat_rec_state = Some(ok);
+        ok
+    }
+
+    /// Lazily verify canonical non-K `Bool.rec` (metadata + iota equations at level 1).
+    fn certified_bool_rec(&mut self, limit: u32) -> Option<Name> {
+        if !self.c.prim.bool_canonical {
+            return None;
+        }
+        let n = self.c.p.lookup_path(&["Bool", "rec"])?;
+        if decl_ix(self.c.p, n)? >= limit {
+            return None;
+        }
+        if let Some(cached) = self.bool_rec_state {
+            return cached;
+        }
+        let ok = (|| -> Option<Name> {
+            let p = self.c.p;
+            let ix = decl_ix(p, n)?;
+            let d = p.decls[ix as usize];
+            let DeclKind::Rec(ri) = d.kind else {
+                return None;
+            };
+            let r = &p.recs[ri as usize];
+            let (bt, bf, btrue) = (self.c.prim.bool_ty, self.c.prim.no, self.c.prim.yes);
+            if r.k
+                || p.lists.get(d.params).len() != 1
+                || r.params != 0
+                || r.indices != 0
+                || r.motives != 1
+                || r.minors != 2
+                || r.all.as_ref() != [bt]
+                || r.rules.len() != 2
+                || r.rules[0].ctor != bf
+                || r.rules[0].fields != 0
+                || r.rules[1].ctor != btrue
+                || r.rules[1].fields != 0
+            {
+                return None;
+            }
+            let saved_lim = self.c.limit;
+            self.set_limit(ix + 1);
+            let l1 = self.lvl1();
+            let type0 = self.c.v(Val::Sort(l1));
+            let bool_c = self.mk_const(bt, &[]);
+            let fc = self.mk_const(bf, &[]);
+            let tc = self.mk_const(btrue, &[]);
+            let mot_ty = self.mk_arrow(bool_c, type0);
+            let vmot = self.push_local(mot_ty);
+            let vft = self.c.app(vmot, fc);
+            let vtt = self.c.app(vmot, tc);
+            let vf = self.push_local(vft);
+            let vt = self.push_local(vtt);
+            let rf = self.call_lvls(n, &[l1], &[vmot, vf, vt, fc]);
+            let rt = self.call_lvls(n, &[l1], &[vmot, vf, vt, tc]);
+            let iota_ok = self.eq_ok(rf, vf) && self.eq_ok(rt, vt);
+            self.set_limit(saved_lim);
+            iota_ok.then_some(n)
+        })();
+        self.bool_rec_state = Some(ok);
+        ok
+    }
+
+    /// Lazily verify canonical non-K `Decidable.rec` (metadata + iota equations at level 1).
+    fn certified_decidable_rec(&mut self, limit: u32) -> Option<Name> {
+        let (dec, is_f, is_t, rec) = (
+            self.c.prim.decidable,
+            self.c.prim.decidable_is_false,
+            self.c.prim.decidable_is_true,
+            self.c.prim.decidable_rec,
+        );
+        if dec == 0 || is_f == 0 || is_t == 0 || rec == 0 {
+            return None;
+        }
+        let (dec_ix, is_f_ix, is_t_ix, rec_ix) = (
+            decl_ix(self.c.p, dec)?,
+            decl_ix(self.c.p, is_f)?,
+            decl_ix(self.c.p, is_t)?,
+            decl_ix(self.c.p, rec)?,
+        );
+        if dec_ix >= limit || is_f_ix >= limit || is_t_ix >= limit || rec_ix >= limit {
+            return None;
+        }
+        if let Some(cached) = self.dec_rec_state {
+            return cached;
+        }
+        let ok = (|| -> Option<Name> {
+            let p = self.c.p;
+            let dd = p.decls[dec_ix as usize];
+            let ind = p.ind(dec)?;
+            if dd.params != 0
+                || ind.params != 1
+                || ind.indices != 0
+                || ind.nested != 0
+                || ind.rec
+                || ind.all.as_ref() != [dec]
+                || ind.ctors.as_ref() != [is_f, is_t]
+            {
+                return None;
+            }
+            for (cn, cix_decl, exp_idx) in [(is_f, is_f_ix, 0u32), (is_t, is_t_ix, 1u32)] {
+                let cd = p.decls[cix_decl as usize];
+                let c = p.ctor(cn)?;
+                if cd.params != 0
+                    || c.induct != dec
+                    || c.params != 1
+                    || c.fields != 1
+                    || c.idx != exp_idx
+                {
+                    return None;
+                }
+            }
+            let rd = p.decls[rec_ix as usize];
+            let DeclKind::Rec(ri) = rd.kind else {
+                return None;
+            };
+            let r = &p.recs[ri as usize];
+            if r.k
+                || p.lists.get(rd.params).len() != 1
+                || r.params != 1
+                || r.indices != 0
+                || r.motives != 1
+                || r.minors != 2
+                || r.all.as_ref() != [dec]
+                || r.rules.len() != 2
+                || r.rules[0].ctor != is_f
+                || r.rules[0].fields != 1
+                || r.rules[1].ctor != is_t
+                || r.rules[1].fields != 1
+            {
+                return None;
+            }
+            let saved_lim = self.c.limit;
+            self.set_limit(dec_ix.max(is_f_ix).max(is_t_ix).max(rec_ix) + 1);
+            let res = (|| -> Option<Name> {
+                let l1 = self.lvl1();
+                let prop = self.c.v(Val::Sort(0));
+                let type0 = self.c.v(Val::Sort(l1));
+                let vp = self.push_local(prop);
+                let dec_p = self.call(dec, &[vp]);
+                let mot_ty = self.mk_arrow(dec_p, type0);
+                let vmot = self.push_local(mot_ty);
+                let rec_pm = self.call_lvls(rec, &[l1], &[vp, vmot]);
+                let rec_ty1 = self.infer_whnf(rec_pm)?;
+                let (df, vf, rec_ty2) = self.peel_pi_any(rec_ty1)?;
+                let _ = df;
+                let (dt, vt, _) = self.peel_pi_any(rec_ty2)?;
+                let _ = dt;
+                let is_f_p = self.call(is_f, &[vp]);
+                let is_f_ty = self.infer_whnf(is_f_p)?;
+                let (vh_f, _) = self.peel_pi_prop(is_f_ty)?;
+                let pf_f = self.c.app(is_f_p, vh_f);
+                let is_t_p = self.call(is_t, &[vp]);
+                let is_t_ty = self.infer_whnf(is_t_p)?;
+                let (vh_t, _) = self.peel_pi_prop(is_t_ty)?;
+                let pf_t = self.c.app(is_t_p, vh_t);
+                let lhs_f = self.c.apps(rec_pm, &[vf, vt, pf_f]);
+                let rhs_f = self.c.app(vf, vh_f);
+                let lhs_t = self.c.apps(rec_pm, &[vf, vt, pf_t]);
+                let rhs_t = self.c.app(vt, vh_t);
+                (self.eq_ok(lhs_f, rhs_f) && self.eq_ok(lhs_t, rhs_t)).then_some(rec)
+            })();
+            self.set_limit(saved_lim);
+            res
+        })();
+        self.dec_rec_state = Some(ok);
+        ok
+    }
+
+    fn certified_psigma_mk(&mut self, limit: u32) -> Option<Name> {
+        let ps = self.c.p.lookup_path(&["PSigma"])?;
+        let mk = self.c.p.lookup_path(&["PSigma", "mk"])?;
+        if decl_ix(self.c.p, ps)? >= limit || decl_ix(self.c.p, mk)? >= limit {
+            return None;
+        }
+        if let Some(cached) = self.psigma_state {
+            return cached;
+        }
+        let ok = (|| -> Option<Name> {
+            let p = self.c.p;
+            let d = p.get(ps)?;
+            let ind = p.ind(ps)?;
+            if p.lists.get(d.params).len() != 2
+                || ind.params != 2
+                || ind.indices != 0
+                || ind.nested != 0
+                || ind.rec
+                || ind.reflexive
+                || ind.all.as_ref() != [ps]
+                || ind.ctors.as_ref() != [mk]
+            {
+                return None;
+            }
+            let dm = p.get(mk)?;
+            let c = p.ctor(mk)?;
+            if p.lists.get(dm.params).len() != 2
+                || c.induct != ps
+                || c.params != 2
+                || c.fields != 2
+                || c.idx != 0
+            {
+                return None;
+            }
+            Some(mk)
+        })();
+        self.psigma_state = Some(ok);
+        ok
+    }
+
+    fn certified_acc_rec(&mut self, limit: u32) -> Option<Name> {
+        let acc = self.c.p.lookup_path(&["Acc"])?;
+        let intro = self.c.p.lookup_path(&["Acc", "intro"])?;
+        let rec = self.c.p.lookup_path(&["Acc", "rec"])?;
+        let (acc_ix, intro_ix, rec_ix) = (
+            decl_ix(self.c.p, acc)?,
+            decl_ix(self.c.p, intro)?,
+            decl_ix(self.c.p, rec)?,
+        );
+        if acc_ix >= limit || intro_ix >= limit || rec_ix >= limit {
+            return None;
+        }
+        if let Some(cached) = self.acc_state {
+            return cached;
+        }
+        let ok = (|| -> Option<Name> {
+            let p = self.c.p;
+            let ad = p.decls[acc_ix as usize];
+            let ind = p.ind(acc)?;
+            if p.lists.get(ad.params).len() != 1
+                || ind.params != 2
+                || ind.indices != 1
+                || ind.nested != 0
+                || !ind.rec
+                || ind.all.as_ref() != [acc]
+                || ind.ctors.as_ref() != [intro]
+            {
+                return None;
+            }
+            let id = p.decls[intro_ix as usize];
+            let ic = p.ctor(intro)?;
+            if p.lists.get(id.params).len() != 1
+                || ic.induct != acc
+                || ic.params != 2
+                || ic.fields != 2
+                || ic.idx != 0
+            {
+                return None;
+            }
+            let rd = p.decls[rec_ix as usize];
+            let DeclKind::Rec(ri) = rd.kind else {
+                return None;
+            };
+            let r = &p.recs[ri as usize];
+            if r.k
+                || p.lists.get(rd.params).len() != 2
+                || r.params != 2
+                || r.indices != 1
+                || r.motives != 1
+                || r.minors != 1
+                || r.all.as_ref() != [acc]
+                || r.rules.len() != 1
+                || r.rules[0].ctor != intro
+                || r.rules[0].fields != 2
+            {
+                return None;
+            }
+            let saved_lim = self.c.limit;
+            self.set_limit(acc_ix.max(intro_ix).max(rec_ix) + 1);
+            let l1 = self.lvl1();
+            let type0 = self.c.v(Val::Sort(l1));
+            let prop = self.c.v(Val::Sort(0));
+            let va = self.push_local(type0);
+            let r_ty = {
+                let inner = self.mk_arrow(va, prop);
+                self.mk_arrow(va, inner)
+            };
+            let vr = self.push_local(r_ty);
+            let acc_ar = self.call_lvls(acc, &[l1], &[va, vr]);
+            let vy_mot = self.push_local(va);
+            let acc_ar_y = self.c.app(acc_ar, vy_mot);
+            let mot_inner = self.mk_arrow(acc_ar_y, type0);
+            let mot_ty = self.c.abstract_pi(vy_mot, mot_inner);
+            let vmot = self.push_local(mot_ty);
+            let vx = self.push_local(va);
+            let vy_h = self.push_local(va);
+            let ryx = self.c.apps(vr, &[vy_h, vx]);
+            let acc_ar_yh = self.c.app(acc_ar, vy_h);
+            let h_inner = self.mk_arrow(ryx, acc_ar_yh);
+            let h_ty = self.c.abstract_pi(vy_h, h_inner);
+            let vh = self.push_local(h_ty);
+
+            let rec_arm = self.call_lvls(rec, &[l1, l1], &[va, vr, vmot]);
+            let rec_arm_ty = self.infer_whnf(rec_arm)?;
+            let (step_ty, _) = self.expect_forall(rec_arm_ty)?;
+            let vstep = self.push_local(step_ty);
+            let acc_pf = self.call_lvls(intro, &[l1], &[va, vr, vx, vh]);
+            let rec_arms = self.c.app(rec_arm, vstep);
+            let lhs = self.c.apps(rec_arms, &[vx, acc_pf]);
+
+            let vy_lam = self.push_local(va);
+            let ryx_lam = self.c.apps(vr, &[vy_lam, vx]);
+            let vhr_lam = self.push_local(ryx_lam);
+            let hyhr = self.c.apps(vh, &[vy_lam, vhr_lam]);
+            let rec_call = self.c.apps(rec_arms, &[vy_lam, hyhr]);
+            let ih_inner = self.c.abstract_lam(vhr_lam, rec_call);
+            let ih_lam = self.c.abstract_lam(vy_lam, ih_inner);
+            let rhs = self.c.apps(vstep, &[vx, vh, ih_lam]);
+
+            let iota_ok = self.eq_ok(lhs, rhs);
+            self.set_limit(saved_lim);
+            iota_ok.then_some(rec)
+        })();
+        self.acc_state = Some(ok);
+        ok
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_div_mod_step_body(
+        &mut self,
+        bool_rec: Name,
+        add_n: Option<Name>,
+        ble_n: Name,
+        lhs: V,
+        rec_call: V,
+        vx: V,
+        vy: V,
+        one_c: V,
+        kind: DivModKind,
+    ) -> bool {
+        let Some(br) = self.extract_bool_branch(lhs, bool_rec) else {
+            return false;
+        };
+        let expected_cond = self.call(ble_n, &[vy, vx]);
+        if !self.eq_ok(br.major, expected_cond) {
+            return false;
+        }
+        let expected_false = match kind {
+            DivModKind::Div => self.mk_const(self.c.prim.zero, &[]),
+            DivModKind::Mod => vx,
+        };
+        if !self.eq_ok(br.false_branch, expected_false) {
+            return false;
+        }
+        match kind {
+            DivModKind::Mod => self.eq_ok(br.true_branch, rec_call),
+            DivModKind::Div => {
+                let rhs_succ = self.call(self.c.prim.succ, &[rec_call]);
+                if self.eq_ok(br.true_branch, rhs_succ) {
+                    return true;
+                }
+                add_n.is_some_and(|an| {
+                    let r1 = self.call(an, &[rec_call, one_c]);
+                    let r2 = self.call(an, &[one_c, rec_call]);
+                    self.eq_ok(br.true_branch, r1) || self.eq_ok(br.true_branch, r2)
+                })
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_div_mod_core(
+        &mut self,
+        op_n: Name,
+        op_ix: u32,
+        bool_rec: Name,
+        add_n: Option<Name>,
+        sub_n: Name,
+        ble_n: Name,
+        kind: DivModKind,
+    ) -> bool {
+        let nat = self.c.prim.nat;
+        let zero = self.c.prim.zero;
+        let succ = self.c.prim.succ;
+        let nat_c = self.mk_const(nat, &[]);
+        let zero_c = self.mk_const(zero, &[]);
+        let succ_c = self.mk_const(succ, &[]);
+        let one_c = self.c.app(succ_c, zero_c);
+        let var_a = self.push_local(nat_c);
+        let var_b = self.push_local(nat_c);
+        let succ_a = self.c.app(succ_c, var_a);
+        let succ_b = self.c.app(succ_c, var_b);
+
+        // 1. Zero-divisor base case: `div a 0 ≡ 0`, `modCore a 0 ≡ a`.
+        let exp_zero = match kind {
+            DivModKind::Div => zero_c,
+            DivModKind::Mod => var_a,
+        };
+        let lhs_zero = self.call(op_n, &[var_a, zero_c]);
+        if !self.eq_ok(lhs_zero, exp_zero) {
+            return false;
+        }
+
+        // 2. Path A (Lean 4.36+): canonical 5-arg fuel helper (`Nat.div.go` / `Nat.modCore.go`).
+        let go_path: &[&str] = match kind {
+            DivModKind::Div => &["Nat", "div", "go"],
+            DivModKind::Mod => &["Nat", "modCore", "go"],
+        };
+        if let Some(go_n) = self.c.p.lookup_path(go_path) {
+            if let Some((go_ix, go_d, _)) = safe_def0(self.c.p, go_n) {
+                if go_ix < op_ix {
+                    if let Some(go_ty) = self.eval(go_d.ty) {
+                        if self.verify_fuel_go(
+                            op_n, go_n, go_ty, bool_rec, add_n, sub_n, ble_n, var_a, succ_a,
+                            succ_b, one_c, kind,
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Inspect WHNF of `op a (succ b)` for direct `Nat.rec` fuel or `Acc.rec`.
+        let call_pos = self.call(op_n, &[var_a, succ_b]);
+        let Some(w_pos) = self.whnf(call_pos) else {
+            return false;
+        };
+        let mut sp = Vec::new();
+        let head = self.unwrap_spine(w_pos, &mut sp);
+        let Some(head_n) = self.head_const(head) else {
+            return false;
+        };
+
+        // Path B: direct `Nat.rec` fuel recurrence on `fuel ≡ succ a`.
+        if head_n == self.c.prim.nat_rec
+            && sp.len() >= 5
+            && self.certified_nat_rec(op_ix + 1) == Some(head_n)
+            && self.expr_always_eq(sp[3], succ_a, Some(bool_rec))
+            && self.eq_ok(sp[4], var_a)
+            && self.verify_div_mod_nat_rec_step(
+                sp[2], bool_rec, add_n, sub_n, ble_n, succ_b, one_c, kind,
+            )
+        {
+            return true;
+        }
+
+        // Path C: canonical `Acc.rec`.
+        if sp.len() == 6
+            && self.certified_acc_rec(op_ix + 1) == Some(head_n)
+            && self.eq_ok(sp[4], var_a)
+            && self
+                .verify_div_mod_acc_step(sp[3], bool_rec, add_n, sub_n, ble_n, succ_b, one_c, kind)
+        {
+            return true;
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_fuel_go(
+        &mut self,
+        op_n: Name,
+        go_n: Name,
+        go_ty: V,
+        bool_rec: Name,
+        add_n: Option<Name>,
+        sub_n: Name,
+        ble_n: Name,
+        var_a: V,
+        succ_a: V,
+        succ_b: V,
+        one_c: V,
+        kind: DivModKind,
+    ) -> bool {
+        let nat_c = self.mk_const(self.c.prim.nat, &[]);
+        // Check step of `go y hy (succ f) x hfuel`.
+        let step_ok = (|| -> Option<bool> {
+            let (vy, ty1) = self.peel_pi_eq(go_ty, nat_c)?;
+            let (vhy, ty2) = self.peel_pi_prop(ty1)?;
+            let ty2_w = self.whnf(ty2)?;
+            let (d_fuel, r3) = self.expect_forall(ty2_w)?;
+            if !self.eq_ok(d_fuel, nat_c) {
+                return None;
+            }
+            let vf = self.push_local(nat_c);
+            let succ_vf = self.call(self.c.prim.succ, &[vf]);
+            let ty3_s = self.inst(r3, succ_vf)?;
+            let (vx, ty4_s) = self.peel_pi_eq(ty3_s, nat_c)?;
+            let (vhfuel, ret_ty) = self.peel_pi_prop(ty4_s)?;
+            if !self.eq_ok(ret_ty, nat_c) {
+                return None;
+            }
+            let x_sub_y = self.call(sub_n, &[vx, vy]);
+            let ty3_p = self.inst(r3, vf)?;
+            let (_, ty4_p) = self.peel_pi_with(ty3_p, x_sub_y)?;
+            let (vhnext, _) = self.peel_pi_prop(ty4_p)?;
+            let lhs = self.call(go_n, &[vy, vhy, succ_vf, vx, vhfuel]);
+            let rec_call = self.call(go_n, &[vy, vhy, vf, x_sub_y, vhnext]);
+            Some(self.verify_div_mod_step_body(
+                bool_rec, add_n, ble_n, lhs, rec_call, vx, vy, one_c, kind,
+            ))
+        })()
+        .unwrap_or(false);
+        if !step_ok {
+            return false;
+        }
+        // Check wrapper `op a (succ b) ≡ go (succ b) hy (succ a) a hfuel`.
+        (|| -> Option<bool> {
+            let (_, ty1) = self.peel_pi_with(go_ty, succ_b)?;
+            let (vhy, ty2) = self.peel_pi_prop(ty1)?;
+            let (_, ty3) = self.peel_pi_with(ty2, succ_a)?;
+            let (_, ty4) = self.peel_pi_with(ty3, var_a)?;
+            let (vhfuel, _) = self.peel_pi_prop(ty4)?;
+            let lhs = self.call(op_n, &[var_a, succ_b]);
+            let rhs = self.call(go_n, &[succ_b, vhy, succ_a, var_a, vhfuel]);
+            Some(self.eq_ok(lhs, rhs))
+        })()
+        .unwrap_or(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_div_mod_nat_rec_step(
+        &mut self,
+        minor_succ: V,
+        bool_rec: Name,
+        add_n: Option<Name>,
+        sub_n: Name,
+        ble_n: Name,
+        vy: V,
+        one_c: V,
+        kind: DivModKind,
+    ) -> bool {
+        let nat_c = self.mk_const(self.c.prim.nat, &[]);
+        (|| -> Option<bool> {
+            let mty0 = self.infer_type(minor_succ)?;
+            let (vf, mty1) = self.peel_pi_eq(mty0, nat_c)?;
+            let (d_ih, vih, mty2) = self.peel_pi_any(mty1)?;
+            let (vx, mty3) = self.peel_pi_eq(mty2, nat_c)?;
+            let mut lhs = self.c.apps(minor_succ, &[vf, vih, vx]);
+            let mty3_w = self.whnf(mty3)?;
+            if let Some((d_hq, _)) = self.expect_forall(mty3_w) {
+                if !self.is_prop(d_hq) {
+                    return None;
+                }
+                let vhq = self.push_local(d_hq);
+                lhs = self.c.app(lhs, vhq);
+            }
+            let x_sub_y = self.call(sub_n, &[vx, vy]);
+            let (ih_dx, ih_ty1) = self.peel_pi_with(d_ih, x_sub_y)?;
+            if !self.eq_ok(ih_dx, nat_c) {
+                return None;
+            }
+            let mut rec_call = self.c.app(vih, x_sub_y);
+            let ih_ty1_w = self.whnf(ih_ty1)?;
+            if let Some((d_hp, _)) = self.expect_forall(ih_ty1_w) {
+                if !self.is_prop(d_hp) {
+                    return None;
+                }
+                let vhp = self.push_local(d_hp);
+                rec_call = self.c.app(rec_call, vhp);
+            }
+            Some(self.verify_div_mod_step_body(
+                bool_rec, add_n, ble_n, lhs, rec_call, vx, vy, one_c, kind,
+            ))
+        })()
+        .unwrap_or(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_div_mod_acc_step(
+        &mut self,
+        minor: V,
+        bool_rec: Name,
+        add_n: Option<Name>,
+        sub_n: Name,
+        ble_n: Name,
+        vy: V,
+        one_c: V,
+        kind: DivModKind,
+    ) -> bool {
+        let nat_c = self.mk_const(self.c.prim.nat, &[]);
+        (|| -> Option<bool> {
+            let ty0 = self.infer_type(minor)?;
+            let (vx, ty1) = self.peel_pi_eq(ty0, nat_c)?;
+            let (vhacc, ty2) = self.peel_pi_prop(ty1)?;
+            let (d_ih, vih, _) = self.peel_pi_any(ty2)?;
+            let lhs = self.c.apps(minor, &[vx, vhacc, vih]);
+            let x_sub_y = self.call(sub_n, &[vx, vy]);
+            let (ih_dx, ih_ty1) = self.peel_pi_with(d_ih, x_sub_y)?;
+            if !self.eq_ok(ih_dx, nat_c) {
+                return None;
+            }
+            let (vhr, _) = self.peel_pi_prop(ih_ty1)?;
+            let rec_call = self.c.apps(vih, &[x_sub_y, vhr]);
+            Some(self.verify_div_mod_step_body(
+                bool_rec, add_n, ble_n, lhs, rec_call, vx, vy, one_c, kind,
+            ))
+        })()
+        .unwrap_or(false)
+    }
+
+    fn extract_pair_harness(
+        &mut self,
+        expr: V,
+        var_a: V,
+        var_b: V,
+        bool_rec: Option<Name>,
+        limit: u32,
+    ) -> Option<PairRecHarness> {
+        let nat_c = self.mk_const(self.c.prim.nat, &[]);
+        let succ_a = self.call(self.c.prim.succ, &[var_a]);
+        let red = self.whnf(expr)?;
+        let mut sp = Vec::new();
+        let head = self.unwrap_spine(red, &mut sp);
+        let head_n = self.head_const(head)?;
+
+        let try_psigma = |tc: &mut Self, arg: V| -> Option<V> {
+            let mk_n = tc.certified_psigma_mk(limit)?;
+            let l1 = tc.lvl1();
+            let const_nat = tc.mk_const_lam(nat_c, nat_c);
+            let ps_mk = tc.call_lvls(mk_n, &[l1, l1], &[nat_c, const_nat]);
+            let exp = tc.c.apps(ps_mk, &[var_a, var_b]);
+            tc.eq_ok(arg, exp).then_some(ps_mk)
+        };
+
+        // Case 1: `Nat.rec` fuel recursion (`WellFounded.Nat.fix` style).
+        if head_n == self.c.prim.nat_rec
+            && sp.len() >= 5
+            && self.certified_nat_rec(limit) == Some(head_n)
+            && self.expr_always_eq(sp[3], succ_a, bool_rec)
+        {
+            let mty0 = self.infer_type(sp[2])?;
+            let (vf, mty1) = self.peel_pi_eq(mty0, nat_c)?;
+            let (ih_ty, ih_fvar, _) = self.peel_pi_any(mty1)?;
+            let step_prefix = self.c.apps(sp[2], &[vf, ih_fvar]);
+
+            if let Some(ps_mk) = try_psigma(self, sp[4]) {
+                let needs_hq_prop = match sp.len() {
+                    5 => false,
+                    6 => {
+                        let h_ty = self.infer_type(sp[5])?;
+                        if !self.is_prop(h_ty) {
+                            return None;
+                        }
+                        true
+                    }
+                    _ => return None,
+                };
+                return Some(PairRecHarness {
+                    pack: PairPack::PSigma(ps_mk),
+                    kind: PairRecKind::Fuel {
+                        step_prefix,
+                        ih_fvar,
+                        ih_ty,
+                        needs_hq_prop,
+                    },
+                });
+            }
+            if self.eq_ok(sp[4], var_a) {
+                let needs_hq_prop = if sp.len() == 7 && self.eq_ok(sp[6], var_b) {
+                    let h_ty = self.infer_type(sp[5])?;
+                    if !self.is_prop(h_ty) {
+                        return None;
+                    }
+                    true
+                } else if sp.len() == 6 && self.eq_ok(sp[5], var_b) {
+                    false
+                } else {
+                    return None;
+                };
+                return Some(PairRecHarness {
+                    pack: PairPack::Curried,
+                    kind: PairRecKind::Fuel {
+                        step_prefix,
+                        ih_fvar,
+                        ih_ty,
+                        needs_hq_prop,
+                    },
+                });
+            }
+        }
+
+        // Case 2: Canonical `Acc.rec`.
+        if sp.len() >= 6 && self.certified_acc_rec(limit) == Some(head_n) {
+            let minor = sp[3];
+            let index = sp[4];
+            let mty0 = self.infer_type(minor)?;
+            let (_, _, mty1) = self.peel_pi_any(mty0)?;
+            let (_, mty2) = self.peel_pi_prop(mty1)?;
+            self.peel_pi_any(mty2)?;
+            if sp.len() == 6 {
+                if let Some(ps_mk) = try_psigma(self, index) {
+                    return Some(PairRecHarness {
+                        pack: PairPack::PSigma(ps_mk),
+                        kind: PairRecKind::Acc { minor },
+                    });
+                }
+            } else if sp.len() == 7 && self.eq_ok(index, var_a) && self.eq_ok(sp[6], var_b) {
+                return Some(PairRecHarness {
+                    pack: PairPack::Curried,
+                    kind: PairRecKind::Acc { minor },
+                });
+            }
+        }
+        None
+    }
+
+    fn pair_eval_at(&mut self, h: &PairRecHarness, m: V, n: V) -> Option<(V, IhHandle)> {
+        let (first_arg, extra_b) = match h.pack {
+            PairPack::PSigma(mk) => (self.c.apps(mk, &[m, n]), None),
+            PairPack::Curried => (m, Some(n)),
+        };
+        match h.kind {
+            PairRecKind::Fuel {
+                step_prefix,
+                ih_fvar,
+                ih_ty,
+                needs_hq_prop,
+            } => {
+                let mut cur = self.c.app(step_prefix, first_arg);
+                if needs_hq_prop {
+                    let ty1 = self.infer_type(cur)?;
+                    let (vhq, _) = self.peel_pi_prop(ty1)?;
+                    cur = self.c.app(cur, vhq);
+                }
+                if let Some(b) = extra_b {
+                    cur = self.c.app(cur, b);
+                }
+                Some((
+                    cur,
+                    IhHandle {
+                        pack: h.pack,
+                        ih_fvar,
+                        ih_ty,
+                    },
+                ))
+            }
+            PairRecKind::Acc { minor } => {
+                let s1 = self.c.app(minor, first_arg);
+                let ty1 = self.infer_type(s1)?;
+                let (vhacc, ty2) = self.peel_pi_prop(ty1)?;
+                let (ih_ty, ih_fvar, _) = self.peel_pi_any(ty2)?;
+                let mut res = self.c.apps(s1, &[vhacc, ih_fvar]);
+                if let Some(b) = extra_b {
+                    res = self.c.app(res, b);
+                }
+                Some((
+                    res,
+                    IhHandle {
+                        pack: h.pack,
+                        ih_fvar,
+                        ih_ty,
+                    },
+                ))
+            }
+        }
+    }
+
+    fn ih_call(&mut self, ih: &IhHandle, m_next: V, n_next: V) -> Option<V> {
+        let first_arg = match ih.pack {
+            PairPack::PSigma(mk) => self.c.apps(mk, &[m_next, n_next]),
+            PairPack::Curried => m_next,
+        };
+        let (_, ty1) = self.peel_pi_with(ih.ih_ty, first_arg)?;
+        let (vhp, _) = self.peel_pi_prop(ty1)?;
+        let call = self.c.apps(ih.ih_fvar, &[first_arg, vhp]);
+        Some(match ih.pack {
+            PairPack::PSigma(_) => call,
+            PairPack::Curried => self.c.app(call, n_next),
+        })
+    }
+
+    fn certified_bitwise(
+        &mut self,
+        limit: u32,
+        add_n: Name,
+        div_n: Name,
+        mod_n: Name,
+        beq_n: Name,
+    ) -> Option<Name> {
+        let bw_n = self.c.p.lookup_path(&["Nat", "bitwise"])?;
+        let (bw_ix, _, _) = safe_def0(self.c.p, bw_n)?;
+        if bw_ix >= limit {
+            return None;
+        }
+        if let Some(cached) = self.bitwise_state {
+            return cached;
+        }
+        let ok = (|| -> Option<Name> {
+            let bool_rec = self.certified_bool_rec(bw_ix)?;
+            if decl_ix(self.c.p, add_n)? >= bw_ix
+                || decl_ix(self.c.p, div_n)? >= bw_ix
+                || decl_ix(self.c.p, mod_n)? >= bw_ix
+                || decl_ix(self.c.p, beq_n)? >= bw_ix
+            {
+                return None;
+            }
+            let saved_lim = self.c.limit;
+            self.set_limit(bw_ix + 1);
+            let res = (|| -> Option<Name> {
+                let nat_c = self.mk_const(self.c.prim.nat, &[]);
+                let zero_c = self.mk_const(self.c.prim.zero, &[]);
+                let succ_c = self.mk_const(self.c.prim.succ, &[]);
+                let one_c = self.c.app(succ_c, zero_c);
+                let two_c = self.c.app(succ_c, one_c);
+                let bool_c = self.mk_const(self.c.prim.bool_ty, &[]);
+                let false_c = self.mk_const(self.c.prim.no, &[]);
+                let true_c = self.mk_const(self.c.prim.yes, &[]);
+                let b2b = self.mk_arrow(bool_c, bool_c);
+                let f_ty = self.mk_arrow(bool_c, b2b);
+                let vf = self.push_local(f_ty);
+                let var_a = self.push_local(nat_c);
+                let var_b = self.push_local(nat_c);
+                let succ_a = self.c.app(succ_c, var_a);
+                let succ_b = self.c.app(succ_c, var_b);
+
+                let call = self.call(bw_n, &[vf, var_a, var_b]);
+                let h = self.extract_pair_harness(call, var_a, var_b, Some(bool_rec), bw_ix + 1)?;
+
+                let f_ft = self.c.apps(vf, &[false_c, true_c]);
+                let f_tf = self.c.apps(vf, &[true_c, false_c]);
+                let sa_div_2 = self.call(div_n, &[succ_a, two_c]);
+                let sb_div_2 = self.call(div_n, &[succ_b, two_c]);
+                let sa_mod_2 = self.call(mod_n, &[succ_a, two_c]);
+                let sb_mod_2 = self.call(mod_n, &[succ_b, two_c]);
+                let b1_aa = self.call(beq_n, &[sa_mod_2, one_c]);
+                let b2_aa = self.call(beq_n, &[sb_mod_2, one_c]);
+                let cond_aa = self.c.apps(vf, &[b1_aa, b2_aa]);
+                let b1_bb = self.call(beq_n, &[one_c, sa_mod_2]);
+                let b2_bb = self.call(beq_n, &[one_c, sb_mod_2]);
+                let cond_bb = self.c.apps(vf, &[b1_bb, b2_bb]);
+
+                let (r1, _) = self.pair_eval_at(&h, zero_c, var_b)?;
+                let br1 = self.extract_bool_branch(r1, bool_rec)?;
+                if !(self.eq_ok(br1.major, f_ft)
+                    && self.eq_ok(br1.false_branch, zero_c)
+                    && self.eq_ok(br1.true_branch, var_b))
+                {
+                    return None;
+                }
+                let (r2, _) = self.pair_eval_at(&h, succ_a, zero_c)?;
+                let br2 = self.extract_bool_branch(r2, bool_rec)?;
+                if !(self.eq_ok(br2.major, f_tf)
+                    && self.eq_ok(br2.false_branch, zero_c)
+                    && self.eq_ok(br2.true_branch, succ_a))
+                {
+                    return None;
+                }
+                let (r3, ih3) = self.pair_eval_at(&h, succ_a, succ_b)?;
+                let br3 = self.extract_bool_branch(r3, bool_rec)?;
+                let r_rec = self.ih_call(&ih3, sa_div_2, sb_div_2)?;
+                let cond_ok = self.eq_ok(br3.major, cond_aa)
+                    || self.eq_ok(br3.major, cond_bb)
+                    || self.whnf(br3.major).is_some_and(|wm| {
+                        let mut msp = Vec::new();
+                        let mh = self.unwrap_spine(wm, &mut msp);
+                        mh == vf
+                            && msp.len() == 2
+                            && ((self.bool_eq_or_eta(msp[0], b1_aa, bool_rec)
+                                && self.bool_eq_or_eta(msp[1], b2_aa, bool_rec))
+                                || (self.bool_eq_or_eta(msp[0], b1_bb, bool_rec)
+                                    && self.bool_eq_or_eta(msp[1], b2_bb, bool_rec)))
+                    });
+                let r2_sum = self.call(add_n, &[r_rec, r_rec]);
+                let r2_p1 = self.call(add_n, &[r2_sum, one_c]);
+                let succ_2r = self.c.app(succ_c, r2_sum);
+                if cond_ok
+                    && self.eq_ok(br3.false_branch, r2_sum)
+                    && (self.eq_ok(br3.true_branch, r2_p1) || self.eq_ok(br3.true_branch, succ_2r))
+                {
+                    Some(bw_n)
+                } else {
+                    None
+                }
+            })();
+            self.set_limit(saved_lim);
+            res
+        })();
+        self.bitwise_state = Some(ok);
+        ok
+    }
+
+    fn certify_all_nat_ops(&mut self, out_prim: &mut Primitives) -> CertifiedNatOps {
+        let mut cert = CertifiedNatOps::default();
+        if !self.c.prim.nat_canonical {
+            return cert;
+        }
+        let p = self.c.p;
+        let wk = &p.well_known;
+        let nat = self.c.prim.nat;
+        let bool_ty = self.c.prim.bool_ty;
+        let bool_ok = self.c.prim.bool_canonical;
+
+        // Topological dependency order matching Lean 4 Init.Prelude.
+        let candidates: [(&str, Option<NameId>, NatOp, bool); 14] = [
+            ("add", wk.nat_add, NatOp::Add, false),
+            ("sub", wk.nat_sub, NatOp::Sub, false),
+            ("mul", wk.nat_mul, NatOp::Mul, false),
+            ("pow", wk.nat_pow, NatOp::Pow, false),
+            ("beq", wk.nat_beq, NatOp::Beq, true),
+            ("ble", wk.nat_ble, NatOp::Ble, true),
+            ("shiftLeft", wk.nat_shift_left, NatOp::Shl, false),
+            ("mod", wk.nat_mod, NatOp::Mod, false),
+            ("div", wk.nat_div, NatOp::Div, false),
+            ("shiftRight", wk.nat_shift_right, NatOp::Shr, false),
+            ("gcd", wk.nat_gcd, NatOp::Gcd, false),
+            ("land", wk.nat_land, NatOp::And, false),
+            ("lor", wk.nat_lor, NatOp::Or, false),
+            ("xor", wk.nat_xor, NatOp::Xor, false),
+        ];
+
+        for (seg, opt_nid, op, ret_bool) in candidates {
+            let Some(nid) = opt_nid else { continue };
+            let op_n = nid.0;
+            if ret_bool && !bool_ok {
+                continue;
+            }
+            let Some((op_ix, decl, rhs)) = safe_def0(p, op_n) else {
+                continue;
+            };
+            let ret_ty = if ret_bool { bool_ty } else { nat };
+            if !is_bin_sig(p, decl.ty, nat, nat, ret_ty) {
+                continue;
+            }
+            self.maybe_clear_heap();
+            self.set_limit(op_ix + 1);
+
+            let nat_c = self.mk_const(nat, &[]);
+            let zero_c = self.mk_const(self.c.prim.zero, &[]);
+            let succ_c = self.mk_const(self.c.prim.succ, &[]);
+            let one_c = self.c.app(succ_c, zero_c);
+            let two_c = self.c.app(succ_c, one_c);
+            let va = self.push_local(nat_c);
+            let vb = self.push_local(nat_c);
+            let sa = self.c.app(succ_c, va);
+            let sb = self.c.app(succ_c, vb);
+            let dep_lt = |opt: Option<NameId>| -> Option<Name> {
+                let n = opt?.0;
+                (decl_ix(p, n)? < op_ix).then_some(n)
+            };
+
+            let passed = match op {
+                NatOp::Add => {
+                    let inner = self.call(op_n, &[va, vb]);
+                    let s_inner = self.c.app(succ_c, inner);
+                    let r_ok = {
+                        let b = self.call(op_n, &[va, zero_c]);
+                        let s = self.call(op_n, &[va, sb]);
+                        self.eq_ok(b, va) && self.eq_ok(s, s_inner)
+                    };
+                    r_ok || {
+                        let b = self.call(op_n, &[zero_c, vb]);
+                        let s = self.call(op_n, &[sa, vb]);
+                        self.eq_ok(b, vb) && self.eq_ok(s, s_inner)
+                    }
+                }
+                NatOp::Sub => {
+                    let br = self.call(op_n, &[va, zero_c]);
+                    let base_r = self.eq_ok(br, va);
+                    let direct = base_r && {
+                        let b0 = self.call(op_n, &[zero_c, sb]);
+                        let ss = self.call(op_n, &[sa, sb]);
+                        let ab = self.call(op_n, &[va, vb]);
+                        self.eq_ok(b0, zero_c) && self.eq_ok(ss, ab)
+                    };
+                    direct
+                        || (base_r
+                            && p.lookup_path(&["Nat", "pred"])
+                                .filter(|&pn| decl_ix(p, pn).is_some_and(|i| i < op_ix))
+                                .is_some_and(|pred_n| {
+                                    let p0 = self.call(pred_n, &[zero_c]);
+                                    let ps = self.call(pred_n, &[sa]);
+                                    let lhs = self.call(op_n, &[va, sb]);
+                                    let inner = self.call(op_n, &[va, vb]);
+                                    let rhs = self.call(pred_n, &[inner]);
+                                    self.eq_ok(p0, zero_c)
+                                        && self.eq_ok(ps, va)
+                                        && self.eq_ok(lhs, rhs)
+                                }))
+                }
+                NatOp::Mul => dep_lt(cert.add).is_some_and(|add_n| {
+                    let inner = self.call(op_n, &[va, vb]);
+                    let r_ok = {
+                        let b = self.call(op_n, &[va, zero_c]);
+                        let s = self.call(op_n, &[va, sb]);
+                        let r1 = self.call(add_n, &[inner, va]);
+                        let r2 = self.call(add_n, &[va, inner]);
+                        self.eq_ok(b, zero_c) && (self.eq_ok(s, r1) || self.eq_ok(s, r2))
+                    };
+                    r_ok || {
+                        let b = self.call(op_n, &[zero_c, vb]);
+                        let s = self.call(op_n, &[sa, vb]);
+                        let r1 = self.call(add_n, &[inner, vb]);
+                        let r2 = self.call(add_n, &[vb, inner]);
+                        self.eq_ok(b, zero_c) && (self.eq_ok(s, r1) || self.eq_ok(s, r2))
+                    }
+                }),
+                NatOp::Pow => dep_lt(cert.mul).is_some_and(|mul_n| {
+                    let b = self.call(op_n, &[va, zero_c]);
+                    let s = self.call(op_n, &[va, sb]);
+                    let inner = self.call(op_n, &[va, vb]);
+                    let r1 = self.call(mul_n, &[inner, va]);
+                    let r2 = self.call(mul_n, &[va, inner]);
+                    self.eq_ok(b, one_c) && (self.eq_ok(s, r1) || self.eq_ok(s, r2))
+                }),
+                NatOp::Beq => {
+                    let fc = self.mk_const(self.c.prim.no, &[]);
+                    let tc = self.mk_const(self.c.prim.yes, &[]);
+                    let l00 = self.call(op_n, &[zero_c, zero_c]);
+                    let l0s = self.call(op_n, &[zero_c, sb]);
+                    let ls0 = self.call(op_n, &[sa, zero_c]);
+                    let lss = self.call(op_n, &[sa, sb]);
+                    let rss = self.call(op_n, &[va, vb]);
+                    self.eq_ok(l00, tc)
+                        && self.eq_ok(l0s, fc)
+                        && self.eq_ok(ls0, fc)
+                        && self.eq_ok(lss, rss)
+                }
+                NatOp::Ble => {
+                    let fc = self.mk_const(self.c.prim.no, &[]);
+                    let tc = self.mk_const(self.c.prim.yes, &[]);
+                    let l0b = self.call(op_n, &[zero_c, vb]);
+                    let ls0 = self.call(op_n, &[sa, zero_c]);
+                    let lss = self.call(op_n, &[sa, sb]);
+                    let rss = self.call(op_n, &[va, vb]);
+                    self.eq_ok(l0b, tc) && self.eq_ok(ls0, fc) && self.eq_ok(lss, rss)
+                }
+                NatOp::Shl => {
+                    let b = self.call(op_n, &[va, zero_c]);
+                    let lhs = self.call(op_n, &[va, sb]);
+                    let inner = self.call(op_n, &[va, vb]);
+                    self.eq_ok(b, va)
+                        && (dep_lt(cert.mul).is_some_and(|mul_n| {
+                            let two_a = self.call(mul_n, &[two_c, va]);
+                            let a_two = self.call(mul_n, &[va, two_c]);
+                            let cands = [
+                                self.call(op_n, &[two_a, vb]),
+                                self.call(op_n, &[a_two, vb]),
+                                self.call(mul_n, &[two_c, inner]),
+                                self.call(mul_n, &[inner, two_c]),
+                            ];
+                            cands.into_iter().any(|r| self.eq_ok(lhs, r))
+                        }) || dep_lt(cert.add).is_some_and(|add_n| {
+                            let aa = self.call(add_n, &[va, va]);
+                            let r1 = self.call(op_n, &[aa, vb]);
+                            let r2 = self.call(add_n, &[inner, inner]);
+                            self.eq_ok(lhs, r1) || self.eq_ok(lhs, r2)
+                        }))
+                }
+                NatOp::Mod => {
+                    if let (Some(sub_n), Some(ble_n), Some(bool_rec)) = (
+                        dep_lt(cert.sub),
+                        dep_lt(cert.ble),
+                        self.certified_bool_rec(op_ix),
+                    ) {
+                        let wrap_ok = (|| -> Option<bool> {
+                            let mod0 = self.call(op_n, &[zero_c, vb]);
+                            if !self.eq_ok(mod0, zero_c) {
+                                return Some(false);
+                            }
+                            let mod_sa = self.call(op_n, &[sa, vb]);
+                            let br = self.extract_bool_branch(mod_sa, bool_rec)?;
+                            let cond = self.call(ble_n, &[vb, sa]);
+                            if !(self.eq_ok(br.major, cond) && self.eq_ok(br.false_branch, sa)) {
+                                return Some(false);
+                            }
+                            let mc_n = p.lookup_path(&["Nat", "modCore"])?;
+                            let (mc_ix, mc_d, _) = safe_def0(p, mc_n)?;
+                            if mc_ix >= op_ix || !is_bin_sig(p, mc_d.ty, nat, nat, nat) {
+                                return Some(false);
+                            }
+                            let exp_core = self.call(mc_n, &[sa, vb]);
+                            if !self.eq_ok(br.true_branch, exp_core) {
+                                return Some(false);
+                            }
+                            self.set_limit(mc_ix + 1);
+                            let core_ok = self.verify_div_mod_core(
+                                mc_n,
+                                mc_ix,
+                                bool_rec,
+                                None,
+                                sub_n,
+                                ble_n,
+                                DivModKind::Mod,
+                            );
+                            self.set_limit(op_ix + 1);
+                            Some(core_ok)
+                        })()
+                        .unwrap_or(false);
+                        wrap_ok
+                            || self.verify_div_mod_core(
+                                op_n,
+                                op_ix,
+                                bool_rec,
+                                None,
+                                sub_n,
+                                ble_n,
+                                DivModKind::Mod,
+                            )
+                    } else {
+                        false
+                    }
+                }
+                NatOp::Div => {
+                    if let (Some(sub_n), Some(ble_n), Some(bool_rec)) = (
+                        dep_lt(cert.sub),
+                        dep_lt(cert.ble),
+                        self.certified_bool_rec(op_ix),
+                    ) {
+                        self.verify_div_mod_core(
+                            op_n,
+                            op_ix,
+                            bool_rec,
+                            dep_lt(cert.add),
+                            sub_n,
+                            ble_n,
+                            DivModKind::Div,
+                        )
+                    } else {
+                        false
+                    }
+                }
+                NatOp::Shr => dep_lt(cert.div).is_some_and(|div_n| {
+                    let b = self.call(op_n, &[va, zero_c]);
+                    let lhs = self.call(op_n, &[va, sb]);
+                    let inner = self.call(op_n, &[va, vb]);
+                    let r1 = self.call(div_n, &[inner, two_c]);
+                    let a_div_2 = self.call(div_n, &[va, two_c]);
+                    let r2 = self.call(op_n, &[a_div_2, vb]);
+                    self.eq_ok(b, va) && (self.eq_ok(lhs, r1) || self.eq_ok(lhs, r2))
+                }),
+                NatOp::Gcd => dep_lt(cert.mod_n).is_some_and(|mod_n| {
+                    let bool_rec = self.certified_bool_rec(op_ix);
+                    let call = self.call(op_n, &[va, vb]);
+                    let Some(h) = self.extract_pair_harness(call, va, vb, bool_rec, op_ix + 1)
+                    else {
+                        return false;
+                    };
+                    let b_mod_sa = self.call(mod_n, &[vb, sa]);
+                    let base_ok = self
+                        .pair_eval_at(&h, zero_c, vb)
+                        .is_some_and(|(res, _)| self.eq_ok(res, vb));
+                    let step_ok = self.pair_eval_at(&h, sa, vb).is_some_and(|(res, ih)| {
+                        self.ih_call(&ih, b_mod_sa, sa)
+                            .is_some_and(|exp| self.eq_ok(res, exp))
+                    });
+                    base_ok && step_ok
+                }),
+                NatOp::And | NatOp::Or | NatOp::Xor => (|| -> Option<bool> {
+                    if !bool_ok {
+                        return Some(false);
+                    }
+                    let (add_n, div_n, mod_n, beq_n) = (
+                        dep_lt(cert.add)?,
+                        dep_lt(cert.div)?,
+                        dep_lt(cert.mod_n)?,
+                        dep_lt(cert.beq)?,
+                    );
+                    let bw_n = self.certified_bitwise(op_ix, add_n, div_n, mod_n, beq_n)?;
+                    let truth = match seg {
+                        "land" => [
+                            (false, false, false),
+                            (false, true, false),
+                            (true, false, false),
+                            (true, true, true),
+                        ],
+                        "lor" => [
+                            (false, false, false),
+                            (false, true, true),
+                            (true, false, true),
+                            (true, true, true),
+                        ],
+                        _ => [
+                            (false, false, false),
+                            (false, true, true),
+                            (true, false, true),
+                            (true, true, false),
+                        ],
+                    };
+                    let mut body = rhs;
+                    for _ in 0..2 {
+                        let node = p.expr(body);
+                        if node.tag() == TAG_LAM {
+                            body = node.b();
+                        }
+                    }
+                    let mut sp = Vec::new();
+                    let mut cur = body;
+                    loop {
+                        let node = p.expr(cur);
+                        if node.tag() == TAG_APP {
+                            sp.push(node.b());
+                            cur = node.a();
+                        } else {
+                            break;
+                        }
+                    }
+                    sp.reverse();
+                    if !is_const0(p, cur, bw_n) || sp.is_empty() || !expr_is_closed_bvars(p, sp[0])
+                    {
+                        return Some(false);
+                    }
+                    let f_expr = self.eval(sp[0])?;
+                    if !self.check_bool_truth_table(f_expr, truth) {
+                        return Some(false);
+                    }
+                    let exp = self.call(bw_n, &[f_expr, va, vb]);
+                    let act = self.call(op_n, &[va, vb]);
+                    Some(self.eq_ok(act, exp))
+                })()
+                .unwrap_or(false),
+            };
+
+            if passed {
+                match op {
+                    NatOp::Add => cert.add = Some(nid),
+                    NatOp::Sub => cert.sub = Some(nid),
+                    NatOp::Mul => cert.mul = Some(nid),
+                    NatOp::Pow => cert.pow = Some(nid),
+                    NatOp::Beq => cert.beq = Some(nid),
+                    NatOp::Ble => cert.ble = Some(nid),
+                    NatOp::Shl => cert.shift_left = Some(nid),
+                    NatOp::Div => cert.div = Some(nid),
+                    NatOp::Mod => cert.mod_n = Some(nid),
+                    NatOp::Shr => cert.shift_right = Some(nid),
+                    NatOp::Gcd => cert.gcd = Some(nid),
+                    NatOp::And => cert.land = Some(nid),
+                    NatOp::Or => cert.lor = Some(nid),
+                    NatOp::Xor => cert.xor = Some(nid),
+                }
+                self.c.prim.insert_op(op_n, op);
+                out_prim.insert_op(op_n, op);
+                self.c.h.clear();
+            }
+        }
+        cert
+    }
+
+    fn certify_byte_array_ops(
+        &mut self,
+        cert_nat: &CertifiedNatOps,
+        cand_size: Name,
+        cand_get: Name,
+        out_prim: &mut Primitives,
+    ) {
+        let p = self.c.p;
+        if !p.v320 || !self.c.prim.nat_canonical || (cand_size == 0 && cand_get == 0) {
+            return;
+        }
+        let (ba, arr, arr_mk, list, list_nil, list_cons, u8_n) = (
+            self.c.prim.byte_array,
+            self.c.prim.array,
+            self.c.prim.array_mk,
+            self.c.prim.list,
+            self.c.prim.list_nil,
+            self.c.prim.list_cons,
+            self.c.prim.uint8,
+        );
+        if ba == 0
+            || arr == 0
+            || arr_mk == 0
+            || list == 0
+            || list_nil == 0
+            || list_cons == 0
+            || u8_n == 0
+        {
+            return;
+        }
+        // Validate canonical `ByteArray`, `Array`, `List`, `UInt8` inductive structures.
+        let Some(ba_ind) = p.ind(ba) else { return };
+        if ba_ind.params != 0
+            || ba_ind.indices != 0
+            || ba_ind.nested != 0
+            || ba_ind.all.as_ref() != [ba]
+            || ba_ind.ctors.len() != 1
+            || !p
+                .get(ba)
+                .is_some_and(|d| d.params == 0 && is_type0_sort(p, d.ty))
+        {
+            return;
+        }
+        let ba_mk = ba_ind.ctors[0];
+        let Some(ba_c) = p.ctor(ba_mk) else { return };
+        if ba_c.induct != ba
+            || ba_c.params != 0
+            || ba_c.fields != 1
+            || ba_c.idx != 0
+            || !p.get(ba_mk).is_some_and(|d| d.params == 0)
+        {
+            return;
+        }
+        let Some(arr_ind) = p.ind(arr) else { return };
+        if arr_ind.params != 1
+            || arr_ind.indices != 0
+            || arr_ind.nested != 0
+            || arr_ind.ctors.as_ref() != [arr_mk]
+        {
+            return;
+        }
+        let Some(list_ind) = p.ind(list) else { return };
+        if list_ind.params != 1
+            || list_ind.indices != 0
+            || list_ind.nested != 0
+            || list_ind.ctors.as_ref() != [list_nil, list_cons]
+        {
+            return;
+        }
+        let Some(u8_d) = p.get(u8_n) else { return };
+        if u8_d.params != 0 || !is_type0_sort(p, u8_d.ty) {
+            return;
+        }
+
+        // Helper to check `ByteArray.size` symbolically.
+        if cand_size != 0 {
+            if let Some((size_ix, size_d, _)) = safe_def0(p, cand_size) {
+                let ty = p.expr(size_d.ty);
+                if ty.tag() == TAG_PI
+                    && is_const0(p, ty.a(), ba)
+                    && is_const0(p, ty.b(), self.c.prim.nat)
+                {
+                    self.maybe_clear_heap();
+                    self.set_limit(size_ix + 1);
+                    let u8_c = self.mk_const(u8_n, &[]);
+                    let list_u8 = self.call_lvls(list, &[0], &[u8_c]);
+                    let nil_u8 = self.call_lvls(list_nil, &[0], &[u8_c]);
+                    let zero_c = self.mk_const(self.c.prim.zero, &[]);
+                    let arr_nil = self.call_lvls(arr_mk, &[0], &[u8_c, nil_u8]);
+                    let ba_nil = self.call(ba_mk, &[arr_nil]);
+                    let size_nil = self.call(cand_size, &[ba_nil]);
+                    if self.eq_ok(size_nil, zero_c) {
+                        let vb = self.push_local(u8_c);
+                        let vbs = self.push_local(list_u8);
+                        let cons = self.call_lvls(list_cons, &[0], &[u8_c, vb, vbs]);
+                        let arr_bs = self.call_lvls(arr_mk, &[0], &[u8_c, vbs]);
+                        let ba_bs = self.call(ba_mk, &[arr_bs]);
+                        let arr_cons = self.call_lvls(arr_mk, &[0], &[u8_c, cons]);
+                        let ba_cons = self.call(ba_mk, &[arr_cons]);
+                        let size_cons = self.call(cand_size, &[ba_cons]);
+                        let size_bs = self.call(cand_size, &[ba_bs]);
+                        let succ_sz = self.call(self.c.prim.succ, &[size_bs]);
+                        let step_ok = self.eq_ok(size_cons, succ_sz)
+                            || cert_nat
+                                .add
+                                .filter(|n| decl_ix(p, n.0).is_some_and(|i| i < size_ix))
+                                .is_some_and(|add_n| {
+                                    let one = self.call(self.c.prim.succ, &[zero_c]);
+                                    let rhs = self.call(add_n.0, &[size_bs, one]);
+                                    self.eq_ok(size_cons, rhs)
+                                });
+                        if step_ok {
+                            out_prim.byte_array_size = cand_size;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Helper to check `ByteArray.getAsNat!` symbolically (including `UInt8.ofNat` mod-256).
+        if cand_get != 0 {
+            let ok = (|| -> Option<bool> {
+                let (get_ix, get_d, _) = safe_def0(p, cand_get)?;
+                if !is_bin_sig(p, get_d.ty, ba, self.c.prim.nat, self.c.prim.nat) {
+                    return Some(false);
+                }
+                let bv_n = p.lookup_path(&["BitVec"])?;
+                let fin_n = self.c.prim.fin;
+                if fin_n == 0 || !self.c.prim.fin_canonical {
+                    return Some(false);
+                }
+                let u8_ind = p.ind(u8_n)?;
+                if u8_ind.params != 0
+                    || u8_ind.indices != 0
+                    || u8_ind.nested != 0
+                    || u8_ind.rec
+                    || u8_ind.all.as_ref() != [u8_n]
+                    || u8_ind.ctors.len() != 1
+                    || !p.ctor(u8_ind.ctors[0]).is_some_and(|c| {
+                        c.induct == u8_n && c.params == 0 && c.fields == 1 && c.idx == 0
+                    })
+                {
+                    return Some(false);
+                }
+                let bv_d = p.get(bv_n)?;
+                let bv_ind = p.ind(bv_n)?;
+                let bv_ty = p.expr(bv_d.ty);
+                if bv_d.params != 0
+                    || bv_ty.tag() != TAG_PI
+                    || !is_const0(p, bv_ty.a(), self.c.prim.nat)
+                    || !is_type0_sort(p, bv_ty.b())
+                    || bv_ind.params != 1
+                    || bv_ind.indices != 0
+                    || bv_ind.nested != 0
+                    || bv_ind.rec
+                    || bv_ind.all.as_ref() != [bv_n]
+                    || bv_ind.ctors.len() != 1
+                    || !p.ctor(bv_ind.ctors[0]).is_some_and(|c| {
+                        c.induct == bv_n && c.params == 1 && c.fields == 1 && c.idx == 0
+                    })
+                {
+                    return Some(false);
+                }
+                // Guard against forged `UInt8.ofNat` combined with `byteArrayVal` struct-eta.
+                let u8_of_nat = self.c.prim.uint8_of_nat;
+                let (u8_of_nat_ix, _, _) = safe_def0(p, u8_of_nat)?;
+                let mod_n = cert_nat.mod_n?.0;
+                if decl_ix(p, mod_n)? >= u8_of_nat_ix {
+                    return Some(false);
+                }
+                self.maybe_clear_heap();
+                self.set_limit(u8_of_nat_ix + 1);
+                let nat_c = self.mk_const(self.c.prim.nat, &[]);
+                let vn = self.push_local(nat_c);
+                let u8_v = self.call(u8_of_nat, &[vn]);
+                let p_bv = self.c.v(Val::Proj(u8_n, 0, u8_v));
+                let p_fin = self.c.v(Val::Proj(bv_n, 0, p_bv));
+                let p_nat = self.c.v(Val::Proj(fin_n, 0, p_fin));
+                let c256 = self.c.v(Val::Small(256));
+                let exp_mod256 = self.call(mod_n, &[vn, c256]);
+                let u8_ok = self.eq_ok(p_nat, exp_mod256)
+                    || cert_nat
+                        .pow
+                        .filter(|pn| decl_ix(p, pn.0).is_some_and(|i| i < u8_of_nat_ix))
+                        .is_some_and(|pow_n| {
+                            let two = self.c.v(Val::Small(2));
+                            let eight = self.c.v(Val::Small(8));
+                            let pow28 = self.call(pow_n.0, &[two, eight]);
+                            let exp_pow = self.call(mod_n, &[vn, pow28]);
+                            self.eq_ok(p_nat, exp_pow)
+                        });
+                if !u8_ok {
+                    return Some(false);
+                }
+
+                self.set_limit(get_ix + 1);
+                let u8_c = self.mk_const(u8_n, &[]);
+                let list_u8 = self.call_lvls(list, &[0], &[u8_c]);
+                let nil_u8 = self.call_lvls(list_nil, &[0], &[u8_c]);
+                let zero_c = self.mk_const(self.c.prim.zero, &[]);
+                let vi = self.push_local(nat_c);
+                let arr_nil = self.call_lvls(arr_mk, &[0], &[u8_c, nil_u8]);
+                let ba_nil = self.call(ba_mk, &[arr_nil]);
+                let get_nil = self.call(cand_get, &[ba_nil, vi]);
+                if !self.eq_ok(get_nil, zero_c) {
+                    return Some(false);
+                }
+                let vb = self.push_local(u8_c);
+                let vbs = self.push_local(list_u8);
+                let cons = self.call_lvls(list_cons, &[0], &[u8_c, vb, vbs]);
+                let arr_bs = self.call_lvls(arr_mk, &[0], &[u8_c, vbs]);
+                let ba_bs = self.call(ba_mk, &[arr_bs]);
+                let arr_cons = self.call_lvls(arr_mk, &[0], &[u8_c, cons]);
+                let ba_cons = self.call(ba_mk, &[arr_cons]);
+                let get_head = self.call(cand_get, &[ba_cons, zero_c]);
+                let b_bv = self.c.v(Val::Proj(u8_n, 0, vb));
+                let b_fin = self.c.v(Val::Proj(bv_n, 0, b_bv));
+                let b_nat = self.c.v(Val::Proj(fin_n, 0, b_fin));
+                if !self.eq_ok(get_head, b_nat) {
+                    return Some(false);
+                }
+                let succ_vi = self.call(self.c.prim.succ, &[vi]);
+                let get_step = self.call(cand_get, &[ba_cons, succ_vi]);
+                let get_tail = self.call(cand_get, &[ba_bs, vi]);
+                Some(self.eq_ok(get_step, get_tail))
+            })()
+            .unwrap_or(false);
+            if ok {
+                out_prim.byte_array_get_as_nat = cand_get;
+            }
+        }
+    }
+}
+
+/// O(1) prefilter + pure non-native symbolic certification for all candidate `Nat.*` and
+/// `3.2.0 ByteArray.{size,getAsNat!}` shortcuts in `prim`.
+///
+/// Clears all uncertified ops from `prim` first, then re-inserts ONLY operators that satisfy
+/// their canonical symbolic equations under bounded pure non-native reduction.
+pub(crate) fn certify_primitives(
+    p: &ProgramView<'_>,
+    prim: &mut Primitives,
+    step_budget: u64,
+    heap_cap: usize,
+) -> CertifiedNatOps {
+    let cand_size = prim.byte_array_size;
+    let cand_get = prim.byte_array_get_as_nat;
+    let has_nat_cand = prim.nat_canonical && prim.ops_len > 0;
+    let has_ba_cand = p.v320 && prim.nat_canonical && (cand_size != 0 || cand_get != 0);
+
+    prim.clear_ops();
+    if !has_nat_cand && !has_ba_cand {
+        return CertifiedNatOps::default();
+    }
+
+    // Fast O(1) syntactic prefilter: avoid even allocating `Check`/`Heap` unless at least one
+    // candidate is a safe 0-level-param `Def`.
+    let wk = &p.well_known;
+    let nat_cands = [
+        wk.nat_add,
+        wk.nat_sub,
+        wk.nat_mul,
+        wk.nat_pow,
+        wk.nat_div,
+        wk.nat_mod,
+        wk.nat_gcd,
+        wk.nat_beq,
+        wk.nat_ble,
+        wk.nat_land,
+        wk.nat_lor,
+        wk.nat_xor,
+        wk.nat_shift_left,
+        wk.nat_shift_right,
+    ];
+    let any_nat_def = has_nat_cand
+        && nat_cands
+            .into_iter()
+            .flatten()
+            .any(|nid| safe_def0(p, nid.0).is_some());
+    let any_ba_def = has_ba_cand
+        && ((cand_size != 0 && safe_def0(p, cand_size).is_some())
+            || (cand_get != 0 && safe_def0(p, cand_get).is_some()));
+    if !any_nat_def && !any_ba_def {
+        return CertifiedNatOps::default();
+    }
+
+    let naturals = SharedNaturals::default();
+    let mut tc = CertTc::new(p, prim.clone(), &naturals, step_budget, heap_cap);
+    let cert_nat = if any_nat_def {
+        tc.certify_all_nat_ops(prim)
+    } else {
+        CertifiedNatOps::default()
+    };
+    if any_ba_def {
+        tc.certify_byte_array_ops(&cert_nat, cand_size, cand_get, prim);
+    }
+    cert_nat
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::OwnedProgram;
+    use crate::types::{
+        BinderInfo, ConstructorInfo, Decl, DefinitionSafety, ExprId, InductiveInfo, LevelId,
+        NameId, RecursorInfo, RecursorRule, ReducibilityHints,
+    };
+    use crate::CheckPolicy;
+    use flk_ir::arena::intern::GlobalArena;
+
+    fn add_canonical_nat(a: &mut GlobalArena) -> (NameId, NameId, NameId, NameId) {
+        let nat = a.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let zero = a.intern_name_str(nat, "zero");
+        let succ = a.intern_name_str(nat, "succ");
+        let rec = a.intern_name_str(nat, "rec");
+        let u = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = a.intern_level(LevelNode::Param(u));
+        let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_sort(l1);
+        let su = a.intern_sort(lu);
+        let nc = a.intern_const(nat, &[]);
+        let zc = a.intern_const(zero, &[]);
+        let sc = a.intern_const(succ, &[]);
+        let rc = a.intern_const(rec, &[lu]);
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+        let b2 = a.intern_bvar(2);
+        let b3 = a.intern_bvar(3);
+        let bi = BinderInfo::Default;
+        let succ_ty = a.intern_forall(NameId::ANONYMOUS, nc, nc, bi);
+        let mot_ty = a.intern_forall(NameId::ANONYMOUS, nc, su, bi);
+        let mz_ty = a.intern_app(b0, zc);
+        let sb1 = a.intern_app(sc, b1);
+        let m_sb1 = a.intern_app(b3, sb1);
+        let m_b0 = a.intern_app(b2, b0);
+        let ms_inner = a.intern_forall(NameId::ANONYMOUS, m_b0, m_sb1, bi);
+        let ms_ty = a.intern_forall(NameId::ANONYMOUS, nc, ms_inner, bi);
+        let ret = a.intern_app(b3, b0);
+        let r3 = a.intern_forall(NameId::ANONYMOUS, nc, ret, bi);
+        let r2 = a.intern_forall(NameId::ANONYMOUS, ms_ty, r3, bi);
+        let r1 = a.intern_forall(NameId::ANONYMOUS, mz_ty, r2, bi);
+        let rec_ty = a.intern_forall(NameId::ANONYMOUS, mot_ty, r1, bi);
+        let rz = a.intern_lam(NameId::ANONYMOUS, ms_ty, b1, bi);
+        let rz = a.intern_lam(NameId::ANONYMOUS, mz_ty, rz, bi);
+        let rz = a.intern_lam(NameId::ANONYMOUS, mot_ty, rz, bi);
+        let rec_ih = a.intern_app(rc, b3);
+        let rec_ih = a.intern_app(rec_ih, b2);
+        let rec_ih = a.intern_app(rec_ih, b1);
+        let rec_ih = a.intern_app(rec_ih, b0);
+        let rs_body = a.intern_app(b1, b0);
+        let rs_body = a.intern_app(rs_body, rec_ih);
+        let rs = a.intern_lam(NameId::ANONYMOUS, nc, rs_body, bi);
+        let rs = a.intern_lam(NameId::ANONYMOUS, ms_ty, rs, bi);
+        let rs = a.intern_lam(NameId::ANONYMOUS, mz_ty, rs, bi);
+        let rs = a.intern_lam(NameId::ANONYMOUS, mot_ty, rs, bi);
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: nat,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([nat]),
+                ctors: Box::new([zero, succ]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: zero,
+                    level_params: Box::new([]),
+                    ty: nc,
+                    indep_ind: nat,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: succ,
+                    level_params: Box::new([]),
+                    ty: succ_ty,
+                    indep_ind: nat,
+                    cidx: 1,
+                    num_params: 0,
+                    num_fields: 1,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: rec,
+                level_params: Box::new([u]),
+                ty: rec_ty,
+                all: Box::new([nat]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: zero,
+                        nfields: 0,
+                        rhs: rz,
+                    },
+                    RecursorRule {
+                        ctor: succ,
+                        nfields: 1,
+                        rhs: rs,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+        (nat, zero, succ, rec)
+    }
+
+    #[test]
+    fn issue423_certifier_bounds_omega_dos_and_distinguishes_forged_vs_canonical_nat_add() {
+        let bi = BinderInfo::Default;
+        // 1. Non-terminating / Omega `def Nat.add` must terminate cleanly within step/heap budget
+        //    and disable the native shortcut without hanging or OOMing.
+        {
+            let mut a = GlobalArena::new();
+            let (nat, _, _, _) = add_canonical_nat(&mut a);
+            let nc = a.intern_const(nat, &[]);
+            let b0 = a.intern_bvar(0);
+            let add = a.intern_name_str(nat, "add");
+            let inner_ty = a.intern_forall(NameId::ANONYMOUS, nc, nc, bi);
+            let ty = a.intern_forall(NameId::ANONYMOUS, nc, inner_ty, bi);
+            // `let ω := fun x : Nat => x x; ω ω` (ill-typed self-application loop)
+            let self_app = a.intern_app(b0, b0);
+            let omega = a.intern_lam(NameId::ANONYMOUS, nc, self_app, bi);
+            let loop_e = a.intern_app(omega, omega);
+            let inner_body = a.intern_lam(NameId::ANONYMOUS, nc, loop_e, bi);
+            let body = a.intern_lam(NameId::ANONYMOUS, nc, inner_body, bi);
+            a.push_decl(Decl::Definition {
+                name: add,
+                level_params: Box::new([]),
+                ty,
+                val: body,
+                hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([add]),
+            });
+            a.finalize_readonly();
+            let prog = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1)
+                .expect("lower omega arena");
+            let view = prog.view(&a);
+            let prim = Primitives::new(&view);
+            assert_eq!(
+                prim.nat_op(add.0),
+                None,
+                "divergent/ill-typed Nat.add must abort under budget and stay uncertified"
+            );
+        }
+
+        // 2. Forged constant `def Nat.add _ _ := Nat.zero` disables shortcut; canonical Peano enables it.
+        for canonical in [false, true] {
+            let mut a = GlobalArena::new();
+            let (nat, zero, succ, rec) = add_canonical_nat(&mut a);
+            let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+            let nc = a.intern_const(nat, &[]);
+            let zc = a.intern_const(zero, &[]);
+            let sc = a.intern_const(succ, &[]);
+            let rec1 = a.intern_const(rec, &[l1]);
+            let b0 = a.intern_bvar(0);
+            let b1 = a.intern_bvar(1);
+            let add = a.intern_name_str(nat, "add");
+            let inner_ty = a.intern_forall(NameId::ANONYMOUS, nc, nc, bi);
+            let ty = a.intern_forall(NameId::ANONYMOUS, nc, inner_ty, bi);
+            let body: ExprId = if canonical {
+                let mot = a.intern_lam(NameId::ANONYMOUS, nc, nc, bi);
+                let sb0 = a.intern_app(sc, b0);
+                let step1 = a.intern_lam(NameId::ANONYMOUS, nc, sb0, bi);
+                let step = a.intern_lam(NameId::ANONYMOUS, nc, step1, bi);
+                let r = a.intern_app(rec1, mot);
+                let r = a.intern_app(r, b1);
+                let r = a.intern_app(r, step);
+                let r = a.intern_app(r, b0);
+                let inner_b = a.intern_lam(NameId::ANONYMOUS, nc, r, bi);
+                a.intern_lam(NameId::ANONYMOUS, nc, inner_b, bi)
+            } else {
+                let inner_b = a.intern_lam(NameId::ANONYMOUS, nc, zc, bi);
+                a.intern_lam(NameId::ANONYMOUS, nc, inner_b, bi)
+            };
+            a.push_decl(Decl::Definition {
+                name: add,
+                level_params: Box::new([]),
+                ty,
+                val: body,
+                hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([add]),
+            });
+            a.finalize_readonly();
+            let prog = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1)
+                .expect("lower nat.add arena");
+            let view = prog.view(&a);
+            let prim = Primitives::new(&view);
+            assert_eq!(
+                prim.nat_op(add.0),
+                canonical.then_some(NatOp::Add),
+                "canonical={canonical}"
+            );
+        }
+
+        // 3. Swapped `Bool` constructor order (`[Bool.true, Bool.false]`) fails `bool_canonical`.
+        {
+            let mut a = GlobalArena::new();
+            let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+            let type0 = a.intern_sort(l1);
+            let bool_n = a.intern_name_str(NameId::ANONYMOUS, "Bool");
+            let bt = a.intern_name_str(bool_n, "true");
+            let bf = a.intern_name_str(bool_n, "false");
+            let bc = a.intern_const(bool_n, &[]);
+            a.push_inductive_block(
+                vec![InductiveInfo {
+                    name: bool_n,
+                    level_params: Box::new([]),
+                    ty: type0,
+                    num_params: 0,
+                    num_indices: 0,
+                    all: Box::new([bool_n]),
+                    ctors: Box::new([bt, bf]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }],
+                vec![
+                    ConstructorInfo {
+                        name: bt,
+                        level_params: Box::new([]),
+                        ty: bc,
+                        indep_ind: bool_n,
+                        cidx: 0,
+                        num_params: 0,
+                        num_fields: 0,
+                        is_unsafe: false,
+                    },
+                    ConstructorInfo {
+                        name: bf,
+                        level_params: Box::new([]),
+                        ty: bc,
+                        indep_ind: bool_n,
+                        cidx: 1,
+                        num_params: 0,
+                        num_fields: 0,
+                        is_unsafe: false,
+                    },
+                ],
+                vec![],
+            );
+            a.finalize_readonly();
+            let prog = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1)
+                .expect("lower swapped bool arena");
+            let view = prog.view(&a);
+            let prim = Primitives::new(&view);
+            assert!(
+                !prim.bool_canonical,
+                "swapped Bool constructor order must disable bool_canonical"
+            );
+        }
+    }
+}

@@ -1,14 +1,12 @@
 //! Declarative verification of core & companion Lean 4 inductive families
-//! (`Nat`, `Bool`, `List`, `Eq`, `Quot`, type annotations, `Nat.le`, `Or`, `And`, `PSigma`,
-//! `Acc`, `Fin`, `BitVec`).
+//! (`Nat`, `Bool`, `List`, `Eq`, `Quot`, type annotations, `Nat.le`, `Or`, `And`, `Fin`, `BitVec`).
 
 use flk_ir::types::{KernelError, NameId, QuotKind};
 use flk_kernel::audit_support::{AuditDeclKind, AuditProgramView};
 
 use crate::spec::{
-    check_ctor_spec, check_ind_spec, check_rec_spec, match_ty_pat, pat_any, pat_app, pat_apps,
-    pat_bv, pat_c0, pat_cp, pat_lams, pat_pi, pat_pis, pat_prop, pat_sort_p, pat_type0, pat_type_p,
-    CtorSpec, IndSpec, RecSpec,
+    check_ctor_spec, check_family, check_ind_spec, check_rec_spec, match_ty_pat, CtorSpec, IndSpec,
+    RecSpec, TyPat as P,
 };
 use crate::subset::{AuditDeclIndex, LevelPool};
 use crate::{pin_err, PinTc};
@@ -18,7 +16,6 @@ pub(crate) struct NatFamily {
     pub(crate) nat: NameId,
     pub(crate) zero: NameId,
     pub(crate) succ: NameId,
-    pub(crate) rec: Option<NameId>,
 }
 
 #[derive(Copy, Clone)]
@@ -36,94 +33,78 @@ pub(crate) struct ListFamily {
     pub(crate) cons: NameId,
 }
 
+fn any_present(view: &AuditProgramView<'_>, idx: &AuditDeclIndex, paths: &[&[&str]]) -> bool {
+    paths.iter().any(|p| idx.get_path(view, p).is_some())
+}
+
 pub(crate) fn check_nat_family(
     view: &AuditProgramView<'_>,
     idx: &AuditDeclIndex,
     pool: &mut LevelPool<'_>,
 ) -> Result<Option<NatFamily>, KernelError> {
-    let rec_decl = idx.get_path(view, &["Nat", "rec"]);
-    if idx.get_path(view, &["Nat"]).is_none()
-        && idx.get_path(view, &["Nat", "zero"]).is_none()
-        && idx.get_path(view, &["Nat", "succ"]).is_none()
-        && rec_decl.is_none()
-    {
+    if !any_present(
+        view,
+        idx,
+        &[
+            &["Nat"],
+            &["Nat", "zero"],
+            &["Nat", "succ"],
+            &["Nat", "rec"],
+        ],
+    ) {
         return Ok(None);
     }
-
     let (nat, nat_d) = idx.require_path(view, &["Nat"], "Nat family")?;
     let (zero, zero_d) = idx.require_path(view, &["Nat", "zero"], "Nat")?;
     let (succ, succ_d) = idx.require_path(view, &["Nat", "succ"], "Nat")?;
-
-    check_ind_spec(
-        view,
-        pool,
-        nat_d,
-        &IndSpec::new(nat, "Nat", 0, 0, 0, &[zero, succ], Some(pat_type0()))
-            .rec(true)
-            .reflexive(false),
-    )?;
-    check_ctor_spec(
-        view,
-        pool,
-        zero_d,
-        &CtorSpec::new(zero, nat, "Nat.zero", 0, 0, 0, 0, Some(pat_c0(nat))),
-    )?;
-    check_ctor_spec(
-        view,
-        pool,
-        succ_d,
-        &CtorSpec::new(
-            succ,
-            nat,
-            "Nat.succ",
-            0,
-            0,
-            1,
-            1,
-            Some(pat_pi(pat_c0(nat), pat_c0(nat))),
+    let rec_rules = [(zero, 0, None), (succ, 1, None)];
+    let rec = idx.get_path(view, &["Nat", "rec"]).map(|(_, d)| {
+        let minor_s = P::pis(
+            [P::c0(nat), P::bv(2).app(P::bv(0))],
+            P::bv(3).app(P::c0(succ).app(P::bv(1))),
+        );
+        let ty = P::pis(
+            [
+                P::pi(P::c0(nat), P::sort_p(0)),
+                P::bv(0).app(P::c0(zero)),
+                minor_s,
+                P::c0(nat),
+            ],
+            P::bv(3).app(P::bv(0)),
+        );
+        (
+            d,
+            RecSpec::of(
+                nat,
+                "Nat.rec",
+                false,
+                (1, false, 0, 0, 1),
+                &rec_rules,
+                Some(ty),
+            ),
+        )
+    });
+    let ctors = [
+        (
+            zero_d,
+            CtorSpec::of(zero, nat, "Nat.zero", (0, 0, 0, 0), Some(P::c0(nat))),
         ),
-    )?;
-
-    let rec = if let Some((rn, rec_d)) = rec_decl {
-        // `(m : Nat -> Sort u) -> m zero -> ((n : Nat) -> m n -> m (succ n)) -> (t : Nat) -> m t`
-        let motive = pat_pi(pat_c0(nat), pat_sort_p(0));
-        let minor_z = pat_app(pat_bv(0), pat_c0(zero));
-        let minor_s = pat_pis(
-            vec![pat_c0(nat), pat_app(pat_bv(2), pat_bv(0))],
-            pat_app(pat_bv(3), pat_app(pat_c0(succ), pat_bv(1))),
-        );
-        let rec_ty = pat_pis(
-            vec![motive, minor_z, minor_s, pat_c0(nat)],
-            pat_app(pat_bv(3), pat_bv(0)),
-        );
-        check_rec_spec(
-            view,
-            pool,
-            rec_d,
-            &RecSpec {
-                ind: nat,
-                label: "Nat.rec",
-                k: false,
-                level_params: 1,
-                distinct_level_params: false,
-                num_params: 0,
-                num_indices: 0,
-                num_motives: 1,
-                rules: &[(zero, 0, None), (succ, 1, None)],
-                ty: Some(rec_ty),
-            },
-        )?;
-        Some(rn)
-    } else {
-        None
-    };
-
-    Ok(Some(NatFamily {
-        nat,
-        zero,
-        succ,
-        rec,
-    }))
+        (
+            succ_d,
+            CtorSpec::of(
+                succ,
+                nat,
+                "Nat.succ",
+                (0, 0, 1, 1),
+                Some(P::pi(P::c0(nat), P::c0(nat))),
+            ),
+        ),
+    ];
+    let ind = IndSpec::of(nat, "Nat", (0, 0, 0), &[zero, succ], Some(P::type0()))
+        .rec(true)
+        .reflexive(false);
+    check_family(view, pool, (nat_d, ind), &ctors, rec)?;
+    Ok(Some(NatFamily { nat, zero, succ }))
 }
 
 pub(crate) fn check_bool_family(
@@ -132,73 +113,74 @@ pub(crate) fn check_bool_family(
     pool: &mut LevelPool<'_>,
 ) -> Result<Option<BoolFamily>, KernelError> {
     let rec_decl = idx.get_path(view, &["Bool", "rec"]);
-    if idx.get_path(view, &["Bool"]).is_none()
-        && idx.get_path(view, &["Bool", "false"]).is_none()
-        && idx.get_path(view, &["Bool", "true"]).is_none()
-        && rec_decl.is_none()
+    if !any_present(
+        view,
+        idx,
+        &[&["Bool"], &["Bool", "false"], &["Bool", "true"]],
+    ) && rec_decl.is_none()
     {
         return Ok(None);
     }
-
     let (bool_n, bool_d) = idx.require_path(view, &["Bool"], "Bool family")?;
     let (false_n, false_d) = idx.require_path(view, &["Bool", "false"], "Bool")?;
     let (true_n, true_d) = idx.require_path(view, &["Bool", "true"], "Bool")?;
-
-    check_ind_spec(
+    let rec_rules = [(false_n, 0, None), (true_n, 0, None)];
+    let rec = rec_decl.map(|(_, d)| {
+        let ty = P::pis(
+            [
+                P::pi(P::c0(bool_n), P::sort_p(0)),
+                P::bv(0).app(P::c0(false_n)),
+                P::bv(1).app(P::c0(true_n)),
+                P::c0(bool_n),
+            ],
+            P::bv(3).app(P::bv(0)),
+        );
+        (
+            d,
+            RecSpec::of(
+                bool_n,
+                "Bool.rec",
+                false,
+                (1, false, 0, 0, 1),
+                &rec_rules,
+                Some(ty),
+            ),
+        )
+    });
+    let ctors = [
+        (
+            false_d,
+            CtorSpec::of(
+                false_n,
+                bool_n,
+                "Bool.false",
+                (0, 0, 0, 0),
+                Some(P::c0(bool_n)),
+            ),
+        ),
+        (
+            true_d,
+            CtorSpec::of(
+                true_n,
+                bool_n,
+                "Bool.true",
+                (0, 0, 0, 1),
+                Some(P::c0(bool_n)),
+            ),
+        ),
+    ];
+    check_family(
         view,
         pool,
-        bool_d,
-        &IndSpec::struct0(bool_n, "Bool", &[false_n, true_n]),
+        (bool_d, IndSpec::struct0(bool_n, "Bool", &[false_n, true_n])),
+        &ctors,
+        rec,
     )?;
-    for (name, decl, cidx, label) in [
-        (false_n, false_d, 0, "Bool.false"),
-        (true_n, true_d, 1, "Bool.true"),
-    ] {
-        check_ctor_spec(
-            view,
-            pool,
-            decl,
-            &CtorSpec::new(name, bool_n, label, 0, 0, 0, cidx, Some(pat_c0(bool_n))),
-        )?;
-    }
-
-    let rec = if let Some((rn, rec_d)) = rec_decl {
-        let rec_ty = pat_pis(
-            vec![
-                pat_pi(pat_c0(bool_n), pat_sort_p(0)),
-                pat_app(pat_bv(0), pat_c0(false_n)),
-                pat_app(pat_bv(1), pat_c0(true_n)),
-                pat_c0(bool_n),
-            ],
-            pat_app(pat_bv(3), pat_bv(0)),
-        );
-        check_rec_spec(
-            view,
-            pool,
-            rec_d,
-            &RecSpec {
-                ind: bool_n,
-                label: "Bool.rec",
-                k: false,
-                level_params: 1,
-                distinct_level_params: false,
-                num_params: 0,
-                num_indices: 0,
-                num_motives: 1,
-                rules: &[(false_n, 0, None), (true_n, 0, None)],
-                ty: Some(rec_ty),
-            },
-        )?;
-        Some(rn)
-    } else {
-        None
-    };
-
     Ok(Some(BoolFamily {
         bool_n,
         false_n,
         true_n,
-        rec,
+        rec: rec_decl.map(|(rn, _)| rn),
     }))
 }
 
@@ -207,71 +189,47 @@ pub(crate) fn check_list_family(
     idx: &AuditDeclIndex,
     pool: &mut LevelPool<'_>,
 ) -> Result<Option<ListFamily>, KernelError> {
-    if idx.get_path(view, &["List"]).is_none()
-        && idx.get_path(view, &["List", "nil"]).is_none()
-        && idx.get_path(view, &["List", "cons"]).is_none()
-    {
+    if !any_present(view, idx, &[&["List"], &["List", "nil"], &["List", "cons"]]) {
         return Ok(None);
     }
-
     let (list, list_d) = idx.require_path(view, &["List"], "List family")?;
     let (nil, nil_d) = idx.require_path(view, &["List", "nil"], "List")?;
     let (cons, cons_d) = idx.require_path(view, &["List", "cons"], "List")?;
-
-    check_ind_spec(
-        view,
-        pool,
-        list_d,
-        &IndSpec::new(
-            list,
-            "List",
-            1,
-            1,
-            0,
-            &[nil, cons],
-            Some(pat_pi(pat_type_p(0), pat_type_p(0))),
-        )
-        .rec(true)
-        .reflexive(false),
-    )?;
-    check_ctor_spec(
-        view,
-        pool,
-        nil_d,
-        &CtorSpec::new(
-            nil,
-            list,
-            "List.nil",
-            1,
-            1,
-            0,
-            0,
-            Some(pat_pi(pat_type_p(0), pat_app(pat_cp(list, 0), pat_bv(0)))),
+    let ctors = [
+        (
+            nil_d,
+            CtorSpec::of(
+                nil,
+                list,
+                "List.nil",
+                (1, 1, 0, 0),
+                Some(P::pi(P::type_p(0), P::cp(list, 0).app(P::bv(0)))),
+            ),
         ),
-    )?;
-    check_ctor_spec(
-        view,
-        pool,
-        cons_d,
-        &CtorSpec::new(
-            cons,
-            list,
-            "List.cons",
-            1,
-            1,
-            2,
-            1,
-            Some(pat_pis(
-                vec![
-                    pat_type_p(0),
-                    pat_bv(0),
-                    pat_app(pat_cp(list, 0), pat_bv(1)),
-                ],
-                pat_app(pat_cp(list, 0), pat_bv(2)),
-            )),
+        (
+            cons_d,
+            CtorSpec::of(
+                cons,
+                list,
+                "List.cons",
+                (1, 1, 2, 1),
+                Some(P::pis(
+                    [P::type_p(0), P::bv(0), P::cp(list, 0).app(P::bv(1))],
+                    P::cp(list, 0).app(P::bv(2)),
+                )),
+            ),
         ),
-    )?;
-
+    ];
+    let ind = IndSpec::of(
+        list,
+        "List",
+        (1, 1, 0),
+        &[nil, cons],
+        Some(P::pi(P::type_p(0), P::type_p(0))),
+    )
+    .rec(true)
+    .reflexive(false);
+    check_family(view, pool, (list_d, ind), &ctors, None)?;
     Ok(Some(ListFamily { list, nil, cons }))
 }
 
@@ -300,8 +258,7 @@ pub(crate) fn check_eq_and_quot_family(
         ),
     ];
     let has_any_quot = q_slots.iter().any(|(_, _, s)| s.is_some());
-    if idx.get_path(view, &["Eq"]).is_none()
-        && idx.get_path(view, &["Eq", "refl"]).is_none()
+    if !any_present(view, idx, &[&["Eq"], &["Eq", "refl"]])
         && eq_rec_decl.is_none()
         && !has_any_quot
     {
@@ -314,13 +271,13 @@ pub(crate) fn check_eq_and_quot_family(
         view,
         pool,
         eq_d,
-        &IndSpec::new(eq_n, "Eq", 1, 2, 1, &[refl_n], None),
+        &IndSpec::of(eq_n, "Eq", (1, 2, 1), &[refl_n], None),
     )?;
     let (refl_decl, _) = check_ctor_spec(
         view,
         pool,
         refl_d,
-        &CtorSpec::new(refl_n, eq_n, "Eq.refl", 1, 2, 0, 0, None),
+        &CtorSpec::of(refl_n, eq_n, "Eq.refl", (1, 2, 0, 0), None),
     )?;
     if refl_decl.level_params != eq_d.level_params
         || !view.name_matches_str_path(refl_n, &["Eq", "refl"])
@@ -331,52 +288,39 @@ pub(crate) fn check_eq_and_quot_family(
     }
 
     if let Some((_, eq_rec_d)) = eq_rec_decl {
-        // `Eq.rec.{u_motive=0, u_alpha=1}`
-        let motive = pat_pis(
-            vec![
-                pat_bv(1),
-                pat_apps(pat_cp(eq_n, 1), vec![pat_bv(2), pat_bv(1), pat_bv(0)]),
+        let motive = P::pis(
+            [
+                P::bv(1),
+                P::cp(eq_n, 1).apps([P::bv(2), P::bv(1), P::bv(0)]),
             ],
-            pat_sort_p(0),
+            P::sort_p(0),
         );
-        let refl_minor = pat_apps(
-            pat_bv(0),
-            vec![
-                pat_bv(1),
-                pat_apps(pat_cp(refl_n, 1), vec![pat_bv(2), pat_bv(1)]),
-            ],
-        );
-        let eq_rec_ty = pat_pis(
-            vec![
-                pat_sort_p(1),
-                pat_bv(0),
+        let refl_minor = P::bv(0).apps([P::bv(1), P::cp(refl_n, 1).apps([P::bv(2), P::bv(1)])]);
+        let eq_rec_ty = P::pis(
+            [
+                P::sort_p(1),
+                P::bv(0),
                 motive.clone(),
                 refl_minor.clone(),
-                pat_bv(3),
-                pat_apps(pat_cp(eq_n, 1), vec![pat_bv(4), pat_bv(3), pat_bv(0)]),
+                P::bv(3),
+                P::cp(eq_n, 1).apps([P::bv(4), P::bv(3), P::bv(0)]),
             ],
-            pat_apps(pat_bv(3), vec![pat_bv(1), pat_bv(0)]),
+            P::bv(3).apps([P::bv(1), P::bv(0)]),
         );
-        let eq_rec_rhs = pat_lams(
-            vec![pat_sort_p(1), pat_bv(0), motive, refl_minor],
-            pat_bv(0),
-        );
+        let rhs = P::lams([P::sort_p(1), P::bv(0), motive, refl_minor], P::bv(0));
+        let rules = [(refl_n, 0, Some(rhs))];
         check_rec_spec(
             view,
             pool,
             eq_rec_d,
-            &RecSpec {
-                ind: eq_n,
-                label: "Eq.rec",
-                k: true,
-                level_params: 2,
-                distinct_level_params: true,
-                num_params: 2,
-                num_indices: 1,
-                num_motives: 1,
-                rules: &[(refl_n, 0, Some(eq_rec_rhs))],
-                ty: Some(eq_rec_ty),
-            },
+            &RecSpec::of(
+                eq_n,
+                "Eq.rec",
+                true,
+                (2, true, 2, 1, 1),
+                &rules,
+                Some(eq_rec_ty),
+            ),
         )?;
     }
 
@@ -387,9 +331,7 @@ pub(crate) fn check_eq_and_quot_family(
             return Ok(());
         }
         for (expected_kind, label, slot) in q_slots {
-            let Some((name, decl)) = slot else {
-                continue;
-            };
+            let Some((name, decl)) = slot else { continue };
             let AuditDeclKind::Quot(kind) = decl.kind else {
                 return Err(pin_err(format!(
                     "`{label}` must be a `Decl::Quot` ({expected_kind:?})"
@@ -412,7 +354,6 @@ pub(crate) fn check_eq_and_quot_family(
         }
         Ok(())
     })?;
-
     Ok(Some(eq_n))
 }
 
@@ -440,13 +381,13 @@ pub(crate) fn check_type_annotations(
         }
         let (ty_pat, val_pat) = if extra_arg {
             (
-                pat_pis(vec![pat_sort_p(0), pat_any()], pat_sort_p(0)),
-                pat_lams(vec![pat_sort_p(0), pat_any()], pat_bv(1)),
+                P::pis([P::sort_p(0), P::any()], P::sort_p(0)),
+                P::lams([P::sort_p(0), P::any()], P::bv(1)),
             )
         } else {
             (
-                pat_pi(pat_sort_p(0), pat_sort_p(0)),
-                pat_lams(vec![pat_sort_p(0)], pat_bv(0)),
+                P::pi(P::sort_p(0), P::sort_p(0)),
+                P::lams([P::sort_p(0)], P::bv(0)),
             )
         };
         if !match_ty_pat(view, pool, decl.level_params, decl.ty, &ty_pat)
@@ -470,66 +411,45 @@ pub(crate) fn check_nat_le_canonical(
     let (le_n, le_d) = idx.require_path(view, &["Nat", "le"], "Nat.le")?;
     let (refl_n, refl_d) = idx.require_path(view, &["Nat", "le", "refl"], "Nat.le")?;
     let (step_n, step_d) = idx.require_path(view, &["Nat", "le", "step"], "Nat.le")?;
-
-    check_ind_spec(
-        view,
-        pool,
-        le_d,
-        &IndSpec::new(
-            le_n,
-            "Nat.le",
-            0,
-            1,
-            1,
-            &[refl_n, step_n],
-            Some(pat_pis(vec![pat_c0(nat_n), pat_c0(nat_n)], pat_prop())),
-        )
-        .rec(true)
-        .reflexive(false),
-    )?;
-    check_ctor_spec(
-        view,
-        pool,
-        refl_d,
-        &CtorSpec::new(
-            refl_n,
-            le_n,
-            "Nat.le.refl",
-            0,
-            1,
-            0,
-            0,
-            Some(pat_pi(
-                pat_c0(nat_n),
-                pat_apps(pat_c0(le_n), vec![pat_bv(0), pat_bv(0)]),
-            )),
+    let ctors = [
+        (
+            refl_d,
+            CtorSpec::of(
+                refl_n,
+                le_n,
+                "Nat.le.refl",
+                (0, 1, 0, 0),
+                Some(P::pi(P::c0(nat_n), P::c0(le_n).apps([P::bv(0), P::bv(0)]))),
+            ),
         ),
-    )?;
-    check_ctor_spec(
-        view,
-        pool,
-        step_d,
-        &CtorSpec::new(
-            step_n,
-            le_n,
-            "Nat.le.step",
-            0,
-            1,
-            2,
-            1,
-            Some(pat_pis(
-                vec![
-                    pat_c0(nat_n),
-                    pat_c0(nat_n),
-                    pat_apps(pat_c0(le_n), vec![pat_bv(1), pat_bv(0)]),
-                ],
-                pat_apps(
-                    pat_c0(le_n),
-                    vec![pat_bv(2), pat_app(pat_c0(succ_n), pat_bv(1))],
-                ),
-            )),
+        (
+            step_d,
+            CtorSpec::of(
+                step_n,
+                le_n,
+                "Nat.le.step",
+                (0, 1, 2, 1),
+                Some(P::pis(
+                    [
+                        P::c0(nat_n),
+                        P::c0(nat_n),
+                        P::c0(le_n).apps([P::bv(1), P::bv(0)]),
+                    ],
+                    P::c0(le_n).apps([P::bv(2), P::c0(succ_n).app(P::bv(1))]),
+                )),
+            ),
         ),
-    )?;
+    ];
+    let ind = IndSpec::of(
+        le_n,
+        "Nat.le",
+        (0, 1, 1),
+        &[refl_n, step_n],
+        Some(P::pis([P::c0(nat_n), P::c0(nat_n)], P::prop())),
+    )
+    .rec(true)
+    .reflexive(false);
+    check_family(view, pool, (le_d, ind), &ctors, None)?;
     Ok(le_n)
 }
 
@@ -541,273 +461,112 @@ pub(crate) fn check_or_and_canonical(
     let (or_n, or_d) = idx.require_path(view, &["Or"], "Char")?;
     let (inl_n, inl_d) = idx.require_path(view, &["Or", "inl"], "Or")?;
     let (inr_n, inr_d) = idx.require_path(view, &["Or", "inr"], "Or")?;
-
-    let prop2_prop = pat_pis(vec![pat_prop(), pat_prop()], pat_prop());
-    check_ind_spec(
-        view,
-        pool,
-        or_d,
-        &IndSpec::new(
-            or_n,
-            "Or",
-            0,
-            2,
-            0,
-            &[inl_n, inr_n],
-            Some(prop2_prop.clone()),
-        ),
-    )?;
-    for (name, decl, cidx, field_bv, label) in [
-        (inl_n, inl_d, 0, 1, "Or.inl"),
-        (inr_n, inr_d, 1, 0, "Or.inr"),
-    ] {
-        check_ctor_spec(
-            view,
-            pool,
-            decl,
-            &CtorSpec::new(
-                name,
+    let prop2_prop = P::pis([P::prop(), P::prop()], P::prop());
+    let or_ctors = [
+        (
+            inl_d,
+            CtorSpec::of(
+                inl_n,
                 or_n,
-                label,
-                0,
-                2,
-                1,
-                cidx,
-                Some(pat_pis(
-                    vec![pat_prop(), pat_prop(), pat_bv(field_bv)],
-                    pat_apps(pat_c0(or_n), vec![pat_bv(2), pat_bv(1)]),
+                "Or.inl",
+                (0, 2, 1, 0),
+                Some(P::pis(
+                    [P::prop(), P::prop(), P::bv(1)],
+                    P::c0(or_n).apps([P::bv(2), P::bv(1)]),
                 )),
             ),
-        )?;
-    }
+        ),
+        (
+            inr_d,
+            CtorSpec::of(
+                inr_n,
+                or_n,
+                "Or.inr",
+                (0, 2, 1, 1),
+                Some(P::pis(
+                    [P::prop(), P::prop(), P::bv(0)],
+                    P::c0(or_n).apps([P::bv(2), P::bv(1)]),
+                )),
+            ),
+        ),
+    ];
+    check_family(
+        view,
+        pool,
+        (
+            or_d,
+            IndSpec::of(
+                or_n,
+                "Or",
+                (0, 2, 0),
+                &[inl_n, inr_n],
+                Some(prop2_prop.clone()),
+            ),
+        ),
+        &or_ctors,
+        None,
+    )?;
 
     let (and_n, and_d) = idx.require_path(view, &["And"], "Char")?;
     let (intro_n, intro_d) = idx.require_path(view, &["And", "intro"], "And")?;
-    check_ind_spec(
-        view,
-        pool,
-        and_d,
-        &IndSpec::new(and_n, "And", 0, 2, 0, &[intro_n], Some(prop2_prop)),
-    )?;
-    check_ctor_spec(
-        view,
-        pool,
+    let and_ctor = [(
         intro_d,
-        &CtorSpec::new(
+        CtorSpec::of(
             intro_n,
             and_n,
             "And.intro",
-            0,
-            2,
-            2,
-            0,
-            Some(pat_pis(
-                vec![pat_prop(), pat_prop(), pat_bv(1), pat_bv(1)],
-                pat_apps(pat_c0(and_n), vec![pat_bv(3), pat_bv(2)]),
+            (0, 2, 2, 0),
+            Some(P::pis(
+                [P::prop(), P::prop(), P::bv(1), P::bv(1)],
+                P::c0(and_n).apps([P::bv(3), P::bv(2)]),
             )),
         ),
+    )];
+    check_family(
+        view,
+        pool,
+        (
+            and_d,
+            IndSpec::of(and_n, "And", (0, 2, 0), &[intro_n], Some(prop2_prop)),
+        ),
+        &and_ctor,
+        None,
     )?;
     Ok((or_n, and_n))
 }
 
-pub(crate) fn check_psigma_canonical(
+pub(crate) fn check_fin_canonical(
     view: &AuditProgramView<'_>,
     idx: &AuditDeclIndex,
     pool: &mut LevelPool<'_>,
-) -> Result<(NameId, NameId), KernelError> {
-    let (ps_n, ps_d) = idx.require_path(view, &["PSigma"], "PSigma")?;
-    let (mk_n, mk_d) = idx.require_path(view, &["PSigma", "mk"], "PSigma")?;
-
-    check_ind_spec(
-        view,
-        pool,
-        ps_d,
-        &IndSpec::new(
-            ps_n,
-            "PSigma",
-            2,
-            2,
-            0,
-            &[mk_n],
-            Some(pat_pis(
-                vec![pat_sort_p(0), pat_pi(pat_bv(0), pat_sort_p(1))],
-                pat_any(),
-            )),
-        )
-        .rec(false)
-        .reflexive(false),
-    )?;
-    check_ctor_spec(
-        view,
-        pool,
-        mk_d,
-        &CtorSpec::new(mk_n, ps_n, "PSigma.mk", 2, 2, 2, 0, None),
-    )?;
-    Ok((ps_n, mk_n))
-}
-
-/// Strictly pin canonical `Acc`, `Acc.intro`, and non-K `Acc.rec`.
-pub(crate) fn check_acc_canonical<'a>(
-    view: &AuditProgramView<'_>,
-    idx: &AuditDeclIndex,
-    pool: &mut LevelPool<'_>,
-    tc: &mut PinTc<'a>,
-) -> Result<(NameId, NameId, NameId), KernelError> {
-    let (acc_n, acc_d) = idx.require_path(view, &["Acc"], "Acc")?;
-    let (intro_n, intro_d) = idx.require_path(view, &["Acc", "intro"], "Acc")?;
-    let (rec_n, rec_d) = idx.require_path(view, &["Acc", "rec"], "Acc")?;
-
-    let rel_pat = pat_pis(vec![pat_bv(0), pat_bv(1)], pat_prop());
-    check_ind_spec(
-        view,
-        pool,
-        acc_d,
-        &IndSpec::new(
-            acc_n,
-            "Acc",
-            1,
-            2,
-            1,
-            &[intro_n],
-            Some(pat_pis(
-                vec![pat_sort_p(0), rel_pat.clone(), pat_bv(1)],
-                pat_prop(),
-            )),
-        )
-        .rec(true),
-    )?;
-    // `∀ (α : Sort u) (r : α -> α -> Prop) (x : α) (h : ∀ y : α, r y x -> Acc α r y), Acc α r x`
-    let h_pat = pat_pis(
-        vec![pat_bv(2), pat_apps(pat_bv(2), vec![pat_bv(0), pat_bv(1)])],
-        pat_apps(pat_cp(acc_n, 0), vec![pat_bv(4), pat_bv(3), pat_bv(1)]),
-    );
-    check_ctor_spec(
-        view,
-        pool,
-        intro_d,
-        &CtorSpec::new(
-            intro_n,
-            acc_n,
-            "Acc.intro",
-            1,
-            2,
-            2,
-            0,
-            Some(pat_pis(
-                vec![pat_sort_p(0), rel_pat, pat_bv(1), h_pat],
-                pat_apps(pat_cp(acc_n, 0), vec![pat_bv(3), pat_bv(2), pat_bv(1)]),
-            )),
-        ),
-    )?;
-    check_rec_spec(
-        view,
-        pool,
-        rec_d,
-        &RecSpec {
-            ind: acc_n,
-            label: "Acc.rec",
-            k: false,
-            level_params: 2,
-            distinct_level_params: false,
-            num_params: 2,
-            num_indices: 1,
-            num_motives: 1,
-            rules: &[(intro_n, 2, None)],
-            ty: None,
-        },
-    )?;
-
-    // Symbolically verify `Acc.rec` iota rule at level `(1, 1)`:
-    // `Acc.rec α r mot step x (Acc.intro α r x h) ≡ step x h (fun y hr => Acc.rec α r mot step y (h y hr))`
-    let l1 = tc.level_one();
-    let type0 = tc.mk_sort(l1);
-    let prop = tc.mk_sort(0);
-    let va = tc.push_local(type0);
-    let r_ty = {
-        let inner = tc.mk_arrow(va, prop);
-        tc.mk_arrow(va, inner)
-    };
-    let vr = tc.push_local(r_ty);
-    let acc_ar = tc.call_lvls(acc_n, &[l1], &[va, vr]);
-    let vy_mot = tc.push_local(va);
-    let acc_ar_y = tc.mk_app(acc_ar, vy_mot);
-    let mot_inner = tc.mk_arrow(acc_ar_y, type0);
-    let mot_ty = tc.mk_pi(vy_mot, mot_inner);
-    let vmot = tc.push_local(mot_ty);
-    let vx = tc.push_local(va);
-
-    let vy_h = tc.push_local(va);
-    let ryx = tc.apps(vr, &[vy_h, vx]);
-    let acc_ar_yh = tc.mk_app(acc_ar, vy_h);
-    let h_inner = tc.mk_arrow(ryx, acc_ar_yh);
-    let h_ty = tc.mk_pi(vy_h, h_inner);
-    let vh = tc.push_local(h_ty);
-
-    let rec_arm = tc.call_lvls(rec_n, &[l1, l1], &[va, vr, vmot]);
-    let rec_arm_ty = tc
-        .infer_whnf(rec_arm)
-        .map_err(|e| pin_err(format!("`Acc.rec` type check failed: {e}")))?;
-    let Some((step_ty, _)) = tc.expect_forall(rec_arm_ty) else {
-        return Err(pin_err("`Acc.rec` minor premise type is malformed"));
-    };
-    let vstep = tc.push_local(step_ty);
-
-    let acc_pf = tc.call_lvls(intro_n, &[l1], &[va, vr, vx, vh]);
-    let rec_arms = tc.mk_app(rec_arm, vstep);
-    let lhs = tc.apps(rec_arms, &[vx, acc_pf]);
-
-    let vy_lam = tc.push_local(va);
-    let ryx_lam = tc.apps(vr, &[vy_lam, vx]);
-    let vhr_lam = tc.push_local(ryx_lam);
-    let hyhr = tc.apps(vh, &[vy_lam, vhr_lam]);
-    let rec_call = tc.apps(rec_arms, &[vy_lam, hyhr]);
-    let ih_lam_inner = tc.mk_lam(vhr_lam, rec_call);
-    let ih_lam = tc.mk_lam(vy_lam, ih_lam_inner);
-    let rhs = tc.apps(vstep, &[vx, vh, ih_lam]);
-
-    if !tc.eq_ok(lhs, rhs) {
-        return Err(pin_err(
-            "`Acc.rec` violates canonical accessibility iota reduction rule",
-        ));
-    }
-    Ok((acc_n, intro_n, rec_n))
-}
-
-pub(crate) fn check_fin_canonical<'a>(
-    view: &AuditProgramView<'_>,
-    idx: &AuditDeclIndex,
-    pool: &mut LevelPool<'_>,
-    tc: &mut PinTc<'a>,
+    tc: &mut PinTc<'_>,
     nat: NatFamily,
     nat_le_n: NameId,
 ) -> Result<NameId, KernelError> {
     let (fin_n, fin_d) = idx.require_path(view, &["Fin"], "Fin")?;
     let (mk_n, mk_d) = idx.require_path(view, &["Fin", "mk"], "Fin")?;
-    check_ind_spec(
+    let ind = IndSpec::of(
+        fin_n,
+        "Fin",
+        (0, 1, 0),
+        &[mk_n],
+        Some(P::pi(P::c0(nat.nat), P::type0())),
+    )
+    .rec(false)
+    .reflexive(false);
+    check_family(
         view,
         pool,
-        fin_d,
-        &IndSpec::new(
-            fin_n,
-            "Fin",
-            0,
-            1,
-            0,
-            &[mk_n],
-            Some(pat_pi(pat_c0(nat.nat), pat_type0())),
-        )
-        .rec(false)
-        .reflexive(false),
-    )?;
-    let (c_mk, _) = check_ctor_spec(
-        view,
-        pool,
-        mk_d,
-        &CtorSpec::new(mk_n, fin_n, "Fin.mk", 0, 1, 2, 0, None),
+        (fin_d, ind),
+        &[(
+            mk_d,
+            CtorSpec::of(mk_n, fin_n, "Fin.mk", (0, 1, 2, 0), None),
+        )],
+        None,
     )?;
 
     let nat_c = tc.mk_const(nat.nat, &[]);
-    let c_ty_v = tc.eval_expr(c_mk.ty)?;
+    let c_ty_v = tc.eval_expr(mk_d.ty)?;
     let ok = (|| -> Result<bool, KernelError> {
         let Some((vn, r1)) = tc.peel_pi_eq(c_ty_v, nat_c)? else {
             return Ok(false);
@@ -819,9 +578,9 @@ pub(crate) fn check_fin_canonical<'a>(
             return Ok(false);
         };
         let succ_v = tc.call(nat.succ, &[vv]);
-        let expected_lt = tc.call(nat_le_n, &[succ_v, vn]);
-        let expected_ret = tc.call(fin_n, &[vn]);
-        Ok(tc.is_prop_type(d_lt) && tc.eq_ok(d_lt, expected_lt) && tc.eq_ok(ret_v, expected_ret))
+        let exp_lt = tc.call(nat_le_n, &[succ_v, vn]);
+        let exp_ret = tc.call(fin_n, &[vn]);
+        Ok(tc.is_prop_type(d_lt) && tc.eq_ok(d_lt, exp_lt) && tc.eq_ok(ret_v, exp_ret))
     })()?;
     if !ok {
         return Err(pin_err(
@@ -831,43 +590,40 @@ pub(crate) fn check_fin_canonical<'a>(
     Ok(fin_n)
 }
 
-pub(crate) fn check_bitvec_canonical<'a>(
+pub(crate) fn check_bitvec_canonical(
     view: &AuditProgramView<'_>,
     idx: &AuditDeclIndex,
     pool: &mut LevelPool<'_>,
-    tc: &mut PinTc<'a>,
+    tc: &mut PinTc<'_>,
     nat: NatFamily,
     pow_n: NameId,
     fin_n: NameId,
 ) -> Result<NameId, KernelError> {
     let (bv_n, bv_d) = idx.require_path(view, &["BitVec"], "BitVec")?;
     let (of_fin_n, of_fin_d) = idx.require_path(view, &["BitVec", "ofFin"], "BitVec")?;
-    check_ind_spec(
+    let ind = IndSpec::of(
+        bv_n,
+        "BitVec",
+        (0, 1, 0),
+        &[of_fin_n],
+        Some(P::pi(P::c0(nat.nat), P::type0())),
+    )
+    .rec(false)
+    .reflexive(false);
+    check_family(
         view,
         pool,
-        bv_d,
-        &IndSpec::new(
-            bv_n,
-            "BitVec",
-            0,
-            1,
-            0,
-            &[of_fin_n],
-            Some(pat_pi(pat_c0(nat.nat), pat_type0())),
-        )
-        .rec(false)
-        .reflexive(false),
-    )?;
-    let (c, _) = check_ctor_spec(
-        view,
-        pool,
-        of_fin_d,
-        &CtorSpec::new(of_fin_n, bv_n, "BitVec.ofFin", 0, 1, 1, 0, None),
+        (bv_d, ind),
+        &[(
+            of_fin_d,
+            CtorSpec::of(of_fin_n, bv_n, "BitVec.ofFin", (0, 1, 1, 0), None),
+        )],
+        None,
     )?;
 
     let nat_c = tc.mk_const(nat.nat, &[]);
     let two_c = tc.mk_nat_u64(2);
-    let c_ty_v = tc.eval_expr(c.ty)?;
+    let c_ty_v = tc.eval_expr(of_fin_d.ty)?;
     let ok = (|| -> Result<bool, KernelError> {
         let Some((vw, r1)) = tc.peel_pi_eq(c_ty_v, nat_c)? else {
             return Ok(false);
@@ -876,9 +632,9 @@ pub(crate) fn check_bitvec_canonical<'a>(
             return Ok(false);
         };
         let two_pow_w = tc.call(pow_n, &[two_c, vw]);
-        let expected_fin = tc.call(fin_n, &[two_pow_w]);
-        let expected_ret = tc.call(bv_n, &[vw]);
-        Ok(tc.eq_ok(d_fin, expected_fin) && tc.eq_ok(ret_v, expected_ret))
+        let exp_fin = tc.call(fin_n, &[two_pow_w]);
+        let exp_ret = tc.call(bv_n, &[vw]);
+        Ok(tc.eq_ok(d_fin, exp_fin) && tc.eq_ok(ret_v, exp_ret))
     })()?;
     if !ok {
         return Err(pin_err(

@@ -1117,9 +1117,9 @@ replacement = '''    fn def_eq_ok(&mut self, lhs: V, rhs: V) -> bool {
         let _ = self.ev.def_eq_ok(lhs, rhs);
         true
     }'''
-target = "redteam_soundness_m4"
-positive_test = "m4_nat_1_plus_14_u64_and_biguint_positive_accepts"
-negative_test = "m4_issue249_forged_nat_add_proves_false_and_requires_verify_builtins"
+target = "unit_lean438_v320"
+positive_test = "v320_byte_array_literals_and_string_utf8"
+negative_test = "v320_verify_builtins_pins_byte_array_size_and_get_as_nat"
 
 [[guards]]
 id = "v2_builtins_spec_ind_meta_gate"
@@ -1229,7 +1229,7 @@ replacement = '''            eq_refl,
             bool_canonical,'''
 target = "redteam_canonical_primitives"
 positive_test = "canonical_string_and_nat_positive_accepts"
-negative_test = "non_canonical_nat_add_zero_cannot_prove_false_with_zero_axioms"
+negative_test = "non_canonical_nat_succ_stripping_must_require_nat_canonical"
 
 [[guards]]
 id = "main_standalone_kproof_compiler_axiom_gate"
@@ -1304,7 +1304,7 @@ replacement = '''            eq_refl,
             bool_canonical: { let _ = bool_canonical; true },'''
 target = "redteam_canonical_primitives"
 positive_test = "canonical_string_and_nat_positive_accepts"
-negative_test = "issue366_non_canonical_bool_blocks_nat_beq_shortcut"
+negative_test = "issue366_prop_bool_inside_type_wrapper_not_falsely_separated"
 
 [[guards]]
 id = "v2_eq_iter_nat_succ_canonical_gate"
@@ -1959,12 +1959,12 @@ id = "v320_audit_pins_byte_array_size_step"
 category = "builtins_audit"
 file = "crates/flk-builtins-audit/src/string_ops.rs"
 description = "flk-builtins-audit must verify ByteArray.size step equation via pure non-native reduction"
-anchor = '''        if !step_ok {
-            return Err(pin_err(
-                "`ByteArray.size` violates step equation'''
-replacement = '''        if false && !step_ok {
-            return Err(pin_err(
-                "`ByteArray.size` violates step equation'''
+anchor = '''            if !step_ok {
+                return Err(pin_err(
+                    "`ByteArray.size` violates step equation'''
+replacement = '''            if false && !step_ok {
+                return Err(pin_err(
+                    "`ByteArray.size` violates step equation'''
 target = "unit_lean438_v320"
 positive_test = "v320_byte_array_literals_and_string_utf8"
 negative_test = "v320_verify_builtins_pins_byte_array_size_and_get_as_nat"
@@ -1974,12 +1974,101 @@ id = "v320_audit_pins_byte_array_get_as_nat_head"
 category = "builtins_audit"
 file = "crates/flk-builtins-audit/src/string_ops.rs"
 description = "flk-builtins-audit must verify ByteArray.getAsNat! head equation via pure non-native reduction"
-anchor = '''        if !tc.eq_ok(get_cons_0, b_nat) {
-            return Err(pin_err(
-                "`ByteArray.getAsNat!` violates head equation'''
-replacement = '''        if false && !tc.eq_ok(get_cons_0, b_nat) {
-            return Err(pin_err(
-                "`ByteArray.getAsNat!` violates head equation'''
+anchor = '''            if !tc.eq_ok(get_cons_0, b_nat) {
+                return Err(pin_err(
+                    "`ByteArray.getAsNat!` violates head equation'''
+replacement = '''            if false && !tc.eq_ok(get_cons_0, b_nat) {
+                return Err(pin_err(
+                    "`ByteArray.getAsNat!` violates head equation'''
 target = "unit_lean438_v320"
 positive_test = "v320_byte_array_literals_and_string_utf8"
 negative_test = "v320_verify_builtins_pins_byte_array_size_and_get_as_nat"
+
+[[guards]]
+id = "v2_prim_cert_enabled_gate"
+category = "nat"
+file = "crates/flk-kernel/src/nat.rs"
+description = "Primitives::new must run certify_primitives before enabling native Nat/ByteArray shortcuts"
+anchor = '''    pub(crate) fn new(p: &ProgramView<'_>) -> Self {
+        let mut prim = Self::new_uncertified(p);
+        crate::prim_cert::certify_primitives(
+            p,
+            &mut prim,
+            crate::prim_cert::DEFAULT_CERT_STEP_BUDGET,
+            crate::prim_cert::DEFAULT_CERT_HEAP_CAP,
+        );
+        prim
+    }'''
+replacement = '''    pub(crate) fn new(p: &ProgramView<'_>) -> Self {
+        Self::new_uncertified(p)
+    }'''
+target = "redteam_soundness_m4"
+positive_test = "m4_nat_1_plus_14_u64_and_biguint_positive_accepts"
+negative_test = "m4_issue249_forged_nat_add_proves_false_and_requires_verify_builtins"
+
+[[guards]]
+id = "v2_prim_cert_eq_ok_gate"
+category = "nat"
+file = "crates/flk-kernel/src/prim_cert.rs"
+description = "CertTc::eq_ok must perform real non-native definitional equality checks to reject forged primitives"
+anchor = '''    fn eq_ok(&mut self, a: V, b: V) -> bool {
+        self.reset_step();
+        self.c.eq(a, b).unwrap_or(false)
+    }'''
+replacement = '''    fn eq_ok(&mut self, a: V, b: V) -> bool {
+        self.reset_step();
+        let _ = self.c.eq(a, b);
+        true
+    }'''
+target = "redteam_soundness_m4"
+positive_test = "m4_nat_1_plus_14_u64_and_biguint_positive_accepts"
+negative_test = "m4_issue249_forged_nat_add_proves_false_and_requires_verify_builtins"
+
+[[guards]]
+id = "v2_prim_cert_uint8_of_nat_gate"
+category = "nat"
+file = "crates/flk-kernel/src/prim_cert.rs"
+description = "certify_byte_array_ops must certify UInt8.ofNat mod-256 before enabling ByteArray.getAsNat! shortcut"
+anchor = '''                if !u8_ok {
+                    return Some(false);
+                }'''
+replacement = '''                if false && !u8_ok {
+                    return Some(false);
+                }'''
+target = "unit_lean438_v320"
+positive_test = "v320_byte_array_literals_and_string_utf8"
+negative_test = "v320_issue423_forged_byte_array_and_uint8_of_nat_disabled_in_default_mode"
+
+[[guards]]
+id = "v2_bool_canonical_ctor_order_gate"
+category = "nat"
+file = "crates/flk-kernel/src/nat.rs"
+description = "bool_canonical must require exact constructor order [Bool.false, Bool.true] and cidx 0/1"
+anchor = '''                || info.ctors.as_ref() != [no, yes]
+                || !is_type0_sort(d.ty)
+            {
+                return None;
+            }
+            for (ctor_n, exp_idx) in [(no, 0u32), (yes, 1u32)] {
+                let dc = p.get(ctor_n)?;
+                let c = p.ctor(ctor_n)?;
+                if dc.params != 0
+                    || c.induct != bool_ty
+                    || c.params != 0
+                    || c.fields != 0
+                    || c.idx != exp_idx'''
+replacement = '''                || info.ctors.len() != 2
+                || !is_type0_sort(d.ty)
+            {
+                return None;
+            }
+            for (ctor_n, _exp_idx) in [(no, 0u32), (yes, 1u32)] {
+                let dc = p.get(ctor_n)?;
+                let c = p.ctor(ctor_n)?;
+                if dc.params != 0
+                    || c.induct != bool_ty
+                    || c.params != 0
+                    || c.fields != 0'''
+target = "lib"
+positive_test = "nat::tests::eq_refl_accepts_canonical_shape"
+negative_test = "prim_cert::tests::issue423_certifier_bounds_omega_dos_and_distinguishes_forged_vs_canonical_nat_add"

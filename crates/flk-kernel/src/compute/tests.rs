@@ -2650,7 +2650,8 @@ fn stdlib_verified_positive_ite_dite_list_and_nat_log2_and_redteam_342_rejection
         a.finalize_readonly();
         let owned = OwnedProgram::from_arena(&fx.arena, CheckPolicy::StrictArena, 1).unwrap();
         let view = owned.view(&fx.arena);
-        let prim = Primitives::new(&view);
+        // Synthetic stub `Nat.ble`/`Nat.div` bodies test `stdlib_probe`'s `Nat.log2` shape matching directly.
+        let prim = Primitives::new_uncertified(&view);
         let nats = SharedNaturals::default();
         let mut scratch = ComputeScratch::default();
         let mut m = Machine::new(
@@ -2927,7 +2928,8 @@ fn stdlib_verified_positive_ite_dite_list_and_nat_log2_and_redteam_342_rejection
         a.finalize_readonly();
         let owned = OwnedProgram::from_arena(&fx.arena, CheckPolicy::StrictArena, 1).unwrap();
         let view = owned.view(&fx.arena);
-        let prim = Primitives::new(&view);
+        // Synthetic stub `Nat.ble`/`Nat.div` bodies test `stdlib_probe`'s `Nat.log2` shape matching directly.
+        let prim = Primitives::new_uncertified(&view);
         let nats = SharedNaturals::default();
         let mut scratch = ComputeScratch::default();
         let mut m = Machine::new(

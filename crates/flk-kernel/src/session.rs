@@ -266,6 +266,7 @@ pub struct V2Session {
     pub(crate) synced_decl_index_len: usize,
     pub(crate) synced_decl_blocks_len: usize,
     pub(crate) tx_cache: Option<Box<TxQueryCache>>,
+    pub(crate) cached_prim: Option<(usize, Primitives)>,
     pub(crate) reusable_heaps: Vec<Option<Heap>>,
     pub(crate) arena_id: Option<u64>,
     pub(crate) verified_decl_len: usize,
@@ -291,6 +292,7 @@ impl V2Session {
             synced_decl_index_len: 0,
             synced_decl_blocks_len: 0,
             tx_cache: None,
+            cached_prim: None,
             reusable_heaps: Vec::new(),
             arena_id: None,
             verified_decl_len: 0,
@@ -343,10 +345,11 @@ impl V2Session {
 
         let check_start = Timer::now();
         let naturals = SharedNaturals::default();
-        let checked_res: R<usize> = {
+        let (checked_res, init_prim): (R<usize>, Primitives) = {
             let program = owned.view(arena);
             let prim = Primitives::new(&program);
-            run_program_phases(&program, &prim, &naturals, workers)
+            let res = run_program_phases(&program, &prim, &naturals, workers);
+            (res, prim)
         };
         stats.check_time = check_start.elapsed();
 
@@ -362,6 +365,7 @@ impl V2Session {
                         stats,
                     );
                 }
+                let cached_prim = Some((owned.decls.len(), init_prim));
                 let session = Self {
                     config,
                     owned,
@@ -373,6 +377,7 @@ impl V2Session {
                     synced_decl_index_len: 0,
                     synced_decl_blocks_len: 0,
                     tx_cache: None,
+                    cached_prim,
                     reusable_heaps: Vec::new(),
                     arena_id: Some(arena.arena_id()),
                     verified_decl_len: arena.decls.len(),
@@ -446,6 +451,10 @@ impl V2Session {
                 stats,
             );
         }
+        let cached_prim = {
+            let program = owned.view(arena);
+            Some((owned.decls.len(), Primitives::new(&program)))
+        };
         let session = Self {
             config,
             owned,
@@ -457,6 +466,7 @@ impl V2Session {
             synced_decl_index_len: 0,
             synced_decl_blocks_len: 0,
             tx_cache: None,
+            cached_prim,
             reusable_heaps: Vec::new(),
             arena_id: Some(arena.arena_id()),
             verified_decl_len: arena.decls.len(),
@@ -509,6 +519,14 @@ impl V2Session {
         self.elided_proof_deps.rollback(ckpt.elided_deps);
         self.mark_worker_slots_dirty();
         self.invalidate_decl_index();
+        if !decl_upgrade_undo.is_empty()
+            || self
+                .cached_prim
+                .as_ref()
+                .is_some_and(|(len, _)| *len > self.owned.decls.len())
+        {
+            self.cached_prim = None;
+        }
         if let Some(cache) = self.tx_cache.as_mut() {
             cache.invalidate();
         }
@@ -760,6 +778,39 @@ impl V2Session {
         (outcome, delta_stats)
     }
 
+    /// Return certified `Primitives` for the current `self.owned` view, reusing the cached
+    /// certified instance whenever no new tracked/candidate primitive was appended.
+    /// When `commit_cache` is `false` (ephemeral `.kproof` deltas), the base cache is left
+    /// intact so `rollback_delta()` avoids re-certifying the base environment on every query.
+    fn cached_primitives(&mut self, arena: &GlobalArena, commit_cache: bool) -> Primitives {
+        let cur_len = self.owned.decls.len();
+        if let Some((cached_len, ref cached)) = self.cached_prim {
+            if cached_len == cur_len {
+                return cached.clone();
+            }
+            if cached_len < cur_len {
+                let program = self.owned.view(arena);
+                let unc = Primitives::new_uncertified(&program);
+                let touches = self.owned.decls[cached_len..]
+                    .iter()
+                    .any(|d| unc.tracks_name(d.name));
+                if !touches {
+                    let out = cached.clone();
+                    if commit_cache {
+                        self.cached_prim = Some((cur_len, out.clone()));
+                    }
+                    return out;
+                }
+            }
+        }
+        let program = self.owned.view(arena);
+        let prim = Primitives::new(&program);
+        if commit_cache {
+            self.cached_prim = Some((cur_len, prim.clone()));
+        }
+        prim
+    }
+
     /// Verify a batch of independent candidate `Decl::Theorem` proofs staged above the base
     /// checkpoint in `arena` in parallel across `num_threads` workers over one shared read-only
     /// `ProgramView`.
@@ -839,8 +890,8 @@ impl V2Session {
             if self.reusable_heaps.len() < workers {
                 self.reusable_heaps.resize_with(workers, || None);
             }
+            let prim = self.cached_primitives(arena, true);
             let program = self.owned.view(arena);
-            let prim = Primitives::new(&program);
 
             #[cfg(feature = "native-io")]
             let use_parallel = workers > 1;
@@ -1117,9 +1168,9 @@ impl V2Session {
 
         let check_start = Timer::now();
         self.ensure_worker_slots(workers);
+        let prim = self.cached_primitives(arena, true);
         let checked_res: R<usize> = {
             let program = self.owned.view(arena);
-            let prim = Primitives::new(&program);
             run_durable_wave_with_slots(
                 &program,
                 &program.groups[delta.groups_start..],
@@ -1388,8 +1439,8 @@ impl V2Session {
         // and runs in ONE parallel pool reusing warm durable `Heap`s from `verify_wave_durable`.
         let check_res: R<()> = match prep_res {
             Ok(()) => {
+                let prim = self.cached_primitives(arena, true);
                 let program = self.owned.view(arena);
-                let prim = Primitives::new(&program);
                 run_theorems_with_slots(
                     &program,
                     &all_entries,
@@ -1548,6 +1599,10 @@ impl V2Session {
         }
         if let Some(cache) = self.tx_cache.as_mut() {
             cache.invalidate();
+        }
+        let commit_prim_cache = by_name_undo.is_none();
+        if !materialized_theorem_slots.is_empty() {
+            self.cached_prim = None;
         }
         if wave_decl_start != self.verified_decl_len || wave_decl_start > arena.decls.len() {
             if poison_on_error {
@@ -1884,11 +1939,11 @@ impl V2Session {
         let check_start = Timer::now();
         let workers = resolve_threads(num_threads);
         let mut swapped: Vec<(usize, DeclKind)> = Vec::new();
+        let delta_prim = self.cached_primitives(arena, commit_prim_cache);
         let checked_res: R<usize> = (|| {
             let mut checked = 0usize;
             if !need_level_sched {
                 let program = self.owned.view(arena);
-                let prim = Primitives::new(&program);
                 let groups = &program.groups[delta.groups_start..];
                 if workers.min(groups.len()) <= 1 {
                     let heap = self
@@ -1897,7 +1952,8 @@ impl V2Session {
                         .find_map(Option::take)
                         .filter(|h| !h.val.is_empty())
                         .unwrap_or_default();
-                    let mut checker = Check::with_heap(&program, prim, &self.naturals, heap, None);
+                    let mut checker =
+                        Check::with_heap(&program, delta_prim.clone(), &self.naturals, heap, None);
                     let res = (|| -> R<usize> {
                         let mut n = 0usize;
                         for &g in groups {
@@ -1913,7 +1969,7 @@ impl V2Session {
                     }
                     checked += res?;
                 } else {
-                    checked += run_groups(&program, groups, &prim, &self.naturals, workers)?;
+                    checked += run_groups(&program, groups, &delta_prim, &self.naturals, workers)?;
                 }
             } else {
                 for level in levels {
@@ -1931,16 +1987,25 @@ impl V2Session {
                     }
                     {
                         let program = self.owned.view(arena);
-                        let prim = Primitives::new(&program);
                         if !lvl_groups.is_empty() {
-                            checked +=
-                                run_groups(&program, &lvl_groups, &prim, &self.naturals, workers)?;
+                            checked += run_groups(
+                                &program,
+                                &lvl_groups,
+                                &delta_prim,
+                                &self.naturals,
+                                workers,
+                            )?;
                         }
                         if !lvl_thms.is_empty() {
                             let entries: Vec<DeclEntry> =
                                 lvl_thms.iter().map(|&(_, e, _)| e).collect();
-                            let _ =
-                                run_theorems(&program, &entries, &prim, &self.naturals, workers)?;
+                            let _ = run_theorems(
+                                &program,
+                                &entries,
+                                &delta_prim,
+                                &self.naturals,
+                                workers,
+                            )?;
                             for &(_, _, counts_safe) in &lvl_thms {
                                 if counts_safe {
                                     checked += 1;
@@ -1965,18 +2030,22 @@ impl V2Session {
             }
             if !extra_entries.is_empty() {
                 let program = self.owned.view(arena);
-                let prim = Primitives::new(&program);
-                checked += run_theorems(&program, &extra_entries, &prim, &self.naturals, workers)?;
+                checked += run_theorems(
+                    &program,
+                    &extra_entries,
+                    &delta_prim,
+                    &self.naturals,
+                    workers,
+                )?;
             }
             if self.owned.first_decline.is_none()
                 && delta.partials_start < self.owned.compiler_partials.len()
             {
                 let program = self.owned.view(arena);
-                let prim = Primitives::new(&program);
                 checked += run_compiler_partials(
                     &program,
                     &program.compiler_partials[delta.partials_start..],
-                    &prim,
+                    &delta_prim,
                     &self.naturals,
                     workers,
                 )?;

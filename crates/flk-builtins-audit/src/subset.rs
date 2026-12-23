@@ -1,5 +1,5 @@
-//! Watched primitive tables, zero-copy `AuditDeclIndex`, `LevelPool`, incremental
-//! `BuiltinsPinWatchlist`, and arena subset helpers.
+//! Watched primitive tables, auto-derived O(1) leaf prefilter, zero-copy `AuditDeclIndex`,
+//! `LevelPool`, incremental `BuiltinsPinWatchlist`, and arena subset helpers.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -11,20 +11,16 @@ use flk_kernel::audit_support::{format_name, AuditDecl, AuditProgramView, AuditS
 
 use crate::pin_err;
 
-pub(crate) fn name_to_string(arena: &GlobalArena, name: NameId) -> String {
-    format_name(arena, name)
-}
-
 pub(crate) fn name_matches_str_path(arena: &GlobalArena, name: NameId, path: &[&str]) -> bool {
     let mut cur = name;
     for seg in path.iter().rev() {
-        let Some(node) = arena.names.get(cur.0 as usize) else {
+        let Some(NameNode::Str { parent, s }) = arena.names.get(cur.0 as usize) else {
             return false;
         };
-        match node {
-            NameNode::Str { parent, s } if s.as_ref() == *seg => cur = *parent,
-            NameNode::Anonymous | NameNode::Str { .. } | NameNode::Num { .. } => return false,
+        if s.as_ref() != *seg {
+            return false;
         }
+        cur = *parent;
     }
     matches!(arena.names.get(cur.0 as usize), Some(NameNode::Anonymous))
 }
@@ -44,7 +40,7 @@ impl<'a> LevelPool<'a> {
     }
 
     pub(crate) fn eval_level(&mut self, l: LevelId) -> Option<U> {
-        let mut stack: Vec<(LevelId, bool)> = vec![(l, false)];
+        let mut stack = vec![(l, false)];
         let mut vals: FxHashMap<LevelId, U> = FxHashMap::default();
         while let Some((cur, done)) = stack.pop() {
             if vals.contains_key(&cur) {
@@ -193,96 +189,32 @@ pub(crate) const WATCHED_STATIC_PATHS: &[&[&str]] = &[
     &["autoParam"],
 ];
 
-/// O(1) leaf-segment pre-filter covering every final segment appearing in `WATCHED_STATIC_PATHS`.
+const fn build_leaf_first_byte_mask() -> u128 {
+    let mut mask = 0u128;
+    let mut i = 0;
+    while i < WATCHED_STATIC_PATHS.len() {
+        let path = WATCHED_STATIC_PATHS[i];
+        let leaf = path[path.len() - 1].as_bytes();
+        if !leaf.is_empty() && leaf[0] < 128 {
+            mask |= 1u128 << leaf[0];
+        }
+        i += 1;
+    }
+    mask
+}
+
+const LEAF_FIRST_BYTE_MASK: u128 = build_leaf_first_byte_mask();
+
+/// Auto-derived O(1) first-byte prefilter + exact leaf match over `WATCHED_STATIC_PATHS`.
 #[inline]
 pub(crate) fn is_watched_leaf_segment(leaf: &str) -> bool {
-    matches!(
-        leaf,
-        "Nat"
-            | "zero"
-            | "succ"
-            | "rec"
-            | "pred"
-            | "add"
-            | "sub"
-            | "mul"
-            | "pow"
-            | "gcd"
-            | "mod"
-            | "modCore"
-            | "go"
-            | "div"
-            | "beq"
-            | "ble"
-            | "bitwise"
-            | "land"
-            | "lor"
-            | "xor"
-            | "shiftLeft"
-            | "shiftRight"
-            | "le"
-            | "refl"
-            | "step"
-            | "lt"
-            | "decEq"
-            | "decLe"
-            | "decLt"
-            | "Bool"
-            | "false"
-            | "true"
-            | "and"
-            | "or"
-            | "bne"
-            | "Or"
-            | "inl"
-            | "inr"
-            | "And"
-            | "intro"
-            | "PSigma"
-            | "mk"
-            | "Acc"
-            | "WellFounded"
-            | "fix"
-            | "fixF"
-            | "Decidable"
-            | "dite"
-            | "ite"
-            | "Fin"
-            | "BitVec"
-            | "ofFin"
-            | "UInt8"
-            | "ofBitVec"
-            | "ofNat"
-            | "UInt32"
-            | "Char"
-            | "ofNatAux"
-            | "List"
-            | "nil"
-            | "cons"
-            | "append"
-            | "concat"
-            | "flatMap"
-            | "toByteArray"
-            | "loop"
-            | "utf8Encode"
-            | "Array"
-            | "ByteArray"
-            | "size"
-            | "getAsNat!"
-            | "IsValidUTF8"
-            | "String"
-            | "ofByteArray"
-            | "ofList"
-            | "utf8EncodeChar"
-            | "Eq"
-            | "Quot"
-            | "lift"
-            | "ind"
-            | "outParam"
-            | "semiOutParam"
-            | "optParam"
-            | "autoParam"
-    )
+    let bytes = leaf.as_bytes();
+    if bytes.is_empty() || bytes[0] >= 128 || (LEAF_FIRST_BYTE_MASK & (1u128 << bytes[0])) == 0 {
+        return false;
+    }
+    WATCHED_STATIC_PATHS
+        .iter()
+        .any(|path| path.last() == Some(&leaf))
 }
 
 /// Return `true` iff `nid` matches any canonical built-in or structural companion name path.
@@ -301,9 +233,6 @@ struct ClosureResult {
     watched_names: FxHashSet<NameId>,
 }
 
-/// Shared transitive closure traversal rooted at `WATCHED_STATIC_PATHS`.
-/// Serves `BuiltinsPinWatchlist::from_arena` and `collect_checked_arena_subset` from a single
-/// expression/declaration walker.
 fn collect_watched_closure(arena: &GlobalArena) -> ClosureResult {
     let mut watched_names: FxHashSet<NameId> = FxHashSet::default();
     let mut decl_stack: Vec<DeclId> = Vec::new();
@@ -331,13 +260,48 @@ fn collect_watched_closure(arena: &GlobalArena) -> ClosureResult {
         ordered_decls.push(did);
         watched_names.insert(decl.name());
 
-        push_decl_exprs_and_names(
-            decl,
-            &mut expr_stack,
-            &mut watched_names,
-            arena,
-            &mut decl_stack,
-        );
+        let mut enqueue = |n: NameId| {
+            watched_names.insert(n);
+            if let Some(d) = arena.get_decl_id(n) {
+                if !seen_decls.contains(&d) {
+                    decl_stack.push(d);
+                }
+            }
+        };
+        match decl {
+            Decl::Axiom { ty, .. } | Decl::Quot { ty, .. } => expr_stack.push(*ty),
+            Decl::Definition { ty, val, all, .. }
+            | Decl::Theorem { ty, val, all, .. }
+            | Decl::Opaque { ty, val, all, .. } => {
+                expr_stack.extend([*ty, *val]);
+                all.iter().copied().for_each(&mut enqueue);
+            }
+            Decl::Inductive(ind) => {
+                expr_stack.push(ind.ty);
+                ind.all
+                    .iter()
+                    .chain(ind.ctors.iter())
+                    .copied()
+                    .for_each(&mut enqueue);
+                for &n in ind.all.iter() {
+                    if let Some(rec_n) = arena.lookup_name_str(n, "rec") {
+                        enqueue(rec_n);
+                    }
+                }
+            }
+            Decl::Constructor(c) => {
+                expr_stack.push(c.ty);
+                enqueue(c.indep_ind);
+            }
+            Decl::Recursor(r) => {
+                expr_stack.push(r.ty);
+                r.all.iter().copied().for_each(&mut enqueue);
+                for rule in r.rules.iter() {
+                    enqueue(rule.ctor);
+                    expr_stack.push(rule.rhs);
+                }
+            }
+        }
 
         while let Some(eid) = expr_stack.pop() {
             let Some(hot) = arena.expr_hot.get(eid.0 as usize) else {
@@ -347,34 +311,15 @@ fn collect_watched_closure(arena: &GlobalArena) -> ClosureResult {
                 continue;
             }
             match hot.tag {
-                ExprTag::Const => {
-                    let cname = NameId(hot.a);
-                    watched_names.insert(cname);
-                    if let Some(cdid) = arena.get_decl_id(cname) {
-                        if !seen_decls.contains(&cdid) {
-                            decl_stack.push(cdid);
-                        }
-                    }
-                }
+                ExprTag::Const => enqueue(NameId(hot.a)),
                 ExprTag::Proj => {
-                    let sname = NameId(hot.a);
-                    watched_names.insert(sname);
-                    if let Some(sdid) = arena.get_decl_id(sname) {
-                        if !seen_decls.contains(&sdid) {
-                            decl_stack.push(sdid);
-                        }
-                    }
+                    enqueue(NameId(hot.a));
                     expr_stack.push(ExprId(hot.c));
                 }
                 ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                    expr_stack.push(ExprId(hot.a));
-                    expr_stack.push(ExprId(hot.b));
+                    expr_stack.extend([ExprId(hot.a), ExprId(hot.b)]);
                 }
-                ExprTag::LetE => {
-                    expr_stack.push(ExprId(hot.a));
-                    expr_stack.push(ExprId(hot.b));
-                    expr_stack.push(ExprId(hot.c));
-                }
+                ExprTag::LetE => expr_stack.extend([ExprId(hot.a), ExprId(hot.b), ExprId(hot.c)]),
                 ExprTag::MData => expr_stack.push(ExprId(hot.a)),
                 ExprTag::BVar
                 | ExprTag::Sort
@@ -393,58 +338,6 @@ fn collect_watched_closure(arena: &GlobalArena) -> ClosureResult {
     }
 }
 
-fn push_decl_exprs_and_names(
-    decl: &Decl,
-    expr_stack: &mut Vec<ExprId>,
-    watched_names: &mut FxHashSet<NameId>,
-    arena: &GlobalArena,
-    decl_stack: &mut Vec<DeclId>,
-) {
-    let mut enqueue_name = |n: NameId| {
-        watched_names.insert(n);
-        if let Some(did) = arena.get_decl_id(n) {
-            decl_stack.push(did);
-        }
-    };
-    match decl {
-        Decl::Axiom { ty, .. } | Decl::Quot { ty, .. } => expr_stack.push(*ty),
-        Decl::Definition { ty, val, all, .. }
-        | Decl::Theorem { ty, val, all, .. }
-        | Decl::Opaque { ty, val, all, .. } => {
-            expr_stack.push(*ty);
-            expr_stack.push(*val);
-            for &n in all.iter() {
-                enqueue_name(n);
-            }
-        }
-        Decl::Inductive(ind) => {
-            expr_stack.push(ind.ty);
-            for &n in ind.all.iter().chain(ind.ctors.iter()) {
-                enqueue_name(n);
-            }
-            for &n in ind.all.iter() {
-                if let Some(rec_n) = arena.lookup_name_str(n, "rec") {
-                    enqueue_name(rec_n);
-                }
-            }
-        }
-        Decl::Constructor(c) => {
-            expr_stack.push(c.ty);
-            enqueue_name(c.indep_ind);
-        }
-        Decl::Recursor(r) => {
-            expr_stack.push(r.ty);
-            for &n in r.all.iter() {
-                enqueue_name(n);
-            }
-            for rule in r.rules.iter() {
-                enqueue_name(rule.ctor);
-                expr_stack.push(rule.rhs);
-            }
-        }
-    }
-}
-
 /// Incremental watchlist built once after verifying a daemon's base arena so `--serve-kproof`
 /// requests whose delta/upgrades touch zero pinned primitives or transitive dependencies can skip
 /// redundant full `verify_builtins` re-verification with zero soundness loss.
@@ -455,9 +348,8 @@ pub struct BuiltinsPinWatchlist {
 
 impl BuiltinsPinWatchlist {
     pub fn from_arena(arena: &GlobalArena) -> Self {
-        let closure = collect_watched_closure(arena);
         Self {
-            watched_names: closure.watched_names,
+            watched_names: collect_watched_closure(arena).watched_names,
         }
     }
 
@@ -503,8 +395,7 @@ pub(crate) fn collect_checked_arena_subset(
     }
 
     let mut bloom = [0u64; 4];
-    let mut min_id = u32::MAX;
-    let mut max_id = 0u32;
+    let (mut min_id, mut max_id) = (u32::MAX, 0u32);
     for &nid in &closure.watched_names {
         min_id = min_id.min(nid.0);
         max_id = max_id.max(nid.0);
@@ -525,7 +416,7 @@ pub(crate) fn collect_checked_arena_subset(
         if closure.watched_names.contains(&nid) && !seen.insert(nid) {
             return Err(pin_err(format!(
                 "duplicate declaration for pinned built-in `{}`",
-                name_to_string(arena, nid)
+                format_name(arena, nid)
             )));
         }
     }
@@ -547,26 +438,29 @@ impl AuditDeclIndex {
         }
         by_path.reserve(matched.len());
         for (pi, nid) in matched {
-            match view.get_slot(nid) {
-                AuditSlot::Missing => {}
-                AuditSlot::Unsafe => {
-                    return Err(pin_err(format!(
-                        "pinned built-in `{}` must be safe (found unsafe declaration)",
-                        view.format_name(nid)
-                    )));
-                }
-                AuditSlot::Partial => {
-                    return Err(pin_err(format!(
-                        "pinned built-in `{}` must be safe (found partial declaration)",
-                        view.format_name(nid)
-                    )));
-                }
-                AuditSlot::Decl(_) => {
-                    by_path.insert(WATCHED_STATIC_PATHS[pi], nid);
-                }
+            if Self::check_slot(view, nid)?.is_some() {
+                by_path.insert(WATCHED_STATIC_PATHS[pi], nid);
             }
         }
         Ok(Self { by_path })
+    }
+
+    fn check_slot<'a>(
+        view: &'a AuditProgramView<'a>,
+        nid: NameId,
+    ) -> Result<Option<AuditDecl<'a>>, KernelError> {
+        match view.get_slot(nid) {
+            AuditSlot::Missing => Ok(None),
+            AuditSlot::Unsafe => Err(pin_err(format!(
+                "pinned built-in `{}` must be safe (found unsafe declaration)",
+                view.format_name(nid)
+            ))),
+            AuditSlot::Partial => Err(pin_err(format!(
+                "pinned built-in `{}` must be safe (found partial declaration)",
+                view.format_name(nid)
+            ))),
+            AuditSlot::Decl(d) => Ok(Some(d)),
+        }
     }
 
     #[inline]
@@ -605,17 +499,6 @@ impl AuditDeclIndex {
         view: &'a AuditProgramView<'a>,
         nid: NameId,
     ) -> Result<Option<AuditDecl<'a>>, KernelError> {
-        match view.get_slot(nid) {
-            AuditSlot::Missing => Ok(None),
-            AuditSlot::Unsafe => Err(pin_err(format!(
-                "pinned built-in `{}` must be safe (found unsafe declaration)",
-                view.format_name(nid)
-            ))),
-            AuditSlot::Partial => Err(pin_err(format!(
-                "pinned built-in `{}` must be safe (found partial declaration)",
-                view.format_name(nid)
-            ))),
-            AuditSlot::Decl(d) => Ok(Some(d)),
-        }
+        Self::check_slot(view, nid)
     }
 }

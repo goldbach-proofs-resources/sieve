@@ -785,6 +785,15 @@ impl RecEntry {
             .saturating_add(self.minors as usize)
             .saturating_add(self.indices as usize)
     }
+
+    #[inline(always)]
+    pub(crate) fn checked_major(&self) -> Option<usize> {
+        usize::try_from(self.params)
+            .ok()?
+            .checked_add(usize::try_from(self.motives).ok()?)?
+            .checked_add(usize::try_from(self.minors).ok()?)?
+            .checked_add(usize::try_from(self.indices).ok()?)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
