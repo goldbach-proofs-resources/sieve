@@ -1,4 +1,19 @@
 //! Reader for Lean's little-endian, 64-bit compact-region module format.
+#[cfg(feature = "native-io")]
+pub mod discover;
+#[cfg(feature = "native-io")]
+pub mod fast;
+pub mod header;
+#[cfg(feature = "native-io")]
+pub mod lazy;
+#[cfg(feature = "native-io")]
+pub mod private;
+#[cfg(feature = "native-io")]
+pub(crate) mod remap;
+
+pub use header::OleanHeader;
+
+use self::header::{fixed, invalid, word};
 use crate::arena::intern::GlobalArena;
 use crate::types::*;
 use num_bigint::BigUint;
@@ -6,77 +21,8 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::Arc;
 
 type Result<T> = std::result::Result<T, KernelError>;
-fn invalid(reason: &str) -> KernelError {
-    KernelError::new("olean_format", reason)
-}
-fn fixed<const N: usize>(bytes: &[u8], off: usize) -> Result<[u8; N]> {
-    bytes
-        .get(off..)
-        .and_then(|s| s.first_chunk().copied())
-        .ok_or_else(|| invalid("truncated object"))
-}
-fn word(b: &[u8], off: usize) -> Result<u64> {
-    Ok(u64::from_le_bytes(fixed(b, off)?))
-}
 fn size(b: &[u8], off: usize) -> Result<usize> {
     usize::try_from(word(b, off)?).map_err(|_| invalid("size overflow"))
-}
-fn text_field(b: &[u8]) -> Result<&str> {
-    let n = b.iter().position(|v| *v == 0).unwrap_or(b.len());
-    if b[n..].iter().any(|v| *v != 0) || !b[..n].iter().all(|v| v.is_ascii_graphic()) {
-        return Err(invalid("invalid header text"));
-    }
-    std::str::from_utf8(&b[..n]).map_err(|_| invalid("invalid header text"))
-}
-#[derive(Debug, Clone, Copy)]
-pub struct OleanHeader<'a> {
-    pub format_version: u8,
-    pub flags: u8,
-    pub lean_version: Option<&'a str>,
-    pub git_hash: &'a str,
-    pub base_addr: u64,
-}
-impl<'a> OleanHeader<'a> {
-    pub(super) fn read(b: &'a [u8]) -> Result<(Self, usize)> {
-        if b.get(..5) != Some(b"olean") {
-            return Err(invalid("bad magic"));
-        }
-        let (len, flags, lean_version, git_hash) = match b.get(5) {
-            Some(1) if b.len() >= 56 => (56, 0, None, text_field(&b[6..48])?),
-            Some(2) if b.len() >= 88 && b[6] & !1 == 0 => (
-                88,
-                b[6],
-                Some(text_field(&b[7..40])?),
-                text_field(&b[40..80])?,
-            ),
-            Some(2) if b.len() >= 88 => return Err(invalid("unsupported header flags")),
-            Some(3) => {
-                return Err(invalid(
-                    "unsupported olean v3 format (closure relocation headers are rejected)",
-                ));
-            }
-            _ => return Err(invalid("unsupported or truncated header")),
-        };
-        if !git_hash.is_empty()
-            && (git_hash.len() != 40 || !git_hash.bytes().all(|v| v.is_ascii_hexdigit()))
-        {
-            return Err(invalid("invalid git hash"));
-        }
-        let base_addr = word(b, len - 8)?;
-        if base_addr == 0 || base_addr % 8 != 0 || base_addr.checked_add(b.len() as u64).is_none() {
-            return Err(invalid("invalid base address"));
-        }
-        Ok((
-            Self {
-                format_version: b[5],
-                flags,
-                lean_version,
-                git_hash,
-                base_addr,
-            },
-            len,
-        ))
-    }
 }
 
 // Consecutive little-endian fields are borrowed even when the input slice is unaligned.
@@ -341,84 +287,7 @@ fn has_validated_prev_object(prev: &[Segment<'_>], p: u64) -> bool {
 }
 
 #[inline(never)]
-fn scan_segment_first<'a>(
-    bytes: &'a [u8],
-    header: OleanHeader<'a>,
-    h: usize,
-) -> Result<(Segment<'a>, Vec<usize>)> {
-    let seg_base = header.base_addr;
-    let seg_len = bytes.len() as u64;
-    let mut state = vec![0u8; bytes.len().div_ceil(8)];
-    let mut pending = Vec::new();
-    let mut at = h + 8;
-    let mut ctors = 0usize;
-    while at < bytes.len() {
-        let rem = &bytes[at..];
-        let head = fixed::<8>(rem, 0)?;
-        let tag = head[7];
-        let (fields, n) = if tag <= 243 {
-            if head[..4] != [0; 4] {
-                return Err(invalid("unexpected reference count"));
-            }
-            let sz = u16::from_le_bytes([head[4], head[5]]) as usize;
-            let fields_end = 8 + (head[6] as usize) * 8;
-            if sz < fields_end || sz > rem.len() {
-                return Err(invalid("invalid ctor size"));
-            }
-            ctors += 1;
-            (&rem[8..fields_end], sz)
-        } else {
-            let (obj, n) = decode(rem, seg_base + at as u64, header)?;
-            if matches!(obj, Object::Ctor { .. }) {
-                ctors += 1;
-            }
-            (obj.fields().0, n)
-        };
-        let mut ready = true;
-        for chunk in fields.as_chunks::<8>().0 {
-            let p = u64::from_le_bytes(*chunk);
-            if p & 1 != 0 {
-                continue;
-            }
-            if p & 7 != 0 {
-                return Err(invalid("pointer outside validated compact regions"));
-            }
-            let off = p.wrapping_sub(seg_base);
-            if off < seg_len {
-                ready &= state[(off >> 3) as usize] == 3;
-            } else {
-                return Err(invalid("pointer outside validated compact regions"));
-            }
-        }
-        let word_idx = at >> 3;
-        state[word_idx] = if ready {
-            3
-        } else {
-            pending.push(word_idx);
-            1
-        };
-        at = at
-            .checked_add(n)
-            .and_then(|v| v.checked_add(7))
-            .ok_or_else(|| invalid("size overflow"))?
-            & !7;
-    }
-    if at != bytes.len() {
-        return Err(invalid("truncated object padding"));
-    }
-    Ok((
-        Segment {
-            header,
-            bytes,
-            state,
-            ctors,
-        },
-        pending,
-    ))
-}
-
-#[inline(never)]
-fn scan_segment_multi<'a>(
+fn scan_segment<'a, const MULTI: bool>(
     prev: &[Segment<'a>],
     bytes: &'a [u8],
     header: OleanHeader<'a>,
@@ -464,7 +333,7 @@ fn scan_segment_multi<'a>(
             let off = p.wrapping_sub(seg_base);
             if off < seg_len {
                 ready &= state[(off >> 3) as usize] == 3;
-            } else if !has_validated_prev_object(prev, p) {
+            } else if !MULTI || !has_validated_prev_object(prev, p) {
                 return Err(invalid("pointer outside validated compact regions"));
             }
         }
@@ -593,9 +462,9 @@ impl<'a> Regions<'a> {
         }
         let root = word(bytes, h)?;
         let (mut seg, pending) = if self.parts.is_empty() {
-            scan_segment_first(bytes, header, h)?
+            scan_segment::<false>(&[], bytes, header, h)?
         } else {
-            scan_segment_multi(&self.parts, bytes, header, h)?
+            scan_segment::<true>(&self.parts, bytes, header, h)?
         };
         if !pending.is_empty() {
             verify_pending(&mut seg, pending)?;
@@ -2027,7 +1896,7 @@ pub(super) fn lower_private_parts(
         total_ctors,
     );
     lower_module(&private_mod, &mut other)?;
-    let upgrades = super::olean_private::reconcile(&mut arena, other)?;
+    let upgrades = remap::reconcile(&mut arena, other)?;
     Ok((arena, constants, upgrades))
 }
 
@@ -2157,9 +2026,7 @@ fn validate_server_layer(
             ..
         } = &srv_decl
         {
-            if let Some((new_ty, new_params, new_unsafe)) =
-                super::olean_private::stub_signature(&priv_decl)
-            {
+            if let Some((new_ty, new_params, new_unsafe)) = remap::stub_signature(&priv_decl) {
                 if level_params.as_ref() == new_params
                     && *is_unsafe == new_unsafe
                     && (*ty == new_ty
@@ -2169,242 +2036,17 @@ fn validate_server_layer(
                 }
             }
         }
-        compare_server_decl_in_arena(l.arena, &srv_decl, &priv_decl)?;
-    }
-    Ok(())
-}
-
-/// Compare two declarations already interned into the same `GlobalArena` without allocating
-/// per-constant temporary arenas or `TypedIds` tables.
-#[cfg(feature = "native-io")]
-fn compare_server_decl_in_arena(arena: &GlobalArena, lhs: &Decl, rhs: &Decl) -> Result<()> {
-    let conflict = |field: &str| {
-        KernelError::new(
-            "olean_server_conflict",
-            format!(
-                "{} / {field}: mismatch between .olean.server and .olean.private",
-                arena.format_name(lhs.name())
-            ),
-        )
-    };
-    let expr_eq = |a: ExprId, b: ExprId| -> bool {
-        a == b || super::equiv::expr_alpha_equiv(arena, a, arena, b)
-    };
-    match (lhs, rhs) {
-        (
-            Decl::Axiom {
-                name: n1,
-                level_params: lp1,
-                ty: t1,
-                is_unsafe: u1,
+        super::equiv::compare_decl_in_arena(l.arena, &srv_decl, &priv_decl).map_err(
+            |(field, _)| {
+                KernelError::new(
+                    "olean_server_conflict",
+                    format!(
+                        "{} / {field}: mismatch between .olean.server and .olean.private",
+                        l.arena.format_name(srv_decl.name())
+                    ),
+                )
             },
-            Decl::Axiom {
-                name: n2,
-                level_params: lp2,
-                ty: t2,
-                is_unsafe: u2,
-            },
-        ) => {
-            if n1 != n2 {
-                return Err(conflict("name"));
-            }
-            if lp1 != lp2 {
-                return Err(conflict("level_params"));
-            }
-            if !expr_eq(*t1, *t2) {
-                return Err(conflict("type"));
-            }
-            if u1 != u2 {
-                return Err(conflict("is_unsafe"));
-            }
-        }
-        (
-            Decl::Definition {
-                name: n1,
-                level_params: lp1,
-                ty: t1,
-                val: v1,
-                hints: h1,
-                safety: s1,
-                all: a1,
-            },
-            Decl::Definition {
-                name: n2,
-                level_params: lp2,
-                ty: t2,
-                val: v2,
-                hints: h2,
-                safety: s2,
-                all: a2,
-            },
-        ) => {
-            if n1 != n2 {
-                return Err(conflict("name"));
-            }
-            if lp1 != lp2 {
-                return Err(conflict("level_params"));
-            }
-            if !expr_eq(*t1, *t2) {
-                return Err(conflict("type"));
-            }
-            if h1 != h2 {
-                return Err(conflict("hints"));
-            }
-            if s1 != s2 {
-                return Err(conflict("safety"));
-            }
-            if a1 != a2 {
-                return Err(conflict("all"));
-            }
-            if !expr_eq(*v1, *v2) {
-                return Err(conflict("value"));
-            }
-        }
-        (
-            Decl::Theorem {
-                name: n1,
-                level_params: lp1,
-                ty: t1,
-                val: v1,
-                all: a1,
-            },
-            Decl::Theorem {
-                name: n2,
-                level_params: lp2,
-                ty: t2,
-                val: v2,
-                all: a2,
-            },
-        ) => {
-            if n1 != n2 {
-                return Err(conflict("name"));
-            }
-            if lp1 != lp2 {
-                return Err(conflict("level_params"));
-            }
-            if !expr_eq(*t1, *t2) {
-                return Err(conflict("type"));
-            }
-            if a1 != a2 {
-                return Err(conflict("all"));
-            }
-            if !expr_eq(*v1, *v2) {
-                return Err(conflict("value"));
-            }
-        }
-        (
-            Decl::Opaque {
-                name: n1,
-                level_params: lp1,
-                ty: t1,
-                val: v1,
-                is_unsafe: u1,
-                all: a1,
-            },
-            Decl::Opaque {
-                name: n2,
-                level_params: lp2,
-                ty: t2,
-                val: v2,
-                is_unsafe: u2,
-                all: a2,
-            },
-        ) => {
-            if n1 != n2 {
-                return Err(conflict("name"));
-            }
-            if lp1 != lp2 {
-                return Err(conflict("level_params"));
-            }
-            if !expr_eq(*t1, *t2) {
-                return Err(conflict("type"));
-            }
-            if u1 != u2 {
-                return Err(conflict("is_unsafe"));
-            }
-            if a1 != a2 {
-                return Err(conflict("all"));
-            }
-            if !expr_eq(*v1, *v2) {
-                return Err(conflict("value"));
-            }
-        }
-        (
-            Decl::Quot {
-                name: n1,
-                level_params: lp1,
-                ty: t1,
-                kind: k1,
-            },
-            Decl::Quot {
-                name: n2,
-                level_params: lp2,
-                ty: t2,
-                kind: k2,
-            },
-        ) => {
-            if n1 != n2 {
-                return Err(conflict("name"));
-            }
-            if lp1 != lp2 {
-                return Err(conflict("level_params"));
-            }
-            if !expr_eq(*t1, *t2) {
-                return Err(conflict("type"));
-            }
-            if k1 != k2 {
-                return Err(conflict("quot.kind"));
-            }
-        }
-        (Decl::Inductive(a), Decl::Inductive(b)) => {
-            if a.name != b.name
-                || a.level_params != b.level_params
-                || !expr_eq(a.ty, b.ty)
-                || a.num_params != b.num_params
-                || a.num_indices != b.num_indices
-                || a.num_nested != b.num_nested
-                || a.all != b.all
-                || a.ctors != b.ctors
-                || a.is_rec != b.is_rec
-                || a.is_unsafe != b.is_unsafe
-                || a.is_reflexive != b.is_reflexive
-            {
-                return Err(conflict("inductive"));
-            }
-        }
-        (Decl::Constructor(a), Decl::Constructor(b)) => {
-            if a.name != b.name
-                || a.level_params != b.level_params
-                || !expr_eq(a.ty, b.ty)
-                || a.indep_ind != b.indep_ind
-                || a.cidx != b.cidx
-                || a.num_params != b.num_params
-                || a.num_fields != b.num_fields
-                || a.is_unsafe != b.is_unsafe
-            {
-                return Err(conflict("constructor"));
-            }
-        }
-        (Decl::Recursor(a), Decl::Recursor(b)) => {
-            if a.name != b.name
-                || a.level_params != b.level_params
-                || !expr_eq(a.ty, b.ty)
-                || a.all != b.all
-                || a.num_params != b.num_params
-                || a.num_indices != b.num_indices
-                || a.num_motives != b.num_motives
-                || a.num_minors != b.num_minors
-                || a.k != b.k
-                || a.is_unsafe != b.is_unsafe
-                || a.rules.len() != b.rules.len()
-                || !a.rules.iter().zip(&b.rules).all(|(x, y)| {
-                    x.ctor == y.ctor && x.nfields == y.nfields && expr_eq(x.rhs, y.rhs)
-                })
-            {
-                return Err(conflict("recursor"));
-            }
-        }
-        _ => return Err(conflict("kind")),
+        )?;
     }
     Ok(())
 }
@@ -2456,8 +2098,7 @@ fn lower_shared(
             else {
                 return Ok(None);
             };
-            let Some((new_ty, new_params, new_unsafe)) = super::olean_private::stub_signature(&d)
-            else {
+            let Some((new_ty, new_params, new_unsafe)) = remap::stub_signature(&d) else {
                 return Ok(None);
             };
             let field = if level_params.as_ref() != new_params {

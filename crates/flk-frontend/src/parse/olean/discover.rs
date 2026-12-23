@@ -1,5 +1,5 @@
 //! Discover public .olean module imports with positioned reads, then load their closure.
-use super::olean::load_olean_into_arena;
+use super::load_olean_into_arena;
 use crate::arena::intern::GlobalArena;
 use crate::types::KernelError;
 #[cfg(test)]
@@ -634,16 +634,6 @@ pub(super) struct Metadata {
     pub(super) import_flags: u8,
 }
 
-fn header_text(bytes: &[u8]) -> Result<String> {
-    let end = bytes.iter().position(|&v| v == 0).unwrap_or(bytes.len());
-    if bytes[end..].iter().any(|&v| v != 0) {
-        return Err(format_error("invalid header padding"));
-    }
-    std::str::from_utf8(&bytes[..end])
-        .map(str::to_owned)
-        .map_err(|_| format_error("invalid header text"))
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct RegionHeader {
     format_version: u8,
@@ -701,68 +691,31 @@ impl<R: Read + Seek> RegionStream<'_, R> {
             }
         }
     }
-
-    fn fixed<const N: usize>(&mut self, len: u64, at: u64) -> Result<[u8; N]> {
-        let mut b = [0; N];
-        self.read_exact_at(len, at, &mut b)?;
-        Ok(b)
-    }
-
-    fn word(&mut self, len: u64, at: u64) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.fixed(len, at)?))
-    }
 }
 
 fn read_region_header<R: Read + Seek>(
     stream: &mut RegionStream<'_, R>,
     len: u64,
 ) -> Result<RegionHeader> {
-    let prefix = stream.fixed::<6>(len, 0)?;
-    if &prefix[..5] != b"olean" {
-        return Err(format_error("bad magic"));
-    }
-    let (header, flags, toolchain) = match prefix[5] {
-        1 => (
-            56,
-            0,
-            Toolchain {
-                version: None,
-                git_hash: header_text(&stream.fixed::<42>(len, 6)?)?,
-            },
-        ),
-        2 => {
-            let flags = stream.fixed::<1>(len, 6)?[0];
-            if flags & !1 != 0 {
-                return Err(format_error("unsupported header flags"));
-            }
-            (
-                88,
-                flags,
-                Toolchain {
-                    version: Some(header_text(&stream.fixed::<33>(len, 7)?)?),
-                    git_hash: header_text(&stream.fixed::<40>(len, 40)?)?,
-                },
-            )
-        }
-        3 => {
-            return Err(format_error(
-                "unsupported olean v3 format (closure relocation headers are rejected)",
-            ));
-        }
-        _ => return Err(format_error("unsupported header version")),
-    };
-    let base = stream.word(len, header - 8)?;
-    let first = header + 8;
-    if base == 0 || !base.is_multiple_of(8) || base.checked_add(len).is_none() {
-        return Err(format_error("invalid compact region base"));
-    }
-    let root_ptr = stream.word(len, header)?;
+    let prefix_len = usize::try_from(len.min(96)).unwrap_or(96);
+    let mut buf = [0u8; 96];
+    stream.read_exact_at(len, 0, &mut buf[..prefix_len])?;
+    let (hdr, header_len) = super::header::OleanHeader::read_prefix(&buf[..prefix_len], len)?;
+    let root_bytes: [u8; 8] = buf
+        .get(header_len..header_len + 8)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| format_error("truncated import metadata"))?;
+    let root_ptr = u64::from_le_bytes(root_bytes);
+    let header = header_len as u64;
     Ok(RegionHeader {
-        format_version: prefix[5],
-        flags,
-        toolchain,
-        base,
-        first,
+        format_version: hdr.format_version,
+        flags: hdr.flags,
+        toolchain: Toolchain {
+            version: hdr.lean_version.map(str::to_owned),
+            git_hash: hdr.git_hash.to_owned(),
+        },
+        base: hdr.base_addr,
+        first: header + 8,
         len,
         root_ptr,
     })
@@ -1233,13 +1186,15 @@ pub fn load_module_closure(
     Ok((arena, summary))
 }
 
-pub(crate) use super::reexport::merge_reexports;
-pub use super::reexport::ReexportMergeDelta;
-pub(super) use super::reexport::{
+pub(crate) use super::super::reexport::merge_reexports;
+pub use super::super::reexport::ReexportMergeDelta;
+pub(super) use super::super::reexport::{
     check_prop_cheap, merge_reexports_range, DeferredPropCheck, PropCheck,
 };
 #[cfg(test)]
-pub(crate) use super::reexport::{merge_reexports_daemon, merge_reexports_daemon_with_demoted};
+pub(crate) use super::super::reexport::{
+    merge_reexports_daemon, merge_reexports_daemon_with_demoted,
+};
 
 #[cfg(test)]
 mod tests {

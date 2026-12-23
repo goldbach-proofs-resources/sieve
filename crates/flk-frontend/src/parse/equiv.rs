@@ -6,7 +6,11 @@ use std::fmt;
 
 /// Compare hierarchical name components without using dotted display strings.
 pub fn name_equiv(a: &GlobalArena, mut na: NameId, b: &GlobalArena, mut nb: NameId) -> bool {
+    let same_arena = std::ptr::eq(a, b);
     loop {
+        if same_arena && na == nb {
+            return true;
+        }
         match (a.get_name(na), b.get_name(nb)) {
             (NameNode::Anonymous, NameNode::Anonymous) => return true,
             (NameNode::Num { parent: x, n }, NameNode::Num { parent: y, n: m }) if n == m => {
@@ -38,8 +42,12 @@ impl<'a> Comparison<'a> {
     }
     // Only successful postorder visits enter the persistent caches.
     fn level(&mut self, l: LevelId, r: LevelId) -> bool {
+        let same_arena = std::ptr::eq(self.a, self.b);
         let mut stack = vec![(l, r, false)];
         while let Some((x, y, finish)) = stack.pop() {
+            if same_arena && x == y {
+                continue;
+            }
             if finish {
                 self.levels.insert((x, y));
                 continue;
@@ -62,8 +70,12 @@ impl<'a> Comparison<'a> {
         true
     }
     fn expr(&mut self, l: ExprId, r: ExprId) -> Result<(), String> {
+        let same_arena = std::ptr::eq(self.a, self.b);
         let mut stack = vec![(l, r, false)];
         while let Some((x, y, finish)) = stack.pop() {
+            if same_arena && x == y {
+                continue;
+            }
             if finish {
                 self.exprs.insert((x, y));
                 continue;
@@ -166,6 +178,19 @@ pub fn level_equiv_struct(a: &GlobalArena, la: LevelId, b: &GlobalArena, lb: Lev
 /// Free variables must carry the same FVarId in both inputs.
 pub fn expr_alpha_equiv(a: &GlobalArena, ea: ExprId, b: &GlobalArena, eb: ExprId) -> bool {
     Comparison::new(a, b).expr(ea, eb).is_ok()
+}
+
+/// Compare two declarations already interned into the same `GlobalArena` without allocating
+/// temporary arenas or name-alignment tables.
+#[cfg(feature = "native-io")]
+pub(crate) fn compare_decl_in_arena(
+    arena: &GlobalArena,
+    lhs: &Decl,
+    rhs: &Decl,
+) -> Result<(), (String, String)> {
+    let mut cmp = Comparison::new(arena, arena);
+    cmp.name_field("name", lhs.name(), rhs.name())?;
+    cmp.decl(lhs, rhs)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
