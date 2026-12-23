@@ -1,0 +1,910 @@
+//! Core `Check<'a>` state, hash-consing value constructors, environments, and depth/heap guards.
+
+use num_bigint::BigUint;
+use rustc_hash::FxHashMap as Map;
+
+use crate::compute::{ComputeScratch, SharedNaturals};
+use crate::index::{fold, mix};
+use crate::locals::{self, mark, merge};
+use crate::nat::Primitives;
+use crate::source::{
+    self, DeclEntry, DeclKind, List, Name, ProgramView, BVAR_MASK, E, PARTIAL_BIT, SKIPPED_UNSAFE,
+};
+use crate::{
+    Binding, Env, Heap, Memo, Scope, SmallArgs, TransparencyMode, V2Error, Val, ABS, MAX_HEAP_ARGS,
+    MAX_HEAP_ENVS, MAX_HEAP_VALS, MAX_NATIVE_OS_DEPTH, R, V,
+};
+
+pub(crate) struct Check<'a> {
+    pub(crate) p: &'a ProgramView<'a>,
+    pub(crate) h: Heap,
+    pub(crate) compute: Option<ComputeScratch>,
+    pub(crate) limit: u32,
+    pub(crate) allow_partials: bool,
+    pub(crate) prim: Primitives,
+    pub(crate) nat_valid_after: u32,
+    pub(crate) string_valid_after: u32,
+    pub(crate) string_expand_valid_after: u32,
+    pub(crate) naturals: &'a SharedNaturals,
+    pub(crate) depth: u32,
+    pub(crate) steps: u64,
+    pub(crate) budget: u64,
+    pub(crate) in_speculate: bool,
+    /// Tracks whether the current `eq()` derivation used any non-confluent / non-transitive
+    /// rule (proof irrelevance, `struct_eta`, `literal_eta`, `fun_eta`, unit-struct eta,
+    /// K-reduction, `compute`, iterative `eq_iter`, or an impure `EqCache` positive hit).
+    /// Only 100% pure reduction/congruence equalities (`!eq_impure`) may merge into `uf_parent`,
+    /// preserving Lean 4's non-transitive algorithmic DefEq invariant (Lean #14806/#14807).
+    pub(crate) eq_impure: bool,
+    /// Tracks whether the current `whnf_inner` / `eval_iter` invoked K-reduction (`r.k`),
+    /// preventing K-reduced WHNF steps from merging into `uf_parent`.
+    pub(crate) whnf_used_k: bool,
+    pub(crate) transparency: TransparencyMode,
+    /// Cold free-variable environment bound ONLY during `V2Transaction` elaborator/LSP queries.
+    /// Always `None` during declaration/module checking so `TAG_FVAR` strictly fails with `LOOSE_FVAR`.
+    pub(crate) fvar_vals: Option<Map<u32, V>>,
+    #[cfg(test)]
+    pub(crate) heap_cap_override: Option<usize>,
+}
+
+impl<'a> Check<'a> {
+    pub(crate) fn new(
+        p: &'a ProgramView<'a>,
+        prim: Primitives,
+        naturals: &'a SharedNaturals,
+    ) -> Self {
+        Self::with_heap(p, prim, naturals, Heap::new(), None)
+    }
+
+    pub(crate) fn with_heap(
+        p: &'a ProgramView<'a>,
+        prim: Primitives,
+        naturals: &'a SharedNaturals,
+        h: Heap,
+        compute: Option<ComputeScratch>,
+    ) -> Self {
+        Self {
+            p,
+            h,
+            compute,
+            limit: 0,
+            allow_partials: false,
+            prim,
+            nat_valid_after: u32::MAX,
+            string_valid_after: u32::MAX,
+            string_expand_valid_after: u32::MAX,
+            naturals,
+            depth: 0,
+            steps: 0,
+            budget: u64::MAX,
+            in_speculate: false,
+            eq_impure: false,
+            whnf_used_k: false,
+            transparency: TransparencyMode::All,
+            fvar_vals: None,
+            #[cfg(test)]
+            heap_cap_override: None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn can_unfold_kind(&self, kind: DeclKind) -> bool {
+        match self.transparency {
+            TransparencyMode::All => matches!(kind, DeclKind::Def { .. } | DeclKind::Thm(_)),
+            // Kernel IR has no `@[instance]` extension table; `Instances` matches `Default`.
+            TransparencyMode::Default | TransparencyMode::Instances => {
+                matches!(kind, DeclKind::Def { height, .. } if height > 0)
+            }
+            TransparencyMode::Reducible => {
+                matches!(
+                    kind,
+                    DeclKind::Def {
+                        height: u32::MAX,
+                        ..
+                    }
+                )
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn big(&self, i: u32) -> &BigUint {
+        if (i & ABS) != 0 {
+            &self.p.big[(i & !ABS) as usize]
+        } else {
+            &self.h.big[i as usize]
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn node(&self, v: V) -> Val {
+        self.h.val[v as usize]
+    }
+
+    #[inline(always)]
+    pub(crate) fn top(&self, v: V) -> u32 {
+        self.h.memo[v as usize].top
+    }
+
+    #[inline(always)]
+    pub(crate) fn memo_src(&self, v: V) -> E {
+        self.h.memo_src.get(v as usize).copied().unwrap_or(u32::MAX)
+    }
+
+    #[inline(always)]
+    pub(crate) fn record_memo_src(&mut self, v: V, e: E) {
+        if !self.p.has_cold_binders() {
+            return;
+        }
+        let idx = v as usize;
+        if idx >= self.h.memo_src.len() {
+            self.h.memo_src.resize(idx + 1, u32::MAX);
+        }
+        if self.h.memo_src[idx] == u32::MAX {
+            self.h.memo_src[idx] = e;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn scope_top(&self, s: Scope) -> u32 {
+        if (s.0 & ABS) != 0 {
+            merge(self.top(s.1), self.top(s.0 & !ABS))
+        } else {
+            self.h.env[s.1 as usize].top
+        }
+    }
+
+    #[inline]
+    pub(crate) fn v(&mut self, t: Val) -> V {
+        if let Some(existing) = self.h.ids.insert(&self.h.val, t) {
+            return existing;
+        }
+        let id = self.h.val.len();
+        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+        let (ty, top) = match t {
+            Val::Local(i, ty) => (ty, merge(self.top(ty), mark(i))),
+            Val::App(..) => unreachable!("App nodes must be created via reg()"),
+            Val::Proj(_, _, x) => (0, self.top(x)),
+            Val::Pi(d, s) | Val::Lam(d, s) => (0, merge(self.top(d), self.scope_top(s))),
+            Val::Let(d, x, b) => (0, merge(merge(self.top(d), self.top(x)), self.top(b))),
+            Val::Sort(_) | Val::Const(..) | Val::Small(_) | Val::Big(_) | Val::Str(_) => (0, 0),
+        };
+        self.h.memo.push(Memo {
+            ty,
+            top,
+            ..Default::default()
+        });
+        self.h.val.push(t);
+        self.h.uf_parent.push(id as V);
+        id as V
+    }
+
+    #[inline(always)]
+    pub(crate) fn app(&mut self, f: V, arg: V) -> V {
+        if matches!(self.node(f), Val::App(..)) {
+            return self.apps(f, &[arg]);
+        }
+        self.reg1(f, arg)
+    }
+
+    #[inline(always)]
+    pub(crate) fn app2(&mut self, f: V, x0: V, x1: V) -> V {
+        if matches!(self.node(f), Val::App(..)) {
+            return self.apps(f, &[x0, x1]);
+        }
+        self.reg2(f, x0, x1)
+    }
+
+    /// Zero-slice specialized 1-argument `Val::App` registration.
+    #[inline]
+    pub(crate) fn reg1(&mut self, f: V, x0: V) -> V {
+        let h = fold(f, x0);
+        let vals = &self.h.val;
+        let args = &self.h.args;
+        let id = vals.len();
+        if let Some(existing) = self.h.ids.register(
+            id,
+            mix(h, 1),
+            |j| matches!(vals[j], Val::App(g, start, 1) if f == g && args[start as usize] == x0),
+        ) {
+            return existing;
+        }
+        let top = merge(self.top(f), self.top(x0));
+        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+        let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
+        self.h.args.push(x0);
+        self.h.val.push(Val::App(f, start, 1));
+        self.h.memo.push(Memo {
+            top,
+            ..Default::default()
+        });
+        self.h.uf_parent.push(id as V);
+        id as V
+    }
+
+    /// Zero-slice specialized 2-argument `Val::App` registration.
+    #[inline]
+    pub(crate) fn reg2(&mut self, f: V, x0: V, x1: V) -> V {
+        let h = fold(fold(f, x0), x1);
+        let vals = &self.h.val;
+        let args = &self.h.args;
+        let id = vals.len();
+        if let Some(existing) = self.h.ids.register(id, mix(h, 2), |j| {
+            matches!(vals[j], Val::App(g, start, 2)
+                if f == g && args[start as usize] == x0 && args[start as usize + 1] == x1)
+        }) {
+            return existing;
+        }
+        let top = merge(merge(self.top(f), self.top(x0)), self.top(x1));
+        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+        let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
+        self.h.args.push(x0);
+        self.h.args.push(x1);
+        self.h.val.push(Val::App(f, start, 2));
+        self.h.memo.push(Memo {
+            top,
+            ..Default::default()
+        });
+        self.h.uf_parent.push(id as V);
+        id as V
+    }
+
+    #[inline]
+    pub(crate) fn apps(&mut self, f: V, xs: &[V]) -> V {
+        if xs.is_empty() {
+            return f;
+        }
+        if let Val::App(g, f_start, f_len) = self.node(f) {
+            let f_s = f_start as usize;
+            let f_n = f_len as usize;
+            let total = f_n + xs.len();
+            let mut h = g;
+            for &x in &self.h.args[f_s..f_s + f_n] {
+                h = fold(h, x);
+            }
+            for &x in xs {
+                h = fold(h, x);
+            }
+            let n = u32::try_from(total).expect("application arity overflow");
+            let vals = &self.h.val;
+            let args = &self.h.args;
+            let id = vals.len();
+            if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
+                matches!(vals[j], Val::App(h_g, start, k)
+                    if g == h_g && n == k
+                        && args[f_s..f_s + f_n] == args[start as usize..][..f_n]
+                        && *xs == args[start as usize + f_n..][..xs.len()])
+            }) {
+                return existing;
+            }
+            let mut top = self.top(f);
+            for &x in xs {
+                top = merge(top, self.top(x));
+            }
+            assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+            let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
+            self.h.args.reserve(total);
+            self.h.args.extend_from_within(f_s..f_s + f_n);
+            self.h.args.extend_from_slice(xs);
+            self.h.val.push(Val::App(g, start, n));
+            self.h.memo.push(Memo {
+                top,
+                ..Default::default()
+            });
+            self.h.uf_parent.push(id as V);
+            return id as V;
+        }
+        self.reg(f, xs)
+    }
+
+    #[inline(always)]
+    pub(crate) fn fixed<const N: usize>(&mut self, f: V, xs: &[V; N]) -> V {
+        if matches!(self.node(f), Val::App(..)) {
+            return self.apps(f, xs);
+        }
+        self.reg(f, xs)
+    }
+
+    #[inline(always)]
+    pub(crate) fn reg(&mut self, f: V, xs: &[V]) -> V {
+        let mut h = f;
+        for &x in xs {
+            h = fold(h, x);
+        }
+        let n = u32::try_from(xs.len()).expect("application arity overflow");
+        let vals = &self.h.val;
+        let args = &self.h.args;
+        let id = vals.len();
+        if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
+            matches!(vals[j], Val::App(g, start, k)
+                if f == g && n == k && *xs == args[start as usize..][..k as usize])
+        }) {
+            return existing;
+        }
+        let mut top = self.top(f);
+        for &x in xs {
+            top = merge(top, self.top(x));
+        }
+        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+        let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
+        self.h.args.extend_from_slice(xs);
+        self.h.val.push(Val::App(f, start, n));
+        self.h.memo.push(Memo {
+            top,
+            ..Default::default()
+        });
+        self.h.uf_parent.push(id as V);
+        id as V
+    }
+
+    /// Zero-copy `Val::App` registration when arguments already live at `self.h.args[span_start..span_start+span_len]`.
+    #[inline]
+    pub(crate) fn reg_from_span(&mut self, f: V, span_start: usize, span_len: usize) -> V {
+        let mut h = f;
+        for &x in &self.h.args[span_start..span_start + span_len] {
+            h = fold(h, x);
+        }
+        let n = u32::try_from(span_len).expect("application arity overflow");
+        let vals = &self.h.val;
+        let args = &self.h.args;
+        let id = vals.len();
+        if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
+            matches!(vals[j], Val::App(g, start, k)
+                if f == g && n == k && args[span_start..span_start + span_len] == args[start as usize..][..k as usize])
+        }) {
+            return existing;
+        }
+        let mut top = self.top(f);
+        for &x in &self.h.args[span_start..span_start + span_len] {
+            top = merge(top, self.top(x));
+        }
+        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+        let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
+        self.h
+            .args
+            .extend_from_within(span_start..span_start + span_len);
+        self.h.val.push(Val::App(f, start, n));
+        self.h.memo.push(Memo {
+            top,
+            ..Default::default()
+        });
+        self.h.uf_parent.push(id as V);
+        id as V
+    }
+
+    /// Zero-copy `Val::App` registration for `f` applied to `args[span_start..+span_len]` plus one extra arg.
+    #[inline]
+    pub(crate) fn reg_from_span_plus_one(
+        &mut self,
+        f: V,
+        span_start: usize,
+        span_len: usize,
+        extra: V,
+    ) -> V {
+        let mut h = f;
+        for &x in &self.h.args[span_start..span_start + span_len] {
+            h = fold(h, x);
+        }
+        h = fold(h, extra);
+        let total = span_len + 1;
+        let n = u32::try_from(total).expect("application arity overflow");
+        let vals = &self.h.val;
+        let args = &self.h.args;
+        let id = vals.len();
+        if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
+            matches!(vals[j], Val::App(g, start, k)
+                if f == g && n == k
+                    && args[span_start..span_start + span_len] == args[start as usize..][..span_len]
+                    && args[start as usize + span_len] == extra)
+        }) {
+            return existing;
+        }
+        let mut top = merge(self.top(f), self.top(extra));
+        for &x in &self.h.args[span_start..span_start + span_len] {
+            top = merge(top, self.top(x));
+        }
+        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+        let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
+        self.h.args.reserve(total);
+        self.h
+            .args
+            .extend_from_within(span_start..span_start + span_len);
+        self.h.args.push(extra);
+        self.h.val.push(Val::App(f, start, n));
+        self.h.memo.push(Memo {
+            top,
+            ..Default::default()
+        });
+        self.h.uf_parent.push(id as V);
+        id as V
+    }
+
+    /// Zero-copy `apps` appending `self.h.args[span_start..span_start+span_len]` to `f`
+    /// without allocating a temporary `SmallArgs` / `Vec` when `len > 8`.
+    #[inline]
+    pub(crate) fn apps_from_span(&mut self, f: V, span_start: usize, span_len: usize) -> V {
+        if span_len == 0 {
+            return f;
+        }
+        if let Val::App(g, f_start, f_len) = self.node(f) {
+            let f_s = f_start as usize;
+            let f_n = f_len as usize;
+            let total = f_n + span_len;
+            let mut h = g;
+            for &x in &self.h.args[f_s..f_s + f_n] {
+                h = fold(h, x);
+            }
+            for &x in &self.h.args[span_start..span_start + span_len] {
+                h = fold(h, x);
+            }
+            let n = u32::try_from(total).expect("application arity overflow");
+            let vals = &self.h.val;
+            let args = &self.h.args;
+            let id = vals.len();
+            if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
+                matches!(vals[j], Val::App(h_g, start, k)
+                    if g == h_g && n == k
+                        && args[f_s..f_s + f_n] == args[start as usize..][..f_n]
+                        && args[span_start..span_start + span_len] == args[start as usize + f_n..][..span_len])
+            }) {
+                return existing;
+            }
+            let mut top = self.top(f);
+            for &x in &self.h.args[span_start..span_start + span_len] {
+                top = merge(top, self.top(x));
+            }
+            assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+            let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
+            self.h.args.reserve(total);
+            self.h.args.extend_from_within(f_s..f_s + f_n);
+            self.h
+                .args
+                .extend_from_within(span_start..span_start + span_len);
+            self.h.val.push(Val::App(g, start, n));
+            self.h.memo.push(Memo {
+                top,
+                ..Default::default()
+            });
+            self.h.uf_parent.push(id as V);
+            return id as V;
+        }
+        self.reg_from_span(f, span_start, span_len)
+    }
+
+    #[inline(always)]
+    pub(crate) fn arg_span(&self, v: V) -> (usize, usize) {
+        if let Val::App(_, start, n) = self.node(v) {
+            (start as usize, n as usize)
+        } else {
+            (0, 0)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn arg_at(&self, v: V, idx: usize) -> Option<V> {
+        let (start, len) = self.arg_span(v);
+        (idx < len).then(|| self.h.args[start + idx])
+    }
+
+    #[inline(always)]
+    pub(crate) fn head(&self, v: V) -> V {
+        if let Val::App(f, ..) = self.node(v) {
+            f
+        } else {
+            v
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn slice(&self, v: V) -> &[V] {
+        if let Val::App(_, start, n) = self.node(v) {
+            &self.h.args[start as usize..][..n as usize]
+        } else {
+            &[]
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn args(&self, v: V) -> SmallArgs {
+        SmallArgs::from_slice(self.slice(v))
+    }
+
+    /// Allocate an unconditionally unique local variable (inductive/alpha paths).
+    #[inline]
+    pub(crate) fn local(&mut self, ty: V) -> V {
+        let next = self
+            .h
+            .unique
+            .checked_add(1)
+            .expect("unique local counter overflow");
+        assert!(next < ABS, "unique local counter exceeded 31-bit tag space");
+        self.h.unique = next;
+        self.v(Val::Local(ABS | next, ty))
+    }
+
+    /// Fallible unique local allocation returning `Declined` instead of panicking on 31-bit exhaustion.
+    #[inline]
+    pub(crate) fn try_local(&mut self, ty: V) -> R<V> {
+        let Some(next) = self.h.unique.checked_add(1) else {
+            return Err(V2Error::declined("unique local counter limit"));
+        };
+        if next >= ABS {
+            return Err(V2Error::declined("unique local counter limit"));
+        }
+        self.h.unique = next;
+        Ok(self.v(Val::Local(ABS | next, ty)))
+    }
+
+    /// Allocate a deterministic reusable eigen-variable avoiding all slots in `top` and `domain`.
+    #[inline(always)]
+    pub(crate) fn eigen(&mut self, domain: V, top: u32) -> V {
+        let used = merge(top, self.top(domain));
+        self.v(Val::Local(locals::fresh(used, domain), domain))
+    }
+
+    #[inline]
+    pub(crate) fn abstract_pi(&mut self, x: V, body: V) -> V {
+        let Val::Local(_, ty) = self.node(x) else {
+            unreachable!("abstract_pi requires Local")
+        };
+        self.v(Val::Pi(ty, Scope(ABS | x, body)))
+    }
+
+    #[inline]
+    pub(crate) fn abstract_lam(&mut self, x: V, body: V) -> V {
+        let Val::Local(_, ty) = self.node(x) else {
+            unreachable!("abstract_lam requires Local")
+        };
+        self.v(Val::Lam(ty, Scope(ABS | x, body)))
+    }
+
+    pub(crate) fn pis(&mut self, xs: &[V], mut body: V) -> V {
+        for &x in xs.iter().rev() {
+            body = self.abstract_pi(x, body);
+        }
+        body
+    }
+
+    pub(crate) fn lams(&mut self, xs: &[V], mut body: V) -> V {
+        for &x in xs.iter().rev() {
+            body = self.abstract_lam(x, body);
+        }
+        body
+    }
+
+    #[inline(always)]
+    pub(crate) fn binding(&mut self, b: Binding) -> Env {
+        let id = self.h.env.len();
+        assert!(
+            id < ABS as usize,
+            "environment ID overlaps ValueCache key bits"
+        );
+        self.h.env.push(b);
+        id as Env
+    }
+
+    #[inline]
+    pub(crate) fn check_env_room(&self, extra: usize) -> R<()> {
+        let projected = self.h.env.len().saturating_add(extra);
+        #[cfg(test)]
+        if let Some(cap) = self.heap_cap_override {
+            if projected >= cap {
+                return Err(V2Error::declined("checker heap capacity limit"));
+            }
+        }
+        if projected >= MAX_HEAP_ENVS {
+            return Err(V2Error::declined("checker heap capacity limit"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn root(&mut self, params: List, us: List) -> Env {
+        if params == 0 && us == 0 {
+            return 0;
+        }
+        let sub = self.h.levels.bind(params, us);
+        if self.h.roots.len() <= sub as usize {
+            let id = self.h.env.len() as Env;
+            let env = self.binding(Binding {
+                slot: 0,
+                jump: [id; 9],
+                sub,
+                pad: 0,
+                top: 0,
+            });
+            self.h.roots.resize(sub as usize + 1, 0);
+            self.h.roots[sub as usize] = env;
+            return env;
+        }
+        self.h.roots[sub as usize]
+    }
+
+    pub(crate) fn fresh(&mut self, d: DeclEntry) -> (List, Env) {
+        let args = self.h.levels.fresh(self.p, d.params);
+        (args, self.root(d.params, args))
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, env: Env, x: V) -> Env {
+        if x == 1 {
+            let v = self.h.env[env as usize].pad;
+            if v != 0 {
+                return v;
+            }
+        } else {
+            let key = u64::from(x) | (u64::from(env) << 32);
+            let hash = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as u32;
+            let nodes = &self.h.env;
+            if let Some(id) = self.h.eids.register(nodes.len(), hash, |i| {
+                nodes[i].jump[1] == env && nodes[i].slot == x
+            }) {
+                return id;
+            }
+        }
+        let next_id = self.h.env.len() as Env;
+        let parent = self.h.env[env as usize];
+        let jump = [
+            next_id,
+            env,
+            parent.jump[1],
+            parent.jump[2],
+            parent.jump[3],
+            parent.jump[4],
+            parent.jump[5],
+            parent.jump[6],
+            parent.jump[7],
+        ];
+        let b = Binding {
+            slot: x,
+            sub: parent.sub,
+            jump,
+            pad: 0,
+            top: merge(parent.top, self.top(x)),
+        };
+        if x == 1 {
+            self.h.env[env as usize].pad = next_id;
+        }
+        self.binding(b)
+    }
+
+    #[inline(always)]
+    pub(crate) fn extend(&mut self, env: Env, x: V, body: E) -> Env {
+        match self.p.uses[body as usize] & BVAR_MASK {
+            0 => self.h.roots[self.h.env[env as usize].sub as usize],
+            mask if (mask & 1) == 0 => self.push(env, 1),
+            _ => self.push(env, x),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn inst(&mut self, s: Scope, arg: V) -> R<V> {
+        if (s.0 & ABS) != 0 {
+            return self.replace(s.1, s.0 & !ABS, arg);
+        }
+        let env = self.extend(s.1, arg, s.0);
+        self.eval(s.0, env)
+    }
+
+    #[inline(always)]
+    pub(crate) fn check_heap_capacity(&self) -> R<()> {
+        if (self.steps & 0x3fff) == 0 {
+            return self.check_heap_capacity_slow();
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_heap_capacity_slow(&self) -> R<()> {
+        #[cfg(test)]
+        if let Some(cap) = self.heap_cap_override {
+            if self.h.val.len() >= cap || self.h.args.len() >= cap || self.h.env.len() >= cap {
+                return Err(V2Error::declined("checker heap capacity limit"));
+            }
+        }
+        if self.h.val.len() >= MAX_HEAP_VALS
+            || self.h.args.len() >= MAX_HEAP_ARGS
+            || self.h.env.len() >= MAX_HEAP_ENVS
+        {
+            return Err(V2Error::declined("checker heap capacity limit"));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn start(&mut self) -> R<()> {
+        self.steps += 1;
+        if self.steps >= self.budget {
+            return Err(V2Error::BudgetExhausted);
+        }
+        self.check_heap_capacity()?;
+        if self.depth >= MAX_NATIVE_OS_DEPTH {
+            return Err(self.semantic_depth_exceeded());
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    /// Account for one native OS-stack frame AND one logical step (for recursive `eval`/`replace`/`infer`).
+    #[inline]
+    pub(crate) fn with_native_frame<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        self.start()?;
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
+
+    /// Account for one native OS-stack frame WITHOUT inflating `self.steps`, so speculative
+    /// step budgets remain calibrated while mutual recursion stays bounded by `MAX_NATIVE_OS_DEPTH`.
+    #[inline(always)]
+    pub(crate) fn with_depth_guard<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        if self.depth >= MAX_NATIVE_OS_DEPTH {
+            return Err(self.semantic_depth_exceeded());
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
+
+    /// Error returned when an iterative driver reaches `MAX_SEMANTIC_DEPTH`.
+    /// Under a speculative trial (`self.in_speculate`), cleanly aborts speculation
+    /// via `BudgetExhausted` instead of declining the enclosing declaration.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn semantic_depth_exceeded(&self) -> V2Error {
+        if self.in_speculate {
+            V2Error::BudgetExhausted
+        } else {
+            V2Error::declined("checker recursion depth limit")
+        }
+    }
+
+    /// Charge one step against `self.budget` and periodically enforce heap capacity.
+    #[inline(always)]
+    pub(crate) fn tick_step(&mut self) -> R<()> {
+        self.steps += 1;
+        if self.steps >= self.budget {
+            return Err(V2Error::BudgetExhausted);
+        }
+        self.check_heap_capacity()
+    }
+
+    /// Whether enough step budget remains to cover `compute.rs`'s isolated,
+    /// uncharged `Machine` fuel cap (`2_000_000_000` in `Machine::new`).
+    #[inline(always)]
+    pub(crate) fn has_compute_budget(&self) -> bool {
+        self.budget.saturating_sub(self.steps) >= 2_000_000_000
+    }
+
+    #[inline(always)]
+    pub(crate) fn decl(&self, n: Name) -> R<DeclEntry> {
+        let Some(&ix) = self.p.by_name.get(n as usize) else {
+            return Err(V2Error::invalid(
+                "UNKNOWN_CONST",
+                format!("unknown constant {}", self.p.display_name(n)),
+            ));
+        };
+        if ix == u32::MAX || ix == SKIPPED_UNSAFE {
+            return Err(V2Error::invalid(
+                "UNKNOWN_CONST",
+                format!("unknown constant {}", self.p.display_name(n)),
+            ));
+        }
+        if (ix & PARTIAL_BIT) != 0 {
+            if !self.allow_partials {
+                return Err(V2Error::invalid(
+                    "UNKNOWN_CONST",
+                    format!("unknown constant {}", self.p.display_name(n)),
+                ));
+            }
+            return Ok(self.p.compiler_partials[(ix & !PARTIAL_BIT) as usize]);
+        }
+        if ix >= self.limit {
+            return Err(V2Error::invalid(
+                "UNKNOWN_CONST",
+                format!("unknown constant {}", self.p.display_name(n)),
+            ));
+        }
+        Ok(self.p.decls[ix as usize])
+    }
+
+    #[inline(always)]
+    pub(crate) fn outer(&self, mut env: Env, mut n: u32) -> Env {
+        while n >= 8 {
+            env = self.h.env[env as usize].jump[8];
+            n -= 8;
+        }
+        self.h.env[env as usize].jump[(n & 7) as usize]
+    }
+
+    #[inline(always)]
+    pub(crate) fn slot(&self, env: Env, i: u32) -> R<V> {
+        if i >= env {
+            return Err(V2Error::invalid(
+                "LOOSE_BVAR",
+                format!("loose bound variable {i}"),
+            ));
+        }
+        let e = self.outer(env, i);
+        let v = self.h.env[e as usize].slot;
+        if v == 0 {
+            return Err(V2Error::invalid(
+                "LOOSE_BVAR",
+                format!("loose bound variable {i}"),
+            ));
+        }
+        Ok(v)
+    }
+
+    pub(crate) fn check_group(&mut self, g: source::Group) -> R<usize> {
+        let first_decl = self.p.decls[g.first as usize];
+        self.steps = 0;
+        self.depth = 0;
+        self.budget = u64::MAX;
+        self.in_speculate = false;
+        self.limit = g.first;
+        self.allow_partials = false;
+        let res = match first_decl.kind {
+            DeclKind::Ind(_) => self.inductive(g),
+            DeclKind::Axiom
+            | DeclKind::Def { .. }
+            | DeclKind::Thm(_)
+            | DeclKind::Opaque(_)
+            | DeclKind::Quot(_)
+            | DeclKind::Ctor(_)
+            | DeclKind::Rec(_) => self.declaration(first_decl),
+        };
+        if let Err(err) = res {
+            let name = self.p.display_name(first_decl.name);
+            return Err(err.at(&name));
+        }
+        self.h.maybe_clear();
+        Ok((g.end - g.first) as usize)
+    }
+
+    pub(crate) fn check_partial_type(&mut self, d: DeclEntry) -> R<()> {
+        self.steps = 0;
+        self.depth = 0;
+        self.budget = u64::MAX;
+        self.in_speculate = false;
+        self.limit = self.p.decls.len() as u32;
+        self.allow_partials = true;
+        if let Err(err) = self.declaration_type_only(d) {
+            let name = self.p.display_name(d.name);
+            return Err(err.at(&name));
+        }
+        self.h.maybe_clear();
+        Ok(())
+    }
+
+    pub(crate) fn check_partial_body(&mut self, d: DeclEntry) -> R<()> {
+        self.steps = 0;
+        self.depth = 0;
+        self.budget = u64::MAX;
+        self.in_speculate = false;
+        self.limit = self.p.decls.len() as u32;
+        self.allow_partials = true;
+        if let Err(err) = self.declaration_body_only(d) {
+            let name = self.p.display_name(d.name);
+            return Err(err.at(&name));
+        }
+        self.h.maybe_clear();
+        Ok(())
+    }
+
+    pub(crate) fn check_extra_theorem(&mut self, d: DeclEntry) -> R<()> {
+        self.steps = 0;
+        self.depth = 0;
+        self.budget = u64::MAX;
+        self.in_speculate = false;
+        self.limit = self.p.decls.len() as u32;
+        self.allow_partials = false;
+        if let Err(err) = self.declaration(d) {
+            let name = self.p.display_name(d.name);
+            return Err(err.at(&name));
+        }
+        self.h.maybe_clear();
+        Ok(())
+    }
+}

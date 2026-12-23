@@ -1,0 +1,545 @@
+//! Hybrid shallow-recursive / heap-iterative source-expression evaluator into `Val`.
+
+use crate::heap::{EvalFrame, EvalScratch};
+use crate::source::{
+    self, BVAR_MASK, E, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64, TAG_APP, TAG_BVAR, TAG_CONST,
+    TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
+};
+use crate::{
+    Check, Env, SmallArgs, V2Error, Val, ABS, MAX_CALL_ARITY, MAX_SEMANTIC_DEPTH,
+    NATIVE_DEPTH_LIMIT, R, V,
+};
+
+impl Check<'_> {
+    #[inline(always)]
+    pub(crate) fn eval_cache_key(&self, e: E, env: Env) -> Env {
+        let usage = self.p.uses[e as usize];
+        if (usage & 1) != 0 {
+            if usage == 1 {
+                self.h.env[env as usize].slot
+            } else {
+                env
+            }
+        } else if (usage & BVAR_MASK) != 0 {
+            let first = self.outer(env, usage.trailing_zeros());
+            // For this fixed expression a single low bit and no open
+            // universes make that slot the entire substitution. HIGH_USE
+            // summarizes multiple possible slots and must keep its chain.
+            if usage < source::HIGH_USE && usage.is_power_of_two() {
+                self.h.env[first as usize].slot
+            } else {
+                first
+            }
+        } else if usage == 0 {
+            0
+        } else {
+            self.h.env[env as usize].sub
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn eval(&mut self, e: E, env: Env) -> R<V> {
+        let node = self.p.expr(e);
+        if node.tag() == TAG_BVAR {
+            return self.slot(env, node.b());
+        }
+        let key = self.eval_cache_key(e, env);
+        let cached = self.h.eval.get(e, key);
+        if cached != 0 {
+            return Ok(cached);
+        }
+        if node.tag() == TAG_APP {
+            self.eval_app(e, env, key, node)
+        } else {
+            self.evaluate(e, env, key, node)
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn eval_app(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> R<V> {
+        if self.depth >= NATIVE_DEPTH_LIMIT {
+            return self.eval_iter(e, env);
+        }
+        self.tick_step()?;
+        self.depth += 1;
+        let res = self.eval_call(node, env);
+        self.depth -= 1;
+        let v = res?;
+        self.h.eval.put(e, key, v);
+        Ok(v)
+    }
+
+    #[inline(always)]
+    fn eval_call(&mut self, mut call: source::SrcExpr, env: Env) -> R<V> {
+        let last = self.eval(call.b(), env)?;
+        let mut p = self.p.expr(call.a());
+        if p.tag() != TAG_APP {
+            let f = self.eval(call.a(), env)?;
+            return Ok(self.app(f, last));
+        }
+        let b = self.eval(p.b(), env)?;
+        let mut f = p.a();
+        p = self.p.expr(f);
+        if p.tag() != TAG_APP {
+            let head = self.eval(f, env)?;
+            return Ok(self.app2(head, b, last));
+        }
+        let c = self.eval(p.b(), env)?;
+        f = p.a();
+        p = self.p.expr(f);
+        if p.tag() != TAG_APP {
+            let head = self.eval(f, env)?;
+            return Ok(self.fixed(head, &[c, b, last]));
+        }
+        let d = self.eval(p.b(), env)?;
+        f = p.a();
+        p = self.p.expr(f);
+        if p.tag() != TAG_APP {
+            let head = self.eval(f, env)?;
+            return Ok(self.fixed(head, &[d, c, b, last]));
+        }
+        let mut stack = [0u32; 16];
+        stack[15] = last;
+        stack[14] = b;
+        stack[13] = c;
+        stack[12] = d;
+        call = p;
+        for at in (0..12).rev() {
+            stack[at] = self.eval(call.b(), env)?;
+            let next_f = call.a();
+            call = self.p.expr(next_f);
+            if call.tag() != TAG_APP {
+                let head = self.eval(next_f, env)?;
+                return Ok(self.apps(head, &stack[at..]));
+            }
+        }
+        let mut tail = SmallArgs::from_slice(&stack);
+        tail.reverse();
+        loop {
+            if tail.len() >= MAX_CALL_ARITY {
+                return Err(V2Error::declined("application arity limit exceeded"));
+            }
+            tail.push(self.eval(call.b(), env)?);
+            let next_f = call.a();
+            call = self.p.expr(next_f);
+            if call.tag() != TAG_APP {
+                let head = self.eval(next_f, env)?;
+                tail.reverse();
+                return Ok(self.apps(head, &tail));
+            }
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn evaluate(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> R<V> {
+        if self.depth >= NATIVE_DEPTH_LIMIT {
+            return self.eval_iter(e, env);
+        }
+        let (a, b) = (node.a(), node.b());
+        if node.tag() == TAG_LET && self.p.expr(b).tag() == TAG_LET {
+            return self.eval_let_chain(e, env, key);
+        }
+        if node.tag() == TAG_FVAR {
+            if let Some(v) = self.fvar_vals.as_ref().and_then(|m| m.get(&b).copied()) {
+                self.h.eval.put(e, key, v);
+                return Ok(v);
+            }
+            return Err(V2Error::invalid("LOOSE_FVAR", "unexpected FVar in source"));
+        }
+        self.tick_step()?;
+        self.depth += 1;
+        let res: R<Val> = (|| match node.tag() {
+            TAG_CONST => {
+                let d = self.decl(a)?;
+                if self.p.lists.get(d.params).len() != self.p.lists.get(b).len() {
+                    return Err(V2Error::invalid(
+                        "LEVEL_ARITY",
+                        format!("incorrect universe arity for {}", self.p.display_name(a)),
+                    ));
+                }
+                let us = if b == 0 {
+                    0
+                } else {
+                    self.h
+                        .levels
+                        .apply(self.p, b, self.h.env[env as usize].sub)?
+                };
+                Ok(Val::Const(a, us))
+            }
+            TAG_SORT => {
+                let u = self
+                    .h
+                    .levels
+                    .instantiate(self.p, b, self.h.env[env as usize].sub)?;
+                Ok(Val::Sort(u))
+            }
+            TAG_LAM => {
+                let dom = self.eval(a, env)?;
+                let scope = self.capture(b, env)?;
+                Ok(Val::Lam(dom, scope))
+            }
+            TAG_PI => {
+                let dom = self.eval(a, env)?;
+                let scope = self.capture(b, env)?;
+                Ok(Val::Pi(dom, scope))
+            }
+            TAG_LET => {
+                let (ty_e, val_e) = self.p.lets[a as usize];
+                let ty_v = self.eval(ty_e, env)?;
+                let val_v = self.eval(val_e, env)?;
+                let env2 = self.push(env, val_v);
+                Ok(Val::Let(ty_v, val_v, self.eval(b, env2)?))
+            }
+            TAG_NAT => match a {
+                NAT_INLINE_U32 => Ok(Val::Small(u64::from(b))),
+                NAT_TABLE_U64 => Ok(Val::Small(self.p.nat64s[b as usize])),
+                NAT_COLD_BIG => Ok(Val::Big(b | ABS)),
+                _ => Err(V2Error::invalid("INVALID_NAT", "invalid nat encoding")),
+            },
+            TAG_STR => Ok(Val::Str(b)),
+            TAG_PROJ => {
+                let (n, idx) = self.p.projs[a as usize];
+                let inner = self.eval(b, env)?;
+                Ok(Val::Proj(n, idx, inner))
+            }
+            _ => Err(V2Error::invalid("INVALID_EXPR", "missing expression")),
+        })();
+        self.depth -= 1;
+        let val = res?;
+        let v = self.v(val);
+        if matches!(node.tag(), TAG_LAM | TAG_PI) {
+            self.record_memo_src(v, e);
+        }
+        self.h.eval.put(e, key, v);
+        Ok(v)
+    }
+
+    /// Peel arbitrary-length `let x := v in body` chains iteratively in O(1) OS stack.
+    #[cold]
+    #[inline(never)]
+    fn eval_let_chain(&mut self, first_e: E, first_env: Env, first_key: Env) -> R<V> {
+        let mut inline: [(E, Env, V, V); 16] = [(0, 0, 0, 0); 16];
+        let mut inline_len = 0usize;
+        let mut spill: Vec<(E, Env, V, V)> = Vec::new();
+        let mut cur_e = first_e;
+        let mut cur_env = first_env;
+        let mut cur_key = first_key;
+        let tail_val = loop {
+            let node = self.p.expr(cur_e);
+            if node.tag() != TAG_LET {
+                break self.eval(cur_e, cur_env)?;
+            }
+            if inline_len > 0 {
+                cur_key = self.eval_cache_key(cur_e, cur_env);
+                let cached = self.h.eval.get(cur_e, cur_key);
+                if cached != 0 {
+                    break cached;
+                }
+            }
+            self.start()?;
+            let res: R<(V, V)> = (|| {
+                let (ty_e, val_e) = self.p.lets[node.a() as usize];
+                let ty_v = self.eval(ty_e, cur_env)?;
+                let val_v = self.eval(val_e, cur_env)?;
+                Ok((ty_v, val_v))
+            })();
+            self.depth -= 1;
+            let (ty_v, val_v) = res?;
+            let entry = (cur_e, cur_key, ty_v, val_v);
+            if inline_len < inline.len() {
+                inline[inline_len] = entry;
+                inline_len += 1;
+            } else {
+                spill.push(entry);
+            }
+            cur_env = self.push(cur_env, val_v);
+            cur_e = node.b();
+        };
+        let mut acc = tail_val;
+        for (e, k, ty_v, val_v) in spill.into_iter().rev() {
+            acc = self.v(Val::Let(ty_v, val_v, acc));
+            self.h.eval.put(e, k, acc);
+        }
+        for &(e, k, ty_v, val_v) in inline[..inline_len].iter().rev() {
+            acc = self.v(Val::Let(ty_v, val_v, acc));
+            self.h.eval.put(e, k, acc);
+        }
+        Ok(acc)
+    }
+
+    /// Heap-backed iterative `eval` fallback triggered only when `self.depth >= NATIVE_DEPTH_LIMIT`.
+    #[cold]
+    pub(crate) fn eval_iter(&mut self, root_e: E, root_env: Env) -> R<V> {
+        self.with_depth_guard(|this| this.eval_iter_inner(root_e, root_env))
+    }
+
+    #[cold]
+    fn eval_iter_inner(&mut self, root_e: E, root_env: Env) -> R<V> {
+        use EvalFrame as Frame;
+        // Nested applications append disjoint suffixes. Each expression ID
+        // is overwritten by its result, in head-to-tail evaluation order.
+        // Taking scratch leaves an empty workspace behind on every error.
+        let EvalScratch {
+            mut stack,
+            mut calls,
+        } = std::mem::take(&mut self.h.deep_eval);
+        let mut cur_e = root_e;
+        let mut cur_env = root_env;
+        let mut result: V;
+
+        'dispatch: loop {
+            if stack.len() as u32 + self.depth >= MAX_SEMANTIC_DEPTH {
+                return Err(self.semantic_depth_exceeded());
+            }
+            self.tick_step()?;
+            let node = self.p.expr(cur_e);
+            if node.tag() == TAG_BVAR {
+                result = self.slot(cur_env, node.b())?;
+            } else {
+                let key = self.eval_cache_key(cur_e, cur_env);
+                let cached = self.h.eval.get(cur_e, key);
+                if cached != 0 {
+                    result = cached;
+                } else {
+                    match node.tag() {
+                        TAG_APP => {
+                            let start = calls.len();
+                            let mut cursor = node;
+                            loop {
+                                calls.push(cursor.b());
+                                let next_f = cursor.a();
+                                cursor = self.p.expr(next_f);
+                                if cursor.tag() != TAG_APP {
+                                    calls.push(next_f);
+                                    break;
+                                }
+                            }
+                            calls[start..].reverse();
+                            stack.push(Frame::App {
+                                e: cur_e,
+                                key,
+                                env: cur_env,
+                                start,
+                                next: start,
+                            });
+                            cur_e = calls[start];
+                            continue 'dispatch;
+                        }
+                        TAG_LAM => {
+                            stack.push(Frame::Lam {
+                                e: cur_e,
+                                key,
+                                env: cur_env,
+                                body: node.b(),
+                            });
+                            cur_e = node.a();
+                            continue 'dispatch;
+                        }
+                        TAG_PI => {
+                            stack.push(Frame::Pi {
+                                e: cur_e,
+                                key,
+                                env: cur_env,
+                                body: node.b(),
+                            });
+                            cur_e = node.a();
+                            continue 'dispatch;
+                        }
+                        TAG_LET => {
+                            let (ty_e, val_e) = self.p.lets[node.a() as usize];
+                            stack.push(Frame::LetTy {
+                                e: cur_e,
+                                key,
+                                env: cur_env,
+                                val_e,
+                                body_e: node.b(),
+                            });
+                            cur_e = ty_e;
+                            continue 'dispatch;
+                        }
+                        TAG_PROJ => {
+                            let (name, idx) = self.p.projs[node.a() as usize];
+                            stack.push(Frame::Proj {
+                                e: cur_e,
+                                key,
+                                name,
+                                idx,
+                            });
+                            cur_e = node.b();
+                            continue 'dispatch;
+                        }
+                        TAG_CONST => {
+                            let d = self.decl(node.a())?;
+                            let sub = self.h.env[cur_env as usize].sub;
+                            if self.p.lists.get(d.params).len() != self.p.lists.get(node.b()).len()
+                            {
+                                return Err(V2Error::invalid(
+                                    "LEVEL_ARITY",
+                                    format!(
+                                        "incorrect universe arity for {}",
+                                        self.p.display_name(node.a())
+                                    ),
+                                ));
+                            }
+                            let us = self.h.levels.apply(self.p, node.b(), sub)?;
+                            let v = self.v(Val::Const(node.a(), us));
+                            self.h.eval.put(cur_e, key, v);
+                            result = v;
+                        }
+                        TAG_SORT => {
+                            let u = self.h.levels.instantiate(
+                                self.p,
+                                node.b(),
+                                self.h.env[cur_env as usize].sub,
+                            )?;
+                            let v = self.v(Val::Sort(u));
+                            self.h.eval.put(cur_e, key, v);
+                            result = v;
+                        }
+                        TAG_NAT => {
+                            let val = match node.a() {
+                                NAT_INLINE_U32 => Val::Small(u64::from(node.b())),
+                                NAT_TABLE_U64 => Val::Small(self.p.nat64s[node.b() as usize]),
+                                NAT_COLD_BIG => Val::Big(node.b() | ABS),
+                                _ => {
+                                    return Err(V2Error::invalid(
+                                        "INVALID_NAT",
+                                        "invalid nat encoding",
+                                    ));
+                                }
+                            };
+                            let v = self.v(val);
+                            self.h.eval.put(cur_e, key, v);
+                            result = v;
+                        }
+                        TAG_STR => {
+                            let v = self.v(Val::Str(node.b()));
+                            self.h.eval.put(cur_e, key, v);
+                            result = v;
+                        }
+                        TAG_FVAR => {
+                            if let Some(v) = self
+                                .fvar_vals
+                                .as_ref()
+                                .and_then(|m| m.get(&node.b()).copied())
+                            {
+                                self.h.eval.put(cur_e, key, v);
+                                result = v;
+                            } else {
+                                return Err(V2Error::invalid(
+                                    "LOOSE_FVAR",
+                                    "unexpected FVar in source",
+                                ));
+                            }
+                        }
+                        _ => {
+                            return Err(V2Error::invalid("INVALID_EXPR", "missing expression"));
+                        }
+                    }
+                }
+            }
+
+            // Deliver `result` up the continuation stack.
+            while let Some(frame) = stack.pop() {
+                match frame {
+                    Frame::App {
+                        e,
+                        key,
+                        env,
+                        start,
+                        next,
+                    } => {
+                        calls[next] = result;
+                        let next = next + 1;
+                        if next < calls.len() {
+                            stack.push(Frame::App {
+                                e,
+                                key,
+                                env,
+                                start,
+                                next,
+                            });
+                            cur_e = calls[next];
+                            cur_env = env;
+                            continue 'dispatch;
+                        }
+                        let v = self.apps(calls[start], &calls[start + 1..]);
+                        calls.truncate(start);
+                        self.h.eval.put(e, key, v);
+                        result = v;
+                    }
+                    Frame::Lam { e, key, env, body } => {
+                        let scope = self.capture(body, env)?;
+                        let v = self.v(Val::Lam(result, scope));
+                        self.record_memo_src(v, e);
+                        self.h.eval.put(e, key, v);
+                        result = v;
+                    }
+                    Frame::Pi { e, key, env, body } => {
+                        let scope = self.capture(body, env)?;
+                        let v = self.v(Val::Pi(result, scope));
+                        self.record_memo_src(v, e);
+                        self.h.eval.put(e, key, v);
+                        result = v;
+                    }
+                    Frame::LetTy {
+                        e,
+                        key,
+                        env,
+                        val_e,
+                        body_e,
+                    } => {
+                        stack.push(Frame::LetVal {
+                            e,
+                            key,
+                            env,
+                            ty_v: result,
+                            body_e,
+                        });
+                        cur_e = val_e;
+                        cur_env = env;
+                        continue 'dispatch;
+                    }
+                    Frame::LetVal {
+                        e,
+                        key,
+                        env,
+                        ty_v,
+                        body_e,
+                    } => {
+                        let next_env = self.push(env, result);
+                        stack.push(Frame::LetBody {
+                            e,
+                            key,
+                            ty_v,
+                            val_v: result,
+                        });
+                        cur_e = body_e;
+                        cur_env = next_env;
+                        continue 'dispatch;
+                    }
+                    Frame::LetBody {
+                        e,
+                        key,
+                        ty_v,
+                        val_v,
+                    } => {
+                        let v = self.v(Val::Let(ty_v, val_v, result));
+                        self.h.eval.put(e, key, v);
+                        result = v;
+                    }
+                    Frame::Proj { e, key, name, idx } => {
+                        let v = self.v(Val::Proj(name, idx, result));
+                        self.h.eval.put(e, key, v);
+                        result = v;
+                    }
+                }
+            }
+            debug_assert!(calls.is_empty());
+            if stack.capacity() <= 1024 && calls.capacity() <= 8192 {
+                self.h.deep_eval = EvalScratch { stack, calls };
+            }
+            return Ok(result);
+        }
+    }
+}
