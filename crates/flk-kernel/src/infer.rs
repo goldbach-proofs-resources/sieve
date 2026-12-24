@@ -530,9 +530,16 @@ impl Check<'_> {
         Ok(())
     }
 
+    #[inline]
     pub(crate) fn pi(&mut self, t: V) -> R<(V, Scope)> {
         if let Val::Pi(d, s) = self.node(t) {
             return Ok((d, s));
+        }
+        let cached = self.h.memo[t as usize].wh_raw();
+        if cached != 0 && (cached & ABS) == 0 {
+            if let Val::Pi(d, s) = self.node(cached) {
+                return Ok((d, s));
+            }
         }
         let ty = self.whnf(t)?;
         match self.node(ty) {
@@ -576,10 +583,7 @@ impl Check<'_> {
         let end = i + n as usize;
         let mut ty: V = 0;
         if VERIFY {
-            let fm = self.h.memo[f as usize].ty;
-            if fm != 0 && (fm & ABS) == 0 {
-                ty = fm;
-            } else if let Val::Const(cn, us) = self.node(f) {
+            if let Val::Const(cn, us) = self.node(f) {
                 let d = self.decl(cn)?;
                 if self.p.lists.get(d.params).len() != self.h.levels.lists.get(us).len() {
                     return Err(V2Error::invalid(
@@ -601,12 +605,22 @@ impl Check<'_> {
                         let x = self.h.args[i];
                         self.check(x, dom)?;
                         e = pi.b();
-                        if peeled == 0 && (self.p.uses[e as usize] & OPEN_LEVELS) == 0 {
-                            env = 0;
-                        }
-                        env = self.extend(env, x, e);
                         peeled += 1;
                         i += 1;
+                        let u = self.p.uses[e as usize];
+                        if (u & (BVAR_MASK | OPEN_LEVELS)) == 0 {
+                            env = 0;
+                        } else if i < end
+                            || ((u & BVAR_MASK) != 0 && {
+                                let en = self.p.expr(e);
+                                en.tag() != TAG_BVAR || (en.b() as usize) >= peeled
+                            })
+                        {
+                            if peeled == 1 && (u & OPEN_LEVELS) == 0 {
+                                env = 0;
+                            }
+                            env = self.extend(env, x, e);
+                        }
                     }
                     let tail_node = self.p.expr(e);
                     if tail_node.tag() == TAG_BVAR {
@@ -618,6 +632,11 @@ impl Check<'_> {
                     if ty == 0 {
                         ty = self.eval(e, env)?;
                     }
+                }
+            } else {
+                let fm = self.h.memo[f as usize].ty;
+                if fm != 0 && (fm & ABS) == 0 {
+                    ty = fm;
                 }
             }
         } else if let Val::Const(cn, us) = self.node(f) {
@@ -695,23 +714,55 @@ impl Check<'_> {
                 ty = self.inst(scope, arg)?;
                 continue;
             }
+            let start_peel = i - 1;
+            let mut peeled = 1usize;
             let mut e = scope.0;
-            let mut env = self.extend(scope.1, arg, e);
+            let mut env = {
+                let u = self.p.uses[e as usize];
+                if (u & (BVAR_MASK | OPEN_LEVELS)) == 0 {
+                    0
+                } else if i < end
+                    || ((u & BVAR_MASK) != 0 && {
+                        let en = self.p.expr(e);
+                        en.tag() != TAG_BVAR || (en.b() as usize) >= peeled
+                    })
+                {
+                    self.extend(scope.1, arg, e)
+                } else {
+                    scope.1
+                }
+            };
             while i < end {
                 let pi = self.p.expr(e);
                 if pi.tag() != TAG_PI {
                     break;
                 }
                 let x = self.h.args[i];
-                i += 1;
                 if VERIFY {
                     let d = self.eval(pi.a(), env)?;
                     self.check(x, d)?;
                 }
                 e = pi.b();
-                env = self.extend(env, x, e);
+                i += 1;
+                peeled += 1;
+                let u = self.p.uses[e as usize];
+                if (u & (BVAR_MASK | OPEN_LEVELS)) == 0 {
+                    env = 0;
+                } else if i < end
+                    || ((u & BVAR_MASK) != 0 && {
+                        let en = self.p.expr(e);
+                        en.tag() != TAG_BVAR || (en.b() as usize) >= peeled
+                    })
+                {
+                    env = self.extend(env, x, e);
+                }
             }
-            ty = self.eval(e, env)?;
+            let tail_node = self.p.expr(e);
+            if tail_node.tag() == TAG_BVAR && (tail_node.b() as usize) < peeled {
+                ty = self.h.args[start_peel + peeled - 1 - (tail_node.b() as usize)];
+            } else {
+                ty = self.eval(e, env)?;
+            }
         }
         Ok(ty)
     }
@@ -905,90 +956,66 @@ impl Check<'_> {
         let mut cur_e = ctor_decl.ty;
         let mut raw_ok = true;
         if !proof {
-            // Walk `n_params + idx` raw `TAG_PI` binders first; for `idx == 0` with
-            // `BVar(< n_params)` domain (e.g. `Prod.fst`, `Subtype.val`, `Sigma.fst`),
-            // resolve directly without `root()`, `extend()`, or `eval()`.
-            if idx == 0 {
-                let mut param_bodies = [0u32; 16];
-                for k in 0..n_params {
-                    let node = self.p.expr(cur_e);
-                    if node.tag() != TAG_PI {
-                        raw_ok = false;
-                        break;
-                    }
-                    cur_e = node.b();
-                    if let Some(slot) = param_bodies.get_mut(k) {
-                        *slot = cur_e;
-                    }
+            // Walk all `n_params + idx` raw `TAG_PI` binders first; for any field whose type
+            // is a direct parameter `BVar` (e.g. `Prod.fst`, `Prod.snd`, `Subtype.val`, `Sigma.fst`)
+            // or closed expression (`Nat`, `Bool`, ...), resolve without `root()` or `extend()`.
+            let total_steps = n_params + idx as usize;
+            let mut step_bodies = [0u32; 24];
+            for k in 0..total_steps {
+                let node = self.p.expr(cur_e);
+                if node.tag() != TAG_PI {
+                    raw_ok = false;
+                    break;
                 }
-                if raw_ok {
-                    let field_pi = self.p.expr(cur_e);
-                    if field_pi.tag() == TAG_PI {
-                        let dom_e = field_pi.a();
-                        let dom_node = self.p.expr(dom_e);
-                        if dom_node.tag() == TAG_BVAR {
-                            let bidx = dom_node.b() as usize;
-                            if bidx < n_params {
-                                return Ok(self.h.args[arg_start + n_params - 1 - bidx]);
-                            }
+                cur_e = node.b();
+                if let Some(slot) = step_bodies.get_mut(k) {
+                    *slot = cur_e;
+                }
+            }
+            if raw_ok {
+                let field_pi = self.p.expr(cur_e);
+                if field_pi.tag() == TAG_PI {
+                    let dom_e = field_pi.a();
+                    let dom_node = self.p.expr(dom_e);
+                    if dom_node.tag() == TAG_BVAR {
+                        let bidx = dom_node.b() as usize;
+                        if bidx >= idx as usize && bidx < total_steps {
+                            let param_bidx = bidx - idx as usize;
+                            return Ok(self.h.args[arg_start + n_params - 1 - param_bidx]);
                         }
-                        let root_env = self.root(ctor_decl.params, levels);
-                        if (self.p.uses[dom_e as usize] & BVAR_MASK) == 0 {
-                            return self.eval(dom_e, root_env);
-                        }
-                        let mut env = root_env;
-                        let cached = n_params.min(16);
-                        for (k, &next_e) in param_bodies.iter().enumerate().take(cached) {
-                            let p = self.h.args[arg_start + k];
-                            env = self.extend(env, p, next_e);
-                        }
-                        if n_params > 16 {
-                            let mut ce = param_bodies[15];
-                            for k in 16..n_params {
-                                let next_e = self.p.expr(ce).b();
-                                let p = self.h.args[arg_start + k];
-                                env = self.extend(env, p, next_e);
-                                ce = next_e;
-                            }
-                        }
+                    }
+                    let dom_uses = self.p.uses[dom_e as usize];
+                    if (dom_uses & BVAR_MASK) == 0 {
+                        let env = if (dom_uses & OPEN_LEVELS) == 0 {
+                            0
+                        } else {
+                            self.root(ctor_decl.params, levels)
+                        };
                         return self.eval(dom_e, env);
                     }
-                }
-            } else {
-                let mut env = self.root(ctor_decl.params, levels);
-                for pi in 0..n_params {
-                    let node = self.p.expr(cur_e);
-                    if node.tag() != TAG_PI {
-                        raw_ok = false;
-                        break;
-                    }
-                    let body = node.b();
-                    let p = self.h.args[arg_start + pi];
-                    env = self.extend(env, p, body);
-                    cur_e = body;
-                }
-                if raw_ok {
-                    for j in 0..idx {
-                        let node = self.p.expr(cur_e);
-                        if node.tag() != TAG_PI {
-                            raw_ok = false;
-                            break;
+                    let mut env = self.root(ctor_decl.params, levels);
+                    let mut ce = ctor_decl.ty;
+                    for k in 0..total_steps {
+                        let next_e = if k < step_bodies.len() {
+                            step_bodies[k]
+                        } else {
+                            let body = self.p.expr(ce).b();
+                            ce = body;
+                            body
+                        };
+                        if k == step_bodies.len() - 1 {
+                            ce = next_e;
                         }
-                        let body = node.b();
-                        let val = if (self.p.uses[body as usize] & 1) != 0 {
-                            self.v(Val::Proj(n, j, x))
+                        let val = if k < n_params {
+                            self.h.args[arg_start + k]
+                        } else if (self.p.uses[next_e as usize] & 1) != 0 {
+                            self.v(Val::Proj(n, (k - n_params) as u32, x))
                         } else {
                             1
                         };
-                        env = self.extend(env, val, body);
-                        cur_e = body;
+                        env = self.extend(env, val, next_e);
                     }
-                }
-                if raw_ok {
-                    let field_pi = self.p.expr(cur_e);
-                    if field_pi.tag() == TAG_PI {
-                        return self.eval(field_pi.a(), env);
-                    }
+                    return self.eval(dom_e, env);
                 }
             }
         }

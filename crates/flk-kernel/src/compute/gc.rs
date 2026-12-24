@@ -58,7 +58,6 @@ impl GcState<'_> {
             | Cell::Slot(..)
             | Cell::Evacuated(..)
             | Cell::Wide(_)
-            | Cell::Saved(_)
             | Cell::Shifted(..)
             | Cell::MaskedShift(..)
             | Cell::Power(_)
@@ -105,7 +104,6 @@ impl GcState<'_> {
                 | Cell::TypeConst(_)
                 | Cell::Wide(_)
                 | Cell::Big(_)
-                | Cell::Saved(_)
                 | Cell::Shifted(..)
                 | Cell::MaskedShift(..)
                 | Cell::Power(_)
@@ -223,7 +221,6 @@ impl GcState<'_> {
                 | Cell::Evacuated(..)
                 | Cell::Wide(_)
                 | Cell::Big(_)
-                | Cell::Saved(_)
                 | Cell::Power(_)
                 | Cell::Ones(_)
                 | Cell::Alias(_)
@@ -334,10 +331,12 @@ impl<'a> Machine<'a> {
             }
         }
         for key in &mut self.s.pending_answers {
-            if key.obj != 0 {
-                let pos = key.obj & KIND;
-                let nc = gc.evacuate(key.obj & ID_MASK)?;
-                key.obj = pos | nc;
+            for slot in &mut key.objs {
+                if *slot != 0 {
+                    let pos = *slot & KIND;
+                    let nc = gc.evacuate(*slot & ID_MASK)?;
+                    *slot = pos | nc;
+                }
             }
         }
         if big_gc {
@@ -346,9 +345,17 @@ impl<'a> Machine<'a> {
             self.s.share_young.clear();
             self.s.share_aged.clear();
             self.s.answers.clear();
+            self.s.val_memo.clear();
         } else {
             for t in self.s.closed.values_mut() {
                 *t = gc.evacuate(*t)?;
+            }
+            if self.s.val_memo.len() <= 8_192 {
+                for t in self.s.val_memo.values_mut() {
+                    *t = gc.evacuate(*t)?;
+                }
+            } else {
+                self.s.val_memo.clear();
             }
         }
 
@@ -424,7 +431,7 @@ impl<'a> Machine<'a> {
                 }
                 matches!(
                     old_cells[v as usize],
-                    Cell::Moved(_) | Cell::Wide(_) | Cell::Big(_) | Cell::Saved(_)
+                    Cell::Moved(_) | Cell::Wide(_) | Cell::Big(_)
                 )
             };
             let mut next_share = std::mem::take(&mut self.s.alt_share);
@@ -461,28 +468,30 @@ impl<'a> Machine<'a> {
             gc.scan_from(&mut scan, self.p, &mut self.s.mask_cache)?;
         }
 
-        // Weak GC relocation for bounded `Answers` (evict entries whose `obj` heap key died).
+        // Weak GC relocation for bounded `Answers` (evict entries whose heap key(s) died).
         if !big_gc && !self.s.answers.is_empty() {
             let mut next_ans = std::mem::take(&mut self.s.alt_answers);
             next_ans.clear();
-            for (mut ak, av) in self.s.answers.drain() {
-                if ak.obj != 0 {
-                    let pos = ak.obj & KIND;
-                    let mut rk = ak.obj & ID_MASK;
-                    while (rk & KIND) == 0 && rk != 0 {
-                        if let Cell::Alias(next) = gc.old_cells[rk as usize] {
-                            rk = next;
-                        } else {
-                            break;
+            'ans: for (mut ak, av) in self.s.answers.drain() {
+                for slot in &mut ak.objs {
+                    if *slot != 0 {
+                        let pos = *slot & KIND;
+                        let mut rk = *slot & ID_MASK;
+                        while (rk & KIND) == 0 && rk != 0 {
+                            if let Cell::Alias(next) = gc.old_cells[rk as usize] {
+                                rk = next;
+                            } else {
+                                break;
+                            }
                         }
+                        if rk == 0 || (rk & KIND) != 0 {
+                            continue 'ans;
+                        }
+                        let Cell::Moved(nk) = gc.old_cells[rk as usize] else {
+                            continue 'ans;
+                        };
+                        *slot = pos | nk;
                     }
-                    if rk == 0 || (rk & KIND) != 0 {
-                        continue;
-                    }
-                    let Cell::Moved(nk) = gc.old_cells[rk as usize] else {
-                        continue;
-                    };
-                    ak.obj = pos | nk;
                 }
                 let nv = gc.evacuate(av)?;
                 next_ans.insert(ak, nv);

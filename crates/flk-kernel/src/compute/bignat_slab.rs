@@ -180,11 +180,17 @@ pub(crate) fn limbs_shr_to_u64(xs: &[u64], shift: u64) -> u64 {
     }
 }
 
-/// Extract `(xs >> shift) & ((1 << width) - 1)` into normalized 64-bit limbs.
-pub(crate) fn limbs_slice_bits(xs: &[u64], shift: u64, width: u32) -> Option<Vec<u64>> {
+/// Extract `(xs >> shift) & ((1 << width) - 1)` into normalized 64-bit limbs, reusing `out`.
+pub(crate) fn limbs_slice_bits_into(
+    xs: &[u64],
+    shift: u64,
+    width: u32,
+    out: &mut Vec<u64>,
+) -> Option<()> {
+    out.clear();
     let bits = limbs_bit_len(xs);
     if width == 0 || shift >= bits {
-        return Some(Vec::new());
+        return Some(());
     }
     if u64::from(width) > MAX_BITS {
         return None;
@@ -194,7 +200,7 @@ pub(crate) fn limbs_slice_bits(xs: &[u64], shift: u64, width: u32) -> Option<Vec
     let n_words = (take as usize).div_ceil(64);
     let word_shift = usize::try_from(shift / 64).ok()?;
     let bit_shift = (shift % 64) as u32;
-    let mut out = vec![0u64; n_words];
+    out.resize(n_words, 0);
     if bit_shift == 0 {
         for (i, dst) in out.iter_mut().enumerate() {
             *dst = xs.get(word_shift + i).copied().unwrap_or(0);
@@ -216,6 +222,13 @@ pub(crate) fn limbs_slice_bits(xs: &[u64], shift: u64, width: u32) -> Option<Vec
     while out.last() == Some(&0) {
         out.pop();
     }
+    Some(())
+}
+
+/// Extract `(xs >> shift) & ((1 << width) - 1)` into normalized 64-bit limbs.
+pub(crate) fn limbs_slice_bits(xs: &[u64], shift: u64, width: u32) -> Option<Vec<u64>> {
+    let mut out = Vec::new();
+    limbs_slice_bits_into(xs, shift, width, &mut out)?;
     Some(out)
 }
 
@@ -314,9 +327,10 @@ pub(crate) fn limbs_sub_small(xs: &[u64], y: u64) -> Vec<u64> {
     out
 }
 
-pub(crate) fn limbs_add(a: &[u64], b: &[u64]) -> Vec<u64> {
+pub(crate) fn limbs_add_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
+    out.clear();
     let (hi, lo) = if a.len() >= b.len() { (a, b) } else { (b, a) };
-    let mut out = Vec::with_capacity(hi.len() + 1);
+    out.reserve(hi.len() + 1);
     let mut carry = 0u64;
     for i in 0..lo.len() {
         let sum = u128::from(hi[i]) + u128::from(lo[i]) + u128::from(carry);
@@ -331,15 +345,15 @@ pub(crate) fn limbs_add(a: &[u64], b: &[u64]) -> Vec<u64> {
     if carry != 0 {
         out.push(carry);
     }
-    out
 }
 
-/// Saturating subtraction `a.saturating_sub(b)` matching Lean 4 `Nat.sub`.
-pub(crate) fn limbs_sub(a: &[u64], b: &[u64]) -> Vec<u64> {
+/// Saturating subtraction `a.saturating_sub(b)` into reusable `out`.
+pub(crate) fn limbs_sub_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
+    out.clear();
     if limbs_cmp(a, b) != Ordering::Greater {
-        return Vec::new();
+        return;
     }
-    let mut out = Vec::with_capacity(a.len());
+    out.reserve(a.len());
     let mut borrow = 0u64;
     for i in 0..b.len() {
         let (d1, c1) = a[i].overflowing_sub(b[i]);
@@ -355,6 +369,20 @@ pub(crate) fn limbs_sub(a: &[u64], b: &[u64]) -> Vec<u64> {
     while out.last() == Some(&0) {
         out.pop();
     }
+}
+
+#[cfg(test)]
+pub(crate) fn limbs_add(a: &[u64], b: &[u64]) -> Vec<u64> {
+    let mut out = Vec::new();
+    limbs_add_into(a, b, &mut out);
+    out
+}
+
+/// Saturating subtraction `a.saturating_sub(b)` matching Lean 4 `Nat.sub`.
+#[cfg(test)]
+pub(crate) fn limbs_sub(a: &[u64], b: &[u64]) -> Vec<u64> {
+    let mut out = Vec::new();
+    limbs_sub_into(a, b, &mut out);
     out
 }
 
@@ -379,30 +407,59 @@ pub(crate) fn limbs_mul_small(xs: &[u64], y: u64) -> Vec<u64> {
     out
 }
 
-/// Sparse-aware schoolbook multiplication directly on 64-bit limbs (zero `BigUint` allocation).
-pub(crate) fn limbs_mul(a: &[u64], b: &[u64]) -> Vec<u64> {
+/// Sparse-aware schoolbook multiplication directly on 64-bit limbs into reusable `out`.
+/// When `long` is much longer than a dense `short`, iterates outer over `long` so zero limbs
+/// in a sparse multiplicand skip the entire inner loop.
+pub(crate) fn limbs_mul_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
+    out.clear();
     if a.is_empty() || b.is_empty() {
-        return Vec::new();
+        return;
     }
     let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    let mut out = vec![0u64; short.len() + long.len()];
-    for (i, &ai) in short.iter().enumerate() {
-        if ai == 0 {
-            continue;
+    out.resize(short.len() + long.len(), 0);
+    let outer_long = long.len() > short.len().saturating_mul(4)
+        && short.iter().filter(|&&w| w != 0).count().saturating_mul(4) >= short.len();
+    if outer_long {
+        for (j, &bj) in long.iter().enumerate() {
+            if bj == 0 {
+                continue;
+            }
+            let bj128 = u128::from(bj);
+            let mut carry = 0u128;
+            let dst = &mut out[j..j + short.len()];
+            for (d, &ai) in dst.iter_mut().zip(short.iter()) {
+                let prod = u128::from(*d) + u128::from(ai) * bj128 + carry;
+                *d = prod as u64;
+                carry = prod >> 64;
+            }
+            debug_assert_eq!(out[j + short.len()], 0);
+            out[j + short.len()] = carry as u64;
         }
-        let ai128 = u128::from(ai);
-        let mut carry = 0u128;
-        let dst = &mut out[i..i + long.len()];
-        for (d, &bj) in dst.iter_mut().zip(long.iter()) {
-            let prod = u128::from(*d) + ai128 * u128::from(bj) + carry;
-            *d = prod as u64;
-            carry = prod >> 64;
+    } else {
+        for (i, &ai) in short.iter().enumerate() {
+            if ai == 0 {
+                continue;
+            }
+            let ai128 = u128::from(ai);
+            let mut carry = 0u128;
+            let dst = &mut out[i..i + long.len()];
+            for (d, &bj) in dst.iter_mut().zip(long.iter()) {
+                let prod = u128::from(*d) + ai128 * u128::from(bj) + carry;
+                *d = prod as u64;
+                carry = prod >> 64;
+            }
+            out[i + long.len()] = carry as u64;
         }
-        out[i + long.len()] = carry as u64;
     }
     while out.last() == Some(&0) {
         out.pop();
     }
+}
+
+#[cfg(test)]
+pub(crate) fn limbs_mul(a: &[u64], b: &[u64]) -> Vec<u64> {
+    let mut out = Vec::new();
+    limbs_mul_into(a, b, &mut out);
     out
 }
 
@@ -448,31 +505,32 @@ pub(crate) fn limbs_div_small(xs: &[u64], y: u64) -> Vec<u64> {
     out
 }
 
-pub(crate) fn limbs_bitand(a: &[u64], b: &[u64]) -> Vec<u64> {
+pub(crate) fn limbs_bitand_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
+    out.clear();
     let n = a.len().min(b.len());
-    let mut out = Vec::with_capacity(n);
+    out.reserve(n);
     for i in 0..n {
         out.push(a[i] & b[i]);
     }
     while out.last() == Some(&0) {
         out.pop();
     }
-    out
 }
 
-pub(crate) fn limbs_bitor(a: &[u64], b: &[u64]) -> Vec<u64> {
+pub(crate) fn limbs_bitor_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
+    out.clear();
     let (hi, lo) = if a.len() >= b.len() { (a, b) } else { (b, a) };
-    let mut out = Vec::with_capacity(hi.len());
+    out.reserve(hi.len());
     for i in 0..lo.len() {
         out.push(hi[i] | lo[i]);
     }
     out.extend_from_slice(&hi[lo.len()..]);
-    out
 }
 
-pub(crate) fn limbs_bitxor(a: &[u64], b: &[u64]) -> Vec<u64> {
+pub(crate) fn limbs_bitxor_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
+    out.clear();
     let (hi, lo) = if a.len() >= b.len() { (a, b) } else { (b, a) };
-    let mut out = Vec::with_capacity(hi.len());
+    out.reserve(hi.len());
     for i in 0..lo.len() {
         out.push(hi[i] ^ lo[i]);
     }
@@ -480,36 +538,80 @@ pub(crate) fn limbs_bitxor(a: &[u64], b: &[u64]) -> Vec<u64> {
     while out.last() == Some(&0) {
         out.pop();
     }
-    out
 }
 
-/// Fused `(a >> shift) & mask` directly on 64-bit limbs without allocating shifted `a`.
-pub(crate) fn limbs_shifted_bitand(a: &[u64], shift: u64, mask: &[u64]) -> Vec<u64> {
+/// Fused `((a >> shift) & ((1 << max_bits) - 1)) & mask` directly on 64-bit limbs into reusable
+/// `out`, skipping shift/combine work whenever `mask[i] == 0`.
+pub(crate) fn limbs_shifted_masked_bitand_into(
+    a: &[u64],
+    shift: u64,
+    max_bits: Option<u32>,
+    mask: &[u64],
+    out: &mut Vec<u64>,
+) {
+    out.clear();
     let Ok(word_shift) = usize::try_from(shift / 64) else {
-        return Vec::new();
+        return;
     };
     if word_shift >= a.len() || mask.is_empty() {
-        return Vec::new();
+        return;
     }
     let avail = a.len() - word_shift;
-    let n = avail.min(mask.len());
+    let (n, top_word_idx, top_mask) = if let Some(mb) = max_bits {
+        if mb == 0 {
+            return;
+        }
+        let max_words = (mb as usize).div_ceil(64);
+        let rem = mb % 64;
+        let tm = if rem == 0 {
+            u64::MAX
+        } else {
+            (1u64 << rem) - 1
+        };
+        (avail.min(mask.len()).min(max_words), max_words - 1, tm)
+    } else {
+        (avail.min(mask.len()), usize::MAX, u64::MAX)
+    };
     let bit_shift = (shift % 64) as u32;
-    let mut out = Vec::with_capacity(n);
+    out.reserve(n);
     if bit_shift == 0 {
         for i in 0..n {
-            out.push(a[word_shift + i] & mask[i]);
+            let mut m = mask[i];
+            if i == top_word_idx {
+                m &= top_mask;
+            }
+            if m == 0 {
+                out.push(0);
+            } else {
+                out.push(a[word_shift + i] & m);
+            }
         }
     } else {
         for i in 0..n {
+            let mut m = mask[i];
+            if i == top_word_idx {
+                m &= top_mask;
+            }
+            if m == 0 {
+                out.push(0);
+                continue;
+            }
             let lo = a[word_shift + i];
             let hi = a.get(word_shift + i + 1).copied().unwrap_or(0);
             let shifted = (lo >> bit_shift) | (hi << (64 - bit_shift));
-            out.push(shifted & mask[i]);
+            out.push(shifted & m);
         }
     }
     while out.last() == Some(&0) {
         out.pop();
     }
+}
+
+/// Fused `(a >> shift) & mask` directly on 64-bit limbs without allocating shifted `a`.
+#[cfg(test)]
+pub(crate) fn limbs_shifted_bitand(a: &[u64], shift: u64, mask: &[u64]) -> Vec<u64> {
+    let mut out = Vec::new();
+    limbs_shifted_masked_bitand_into(a, shift, None, mask, &mut out);
     out
 }
 
@@ -566,5 +668,77 @@ mod tests {
         let (nia, bytes) = dst.copy_from(&slab, ia).unwrap();
         assert_eq!(dst.to_biguint(nia), a_big);
         assert_eq!(bytes, dst.limbs(nia).len() * 8);
+    }
+
+    #[test]
+    fn issue426_limbs_mul_into_sparse_dense_and_shifted_masked_bitand_reuse() {
+        // Sparse long (32 limbs, only 3 non-zero) × dense short (4 limbs) exercises `outer_long = true`.
+        let mut sparse_long = vec![0u64; 32];
+        sparse_long[0] = 0xfeed_face_dead_beef;
+        sparse_long[15] = 0x0123_4567_89ab_cdef;
+        sparse_long[31] = 0xffff_ffff_ffff_ffff;
+        let dense_short = [
+            0xa5a5_5a5a_f0f0_0f0f_u64,
+            0x1111_2222_3333_4444,
+            0x5555_6666_7777_8888,
+            0x9999_aaaa_bbbb_cccc,
+        ];
+        let mut scratch = vec![0xdead_beef; 7];
+        limbs_mul_into(&sparse_long, &dense_short, &mut scratch);
+        let expected_sparse = limbs_to_biguint(&sparse_long) * limbs_to_biguint(&dense_short);
+        assert_eq!(limbs_to_biguint(&scratch), expected_sparse);
+
+        // Balanced dense × dense exercises `outer_long = false` and reuses `scratch`.
+        let dense_a = [0xffff_ffff_ffff_ffff_u64, 0x1234_5678, 0x9abc_def0, 0x42];
+        let dense_b = [0x8000_0000_0000_0001_u64, 0x0, 0xfedc_ba98, 0x7654_3210];
+        limbs_mul_into(&dense_a, &dense_b, &mut scratch);
+        let expected_dense = limbs_to_biguint(&dense_a) * limbs_to_biguint(&dense_b);
+        assert_eq!(limbs_to_biguint(&scratch), expected_dense);
+
+        // Empty operand produces empty output cleanly.
+        limbs_mul_into(&[], &dense_b, &mut scratch);
+        assert!(scratch.is_empty());
+
+        // `limbs_shifted_masked_bitand_into` with sparse mask (zero limbs), aligned/unaligned shift,
+        // and bounded `max_bits`.
+        let big_a = limbs_to_biguint(&sparse_long);
+        let mask_limbs = [0u64, 0x0f0f_f0f0_aaaa_5555, 0u64, 0xffff_0000_ffff_0000];
+        let big_mask = limbs_to_biguint(&mask_limbs);
+        for &(shift, max_bits) in &[
+            (0u64, None),
+            (64, None),
+            (37, None),
+            (37, Some(150u32)),
+            (64, Some(128u32)),
+            (950, Some(200u32)),
+            (0, Some(0u32)),
+        ] {
+            limbs_shifted_masked_bitand_into(
+                &sparse_long,
+                shift,
+                max_bits,
+                &mask_limbs,
+                &mut scratch,
+            );
+            let mut expected = &big_a >> (shift as usize);
+            if let Some(w) = max_bits {
+                expected &= (BigUint::from(1u64) << (w as usize)) - 1u64;
+            }
+            expected &= &big_mask;
+            assert_eq!(
+                limbs_to_biguint(&scratch),
+                expected,
+                "mismatch for shift={shift}, max_bits={max_bits:?}"
+            );
+        }
+
+        // `limbs_slice_bits_into` scratch reuse parity.
+        let mut slice_out = vec![99u64; 5];
+        assert!(limbs_slice_bits_into(&sparse_long, 37, 130, &mut slice_out).is_some());
+        let exp_slice = (&big_a >> 37usize) & ((BigUint::from(1u64) << 130usize) - 1u64);
+        assert_eq!(limbs_to_biguint(&slice_out), exp_slice);
+        assert!(limbs_slice_bits_into(&sparse_long, 64, 64, &mut slice_out).is_some());
+        let exp_slice2 = (&big_a >> 64usize) & ((BigUint::from(1u64) << 64usize) - 1u64);
+        assert_eq!(limbs_to_biguint(&slice_out), exp_slice2);
     }
 }

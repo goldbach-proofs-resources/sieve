@@ -16,22 +16,16 @@ use crate::{
     MAX_HEAP_ENVS, MAX_HEAP_VALS, MAX_NATIVE_OS_DEPTH, R, V,
 };
 
+#[repr(C)]
 pub(crate) struct Check<'a> {
+    // Hot L1 cache-line 0/1 scalars & pointers accessed on every eval/infer/eq step.
     pub(crate) p: &'a ProgramView<'a>,
-    pub(crate) h: Heap,
-    pub(crate) compute: Option<ComputeScratch>,
     pub(crate) limit: u32,
-    pub(crate) allow_partials: bool,
-    pub(crate) prim: Primitives,
-    pub(crate) nat_valid_after: u32,
-    pub(crate) string_valid_after: u32,
-    pub(crate) string_expand_valid_after: u32,
-    pub(crate) byte_array_valid_after: u32,
-    pub(crate) naturals: &'a SharedNaturals,
     pub(crate) depth: u32,
     pub(crate) steps: u64,
     pub(crate) budget: u64,
     pub(crate) in_speculate: bool,
+    pub(crate) spec_depth: u8,
     /// Tracks whether the current `eq()` derivation used any non-confluent / non-transitive
     /// rule (proof irrelevance, `struct_eta`, `literal_eta`, `fun_eta`, unit-struct eta,
     /// K-reduction, `compute`, iterative `eq_iter`, or an impure `EqCache` positive hit).
@@ -42,6 +36,17 @@ pub(crate) struct Check<'a> {
     /// preventing K-reduced WHNF steps from merging into `uf_parent`.
     pub(crate) whnf_used_k: bool,
     pub(crate) transparency: TransparencyMode,
+    pub(crate) allow_partials: bool,
+    pub(crate) nat_valid_after: u32,
+    pub(crate) string_valid_after: u32,
+    pub(crate) string_expand_valid_after: u32,
+    pub(crate) byte_array_valid_after: u32,
+    // Hot worker heap immediately following scalars.
+    pub(crate) h: Heap,
+    // Cold fields (only touched on compute, LSP queries, or bounded prim certification).
+    pub(crate) naturals: &'a SharedNaturals,
+    pub(crate) compute: Option<ComputeScratch>,
+    pub(crate) prim: Primitives,
     /// Cold free-variable environment bound ONLY during `V2Transaction` elaborator/LSP queries.
     /// Always `None` during declaration/module checking so `TAG_FVAR` strictly fails with `LOOSE_FVAR`.
     pub(crate) fvar_vals: Option<Map<u32, V>>,
@@ -70,23 +75,24 @@ impl<'a> Check<'a> {
     ) -> Self {
         Self {
             p,
-            h,
-            compute,
             limit: 0,
-            allow_partials: false,
-            prim,
-            nat_valid_after: u32::MAX,
-            string_valid_after: u32::MAX,
-            string_expand_valid_after: u32::MAX,
-            byte_array_valid_after: u32::MAX,
-            naturals,
             depth: 0,
             steps: 0,
             budget: u64::MAX,
             in_speculate: false,
+            spec_depth: 0,
             eq_impure: false,
             whnf_used_k: false,
             transparency: TransparencyMode::All,
+            allow_partials: false,
+            nat_valid_after: u32::MAX,
+            string_valid_after: u32::MAX,
+            string_expand_valid_after: u32::MAX,
+            byte_array_valid_after: u32::MAX,
+            h,
+            naturals,
+            compute,
+            prim,
             fvar_vals: None,
             heap_cap: usize::MAX,
             #[cfg(test)]
