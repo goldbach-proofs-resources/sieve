@@ -864,14 +864,14 @@ impl DirectProgramBuilder {
     #[inline(always)]
     pub fn push_app_fast(&mut self, fn_id: u32, arg_id: u32) -> Option<u32> {
         let id = self.owned.exprs.len();
-        if self.has_mdata || id >= MAX_28BIT || (fn_id as usize) >= id || (arg_id as usize) >= id {
+        if self.has_mdata || id >= MAX_28BIT {
             return None;
         }
-        let uses = self.uses[fn_id as usize] | self.uses[arg_id as usize];
+        let uses = *self.uses.get(fn_id as usize)? | *self.uses.get(arg_id as usize)?;
         let ml = if (uses & HIGH_USE) == 0 {
             expr_uses::exact_loose_range(uses) as u8
         } else {
-            self.max_loose[fn_id as usize].max(self.max_loose[arg_id as usize])
+            (*self.max_loose.get(fn_id as usize)?).max(*self.max_loose.get(arg_id as usize)?)
         };
         self.owned
             .exprs
@@ -884,17 +884,17 @@ impl DirectProgramBuilder {
     #[inline(always)]
     pub fn push_lam_fast(&mut self, domain_ty: u32, body: u32) -> Option<u32> {
         let id = self.owned.exprs.len();
-        if self.has_mdata || id >= MAX_28BIT || (domain_ty as usize) >= id || (body as usize) >= id
-        {
+        if self.has_mdata || id >= MAX_28BIT {
             return None;
         }
-        let uses =
-            self.uses[domain_ty as usize] | expr_uses::under_binder(self.uses[body as usize]);
+        let uses = *self.uses.get(domain_ty as usize)?
+            | expr_uses::under_binder(*self.uses.get(body as usize)?);
         let ml = if (uses & HIGH_USE) == 0 {
             expr_uses::exact_loose_range(uses) as u8
         } else {
-            self.max_loose[domain_ty as usize]
-                .max(Self::max_loose_under_binder(self.max_loose[body as usize]))
+            (*self.max_loose.get(domain_ty as usize)?).max(Self::max_loose_under_binder(
+                *self.max_loose.get(body as usize)?,
+            ))
         };
         self.owned
             .exprs
@@ -907,17 +907,17 @@ impl DirectProgramBuilder {
     #[inline(always)]
     pub fn push_forall_fast(&mut self, domain_ty: u32, body: u32) -> Option<u32> {
         let id = self.owned.exprs.len();
-        if self.has_mdata || id >= MAX_28BIT || (domain_ty as usize) >= id || (body as usize) >= id
-        {
+        if self.has_mdata || id >= MAX_28BIT {
             return None;
         }
-        let uses =
-            self.uses[domain_ty as usize] | expr_uses::under_binder(self.uses[body as usize]);
+        let uses = *self.uses.get(domain_ty as usize)?
+            | expr_uses::under_binder(*self.uses.get(body as usize)?);
         let ml = if (uses & HIGH_USE) == 0 {
             expr_uses::exact_loose_range(uses) as u8
         } else {
-            self.max_loose[domain_ty as usize]
-                .max(Self::max_loose_under_binder(self.max_loose[body as usize]))
+            (*self.max_loose.get(domain_ty as usize)?).max(Self::max_loose_under_binder(
+                *self.max_loose.get(body as usize)?,
+            ))
         };
         self.owned
             .exprs

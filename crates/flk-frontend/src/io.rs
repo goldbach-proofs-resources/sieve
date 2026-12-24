@@ -18,23 +18,25 @@ pub fn check_file_v2(path: &str, config: CheckConfig) -> (KernelOutcome, CheckSt
 }
 
 pub fn check_file_with_config(path: &str, config: CheckConfig) -> (KernelOutcome, CheckStats) {
-    let (parse_result, summary) = match crate::parse::ndjson::parse_ndjson_file_direct_bounded(
-        Path::new(path),
-        crate::parse::olean_loader::DEFAULT_MAX_NDJSON_FILE_BYTES,
-        false,
-        config.policy,
-    ) {
-        Ok(res) => res,
-        Err(e) if e.code == "NDJSON_LIMIT" => {
-            return (KernelOutcome::Rejected(e), CheckStats::default());
-        }
-        Err(e) => {
-            return (
-                KernelOutcome::Declined(format!("[{}] {}", e.code, e.detail)),
-                CheckStats::default(),
-            );
-        }
-    };
+    let (parse_result, summary) =
+        match crate::parse::ndjson::parse_ndjson_file_direct_bounded_with_threads(
+            Path::new(path),
+            crate::parse::olean_loader::DEFAULT_MAX_NDJSON_FILE_BYTES,
+            false,
+            config.policy,
+            config.num_threads,
+        ) {
+            Ok(res) => res,
+            Err(e) if e.code == "NDJSON_LIMIT" => {
+                return (KernelOutcome::Rejected(e), CheckStats::default());
+            }
+            Err(e) => {
+                return (
+                    KernelOutcome::Declined(format!("[{}] {}", e.code, e.detail)),
+                    CheckStats::default(),
+                );
+            }
+        };
     match parse_result {
         Ok(_) if !summary.has_records => {
             let msg = if summary.bytes_read == 0 {
