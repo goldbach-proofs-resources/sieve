@@ -8,7 +8,7 @@ use super::{
         ModuleClosureSummary, OleanSearchPath, ResolveCache, DEFAULT_MAX_OLEAN_FILE_BYTES,
     },
     fast::{discover, load_and_merge_ranges, postorder, Buffered, DecodedShard},
-    load_olean_into_arena, lower_private_parts,
+    load_olean_into_arena_with_scratch, lower_private_parts_with_scratch, DecodeScratch,
 };
 use crate::{arena::intern::GlobalArena, types::*};
 use rustc_hash::FxHashMap;
@@ -297,6 +297,7 @@ fn load_parts(
     file: Buffered,
     expected: SidecarExpectation,
     digest_sink: Option<&Mutex<Vec<LoadedInputDigest>>>,
+    scratch: &mut DecodeScratch,
 ) -> Result<DecodedShard> {
     let (resolved, pub_file, pub_len) =
         open_regular_contained_file(&file.path, &expected.canonical_root, &file.path).map_err(
@@ -401,39 +402,49 @@ fn load_parts(
 
     if let Some(private) = private {
         let (mut arena, constants, upgrades) =
-            lower_private_parts(&pub_bytes, server.as_deref(), &private)?;
+            lower_private_parts_with_scratch(&pub_bytes, server.as_deref(), &private, scratch)?;
+        let total_bytes = (pub_bytes.len() as u64)
+            .saturating_add(private.len() as u64)
+            .saturating_add(server.as_ref().map_or(0, |v| v.len() as u64));
+        drop(pub_bytes);
+        drop(private);
+        drop(server);
         crate::kernel::decl::topo_sort_olean_arena(&mut arena)?;
         Ok(DecodedShard {
             arena,
             constants,
             upgrades,
             has_private: true,
-            bytes: (pub_bytes.len() as u64)
-                .saturating_add(private.len() as u64)
-                .saturating_add(server.as_ref().map_or(0, |v| v.len() as u64)),
+            bytes: total_bytes,
         })
     } else if let Some(server) = server {
-        let (mut arena, constants, upgrades) = lower_private_parts(&pub_bytes, None, &server)?;
+        let (mut arena, constants, upgrades) =
+            lower_private_parts_with_scratch(&pub_bytes, None, &server, scratch)?;
+        let total_bytes = (pub_bytes.len() as u64).saturating_add(server.len() as u64);
+        drop(pub_bytes);
+        drop(server);
         crate::kernel::decl::topo_sort_olean_arena(&mut arena)?;
         Ok(DecodedShard {
             arena,
             constants,
             upgrades,
             has_private: false,
-            bytes: (pub_bytes.len() as u64).saturating_add(server.len() as u64),
+            bytes: total_bytes,
         })
     } else {
         // `load_olean_into_arena` immediately allocates an exact-sized staged arena for
         // empty targets, so avoid redundant upfront preallocation here.
+        let total_bytes = pub_bytes.len() as u64;
         let mut arena = GlobalArena::new();
-        let stats = load_olean_into_arena(&pub_bytes, &mut arena)?;
+        let stats = load_olean_into_arena_with_scratch(&pub_bytes, &mut arena, scratch)?;
+        drop(pub_bytes);
         crate::kernel::decl::topo_sort_olean_arena(&mut arena)?;
         Ok(DecodedShard {
             arena,
             constants: stats.constants,
             upgrades: 0,
             has_private: false,
-            bytes: pub_bytes.len() as u64,
+            bytes: total_bytes,
         })
     }
 }
@@ -463,9 +474,28 @@ fn available_prealloc_budget() -> u64 {
     2u64 << 30
 }
 
+#[cfg(test)]
 fn estimate_closure_capacities(
     module_count: usize,
     with_private_bytes: u64,
+    public_only_bytes: u64,
+    mem_budget_bytes: u64,
+) -> (usize, usize, usize, usize) {
+    let pub_share = with_private_bytes / 4;
+    let priv_share = with_private_bytes.saturating_sub(pub_share);
+    estimate_closure_capacities_split(
+        module_count,
+        pub_share,
+        priv_share,
+        public_only_bytes,
+        mem_budget_bytes,
+    )
+}
+
+fn estimate_closure_capacities_split(
+    module_count: usize,
+    with_private_pub_bytes: u64,
+    with_private_priv_bytes: u64,
     public_only_bytes: u64,
     mem_budget_bytes: u64,
 ) -> (usize, usize, usize, usize) {
@@ -476,11 +506,14 @@ fn estimate_closure_capacities(
     // `(n * 10 / 7 + 1).next_power_of_two()` and `u32` arena index bounds.
     const MAX_TABLE_CAP: usize = if usize::BITS >= 64 { 1 << 29 } else { 1 << 24 };
 
+    let with_private_bytes = with_private_pub_bytes.saturating_add(with_private_priv_bytes);
     let total_bytes = with_private_bytes.saturating_add(public_only_bytes);
     let has_private = with_private_bytes > 0;
     let mods = module_count as u64;
 
-    let raw_names = (with_private_bytes / 650)
+    let raw_names = (with_private_pub_bytes / 200)
+        .saturating_add(with_private_priv_bytes / 2400)
+        .min(with_private_bytes / 650)
         .saturating_add(public_only_bytes / 512)
         .max(mods.saturating_mul(if has_private { 16 } else { 8 }));
     let raw_levels = if total_bytes < 4096 && module_count < 32 {
@@ -491,10 +524,15 @@ fn estimate_closure_capacities(
             .max(mods.saturating_mul(2))
             .max(64)
     };
-    let raw_exprs = (with_private_bytes / 45)
+    // Compiler/meta `.olean.private` files carry large non-kernel IR/extension sections, so weight
+    // expression & declaration preallocation primarily by public bytes plus a conservative private term.
+    let raw_exprs = (with_private_pub_bytes / 14)
+        .saturating_add(with_private_priv_bytes / 250)
+        .min(with_private_bytes / 45)
         .saturating_add(public_only_bytes / 45)
         .max(mods.saturating_mul(4));
-    let raw_decls = (with_private_bytes / 4800)
+    let raw_decls = (with_private_pub_bytes / 1350)
+        .max(with_private_bytes / 8000)
         .saturating_add(public_only_bytes / 1600)
         .max(mods.saturating_mul(if has_private { 32 } else { 16 }));
 
@@ -602,7 +640,8 @@ fn load_module_closure_with_private_inner<F: FnOnce()>(
     after_discovery();
     let loading = Instant::now();
     let mut sidecar_stats = sidecar_stats.into_inner().expect("sidecar stats");
-    let mut with_private_bytes = 0u64;
+    let mut with_private_pub_bytes = 0u64;
+    let mut with_private_priv_bytes = 0u64;
     let mut public_only_bytes = 0u64;
     let mut jobs = Vec::with_capacity(load_order.len());
     for name in &load_order {
@@ -610,7 +649,10 @@ fn load_module_closure_with_private_inner<F: FnOnce()>(
         let sidecar = sidecar_stats.remove(name).unwrap_or_default();
         let mod_bytes = sidecar.total_bytes();
         if sidecar.has_private {
-            with_private_bytes = with_private_bytes.saturating_add(mod_bytes);
+            with_private_pub_bytes = with_private_pub_bytes.saturating_add(sidecar.public_bytes);
+            with_private_priv_bytes = with_private_priv_bytes
+                .saturating_add(sidecar.private_bytes)
+                .saturating_add(sidecar.server_bytes);
         } else {
             public_only_bytes = public_only_bytes.saturating_add(mod_bytes);
         }
@@ -632,18 +674,20 @@ fn load_module_closure_with_private_inner<F: FnOnce()>(
         jobs,
         threads,
         |job| job.total_bytes.min(usize::MAX as u64).max(4096) as usize,
-        |idx, job| {
+        |idx, job, scratch| {
             load_parts(
                 &load_order[idx],
                 job.file,
                 job.sidecar,
                 digest_sink.as_ref(),
+                scratch,
             )
         },
         |_has_private| {
-            estimate_closure_capacities(
+            estimate_closure_capacities_split(
                 module_count,
-                with_private_bytes,
+                with_private_pub_bytes,
+                with_private_priv_bytes,
                 public_only_bytes,
                 prealloc_budget,
             )
@@ -1151,5 +1195,34 @@ mod tests {
                 .unwrap();
         assert!(summary2.pre_sorted);
         assert_eq!(summary2.cross_module_upgrades, 1);
+    }
+
+    #[test]
+    fn issue310_identical_theorem_reexport_keeps_cross_module_upgrades_zero() {
+        let dir = ScratchDir::new();
+        let search = OleanSearchPath::new([&dir.0]);
+
+        let mut w_base = OleanTestWriter::new(0x10000);
+        let d_thm = w_base.thm_decl("shared_thm");
+        write_mod(&dir.0, "BaseThm", "olean", &w_base.finish(&[], &[d_thm]));
+
+        // Downstream re-exporting an identical `Decl::Theorem` is a symmetric duplicate,
+        // NOT a genuine `Axiom -> Theorem` upgrade, so `cross_module_upgrades` must stay 0.
+        let mut w_reexp = OleanTestWriter::new(0x10000);
+        let d_thm2 = w_reexp.thm_decl("shared_thm");
+        let d_own = w_reexp.axiom_decl("own_ax");
+        write_mod(
+            &dir.0,
+            "ReexportThm",
+            "olean",
+            &w_reexp.finish(&[("BaseThm", true)], &[d_thm2, d_own]),
+        );
+
+        let (_arena, summary) =
+            load_module_closure_with_private(&search, &["ReexportThm"], LoadOptions::default(), 2)
+                .unwrap();
+        assert!(summary.pre_sorted);
+        assert_eq!(summary.cross_module_upgrades, 0);
+        assert_eq!(summary.unique_constants, 2);
     }
 }

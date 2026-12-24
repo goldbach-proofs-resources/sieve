@@ -20,10 +20,11 @@ use super::{
         OleanSearchPath, ResolveCache, Toolchain,
     },
     fast::{discover_generic, postorder_generic},
-    load_olean_into_arena, lower_private_parts,
+    load_olean_into_arena_with_scratch, lower_private_parts_with_scratch,
     private::{
         inspect_module_metadata_with_sidecars, read_sibling_bytes_matching_identity, FileIdentity,
     },
+    DecodeScratch,
 };
 use crate::arena::intern::{GlobalArena, InductiveBlockSpan};
 use crate::arena::names::{CompactNames, NameRef};
@@ -32,7 +33,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     io::Cursor,
     path::PathBuf,
-    sync::Mutex,
+    sync::{Condvar, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -306,11 +307,6 @@ impl CompactNameChunk {
     }
 
     #[inline]
-    fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
-    }
-
-    #[inline]
     fn push_anon(&mut self) {
         debug_assert!(self.has_anon_zero && self.nodes.is_empty());
         self.nodes.push((0, 0, 0));
@@ -367,9 +363,17 @@ struct DecodedLazyModule {
     persist_base: u32,
     name_map: Vec<NameId>,
     level_map: Vec<LevelId>,
-    has_private: bool,
+    private_files_loaded: usize,
     total_bytes: u64,
     digests: Vec<LoadedInputDigest>,
+    /// `true` when this chunk contains an out-of-order/cyclic module or defines a `Quot` or
+    /// well-known literal/nat-cmp type, requiring wave-level `topo_sort_arena_range`.
+    needs_wave_topo: bool,
+    /// Deduplicated chunk-local persistent `NameId`s referenced by `Const`/`Proj` in this chunk
+    /// that were NOT defined earlier within the same chunk. If every name here is already in
+    /// `arena.decl_by_name` before this chunk's decls are pushed (and `!needs_wave_topo`),
+    /// the chunk introduces zero backward dependencies within the wave.
+    external_persist_refs: Vec<NameId>,
 }
 
 /// Compact set of verified theorem `all` lists: >99.9% of theorems are singletons (`all == [name]`)
@@ -429,705 +433,1378 @@ impl VerifiedTheoremAll {
     }
 }
 
-/// Split a freshly decoded module `GlobalArena` inside the decode worker thread into
-/// `(PersistShard, Option<ProofTailShard>, persist_exprs_len)` with zero recursion and zero
-/// `BigUint`/`Box<str>` clones in the common unique-reference case.
-///
-/// Coordinate invariant:
-/// - `PersistShard` contains all names (`0..P_n`), levels (`0..P_l`), and expressions (`0..P_e`)
-///   reachable from non-theorem declarations and theorem signatures (`name`, `level_params`, `ty`,
-///   `all`), plus all declarations (with `Decl::Theorem::val` remapped into the unified
-///   `0..(P_e + T_e)` split space).
-/// - `ProofTailShard` contains ONLY names (`P_n..`), levels (`P_l..`), and expressions (`P_e..`)
-///   exclusively reachable from `Decl::Theorem::val` proof bodies.
-fn split_lazy_module(mut raw: GlobalArena) -> (PersistShard, Option<ProofTailShard>, u32) {
-    let mut name_state = vec![0u8; raw.names.len()];
-    if !name_state.is_empty() {
-        name_state[NameId::ANONYMOUS.0 as usize] = 1;
-    }
-    let mut level_state = vec![0u8; raw.levels.len()];
-    if !level_state.is_empty() {
-        level_state[LevelId::ZERO.0 as usize] = 1;
-    }
-    let mut expr_state = vec![0u8; raw.expr_hot.len()];
-    let mut level_stack: Vec<LevelId> = Vec::new();
-    let mut expr_stack: Vec<ExprId> = Vec::new();
+const TAIL_TAG: u32 = 1 << 31;
+const TAIL_NAME_NUM_BIT: u32 = 1 << 31;
+const TAIL_NAME_PARENT_IS_TAIL: u32 = 1 << 30;
+const TAIL_NAME_MAX_ID: usize = 1 << 30;
+const MAX_RETAINED_SPLIT_SCRATCH_ELEMS: usize = 131_072;
 
+/// Reusable per-worker decode, reachability, remapping, and order-verification buffers
+/// persisted across all chunks and waves in a `--lazy-proofs` run.
+#[derive(Default)]
+struct LazySplitScratch {
+    decode: DecodeScratch,
+    name_state: Vec<u8>,
+    level_state: Vec<u8>,
+    expr_state: Vec<u8>,
+    name_remap: Vec<u32>,
+    level_remap: Vec<u32>,
+    expr_remap: Vec<u32>,
+    level_stack: Vec<LevelId>,
+    expr_stack: Vec<ExprId>,
+    bignat_refs: Vec<u32>,
+    string_refs: Vec<u32>,
+    unit_of_name: Vec<u32>,
+    max_unit: Vec<u32>,
+    seen_ext_names: Vec<u32>,
+}
+
+impl LazySplitScratch {
     #[inline]
-    fn mark_name(names: &CompactNames, name_state: &mut [u8], root: NameId, state: u8) {
-        let mut cur = root;
-        while (cur.0 as usize) < name_state.len() && name_state[cur.0 as usize] == 0 {
-            name_state[cur.0 as usize] = state;
-            let Some(parent) = names.parent_of(cur) else {
-                break;
-            };
-            cur = parent;
+    fn trim_if_huge(&mut self) {
+        #[inline]
+        fn trim_vec<T>(v: &mut Vec<T>, max_cap: usize) {
+            if v.capacity() > max_cap {
+                *v = Vec::new();
+            } else {
+                v.clear();
+            }
+        }
+        trim_vec(&mut self.name_state, MAX_RETAINED_SPLIT_SCRATCH_ELEMS);
+        trim_vec(&mut self.level_state, MAX_RETAINED_SPLIT_SCRATCH_ELEMS);
+        trim_vec(&mut self.expr_state, MAX_RETAINED_SPLIT_SCRATCH_ELEMS);
+        trim_vec(&mut self.name_remap, MAX_RETAINED_SPLIT_SCRATCH_ELEMS);
+        trim_vec(&mut self.level_remap, MAX_RETAINED_SPLIT_SCRATCH_ELEMS);
+        trim_vec(&mut self.expr_remap, MAX_RETAINED_SPLIT_SCRATCH_ELEMS);
+        trim_vec(&mut self.level_stack, 65_536);
+        trim_vec(&mut self.expr_stack, 262_144);
+        trim_vec(&mut self.bignat_refs, 65_536);
+        trim_vec(&mut self.string_refs, 65_536);
+        trim_vec(&mut self.unit_of_name, MAX_RETAINED_SPLIT_SCRATCH_ELEMS);
+        trim_vec(&mut self.max_unit, MAX_RETAINED_SPLIT_SCRATCH_ELEMS);
+        trim_vec(&mut self.seen_ext_names, 262_144);
+    }
+}
+
+#[inline(always)]
+fn untag_tail(id: u32, persist_len: u32) -> u32 {
+    if (id & TAIL_TAG) != 0 {
+        persist_len + (id & !TAIL_TAG)
+    } else {
+        id
+    }
+}
+
+/// Returns `true` if `decl` is a `Decl::Quot` or defines one of the well-known literal / `Nat`
+/// comparison / equality types that `topo_sort_arena_range` injects implicit dependency edges to.
+#[inline]
+fn defines_well_known_topo_name(names: &CompactNames, decl: &Decl) -> bool {
+    if matches!(decl, Decl::Quot { .. }) {
+        return true;
+    }
+    let id = decl.name().0;
+    let Some((parent, leaf)) = names.str_seg_bytes(id) else {
+        return false;
+    };
+    match leaf {
+        b"Nat" | b"Bool" | b"Eq" | b"String" | b"List" | b"Char" | b"ByteArray" | b"UInt8" => {
+            parent == 0
+        }
+        b"ofList" | b"mk" => {
+            matches!(
+                names.str_seg_bytes(parent),
+                Some((0, b"String")) | Some((0, b"Array"))
+            )
+        }
+        b"ofNat" => {
+            matches!(
+                names.str_seg_bytes(parent),
+                Some((0, b"Char")) | Some((0, b"UInt8"))
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Verify in O(E_persist) that every active persistent declaration unit in `raw` is already in
+/// non-decreasing unit order (`max_unit[root] <= u_idx + 1`), defines no `Quot` or well-known
+/// literal type, and collect all `Const`/`Proj` `NameId`s referenced by persistent expressions
+/// that are NOT defined within `raw`.
+fn check_module_persist_order(
+    raw: &GlobalArena,
+    expr_state: &[u8],
+    unit_of_name: &mut Vec<u32>,
+    max_unit: &mut Vec<u32>,
+    seen_ext_names: &mut Vec<u32>,
+) -> bool {
+    seen_ext_names.clear();
+    if raw.decls.is_empty() {
+        return true;
+    }
+    unit_of_name.clear();
+    unit_of_name.resize(raw.names.len(), 0);
+
+    #[derive(Clone, Copy)]
+    enum LocalUnit {
+        Single(u32),
+        Block(InductiveBlockSpan),
+    }
+
+    let mut units: Vec<LocalUnit> = Vec::with_capacity(raw.decls.len());
+    let mut block_idx = 0usize;
+    let mut decl_idx = 0usize;
+    while decl_idx < raw.decls.len() {
+        if let Some(span) = raw.inductive_blocks.get(block_idx).copied() {
+            if span.types_start as usize == decl_idx {
+                let encoded = (units.len() as u32) + 1;
+                for d in span.types_start..span.recs_end {
+                    let decl = &raw.decls[d as usize];
+                    if defines_well_known_topo_name(&raw.names, decl) {
+                        return false;
+                    }
+                    let ni = decl.name().0 as usize;
+                    if let Some(slot) = unit_of_name.get_mut(ni) {
+                        if *slot == 0 {
+                            *slot = encoded;
+                        }
+                    }
+                }
+                units.push(LocalUnit::Block(span));
+                decl_idx = span.recs_end as usize;
+                block_idx += 1;
+                continue;
+            }
+        }
+        let decl = &raw.decls[decl_idx];
+        if defines_well_known_topo_name(&raw.names, decl) {
+            return false;
+        }
+        let encoded = (units.len() as u32) + 1;
+        if let Some(slot) = unit_of_name.get_mut(decl.name().0 as usize) {
+            if *slot == 0 {
+                *slot = encoded;
+            }
+        }
+        units.push(LocalUnit::Single(decl_idx as u32));
+        decl_idx += 1;
+    }
+
+    max_unit.clear();
+    max_unit.resize(raw.expr_hot.len(), 0);
+    for (i, &st) in expr_state.iter().enumerate() {
+        if st != 1 {
+            continue;
+        }
+        let i_u32 = i as u32;
+        let e = raw.expr_hot[i];
+        let m = match e.tag {
+            ExprTag::Const => {
+                let u = unit_of_name.get(e.a as usize).copied().unwrap_or(0);
+                if u == 0 {
+                    seen_ext_names.push(e.a);
+                }
+                u
+            }
+            ExprTag::Proj => {
+                if e.c >= i_u32 {
+                    return false;
+                }
+                let u = unit_of_name.get(e.a as usize).copied().unwrap_or(0);
+                if u == 0 {
+                    seen_ext_names.push(e.a);
+                }
+                u.max(max_unit[e.c as usize])
+            }
+            ExprTag::MData => {
+                if e.a >= i_u32 {
+                    return false;
+                }
+                max_unit[e.a as usize]
+            }
+            ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                if e.a >= i_u32 || e.b >= i_u32 {
+                    return false;
+                }
+                max_unit[e.a as usize].max(max_unit[e.b as usize])
+            }
+            ExprTag::LetE => {
+                if e.a >= i_u32 || e.b >= i_u32 || e.c >= i_u32 {
+                    return false;
+                }
+                max_unit[e.a as usize]
+                    .max(max_unit[e.b as usize])
+                    .max(max_unit[e.c as usize])
+            }
+            ExprTag::LitNat
+            | ExprTag::LitStr
+            | ExprTag::LitBytes
+            | ExprTag::Sort
+            | ExprTag::BVar
+            | ExprTag::FVar => 0,
+        };
+        max_unit[i] = m;
+    }
+
+    for (u_idx, &unit) in units.iter().enumerate() {
+        let limit_enc = (u_idx as u32) + 1;
+        let root_ok = |eid: ExprId| -> bool {
+            max_unit
+                .get(eid.0 as usize)
+                .copied()
+                .is_none_or(|m| m <= limit_enc)
+        };
+        let ok = match unit {
+            LocalUnit::Single(d_idx) => match &raw.decls[d_idx as usize] {
+                Decl::Theorem { ty, .. } => root_ok(*ty),
+                Decl::Axiom { ty, is_unsafe, .. } => *is_unsafe || root_ok(*ty),
+                Decl::Definition {
+                    name,
+                    ty,
+                    val,
+                    safety,
+                    ..
+                } => match safety {
+                    DefinitionSafety::Safe => root_ok(*ty) && root_ok(*val),
+                    DefinitionSafety::Partial => {
+                        raw.names.is_last_seg_str(*name, "_unsafe_rec")
+                            || (root_ok(*ty) && root_ok(*val))
+                    }
+                    DefinitionSafety::Unsafe => true,
+                },
+                Decl::Opaque {
+                    ty, val, is_unsafe, ..
+                } => *is_unsafe || (root_ok(*ty) && root_ok(*val)),
+                Decl::Quot { .. } => return false,
+                Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => true,
+            },
+            LocalUnit::Block(span) => {
+                let u_start = span.types_start as usize;
+                let u_end = span.recs_end as usize;
+                let block_unsafe = raw.decls[u_start..u_end].iter().any(|d| match d {
+                    Decl::Inductive(i) => i.is_unsafe,
+                    Decl::Constructor(c) => c.is_unsafe,
+                    Decl::Recursor(r) => r.is_unsafe,
+                    Decl::Axiom { .. }
+                    | Decl::Definition { .. }
+                    | Decl::Theorem { .. }
+                    | Decl::Opaque { .. }
+                    | Decl::Quot { .. } => false,
+                });
+                if block_unsafe {
+                    true
+                } else {
+                    let mut all_ok = true;
+                    for decl in &raw.decls[u_start..u_end] {
+                        match decl {
+                            Decl::Inductive(i) => all_ok &= root_ok(i.ty),
+                            Decl::Constructor(c) => all_ok &= root_ok(c.ty),
+                            Decl::Recursor(r) => {
+                                all_ok &=
+                                    root_ok(r.ty) && r.rules.iter().all(|rule| root_ok(rule.rhs));
+                            }
+                            Decl::Axiom { .. }
+                            | Decl::Definition { .. }
+                            | Decl::Theorem { .. }
+                            | Decl::Opaque { .. }
+                            | Decl::Quot { .. } => {}
+                        }
+                        if !all_ok {
+                            break;
+                        }
+                    }
+                    all_ok
+                }
+            }
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// Worker-side builder that splits and pre-merges a contiguous slice of topological modules into
+/// ONE deduplicated [`DecodedLazyModule`] chunk (deduplicating persistent names & levels in
+/// parallel before the main thread ever touches `GlobalArena`).
+struct LazyChunkBuilder {
+    persist_names: CompactNames,
+    persist_levels: Vec<LevelNode>,
+    persist_level_map: FxHashMap<LevelNode, LevelId>,
+    p_expr_hot: Vec<ExprHot>,
+    p_expr_uses: Vec<u16>,
+    p_cold_binders: Vec<ColdBinder>,
+    p_cold_levels: Vec<LevelId>,
+    p_cold_bignats: Vec<num_bigint::BigUint>,
+    p_cold_strings: Vec<Box<str>>,
+    decls: Vec<Decl>,
+    inductive_blocks: Vec<InductiveBlockSpan>,
+
+    // Proof-tail accumulation using temporary `TAIL_TAG` / `TAIL_NAME_PARENT_IS_TAIL` encoding,
+    // resolved into the exact `0..persist_len` / `persist_len..` split space in `finish()`.
+    tail_name_nodes: Vec<(u32, u32, u32)>,
+    tail_name_bytes: String,
+    t_levels: Vec<LevelNode>,
+    t_expr_hot: Vec<ExprHot>,
+    t_expr_uses: Vec<u16>,
+    t_cold_binders: Vec<ColdBinder>,
+    t_cold_levels: Vec<LevelId>,
+    t_cold_bignats: Vec<num_bigint::BigUint>,
+    t_cold_strings: Vec<Box<str>>,
+
+    private_files_loaded: usize,
+    total_bytes: u64,
+    digests: Vec<LoadedInputDigest>,
+    needs_wave_topo: bool,
+    chunk_defined: Vec<bool>,
+    ext_ref_seen: Vec<bool>,
+    external_persist_refs: Vec<NameId>,
+}
+
+impl LazyChunkBuilder {
+    fn new() -> Self {
+        let mut persist_level_map = FxHashMap::default();
+        persist_level_map.insert(LevelNode::Zero, LevelId::ZERO);
+        Self {
+            persist_names: CompactNames::new(),
+            persist_levels: vec![LevelNode::Zero],
+            persist_level_map,
+            p_expr_hot: Vec::new(),
+            p_expr_uses: Vec::new(),
+            p_cold_binders: Vec::new(),
+            p_cold_levels: Vec::new(),
+            p_cold_bignats: Vec::new(),
+            p_cold_strings: Vec::new(),
+            decls: Vec::new(),
+            inductive_blocks: Vec::new(),
+            tail_name_nodes: Vec::new(),
+            tail_name_bytes: String::new(),
+            t_levels: Vec::new(),
+            t_expr_hot: Vec::new(),
+            t_expr_uses: Vec::new(),
+            t_cold_binders: Vec::new(),
+            t_cold_levels: Vec::new(),
+            t_cold_bignats: Vec::new(),
+            t_cold_strings: Vec::new(),
+            private_files_loaded: 0,
+            total_bytes: 0,
+            digests: Vec::new(),
+            needs_wave_topo: false,
+            chunk_defined: Vec::new(),
+            ext_ref_seen: Vec::new(),
+            external_persist_refs: Vec::new(),
         }
     }
 
-    fn mark_level(
-        names: &CompactNames,
-        levels: &[LevelNode],
-        name_state: &mut [u8],
-        level_state: &mut [u8],
-        level_stack: &mut Vec<LevelId>,
-        root: LevelId,
-        state: u8,
-    ) {
-        if (root.0 as usize) >= level_state.len() || level_state[root.0 as usize] != 0 {
-            return;
+    fn push_module(
+        &mut self,
+        mut raw: GlobalArena,
+        scratch: &mut LazySplitScratch,
+        check_order: bool,
+    ) -> Result<()> {
+        scratch.name_state.clear();
+        scratch.name_state.resize(raw.names.len(), 0);
+        if !scratch.name_state.is_empty() {
+            scratch.name_state[NameId::ANONYMOUS.0 as usize] = 1;
         }
-        level_stack.push(root);
-        while let Some(lid) = level_stack.pop() {
-            let idx = lid.0 as usize;
-            if idx >= level_state.len() || level_state[idx] != 0 {
-                continue;
-            }
-            level_state[idx] = state;
-            match levels[idx] {
-                LevelNode::Zero => {}
-                LevelNode::Param(n) => mark_name(names, name_state, n, state),
-                LevelNode::Succ(a) => level_stack.push(a),
-                LevelNode::Max(a, b) | LevelNode::IMax(a, b) => {
-                    level_stack.push(a);
-                    level_stack.push(b);
-                }
-            }
+        scratch.level_state.clear();
+        scratch.level_state.resize(raw.levels.len(), 0);
+        if !scratch.level_state.is_empty() {
+            scratch.level_state[LevelId::ZERO.0 as usize] = 1;
         }
-    }
+        scratch.expr_state.clear();
+        scratch.expr_state.resize(raw.expr_hot.len(), 0);
+        scratch.level_stack.clear();
+        scratch.expr_stack.clear();
 
-    #[allow(clippy::too_many_arguments)]
-    fn mark_expr(
-        raw: &GlobalArena,
-        name_state: &mut [u8],
-        level_state: &mut [u8],
-        expr_state: &mut [u8],
-        level_stack: &mut Vec<LevelId>,
-        expr_stack: &mut Vec<ExprId>,
-        root: ExprId,
-        state: u8,
-    ) {
-        if (root.0 as usize) >= expr_state.len() || expr_state[root.0 as usize] != 0 {
-            return;
-        }
-        #[inline(always)]
-        fn push_unmarked(expr_state: &[u8], expr_stack: &mut Vec<ExprId>, id: u32) {
-            let idx = id as usize;
-            if idx < expr_state.len() && expr_state[idx] == 0 {
-                expr_stack.push(ExprId(id));
+        #[inline]
+        fn mark_name(names: &CompactNames, name_state: &mut [u8], root: NameId, state: u8) {
+            let mut cur = root;
+            while (cur.0 as usize) < name_state.len() && name_state[cur.0 as usize] == 0 {
+                name_state[cur.0 as usize] = state;
+                let Some(parent) = names.parent_of(cur) else {
+                    break;
+                };
+                cur = parent;
             }
         }
 
-        expr_stack.push(root);
-        while let Some(eid) = expr_stack.pop() {
-            let idx = eid.0 as usize;
-            if idx >= expr_state.len() || expr_state[idx] != 0 {
-                continue;
+        fn mark_level(
+            names: &CompactNames,
+            levels: &[LevelNode],
+            name_state: &mut [u8],
+            level_state: &mut [u8],
+            level_stack: &mut Vec<LevelId>,
+            root: LevelId,
+            state: u8,
+        ) {
+            if (root.0 as usize) >= level_state.len() || level_state[root.0 as usize] != 0 {
+                return;
             }
-            expr_state[idx] = state;
-            let e = raw.expr_hot[idx];
-            match e.tag {
-                ExprTag::BVar
-                | ExprTag::LitNat
-                | ExprTag::LitStr
-                | ExprTag::LitBytes
-                | ExprTag::FVar => {}
-                ExprTag::Sort => {
-                    mark_level(
-                        &raw.names,
-                        &raw.levels,
-                        name_state,
-                        level_state,
-                        level_stack,
-                        LevelId(e.a),
-                        state,
-                    );
+            level_stack.push(root);
+            while let Some(lid) = level_stack.pop() {
+                let idx = lid.0 as usize;
+                if idx >= level_state.len() || level_state[idx] != 0 {
+                    continue;
                 }
-                ExprTag::Const => {
-                    mark_name(&raw.names, name_state, NameId(e.a), state);
-                    let start = e.b as usize;
-                    let end = start + e.c as usize;
-                    for &u in &raw.cold_levels[start..end] {
+                level_state[idx] = state;
+                match levels[idx] {
+                    LevelNode::Zero => {}
+                    LevelNode::Param(n) => mark_name(names, name_state, n, state),
+                    LevelNode::Succ(a) => level_stack.push(a),
+                    LevelNode::Max(a, b) | LevelNode::IMax(a, b) => {
+                        level_stack.push(a);
+                        level_stack.push(b);
+                    }
+                }
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn mark_expr(
+            raw: &GlobalArena,
+            name_state: &mut [u8],
+            level_state: &mut [u8],
+            expr_state: &mut [u8],
+            level_stack: &mut Vec<LevelId>,
+            expr_stack: &mut Vec<ExprId>,
+            root: ExprId,
+            state: u8,
+        ) {
+            if (root.0 as usize) >= expr_state.len() || expr_state[root.0 as usize] != 0 {
+                return;
+            }
+            #[inline(always)]
+            fn push_unmarked(expr_state: &[u8], expr_stack: &mut Vec<ExprId>, id: u32) {
+                let idx = id as usize;
+                if idx < expr_state.len() && expr_state[idx] == 0 {
+                    expr_stack.push(ExprId(id));
+                }
+            }
+
+            expr_stack.push(root);
+            while let Some(eid) = expr_stack.pop() {
+                let idx = eid.0 as usize;
+                if idx >= expr_state.len() || expr_state[idx] != 0 {
+                    continue;
+                }
+                expr_state[idx] = state;
+                let e = raw.expr_hot[idx];
+                match e.tag {
+                    ExprTag::BVar
+                    | ExprTag::LitNat
+                    | ExprTag::LitStr
+                    | ExprTag::LitBytes
+                    | ExprTag::FVar => {}
+                    ExprTag::Sort => {
                         mark_level(
                             &raw.names,
                             &raw.levels,
                             name_state,
                             level_state,
                             level_stack,
-                            u,
+                            LevelId(e.a),
                             state,
+                        );
+                    }
+                    ExprTag::Const => {
+                        mark_name(&raw.names, name_state, NameId(e.a), state);
+                        let start = e.b as usize;
+                        let end = start + e.c as usize;
+                        for &u in &raw.cold_levels[start..end] {
+                            mark_level(
+                                &raw.names,
+                                &raw.levels,
+                                name_state,
+                                level_state,
+                                level_stack,
+                                u,
+                                state,
+                            );
+                        }
+                    }
+                    ExprTag::App => {
+                        push_unmarked(expr_state, expr_stack, e.a);
+                        push_unmarked(expr_state, expr_stack, e.b);
+                    }
+                    ExprTag::Lam | ExprTag::ForallE => {
+                        let b = raw.cold_binders[e.c as usize];
+                        mark_name(&raw.names, name_state, b.name, state);
+                        push_unmarked(expr_state, expr_stack, e.a);
+                        push_unmarked(expr_state, expr_stack, e.b);
+                    }
+                    ExprTag::LetE => {
+                        push_unmarked(expr_state, expr_stack, e.a);
+                        push_unmarked(expr_state, expr_stack, e.b);
+                        push_unmarked(expr_state, expr_stack, e.c);
+                    }
+                    ExprTag::MData => push_unmarked(expr_state, expr_stack, e.a),
+                    ExprTag::Proj => {
+                        mark_name(&raw.names, name_state, NameId(e.a), state);
+                        push_unmarked(expr_state, expr_stack, e.c);
+                    }
+                }
+            }
+        }
+
+        // Pass 1: Mark all persistent roots (`state = 1`).
+        let mut has_theorem = false;
+        for d in &raw.decls {
+            match d {
+                Decl::Theorem {
+                    name,
+                    level_params,
+                    ty,
+                    all,
+                    ..
+                } => {
+                    has_theorem = true;
+                    mark_name(&raw.names, &mut scratch.name_state, *name, 1);
+                    for &n in level_params.iter() {
+                        mark_name(&raw.names, &mut scratch.name_state, n, 1);
+                    }
+                    for &n in all.iter() {
+                        mark_name(&raw.names, &mut scratch.name_state, n, 1);
+                    }
+                    mark_expr(
+                        &raw,
+                        &mut scratch.name_state,
+                        &mut scratch.level_state,
+                        &mut scratch.expr_state,
+                        &mut scratch.level_stack,
+                        &mut scratch.expr_stack,
+                        *ty,
+                        1,
+                    );
+                }
+                Decl::Axiom {
+                    name,
+                    level_params,
+                    ty,
+                    ..
+                }
+                | Decl::Quot {
+                    name,
+                    level_params,
+                    ty,
+                    ..
+                } => {
+                    mark_name(&raw.names, &mut scratch.name_state, *name, 1);
+                    for &n in level_params.iter() {
+                        mark_name(&raw.names, &mut scratch.name_state, n, 1);
+                    }
+                    mark_expr(
+                        &raw,
+                        &mut scratch.name_state,
+                        &mut scratch.level_state,
+                        &mut scratch.expr_state,
+                        &mut scratch.level_stack,
+                        &mut scratch.expr_stack,
+                        *ty,
+                        1,
+                    );
+                }
+                Decl::Definition {
+                    name,
+                    level_params,
+                    ty,
+                    val,
+                    all,
+                    ..
+                }
+                | Decl::Opaque {
+                    name,
+                    level_params,
+                    ty,
+                    val,
+                    all,
+                    ..
+                } => {
+                    mark_name(&raw.names, &mut scratch.name_state, *name, 1);
+                    for &n in level_params.iter() {
+                        mark_name(&raw.names, &mut scratch.name_state, n, 1);
+                    }
+                    for &n in all.iter() {
+                        mark_name(&raw.names, &mut scratch.name_state, n, 1);
+                    }
+                    mark_expr(
+                        &raw,
+                        &mut scratch.name_state,
+                        &mut scratch.level_state,
+                        &mut scratch.expr_state,
+                        &mut scratch.level_stack,
+                        &mut scratch.expr_stack,
+                        *ty,
+                        1,
+                    );
+                    mark_expr(
+                        &raw,
+                        &mut scratch.name_state,
+                        &mut scratch.level_state,
+                        &mut scratch.expr_state,
+                        &mut scratch.level_stack,
+                        &mut scratch.expr_stack,
+                        *val,
+                        1,
+                    );
+                }
+                Decl::Inductive(info) => {
+                    mark_name(&raw.names, &mut scratch.name_state, info.name, 1);
+                    for &n in info.level_params.iter() {
+                        mark_name(&raw.names, &mut scratch.name_state, n, 1);
+                    }
+                    for &n in info.all.iter() {
+                        mark_name(&raw.names, &mut scratch.name_state, n, 1);
+                    }
+                    for &n in info.ctors.iter() {
+                        mark_name(&raw.names, &mut scratch.name_state, n, 1);
+                    }
+                    mark_expr(
+                        &raw,
+                        &mut scratch.name_state,
+                        &mut scratch.level_state,
+                        &mut scratch.expr_state,
+                        &mut scratch.level_stack,
+                        &mut scratch.expr_stack,
+                        info.ty,
+                        1,
+                    );
+                }
+                Decl::Constructor(info) => {
+                    mark_name(&raw.names, &mut scratch.name_state, info.name, 1);
+                    mark_name(&raw.names, &mut scratch.name_state, info.indep_ind, 1);
+                    for &n in info.level_params.iter() {
+                        mark_name(&raw.names, &mut scratch.name_state, n, 1);
+                    }
+                    mark_expr(
+                        &raw,
+                        &mut scratch.name_state,
+                        &mut scratch.level_state,
+                        &mut scratch.expr_state,
+                        &mut scratch.level_stack,
+                        &mut scratch.expr_stack,
+                        info.ty,
+                        1,
+                    );
+                }
+                Decl::Recursor(info) => {
+                    mark_name(&raw.names, &mut scratch.name_state, info.name, 1);
+                    for &n in info.level_params.iter() {
+                        mark_name(&raw.names, &mut scratch.name_state, n, 1);
+                    }
+                    for &n in info.all.iter() {
+                        mark_name(&raw.names, &mut scratch.name_state, n, 1);
+                    }
+                    mark_expr(
+                        &raw,
+                        &mut scratch.name_state,
+                        &mut scratch.level_state,
+                        &mut scratch.expr_state,
+                        &mut scratch.level_stack,
+                        &mut scratch.expr_stack,
+                        info.ty,
+                        1,
+                    );
+                    for r in info.rules.iter() {
+                        mark_name(&raw.names, &mut scratch.name_state, r.ctor, 1);
+                        mark_expr(
+                            &raw,
+                            &mut scratch.name_state,
+                            &mut scratch.level_state,
+                            &mut scratch.expr_state,
+                            &mut scratch.level_stack,
+                            &mut scratch.expr_stack,
+                            r.rhs,
+                            1,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify intra-module persistent topological order and collect module-external refs
+        // while `expr_state` marks only persistent nodes (`1`).
+        if check_order && !self.needs_wave_topo {
+            if !check_module_persist_order(
+                &raw,
+                &scratch.expr_state,
+                &mut scratch.unit_of_name,
+                &mut scratch.max_unit,
+                &mut scratch.seen_ext_names,
+            ) {
+                self.needs_wave_topo = true;
+                self.external_persist_refs.clear();
+            }
+        } else {
+            scratch.seen_ext_names.clear();
+        }
+
+        // Pass 2: Mark proof-exclusive nodes reachable from `Decl::Theorem::val` (`state = 2`).
+        if has_theorem {
+            for d in &raw.decls {
+                if let Decl::Theorem { val, .. } = d {
+                    mark_expr(
+                        &raw,
+                        &mut scratch.name_state,
+                        &mut scratch.level_state,
+                        &mut scratch.expr_state,
+                        &mut scratch.level_stack,
+                        &mut scratch.expr_stack,
+                        *val,
+                        2,
+                    );
+                }
+            }
+        }
+
+        // Single-pass name mapping: deduplicate persistent names into `self.persist_names` and
+        // accumulate proof-only names into `self.tail_name_nodes` (probing `persist_names` first).
+        scratch.name_remap.clear();
+        scratch.name_remap.resize(raw.names.len(), u32::MAX);
+        for (i, node) in raw.names.iter().enumerate() {
+            let st = scratch.name_state[i];
+            if st == 0 {
+                continue;
+            }
+            if st == 1 {
+                let id = match node {
+                    NameRef::Anonymous => NameId::ANONYMOUS.0,
+                    NameRef::Num { parent, n } => {
+                        let p = NameId(scratch.name_remap[parent.0 as usize]);
+                        self.persist_names.intern_num(p, n).0
+                    }
+                    NameRef::Str { parent, s } => {
+                        let p = NameId(scratch.name_remap[parent.0 as usize]);
+                        self.persist_names.intern_str(p, s).0
+                    }
+                };
+                if (id as usize) >= TAIL_NAME_MAX_ID {
+                    return Err(KernelError::new(
+                        "olean_format",
+                        "lazy wave chunk persistent name space exhausted",
+                    ));
+                }
+                scratch.name_remap[i] = id;
+            } else {
+                match node {
+                    NameRef::Anonymous => {
+                        scratch.name_remap[i] = NameId::ANONYMOUS.0;
+                    }
+                    NameRef::Str { parent, s } => {
+                        let p_raw = scratch.name_remap[parent.0 as usize];
+                        if (p_raw & TAIL_TAG) == 0 {
+                            if let Some(existing) = self.persist_names.lookup_str(NameId(p_raw), s)
+                            {
+                                scratch.name_remap[i] = existing.0;
+                                continue;
+                            }
+                        }
+                        let tid = self.tail_name_nodes.len();
+                        if tid >= TAIL_NAME_MAX_ID {
+                            return Err(KernelError::new(
+                                "olean_format",
+                                "lazy wave chunk proof-tail name space exhausted",
+                            ));
+                        }
+                        let start = u32::try_from(self.tail_name_bytes.len()).map_err(|_| {
+                            KernelError::new(
+                                "olean_format",
+                                "lazy wave chunk proof-tail name bytes overflow",
+                            )
+                        })?;
+                        let len = u32::try_from(s.len()).map_err(|_| {
+                            KernelError::new("olean_format", "name segment length overflow")
+                        })?;
+                        self.tail_name_bytes.push_str(s);
+                        let p_tag = if (p_raw & TAIL_TAG) != 0 {
+                            (p_raw & !TAIL_TAG) | TAIL_NAME_PARENT_IS_TAIL
+                        } else {
+                            p_raw
+                        };
+                        self.tail_name_nodes.push((p_tag, start, len));
+                        scratch.name_remap[i] = TAIL_TAG | (tid as u32);
+                    }
+                    NameRef::Num { parent, n } => {
+                        let p_raw = scratch.name_remap[parent.0 as usize];
+                        let tid = self.tail_name_nodes.len();
+                        if tid >= TAIL_NAME_MAX_ID {
+                            return Err(KernelError::new(
+                                "olean_format",
+                                "lazy wave chunk proof-tail name space exhausted",
+                            ));
+                        }
+                        let p_tag = if (p_raw & TAIL_TAG) != 0 {
+                            (p_raw & !TAIL_TAG) | TAIL_NAME_PARENT_IS_TAIL
+                        } else {
+                            p_raw
+                        };
+                        self.tail_name_nodes.push((
+                            p_tag | TAIL_NAME_NUM_BIT,
+                            n as u32,
+                            (n >> 32) as u32,
+                        ));
+                        scratch.name_remap[i] = TAIL_TAG | (tid as u32);
+                    }
+                }
+            }
+        }
+
+        // Record chunk-external persistent refs BEFORE marking this module's own declarations
+        // in `chunk_defined` so backward refs within the same chunk remain visible to Phase A.
+        if check_order && !self.needs_wave_topo {
+            let p_names_len = self.persist_names.len();
+            if self.chunk_defined.len() < p_names_len {
+                self.chunk_defined.resize(p_names_len, false);
+                self.ext_ref_seen.resize(p_names_len, false);
+            }
+            for raw_ni in scratch.seen_ext_names.drain(..) {
+                let raw_idx = raw_ni as usize;
+                if scratch.name_state.get(raw_idx).copied() == Some(1) {
+                    let p_id = scratch.name_remap[raw_idx] as usize;
+                    if !self.chunk_defined[p_id] && !self.ext_ref_seen[p_id] {
+                        self.ext_ref_seen[p_id] = true;
+                        self.external_persist_refs.push(NameId(p_id as u32));
+                    }
+                }
+            }
+            for d in &raw.decls {
+                let p_id = scratch.name_remap[d.name().0 as usize] as usize;
+                self.chunk_defined[p_id] = true;
+            }
+        }
+
+        // Single-pass level mapping: deduplicate persistent levels across modules in the chunk.
+        scratch.level_remap.clear();
+        scratch.level_remap.resize(raw.levels.len(), u32::MAX);
+        for (i, &node) in raw.levels.iter().enumerate() {
+            let st = scratch.level_state[i];
+            if st == 0 {
+                continue;
+            }
+            let remapped = match node {
+                LevelNode::Zero => LevelNode::Zero,
+                LevelNode::Param(n) => LevelNode::Param(NameId(scratch.name_remap[n.0 as usize])),
+                LevelNode::Succ(a) => LevelNode::Succ(LevelId(scratch.level_remap[a.0 as usize])),
+                LevelNode::Max(a, b) => LevelNode::Max(
+                    LevelId(scratch.level_remap[a.0 as usize]),
+                    LevelId(scratch.level_remap[b.0 as usize]),
+                ),
+                LevelNode::IMax(a, b) => LevelNode::IMax(
+                    LevelId(scratch.level_remap[a.0 as usize]),
+                    LevelId(scratch.level_remap[b.0 as usize]),
+                ),
+            };
+            if st == 1 {
+                let id = if let Some(&existing) = self.persist_level_map.get(&remapped) {
+                    existing.0
+                } else {
+                    let next = self.persist_levels.len();
+                    if next >= (TAIL_TAG as usize) {
+                        return Err(KernelError::new(
+                            "olean_format",
+                            "lazy wave chunk persistent level space exhausted",
+                        ));
+                    }
+                    let lid = LevelId(next as u32);
+                    self.persist_levels.push(remapped);
+                    self.persist_level_map.insert(remapped, lid);
+                    lid.0
+                };
+                scratch.level_remap[i] = id;
+            } else {
+                let all_persist = match remapped {
+                    LevelNode::Zero => true,
+                    LevelNode::Param(n) => (n.0 & TAIL_TAG) == 0,
+                    LevelNode::Succ(a) => (a.0 & TAIL_TAG) == 0,
+                    LevelNode::Max(a, b) | LevelNode::IMax(a, b) => {
+                        (a.0 & TAIL_TAG) == 0 && (b.0 & TAIL_TAG) == 0
+                    }
+                };
+                if all_persist {
+                    if let Some(&existing) = self.persist_level_map.get(&remapped) {
+                        scratch.level_remap[i] = existing.0;
+                        continue;
+                    }
+                }
+                let tid = self.t_levels.len();
+                if tid >= (TAIL_TAG as usize) {
+                    return Err(KernelError::new(
+                        "olean_format",
+                        "lazy wave chunk proof-tail level space exhausted",
+                    ));
+                }
+                self.t_levels.push(remapped);
+                scratch.level_remap[i] = TAIL_TAG | (tid as u32);
+            }
+        }
+
+        // Single-pass dense split expression ID assignment + literal reference counting.
+        scratch.expr_remap.clear();
+        scratch.expr_remap.resize(raw.expr_hot.len(), u32::MAX);
+        let has_cold_lits = !raw.cold_bignats.is_empty() || !raw.cold_strings.is_empty();
+        if has_cold_lits {
+            scratch.bignat_refs.clear();
+            scratch.bignat_refs.resize(raw.cold_bignats.len(), 0);
+            scratch.string_refs.clear();
+            scratch.string_refs.resize(raw.cold_strings.len(), 0);
+        }
+        let mut p_next = self.p_expr_hot.len();
+        let mut t_next = self.t_expr_hot.len();
+        let p_start = p_next;
+        let t_start = t_next;
+        for (i, &st) in scratch.expr_state.iter().enumerate() {
+            if st == 0 {
+                continue;
+            }
+            if st == 1 {
+                if p_next >= (TAIL_TAG as usize) {
+                    return Err(KernelError::new(
+                        "olean_format",
+                        "lazy wave chunk persistent expression space exhausted",
+                    ));
+                }
+                scratch.expr_remap[i] = p_next as u32;
+                p_next += 1;
+            } else {
+                if t_next >= (TAIL_TAG as usize) {
+                    return Err(KernelError::new(
+                        "olean_format",
+                        "lazy wave chunk proof-tail expression space exhausted",
+                    ));
+                }
+                scratch.expr_remap[i] = TAIL_TAG | (t_next as u32);
+                t_next += 1;
+            }
+            if has_cold_lits {
+                let e = raw.expr_hot[i];
+                match e.tag {
+                    ExprTag::LitNat if e.c > 0 => {
+                        scratch.bignat_refs[(e.c - 1) as usize] += 1;
+                    }
+                    ExprTag::LitStr => {
+                        scratch.string_refs[e.a as usize] += 1;
+                    }
+                    ExprTag::BVar
+                    | ExprTag::Sort
+                    | ExprTag::Const
+                    | ExprTag::App
+                    | ExprTag::Lam
+                    | ExprTag::ForallE
+                    | ExprTag::LetE
+                    | ExprTag::LitNat
+                    | ExprTag::LitBytes
+                    | ExprTag::Proj
+                    | ExprTag::MData
+                    | ExprTag::FVar => {}
+                }
+            }
+        }
+
+        #[inline]
+        fn reserve_chunk_tight<T>(v: &mut Vec<T>, extra: usize) {
+            let need = v.len().saturating_add(extra);
+            if v.capacity() < need {
+                let slack = (need / 8).min(8_192);
+                v.reserve_exact(extra.saturating_add(slack));
+            }
+        }
+
+        let p_add = p_next - p_start;
+        let t_add = t_next - t_start;
+        reserve_chunk_tight(&mut self.p_expr_hot, p_add);
+        reserve_chunk_tight(&mut self.p_expr_uses, p_add);
+        if t_add > 0 {
+            reserve_chunk_tight(&mut self.t_expr_hot, t_add);
+            reserve_chunk_tight(&mut self.t_expr_uses, t_add);
+        }
+
+        let name_remap = &scratch.name_remap;
+        let level_remap = &scratch.level_remap;
+        let expr_remap = &scratch.expr_remap;
+        for (i, &st) in scratch.expr_state.iter().enumerate() {
+            if st == 0 {
+                continue;
+            }
+            let mut e = raw.expr_hot[i];
+            let uses = raw.expr_uses[i];
+            let (dst_hot, dst_uses, dst_binders, dst_levels, dst_bignats, dst_strings) = if st == 1
+            {
+                (
+                    &mut self.p_expr_hot,
+                    &mut self.p_expr_uses,
+                    &mut self.p_cold_binders,
+                    &mut self.p_cold_levels,
+                    &mut self.p_cold_bignats,
+                    &mut self.p_cold_strings,
+                )
+            } else {
+                (
+                    &mut self.t_expr_hot,
+                    &mut self.t_expr_uses,
+                    &mut self.t_cold_binders,
+                    &mut self.t_cold_levels,
+                    &mut self.t_cold_bignats,
+                    &mut self.t_cold_strings,
+                )
+            };
+            match e.tag {
+                ExprTag::BVar | ExprTag::FVar | ExprTag::LitBytes => {}
+                ExprTag::Sort => {
+                    e.a = level_remap[e.a as usize];
+                }
+                ExprTag::Const => {
+                    e.a = name_remap[e.a as usize];
+                    if e.c > 0 {
+                        let old_s = e.b as usize;
+                        let old_e = old_s + e.c as usize;
+                        e.b = dst_levels.len() as u32;
+                        dst_levels.extend(
+                            raw.cold_levels[old_s..old_e]
+                                .iter()
+                                .map(|u| LevelId(level_remap[u.0 as usize])),
                         );
                     }
                 }
                 ExprTag::App => {
-                    push_unmarked(expr_state, expr_stack, e.a);
-                    push_unmarked(expr_state, expr_stack, e.b);
+                    e.a = expr_remap[e.a as usize];
+                    e.b = expr_remap[e.b as usize];
                 }
                 ExprTag::Lam | ExprTag::ForallE => {
                     let b = raw.cold_binders[e.c as usize];
-                    mark_name(&raw.names, name_state, b.name, state);
-                    push_unmarked(expr_state, expr_stack, e.a);
-                    push_unmarked(expr_state, expr_stack, e.b);
+                    e.a = expr_remap[e.a as usize];
+                    e.b = expr_remap[e.b as usize];
+                    e.c = dst_binders.len() as u32;
+                    dst_binders.push(ColdBinder {
+                        name: NameId(name_remap[b.name.0 as usize]),
+                        info: b.info,
+                    });
                 }
                 ExprTag::LetE => {
-                    push_unmarked(expr_state, expr_stack, e.a);
-                    push_unmarked(expr_state, expr_stack, e.b);
-                    push_unmarked(expr_state, expr_stack, e.c);
+                    e.a = expr_remap[e.a as usize];
+                    e.b = expr_remap[e.b as usize];
+                    e.c = expr_remap[e.c as usize];
                 }
-                ExprTag::MData => push_unmarked(expr_state, expr_stack, e.a),
-                ExprTag::Proj => {
-                    mark_name(&raw.names, name_state, NameId(e.a), state);
-                    push_unmarked(expr_state, expr_stack, e.c);
-                }
-            }
-        }
-    }
-
-    // Pass 1: Mark all persistent roots (`state = 1`).
-    for d in &raw.decls {
-        match d {
-            Decl::Theorem {
-                name,
-                level_params,
-                ty,
-                all,
-                ..
-            } => {
-                mark_name(&raw.names, &mut name_state, *name, 1);
-                for &n in level_params.iter() {
-                    mark_name(&raw.names, &mut name_state, n, 1);
-                }
-                for &n in all.iter() {
-                    mark_name(&raw.names, &mut name_state, n, 1);
-                }
-                mark_expr(
-                    &raw,
-                    &mut name_state,
-                    &mut level_state,
-                    &mut expr_state,
-                    &mut level_stack,
-                    &mut expr_stack,
-                    *ty,
-                    1,
-                );
-            }
-            Decl::Axiom {
-                name,
-                level_params,
-                ty,
-                ..
-            }
-            | Decl::Quot {
-                name,
-                level_params,
-                ty,
-                ..
-            } => {
-                mark_name(&raw.names, &mut name_state, *name, 1);
-                for &n in level_params.iter() {
-                    mark_name(&raw.names, &mut name_state, n, 1);
-                }
-                mark_expr(
-                    &raw,
-                    &mut name_state,
-                    &mut level_state,
-                    &mut expr_state,
-                    &mut level_stack,
-                    &mut expr_stack,
-                    *ty,
-                    1,
-                );
-            }
-            Decl::Definition {
-                name,
-                level_params,
-                ty,
-                val,
-                all,
-                ..
-            }
-            | Decl::Opaque {
-                name,
-                level_params,
-                ty,
-                val,
-                all,
-                ..
-            } => {
-                mark_name(&raw.names, &mut name_state, *name, 1);
-                for &n in level_params.iter() {
-                    mark_name(&raw.names, &mut name_state, n, 1);
-                }
-                for &n in all.iter() {
-                    mark_name(&raw.names, &mut name_state, n, 1);
-                }
-                mark_expr(
-                    &raw,
-                    &mut name_state,
-                    &mut level_state,
-                    &mut expr_state,
-                    &mut level_stack,
-                    &mut expr_stack,
-                    *ty,
-                    1,
-                );
-                mark_expr(
-                    &raw,
-                    &mut name_state,
-                    &mut level_state,
-                    &mut expr_state,
-                    &mut level_stack,
-                    &mut expr_stack,
-                    *val,
-                    1,
-                );
-            }
-            Decl::Inductive(info) => {
-                mark_name(&raw.names, &mut name_state, info.name, 1);
-                for &n in info.level_params.iter() {
-                    mark_name(&raw.names, &mut name_state, n, 1);
-                }
-                for &n in info.all.iter() {
-                    mark_name(&raw.names, &mut name_state, n, 1);
-                }
-                for &n in info.ctors.iter() {
-                    mark_name(&raw.names, &mut name_state, n, 1);
-                }
-                mark_expr(
-                    &raw,
-                    &mut name_state,
-                    &mut level_state,
-                    &mut expr_state,
-                    &mut level_stack,
-                    &mut expr_stack,
-                    info.ty,
-                    1,
-                );
-            }
-            Decl::Constructor(info) => {
-                mark_name(&raw.names, &mut name_state, info.name, 1);
-                mark_name(&raw.names, &mut name_state, info.indep_ind, 1);
-                for &n in info.level_params.iter() {
-                    mark_name(&raw.names, &mut name_state, n, 1);
-                }
-                mark_expr(
-                    &raw,
-                    &mut name_state,
-                    &mut level_state,
-                    &mut expr_state,
-                    &mut level_stack,
-                    &mut expr_stack,
-                    info.ty,
-                    1,
-                );
-            }
-            Decl::Recursor(info) => {
-                mark_name(&raw.names, &mut name_state, info.name, 1);
-                for &n in info.level_params.iter() {
-                    mark_name(&raw.names, &mut name_state, n, 1);
-                }
-                for &n in info.all.iter() {
-                    mark_name(&raw.names, &mut name_state, n, 1);
-                }
-                mark_expr(
-                    &raw,
-                    &mut name_state,
-                    &mut level_state,
-                    &mut expr_state,
-                    &mut level_stack,
-                    &mut expr_stack,
-                    info.ty,
-                    1,
-                );
-                for r in info.rules.iter() {
-                    mark_name(&raw.names, &mut name_state, r.ctor, 1);
-                    mark_expr(
-                        &raw,
-                        &mut name_state,
-                        &mut level_state,
-                        &mut expr_state,
-                        &mut level_stack,
-                        &mut expr_stack,
-                        r.rhs,
-                        1,
-                    );
-                }
-            }
-        }
-    }
-
-    // Pass 2: Mark all proof-exclusive nodes reachable from `Decl::Theorem::val` (`state = 2`).
-    for d in &raw.decls {
-        if let Decl::Theorem { val, .. } = d {
-            mark_expr(
-                &raw,
-                &mut name_state,
-                &mut level_state,
-                &mut expr_state,
-                &mut level_stack,
-                &mut expr_stack,
-                *val,
-                2,
-            );
-        }
-    }
-
-    // Assign dense split indices preserving ascending parent/child topological order.
-    let mut name_remap = vec![u32::MAX; raw.names.len()];
-    let mut p_names_len = 0u32;
-    let mut t_names_len = 0u32;
-    for (i, &st) in name_state.iter().enumerate() {
-        if st == 1 {
-            name_remap[i] = p_names_len;
-            p_names_len += 1;
-        }
-    }
-    for (i, &st) in name_state.iter().enumerate() {
-        if st == 2 {
-            name_remap[i] = p_names_len + t_names_len;
-            t_names_len += 1;
-        }
-    }
-
-    let mut level_remap = vec![u32::MAX; raw.levels.len()];
-    let mut p_levels_len = 0u32;
-    let mut t_levels_len = 0u32;
-    for (i, &st) in level_state.iter().enumerate() {
-        if st == 1 {
-            level_remap[i] = p_levels_len;
-            p_levels_len += 1;
-        }
-    }
-    for (i, &st) in level_state.iter().enumerate() {
-        if st == 2 {
-            level_remap[i] = p_levels_len + t_levels_len;
-            t_levels_len += 1;
-        }
-    }
-
-    let mut expr_remap = vec![u32::MAX; raw.expr_hot.len()];
-    let mut p_exprs_len = 0u32;
-    let mut t_exprs_len = 0u32;
-    let mut bignat_refs = vec![0u32; raw.cold_bignats.len()];
-    let mut string_refs = vec![0u32; raw.cold_strings.len()];
-    for (i, &st) in expr_state.iter().enumerate() {
-        if st == 1 {
-            expr_remap[i] = p_exprs_len;
-            p_exprs_len += 1;
-        }
-        if st != 0 {
-            let e = raw.expr_hot[i];
-            match e.tag {
-                ExprTag::LitNat if e.c > 0 => {
-                    bignat_refs[(e.c - 1) as usize] += 1;
+                ExprTag::LitNat => {
+                    if e.c > 0 {
+                        let slot = (e.c - 1) as usize;
+                        let v = if scratch.bignat_refs[slot] <= 1 {
+                            std::mem::take(&mut raw.cold_bignats[slot])
+                        } else {
+                            scratch.bignat_refs[slot] -= 1;
+                            raw.cold_bignats[slot].clone()
+                        };
+                        dst_bignats.push(v);
+                        e.c = dst_bignats.len() as u32;
+                    }
                 }
                 ExprTag::LitStr => {
-                    string_refs[e.a as usize] += 1;
-                }
-                ExprTag::BVar
-                | ExprTag::Sort
-                | ExprTag::Const
-                | ExprTag::App
-                | ExprTag::Lam
-                | ExprTag::ForallE
-                | ExprTag::LetE
-                | ExprTag::LitNat
-                | ExprTag::LitBytes
-                | ExprTag::Proj
-                | ExprTag::MData
-                | ExprTag::FVar => {}
-            }
-        }
-    }
-    for (i, &st) in expr_state.iter().enumerate() {
-        if st == 2 {
-            expr_remap[i] = p_exprs_len + t_exprs_len;
-            t_exprs_len += 1;
-        }
-    }
-
-    // Split names into compact flat buffers with zero per-name `Box<str>` allocations.
-    let mut p_names = CompactNameChunk::with_capacity(p_names_len as usize, true);
-    let mut t_names = CompactNameChunk::with_capacity(t_names_len as usize, false);
-    for (i, node) in raw.names.iter().enumerate() {
-        let st = name_state[i];
-        if st == 0 {
-            continue;
-        }
-        let target = if st == 1 { &mut p_names } else { &mut t_names };
-        match node {
-            NameRef::Anonymous => target.push_anon(),
-            NameRef::Num { parent, n } => {
-                target.push_num(NameId(name_remap[parent.0 as usize]), n);
-            }
-            NameRef::Str { parent, s } => {
-                target.push_str(NameId(name_remap[parent.0 as usize]), s);
-            }
-        }
-    }
-
-    // Consume levels.
-    let mut p_levels = Vec::with_capacity(p_levels_len as usize);
-    let mut t_levels = Vec::with_capacity(t_levels_len as usize);
-    for (i, &node) in raw.levels.iter().enumerate() {
-        let st = level_state[i];
-        if st == 0 {
-            continue;
-        }
-        let remapped = match node {
-            LevelNode::Zero => LevelNode::Zero,
-            LevelNode::Param(n) => LevelNode::Param(NameId(name_remap[n.0 as usize])),
-            LevelNode::Succ(a) => LevelNode::Succ(LevelId(level_remap[a.0 as usize])),
-            LevelNode::Max(a, b) => LevelNode::Max(
-                LevelId(level_remap[a.0 as usize]),
-                LevelId(level_remap[b.0 as usize]),
-            ),
-            LevelNode::IMax(a, b) => LevelNode::IMax(
-                LevelId(level_remap[a.0 as usize]),
-                LevelId(level_remap[b.0 as usize]),
-            ),
-        };
-        if st == 1 {
-            p_levels.push(remapped);
-        } else {
-            t_levels.push(remapped);
-        }
-    }
-
-    // Partition expressions and cold tables into persistent vs proof-tail vectors.
-    let mut p_expr_hot = Vec::with_capacity(p_exprs_len as usize);
-    let mut p_expr_uses = Vec::with_capacity(p_exprs_len as usize);
-    let mut p_cold_binders = Vec::new();
-    let mut p_cold_levels = Vec::new();
-    let mut p_cold_bignats = Vec::new();
-    let mut p_cold_strings = Vec::new();
-
-    let mut t_expr_hot = Vec::with_capacity(t_exprs_len as usize);
-    let mut t_expr_uses = Vec::with_capacity(t_exprs_len as usize);
-    let mut t_cold_binders = Vec::new();
-    let mut t_cold_levels = Vec::new();
-    let mut t_cold_bignats = Vec::new();
-    let mut t_cold_strings = Vec::new();
-
-    for (i, &st) in expr_state.iter().enumerate() {
-        if st == 0 {
-            continue;
-        }
-        let mut e = raw.expr_hot[i];
-        let uses = raw.expr_uses[i];
-        let (dst_hot, dst_uses, dst_binders, dst_levels, dst_bignats, dst_strings) = if st == 1 {
-            (
-                &mut p_expr_hot,
-                &mut p_expr_uses,
-                &mut p_cold_binders,
-                &mut p_cold_levels,
-                &mut p_cold_bignats,
-                &mut p_cold_strings,
-            )
-        } else {
-            (
-                &mut t_expr_hot,
-                &mut t_expr_uses,
-                &mut t_cold_binders,
-                &mut t_cold_levels,
-                &mut t_cold_bignats,
-                &mut t_cold_strings,
-            )
-        };
-        match e.tag {
-            ExprTag::BVar | ExprTag::FVar | ExprTag::LitBytes => {}
-            ExprTag::Sort => {
-                e.a = level_remap[e.a as usize];
-            }
-            ExprTag::Const => {
-                e.a = name_remap[e.a as usize];
-                if e.c > 0 {
-                    let old_s = e.b as usize;
-                    let old_e = old_s + e.c as usize;
-                    e.b = dst_levels.len() as u32;
-                    dst_levels.extend(
-                        raw.cold_levels[old_s..old_e]
-                            .iter()
-                            .map(|u| LevelId(level_remap[u.0 as usize])),
-                    );
-                }
-            }
-            ExprTag::App => {
-                e.a = expr_remap[e.a as usize];
-                e.b = expr_remap[e.b as usize];
-            }
-            ExprTag::Lam | ExprTag::ForallE => {
-                let b = raw.cold_binders[e.c as usize];
-                e.a = expr_remap[e.a as usize];
-                e.b = expr_remap[e.b as usize];
-                e.c = dst_binders.len() as u32;
-                dst_binders.push(ColdBinder {
-                    name: NameId(name_remap[b.name.0 as usize]),
-                    info: b.info,
-                });
-            }
-            ExprTag::LetE => {
-                e.a = expr_remap[e.a as usize];
-                e.b = expr_remap[e.b as usize];
-                e.c = expr_remap[e.c as usize];
-            }
-            ExprTag::LitNat => {
-                if e.c > 0 {
-                    let slot = (e.c - 1) as usize;
-                    let v = if bignat_refs[slot] <= 1 {
-                        std::mem::take(&mut raw.cold_bignats[slot])
+                    let slot = e.a as usize;
+                    let s = if scratch.string_refs[slot] <= 1 {
+                        std::mem::take(&mut raw.cold_strings[slot])
                     } else {
-                        bignat_refs[slot] -= 1;
-                        raw.cold_bignats[slot].clone()
+                        scratch.string_refs[slot] -= 1;
+                        raw.cold_strings[slot].clone()
                     };
-                    dst_bignats.push(v);
-                    e.c = dst_bignats.len() as u32;
+                    e.a = dst_strings.len() as u32;
+                    dst_strings.push(s);
+                }
+                ExprTag::MData => {
+                    e.a = expr_remap[e.a as usize];
+                }
+                ExprTag::Proj => {
+                    e.a = name_remap[e.a as usize];
+                    e.c = expr_remap[e.c as usize];
                 }
             }
-            ExprTag::LitStr => {
-                let slot = e.a as usize;
-                let s = if string_refs[slot] <= 1 {
-                    std::mem::take(&mut raw.cold_strings[slot])
+            dst_hot.push(e);
+            dst_uses.push(uses);
+        }
+
+        // Remap all declaration indices in-place and append to the chunk.
+        let decl_base = u32::try_from(self.decls.len())
+            .map_err(|_| KernelError::new("olean_format", "lazy wave chunk decl count overflow"))?;
+        let mut decls = std::mem::take(&mut raw.decls);
+        let remap_names_in_place = |xs: &mut [NameId]| {
+            for n in xs.iter_mut() {
+                *n = NameId(name_remap[n.0 as usize]);
+            }
+        };
+        for d in &mut decls {
+            match d {
+                Decl::Theorem {
+                    name,
+                    level_params,
+                    ty,
+                    val,
+                    all,
+                } => {
+                    *name = NameId(name_remap[name.0 as usize]);
+                    remap_names_in_place(level_params);
+                    *ty = ExprId(expr_remap[ty.0 as usize]);
+                    *val = ExprId(expr_remap[val.0 as usize]);
+                    remap_names_in_place(all);
+                }
+                Decl::Axiom {
+                    name,
+                    level_params,
+                    ty,
+                    ..
+                }
+                | Decl::Quot {
+                    name,
+                    level_params,
+                    ty,
+                    ..
+                } => {
+                    *name = NameId(name_remap[name.0 as usize]);
+                    remap_names_in_place(level_params);
+                    *ty = ExprId(expr_remap[ty.0 as usize]);
+                }
+                Decl::Definition {
+                    name,
+                    level_params,
+                    ty,
+                    val,
+                    all,
+                    ..
+                }
+                | Decl::Opaque {
+                    name,
+                    level_params,
+                    ty,
+                    val,
+                    all,
+                    ..
+                } => {
+                    *name = NameId(name_remap[name.0 as usize]);
+                    remap_names_in_place(level_params);
+                    *ty = ExprId(expr_remap[ty.0 as usize]);
+                    *val = ExprId(expr_remap[val.0 as usize]);
+                    remap_names_in_place(all);
+                }
+                Decl::Inductive(info) => {
+                    info.name = NameId(name_remap[info.name.0 as usize]);
+                    remap_names_in_place(&mut info.level_params);
+                    info.ty = ExprId(expr_remap[info.ty.0 as usize]);
+                    remap_names_in_place(&mut info.all);
+                    remap_names_in_place(&mut info.ctors);
+                }
+                Decl::Constructor(info) => {
+                    info.name = NameId(name_remap[info.name.0 as usize]);
+                    remap_names_in_place(&mut info.level_params);
+                    info.ty = ExprId(expr_remap[info.ty.0 as usize]);
+                    info.indep_ind = NameId(name_remap[info.indep_ind.0 as usize]);
+                }
+                Decl::Recursor(info) => {
+                    info.name = NameId(name_remap[info.name.0 as usize]);
+                    remap_names_in_place(&mut info.level_params);
+                    info.ty = ExprId(expr_remap[info.ty.0 as usize]);
+                    remap_names_in_place(&mut info.all);
+                    for r in info.rules.iter_mut() {
+                        r.ctor = NameId(name_remap[r.ctor.0 as usize]);
+                        r.rhs = ExprId(expr_remap[r.rhs.0 as usize]);
+                    }
+                }
+            }
+        }
+        self.decls.append(&mut decls);
+        self.inductive_blocks.reserve(raw.inductive_blocks.len());
+        for mut span in raw.inductive_blocks {
+            span.types_start = span.types_start.checked_add(decl_base).ok_or_else(|| {
+                KernelError::new("olean_format", "inductive block offset overflow")
+            })?;
+            span.types_end = span.types_end.checked_add(decl_base).ok_or_else(|| {
+                KernelError::new("olean_format", "inductive block offset overflow")
+            })?;
+            span.ctors_start = span.ctors_start.checked_add(decl_base).ok_or_else(|| {
+                KernelError::new("olean_format", "inductive block offset overflow")
+            })?;
+            span.ctors_end = span.ctors_end.checked_add(decl_base).ok_or_else(|| {
+                KernelError::new("olean_format", "inductive block offset overflow")
+            })?;
+            span.recs_start = span.recs_start.checked_add(decl_base).ok_or_else(|| {
+                KernelError::new("olean_format", "inductive block offset overflow")
+            })?;
+            span.recs_end = span.recs_end.checked_add(decl_base).ok_or_else(|| {
+                KernelError::new("olean_format", "inductive block offset overflow")
+            })?;
+            self.inductive_blocks.push(span);
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<DecodedLazyModule> {
+        let p_names_len = self.persist_names.len() as u32;
+        let p_levels_len = self.persist_levels.len() as u32;
+        let p_exprs_len = self.p_expr_hot.len() as u32;
+
+        if p_names_len
+            .checked_add(self.tail_name_nodes.len() as u32)
+            .is_none_or(|n| (n & TAIL_NAME_NUM_BIT) != 0)
+        {
+            return Err(KernelError::new(
+                "olean_format",
+                "lazy wave chunk combined name count overflow",
+            ));
+        }
+
+        // Convert deduplicated persistent names to a flat `CompactNameChunk` and drop the
+        // worker-local `CompactNames` intern table immediately inside the worker thread.
+        let mut p_names = CompactNameChunk::with_capacity(self.persist_names.len(), true);
+        for node in self.persist_names.iter() {
+            match node {
+                NameRef::Anonymous => p_names.push_anon(),
+                NameRef::Num { parent, n } => p_names.push_num(parent, n),
+                NameRef::Str { parent, s } => p_names.push_str(parent, s),
+            }
+        }
+        drop(self.persist_names);
+        drop(self.persist_level_map);
+        drop(self.chunk_defined);
+        drop(self.ext_ref_seen);
+
+        let has_tail = !self.t_expr_hot.is_empty()
+            || !self.tail_name_nodes.is_empty()
+            || !self.t_levels.is_empty();
+
+        let proof_tail = if !has_tail {
+            None
+        } else {
+            for (parent_and_tag, _, _) in &mut self.tail_name_nodes {
+                let is_num = *parent_and_tag & TAIL_NAME_NUM_BIT;
+                let is_tail = (*parent_and_tag & TAIL_NAME_PARENT_IS_TAIL) != 0;
+                let raw_parent = *parent_and_tag & !(TAIL_NAME_NUM_BIT | TAIL_NAME_PARENT_IS_TAIL);
+                let resolved_parent = if is_tail {
+                    p_names_len + raw_parent
                 } else {
-                    string_refs[slot] -= 1;
-                    raw.cold_strings[slot].clone()
+                    raw_parent
                 };
-                e.a = dst_strings.len() as u32;
-                dst_strings.push(s);
+                *parent_and_tag = resolved_parent | is_num;
             }
-            ExprTag::MData => {
-                e.a = expr_remap[e.a as usize];
-            }
-            ExprTag::Proj => {
-                e.a = name_remap[e.a as usize];
-                e.c = expr_remap[e.c as usize];
-            }
-        }
-        dst_hot.push(e);
-        dst_uses.push(uses);
-    }
-
-    // Remap all declaration indices in-place without cloning `Box<[NameId]>`.
-    let mut decls = std::mem::take(&mut raw.decls);
-    let remap_names_in_place = |xs: &mut [NameId]| {
-        for n in xs.iter_mut() {
-            *n = NameId(name_remap[n.0 as usize]);
-        }
-    };
-    for d in &mut decls {
-        match d {
-            Decl::Theorem {
-                name,
-                level_params,
-                ty,
-                val,
-                all,
-            } => {
-                *name = NameId(name_remap[name.0 as usize]);
-                remap_names_in_place(level_params);
-                *ty = ExprId(expr_remap[ty.0 as usize]);
-                *val = ExprId(expr_remap[val.0 as usize]);
-                remap_names_in_place(all);
-            }
-            Decl::Axiom {
-                name,
-                level_params,
-                ty,
-                ..
-            }
-            | Decl::Quot {
-                name,
-                level_params,
-                ty,
-                ..
-            } => {
-                *name = NameId(name_remap[name.0 as usize]);
-                remap_names_in_place(level_params);
-                *ty = ExprId(expr_remap[ty.0 as usize]);
-            }
-            Decl::Definition {
-                name,
-                level_params,
-                ty,
-                val,
-                all,
-                ..
-            }
-            | Decl::Opaque {
-                name,
-                level_params,
-                ty,
-                val,
-                all,
-                ..
-            } => {
-                *name = NameId(name_remap[name.0 as usize]);
-                remap_names_in_place(level_params);
-                *ty = ExprId(expr_remap[ty.0 as usize]);
-                *val = ExprId(expr_remap[val.0 as usize]);
-                remap_names_in_place(all);
-            }
-            Decl::Inductive(info) => {
-                info.name = NameId(name_remap[info.name.0 as usize]);
-                remap_names_in_place(&mut info.level_params);
-                info.ty = ExprId(expr_remap[info.ty.0 as usize]);
-                remap_names_in_place(&mut info.all);
-                remap_names_in_place(&mut info.ctors);
-            }
-            Decl::Constructor(info) => {
-                info.name = NameId(name_remap[info.name.0 as usize]);
-                remap_names_in_place(&mut info.level_params);
-                info.ty = ExprId(expr_remap[info.ty.0 as usize]);
-                info.indep_ind = NameId(name_remap[info.indep_ind.0 as usize]);
-            }
-            Decl::Recursor(info) => {
-                info.name = NameId(name_remap[info.name.0 as usize]);
-                remap_names_in_place(&mut info.level_params);
-                info.ty = ExprId(expr_remap[info.ty.0 as usize]);
-                remap_names_in_place(&mut info.all);
-                for r in info.rules.iter_mut() {
-                    r.ctor = NameId(name_remap[r.ctor.0 as usize]);
-                    r.rhs = ExprId(expr_remap[r.rhs.0 as usize]);
+            for l in &mut self.t_levels {
+                match l {
+                    LevelNode::Zero => {}
+                    LevelNode::Param(n) => {
+                        *n = NameId(untag_tail(n.0, p_names_len));
+                    }
+                    LevelNode::Succ(a) => {
+                        *a = LevelId(untag_tail(a.0, p_levels_len));
+                    }
+                    LevelNode::Max(a, b) | LevelNode::IMax(a, b) => {
+                        *a = LevelId(untag_tail(a.0, p_levels_len));
+                        *b = LevelId(untag_tail(b.0, p_levels_len));
+                    }
                 }
             }
-        }
-    }
-    let inductive_blocks = std::mem::take(&mut raw.inductive_blocks);
+            for b in &mut self.t_cold_binders {
+                b.name = NameId(untag_tail(b.name.0, p_names_len));
+            }
+            for l in &mut self.t_cold_levels {
+                *l = LevelId(untag_tail(l.0, p_levels_len));
+            }
+            for e in &mut self.t_expr_hot {
+                match e.tag {
+                    ExprTag::BVar
+                    | ExprTag::FVar
+                    | ExprTag::LitNat
+                    | ExprTag::LitStr
+                    | ExprTag::LitBytes => {}
+                    ExprTag::Sort => {
+                        e.a = untag_tail(e.a, p_levels_len);
+                    }
+                    ExprTag::Const => {
+                        e.a = untag_tail(e.a, p_names_len);
+                    }
+                    ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                        e.a = untag_tail(e.a, p_exprs_len);
+                        e.b = untag_tail(e.b, p_exprs_len);
+                    }
+                    ExprTag::LetE => {
+                        e.a = untag_tail(e.a, p_exprs_len);
+                        e.b = untag_tail(e.b, p_exprs_len);
+                        e.c = untag_tail(e.c, p_exprs_len);
+                    }
+                    ExprTag::MData => {
+                        e.a = untag_tail(e.a, p_exprs_len);
+                    }
+                    ExprTag::Proj => {
+                        e.a = untag_tail(e.a, p_names_len);
+                        e.c = untag_tail(e.c, p_exprs_len);
+                    }
+                }
+            }
+            for d in &mut self.decls {
+                if let Decl::Theorem { val, .. } = d {
+                    *val = ExprId(untag_tail(val.0, p_exprs_len));
+                }
+            }
+            Some(ProofTailShard {
+                extra_names: CompactNameChunk {
+                    nodes: self.tail_name_nodes,
+                    bytes: self.tail_name_bytes,
+                    has_anon_zero: false,
+                },
+                extra_levels: self.t_levels,
+                expr_hot: self.t_expr_hot,
+                expr_uses: self.t_expr_uses,
+                cold_binders: self.t_cold_binders,
+                cold_levels: self.t_cold_levels,
+                cold_bignats: self.t_cold_bignats,
+                cold_strings: self.t_cold_strings,
+            })
+        };
 
-    let persist = PersistShard {
-        names: p_names,
-        levels: p_levels,
-        expr_hot: p_expr_hot,
-        expr_uses: p_expr_uses,
-        cold_binders: p_cold_binders,
-        cold_levels: p_cold_levels,
-        cold_bignats: p_cold_bignats,
-        cold_strings: p_cold_strings,
-        decls,
-        inductive_blocks,
-    };
-    let proof_tail = if t_expr_hot.is_empty() && t_names.is_empty() && t_levels.is_empty() {
-        None
-    } else {
-        Some(ProofTailShard {
-            extra_names: t_names,
-            extra_levels: t_levels,
-            expr_hot: t_expr_hot,
-            expr_uses: t_expr_uses,
-            cold_binders: t_cold_binders,
-            cold_levels: t_cold_levels,
-            cold_bignats: t_cold_bignats,
-            cold_strings: t_cold_strings,
+        let persist = PersistShard {
+            names: p_names,
+            levels: self.persist_levels,
+            expr_hot: self.p_expr_hot,
+            expr_uses: self.p_expr_uses,
+            cold_binders: self.p_cold_binders,
+            cold_levels: self.p_cold_levels,
+            cold_bignats: self.p_cold_bignats,
+            cold_strings: self.p_cold_strings,
+            decls: self.decls,
+            inductive_blocks: self.inductive_blocks,
+        };
+
+        Ok(DecodedLazyModule {
+            persist: Some(persist),
+            proof_tail,
+            persist_exprs_len: p_exprs_len,
+            persist_base: 0,
+            name_map: Vec::new(),
+            level_map: Vec::new(),
+            private_files_loaded: self.private_files_loaded,
+            total_bytes: self.total_bytes,
+            digests: self.digests,
+            needs_wave_topo: self.needs_wave_topo,
+            external_persist_refs: self.external_persist_refs,
         })
-    };
-    (persist, proof_tail, p_exprs_len)
+    }
 }
 
-fn decode_lazy_module(
+/// Split a single module `GlobalArena` into `(PersistShard, Option<ProofTailShard>, persist_exprs_len)`.
+#[cfg(test)]
+fn split_lazy_module(raw: GlobalArena) -> (PersistShard, Option<ProofTailShard>, u32) {
+    let mut scratch = LazySplitScratch::default();
+    let mut builder = LazyChunkBuilder::new();
+    builder
+        .push_module(raw, &mut scratch, false)
+        .expect("split_lazy_module single module");
+    let mut decoded = builder.finish().expect("finish single module");
+    (
+        decoded.persist.take().expect("persist shard"),
+        decoded.proof_tail.take(),
+        decoded.persist_exprs_len,
+    )
+}
+
+fn decode_module_into_chunk(
     entry: &LazyModuleEntry,
     include_private: bool,
     collect_digests: bool,
-) -> Result<DecodedLazyModule> {
+    builder: &mut LazyChunkBuilder,
+    scratch: &mut LazySplitScratch,
+) -> Result<()> {
     let (resolved, pub_file, pub_len) = open_regular_contained_file(
         &entry.public_path,
         &entry.canonical_root,
@@ -1198,9 +1875,8 @@ fn decode_lazy_module(
             "module metadata changed between discovery and decode",
         ));
     }
-    let mut digests = Vec::new();
     if collect_digests {
-        digests.push(LoadedInputDigest {
+        builder.digests.push(LoadedInputDigest {
             module: entry.name.clone(),
             kind: "olean",
             ext: "olean",
@@ -1208,7 +1884,7 @@ fn decode_lazy_module(
             sha256: crate::receipt::sha256_hex(&pub_bytes),
         });
         if let Some(ref priv_bytes) = private {
-            digests.push(LoadedInputDigest {
+            builder.digests.push(LoadedInputDigest {
                 module: entry.name.clone(),
                 kind: "olean_private",
                 ext: "olean.private",
@@ -1217,7 +1893,7 @@ fn decode_lazy_module(
             });
         }
         if let Some(ref srv_bytes) = server {
-            digests.push(LoadedInputDigest {
+            builder.digests.push(LoadedInputDigest {
                 module: entry.name.clone(),
                 kind: "olean_server",
                 ext: "olean.server",
@@ -1226,119 +1902,217 @@ fn decode_lazy_module(
             });
         }
     }
-    if let Some(priv_bytes) = private {
+    let (mut arena, mod_bytes, has_private) = if let Some(priv_bytes) = private {
         let srv_bytes = server;
-        let (arena, _constants, _upgrades) =
-            lower_private_parts(&pub_bytes, srv_bytes.as_deref(), &priv_bytes)?;
+        let (arena, _constants, _upgrades) = lower_private_parts_with_scratch(
+            &pub_bytes,
+            srv_bytes.as_deref(),
+            &priv_bytes,
+            &mut scratch.decode,
+        )?;
         let total_bytes = (pub_bytes.len() as u64)
             .saturating_add(priv_bytes.len() as u64)
             .saturating_add(srv_bytes.as_ref().map_or(0, |v| v.len() as u64));
         drop(pub_bytes);
         drop(priv_bytes);
         drop(srv_bytes);
-        let (persist, proof_tail, persist_exprs_len) = split_lazy_module(arena);
-        return Ok(DecodedLazyModule {
-            persist: Some(persist),
-            proof_tail,
-            persist_exprs_len,
-            persist_base: 0,
-            name_map: Vec::new(),
-            level_map: Vec::new(),
-            has_private: true,
-            total_bytes,
-            digests,
-        });
-    }
-    if let Some(srv_bytes) = server {
-        let (arena, _constants, _upgrades) = lower_private_parts(&pub_bytes, None, &srv_bytes)?;
+        (arena, total_bytes, true)
+    } else if let Some(srv_bytes) = server {
+        let (arena, _constants, _upgrades) =
+            lower_private_parts_with_scratch(&pub_bytes, None, &srv_bytes, &mut scratch.decode)?;
         let total_bytes = (pub_bytes.len() as u64).saturating_add(srv_bytes.len() as u64);
         drop(pub_bytes);
         drop(srv_bytes);
-        let (persist, proof_tail, persist_exprs_len) = split_lazy_module(arena);
-        return Ok(DecodedLazyModule {
-            persist: Some(persist),
-            proof_tail,
-            persist_exprs_len,
-            persist_base: 0,
-            name_map: Vec::new(),
-            level_map: Vec::new(),
-            has_private: false,
-            total_bytes,
-            digests,
-        });
-    }
-    let total_bytes = pub_bytes.len() as u64;
-    // `load_olean_into_arena` immediately allocates an exact-sized staged arena for
-    // empty targets, so avoid redundant upfront preallocation here.
-    let mut arena = GlobalArena::new();
-    load_olean_into_arena(&pub_bytes, &mut arena)?;
-    drop(pub_bytes);
-    let (persist, proof_tail, persist_exprs_len) = split_lazy_module(arena);
-    Ok(DecodedLazyModule {
-        persist: Some(persist),
-        proof_tail,
-        persist_exprs_len,
-        persist_base: 0,
-        name_map: Vec::new(),
-        level_map: Vec::new(),
-        has_private: false,
-        total_bytes,
-        digests,
-    })
-}
-
-fn decode_wave_modules(
-    wave_entries: &[LazyModuleEntry],
-    include_private: bool,
-    threads: usize,
-    collect_digests: bool,
-) -> Result<Vec<DecodedLazyModule>> {
-    let worker_count = threads.min(wave_entries.len()).max(1);
-    if worker_count == 1 {
-        let mut shards = Vec::with_capacity(wave_entries.len());
-        for entry in wave_entries {
-            shards.push(
-                decode_lazy_module(entry, include_private, collect_digests)
-                    .map_err(|err| context(&entry.name, err))?,
-            );
-        }
-        return Ok(shards);
-    }
-
-    let mut decoded_slots: Vec<Option<Result<DecodedLazyModule>>> =
-        (0..wave_entries.len()).map(|_| None).collect();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let shared_slots = Mutex::new(&mut decoded_slots);
-
-    let worker = || loop {
-        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let Some(entry) = wave_entries.get(i) else {
-            break;
-        };
-        let res = decode_lazy_module(entry, include_private, collect_digests)
-            .map_err(|err| context(&entry.name, err));
-        shared_slots.lock().expect("wave decode slot")[i] = Some(res);
+        (arena, total_bytes, false)
+    } else {
+        let total_bytes = pub_bytes.len() as u64;
+        // `load_olean_into_arena_with_scratch` immediately allocates an exact-sized staged arena
+        // for empty targets, so avoid redundant upfront preallocation here.
+        let mut arena = GlobalArena::new();
+        load_olean_into_arena_with_scratch(&pub_bytes, &mut arena, &mut scratch.decode)?;
+        drop(pub_bytes);
+        (arena, total_bytes, false)
     };
 
-    thread::scope(|scope| {
-        let mut peers = Vec::with_capacity(worker_count.saturating_sub(1));
-        for _ in 1..worker_count {
-            match thread::Builder::new().spawn_scoped(scope, worker) {
-                Ok(peer) => peers.push(peer),
-                Err(_) => break,
+    // Sort intra-module declarations in parallel on the decode worker thread so Phase A can
+    // skip the single-threaded wave-level `topo_sort_arena_range` whenever cross-module
+    // persistent references are already satisfied.
+    crate::kernel::decl::topo_sort_olean_arena(&mut arena)?;
+
+    builder.total_bytes = builder.total_bytes.saturating_add(mod_bytes);
+    if has_private {
+        builder.private_files_loaded += 1;
+    }
+    builder.push_module(arena, scratch, true)
+}
+
+fn decode_lazy_chunk(
+    chunk_entries: &[LazyModuleEntry],
+    include_private: bool,
+    collect_digests: bool,
+    scratch: &mut LazySplitScratch,
+) -> Result<DecodedLazyModule> {
+    let mut builder = LazyChunkBuilder::new();
+    for entry in chunk_entries {
+        decode_module_into_chunk(
+            entry,
+            include_private,
+            collect_digests,
+            &mut builder,
+            scratch,
+        )
+        .map_err(|err| context(&entry.name, err))?;
+    }
+    scratch.trim_if_huge();
+    builder.finish()
+}
+
+/// Partition one wave's contiguous module list into byte-weighted contiguous chunk ranges so
+/// decode workers balance cleanly and deduplicate persistent names/levels per chunk in parallel.
+fn partition_wave_chunks(
+    wave_entries: &[LazyModuleEntry],
+    target_chunks: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let n = wave_entries.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let chunks_count = target_chunks.clamp(1, n);
+    if chunks_count == 1 {
+        return std::iter::once(0..n).collect();
+    }
+    if chunks_count == n {
+        return (0..n).map(|i| i..i + 1).collect();
+    }
+    let mut remaining_weight: u64 = wave_entries.iter().map(|e| e.total_bytes().max(4096)).sum();
+    let mut remaining_chunks = chunks_count;
+    let mut out = Vec::with_capacity(chunks_count);
+    let mut idx = 0usize;
+    while remaining_chunks > 0 && idx < n {
+        let target = remaining_weight.div_ceil(remaining_chunks as u64);
+        let start = idx;
+        let mut group_weight = 0u64;
+        let min_left_after = remaining_chunks - 1;
+        while idx < n {
+            group_weight = group_weight.saturating_add(wave_entries[idx].total_bytes().max(4096));
+            idx += 1;
+            let items_left = n - idx;
+            if items_left == min_left_after
+                || (group_weight >= target && items_left >= min_left_after)
+            {
+                break;
             }
         }
-        worker();
-        for peer in peers {
-            peer.join().expect("lazy wave decode worker panicked");
-        }
-    });
-
-    let mut shards = Vec::with_capacity(wave_entries.len());
-    for slot in decoded_slots {
-        shards.push(slot.expect("decoded wave module")?);
+        remaining_weight = remaining_weight.saturating_sub(group_weight);
+        remaining_chunks -= 1;
+        out.push(start..idx);
     }
-    Ok(shards)
+    out
+}
+
+/// O(delta) validation of inductive block spans in `wave_decl_start..arena.decls.len()` used when
+/// a wave satisfies the topological-order fast path and skips full `topo_sort_arena_range`.
+fn validate_wave_inductive_block_spans(
+    arena: &GlobalArena,
+    wave_decl_start: usize,
+    wave_block_start: usize,
+) -> Result<()> {
+    if wave_block_start > arena.inductive_blocks.len() {
+        return Err(KernelError::new(
+            "INVALID_IND_BLOCK_SPAN",
+            "wave_block_start out of bounds",
+        ));
+    }
+    if let Some(prev) = arena.inductive_blocks[..wave_block_start]
+        .iter()
+        .rev()
+        .find(|s| s.recs_end > s.types_start)
+    {
+        if (prev.recs_end as usize) > wave_decl_start {
+            return Err(KernelError::new(
+                "INVALID_BASE_DECL",
+                format!(
+                    "base_decl_len {wave_decl_start} splits inductive block {}..{}",
+                    prev.types_start, prev.recs_end
+                ),
+            ));
+        }
+    }
+    let mut block_idx = wave_block_start;
+    let mut decl_idx = wave_decl_start;
+    while decl_idx < arena.decls.len() {
+        if let Some(span) = arena.inductive_blocks.get(block_idx).copied() {
+            if span.types_start as usize == decl_idx {
+                if !(span.types_start <= span.types_end
+                    && span.types_end == span.ctors_start
+                    && span.ctors_start <= span.ctors_end
+                    && span.ctors_end == span.recs_start
+                    && span.recs_start <= span.recs_end
+                    && (span.recs_end as usize) <= arena.decls.len())
+                {
+                    return Err(KernelError::new(
+                        "INVALID_IND_BLOCK_SPAN",
+                        "malformed inductive block slice bounds",
+                    ));
+                }
+                if span.types_start == span.types_end {
+                    return Err(KernelError::new(
+                        "IND_EMPTY_BLOCK",
+                        "inductive block must contain at least one inductive type",
+                    ));
+                }
+                for idx in span.types_start..span.types_end {
+                    if !matches!(arena.decls[idx as usize], Decl::Inductive(_)) {
+                        return Err(KernelError::new(
+                            "INVALID_IND_BLOCK_SPAN",
+                            "expected Inductive decl in types slice",
+                        ));
+                    }
+                }
+                for idx in span.ctors_start..span.ctors_end {
+                    if !matches!(arena.decls[idx as usize], Decl::Constructor(_)) {
+                        return Err(KernelError::new(
+                            "INVALID_IND_BLOCK_SPAN",
+                            "expected Constructor decl in ctors slice",
+                        ));
+                    }
+                }
+                for idx in span.recs_start..span.recs_end {
+                    if !matches!(arena.decls[idx as usize], Decl::Recursor(_)) {
+                        return Err(KernelError::new(
+                            "INVALID_IND_BLOCK_SPAN",
+                            "expected Recursor decl in recs slice",
+                        ));
+                    }
+                }
+                decl_idx = span.recs_end as usize;
+                block_idx += 1;
+                continue;
+            } else if (span.types_start as usize) < decl_idx {
+                return Err(KernelError::new(
+                    "INVALID_IND_BLOCK_SPAN",
+                    "inductive block span out of order",
+                ));
+            }
+        }
+        if matches!(
+            arena.decls[decl_idx],
+            Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_)
+        ) {
+            return Err(KernelError::new(
+                "INVALID_IND_BLOCK_SPAN",
+                "stray inductive/constructor/recursor outside inductive block span",
+            ));
+        }
+        decl_idx += 1;
+    }
+    if block_idx != arena.inductive_blocks.len() {
+        return Err(KernelError::new(
+            "INVALID_IND_BLOCK_SPAN",
+            "trailing inductive block span out of range",
+        ));
+    }
+    Ok(())
 }
 
 #[inline]
@@ -1429,22 +2203,90 @@ fn intern_level_nodes_into(
     }
 }
 
+/// Grow `v` smoothly (~1.4x of `base_len_after_wave` + `slack`) while staying strictly below
+/// `GlobalArena::rollback`'s `1.5 * base + slack` shrink ceiling so consecutive waves avoid
+/// realloc/shrink ping-pong, while outlier spikes allocate exact peak and reclaim on rollback.
+#[inline]
+fn reserve_vec_smooth<T>(v: &mut Vec<T>, extra: usize, base_len_after_wave: usize, slack: usize) {
+    let need = v.len().saturating_add(extra);
+    if v.capacity() >= need {
+        return;
+    }
+    let rollback_ceiling = base_len_after_wave
+        .saturating_add(base_len_after_wave / 2)
+        .saturating_add(slack);
+    let geometric_target = base_len_after_wave
+        .saturating_add((base_len_after_wave / 5).saturating_mul(2))
+        .saturating_add(slack);
+    let target = geometric_target.min(rollback_ceiling).max(need);
+    v.reserve_exact(target.saturating_sub(v.len()));
+}
+
+/// Reserve a vector in Phase A for persistent additions (`p_extra`) and, whenever the wave's
+/// proof-tail (`t_extra`) fits within `GlobalArena::rollback`'s shrink ceiling, include `t_extra`
+/// in the same reservation so Phase B performs zero additional reallocations.
+#[inline]
+fn reserve_vec_phase_a<T>(v: &mut Vec<T>, p_extra: usize, t_extra: usize, slack: usize) {
+    let base_after_wave = v.len().saturating_add(p_extra);
+    let rollback_ceiling = base_after_wave
+        .saturating_add(base_after_wave / 2)
+        .saturating_add(slack);
+    let combined_extra = if base_after_wave.saturating_add(t_extra) <= rollback_ceiling {
+        p_extra.saturating_add(t_extra)
+    } else {
+        p_extra
+    };
+    reserve_vec_smooth(v, combined_extra, base_after_wave, slack);
+}
+
+struct StageWaveOutcome {
+    pending_proofs: Vec<PendingTheoremProof>,
+    has_merge_dups: bool,
+    needs_wave_topo: bool,
+}
+
 /// Phase A shared by single-phase and two-phase lazy loaders:
-/// 1. Intern each shard's persistent names once and pre-scan all `Decl::Theorem` in this wave into
-///    `pending_theorem_all`, checking `all` consistency against previously verified theorems and
-///    other theorems in the wave so same-wave `[Axiom, Axiom, Theorem]` orderings are never
-///    spuriously rejected;
-/// 2. Bulk-append each shard's pre-split persistent expressions into `arena`, stage persistent
+/// 1. Intern each shard's persistent names once, pre-scan all `Decl::Theorem` in this wave into
+///    `pending_theorem_all`, and pre-reserve `arena` vectors smoothly to avoid realloc ping-pong;
+/// 2. Verify whether every chunk's external persistent refs are already declared in `arena`,
+///    bulk-append each shard's pre-split persistent expressions into `arena`, stage persistent
 ///    declarations and proof-stripped theorem stubs, and IMMEDIATELY drop each shard's
 ///    `PersistShard` before moving on to the next shard / `merge_reexports` / `verify_wave_durable`.
 fn stage_wave_persistent(
     shards: &mut [DecodedLazyModule],
     arena: &mut GlobalArena,
     verified_theorem_all: &VerifiedTheoremAll,
-) -> Result<Vec<PendingTheoremProof>> {
+) -> Result<StageWaveOutcome> {
     let mut pending_theorem_all = VerifiedTheoremAll::default();
+    let mut total_p_exprs = 0usize;
+    let mut total_p_binders = 0usize;
+    let mut total_p_levels = 0usize;
+    let mut total_p_bignats = 0usize;
+    let mut total_p_strings = 0usize;
+    let mut total_decls = 0usize;
+    let mut total_blocks = 0usize;
+    let mut total_t_exprs = 0usize;
+    let mut total_t_binders = 0usize;
+    let mut total_t_levels = 0usize;
+    let mut total_t_bignats = 0usize;
+    let mut total_t_strings = 0usize;
+
     for shard in shards.iter_mut() {
         let persist = shard.persist.as_mut().expect("persist shard present");
+        total_p_exprs = total_p_exprs.saturating_add(persist.expr_hot.len());
+        total_p_binders = total_p_binders.saturating_add(persist.cold_binders.len());
+        total_p_levels = total_p_levels.saturating_add(persist.cold_levels.len());
+        total_p_bignats = total_p_bignats.saturating_add(persist.cold_bignats.len());
+        total_p_strings = total_p_strings.saturating_add(persist.cold_strings.len());
+        total_decls = total_decls.saturating_add(persist.decls.len());
+        total_blocks = total_blocks.saturating_add(persist.inductive_blocks.len());
+        if let Some(tail) = shard.proof_tail.as_ref() {
+            total_t_exprs = total_t_exprs.saturating_add(tail.expr_hot.len());
+            total_t_binders = total_t_binders.saturating_add(tail.cold_binders.len());
+            total_t_levels = total_t_levels.saturating_add(tail.cold_levels.len());
+            total_t_bignats = total_t_bignats.saturating_add(tail.cold_bignats.len());
+            total_t_strings = total_t_strings.saturating_add(tail.cold_strings.len());
+        }
         let p_names = std::mem::take(&mut persist.names);
         intern_name_nodes_into(p_names, &mut shard.name_map, arena);
         for d in &persist.decls {
@@ -1471,11 +2313,58 @@ fn stage_wave_persistent(
         }
     }
 
+    // Reserve smoothly once per wave with slacks matching `GlobalArena::rollback` so consecutive
+    // waves perform O(log N) reallocations and zero shrink/regrow ping-pong.
+    reserve_vec_phase_a(&mut arena.expr_hot, total_p_exprs, total_t_exprs, 65_536);
+    reserve_vec_phase_a(&mut arena.expr_uses, total_p_exprs, total_t_exprs, 65_536);
+    reserve_vec_phase_a(
+        &mut arena.cold_binders,
+        total_p_binders,
+        total_t_binders,
+        16_384,
+    );
+    reserve_vec_phase_a(
+        &mut arena.cold_levels,
+        total_p_levels,
+        total_t_levels,
+        16_384,
+    );
+    reserve_vec_phase_a(
+        &mut arena.cold_bignats,
+        total_p_bignats,
+        total_t_bignats,
+        4_096,
+    );
+    reserve_vec_phase_a(
+        &mut arena.cold_strings,
+        total_p_strings,
+        total_t_strings,
+        4_096,
+    );
+    reserve_vec_phase_a(&mut arena.decls, total_decls, 0, 4_096);
+    reserve_vec_phase_a(&mut arena.inductive_blocks, total_blocks, 0, 4_096);
+
     let mut pending_proofs: Vec<PendingTheoremProof> = Vec::new();
     let mut wave_theorem_origin: FxHashSet<NameId> = FxHashSet::default();
+    let mut has_merge_dups = false;
+    let mut needs_wave_topo = false;
 
     for (shard_idx, shard) in shards.iter_mut().enumerate() {
         let mut persist = shard.persist.take().expect("persist shard present");
+        let ext_refs = std::mem::take(&mut shard.external_persist_refs);
+        if !needs_wave_topo {
+            if shard.needs_wave_topo {
+                needs_wave_topo = true;
+            } else {
+                for ext_local in ext_refs {
+                    let global_name = shard.name_map[ext_local.0 as usize];
+                    if arena.get_decl_id(global_name).is_none() {
+                        needs_wave_topo = true;
+                        break;
+                    }
+                }
+            }
+        }
         intern_level_nodes_into(
             &persist.levels,
             &shard.name_map,
@@ -1610,6 +2499,12 @@ fn stage_wave_persistent(
                             });
                         }
                     } else {
+                        if let Some(existing) = arena.get_decl_id(r_name) {
+                            has_merge_dups = true;
+                            if matches!(arena.get_decl(existing), Decl::Axiom { .. }) {
+                                needs_wave_topo = true;
+                            }
+                        }
                         arena.push_decl(Decl::Axiom {
                             name: r_name,
                             level_params,
@@ -1630,6 +2525,12 @@ fn stage_wave_persistent(
                     let r_name = name_map[name.0 as usize];
                     remap_names_slice(name_map, &mut level_params);
                     remap_names_slice(name_map, &mut all);
+                    if let Some(existing) = arena.get_decl_id(r_name) {
+                        has_merge_dups = true;
+                        if matches!(arena.get_decl(existing), Decl::Axiom { .. }) {
+                            needs_wave_topo = true;
+                        }
+                    }
                     arena.push_decl(Decl::Definition {
                         name: r_name,
                         level_params,
@@ -1651,6 +2552,12 @@ fn stage_wave_persistent(
                     let r_name = name_map[name.0 as usize];
                     remap_names_slice(name_map, &mut level_params);
                     remap_names_slice(name_map, &mut all);
+                    if let Some(existing) = arena.get_decl_id(r_name) {
+                        has_merge_dups = true;
+                        if matches!(arena.get_decl(existing), Decl::Axiom { .. }) {
+                            needs_wave_topo = true;
+                        }
+                    }
                     arena.push_decl(Decl::Opaque {
                         name: r_name,
                         level_params,
@@ -1668,6 +2575,10 @@ fn stage_wave_persistent(
                 } => {
                     let r_name = name_map[name.0 as usize];
                     remap_names_slice(name_map, &mut level_params);
+                    if arena.get_decl_id(r_name).is_some() {
+                        has_merge_dups = true;
+                    }
+                    needs_wave_topo = true;
                     arena.push_decl(Decl::Quot {
                         name: r_name,
                         level_params,
@@ -1681,6 +2592,12 @@ fn stage_wave_persistent(
                     info.ty = ExprId(persist_base + info.ty.0);
                     remap_names_slice(name_map, &mut info.all);
                     remap_names_slice(name_map, &mut info.ctors);
+                    if let Some(existing) = arena.get_decl_id(info.name) {
+                        has_merge_dups = true;
+                        if matches!(arena.get_decl(existing), Decl::Axiom { .. }) {
+                            needs_wave_topo = true;
+                        }
+                    }
                     arena.push_decl(Decl::Inductive(info));
                 }
                 Decl::Constructor(mut info) => {
@@ -1688,6 +2605,12 @@ fn stage_wave_persistent(
                     remap_names_slice(name_map, &mut info.level_params);
                     info.ty = ExprId(persist_base + info.ty.0);
                     info.indep_ind = name_map[info.indep_ind.0 as usize];
+                    if let Some(existing) = arena.get_decl_id(info.name) {
+                        has_merge_dups = true;
+                        if matches!(arena.get_decl(existing), Decl::Axiom { .. }) {
+                            needs_wave_topo = true;
+                        }
+                    }
                     arena.push_decl(Decl::Constructor(info));
                 }
                 Decl::Recursor(mut info) => {
@@ -1698,6 +2621,12 @@ fn stage_wave_persistent(
                     for r in info.rules.iter_mut() {
                         r.ctor = name_map[r.ctor.0 as usize];
                         r.rhs = ExprId(persist_base + r.rhs.0);
+                    }
+                    if let Some(existing) = arena.get_decl_id(info.name) {
+                        has_merge_dups = true;
+                        if matches!(arena.get_decl(existing), Decl::Axiom { .. }) {
+                            needs_wave_topo = true;
+                        }
                     }
                     arena.push_decl(Decl::Recursor(info));
                 }
@@ -1726,7 +2655,11 @@ fn stage_wave_persistent(
         }
     }
 
-    Ok(pending_proofs)
+    Ok(StageWaveOutcome {
+        pending_proofs,
+        has_merge_dups,
+        needs_wave_topo,
+    })
 }
 
 /// Phase B shared helper: bulk-append each shard's pre-split `ProofTailShard` strictly above
@@ -1752,14 +2685,28 @@ fn materialize_wave_proofs(
         let mut total_exprs = 0usize;
         let mut total_binders = 0usize;
         let mut total_levels = 0usize;
+        let mut total_bignats = 0usize;
+        let mut total_strings = 0usize;
         for shard in shards.iter() {
             if let Some(tail) = shard.proof_tail.as_ref() {
                 total_exprs = total_exprs.saturating_add(tail.expr_hot.len());
                 total_binders = total_binders.saturating_add(tail.cold_binders.len());
                 total_levels = total_levels.saturating_add(tail.cold_levels.len());
+                total_bignats = total_bignats.saturating_add(tail.cold_bignats.len());
+                total_strings = total_strings.saturating_add(tail.cold_strings.len());
             }
         }
-        arena.reserve_ephemeral_tail(total_exprs, total_binders, total_levels);
+        let base_exprs = arena.expr_hot.len();
+        let base_binders = arena.cold_binders.len();
+        let base_levels = arena.cold_levels.len();
+        let base_bignats = arena.cold_bignats.len();
+        let base_strings = arena.cold_strings.len();
+        reserve_vec_smooth(&mut arena.expr_hot, total_exprs, base_exprs, 65_536);
+        reserve_vec_smooth(&mut arena.expr_uses, total_exprs, base_exprs, 65_536);
+        reserve_vec_smooth(&mut arena.cold_binders, total_binders, base_binders, 16_384);
+        reserve_vec_smooth(&mut arena.cold_levels, total_levels, base_levels, 16_384);
+        reserve_vec_smooth(&mut arena.cold_bignats, total_bignats, base_bignats, 4_096);
+        reserve_vec_smooth(&mut arena.cold_strings, total_strings, base_strings, 4_096);
     }
 
     let ensure_tail_expr = |shard_idx: usize,
@@ -2015,6 +2962,16 @@ where
 
 /// Unified streaming wave state machine shared by single-phase (`load_closure_lazy_with_hook`)
 /// and two-phase (`load_closure_lazy_with_two_phase_hooks*`) loaders.
+///
+/// When `threads >= 2`, spawns ONE persistent scoped background worker pool (`threads - 1`
+/// workers, each retaining reusable `LazySplitScratch` buffers across all waves) so:
+/// - zero per-wave OS threads are spawned/destroyed;
+/// - while the main thread runs single-threaded Phase A/B/D staging & rollback, all background
+///   workers decode wave `i + 1` in parallel;
+/// - during parallel verification hooks (`on_stage`), background prefetch throttles to a
+///   low-contention cap;
+/// - at wave boundaries, any remaining chunks of wave `i + 1` are finished cooperatively at full
+///   parallelism by all workers + the main thread, eliminating single-core prefetch tails.
 fn load_closure_lazy_core<F>(
     search: &OleanSearchPath,
     entries: &[impl AsRef<str>],
@@ -2043,200 +3000,523 @@ where
         ..LazyClosureSummary::default()
     };
 
-    let use_prefetch = options.prefetch_next_wave && threads >= 2 && waves.len() >= 2;
+    if waves.is_empty() {
+        summary.elapsed = total_start.elapsed();
+        summary.loading_time = summary.elapsed;
+        return Ok((arena, summary));
+    }
+
     let collect_digests = digests.is_some();
-    let prefetch_threads = if collect_digests {
-        (threads / 2).clamp(1, 2)
-    } else {
-        1
-    };
-    let mut prefetched: Option<Result<Vec<DecodedLazyModule>>> = None;
+    let include_private = options.include_private;
 
-    for (wave_index, range) in waves.iter().cloned().enumerate() {
-        let wave_entries = &plan.load_order[range];
-        let wave_mod_names: Vec<String> = wave_entries.iter().map(|e| e.name.clone()).collect();
-
-        let mut shards = match prefetched.take() {
-            Some(res) => res?,
-            None => decode_wave_modules(
-                wave_entries,
-                options.include_private,
-                threads,
-                collect_digests,
-            )?,
-        };
-        let next_entries = if use_prefetch && wave_index + 1 < waves.len() {
-            Some(&plan.load_order[waves[wave_index + 1].clone()])
-        } else {
-            None
-        };
-
-        let run_wave_body = || -> Result<()> {
-            let mut wave_bytes = 0u64;
-            for m in &mut shards {
-                wave_bytes = wave_bytes.saturating_add(m.total_bytes);
-                if m.has_private {
-                    summary.private_files_loaded += 1;
-                }
-                if let Some(out) = digests.as_deref_mut() {
-                    out.append(&mut m.digests);
-                }
+    #[allow(clippy::too_many_arguments)]
+    fn execute_wave_body<F>(
+        wave_index: usize,
+        wave_mod_names: &[String],
+        mut shards: Vec<DecodedLazyModule>,
+        two_phase: bool,
+        arena: &mut GlobalArena,
+        verified_theorem_all: &mut VerifiedTheoremAll,
+        digests: &mut Option<&mut Vec<LoadedInputDigest>>,
+        summary: &mut LazyClosureSummary,
+        hook_time: &mut Duration,
+        on_stage: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(&GlobalArena, LazyWaveStage<'_>) -> Result<()>,
+    {
+        let mut wave_bytes = 0u64;
+        for m in &mut shards {
+            wave_bytes = wave_bytes.saturating_add(m.total_bytes);
+            summary.private_files_loaded += m.private_files_loaded;
+            if let Some(out) = digests.as_deref_mut() {
+                out.append(&mut m.digests);
             }
-            summary.total_bytes = summary.total_bytes.saturating_add(wave_bytes);
+        }
+        summary.total_bytes = summary.total_bytes.saturating_add(wave_bytes);
 
-            let exprs_before_wave = arena.num_exprs();
-            let wave_decl_start = arena.num_decls();
-            let wave_block_start = arena.inductive_blocks.len();
+        let exprs_before_wave = arena.num_exprs();
+        let wave_decl_start = arena.num_decls();
+        let wave_block_start = arena.inductive_blocks.len();
 
-            // Phase A: Bulk-append pre-split persistent shards & drop them immediately BEFORE
-            // `merge_reexports`, `topo_sort_arena_range`, and Phase A2 `verify_wave_durable`.
-            let pending_proofs =
-                stage_wave_persistent(&mut shards, &mut arena, &verified_theorem_all)?;
+        // Phase A: Bulk-append pre-split persistent shards & drop them immediately BEFORE
+        // `merge_reexports`, `topo_sort_arena_range`, and Phase A2 `verify_wave_durable`.
+        let staged = stage_wave_persistent(&mut shards, arena, verified_theorem_all)?;
+        let pending_proofs = staged.pending_proofs;
 
-            merge_reexports(&mut arena, wave_decl_start, wave_block_start)?;
-            if two_phase {
-                crate::kernel::decl::topo_sort_arena_range(&mut arena, wave_decl_start)?;
-            }
-
-            let persistent_decls_added = arena.num_decls() - wave_decl_start;
-            let proof_ckpt = arena.checkpoint();
-
-            if two_phase {
-                let durable_ctx = LazyDurableWaveContext {
-                    wave_index,
-                    module_names: &wave_mod_names,
-                    wave_decl_start,
-                    wave_decl_end: arena.num_decls(),
-                };
-                let durable_hook_start = Instant::now();
-                let durable_res = on_stage(&arena, LazyWaveStage::Durable(durable_ctx));
-                hook_time += durable_hook_start.elapsed();
-                durable_res?;
-            }
-
-            // Phase B: Bulk-append wave theorem proof tails strictly ABOVE `proof_ckpt`.
-            let mut undo_slots: Vec<UndoTheoremSlot> = Vec::with_capacity(pending_proofs.len());
-            let mut materialized_slots: Vec<usize> = Vec::with_capacity(pending_proofs.len());
-            let mut extra_theorems: Vec<Decl> = Vec::new();
-            let mut upgraded_base_slots: Vec<usize> = Vec::new();
-            materialize_wave_proofs(
-                pending_proofs,
-                &mut shards,
-                &mut arena,
-                &verified_theorem_all,
-                wave_decl_start,
-                &mut undo_slots,
-                two_phase.then_some(&mut materialized_slots),
-                (!two_phase).then_some(&mut upgraded_base_slots),
-                &mut extra_theorems,
-            )?;
-
-            // Release all decoded wave shards BEFORE theorem verification runs!
-            drop(shards);
-
-            let exprs_peak_in_wave = arena.num_exprs();
-            if exprs_peak_in_wave > summary.peak_expr_nodes {
-                summary.peak_expr_nodes = exprs_peak_in_wave;
-            }
-
-            let verify_res = if two_phase {
-                let wave_ctx = LazyWaveContext {
-                    wave_index,
-                    module_names: &wave_mod_names,
-                    wave_decl_start,
-                    wave_decl_end: arena.num_decls(),
-                    proof_ckpt_exprs: proof_ckpt.exprs_len,
-                    materialized_theorem_slots: &materialized_slots,
-                    extra_theorems: &extra_theorems,
-                };
-                let hook_start = Instant::now();
-                let res = on_stage(&arena, LazyWaveStage::Theorems(wave_ctx));
-                hook_time += hook_start.elapsed();
-                res
+        if staged.has_merge_dups {
+            merge_reexports(arena, wave_decl_start, wave_block_start)?;
+        }
+        if two_phase {
+            if staged.needs_wave_topo {
+                crate::kernel::decl::topo_sort_arena_range(arena, wave_decl_start)?;
             } else {
-                match crate::kernel::decl::topo_sort_arena_range_with_upgrades(
-                    &mut arena,
-                    wave_decl_start,
-                    &upgraded_base_slots,
-                ) {
-                    Ok(()) => {
-                        for u in &mut undo_slots {
-                            let post_topo_slot = arena
-                                .get_decl_id(u.name)
-                                .expect("materialized theorem remains indexed after wave topo-sort")
-                                .0 as usize;
-                            u.slot = post_topo_slot;
-                            materialized_slots.push(post_topo_slot);
-                        }
-                        let wave_ctx = LazyWaveContext {
-                            wave_index,
-                            module_names: &wave_mod_names,
-                            wave_decl_start,
-                            wave_decl_end: arena.num_decls(),
-                            proof_ckpt_exprs: proof_ckpt.exprs_len,
-                            materialized_theorem_slots: &materialized_slots,
-                            extra_theorems: &extra_theorems,
-                        };
-                        let hook_start = Instant::now();
-                        let res = on_stage(&arena, LazyWaveStage::Theorems(wave_ctx));
-                        hook_time += hook_start.elapsed();
-                        res
+                validate_wave_inductive_block_spans(arena, wave_decl_start, wave_block_start)?;
+            }
+        }
+
+        let persistent_decls_added = arena.num_decls() - wave_decl_start;
+        let proof_ckpt = arena.checkpoint();
+
+        if two_phase {
+            let durable_ctx = LazyDurableWaveContext {
+                wave_index,
+                module_names: wave_mod_names,
+                wave_decl_start,
+                wave_decl_end: arena.num_decls(),
+            };
+            let durable_hook_start = Instant::now();
+            let durable_res = on_stage(arena, LazyWaveStage::Durable(durable_ctx));
+            *hook_time += durable_hook_start.elapsed();
+            durable_res?;
+        }
+
+        // Phase B: Bulk-append wave theorem proof tails strictly ABOVE `proof_ckpt`.
+        let mut undo_slots: Vec<UndoTheoremSlot> = Vec::with_capacity(pending_proofs.len());
+        let mut materialized_slots: Vec<usize> = Vec::with_capacity(pending_proofs.len());
+        let mut extra_theorems: Vec<Decl> = Vec::new();
+        let mut upgraded_base_slots: Vec<usize> = Vec::new();
+        materialize_wave_proofs(
+            pending_proofs,
+            &mut shards,
+            arena,
+            verified_theorem_all,
+            wave_decl_start,
+            &mut undo_slots,
+            two_phase.then_some(&mut materialized_slots),
+            (!two_phase).then_some(&mut upgraded_base_slots),
+            &mut extra_theorems,
+        )?;
+
+        // Release all decoded wave shards BEFORE theorem verification runs!
+        drop(shards);
+
+        let exprs_peak_in_wave = arena.num_exprs();
+        if exprs_peak_in_wave > summary.peak_expr_nodes {
+            summary.peak_expr_nodes = exprs_peak_in_wave;
+        }
+
+        let verify_res = if two_phase {
+            let wave_ctx = LazyWaveContext {
+                wave_index,
+                module_names: wave_mod_names,
+                wave_decl_start,
+                wave_decl_end: arena.num_decls(),
+                proof_ckpt_exprs: proof_ckpt.exprs_len,
+                materialized_theorem_slots: &materialized_slots,
+                extra_theorems: &extra_theorems,
+            };
+            let hook_start = Instant::now();
+            let res = on_stage(arena, LazyWaveStage::Theorems(wave_ctx));
+            *hook_time += hook_start.elapsed();
+            res
+        } else {
+            match crate::kernel::decl::topo_sort_arena_range_with_upgrades(
+                arena,
+                wave_decl_start,
+                &upgraded_base_slots,
+            ) {
+                Ok(()) => {
+                    for u in &mut undo_slots {
+                        let post_topo_slot = arena
+                            .get_decl_id(u.name)
+                            .expect("materialized theorem remains indexed after wave topo-sort")
+                            .0 as usize;
+                        u.slot = post_topo_slot;
+                        materialized_slots.push(post_topo_slot);
                     }
-                    Err(err) => Err(err),
+                    let wave_ctx = LazyWaveContext {
+                        wave_index,
+                        module_names: wave_mod_names,
+                        wave_decl_start,
+                        wave_decl_end: arena.num_decls(),
+                        proof_ckpt_exprs: proof_ckpt.exprs_len,
+                        materialized_theorem_slots: &materialized_slots,
+                        extra_theorems: &extra_theorems,
+                    };
+                    let hook_start = Instant::now();
+                    let res = on_stage(arena, LazyWaveStage::Theorems(wave_ctx));
+                    *hook_time += hook_start.elapsed();
+                    res
                 }
+                Err(err) => Err(err),
+            }
+        };
+
+        // Phase D: Unconditionally demote verified theorems back to proof-stripped stubs & reclaim!
+        drop(extra_theorems);
+        let theorems_materialized = undo_slots.len();
+        for u in undo_slots {
+            arena.decls[u.slot] = u.stub_decl;
+            if verify_res.is_ok() {
+                verified_theorem_all.insert_compact(u.name, u.all);
+            }
+        }
+        arena.rollback(proof_ckpt);
+
+        verify_res?;
+
+        let exprs_after_reclaim = arena.num_exprs();
+        let exprs_reclaimed = exprs_peak_in_wave.saturating_sub(exprs_after_reclaim);
+        summary.theorems_verified_and_stripped += theorems_materialized;
+        summary.total_exprs_reclaimed += exprs_reclaimed;
+        summary.wave_reports.push(LazyWaveReport {
+            wave_index,
+            modules: wave_mod_names.len(),
+            wave_bytes,
+            persistent_decls_added,
+            theorems_materialized,
+            exprs_before_wave,
+            exprs_peak_in_wave,
+            exprs_after_reclaim,
+            exprs_reclaimed,
+        });
+        Ok(())
+    }
+
+    if threads <= 1 {
+        let mut scratch = LazySplitScratch::default();
+        for (wave_index, range) in waves.iter().cloned().enumerate() {
+            let wave_entries = &plan.load_order[range];
+            let wave_mod_names: Vec<String> = wave_entries.iter().map(|e| e.name.clone()).collect();
+            let chunk =
+                decode_lazy_chunk(wave_entries, include_private, collect_digests, &mut scratch)?;
+            execute_wave_body(
+                wave_index,
+                &wave_mod_names,
+                vec![chunk],
+                two_phase,
+                &mut arena,
+                &mut verified_theorem_all,
+                &mut digests,
+                &mut summary,
+                &mut hook_time,
+                &mut on_stage,
+            )?;
+        }
+    } else {
+        struct LazyWavePool {
+            wave_offset: usize,
+            chunk_ranges: Vec<std::ops::Range<usize>>,
+            results: Vec<Option<Result<DecodedLazyModule>>>,
+            next_chunk: usize,
+            earliest_err_chunk: usize,
+            active_bg_workers: usize,
+            max_bg_workers: usize,
+            wave_gen: usize,
+            shutdown: bool,
+        }
+
+        struct BgWorkerGuard<'a> {
+            pool: &'a Mutex<LazyWavePool>,
+            cv: &'a Condvar,
+            in_chunk: bool,
+            armed: bool,
+        }
+
+        impl Drop for BgWorkerGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut p = match self.pool.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    if self.in_chunk {
+                        p.active_bg_workers = p.active_bg_workers.saturating_sub(1);
+                    }
+                    p.shutdown = true;
+                    self.cv.notify_all();
+                }
+            }
+        }
+
+        struct MainShutdownGuard<'a> {
+            pool: &'a Mutex<LazyWavePool>,
+            cv: &'a Condvar,
+        }
+
+        impl Drop for MainShutdownGuard<'_> {
+            fn drop(&mut self) {
+                let mut p = match self.pool.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                p.shutdown = true;
+                self.cv.notify_all();
+            }
+        }
+
+        let all_entries: &[LazyModuleEntry] = &plan.load_order;
+        let use_prefetch = options.prefetch_next_wave && waves.len() >= 2;
+        // Keep only a low-contention persistent prefetch worker count alive during verification
+        // (`1` in standard `--lazy-proofs`, `<= 2` when also hashing SHA-256 digests) so extra
+        // sleeping decode threads never pin idle allocator heaps alongside verification workers.
+        // At wave boundaries, any remaining chunks are burst-finished cooperatively across all
+        // `threads` cores by the main thread + short-lived scoped helpers that exit before the
+        // next verification phase begins.
+        let prefetch_bg_workers = if !use_prefetch {
+            0
+        } else if collect_digests {
+            (threads / 2).clamp(1, 2)
+        } else {
+            1
+        };
+        let target_chunks_per_wave = threads.saturating_mul(2);
+
+        let pool = Mutex::new(LazyWavePool {
+            wave_offset: 0,
+            chunk_ranges: Vec::new(),
+            results: Vec::new(),
+            next_chunk: 0,
+            earliest_err_chunk: 0,
+            active_bg_workers: 0,
+            max_bg_workers: 0,
+            wave_gen: 0,
+            shutdown: false,
+        });
+        let cv = Condvar::new();
+
+        let publish_wave = |wave_range: std::ops::Range<usize>, initial_bg_limit: usize| {
+            let offset = wave_range.start;
+            let ranges = partition_wave_chunks(&all_entries[wave_range], target_chunks_per_wave);
+            let n = ranges.len();
+            let mut p = pool.lock().expect("lazy wave pool");
+            debug_assert_eq!(p.active_bg_workers, 0);
+            p.wave_offset = offset;
+            p.chunk_ranges = ranges;
+            p.results = (0..n).map(|_| None).collect();
+            p.next_chunk = 0;
+            p.earliest_err_chunk = n;
+            p.max_bg_workers = initial_bg_limit;
+            p.wave_gen = p.wave_gen.wrapping_add(1);
+            if initial_bg_limit > 0 {
+                cv.notify_all();
+            }
+        };
+
+        let claim_and_run_chunks = |scratch: &mut LazySplitScratch| -> Result<()> {
+            loop {
+                let claimed = {
+                    let mut p = pool.lock().expect("lazy wave pool");
+                    if p.shutdown {
+                        return Err(KernelError::new(
+                            "olean_io",
+                            "lazy wave decode worker aborted unexpectedly",
+                        ));
+                    }
+                    if p.next_chunk < p.earliest_err_chunk {
+                        let cidx = p.next_chunk;
+                        p.next_chunk += 1;
+                        let rel = &p.chunk_ranges[cidx];
+                        let abs = (p.wave_offset + rel.start)..(p.wave_offset + rel.end);
+                        Some((cidx, &all_entries[abs]))
+                    } else {
+                        None
+                    }
+                };
+                let Some((cidx, chunk_entries)) = claimed else {
+                    return Ok(());
+                };
+                let res =
+                    decode_lazy_chunk(chunk_entries, include_private, collect_digests, scratch);
+                let mut p = pool.lock().expect("lazy wave pool");
+                if res.is_err() && cidx < p.earliest_err_chunk {
+                    p.earliest_err_chunk = cidx;
+                }
+                p.results[cidx] = Some(res);
+                cv.notify_all();
+            }
+        };
+
+        let finish_active_wave =
+            |main_scratch: &mut LazySplitScratch| -> Result<Vec<DecodedLazyModule>> {
+                let remaining = {
+                    let mut p = pool.lock().expect("lazy wave pool");
+                    if p.shutdown {
+                        return Err(KernelError::new(
+                            "olean_io",
+                            "lazy wave decode worker aborted unexpectedly",
+                        ));
+                    }
+                    p.max_bg_workers = usize::MAX;
+                    cv.notify_all();
+                    p.earliest_err_chunk.saturating_sub(p.next_chunk)
+                };
+
+                let burst_helpers = threads
+                    .saturating_sub(1 + prefetch_bg_workers)
+                    .min(remaining.saturating_sub(1));
+
+                if burst_helpers > 0 {
+                    thread::scope(|burst_scope| -> Result<()> {
+                        let mut burst_handles = Vec::with_capacity(burst_helpers);
+                        for _ in 0..burst_helpers {
+                            let pool_ref = &pool;
+                            let cv_ref = &cv;
+                            let claim_fn = &claim_and_run_chunks;
+                            match thread::Builder::new().spawn_scoped(burst_scope, move || {
+                                let mut guard = BgWorkerGuard {
+                                    pool: pool_ref,
+                                    cv: cv_ref,
+                                    in_chunk: false,
+                                    armed: true,
+                                };
+                                let mut helper_scratch = LazySplitScratch::default();
+                                let _ = claim_fn(&mut helper_scratch);
+                                guard.armed = false;
+                            }) {
+                                Ok(h) => burst_handles.push(h),
+                                Err(_) => break,
+                            }
+                        }
+                        let main_res = claim_and_run_chunks(main_scratch);
+                        for h in burst_handles {
+                            h.join().expect("lazy wave burst decode worker panicked");
+                        }
+                        main_res
+                    })?;
+                } else if remaining > 0 {
+                    claim_and_run_chunks(main_scratch)?;
+                }
+
+                let mut p = pool.lock().expect("lazy wave pool");
+                while !p.shutdown && p.active_bg_workers > 0 {
+                    p = cv.wait(p).expect("lazy wave pool finish wait");
+                }
+                if p.shutdown {
+                    return Err(KernelError::new(
+                        "olean_io",
+                        "lazy wave decode worker aborted unexpectedly",
+                    ));
+                }
+                let total = p.chunk_ranges.len();
+                let err_idx = p.earliest_err_chunk;
+                let mut raw_results = std::mem::take(&mut p.results);
+                p.chunk_ranges.clear();
+                p.wave_offset = 0;
+                p.next_chunk = 0;
+                p.earliest_err_chunk = 0;
+                drop(p);
+
+                if err_idx < total {
+                    if let Some(Err(err)) = raw_results[err_idx].take() {
+                        return Err(err);
+                    }
+                }
+                let mut shards = Vec::with_capacity(total);
+                for slot in raw_results {
+                    shards.push(slot.expect("decoded lazy chunk")?);
+                }
+                Ok(shards)
             };
 
-            // Phase D: Unconditionally demote verified theorems back to proof-stripped stubs & reclaim!
-            drop(extra_theorems);
-            let theorems_materialized = undo_slots.len();
-            for u in undo_slots {
-                arena.decls[u.slot] = u.stub_decl;
-                if verify_res.is_ok() {
-                    verified_theorem_all.insert_compact(u.name, u.all);
+        let mut main_scratch = LazySplitScratch::default();
+        let loop_res: Result<()> = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(prefetch_bg_workers);
+            for _ in 0..prefetch_bg_workers {
+                let pool_ref = &pool;
+                let cv_ref = &cv;
+                match thread::Builder::new().spawn_scoped(scope, move || {
+                    let mut guard = BgWorkerGuard {
+                        pool: pool_ref,
+                        cv: cv_ref,
+                        in_chunk: false,
+                        armed: true,
+                    };
+                    let mut scratch = LazySplitScratch::default();
+                    loop {
+                        let task = {
+                            let mut p = pool_ref.lock().expect("lazy wave pool");
+                            loop {
+                                if p.shutdown {
+                                    break None;
+                                }
+                                if p.next_chunk < p.earliest_err_chunk
+                                    && p.active_bg_workers < p.max_bg_workers
+                                {
+                                    let cidx = p.next_chunk;
+                                    p.next_chunk += 1;
+                                    p.active_bg_workers += 1;
+                                    let rel = &p.chunk_ranges[cidx];
+                                    let abs =
+                                        (p.wave_offset + rel.start)..(p.wave_offset + rel.end);
+                                    break Some((cidx, &all_entries[abs], p.wave_gen));
+                                }
+                                p = cv_ref.wait(p).expect("lazy wave pool worker wait");
+                            }
+                        };
+                        let Some((cidx, chunk_entries, gen)) = task else {
+                            guard.armed = false;
+                            return;
+                        };
+                        guard.in_chunk = true;
+                        let res = decode_lazy_chunk(
+                            chunk_entries,
+                            include_private,
+                            collect_digests,
+                            &mut scratch,
+                        );
+                        {
+                            let mut p = pool_ref.lock().expect("lazy wave pool");
+                            p.active_bg_workers -= 1;
+                            guard.in_chunk = false;
+                            if p.wave_gen == gen && !p.shutdown {
+                                if res.is_err() && cidx < p.earliest_err_chunk {
+                                    p.earliest_err_chunk = cidx;
+                                }
+                                p.results[cidx] = Some(res);
+                            }
+                            cv_ref.notify_all();
+                        }
+                    }
+                }) {
+                    Ok(h) => handles.push(h),
+                    Err(_) => break,
                 }
             }
-            arena.rollback(proof_ckpt);
 
-            verify_res?;
+            let _shutdown_guard = MainShutdownGuard {
+                pool: &pool,
+                cv: &cv,
+            };
 
-            let exprs_after_reclaim = arena.num_exprs();
-            let exprs_reclaimed = exprs_peak_in_wave.saturating_sub(exprs_after_reclaim);
-            summary.theorems_verified_and_stripped += theorems_materialized;
-            summary.total_exprs_reclaimed += exprs_reclaimed;
-            summary.wave_reports.push(LazyWaveReport {
-                wave_index,
-                modules: wave_mod_names.len(),
-                wave_bytes,
-                persistent_decls_added,
-                theorems_materialized,
-                exprs_before_wave,
-                exprs_peak_in_wave,
-                exprs_after_reclaim,
-                exprs_reclaimed,
-            });
+            publish_wave(waves[0].clone(), usize::MAX);
+
+            for (wave_index, range) in waves.iter().cloned().enumerate() {
+                let wave_entries = &all_entries[range];
+                let wave_mod_names: Vec<String> =
+                    wave_entries.iter().map(|e| e.name.clone()).collect();
+                let shards = finish_active_wave(&mut main_scratch)?;
+
+                if use_prefetch && wave_index + 1 < waves.len() {
+                    publish_wave(waves[wave_index + 1].clone(), prefetch_bg_workers);
+                }
+
+                execute_wave_body(
+                    wave_index,
+                    &wave_mod_names,
+                    shards,
+                    two_phase,
+                    &mut arena,
+                    &mut verified_theorem_all,
+                    &mut digests,
+                    &mut summary,
+                    &mut hook_time,
+                    &mut on_stage,
+                )?;
+
+                if !use_prefetch && wave_index + 1 < waves.len() {
+                    publish_wave(waves[wave_index + 1].clone(), usize::MAX);
+                }
+            }
+
+            drop(_shutdown_guard);
+            for h in handles {
+                h.join().expect("lazy wave decode worker panicked");
+            }
             Ok(())
-        };
-
-        if let Some(next_wave_entries) = next_entries {
-            let include_priv = options.include_private;
-            let (body_res, next_res) = thread::scope(|scope| {
-                let handle = scope.spawn(move || {
-                    decode_wave_modules(
-                        next_wave_entries,
-                        include_priv,
-                        prefetch_threads,
-                        collect_digests,
-                    )
-                });
-                let body_res = run_wave_body();
-                let next_res = handle.join().expect("lazy wave prefetch worker panicked");
-                (body_res, next_res)
-            });
-            body_res?;
-            prefetched = Some(next_res);
-        } else {
-            run_wave_body()?;
-        }
+        });
+        loop_res?;
     }
 
     summary.total_decls = arena.num_decls();
@@ -2387,5 +3667,201 @@ mod tests {
         assert_eq!(v.matches_compact(b, Some(&[a, b])), Some(true));
         assert_eq!(v.matches_compact(b, None), Some(false));
         assert_eq!(v.mutual.len(), 1);
+    }
+
+    #[test]
+    fn issue310_lazy_chunk_builder_dedup_proof_promotion_and_order_tracking() {
+        let mut scratch = LazySplitScratch::default();
+        let mut builder = LazyChunkBuilder::new();
+
+        // Module 0: defines `P : Prop` and `t0 : Ext -> P := proof_only` (`proof_only` is
+        // proof-exclusive in Module 0, while `Ext` is an external persistent ref).
+        let mut m0 = GlobalArena::new_uninterned();
+        let prop0 = m0.push_uninterned_sort(LevelId::ZERO);
+        let n_p0 = m0.intern_name_str(NameId::ANONYMOUS, "P");
+        let n_ext0 = m0.intern_name_str(NameId::ANONYMOUS, "Ext");
+        let n_t0 = m0.intern_name_str(NameId::ANONYMOUS, "t0");
+        let n_po0 = m0.intern_name_str(NameId::ANONYMOUS, "proof_only");
+        let e_p0 = m0.push_uninterned_const(n_p0, &[]);
+        let e_ext0 = m0.push_uninterned_const(n_ext0, &[]);
+        let e_t0_ty = m0.push_uninterned_app(e_ext0, e_p0);
+        let e_po0 = m0.push_uninterned_const(n_po0, &[]);
+        m0.push_decl(Decl::Axiom {
+            name: n_p0,
+            level_params: Box::default(),
+            ty: prop0,
+            is_unsafe: false,
+        });
+        m0.push_decl(Decl::Theorem {
+            name: n_t0,
+            level_params: Box::default(),
+            ty: e_t0_ty,
+            val: e_po0,
+            all: Box::new([n_t0]),
+        });
+        builder.push_module(m0, &mut scratch, true).unwrap();
+
+        // Module 1: promotes `proof_only` to a persistent declaration and references `P` from
+        // Module 0 (which must NOT be recorded in `external_persist_refs`).
+        let mut m1 = GlobalArena::new_uninterned();
+        let n_p1 = m1.intern_name_str(NameId::ANONYMOUS, "P");
+        let n_po1 = m1.intern_name_str(NameId::ANONYMOUS, "proof_only");
+        let e_p1 = m1.push_uninterned_const(n_p1, &[]);
+        m1.push_decl(Decl::Axiom {
+            name: n_po1,
+            level_params: Box::default(),
+            ty: e_p1,
+            is_unsafe: false,
+        });
+        builder.push_module(m1, &mut scratch, true).unwrap();
+
+        let chunk = builder.finish().unwrap();
+        assert!(!chunk.needs_wave_topo);
+
+        // Stage into a target arena that already declares `Ext` -> fast path skips wave topo-sort!
+        let mut dst = GlobalArena::new_uninterned();
+        let dst_prop = dst.push_uninterned_sort(LevelId::ZERO);
+        let dst_ext = dst.intern_name_str(NameId::ANONYMOUS, "Ext");
+        dst.push_decl(Decl::Axiom {
+            name: dst_ext,
+            level_params: Box::default(),
+            ty: dst_prop,
+            is_unsafe: false,
+        });
+
+        let verified = VerifiedTheoremAll::default();
+        let mut shards = vec![chunk];
+        let staged = stage_wave_persistent(&mut shards, &mut dst, &verified).unwrap();
+        assert!(!staged.has_merge_dups);
+        assert!(!staged.needs_wave_topo);
+        assert_eq!(staged.pending_proofs.len(), 1);
+        assert!(dst.lookup_name_path(&["proof_only"]).is_some());
+
+        let ckpt = dst.checkpoint();
+        let mut undo = Vec::new();
+        let mut mat = Vec::new();
+        let mut extra = Vec::new();
+        materialize_wave_proofs(
+            staged.pending_proofs,
+            &mut shards,
+            &mut dst,
+            &verified,
+            1,
+            &mut undo,
+            Some(&mut mat),
+            None,
+            &mut extra,
+        )
+        .unwrap();
+        assert_eq!(mat.len(), 1);
+        let Decl::Theorem { val, .. } = dst.decls[mat[0]] else {
+            panic!("expected materialized theorem");
+        };
+        let val_hot = dst.get_expr(val);
+        assert_eq!(val_hot.tag, ExprTag::Const);
+        assert_eq!(
+            NameId(val_hot.a),
+            dst.lookup_name_path(&["proof_only"]).unwrap()
+        );
+
+        for u in undo {
+            dst.decls[u.slot] = u.stub_decl;
+        }
+        dst.rollback(ckpt);
+        // `proof_only` remains persistent after rollback because Module 1 declared it persistently.
+        assert!(dst.lookup_name_path(&["proof_only"]).is_some());
+    }
+
+    #[test]
+    fn issue310_lazy_chunk_builder_backward_intra_chunk_ref_triggers_wave_topo_fallback() {
+        let mut scratch = LazySplitScratch::default();
+        let mut builder = LazyChunkBuilder::new();
+
+        // Module 0 references `LaterDef` (defined only in Module 1 of the SAME chunk).
+        let mut m0 = GlobalArena::new_uninterned();
+        let n_early = m0.intern_name_str(NameId::ANONYMOUS, "Early");
+        let n_later0 = m0.intern_name_str(NameId::ANONYMOUS, "LaterDef");
+        let e_later = m0.push_uninterned_const(n_later0, &[]);
+        m0.push_decl(Decl::Axiom {
+            name: n_early,
+            level_params: Box::default(),
+            ty: e_later,
+            is_unsafe: false,
+        });
+        builder.push_module(m0, &mut scratch, true).unwrap();
+
+        let mut m1 = GlobalArena::new_uninterned();
+        let prop = m1.push_uninterned_sort(LevelId::ZERO);
+        let n_later1 = m1.intern_name_str(NameId::ANONYMOUS, "LaterDef");
+        m1.push_decl(Decl::Axiom {
+            name: n_later1,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+        builder.push_module(m1, &mut scratch, true).unwrap();
+
+        let chunk = builder.finish().unwrap();
+        let mut dst = GlobalArena::new_uninterned();
+        let verified = VerifiedTheoremAll::default();
+        let mut shards = vec![chunk];
+        let staged = stage_wave_persistent(&mut shards, &mut dst, &verified).unwrap();
+        assert!(
+            staged.needs_wave_topo,
+            "backward intra-chunk reference must force wave-level topo_sort_arena_range"
+        );
+
+        // Well-known literal type definition (`Nat`) must also force wave topo-sort.
+        let mut nat_builder = LazyChunkBuilder::new();
+        let mut m_nat = GlobalArena::new_uninterned();
+        let s0 = m_nat.push_uninterned_sort(LevelId::ZERO);
+        let n_nat = m_nat.intern_name_str(NameId::ANONYMOUS, "Nat");
+        m_nat.push_decl(Decl::Axiom {
+            name: n_nat,
+            level_params: Box::default(),
+            ty: s0,
+            is_unsafe: false,
+        });
+        nat_builder.push_module(m_nat, &mut scratch, true).unwrap();
+        assert!(nat_builder.finish().unwrap().needs_wave_topo);
+    }
+
+    #[test]
+    fn issue310_reserve_vec_smooth_stays_below_rollback_shrink_ceiling() {
+        const SLACK: usize = 65_536;
+        let mut v: Vec<u32> = Vec::new();
+        let mut reallocs = 0usize;
+        for _wave in 0..40 {
+            let p_extra = 120_000usize;
+            let t_extra = 180_000usize;
+            let cap_before = v.capacity();
+            reserve_vec_phase_a(&mut v, p_extra, t_extra, SLACK);
+            if v.capacity() != cap_before {
+                reallocs += 1;
+            }
+            v.resize(v.len() + p_extra, 0);
+            let base = v.len();
+            let cap_mid = v.capacity();
+            reserve_vec_smooth(&mut v, t_extra, base, SLACK);
+            if v.capacity() != cap_mid {
+                reallocs += 1;
+            }
+            v.resize(base + t_extra, 1);
+            // Simulate `GlobalArena::rollback` shrink threshold (`1.5 * base + SLACK`).
+            v.truncate(base);
+            let rollback_ceiling = base + base / 2 + SLACK;
+            if base + t_extra <= rollback_ceiling {
+                assert!(
+                    v.capacity() <= rollback_ceiling,
+                    "normal wave cap {} exceeded rollback ceiling {}",
+                    v.capacity(),
+                    rollback_ceiling
+                );
+            }
+        }
+        assert!(
+            reallocs < 20,
+            "expected O(log N) reallocations across 40 waves, got {reallocs}"
+        );
     }
 }

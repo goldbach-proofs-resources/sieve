@@ -4027,3 +4027,137 @@ fn issue391_lazy_plan_import_cycle_reports_full_cycle_chain() {
         err.detail
     );
 }
+
+#[test]
+fn issue310_lazy_multi_chunk_burst_prefetch_parity_and_hook_error_shutdown() {
+    let dir = TempDir::new("issue310-lazy-burst-parity");
+    let lib = dir.path();
+
+    // Build a 16-module DAG: `Base` -> 14 parallel branches `M0..M13` -> `Root`,
+    // giving enough modules per wave to exercise multi-chunk pre-merging (`LazyChunkBuilder`)
+    // and cooperative burst helpers across `-j 1`, `-j 2`, and `-j 4`.
+    write_mod(
+        lib,
+        "Base",
+        &OleanBuilder::build_chain_module(&[], Some("P310"), "P310", "Base", 2, 4),
+    );
+    let mut branch_names = Vec::new();
+    for i in 0..14 {
+        let mname = format!("M{i}");
+        // Mix theorem-bearing and zero-theorem modules in the same wave chunks.
+        let thms = if i % 3 == 0 { 0 } else { 2 };
+        let depth = if thms == 0 { 0 } else { 5 };
+        write_mod(
+            lib,
+            &mname,
+            &OleanBuilder::build_chain_module(&["Base"], None, "P310", &mname, thms, depth),
+        );
+        branch_names.push(mname);
+    }
+    let root_imports: Vec<&str> = branch_names.iter().map(String::as_str).collect();
+    write_mod(
+        lib,
+        "Root",
+        &OleanBuilder::build_chain_module(&root_imports, None, "P310", "Root", 2, 4),
+    );
+
+    let search = OleanSearchPath::new(vec![lib.to_path_buf()]);
+    let run = |threads: usize, prefetch: bool, budget: u64| {
+        let opts = LazyLoadOptions {
+            base: LoadOptions::default(),
+            wave_budget_bytes: budget,
+            include_private: true,
+            prefetch_next_wave: prefetch,
+        };
+        let mut session = StreamingOleanSession::new(CheckConfig {
+            num_threads: threads,
+            policy: CheckPolicy::OleanLibrary,
+            ..CheckConfig::default()
+        });
+        let (arena, summary) = load_closure_lazy_with_two_phase_hooks(
+            &search,
+            &["Root"],
+            &opts,
+            threads,
+            |a, stage| match stage {
+                LazyWaveStage::Durable(d) => {
+                    assert!(matches!(
+                        session.verify_wave_durable(a, d.wave_decl_start),
+                        KernelOutcome::Accepted
+                    ));
+                    Ok(())
+                }
+                LazyWaveStage::Theorems(t) => {
+                    assert!(matches!(
+                        session.verify_wave_theorems(
+                            a,
+                            t.wave_decl_start,
+                            t.materialized_theorem_slots
+                        ),
+                        KernelOutcome::Accepted
+                    ));
+                    Ok(())
+                }
+            },
+        )
+        .expect("lazy multi-chunk verification must succeed");
+        (arena, summary)
+    };
+
+    // Budget sized to split into multiple multi-module waves (each module is ~4 KiB min weight).
+    let budget = 24 * 1024;
+    let (_a1, s1) = run(1, false, budget);
+    assert!(s1.waves >= 2, "expected >= 2 waves, got {}", s1.waves);
+    assert!(s1.theorems_verified_and_stripped > 0);
+    assert!(s1.total_exprs_reclaimed > 0);
+
+    for (threads, prefetch) in [(2, false), (2, true), (4, false), (4, true)] {
+        let (arena, summary) = run(threads, prefetch, budget);
+        assert_eq!(
+            summary.waves, s1.waves,
+            "threads={threads} prefetch={prefetch}"
+        );
+        assert_eq!(
+            summary.total_decls, s1.total_decls,
+            "threads={threads} prefetch={prefetch}"
+        );
+        assert_eq!(
+            summary.theorems_verified_and_stripped, s1.theorems_verified_and_stripped,
+            "threads={threads} prefetch={prefetch}"
+        );
+        assert_eq!(
+            summary.retained_expr_nodes, s1.retained_expr_nodes,
+            "threads={threads} prefetch={prefetch}"
+        );
+        assert_eq!(
+            summary.total_exprs_reclaimed, s1.total_exprs_reclaimed,
+            "threads={threads} prefetch={prefetch}"
+        );
+        assert!(arena
+            .decls
+            .iter()
+            .all(|d| !matches!(d, Decl::Theorem { .. })));
+    }
+
+    // Hook failure in wave 0 while wave 1 prefetch is active must shut down the persistent
+    // worker pool cleanly without hanging and propagate the exact wave 0 hook error.
+    let opts = LazyLoadOptions {
+        base: LoadOptions::default(),
+        wave_budget_bytes: budget,
+        include_private: true,
+        prefetch_next_wave: true,
+    };
+    let err = load_closure_lazy_with_two_phase_hooks(&search, &["Root"], &opts, 4, |_a, stage| {
+        if let LazyWaveStage::Durable(d) = stage {
+            if d.wave_index == 0 {
+                return Err(KernelError::new(
+                    "SIMULATED_WAVE0_FAIL",
+                    "stop after wave 0",
+                ));
+            }
+        }
+        Ok(())
+    })
+    .expect_err("wave 0 hook error must abort cleanly");
+    assert_eq!(err.code, "SIMULATED_WAVE0_FAIL");
+}

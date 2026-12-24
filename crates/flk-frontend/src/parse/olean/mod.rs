@@ -286,16 +286,69 @@ fn has_validated_prev_object(prev: &[Segment<'_>], p: u64) -> bool {
         .any(|s| s.index_aligned(p).is_some_and(|j| s.state[j] == 3))
 }
 
+const MAX_RETAINED_SCAN_BYTES: usize = 256 * 1024;
+const MAX_RETAINED_SLOTS_WORDS: usize = 256 * 1024;
+
+/// Reusable per-worker scratch buffers for `.olean` compact-region validation and lowering,
+/// avoiding repeated multi-MiB heap allocations and OS zero-page faults across modules.
+#[derive(Default)]
+pub(super) struct DecodeScratch {
+    scan_states: Vec<Vec<u8>>,
+    typed_slots: Vec<Vec<u32>>,
+    stack: Vec<Frame>,
+    const_levels: Vec<LevelId>,
+    list_ptrs: Vec<u64>,
+}
+
+impl DecodeScratch {
+    #[inline]
+    fn take_scan_state(&mut self, len: usize) -> Vec<u8> {
+        let mut buf = self.scan_states.pop().unwrap_or_default();
+        buf.clear();
+        buf.resize(len, 0);
+        buf
+    }
+
+    #[inline]
+    fn put_scan_state(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() > 0 && buf.capacity() <= MAX_RETAINED_SCAN_BYTES {
+            buf.clear();
+            self.scan_states.push(buf);
+        }
+    }
+
+    #[inline]
+    fn take_typed_slots(&mut self, len: usize) -> Vec<u32> {
+        let mut buf = self.typed_slots.pop().unwrap_or_default();
+        buf.clear();
+        buf.resize(len, 0);
+        buf
+    }
+
+    #[inline]
+    fn put_typed_slots(&mut self, mut buf: Vec<u32>) {
+        if buf.capacity() > 0 && buf.capacity() <= MAX_RETAINED_SLOTS_WORDS {
+            buf.clear();
+            self.typed_slots.push(buf);
+        }
+    }
+}
+
 #[inline(never)]
 fn scan_segment<'a, const MULTI: bool>(
     prev: &[Segment<'a>],
     bytes: &'a [u8],
     header: OleanHeader<'a>,
     h: usize,
+    mut state: Vec<u8>,
 ) -> Result<(Segment<'a>, Vec<usize>)> {
     let seg_base = header.base_addr;
     let seg_len = bytes.len() as u64;
-    let mut state = vec![0u8; bytes.len().div_ceil(8)];
+    let words = bytes.len().div_ceil(8);
+    if state.len() != words {
+        state.clear();
+        state.resize(words, 0);
+    }
     let mut pending = Vec::new();
     let mut at = h + 8;
     let mut ctors = 0usize;
@@ -407,6 +460,13 @@ impl<'a> Regions<'a> {
     /// Drop per-word validation tables after every segment and root has been verified.
     /// Internal lowering paths only dereference pointers extracted from validated roots
     /// and object fields, so every reachable non-scalar pointer is already proven `state == 3`.
+    fn release_validation_state_into(&mut self, scratch: &mut DecodeScratch) {
+        for seg in &mut self.parts {
+            let state = std::mem::take(&mut seg.state);
+            scratch.put_scan_state(state);
+        }
+    }
+    #[cfg(test)]
     fn release_validation_state(&mut self) {
         for seg in &mut self.parts {
             seg.state = Vec::new();
@@ -434,7 +494,7 @@ impl<'a> Regions<'a> {
             "pointer does not address an aligned object in a loaded region",
         ))
     }
-    fn push(&mut self, bytes: &'a [u8]) -> Result<u64> {
+    fn push_with_scratch(&mut self, bytes: &'a [u8], scratch: &mut DecodeScratch) -> Result<u64> {
         let (header, h) = OleanHeader::read(bytes)?;
         if let Some(first) = self.parts.first().map(|s| s.header) {
             if (
@@ -461,10 +521,11 @@ impl<'a> Regions<'a> {
             return Err(invalid("overlapping compact regions"));
         }
         let root = word(bytes, h)?;
+        let state = scratch.take_scan_state(bytes.len().div_ceil(8));
         let (mut seg, pending) = if self.parts.is_empty() {
-            scan_segment::<false>(&[], bytes, header, h)?
+            scan_segment::<false>(&[], bytes, header, h, state)?
         } else {
-            scan_segment::<true>(&self.parts, bytes, header, h)?
+            scan_segment::<true>(&self.parts, bytes, header, h, state)?
         };
         if !pending.is_empty() {
             verify_pending(&mut seg, pending)?;
@@ -472,6 +533,10 @@ impl<'a> Regions<'a> {
         self.parts.push(seg);
         self.object(root)?;
         Ok(root)
+    }
+    fn push(&mut self, bytes: &'a [u8]) -> Result<u64> {
+        let mut scratch = DecodeScratch::default();
+        self.push_with_scratch(bytes, &mut scratch)
     }
 }
 #[derive(Debug)]
@@ -712,7 +777,7 @@ struct TypedIds {
     overflow: HashMap<(Role, u64), u32>,
 }
 impl TypedIds {
-    fn new(m: &OleanModule<'_>) -> Self {
+    fn new_with_scratch(m: &OleanModule<'_>, scratch: &mut DecodeScratch) -> Self {
         let mut segments: Vec<SegmentSlots> = m
             .regions
             .parts
@@ -721,7 +786,7 @@ impl TypedIds {
             .map(|(part_idx, s)| SegmentSlots {
                 base: s.header.base_addr,
                 part_idx: part_idx as u16,
-                slots: vec![0; s.bytes.len().div_ceil(8)],
+                slots: scratch.take_typed_slots(s.bytes.len().div_ceil(8)),
             })
             .collect();
         // Probe the largest compact region (usually `.olean.private`, then `.olean`,
@@ -730,6 +795,11 @@ impl TypedIds {
         Self {
             segments,
             overflow: HashMap::default(),
+        }
+    }
+    fn recycle_into(self, scratch: &mut DecodeScratch) {
+        for seg in self.segments {
+            scratch.put_typed_slots(seg.slots);
         }
     }
     #[cfg(feature = "native-io")]
@@ -814,6 +884,7 @@ struct Lower<'a, 'b> {
     list_ptrs: Vec<u64>,
 }
 impl<'a, 'b> Lower<'a, 'b> {
+    #[cfg(feature = "native-io")]
     fn new(
         m: &'b OleanModule<'a>,
         arena: &'b mut GlobalArena,
@@ -828,6 +899,44 @@ impl<'a, 'b> Lower<'a, 'b> {
             stack: Vec::with_capacity(64),
             const_levels: Vec::with_capacity(8),
             list_ptrs: Vec::with_capacity(8),
+        }
+    }
+    fn new_with_scratch(
+        m: &'b OleanModule<'a>,
+        arena: &'b mut GlobalArena,
+        ids: TypedIds,
+        budget: usize,
+        scratch: &mut DecodeScratch,
+    ) -> Self {
+        let mut stack = std::mem::take(&mut scratch.stack);
+        stack.clear();
+        let mut const_levels = std::mem::take(&mut scratch.const_levels);
+        const_levels.clear();
+        let mut list_ptrs = std::mem::take(&mut scratch.list_ptrs);
+        list_ptrs.clear();
+        Self {
+            m,
+            arena,
+            ids,
+            remaining: budget,
+            stack,
+            const_levels,
+            list_ptrs,
+        }
+    }
+    fn recycle_into(mut self, scratch: &mut DecodeScratch) {
+        self.ids.recycle_into(scratch);
+        if self.stack.capacity() <= 65_536 {
+            self.stack.clear();
+            scratch.stack = self.stack;
+        }
+        if self.const_levels.capacity() <= 4_096 {
+            self.const_levels.clear();
+            scratch.const_levels = self.const_levels;
+        }
+        if self.list_ptrs.capacity() <= 4_096 {
+            self.list_ptrs.clear();
+            scratch.list_ptrs = self.list_ptrs;
         }
     }
     #[inline(always)]
@@ -1673,9 +1782,18 @@ fn arena_for_module(
 }
 
 pub fn load_olean_into_arena(bytes: &[u8], arena: &mut GlobalArena) -> Result<OleanSummary> {
+    let mut scratch = DecodeScratch::default();
+    load_olean_into_arena_with_scratch(bytes, arena, &mut scratch)
+}
+
+pub(super) fn load_olean_into_arena_with_scratch(
+    bytes: &[u8],
+    arena: &mut GlobalArena,
+    scratch: &mut DecodeScratch,
+) -> Result<OleanSummary> {
     let mut regions = Regions::default();
-    let root = regions.push(bytes)?;
-    regions.release_validation_state();
+    let root = regions.push_with_scratch(bytes, scratch)?;
+    regions.release_validation_state_into(scratch);
     let m = module_view(Arc::new(regions), root, bytes.len())?;
     if arena.num_names() == 1
         && arena.num_levels() == 1
@@ -1692,13 +1810,13 @@ pub fn load_olean_into_arena(bytes: &[u8], arena: &mut GlobalArena) -> Result<Ol
             total_ctors,
         );
         staged.copy_arena_id_from(arena);
-        let summary = lower_module(&m, &mut staged)?;
+        let summary = lower_module_with_scratch(&m, &mut staged, scratch)?;
         staged.format_version = arena.format_version.take();
         *arena = staged;
         return Ok(summary);
     }
     let ckpt = arena.checkpoint();
-    match lower_module(&m, arena) {
+    match lower_module_with_scratch(&m, arena, scratch) {
         Ok(summary) => Ok(summary),
         Err(err) => {
             arena.rollback(ckpt);
@@ -1706,17 +1824,26 @@ pub fn load_olean_into_arena(bytes: &[u8], arena: &mut GlobalArena) -> Result<Ol
         }
     }
 }
-fn lower_module(m: &OleanModule<'_>, arena: &mut GlobalArena) -> Result<OleanSummary> {
+fn lower_module_with_scratch(
+    m: &OleanModule<'_>,
+    arena: &mut GlobalArena,
+    scratch: &mut DecodeScratch,
+) -> Result<OleanSummary> {
     let before = arena.num_exprs();
-    let mut l = Lower::new(m, arena, TypedIds::new(m), m.budget);
-    read_header(&mut l, m)?;
-    let decls = decode_table(&mut l, m)?;
-    append_table(arena, decls)?;
-    Ok(OleanSummary {
-        constants: m.constants.len(),
-        expr_nodes: arena.num_exprs() - before,
-        imports: m.imports.len(),
-    })
+    let ids = TypedIds::new_with_scratch(m, scratch);
+    let mut l = Lower::new_with_scratch(m, arena, ids, m.budget, scratch);
+    let res = (|| {
+        read_header(&mut l, m)?;
+        let decls = decode_table(&mut l, m)?;
+        append_table(l.arena, decls)?;
+        Ok(OleanSummary {
+            constants: m.constants.len(),
+            expr_nodes: l.arena.num_exprs() - before,
+            imports: m.imports.len(),
+        })
+    })();
+    l.recycle_into(scratch);
+    res
 }
 fn read_header(l: &mut Lower<'_, '_>, m: &OleanModule<'_>) -> Result<Vec<NameId>> {
     let mut imports = Vec::with_capacity(m.imports.len());
@@ -1825,19 +1952,20 @@ fn append_table(arena: &mut GlobalArena, decls: Vec<Decl>) -> Result<()> {
 
 #[cfg(feature = "native-io")]
 /// Borrow both ModuleData roots, sharing the typed pointer cache and local arena.
-pub(super) fn lower_private_parts(
+pub(super) fn lower_private_parts_with_scratch(
     public: &[u8],
     server: Option<&[u8]>,
     private: &[u8],
+    scratch: &mut DecodeScratch,
 ) -> Result<(GlobalArena, usize, usize)> {
     let mut regions = Regions::default();
-    let public_root = regions.push(public)?;
+    let public_root = regions.push_with_scratch(public, scratch)?;
     let server_root = if let Some(bytes) = server {
-        Some((regions.push(bytes)?, bytes.len()))
+        Some((regions.push_with_scratch(bytes, scratch)?, bytes.len()))
     } else {
         None
     };
-    let root = regions.push(private)?;
+    let root = regions.push_with_scratch(private, scratch)?;
     let prefix = if regions.parts[0].header.format_version == 1 {
         64
     } else {
@@ -1848,7 +1976,7 @@ pub(super) fn lower_private_parts(
     });
     let total_ctors: usize = regions.parts.iter().map(|s| s.ctors).sum();
     let pub_ctors = regions.parts[0].ctors;
-    regions.release_validation_state();
+    regions.release_validation_state_into(scratch);
     let regions = Arc::new(regions);
     let public_mod = module_view(regions.clone(), public_root, public.len())?;
     let private_mod = module_view(regions.clone(), root, len)?;
@@ -1871,7 +1999,9 @@ pub(super) fn lower_private_parts(
             .max(private_mod.extra_const_names.len()),
         total_ctors,
     );
-    if let Some(upgrades) = lower_shared(&public_mod, &private_mod, &mut arena)? {
+    if let Some(upgrades) =
+        lower_shared_with_scratch(&public_mod, &private_mod, &mut arena, scratch)?
+    {
         return Ok((arena, constants, upgrades));
     }
     // Distinct wire objects may encode equivalent declarations, or a mutual inductive
@@ -1886,7 +2016,7 @@ pub(super) fn lower_private_parts(
         public_mod.extra_const_names.len(),
         pub_ctors,
     );
-    lower_module(&public_mod, &mut arena)?;
+    lower_module_with_scratch(&public_mod, &mut arena, scratch)?;
     let mut other = arena_for_module(
         public.len(),
         private.len().saturating_sub(prefix),
@@ -1895,7 +2025,7 @@ pub(super) fn lower_private_parts(
         private_mod.extra_const_names.len(),
         total_ctors,
     );
-    lower_module(&private_mod, &mut other)?;
+    lower_module_with_scratch(&private_mod, &mut other, scratch)?;
     let upgrades = remap::reconcile(&mut arena, other)?;
     Ok((arena, constants, upgrades))
 }
@@ -2052,110 +2182,127 @@ fn validate_server_layer(
 }
 
 #[cfg(feature = "native-io")]
+#[cfg(test)]
 fn lower_shared(
     public: &OleanModule<'_>,
     full: &OleanModule<'_>,
     arena: &mut GlobalArena,
 ) -> Result<Option<usize>> {
-    let mut l = Lower::new(full, arena, TypedIds::new(full), public.budget);
-    let _ = read_header(&mut l, public)?;
-    let decls = decode_table(&mut l, public)?;
-    let mut pointers: HashMap<_, _> = decls
-        .iter()
-        .zip(public.constants.iter())
-        .map(|(d, p)| (d.name(), p))
-        .collect();
-    append_table(l.arena, decls)?;
-    l.remaining = full.budget;
-    // Validate private imports (including Lean 4.22+ `private import` additions) and
-    // extra constant names without falling back to full double-decode when import lists differ.
-    let _ = read_header(&mut l, full)?;
-    let mut seen = HashSet::with_capacity_and_hasher(full.constants.len(), Default::default());
-    let mut additional =
-        Vec::with_capacity(full.constants.len().saturating_sub(public.constants.len()));
-    let mut upgraded = 0;
-    for (n, p) in full.const_names.iter().zip(full.constants.iter()) {
-        let name = l.name(n)?;
-        if !seen.insert(name) {
-            return Err(invalid("duplicate private module constant name"));
-        }
-        let old = pointers.remove(&name);
-        if old == Some(p) {
-            continue;
-        }
-        let d = l.decl(p)?;
-        if name != d.name() {
-            return Err(invalid("mismatched private module constant name"));
-        }
-        if old.is_some() {
-            let id = l.arena.get_decl_id(name).expect("public declaration");
-            let Decl::Axiom {
-                ty,
-                level_params,
-                is_unsafe,
-                ..
-            } = l.arena.get_decl(id)
-            else {
-                return Ok(None);
-            };
-            let Some((new_ty, new_params, new_unsafe)) = remap::stub_signature(&d) else {
-                return Ok(None);
-            };
-            let field = if level_params.as_ref() != new_params {
-                Some("level_params")
-            } else if ty != &new_ty
-                && !super::equiv::expr_alpha_equiv(l.arena, *ty, l.arena, new_ty)
-            {
-                Some("type")
-            } else if *is_unsafe != new_unsafe {
-                Some("is_unsafe")
+    let mut scratch = DecodeScratch::default();
+    lower_shared_with_scratch(public, full, arena, &mut scratch)
+}
+
+#[cfg(feature = "native-io")]
+fn lower_shared_with_scratch(
+    public: &OleanModule<'_>,
+    full: &OleanModule<'_>,
+    arena: &mut GlobalArena,
+    scratch: &mut DecodeScratch,
+) -> Result<Option<usize>> {
+    let ids = TypedIds::new_with_scratch(full, scratch);
+    let mut l = Lower::new_with_scratch(full, arena, ids, public.budget, scratch);
+    let res = (|| -> Result<Option<usize>> {
+        let _ = read_header(&mut l, public)?;
+        let decls = decode_table(&mut l, public)?;
+        let mut pointers: HashMap<_, _> = decls
+            .iter()
+            .zip(public.constants.iter())
+            .map(|(d, p)| (d.name(), p))
+            .collect();
+        append_table(l.arena, decls)?;
+        l.remaining = full.budget;
+        // Validate private imports (including Lean 4.22+ `private import` additions) and
+        // extra constant names without falling back to full double-decode when import lists differ.
+        let _ = read_header(&mut l, full)?;
+        let mut seen = HashSet::with_capacity_and_hasher(full.constants.len(), Default::default());
+        let mut additional =
+            Vec::with_capacity(full.constants.len().saturating_sub(public.constants.len()));
+        let mut upgraded = 0;
+        for (n, p) in full.const_names.iter().zip(full.constants.iter()) {
+            let name = l.name(n)?;
+            if !seen.insert(name) {
+                return Err(invalid("duplicate private module constant name"));
+            }
+            let old = pointers.remove(&name);
+            if old == Some(p) {
+                continue;
+            }
+            let d = l.decl(p)?;
+            if name != d.name() {
+                return Err(invalid("mismatched private module constant name"));
+            }
+            if old.is_some() {
+                let id = l.arena.get_decl_id(name).expect("public declaration");
+                let Decl::Axiom {
+                    ty,
+                    level_params,
+                    is_unsafe,
+                    ..
+                } = l.arena.get_decl(id)
+                else {
+                    return Ok(None);
+                };
+                let Some((new_ty, new_params, new_unsafe)) = remap::stub_signature(&d) else {
+                    return Ok(None);
+                };
+                let field = if level_params.as_ref() != new_params {
+                    Some("level_params")
+                } else if ty != &new_ty
+                    && !super::equiv::expr_alpha_equiv(l.arena, *ty, l.arena, new_ty)
+                {
+                    Some("type")
+                } else if *is_unsafe != new_unsafe {
+                    Some("is_unsafe")
+                } else {
+                    None
+                };
+                if let Some(field) = field {
+                    return Err(KernelError::new(
+                        "olean_private_conflict",
+                        format!(
+                            "{} / {field}: incompatible private signature",
+                            l.arena.format_name(name)
+                        ),
+                    ));
+                }
+                l.arena.push_decl(d);
+                l.arena.decls.swap_remove(id.0 as usize);
+                upgraded += 1;
             } else {
-                None
-            };
-            if let Some(field) = field {
-                return Err(KernelError::new(
-                    "olean_private_conflict",
-                    format!(
-                        "{} / {field}: incompatible private signature",
-                        l.arena.format_name(name)
-                    ),
-                ));
+                // New members linked to an existing group need the full partition check.
+                let shared = |n: NameId| l.arena.get_decl_id(n).is_some();
+                let overlaps = match &d {
+                    Decl::Inductive(i) => i.all.iter().chain(&i.ctors).copied().any(shared),
+                    Decl::Constructor(c) => shared(c.indep_ind),
+                    Decl::Recursor(r) => r.all.iter().copied().any(shared),
+                    Decl::Axiom { .. }
+                    | Decl::Definition { .. }
+                    | Decl::Theorem { .. }
+                    | Decl::Opaque { .. }
+                    | Decl::Quot { .. } => false,
+                };
+                if overlaps {
+                    return Ok(None);
+                }
+                additional.push(d);
             }
-            l.arena.push_decl(d);
-            l.arena.decls.swap_remove(id.0 as usize);
-            upgraded += 1;
-        } else {
-            // New members linked to an existing group need the full partition check.
-            let shared = |n: NameId| l.arena.get_decl_id(n).is_some();
-            let overlaps = match &d {
-                Decl::Inductive(i) => i.all.iter().chain(&i.ctors).copied().any(shared),
-                Decl::Constructor(c) => shared(c.indep_ind),
-                Decl::Recursor(r) => r.all.iter().copied().any(shared),
-                Decl::Axiom { .. }
-                | Decl::Definition { .. }
-                | Decl::Theorem { .. }
-                | Decl::Opaque { .. }
-                | Decl::Quot { .. } => false,
-            };
-            if overlaps {
-                return Ok(None);
-            }
-            additional.push(d);
         }
-    }
-    if pointers.keys().any(|n| {
-        matches!(
-            l.arena.get_decl_by_name(*n),
-            Some((
-                _,
-                Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_)
-            ))
-        )
-    }) {
-        return Ok(None);
-    }
-    append_table(l.arena, additional)?;
-    Ok(Some(upgraded))
+        if pointers.keys().any(|n| {
+            matches!(
+                l.arena.get_decl_by_name(*n),
+                Some((
+                    _,
+                    Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_)
+                ))
+            )
+        }) {
+            return Ok(None);
+        }
+        append_table(l.arena, additional)?;
+        Ok(Some(upgraded))
+    })();
+    l.recycle_into(scratch);
+    res
 }
 #[cfg(test)]
 mod tests {

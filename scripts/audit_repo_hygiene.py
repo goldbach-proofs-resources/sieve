@@ -229,9 +229,13 @@ SANDBOX_SYSCALL = re.compile(
 
 SANDBOX_FILES = frozenset({"crates/flk-cli/src/sandbox_linux.rs"})
 FFI_FILES = frozenset({"crates/flk-ffi/src/lib.rs"})
+RSS_TELEMETRY_FILES = frozenset({"crates/flk-cli/src/report.rs"})
 FFI_BOUNDARY = re.compile(
     r'\s+(?:extern\s+"C"\s+fn\s+flk_[a-z0-9_]+\s*\('
     r'|\{\s*(?:std::slice::from_raw_parts(?:_mut)?|CStr::from_ptr|Box::from_raw|flk_[a-z0-9_]+)\s*\([^};]*\}\s*;?)'
+)
+RSS_TELEMETRY_FFI = re.compile(
+    r"\s+\{\s*(?:getrusage|GetCurrentProcess|K32GetProcessMemoryInfo)\s*\([^};]*\}\s*;?"
 )
 
 
@@ -252,6 +256,8 @@ def rust_findings(source, path):
             if path in SANDBOX_FILES and SANDBOX_SYSCALL.match(source, pos):
                 continue
             if path in FFI_FILES and FFI_BOUNDARY.match(source, pos):
+                continue
+            if path in RSS_TELEMETRY_FILES and RSS_TELEMETRY_FFI.match(source, pos):
                 continue
             yield source.count("\n", 0, match.start()) + 1, "unregistered unsafe"
 
@@ -441,6 +447,9 @@ def self_test():
             ("src/sandbox_linux.rs", "unsafe fn raw_syscall6(nr: usize) -> isize { 0 }\n", 1),
             ("crates/flk-cli/src/sandbox_linux.rs", "unsafe fn raw_syscall6(nr: usize) -> isize { 0 }\nfn call() { let _ = unsafe { raw_syscall6(0) }; }\n", 0),
             ("crates/flk-cli/src/sandbox_linux.rs", "unsafe fn arbitrary_evil() {}\n", 1),
+            ("crates/flk-cli/src/report.rs", "fn rss() { let _ = unsafe { getrusage(0, &mut u) }; let p = unsafe { GetCurrentProcess() }; let _ = unsafe { K32GetProcessMemoryInfo(p, &mut c, cb) }; }\n", 0),
+            ("crates/flk-cli/src/report.rs", "unsafe fn arbitrary_evil() {}\n", 1),
+            ("crates/flk-cli/src/report.rs", "fn bad() { unsafe { GetCurrentProcess(); arbitrary_evil(); } }\n", 1),
             ("crates/flk-ffi/src/lib.rs", 'pub unsafe extern "C" fn flk_verify_ndjson(p: *const u8, n: usize) -> i32 { let _ = unsafe { std::slice::from_raw_parts(p, n) }; 0 }\npub unsafe extern "C" fn flk_session_free(p: *mut u8) { if !p.is_null() { drop(unsafe { Box::from_raw(p) }); } }\n', 0),
             ("crates/flk-ffi/src/lib.rs", "unsafe fn arbitrary_evil() {}\n", 1),
             ("crates/flk-ffi/src/lib.rs", "fn bad() { unsafe { flk_version(); arbitrary_evil(); } }\n", 1),
