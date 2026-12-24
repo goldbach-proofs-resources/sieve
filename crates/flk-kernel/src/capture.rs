@@ -9,8 +9,8 @@
 use rustc_hash::FxHashMap as Map;
 
 use super::source::{
-    ProgramView, BVAR_MASK, E, HIGH_USE, OPEN_LEVELS, TAG_APP, TAG_BVAR, TAG_LAM, TAG_LET, TAG_PI,
-    TAG_PROJ,
+    ProgramView, BVAR_MASK, E, HIGH_USE, HIGH_USE_HI_OVERFLOW, LOW_USE_MASK, OPEN_LEVELS, TAG_APP,
+    TAG_BVAR, TAG_LAM, TAG_LET, TAG_PI, TAG_PROJ,
 };
 use super::{Check, Env, Scope, V2Error, R, V};
 
@@ -291,7 +291,7 @@ impl Captures {
             for &(child, bind) in slice {
                 let uses = p.uses[child as usize];
                 let code = if uses & HIGH_USE == 0 {
-                    u32::from(uses & BVAR_MASK)
+                    uses & LOW_USE_MASK
                 } else if let Some(&code) = self.masks.get(&child) {
                     code
                 } else {
@@ -325,7 +325,7 @@ impl Captures {
         for &(child, bind) in children {
             let uses = p.uses[child as usize];
             let code = if uses & HIGH_USE == 0 {
-                u32::from(uses & BVAR_MASK)
+                uses & LOW_USE_MASK
             } else {
                 self.masks[&child]
             };
@@ -367,6 +367,19 @@ impl Captures {
 
 impl Check<'_> {
     #[inline(always)]
+    fn exact_known_mask(p: &ProgramView<'_>, e: E) -> Option<u128> {
+        let small = p.uses[e as usize] & BVAR_MASK;
+        if (small & HIGH_USE) == 0 {
+            return Some(u128::from(small));
+        }
+        let hi = p.uses_hi.get(e);
+        if (hi & HIGH_USE_HI_OVERFLOW) == 0 {
+            return Some(u128::from(small & LOW_USE_MASK) | (u128::from(hi) << 30));
+        }
+        None
+    }
+
+    #[inline(always)]
     fn free_step(
         p: &ProgramView<'_>,
         free: &mut [FreeSlot],
@@ -374,9 +387,8 @@ impl Check<'_> {
         depth: u16,
         budget: &mut u32,
     ) -> Result<u128, FreeFrame> {
-        let small = p.uses[e as usize] & BVAR_MASK;
-        if (small & HIGH_USE) == 0 {
-            return Ok(u128::from(small));
+        if let Some(exact) = Self::exact_known_mask(p, e) {
+            return Ok(exact);
         }
         let bucket = free_bucket(e);
         if let Some(cached) = free[bucket].get(e) {
@@ -508,9 +520,8 @@ impl Check<'_> {
         rem_native: u16,
         budget: &mut u32,
     ) -> u128 {
-        let small = p.uses[e as usize] & BVAR_MASK;
-        if (small & HIGH_USE) == 0 {
-            return u128::from(small);
+        if let Some(exact) = Self::exact_known_mask(p, e) {
+            return exact;
         }
         let bucket = free_bucket(e);
         if let Some(cached) = captures.free[bucket].get(e) {
@@ -545,9 +556,8 @@ impl Check<'_> {
                 let mut cur_a = a;
                 let mut cur_b = b;
                 loop {
-                    let sb = p.uses[cur_b as usize] & BVAR_MASK;
-                    let mb = if (sb & HIGH_USE) == 0 {
-                        u128::from(sb)
+                    let mb = if let Some(exact) = Self::exact_known_mask(p, cur_b) {
+                        exact
                     } else {
                         let m = Self::free_mask_rec(p, captures, cur_b, next_rem, budget);
                         if (m & MASK_RETAIN_ENV) != 0 {
@@ -556,9 +566,8 @@ impl Check<'_> {
                         m
                     };
                     acc |= mb;
-                    let sa = p.uses[cur_a as usize] & BVAR_MASK;
-                    if (sa & HIGH_USE) == 0 {
-                        acc |= u128::from(sa);
+                    if let Some(exact) = Self::exact_known_mask(p, cur_a) {
+                        acc |= exact;
                         break;
                     }
                     let abkt = free_bucket(cur_a);
@@ -589,9 +598,8 @@ impl Check<'_> {
                 acc
             }
             TAG_PROJ => {
-                let sb = p.uses[b as usize] & BVAR_MASK;
-                if (sb & HIGH_USE) == 0 {
-                    u128::from(sb)
+                if let Some(exact) = Self::exact_known_mask(p, b) {
+                    exact
                 } else {
                     let m = Self::free_mask_rec(p, captures, b, next_rem, budget);
                     if (m & MASK_RETAIN_ENV) != 0 {
@@ -601,9 +609,8 @@ impl Check<'_> {
                 }
             }
             TAG_PI | TAG_LAM => {
-                let sa = p.uses[a as usize] & BVAR_MASK;
-                let ma = if (sa & HIGH_USE) == 0 {
-                    u128::from(sa)
+                let ma = if let Some(exact) = Self::exact_known_mask(p, a) {
+                    exact
                 } else {
                     let m = Self::free_mask_rec(p, captures, a, next_rem, budget);
                     if (m & MASK_RETAIN_ENV) != 0 {
@@ -611,9 +618,8 @@ impl Check<'_> {
                     }
                     m
                 };
-                let sb = p.uses[b as usize] & BVAR_MASK;
-                let mb = if (sb & HIGH_USE) == 0 {
-                    u128::from(sb)
+                let mb = if let Some(exact) = Self::exact_known_mask(p, b) {
+                    exact
                 } else {
                     let m = Self::free_mask_rec(p, captures, b, next_rem, budget);
                     if (m & MASK_RETAIN_ENV) != 0 {
@@ -625,9 +631,8 @@ impl Check<'_> {
             }
             TAG_LET => {
                 let (t, x) = p.lets[a as usize];
-                let st = p.uses[t as usize] & BVAR_MASK;
-                let mt = if (st & HIGH_USE) == 0 {
-                    u128::from(st)
+                let mt = if let Some(exact) = Self::exact_known_mask(p, t) {
+                    exact
                 } else {
                     let m = Self::free_mask_rec(p, captures, t, next_rem, budget);
                     if (m & MASK_RETAIN_ENV) != 0 {
@@ -635,9 +640,8 @@ impl Check<'_> {
                     }
                     m
                 };
-                let sx = p.uses[x as usize] & BVAR_MASK;
-                let mx = if (sx & HIGH_USE) == 0 {
-                    u128::from(sx)
+                let mx = if let Some(exact) = Self::exact_known_mask(p, x) {
+                    exact
                 } else {
                     let m = Self::free_mask_rec(p, captures, x, next_rem, budget);
                     if (m & MASK_RETAIN_ENV) != 0 {
@@ -645,9 +649,8 @@ impl Check<'_> {
                     }
                     m
                 };
-                let sb = p.uses[b as usize] & BVAR_MASK;
-                let mb = if (sb & HIGH_USE) == 0 {
-                    u128::from(sb)
+                let mb = if let Some(exact) = Self::exact_known_mask(p, b) {
+                    exact
                 } else {
                     let m = Self::free_mask_rec(p, captures, b, next_rem, budget);
                     if (m & MASK_RETAIN_ENV) != 0 {
@@ -740,9 +743,14 @@ impl Check<'_> {
     }
 
     #[inline(never)]
-    fn capture_slow(&mut self, e: E, env: Env, root: Env, needs: u16) -> R<Scope> {
+    fn capture_slow(&mut self, e: E, env: Env, root: Env, needs: u32) -> R<Scope> {
         if (needs & HIGH_USE) == 0 {
-            return self.capture_mask_u32::<13>(e, env, root, u32::from((needs & BVAR_MASK) >> 1));
+            return self.capture_mask_u32::<29>(e, env, root, (needs & LOW_USE_MASK) >> 1);
+        }
+        let hi = self.p.uses_hi.get(e);
+        if (hi & HIGH_USE_HI_OVERFLOW) == 0 {
+            let mask64 = u64::from(needs & LOW_USE_MASK) | (u64::from(hi) << 30);
+            return self.capture_mask_u64::<60>(e, env, root, mask64 >> 1);
         }
         if self.h.captures.free.is_empty() {
             self.h.captures.init_free_table();
@@ -757,11 +765,14 @@ impl Check<'_> {
         }
         if (mask & MASK_WIDE_BVAR) == 0 {
             let shifted = mask >> 1;
-            if shifted < (1u128 << 13) {
-                return self.capture_mask_u32::<13>(e, env, root, shifted as u32);
+            if shifted == 0 {
+                return Ok(Scope(e, root));
             }
             if shifted <= u128::from(u32::MAX) {
                 return self.capture_mask_u32::<32>(e, env, root, shifted as u32);
+            }
+            if shifted <= u128::from(u64::MAX) {
+                return self.capture_mask_u64::<64>(e, env, root, shifted as u64);
             }
             return self.capture_mask_u128::<126>(e, env, root, shifted);
         }
@@ -798,6 +809,54 @@ impl Check<'_> {
         env: Env,
         root: Env,
         mut fields: u32,
+    ) -> R<Scope> {
+        let mut scope = root;
+        let mut old = env;
+        let mut xs = [0u32; N];
+        let mut len = 0usize;
+        let mut last = 0usize;
+        while fields != 0 {
+            let row = &self.h.env[old as usize];
+            let rslot = row.slot;
+            let parent = row.jump[1];
+            if rslot == 0 {
+                return Err(Self::capture_loose_bvar_err());
+            }
+            let slot = if (fields & 1) == 0 { 1 } else { rslot };
+            xs[len] = slot;
+            len += 1;
+            if slot != rslot {
+                last = len;
+                scope = parent;
+            }
+            old = parent;
+            fields >>= 1;
+        }
+        if old != root {
+            last = len;
+            scope = root;
+        } else if last == 0 {
+            return Ok(Scope(e, env));
+        }
+        for &slot in xs[..last].iter().rev() {
+            if slot == 1 {
+                let p = self.h.env[scope as usize].pad;
+                if p != 0 {
+                    scope = p;
+                    continue;
+                }
+            }
+            scope = self.push(scope, slot);
+        }
+        Ok(Scope(e, scope))
+    }
+
+    fn capture_mask_u64<const N: usize>(
+        &mut self,
+        e: E,
+        env: Env,
+        root: Env,
+        mut fields: u64,
     ) -> R<Scope> {
         let mut scope = root;
         let mut old = env;
