@@ -247,6 +247,7 @@ fn step_budget_u64_max_minus_one_matches_unlimited_on_speculate_and_nat() {
         policy: CheckPolicy::StrictArena,
         cache_shard_limit: 16,
         verify_cache_rate: 0,
+        session_budget_mib: 0,
     };
     let (session_res, _) = V2Session::from_arena(&arena, cfg);
     let mut session = session_res.expect("valid base arena");
@@ -295,6 +296,7 @@ fn finite_step_budget_bounds_speculate_delta_and_nat_compute_and_recovers() {
         policy: CheckPolicy::StrictArena,
         cache_shard_limit: 16,
         verify_cache_rate: 0,
+        session_budget_mib: 0,
     };
     let (session_res, _) = V2Session::from_arena(&arena, cfg);
     let mut session = session_res.expect("valid base arena");

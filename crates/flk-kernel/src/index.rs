@@ -430,37 +430,46 @@ impl ValueCache {
 /// - bit  `0`      (1 bit):   cached `bool` result
 pub(crate) struct EqCache {
     slots: Vec<u64>,
+    shift: u32,
+    bits: u32,
     gen_tag: u64,
     dirty: bool,
 }
 
 impl Default for EqCache {
     fn default() -> Self {
-        Self {
-            slots: Vec::new(),
-            gen_tag: Self::GEN_STEP,
-            dirty: false,
-        }
+        Self::with_bits(Self::DEFAULT_BITS)
     }
 }
 
 impl EqCache {
-    const BITS: u32 = 18;
-    const SLOTS: usize = 1 << Self::BITS;
+    pub(crate) const DEFAULT_BITS: u32 = 18;
+    #[cfg(test)]
+    const SLOTS: usize = 1 << Self::DEFAULT_BITS;
     const GEN_SHIFT: u32 = 53;
     const GEN_STEP: u64 = 1u64 << Self::GEN_SHIFT;
     pub(crate) const MAX_VAL: u32 = 1 << 26;
     const VAL_OOB_MASK: u32 = !(Self::MAX_VAL - 1);
 
+    pub(crate) fn with_bits(bits: u32) -> Self {
+        let bits = bits.clamp(12, 22);
+        Self {
+            slots: Vec::new(),
+            shift: 64 - bits,
+            bits,
+            gen_tag: Self::GEN_STEP,
+            dirty: false,
+        }
+    }
+
     #[inline(always)]
-    fn pos(key_bits: u64) -> usize {
-        ((key_bits ^ (key_bits >> 26)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - Self::BITS))
-            as usize
+    fn pos(&self, key_bits: u64) -> usize {
+        ((key_bits ^ (key_bits >> 26)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> self.shift) as usize
     }
 
     #[cold]
     fn allocate(&mut self) {
-        self.slots = vec![0u64; Self::SLOTS];
+        self.slots = vec![0u64; 1usize << self.bits];
     }
 
     #[inline(always)]
@@ -471,7 +480,7 @@ impl EqCache {
         let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
         let key_bits = (u64::from(lo) << 27) | (u64::from(hi) << 1);
         let tag = self.gen_tag | key_bits;
-        let slot = self.slots[Self::pos(key_bits)];
+        let slot = self.slots[self.pos(key_bits)];
         if (slot & !1) == tag {
             Some((slot & 1) != 0)
         } else {
@@ -491,7 +500,8 @@ impl EqCache {
         let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
         let key_bits = (u64::from(lo) << 27) | (u64::from(hi) << 1);
         let entry = self.gen_tag | key_bits | u64::from(res);
-        self.slots[Self::pos(key_bits)] = entry;
+        let idx = self.pos(key_bits);
+        self.slots[idx] = entry;
     }
 
     #[inline]
@@ -639,11 +649,11 @@ mod tests {
 
         // 3. Direct-mapped collision replaces old entry without corrupting result bits.
         let target_key_bits = (u64::from(1u32) << 27) | (u64::from(2u32) << 1);
-        let target_slot = EqCache::pos(target_key_bits);
+        let target_slot = cache.pos(target_key_bits);
         let mut colliding = Vec::new();
         for hi in 2u32..2_000_000 {
             let kb = (u64::from(1u32) << 27) | (u64::from(hi) << 1);
-            if EqCache::pos(kb) == target_slot {
+            if cache.pos(kb) == target_slot {
                 colliding.push((1u32, hi));
                 if colliding.len() == 2 {
                     break;

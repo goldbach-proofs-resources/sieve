@@ -1761,7 +1761,8 @@ pub fn check_direct_program(
     let prim = Primitives::new_with_verify_rate(&view, config.verify_cache_rate);
     let naturals = SharedNaturals::default();
 
-    let checked_res: R<usize> = run_program_phases(&view, &prim, &naturals, workers);
+    let checked_res: R<usize> =
+        run_program_phases(&view, &prim, &naturals, workers, config.session_budget_mib);
 
     stats.check_time = check_start.elapsed();
     match checked_res {

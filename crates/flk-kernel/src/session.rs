@@ -377,7 +377,13 @@ impl V2Session {
         let (checked_res, init_prim): (R<usize>, Primitives) = {
             let program = owned.view(arena);
             let prim = Primitives::new_with_verify_rate(&program, config.verify_cache_rate);
-            let res = run_program_phases(&program, &prim, &naturals, workers);
+            let res = run_program_phases(
+                &program,
+                &prim,
+                &naturals,
+                workers,
+                config.session_budget_mib,
+            );
             (res, prim)
         };
         stats.check_time = check_start.elapsed();

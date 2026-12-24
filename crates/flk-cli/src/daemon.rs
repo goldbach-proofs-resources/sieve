@@ -1618,6 +1618,7 @@ pub(crate) fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
         let config = CheckConfig {
             num_threads: eff_threads,
             policy,
+            session_budget_mib: cli.session_budget_mib.unwrap_or(0),
             ..CheckConfig::default()
         };
         let (session_res, base_stats) =
@@ -1659,6 +1660,7 @@ pub(crate) fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
         let config = CheckConfig {
             num_threads: eff_threads,
             policy,
+            session_budget_mib: cli.session_budget_mib.unwrap_or(0),
             ..CheckConfig::default()
         };
         let (session_res, base_stats) = V2Session::from_arena(&arena, config);

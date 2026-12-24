@@ -2692,6 +2692,7 @@ fn issue450_v2_tx_preserves_verify_cache_rate_across_queries_and_add_decl_refres
         policy: CheckPolicy::StrictArena,
         cache_shard_limit: 16,
         verify_cache_rate: 1,
+        session_budget_mib: 0,
     });
     assert!(matches!(
         session.verify_wave_durable(&arena, 0),

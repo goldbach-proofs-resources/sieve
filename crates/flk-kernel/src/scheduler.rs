@@ -545,7 +545,13 @@ pub fn check_arena_v2_consuming_with_post_check(
     let prim = Primitives::new(&program);
     let naturals = SharedNaturals::default();
 
-    let checked_res: R<usize> = run_program_phases(&program, &prim, &naturals, workers);
+    let checked_res: R<usize> = run_program_phases(
+        &program,
+        &prim,
+        &naturals,
+        workers,
+        config.session_budget_mib,
+    );
 
     stats.check_time = check_start.elapsed();
     match checked_res {
@@ -606,7 +612,13 @@ pub fn check_arena_v2(arena: &GlobalArena, config: CheckConfig) -> (KernelOutcom
     let prim = Primitives::new(&program);
     let naturals = SharedNaturals::default();
 
-    let checked_res: R<usize> = run_program_phases(&program, &prim, &naturals, workers);
+    let checked_res: R<usize> = run_program_phases(
+        &program,
+        &prim,
+        &naturals,
+        workers,
+        config.session_budget_mib,
+    );
 
     stats.check_time = check_start.elapsed();
     match checked_res {
@@ -635,6 +647,7 @@ pub(crate) fn run_program_phases(
     prim: &Primitives,
     naturals: &SharedNaturals,
     workers: usize,
+    session_budget_mib: usize,
 ) -> R<usize> {
     let has_partials = program.first_decline.is_none() && !program.compiler_partials.is_empty();
     let has_extras = program.first_decline.is_none() && !program.extra_theorems.is_empty();
@@ -656,8 +669,13 @@ pub(crate) fn run_program_phases(
     }
     let eff = workers.min(max_work);
     if eff <= 1 {
-        let mut checker =
-            Check::with_heap(program, prim.clone(), naturals, Heap::for_workers(1), None);
+        let mut checker = Check::with_heap(
+            program,
+            prim.clone(),
+            naturals,
+            Heap::for_workers_with_budget(1, session_budget_mib),
+            None,
+        );
         let mut checked = 0usize;
         for &g in program.groups.iter() {
             checked += checker.check_group(g)?;
@@ -686,7 +704,15 @@ pub(crate) fn run_program_phases(
     }
     #[cfg(feature = "native-io")]
     {
-        run_parallel_program_phases(program, prim, naturals, eff, has_partials, has_extras)
+        run_parallel_program_phases(
+            program,
+            prim,
+            naturals,
+            eff,
+            session_budget_mib,
+            has_partials,
+            has_extras,
+        )
     }
     #[cfg(not(feature = "native-io"))]
     {
@@ -1824,6 +1850,7 @@ fn run_parallel_program_phases(
     prim: &Primitives,
     naturals: &SharedNaturals,
     workers: usize,
+    session_budget_mib: usize,
     has_partials: bool,
     has_extras: bool,
 ) -> R<usize> {
@@ -1851,7 +1878,7 @@ fn run_parallel_program_phases(
                 program,
                 prim.clone(),
                 naturals,
-                Heap::for_workers(workers),
+                Heap::for_workers_with_budget(workers, session_budget_mib),
                 None,
             );
 

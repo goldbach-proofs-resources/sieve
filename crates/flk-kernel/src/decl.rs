@@ -29,6 +29,9 @@ pub struct CheckConfig {
     /// Cross-audit cache verification sample rate (`0` = disabled, `1` = verify every cache hit,
     /// `N > 1` = verify 1 out of every `N` cache hits).
     pub verify_cache_rate: u32,
+    /// Optional memory budget in MiB for worker heaps and alpha-isomorphic `CopyTable` sharing
+    /// (`0` = default compact tier, `> 0` = budgeted high-throughput session strategy).
+    pub session_budget_mib: usize,
 }
 
 impl Default for CheckConfig {
@@ -38,6 +41,7 @@ impl Default for CheckConfig {
             policy: CheckPolicy::StrictArena,
             cache_shard_limit: 4096,
             verify_cache_rate: 0,
+            session_budget_mib: 0,
         }
     }
 }

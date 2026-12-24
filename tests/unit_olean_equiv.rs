@@ -37,6 +37,7 @@ fn run_closure(module: &str) {
             policy: CheckPolicy::OleanLibrary,
             cache_shard_limit: 4096,
             verify_cache_rate: 0,
+            session_budget_mib: 0,
         },
     );
     assert!(

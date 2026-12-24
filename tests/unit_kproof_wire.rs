@@ -2261,6 +2261,7 @@ fn e2e_rich_scrambled_kproof_loads_sorts_and_passes_kernel_single_and_parallel()
                 policy,
                 cache_shard_limit: 4096,
                 verify_cache_rate: 0,
+                session_budget_mib: 0,
             },
         );
         assert!(
@@ -2400,6 +2401,7 @@ fn e2e_kernel_rejects_unsound_proof_bodies_loaded_from_kproof() {
                     policy: CheckPolicy::StrictArena,
                     cache_shard_limit: 4096,
                     verify_cache_rate: 0,
+                    session_budget_mib: 0,
                 },
             );
             match outcome {
