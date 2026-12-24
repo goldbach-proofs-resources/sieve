@@ -47,6 +47,7 @@ mod scheduler;
 mod session;
 mod source;
 mod tx;
+mod verify_cache;
 
 #[cfg(test)]
 mod eval_workspace_tests;
@@ -55,11 +56,12 @@ mod tests;
 
 pub use self::direct::{check_direct_program, DirectProgram, DirectProgramBuilder};
 pub use self::readback::{format_level, pretty_print_expr, PrettyPrinter};
-pub use self::scheduler::{
-    check_arena_v2, check_arena_v2_consuming, check_arena_v2_consuming_with_post_check,
-};
 pub use self::session::{StreamingV2Session, V2Checkpoint, V2Session};
 pub use self::tx::{LocalCtx, LocalCtxCheckpoint, LocalDecl, V2Transaction};
+pub use self::verify_cache::{
+    check_arena_v2, check_arena_v2_consuming, check_arena_v2_consuming_with_post_check,
+    VERIFY_CACHES_COMPILED,
+};
 
 pub(crate) use self::check::Check;
 #[cfg(test)]

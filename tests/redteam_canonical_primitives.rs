@@ -2236,11 +2236,22 @@ fn issue366_iter_non_canonical_nat_succ_stripping_requires_nat_canonical() {
     let succ_n = b.name(&["Nat", "succ"]);
     b.add_def(succ_n, b.pi(&[nat_c], nat_c), b.lam(&[nat_c], a_c));
     let succ_c = b.cnst(succ_n, &[]);
+    // Use an opaque axiom `wrap : Box -> Box` (not a Type constructor, so never inline-peeled)
+    // nested 270 deep (> NATIVE_DEPTH_LIMIT in both debug=20 and release=256) so `eq` is
+    // guaranteed to transition into `eq_iter_compare` before reaching `Nat.succ`.
+    let wrap_n = b.name(&["wrap"]);
+    b.push_decl(Decl::Axiom {
+        name: wrap_n,
+        level_params: Box::default(),
+        ty: b.pi(&[box_c], box_c),
+        is_unsafe: false,
+    });
+    let wrap_c = b.cnst(wrap_n, &[]);
     let mut lhs = b.app(leaf_c, &[b.app(succ_c, &[a_c])]);
     let mut rhs = b.app(leaf_c, &[b.app(succ_c, &[b_c])]);
-    for _ in 0..110 {
-        lhs = b.app(step_c, &[lhs]);
-        rhs = b.app(step_c, &[rhs]);
+    for _ in 0..270 {
+        lhs = b.app(wrap_c, &[lhs]);
+        rhs = b.app(wrap_c, &[rhs]);
     }
 
     let eq_l1 = b.cnst(eq_n, &[b.l_succ(LevelId::ZERO)]);

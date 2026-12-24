@@ -42,6 +42,13 @@ pub fn run_cli() {
         run_diff_receipt_mode(base, head, &cli);
     }
 
+    if cli.verify_cache_rate != 0 && !flk_kernel::VERIFY_CACHES_COMPILED {
+        eprintln!(
+            "error: --verify-caches / --verify-sample requires rebuilding with `--features verify-caches`"
+        );
+        process::exit(2);
+    }
+
     // Reject output paths that collide with input paths BEFORE pre-cleaning, so
     // `--snapshot-in X --snapshot-out X` (or any output matching an input) never deletes inputs.
     for (out_flag, out_opt) in [

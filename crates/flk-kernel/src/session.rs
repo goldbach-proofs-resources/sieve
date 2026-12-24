@@ -344,10 +344,18 @@ impl V2Session {
         stats.inductive_blocks = owned.inductive_block_count;
 
         let check_start = Timer::now();
+        if config.verify_cache_rate != 0 && !crate::VERIFY_CACHES_COMPILED {
+            return (
+                Err(KernelOutcome::Declined(
+                    crate::verify_cache::VERIFY_CACHES_UNAVAILABLE_MSG.to_string(),
+                )),
+                stats,
+            );
+        }
         let naturals = SharedNaturals::default();
         let (checked_res, init_prim): (R<usize>, Primitives) = {
             let program = owned.view(arena);
-            let prim = Primitives::new(&program);
+            let prim = Primitives::new_with_verify_rate(&program, config.verify_cache_rate);
             let res = run_program_phases(&program, &prim, &naturals, workers);
             (res, prim)
         };
@@ -451,9 +459,20 @@ impl V2Session {
                 stats,
             );
         }
+        if config.verify_cache_rate != 0 && !crate::VERIFY_CACHES_COMPILED {
+            return (
+                Err(KernelOutcome::Declined(
+                    crate::verify_cache::VERIFY_CACHES_UNAVAILABLE_MSG.to_string(),
+                )),
+                stats,
+            );
+        }
         let cached_prim = {
             let program = owned.view(arena);
-            Some((owned.decls.len(), Primitives::new(&program)))
+            Some((
+                owned.decls.len(),
+                Primitives::new_with_verify_rate(&program, config.verify_cache_rate),
+            ))
         };
         let session = Self {
             config,
@@ -804,7 +823,7 @@ impl V2Session {
             }
         }
         let program = self.owned.view(arena);
-        let prim = Primitives::new(&program);
+        let prim = Primitives::new_with_verify_rate(&program, self.config.verify_cache_rate);
         if commit_cache {
             self.cached_prim = Some((cur_len, prim.clone()));
         }

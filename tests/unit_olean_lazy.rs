@@ -717,6 +717,7 @@ fn streaming_session_rollback_expr_id_reuse_isolates_session_cache() {
             num_threads: 2,
             policy: CheckPolicy::OleanLibrary,
             cache_shard_limit: 4096,
+            verify_cache_rate: 0,
         });
         let w0_out = session.verify_wave(&arena, 0, &[t0_slot]);
         assert!(
@@ -1119,6 +1120,7 @@ fn two_phase_streaming_preserves_durable_session_cache_across_waves() {
         num_threads: 2,
         policy: CheckPolicy::StrictArena,
         cache_shard_limit: 4096,
+        verify_cache_rate: 0,
     });
 
     // Phase A2 (Wave 0 durable): verifies durable `idP P` before ephemeral theorem proofs.
@@ -1264,6 +1266,7 @@ fn two_phase_streaming_rollback_expr_id_reuse_isolates_session_cache() {
             num_threads: 2,
             policy: CheckPolicy::StrictArena,
             cache_shard_limit: 4096,
+            verify_cache_rate: 0,
         });
 
         assert!(matches!(
@@ -1398,6 +1401,7 @@ fn two_phase_streaming_rejects_cyclic_theorems_and_non_prop_theorem() {
             num_threads: 2,
             policy: CheckPolicy::StrictArena,
             cache_shard_limit: 4096,
+            verify_cache_rate: 0,
         });
         assert!(matches!(
             session.verify_wave_durable(&arena, 0),
@@ -1452,6 +1456,7 @@ fn two_phase_streaming_rejects_cyclic_theorems_and_non_prop_theorem() {
             num_threads: 2,
             policy: CheckPolicy::StrictArena,
             cache_shard_limit: 4096,
+            verify_cache_rate: 0,
         });
         assert!(matches!(
             session.verify_wave_durable(&arena, 0),
@@ -1507,6 +1512,7 @@ fn two_phase_streaming_rejects_cyclic_theorems_and_non_prop_theorem() {
             num_threads: 2,
             policy: CheckPolicy::StrictArena,
             cache_shard_limit: 4096,
+            verify_cache_rate: 0,
         });
         assert!(matches!(
             session.verify_wave_durable(&arena, 0),
@@ -2739,6 +2745,7 @@ fn issue267_two_phase_wave_omega_theorem_with_dependent_sibling_rejects_without_
                     num_threads: threads,
                     policy: CheckPolicy::OleanLibrary,
                     cache_shard_limit: 256,
+                    verify_cache_rate: 0,
                 });
                 let dur_out = session.verify_wave_durable(&arena, 0);
                 assert!(
@@ -2795,6 +2802,7 @@ fn issue267_two_phase_wave_omega_theorem_with_dependent_sibling_rejects_without_
                 num_threads: threads,
                 policy: CheckPolicy::OleanLibrary,
                 cache_shard_limit: 256,
+                verify_cache_rate: 0,
             });
             assert!(matches!(
                 session.verify_wave_durable(&arena, 0),
@@ -2853,6 +2861,7 @@ fn issue267_two_phase_wave_omega_theorem_with_dependent_sibling_rejects_without_
                 num_threads: threads,
                 policy: CheckPolicy::OleanLibrary,
                 cache_shard_limit: 256,
+                verify_cache_rate: 0,
             });
             assert!(matches!(
                 session.verify_wave_durable(&arena, 0),

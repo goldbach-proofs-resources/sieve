@@ -168,6 +168,11 @@ pub(crate) fn build_verifier_flags(cli: &CliArgs, mode: RunMode) -> Vec<String> 
     if cli.verify_builtins {
         flags.push("--verify-builtins".to_string());
     }
+    if cli.verify_cache_rate == 1 {
+        flags.push("--verify-caches".to_string());
+    } else if cli.verify_cache_rate > 1 {
+        flags.push(format!("--verify-sample={}", cli.verify_cache_rate));
+    }
     if cli.sandbox_strict {
         flags.push("--sandbox-strict".to_string());
     }

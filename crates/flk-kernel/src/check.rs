@@ -11,6 +11,8 @@ use crate::source::{
     self, DeclEntry, DeclKind, List, Name, ProgramView, BVAR_MASK, E, PARTIAL_BIT, SKIPPED_PARTIAL,
     SKIPPED_UNSAFE,
 };
+#[cfg(any(test, feature = "verify-caches"))]
+use crate::verify_cache::CacheVerifyState;
 use crate::{
     Binding, Env, Heap, Memo, Scope, SmallArgs, TransparencyMode, V2Error, Val, ABS, MAX_HEAP_ARGS,
     MAX_HEAP_ENVS, MAX_HEAP_VALS, MAX_NATIVE_OS_DEPTH, R, V,
@@ -37,6 +39,10 @@ pub(crate) struct Check<'a> {
     pub(crate) whnf_used_k: bool,
     pub(crate) transparency: TransparencyMode,
     pub(crate) allow_partials: bool,
+    /// True only when `--verify-caches` / `--verify-sample <N>` is active (compiled out in
+    /// default release builds so hot paths have zero extra branches or code-size growth).
+    #[cfg(any(test, feature = "verify-caches"))]
+    pub(crate) verify_active: bool,
     pub(crate) nat_valid_after: u32,
     pub(crate) string_valid_after: u32,
     pub(crate) string_expand_valid_after: u32,
@@ -47,6 +53,12 @@ pub(crate) struct Check<'a> {
     pub(crate) naturals: &'a SharedNaturals,
     pub(crate) compute: Option<ComputeScratch>,
     pub(crate) prim: Primitives,
+    /// Cold state for `--verify-caches` / `--verify-sample <N>` (`None` when disabled).
+    #[cfg(any(test, feature = "verify-caches"))]
+    pub(crate) verify: Option<Box<CacheVerifyState>>,
+    /// Memoized symbolic certification of `Nat.sub va (Nat.succ vb) ≡ Nat.pred (Nat.sub va vb)`
+    /// keyed by `(sub_name, pred_name, min_limit)` for aligned `Nat.sub` / `Nat.pred` stepping.
+    pub(crate) nat_sub_pred_cache: Option<(Name, Name, u32, bool)>,
     /// Cold free-variable environment bound ONLY during `V2Transaction` elaborator/LSP queries.
     /// Always `None` during declaration/module checking so `TAG_FVAR` strictly fails with `LOOSE_FVAR`.
     pub(crate) fvar_vals: Option<Map<u32, V>>,
@@ -73,6 +85,15 @@ impl<'a> Check<'a> {
         h: Heap,
         compute: Option<ComputeScratch>,
     ) -> Self {
+        #[cfg(any(test, feature = "verify-caches"))]
+        let (verify_active, verify) = {
+            let verify_rate = prim.verify_cache_rate;
+            if verify_rate != 0 {
+                (true, Some(Box::new(CacheVerifyState::new(verify_rate))))
+            } else {
+                (false, None)
+            }
+        };
         Self {
             p,
             limit: 0,
@@ -85,6 +106,8 @@ impl<'a> Check<'a> {
             whnf_used_k: false,
             transparency: TransparencyMode::All,
             allow_partials: false,
+            #[cfg(any(test, feature = "verify-caches"))]
+            verify_active,
             nat_valid_after: u32::MAX,
             string_valid_after: u32::MAX,
             string_expand_valid_after: u32::MAX,
@@ -93,6 +116,9 @@ impl<'a> Check<'a> {
             naturals,
             compute,
             prim,
+            #[cfg(any(test, feature = "verify-caches"))]
+            verify,
+            nat_sub_pred_cache: None,
             fvar_vals: None,
             heap_cap: usize::MAX,
             #[cfg(test)]

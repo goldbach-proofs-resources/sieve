@@ -84,6 +84,7 @@ fn incremental_session_retains_base_cache_across_delta_rollbacks() {
         num_threads: 2,
         policy: CheckPolicy::OleanLibrary,
         cache_shard_limit: 64,
+        verify_cache_rate: 0,
     };
     let (session_res, base_stats) = V2Session::from_arena(&arena, cfg);
     let mut session = session_res.expect("base arena must verify");
@@ -151,6 +152,7 @@ fn incremental_session_rejects_different_arena_with_same_length() {
         num_threads: 1,
         policy: CheckPolicy::OleanLibrary,
         cache_shard_limit: 16,
+        verify_cache_rate: 0,
     };
     let (session_res, _) = V2Session::from_arena(&arena_a, cfg);
     let mut session = session_res.expect("base arena_a verifies");
@@ -219,6 +221,7 @@ fn incremental_compiler_partials_keep_signature_and_body_visibility_isolated() {
         num_threads: 2,
         policy: CheckPolicy::OleanLibrary,
         cache_shard_limit: 32,
+        verify_cache_rate: 0,
     };
     let (session_res, _) = V2Session::from_arena(&arena, cfg);
     let mut session = session_res.expect("base with compiler partial verifies");
@@ -392,6 +395,7 @@ fn topo_sort_arena_range_reorders_out_of_order_delta_without_touching_base() {
         num_threads: 2,
         policy: CheckPolicy::OleanLibrary,
         cache_shard_limit: 32,
+        verify_cache_rate: 0,
     };
     let (session_res, _) = V2Session::from_arena(&arena, cfg);
     let mut session = session_res.expect("base verifies");
@@ -556,6 +560,7 @@ fn issue328_v2_tx_persistent_cache_transparency_modes_and_step_budget() {
         num_threads: 1,
         policy: CheckPolicy::StrictArena,
         cache_shard_limit: 16,
+        verify_cache_rate: 0,
     };
     let (session_res, _) = V2Session::from_arena(&arena, cfg);
     let mut session = session_res.expect("base session valid");
@@ -728,6 +733,7 @@ fn issue344_v2session_failed_wave_cannot_be_unpoisoned_by_rollback_or_tx() {
         num_threads: 1,
         policy: CheckPolicy::StrictArena,
         cache_shard_limit: 16,
+        verify_cache_rate: 0,
     };
     let mut session = V2Session::new(cfg);
     assert!(matches!(
@@ -872,6 +878,7 @@ fn issue344_v2session_declined_wave_rolls_back_and_poisons() {
         num_threads: 1,
         policy: CheckPolicy::StrictArena,
         cache_shard_limit: 16,
+        verify_cache_rate: 0,
     };
     let mut session = V2Session::new(cfg);
     assert!(matches!(
@@ -936,6 +943,7 @@ fn issue344_v2_tx_rejects_arena_rollback_truncation_and_extra_theorems() {
             num_threads: 1,
             policy: CheckPolicy::StrictArena,
             cache_shard_limit: 16,
+            verify_cache_rate: 0,
         };
         let (res, _) = V2Session::from_arena(&arena, cfg);
         (arena, res.expect("base valid"), prop)

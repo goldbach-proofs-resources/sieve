@@ -494,6 +494,7 @@ pub(crate) fn run_ndjson_mode(cli: &CliArgs) -> ! {
     let config = CheckConfig {
         num_threads: eff_threads,
         policy,
+        verify_cache_rate: cli.verify_cache_rate,
         ..CheckConfig::default()
     };
 

@@ -2390,6 +2390,7 @@ fn redteam_cat3_expr_id_reuse_session_cache_poisoning_defense() {
             num_threads: 2,
             policy: CheckPolicy::StrictArena,
             cache_shard_limit: 4096,
+            verify_cache_rate: 0,
         },
     );
     let mut session = session_res.expect("base session");
@@ -4787,6 +4788,7 @@ fn redteam_issue232_verify_identity_annotation_must_not_poison_session_cache() {
             num_threads: 1,
             policy: CheckPolicy::StrictArena,
             cache_shard_limit: 64,
+            verify_cache_rate: 0,
         },
     );
     let mut session = session_res.expect("base arena must verify cleanly");

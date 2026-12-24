@@ -875,7 +875,11 @@ impl Check<'_> {
     pub(crate) fn whnf(&mut self, t: V) -> R<V> {
         let cached = self.h.memo[t as usize].wh_raw();
         if cached != 0 {
-            return Ok(self.unpack_whnf_hit(t, cached));
+            let v = self.unpack_whnf_hit(t, cached);
+            if self.verify_active() {
+                self.verify_whnf_hit(t, v)?;
+            }
+            return Ok(v);
         }
         match self.node(t) {
             Val::Const(..) | Val::App(..) | Val::Let(..) | Val::Proj(..) => {
@@ -896,6 +900,19 @@ impl Check<'_> {
                 Ok(t)
             }
         }
+    }
+
+    /// Recompute `whnf(t)` bypassing `self.h.memo[t].wh` without adding a second call site
+    /// to `whnf_inner` (preserving single-caller LLVM inlining).
+    #[cfg(any(test, feature = "verify-caches"))]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn whnf_uncached(&mut self, t: V) -> R<V> {
+        let saved_wh = self.h.memo[t as usize].wh;
+        self.h.memo[t as usize].wh = 0;
+        let res = self.whnf(t);
+        self.h.memo[t as usize].wh = saved_wh;
+        res
     }
 
     #[inline(always)]

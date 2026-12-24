@@ -46,6 +46,9 @@ impl Check<'_> {
         let key = self.eval_cache_key(e, env);
         let cached = self.h.eval.get(e, key);
         if cached != 0 {
+            if self.verify_active() {
+                self.verify_eval_hit(e, env, cached)?;
+            }
             return Ok(cached);
         }
         if node.tag() == TAG_APP {
@@ -215,6 +218,19 @@ impl Check<'_> {
         Ok(v)
     }
 
+    /// Recompute `eval(e, env)` bypassing the cached slot for `(e, env)` without adding
+    /// a second call site to `eval_call` (preserving single-caller LLVM inlining).
+    #[cfg(any(test, feature = "verify-caches"))]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn eval_uncached(&mut self, e: E, env: Env) -> R<V> {
+        let key = self.eval_cache_key(e, env);
+        let (idx, prev) = self.h.eval.take_slot(e, key);
+        let res = self.eval(e, env);
+        self.h.eval.restore_slot(idx, prev);
+        res
+    }
+
     /// Peel arbitrary-length `let x := v in body` chains iteratively in O(1) OS stack.
     #[cold]
     #[inline(never)]
@@ -300,6 +316,9 @@ impl Check<'_> {
                 let key = self.eval_cache_key(cur_e, cur_env);
                 let cached = self.h.eval.get(cur_e, key);
                 if cached != 0 {
+                    if self.verify_active() {
+                        self.verify_eval_hit(cur_e, cur_env, cached)?;
+                    }
                     result = cached;
                 } else {
                     match node.tag() {

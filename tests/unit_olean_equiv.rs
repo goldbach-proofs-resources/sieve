@@ -36,6 +36,7 @@ fn run_closure(module: &str) {
             num_threads: 8,
             policy: CheckPolicy::OleanLibrary,
             cache_shard_limit: 4096,
+            verify_cache_rate: 0,
         },
     );
     assert!(

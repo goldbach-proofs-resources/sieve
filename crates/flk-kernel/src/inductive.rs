@@ -140,6 +140,7 @@ impl Check<'_> {
         mut params: SmallArgs,
         first: bool,
         direct: bool,
+        nested_block: Option<&Block>,
     ) -> R<(Family, U)> {
         let Some(info) = self.p.ind(d.name) else {
             return Err(V2Error::invalid("MISSING_IND", "missing inductive type"));
@@ -167,6 +168,14 @@ impl Check<'_> {
                 ));
             }
             t = self.open_params(t, &params, direct)?;
+        }
+        if let Some(b) = nested_block {
+            if self.occurs(b, t, false)? {
+                return Err(V2Error::invalid(
+                    "NESTED_INDEX_OCC",
+                    "nested inductive index type cannot mention inductive family being defined",
+                ));
+            }
         }
         let (indices, last) = self.telescope(t)?;
         if indices.len() != info.indices as usize {
@@ -334,7 +343,8 @@ impl Check<'_> {
                     }
                 }
             }
-            let (f, l) = self.family(d, us, SmallArgs::from_slice(params), false, false)?;
+            let (f, l) =
+                self.family(d, us, SmallArgs::from_slice(params), false, false, Some(b))?;
             if !self.h.levels.eq(l, b.level)? {
                 return Err(V2Error::invalid(
                     "NESTED_UNIVERSE_MISMATCH",
@@ -925,7 +935,7 @@ impl Check<'_> {
                     "inconsistent universe parameters in mutual inductive block",
                 ));
             }
-            let (f, l) = self.family(d, us, b.params.clone(), i == 0, true)?;
+            let (f, l) = self.family(d, us, b.params.clone(), i == 0, true, None)?;
             if i == 0 {
                 b.params = f.params.clone();
                 b.level = l;
