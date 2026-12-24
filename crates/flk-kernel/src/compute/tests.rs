@@ -2180,7 +2180,8 @@ fn answers_memo_monomorphic_ready_index_fin_and_gc_relocation() {
     let r1 = m.drive::<false>(Control::Atom(app1)).unwrap();
     assert_eq!(m.as_u64(r1), Some(7));
     assert_eq!(m.s.answers.len(), 1);
-    assert_eq!(m.ans_hits, 0);
+    let slot = (f_name.0.wrapping_mul(0x9e37_79b1) >> 24) as usize;
+    assert_eq!(m.s.ans_fn_stats[slot].hits, 0);
 
     // Call 2: distinct `Fin.mk 3 <non-zero proof>` cell must HIT cached answer `7`!
     let dummy_pf = m.alloc(Cell::Data1(fx.intro.0, 0)).unwrap();
@@ -2191,7 +2192,10 @@ fn answers_memo_monomorphic_ready_index_fin_and_gc_relocation() {
     let app2 = m.alloc(Cell::App(app2, NUM_TAG | 4)).unwrap();
     let r2 = m.drive::<false>(Control::Atom(app2)).unwrap();
     assert_eq!(m.as_u64(r2), Some(7));
-    assert_eq!(m.ans_hits, 1, "Fin.mk ready_index must hit Answers cache");
+    assert_eq!(
+        m.s.ans_fn_stats[slot].hits, 1,
+        "Fin.mk ready_index must hit Answers cache"
+    );
 
     // GC preserves scalar-keyed answer and relocates cleanly.
     let Control::Atom(post_gc) = m.gc(Control::Atom(r2)).unwrap() else {
@@ -3107,4 +3111,540 @@ fn stdlib_verified_positive_ite_dite_list_and_nat_log2_and_redteam_342_rejection
         let res = m.drive::<false>(Control::Atom(app2)).unwrap();
         assert_eq!(m.as_u64(res), Some(999));
     }
+}
+
+#[test]
+fn issue426_two_obj_answers_weak_gc_and_monotonic_session_reuse() {
+    use crate::types::{
+        BinderInfo, ConstructorInfo, Decl, DefinitionSafety, ExprId, InductiveInfo, LevelId,
+        LevelNode, NameId, RecursorInfo, RecursorRule, ReducibilityHints,
+    };
+
+    let fx = build_k_compute_arena();
+    let mut a = fx.arena;
+    let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = a.intern_sort(l1);
+    let nat_c = a.intern_const(fx.nat, &[]);
+    let nat_add = a.intern_const(fx.nat_add, &[]);
+    let b0 = a.intern_bvar(0);
+    let b1 = a.intern_bvar(1);
+    let anon = NameId::ANONYMOUS;
+    let bi = BinderInfo::Default;
+
+    let mk_app = |a: &mut GlobalArena, mut f: ExprId, args: &[ExprId]| {
+        for &arg in args {
+            f = a.intern_app(f, arg);
+        }
+        f
+    };
+    let mk_lam = |a: &mut GlobalArena, tys: &[ExprId], mut body: ExprId| {
+        for &ty in tys.iter().rev() {
+            body = a.intern_lam(anon, ty, body, bi);
+        }
+        body
+    };
+
+    // `Boxed.mk : Nat -> Boxed` (1-field struct so `Proj(Boxed, 0, x)` extracts the Nat)
+    let nbox = a.intern_name_str(anon, "Boxed");
+    let nbox_mk = a.intern_name_str(nbox, "mk");
+    let nbox_rec = a.intern_name_str(nbox, "rec");
+    let box_c = a.intern_const(nbox, &[]);
+    let box_mk_ty = a.intern_forall(anon, nat_c, box_c, bi);
+    let box_rec_rhs = mk_lam(&mut a, &[type0, type0, nat_c], b0);
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: nbox,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([nbox]),
+            ctors: Box::new([nbox_mk]),
+            num_nested: 0,
+            is_rec: false,
+            is_reflexive: false,
+            is_unsafe: false,
+        }],
+        vec![ConstructorInfo {
+            name: nbox_mk,
+            level_params: Box::new([]),
+            ty: box_mk_ty,
+            indep_ind: nbox,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: nbox_rec,
+            level_params: Box::new([]),
+            ty: type0,
+            all: Box::new([nbox]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: nbox_mk,
+                nfields: 1,
+                rhs: box_rec_rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // `addBoxes : Boxed -> Boxed -> Nat := fun x y => Nat.add (Boxed.0 x) (Boxed.0 y)`
+    let f_name = a.intern_name_str(anon, "addBoxes");
+    let p_x = a.intern_proj(nbox, 0, b1);
+    let p_y = a.intern_proj(nbox, 0, b0);
+    let add_xy = mk_app(&mut a, nat_add, &[p_x, p_y]);
+    let f_val = mk_lam(&mut a, &[box_c, box_c], add_xy);
+    let f_ty_inner = a.intern_forall(anon, box_c, nat_c, bi);
+    let f_ty = a.intern_forall(anon, box_c, f_ty_inner, bi);
+    a.push_decl(Decl::Definition {
+        name: f_name,
+        level_params: Box::new([]),
+        ty: f_ty,
+        val: f_val,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: Box::new([f_name]),
+    });
+    let extra_name = a.intern_name_str(anon, "extraConst");
+    let n99 = a.intern_nat_u64(99);
+    a.push_decl(Decl::Definition {
+        name: extra_name,
+        level_params: Box::new([]),
+        ty: nat_c,
+        val: n99,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: Box::new([extra_name]),
+    });
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    let mut scratch = ComputeScratch::default();
+    let limit1 = view.decls.len() as u32 - 1;
+    let limit2 = view.decls.len() as u32;
+
+    // 1. Two-object `AnswerKey`: records and hits on `(box10, box20)`, survives GC when
+    //    both heap objects remain reachable, and weakly evicts when either object dies.
+    let mut m = Machine::new(&view, &prim, &nats, limit1, &mut scratch, false);
+    m.memo_warmup_fuel = u64::MAX;
+    let box10 = m.alloc(Cell::Data1(nbox_mk.0, NUM_TAG | 10)).unwrap();
+    let box20 = m.alloc(Cell::Data1(nbox_mk.0, NUM_TAG | 20)).unwrap();
+    let app1 = m.alloc(Cell::App(SYM_TAG | f_name.0, box10)).unwrap();
+    let app1 = m.alloc(Cell::App(app1, box20)).unwrap();
+    let r1 = m.drive::<false>(Control::Atom(app1)).unwrap();
+    assert_eq!(m.as_u64(r1), Some(30));
+    assert_eq!(m.s.answers.len(), 1);
+    let slot = (f_name.0.wrapping_mul(0x9e37_79b1) >> 24) as usize;
+    assert_eq!(m.s.ans_fn_stats[slot].hits, 0);
+
+    // Repeat with same two heap objects -> hits 2-obj `AnswerKey`!
+    let app2 = m.alloc(Cell::App(SYM_TAG | f_name.0, box10)).unwrap();
+    let app2 = m.alloc(Cell::App(app2, box20)).unwrap();
+    let r2 = m.drive::<false>(Control::Atom(app2)).unwrap();
+    assert_eq!(m.as_u64(r2), Some(30));
+    assert_eq!(m.s.ans_fn_stats[slot].hits, 1);
+
+    // Keep both `box10` and `box20` alive through GC via a pair root -> answer survives!
+    let pair_live = m.alloc(Cell::Data2(fx.fin_mk.0, box10, box20)).unwrap();
+    let Control::Atom(pair_after) = m.gc(Control::Atom(pair_live)).unwrap() else {
+        panic!("expected Atom after GC");
+    };
+    assert_eq!(
+        m.s.answers.len(),
+        1,
+        "2-obj answer must survive when both objects live"
+    );
+
+    // Keep only `box10` alive (drop `box20`) -> weak GC must evict the 2-obj entry!
+    let Cell::Data2(_, box10_after, _) = m.s.cells[pair_after as usize] else {
+        panic!("expected pair Data2");
+    };
+    let _ = m.gc(Control::Atom(box10_after)).unwrap();
+    assert_eq!(
+        m.s.answers.len(),
+        0,
+        "2-obj answer must evict when second heap object dies"
+    );
+
+    // 2. Monotonic session reuse (`new_for_compute`): preserves `closed` across `limit2 >= limit1`
+    //    and bumps `erased_gen` on `limit` change; invalidates when `limit` shrinks.
+    let mut scratch2 = ComputeScratch::default();
+    let (end_big, end_thresh, can_nat, can_bool, fin_can) = {
+        let mut m1 =
+            Machine::new_for_compute(&view, &prim, &nats, limit1, 0, false, &mut scratch2, false);
+        let t = m1.alloc(Cell::Data1(nbox_mk.0, NUM_TAG | 7)).unwrap();
+        m1.s.closed.insert(n99.0, t);
+        (
+            m1.big_bytes,
+            m1.threshold,
+            m1.can_nat,
+            m1.can_bool,
+            m1.fin_canonical,
+        )
+    };
+    scratch2.session_valid = true;
+    scratch2.session_limit = limit1;
+    scratch2.session_heap_clear = 0;
+    scratch2.session_string_canonical = false;
+    scratch2.session_can_nat = can_nat;
+    scratch2.session_can_bool = can_bool;
+    scratch2.session_fin_canonical = fin_can;
+    scratch2.session_big_bytes = end_big;
+    scratch2.session_threshold = end_thresh;
+    let gen_before = scratch2.erased_gen;
+
+    {
+        let m2 =
+            Machine::new_for_compute(&view, &prim, &nats, limit2, 0, false, &mut scratch2, false);
+        assert!(
+            m2.s.closed.contains_key(&n99.0),
+            "monotonic limit2 >= limit1 must preserve session closed cache"
+        );
+        assert_eq!(
+            m2.memo_warmup_fuel, m2.fuel,
+            "reused session skips warmup delay"
+        );
+        assert_ne!(
+            m2.s.erased_gen, gen_before,
+            "limit change must bump erased_gen to avoid stale erasure entries"
+        );
+    }
+    scratch2.session_valid = true;
+    scratch2.session_limit = limit2;
+    {
+        let m3 =
+            Machine::new_for_compute(&view, &prim, &nats, limit1, 0, false, &mut scratch2, false);
+        assert!(
+            m3.s.closed.is_empty(),
+            "non-monotonic limit1 < session_limit must reset scratch"
+        );
+    }
+}
+
+#[test]
+fn issue426_force_nat_strict_identity_rec_and_brec_on_fusion() {
+    use crate::types::{
+        BinderInfo, ConstructorInfo, Decl, DefinitionSafety, ExprId, InductiveInfo, LevelId,
+        LevelNode, NameId, RecursorInfo, RecursorRule, ReducibilityHints,
+    };
+
+    let fx = build_k_compute_arena();
+    let mut a = fx.arena;
+    let l0 = LevelId::ZERO;
+    let l1 = a.intern_level(LevelNode::Succ(l0));
+    let type0 = a.intern_sort(l1);
+    let nat_c = a.intern_const(fx.nat, &[]);
+    let nat_succ_n = a.intern_name_str(fx.nat, "succ");
+    let nat_succ = a.intern_const(nat_succ_n, &[]);
+    let nat_rec_n = a.intern_name_str(fx.nat, "rec");
+    let nat_rec = a.intern_const(nat_rec_n, &[l1]);
+    let nat_add = a.intern_const(fx.nat_add, &[]);
+    let b0 = a.intern_bvar(0);
+    let b1 = a.intern_bvar(1);
+    let b2 = a.intern_bvar(2);
+    let b3 = a.intern_bvar(3);
+    let b4 = a.intern_bvar(4);
+    let anon = NameId::ANONYMOUS;
+    let bi = BinderInfo::Default;
+
+    let mk_app = |a: &mut GlobalArena, mut f: ExprId, args: &[ExprId]| {
+        for &arg in args {
+            f = a.intern_app(f, arg);
+        }
+        f
+    };
+    let mk_lam = |a: &mut GlobalArena, tys: &[ExprId], mut body: ExprId| {
+        for &ty in tys.iter().rev() {
+            body = a.intern_lam(anon, ty, body, bi);
+        }
+        body
+    };
+
+    // `forceAddOne := fun n => Nat.rec (fun _ => Nat) (Nat.add 0 1) (fun m _ih => Nat.add (Nat.succ m) 1) n`
+    // Exercises zero-copy strict-identity `Nat.rec` (`ForceNat`, `arms_len == 0`).
+    let f_force = a.intern_name_str(anon, "forceAddOne");
+    let n0 = a.intern_nat_u64(0);
+    let n1 = a.intern_nat_u64(1);
+    let motive = mk_lam(&mut a, &[nat_c], nat_c);
+    let z_arm = mk_app(&mut a, nat_add, &[n0, n1]);
+    let s_m = mk_app(&mut a, nat_succ, &[b1]);
+    let s_arm_body = mk_app(&mut a, nat_add, &[s_m, n1]);
+    let s_arm = mk_lam(&mut a, &[nat_c, nat_c], s_arm_body);
+    let rec_expr = mk_app(&mut a, nat_rec, &[motive, z_arm, s_arm, b0]);
+    let f_force_val = mk_lam(&mut a, &[nat_c], rec_expr);
+    let f_force_ty = a.intern_forall(anon, nat_c, nat_c, bi);
+    a.push_decl(Decl::Definition {
+        name: f_force,
+        level_params: Box::new([]),
+        ty: f_force_ty,
+        val: f_force_val,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: Box::new([f_force]),
+    });
+
+    // Build `PProd` + `MyList` + `MyList.brecOn` + `listSumBrec` to exercise generic structural
+    // `T.brecOn` fusion (`try_compile_brec_on` + `KnownCtor` static folding).
+    let npprod = a.intern_name_str(anon, "PProd");
+    let npprod_mk = a.intern_name_str(npprod, "mk");
+    let npprod_rec = a.intern_name_str(npprod, "rec");
+    let pprod_mk_c = a.intern_const(npprod_mk, &[]);
+    let pprod_rec_rhs = mk_lam(&mut a, &[type0, type0, type0, type0, type0, type0], b0);
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: npprod,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 2,
+            num_indices: 0,
+            all: Box::new([npprod]),
+            ctors: Box::new([npprod_mk]),
+            num_nested: 0,
+            is_rec: false,
+            is_reflexive: false,
+            is_unsafe: false,
+        }],
+        vec![ConstructorInfo {
+            name: npprod_mk,
+            level_params: Box::new([]),
+            ty: type0,
+            indep_ind: npprod,
+            cidx: 0,
+            num_params: 2,
+            num_fields: 2,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: npprod_rec,
+            level_params: Box::new([]),
+            ty: type0,
+            all: Box::new([npprod]),
+            num_params: 2,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: npprod_mk,
+                nfields: 2,
+                rhs: pprod_rec_rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    let nlist = a.intern_name_str(anon, "MyList");
+    let nlist_nil = a.intern_name_str(nlist, "nil");
+    let nlist_cons = a.intern_name_str(nlist, "cons");
+    let nlist_rec = a.intern_name_str(nlist, "rec");
+    let list_rec_c = a.intern_const(nlist_rec, &[]);
+    let punit_c = n0;
+    let nil_rule_rhs = mk_lam(&mut a, &[type0, type0, type0], b1);
+    let cons_ih = mk_app(&mut a, list_rec_c, &[b4, b3, b2, b0]);
+    let cons_rule_body = mk_app(&mut a, b2, &[b1, b0, cons_ih]);
+    let cons_rule_rhs = mk_lam(&mut a, &[type0, type0, type0, nat_c, type0], cons_rule_body);
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: nlist,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([nlist]),
+            ctors: Box::new([nlist_nil, nlist_cons]),
+            num_nested: 0,
+            is_rec: true,
+            is_reflexive: false,
+            is_unsafe: false,
+        }],
+        vec![
+            ConstructorInfo {
+                name: nlist_nil,
+                level_params: Box::new([]),
+                ty: type0,
+                indep_ind: nlist,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+            ConstructorInfo {
+                name: nlist_cons,
+                level_params: Box::new([]),
+                ty: type0,
+                indep_ind: nlist,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 2,
+                is_unsafe: false,
+            },
+        ],
+        vec![RecursorInfo {
+            name: nlist_rec,
+            level_params: Box::new([]),
+            ty: type0,
+            all: Box::new([nlist]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 2,
+            rules: Box::new([
+                RecursorRule {
+                    ctor: nlist_nil,
+                    nfields: 0,
+                    rhs: nil_rule_rhs,
+                },
+                RecursorRule {
+                    ctor: nlist_cons,
+                    nfields: 2,
+                    rhs: cons_rule_rhs,
+                },
+            ]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // `MyList.brecOn := fun motive t F =>
+    //   (MyList.rec (fun _ => PProd)
+    //     (PProd.mk _ _ (F MyList.nil PUnit.unit) PUnit.unit)
+    //     (fun hd tl ih => PProd.mk _ _ (F (MyList.cons hd tl) ih) ih)
+    //     t).0`
+    let nbrec = a.intern_name_str(nlist, "brecOn");
+    let list_nil_c = a.intern_const(nlist_nil, &[]);
+    let list_cons_c = a.intern_const(nlist_cons, &[]);
+    let nil_f = mk_app(&mut a, b0, &[list_nil_c, punit_c]);
+    let nil_pp = mk_app(&mut a, pprod_mk_c, &[type0, type0, nil_f, punit_c]);
+    let cons_val = mk_app(&mut a, list_cons_c, &[b2, b1]);
+    let cons_f = mk_app(&mut a, b3, &[cons_val, b0]);
+    let cons_pp = mk_app(&mut a, pprod_mk_c, &[type0, type0, cons_f, b0]);
+    let cons_arm = mk_lam(&mut a, &[nat_c, type0, type0], cons_pp);
+    let brec_rec = mk_app(&mut a, list_rec_c, &[type0, nil_pp, cons_arm, b1]);
+    let brec_proj = a.intern_proj(npprod, 0, brec_rec);
+    let brec_val = mk_lam(&mut a, &[type0, type0, type0], brec_proj);
+    a.push_decl(Decl::Definition {
+        name: nbrec,
+        level_params: Box::new([]),
+        ty: type0,
+        val: brec_val,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: Box::new([nbrec]),
+    });
+
+    // `MyList.casesOn := fun motive t z c => MyList.rec motive z (fun hd tl _ => c hd tl) t`
+    let ncases = a.intern_name_str(nlist, "casesOn");
+    let c_arm_body = mk_app(&mut a, b3, &[b2, b1]);
+    let c_arm = mk_lam(&mut a, &[nat_c, type0, type0], c_arm_body);
+    let cases_rec = mk_app(&mut a, list_rec_c, &[b3, b1, c_arm, b2]);
+    let cases_val = mk_lam(&mut a, &[type0, type0, type0, type0], cases_rec);
+    a.push_decl(Decl::Definition {
+        name: ncases,
+        level_params: Box::new([]),
+        ty: type0,
+        val: cases_val,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: Box::new([ncases]),
+    });
+
+    // `listSumBrec := fun xs acc => MyList.brecOn _ xs (fun t below acc =>
+    //    MyList.casesOn _ t acc (fun hd _tl => below.0 (Nat.add acc hd))) acc`
+    let f_brec = a.intern_name_str(anon, "listSumBrec");
+    let brec_c = a.intern_const(nbrec, &[]);
+    let cases_c = a.intern_const(ncases, &[]);
+    let below_0 = a.intern_proj(npprod, 0, b3);
+    let add_acc_hd = mk_app(&mut a, nat_add, &[b2, b1]);
+    let rec_step = mk_app(&mut a, below_0, &[add_acc_hd]);
+    let cases_cons = mk_lam(&mut a, &[nat_c, type0], rec_step);
+    let cases_app = mk_app(&mut a, cases_c, &[type0, b2, b0, cases_cons]);
+    let f_inner = mk_lam(&mut a, &[type0, type0, nat_c], cases_app);
+    let brec_app = mk_app(&mut a, brec_c, &[type0, b1, f_inner, b0]);
+    let f_brec_val = mk_lam(&mut a, &[type0, nat_c], brec_app);
+    a.push_decl(Decl::Definition {
+        name: f_brec,
+        level_params: Box::new([]),
+        ty: type0,
+        val: f_brec_val,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: Box::new([f_brec]),
+    });
+
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    let mut scratch = ComputeScratch::default();
+    let mut m = Machine::new(
+        &view,
+        &prim,
+        &nats,
+        view.decls.len() as u32,
+        &mut scratch,
+        false,
+    );
+
+    // 1. Verify `forceAddOne` compiles with `ForceNat` (`arms_len == 0`) and evaluates zero-copy
+    //    on `0`, `DATA0_TAG(Nat.zero)`, `42`, `Wide`, `Big`, `Shifted`, and `MaskedShift`.
+    let big_base = (BigUint::from(1u64) << 140usize) + BigUint::from(0xabcd_1234_u64);
+    let big_t = m.bigint_ref(&big_base).unwrap();
+    let sh_t = m.eval_nat_op(NatOp::Shr, big_t, NUM_TAG | 12).unwrap();
+    let ones96 = m.alloc(Cell::Ones(96)).unwrap();
+    let ms_t = m.eval_nat_op(NatOp::And, sh_t, ones96).unwrap();
+    let wide_val = u64::from(ID_MASK) + 12345;
+    let wide_t = m.num(wide_val).unwrap();
+
+    for (arg, expected) in [
+        (NUM_TAG, BigUint::from(1u64)),
+        (DATA0_TAG | prim.zero, BigUint::from(1u64)),
+        (NUM_TAG | 42, BigUint::from(43u64)),
+        (wide_t, BigUint::from(wide_val + 1)),
+        (big_t, &big_base + 1u64),
+        (sh_t, (&big_base >> 12usize) + 1u64),
+        (
+            ms_t,
+            ((&big_base >> 12usize) & ((BigUint::one() << 96usize) - 1u64)) + 1u64,
+        ),
+    ] {
+        let app = m.alloc(Cell::App(SYM_TAG | f_force.0, arg)).unwrap();
+        let res = m.drive::<false>(Control::Atom(app)).unwrap();
+        assert_eq!(m.materialize_bits(res), Some(expected));
+    }
+    assert!(
+        matches!(
+            m.s.templates.as_ref().map(|t| t.lookup(f_force.0)),
+            Some(TemplateLookup::Compiled(_))
+        ),
+        "forceAddOne must compile via ForceNat template"
+    );
+
+    // 2. Verify `listSumBrec` compiles via generic structural `T.brecOn` fusion + `KnownCtor`
+    //    static folding and computes `10 + 20 + 30 + 5 = 65`.
+    let mut xs = DATA0_TAG | nlist_nil.0;
+    for v in [30u32, 20, 10] {
+        xs = m.alloc(Cell::Data2(nlist_cons.0, NUM_TAG | v, xs)).unwrap();
+    }
+    let app = m.alloc(Cell::App(SYM_TAG | f_brec.0, xs)).unwrap();
+    let app = m.alloc(Cell::App(app, NUM_TAG | 5)).unwrap();
+    let res = m.drive::<false>(Control::Atom(app)).unwrap();
+    assert_eq!(m.as_u64(res), Some(65));
+    assert!(
+        matches!(
+            m.s.templates.as_ref().map(|t| t.lookup(f_brec.0)),
+            Some(TemplateLookup::Compiled(_))
+        ),
+        "listSumBrec must compile via generic structural brecOn fusion"
+    );
 }

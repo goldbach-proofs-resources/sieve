@@ -243,7 +243,7 @@ pub(crate) struct DenseIndex {
 impl DenseIndex {
     #[cold]
     fn grow(&mut self) {
-        let n = (self.entries.len() * 2).max(16_384);
+        let n = (self.entries.len() * 2).max(2_048);
         let mut dest = vec![0u64; n];
         let shift = n.leading_zeros() + 1 - (usize::BITS - 32);
         let mask = n - 1;

@@ -30,16 +30,27 @@ pub(super) const MAX_CLOSED_CACHE: usize = 16_384;
 pub(super) const MAX_CAPTURED_CACHE: usize = 4_096;
 pub(super) const MAX_SHARE_YOUNG: usize = 2_048;
 pub(super) const MAX_SHARE_AGED: usize = 2_048;
-pub(super) const MAX_ANSWERS: usize = 2_048;
+pub(super) const MAX_ANSWERS: usize = 16_384;
 pub(super) const MAX_PENDING_ANSWERS: usize = 256;
 pub(super) const CAP_PROBE_WINDOW: u32 = 4_096;
 pub(super) const CAP_REPROBE_WINDOW: u32 = 512;
 pub(super) const CAP_INITIAL_BACKOFF: u32 = 65_536;
 pub(super) const CAP_MAX_BACKOFF: u32 = 1_048_576;
-pub(super) const ANS_PROBE_WINDOW: u32 = 2_048;
-pub(super) const ANS_REPROBE_WINDOW: u32 = 512;
-pub(super) const ANS_INITIAL_BACKOFF: u32 = 32_768;
-pub(super) const ANS_MAX_BACKOFF: u32 = 524_288;
+pub(super) const ANS_FN_SLOTS: usize = 256;
+pub(super) const ANS_FN_PROBE_WINDOW: u16 = 128;
+pub(super) const ANS_FN_INITIAL_BACKOFF: u32 = 4_096;
+pub(super) const ANS_FN_MAX_BACKOFF: u32 = 262_144;
+
+/// Per-function adaptive memoization state in a direct-mapped 256-slot table,
+/// isolating 1-shot helpers so they never wipe or stall hot memoized functions.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct AnsFnStat {
+    pub(super) name: Name,
+    pub(super) probes: u16,
+    pub(super) hits: u16,
+    pub(super) cooldown: u32,
+    pub(super) backoff: u32,
+}
 pub(super) const ERASED_CACHE_SIZE: usize = 2048;
 pub(super) const BINARY_OPS_SIZE: usize = 1024;
 
@@ -198,8 +209,7 @@ pub(super) enum Cell {
     Evacuated(T, T, T),
     Wide(u64),
     Big(u32),
-    Saved(u32),
-    /// Symbolic bit-vector `base >> offset` (where `base` is `Cell::Big` or `Cell::Saved`).
+    /// Symbolic bit-vector `base >> offset` (where `base` is `Cell::Big`).
     Shifted(T, u32),
     /// Fused symbolic bit-slice `(base >> offset) & ((1 << width) - 1)` (`width > 64`).
     MaskedShift(T, u32, u32),
@@ -362,12 +372,12 @@ pub(super) struct ShareKey {
 }
 
 /// Bounded monomorphic call memoization key (`1..=4` ready arguments, zero `OPEN_LEVELS`).
-/// `obj` encodes at most one live WHNF heap object argument as `(arg_pos << 30) | heap_id` (`0` = none);
+/// `objs` encodes up to two live WHNF heap object arguments as `(arg_pos << 30) | heap_id` (`0` = none);
 /// `atoms` packs immediate `NUM_TAG`/`DATA0_TAG` arguments and canonical `Fin.mk imm 0` (`SYM_TAG | imm`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct AnswerKey {
     pub(super) name: Name,
-    pub(super) obj: u32,
+    pub(super) objs: [u32; 2],
     pub(super) atoms: [u32; 4],
     pub(super) arity: u8,
 }
@@ -478,6 +488,8 @@ pub(super) enum TemplateOp {
     Lam(E, u32, u16),
     /// Lazy thunk `Cell::Thunk(e, env)` with `env` built from `reg_args[start..+len]`.
     Thunk(E, u32, u16),
+    /// Let-bound thunk routed through two-generation `BodySharing` (`make_let_thunk`).
+    LetThunk(E, u32, u16),
 }
 
 const _: () = assert!(std::mem::size_of::<TemplateOp>() <= 16);
@@ -541,6 +553,7 @@ pub(super) struct CompiledDef {
     pub(super) need_can_nat: bool,
     pub(super) need_can_bool: bool,
     pub(super) need_string_canonical: bool,
+    pub(super) memoizable: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -650,7 +663,6 @@ pub(crate) struct ComputeScratch {
     pub(super) alt_cells: Vec<Cell>,
     pub(super) alt_packed: Vec<T>,
     pub(super) alt_bigs: BigNatSlab,
-    pub(super) saved: Vec<Arc<BigUint>>,
     pub(super) args: Vec<T>,
     pub(super) frames: Vec<Frame>,
     pub(super) extra_roots: Vec<T>,
@@ -664,10 +676,13 @@ pub(crate) struct ComputeScratch {
     pub(super) share_young: Map<ShareKey, T>,
     pub(super) share_aged: Map<ShareKey, T>,
     pub(super) alt_share: Map<ShareKey, T>,
-    /// Bounded monomorphic call-answer memo table (`<= 2048`, `< 256 KiB`).
+    /// Bounded monomorphic call-answer memo table (`<= 4096`).
     pub(super) answers: Map<AnswerKey, T>,
     pub(super) alt_answers: Map<AnswerKey, T>,
     pub(super) pending_answers: Vec<AnswerKey>,
+    /// Per-function adaptive hit-rate gate table for `answers` (256-slot direct-mapped, empty for symbolic probes).
+    pub(super) ans_fn_stats: Box<[AnsFnStat]>,
+    pub(super) ans_fn_dirty: bool,
     pub(super) val_memo: Map<V, T>,
     pub(super) mask_cache: Map<E, u32>,
     pub(super) prims: VerifiedPrims,
@@ -681,6 +696,20 @@ pub(crate) struct ComputeScratch {
     pub(super) erased_gen: u32,
     /// Lightweight reusable scratch for `resolve_binary` / `resolve_stdlib` symbolic probes.
     pub(super) probe_scratch: Option<Box<ComputeScratch>>,
+    /// Reusable 64-bit limb scratch buffers for zero-allocation `BigNatSlab` arithmetic.
+    pub(super) limb_scratch: Vec<u64>,
+    pub(super) limb_scratch2: Vec<u64>,
+    /// Session-persistence metadata for reusing `cells`/`val_memo`/`closed`/`answers` across
+    /// consecutive closed `compute()` calls within the same `(limit, heap.clear_count)` scope.
+    pub(super) session_valid: bool,
+    pub(super) session_limit: u32,
+    pub(super) session_heap_clear: u64,
+    pub(super) session_string_canonical: bool,
+    pub(super) session_can_nat: bool,
+    pub(super) session_can_bool: bool,
+    pub(super) session_fin_canonical: bool,
+    pub(super) session_big_bytes: usize,
+    pub(super) session_threshold: usize,
 }
 
 impl ComputeScratch {
@@ -692,7 +721,6 @@ impl ComputeScratch {
             alt_cells: Vec::new(),
             alt_packed: Vec::new(),
             alt_bigs: BigNatSlab::default(),
-            saved: Vec::new(),
             args: Vec::with_capacity(32),
             frames: Vec::with_capacity(16),
             extra_roots: Vec::new(),
@@ -705,6 +733,8 @@ impl ComputeScratch {
             answers: Map::default(),
             alt_answers: Map::default(),
             pending_answers: Vec::new(),
+            ans_fn_stats: Box::new([]),
+            ans_fn_dirty: false,
             val_memo: Map::default(),
             mask_cache: Map::default(),
             prims: VerifiedPrims::new_empty(),
@@ -713,6 +743,17 @@ impl ComputeScratch {
             erased_limit: u32::MAX,
             erased_gen: 1,
             probe_scratch: None,
+            limb_scratch: Vec::new(),
+            limb_scratch2: Vec::new(),
+            session_valid: false,
+            session_limit: u32::MAX,
+            session_heap_clear: 0,
+            session_string_canonical: false,
+            session_can_nat: false,
+            session_can_bool: false,
+            session_fin_canonical: false,
+            session_big_bytes: 0,
+            session_threshold: INITIAL_CELL_THRESHOLD,
         }
     }
 }
@@ -726,7 +767,6 @@ impl Default for ComputeScratch {
             alt_cells: Vec::new(),
             alt_packed: Vec::new(),
             alt_bigs: BigNatSlab::default(),
-            saved: Vec::new(),
             args: Vec::new(),
             frames: Vec::new(),
             extra_roots: Vec::new(),
@@ -739,6 +779,8 @@ impl Default for ComputeScratch {
             answers: Map::default(),
             alt_answers: Map::default(),
             pending_answers: Vec::new(),
+            ans_fn_stats: Box::new([]),
+            ans_fn_dirty: false,
             val_memo: Map::default(),
             mask_cache: Map::default(),
             prims: VerifiedPrims::default(),
@@ -747,12 +789,26 @@ impl Default for ComputeScratch {
             erased_limit: u32::MAX,
             erased_gen: 1,
             probe_scratch: None,
+            limb_scratch: Vec::new(),
+            limb_scratch2: Vec::new(),
+            session_valid: false,
+            session_limit: u32::MAX,
+            session_heap_clear: 0,
+            session_string_canonical: false,
+            session_can_nat: false,
+            session_can_bool: false,
+            session_fin_canonical: false,
+            session_big_bytes: 0,
+            session_threshold: INITIAL_CELL_THRESHOLD,
         }
     }
 }
 
 impl ComputeScratch {
     pub(super) fn prepare(&mut self, limit: u32) {
+        self.session_valid = false;
+        self.session_big_bytes = 0;
+        self.session_threshold = INITIAL_CELL_THRESHOLD;
         self.cells.clear();
         self.cells.push(Cell::Empty);
         self.packed.clear();
@@ -760,7 +816,6 @@ impl ComputeScratch {
         self.alt_cells.clear();
         self.alt_packed.clear();
         self.alt_bigs.clear();
-        self.saved.clear();
         self.args.clear();
         self.frames.clear();
         self.extra_roots.clear();
@@ -785,6 +840,10 @@ impl ComputeScratch {
         if !self.pending_answers.is_empty() {
             self.pending_answers.clear();
         }
+        if self.ans_fn_dirty {
+            self.ans_fn_stats.fill(AnsFnStat::default());
+            self.ans_fn_dirty = false;
+        }
         self.val_memo.clear();
         if self.mask_cache.len() > 4_096 {
             self.mask_cache.clear();
@@ -799,7 +858,29 @@ impl ComputeScratch {
         }
     }
 
+    /// Lightweight per-call reset when reusing a valid persistent `ComputeScratch` session
+    /// across monotonic `limit >= session_limit` with unchanged `(heap.clear_count, canonical flags)`.
+    pub(super) fn prepare_reuse(&mut self, limit: u32) {
+        self.args.clear();
+        self.frames.clear();
+        self.extra_roots.clear();
+        if !self.pending_answers.is_empty() {
+            self.pending_answers.clear();
+        }
+        if !self.erased_cache.is_empty() && self.erased_limit != limit {
+            self.erased_gen = self.erased_gen.wrapping_add(1) & 0x3fff_ffff;
+            if self.erased_gen == 0 {
+                self.erased_cache.fill((0, 0));
+                self.erased_gen = 1;
+            }
+            self.erased_limit = limit;
+        }
+    }
+
     pub(super) fn reset_and_shrink(&mut self) {
+        self.session_valid = false;
+        self.session_big_bytes = 0;
+        self.session_threshold = INITIAL_CELL_THRESHOLD;
         self.cells.clear();
         if self.cells.capacity() > 131_072 {
             self.cells = Vec::new();
@@ -818,9 +899,13 @@ impl ComputeScratch {
             self.alt_packed = Vec::new();
         }
         self.alt_bigs.shrink_if_oversized(16_384, 4_096);
-        self.saved.clear();
-        if self.saved.capacity() > 1_024 {
-            self.saved = Vec::new();
+        self.limb_scratch.clear();
+        if self.limb_scratch.capacity() > 16_384 {
+            self.limb_scratch = Vec::new();
+        }
+        self.limb_scratch2.clear();
+        if self.limb_scratch2.capacity() > 16_384 {
+            self.limb_scratch2 = Vec::new();
         }
         self.args.clear();
         if self.args.capacity() > 16_384 {
@@ -877,6 +962,10 @@ impl ComputeScratch {
         self.pending_answers.clear();
         if self.pending_answers.capacity() > 512 {
             self.pending_answers = Vec::new();
+        }
+        if self.ans_fn_dirty {
+            self.ans_fn_stats.fill(AnsFnStat::default());
+            self.ans_fn_dirty = false;
         }
         if self.val_memo.capacity() > 16_384 {
             self.val_memo = Map::default();
@@ -944,12 +1033,6 @@ pub(super) struct Machine<'a> {
     pub(super) cap_cooldown: u32,
     pub(super) cap_backoff: u32,
     pub(super) cap_window: u32,
-    /// Adaptive hit-rate gate state for `s.answers`.
-    pub(super) ans_probes: u32,
-    pub(super) ans_hits: u32,
-    pub(super) ans_cooldown: u32,
-    pub(super) ans_backoff: u32,
-    pub(super) ans_window: u32,
     /// Fuel watermark below which `BodySharing` (`TAG_LET`) & `Answers` engage
     /// (`0` for short probes; `INITIAL_FUEL - 4_096` for full compute so short scalar evals pay zero overhead).
     pub(super) memo_warmup_fuel: u64,
@@ -1006,17 +1089,26 @@ impl Check<'_> {
         }
         let short_probe = self.top(root) != 0;
         let string_canonical = self.has_canonical_string_for_compute();
+        let heap_clear = self.h.clear_count;
         let mut scratch = self.compute.take().unwrap_or_default();
-        let scalar_opt = {
-            let mut machine = Machine::new(
+        let (
+            scalar_opt,
+            end_big_bytes,
+            end_threshold,
+            end_can_nat,
+            end_can_bool,
+            end_fin_canonical,
+        ) = {
+            let mut machine = Machine::new_for_compute(
                 self.p,
                 &self.prim,
                 self.naturals,
                 self.limit,
+                heap_clear,
+                string_canonical,
                 &mut scratch,
                 short_probe,
             );
-            machine.string_canonical = string_canonical;
             // Only full, closed scalar evaluation needs long constructor chains.
             // Short probes and disjointness keep their original depth bound.
             let depth_limit = if short_probe {
@@ -1024,12 +1116,39 @@ impl Check<'_> {
             } else {
                 crate::MAX_SEMANTIC_DEPTH as usize
             };
-            machine
+            let res = machine
                 .translate_bounded(self, root, None, depth_limit)
                 .and_then(|entry| machine.drive::<false>(Control::Atom(entry)))
-                .and_then(|final_t| machine.extract_scalar(final_t))
+                .and_then(|final_t| machine.extract_scalar(final_t));
+            (
+                res,
+                machine.big_bytes,
+                machine.threshold,
+                machine.can_nat,
+                machine.can_bool,
+                machine.fin_canonical,
+            )
         };
-        scratch.reset_and_shrink();
+        const MAX_SESSION_CELLS: usize = 1_048_576;
+        const MAX_SESSION_BIG_BYTES: usize = 16 << 20;
+        if !short_probe
+            && scalar_opt.is_some()
+            && scratch.cells.len() <= MAX_SESSION_CELLS
+            && scratch.packed.len() <= MAX_SESSION_CELLS
+            && end_big_bytes <= MAX_SESSION_BIG_BYTES
+        {
+            scratch.session_valid = true;
+            scratch.session_limit = self.limit;
+            scratch.session_heap_clear = heap_clear;
+            scratch.session_string_canonical = string_canonical;
+            scratch.session_can_nat = end_can_nat;
+            scratch.session_can_bool = end_can_bool;
+            scratch.session_fin_canonical = end_fin_canonical;
+            scratch.session_big_bytes = end_big_bytes;
+            scratch.session_threshold = end_threshold;
+        } else {
+            scratch.reset_and_shrink();
+        }
         self.compute = Some(scratch);
 
         let Some(scalar) = scalar_opt else {

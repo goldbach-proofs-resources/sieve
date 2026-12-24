@@ -153,14 +153,34 @@ impl Check<'_> {
         if n != nb {
             return false;
         }
-        for i in 0..n {
-            let x = self.h.args[sa + i];
-            let y = self.h.args[sb + i];
-            if x != y && self.h.uf_find(x) != self.h.uf_find(y) {
-                return false;
+        match n {
+            0 => true,
+            1 => {
+                let x = self.h.args[sa];
+                let y = self.h.args[sb];
+                x == y || self.h.uf_find(x) == self.h.uf_find(y)
+            }
+            2 => {
+                let x0 = self.h.args[sa];
+                let y0 = self.h.args[sb];
+                if x0 != y0 && self.h.uf_find(x0) != self.h.uf_find(y0) {
+                    return false;
+                }
+                let x1 = self.h.args[sa + 1];
+                let y1 = self.h.args[sb + 1];
+                x1 == y1 || self.h.uf_find(x1) == self.h.uf_find(y1)
+            }
+            _ => {
+                for i in 0..n {
+                    let x = self.h.args[sa + i];
+                    let y = self.h.args[sb + i];
+                    if x != y && self.h.uf_find(x) != self.h.uf_find(y) {
+                        return false;
+                    }
+                }
+                true
             }
         }
-        true
     }
 
     #[inline]
@@ -228,6 +248,9 @@ impl Check<'_> {
         loop {
             if !self.eq(d, e)? {
                 return Ok(false);
+            }
+            if s == t {
+                return Ok(true);
             }
             let x = self.eigen(d, merge(self.scope_top(s), self.scope_top(t)));
             let l = self.inst(s, x)?;
@@ -407,6 +430,7 @@ impl Check<'_> {
         let saved_budget = self.budget;
         let spec_budget = self.steps.saturating_add(3072).min(saved_budget);
         self.in_speculate = true;
+        self.spec_depth = 1;
         self.budget = spec_budget;
         (saved_budget, spec_budget)
     }
@@ -422,24 +446,67 @@ impl Check<'_> {
             if !congr {
                 return Ok(None);
             }
+            let rem = self.budget.saturating_sub(self.steps);
+            if self.spec_depth == 1 && rem > 64 {
+                let sub_cap = rem / 2;
+                let saved_depth = self.depth;
+                let saved_impure = self.eq_impure;
+                let saved_budget = self.budget;
+                let sub_budget = self.steps.saturating_add(sub_cap).min(saved_budget);
+                self.eq_impure = false;
+                self.budget = sub_budget;
+                self.spec_depth = 2;
+                let res = self.eq_args(a, b);
+                let child_impure = self.eq_impure;
+                let expired = self.steps >= sub_budget;
+                self.spec_depth = 1;
+                self.budget = saved_budget;
+                self.depth = saved_depth;
+                if self.steps >= saved_budget {
+                    self.eq_impure = saved_impure;
+                    return Err(V2Error::BudgetExhausted);
+                }
+                return match res {
+                    Ok(true) if !expired => {
+                        self.eq_impure = saved_impure || child_impure;
+                        Ok(Some(true))
+                    }
+                    Ok(false) if !expired => {
+                        self.eq_impure = saved_impure;
+                        Ok(Some(false))
+                    }
+                    Ok(_) | Err(V2Error::BudgetExhausted) => {
+                        self.eq_impure = saved_impure;
+                        if self.steps >= saved_budget {
+                            Err(V2Error::BudgetExhausted)
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                    Err(e) => {
+                        self.eq_impure = saved_impure;
+                        Err(e)
+                    }
+                };
+            }
             let saved_impure = self.eq_impure;
             self.eq_impure = false;
             let res = self.eq_args(a, b);
             let child_impure = self.eq_impure;
-            match res {
+            return match res {
                 Ok(true) => {
                     self.eq_impure = saved_impure || child_impure;
-                    return Ok(Some(true));
+                    Ok(Some(true))
                 }
                 Ok(false) => {
                     self.eq_impure = saved_impure;
-                    return Ok(Some(false));
+                    Ok(Some(false))
                 }
                 Err(e) => {
                     self.eq_impure = saved_impure;
-                    return Err(e);
+                    Err(e)
                 }
-            }
+            };
         }
         let saved_steps = self.steps;
         let saved_depth = self.depth;
@@ -454,6 +521,7 @@ impl Check<'_> {
         let child_impure = self.eq_impure;
         let expired = self.steps >= spec_budget;
         self.in_speculate = false;
+        self.spec_depth = 0;
         self.budget = saved_budget;
         self.depth = saved_depth;
         if self.steps >= saved_budget {
@@ -1370,14 +1438,17 @@ impl Check<'_> {
     fn eq_iter(&mut self, root_a: V, root_b: V) -> R<bool> {
         let saved_budget = self.budget;
         let saved_in_speculate = self.in_speculate;
+        let saved_spec_depth = self.spec_depth;
         let saved_depth = self.depth;
         let res = self.with_depth_guard(|this| this.eq_iter_inner(root_a, root_b));
         if res.is_err() {
             self.budget = saved_budget;
             self.in_speculate = saved_in_speculate;
+            self.spec_depth = saved_spec_depth;
             self.depth = saved_depth;
         }
         debug_assert_eq!(self.in_speculate, saved_in_speculate);
+        debug_assert_eq!(self.spec_depth, saved_spec_depth);
         debug_assert_eq!(self.budget, saved_budget);
         res
     }
@@ -1409,6 +1480,7 @@ impl Check<'_> {
                         if let EqFrame::SpecResume(spec) = frame {
                             if spec.owns_budget {
                                 self.in_speculate = false;
+                                self.spec_depth = 0;
                                 self.budget = spec.saved_budget;
                                 self.depth = spec.saved_depth;
                                 if self.steps >= spec.saved_budget {
@@ -1417,6 +1489,16 @@ impl Check<'_> {
                                 self.steps = spec.saved_steps.saturating_add(256);
                                 if self.steps >= spec.saved_budget {
                                     return Err(V2Error::BudgetExhausted);
+                                }
+                                resumed = Some(spec);
+                                break;
+                            }
+                            if spec.nested_budget {
+                                self.spec_depth = 1;
+                                self.budget = spec.saved_budget;
+                                self.depth = spec.saved_depth;
+                                if self.steps >= spec.saved_budget {
+                                    continue;
                                 }
                                 resumed = Some(spec);
                                 break;
@@ -1592,10 +1674,24 @@ impl Check<'_> {
                             return Ok(EqDrive::Deliver(true));
                         }
                         let owns_budget = !self.in_speculate;
+                        let mut nested_budget = false;
                         let saved_steps = self.steps;
                         let saved_depth = self.depth;
                         let (saved_budget, spec_budget) = if owns_budget {
                             self.begin_spec_frame()
+                        } else if self.spec_depth == 1 {
+                            let rem = self.budget.saturating_sub(self.steps);
+                            if rem > 64 {
+                                let sub_cap = rem / 2;
+                                let sb = self.budget;
+                                let nb = self.steps.saturating_add(sub_cap).min(sb);
+                                self.budget = nb;
+                                self.spec_depth = 2;
+                                nested_budget = true;
+                                (sb, nb)
+                            } else {
+                                (self.budget, self.budget)
+                            }
                         } else {
                             (self.budget, self.budget)
                         };
@@ -1608,6 +1704,7 @@ impl Check<'_> {
                             path_len,
                             stage: SpecStage::AfterDirectApp,
                             owns_budget,
+                            nested_budget,
                             saved_steps,
                             saved_depth,
                             saved_budget,
@@ -1637,6 +1734,7 @@ impl Check<'_> {
                                 path_len,
                                 stage: SpecStage::AfterDirectProj,
                                 owns_budget: true,
+                                nested_budget: false,
                                 saved_steps,
                                 saved_depth,
                                 saved_budget,
@@ -1692,6 +1790,7 @@ impl Check<'_> {
                                         try_right: true,
                                     },
                                     owns_budget: true,
+                                    nested_budget: false,
                                     saved_steps,
                                     saved_depth,
                                     saved_budget,
@@ -1726,6 +1825,7 @@ impl Check<'_> {
                                         try_right: false,
                                     },
                                     owns_budget: true,
+                                    nested_budget: false,
                                     saved_steps,
                                     saved_depth,
                                     saved_budget,
@@ -2002,6 +2102,7 @@ impl Check<'_> {
                     if spec.owns_budget {
                         let expired = self.steps >= spec.spec_budget;
                         self.in_speculate = false;
+                        self.spec_depth = 0;
                         self.budget = spec.saved_budget;
                         self.depth = spec.saved_depth;
                         if self.steps >= spec.saved_budget {
@@ -2016,6 +2117,20 @@ impl Check<'_> {
                             if self.steps >= spec.saved_budget {
                                 return Err(V2Error::BudgetExhausted);
                             }
+                        }
+                        return Ok(EqDrive::Resume(spec));
+                    }
+                    if spec.nested_budget {
+                        let expired = self.steps >= spec.spec_budget;
+                        self.spec_depth = 1;
+                        self.budget = spec.saved_budget;
+                        self.depth = spec.saved_depth;
+                        if self.steps >= spec.saved_budget {
+                            return Err(V2Error::BudgetExhausted);
+                        }
+                        if result && !expired {
+                            result = true;
+                            continue;
                         }
                         return Ok(EqDrive::Resume(spec));
                     }
@@ -2385,6 +2500,7 @@ struct SpecResume {
     path_len: usize,
     stage: SpecStage,
     owns_budget: bool,
+    nested_budget: bool,
     saved_steps: u64,
     saved_depth: u32,
     saved_budget: u64,
@@ -2959,5 +3075,108 @@ mod tests {
             c.matching_projection(proj, vd),
             Err(V2Error::BudgetExhausted)
         ));
+    }
+
+    #[test]
+    fn issue426_nested_speculate_geometric_halving_recovers_outer_and_restores_depth() {
+        let mut a = GlobalArena::new();
+        let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_sort(l1);
+        let anon = NameId::ANONYMOUS;
+        let bi = BinderInfo::Default;
+
+        let nt = a.intern_name_str(anon, "T");
+        let et = a.intern_const(nt, &[]);
+        a.push_decl(Decl::Axiom {
+            name: nt,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        });
+        let nc0 = a.intern_name_str(anon, "c0");
+        let ec0 = a.intern_const(nc0, &[]);
+        a.push_decl(Decl::Axiom {
+            name: nc0,
+            level_params: Box::new([]),
+            ty: et,
+            is_unsafe: false,
+        });
+        // Unfold chain of 2500 steps (`> 1536` nested half-budget, `< 3072` outer budget)
+        // so inner `speculate(g d_last, g c0)` times out at `rem/2 = 1536`, letting `g` unfold
+        // to `c0` while outer `speculate(outer (g d_last), outer (g c0))` still succeeds!
+        let mut prev_e = ec0;
+        let mut nd_last = nc0;
+        for i in 0..2500u32 {
+            let name = a.intern_name_num(anon, u64::from(i));
+            a.push_decl(Decl::Definition {
+                name,
+                level_params: Box::new([]),
+                ty: et,
+                val: prev_e,
+                hints: ReducibilityHints::Regular(i + 1),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([name]),
+            });
+            prev_e = a.intern_const(name, &[]);
+            nd_last = name;
+        }
+        // `g : T -> T := fun _ => c0`
+        let ng = a.intern_name_str(anon, "g");
+        let g_ty = a.intern_forall(anon, et, et, bi);
+        let g_val = a.intern_lam(anon, et, ec0, bi);
+        a.push_decl(Decl::Definition {
+            name: ng,
+            level_params: Box::new([]),
+            ty: g_ty,
+            val: g_val,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([ng]),
+        });
+        // `outer : T -> T` (opaque axiom, so `outer a == outer b` MUST succeed via congruence)
+        let nouter = a.intern_name_str(anon, "outer");
+        a.push_decl(Decl::Axiom {
+            name: nouter,
+            level_params: Box::new([]),
+            ty: g_ty,
+            is_unsafe: false,
+        });
+        a.finalize_readonly();
+
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+
+        for use_iter in [false, true] {
+            let mut c = Check::new(&view, prim.clone(), &nats);
+            c.limit = view.decls.len() as u32;
+            c.budget = 20_000;
+            let vouter = c.v(Val::Const(nouter.0, 0));
+            let vg = c.v(Val::Const(ng.0, 0));
+            let vc0 = c.v(Val::Const(nc0.0, 0));
+            let vd = c.v(Val::Const(nd_last.0, 0));
+            let g_d = c.app(vg, vd);
+            let g_0 = c.app(vg, vc0);
+            let lhs = c.app(vouter, g_d);
+            let rhs = c.app(vouter, g_0);
+            let res = if use_iter {
+                c.eq_iter(lhs, rhs)
+            } else {
+                c.eq(lhs, rhs)
+            };
+            assert!(
+                res.unwrap(),
+                "nested geometric halving must let outer congruence succeed (use_iter={use_iter})"
+            );
+            assert!(!c.in_speculate);
+            assert_eq!(c.spec_depth, 0);
+            assert_eq!(c.budget, 20_000);
+            assert!(
+                c.steps < 2500,
+                "nested sub-budget must stop before full 2500-step chain (got {} steps, use_iter={use_iter})",
+                c.steps
+            );
+        }
     }
 }

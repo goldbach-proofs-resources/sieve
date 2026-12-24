@@ -7,7 +7,6 @@ use rustc_hash::FxHashMap as Map;
 use super::bignat_slab::{
     limbs_bit_len, limbs_shr, limbs_slice_bits, limbs_sub_small, limbs_to_biguint, SlabNat,
 };
-use super::nat_ops::slice_big_bits;
 use super::state::*;
 use super::template::CompiledCall;
 use crate::nat::{NatOp, Primitives, MAX_BITS};
@@ -176,6 +175,84 @@ impl<'a> Machine<'a> {
         Some(fin_ix.max(mk_ix))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_for_compute(
+        p: &'a ProgramView<'a>,
+        prim: &'a Primitives,
+        naturals: &'a SharedNaturals,
+        limit: u32,
+        heap_clear: u64,
+        string_canonical: bool,
+        s: &'a mut ComputeScratch,
+        short_probe: bool,
+    ) -> Self {
+        let (can_nat, can_bool, fin_canonical, bool_true_t, bool_false_t) =
+            Self::compute_scope_flags(p, prim, limit);
+        let reuse = !short_probe
+            && s.session_valid
+            && limit >= s.session_limit
+            && s.session_heap_clear == heap_clear
+            && s.session_string_canonical == string_canonical
+            && s.session_can_nat == can_nat
+            && s.session_can_bool == can_bool
+            && s.session_fin_canonical == fin_canonical
+            && !s.cells.is_empty();
+        let (big_bytes, threshold) = if reuse {
+            s.prepare_reuse(limit);
+            (
+                s.session_big_bytes,
+                s.session_threshold.max(INITIAL_CELL_THRESHOLD),
+            )
+        } else {
+            s.prepare(limit);
+            (0, INITIAL_CELL_THRESHOLD)
+        };
+        let fuel = if short_probe { 4096 } else { 2_000_000_000 };
+        Self {
+            p,
+            prim,
+            naturals,
+            limit,
+            s,
+            big_bytes,
+            byte_target: (big_bytes.saturating_mul(2)).max(64 << 20),
+            threshold,
+            prev_live_cells: 4_096,
+            prev_live_packed: 1_024,
+            base: 0,
+            update: 0,
+            fuel,
+            short_probe,
+            string_canonical,
+            can_nat,
+            can_bool,
+            fin_canonical,
+            bool_true_t,
+            bool_false_t,
+            max_decl_seen: 0,
+            found_binop: None,
+            sparse_factors: nat_fast::SparseFactors::default(),
+            cap_probes: 0,
+            cap_hits: 0,
+            cap_cooldown: 0,
+            cap_backoff: CAP_INITIAL_BACKOFF,
+            cap_window: CAP_PROBE_WINDOW,
+            memo_warmup_fuel: if short_probe {
+                0
+            } else if reuse {
+                fuel
+            } else {
+                fuel - 4_096
+            },
+            sym_mode: SymMode::None,
+            stop_atom: 0,
+            rec_intercept: None,
+            captured_minors: None,
+            sym_ble_two: None,
+            sym_div_two: None,
+        }
+    }
+
     pub(super) fn new(
         p: &'a ProgramView<'a>,
         prim: &'a Primitives,
@@ -216,11 +293,6 @@ impl<'a> Machine<'a> {
             cap_cooldown: 0,
             cap_backoff: CAP_INITIAL_BACKOFF,
             cap_window: CAP_PROBE_WINDOW,
-            ans_probes: 0,
-            ans_hits: 0,
-            ans_cooldown: 0,
-            ans_backoff: ANS_INITIAL_BACKOFF,
-            ans_window: ANS_PROBE_WINDOW,
             memo_warmup_fuel: if short_probe {
                 0
             } else {
@@ -288,11 +360,6 @@ impl<'a> Machine<'a> {
             cap_cooldown: 0,
             cap_backoff: CAP_INITIAL_BACKOFF,
             cap_window: CAP_PROBE_WINDOW,
-            ans_probes: 0,
-            ans_hits: 0,
-            ans_cooldown: 0,
-            ans_backoff: ANS_INITIAL_BACKOFF,
-            ans_window: ANS_PROBE_WINDOW,
             memo_warmup_fuel: 0,
             sym_mode,
             stop_atom: 0,
@@ -322,16 +389,20 @@ impl<'a> Machine<'a> {
         }
     }
 
-    pub(super) fn bigint(&mut self, n: BigUint) -> Option<T> {
+    pub(super) fn bigint_ref(&mut self, n: &BigUint) -> Option<T> {
         if let Some(k) = n.to_u64() {
             return self.num(k);
         }
-        let (sn, bytes) = self.s.bigs.push_biguint(&n)?;
+        let (sn, bytes) = self.s.bigs.push_biguint(n)?;
         self.big_bytes += bytes;
         match sn {
             SlabNat::Small(k) => self.num(k),
             SlabNat::Slab(idx) => self.alloc(Cell::Big(idx)),
         }
+    }
+
+    pub(super) fn bigint(&mut self, n: BigUint) -> Option<T> {
+        self.bigint_ref(&n)
     }
 
     #[inline]
@@ -569,7 +640,6 @@ impl<'a> Machine<'a> {
             | Cell::Evacuated(..)
             | Cell::Wide(_)
             | Cell::Big(_)
-            | Cell::Saved(_)
             | Cell::Shifted(..)
             | Cell::MaskedShift(..)
             | Cell::Power(_)
@@ -612,7 +682,6 @@ impl<'a> Machine<'a> {
             | Cell::Slot(..)
             | Cell::Evacuated(..)
             | Cell::Big(_)
-            | Cell::Saved(_)
             | Cell::Shifted(..)
             | Cell::MaskedShift(..)
             | Cell::Power(_)
@@ -627,75 +696,22 @@ impl<'a> Machine<'a> {
 
     #[inline]
     pub(super) fn big_slab_ref(&self, t: T) -> Option<(u32, u32)> {
-        let t = self.deref(t);
-        if (t & KIND) != 0 || t == 0 {
-            return None;
-        }
-        let (v, shift) = match self.s.cells[t as usize] {
-            Cell::Shifted(k, offset) => (self.deref(k), offset),
-            Cell::Thunk(..)
-            | Cell::Lam(..)
-            | Cell::App(..)
-            | Cell::Proj(..)
-            | Cell::Data1(..)
-            | Cell::Data2(..)
-            | Cell::Data(..)
-            | Cell::Quot(..)
-            | Cell::Family(..)
-            | Cell::TypeConst(_)
-            | Cell::Slot(..)
-            | Cell::Evacuated(..)
-            | Cell::Wide(_)
-            | Cell::Big(_)
-            | Cell::Saved(_)
-            | Cell::Power(_)
-            | Cell::MaskedShift(..)
-            | Cell::Ones(_)
-            | Cell::Inverted(..)
-            | Cell::Alias(_)
-            | Cell::Moved(_)
-            | Cell::Busy
-            | Cell::Empty => (t, 0),
-        };
-        if (v & KIND) != 0 || v == 0 {
-            return None;
-        }
-        match self.s.cells[v as usize] {
-            Cell::Big(i) => Some((i, shift)),
-            Cell::Thunk(..)
-            | Cell::Lam(..)
-            | Cell::App(..)
-            | Cell::Proj(..)
-            | Cell::Data1(..)
-            | Cell::Data2(..)
-            | Cell::Data(..)
-            | Cell::Quot(..)
-            | Cell::Family(..)
-            | Cell::TypeConst(_)
-            | Cell::Slot(..)
-            | Cell::Evacuated(..)
-            | Cell::Wide(_)
-            | Cell::Saved(_)
-            | Cell::Shifted(..)
-            | Cell::MaskedShift(..)
-            | Cell::Power(_)
-            | Cell::Ones(_)
-            | Cell::Inverted(..)
-            | Cell::Alias(_)
-            | Cell::Moved(_)
-            | Cell::Busy
-            | Cell::Empty => None,
-        }
+        let (idx, shift, max_bits) = self.big_slab_slice_ref(t)?;
+        max_bits.is_none().then_some((idx, shift))
     }
 
+    /// Resolve a `Big`, `Shifted(Big, off)`, or `MaskedShift(Big|Shifted(Big), off, width)` cell
+    /// to `(slab_id, total_bit_offset, optional_max_bits)` without materializing `BigUint`.
     #[inline]
-    pub(super) fn big_ref(&self, t: T) -> Option<(&BigUint, u32)> {
+    pub(super) fn big_slab_slice_ref(&self, t: T) -> Option<(u32, u32, Option<u32>)> {
         let t = self.deref(t);
         if (t & KIND) != 0 || t == 0 {
             return None;
         }
-        let (v, shift) = match self.s.cells[t as usize] {
-            Cell::Shifted(k, offset) => (self.deref(k), offset),
+        let (mut v, mut shift, max_bits) = match self.s.cells[t as usize] {
+            Cell::Big(i) => return Some((i, 0, None)),
+            Cell::Shifted(k, offset) => (self.deref(k), offset, None),
+            Cell::MaskedShift(k, offset, width) => (self.deref(k), offset, Some(width)),
             Cell::Thunk(..)
             | Cell::Lam(..)
             | Cell::App(..)
@@ -709,22 +725,26 @@ impl<'a> Machine<'a> {
             | Cell::Slot(..)
             | Cell::Evacuated(..)
             | Cell::Wide(_)
-            | Cell::Big(_)
-            | Cell::Saved(_)
             | Cell::Power(_)
-            | Cell::MaskedShift(..)
             | Cell::Ones(_)
             | Cell::Inverted(..)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
-            | Cell::Empty => (t, 0),
+            | Cell::Empty => return None,
         };
         if (v & KIND) != 0 || v == 0 {
             return None;
         }
+        if let Cell::Shifted(k2, off2) = self.s.cells[v as usize] {
+            shift = shift.checked_add(off2)?;
+            v = self.deref(k2);
+            if (v & KIND) != 0 || v == 0 {
+                return None;
+            }
+        }
         match self.s.cells[v as usize] {
-            Cell::Saved(i) => Some((&self.s.saved[i as usize], shift)),
+            Cell::Big(i) => Some((i, shift, max_bits)),
             Cell::Thunk(..)
             | Cell::Lam(..)
             | Cell::App(..)
@@ -738,7 +758,6 @@ impl<'a> Machine<'a> {
             | Cell::Slot(..)
             | Cell::Evacuated(..)
             | Cell::Wide(_)
-            | Cell::Big(_)
             | Cell::Shifted(..)
             | Cell::MaskedShift(..)
             | Cell::Power(_)
@@ -761,29 +780,16 @@ impl<'a> Machine<'a> {
         }
         match self.s.cells[t as usize] {
             Cell::Big(i) => Some(self.s.bigs.to_biguint(i)),
-            Cell::Saved(i) => Some((*self.s.saved[i as usize]).clone()),
             Cell::Shifted(k, offset) => {
-                if let Some((i, extra)) = self.big_slab_ref(k) {
-                    let total = u64::from(offset.checked_add(extra)?);
-                    return Some(limbs_to_biguint(&limbs_shr(self.s.bigs.limbs(i), total)));
-                }
-                let (b, extra) = self.big_ref(k)?;
+                let (i, extra) = self.big_slab_ref(k)?;
                 let total = u64::from(offset.checked_add(extra)?);
-                if total >= b.bits() {
-                    Some(BigUint::zero())
-                } else {
-                    Some(b >> (total as usize))
-                }
+                Some(limbs_to_biguint(&limbs_shr(self.s.bigs.limbs(i), total)))
             }
             Cell::MaskedShift(k, offset, width) => {
-                if let Some((i, extra)) = self.big_slab_ref(k) {
-                    let total = u64::from(offset.checked_add(extra)?);
-                    let sliced = limbs_slice_bits(self.s.bigs.limbs(i), total, width)?;
-                    return Some(limbs_to_biguint(&sliced));
-                }
-                let (b, extra) = self.big_ref(k)?;
+                let (i, extra) = self.big_slab_ref(k)?;
                 let total = u64::from(offset.checked_add(extra)?);
-                slice_big_bits(b, total, width)
+                let sliced = limbs_slice_bits(self.s.bigs.limbs(i), total, width)?;
+                Some(limbs_to_biguint(&sliced))
             }
             Cell::Power(k) => {
                 if u64::from(k) >= MAX_BITS {
@@ -837,15 +843,6 @@ impl<'a> Machine<'a> {
         if let Some(x) = self.as_u64(t) {
             return Some(Cow::Owned(BigUint::from(x)));
         }
-        if let Some((b, shift)) = self.big_ref(t) {
-            return if shift == 0 {
-                Some(Cow::Borrowed(b))
-            } else if u64::from(shift) >= b.bits() {
-                Some(Cow::Owned(BigUint::zero()))
-            } else {
-                Some(Cow::Owned(b >> (shift as usize)))
-            };
-        }
         self.materialize_bits(t).map(Cow::Owned)
     }
 
@@ -873,15 +870,10 @@ impl<'a> Machine<'a> {
         }
         match self.s.cells[t as usize] {
             Cell::Big(i) => Some(self.s.bigs.bit_len(i)),
-            Cell::Saved(i) => Some(self.s.saved[i as usize].bits()),
             Cell::Shifted(k, offset) => {
-                if let Some((i, extra)) = self.big_slab_ref(k) {
-                    let total = u64::from(offset).saturating_add(u64::from(extra));
-                    return Some(self.s.bigs.bit_len(i).saturating_sub(total));
-                }
-                let (b, extra) = self.big_ref(k)?;
+                let (i, extra) = self.big_slab_ref(k)?;
                 let total = u64::from(offset).saturating_add(u64::from(extra));
-                Some(b.bits().saturating_sub(total))
+                Some(self.s.bigs.bit_len(i).saturating_sub(total))
             }
             Cell::MaskedShift(k, offset, width) => {
                 if let Some((i, extra)) = self.big_slab_ref(k) {
@@ -941,7 +933,6 @@ impl<'a> Machine<'a> {
             self.s.cells[t as usize],
             Cell::Wide(_)
                 | Cell::Big(_)
-                | Cell::Saved(_)
                 | Cell::Shifted(..)
                 | Cell::MaskedShift(..)
                 | Cell::Power(_)
@@ -966,7 +957,6 @@ impl<'a> Machine<'a> {
                 | Cell::Data(..)
                 | Cell::Wide(_)
                 | Cell::Big(_)
-                | Cell::Saved(_)
                 | Cell::Shifted(..)
                 | Cell::MaskedShift(..)
                 | Cell::Power(_)
@@ -1003,7 +993,6 @@ impl<'a> Machine<'a> {
             | Cell::Evacuated(..)
             | Cell::Wide(_)
             | Cell::Big(_)
-            | Cell::Saved(_)
             | Cell::Shifted(..)
             | Cell::MaskedShift(..)
             | Cell::Power(_)
@@ -1058,7 +1047,7 @@ impl<'a> Machine<'a> {
                 }
                 let t = match c.node(root) {
                     Val::Small(k) => self.num(k)?,
-                    Val::Big(i) => self.bigint(c.big(i).clone())?,
+                    Val::Big(i) => self.bigint_ref(c.big(i))?,
                     // Erased types (`Sort`/`Pi`) MUST map to sentinel `0` (never `self.num(0)`),
                     // so `same_endpoint` can never equate distinct types or confuse them with `0 : Nat`.
                     Val::Sort(_) | Val::Pi(..) => 0,
@@ -1539,11 +1528,6 @@ impl<'a> Machine<'a> {
                 let pred = self.big_limbs(&pred_limbs)?;
                 Some((self.prim.succ, RecFields::One(pred)))
             }
-            Cell::Saved(i) => {
-                let pred =
-                    self.nat_val_to_t(nat_fast::sub_big_small_ref(&self.s.saved[i as usize], 1))?;
-                Some((self.prim.succ, RecFields::One(pred)))
-            }
             Cell::Power(k) => {
                 if k == 0 {
                     Some((self.prim.succ, RecFields::One(NUM_TAG)))
@@ -1953,7 +1937,6 @@ impl<'a> Machine<'a> {
             | Cell::Evacuated(..)
             | Cell::Wide(_)
             | Cell::Big(_)
-            | Cell::Saved(_)
             | Cell::Shifted(..)
             | Cell::MaskedShift(..)
             | Cell::Power(_)
@@ -1979,7 +1962,6 @@ impl<'a> Machine<'a> {
             | Cell::Evacuated(..)
             | Cell::Wide(_)
             | Cell::Big(_)
-            | Cell::Saved(_)
             | Cell::Shifted(..)
             | Cell::MaskedShift(..)
             | Cell::Power(_)
@@ -2111,7 +2093,6 @@ impl<'a> Machine<'a> {
                     match self.s.cells[t as usize] {
                         Cell::Wide(_)
                         | Cell::Big(_)
-                        | Cell::Saved(_)
                         | Cell::Shifted(..)
                         | Cell::MaskedShift(..)
                         | Cell::Power(_)
@@ -2373,7 +2354,7 @@ impl<'a> Machine<'a> {
                                 NAT_INLINE_U32 => self.num(u64::from(node.b()))?,
                                 NAT_TABLE_U64 => self.num(self.p.nat64s[node.b() as usize])?,
                                 NAT_COLD_BIG if !SYMBOLIC => {
-                                    self.bigint(self.p.big[node.b() as usize].clone())?
+                                    self.bigint_ref(&self.p.big[node.b() as usize])?
                                 }
                                 _ => return None,
                             };
@@ -2487,17 +2468,18 @@ impl<'a> Machine<'a> {
                     }
                 } else if !SYMBOLIC && arity == 0 {
                     let nat_ret = self.is_syntactic_nat_type(d.ty);
-                    if nat_ret {
-                        if let Some(arc) = self.naturals.get(name) {
-                            let idx = u32::try_from(self.s.saved.len()).ok()?;
-                            self.s.saved.push(arc);
-                            let c = self.alloc(Cell::Saved(idx))?;
-                            return Some(Control::Atom(c));
-                        }
-                    }
                     if (self.p.uses[rhs as usize] & (BVAR_MASK | HIGH_USE | OPEN_LEVELS)) == 0 {
                         if let Some(&cached) = self.s.closed.get(&rhs) {
                             return Some(Control::Atom(cached));
+                        }
+                        if nat_ret {
+                            if let Some(arc) = self.naturals.get(name) {
+                                let c = self.bigint_ref(&arc)?;
+                                if self.s.closed.len() < MAX_CLOSED_CACHE {
+                                    self.s.closed.insert(rhs, c);
+                                }
+                                return Some(Control::Atom(c));
+                            }
                         }
                         let t = self.alloc(Cell::Thunk(rhs, 0))?;
                         if self.s.closed.len() < MAX_CLOSED_CACHE {
@@ -2508,19 +2490,22 @@ impl<'a> Machine<'a> {
                         }
                         return Some(Control::Atom(t));
                     }
-                }
-                if !SYMBOLIC && self.fuel <= self.memo_warmup_fuel && (1..=4).contains(&arity) {
-                    if self.ans_cooldown == 0 {
-                        if self.p.lists.get(d.params).is_empty()
-                            && (self.p.uses[rhs as usize] & OPEN_LEVELS) == 0
-                            && self.p.expr(rhs).tag() == TAG_LAM
-                        {
-                            if let Some(hit) = self.try_answer_lookup(name, arity) {
-                                return Some(hit);
-                            }
+                    if nat_ret {
+                        if let Some(arc) = self.naturals.get(name) {
+                            let c = self.bigint_ref(&arc)?;
+                            return Some(Control::Atom(c));
                         }
-                    } else {
-                        self.ans_cooldown -= 1;
+                    }
+                }
+                if !SYMBOLIC
+                    && self.fuel <= self.memo_warmup_fuel
+                    && (1..=4).contains(&arity)
+                    && self.p.lists.get(d.params).is_empty()
+                    && (self.p.uses[rhs as usize] & OPEN_LEVELS) == 0
+                    && self.p.expr(rhs).tag() == TAG_LAM
+                {
+                    if let Some(hit) = self.try_answer_lookup(name, arity) {
+                        return Some(hit);
                     }
                 }
                 if !SYMBOLIC && arity >= 1 {
@@ -2714,7 +2699,7 @@ impl<'a> Machine<'a> {
             TAG_NAT => match node.a() {
                 NAT_INLINE_U32 => self.num(u64::from(node.b())),
                 NAT_TABLE_U64 => self.num(self.p.nat64s[node.b() as usize]),
-                NAT_COLD_BIG if !SYMBOLIC => self.bigint(self.p.big[node.b() as usize].clone()),
+                NAT_COLD_BIG if !SYMBOLIC => self.bigint_ref(&self.p.big[node.b() as usize]),
                 _ => None,
             },
             TAG_STR if !SYMBOLIC => self.build_string_literal_cached(e, node.b()),
@@ -2751,8 +2736,15 @@ impl<'a> Machine<'a> {
                 Some(SYM_TAG | name)
             }
             _ => {
-                if !SYMBOLIC && node.tag() == TAG_APP && self.is_erased_src_expr(e) {
-                    return Some(0);
+                if !SYMBOLIC && node.tag() == TAG_APP {
+                    if self.is_erased_src_expr(e) {
+                        return Some(0);
+                    }
+                    if self.fuel <= self.memo_warmup_fuel {
+                        if let Some(ctor_cell) = self.try_eager_ready_ctor(e, env) {
+                            return Some(ctor_cell);
+                        }
+                    }
                 }
                 let uses = self.p.uses[e as usize] & (BVAR_MASK | HIGH_USE);
                 if uses == 0 {
@@ -2800,7 +2792,6 @@ impl<'a> Machine<'a> {
                 | Cell::Quot(..)
                 | Cell::Lam(..)
                 | Cell::Big(..)
-                | Cell::Saved(..)
                 | Cell::Wide(..)
                 | Cell::Shifted(..)
                 | Cell::MaskedShift(..)
@@ -2960,36 +2951,160 @@ impl<'a> Machine<'a> {
         Some(t)
     }
 
-    #[inline(always)]
-    pub(super) fn finish_ans_probe(&mut self) {
-        if self.ans_probes >= self.ans_window {
-            // Require >= 1.56% hit rate (`hits * 64 >= probes`) to remain active.
-            if self.ans_hits.saturating_mul(64) < self.ans_probes {
-                self.s.answers.clear();
-                self.ans_cooldown = self.ans_backoff;
-                self.ans_backoff = self.ans_backoff.saturating_mul(2).min(ANS_MAX_BACKOFF);
-                self.ans_window = ANS_REPROBE_WINDOW;
-            } else {
-                self.ans_backoff = ANS_INITIAL_BACKOFF;
-                self.ans_window = ANS_PROBE_WINDOW;
+    /// Non-forcing eager constructor allocation for saturated `fields <= 2` constructors
+    /// (e.g. `Fin.mk n k h`, `Option.some x`, `Prod.mk a b`) whose non-erased fields are
+    /// already ready WHNFs/immediates. Never forces any thunk; unblocks `Answers` matching
+    /// and O(1) projections on `Fin.mk` / `Prod.mk`.
+    #[inline]
+    fn try_ready_ctor_field(&mut self, fe: E, env: T) -> Option<T> {
+        let node = self.p.expr(fe);
+        match node.tag() {
+            TAG_SORT | TAG_PI => Some(0),
+            TAG_NAT => match node.a() {
+                NAT_INLINE_U32 if node.b() <= ID_MASK => Some(NUM_TAG | node.b()),
+                _ => None,
+            },
+            TAG_CONST => {
+                let cn = node.a();
+                if self.is_erased_const_expr(fe, cn) {
+                    return Some(0);
+                }
+                if cn <= ID_MASK {
+                    let ix = *self.p.by_name.get(cn as usize)?;
+                    if ix < self.limit {
+                        if let DeclKind::Ctor(ci) = self.p.decls[ix as usize].kind {
+                            let c = self.p.ctors[ci as usize];
+                            if c.params == 0 && c.fields == 0 {
+                                return Some(if cn == self.prim.zero && self.can_nat {
+                                    NUM_TAG
+                                } else {
+                                    DATA0_TAG | cn
+                                });
+                            }
+                        }
+                    }
+                }
+                None
             }
-            self.ans_probes = 0;
-            self.ans_hits = 0;
+            TAG_APP => self.is_erased_src_expr(fe).then_some(0),
+            TAG_BVAR => {
+                let mut idx = node.b();
+                let mut cur = env;
+                while idx > 0 {
+                    if cur == 0 || (cur & KIND) != 0 {
+                        return None;
+                    }
+                    let Cell::Slot(_, prev) = self.s.cells[cur as usize] else {
+                        return None;
+                    };
+                    cur = prev;
+                    idx -= 1;
+                }
+                if cur == 0 || (cur & KIND) != 0 {
+                    return None;
+                }
+                let Cell::Slot(val, _) = self.s.cells[cur as usize] else {
+                    return None;
+                };
+                let d = self.deref(val);
+                let kind = d & KIND;
+                if d == 0
+                    || kind == NUM_TAG
+                    || kind == DATA0_TAG
+                    || (kind == 0 && Self::is_share_whnf_cell(self.s.cells[d as usize]))
+                {
+                    Some(d)
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
     }
 
-    /// Non-forcing bounded `Answers` lookup/miss setup for strictly monomorphic (`params == 0`,
-    /// zero `OPEN_LEVELS`) 1..=4-argument calls with ready scalar/`Fin.mk`/single-object arguments.
     #[inline(never)]
-    pub(super) fn try_answer_lookup(&mut self, name: Name, arity: usize) -> Option<Control> {
-        let top = self.s.args.len();
+    fn try_eager_ready_ctor(&mut self, e: E, env: T) -> Option<T> {
+        let mut spine = [0u32; 6];
+        let mut n_args = 0usize;
+        let mut cur = e;
+        while self.p.expr(cur).tag() == TAG_APP {
+            if n_args >= spine.len() {
+                return None;
+            }
+            let n = self.p.expr(cur);
+            spine[n_args] = n.b();
+            n_args += 1;
+            cur = n.a();
+        }
+        let head = self.p.expr(cur);
+        if head.tag() != TAG_CONST {
+            return None;
+        }
+        let cname = head.a();
+        if cname > ID_MASK || (self.p.name_flag(cname) & crate::source::NAME_FLAG_CTOR) == 0 {
+            return None;
+        }
+        if cname == self.prim.succ && cname != 0 {
+            return None;
+        }
+        let ix = *self.p.by_name.get(cname as usize)?;
+        if ix >= self.limit {
+            return None;
+        }
+        let DeclKind::Ctor(ci) = self.p.decls[ix as usize].kind else {
+            return None;
+        };
+        let ctor = self.p.ctors[ci as usize];
+        if ctor.fields > 2 || n_args != (ctor.params + ctor.fields) as usize {
+            return None;
+        }
+        match ctor.fields {
+            0 => Some(if cname == self.prim.zero && self.can_nat {
+                NUM_TAG
+            } else {
+                DATA0_TAG | cname
+            }),
+            1 => {
+                let f0 = self.try_ready_ctor_field(spine[0], env)?;
+                self.alloc(Cell::Data1(cname, f0))
+            }
+            2 => {
+                let f0 = self.try_ready_ctor_field(spine[1], env)?;
+                let f1 = self.try_ready_ctor_field(spine[0], env)?;
+                self.alloc(Cell::Data2(cname, f0, f1))
+            }
+            _ => None,
+        }
+    }
+
+    /// Per-function adaptive `Answers` probe over ready arguments `raw_args[0..arity]`
+    /// (in logical parameter order). Returns `Some(cached)` on hit; on miss, pushes
+    /// `Need::Answer(pid)` onto the frame stack when the function is not on cooldown.
+    #[inline(never)]
+    pub(super) fn probe_answer_args(&mut self, name: Name, raw_args: &[T]) -> Option<T> {
+        let arity = raw_args.len();
+        if !(1..=4).contains(&arity) {
+            return None;
+        }
+        let slot = (name.wrapping_mul(0x9e37_79b1) >> 24) as usize;
+        if self.s.ans_fn_stats.is_empty() {
+            self.s.ans_fn_stats = vec![AnsFnStat::default(); ANS_FN_SLOTS].into_boxed_slice();
+        }
+        {
+            let st = &mut self.s.ans_fn_stats[slot];
+            if st.name == name && st.cooldown > 0 {
+                st.cooldown -= 1;
+                return None;
+            }
+        }
         let mut atoms = [0u32; 4];
-        let mut obj = 0u32;
-        for (k, slot) in atoms.iter_mut().take(arity).enumerate() {
-            let arg = self.deref(self.s.args[top - 1 - k]);
+        let mut objs = [0u32; 2];
+        let mut n_objs = 0usize;
+        for (k, (&raw_arg, slot_out)) in raw_args.iter().zip(atoms.iter_mut()).enumerate() {
+            let arg = self.deref(raw_arg);
             let kind = arg & KIND;
             if kind == NUM_TAG || kind == DATA0_TAG {
-                *slot = arg;
+                *slot_out = arg;
             } else if kind == 0 && arg != 0 {
                 let cell = self.s.cells[arg as usize];
                 if self.fin_canonical {
@@ -2997,25 +3112,25 @@ impl<'a> Machine<'a> {
                         if ctor == self.prim.fin_mk {
                             let f0d = self.deref(f0);
                             if (f0d & KIND) == NUM_TAG {
-                                *slot = SYM_TAG | (f0d & ID_MASK);
+                                *slot_out = SYM_TAG | (f0d & ID_MASK);
                                 continue;
                             }
                             return None;
                         }
                     }
                 }
-                if obj == 0
+                if n_objs < 2
                     && matches!(
                         cell,
                         Cell::Data1(..)
                             | Cell::Data2(..)
                             | Cell::Data(..)
                             | Cell::Big(..)
-                            | Cell::Saved(..)
                             | Cell::Wide(..)
                     )
                 {
-                    obj = ((k as u32) << 30) | arg;
+                    objs[n_objs] = ((k as u32) << 30) | arg;
+                    n_objs += 1;
                 } else {
                     return None;
                 }
@@ -3023,30 +3138,54 @@ impl<'a> Machine<'a> {
                 return None;
             }
         }
-        self.ans_probes += 1;
+        let st = &mut self.s.ans_fn_stats[slot];
+        if st.name != name {
+            *st = AnsFnStat {
+                name,
+                probes: 0,
+                hits: 0,
+                cooldown: 0,
+                backoff: ANS_FN_INITIAL_BACKOFF,
+            };
+            self.s.ans_fn_dirty = true;
+        }
+        st.probes = st.probes.saturating_add(1);
         let key = AnswerKey {
             name,
-            obj,
+            objs,
             atoms,
             arity: arity as u8,
         };
         if let Some(&cached) = self.s.answers.get(&key) {
-            self.ans_hits += 1;
-            if self.ans_probes >= self.ans_window {
-                self.ans_probes = 0;
-                self.ans_hits = 0;
-                self.ans_backoff = ANS_INITIAL_BACKOFF;
-                self.ans_window = ANS_PROBE_WINDOW;
+            st.hits = st.hits.saturating_add(1);
+            if st.probes >= ANS_FN_PROBE_WINDOW {
+                st.probes = 0;
+                st.hits = 0;
+                st.backoff = ANS_FN_INITIAL_BACKOFF;
             }
-            self.s.args.truncate(top - arity);
-            return Some(Control::Atom(cached));
+            return Some(cached);
         }
-        if self.s.answers.len() < MAX_ANSWERS && self.s.pending_answers.len() < MAX_PENDING_ANSWERS
+        let mut allow_record = true;
+        if st.probes >= ANS_FN_PROBE_WINDOW {
+            if u32::from(st.hits).saturating_mul(32) < u32::from(st.probes) {
+                st.cooldown = st.backoff;
+                st.backoff = st.backoff.saturating_mul(2).min(ANS_FN_MAX_BACKOFF);
+                allow_record = false;
+                if self.s.answers.len() >= MAX_ANSWERS / 2 {
+                    self.s.answers.retain(|k, _| k.name != name);
+                }
+            } else {
+                st.backoff = ANS_FN_INITIAL_BACKOFF;
+            }
+            st.probes = 0;
+            st.hits = 0;
+        }
+        if allow_record
+            && self.s.answers.len() < MAX_ANSWERS
+            && self.s.pending_answers.len() < MAX_PENDING_ANSWERS
         {
             let pid = self.s.pending_answers.len() as u32;
             self.s.pending_answers.push(key);
-            // Keep `self.base` unchanged so `rhs` consumes the `arity` args already on stack;
-            // restore `self.update` when `Need::Answer(pid)` completes.
             self.s.frames.push(Frame {
                 need: Need::Answer(pid),
                 base: self.base,
@@ -3054,7 +3193,22 @@ impl<'a> Machine<'a> {
             });
             self.update = 0;
         }
-        self.finish_ans_probe();
+        None
+    }
+
+    /// Non-forcing bounded `Answers` lookup/miss setup for strictly monomorphic (`params == 0`,
+    /// zero `OPEN_LEVELS`) 1..=4-argument calls with ready scalar/`Fin.mk`/single-object arguments.
+    #[inline(never)]
+    pub(super) fn try_answer_lookup(&mut self, name: Name, arity: usize) -> Option<Control> {
+        let top = self.s.args.len();
+        let mut raw = [0u32; 4];
+        for (k, slot) in raw.iter_mut().take(arity).enumerate() {
+            *slot = self.s.args[top - 1 - k];
+        }
+        if let Some(cached) = self.probe_answer_args(name, &raw[..arity]) {
+            self.s.args.truncate(top - arity);
+            return Some(Control::Atom(cached));
+        }
         None
     }
 
@@ -3115,7 +3269,6 @@ impl<'a> Machine<'a> {
                     | Cell::Quot(..)
                     | Cell::Lam(..)
                     | Cell::Big(..)
-                    | Cell::Saved(..)
                     | Cell::Wide(..)
             )
         {

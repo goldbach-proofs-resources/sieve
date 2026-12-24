@@ -127,6 +127,71 @@ impl<'a> Machine<'a> {
         val: T,
         regs: &mut [T; MAX_TCO_REGS],
     ) -> Option<u32> {
+        if sw.arms_len == 0 {
+            let v = self.deref(val);
+            let kind = v & KIND;
+            let out = if kind == NUM_TAG {
+                v
+            } else if kind == DATA0_TAG
+                && (v & ID_MASK) == self.prim.zero
+                && self.prim.zero != 0
+                && self.can_nat
+            {
+                NUM_TAG
+            } else if kind == 0 && v != 0 {
+                match self.s.cells[v as usize] {
+                    Cell::Wide(_) | Cell::Big(_) | Cell::Power(_) | Cell::Ones(_) => v,
+                    Cell::Shifted(..) | Cell::MaskedShift(..) => {
+                        if let Some((idx, shift, max_bits)) = self.big_slab_slice_ref(v) {
+                            let width = match max_bits {
+                                Some(w) => w,
+                                None => u32::try_from(
+                                    self.s.bigs.bit_len(idx).saturating_sub(u64::from(shift)),
+                                )
+                                .ok()?,
+                            };
+                            let mut buf = std::mem::take(&mut self.s.limb_scratch);
+                            let ok = super::bignat_slab::limbs_slice_bits_into(
+                                self.s.bigs.limbs(idx),
+                                u64::from(shift),
+                                width,
+                                &mut buf,
+                            );
+                            let res = ok.and_then(|()| self.big_limbs(&buf));
+                            self.s.limb_scratch = buf;
+                            res?
+                        } else {
+                            let nv = self.as_nat_val(v)?;
+                            self.nat_val_to_t(nv)?
+                        }
+                    }
+                    Cell::Inverted(..) => {
+                        let nv = self.as_nat_val(v)?;
+                        self.nat_val_to_t(nv)?
+                    }
+                    Cell::Thunk(..)
+                    | Cell::Lam(..)
+                    | Cell::App(..)
+                    | Cell::Proj(..)
+                    | Cell::Data1(..)
+                    | Cell::Data2(..)
+                    | Cell::Data(..)
+                    | Cell::Quot(..)
+                    | Cell::Family(..)
+                    | Cell::TypeConst(_)
+                    | Cell::Slot(..)
+                    | Cell::Evacuated(..)
+                    | Cell::Alias(_)
+                    | Cell::Moved(_)
+                    | Cell::Busy
+                    | Cell::Empty => return None,
+                }
+            } else {
+                return None;
+            };
+            regs[sw.major_reg as usize] = out;
+            return Some(sw.arms_start);
+        }
         let (ctor_name, field_vals) = self.decompose_rec_major(val)?;
         let arms = &templates.arms[sw.arms_start as usize..][..sw.arms_len as usize];
         let arm = arms.iter().find(|a| a.ctor == ctor_name)?;
@@ -312,6 +377,26 @@ impl<'a> Machine<'a> {
                         };
                         c
                     }
+                    TemplateOp::LetThunk(e, env_start, env_len) => {
+                        let mut env = 0u32;
+                        let env_regs =
+                            &templates.reg_args[env_start as usize..][..env_len as usize];
+                        for &r in env_regs {
+                            let v = if r == UNUSED_REG { 0 } else { regs[r as usize] };
+                            let Some(slot) = self.alloc(Cell::Slot(v, env)) else {
+                                return TemplateExit::Abort;
+                            };
+                            env = slot;
+                        }
+                        let Some(c) = (if self.fuel > self.memo_warmup_fuel {
+                            self.make_thunk::<false>(e, env)
+                        } else {
+                            self.make_let_thunk(e, env)
+                        }) else {
+                            return TemplateExit::Abort;
+                        };
+                        c
+                    }
                 };
                 regs[dst] = val;
             }
@@ -371,13 +456,28 @@ impl<'a> Machine<'a> {
                 TemplateTail::SwitchRec(switch_id) => {
                     let sw = templates.switches[switch_id as usize];
                     let major = self.deref(regs[sw.major_reg as usize]);
-                    if self.is_rec_major_whnf(major) {
-                        let Some(arm_block) = self.match_switch_arm(templates, sw, major, regs)
-                        else {
-                            return TemplateExit::Abort;
-                        };
-                        block_id = arm_block;
-                        continue 'tco;
+                    let need_gc = self.s.cells.len() + 256 >= self.threshold
+                        || self.s.packed.len() + 64 >= self.threshold
+                        || self.big_bytes >= self.byte_target;
+                    if !need_gc {
+                        if sw.arms_len == 0 {
+                            if self.is_nat_whnf(major) {
+                                let Some(arm_block) =
+                                    self.match_switch_arm(templates, sw, major, regs)
+                                else {
+                                    return TemplateExit::Abort;
+                                };
+                                block_id = arm_block;
+                                continue 'tco;
+                            }
+                        } else if self.is_rec_major_whnf(major) {
+                            let Some(arm_block) = self.match_switch_arm(templates, sw, major, regs)
+                            else {
+                                return TemplateExit::Abort;
+                            };
+                            block_id = arm_block;
+                            continue 'tco;
+                        }
                     }
                     let cap_slice =
                         &templates.reg_args[sw.cap_start as usize..][..sw.cap_len as usize];
@@ -415,6 +515,16 @@ impl<'a> Machine<'a> {
                             let mut next_args = [0u32; 24];
                             for k in 0..ar {
                                 next_args[k] = regs[arg_regs[k] as usize];
+                            }
+                            if callee.memoizable
+                                && ar == arg_regs.len()
+                                && self.fuel <= self.memo_warmup_fuel
+                                && self.s.args.len() == self.base
+                            {
+                                if let Some(cached) = self.probe_answer_args(name, &next_args[..ar])
+                                {
+                                    return TemplateExit::Control(Control::Atom(cached));
+                                }
                             }
                             for &r in arg_regs[ar..].iter().rev() {
                                 self.s.args.push(regs[r as usize]);
@@ -535,7 +645,8 @@ impl<'a> Machine<'a> {
                 TemplateOp::Data(_, st, _)
                 | TemplateOp::AppConst(_, st, _)
                 | TemplateOp::Lam(_, st, _)
-                | TemplateOp::Thunk(_, st, _) => *st += arg_off,
+                | TemplateOp::Thunk(_, st, _)
+                | TemplateOp::LetThunk(_, st, _) => *st += arg_off,
                 TemplateOp::Imm(_)
                 | TemplateOp::Closed(_)
                 | TemplateOp::Data1(..)
@@ -553,7 +664,7 @@ impl<'a> Machine<'a> {
         }
         for mut sw in switches {
             sw.cap_start += arg_off;
-            sw.arms_start += arm_off;
+            sw.arms_start += if sw.arms_len == 0 { block_off } else { arm_off };
             store.switches.push(sw);
         }
         for mut blk in blocks {
@@ -569,6 +680,13 @@ impl<'a> Machine<'a> {
             }
             store.blocks.push(blk);
         }
+        let memoizable = (1..=4).contains(&arity)
+            && self
+                .p
+                .lists
+                .get(self.p.decls[decl_ix as usize].params)
+                .is_empty()
+            && (self.p.uses[rhs as usize] & OPEN_LEVELS) == 0;
         let id = store.insert_compiled(
             name,
             CompiledDef {
@@ -578,6 +696,7 @@ impl<'a> Machine<'a> {
                 need_can_nat: need_nat,
                 need_can_bool: need_bool,
                 need_string_canonical: need_str,
+                memoizable,
             },
         );
         CompileOutcome::Compiled(id)
@@ -623,20 +742,51 @@ pub(super) enum CompilerResult {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum BrecNode {
+    Unit(Name),
+    /// Recursive field index (during analysis) or register ID (during arm compilation).
+    GoRec(u16),
+    Pair(u16, u16),
+}
+
+#[derive(Clone)]
+struct BrecRootCtx {
+    pprod_name: Name,
+    major_param: u16,
+    extra_param_slots: Vec<u16>,
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum CompileBinding {
     Reg(u16),
     Unused,
-    Deferred { expr: E, env_id: u16 },
+    Deferred {
+        expr: E,
+        env_id: u16,
+    },
+    /// Statically known constructor from `T.brecOn` arm dispatch (`SwitchRec` folds statically).
+    KnownCtor {
+        ctor: Name,
+        field_dst_reg: u16,
+        n_fields: u16,
+    },
+    /// Compile-time `below` tree (`PUnit` / `GoRec` / `PProd.mk`) projected statically via `TAG_PROJ`.
+    BrecBelow(u16),
+    /// Direct recursive call handle (`Proj(PProd, 0, GoRec(rec_field_reg))` -> calls `root_name`).
+    BrecRecCall(u16),
 }
 
 pub(super) struct TemplateCompiler<'m, 'a> {
     m: &'m mut Machine<'a>,
     root_name: Name,
+    root_arity: u16,
     min_limit: u32,
     need_can_nat: bool,
     need_can_bool: bool,
     need_string_canonical: bool,
     saw_out_of_scope: bool,
+    brec_ctx: Option<BrecRootCtx>,
+    brec_nodes: Vec<BrecNode>,
     envs: Vec<Vec<CompileBinding>>,
     blocks: Vec<TemplateBlock>,
     ops: Vec<TemplateOp>,
@@ -650,11 +800,14 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         Self {
             m,
             root_name,
+            root_arity: 0,
             min_limit: decl_ix.saturating_add(1),
             need_can_nat: false,
             need_can_bool: false,
             need_string_canonical: false,
             saw_out_of_scope: false,
+            brec_ctx: None,
+            brec_nodes: Vec::new(),
             envs: Vec::with_capacity(8),
             blocks: Vec::with_capacity(8),
             ops: Vec::with_capacity(32),
@@ -678,12 +831,13 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         if arity == 0 || self.m.p.expr(cur).tag() == TAG_LAM {
             return CompilerResult::Uncompilable;
         }
+        self.root_arity = arity as u16;
         let mut root_env = Vec::with_capacity(arity);
         for r in 0..arity {
             root_env.push(CompileBinding::Reg(r as u16));
         }
         self.envs.push(root_env);
-        let Some(entry_block) = self.compile_tail_block(cur, 0, arity as u16, &[], 24, 0) else {
+        let Some(entry_block) = self.compile_tail_block(cur, 0, arity as u16, &[], 40, 0) else {
             return if self.saw_out_of_scope {
                 CompilerResult::OutOfScope
             } else {
@@ -726,7 +880,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
     }
 
     fn push_env(&mut self, base_env: u16, extra: &[CompileBinding]) -> Option<u16> {
-        if self.envs.len() >= 48 {
+        if self.envs.len() >= 256 {
             return None;
         }
         let mut next = self.envs.get(base_env as usize)?.clone();
@@ -737,7 +891,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
     }
 
     fn push_fresh_env(&mut self, bindings: Vec<CompileBinding>) -> Option<u16> {
-        if self.envs.len() >= 48 {
+        if self.envs.len() >= 256 {
             return None;
         }
         let id = u16::try_from(self.envs.len()).ok()?;
@@ -766,7 +920,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
             }
         }
         let reg = (base_reg as usize) + block_ops.len();
-        if reg >= MAX_TCO_REGS || self.ops.len() + block_ops.len() >= 192 {
+        if reg >= MAX_TCO_REGS || self.ops.len() + block_ops.len() >= 1024 {
             return None;
         }
         block_ops.push(op);
@@ -779,7 +933,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         block_ops: Vec<TemplateOp>,
         tail: TemplateTail,
     ) -> Option<u32> {
-        if self.blocks.len() >= 40 || self.ops.len() + block_ops.len() >= 256 {
+        if self.blocks.len() >= 192 || self.ops.len() + block_ops.len() >= 1024 {
             return None;
         }
         let ops_start = u32::try_from(self.ops.len()).ok()?;
@@ -842,13 +996,258 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                 match self.resolve_bvar(env_id, k as u32)? {
                     CompileBinding::Reg(r) => out.push(r),
                     CompileBinding::Unused => out.push(UNUSED_REG),
-                    CompileBinding::Deferred { .. } => return None,
+                    CompileBinding::Deferred { .. }
+                    | CompileBinding::KnownCtor { .. }
+                    | CompileBinding::BrecBelow(_)
+                    | CompileBinding::BrecRecCall(_) => return None,
                 }
             } else {
                 out.push(UNUSED_REG);
             }
         }
         self.push_reg_args(&out)
+    }
+
+    fn alloc_brec_node(&mut self, node: BrecNode) -> Option<u16> {
+        if self.brec_nodes.len() >= 256 {
+            return None;
+        }
+        let id = u16::try_from(self.brec_nodes.len()).ok()?;
+        self.brec_nodes.push(node);
+        Some(id)
+    }
+
+    /// Resolve `e` to a compile-time special binding (`KnownCtor`, `BrecBelow`, `BrecRecCall`),
+    /// statically stepping through `Deferred` chains and `PProd` projections on `BrecBelow`.
+    fn resolve_special_binding(
+        &self,
+        mut e: E,
+        mut env_id: u16,
+        depth: u8,
+    ) -> Option<CompileBinding> {
+        if depth == 0 || self.brec_ctx.is_none() {
+            return None;
+        }
+        for _ in 0..8 {
+            let n = self.m.p.expr(e);
+            match n.tag() {
+                TAG_BVAR => match self.resolve_bvar(env_id, n.b())? {
+                    CompileBinding::Deferred { expr, env_id: de } => {
+                        e = expr;
+                        env_id = de;
+                    }
+                    b @ (CompileBinding::KnownCtor { .. }
+                    | CompileBinding::BrecBelow(_)
+                    | CompileBinding::BrecRecCall(_)) => return Some(b),
+                    CompileBinding::Reg(_) | CompileBinding::Unused => return None,
+                },
+                TAG_PROJ => {
+                    let (struct_name, idx) = self.m.p.projs[n.a() as usize];
+                    let ctx = self.brec_ctx.as_ref()?;
+                    if struct_name != ctx.pprod_name || idx > 1 {
+                        return None;
+                    }
+                    let CompileBinding::BrecBelow(nid) =
+                        self.resolve_special_binding(n.b(), env_id, depth - 1)?
+                    else {
+                        return None;
+                    };
+                    return match self.brec_nodes[nid as usize] {
+                        BrecNode::Pair(l, r) => {
+                            Some(CompileBinding::BrecBelow(if idx == 0 { l } else { r }))
+                        }
+                        BrecNode::GoRec(rec_reg) if idx == 0 => {
+                            Some(CompileBinding::BrecRecCall(rec_reg))
+                        }
+                        BrecNode::GoRec(_) | BrecNode::Unit(_) => None,
+                    };
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Build `root_name` argument register list for a fused `brecOn` recursive call,
+    /// replacing `major_param` with `rec_reg` and `extra_param_slots[q]` with `extra_regs[q]`.
+    fn build_brec_call_regs(&self, rec_reg: u16, extra_regs: &[u16]) -> Option<(Vec<u16>, usize)> {
+        let ctx = self.brec_ctx.as_ref()?;
+        let need_extra = ctx.extra_param_slots.len();
+        if extra_regs.len() < need_extra {
+            return None;
+        }
+        let ar = self.root_arity as usize;
+        let mut call_regs = Vec::with_capacity(ar + (extra_regs.len() - need_extra));
+        for r in 0..ar {
+            call_regs.push(r as u16);
+        }
+        call_regs[ctx.major_param as usize] = rec_reg;
+        for (q, &slot) in ctx.extra_param_slots.iter().enumerate() {
+            call_regs[slot as usize] = extra_regs[q];
+        }
+        call_regs.extend_from_slice(&extra_regs[need_extra..]);
+        Some((call_regs, need_extra))
+    }
+
+    fn compile_binding_arg(
+        &mut self,
+        e: E,
+        env_id: u16,
+        block_ops: &mut Vec<TemplateOp>,
+        base_reg: u16,
+        depth: u8,
+    ) -> Option<CompileBinding> {
+        if let Some(sb) = self.resolve_special_binding(e, env_id, 8) {
+            return Some(sb);
+        }
+        if self.m.p.expr(e).tag() == TAG_LAM {
+            return Some(CompileBinding::Deferred { expr: e, env_id });
+        }
+        let r = self.compile_val_expr(e, env_id, block_ops, base_reg, depth)?;
+        Some(CompileBinding::Reg(r))
+    }
+
+    /// Follow 0-lambda `Def` aliases (`def instDecidableEqNat := Nat.decEq`) up to 4 hops,
+    /// folding every inspected declaration index into `min_limit`.
+    fn chase_const_alias(&mut self, mut name: Name) -> Option<Name> {
+        for _ in 0..4 {
+            let ix = self.lookup_decl_ix(name)?;
+            let DeclKind::Def { rhs, .. } = self.m.p.decls[ix as usize].kind else {
+                break;
+            };
+            let rn = self.m.p.expr(rhs);
+            if rn.tag() != TAG_CONST || rn.a() == name || rn.a() == self.root_name {
+                break;
+            }
+            name = rn.a();
+        }
+        Some(name)
+    }
+
+    /// Statically fold `Proj(idx, expr)` when `expr` resolves (directly or through a 0-lambda
+    /// `Def` like `countermodel.inst := Magma.mk _ countermodel.op` or `instBEqMon`)
+    /// to a saturated 1-ctor structure constructor. Returns `(field_expr, field_env_id)`.
+    fn try_static_proj_struct(&mut self, e: E, env_id: u16, idx: u32) -> Option<(E, u16)> {
+        let (mut cur, mut cur_env) = self.chase_deferred(e, env_id)?;
+        for _ in 0..4 {
+            let n = self.m.p.expr(cur);
+            if n.tag() == TAG_CONST {
+                let ix = self.lookup_decl_ix(n.a())?;
+                let DeclKind::Def { rhs, .. } = self.m.p.decls[ix as usize].kind else {
+                    return None;
+                };
+                if (self.m.p.uses[rhs as usize] & (BVAR_MASK | HIGH_USE)) != 0 {
+                    return None;
+                }
+                cur = rhs;
+                cur_env = 0;
+                continue;
+            }
+            break;
+        }
+        let (head, args) = self.peel_app_spine(cur)?;
+        let hn = self.m.p.expr(head);
+        if hn.tag() != TAG_CONST {
+            return None;
+        }
+        let ix = self.lookup_decl_ix(hn.a())?;
+        let DeclKind::Ctor(ci) = self.m.p.decls[ix as usize].kind else {
+            return None;
+        };
+        let ctor = self.m.p.ctors[ci as usize];
+        if args.len() != (ctor.params + ctor.fields) as usize
+            || (idx as usize) >= (ctor.fields as usize)
+        {
+            return None;
+        }
+        let field_e = args[(ctor.params + idx) as usize];
+        if cur_env == 0 && (self.m.p.uses[field_e as usize] & (BVAR_MASK | HIGH_USE)) != 0 {
+            return None;
+        }
+        Some((field_e, cur_env))
+    }
+
+    fn materialize_binding(
+        &mut self,
+        b: CompileBinding,
+        block_ops: &mut Vec<TemplateOp>,
+        base_reg: u16,
+        depth: u8,
+    ) -> Option<u16> {
+        match b {
+            CompileBinding::Reg(r) => Some(r),
+            CompileBinding::Unused => self.emit_op(block_ops, base_reg, TemplateOp::Imm(0)),
+            CompileBinding::Deferred { expr, env_id } => {
+                self.compile_val_expr(expr, env_id, block_ops, base_reg, depth)
+            }
+            CompileBinding::KnownCtor {
+                ctor,
+                field_dst_reg,
+                n_fields,
+            } => {
+                if ctor == self.m.prim.zero && n_fields == 0 && self.m.can_nat {
+                    self.need_can_nat = true;
+                    return self.emit_op(block_ops, base_reg, TemplateOp::Imm(NUM_TAG));
+                }
+                if ctor == self.m.prim.succ && n_fields == 1 && self.m.can_nat {
+                    self.need_can_nat = true;
+                    return self.emit_op(
+                        block_ops,
+                        base_reg,
+                        TemplateOp::NatSucc(ctor, field_dst_reg),
+                    );
+                }
+                if ctor > ID_MASK {
+                    return None;
+                }
+                match n_fields {
+                    0 => self.emit_op(block_ops, base_reg, TemplateOp::Imm(DATA0_TAG | ctor)),
+                    1 => self.emit_op(block_ops, base_reg, TemplateOp::Data1(ctor, field_dst_reg)),
+                    2 => self.emit_op(
+                        block_ops,
+                        base_reg,
+                        TemplateOp::Data2(ctor, field_dst_reg, field_dst_reg + 1),
+                    ),
+                    _ => {
+                        let mut fregs = Vec::with_capacity(n_fields as usize);
+                        for k in (0..n_fields).rev() {
+                            fregs.push(field_dst_reg + k);
+                        }
+                        let (st, ln) = self.push_reg_args(&fregs)?;
+                        self.emit_op(block_ops, base_reg, TemplateOp::Data(ctor, st, ln))
+                    }
+                }
+            }
+            CompileBinding::BrecBelow(nid) => match self.brec_nodes[nid as usize] {
+                BrecNode::Unit(u) if u <= ID_MASK => {
+                    self.emit_op(block_ops, base_reg, TemplateOp::Imm(DATA0_TAG | u))
+                }
+                BrecNode::Unit(_) | BrecNode::GoRec(_) | BrecNode::Pair(..) => None,
+            },
+            CompileBinding::BrecRecCall(rec_reg) => {
+                let (call_regs, _) = self.build_brec_call_regs(rec_reg, &[])?;
+                let (st, ln) = self.push_reg_args(&call_regs)?;
+                self.emit_op(
+                    block_ops,
+                    base_reg,
+                    TemplateOp::AppConst(self.root_name, st, ln),
+                )
+            }
+        }
+    }
+
+    fn materialize_extra_regs(
+        &mut self,
+        extra: &[CompileBinding],
+        block_ops: &mut Vec<TemplateOp>,
+        base_reg: u16,
+        depth: u8,
+    ) -> Option<Vec<u16>> {
+        let mut out = Vec::with_capacity(extra.len());
+        for &b in extra {
+            out.push(self.materialize_binding(b, block_ops, base_reg, depth)?);
+        }
+        Some(out)
     }
 
     /// Follow `BVar` chains through `Binding::Deferred` to inspect the underlying expression.
@@ -869,7 +1268,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         None
     }
 
-    /// Count uses of each parameter `0..arity` inside a small wrapper body (`<= 48` AST nodes).
+    /// Count uses of each parameter `0..arity` inside a small wrapper body (`<= 256` AST nodes).
     fn count_wrapper_param_uses(&self, root: E, arity: usize) -> Option<[u8; 16]> {
         let mut counts = [0u8; 16];
         let mut stack: Vec<(E, u32)> = Vec::with_capacity(16);
@@ -877,7 +1276,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         let mut visited = 0usize;
         while let Some((e, depth)) = stack.pop() {
             visited += 1;
-            if visited > 48 {
+            if visited > 256 {
                 return None;
             }
             let n = self.m.p.expr(e);
@@ -938,14 +1337,41 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
             return None;
         }
         let body = cur;
+        let body_node = self.m.p.expr(body);
+        // Zero-cost inline for tiny pure projection/identity/forwarder wrappers (`Fin.val`, `Prod.fst`, `id`, `decEq`).
+        let is_tiny_forwarder = body_node.tag() == TAG_BVAR
+            || (body_node.tag() == TAG_PROJ && self.m.p.expr(body_node.b()).tag() == TAG_BVAR)
+            || (body_node.tag() == TAG_APP
+                && self.peel_app_spine(body).is_some_and(|(bh, bargs)| {
+                    let bhn = self.m.p.expr(bh);
+                    bargs.len() <= 4
+                        && bhn.tag() == TAG_BVAR
+                        && (bhn.b() as usize) < k
+                        && bargs.iter().all(|&ba| {
+                            let ban = self.m.p.expr(ba);
+                            ban.tag() == TAG_BVAR && (ban.b() as usize) < k
+                        })
+                }));
+        if is_tiny_forwarder {
+            let counts = self.count_wrapper_param_uses(body, k)?;
+            return Some((k, body, counts));
+        }
         let mut head = body;
         let mut spine_args = 0usize;
-        while self.m.p.expr(head).tag() == TAG_APP {
-            head = self.m.p.expr(head).a();
-            spine_args += 1;
-            if spine_args > 32 {
-                return None;
+        for _ in 0..4 {
+            while self.m.p.expr(head).tag() == TAG_APP {
+                head = self.m.p.expr(head).a();
+                spine_args += 1;
+                if spine_args > 32 {
+                    return None;
+                }
             }
+            if self.m.p.expr(head).tag() == TAG_LAM && spine_args > 0 {
+                head = self.m.p.expr(head).b();
+                spine_args -= 1;
+                continue;
+            }
+            break;
         }
         let hn = self.m.p.expr(head);
         if hn.tag() != TAG_CONST {
@@ -962,7 +1388,11 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                 !rec.k
                     && rec.checked_major().is_some_and(|m| spine_args > m)
                     && rec.rules.len() <= 16
-                    && rec.rules.iter().all(|r| r.simple_minor != u32::MAX)
+                    && rec.rules.iter().all(|r| {
+                        r.simple_minor != u32::MAX
+                            || (rec.indices == 0
+                                && self.extract_rec_rule_brec_shape(rec, r).is_some())
+                    })
             }
             DeclKind::Def { rhs: inner_rhs, .. } if hops_left > 0 => self
                 .inspect_switch_wrapper(target, inner_rhs, spine_args, hops_left - 1)
@@ -996,13 +1426,10 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         let node = self.m.p.expr(e);
         match node.tag() {
             TAG_SORT | TAG_PI => self.emit_op(block_ops, base_reg, TemplateOp::Imm(0)),
-            TAG_BVAR => match self.resolve_bvar(env_id, node.b())? {
-                CompileBinding::Reg(r) => Some(r),
-                CompileBinding::Unused => self.emit_op(block_ops, base_reg, TemplateOp::Imm(0)),
-                CompileBinding::Deferred { expr, env_id: de } => {
-                    self.compile_val_expr(expr, de, block_ops, base_reg, depth - 1)
-                }
-            },
+            TAG_BVAR => {
+                let b = self.resolve_bvar(env_id, node.b())?;
+                self.materialize_binding(b, block_ops, base_reg, depth - 1)
+            }
             TAG_NAT => match node.a() {
                 NAT_INLINE_U32 if node.b() <= ID_MASK => {
                     self.emit_op(block_ops, base_reg, TemplateOp::Imm(NUM_TAG | node.b()))
@@ -1031,7 +1458,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                 if self.check_erased(e)? {
                     return self.emit_op(block_ops, base_reg, TemplateOp::Imm(0));
                 }
-                let name = node.a();
+                let name = self.chase_const_alias(node.a())?;
                 if name > ID_MASK {
                     return None;
                 }
@@ -1053,7 +1480,13 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                 self.emit_op(block_ops, base_reg, TemplateOp::Imm(SYM_TAG | name))
             }
             TAG_PROJ => {
+                if let Some(sb) = self.resolve_special_binding(e, env_id, 8) {
+                    return self.materialize_binding(sb, block_ops, base_reg, depth - 1);
+                }
                 let (_, idx) = self.m.p.projs[node.a() as usize];
+                if let Some((fe, fenv)) = self.try_static_proj_struct(node.b(), env_id, idx) {
+                    return self.compile_val_expr(fe, fenv, block_ops, base_reg, depth - 1);
+                }
                 let src =
                     self.compile_val_expr(node.b(), env_id, block_ops, base_reg, depth - 1)?;
                 self.emit_op(block_ops, base_reg, TemplateOp::Proj(idx, src))
@@ -1064,8 +1497,18 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                 let b = if (self.m.p.uses[body_e as usize] & 1) == 0 {
                     CompileBinding::Unused
                 } else {
-                    let r = self.compile_val_expr(val_e, env_id, block_ops, base_reg, depth - 1)?;
-                    CompileBinding::Reg(r)
+                    let b =
+                        self.compile_binding_arg(val_e, env_id, block_ops, base_reg, depth - 1)?;
+                    if matches!(b, CompileBinding::Reg(_)) {
+                        if let Some(last) = block_ops.last_mut() {
+                            if let TemplateOp::Thunk(te, st, ln) = *last {
+                                if te == val_e {
+                                    *last = TemplateOp::LetThunk(te, st, ln);
+                                }
+                            }
+                        }
+                    }
+                    b
                 };
                 let next_env = self.push_env(env_id, &[b])?;
                 self.compile_val_expr(body_e, next_env, block_ops, base_reg, depth - 1)
@@ -1159,12 +1602,192 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                     cur = n.a();
                 }
                 spine.reverse();
+                if let Some(CompileBinding::BrecRecCall(rec_reg)) =
+                    self.resolve_special_binding(cur, env_id, 8)
+                {
+                    let mut arg_regs = Vec::with_capacity(spine.len());
+                    for &ae in &spine {
+                        arg_regs.push(self.compile_val_expr(
+                            ae,
+                            env_id,
+                            block_ops,
+                            base_reg,
+                            depth - 1,
+                        )?);
+                    }
+                    let (call_regs, _) = self.build_brec_call_regs(rec_reg, &arg_regs)?;
+                    let (st, ln) = self.push_reg_args(&call_regs)?;
+                    return self.emit_op(
+                        block_ops,
+                        base_reg,
+                        TemplateOp::AppConst(self.root_name, st, ln),
+                    );
+                }
                 let head = self.m.p.expr(cur);
                 if head.tag() == TAG_CONST {
-                    let name = head.a();
+                    let name = self.chase_const_alias(head.a())?;
                     if name <= ID_MASK {
                         let ix = self.lookup_decl_ix(name)?;
                         let kind = self.m.p.decls[ix as usize].kind;
+                        // Zero-cost inline of tiny pure projection/identity/forwarder `Def`s in
+                        // argument position (`Fin.val`, `Magma.op`, `BEq.beq`, `Power.x`, `decEq`).
+                        if let DeclKind::Def { rhs, .. } = kind {
+                            if name != self.root_name {
+                                let mut wcur = rhs;
+                                let mut k = 0usize;
+                                while k < spine.len() && k < 8 {
+                                    let ln = self.m.p.expr(wcur);
+                                    if ln.tag() != TAG_LAM {
+                                        break;
+                                    }
+                                    wcur = ln.b();
+                                    k += 1;
+                                }
+                                if k > 0 && self.m.p.expr(wcur).tag() != TAG_LAM {
+                                    let (wh, wargs) = self.peel_app_spine(wcur)?;
+                                    let whn = self.m.p.expr(wh);
+                                    let all_bvar_args = wargs.iter().all(|&a| {
+                                        let an = self.m.p.expr(a);
+                                        an.tag() == TAG_BVAR && (an.b() as usize) < k
+                                    });
+                                    let mapped_head = if !all_bvar_args {
+                                        None
+                                    } else if whn.tag() == TAG_BVAR && (whn.b() as usize) < k {
+                                        Some((spine[k - 1 - (whn.b() as usize)], env_id, None))
+                                    } else if whn.tag() == TAG_PROJ {
+                                        let (_, pidx) = self.m.p.projs[whn.a() as usize];
+                                        let inner = self.m.p.expr(whn.b());
+                                        if inner.tag() == TAG_BVAR && (inner.b() as usize) < k {
+                                            let s_arg = spine[k - 1 - (inner.b() as usize)];
+                                            if let Some((fe, fenv)) =
+                                                self.try_static_proj_struct(s_arg, env_id, pidx)
+                                            {
+                                                Some((fe, fenv, None))
+                                            } else {
+                                                Some((s_arg, env_id, Some(pidx)))
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    if let Some((h_e, h_env, proj_opt)) = mapped_head {
+                                        let mut total_args: Vec<E> =
+                                            Vec::with_capacity(wargs.len() + (spine.len() - k));
+                                        for &wa in &wargs {
+                                            total_args.push(
+                                                spine[k - 1 - (self.m.p.expr(wa).b() as usize)],
+                                            );
+                                        }
+                                        total_args.extend_from_slice(&spine[k..]);
+                                        if total_args.is_empty() {
+                                            return match proj_opt {
+                                                None => self.compile_val_expr(
+                                                    h_e,
+                                                    h_env,
+                                                    block_ops,
+                                                    base_reg,
+                                                    depth - 1,
+                                                ),
+                                                Some(pidx) => {
+                                                    let src = self.compile_val_expr(
+                                                        h_e,
+                                                        h_env,
+                                                        block_ops,
+                                                        base_reg,
+                                                        depth - 1,
+                                                    )?;
+                                                    self.emit_op(
+                                                        block_ops,
+                                                        base_reg,
+                                                        TemplateOp::Proj(pidx, src),
+                                                    )
+                                                }
+                                            };
+                                        } else if proj_opt.is_none() && total_args.len() <= 16 {
+                                            let (ch, ch_env) = self.chase_deferred(h_e, h_env)?;
+                                            let chn = self.m.p.expr(ch);
+                                            if chn.tag() == TAG_CONST {
+                                                let cname = self.chase_const_alias(chn.a())?;
+                                                if cname <= ID_MASK {
+                                                    let mut aregs =
+                                                        Vec::with_capacity(total_args.len());
+                                                    for &ae in &total_args {
+                                                        aregs.push(self.compile_val_expr(
+                                                            ae,
+                                                            env_id,
+                                                            block_ops,
+                                                            base_reg,
+                                                            depth - 1,
+                                                        )?);
+                                                    }
+                                                    let (st, ln) = self.push_reg_args(&aregs)?;
+                                                    return self.emit_op(
+                                                        block_ops,
+                                                        base_reg,
+                                                        TemplateOp::AppConst(cname, st, ln),
+                                                    );
+                                                }
+                                            } else if total_args.len() <= 8 {
+                                                let mut acc = self.compile_val_expr(
+                                                    ch,
+                                                    ch_env,
+                                                    block_ops,
+                                                    base_reg,
+                                                    depth - 1,
+                                                )?;
+                                                for &ae in &total_args {
+                                                    let ar = self.compile_val_expr(
+                                                        ae,
+                                                        env_id,
+                                                        block_ops,
+                                                        base_reg,
+                                                        depth - 1,
+                                                    )?;
+                                                    acc = self.emit_op(
+                                                        block_ops,
+                                                        base_reg,
+                                                        TemplateOp::App(acc, ar),
+                                                    )?;
+                                                }
+                                                return Some(acc);
+                                            }
+                                        } else if let Some(pidx) = proj_opt {
+                                            if total_args.len() <= 8 {
+                                                let src = self.compile_val_expr(
+                                                    h_e,
+                                                    h_env,
+                                                    block_ops,
+                                                    base_reg,
+                                                    depth - 1,
+                                                )?;
+                                                let mut acc = self.emit_op(
+                                                    block_ops,
+                                                    base_reg,
+                                                    TemplateOp::Proj(pidx, src),
+                                                )?;
+                                                for &ae in &total_args {
+                                                    let ar = self.compile_val_expr(
+                                                        ae,
+                                                        env_id,
+                                                        block_ops,
+                                                        base_reg,
+                                                        depth - 1,
+                                                    )?;
+                                                    acc = self.emit_op(
+                                                        block_ops,
+                                                        base_reg,
+                                                        TemplateOp::App(acc, ar),
+                                                    )?;
+                                                }
+                                                return Some(acc);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if spine.len() == 2 {
                             if let Some(op) = self.m.prim.nat_op(name) {
                                 let bool_ok =
@@ -1327,7 +1950,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         e: E,
         env_id: u16,
         base_reg: u16,
-        extra_regs: &[u16],
+        extra_args: &[CompileBinding],
         depth: u8,
         inline_depth: u8,
     ) -> Option<u32> {
@@ -1337,7 +1960,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
             env_id,
             base_reg,
             &mut block_ops,
-            extra_regs,
+            extra_args,
             depth,
             inline_depth,
         )
@@ -1350,14 +1973,14 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         mut env_id: u16,
         base_reg: u16,
         block_ops: &mut Vec<TemplateOp>,
-        extra_regs: &[u16],
+        extra_args: &[CompileBinding],
         depth: u8,
         inline_depth: u8,
     ) -> Option<u32> {
         if depth == 0 {
             return None;
         }
-        let mut extra = extra_regs;
+        let mut extra = extra_args;
         loop {
             let node = self.m.p.expr(e);
             match node.tag() {
@@ -1367,9 +1990,23 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                     let b = if (self.m.p.uses[body_e as usize] & 1) == 0 {
                         CompileBinding::Unused
                     } else {
-                        let r =
-                            self.compile_val_expr(val_e, env_id, block_ops, base_reg, depth - 1)?;
-                        CompileBinding::Reg(r)
+                        let b = self.compile_binding_arg(
+                            val_e,
+                            env_id,
+                            block_ops,
+                            base_reg,
+                            depth - 1,
+                        )?;
+                        if matches!(b, CompileBinding::Reg(_)) {
+                            if let Some(last) = block_ops.last_mut() {
+                                if let TemplateOp::Thunk(te, st, ln) = *last {
+                                    if te == val_e {
+                                        *last = TemplateOp::LetThunk(te, st, ln);
+                                    }
+                                }
+                            }
+                        }
+                        b
                     };
                     env_id = self.push_env(env_id, &[b])?;
                     e = body_e;
@@ -1380,7 +2017,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                     let b = if (self.m.p.uses[body_e as usize] & 1) == 0 {
                         CompileBinding::Unused
                     } else {
-                        CompileBinding::Reg(extra[0])
+                        extra[0]
                     };
                     env_id = self.push_env(env_id, &[b])?;
                     extra = &extra[1..];
@@ -1393,11 +2030,31 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                         env_id = de;
                         continue;
                     }
-                    CompileBinding::Reg(r) => {
+                    CompileBinding::BrecRecCall(rec_reg) => {
+                        let extra_regs =
+                            self.materialize_extra_regs(extra, block_ops, base_reg, depth - 1)?;
+                        let (call_regs, _) = self.build_brec_call_regs(rec_reg, &extra_regs)?;
+                        let (st, ln) = self.push_reg_args(&call_regs)?;
+                        return self.finalize_block(
+                            base_reg,
+                            std::mem::take(block_ops),
+                            TemplateTail::CallConst {
+                                name: self.root_name,
+                                args_start: st,
+                                args_len: ln,
+                            },
+                        );
+                    }
+                    b @ (CompileBinding::Reg(_)
+                    | CompileBinding::KnownCtor { .. }
+                    | CompileBinding::BrecBelow(_)) => {
+                        let r = self.materialize_binding(b, block_ops, base_reg, depth - 1)?;
                         let tail = if extra.is_empty() {
                             TemplateTail::Return(r)
                         } else {
-                            let (st, ln) = self.push_reg_args(extra)?;
+                            let extra_regs =
+                                self.materialize_extra_regs(extra, block_ops, base_reg, depth - 1)?;
+                            let (st, ln) = self.push_reg_args(&extra_regs)?;
                             TemplateTail::CallReg {
                                 fn_reg: r,
                                 args_start: st,
@@ -1419,7 +2076,35 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                     }
                 },
                 TAG_PROJ => {
+                    if let Some(CompileBinding::BrecRecCall(rec_reg)) =
+                        self.resolve_special_binding(e, env_id, 8)
+                    {
+                        let extra_regs =
+                            self.materialize_extra_regs(extra, block_ops, base_reg, depth - 1)?;
+                        let (call_regs, _) = self.build_brec_call_regs(rec_reg, &extra_regs)?;
+                        let (st, ln) = self.push_reg_args(&call_regs)?;
+                        return self.finalize_block(
+                            base_reg,
+                            std::mem::take(block_ops),
+                            TemplateTail::CallConst {
+                                name: self.root_name,
+                                args_start: st,
+                                args_len: ln,
+                            },
+                        );
+                    }
                     let (_, idx) = self.m.p.projs[node.a() as usize];
+                    if let Some((fe, fenv)) = self.try_static_proj_struct(node.b(), env_id, idx) {
+                        return self.compile_tail_into(
+                            fe,
+                            fenv,
+                            base_reg,
+                            block_ops,
+                            extra,
+                            depth - 1,
+                            inline_depth,
+                        );
+                    }
                     let src =
                         self.compile_val_expr(node.b(), env_id, block_ops, base_reg, depth - 1)?;
                     if extra.is_empty() {
@@ -1430,7 +2115,9 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                         );
                     }
                     let pr = self.emit_op(block_ops, base_reg, TemplateOp::Proj(idx, src))?;
-                    let (st, ln) = self.push_reg_args(extra)?;
+                    let extra_regs =
+                        self.materialize_extra_regs(extra, block_ops, base_reg, depth - 1)?;
+                    let (st, ln) = self.push_reg_args(&extra_regs)?;
                     return self.finalize_block(
                         base_reg,
                         std::mem::take(block_ops),
@@ -1511,6 +2198,36 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                     }
                     spine.reverse();
 
+                    // Fused `brecOn` recursive tail call (`(Proj(PProd, 0, ih)) args...`).
+                    if let Some(CompileBinding::BrecRecCall(rec_reg)) =
+                        self.resolve_special_binding(head_e, env_id, 8)
+                    {
+                        let mut arg_regs = Vec::with_capacity(spine.len() + extra.len());
+                        for &ae in &spine {
+                            arg_regs.push(self.compile_val_expr(
+                                ae,
+                                env_id,
+                                block_ops,
+                                base_reg,
+                                depth - 1,
+                            )?);
+                        }
+                        let extra_regs =
+                            self.materialize_extra_regs(extra, block_ops, base_reg, depth - 1)?;
+                        arg_regs.extend_from_slice(&extra_regs);
+                        let (call_regs, _) = self.build_brec_call_regs(rec_reg, &arg_regs)?;
+                        let (st, ln) = self.push_reg_args(&call_regs)?;
+                        return self.finalize_block(
+                            base_reg,
+                            std::mem::take(block_ops),
+                            TemplateTail::CallConst {
+                                name: self.root_name,
+                                args_start: st,
+                                args_len: ln,
+                            },
+                        );
+                    }
+
                     // Compile-time beta reduction when head resolves (directly or through
                     // `Deferred`) to a `TAG_LAM` (eliminates `Cell::Lam` for `casesOn`/`match` arms!).
                     let (chased_head, chased_env) = self.chase_deferred(head_e, env_id)?;
@@ -1527,31 +2244,54 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                             bodies[peeled] = lam_cur;
                             peeled += 1;
                         }
-                        if peeled > 0 && peeled == spine.len() {
+                        if peeled > 0 {
                             let mut bindings = Vec::with_capacity(peeled);
                             for k in 0..peeled {
                                 if (self.m.p.uses[bodies[k] as usize] & 1) == 0 {
                                     bindings.push(CompileBinding::Unused);
                                 } else {
-                                    let r = self.compile_val_expr(
+                                    bindings.push(self.compile_binding_arg(
                                         spine[k],
                                         env_id,
                                         block_ops,
                                         base_reg,
                                         depth - 1,
-                                    )?;
-                                    bindings.push(CompileBinding::Reg(r));
+                                    )?);
                                 }
                             }
-                            env_id = self.push_env(chased_env, &bindings)?;
-                            e = lam_cur;
-                            continue;
+                            let next_env = self.push_env(chased_env, &bindings)?;
+                            if peeled == spine.len() {
+                                env_id = next_env;
+                                e = lam_cur;
+                                continue;
+                            }
+                            let mut next_extra =
+                                Vec::with_capacity((spine.len() - peeled) + extra.len());
+                            for &ae in &spine[peeled..] {
+                                next_extra.push(self.compile_binding_arg(
+                                    ae,
+                                    env_id,
+                                    block_ops,
+                                    base_reg,
+                                    depth - 1,
+                                )?);
+                            }
+                            next_extra.extend_from_slice(extra);
+                            return self.compile_tail_into(
+                                lam_cur,
+                                next_env,
+                                base_reg,
+                                block_ops,
+                                &next_extra,
+                                depth - 1,
+                                inline_depth,
+                            );
                         }
                     }
 
                     let head_node = self.m.p.expr(chased_head);
                     if head_node.tag() == TAG_CONST {
-                        let name = head_node.a();
+                        let name = self.chase_const_alias(head_node.a())?;
                         if name > ID_MASK {
                             return None;
                         }
@@ -1645,15 +2385,28 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                                 return Some(blk_id);
                             }
                         }
-                        // Inline pure `casesOn` / `match_*` wrappers (`inline_depth < 3`).
-                        if inline_depth < 3 {
-                            if let DeclKind::Def { rhs: w_rhs, .. } = kind {
-                                if let Some((k, w_body, counts)) = self.inspect_switch_wrapper(
-                                    name,
-                                    w_rhs,
-                                    spine.len(),
-                                    2u8.saturating_sub(inline_depth),
+                        // Generic structural `T.brecOn` fusion (zero hardcoded names): eliminates
+                        // `PProd.mk` / `Need::Project(0)` / `brecOn.go` / double-dispatch on
+                        // structurally recursive `Def`s (`Nat`/`List`/`Poly`/`Mon`/`Expr`/...).
+                        if env_id == 0
+                            && inline_depth == 0
+                            && extra.is_empty()
+                            && self.brec_ctx.is_none()
+                        {
+                            if let DeclKind::Def { rhs: brec_rhs, .. } = kind {
+                                if let Some(blk_id) = self.try_compile_brec_on(
+                                    name, brec_rhs, &spine, base_reg, block_ops, depth,
                                 ) {
+                                    return Some(blk_id);
+                                }
+                            }
+                        }
+                        // Inline pure `casesOn` / `match_*` / projection wrappers (`inline_depth < 12`).
+                        if inline_depth < 12 {
+                            if let DeclKind::Def { rhs: w_rhs, .. } = kind {
+                                if let Some((k, w_body, counts)) =
+                                    self.inspect_switch_wrapper(name, w_rhs, spine.len(), 4)
+                                {
                                     let mut bindings = Vec::with_capacity(k);
                                     for j in 0..k {
                                         let b = match counts[j] {
@@ -1662,23 +2415,28 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                                                 expr: spine[j],
                                                 env_id,
                                             },
-                                            _ => {
-                                                let r = self.compile_val_expr(
-                                                    spine[j],
+                                            _ if self.brec_ctx.is_some()
+                                                && self.m.p.expr(spine[j]).tag() == TAG_LAM =>
+                                            {
+                                                CompileBinding::Deferred {
+                                                    expr: spine[j],
                                                     env_id,
-                                                    block_ops,
-                                                    base_reg,
-                                                    depth - 1,
-                                                )?;
-                                                CompileBinding::Reg(r)
+                                                }
                                             }
+                                            _ => self.compile_binding_arg(
+                                                spine[j],
+                                                env_id,
+                                                block_ops,
+                                                base_reg,
+                                                depth - 1,
+                                            )?,
                                         };
                                         bindings.push(b);
                                     }
                                     let mut next_extra =
                                         Vec::with_capacity((spine.len() - k) + extra.len());
                                     for &ae in &spine[k..] {
-                                        next_extra.push(self.compile_val_expr(
+                                        next_extra.push(self.compile_binding_arg(
                                             ae,
                                             env_id,
                                             block_ops,
@@ -1713,7 +2471,9 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                                     depth - 1,
                                 )?);
                             }
-                            call_regs.extend_from_slice(extra);
+                            let extra_regs =
+                                self.materialize_extra_regs(extra, block_ops, base_reg, depth - 1)?;
+                            call_regs.extend_from_slice(&extra_regs);
                             let (st, ln) = self.push_reg_args(&call_regs)?;
                             return self.finalize_block(
                                 base_reg,
@@ -1750,7 +2510,9 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                             depth - 1,
                         )?);
                     }
-                    call_regs.extend_from_slice(extra);
+                    let extra_regs =
+                        self.materialize_extra_regs(extra, block_ops, base_reg, depth - 1)?;
+                    call_regs.extend_from_slice(&extra_regs);
                     let (st, ln) = self.push_reg_args(&call_regs)?;
                     return self.finalize_block(
                         base_reg,
@@ -1768,7 +2530,9 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                         return None;
                     }
                     self.lookup_decl_ix(name)?;
-                    let (st, ln) = self.push_reg_args(extra)?;
+                    let extra_regs =
+                        self.materialize_extra_regs(extra, block_ops, base_reg, depth - 1)?;
+                    let (st, ln) = self.push_reg_args(&extra_regs)?;
                     return self.finalize_block(
                         base_reg,
                         std::mem::take(block_ops),
@@ -1784,7 +2548,9 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                     let tail = if extra.is_empty() {
                         TemplateTail::Return(r)
                     } else {
-                        let (st, ln) = self.push_reg_args(extra)?;
+                        let extra_regs =
+                            self.materialize_extra_regs(extra, block_ops, base_reg, depth - 1)?;
+                        let (st, ln) = self.push_reg_args(&extra_regs)?;
                         TemplateTail::CallReg {
                             fn_reg: r,
                             args_start: st,
@@ -1805,7 +2571,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         env_id: u16,
         base_reg: u16,
         block_ops: &mut Vec<TemplateOp>,
-        extra: &[u16],
+        extra: &[CompileBinding],
         depth: u8,
         inline_depth: u8,
     ) -> Option<u32> {
@@ -1814,23 +2580,93 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         let keep = (rec.params as usize)
             .checked_add(rec.motives as usize)?
             .checked_add(rec.minors as usize)?;
-        if rec.k
-            || spine.len() <= major_pos
-            || rec.rules.is_empty()
-            || rec.rules.len() > 16
-            || !rec
-                .rules
-                .iter()
-                .all(|r| r.simple_minor != u32::MAX && (r.simple_minor as usize) < keep)
-        {
+        if rec.k || spine.len() <= major_pos || rec.rules.is_empty() || rec.rules.len() > 16 {
             return None;
         }
         let rec_name = rec.name;
-        let rules: Vec<(Name, u32, u32, u8)> = rec
-            .rules
-            .iter()
-            .map(|r| (r.ctor, r.fields, r.simple_minor, r.rec_field))
-            .collect();
+        let mut rules: Vec<(Name, u32, u32, u8, u8)> = Vec::with_capacity(rec.rules.len());
+        for r in &rec.rules {
+            if r.simple_minor != u32::MAX && (r.simple_minor as usize) < keep {
+                let rc = if r.rec_field == u8::MAX { 0 } else { 1 };
+                rules.push((r.ctor, r.fields, r.simple_minor, r.rec_field, rc));
+            } else if rec.indices == 0 {
+                let (mp, rfs) = self.extract_rec_rule_brec_shape(rec, r)?;
+                let rc = u8::try_from(rfs.len()).ok()?;
+                if mp >= keep || !(2..14).contains(&rc) {
+                    return None;
+                }
+                rules.push((r.ctor, r.fields, mp as u32, u8::MAX, rc));
+            } else {
+                return None;
+            }
+        }
+
+        // Static folding when `major` is a `KnownCtor` from an enclosing fused `T.brecOn` arm:
+        // eliminates double pattern-matching (`T.brecOn` -> `T.casesOn` / `match_1`) completely!
+        if let Some(CompileBinding::KnownCtor {
+            ctor: known_ctor,
+            field_dst_reg,
+            n_fields: known_fields,
+        }) = self.resolve_special_binding(spine[major_pos], env_id, 8)
+        {
+            if let Some(&(_, fields_u32, simple_minor, _, rec_count)) = rules
+                .iter()
+                .find(|&&(c, f, _, _, _)| c == known_ctor && f as u16 == known_fields)
+            {
+                let n_fields = fields_u32 as usize;
+                let minor_e = spine[simple_minor as usize];
+                let (real_minor, minor_env) = self.chase_deferred(minor_e, env_id)?;
+                let mut cur = real_minor;
+                let rc = rec_count as usize;
+                let expected_lams = n_fields + rc;
+                let mut ok_lams = true;
+                for _ in 0..expected_lams {
+                    let ln = self.m.p.expr(cur);
+                    if ln.tag() != TAG_LAM {
+                        ok_lams = false;
+                        break;
+                    }
+                    cur = ln.b();
+                }
+                let ih_mask = if rc == 0 { 0u16 } else { (1u16 << rc) - 1 };
+                let ih_ok = rc == 0 || (ok_lams && (self.m.p.uses[cur as usize] & ih_mask) == 0);
+                if ih_ok && (ok_lams || n_fields == 0) {
+                    let mut arm_extra =
+                        Vec::with_capacity((spine.len() - major_pos - 1) + extra.len());
+                    for &ae in &spine[major_pos + 1..] {
+                        arm_extra.push(self.compile_binding_arg(
+                            ae,
+                            env_id,
+                            block_ops,
+                            base_reg,
+                            depth - 1,
+                        )?);
+                    }
+                    arm_extra.extend_from_slice(extra);
+                    let next_env = if expected_lams > 0 {
+                        let mut fbind = Vec::with_capacity(expected_lams);
+                        for k in 0..n_fields {
+                            fbind.push(CompileBinding::Reg(field_dst_reg + k as u16));
+                        }
+                        for _ in 0..rc {
+                            fbind.push(CompileBinding::Unused);
+                        }
+                        self.push_env(minor_env, &fbind)?
+                    } else {
+                        minor_env
+                    };
+                    return self.compile_tail_into(
+                        cur,
+                        next_env,
+                        base_reg,
+                        block_ops,
+                        &arm_extra,
+                        depth - 1,
+                        inline_depth,
+                    );
+                }
+            }
+        }
 
         // Snapshot staged state so a bailed `SwitchRec` leaves `block_ops` / staged tables clean.
         let saved_ops_len = block_ops.len();
@@ -1846,7 +2682,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                 self.compile_val_expr(spine[major_pos], env_id, block_ops, base_reg, depth - 1)?;
             let mut arm_extra = Vec::with_capacity((spine.len() - major_pos - 1) + extra.len());
             for &ae in &spine[major_pos + 1..] {
-                arm_extra.push(self.compile_val_expr(
+                arm_extra.push(self.compile_binding_arg(
                     ae,
                     env_id,
                     block_ops,
@@ -1857,10 +2693,143 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
             arm_extra.extend_from_slice(extra);
 
             let pre_reg_limit = base_reg + u16::try_from(block_ops.len()).ok()?;
+
+            // Zero-copy strict-identity `Nat.rec`: `Nat.rec (f 0) (λ m _ => f (Nat.succ m)) major`
+            // forces `major` to canonical `Nat` WHNF and invokes `f major` directly without
+            // allocating `major - 1` or `(major - 1) + 1` (crucial for huge BigUint forcing).
+            if self.m.can_nat && rules.len() == 2 {
+                let z_rule = rules
+                    .iter()
+                    .find(|&&(c, f, _, _, rc)| c == self.m.prim.zero && f == 0 && rc == 0)
+                    .copied();
+                let s_rule = rules
+                    .iter()
+                    .find(|&&(c, f, _, rf, rc)| {
+                        c == self.m.prim.succ && f == 1 && rf == 0 && rc == 1
+                    })
+                    .copied();
+                if let (Some((_, _, z_minor, _, _)), Some((_, _, s_minor, _, _))) = (z_rule, s_rule)
+                {
+                    let (z_e, z_env) = self.chase_deferred(spine[z_minor as usize], env_id)?;
+                    let (s_e, s_env) = self.chase_deferred(spine[s_minor as usize], env_id)?;
+                    let zn = self.m.p.expr(z_e);
+                    let sl1 = self.m.p.expr(s_e);
+                    if z_env == s_env && zn.tag() == TAG_APP && sl1.tag() == TAG_LAM {
+                        let sl2 = self.m.p.expr(sl1.b());
+                        if sl2.tag() == TAG_LAM {
+                            let s_body = sl2.b();
+                            let sn = self.m.p.expr(s_body);
+                            if (self.m.p.uses[s_body as usize] & 1) == 0 && sn.tag() == TAG_APP {
+                                let succ_arg = self.m.p.expr(sn.b());
+                                let is_succ_m = succ_arg.tag() == TAG_APP && {
+                                    let h = self.m.p.expr(succ_arg.a());
+                                    let a = self.m.p.expr(succ_arg.b());
+                                    h.tag() == TAG_CONST
+                                        && h.a() == self.m.prim.succ
+                                        && a.tag() == TAG_BVAR
+                                        && a.b() == 1
+                                };
+                                let fz = zn.a();
+                                let fs = sn.a();
+                                let same_fn = (fz == fs
+                                    && (self.m.p.uses[fz as usize] & (BVAR_MASK | HIGH_USE)) == 0)
+                                    || {
+                                        let fzn = self.m.p.expr(fz);
+                                        let fsn = self.m.p.expr(fs);
+                                        fzn.tag() == TAG_BVAR
+                                            && fsn.tag() == TAG_BVAR
+                                            && fsn.b() == fzn.b().wrapping_add(2)
+                                    };
+                                if is_succ_m
+                                    && same_fn
+                                    && self.is_verified_nat_zero_expr(zn.b(), 4)?
+                                {
+                                    self.lookup_decl_ix(self.m.prim.zero)?;
+                                    self.lookup_decl_ix(self.m.prim.succ)?;
+                                    self.need_can_nat = true;
+                                    let cont_block_start = self.blocks.len();
+                                    let (ch_fz, ch_zenv) = self.chase_deferred(fz, z_env)?;
+                                    let cont_block = if self.m.p.expr(ch_fz).tag() == TAG_LAM {
+                                        let lam_body = self.m.p.expr(ch_fz).b();
+                                        let bind = if (self.m.p.uses[lam_body as usize] & 1) == 0 {
+                                            CompileBinding::Unused
+                                        } else {
+                                            CompileBinding::Reg(major_reg)
+                                        };
+                                        let next_env = self.push_env(ch_zenv, &[bind])?;
+                                        self.compile_tail_block(
+                                            lam_body,
+                                            next_env,
+                                            pre_reg_limit,
+                                            &arm_extra,
+                                            depth - 1,
+                                            inline_depth,
+                                        )?
+                                    } else {
+                                        let mut cops = Vec::new();
+                                        let fn_reg = self.compile_val_expr(
+                                            fz,
+                                            z_env,
+                                            &mut cops,
+                                            pre_reg_limit,
+                                            depth - 1,
+                                        )?;
+                                        let mut call_args = Vec::with_capacity(1 + arm_extra.len());
+                                        call_args.push(major_reg);
+                                        let extra_regs = self.materialize_extra_regs(
+                                            &arm_extra,
+                                            &mut cops,
+                                            pre_reg_limit,
+                                            depth - 1,
+                                        )?;
+                                        call_args.extend_from_slice(&extra_regs);
+                                        let (st, ln) = self.push_reg_args(&call_args)?;
+                                        self.finalize_block(
+                                            pre_reg_limit,
+                                            cops,
+                                            TemplateTail::CallReg {
+                                                fn_reg,
+                                                args_start: st,
+                                                args_len: ln,
+                                            },
+                                        )?
+                                    };
+                                    let used_mask = self
+                                        .collect_live_regs_mask(cont_block_start, pre_reg_limit)
+                                        & !(1u64 << major_reg);
+                                    let mut cap_regs =
+                                        Vec::with_capacity(used_mask.count_ones() as usize);
+                                    let mut m = used_mask;
+                                    while m != 0 {
+                                        let r = m.trailing_zeros() as u16;
+                                        cap_regs.push(r);
+                                        m &= m - 1;
+                                    }
+                                    let (cap_start, cap_len) = self.push_reg_args(&cap_regs)?;
+                                    let sw_id = u32::try_from(self.switches.len()).ok()?;
+                                    self.switches.push(TemplateSwitch {
+                                        major_reg,
+                                        cap_start,
+                                        cap_len,
+                                        arms_start: cont_block,
+                                        arms_len: 0,
+                                    });
+                                    return self.finalize_block(
+                                        base_reg,
+                                        std::mem::take(block_ops),
+                                        TemplateTail::SwitchRec(sw_id),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             let arms_block_start = self.blocks.len();
             let mut built_arms = Vec::with_capacity(rules.len());
 
-            for &(ctor, fields_u32, simple_minor, rec_field) in &rules {
+            for &(ctor, fields_u32, simple_minor, rec_field, rec_count) in &rules {
                 self.lookup_decl_ix(ctor)?;
                 if ctor == self.m.prim.zero || ctor == self.m.prim.succ {
                     if !self.m.can_nat {
@@ -1877,7 +2846,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                 let minor_e = spine[simple_minor as usize];
                 let (real_minor, minor_env) = self.chase_deferred(minor_e, env_id)?;
 
-                let arm_block = if rec_field == u8::MAX {
+                let arm_block = if rec_count == 0 {
                     // Non-recursive rule: inline `n_fields` lambdas if present.
                     let mut cur = real_minor;
                     let mut ok_lams = true;
@@ -1925,7 +2894,13 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                         for k in 0..n_fields {
                             call_args.push(field_dst_reg + k as u16);
                         }
-                        call_args.extend_from_slice(&arm_extra);
+                        let extra_regs = self.materialize_extra_regs(
+                            &arm_extra,
+                            &mut aops,
+                            arm_base_reg,
+                            depth - 1,
+                        )?;
+                        call_args.extend_from_slice(&extra_regs);
                         let (st, ln) = self.push_reg_args(&call_args)?;
                         self.finalize_block(
                             arm_base_reg,
@@ -1937,6 +2912,38 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                             },
                         )?
                     }
+                } else if rec_count >= 2 {
+                    // Multi-recursive-field rule (e.g. `Expr.add`, `Expr.mul`): supported when
+                    // all `rec_count` induction hypotheses are unused (e.g. `Expr.casesOn`).
+                    let rc = rec_count as usize;
+                    let mut cur = real_minor;
+                    for _ in 0..(n_fields + rc) {
+                        let ln = self.m.p.expr(cur);
+                        if ln.tag() != TAG_LAM {
+                            return None;
+                        }
+                        cur = ln.b();
+                    }
+                    let ih_mask = (1u16 << rc) - 1;
+                    if (self.m.p.uses[cur as usize] & ih_mask) != 0 {
+                        return None;
+                    }
+                    let mut fbind = Vec::with_capacity(n_fields + rc);
+                    for k in 0..n_fields {
+                        fbind.push(CompileBinding::Reg(field_dst_reg + k as u16));
+                    }
+                    for _ in 0..rc {
+                        fbind.push(CompileBinding::Unused);
+                    }
+                    let aenv = self.push_env(minor_env, &fbind)?;
+                    self.compile_tail_block(
+                        cur,
+                        aenv,
+                        arm_base_reg,
+                        &arm_extra,
+                        depth - 1,
+                        inline_depth,
+                    )?
                 } else {
                     // 1-recursive-field rule (e.g. `Nat.succ`, `List.cons`):
                     let rf = rec_field as usize;
@@ -1971,7 +2978,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                         )?
                     } else {
                         // `ih` is used (e.g. `List.length`, `List.brecOn`): build lazy `ih` inside this arm.
-                        if rec_name > ID_MASK || keep > 8 {
+                        if rec_name > ID_MASK || keep > 16 {
                             return None;
                         }
                         let mut aops = Vec::new();
@@ -2021,7 +3028,13 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                                 call_args.push(field_dst_reg + k as u16);
                             }
                             call_args.push(ih_reg);
-                            call_args.extend_from_slice(&arm_extra);
+                            let extra_regs = self.materialize_extra_regs(
+                                &arm_extra,
+                                &mut aops,
+                                arm_base_reg,
+                                depth - 1,
+                            )?;
+                            call_args.extend_from_slice(&extra_regs);
                             let (st, ln) = self.push_reg_args(&call_args)?;
                             self.finalize_block(
                                 arm_base_reg,
@@ -2084,6 +3097,745 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         compiled
     }
 
+    /// Structurally verify that `e` reduces to canonical `Nat` `0` without trusting any
+    /// wrapper names (handles `0`, `Nat.zero`, and `OfNat.ofNat _ 0 (instOfNatNat 0)`).
+    fn is_verified_nat_zero_expr(&mut self, e: E, fuel: u8) -> Option<bool> {
+        if fuel == 0 {
+            return Some(false);
+        }
+        let n = self.m.p.expr(e);
+        match n.tag() {
+            TAG_NAT => Some(n.a() == NAT_INLINE_U32 && n.b() == 0),
+            TAG_CONST => {
+                if n.a() == self.m.prim.zero && self.m.can_nat {
+                    self.lookup_decl_ix(n.a())?;
+                    return Some(true);
+                }
+                Some(false)
+            }
+            TAG_APP => {
+                let (head, args) = self.peel_app_spine(e)?;
+                let hn = self.m.p.expr(head);
+                if hn.tag() != TAG_CONST {
+                    return Some(false);
+                }
+                let hname = hn.a();
+                let ix = self.lookup_decl_ix(hname)?;
+                let DeclKind::Def { rhs, .. } = self.m.p.decls[ix as usize].kind else {
+                    return Some(false);
+                };
+                // Case 1: `proj_wrapper = λ a_0..a_{k-1} => Proj(S, idx, a_m)` (e.g. `OfNat.ofNat`)
+                let mut cur = rhs;
+                let mut k = 0usize;
+                while k < args.len() {
+                    let ln = self.m.p.expr(cur);
+                    if ln.tag() != TAG_LAM {
+                        break;
+                    }
+                    cur = ln.b();
+                    k += 1;
+                }
+                if k == args.len() && self.m.p.expr(cur).tag() == TAG_PROJ {
+                    let pn = self.m.p.expr(cur);
+                    let (struct_name, proj_idx) = self.m.p.projs[pn.a() as usize];
+                    let inner = self.m.p.expr(pn.b());
+                    if inner.tag() == TAG_BVAR && (inner.b() as usize) < k {
+                        let s_arg = args[k - 1 - (inner.b() as usize)];
+                        let s_ix = self.lookup_decl_ix(struct_name)?;
+                        let DeclKind::Ind(s_ii) = self.m.p.decls[s_ix as usize].kind else {
+                            return Some(false);
+                        };
+                        let s_ind = &self.m.p.inds[s_ii as usize];
+                        if s_ind.ctors.len() != 1 {
+                            return Some(false);
+                        }
+                        let s_ctor = s_ind.ctors[0];
+                        let s_ctor_ix = self.lookup_decl_ix(s_ctor)?;
+                        let DeclKind::Ctor(ci) = self.m.p.decls[s_ctor_ix as usize].kind else {
+                            return Some(false);
+                        };
+                        let ctor = self.m.p.ctors[ci as usize];
+                        if (proj_idx as usize) >= (ctor.fields as usize) {
+                            return Some(false);
+                        }
+                        // Unwrap `s_arg` (either direct `s_ctor` app or `Def` returning `s_ctor`).
+                        let (sh, sargs) = self.peel_app_spine(s_arg)?;
+                        let shn = self.m.p.expr(sh);
+                        if shn.tag() != TAG_CONST {
+                            return Some(false);
+                        }
+                        let field_pos = (ctor.params + proj_idx) as usize;
+                        if shn.a() == s_ctor && sargs.len() == (ctor.params + ctor.fields) as usize
+                        {
+                            return self.is_verified_nat_zero_expr(sargs[field_pos], fuel - 1);
+                        }
+                        let sh_ix = self.lookup_decl_ix(shn.a())?;
+                        if let DeclKind::Def { rhs: inst_rhs, .. } =
+                            self.m.p.decls[sh_ix as usize].kind
+                        {
+                            let mut icur = inst_rhs;
+                            let mut ik = 0usize;
+                            while ik < sargs.len() {
+                                let ln = self.m.p.expr(icur);
+                                if ln.tag() != TAG_LAM {
+                                    break;
+                                }
+                                icur = ln.b();
+                                ik += 1;
+                            }
+                            if ik == sargs.len() {
+                                let (ch, cargs) = self.peel_app_spine(icur)?;
+                                let chn = self.m.p.expr(ch);
+                                if chn.tag() == TAG_CONST
+                                    && chn.a() == s_ctor
+                                    && cargs.len() == (ctor.params + ctor.fields) as usize
+                                {
+                                    let fv = cargs[field_pos];
+                                    let fvn = self.m.p.expr(fv);
+                                    if fvn.tag() == TAG_BVAR && (fvn.b() as usize) < ik {
+                                        return self.is_verified_nat_zero_expr(
+                                            sargs[ik - 1 - (fvn.b() as usize)],
+                                            fuel - 1,
+                                        );
+                                    }
+                                    if (self.m.p.uses[fv as usize] & (BVAR_MASK | HIGH_USE)) == 0 {
+                                        return self.is_verified_nat_zero_expr(fv, fuel - 1);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(false)
+            }
+            _ => Some(false),
+        }
+    }
+
+    fn peel_app_spine(&self, mut e: E) -> Option<(E, Vec<E>)> {
+        let mut spine = Vec::new();
+        while self.m.p.expr(e).tag() == TAG_APP {
+            if spine.len() >= 32 {
+                return None;
+            }
+            let n = self.m.p.expr(e);
+            spine.push(n.b());
+            e = n.a();
+        }
+        spine.reverse();
+        Some((e, spine))
+    }
+
+    /// Structurally extract `(minor_pos_in_rec_spine, rec_fields)` from a non-indexed
+    /// `RecRuleEntry::rhs`, generalizing `detect_rec_rule_shape` to any number `>= 0` of
+    /// recursive fields (e.g. `Nat.succ` (1), `List.cons` (1), `Expr.add` (2)).
+    fn extract_rec_rule_brec_shape(
+        &self,
+        rec: &crate::source::RecEntry,
+        rule: &crate::source::RecRuleEntry,
+    ) -> Option<(usize, Vec<u16>)> {
+        let keep = (rec.params as usize)
+            .checked_add(rec.motives as usize)?
+            .checked_add(rec.minors as usize)?;
+        let nf = rule.fields as usize;
+        let total_lams = keep.checked_add(nf)?;
+        let mut cur = rule.rhs;
+        for _ in 0..total_lams {
+            let n = self.m.p.expr(cur);
+            if n.tag() != TAG_LAM {
+                return None;
+            }
+            cur = n.b();
+        }
+        if self.m.p.expr(cur).tag() == TAG_LAM {
+            return None;
+        }
+        let (head, args) = self.peel_app_spine(cur)?;
+        let hn = self.m.p.expr(head);
+        if hn.tag() != TAG_BVAR {
+            return None;
+        }
+        let mb = hn.b() as usize;
+        if mb < nf || mb >= total_lams {
+            return None;
+        }
+        let minor_pos = total_lams - 1 - mb;
+        let minor_start = (rec.params + rec.motives) as usize;
+        if minor_pos < minor_start || minor_pos >= keep {
+            return None;
+        }
+        if args.len() < nf {
+            return None;
+        }
+        for (k, &arg_e) in args[..nf].iter().enumerate() {
+            let an = self.m.p.expr(arg_e);
+            if an.tag() != TAG_BVAR || an.b() as usize != nf - 1 - k {
+                return None;
+            }
+        }
+        let mut rec_fields = Vec::with_capacity(args.len() - nf);
+        for &ih_e in &args[nf..] {
+            let (ih_head, ih_args) = self.peel_app_spine(ih_e)?;
+            let ihn = self.m.p.expr(ih_head);
+            if ihn.tag() != TAG_CONST || ihn.a() != rec.name || ih_args.len() != keep + 1 {
+                return None;
+            }
+            for (p, &pa) in ih_args[..keep].iter().enumerate() {
+                let pan = self.m.p.expr(pa);
+                if pan.tag() != TAG_BVAR || pan.b() as usize != total_lams - 1 - p {
+                    return None;
+                }
+            }
+            let fan = self.m.p.expr(ih_args[keep]);
+            if fan.tag() != TAG_BVAR || (fan.b() as usize) >= nf {
+                return None;
+            }
+            rec_fields.push((nf - 1 - fan.b() as usize) as u16);
+        }
+        Some((minor_pos, rec_fields))
+    }
+
+    fn parse_brec_below_node(
+        &mut self,
+        e: E,
+        pprod_mk: Name,
+        nr: usize,
+        rec_fields: &[u16],
+        depth: u8,
+    ) -> Option<u16> {
+        if depth == 0 {
+            return None;
+        }
+        let (head, args) = self.peel_app_spine(e)?;
+        let hn = self.m.p.expr(head);
+        match hn.tag() {
+            TAG_BVAR if args.is_empty() => {
+                let b = hn.b() as usize;
+                if b < nr {
+                    self.alloc_brec_node(BrecNode::GoRec(rec_fields[nr - 1 - b]))
+                } else {
+                    None
+                }
+            }
+            TAG_CONST => {
+                let c = hn.a();
+                if c == pprod_mk && args.len() == 4 {
+                    let l =
+                        self.parse_brec_below_node(args[2], pprod_mk, nr, rec_fields, depth - 1)?;
+                    let r =
+                        self.parse_brec_below_node(args[3], pprod_mk, nr, rec_fields, depth - 1)?;
+                    return self.alloc_brec_node(BrecNode::Pair(l, r));
+                }
+                let ix = self.lookup_decl_ix(c)?;
+                if let DeclKind::Ctor(ci) = self.m.p.decls[ix as usize].kind {
+                    let ctor = self.m.p.ctors[ci as usize];
+                    if ctor.fields == 0 && args.len() == ctor.params as usize {
+                        return self.alloc_brec_node(BrecNode::Unit(c));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn remap_brec_node_regs(&mut self, nid: u16, field_dst_reg: u16) -> Option<u16> {
+        match self.brec_nodes[nid as usize] {
+            BrecNode::Unit(_) => Some(nid),
+            BrecNode::GoRec(rf) => self.alloc_brec_node(BrecNode::GoRec(field_dst_reg + rf)),
+            BrecNode::Pair(l, r) => {
+                let nl = self.remap_brec_node_regs(l, field_dst_reg)?;
+                let nr = self.remap_brec_node_regs(r, field_dst_reg)?;
+                self.alloc_brec_node(BrecNode::Pair(nl, nr))
+            }
+        }
+    }
+
+    /// True iff `root` has any runtime-reachable (non-erased) free `BVar` in `forbidden_mask`.
+    fn expr_uses_params_runtime(&mut self, root: E, forbidden_mask: u32) -> Option<bool> {
+        let mut stack: Vec<(E, u32)> = Vec::with_capacity(32);
+        stack.push((root, 0));
+        let mut visited = 0usize;
+        while let Some((e, depth)) = stack.pop() {
+            visited += 1;
+            if visited > 512 {
+                return None;
+            }
+            let n = self.m.p.expr(e);
+            match n.tag() {
+                TAG_SORT | TAG_PI | TAG_NAT | TAG_STR | TAG_CONST => {}
+                TAG_BVAR => {
+                    let b = n.b();
+                    if b >= depth {
+                        let outer = b - depth;
+                        if outer < 32 && (forbidden_mask & (1u32 << outer)) != 0 {
+                            return Some(true);
+                        }
+                    }
+                }
+                TAG_APP => {
+                    if self.check_erased(e)? {
+                        continue;
+                    }
+                    stack.push((n.a(), depth));
+                    stack.push((n.b(), depth));
+                }
+                TAG_PROJ => stack.push((n.b(), depth)),
+                TAG_LAM => stack.push((n.b(), depth + 1)),
+                TAG_LET => {
+                    let (_, val_e) = self.m.p.lets[n.a() as usize];
+                    if (self.m.p.uses[n.b() as usize] & 1) != 0 {
+                        stack.push((val_e, depth));
+                    }
+                    stack.push((n.b(), depth + 1));
+                }
+                _ => return None,
+            }
+        }
+        Some(false)
+    }
+
+    /// Structurally verify and fuse a top-level `T.brecOn` call directly into `SwitchRec`
+    /// with compile-time `KnownCtor` + `BrecBelow` elimination (zero hardcoded names).
+    fn try_compile_brec_on(
+        &mut self,
+        brec_name: Name,
+        brec_rhs: E,
+        spine: &[E],
+        base_reg: u16,
+        block_ops: &mut Vec<TemplateOp>,
+        depth: u8,
+    ) -> Option<u32> {
+        if brec_name == self.root_name || self.root_name > ID_MASK || self.root_arity > 24 {
+            return None;
+        }
+        // Snapshot all compiler state so any bailout restores cleanly.
+        let saved_ops_len = block_ops.len();
+        let saved_blocks = self.blocks.len();
+        let saved_store_ops = self.ops.len();
+        let saved_switches = self.switches.len();
+        let saved_arms = self.arms.len();
+        let saved_reg_args = self.reg_args.len();
+        let saved_envs = self.envs.len();
+        let saved_brec_nodes = self.brec_nodes.len();
+        let saved_need_nat = self.need_can_nat;
+        let saved_need_bool = self.need_can_bool;
+        let saved_need_str = self.need_string_canonical;
+
+        let compiled = (|| -> Option<u32> {
+            // 1. Verify `T.brecOn = λ p_0..p_{np-1} motive major F => Proj(PProd, 0, go p.. motive major F)`.
+            let mut cur = brec_rhs;
+            let mut brec_k = 0usize;
+            while brec_k < 16 {
+                let n = self.m.p.expr(cur);
+                if n.tag() != TAG_LAM {
+                    break;
+                }
+                cur = n.b();
+                brec_k += 1;
+            }
+            if brec_k < 3 || self.m.p.expr(cur).tag() == TAG_LAM || spine.len() < brec_k {
+                return None;
+            }
+            let proj_node = self.m.p.expr(cur);
+            if proj_node.tag() != TAG_PROJ {
+                return None;
+            }
+            let (pprod_name, proj_idx) = self.m.p.projs[proj_node.a() as usize];
+            if proj_idx != 0 {
+                return None;
+            }
+            // Structurally verify `PProd` is a 1-ctor 2-param 2-field non-indexed structure.
+            let pprod_ix = self.lookup_decl_ix(pprod_name)?;
+            let DeclKind::Ind(pprod_ii) = self.m.p.decls[pprod_ix as usize].kind else {
+                return None;
+            };
+            let pprod_ind = &self.m.p.inds[pprod_ii as usize];
+            if pprod_ind.params != 2 || pprod_ind.indices != 0 || pprod_ind.ctors.len() != 1 {
+                return None;
+            }
+            let pprod_mk = pprod_ind.ctors[0];
+            let pprod_mk_ix = self.lookup_decl_ix(pprod_mk)?;
+            let DeclKind::Ctor(pmk_ci) = self.m.p.decls[pprod_mk_ix as usize].kind else {
+                return None;
+            };
+            let pmk_ctor = self.m.p.ctors[pmk_ci as usize];
+            if pmk_ctor.induct != pprod_name || pmk_ctor.params != 2 || pmk_ctor.fields != 2 {
+                return None;
+            }
+
+            let (go_head, go_call_args) = self.peel_app_spine(proj_node.b())?;
+            let go_hn = self.m.p.expr(go_head);
+            if go_hn.tag() != TAG_CONST || go_call_args.len() != brec_k {
+                return None;
+            }
+            for (j, &ga) in go_call_args.iter().enumerate() {
+                let gan = self.m.p.expr(ga);
+                if gan.tag() != TAG_BVAR || gan.b() as usize != brec_k - 1 - j {
+                    return None;
+                }
+            }
+            let go_name = go_hn.a();
+            if go_name == brec_name || go_name == self.root_name {
+                return None;
+            }
+            let go_ix = self.lookup_decl_ix(go_name)?;
+            let DeclKind::Def { rhs: go_rhs, .. } = self.m.p.decls[go_ix as usize].kind else {
+                return None;
+            };
+
+            // 2. Verify `T.brecOn.go = λ^brec_k => T.rec p.. motive_below minor_0.. minor_{m-1} major`.
+            let mut gcur = go_rhs;
+            for _ in 0..brec_k {
+                let n = self.m.p.expr(gcur);
+                if n.tag() != TAG_LAM {
+                    return None;
+                }
+                gcur = n.b();
+            }
+            if self.m.p.expr(gcur).tag() == TAG_LAM {
+                return None;
+            }
+            let (rec_head, rec_args) = self.peel_app_spine(gcur)?;
+            let rec_hn = self.m.p.expr(rec_head);
+            if rec_hn.tag() != TAG_CONST {
+                return None;
+            }
+            let rec_name = rec_hn.a();
+            let rec_ix = self.lookup_decl_ix(rec_name)?;
+            let DeclKind::Rec(ri) = self.m.p.decls[rec_ix as usize].kind else {
+                return None;
+            };
+            let (np, rec_major_pos, rule_specs) = {
+                let rec = &self.m.p.recs[ri as usize];
+                if rec.k
+                    || rec.indices != 0
+                    || rec.motives != 1
+                    || rec.rules.is_empty()
+                    || rec.rules.len() > 16
+                {
+                    return None;
+                }
+                let np = rec.params as usize;
+                let rec_major_pos = rec.checked_major()?;
+                if brec_k != np + 3 || rec_args.len() != rec_major_pos + 1 {
+                    return None;
+                }
+                let mut specs = Vec::with_capacity(rec.rules.len());
+                for rule in &rec.rules {
+                    let (minor_pos, rec_fields) = self.extract_rec_rule_brec_shape(rec, rule)?;
+                    specs.push((rule.ctor, rule.fields, minor_pos, rec_fields));
+                }
+                (np, rec_major_pos, specs)
+            };
+            // Verify pass-through params `0..np` and `major` (`BVar(1)`) in `T.brecOn.go`.
+            for (j, &pa) in rec_args[..np].iter().enumerate() {
+                let pan = self.m.p.expr(pa);
+                if pan.tag() != TAG_BVAR || pan.b() as usize != brec_k - 1 - j {
+                    return None;
+                }
+            }
+            let gmajor = self.m.p.expr(rec_args[rec_major_pos]);
+            if gmajor.tag() != TAG_BVAR || gmajor.b() != 1 {
+                return None;
+            }
+
+            // 3. Verify every rule minor in `T.brecOn.go` builds `PProd.mk _ _ (F (C p.. x..) below) below`.
+            let mut parsed_arms: Vec<(Name, u16, u16)> = Vec::with_capacity(rule_specs.len());
+            for (ctor, fields_u32, minor_pos, rec_fields) in rule_specs {
+                self.lookup_decl_ix(ctor)?;
+                if ctor == self.m.prim.zero || ctor == self.m.prim.succ {
+                    if !self.m.can_nat {
+                        return None;
+                    }
+                    self.need_can_nat = true;
+                }
+                let nf = usize::try_from(fields_u32).ok()?;
+                let nr = rec_fields.len();
+                let mut mcur = rec_args[minor_pos];
+                for _ in 0..(nf + nr) {
+                    let ln = self.m.p.expr(mcur);
+                    if ln.tag() != TAG_LAM {
+                        return None;
+                    }
+                    mcur = ln.b();
+                }
+                let (pm_head, pm_args) = self.peel_app_spine(mcur)?;
+                let pm_hn = self.m.p.expr(pm_head);
+                if pm_hn.tag() != TAG_CONST || pm_hn.a() != pprod_mk || pm_args.len() != 4 {
+                    return None;
+                }
+                // `fst = F (C p_0..p_{np-1} x_0..x_{nf-1}) below_e`
+                let (f_head, f_args) = self.peel_app_spine(pm_args[2])?;
+                let f_hn = self.m.p.expr(f_head);
+                if f_hn.tag() != TAG_BVAR || f_hn.b() as usize != nf + nr || f_args.len() != 2 {
+                    return None;
+                }
+                // Verify `f_args[0]` is `C p_0..p_{np-1} x_0..x_{nf-1}`.
+                let (c_head, c_args) = self.peel_app_spine(f_args[0])?;
+                let c_hn = self.m.p.expr(c_head);
+                if c_hn.tag() != TAG_CONST || c_hn.a() != ctor || c_args.len() != np + nf {
+                    return None;
+                }
+                for (p, &pa) in c_args[..np].iter().enumerate() {
+                    let pan = self.m.p.expr(pa);
+                    if pan.tag() != TAG_BVAR || pan.b() as usize != (brec_k - 1 - p) + nf + nr {
+                        return None;
+                    }
+                }
+                for (k, &fa) in c_args[np..].iter().enumerate() {
+                    let fan = self.m.p.expr(fa);
+                    if fan.tag() != TAG_BVAR || fan.b() as usize != nr + (nf - 1 - k) {
+                        return None;
+                    }
+                }
+                let below_nid =
+                    self.parse_brec_below_node(f_args[1], pprod_mk, nr, &rec_fields, 16)?;
+                parsed_arms.push((ctor, u16::try_from(nf).ok()?, below_nid));
+            }
+
+            // 4. Verify `root_name` parameter mapping (`major_param` + distinct `extra_param_slots`)
+            //    and confirm runtime-reachable `F` never references `major_param` or `extra_param_slots`.
+            let major_pos_in_brec = np + 1;
+            let f_pos_in_brec = np + 2;
+            let major_node = self.m.p.expr(spine[major_pos_in_brec]);
+            if major_node.tag() != TAG_BVAR {
+                return None;
+            }
+            let CompileBinding::Reg(major_param) = self.resolve_bvar(0, major_node.b())? else {
+                return None;
+            };
+            if major_param >= self.root_arity {
+                return None;
+            }
+            let mut used_param_bits = 1u32 << major_param;
+            let mut forbidden_bvar_mask = 1u32 << (self.root_arity - 1 - major_param);
+            let mut extra_param_slots = Vec::with_capacity(spine.len() - brec_k);
+            let mut arm_extra_bindings = Vec::with_capacity(spine.len() - brec_k);
+            for &ae in &spine[brec_k..] {
+                let an = self.m.p.expr(ae);
+                if an.tag() != TAG_BVAR {
+                    return None;
+                }
+                let CompileBinding::Reg(slot) = self.resolve_bvar(0, an.b())? else {
+                    return None;
+                };
+                if slot >= self.root_arity || (used_param_bits & (1u32 << slot)) != 0 {
+                    return None;
+                }
+                used_param_bits |= 1u32 << slot;
+                forbidden_bvar_mask |= 1u32 << (self.root_arity - 1 - slot);
+                extra_param_slots.push(slot);
+                arm_extra_bindings.push(CompileBinding::Reg(slot));
+            }
+
+            let f_expr = spine[f_pos_in_brec];
+            if self.expr_uses_params_runtime(f_expr, forbidden_bvar_mask)? {
+                return None;
+            }
+
+            // 5. Inspect `F` (either inline `TAG_LAM` `λ x below => body`, or `Def` `f_name prefix...`).
+            enum StepFn {
+                InlineLam {
+                    body: E,
+                    x_used: bool,
+                    below_used: bool,
+                },
+                DefFn {
+                    body: E,
+                    prefix_bindings: Vec<CompileBinding>,
+                    x_used: bool,
+                    below_used: bool,
+                },
+            }
+            let step_fn = if self.m.p.expr(f_expr).tag() == TAG_LAM {
+                let l1 = self.m.p.expr(f_expr);
+                let l2 = self.m.p.expr(l1.b());
+                if l2.tag() != TAG_LAM {
+                    return None;
+                }
+                let body = l2.b();
+                let below_used = (self.m.p.uses[body as usize] & 1) != 0;
+                let x_used = (self.m.p.uses[l1.b() as usize] & 1) != 0;
+                StepFn::InlineLam {
+                    body,
+                    x_used,
+                    below_used,
+                }
+            } else {
+                let (fh, f_prefix) = self.peel_app_spine(f_expr)?;
+                let fhn = self.m.p.expr(fh);
+                if fhn.tag() != TAG_CONST {
+                    return None;
+                }
+                let f_name = fhn.a();
+                if f_name == self.root_name {
+                    return None;
+                }
+                let f_ix = self.lookup_decl_ix(f_name)?;
+                let DeclKind::Def { rhs: f_rhs, .. } = self.m.p.decls[f_ix as usize].kind else {
+                    return None;
+                };
+                let mut fcur = f_rhs;
+                let mut prefix_bodies = Vec::with_capacity(f_prefix.len());
+                for _ in 0..f_prefix.len() {
+                    let ln = self.m.p.expr(fcur);
+                    if ln.tag() != TAG_LAM {
+                        return None;
+                    }
+                    fcur = ln.b();
+                    prefix_bodies.push(fcur);
+                }
+                let l1 = self.m.p.expr(fcur);
+                if l1.tag() != TAG_LAM {
+                    return None;
+                }
+                let l2 = self.m.p.expr(l1.b());
+                if l2.tag() != TAG_LAM {
+                    return None;
+                }
+                let body = l2.b();
+                let below_used = (self.m.p.uses[body as usize] & 1) != 0;
+                let x_used = (self.m.p.uses[l1.b() as usize] & 1) != 0;
+                let mut prefix_bindings = Vec::with_capacity(f_prefix.len());
+                for (k, &pe) in f_prefix.iter().enumerate() {
+                    if (self.m.p.uses[prefix_bodies[k] as usize] & 1) == 0 {
+                        prefix_bindings.push(CompileBinding::Unused);
+                    } else {
+                        let r = self.compile_val_expr(pe, 0, block_ops, base_reg, depth - 1)?;
+                        prefix_bindings.push(CompileBinding::Reg(r));
+                    }
+                }
+                StepFn::DefFn {
+                    body,
+                    prefix_bindings,
+                    x_used,
+                    below_used,
+                }
+            };
+
+            // 6. Activate `brec_ctx` and compile each constructor arm directly into `SwitchRec`.
+            self.brec_ctx = Some(BrecRootCtx {
+                pprod_name,
+                major_param,
+                extra_param_slots,
+            });
+            let pre_reg_limit = base_reg + u16::try_from(block_ops.len()).ok()?;
+            let arms_block_start = self.blocks.len();
+            let mut built_arms = Vec::with_capacity(parsed_arms.len());
+
+            for &(ctor, nf, below_nid) in &parsed_arms {
+                if (pre_reg_limit as usize) + (nf as usize) >= MAX_TCO_REGS {
+                    return None;
+                }
+                let field_dst_reg = pre_reg_limit;
+                let arm_base_reg = pre_reg_limit + nf;
+                let arm_below_nid = self.remap_brec_node_regs(below_nid, field_dst_reg)?;
+                let x_bind = CompileBinding::KnownCtor {
+                    ctor,
+                    field_dst_reg,
+                    n_fields: nf,
+                };
+                let below_bind = CompileBinding::BrecBelow(arm_below_nid);
+                let (arm_body, arm_env) = match &step_fn {
+                    StepFn::InlineLam {
+                        body,
+                        x_used,
+                        below_used,
+                    } => {
+                        let xb = if *x_used {
+                            x_bind
+                        } else {
+                            CompileBinding::Unused
+                        };
+                        let bb = if *below_used {
+                            below_bind
+                        } else {
+                            CompileBinding::Unused
+                        };
+                        (*body, self.push_env(0, &[xb, bb])?)
+                    }
+                    StepFn::DefFn {
+                        body,
+                        prefix_bindings,
+                        x_used,
+                        below_used,
+                    } => {
+                        let mut env_vec = Vec::with_capacity(prefix_bindings.len() + 2);
+                        env_vec.extend_from_slice(prefix_bindings);
+                        env_vec.push(if *x_used {
+                            x_bind
+                        } else {
+                            CompileBinding::Unused
+                        });
+                        env_vec.push(if *below_used {
+                            below_bind
+                        } else {
+                            CompileBinding::Unused
+                        });
+                        (*body, self.push_fresh_env(env_vec)?)
+                    }
+                };
+                let arm_block = self.compile_tail_block(
+                    arm_body,
+                    arm_env,
+                    arm_base_reg,
+                    &arm_extra_bindings,
+                    depth - 1,
+                    1,
+                )?;
+                built_arms.push(SwitchArm {
+                    ctor,
+                    fields: nf,
+                    field_dst_reg,
+                    block: arm_block,
+                });
+            }
+
+            let used_mask = self.collect_live_regs_mask(arms_block_start, pre_reg_limit);
+            let mut cap_regs = Vec::with_capacity(used_mask.count_ones() as usize);
+            let mut m = used_mask;
+            while m != 0 {
+                let r = m.trailing_zeros() as u16;
+                cap_regs.push(r);
+                m &= m - 1;
+            }
+            let (cap_start, cap_len) = self.push_reg_args(&cap_regs)?;
+            let arms_start = u32::try_from(self.arms.len()).ok()?;
+            let arms_len = u16::try_from(built_arms.len()).ok()?;
+            self.arms.extend(built_arms);
+            let sw_id = u32::try_from(self.switches.len()).ok()?;
+            self.switches.push(TemplateSwitch {
+                major_reg: major_param,
+                cap_start,
+                cap_len,
+                arms_start,
+                arms_len,
+            });
+            self.finalize_block(
+                base_reg,
+                std::mem::take(block_ops),
+                TemplateTail::SwitchRec(sw_id),
+            )
+        })();
+
+        self.brec_ctx = None;
+        if compiled.is_none() {
+            block_ops.truncate(saved_ops_len);
+            self.blocks.truncate(saved_blocks);
+            self.ops.truncate(saved_store_ops);
+            self.switches.truncate(saved_switches);
+            self.arms.truncate(saved_arms);
+            self.reg_args.truncate(saved_reg_args);
+            self.envs.truncate(saved_envs);
+            self.brec_nodes.truncate(saved_brec_nodes);
+            self.need_can_nat = saved_need_nat;
+            self.need_can_bool = saved_need_bool;
+            self.need_string_canonical = saved_need_str;
+        }
+        compiled
+    }
+
     fn collect_live_regs_mask(&self, arms_block_start: usize, pre_reg_limit: u16) -> u64 {
         let mut mask = 0u64;
         let mut mark = |r: u16| {
@@ -2107,7 +3859,8 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                     TemplateOp::Data(_, st, ln)
                     | TemplateOp::AppConst(_, st, ln)
                     | TemplateOp::Lam(_, st, ln)
-                    | TemplateOp::Thunk(_, st, ln) => {
+                    | TemplateOp::Thunk(_, st, ln)
+                    | TemplateOp::LetThunk(_, st, ln) => {
                         for &r in &self.reg_args[st as usize..][..ln as usize] {
                             mark(r);
                         }

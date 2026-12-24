@@ -1,52 +1,16 @@
-use num_bigint::BigUint;
 use num_traits::{ToPrimitive, Zero};
 
 use super::bignat_slab::{
-    limbs_add, limbs_add_small, limbs_bit_len, limbs_bitand, limbs_bitor, limbs_bitxor, limbs_cmp,
-    limbs_div_small, limbs_mul, limbs_mul_small, limbs_rem_small, limbs_shifted_bitand, limbs_shl,
-    limbs_shr_to_u64, limbs_sub, limbs_sub_small,
+    limbs_add_into, limbs_add_small, limbs_bit_len, limbs_bitand_into, limbs_bitor_into,
+    limbs_bitxor_into, limbs_cmp, limbs_div_small, limbs_mul_into, limbs_mul_small,
+    limbs_rem_small, limbs_shifted_masked_bitand_into, limbs_shl, limbs_shr_to_u64,
+    limbs_slice_bits_into, limbs_sub_into, limbs_sub_small,
 };
 use super::state::*;
 use crate::nat::{power_count, shift_count, NatOp, MAX_BITS};
 use crate::nat_fast;
 use crate::source::{DeclKind, E, TAG_APP, TAG_CONST};
 use crate::types::QuotKind;
-
-/// Extract `(a >> shift) & ((1 << width) - 1)` reading only the relevant limbs.
-pub(super) fn slice_big_bits(a: &BigUint, shift: u64, width: u32) -> Option<BigUint> {
-    if width == 0 || shift >= a.bits() {
-        return Some(BigUint::zero());
-    }
-    if u64::from(width) > MAX_BITS {
-        return None;
-    }
-    let avail = a.bits() - shift;
-    let take_bits = avail.min(u64::from(width));
-    let n_u32 = take_bits.div_ceil(32) as usize;
-    let word_shift = usize::try_from(shift / 32).ok()?;
-    let bit_shift = (shift % 32) as u32;
-    let mut out = vec![0u32; n_u32];
-    let mut src = a.iter_u32_digits().skip(word_shift);
-    if bit_shift == 0 {
-        for dst in &mut out {
-            *dst = src.next().unwrap_or(0);
-        }
-    } else {
-        let mut lo = src.next().unwrap_or(0);
-        for dst in &mut out {
-            let hi = src.next().unwrap_or(0);
-            *dst = (lo >> bit_shift) | (hi << (32 - bit_shift));
-            lo = hi;
-        }
-    }
-    let rem_bits = (take_bits % 32) as u32;
-    if rem_bits != 0 {
-        if let Some(last) = out.last_mut() {
-            *last &= (1u32 << rem_bits) - 1;
-        }
-    }
-    Some(BigUint::new(out))
-}
 
 impl<'a> Machine<'a> {
     pub(super) fn same_endpoint(&self, a: T, b: T) -> bool {
@@ -335,10 +299,6 @@ impl<'a> Machine<'a> {
                                 return self
                                     .num(limbs_shr_to_u64(self.s.bigs.limbs(ib), total) & mask);
                             }
-                            if let Some((xb, ex)) = self.big_ref(base) {
-                                let total = u64::from(noff.checked_add(ex)?);
-                                return self.num(nat_fast::big_shr_to_u64(xb, total) & mask);
-                            }
                         } else {
                             return self.alloc(Cell::MaskedShift(base, noff, nw));
                         }
@@ -401,10 +361,6 @@ impl<'a> Machine<'a> {
                             let total = u64::from(off.checked_add(ex)?);
                             return self.num(limbs_shr_to_u64(self.s.bigs.limbs(ib), total) & mask);
                         }
-                        if let Some((xb, ex)) = self.big_ref(base) {
-                            let total = u64::from(off.checked_add(ex)?);
-                            return self.num(nat_fast::big_shr_to_u64(xb, total) & mask);
-                        }
                     } else {
                         return self.alloc(Cell::MaskedShift(base, off, nw));
                     }
@@ -415,18 +371,6 @@ impl<'a> Machine<'a> {
                         return self.num(
                             limbs_shr_to_u64(self.s.bigs.limbs(ia), u64::from(offset)) & mask,
                         );
-                    }
-                    let base = if let Cell::Shifted(inner, _) = self.s.cells[a as usize] {
-                        inner
-                    } else {
-                        a
-                    };
-                    return self.alloc(Cell::MaskedShift(base, offset, k));
-                }
-                if let Some((x, offset)) = self.big_ref(a) {
-                    if k <= 64 {
-                        let mask = if k == 64 { u64::MAX } else { (1u64 << k) - 1 };
-                        return self.num(nat_fast::big_shr_to_u64(x, u64::from(offset)) & mask);
                     }
                     let base = if let Cell::Shifted(inner, _) = self.s.cells[a as usize] {
                         inner
@@ -451,10 +395,6 @@ impl<'a> Machine<'a> {
                             let total = u64::from(off.checked_add(ex)?);
                             return self.num(limbs_shr_to_u64(self.s.bigs.limbs(ib), total) & mask);
                         }
-                        if let Some((xb, ex)) = self.big_ref(base) {
-                            let total = u64::from(off.checked_add(ex)?);
-                            return self.num(nat_fast::big_shr_to_u64(xb, total) & mask);
-                        }
                     } else {
                         return self.alloc(Cell::MaskedShift(base, off, nw));
                     }
@@ -473,37 +413,17 @@ impl<'a> Machine<'a> {
                     };
                     return self.alloc(Cell::MaskedShift(base, offset, k));
                 }
-                if let Some((y, offset)) = self.big_ref(b) {
-                    if k <= 64 {
-                        let mask = if k == 64 { u64::MAX } else { (1u64 << k) - 1 };
-                        return self.num(nat_fast::big_shr_to_u64(y, u64::from(offset)) & mask);
-                    }
-                    let base = if let Cell::Shifted(inner, _) = self.s.cells[b as usize] {
-                        inner
-                    } else {
-                        b
-                    };
-                    return self.alloc(Cell::MaskedShift(base, offset, k));
-                }
             }
             if let (Some(Cell::MaskedShift(base, off, _w)), Some(y)) = (ca, self.as_u64(b)) {
                 if let Some((ib, ex)) = self.big_slab_ref(base) {
                     let total = u64::from(off.checked_add(ex)?);
                     return self.num(limbs_shr_to_u64(self.s.bigs.limbs(ib), total) & y);
                 }
-                if let Some((xb, ex)) = self.big_ref(base) {
-                    let total = u64::from(off.checked_add(ex)?);
-                    return self.num(nat_fast::big_shr_to_u64(xb, total) & y);
-                }
             }
             if let (Some(x), Some(Cell::MaskedShift(base, off, _w))) = (self.as_u64(a), cb) {
                 if let Some((ib, ex)) = self.big_slab_ref(base) {
                     let total = u64::from(off.checked_add(ex)?);
                     return self.num(limbs_shr_to_u64(self.s.bigs.limbs(ib), total) & x);
-                }
-                if let Some((xb, ex)) = self.big_ref(base) {
-                    let total = u64::from(off.checked_add(ex)?);
-                    return self.num(nat_fast::big_shr_to_u64(xb, total) & x);
                 }
             }
         }
@@ -529,10 +449,6 @@ impl<'a> Machine<'a> {
                         let total = u64::from(off.checked_add(ex)?);
                         return self.num(limbs_shr_to_u64(self.s.bigs.limbs(ib), total) & (y - 1));
                     }
-                    if let Some((xb, ex)) = self.big_ref(base) {
-                        let total = u64::from(off.checked_add(ex)?);
-                        return self.num(nat_fast::big_shr_to_u64(xb, total) & (y - 1));
-                    }
                 }
             }
             if let Some(Cell::Power(k)) = cb {
@@ -550,10 +466,6 @@ impl<'a> Machine<'a> {
                             let total = u64::from(off.checked_add(ex)?);
                             return self.num(limbs_shr_to_u64(self.s.bigs.limbs(ib), total) & mask);
                         }
-                        if let Some((xb, ex)) = self.big_ref(base) {
-                            let total = u64::from(off.checked_add(ex)?);
-                            return self.num(nat_fast::big_shr_to_u64(xb, total) & mask);
-                        }
                     } else {
                         return self.alloc(Cell::MaskedShift(base, off, nw));
                     }
@@ -564,18 +476,6 @@ impl<'a> Machine<'a> {
                         return self.num(
                             limbs_shr_to_u64(self.s.bigs.limbs(ia), u64::from(offset)) & mask,
                         );
-                    }
-                    let base = if let Cell::Shifted(inner, _) = self.s.cells[a as usize] {
-                        inner
-                    } else {
-                        a
-                    };
-                    return self.alloc(Cell::MaskedShift(base, offset, k));
-                }
-                if let Some((x, offset)) = self.big_ref(a) {
-                    if k <= 64 {
-                        let mask = if k == 64 { u64::MAX } else { (1u64 << k) - 1 };
-                        return self.num(nat_fast::big_shr_to_u64(x, u64::from(offset)) & mask);
                     }
                     let base = if let Cell::Shifted(inner, _) = self.s.cells[a as usize] {
                         inner
@@ -778,45 +678,69 @@ impl<'a> Machine<'a> {
                 | NatOp::Shr => {}
             }
         }
-        // Native 64-bit `(BigNatSlab, BigNatSlab)` ops (`Add`, `Sub`, `And`, `Or`, `Xor`, `Beq`, `Ble`,
-        // and fused `(Shifted(Big, off) & Big)`).
-        if let (Some((ia, off_a)), Some((ib, off_b))) = (self.big_slab_ref(a), self.big_slab_ref(b))
+        // Native 64-bit `(Big/Shifted/MaskedShift, Big/Shifted/MaskedShift)` ops directly in
+        // `BigNatSlab` with reusable limb scratch buffers (zero `BigUint` round-trip).
+        if let (Some((ia, off_a, max_a)), Some((ib, off_b, max_b))) =
+            (self.big_slab_slice_ref(a), self.big_slab_slice_ref(b))
         {
-            if off_a == 0 && off_b == 0 {
-                let la = self.s.bigs.limbs(ia);
-                let lb = self.s.bigs.limbs(ib);
+            if off_a == 0 && off_b == 0 && max_a.is_none() && max_b.is_none() {
                 match op {
-                    NatOp::Beq => return self.boolean(la == lb),
+                    NatOp::Beq => {
+                        return self.boolean(self.s.bigs.limbs(ia) == self.s.bigs.limbs(ib));
+                    }
                     NatOp::Ble => {
-                        return self.boolean(limbs_cmp(la, lb) != std::cmp::Ordering::Greater);
+                        return self.boolean(
+                            limbs_cmp(self.s.bigs.limbs(ia), self.s.bigs.limbs(ib))
+                                != std::cmp::Ordering::Greater,
+                        );
                     }
                     NatOp::Add => {
-                        let s = limbs_add(la, lb);
-                        return self.big_limbs(&s);
+                        let mut buf = std::mem::take(&mut self.s.limb_scratch);
+                        limbs_add_into(self.s.bigs.limbs(ia), self.s.bigs.limbs(ib), &mut buf);
+                        let res = self.big_limbs(&buf);
+                        self.s.limb_scratch = buf;
+                        return res;
                     }
                     NatOp::Sub => {
-                        let d = limbs_sub(la, lb);
-                        return self.big_limbs(&d);
+                        let mut buf = std::mem::take(&mut self.s.limb_scratch);
+                        limbs_sub_into(self.s.bigs.limbs(ia), self.s.bigs.limbs(ib), &mut buf);
+                        let res = self.big_limbs(&buf);
+                        self.s.limb_scratch = buf;
+                        return res;
                     }
                     NatOp::And => {
-                        let r = limbs_bitand(la, lb);
-                        return self.big_limbs(&r);
+                        let mut buf = std::mem::take(&mut self.s.limb_scratch);
+                        limbs_bitand_into(self.s.bigs.limbs(ia), self.s.bigs.limbs(ib), &mut buf);
+                        let res = self.big_limbs(&buf);
+                        self.s.limb_scratch = buf;
+                        return res;
                     }
                     NatOp::Or => {
-                        let r = limbs_bitor(la, lb);
-                        return self.big_limbs(&r);
+                        let mut buf = std::mem::take(&mut self.s.limb_scratch);
+                        limbs_bitor_into(self.s.bigs.limbs(ia), self.s.bigs.limbs(ib), &mut buf);
+                        let res = self.big_limbs(&buf);
+                        self.s.limb_scratch = buf;
+                        return res;
                     }
                     NatOp::Xor => {
-                        let r = limbs_bitxor(la, lb);
-                        return self.big_limbs(&r);
+                        let mut buf = std::mem::take(&mut self.s.limb_scratch);
+                        limbs_bitxor_into(self.s.bigs.limbs(ia), self.s.bigs.limbs(ib), &mut buf);
+                        let res = self.big_limbs(&buf);
+                        self.s.limb_scratch = buf;
+                        return res;
                     }
                     NatOp::Mul => {
+                        let la = self.s.bigs.limbs(ia);
+                        let lb = self.s.bigs.limbs(ib);
                         if limbs_bit_len(la).saturating_add(limbs_bit_len(lb)) > MAX_BITS {
                             return None;
                         }
                         if la.len().min(lb.len()) <= 64 {
-                            let prod = limbs_mul(la, lb);
-                            return self.big_limbs(&prod);
+                            let mut buf = std::mem::take(&mut self.s.limb_scratch);
+                            limbs_mul_into(self.s.bigs.limbs(ia), self.s.bigs.limbs(ib), &mut buf);
+                            let res = self.big_limbs(&buf);
+                            self.s.limb_scratch = buf;
+                            return res;
                         }
                         let xa = self.s.bigs.to_biguint(ia);
                         let xb = self.s.bigs.to_biguint(ib);
@@ -826,150 +750,66 @@ impl<'a> Machine<'a> {
                     NatOp::Pow | NatOp::Div | NatOp::Mod | NatOp::Gcd | NatOp::Shl | NatOp::Shr => {
                     }
                 }
-            } else if matches!(op, NatOp::And) && (off_a == 0 || off_b == 0) {
-                let res = if off_a > 0 {
-                    limbs_shifted_bitand(
+            } else if matches!(op, NatOp::And)
+                && ((off_b == 0 && max_b.is_none()) || (off_a == 0 && max_a.is_none()))
+            {
+                let mut buf = std::mem::take(&mut self.s.limb_scratch);
+                if off_b == 0 && max_b.is_none() {
+                    limbs_shifted_masked_bitand_into(
                         self.s.bigs.limbs(ia),
                         u64::from(off_a),
+                        max_a,
                         self.s.bigs.limbs(ib),
-                    )
+                        &mut buf,
+                    );
                 } else {
-                    limbs_shifted_bitand(
+                    limbs_shifted_masked_bitand_into(
                         self.s.bigs.limbs(ib),
                         u64::from(off_b),
+                        max_b,
                         self.s.bigs.limbs(ia),
-                    )
+                        &mut buf,
+                    );
+                }
+                let res = self.big_limbs(&buf);
+                self.s.limb_scratch = buf;
+                return res;
+            } else if matches!(op, NatOp::Mul) {
+                // Direct slab multiply when one operand is a plain `Big` and the other is a
+                // bounded `MaskedShift` (`<= 4096` bits = `<= 64` limbs): avoids `BigUint`
+                // materialization and skips zero limbs in sparse multiplicands.
+                let slice_mul = if off_a == 0 && max_a.is_none() {
+                    max_b.filter(|&w| w <= 4096).map(|w| (ia, ib, off_b, w))
+                } else if off_b == 0 && max_b.is_none() {
+                    max_a.filter(|&w| w <= 4096).map(|w| (ib, ia, off_a, w))
+                } else {
+                    None
                 };
-                return self.big_limbs(&res);
-            }
-        }
-        // Fast `(Saved/Shifted, small)` shortcuts without copying shifted BigUints.
-        if let (Some((x, offset)), Some(y)) = (self.big_ref(a), self.as_u64(b)) {
-            let rem_bits = x.bits().saturating_sub(u64::from(offset));
-            match op {
-                NatOp::Shr => {
-                    if y >= rem_bits {
-                        return Some(NUM_TAG);
+                if let Some((full_i, slice_i, slice_off, slice_w)) = slice_mul {
+                    let full_bits = self.s.bigs.bit_len(full_i);
+                    if full_bits.saturating_add(u64::from(slice_w)) > MAX_BITS {
+                        return None;
                     }
-                    let shift = offset.checked_add(u32::try_from(y).ok()?)?;
-                    if x.bits().saturating_sub(u64::from(shift)) <= 64 {
-                        return self.num(nat_fast::big_shr_to_u64(x, u64::from(shift)));
+                    let mut buf2 = std::mem::take(&mut self.s.limb_scratch2);
+                    let ok = limbs_slice_bits_into(
+                        self.s.bigs.limbs(slice_i),
+                        u64::from(slice_off),
+                        slice_w,
+                        &mut buf2,
+                    );
+                    if ok.is_none() {
+                        self.s.limb_scratch2 = buf2;
+                        return None;
                     }
-                    let base = if let Cell::Shifted(k, _) = self.s.cells[a as usize] {
-                        k
-                    } else {
-                        a
-                    };
-                    return self.alloc(Cell::Shifted(base, shift));
-                }
-                NatOp::And => {
-                    return self.num(nat_fast::big_shr_to_u64(x, u64::from(offset)) & y);
-                }
-                NatOp::Mod if y == 0 => return Some(a),
-                NatOp::Mod if y.is_power_of_two() => {
-                    return self.num(nat_fast::big_shr_to_u64(x, u64::from(offset)) & (y - 1));
-                }
-                NatOp::Mod if offset == 0 => return self.num(nat_fast::big_rem_u64(x, y)),
-                NatOp::Div if y == 0 => return Some(NUM_TAG),
-                NatOp::Div if y.is_power_of_two() => {
-                    let amt = self.num(u64::from(y.trailing_zeros()))?;
-                    return self.eval_nat_op_big(NatOp::Shr, a, amt);
-                }
-                NatOp::Div if offset == 0 => {
-                    let nv = nat_fast::div_big_u64_ref(x, y);
-                    return self.nat_val_to_t(nv);
-                }
-                NatOp::Mul if y == 0 => return Some(NUM_TAG),
-                NatOp::Mul if y == 1 => return Some(a),
-                NatOp::Mul if offset == 0 => {
-                    let prod = nat_fast::mul_big_small_ref(x, y);
-                    return self.bigint(prod);
-                }
-                NatOp::Add if y == 0 => return Some(a),
-                NatOp::Add if offset == 0 => {
-                    let sum = nat_fast::add_big_small_ref(x, y);
-                    return self.bigint(sum);
-                }
-                NatOp::Sub if y == 0 => return Some(a),
-                NatOp::Sub if offset == 0 => {
-                    let diff = nat_fast::sub_big_small_ref(x, y);
-                    return self.nat_val_to_t(diff);
-                }
-                NatOp::Beq | NatOp::Ble if rem_bits > 64 => return self.boolean(false),
-                NatOp::Add
-                | NatOp::Sub
-                | NatOp::Mul
-                | NatOp::Pow
-                | NatOp::Div
-                | NatOp::Mod
-                | NatOp::Gcd
-                | NatOp::Beq
-                | NatOp::Ble
-                | NatOp::Or
-                | NatOp::Xor
-                | NatOp::Shl => {}
-            }
-        }
-        // Fast `(small, Big/Shifted)` shortcuts.
-        if let (Some(x), Some((y, offset))) = (self.as_u64(a), self.big_ref(b)) {
-            let rem_bits = y.bits().saturating_sub(u64::from(offset));
-            match op {
-                NatOp::Beq if rem_bits > 64 => return self.boolean(false),
-                NatOp::Ble if rem_bits > 64 => return self.boolean(true),
-                NatOp::Mod if rem_bits > 64 => return Some(a),
-                NatOp::Div | NatOp::Sub | NatOp::Shr if rem_bits > 64 => return Some(NUM_TAG),
-                NatOp::And => {
-                    return self.num(nat_fast::big_shr_to_u64(y, u64::from(offset)) & x);
-                }
-                NatOp::Mul if x == 0 => return Some(NUM_TAG),
-                NatOp::Mul if x == 1 => return Some(b),
-                NatOp::Mul if offset == 0 => {
-                    let prod = nat_fast::mul_big_small_ref(y, x);
-                    return self.bigint(prod);
-                }
-                NatOp::Add if x == 0 => return Some(b),
-                NatOp::Add if offset == 0 => {
-                    let sum = nat_fast::add_big_small_ref(y, x);
-                    return self.bigint(sum);
-                }
-                NatOp::Add
-                | NatOp::Sub
-                | NatOp::Mul
-                | NatOp::Pow
-                | NatOp::Div
-                | NatOp::Mod
-                | NatOp::Gcd
-                | NatOp::Beq
-                | NatOp::Ble
-                | NatOp::Or
-                | NatOp::Xor
-                | NatOp::Shl
-                | NatOp::Shr => {}
-            }
-        }
-
-        // Fast `(Shifted, Big)` masked right shift without copying unmasked upper limbs.
-        if matches!(op, NatOp::And) {
-            if let (Some((x, off_x)), Some((y, 0))) = (self.big_ref(a), self.big_ref(b)) {
-                if off_x > 0 {
-                    if let Some(res) = nat_fast::masked_shr(x, u64::from(off_x), y) {
-                        return self.bigint(res);
-                    }
-                    let res = nat_fast::shifted_land_big(x, u64::from(off_x), y);
-                    return self.bigint(res);
-                }
-            }
-            if let (Some((x, 0)), Some((y, off_y))) = (self.big_ref(a), self.big_ref(b)) {
-                if off_y > 0 {
-                    if let Some(res) = nat_fast::masked_shr(y, u64::from(off_y), x) {
-                        return self.bigint(res);
-                    }
-                    let res = nat_fast::shifted_land_big(y, u64::from(off_y), x);
-                    return self.bigint(res);
+                    let mut buf = std::mem::take(&mut self.s.limb_scratch);
+                    limbs_mul_into(self.s.bigs.limbs(full_i), &buf2, &mut buf);
+                    let res = self.big_limbs(&buf);
+                    self.s.limb_scratch = buf;
+                    self.s.limb_scratch2 = buf2;
+                    return res;
                 }
             }
         }
-
         // General `BigUint` fallback borrowing operands via `Cow::Borrowed` (zero BigUint clones!).
         let left = self.operand(a)?;
         let right = self.operand(b)?;
