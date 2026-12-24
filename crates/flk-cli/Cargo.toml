@@ -9,6 +9,7 @@ description = "CLI entrypoint and Linux seccomp/landlock sandbox for fast-lean-k
 [features]
 default = ["compute-accel"]
 compute-accel = ["flk-kernel/compute-accel"]
+verify-caches = ["flk-kernel/verify-caches"]
 
 [dependencies]
 flk-ir = { workspace = true }

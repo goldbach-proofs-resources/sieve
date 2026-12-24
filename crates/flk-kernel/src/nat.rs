@@ -11,7 +11,7 @@ use num_traits::ToPrimitive;
 use super::source::{
     DeclKind, List, Name, ProgramView, SrcExpr, E, TAG_APP, TAG_BVAR, TAG_CONST, TAG_PI, TAG_SORT,
 };
-use super::{Check, V2Error, Val, ABS, NATIVE_DEPTH_LIMIT, R, V};
+use super::{Check, V2Error, Val, ABS, MAX_NATIVE_OS_DEPTH, NATIVE_DEPTH_LIMIT, R, V};
 use crate::nat_fast::{self, NatVal};
 
 /// Unified native `Nat` bit-width cap shared with `flk_ir::nat_fast::MAX_NAT_RESULT_BITS`
@@ -89,6 +89,7 @@ pub(crate) struct Primitives {
     pub(crate) zero: Name,
     pub(crate) succ: Name,
     pub(crate) nat_rec: Name,
+    pub(crate) nat_pred: Name,
     pub(crate) string: Name,
     pub(crate) char_ty: Name,
     pub(crate) char_of_nat: Name,
@@ -139,6 +140,7 @@ pub(crate) struct Primitives {
     pub(crate) stdlib_len: u8,
     pub(crate) stdlib_names: [Name; 12],
     pub(crate) stdlib_kinds: [StdlibCandidate; 12],
+    pub(crate) verify_cache_rate: u32,
 }
 
 impl Primitives {
@@ -160,6 +162,7 @@ impl Primitives {
             || n == self.zero
             || n == self.succ
             || n == self.nat_rec
+            || n == self.nat_pred
             || n == self.string
             || n == self.char_ty
             || n == self.char_of_nat
@@ -310,6 +313,12 @@ impl Primitives {
             crate::prim_cert::DEFAULT_CERT_STEP_BUDGET,
             crate::prim_cert::DEFAULT_CERT_HEAP_CAP,
         );
+        prim
+    }
+
+    pub(crate) fn new_with_verify_rate(p: &ProgramView<'_>, verify_cache_rate: u32) -> Self {
+        let mut prim = Self::new(p);
+        prim.verify_cache_rate = verify_cache_rate;
         prim
     }
 
@@ -623,6 +632,7 @@ impl Primitives {
             zero,
             succ,
             nat_rec: p.lookup_path(&["Nat", "rec"]).unwrap_or(0),
+            nat_pred: p.lookup_path(&["Nat", "pred"]).unwrap_or(0),
             string: id(wk.string),
             char_ty: id(wk.char_),
             char_of_nat: id(wk.char_of_nat),
@@ -673,6 +683,7 @@ impl Primitives {
             stdlib_len,
             stdlib_names,
             stdlib_kinds,
+            verify_cache_rate: crate::verify_cache::current_scoped_verify_rate(),
         }
     }
 }
@@ -1799,6 +1810,265 @@ impl Check<'_> {
     }
 
     #[inline(always)]
+    pub(crate) fn is_nat_pow_app(&self, v: V) -> bool {
+        if !self.prim.nat_canonical {
+            return false;
+        }
+        let Val::App(f, _, 2) = self.node(v) else {
+            return false;
+        };
+        matches!(self.node(f), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Pow))
+    }
+
+    #[inline]
+    fn nat_lit_bits(&self, v: V) -> Option<u64> {
+        match self.node(v) {
+            Val::Small(k) => Some(u64::from(u64::BITS - k.leading_zeros())),
+            Val::Big(i) => Some(self.big(i).bits()),
+            Val::Const(k, 0) if self.prim.nat_canonical && k == self.prim.zero && k != 0 => Some(0),
+            Val::Sort(_)
+            | Val::Local(..)
+            | Val::Const(..)
+            | Val::App(..)
+            | Val::Pi(..)
+            | Val::Lam(..)
+            | Val::Let(..)
+            | Val::Proj(..)
+            | Val::Str(_)
+            | Val::Bytes(_) => None,
+        }
+    }
+
+    /// Sound O(1) monotone lower-bound disproof for `Nat.pow base exp =?= rhs_lit`:
+    /// when `base >= 2` (`base_bits >= 2`) and `exp >= 1`, `base^exp >= 2^((base_bits - 1) * exp)`.
+    /// Since `rhs < 2^rhs_bits`, if `(base_bits - 1) * exp >= rhs_bits` (or `exp > u64::MAX`),
+    /// `Nat.pow base exp != rhs_lit` is mathematically certain without materializing `base^exp`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn disprove_nat_pow_eq(&mut self, pow_term: V, other: V) -> R<bool> {
+        if self.transparency != crate::TransparencyMode::All || !self.prim.nat_canonical {
+            return Ok(false);
+        }
+        let Val::App(f, _, 2) = self.node(pow_term) else {
+            return Ok(false);
+        };
+        let Val::Const(pow_n, 0) = self.node(f) else {
+            return Ok(false);
+        };
+        if self.prim.nat_op(pow_n) != Some(NatOp::Pow) {
+            return Ok(false);
+        }
+        if !self
+            .p
+            .by_name
+            .get(pow_n as usize)
+            .is_some_and(|&ix| ix < self.limit)
+        {
+            return Ok(false);
+        }
+        let Some(rhs_bits) = self.nat_lit_bits(other) else {
+            return Ok(false);
+        };
+        let base_e = self.slice(pow_term)[0];
+        let exp_e = self.slice(pow_term)[1];
+        if matches!(self.node(self.head(exp_e)), Val::Local(..))
+            || matches!(self.node(self.head(base_e)), Val::Local(..))
+        {
+            return Ok(false);
+        }
+        // Respect Lean 4's recursion order on the 2nd argument (`exp` first) so
+        // `Nat.pow <heavy> 0` never forces evaluating `<heavy>`.
+        let Some(exp_v) = self.number(exp_e)? else {
+            return Ok(false);
+        };
+        let exp_u64 = match self.node(exp_v) {
+            Val::Small(0) => return Ok(false),
+            Val::Small(e) => Some(e),
+            Val::Big(i) => {
+                let b = self.big(i);
+                if b.bits() == 0 {
+                    return Ok(false);
+                }
+                b.to_u64()
+            }
+            Val::Const(k, 0) if k == self.prim.zero && k != 0 => return Ok(false),
+            Val::Sort(_)
+            | Val::Local(..)
+            | Val::Const(..)
+            | Val::App(..)
+            | Val::Pi(..)
+            | Val::Lam(..)
+            | Val::Let(..)
+            | Val::Proj(..)
+            | Val::Str(_)
+            | Val::Bytes(_) => return Ok(false),
+        };
+        let Some(base_v) = self.number(base_e)? else {
+            return Ok(false);
+        };
+        let Some(base_bits) = self.nat_lit_bits(base_v) else {
+            return Ok(false);
+        };
+        if base_bits < 2 {
+            return Ok(false);
+        }
+        let strictly_greater = match exp_u64 {
+            None => true,
+            Some(e) => (base_bits - 1)
+                .checked_mul(e)
+                .is_none_or(|lb| lb >= rhs_bits),
+        };
+        Ok(strictly_greater)
+    }
+
+    /// Lazily verify and cache that `sub_n va (Nat.succ vb) ≡ pred_n (sub_n va vb)` holds
+    /// definitionally under the current environment (`Nat.sub` recurses via `Nat.pred`, rather
+    /// than double recursion on both arguments).
+    fn nat_sub_uses_pred(&mut self, sub_n: Name, pred_n: Name) -> R<bool> {
+        if self.transparency != crate::TransparencyMode::All || !self.prim.nat_canonical {
+            return Ok(false);
+        }
+        let Some(&sub_ix) = self.p.by_name.get(sub_n as usize) else {
+            return Ok(false);
+        };
+        let Some(&pred_ix) = self.p.by_name.get(pred_n as usize) else {
+            return Ok(false);
+        };
+        let min_limit = sub_ix.max(pred_ix).saturating_add(1);
+        if self.limit < min_limit {
+            return Ok(false);
+        }
+        if let Some((cs, cp, cl, ok)) = self.nat_sub_pred_cache {
+            if cs == sub_n && cp == pred_n && cl == min_limit {
+                return Ok(ok);
+            }
+        }
+        if self.depth >= MAX_NATIVE_OS_DEPTH.saturating_sub(32) {
+            return Ok(false);
+        }
+        // Guard against re-entering `step_nat_sub_against_pred` during the probe itself.
+        self.nat_sub_pred_cache = Some((sub_n, pred_n, min_limit, false));
+
+        let saved_steps = self.steps;
+        let saved_budget = self.budget;
+        let saved_in_spec = self.in_speculate;
+        let saved_spec_depth = self.spec_depth;
+        let saved_eq_impure = self.eq_impure;
+        let saved_whnf_used_k = self.whnf_used_k;
+        let saved_verify_active = self.set_verify_active(false);
+
+        self.steps = 0;
+        self.budget = 4096;
+        self.in_speculate = false;
+        self.spec_depth = 0;
+        self.eq_impure = false;
+        self.whnf_used_k = false;
+
+        let nat_ty = self.v(Val::Const(self.prim.nat, 0));
+        let va = self.local(nat_ty);
+        let vb = self.local(nat_ty);
+        let sub_fn = self.v(Val::Const(sub_n, 0));
+        let pred_fn = self.v(Val::Const(pred_n, 0));
+        let succ_fn = self.v(Val::Const(self.prim.succ, 0));
+        let succ_vb = self.app(succ_fn, vb);
+        let lhs = self.app2(sub_fn, va, succ_vb);
+        let sub_ab = self.app2(sub_fn, va, vb);
+        let rhs = self.app(pred_fn, sub_ab);
+        let ok = self.eq(lhs, rhs).unwrap_or(false);
+
+        self.steps = saved_steps;
+        self.budget = saved_budget;
+        self.in_speculate = saved_in_spec;
+        self.spec_depth = saved_spec_depth;
+        self.eq_impure = saved_eq_impure;
+        self.whnf_used_k = saved_whnf_used_k;
+        self.set_verify_active(saved_verify_active);
+
+        self.nat_sub_pred_cache = Some((sub_n, pred_n, min_limit, ok));
+        Ok(ok)
+    }
+
+    /// When comparing certified `Nat.sub x k` (`k >= 1`, including `Big` or large `Small`)
+    /// against `Nat.pred _`, step `Nat.sub x k` once to `Nat.pred (Nat.sub x (k - 1))`
+    /// provided `Nat.sub` is verified to satisfy `Nat.sub a (succ b) ≡ Nat.pred (Nat.sub a b)`.
+    /// Preserves `DeferDelta` whenever `Nat.sub` is not aligned with `Nat.pred`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn step_nat_sub_against_pred(&mut self, sub_term: V, other: V) -> R<Option<V>> {
+        if self.transparency != crate::TransparencyMode::All || !self.prim.nat_canonical {
+            return Ok(None);
+        }
+        let pred_n = self.prim.nat_pred;
+        if pred_n == 0 {
+            return Ok(None);
+        }
+        let Val::App(g, _, 1) = self.node(other) else {
+            return Ok(None);
+        };
+        if !matches!(self.node(g), Val::Const(k, 0) if k == pred_n) {
+            return Ok(None);
+        }
+        let Val::App(f, _, 2) = self.node(sub_term) else {
+            return Ok(None);
+        };
+        let Val::Const(sub_n, 0) = self.node(f) else {
+            return Ok(None);
+        };
+        if self.prim.nat_op(sub_n) != Some(NatOp::Sub) {
+            return Ok(None);
+        }
+        if !self
+            .p
+            .by_name
+            .get(sub_n as usize)
+            .is_some_and(|&ix| ix < self.limit)
+            || !self
+                .p
+                .by_name
+                .get(pred_n as usize)
+                .is_some_and(|&ix| ix < self.limit)
+        {
+            return Ok(None);
+        }
+        let a = self.slice(sub_term)[0];
+        let b = self.slice(sub_term)[1];
+        if matches!(self.node(self.head(b)), Val::Local(..)) {
+            return Ok(None);
+        }
+        let Some(y) = self.number(b)? else {
+            return Ok(None);
+        };
+        let y_minus_1 = match self.node(y) {
+            Val::Small(0) => return Ok(None),
+            Val::Small(k) => self.v(Val::Small(k - 1)),
+            Val::Big(i) => {
+                if self.big(i).bits() == 0 {
+                    return Ok(None);
+                }
+                let dec = nat_fast::sub_big_small_ref(self.big(i), 1);
+                self.intern_nat_val(dec)?
+            }
+            Val::Sort(_)
+            | Val::Local(..)
+            | Val::Const(..)
+            | Val::App(..)
+            | Val::Pi(..)
+            | Val::Lam(..)
+            | Val::Let(..)
+            | Val::Proj(..)
+            | Val::Str(_)
+            | Val::Bytes(_) => return Ok(None),
+        };
+        if !self.nat_sub_uses_pred(sub_n, pred_n)? {
+            return Ok(None);
+        }
+        let pred_fn = self.v(Val::Const(pred_n, 0));
+        let sub_fn = self.v(Val::Const(sub_n, 0));
+        let inner = self.app2(sub_fn, a, y_minus_1);
+        Ok(Some(self.app(pred_fn, inner)))
+    }
+
+    #[inline(always)]
     pub(crate) fn numeric(&self, v: V) -> bool {
         if !self.prim.nat_canonical {
             return false;
@@ -2046,6 +2316,9 @@ impl Check<'_> {
                     let Some(y) = self.number(b)? else {
                         return Ok(NatStep::Fallback);
                     };
+                    if op == NatOp::Pow && matches!(self.node(y), Val::Small(0)) {
+                        return Ok(NatStep::Reduced(self.v(Val::Small(1))));
+                    }
                     if op == NatOp::Add
                         && self.top(a) == 0
                         && self.top(b) == 0
@@ -2513,6 +2786,16 @@ impl Check<'_> {
                                 };
                                 continue;
                             };
+                            if op == NatOp::Pow && matches!(self.node(y), Val::Small(0)) {
+                                let res = self.v(Val::Small(1));
+                                self.h.memo[nat_v as usize].set_wh_maybe_impure(nat_v, res);
+                                if orig == 0 {
+                                    return Ok(NatStep::Reduced(res));
+                                }
+                                self.h.memo[orig as usize].set_wh_maybe_impure(orig, res);
+                                work = Work::Deliver(Some(res));
+                                continue;
+                            }
                             if op == NatOp::Add
                                 && self.top(lhs) == 0
                                 && self.top(rhs_orig) == 0

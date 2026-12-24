@@ -42,6 +42,7 @@ native-io = ["flk-kernel/native-io", "flk-frontend/native-io", "dep:flk-cli"]
 compute-accel = ["flk-kernel/compute-accel"]
 mimalloc = ["dep:mimalloc"]
 force-iter = ["flk-kernel/force-iter"]
+verify-caches = ["flk-kernel/verify-caches", "flk-cli/verify-caches"]
 
 [[bin]]
 name = "fast-lean-kernel"

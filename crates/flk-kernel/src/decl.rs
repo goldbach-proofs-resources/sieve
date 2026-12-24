@@ -26,6 +26,9 @@ pub struct CheckConfig {
     pub policy: CheckPolicy,
     /// Retained for API compatibility (`0` or positive); `kernel` uses flat per-worker memos.
     pub cache_shard_limit: usize,
+    /// Cross-audit cache verification sample rate (`0` = disabled, `1` = verify every cache hit,
+    /// `N > 1` = verify 1 out of every `N` cache hits).
+    pub verify_cache_rate: u32,
 }
 
 impl Default for CheckConfig {
@@ -34,6 +37,7 @@ impl Default for CheckConfig {
             num_threads: 1,
             policy: CheckPolicy::StrictArena,
             cache_shard_limit: 4096,
+            verify_cache_rate: 0,
         }
     }
 }

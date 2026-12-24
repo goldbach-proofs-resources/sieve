@@ -357,6 +357,25 @@ impl ValueCache {
         self.slots[Self::pos(key)] = (key, v);
     }
 
+    #[cfg(any(test, feature = "verify-caches"))]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn take_slot(&mut self, a: u32, b: u32) -> (usize, (u64, V)) {
+        debug_assert!(a < Self::MAX_A && b < Self::MAX_B);
+        let key = self.gen_tag | ((a as u64) << 31) | (b as u64);
+        let idx = Self::pos(key);
+        let prev = self.slots[idx];
+        self.slots[idx] = (0, 0);
+        (idx, prev)
+    }
+
+    #[cfg(any(test, feature = "verify-caches"))]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn restore_slot(&mut self, idx: usize, prev: (u64, V)) {
+        self.slots[idx] = prev;
+    }
+
     #[inline]
     pub(crate) fn clear(&mut self) {
         if !self.dirty {

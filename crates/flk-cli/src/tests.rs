@@ -1686,3 +1686,66 @@ fn issue390_daemon_check_batch_concurrent_isolation_and_serial_parity() {
         }
     }
 }
+
+#[test]
+fn issue446_verify_caches_and_verify_sample_cli_args_and_flags() {
+    let cli_default = parse_args_from(["foo.ndjson".to_string()].into_iter()).unwrap();
+    assert_eq!(cli_default.verify_cache_rate, 0);
+    assert!(!build_verifier_flags(&cli_default, RunMode::Ndjson)
+        .iter()
+        .any(|f| f.starts_with("--verify-caches") || f.starts_with("--verify-sample")));
+
+    let cli_all =
+        parse_args_from(["--verify-caches".to_string(), "foo.ndjson".to_string()].into_iter())
+            .unwrap();
+    assert_eq!(cli_all.verify_cache_rate, 1);
+    assert!(
+        build_verifier_flags(&cli_all, RunMode::Ndjson).contains(&"--verify-caches".to_string())
+    );
+
+    let cli_sample_space = parse_args_from(
+        [
+            "--verify-sample".to_string(),
+            "100".to_string(),
+            "foo.ndjson".to_string(),
+        ]
+        .into_iter(),
+    )
+    .unwrap();
+    assert_eq!(cli_sample_space.verify_cache_rate, 100);
+    assert!(build_verifier_flags(&cli_sample_space, RunMode::Ndjson)
+        .contains(&"--verify-sample=100".to_string()));
+
+    let cli_sample_eq =
+        parse_args_from(["--verify-sample=500".to_string(), "foo.ndjson".to_string()].into_iter())
+            .unwrap();
+    assert_eq!(cli_sample_eq.verify_cache_rate, 500);
+    assert!(build_verifier_flags(&cli_sample_eq, RunMode::Ndjson)
+        .contains(&"--verify-sample=500".to_string()));
+
+    assert!(
+        parse_args_from(["--verify-sample".to_string(), "0".to_string()].into_iter()).is_err(),
+        "--verify-sample 0 must be rejected"
+    );
+    assert!(
+        parse_args_from(["--verify-sample=0".to_string()].into_iter()).is_err(),
+        "--verify-sample=0 must be rejected"
+    );
+    assert!(
+        parse_args_from(["--verify-sample".to_string(), "abc".to_string()].into_iter()).is_err(),
+        "non-numeric --verify-sample must be rejected"
+    );
+    assert!(
+        parse_args_from(
+            [
+                "--verify-caches".to_string(),
+                "--diff-receipt".to_string(),
+                "a.json".to_string(),
+                "b.json".to_string(),
+            ]
+            .into_iter()
+        )
+        .is_err(),
+        "--verify-caches cannot be combined with --diff-receipt"
+    );
+}

@@ -166,6 +166,7 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 let base_config = CheckConfig {
                     num_threads: eff_threads,
                     policy,
+                    verify_cache_rate: cli.verify_cache_rate,
                     ..CheckConfig::default()
                 };
                 let elided_deps_slice: &[(u32, Vec<u32>)] = lazy_snapshot_meta
@@ -259,6 +260,7 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             let config = CheckConfig {
                 num_threads: eff_threads,
                 policy,
+                verify_cache_rate: cli.verify_cache_rate,
                 ..CheckConfig::default()
             };
             let mut session = StreamingV2Session::new(config);
@@ -551,6 +553,7 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             let base_config = CheckConfig {
                 num_threads: eff_threads,
                 policy,
+                verify_cache_rate: cli.verify_cache_rate,
                 ..CheckConfig::default()
             };
             let loaded_lazy_tracker = lazy_snapshot_meta
@@ -846,6 +849,7 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
         let config = CheckConfig {
             num_threads: eff_threads,
             policy,
+            verify_cache_rate: cli.verify_cache_rate,
             ..CheckConfig::default()
         };
         // Standalone `--kproof` enforces the compiler-axiom decline gate once up front so both

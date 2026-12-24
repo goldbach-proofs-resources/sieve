@@ -34,6 +34,7 @@ pub(crate) struct CliArgs {
     pub(crate) diff_receipt: Option<(String, String)>,
     pub(crate) no_regressions: bool,
     pub(crate) verify_builtins: bool,
+    pub(crate) verify_cache_rate: u32,
     pub(crate) stats: bool,
     pub(crate) json: bool,
     pub(crate) help: bool,
@@ -88,6 +89,8 @@ pub(crate) fn print_usage() {
          \x20 --verify-snapshot-inputs Re-hash recorded .olean/.kproof provenance files against --lean-path/--kproof-root before trusting --snapshot-in\n\
          \x20 --no-regressions         With --diff-receipt, exit 1 on any TierA trust regression\n\
          \x20 --verify-builtins        Verify canonical signatures & semantics of kernel-accelerated built-in primitives\n\
+         \x20 --verify-caches          Cross-audit every kernel cache hit by uncached recomputation (rate 1)\n\
+         \x20 --verify-sample <N>      Cross-audit 1 out of every N kernel cache hits (N >= 1)\n\
          \x20 --sandbox-strict         Linux zero-filesystem Landlock+seccomp sandbox (forbids open/openat after input load; in --serve-kproof mode blocks file-path kproofs)\n\
          \x20 --kernel-v2              Compatibility no-op (unified value-domain kernel is the sole engine)\n\
          \x20 --stats                  Print verification statistics to stderr\n\
@@ -112,6 +115,16 @@ fn parse_wave_budget_mib(val: &str) -> Result<u64, String> {
         return Err(format!("--wave-budget-mib overflows byte budget: {val:?}"));
     }
     Ok(mib)
+}
+
+fn parse_verify_sample_rate(val: &str) -> Result<u32, String> {
+    let rate = val
+        .parse::<u32>()
+        .map_err(|_| format!("invalid --verify-sample value: {val:?}"))?;
+    if rate == 0 {
+        return Err("--verify-sample must be >= 1".to_string());
+    }
+    Ok(rate)
 }
 
 fn push_allowed_axioms(slot: &mut Option<Vec<String>>, raw: &str) {
@@ -197,6 +210,15 @@ pub(crate) fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<C
             ("--no-regressions", None) => cli.no_regressions = true,
             ("--verify-snapshot-inputs", None) => cli.verify_snapshot_inputs = true,
             ("--verify-builtins", None) => cli.verify_builtins = true,
+            ("--verify-caches", None) => cli.verify_cache_rate = 1,
+            ("--verify-sample", inline) => {
+                let val = take_opt_val(
+                    inline,
+                    &mut it,
+                    "--verify-sample requires a positive integer (>= 1)",
+                )?;
+                cli.verify_cache_rate = parse_verify_sample_rate(&val)?;
+            }
             ("--sandbox-strict", None) => cli.sandbox_strict = true,
             ("--kernel-v2", None) => {
                 // Compatibility no-op: unified value-domain kernel is the sole engine.
@@ -334,6 +356,7 @@ fn validate_cli_args(cli: &CliArgs) -> Result<(), String> {
             || cli.lazy_proofs
             || cli.policy.is_some()
             || cli.verify_builtins
+            || cli.verify_cache_rate != 0
             || cli.allowed_axioms.is_some()
             || !cli.check_axioms_of.is_empty()
             || cli.receipt_out.is_some()

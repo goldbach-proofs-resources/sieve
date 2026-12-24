@@ -188,6 +188,9 @@ impl Check<'_> {
         if a == b {
             return Ok(true);
         }
+        if self.verify_active() {
+            return self.eq_verifying(a, b);
+        }
         let use_uf = self.transparency == crate::TransparencyMode::All;
         // Positive `All` equalities are closed under transitivity in `uf_parent` and
         // checked *before* `equal` so a newly merged E-class overrides any earlier
@@ -235,6 +238,62 @@ impl Check<'_> {
             self.eq_impure = saved_impure || (yes && child_impure);
         }
         Ok(yes)
+    }
+
+    /// Recompute `a =?= b` bypassing persistent `uf_parent` and `EqCache` (used exclusively
+    /// by `--verify-caches` / `--verify-sample <N>` with `bypass_eq_cache == true`).
+    #[cfg(any(test, feature = "verify-caches"))]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn eq_uncached(&mut self, a: V, b: V) -> R<bool> {
+        self.eq(a, b)
+    }
+
+    /// Return true iff `f` is a constructor of an inductive family whose return type is
+    /// syntactically nonzero `Sort` (`returns_type == true`).
+    ///
+    /// Sound & complete for unary peeling: no application of such a constructor can ever
+    /// inhabit `Prop` or fire delta/iota/quot reduction.
+    #[inline]
+    fn is_type_ctor_head(&self, f: V) -> bool {
+        let Val::Const(k, _) = self.node(f) else {
+            return false;
+        };
+        if (self.p.name_flag(k) & NAME_FLAG_CTOR) == 0 {
+            return false;
+        }
+        self.p
+            .ctor(k)
+            .and_then(|ctor| self.p.ind(ctor.induct))
+            .is_some_and(|ind| ind.returns_type)
+    }
+
+    /// Peel a pre-existing depth >= 2 chain of matching unary `Type`-valued constructor
+    /// applications (`C (C ... x) =?= C (C ... y)`), verifying `returns_type == true` once
+    /// per distinct constructor head. Outlined (`#[cold] #[inline(never)]`) so non-chain
+    /// comparisons incur zero code-size or register-pressure overhead in `compare`.
+    #[cold]
+    #[inline(never)]
+    fn peel_unary_type_ctor_chain(&self, mut cur_f: V, mut a: V, mut b: V) -> (V, V, u64) {
+        let mut peeled = 1u64;
+        while let (Val::App(f2, sa2, 1), Val::App(g2, sb2, 1)) = (self.node(a), self.node(b)) {
+            if f2 != g2 {
+                break;
+            }
+            if f2 != cur_f {
+                if !self.is_type_ctor_head(f2) {
+                    break;
+                }
+                cur_f = f2;
+            }
+            a = self.h.args[sa2 as usize];
+            b = self.h.args[sb2 as usize];
+            peeled += 1;
+            if a == b {
+                break;
+            }
+        }
+        (a, b, peeled)
     }
 
     fn eq_binders(
@@ -650,7 +709,7 @@ impl Check<'_> {
                 return Ok(false);
             }
         }
-        let use_uf = self.transparency == crate::TransparencyMode::All;
+        let use_uf = self.transparency == crate::TransparencyMode::All && !self.verify_bypass_eq();
         for i in 0..n {
             let x = self.h.args[sa + i];
             let y = self.h.args[sb + i];
@@ -690,7 +749,7 @@ impl Check<'_> {
         Err(V2Error::BudgetExhausted)
     }
 
-    fn compare(&mut self, mut a: V, mut b: V) -> R<bool> {
+    pub(crate) fn compare(&mut self, mut a: V, mut b: V) -> R<bool> {
         let start_steps = self.steps;
         let mut proof_tested = false;
         let mut observed = false;
@@ -701,7 +760,7 @@ impl Check<'_> {
         let mut prev_a: V = 0;
         let mut prev_b: V = 0;
 
-        let use_uf = self.transparency == crate::TransparencyMode::All;
+        let use_uf = self.transparency == crate::TransparencyMode::All && !self.verify_bypass_eq();
         loop {
             if a == b
                 || (use_uf && self.h.uf_find(a) == self.h.uf_find(b))
@@ -747,6 +806,38 @@ impl Check<'_> {
                     b = self.slice(b)[0];
                     proof_tested = false;
                     observed = false;
+                    path_len = 0;
+                    prev_a = 0;
+                    prev_b = 0;
+                    continue;
+                }
+                (Val::App(f, sa, 1), Val::App(g, sb, 1))
+                    if f == g
+                        && matches!(
+                            (
+                                self.node(self.h.args[sa as usize]),
+                                self.node(self.h.args[sb as usize])
+                            ),
+                            (Val::App(f2, _, 1), Val::App(g2, _, 1)) if f2 == f && g2 == f
+                        )
+                        && self.is_type_ctor_head(f) =>
+                {
+                    let a0 = self.h.args[sa as usize];
+                    let b0 = self.h.args[sb as usize];
+                    let (na, nb, peeled) = self.peel_unary_type_ctor_chain(f, a0, b0);
+                    self.steps = self.steps.saturating_add(1 + (peeled >> 8));
+                    if self.steps >= self.budget {
+                        return Err(V2Error::BudgetExhausted);
+                    }
+                    a = na;
+                    b = nb;
+                    if a == b {
+                        return Ok(true);
+                    }
+                    proof_tested = false;
+                    observed = false;
+                    sep_tested = false;
+                    spec_failed = false;
                     path_len = 0;
                     prev_a = 0;
                     prev_b = 0;
@@ -990,6 +1081,21 @@ impl Check<'_> {
                 }
             }
 
+            if na && self.prim.nat_pred != 0 && matches!(self.node(b), Val::App(_, _, 1)) {
+                if let Some(stepped) = self.step_nat_sub_against_pred(a, b)? {
+                    self.tick_step()?;
+                    a = stepped;
+                    continue;
+                }
+            }
+            if nb && self.prim.nat_pred != 0 && matches!(self.node(a), Val::App(_, _, 1)) {
+                if let Some(stepped) = self.step_nat_sub_against_pred(b, a)? {
+                    self.tick_step()?;
+                    b = stepped;
+                    continue;
+                }
+            }
+
             if na && !nb && hb.is_some() {
                 self.tick_step()?;
                 b = self.delta(b)?;
@@ -1001,10 +1107,32 @@ impl Check<'_> {
                 continue;
             }
 
+            if (na && self.is_nat_pow_app(a) && self.disprove_nat_pow_eq(a, b)?)
+                || (nb && self.is_nat_pow_app(b) && self.disprove_nat_pow_eq(b, a)?)
+            {
+                return Ok(false);
+            }
+
             let closed = (na || nb) && self.top(a) == 0 && self.top(b) == 0;
             let try_nat_a = na
                 && ((closed && self.allow_reduce_nat(a, b))
                     || matches!(self.node(self.head(a)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub) || (self.p.v320 && k != 0 && (k == self.prim.byte_array_size || k == self.prim.byte_array_get_as_nat))));
+            if try_nat_a && nb && self.is_nat_pow_app(a) && !self.is_nat_pow_app(b) {
+                let try_nat_b_early = (closed && self.allow_reduce_nat(b, a))
+                    || matches!(self.node(self.head(b)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub) || (self.p.v320 && k != 0 && (k == self.prim.byte_array_size || k == self.prim.byte_array_get_as_nat)));
+                if try_nat_b_early {
+                    match self.reduce_nat(b)? {
+                        NatStep::Reduced(v) if v != b => {
+                            b = v;
+                            continue;
+                        }
+                        NatStep::DeferDelta => {
+                            hb = None;
+                        }
+                        NatStep::Reduced(_) | NatStep::Fallback => {}
+                    }
+                }
+            }
             if try_nat_a {
                 match self.reduce_nat(a)? {
                     NatStep::Reduced(v) if v != a => {
@@ -1435,7 +1563,7 @@ impl Check<'_> {
     /// right-nested `App` chains (e.g. Church numerals), deep binders, and deep
     /// speculative congruence trials (e.g. `Nat.mul` / `BitVec` in `con-leche`).
     #[cold]
-    fn eq_iter(&mut self, root_a: V, root_b: V) -> R<bool> {
+    pub(crate) fn eq_iter(&mut self, root_a: V, root_b: V) -> R<bool> {
         let saved_budget = self.budget;
         let saved_in_speculate = self.in_speculate;
         let saved_spec_depth = self.spec_depth;
@@ -1528,12 +1656,24 @@ impl Check<'_> {
         if cur_a == cur_b {
             return Ok(EqDrive::Deliver(true));
         }
-        let use_uf = self.transparency == crate::TransparencyMode::All;
-        if use_uf && self.h.uf_find(cur_a) == self.h.uf_find(cur_b) {
-            return Ok(EqDrive::Deliver(true));
-        }
-        if let Some(cached) = self.h.equal.get(cur_a, cur_b) {
-            return Ok(EqDrive::Deliver(cached));
+        if self.verify_bypass_eq() {
+            if let Some(cached) = self.verify_eq_memo_get(cur_a, cur_b) {
+                return Ok(EqDrive::Deliver(cached));
+            }
+        } else {
+            let use_uf = self.transparency == crate::TransparencyMode::All;
+            if use_uf && self.h.uf_find(cur_a) == self.h.uf_find(cur_b) {
+                if self.verify_active() {
+                    self.verify_eq_hit(cur_a, cur_b)?;
+                }
+                return Ok(EqDrive::Deliver(true));
+            }
+            if let Some(cached) = self.h.equal.get(cur_a, cur_b) {
+                if cached && self.verify_active() {
+                    self.verify_eq_hit(cur_a, cur_b)?;
+                }
+                return Ok(EqDrive::Deliver(cached));
+            }
         }
         stack.push(EqFrame::Memo { a: cur_a, b: cur_b });
         if self.steps >= 3072
@@ -1584,7 +1724,7 @@ impl Check<'_> {
                 (false, false, [(0u32, 0u32); 32], 0usize, SpecStage::Start)
             };
 
-        let use_uf = self.transparency == crate::TransparencyMode::All;
+        let use_uf = self.transparency == crate::TransparencyMode::All && !self.verify_bypass_eq();
         loop {
             if matches!(stage, SpecStage::Start) {
                 if a == b
@@ -1637,6 +1777,35 @@ impl Check<'_> {
                     {
                         a = self.slice(a)[0];
                         b = self.slice(b)[0];
+                        proof_tested = false;
+                        observed = false;
+                        path_len = 0;
+                        stage = SpecStage::Start;
+                        continue;
+                    }
+                    (Val::App(f, sa, 1), Val::App(g, sb, 1))
+                        if f == g
+                            && matches!(
+                                (
+                                    self.node(self.h.args[sa as usize]),
+                                    self.node(self.h.args[sb as usize])
+                                ),
+                                (Val::App(f2, _, 1), Val::App(g2, _, 1)) if f2 == f && g2 == f
+                            )
+                            && self.is_type_ctor_head(f) =>
+                    {
+                        let a0 = self.h.args[sa as usize];
+                        let b0 = self.h.args[sb as usize];
+                        let (na, nb, peeled) = self.peel_unary_type_ctor_chain(f, a0, b0);
+                        self.steps = self.steps.saturating_add(1 + (peeled >> 8));
+                        if self.steps >= self.budget {
+                            return Err(V2Error::BudgetExhausted);
+                        }
+                        a = na;
+                        b = nb;
+                        if a == b {
+                            return Ok(EqDrive::Deliver(true));
+                        }
                         proof_tested = false;
                         observed = false;
                         path_len = 0;
@@ -1991,6 +2160,22 @@ impl Check<'_> {
                     }
                 }
             }
+            if na && self.prim.nat_pred != 0 && matches!(self.node(b), Val::App(_, _, 1)) {
+                if let Some(stepped) = self.step_nat_sub_against_pred(a, b)? {
+                    self.tick_step()?;
+                    a = stepped;
+                    stage = SpecStage::Start;
+                    continue;
+                }
+            }
+            if nb && self.prim.nat_pred != 0 && matches!(self.node(a), Val::App(_, _, 1)) {
+                if let Some(stepped) = self.step_nat_sub_against_pred(b, a)? {
+                    self.tick_step()?;
+                    b = stepped;
+                    stage = SpecStage::Start;
+                    continue;
+                }
+            }
             if na && !nb && hb.is_some() {
                 self.tick_step()?;
                 b = self.delta(b)?;
@@ -2003,10 +2188,32 @@ impl Check<'_> {
                 stage = SpecStage::Start;
                 continue;
             }
+            if (na && self.is_nat_pow_app(a) && self.disprove_nat_pow_eq(a, b)?)
+                || (nb && self.is_nat_pow_app(b) && self.disprove_nat_pow_eq(b, a)?)
+            {
+                return Ok(EqDrive::Deliver(false));
+            }
             let closed = (na || nb) && self.top(a) == 0 && self.top(b) == 0;
             let try_nat_a = na
                 && ((closed && self.allow_reduce_nat(a, b))
                     || matches!(self.node(self.head(a)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub) || (self.p.v320 && k != 0 && (k == self.prim.byte_array_size || k == self.prim.byte_array_get_as_nat))));
+            if try_nat_a && nb && self.is_nat_pow_app(a) && !self.is_nat_pow_app(b) {
+                let try_nat_b_early = (closed && self.allow_reduce_nat(b, a))
+                    || matches!(self.node(self.head(b)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub) || (self.p.v320 && k != 0 && (k == self.prim.byte_array_size || k == self.prim.byte_array_get_as_nat)));
+                if try_nat_b_early {
+                    match self.reduce_nat(b)? {
+                        NatStep::Reduced(v) if v != b => {
+                            b = v;
+                            stage = SpecStage::Start;
+                            continue;
+                        }
+                        NatStep::DeferDelta => {
+                            hb = None;
+                        }
+                        NatStep::Reduced(_) | NatStep::Fallback => {}
+                    }
+                }
+            }
             if try_nat_a {
                 match self.reduce_nat(a)? {
                     NatStep::Reduced(v) if v != a => {
@@ -2094,9 +2301,13 @@ impl Check<'_> {
         while let Some(frame) = stack.pop() {
             match frame {
                 EqFrame::Memo { a, b } => {
-                    // Deep iterative `eq_iter` always records into pairwise `equal` rather than
-                    // `uf_parent` (conservative: avoids tracking per-frame purity on deep stacks).
-                    self.h.equal.put(a, b, result);
+                    if self.verify_bypass_eq() {
+                        self.verify_eq_memo_put(a, b, result);
+                    } else {
+                        // Deep iterative `eq_iter` always records into pairwise `equal` rather than
+                        // `uf_parent` (conservative: avoids tracking per-frame purity on deep stacks).
+                        self.h.equal.put(a, b, result);
+                    }
                 }
                 EqFrame::SpecResume(spec) => {
                     if spec.owns_budget {

@@ -1,0 +1,509 @@
+//! Cross-audit cache verification (`--verify-caches` / `--verify-sample <N>`).
+//!
+//! Gated at compile time behind `#[cfg(any(test, feature = "verify-caches"))]` so default
+//! release builds incur literally zero hot-path instructions and zero LLVM inlining drift.
+//! Attempting to request `verify_cache_rate != 0` in a build without `--features verify-caches`
+//! fails closed with `KernelOutcome::Declined`.
+
+use std::cell::Cell;
+
+#[cfg(any(test, feature = "verify-caches"))]
+use rustc_hash::FxHashMap as Map;
+
+use crate::arena::intern::GlobalArena;
+use crate::decl::{CheckConfig, CheckStats};
+use crate::source::E;
+use crate::types::KernelOutcome;
+use crate::{Check, Env, R, V};
+#[cfg(any(test, feature = "verify-caches"))]
+use crate::{V2Error, MAX_NATIVE_OS_DEPTH, NATIVE_DEPTH_LIMIT};
+
+/// True when cache cross-audit instrumentation (`--verify-caches` / `--verify-sample`) is
+/// compiled into this binary (always true in `#[cfg(test)]` and `--features verify-caches`).
+pub const VERIFY_CACHES_COMPILED: bool = cfg!(any(test, feature = "verify-caches"));
+
+pub(crate) const VERIFY_CACHES_UNAVAILABLE_MSG: &str =
+    "cache verification (--verify-caches / --verify-sample) requires rebuilding with `--features verify-caches`";
+
+/// Heap-boxed cold verification state, allocated only when `--verify-caches` or
+/// `--verify-sample <N>` is enabled.
+#[cfg(any(test, feature = "verify-caches"))]
+pub(crate) struct CacheVerifyState {
+    pub(crate) rate: u32,
+    pub(crate) counter: u64,
+    pub(crate) in_verify: bool,
+    pub(crate) bypass_eq_cache: bool,
+    pub(crate) eq_memo: Map<(V, V), bool>,
+}
+
+#[cfg(any(test, feature = "verify-caches"))]
+impl CacheVerifyState {
+    pub(crate) fn new(rate: u32) -> Self {
+        Self {
+            rate,
+            counter: 0,
+            in_verify: false,
+            bypass_eq_cache: false,
+            eq_memo: Map::default(),
+        }
+    }
+}
+
+thread_local! {
+    static SCOPED_VERIFY_CACHE_RATE: Cell<u32> = const { Cell::new(0) };
+}
+
+pub(crate) struct VerifyRateScope {
+    prev: u32,
+}
+
+impl VerifyRateScope {
+    pub(crate) fn enter(rate: u32) -> Self {
+        let prev = SCOPED_VERIFY_CACHE_RATE.with(|c| c.replace(rate));
+        Self { prev }
+    }
+}
+
+impl Drop for VerifyRateScope {
+    fn drop(&mut self) {
+        SCOPED_VERIFY_CACHE_RATE.with(|c| c.set(self.prev));
+    }
+}
+
+#[inline]
+pub(crate) fn current_scoped_verify_rate() -> u32 {
+    SCOPED_VERIFY_CACHE_RATE.with(Cell::get)
+}
+
+/// Top-level `GlobalArena` verification wrapper scoping `config.verify_cache_rate`
+/// into `Primitives::new` inside `scheduler::check_arena_v2`.
+pub fn check_arena_v2(arena: &GlobalArena, config: CheckConfig) -> (KernelOutcome, CheckStats) {
+    if config.verify_cache_rate != 0 && !VERIFY_CACHES_COMPILED {
+        return (
+            KernelOutcome::Declined(VERIFY_CACHES_UNAVAILABLE_MSG.to_string()),
+            CheckStats::default(),
+        );
+    }
+    let _guard = VerifyRateScope::enter(config.verify_cache_rate);
+    crate::scheduler::check_arena_v2(arena, config)
+}
+
+/// Consuming `GlobalArena` verification wrapper scoping `config.verify_cache_rate`.
+pub fn check_arena_v2_consuming(
+    arena: &mut GlobalArena,
+    config: CheckConfig,
+) -> (KernelOutcome, CheckStats) {
+    if config.verify_cache_rate != 0 && !VERIFY_CACHES_COMPILED {
+        return (
+            KernelOutcome::Declined(VERIFY_CACHES_UNAVAILABLE_MSG.to_string()),
+            CheckStats::default(),
+        );
+    }
+    let _guard = VerifyRateScope::enter(config.verify_cache_rate);
+    crate::scheduler::check_arena_v2_consuming(arena, config)
+}
+
+/// Consuming `GlobalArena` verification wrapper with post-check callback, scoping
+/// `config.verify_cache_rate`.
+pub fn check_arena_v2_consuming_with_post_check(
+    arena: &mut GlobalArena,
+    config: CheckConfig,
+    post_check: impl FnOnce(
+        &crate::audit_support::AuditProgramView<'_>,
+    ) -> Result<(), crate::types::KernelError>,
+) -> (KernelOutcome, CheckStats) {
+    if config.verify_cache_rate != 0 && !VERIFY_CACHES_COMPILED {
+        return (
+            KernelOutcome::Declined(VERIFY_CACHES_UNAVAILABLE_MSG.to_string()),
+            CheckStats::default(),
+        );
+    }
+    let _guard = VerifyRateScope::enter(config.verify_cache_rate);
+    crate::scheduler::check_arena_v2_consuming_with_post_check(arena, config, post_check)
+}
+
+impl Check<'_> {
+    #[inline(always)]
+    pub(crate) fn verify_active(&self) -> bool {
+        #[cfg(any(test, feature = "verify-caches"))]
+        {
+            self.verify_active
+        }
+        #[cfg(not(any(test, feature = "verify-caches")))]
+        {
+            false
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_verify_active(&mut self, active: bool) -> bool {
+        #[cfg(any(test, feature = "verify-caches"))]
+        {
+            let prev = self.verify_active;
+            self.verify_active = active;
+            prev
+        }
+        #[cfg(not(any(test, feature = "verify-caches")))]
+        {
+            let _ = active;
+            false
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn verify_bypass_eq(&self) -> bool {
+        #[cfg(any(test, feature = "verify-caches"))]
+        {
+            self.verify_active && self.verify_bypass_eq_cold()
+        }
+        #[cfg(not(any(test, feature = "verify-caches")))]
+        {
+            false
+        }
+    }
+}
+
+#[cfg(any(test, feature = "verify-caches"))]
+impl Check<'_> {
+    #[cold]
+    #[inline(never)]
+    fn verify_bypass_eq_cold(&self) -> bool {
+        self.verify.as_deref().is_some_and(|st| st.bypass_eq_cache)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn verify_eq_memo_get(&self, a: V, b: V) -> Option<bool> {
+        let pair = if a <= b { (a, b) } else { (b, a) };
+        self.verify
+            .as_deref()
+            .and_then(|st| st.eq_memo.get(&pair).copied())
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn verify_eq_memo_put(&mut self, a: V, b: V, val: bool) {
+        let pair = if a <= b { (a, b) } else { (b, a) };
+        if let Some(st) = self.verify.as_deref_mut() {
+            st.eq_memo.insert(pair, val);
+        }
+    }
+
+    #[inline]
+    fn should_verify_cache_hit(&mut self) -> bool {
+        if self.heap_cap != usize::MAX || self.depth >= MAX_NATIVE_OS_DEPTH.saturating_sub(32) {
+            return false;
+        }
+        let Some(st) = self.verify.as_deref_mut() else {
+            return false;
+        };
+        if st.in_verify || st.rate == 0 {
+            return false;
+        }
+        st.counter = st.counter.wrapping_add(1);
+        let rate = u64::from(st.rate);
+        rate == 1 || st.counter.is_multiple_of(rate)
+    }
+
+    fn with_cache_verify<T>(&mut self, bypass_eq: bool, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let saved_active = self.verify_active;
+        let (saved_in_verify, saved_bypass_eq) = {
+            let st = self.verify.as_deref_mut().expect("verify state present");
+            let prev = (st.in_verify, st.bypass_eq_cache);
+            st.in_verify = true;
+            st.bypass_eq_cache = bypass_eq;
+            if bypass_eq {
+                st.eq_memo.clear();
+            }
+            prev
+        };
+        let saved_steps = self.steps;
+        let saved_budget = self.budget;
+        let saved_in_spec = self.in_speculate;
+        let saved_spec_depth = self.spec_depth;
+        let saved_eq_impure = self.eq_impure;
+        let saved_whnf_used_k = self.whnf_used_k;
+
+        self.verify_active = bypass_eq;
+        self.steps = 0;
+        self.budget = u64::MAX;
+        self.in_speculate = false;
+        self.spec_depth = 0;
+        self.eq_impure = false;
+        self.whnf_used_k = false;
+
+        let res = f(self);
+
+        if let Some(st) = self.verify.as_deref_mut() {
+            if bypass_eq {
+                st.eq_memo.clear();
+            }
+            st.in_verify = saved_in_verify;
+            st.bypass_eq_cache = saved_bypass_eq;
+        }
+        self.verify_active = saved_active;
+        self.steps = saved_steps;
+        self.budget = saved_budget;
+        self.in_speculate = saved_in_spec;
+        self.spec_depth = saved_spec_depth;
+        self.eq_impure = saved_eq_impure;
+        self.whnf_used_k = saved_whnf_used_k;
+        res
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn eq_verifying(&mut self, a: V, b: V) -> R<bool> {
+        if self.verify_bypass_eq_cold() {
+            if let Some(v) = self.verify_eq_memo_get(a, b) {
+                return Ok(v);
+            }
+            let yes = if self.depth >= NATIVE_DEPTH_LIMIT {
+                self.eq_iter(a, b)?
+            } else {
+                self.start()?;
+                let res = self.compare(a, b);
+                self.depth -= 1;
+                res?
+            };
+            self.verify_eq_memo_put(a, b, yes);
+            return Ok(yes);
+        }
+        let use_uf = self.transparency == crate::TransparencyMode::All;
+        if use_uf && self.h.uf_find(a) == self.h.uf_find(b) {
+            self.verify_eq_hit(a, b)?;
+            return Ok(true);
+        }
+        if let Some(v) = self.h.equal.get(a, b) {
+            if v {
+                self.verify_eq_hit(a, b)?;
+                self.eq_impure = true;
+            }
+            return Ok(v);
+        }
+        if self.depth >= NATIVE_DEPTH_LIMIT {
+            let yes = self.eq_iter(a, b)?;
+            if yes {
+                self.eq_impure = true;
+            }
+            return Ok(yes);
+        }
+        let saved_impure = self.eq_impure;
+        self.eq_impure = false;
+        self.start()?;
+        let res = self.compare(a, b);
+        self.depth -= 1;
+        let child_impure = self.eq_impure;
+        let yes = match res {
+            Ok(v) => v,
+            Err(err) => {
+                self.eq_impure = saved_impure;
+                return Err(err);
+            }
+        };
+        if use_uf && yes && !child_impure {
+            self.h.uf_union(a, b);
+            self.eq_impure = saved_impure;
+        } else {
+            self.h.equal.put(a, b, yes);
+            self.eq_impure = saved_impure || (yes && child_impure);
+        }
+        Ok(yes)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn verify_eval_hit(&mut self, e: E, env: Env, cached: V) -> R<()> {
+        if !self.should_verify_cache_hit() {
+            return Ok(());
+        }
+        self.with_cache_verify(false, |this| {
+            let recomputed = match this.eval_uncached(e, env) {
+                Ok(v) => v,
+                Err(err) => {
+                    return Err(V2Error::invalid(
+                        "CACHE_VERIFY_MISMATCH",
+                        format!(
+                            "cache verification mismatch: eval hit recomputation failed: {err:?}"
+                        ),
+                    ));
+                }
+            };
+            if recomputed != cached && !this.same_syntax(recomputed, cached)? {
+                return Err(V2Error::invalid(
+                    "CACHE_VERIFY_MISMATCH",
+                    format!(
+                        "cache verification mismatch: eval hit {} != recomputed {}",
+                        this.describe(cached, 4),
+                        this.describe(recomputed, 4)
+                    ),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn verify_infer_cache_if_hit(&mut self, v: V) -> R<()> {
+        let m = self.h.memo[v as usize].ty;
+        if m != 0 && (m & crate::ABS) == 0 {
+            self.verify_infer_hit(v, m)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn verify_infer_hit(&mut self, v: V, cached_ty: V) -> R<()> {
+        if !self.should_verify_cache_hit() {
+            return Ok(());
+        }
+        self.with_cache_verify(false, |this| {
+            let recomputed = match this.infer_uncached(v) {
+                Ok(ty) => ty,
+                Err(err) => {
+                    return Err(V2Error::invalid(
+                        "CACHE_VERIFY_MISMATCH",
+                        format!(
+                            "cache verification mismatch: infer hit recomputation failed: {err:?}"
+                        ),
+                    ));
+                }
+            };
+            if recomputed != cached_ty && !this.eq(recomputed, cached_ty)? {
+                return Err(V2Error::invalid(
+                    "CACHE_VERIFY_MISMATCH",
+                    format!(
+                        "cache verification mismatch: infer hit {} != recomputed {}",
+                        this.describe(cached_ty, 4),
+                        this.describe(recomputed, 4)
+                    ),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn verify_known_type_hit(&mut self, v: V, cached_ty: V) -> R<()> {
+        if !self.should_verify_cache_hit() {
+            return Ok(());
+        }
+        self.with_cache_verify(false, |this| {
+            let recomputed = match this.known_type_uncached(v) {
+                Ok(ty) => ty,
+                Err(err) => {
+                    return Err(V2Error::invalid(
+                        "CACHE_VERIFY_MISMATCH",
+                        format!(
+                            "cache verification mismatch: known_type hit recomputation failed: {err:?}"
+                        ),
+                    ));
+                }
+            };
+            if recomputed != cached_ty && !this.eq(recomputed, cached_ty)? {
+                return Err(V2Error::invalid(
+                    "CACHE_VERIFY_MISMATCH",
+                    format!(
+                        "cache verification mismatch: known_type hit {} != recomputed {}",
+                        this.describe(cached_ty, 4),
+                        this.describe(recomputed, 4)
+                    ),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn verify_eq_hit(&mut self, a: V, b: V) -> R<()> {
+        if !self.should_verify_cache_hit() {
+            return Ok(());
+        }
+        self.with_cache_verify(true, |this| {
+            let ok = this.eq_uncached(a, b)?;
+            if !ok {
+                return Err(V2Error::invalid(
+                    "CACHE_VERIFY_MISMATCH",
+                    format!(
+                        "cache verification mismatch: eq hit claimed {} == {}, uncached check returned false",
+                        this.describe(a, 4),
+                        this.describe(b, 4)
+                    ),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn verify_whnf_hit(&mut self, t: V, cached_v: V) -> R<()> {
+        if !self.should_verify_cache_hit() {
+            return Ok(());
+        }
+        self.with_cache_verify(false, |this| {
+            let recomputed = this.whnf_uncached(t)?;
+            if recomputed != cached_v && !this.eq(recomputed, cached_v)? {
+                return Err(V2Error::invalid(
+                    "CACHE_VERIFY_MISMATCH",
+                    format!(
+                        "cache verification mismatch: whnf hit {} != recomputed {}",
+                        this.describe(cached_v, 4),
+                        this.describe(recomputed, 4)
+                    ),
+                ));
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(not(any(test, feature = "verify-caches")))]
+impl Check<'_> {
+    #[inline(always)]
+    pub(crate) fn verify_eq_memo_get(&self, _a: V, _b: V) -> Option<bool> {
+        None
+    }
+
+    #[inline(always)]
+    pub(crate) fn verify_eq_memo_put(&mut self, _a: V, _b: V, _val: bool) {}
+
+    #[inline(always)]
+    pub(crate) fn eq_verifying(&mut self, _a: V, _b: V) -> R<bool> {
+        Ok(false)
+    }
+
+    #[inline(always)]
+    pub(crate) fn verify_eval_hit(&mut self, _e: E, _env: Env, _cached: V) -> R<()> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn verify_infer_cache_if_hit(&mut self, _v: V) -> R<()> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn verify_infer_hit(&mut self, _v: V, _cached_ty: V) -> R<()> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn verify_known_type_hit(&mut self, _v: V, _cached_ty: V) -> R<()> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn verify_eq_hit(&mut self, _a: V, _b: V) -> R<()> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn verify_whnf_hit(&mut self, _t: V, _cached_v: V) -> R<()> {
+        Ok(())
+    }
+}

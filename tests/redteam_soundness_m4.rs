@@ -842,6 +842,7 @@ fn assert_accepted_all_threads(arena: &GlobalArena, policy: CheckPolicy, label: 
                 num_threads: threads,
                 policy,
                 cache_shard_limit: 4096,
+                verify_cache_rate: 0,
             },
         );
         assert!(
@@ -871,6 +872,7 @@ fn assert_rejected_all_threads(
                 num_threads: threads,
                 policy,
                 cache_shard_limit: 4096,
+                verify_cache_rate: 0,
             },
         );
         assert!(
@@ -3538,9 +3540,61 @@ fn m4_nat_dos_guard_huge_pow_and_shift_left_no_oom_or_panic() {
                     ..CheckConfig::default()
                 },
             );
+            if is_pow {
+                // #446: `Nat.pow 2 (2^128) != 0` is provably false in O(1) via the
+                // monotone bit-length lower bound without hitting `NAT_POW_LIMIT`.
+                assert!(
+                    matches!(out, KernelOutcome::Rejected(ref e) if e.code == "TYPE_MISMATCH"),
+                    "provably false huge Nat.pow vs literal 0 must return Rejected(TYPE_MISMATCH) on {threads}T, got {out:?}"
+                );
+            } else {
+                assert!(
+                    matches!(out, KernelOutcome::Declined(ref msg) if msg.contains(expected_tag)),
+                    "over-cap {expected_tag} must return Declined (exit 2) rather than Rejected (exit 1) on {threads}T, got {out:?}"
+                );
+            }
+        }
+    }
+
+    // Over-cap `Nat.pow` vs another non-literal `Nat.pow` (`2^(2^128) = 4^(2^127)`) still
+    // declines cleanly with `NAT_POW_LIMIT` (exit 2) without OOM or panic.
+    {
+        let b = Builder::new();
+        let (eq_n, eq_refl, _) = b.add_eq();
+        let (bool_n, _, _, _) = b.add_bool();
+        let (nat_n, _, _, _) = b.add_nat();
+        let ops = b.add_nat_14_ops(nat_n, bool_n);
+        let l1 = b.l_succ(LevelId::ZERO);
+        let nat_c = b.cnst(nat_n, &[]);
+        let eq1 = b.cnst(eq_n, &[l1]);
+        let refl1 = b.cnst(eq_refl, &[l1]);
+        let n2 = b.nat_u64(2);
+        let n4 = b.nat_u64(4);
+        let huge = b.nat_big(&big_2p128);
+        let half_huge = b.nat_big(&(BigUint::from(1u64) << 127));
+        let lhs = b.app(b.cnst(ops.pow, &[]), &[n2, huge]);
+        let rhs = b.app(b.cnst(ops.pow, &[]), &[n4, half_huge]);
+        let thm_n = b.name(&["overCapPowIdentity"]);
+        b.push_decl(Decl::Theorem {
+            name: thm_n,
+            level_params: Box::new([]),
+            ty: b.app(eq1, &[nat_c, lhs, rhs]),
+            val: b.app(refl1, &[nat_c, rhs]),
+            all: Box::new([thm_n]),
+        });
+        let arena = b.finish();
+        for threads in THREAD_MATRIX {
+            let (out, _) = check_arena_v2(
+                &arena,
+                CheckConfig {
+                    num_threads: threads,
+                    policy: CheckPolicy::StrictArena,
+                    ..CheckConfig::default()
+                },
+            );
             assert!(
-                matches!(out, KernelOutcome::Declined(ref msg) if msg.contains(expected_tag)),
-                "over-cap {expected_tag} must return Declined (exit 2) rather than Rejected (exit 1) on {threads}T, got {out:?}"
+                matches!(out, KernelOutcome::Declined(ref msg) if msg.contains("NAT_POW_LIMIT")),
+                "over-cap Nat.pow identity must return Declined(NAT_POW_LIMIT) on {threads}T, got {out:?}"
             );
         }
     }
@@ -4177,6 +4231,7 @@ fn m4_parallel_olean_library_skips_unsafe_keeps_partial_opaque_and_counts_trust(
                 num_threads: threads,
                 policy: CheckPolicy::StrictArena,
                 cache_shard_limit: 4096,
+                verify_cache_rate: 0,
             },
         );
         assert!(
@@ -4190,6 +4245,7 @@ fn m4_parallel_olean_library_skips_unsafe_keeps_partial_opaque_and_counts_trust(
                 num_threads: threads,
                 policy: CheckPolicy::OleanLibrary,
                 cache_shard_limit: 4096,
+                verify_cache_rate: 0,
             },
         );
         assert!(
@@ -4504,6 +4560,7 @@ fn m4_parallel_valid_multi_branch_dag_identical_check_stats_1_2_4_8() {
                 num_threads: threads,
                 policy: CheckPolicy::StrictArena,
                 cache_shard_limit: 4096,
+                verify_cache_rate: 0,
             },
         );
         assert!(
@@ -4544,6 +4601,7 @@ fn m4_parallel_valid_multi_branch_dag_identical_check_stats_1_2_4_8() {
                 num_threads: threads,
                 policy: CheckPolicy::OleanLibrary,
                 cache_shard_limit: 4096,
+                verify_cache_rate: 0,
             },
         );
         assert!(matches!(outcome, KernelOutcome::Accepted));
@@ -4576,6 +4634,7 @@ fn m4_parallel_cache_isolation_zero_vs_nonzero_shard_limit_1_2_4_8() {
                     num_threads: threads,
                     policy: CheckPolicy::StrictArena,
                     cache_shard_limit: shard_limit,
+                    verify_cache_rate: 0,
                 },
             );
             assert!(matches!(out, KernelOutcome::Accepted));
@@ -4662,6 +4721,7 @@ fn m4_parallel_cache_isolation_zero_vs_nonzero_shard_limit_1_2_4_8() {
                     num_threads: threads,
                     policy: CheckPolicy::StrictArena,
                     cache_shard_limit: shard_limit,
+                    verify_cache_rate: 0,
                 },
             );
             assert!(
@@ -4710,6 +4770,7 @@ fn m4_parallel_ndjson_bad_and_good_equivalence_1_2_4_8() {
                 num_threads: threads,
                 policy: CheckPolicy::OleanLibrary,
                 cache_shard_limit: 4096,
+                verify_cache_rate: 0,
             },
         );
         assert!(matches!(out, KernelOutcome::Accepted));

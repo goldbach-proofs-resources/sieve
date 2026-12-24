@@ -2078,3 +2078,20 @@ replacement = '''                || info.ctors.len() != 2
 target = "lib"
 positive_test = "nat::tests::eq_refl_accepts_canonical_shape"
 negative_test = "prim_cert::tests::issue423_certifier_bounds_omega_dos_and_distinguishes_forged_vs_canonical_nat_add"
+
+[[guards]]
+id = "v2_ind_nested_index_type_occ"
+category = "inductive"
+file = "crates/flk-kernel/src/inductive.rs"
+description = "Nested inductive container index types cannot mention the outer inductive family being defined"
+anchor = '''        if let Some(b) = nested_block {
+            if self.occurs(b, t, false)? {
+                return Err(V2Error::invalid(
+                    "NESTED_INDEX_OCC",'''
+replacement = '''        if let Some(b) = nested_block {
+            if false && self.occurs(b, t, false)? {
+                return Err(V2Error::invalid(
+                    "NESTED_INDEX_OCC",'''
+target = "lib"
+positive_test = "tests::issue446_nested_inductive_non_recursive_index_accepted"
+negative_test = "tests::issue446_nested_inductive_index_mentioning_outer_rejected"

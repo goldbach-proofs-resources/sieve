@@ -11,6 +11,7 @@ default = ["native-io", "compute-accel"]
 native-io = []
 compute-accel = []
 force-iter = []
+verify-caches = []
 
 [dependencies]
 flk-ir = { workspace = true }

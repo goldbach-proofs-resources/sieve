@@ -1213,6 +1213,7 @@ fn valid_rich_arena_equivalent_across_1_4_8_threads() {
                 num_threads: threads,
                 policy: CheckPolicy::StrictArena,
                 cache_shard_limit: 4096,
+                verify_cache_rate: 0,
             },
         );
         assert!(
@@ -1714,6 +1715,7 @@ fn olean_library_policy_partial_opaque_unsafe_skipped_and_trust_axioms() {
                 num_threads: threads,
                 policy: CheckPolicy::OleanLibrary,
                 cache_shard_limit: 4096,
+                verify_cache_rate: 0,
             },
         );
         assert!(
@@ -1753,6 +1755,7 @@ fn olean_library_policy_partial_opaque_unsafe_skipped_and_trust_axioms() {
                     num_threads: threads,
                     policy: CheckPolicy::OleanLibrary,
                     cache_shard_limit: 4096,
+                    verify_cache_rate: 0,
                 },
             );
             assert!(
@@ -1782,6 +1785,7 @@ fn olean_library_policy_partial_opaque_unsafe_skipped_and_trust_axioms() {
                     num_threads: threads,
                     policy: CheckPolicy::OleanLibrary,
                     cache_shard_limit: 4096,
+                    verify_cache_rate: 0,
                 },
             );
             assert!(
@@ -1812,6 +1816,7 @@ fn olean_library_policy_partial_opaque_unsafe_skipped_and_trust_axioms() {
                     num_threads: threads,
                     policy: CheckPolicy::OleanLibrary,
                     cache_shard_limit: 4096,
+                    verify_cache_rate: 0,
                 },
             );
             assert!(
@@ -1839,6 +1844,7 @@ fn olean_library_policy_partial_opaque_unsafe_skipped_and_trust_axioms() {
                     num_threads: threads,
                     policy: CheckPolicy::OleanLibrary,
                     cache_shard_limit: 4096,
+                    verify_cache_rate: 0,
                 },
             );
             assert!(
@@ -2021,6 +2027,7 @@ fn topo_sort_olean_auto_param_and_inductive_avoids_artificial_cycle() {
             num_threads: 1,
             policy: CheckPolicy::OleanLibrary,
             cache_shard_limit: 4096,
+            verify_cache_rate: 0,
         },
     )
     .0;
@@ -2049,6 +2056,7 @@ fn topo_sort_olean_auto_param_and_inductive_avoids_artificial_cycle() {
                 num_threads: threads,
                 policy: CheckPolicy::OleanLibrary,
                 cache_shard_limit: 4096,
+                verify_cache_rate: 0,
             },
         );
         assert!(
@@ -2099,6 +2107,7 @@ fn topo_sort_olean_truly_cyclic_arena_still_rejected() {
                     num_threads: threads,
                     policy: CheckPolicy::OleanLibrary,
                     cache_shard_limit: 4096,
+                    verify_cache_rate: 0,
                 },
             );
             assert!(
@@ -2207,6 +2216,7 @@ fn topo_sort_olean_truly_cyclic_arena_still_rejected() {
                     num_threads: threads,
                     policy: CheckPolicy::OleanLibrary,
                     cache_shard_limit: 4096,
+                    verify_cache_rate: 0,
                 },
             );
             assert!(
@@ -2239,6 +2249,7 @@ fn topo_sort_olean_truly_cyclic_arena_still_rejected() {
                     num_threads: threads,
                     policy: CheckPolicy::OleanLibrary,
                     cache_shard_limit: 4096,
+                    verify_cache_rate: 0,
                 },
             );
             assert!(
@@ -2317,6 +2328,7 @@ fn strict_arena_vs_olean_library_same_arena_and_mixed_unsafe_block() {
                 num_threads: threads,
                 policy: CheckPolicy::StrictArena,
                 cache_shard_limit: 4096,
+                verify_cache_rate: 0,
             },
         );
         assert!(
@@ -2330,6 +2342,7 @@ fn strict_arena_vs_olean_library_same_arena_and_mixed_unsafe_block() {
                 num_threads: threads,
                 policy: CheckPolicy::OleanLibrary,
                 cache_shard_limit: 4096,
+                verify_cache_rate: 0,
             },
         );
         assert!(
@@ -2389,6 +2402,7 @@ fn strict_arena_vs_olean_library_same_arena_and_mixed_unsafe_block() {
                 num_threads: threads,
                 policy: CheckPolicy::OleanLibrary,
                 cache_shard_limit: 4096,
+                verify_cache_rate: 0,
             },
         );
         assert!(
@@ -2799,6 +2813,7 @@ fn wave1_fix_ofnat_lit_add_accept_and_bad_reject() {
                 num_threads: threads,
                 policy: CheckPolicy::StrictArena,
                 cache_shard_limit: 4096,
+                verify_cache_rate: 0,
             },
         );
         assert!(
@@ -2811,6 +2826,7 @@ fn wave1_fix_ofnat_lit_add_accept_and_bad_reject() {
                 num_threads: threads,
                 policy: CheckPolicy::OleanLibrary,
                 cache_shard_limit: 4096,
+                verify_cache_rate: 0,
             },
         );
         assert!(
@@ -5217,6 +5233,7 @@ fn issue197_lazy_type_annotations_and_lazy_persistent_levels_parallel_parity() {
             num_threads: threads,
             policy: CheckPolicy::StrictArena,
             cache_shard_limit: 4096,
+            verify_cache_rate: 0,
         };
         let (out, stats) = check_arena_with_config(&good_arena, cfg);
         assert!(
@@ -5304,6 +5321,7 @@ fn incremental_axiom_upgrade_referencing_nat_rec_matches_full_check() {
         num_threads: 2,
         policy: CheckPolicy::OleanLibrary,
         cache_shard_limit: 64,
+        verify_cache_rate: 0,
     };
 
     // 1. Full check (`topo_sort_olean_arena` + `check_arena_with_config`) -> Accepted.
@@ -5550,6 +5568,7 @@ fn incremental_upgraded_base_theorem_unfolded_by_delta_and_ordering_parity() {
         num_threads: 2,
         policy: CheckPolicy::OleanLibrary,
         cache_shard_limit: 64,
+        verify_cache_rate: 0,
     };
     let (sess_res, _) = V2Session::from_arena(&b.arena, cfg);
     let mut session = sess_res.expect("base with Box + h_base + wrap_h verifies");
@@ -7205,6 +7224,7 @@ fn issue270_dag_invalid_expr_and_unsorted_ind_blocks_rejected_end_to_end() {
         num_threads: 2,
         policy: CheckPolicy::StrictArena,
         cache_shard_limit: 64,
+        verify_cache_rate: 0,
     };
     let (sess_res, _) = V2Session::from_arena(&b1.arena, cfg);
     let mut sess1 = sess_res.expect("valid base arena verifies");
@@ -7278,6 +7298,7 @@ fn chunk_parallel_matches_sequential_on_rich_arena_and_adversarial_cases() {
                 num_threads: threads,
                 policy: CheckPolicy::StrictArena,
                 cache_shard_limit: 4096,
+                verify_cache_rate: 0,
             },
         );
         assert!(

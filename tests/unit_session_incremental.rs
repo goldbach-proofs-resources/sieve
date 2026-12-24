@@ -84,6 +84,7 @@ fn incremental_session_retains_base_cache_across_delta_rollbacks() {
         num_threads: 2,
         policy: CheckPolicy::OleanLibrary,
         cache_shard_limit: 64,
+        verify_cache_rate: 0,
     };
     let (session_res, base_stats) = V2Session::from_arena(&arena, cfg);
     let mut session = session_res.expect("base arena must verify");
@@ -151,6 +152,7 @@ fn incremental_session_rejects_different_arena_with_same_length() {
         num_threads: 1,
         policy: CheckPolicy::OleanLibrary,
         cache_shard_limit: 16,
+        verify_cache_rate: 0,
     };
     let (session_res, _) = V2Session::from_arena(&arena_a, cfg);
     let mut session = session_res.expect("base arena_a verifies");
@@ -219,6 +221,7 @@ fn incremental_compiler_partials_keep_signature_and_body_visibility_isolated() {
         num_threads: 2,
         policy: CheckPolicy::OleanLibrary,
         cache_shard_limit: 32,
+        verify_cache_rate: 0,
     };
     let (session_res, _) = V2Session::from_arena(&arena, cfg);
     let mut session = session_res.expect("base with compiler partial verifies");
@@ -392,6 +395,7 @@ fn topo_sort_arena_range_reorders_out_of_order_delta_without_touching_base() {
         num_threads: 2,
         policy: CheckPolicy::OleanLibrary,
         cache_shard_limit: 32,
+        verify_cache_rate: 0,
     };
     let (session_res, _) = V2Session::from_arena(&arena, cfg);
     let mut session = session_res.expect("base verifies");
@@ -556,6 +560,7 @@ fn issue328_v2_tx_persistent_cache_transparency_modes_and_step_budget() {
         num_threads: 1,
         policy: CheckPolicy::StrictArena,
         cache_shard_limit: 16,
+        verify_cache_rate: 0,
     };
     let (session_res, _) = V2Session::from_arena(&arena, cfg);
     let mut session = session_res.expect("base session valid");
@@ -728,6 +733,7 @@ fn issue344_v2session_failed_wave_cannot_be_unpoisoned_by_rollback_or_tx() {
         num_threads: 1,
         policy: CheckPolicy::StrictArena,
         cache_shard_limit: 16,
+        verify_cache_rate: 0,
     };
     let mut session = V2Session::new(cfg);
     assert!(matches!(
@@ -872,6 +878,7 @@ fn issue344_v2session_declined_wave_rolls_back_and_poisons() {
         num_threads: 1,
         policy: CheckPolicy::StrictArena,
         cache_shard_limit: 16,
+        verify_cache_rate: 0,
     };
     let mut session = V2Session::new(cfg);
     assert!(matches!(
@@ -936,6 +943,7 @@ fn issue344_v2_tx_rejects_arena_rollback_truncation_and_extra_theorems() {
             num_threads: 1,
             policy: CheckPolicy::StrictArena,
             cache_shard_limit: 16,
+            verify_cache_rate: 0,
         };
         let (res, _) = V2Session::from_arena(&arena, cfg);
         (arena, res.expect("base valid"), prop)
@@ -1052,5 +1060,139 @@ fn issue344_v2_tx_rejects_arena_rollback_truncation_and_extra_theorems() {
             session.try_begin_tx(&mut arena).err().unwrap().code,
             "SESSION_FAILED"
         );
+    }
+}
+
+#[test]
+fn issue450_v2_session_new_verify_cache_rate_fails_closed_when_uncompiled() {
+    let mut arena = GlobalArena::new();
+    let prop = arena.intern_sort(LevelId::ZERO);
+    let n_a = arena.intern_name_str(NameId::ANONYMOUS, "BaseA");
+    let e_a = arena.intern_const(n_a, &[]);
+    arena.push_decl(Decl::Axiom {
+        name: n_a,
+        level_params: Box::default(),
+        ty: prop,
+        is_unsafe: false,
+    });
+    let n_cand = arena.intern_name_str(NameId::ANONYMOUS, "CandThm");
+    let cand_thm = Decl::Theorem {
+        name: n_cand,
+        level_params: Box::default(),
+        ty: prop,
+        val: e_a,
+        all: vec![n_cand].into(),
+    };
+
+    let cfg = CheckConfig {
+        num_threads: 1,
+        policy: CheckPolicy::StrictArena,
+        cache_shard_limit: 16,
+        verify_cache_rate: 1,
+    };
+
+    if !fast_lean_kernel::kernel::VERIFY_CACHES_COMPILED {
+        let mut session = V2Session::new(cfg);
+
+        assert!(
+            matches!(
+                session.verify_wave_durable(&arena, 0),
+                KernelOutcome::Declined(ref msg) if msg.contains("verify-caches")
+            ),
+            "verify_wave_durable must fail closed when verify-caches is not compiled"
+        );
+        assert!(
+            matches!(
+                session.verify_wave(&arena, 0, &[]),
+                KernelOutcome::Declined(ref msg) if msg.contains("verify-caches")
+            ),
+            "verify_wave must fail closed when verify-caches is not compiled"
+        );
+        assert!(
+            matches!(
+                session.verify_wave_theorems_with_extras_and_deps(&arena, 0, &[], &[], None),
+                KernelOutcome::Declined(ref msg) if msg.contains("verify-caches")
+            ),
+            "verify_wave_theorems_with_extras_and_deps must fail closed when verify-caches is not compiled"
+        );
+        assert!(
+            matches!(
+                session.check_delta(&arena, 1, &[], &[]).0,
+                KernelOutcome::Declined(ref msg) if msg.contains("verify-caches")
+            ),
+            "check_delta must fail closed when verify-caches is not compiled"
+        );
+        let batch =
+            session.check_batch_theorems_parallel(&arena, std::slice::from_ref(&cand_thm), 1);
+        assert_eq!(batch.len(), 1);
+        assert!(
+            matches!(
+                &batch[0],
+                KernelOutcome::Declined(msg) if msg.contains("verify-caches")
+            ),
+            "check_batch_theorems_parallel must fail closed when verify-caches is not compiled"
+        );
+        assert_eq!(
+            session
+                .try_begin_tx(&mut arena)
+                .err()
+                .expect("try_begin_tx must fail closed")
+                .code,
+            "VERIFY_CACHES_UNAVAILABLE"
+        );
+        {
+            let mut tx = session.begin_tx(&mut arena);
+            assert_eq!(
+                tx.infer_expr(&LocalCtx::new(), prop, &[])
+                    .expect_err("begin_tx query must fail closed")
+                    .code,
+                "VERIFY_CACHES_UNAVAILABLE"
+            );
+            let n_tx = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "TxA");
+            assert_eq!(
+                tx.add_decl(Decl::Axiom {
+                    name: n_tx,
+                    level_params: Box::default(),
+                    ty: prop,
+                    is_unsafe: false,
+                })
+                .expect_err("begin_tx add_decl must fail closed")
+                .code,
+                "VERIFY_CACHES_UNAVAILABLE"
+            );
+            assert!(
+                matches!(
+                    tx.verify_delta_with_policy(1, &[], &[], CheckPolicy::StrictArena).0,
+                    KernelOutcome::Declined(ref msg) if msg.contains("verify-caches")
+                ),
+                "begin_tx verify_delta_with_policy must return Declined"
+            );
+            assert_eq!(
+                tx.try_commit()
+                    .expect_err("begin_tx try_commit must fail closed")
+                    .code,
+                "VERIFY_CACHES_UNAVAILABLE"
+            );
+        }
+        assert_eq!(session.verified_decl_len(), 0);
+    } else {
+        // Under `--features verify-caches`, the same `V2Session::new` + `V2Transaction` flow succeeds.
+        let mut session = V2Session::new(cfg);
+        assert!(matches!(
+            session.verify_wave_durable(&arena, 0),
+            KernelOutcome::Accepted
+        ));
+        let mut tx = session.try_begin_tx(&mut arena).expect("try_begin_tx");
+        assert_eq!(tx.infer_expr(&LocalCtx::new(), e_a, &[]).unwrap(), prop);
+        let n_b = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "TxB");
+        tx.add_decl(Decl::Axiom {
+            name: n_b,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        })
+        .expect("add_decl succeeds under verify-caches");
+        tx.try_commit()
+            .expect("commit succeeds under verify-caches");
     }
 }

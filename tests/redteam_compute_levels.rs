@@ -380,6 +380,7 @@ fn assert_strict_accepted(arena: &GlobalArena, label: &str) {
                 num_threads: threads,
                 policy: CheckPolicy::StrictArena,
                 cache_shard_limit: 4096,
+                verify_cache_rate: 0,
             },
         );
         assert!(
@@ -397,6 +398,7 @@ fn assert_strict_rejected(arena: &GlobalArena, expected_code: &str, label: &str)
                 num_threads: threads,
                 policy: CheckPolicy::StrictArena,
                 cache_shard_limit: 4096,
+                verify_cache_rate: 0,
             },
         );
         assert!(

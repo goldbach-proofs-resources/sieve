@@ -1748,7 +1748,13 @@ pub fn check_direct_program(
     stats.dag_time = setup_start.elapsed();
 
     let check_start = Timer::now();
-    let prim = Primitives::new(&view);
+    if config.verify_cache_rate != 0 && !crate::VERIFY_CACHES_COMPILED {
+        return (
+            KernelOutcome::Declined(crate::verify_cache::VERIFY_CACHES_UNAVAILABLE_MSG.to_string()),
+            stats,
+        );
+    }
+    let prim = Primitives::new_with_verify_rate(&view, config.verify_cache_rate);
     let naturals = SharedNaturals::default();
 
     let checked_res: R<usize> = run_program_phases(&view, &prim, &naturals, workers);

@@ -90,6 +90,9 @@ impl Check<'_> {
     }
 
     pub(crate) fn sort(&mut self, t: V) -> R<U> {
+        if self.verify_active() {
+            self.verify_infer_cache_if_hit(t)?;
+        }
         let ty = self.infer(t)?;
         if let Val::Sort(l) = self.node(ty) {
             return Ok(l);
@@ -124,7 +127,11 @@ impl Check<'_> {
     pub(crate) fn known_type(&mut self, v: V) -> R<V> {
         let ty = self.h.memo[v as usize].ty;
         if ty != 0 {
-            return Ok(ty & !ABS);
+            let out = ty & !ABS;
+            if self.verify_active() {
+                self.verify_known_type_hit(v, out)?;
+            }
+            return Ok(out);
         }
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return self.known_type_iter(v);
@@ -145,6 +152,19 @@ impl Check<'_> {
         };
         self.h.memo[v as usize].ty = t | ABS;
         Ok(t)
+    }
+
+    /// Recompute `known_type(v)` bypassing `self.h.memo[v].ty` without adding a second
+    /// call site to `known_type_inner` (preserving single-caller LLVM inlining).
+    #[cfg(any(test, feature = "verify-caches"))]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn known_type_uncached(&mut self, v: V) -> R<V> {
+        let saved = self.h.memo[v as usize].ty;
+        self.h.memo[v as usize].ty = 0;
+        let res = self.known_type(v);
+        self.h.memo[v as usize].ty = saved;
+        res
     }
 
     #[inline(always)]
@@ -354,6 +374,9 @@ impl Check<'_> {
     pub(crate) fn check(&mut self, v: V, t: V) -> R<()> {
         let known = self.h.memo[v as usize].ty;
         if t == known {
+            if self.verify_active() {
+                self.verify_infer_hit(v, known)?;
+            }
             return Ok(());
         }
         if self.depth >= NATIVE_DEPTH_LIMIT {
@@ -368,6 +391,9 @@ impl Check<'_> {
 
     #[inline(always)]
     fn check_inferred(&mut self, v: V, t: V) -> R<()> {
+        if self.verify_active() {
+            self.verify_infer_cache_if_hit(v)?;
+        }
         {
             let ty = self.infer(v)?;
             if !self.eq(ty, t)? {
@@ -392,6 +418,9 @@ impl Check<'_> {
         loop {
             let known = self.h.memo[v as usize].ty;
             if t == known {
+                if self.verify_active() {
+                    self.verify_infer_hit(v, known)?;
+                }
                 break;
             }
             if known == 0 || (known & ABS) != 0 {
@@ -636,6 +665,9 @@ impl Check<'_> {
             } else {
                 let fm = self.h.memo[f as usize].ty;
                 if fm != 0 && (fm & ABS) == 0 {
+                    if self.verify_active() {
+                        self.verify_infer_hit(f, fm)?;
+                    }
                     ty = fm;
                 }
             }
@@ -698,6 +730,9 @@ impl Check<'_> {
         }
         if ty == 0 {
             ty = if VERIFY {
+                if self.verify_active() {
+                    self.verify_infer_cache_if_hit(f)?;
+                }
                 self.infer(f)?
             } else {
                 self.known_type(f)?
@@ -784,6 +819,19 @@ impl Check<'_> {
         Ok(ty)
     }
 
+    /// Recompute `infer(v)` bypassing `self.h.memo[v].ty` without adding a second call site
+    /// to `infer_inner` (preserving single-caller LLVM inlining).
+    #[cfg(any(test, feature = "verify-caches"))]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn infer_uncached(&mut self, v: V) -> R<V> {
+        let saved = self.h.memo[v as usize].ty;
+        self.h.memo[v as usize].ty = 0;
+        let res = self.infer(v);
+        self.h.memo[v as usize].ty = saved;
+        res
+    }
+
     #[inline(always)]
     fn infer_inner(&mut self, v: V) -> R<V> {
         let ty = match self.node(v) {
@@ -848,12 +896,18 @@ impl Check<'_> {
                 self.sort(domain)?;
                 let x = self.eigen(domain, self.top(v));
                 let body = self.inst(s, x)?;
+                if self.verify_active() {
+                    self.verify_infer_cache_if_hit(body)?;
+                }
                 let ty = self.infer(body)?;
                 self.abstract_pi(x, ty)
             }
             Val::Let(t, x, b) => {
                 self.sort(t)?;
                 self.check(x, t)?;
+                if self.verify_active() {
+                    self.verify_infer_cache_if_hit(b)?;
+                }
                 self.infer(b)?
             }
             Val::Proj(n, i, x) => self.project_type(n, i, x, false)?,
@@ -877,6 +931,9 @@ impl Check<'_> {
         let ty = if known {
             self.known_type(x)?
         } else {
+            if self.verify_active() {
+                self.verify_infer_cache_if_hit(x)?;
+            }
             self.infer(x)?
         };
         self.project_type_from_obj_ty(n, idx, x, ty)
@@ -1146,6 +1203,9 @@ impl Check<'_> {
             let cached = self.h.memo[cur as usize].ty;
             if cached != 0 {
                 result = cached & !ABS;
+                if self.verify_active() {
+                    self.verify_known_type_hit(cur, result)?;
+                }
                 if orig != cur && self.h.memo[orig as usize].ty == 0 {
                     self.h.memo[orig as usize].ty = result | ABS;
                 }
@@ -1420,9 +1480,14 @@ impl Check<'_> {
                 lam_v: V,
                 t: V,
             },
+            EndoChain {
+                start: usize,
+                ty: V,
+            },
         }
 
         let mut stack: Vec<Frame> = Vec::with_capacity(128);
+        let mut endo_nodes: Vec<V> = Vec::new();
         let mut goal = initial;
         let mut result: V;
 
@@ -1509,6 +1574,9 @@ impl Check<'_> {
                 IterGoal::Infer(v) => {
                     let m = self.h.memo[v as usize].ty;
                     if m != 0 && (m & ABS) == 0 {
+                        if self.verify_active() {
+                            self.verify_infer_hit(v, m)?;
+                        }
                         result = m;
                     } else {
                         match self.node(v) {
@@ -1547,6 +1615,68 @@ impl Check<'_> {
                             }
                             Val::App(f, start, n) => {
                                 let st = start as usize;
+                                if n == 1 && !self.verify_active() {
+                                    let fm = self.h.memo[f as usize].ty;
+                                    if fm != 0 && (fm & ABS) == 0 {
+                                        if let Val::Pi(domain, scope) = self.node(fm) {
+                                            if (scope.0 & ABS) == 0
+                                                && (self.p.uses[scope.0 as usize]
+                                                    & (BVAR_MASK | OPEN_LEVELS))
+                                                    == 0
+                                            {
+                                                let next_arg = self.h.args[st];
+                                                if matches!(
+                                                    self.node(next_arg),
+                                                    Val::App(f2, _, 1) if f2 == f
+                                                ) {
+                                                    let ret = self.eval(scope.0, 0)?;
+                                                    if ret == domain {
+                                                        let endo_start = endo_nodes.len();
+                                                        let mut cur = v;
+                                                        while let Val::App(f2, s2, 1) =
+                                                            self.node(cur)
+                                                        {
+                                                            if f2 != f {
+                                                                break;
+                                                            }
+                                                            let cm = self.h.memo[cur as usize].ty;
+                                                            if cm != 0 && (cm & ABS) == 0 {
+                                                                break;
+                                                            }
+                                                            let chain_len =
+                                                                endo_nodes.len() - endo_start;
+                                                            if chain_len as u32
+                                                                + stack.len() as u32
+                                                                + self.depth
+                                                                >= MAX_SEMANTIC_DEPTH
+                                                            {
+                                                                return Err(
+                                                                    self.semantic_depth_exceeded()
+                                                                );
+                                                            }
+                                                            endo_nodes.push(cur);
+                                                            cur = self.h.args[s2 as usize];
+                                                        }
+                                                        let chain_len =
+                                                            endo_nodes.len() - endo_start;
+                                                        self.steps = self
+                                                            .steps
+                                                            .saturating_add(chain_len as u64);
+                                                        if self.steps >= self.budget {
+                                                            return Err(V2Error::BudgetExhausted);
+                                                        }
+                                                        stack.push(Frame::EndoChain {
+                                                            start: endo_start,
+                                                            ty: domain,
+                                                        });
+                                                        goal = IterGoal::Check(cur, domain);
+                                                        continue 'dispatch;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 stack.push(Frame::AppHead {
                                     app_v: v,
                                     start: st,
@@ -1826,6 +1956,12 @@ impl Check<'_> {
                         }
                         self.h.checked_binders.insert(lam_v, t);
                         result = t;
+                    }
+                    Frame::EndoChain { start, ty } => {
+                        for node in endo_nodes.drain(start..) {
+                            self.h.memo[node as usize].ty = ty;
+                        }
+                        result = ty;
                     }
                 }
             }
