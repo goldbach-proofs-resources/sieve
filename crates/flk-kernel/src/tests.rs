@@ -2665,3 +2665,121 @@ fn issue446_verify_caches_passes_and_catches_poisoned_entries() {
         }
     }
 }
+
+#[test]
+fn issue450_v2_tx_preserves_verify_cache_rate_across_queries_and_add_decl_refresh() {
+    use crate::decl::CheckConfig;
+    use crate::tx::LocalCtx;
+    use crate::types::{LevelId, LevelNode};
+    use crate::V2Session;
+
+    let mut arena = GlobalArena::new();
+    let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let prop = arena.intern_sort(LevelId::ZERO);
+    let type0 = arena.intern_sort(l1);
+    let n_base = arena.intern_name_str(NameId::ANONYMOUS, "BaseP");
+    arena.push_decl(Decl::Axiom {
+        name: n_base,
+        level_params: Box::default(),
+        ty: prop,
+        is_unsafe: false,
+    });
+    let e_base = arena.intern_const(n_base, &[]);
+
+    // 1. Fresh `V2Session::new` with `verify_cache_rate = 1` (`cached_prim` starts as `None`).
+    let mut session = V2Session::new(CheckConfig {
+        num_threads: 1,
+        policy: CheckPolicy::StrictArena,
+        cache_shard_limit: 16,
+        verify_cache_rate: 1,
+    });
+    assert!(matches!(
+        session.verify_wave_durable(&arena, 0),
+        KernelOutcome::Accepted
+    ));
+    // Clear `session.cached_prim` to explicitly exercise `tx.rs:452` (`with_query_checker` fallback).
+    session.cached_prim = None;
+
+    {
+        let mut tx = session.try_begin_tx(&mut arena).expect("try_begin_tx");
+        let inferred = tx
+            .infer_expr(&LocalCtx::new(), e_base, &[])
+            .expect("query succeeds");
+        assert_eq!(inferred, prop);
+        assert_eq!(
+            tx.query_cache
+                .prim
+                .as_ref()
+                .expect("query populated prim")
+                .2
+                .verify_cache_rate,
+            1,
+            "with_query_checker must preserve verify_cache_rate when session.cached_prim is None"
+        );
+
+        // 2. `add_decl` touching a tracked primitive name (`Nat`) refreshes `Primitives` via `tx.rs:776`.
+        let n_nat = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "Nat");
+        tx.add_decl(Decl::Axiom {
+            name: n_nat,
+            level_params: Box::default(),
+            ty: type0,
+            is_unsafe: false,
+        })
+        .expect("add_decl Nat succeeds");
+        assert_eq!(
+            tx.query_cache
+                .prim
+                .as_ref()
+                .expect("add_decl updated prim")
+                .2
+                .verify_cache_rate,
+            1,
+            "add_decl primitive refresh must preserve verify_cache_rate == 1"
+        );
+
+        // Re-running a non-primitive `add_decl` after a direct `arena_mut()` epoch bump exercises
+        // `tx.rs:799` (non-matching cached_epoch fallback) and must ALSO preserve verify_cache_rate
+        // without spurious `*old != fresh` mismatch.
+        let n_other = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "OtherQ");
+        let clears_before = tx.query_cache.heap.as_ref().map_or(0, |h| h.clear_count);
+        tx.add_decl(Decl::Axiom {
+            name: n_other,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        })
+        .expect("add_decl OtherQ succeeds");
+        assert_eq!(
+            tx.query_cache
+                .prim
+                .as_ref()
+                .expect("add_decl OtherQ prim")
+                .2
+                .verify_cache_rate,
+            1
+        );
+        let clears_after = tx.query_cache.heap.as_ref().map_or(0, |h| h.clear_count);
+        assert_eq!(
+            clears_before, clears_after,
+            "non-primitive add_decl must not spuriously wipe warm heap"
+        );
+
+        // 3. Prove verification is genuinely active on subsequent queries after primitive refresh:
+        // warm `e_base` in `tx.query_cache.heap`, poison its `memo[v].ty`, and confirm fail-closed.
+        let _ = tx
+            .infer_expr(&LocalCtx::new(), e_base, &[])
+            .expect("warm query");
+        let heap = tx.query_cache.heap.as_mut().expect("warm heap present");
+        let v_base = (1..heap.val.len())
+            .find(|&idx| matches!(heap.val[idx], Val::Const(n, 0) if n == n_base.0))
+            .expect("BaseP value in warm heap");
+        let v_bad_ty = (1..heap.val.len())
+            .find(|&idx| idx != v_base && matches!(heap.val[idx], Val::Sort(1) | Val::Const(..)))
+            .unwrap_or(v_base);
+        heap.memo[v_base].ty = v_bad_ty as V;
+        let err = tx
+            .infer_expr(&LocalCtx::new(), e_base, &[])
+            .expect_err("poisoned warm heap memo must still be caught after primitive refresh");
+        assert_eq!(err.code, "CACHE_VERIFY_MISMATCH");
+    }
+}

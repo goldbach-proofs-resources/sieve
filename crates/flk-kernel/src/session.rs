@@ -303,6 +303,27 @@ impl V2Session {
         }
     }
 
+    #[inline]
+    pub(crate) fn ensure_verify_caches_available(&self) -> Result<(), KernelOutcome> {
+        if self.config.verify_cache_rate != 0 && !crate::VERIFY_CACHES_COMPILED {
+            return Err(KernelOutcome::Declined(
+                crate::verify_cache::VERIFY_CACHES_UNAVAILABLE_MSG.to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn ensure_verify_caches_available_err(&self) -> Result<(), KernelError> {
+        if self.config.verify_cache_rate != 0 && !crate::VERIFY_CACHES_COMPILED {
+            return Err(KernelError::new(
+                "VERIFY_CACHES_UNAVAILABLE",
+                crate::verify_cache::VERIFY_CACHES_UNAVAILABLE_MSG,
+            ));
+        }
+        Ok(())
+    }
+
     /// Verify a base `GlobalArena` once and return a persistent `V2Session` ready for
     /// incremental `.kproof` deltas / `--serve-kproof` requests with O(delta) rollback.
     pub fn from_arena(
@@ -670,6 +691,7 @@ impl V2Session {
         &'a mut self,
         arena: &'a mut GlobalArena,
     ) -> Result<V2Transaction<'a>, KernelError> {
+        self.ensure_verify_caches_available_err()?;
         if self.failed {
             return Err(KernelError::new(
                 "SESSION_FAILED",
@@ -847,6 +869,9 @@ impl V2Session {
         let count = candidate_theorems.len();
         if count == 0 {
             return Vec::new();
+        }
+        if let Err(outcome) = self.ensure_verify_caches_available() {
+            return vec![outcome; count];
         }
         if self.failed {
             return vec![
@@ -1117,6 +1142,9 @@ impl V2Session {
         arena: &GlobalArena,
         wave_decl_start: usize,
     ) -> KernelOutcome {
+        if let Err(outcome) = self.ensure_verify_caches_available() {
+            return outcome;
+        }
         if self.failed {
             return KernelOutcome::Rejected(KernelError::new(
                 "SESSION_FAILED",
@@ -1253,6 +1281,9 @@ impl V2Session {
         extra_theorems: &[Decl],
         out_exact_deps: Option<&mut Vec<(usize, Vec<usize>)>>,
     ) -> KernelOutcome {
+        if let Err(outcome) = self.ensure_verify_caches_available() {
+            return outcome;
+        }
         if self.failed {
             return KernelOutcome::Rejected(KernelError::new(
                 "SESSION_FAILED",
@@ -1600,6 +1631,9 @@ impl V2Session {
         record_elided_deps: bool,
     ) -> (KernelOutcome, CheckStats) {
         let mut delta_stats = CheckStats::default();
+        if let Err(outcome) = self.ensure_verify_caches_available() {
+            return (outcome, delta_stats);
+        }
         if self.failed {
             return (
                 KernelOutcome::Rejected(KernelError::new(

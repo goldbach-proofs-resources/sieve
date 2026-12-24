@@ -438,6 +438,7 @@ impl<'a> V2Transaction<'a> {
         };
 
         let program = self.session.owned.view(self.arena);
+        let verify_rate = self.session.config.verify_cache_rate;
         let prim = match self.query_cache.prim.take() {
             Some((_, _, p)) => p,
             None => {
@@ -446,13 +447,13 @@ impl<'a> V2Transaction<'a> {
                         if s_len == decl_len {
                             s_prim.clone()
                         } else {
-                            Primitives::new(&program)
+                            Primitives::new_with_verify_rate(&program, verify_rate)
                         }
                     } else {
-                        Primitives::new(&program)
+                        Primitives::new_with_verify_rate(&program, verify_rate)
                     }
                 } else {
-                    Primitives::new(&program)
+                    Primitives::new_with_verify_rate(&program, verify_rate)
                 }
             }
         };
@@ -574,6 +575,7 @@ impl<'a> V2Transaction<'a> {
     }
 
     fn ensure_tx_ready(&mut self) -> Result<(), KernelError> {
+        self.session.ensure_verify_caches_available_err()?;
         if self.preexisting_failed || self.session.failed {
             return Err(KernelError::new(
                 "SESSION_FAILED",
@@ -664,6 +666,9 @@ impl<'a> V2Transaction<'a> {
             level_params,
             |checker, root_env, local_to_fvar, rb_scratch| {
                 let v = checker.eval(expr.0, root_env)?;
+                if checker.verify_active() {
+                    checker.verify_infer_cache_if_hit(v)?;
+                }
                 let ty = checker.infer(v)?;
                 checker.readback_val_with_scratch(ty, level_params, local_to_fvar, rb_scratch)
             },
@@ -760,6 +765,7 @@ impl<'a> V2Transaction<'a> {
             let arena_epoch = self.arena.mutation_epoch();
             let (checked, new_prim, out_heap, out_compute, cleared_after) = {
                 let program = self.session.owned.view(self.arena);
+                let verify_rate = self.session.config.verify_cache_rate;
                 let (new_prim, prim_or_epoch_changed, delta_touches_prim) =
                     match self.query_cache.prim.as_ref() {
                         Some((cached_len, cached_epoch, old))
@@ -773,7 +779,7 @@ impl<'a> V2Transaction<'a> {
                             if !touches {
                                 (old.clone(), false, false)
                             } else {
-                                let fresh = Primitives::new(&program);
+                                let fresh = Primitives::new_with_verify_rate(&program, verify_rate);
                                 let changed = *old != fresh;
                                 (fresh, changed, true)
                             }
@@ -796,7 +802,7 @@ impl<'a> V2Transaction<'a> {
                                     .1
                                     .clone()
                             } else {
-                                Primitives::new(&program)
+                                Primitives::new_with_verify_rate(&program, verify_rate)
                             };
                             let changed = match self.query_cache.prim.as_ref() {
                                 Some((_, cached_epoch, old)) => {
@@ -1045,6 +1051,9 @@ impl<'a> V2Transaction<'a> {
         upgraded_indices: &[usize],
         wave_policy: CheckPolicy,
     ) -> (KernelOutcome, CheckStats) {
+        if let Err(outcome) = self.session.ensure_verify_caches_available() {
+            return (outcome, CheckStats::default());
+        }
         if let Err(err) = self.ensure_tx_ready() {
             return (KernelOutcome::Rejected(err), CheckStats::default());
         }
