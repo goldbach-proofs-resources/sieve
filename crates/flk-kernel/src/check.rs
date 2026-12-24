@@ -18,6 +18,19 @@ use crate::{
     MAX_HEAP_ENVS, MAX_HEAP_VALS, MAX_NATIVE_OS_DEPTH, R, V,
 };
 
+#[inline(always)]
+fn eq_v_slice(a: &[V], b: &[V]) -> bool {
+    debug_assert_eq!(a.len(), b.len());
+    match a.len() {
+        0 => true,
+        1 => a[0] == b[0],
+        2 => a[0] == b[0] && a[1] == b[1],
+        3 => a[0] == b[0] && a[1] == b[1] && a[2] == b[2],
+        4 => a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3],
+        _ => a == b,
+    }
+}
+
 #[repr(C)]
 pub(crate) struct Check<'a> {
     // Hot L1 cache-line 0/1 scalars & pointers accessed on every eval/infer/eq step.
@@ -330,8 +343,8 @@ impl<'a> Check<'a> {
             if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
                 matches!(vals[j], Val::App(h_g, start, k)
                     if g == h_g && n == k
-                        && args[f_s..f_s + f_n] == args[start as usize..][..f_n]
-                        && *xs == args[start as usize + f_n..][..xs.len()])
+                        && eq_v_slice(&args[f_s..f_s + f_n], &args[start as usize..][..f_n])
+                        && eq_v_slice(xs, &args[start as usize + f_n..][..xs.len()]))
             }) {
                 return existing;
             }
@@ -360,7 +373,40 @@ impl<'a> Check<'a> {
         if matches!(self.node(f), Val::App(..)) {
             return self.apps(f, xs);
         }
-        self.reg(f, xs)
+        self.reg_fixed(f, xs)
+    }
+
+    /// Compile-time fixed-arity `Val::App` registration avoiding `bcmp` PLT calls on 3/4-arg apps.
+    #[inline]
+    pub(crate) fn reg_fixed<const N: usize>(&mut self, f: V, xs: &[V; N]) -> V {
+        let mut h = f;
+        for &x in xs {
+            h = fold(h, x);
+        }
+        let n = N as u32;
+        let vals = &self.h.val;
+        let args = &self.h.args;
+        let id = vals.len();
+        if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
+            matches!(vals[j], Val::App(g, start, k)
+                if f == g && n == k && args[start as usize..][..N] == *xs)
+        }) {
+            return existing;
+        }
+        let mut top = self.top(f);
+        for &x in xs {
+            top = merge(top, self.top(x));
+        }
+        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+        let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
+        self.h.args.extend_from_slice(xs);
+        self.h.val.push(Val::App(f, start, n));
+        self.h.memo.push(Memo {
+            top,
+            ..Default::default()
+        });
+        self.h.uf_parent.push(id as V);
+        id as V
     }
 
     #[inline(always)]
@@ -375,7 +421,7 @@ impl<'a> Check<'a> {
         let id = vals.len();
         if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
             matches!(vals[j], Val::App(g, start, k)
-                if f == g && n == k && *xs == args[start as usize..][..k as usize])
+                if f == g && n == k && eq_v_slice(xs, &args[start as usize..][..k as usize]))
         }) {
             return existing;
         }
@@ -408,7 +454,8 @@ impl<'a> Check<'a> {
         let id = vals.len();
         if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
             matches!(vals[j], Val::App(g, start, k)
-                if f == g && n == k && args[span_start..span_start + span_len] == args[start as usize..][..k as usize])
+                if f == g && n == k
+                    && eq_v_slice(&args[span_start..span_start + span_len], &args[start as usize..][..k as usize]))
         }) {
             return existing;
         }
@@ -452,7 +499,7 @@ impl<'a> Check<'a> {
         if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
             matches!(vals[j], Val::App(g, start, k)
                 if f == g && n == k
-                    && args[span_start..span_start + span_len] == args[start as usize..][..span_len]
+                    && eq_v_slice(&args[span_start..span_start + span_len], &args[start as usize..][..span_len])
                     && args[start as usize + span_len] == extra)
         }) {
             return existing;
@@ -502,8 +549,8 @@ impl<'a> Check<'a> {
             if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
                 matches!(vals[j], Val::App(h_g, start, k)
                     if g == h_g && n == k
-                        && args[f_s..f_s + f_n] == args[start as usize..][..f_n]
-                        && args[span_start..span_start + span_len] == args[start as usize + f_n..][..span_len])
+                        && eq_v_slice(&args[f_s..f_s + f_n], &args[start as usize..][..f_n])
+                        && eq_v_slice(&args[span_start..span_start + span_len], &args[start as usize + f_n..][..span_len]))
             }) {
                 return existing;
             }
@@ -667,7 +714,8 @@ impl<'a> Check<'a> {
     #[inline(never)]
     fn root_nonempty(&mut self, params: List, us: List) -> Env {
         let sub = self.h.levels.bind(params, us);
-        if self.h.roots.len() <= sub as usize {
+        let idx = sub as usize;
+        if idx >= self.h.roots.len() || self.h.roots[idx] == 0 {
             let id = self.h.env.len() as Env;
             let env = self.binding(Binding {
                 slot: 0,
@@ -676,11 +724,13 @@ impl<'a> Check<'a> {
                 pad: 0,
                 top: 0,
             });
-            self.h.roots.resize(sub as usize + 1, 0);
-            self.h.roots[sub as usize] = env;
+            if idx >= self.h.roots.len() {
+                self.h.roots.resize(idx + 1, 0);
+            }
+            self.h.roots[idx] = env;
             return env;
         }
-        self.h.roots[sub as usize]
+        self.h.roots[idx]
     }
 
     pub(crate) fn fresh(&mut self, d: DeclEntry) -> (List, Env) {

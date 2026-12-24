@@ -46,10 +46,10 @@ description: |
     and `--lazy-proofs` verification, `KPRF\x01` daemon mode, integrity-checked
     `FLKSNAP\x01` snapshots, and Linux Landlock/seccomp containment.
 
-  It parses raw `lean4export` v3.1.0 NDJSON directly via a bounded streaming
+  It parses raw `lean4export` v3.1.0/v3.2.0 NDJSON directly via a bounded streaming
   regular-file reader (zero `mmap`, recursive duplicate-key rejection, no `serde`,
   no external preprocessor, and no subprocesses), uses `mimalloc` in the CLI binary,
-  and builds with `-C target-cpu=native` + optional standard-library `Init` PGO
+  and builds with `-C target-cpu=native` + optional standard-library `Init`/`Std` PGO
   (falling back to native release when `lean4export` or `llvm-profdata` is absent).
   Under `--strict-arena`, exit codes conform to the Arena contract: `0` accept,
   `1` reject (including `unsafe` and `partial` declarations), and `2` decline

@@ -891,10 +891,22 @@ id = "v2_infer_app_const_raw_pi_verify_arg_type"
 category = "infer"
 file = "crates/flk-kernel/src/infer.rs"
 description = "infer_app::<true> Val::Const raw TAG_PI fast path must verify argument type against parameter domain"
-anchor = '''                        let dom = self.eval(pi.a(), env)?;
+anchor = '''                        let dom_e = pi.a();
+                        let dn = self.p.expr(dom_e);
+                        let dom = if dn.tag() == TAG_BVAR && (dn.b() as usize) < peeled {
+                            self.h.args[start_i + peeled - 1 - (dn.b() as usize)]
+                        } else {
+                            self.eval(dom_e, env)?
+                        };
                         let x = self.h.args[i];
                         self.check(x, dom)?;'''
-replacement = '''                        let _dom = self.eval(pi.a(), env)?;
+replacement = '''                        let dom_e = pi.a();
+                        let dn = self.p.expr(dom_e);
+                        let _dom = if dn.tag() == TAG_BVAR && (dn.b() as usize) < peeled {
+                            self.h.args[start_i + peeled - 1 - (dn.b() as usize)]
+                        } else {
+                            self.eval(dom_e, env)?
+                        };
                         let x = self.h.args[i];'''
 target = "unit_kernel_v2"
 positive_test = "differential_v1_v2_on_ndjson_valid_and_invalid_cases"
@@ -1646,10 +1658,11 @@ id = "v2_index_sparse_register_uses_len"
 category = "mod"
 file = "crates/flk-kernel/src/index.rs"
 description = "Index::register must use live self.len (not sparse next_id) for load-factor growth so Heap::eids does not bloat on pad bindings"
-anchor = '''        if (self.len + 1) * 4 >= self.entries.len() * 3 {
+anchor = '''        if (self.len + 1) * 2 >= cap && (cap < self.half_cap_limit || (self.len + 1) * 4 >= cap * 3)
+        {
             self.grow();
         }'''
-replacement = '''        if next_id * 4 >= self.entries.len() * 3 {
+replacement = '''        if next_id * 4 >= cap * 3 {
             self.grow();
         }'''
 target = "lib"
@@ -2135,3 +2148,48 @@ replacement = '''    pub(crate) fn for_workers_with_budget(workers: usize, sessi
 target = "lib"
 positive_test = "eval_workspace_tests::heap_lazy_captures_maybe_clear_env_bound_and_spike_shrink"
 negative_test = "eval_workspace_tests::issue448_session_budget_tiers_eq_cache_and_spike_reset_invariants"
+
+[[guards]]
+id = "v2_value_cache_upgrade_resets_dirty"
+category = "index"
+file = "crates/flk-kernel/src/index.rs"
+description = "ValueCache::upgrade must reset dirty flag and clear pre-upgrade entries when replacing storage"
+anchor = '''        if bits > self.storage.bits() {
+            self.storage = ValueStorage::new_bits(bits);
+            self.gen_tag = Self::GEN_STEP;
+            self.dirty = false;
+        }'''
+replacement = '''        if bits > self.storage.bits() {
+            self.storage = ValueStorage::new_bits(bits);
+            self.gen_tag = Self::GEN_STEP;
+            self.dirty = true;
+        }'''
+target = "lib"
+positive_test = "index::tests::value_cache_o1_clear_and_generation_wraparound"
+negative_test = "index::tests::value_cache_tiered_upgrade_clears_entries_and_is_monotonic"
+
+[[guards]]
+id = "v2_check_root_nonempty_bounds_guard"
+category = "check"
+file = "crates/flk-kernel/src/check.rs"
+description = "Check::root_nonempty must allocate a root binding when roots[idx] == 0 after an out-of-order levels.bind()"
+anchor = '''        if idx >= self.h.roots.len() || self.h.roots[idx] == 0 {'''
+replacement = '''        if idx >= self.h.roots.len() {'''
+target = "lib"
+positive_test = "eval_workspace_tests::captures_free_cleared_on_program_invalidation"
+negative_test = "eval_workspace_tests::issue449_root_nonempty_reg_fixed_and_infer_app_bvar_fast_path"
+
+[[guards]]
+id = "v2_infer_app_bvar_domain_check_gate"
+category = "infer"
+file = "crates/flk-kernel/src/infer.rs"
+description = "infer_app::<true> TAG_BVAR fast path must still check argument x against the resolved domain"
+anchor = '''                        let x = self.h.args[i];
+                        self.check(x, dom)?;'''
+replacement = '''                        let x = self.h.args[i];
+                        if dn.tag() != TAG_BVAR {
+                            self.check(x, dom)?;
+                        }'''
+target = "lib"
+positive_test = "eval_workspace_tests::captures_free_cleared_on_program_invalidation"
+negative_test = "eval_workspace_tests::issue449_root_nonempty_reg_fixed_and_infer_app_bvar_fast_path"

@@ -2845,3 +2845,176 @@ fn issue448_free_mask_rec_app_spine_parity_and_budget_cap() {
         "hybrid vs iter budget-cap parity mismatch on 1,500-arg TAG_APP spine"
     );
 }
+
+#[test]
+fn issue449_root_nonempty_reg_fixed_and_infer_app_bvar_fast_path() {
+    use crate::types::{BinderInfo, LevelId, LevelNode};
+
+    let mut a = GlobalArena::new();
+    let n_u = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let n_v = a.intern_name_str(NameId::ANONYMOUS, "v");
+    let n_id = a.intern_name_str(NameId::ANONYMOUS, "myId");
+    let n_p = a.intern_name_str(NameId::ANONYMOUS, "P");
+    let n_q = a.intern_name_str(NameId::ANONYMOUS, "Q");
+    let n_hp = a.intern_name_str(NameId::ANONYMOUS, "hp");
+    let n_hq = a.intern_name_str(NameId::ANONYMOUS, "hq");
+    let n_f = a.intern_name_str(NameId::ANONYMOUS, "F");
+    let n_ok = a.intern_name_str(NameId::ANONYMOUS, "ok");
+    let n_bad = a.intern_name_str(NameId::ANONYMOUS, "bad");
+
+    let l_u = a.intern_level(LevelNode::Param(n_u));
+    let l_1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let prop = a.intern_expr(ExprInput::Sort(LevelId::ZERO));
+    let type0 = a.intern_expr(ExprInput::Sort(l_1));
+    let sort_u = a.intern_expr(ExprInput::Sort(l_u));
+    let b0 = a.intern_expr(ExprInput::BVar(0));
+    let b1 = a.intern_expr(ExprInput::BVar(1));
+
+    // `myId.{u} : ∀ (α : Sort u) (x : α), α` — domain of arg 2 is `TAG_BVAR(0)` (`< peeled`),
+    // codomain is `TAG_BVAR(1)`.
+    let id_body = a.intern_expr(ExprInput::ForallE {
+        binder_name: NameId::ANONYMOUS,
+        domain_ty: b0,
+        body: b1,
+        binder_info: BinderInfo::Default,
+    });
+    let id_ty = a.intern_expr(ExprInput::ForallE {
+        binder_name: NameId::ANONYMOUS,
+        domain_ty: sort_u,
+        body: id_body,
+        binder_info: BinderInfo::Default,
+    });
+    a.push_decl(Decl::Axiom {
+        name: n_id,
+        level_params: vec![n_u].into_boxed_slice(),
+        ty: id_ty,
+        is_unsafe: false,
+    });
+    a.push_decl(Decl::Axiom {
+        name: n_p,
+        level_params: Box::default(),
+        ty: prop,
+        is_unsafe: false,
+    });
+    a.push_decl(Decl::Axiom {
+        name: n_q,
+        level_params: Box::default(),
+        ty: prop,
+        is_unsafe: false,
+    });
+    let e_p = a.intern_expr(ExprInput::Const {
+        name: n_p,
+        levels: &[],
+    });
+    let e_q = a.intern_expr(ExprInput::Const {
+        name: n_q,
+        levels: &[],
+    });
+    a.push_decl(Decl::Axiom {
+        name: n_hp,
+        level_params: Box::default(),
+        ty: e_p,
+        is_unsafe: false,
+    });
+    a.push_decl(Decl::Axiom {
+        name: n_hq,
+        level_params: Box::default(),
+        ty: e_q,
+        is_unsafe: false,
+    });
+    a.push_decl(Decl::Axiom {
+        name: n_f,
+        level_params: vec![n_v].into_boxed_slice(),
+        ty: type0,
+        is_unsafe: false,
+    });
+
+    let e_id0 = a.intern_expr(ExprInput::Const {
+        name: n_id,
+        levels: &[LevelId::ZERO],
+    });
+    let e_hp = a.intern_expr(ExprInput::Const {
+        name: n_hp,
+        levels: &[],
+    });
+    let e_hq = a.intern_expr(ExprInput::Const {
+        name: n_hq,
+        levels: &[],
+    });
+    let e_id_p = a.intern_expr(ExprInput::App {
+        fn_id: e_id0,
+        arg_id: e_p,
+    });
+    let e_ok = a.intern_expr(ExprInput::App {
+        fn_id: e_id_p,
+        arg_id: e_hp,
+    });
+    let e_bad = a.intern_expr(ExprInput::App {
+        fn_id: e_id_p,
+        arg_id: e_hq,
+    });
+
+    // Valid theorem using `TAG_BVAR` domain fast path: `ok : P := myId.{0} P hp`.
+    a.push_decl(Decl::Theorem {
+        name: n_ok,
+        level_params: Box::default(),
+        ty: e_p,
+        val: e_ok,
+        all: vec![n_ok].into_boxed_slice(),
+    });
+    let (out_ok, _) = crate::check_arena_v2(&a, CheckConfig::default());
+    assert!(matches!(out_ok, KernelOutcome::Accepted));
+
+    // Direct `levels.bind` before `Check::root` must never desync `Heap::roots` or return 0.
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let p = owned.view(&a);
+    let ns = SharedNaturals::default();
+    let mut c = Check::new(&p, Primitives::new(&p), &ns);
+    c.limit = p.decls.len() as u32;
+    let d_id = p.decls[0];
+    let d_f = p.decls[5];
+    let u0_list = c.h.levels.lists.intern(&[0]);
+    let u1 = c.h.levels.succ(0);
+    let u1_list = c.h.levels.lists.intern(&[u1]);
+    // Advance `levels.subs` via a direct `levels.bind` without touching `Heap::roots`.
+    let sub1 = c.h.levels.bind(d_id.params, u0_list);
+    assert!(sub1 > 0);
+    // Calling `root()` for a DIFFERENT sub creates a gap in `roots`, then calling `root()`
+    // for `sub1` hits `roots[sub1] == 0` and must still allocate a non-zero root env!
+    let r2 = c.root(d_f.params, u1_list);
+    assert_ne!(r2, 0);
+    let r1 = c.root(d_id.params, u0_list);
+    assert_ne!(r1, 0, "root_nonempty must allocate when roots[sub] == 0");
+    assert_eq!(c.h.env[r1 as usize].sub, sub1);
+    assert_eq!(c.root(d_id.params, u0_list), r1);
+
+    // `reg_fixed::<3>` and `reg_fixed::<4>` must hash-cons identically and distinguish args.
+    let vp = c.eval(e_p.0, 0).unwrap();
+    let vq = c.eval(e_q.0, 0).unwrap();
+    let vhp = c.eval(e_hp.0, 0).unwrap();
+    let vhq = c.eval(e_hq.0, 0).unwrap();
+    let a3_1 = c.fixed(vp, &[vq, vhp, vhq]);
+    let a3_2 = c.fixed(vp, &[vq, vhp, vhq]);
+    let a3_diff = c.fixed(vp, &[vq, vhp, vhp]);
+    assert_eq!(a3_1, a3_2);
+    assert_ne!(a3_1, a3_diff);
+    let a4_1 = c.fixed(vp, &[vq, vhp, vhq, vp]);
+    let a4_2 = c.fixed(vp, &[vq, vhp, vhq, vp]);
+    let a4_diff = c.fixed(vp, &[vq, vhp, vhq, vq]);
+    assert_eq!(a4_1, a4_2);
+    assert_ne!(a4_1, a4_diff);
+
+    // Mismatched arg against `TAG_BVAR(0)` domain (`myId.{0} P hq` where `hq : Q != P`) must reject!
+    a.push_decl(Decl::Theorem {
+        name: n_bad,
+        level_params: Box::default(),
+        ty: e_p,
+        val: e_bad,
+        all: vec![n_bad].into_boxed_slice(),
+    });
+    let (out_bad, _) = crate::check_arena_v2(&a, CheckConfig::default());
+    assert!(
+        matches!(out_bad, KernelOutcome::Rejected(_)),
+        "expected rejection for mismatched arg under TAG_BVAR domain fast path, got {out_bad:?}"
+    );
+}
