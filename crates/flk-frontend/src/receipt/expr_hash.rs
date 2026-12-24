@@ -273,10 +273,10 @@ impl CanonicalExprHasher {
     }
 
     fn strip_mdata_bounded(arena: &GlobalArena, mut eid: ExprId) -> Option<ExprId> {
-        let limit = arena.expr_hot.len().min(4096) + 1;
+        let limit = arena.expr_packed.len().min(4096) + 1;
         for _ in 0..limit {
             let idx = eid.0 as usize;
-            if idx >= arena.expr_hot.len() {
+            if idx >= arena.expr_packed.len() {
                 return None;
             }
             let hot = arena.get_expr(eid);
@@ -290,7 +290,7 @@ impl CanonicalExprHasher {
     }
 
     fn expr_lookup(&self, arena: &GlobalArena, eid: ExprId) -> Option<[u8; 32]> {
-        if (eid.0 as usize) >= arena.expr_hot.len() {
+        if (eid.0 as usize) >= arena.expr_packed.len() {
             return Some(sha256_bytes(b"FLK_EXPR_INVALID"));
         }
         if arena.expr_has_level_param(eid) {
@@ -301,7 +301,7 @@ impl CanonicalExprHasher {
     }
 
     fn expr_store(&mut self, arena: &GlobalArena, eid: ExprId, digest: [u8; 32]) {
-        if (eid.0 as usize) >= arena.expr_hot.len() {
+        if (eid.0 as usize) >= arena.expr_packed.len() {
             return;
         }
         if arena.expr_has_level_param(eid) {
@@ -323,7 +323,7 @@ impl CanonicalExprHasher {
             Finish(ExprId),
         }
         let mut stack = vec![ExprFrame::Visit(root)];
-        let max_steps = arena.expr_hot.len().saturating_mul(6).saturating_add(64);
+        let max_steps = arena.expr_packed.len().saturating_mul(6).saturating_add(64);
         let mut steps = 0usize;
         while let Some(frame) = stack.pop() {
             steps += 1;
@@ -355,12 +355,12 @@ impl CanonicalExprHasher {
                         }
                         ExprTag::Const => {
                             let ndig = self.hash_name(arena, NameId(hot.a));
-                            let levels = arena.get_const_levels_from_hot(hot);
+                            let levels = arena.get_const_levels(cur);
                             let mut h = Sha256::new();
                             h.update(b"FLK_EXPR_CONST");
                             h.update(&ndig);
                             h.update(&(levels.len() as u64).to_le_bytes());
-                            for &lvl in levels {
+                            for &lvl in levels.iter() {
                                 let ldig = self.hash_level(arena, lvl, level_params);
                                 h.update(&ldig);
                             }

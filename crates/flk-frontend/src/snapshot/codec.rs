@@ -1,6 +1,7 @@
 //! Section encoders, decoders, and zero-drift `CountingSink` measurement.
 use super::stream::*;
 use super::*;
+use crate::types::{packed_tag, PackedExpr};
 
 pub(super) struct Writer<S: SnapSink> {
     pub(super) sink: S,
@@ -885,11 +886,33 @@ fn write_sec_exprs_v1<S: SnapSink>(
     arena: &GlobalArena,
 ) -> Result<(u32, u64, u64), KernelError> {
     let start = payload.pos();
-    let n = u32::try_from(arena.expr_hot.len()).map_err(|_| corrupt("exprs exceed u32"))?;
+    let total = arena.expr_packed.len();
+    let n = u32::try_from(total).map_err(|_| corrupt("exprs exceed u32"))?;
     payload.push_u32(n)?;
     let mut batch = [0u8; 4096];
-    for chunk in arena.expr_hot.chunks(256) {
-        for (i, &e) in chunk.iter().enumerate() {
+    let mut binder_cursor = 0u32;
+    let mut inline_level_cursor =
+        u32::try_from(arena.cold_levels.len()).map_err(|_| corrupt("cold_levels exceed u32"))?;
+    let mut base = 0usize;
+    while base < total {
+        let count = (total - base).min(256);
+        for i in 0..count {
+            let idx = base + i;
+            let mut e = arena.get_expr(ExprId(idx as u32));
+            let p = PackedExpr::from_raw(arena.expr_packed[idx]);
+            if matches!(e.tag, ExprTag::Lam | ExprTag::ForallE) {
+                e.c = binder_cursor;
+                binder_cursor = binder_cursor
+                    .checked_add(1)
+                    .ok_or_else(|| corrupt("cold_binders exceed u32"))?;
+            } else if p.tag() == packed_tag::CONST && (p.b() & packed_tag::CONST_SINGLETON_BIT) != 0
+            {
+                e.b = inline_level_cursor;
+                e.c = 1;
+                inline_level_cursor = inline_level_cursor
+                    .checked_add(1)
+                    .ok_or_else(|| corrupt("cold_levels exceed u32"))?;
+            }
             let off = i * 16;
             batch[off] = tag_to_u8(e.tag);
             batch[off + 1] = e.flags;
@@ -898,7 +921,8 @@ fn write_sec_exprs_v1<S: SnapSink>(
             batch[off + 8..off + 12].copy_from_slice(&e.b.to_le_bytes());
             batch[off + 12..off + 16].copy_from_slice(&e.c.to_le_bytes());
         }
-        payload.sink.write_bytes(&batch[..chunk.len() * 16])?;
+        payload.sink.write_bytes(&batch[..count * 16])?;
+        base += count;
     }
     for chunk in arena.expr_uses.chunks(2048) {
         for (i, &u) in chunk.iter().enumerate() {
@@ -914,14 +938,32 @@ fn write_sec_exprs_v2<S: SnapSink>(
     arena: &GlobalArena,
 ) -> Result<(u32, u64, u64), KernelError> {
     let start = payload.pos();
-    let n = u32::try_from(arena.expr_hot.len()).map_err(|_| corrupt("exprs exceed u32"))?;
+    let total = arena.expr_packed.len();
+    let n = u32::try_from(total).map_err(|_| corrupt("exprs exceed u32"))?;
     payload.push_u32(n)?;
     let mut batch = [0u8; 4096];
     let mut used = 0usize;
-    for &e in &arena.expr_hot {
+    let mut binder_cursor = 0u32;
+    let mut inline_level_cursor =
+        u32::try_from(arena.cold_levels.len()).map_err(|_| corrupt("cold_levels exceed u32"))?;
+    for idx in 0..total {
         if used + 13 > batch.len() {
             payload.sink.write_bytes(&batch[..used])?;
             used = 0;
+        }
+        let mut e = arena.get_expr(ExprId(idx as u32));
+        let p = PackedExpr::from_raw(arena.expr_packed[idx]);
+        if matches!(e.tag, ExprTag::Lam | ExprTag::ForallE) {
+            e.c = binder_cursor;
+            binder_cursor = binder_cursor
+                .checked_add(1)
+                .ok_or_else(|| corrupt("cold_binders exceed u32"))?;
+        } else if p.tag() == packed_tag::CONST && (p.b() & packed_tag::CONST_SINGLETON_BIT) != 0 {
+            e.b = inline_level_cursor;
+            e.c = 1;
+            inline_level_cursor = inline_level_cursor
+                .checked_add(1)
+                .ok_or_else(|| corrupt("cold_levels exceed u32"))?;
         }
         match e.tag {
             ExprTag::BVar => {
@@ -1047,21 +1089,93 @@ fn write_sec_cold<S: SnapSink>(
         ));
     }
     let start = payload.pos();
-    let nb =
-        u32::try_from(arena.cold_binders.len()).map_err(|_| corrupt("cold_binders exceed u32"))?;
-    payload.push_u32(nb)?;
     let mut b_batch = [0u8; 512 * 5];
-    for chunk in arena.cold_binders.chunks(512) {
-        for (i, &b) in chunk.iter().enumerate() {
-            let off = i * 5;
+    if arena.expr_wide.overflow.is_empty() {
+        let nb_usize = arena.expr_wide.binder_entries.len();
+        let nb = u32::try_from(nb_usize).map_err(|_| corrupt("cold_binders exceed u32"))?;
+        payload.push_u32(nb)?;
+        let mut base = 0usize;
+        while base < nb_usize {
+            let count = (nb_usize - base).min(512);
+            for i in 0..count {
+                let b = arena
+                    .expr_wide
+                    .binder_at((base + i) as u32, &arena.cold_binders);
+                let off = i * 5;
+                b_batch[off..off + 4].copy_from_slice(&b.name.0.to_le_bytes());
+                b_batch[off + 4] = binder_info_to_u8(b.info);
+            }
+            payload.sink.write_bytes(&b_batch[..count * 5])?;
+            base += count;
+        }
+    } else {
+        let mut nb_usize = 0usize;
+        for idx in 0..arena.expr_packed.len() {
+            let p = PackedExpr::from_raw(arena.expr_packed[idx]);
+            let is_binder = match p.tag() {
+                packed_tag::LAM | packed_tag::PI => true,
+                packed_tag::WIDE => matches!(
+                    arena.expr_wide.overflow[p.b() as usize].tag,
+                    ExprTag::Lam | ExprTag::ForallE
+                ),
+                _ => false,
+            };
+            if is_binder {
+                nb_usize += 1;
+            }
+        }
+        let nb = u32::try_from(nb_usize).map_err(|_| corrupt("cold_binders exceed u32"))?;
+        payload.push_u32(nb)?;
+        let mut b_used = 0usize;
+        for idx in 0..arena.expr_packed.len() {
+            let p = PackedExpr::from_raw(arena.expr_packed[idx]);
+            let is_binder = match p.tag() {
+                packed_tag::LAM | packed_tag::PI => true,
+                packed_tag::WIDE => matches!(
+                    arena.expr_wide.overflow[p.b() as usize].tag,
+                    ExprTag::Lam | ExprTag::ForallE
+                ),
+                _ => false,
+            };
+            if !is_binder {
+                continue;
+            }
+            let b = arena
+                .get_expr_binder(ExprId(idx as u32))
+                .unwrap_or(ColdBinder {
+                    name: NameId::ANONYMOUS,
+                    info: BinderInfo::Default,
+                });
+            let off = b_used * 5;
             b_batch[off..off + 4].copy_from_slice(&b.name.0.to_le_bytes());
             b_batch[off + 4] = binder_info_to_u8(b.info);
+            b_used += 1;
+            if b_used == 512 {
+                payload.sink.write_bytes(&b_batch[..b_used * 5])?;
+                b_used = 0;
+            }
         }
-        payload.sink.write_bytes(&b_batch[..chunk.len() * 5])?;
+        if b_used > 0 {
+            payload.sink.write_bytes(&b_batch[..b_used * 5])?;
+        }
     }
 
-    let nl =
-        u32::try_from(arena.cold_levels.len()).map_err(|_| corrupt("cold_levels exceed u32"))?;
+    let n_inline_levels = arena
+        .expr_packed
+        .iter()
+        .filter(|&&raw| {
+            let p = PackedExpr::from_raw(raw);
+            p.tag() == packed_tag::CONST && (p.b() & packed_tag::CONST_SINGLETON_BIT) != 0
+        })
+        .count();
+    let nl = u32::try_from(
+        arena
+            .cold_levels
+            .len()
+            .checked_add(n_inline_levels)
+            .ok_or_else(|| corrupt("cold_levels exceed u32"))?,
+    )
+    .map_err(|_| corrupt("cold_levels exceed u32"))?;
     payload.push_u32(nl)?;
     let mut l_batch = [0u8; 4096];
     for chunk in arena.cold_levels.chunks(1024) {
@@ -1069,6 +1183,24 @@ fn write_sec_cold<S: SnapSink>(
             l_batch[i * 4..i * 4 + 4].copy_from_slice(&lv.0.to_le_bytes());
         }
         payload.sink.write_bytes(&l_batch[..chunk.len() * 4])?;
+    }
+    if n_inline_levels > 0 {
+        let mut l_used = 0usize;
+        for &raw in &arena.expr_packed {
+            let p = PackedExpr::from_raw(raw);
+            if p.tag() == packed_tag::CONST && (p.b() & packed_tag::CONST_SINGLETON_BIT) != 0 {
+                let lid = p.b() & !packed_tag::CONST_SINGLETON_BIT;
+                l_batch[l_used * 4..l_used * 4 + 4].copy_from_slice(&lid.to_le_bytes());
+                l_used += 1;
+                if l_used == 1024 {
+                    payload.sink.write_bytes(&l_batch[..l_used * 4])?;
+                    l_used = 0;
+                }
+            }
+        }
+        if l_used > 0 {
+            payload.sink.write_bytes(&l_batch[..l_used * 4])?;
+        }
     }
 
     let nbig =

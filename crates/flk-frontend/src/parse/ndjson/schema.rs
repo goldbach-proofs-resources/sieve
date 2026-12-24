@@ -710,9 +710,9 @@ impl NdjsonParser<GlobalArena> {
         let _ = try_res(arena.names.try_reserve(est_names))
             && try_res(arena.levels.try_reserve(est_levels))
             && try_res(arena.level_has_param.try_reserve(est_levels))
-            && try_res(arena.expr_hot.try_reserve(est_exprs))
+            && try_res(arena.expr_packed.try_reserve(est_exprs))
             && try_res(arena.expr_uses.try_reserve(est_exprs))
-            && try_res(arena.cold_binders.try_reserve(est_exprs / 6))
+            && try_res(arena.expr_wide.binder_entries.try_reserve(est_exprs / 6))
             && try_res(arena.cold_levels.try_reserve(est_exprs / 12))
             && try_res(arena.decls.try_reserve(est_decls))
             && try_res(arena.decl_by_name.try_reserve(est_decls));

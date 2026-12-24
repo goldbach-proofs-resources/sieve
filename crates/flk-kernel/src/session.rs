@@ -174,7 +174,7 @@ pub(crate) fn compute_durable_expr_hi(
     wave_materialized_set: &Set<usize>,
     floor: usize,
 ) -> usize {
-    let total = arena.expr_hot.len();
+    let total = arena.expr_packed.len();
     let mut hi = floor.min(total);
     let mut stack: Vec<ExprId> = Vec::new();
     let mut seen: Set<ExprId> = Set::default();
@@ -209,7 +209,7 @@ pub(crate) fn compute_durable_expr_hi(
             continue;
         }
         hi = hi.max(idx + 1);
-        let e = arena.expr_hot[idx];
+        let e = arena.get_expr(eid);
         match e.tag {
             ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
                 stack.push(ExprId(e.a));

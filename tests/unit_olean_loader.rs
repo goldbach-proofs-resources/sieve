@@ -448,7 +448,7 @@ fn issue269_load_olean_into_arena_preserves_arena_id_and_rolls_back() {
     dup_mod.0[88..96].copy_from_slice(&root.to_le_bytes());
 
     let snap_names = arena.names.clone();
-    let snap_exprs = arena.expr_hot.clone();
+    let snap_exprs = arena.expr_packed.clone();
     let snap_decls = format!("{:?}", arena.decls);
     let err = load_olean_into_arena(&dup_mod.0, &mut arena).unwrap_err();
     assert_eq!(err.code, "olean_format", "{err:?}");
@@ -457,7 +457,7 @@ fn issue269_load_olean_into_arena_preserves_arena_id_and_rolls_back() {
         "failed load_olean_into_arena leaked names"
     );
     assert_eq!(
-        arena.expr_hot, snap_exprs,
+        arena.expr_packed, snap_exprs,
         "failed load_olean_into_arena leaked exprs"
     );
     assert_eq!(

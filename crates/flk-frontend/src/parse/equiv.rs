@@ -119,7 +119,9 @@ impl<'a> Comparison<'a> {
                         return Err(diff("different constant names"));
                     }
                     let (lv, rv) = (self.a.get_const_levels(x), self.b.get_const_levels(y));
-                    if lv.len() != rv.len() || !lv.iter().zip(rv).all(|(&i, &j)| self.level(i, j)) {
+                    if lv.len() != rv.len()
+                        || !lv.iter().zip(rv.iter()).all(|(&i, &j)| self.level(i, j))
+                    {
                         return Err(diff("different universe arguments"));
                     }
                 }

@@ -316,7 +316,7 @@ fn decls_have_internal_const_ref(arena: &GlobalArena, decls: &[Decl]) -> bool {
         }
     };
 
-    let expr_len = arena.expr_hot.len();
+    let expr_len = arena.expr_packed.len();
     let mut stack: Vec<ExprId> = Vec::with_capacity(decls.len() * 2);
     let mut seen: FxHashSet<ExprId> = FxHashSet::default();
     for decl in decls {
@@ -1437,7 +1437,7 @@ impl DaemonBackend for KProofDaemonBackend {
                     continue;
                 }
 
-                let total_exprs = self.arena.expr_hot.len();
+                let total_exprs = self.arena.expr_packed.len();
                 let total_names = self.arena.names.len();
                 let staged_exprs = total_exprs - self.base_ckpt.exprs_len;
                 let exceeds_28bit = total_exprs >= MAX_28BIT_SAFE_EXPR_LIMIT

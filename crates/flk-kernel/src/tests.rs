@@ -1022,14 +1022,17 @@ fn issue344_internal_owned_rollback_pending_delta_guard_and_compute_cache() {
         let (mut arena, mut session, _prop, _type0) = make_base();
         let base_exprs_len = session.owned.exprs.len();
         let _valid = arena.intern_bvar(0);
-        arena.expr_hot.push(ExprHot {
-            tag: ExprTag::Sort,
-            flags: 0,
-            loose_bvar_range: 0,
-            a: 999,
-            b: 0,
-            c: 0,
-        });
+        arena.push_forged_expr_hot(
+            ExprHot {
+                tag: ExprTag::Sort,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: 999,
+                b: 0,
+                c: 0,
+            },
+            0,
+        );
         let out = session.verify_wave_durable(&arena, 1);
         assert!(matches!(out, KernelOutcome::Rejected(_)), "{out:?}");
         assert!(session.failed);

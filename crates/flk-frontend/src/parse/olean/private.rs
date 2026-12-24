@@ -630,11 +630,7 @@ fn load_module_closure_with_private_inner<F: FnOnce()>(
             .lock()
             .expect("sidecar stats")
             .insert(name.to_owned(), sidecar);
-        Ok(Buffered {
-            path,
-            bytes: Vec::new(),
-            meta,
-        })
+        Ok(Buffered { path, meta })
     });
     let load_order = postorder(&files, entries, options)?;
     after_discovery();

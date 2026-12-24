@@ -277,12 +277,21 @@ fn alpha_hash_consing_is_structural_and_keeps_the_first_binder() {
     );
     assert_eq!(
         (
-            a.cold_binders.as_slice(),
+            a.num_binders(),
+            a.get_binder(0),
+            a.get_binder(1),
             a.get_expr_binder(lam),
             a.get_expr_binder(pi),
             a.get_expr_binder(prop)
         ),
-        (binders.as_slice(), Some(binders[0]), Some(binders[1]), None)
+        (
+            2,
+            binders[0],
+            binders[1],
+            Some(binders[0]),
+            Some(binders[1]),
+            None
+        )
     );
     // Children are positional and the tag is part of the key.
     let (lam2, pi2, app, swapped) = (

@@ -169,36 +169,34 @@ impl RemapBuf {
     fn remap_exprs_interned(&mut self, src: &GlobalArena, dst: &mut GlobalArena) {
         self.expr_offset = None;
         self.exprs.clear();
-        self.exprs.reserve(src.expr_hot.len());
-        for &e in &src.expr_hot {
+        self.exprs.reserve(src.expr_packed.len());
+        for i in 0..src.expr_packed.len() {
+            let id = ExprId(i as u32);
+            let e = src.get_expr(id);
             let out = match e.tag {
                 ExprTag::BVar => dst.intern_bvar(e.a),
                 ExprTag::Sort => dst.intern_sort(self.level(LevelId(e.a))),
                 ExprTag::Const => {
                     let name = self.name(NameId(e.a));
-                    match e.c {
-                        0 => dst.intern_const(name, &[]),
-                        1 => {
-                            let u = self.level(src.cold_levels[e.b as usize]);
-                            dst.intern_const(name, &[u])
-                        }
-                        _ => {
-                            let s = e.b as usize;
-                            let len = e.c as usize;
+                    let lvls = src.get_const_levels(id);
+                    match lvls.as_slice() {
+                        [] => dst.intern_const(name, &[]),
+                        [u] => dst.intern_const(name, &[self.level(*u)]),
+                        slice => {
                             let levels = &self.levels;
                             self.const_levels.clear();
-                            self.const_levels.extend(
-                                src.cold_levels[s..s + len]
-                                    .iter()
-                                    .map(|&u| levels[u.0 as usize]),
-                            );
+                            self.const_levels
+                                .extend(slice.iter().map(|&u| levels[u.0 as usize]));
                             dst.intern_const(name, &self.const_levels)
                         }
                     }
                 }
                 ExprTag::App => dst.intern_app(self.exprs[e.a as usize], self.exprs[e.b as usize]),
                 ExprTag::Lam => {
-                    let b = src.cold_binders[e.c as usize];
+                    let b = src.get_expr_binder(id).unwrap_or(ColdBinder {
+                        name: NameId::ANONYMOUS,
+                        info: BinderInfo::Default,
+                    });
                     dst.intern_lam(
                         self.name(b.name),
                         self.exprs[e.a as usize],
@@ -207,7 +205,10 @@ impl RemapBuf {
                     )
                 }
                 ExprTag::ForallE => {
-                    let b = src.cold_binders[e.c as usize];
+                    let b = src.get_expr_binder(id).unwrap_or(ColdBinder {
+                        name: NameId::ANONYMOUS,
+                        info: BinderInfo::Default,
+                    });
                     dst.intern_forall(
                         self.name(b.name),
                         self.exprs[e.a as usize],
@@ -222,15 +223,14 @@ impl RemapBuf {
                     self.exprs[e.c as usize],
                     e.flags & expr_flags::NON_DEP_LET != 0,
                 ),
-                ExprTag::LitNat => {
-                    if e.c == 0 {
-                        dst.intern_nat_u64(((e.b as u64) << 32) | (e.a as u64))
-                    } else {
-                        dst.intern_nat_big(&src.cold_bignats[(e.c - 1) as usize])
+                ExprTag::LitNat => match src.get_lit_nat_u64(id) {
+                    Some(n) => dst.intern_nat_u64(n),
+                    None => {
+                        dst.intern_nat_big(src.get_lit_bignat(id).expect("validated big literal"))
                     }
-                }
-                ExprTag::LitStr => dst.intern_str(&src.cold_strings[e.a as usize]),
-                ExprTag::LitBytes => dst.intern_bytes(&src.cold_bytes[e.a as usize]),
+                },
+                ExprTag::LitStr => dst.intern_str(src.get_lit_str(id)),
+                ExprTag::LitBytes => dst.intern_bytes(src.get_lit_bytes(id)),
                 ExprTag::MData => dst.intern_mdata(self.exprs[e.a as usize]),
                 ExprTag::Proj => {
                     dst.intern_proj(self.name(NameId(e.a)), e.b, self.exprs[e.c as usize])
@@ -258,9 +258,10 @@ impl RemapBuf {
         if dst.is_uninterned_exprs() {
             self.expr_offset = None;
             self.exprs.clear();
-            self.exprs.reserve(src.expr_hot.len());
-            for (i, &e) in src.expr_hot.iter().enumerate() {
+            self.exprs.reserve(src.expr_packed.len());
+            for i in 0..src.expr_packed.len() {
                 let id = ExprId(i as u32);
+                let e = src.get_expr(id);
                 let out = match e.tag {
                     ExprTag::BVar => dst.push_uninterned_bvar(e.a),
                     ExprTag::Sort => dst.push_uninterned_sort(self.level(LevelId(e.a))),
@@ -269,7 +270,7 @@ impl RemapBuf {
                         self.const_levels.clear();
                         let levels = &self.levels;
                         self.const_levels.extend(
-                            src.get_const_levels_from_hot(e)
+                            src.get_const_levels(id)
                                 .iter()
                                 .map(|&u| levels[u.0 as usize]),
                         );
@@ -279,7 +280,10 @@ impl RemapBuf {
                         dst.push_uninterned_app(self.exprs[e.a as usize], self.exprs[e.b as usize])
                     }
                     ExprTag::Lam | ExprTag::ForallE => {
-                        let b = src.get_binder(e.c);
+                        let b = src.get_expr_binder(id).unwrap_or(ColdBinder {
+                            name: NameId::ANONYMOUS,
+                            info: BinderInfo::Default,
+                        });
                         let n = self.name(b.name);
                         if e.tag == ExprTag::Lam {
                             dst.push_uninterned_lam(
@@ -356,8 +360,13 @@ impl RemapBuf {
 
         if dst.is_uninterned_exprs() {
             self.exprs.clear();
-            reserve_tight(&mut dst.expr_hot, src.expr_hot.len(), 2 * 1024 * 1024);
+            reserve_tight(&mut dst.expr_packed, src.expr_packed.len(), 2 * 1024 * 1024);
             reserve_tight(&mut dst.expr_uses, src.expr_uses.len(), 2 * 1024 * 1024);
+            reserve_tight(
+                &mut dst.expr_wide.binder_entries,
+                src.expr_wide.binder_entries.len(),
+                512 * 1024,
+            );
             reserve_tight(&mut dst.cold_binders, src.cold_binders.len(), 512 * 1024);
             reserve_tight(&mut dst.cold_levels, src.cold_levels.len(), 512 * 1024);
             let base = dst.append_uninterned_exprs_bulk(&mut src, &self.names, &self.levels)?;

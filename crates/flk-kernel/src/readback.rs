@@ -115,11 +115,7 @@ pub(crate) fn cold_binder_prefix(
     arena: &GlobalArena,
     src_expr_id: u32,
 ) -> Option<(String, &'static str, &'static str)> {
-    let hot = arena.expr_hot.get(src_expr_id as usize)?;
-    if !matches!(hot.tag, ExprTag::Lam | ExprTag::ForallE) {
-        return None;
-    }
-    let binder = arena.cold_binders.get(hot.c as usize)?;
+    let binder = arena.get_expr_binder(ExprId(src_expr_id))?;
     let name = if binder.name == NameId::ANONYMOUS {
         "_".to_string()
     } else {
@@ -191,8 +187,7 @@ impl<'a> PrettyPrinter<'a> {
             return (uses & 1) != 0;
         }
         self.arena
-            .expr_hot
-            .get(idx)
+            .try_get_expr(body)
             .is_some_and(|h| h.loose_bvar_range > 0)
     }
 
@@ -225,7 +220,7 @@ impl<'a> PrettyPrinter<'a> {
     ) {
         // Transparently unwrap MData layers (bounded against malformed cycles).
         for _ in 0..64 {
-            match self.arena.expr_hot.get(id.0 as usize) {
+            match self.arena.try_get_expr(id) {
                 Some(h) if h.tag == ExprTag::MData => id = ExprId(h.a),
                 _ => break,
             }
@@ -236,7 +231,7 @@ impl<'a> PrettyPrinter<'a> {
         }
         *budget -= 1;
 
-        let Some(&hot) = self.arena.expr_hot.get(id.0 as usize) else {
+        let Some(hot) = self.arena.try_get_expr(id) else {
             out.push_str(&format!("<expr#{}>", id.0));
             return;
         };
@@ -302,7 +297,7 @@ impl<'a> PrettyPrinter<'a> {
             }
             ExprTag::Const => {
                 out.push_str(&format_name(self.arena, NameId(hot.a)));
-                let levels = self.arena.get_const_levels_from_hot(hot);
+                let levels = self.arena.get_const_levels(id);
                 if !levels.is_empty() {
                     out.push_str(".{");
                     for (i, &lv) in levels.iter().enumerate() {
@@ -324,12 +319,12 @@ impl<'a> PrettyPrinter<'a> {
                 for _ in 0..256 {
                     let mut unwrapped = head;
                     for _ in 0..16 {
-                        match self.arena.expr_hot.get(unwrapped.0 as usize) {
+                        match self.arena.try_get_expr(unwrapped) {
                             Some(h) if h.tag == ExprTag::MData => unwrapped = ExprId(h.a),
                             _ => break,
                         }
                     }
-                    match self.arena.expr_hot.get(unwrapped.0 as usize) {
+                    match self.arena.try_get_expr(unwrapped) {
                         Some(h) if h.tag == ExprTag::App => {
                             spine.push(ExprId(h.b));
                             head = ExprId(h.a);
@@ -359,7 +354,7 @@ impl<'a> PrettyPrinter<'a> {
                 let mut cur = id;
                 let mut steps = 0usize;
                 while steps < depth && *budget > 0 {
-                    let Some(&ch) = self.arena.expr_hot.get(cur.0 as usize) else {
+                    let Some(ch) = self.arena.try_get_expr(cur) else {
                         break;
                     };
                     if ch.tag != ExprTag::Lam {
@@ -367,8 +362,7 @@ impl<'a> PrettyPrinter<'a> {
                     }
                     let (bname, binfo) = self
                         .arena
-                        .cold_binders
-                        .get(ch.c as usize)
+                        .get_expr_binder(cur)
                         .map_or((NameId::ANONYMOUS, BinderInfo::Default), |b| {
                             (b.name, b.info)
                         });
@@ -405,8 +399,7 @@ impl<'a> PrettyPrinter<'a> {
                 }
                 let binfo = self
                     .arena
-                    .cold_binders
-                    .get(hot.c as usize)
+                    .get_expr_binder(id)
                     .map_or(BinderInfo::Default, |b| b.info);
                 let body = ExprId(hot.b);
                 if binfo == BinderInfo::Default && !self.expr_is_dep_body(body) {
@@ -428,7 +421,7 @@ impl<'a> PrettyPrinter<'a> {
                     let mut cur = id;
                     let mut steps = 0usize;
                     while steps < depth && *budget > 0 {
-                        let Some(&ch) = self.arena.expr_hot.get(cur.0 as usize) else {
+                        let Some(ch) = self.arena.try_get_expr(cur) else {
                             break;
                         };
                         if ch.tag != ExprTag::ForallE {
@@ -436,8 +429,7 @@ impl<'a> PrettyPrinter<'a> {
                         }
                         let (bn, bi) = self
                             .arena
-                            .cold_binders
-                            .get(ch.c as usize)
+                            .get_expr_binder(cur)
                             .map_or((NameId::ANONYMOUS, BinderInfo::Default), |b| {
                                 (b.name, b.info)
                             });

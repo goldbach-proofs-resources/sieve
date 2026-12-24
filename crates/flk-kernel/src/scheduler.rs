@@ -513,27 +513,39 @@ pub fn check_arena_v2_consuming_with_post_check(
     };
     let setup_start = Timer::now();
     let workers = resolve_threads(config.num_threads);
-    let owned = match OwnedProgram::from_arena(arena, config.policy, workers) {
+    if !arena.extra_theorems.is_empty() {
+        let should_validate = config.policy == crate::CheckPolicy::OleanLibrary
+            || {
+                let wk = crate::arena::intern::WellKnownNames::from_arena(arena);
+                !arena
+                .decls
+                .iter()
+                .any(|d| matches!(d, crate::types::Decl::Axiom { name, .. } if wk.is_decline_axiom(*name)))
+            };
+        if should_validate {
+            if let Err(outcome) = validate_extra_theorems_against_arena(
+                arena,
+                &arena.extra_theorems,
+                arena.decls.len(),
+            ) {
+                stats.dag_time = setup_start.elapsed();
+                return (outcome, stats);
+            }
+            if let Err(outcome) =
+                check_reexport_and_upgrade_cycles(arena, &[], &arena.extra_theorems)
+            {
+                stats.dag_time = setup_start.elapsed();
+                return (outcome, stats);
+            }
+        }
+    }
+    let owned = match OwnedProgram::from_arena_consuming(arena, config.policy, workers) {
         Ok(p) => p,
         Err(err) => {
             stats.dag_time = setup_start.elapsed();
             return (err.into_outcome(), stats);
         }
     };
-    if owned.first_decline.is_none() && !arena.extra_theorems.is_empty() {
-        if let Err(outcome) =
-            validate_extra_theorems_against_arena(arena, &arena.extra_theorems, arena.decls.len())
-        {
-            stats.dag_time = setup_start.elapsed();
-            return (outcome, stats);
-        }
-        if let Err(outcome) = check_reexport_and_upgrade_cycles(arena, &[], &arena.extra_theorems) {
-            stats.dag_time = setup_start.elapsed();
-            return (outcome, stats);
-        }
-    }
-    // Lowering and pre-validation are complete; drop 16B `expr_hot` + hash tables before checking!
-    arena.release_expr_hot_and_tables();
 
     let program = owned.view(arena);
     stats.unsafe_skipped = program.unsafe_skipped;

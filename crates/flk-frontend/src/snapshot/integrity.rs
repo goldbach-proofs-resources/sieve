@@ -110,9 +110,9 @@ pub(super) fn validate_encode_inputs(
     if !(MIN_SNAPSHOT_STRIPE_SIZE..=MAX_SNAPSHOT_STRIPE_SIZE).contains(&stripe_size) {
         return Err(corrupt("invalid snapshot stripe size"));
     }
-    if arena.expr_hot.len() != arena.expr_uses.len() {
+    if arena.expr_packed.len() != arena.expr_uses.len() {
         return Err(corrupt(
-            "arena expr_hot/expr_uses mismatch during snapshot encode",
+            "arena expr_packed/expr_uses mismatch during snapshot encode",
         ));
     }
     let mut flags = opts.flags & KNOWN_SNAPSHOT_FLAGS_MASK;

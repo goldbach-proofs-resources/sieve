@@ -7173,15 +7173,17 @@ fn m4_issue266_oob_level_id_and_is_prop_sort_universe_check() {
         let (lps, ty): (Box<[NameId]>, ExprId) = match kind {
             0 => {
                 let oob_lvl = LevelId(999_999);
-                let sort_oob = ExprId(arena.expr_hot.len() as u32);
-                arena.expr_hot.push(ExprHot {
-                    tag: ExprTag::Sort,
-                    flags: 0,
-                    loose_bvar_range: 0,
-                    a: oob_lvl.0,
-                    b: 0,
-                    c: 0,
-                });
+                let sort_oob = arena.push_forged_expr_hot(
+                    ExprHot {
+                        tag: ExprTag::Sort,
+                        flags: 0,
+                        loose_bvar_range: 0,
+                        a: oob_lvl.0,
+                        b: 0,
+                        c: 0,
+                    },
+                    0,
+                );
                 (Box::new([]), sort_oob)
             }
             1 => {
@@ -7189,15 +7191,17 @@ fn m4_issue266_oob_level_id_and_is_prop_sort_universe_check() {
                 let nested_oob_lvl = LevelId(arena.levels.len() as u32);
                 arena.levels.push(LevelNode::Max(LevelId::ZERO, oob_lvl));
                 arena.level_has_param.push(false);
-                let sort_nested_oob = ExprId(arena.expr_hot.len() as u32);
-                arena.expr_hot.push(ExprHot {
-                    tag: ExprTag::Sort,
-                    flags: 0,
-                    loose_bvar_range: 0,
-                    a: nested_oob_lvl.0,
-                    b: 0,
-                    c: 0,
-                });
+                let sort_nested_oob = arena.push_forged_expr_hot(
+                    ExprHot {
+                        tag: ExprTag::Sort,
+                        flags: 0,
+                        loose_bvar_range: 0,
+                        a: nested_oob_lvl.0,
+                        b: 0,
+                        c: 0,
+                    },
+                    0,
+                );
                 (Box::new([]), sort_nested_oob)
             }
             2 => (Box::new([]), sort_u),

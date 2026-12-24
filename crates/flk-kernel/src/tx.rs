@@ -138,15 +138,14 @@ impl LocalCtx {
 }
 
 pub(crate) fn validate_tx_expr(arena: &GlobalArena, expr: ExprId) -> R<()> {
-    let Some(hot) = arena.expr_hot.get(expr.0 as usize) else {
+    if (expr.0 as usize) >= arena.expr_packed.len() {
         return Err(V2Error::invalid(
             "INVALID_EXPR",
             format!("expression id {} out of bounds", expr.0),
         ));
-    };
-    if hot.loose_bvar_range > 0
-        && (hot.loose_bvar_range != u16::MAX || expr_has_loose_bvar_exact(arena, expr))
-    {
+    }
+    let loose = arena.loose_bvar_range(expr);
+    if loose > 0 && (loose != u16::MAX || expr_has_loose_bvar_exact(arena, expr)) {
         return Err(V2Error::invalid(
             "LOOSE_BVAR",
             format!("expression {} contains loose bound variables", expr.0),
@@ -523,7 +522,15 @@ impl<'a> V2Transaction<'a> {
             && c.levels_len >= 1
             && a.levels.len() >= c.levels_len
             && a.level_has_param.len() >= c.levels_len
-            && a.expr_hot.len() >= c.exprs_len
+            && a.expr_packed.len() >= c.exprs_len
+            && a.expr_wide.lets.len() >= c.wide.lets_len
+            && a.expr_wide.projs.len() >= c.wide.projs_len
+            && a.expr_wide.nat64s.len() >= c.wide.nat64s_len
+            && a.expr_wide.const_spans.len() >= c.wide.const_spans_len
+            && a.expr_wide.binder_entries.len() >= c.wide.binder_entries_len
+            && a.expr_wide.high_loose.len() >= c.wide.high_loose_len
+            && a.expr_wide.fvar_exprs.len() >= c.wide.fvar_exprs_len
+            && a.expr_wide.overflow.len() >= c.wide.overflow_len
             && a.cold_binders.len() >= c.cold_binders_len
             && a.cold_levels.len() >= c.cold_levels_len
             && a.cold_bignats.len() >= c.cold_bignats_len
@@ -561,7 +568,7 @@ impl<'a> V2Transaction<'a> {
             ));
         }
         if self.arena.decls.len() < self.session.verified_decl_len
-            || self.arena.expr_hot.len() < self.session.owned.synced_exprs
+            || self.arena.expr_packed.len() < self.session.owned.synced_exprs
         {
             self.query_cache.invalidate();
             self.session.failed = true;
@@ -1157,7 +1164,7 @@ impl Drop for V2Transaction<'_> {
             let same_session_arena = self.session.arena_id == Some(self.arena.arena_id());
             let prefix_shrunk = same_session_arena
                 && (self.arena.decls.len() < self.session.verified_decl_len
-                    || self.arena.expr_hot.len() < self.session.owned.synced_exprs);
+                    || self.arena.expr_packed.len() < self.session.owned.synced_exprs);
 
             if self.preexisting_failed || self.preexisting_pending_delta {
                 // Preserve pre-existing session state (including `failed` and any uncommitted
