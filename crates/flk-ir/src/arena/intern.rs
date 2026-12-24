@@ -4,6 +4,7 @@
 //! for `Name`, `Level`, and `Expr`. Expression Hash-Consing strictly ignores `BinderName`
 //! and `BinderInfo` so alpha-equivalent expressions share the exact same `ExprId`.
 
+use super::names::{CompactNames, NameRef};
 use crate::types::*;
 use num_bigint::BigUint;
 use num_traits::ToPrimitive;
@@ -75,7 +76,7 @@ const PROP_FLAGS: u8 = expr_flags::HAS_FVAR | expr_flags::HAS_LEVEL_PARAM;
 /// Fingerprints only reject candidates;
 /// every possible match still uses exact structural equality in the arena.
 #[derive(Clone, Debug)]
-struct InternTable {
+pub(super) struct InternTable {
     slots: Vec<u32>,
     len: usize,
     id_mask: u32,
@@ -96,7 +97,7 @@ impl Default for InternTable {
 }
 
 impl InternTable {
-    fn with_capacity(expected_items: usize) -> Self {
+    pub(super) fn with_capacity(expected_items: usize) -> Self {
         if expected_items == 0 {
             return Self::default();
         }
@@ -113,6 +114,34 @@ impl InternTable {
         }
     }
 
+    pub(super) fn try_with_capacity(
+        expected_items: usize,
+    ) -> Result<Self, std::collections::TryReserveError> {
+        if expected_items == 0 {
+            return Ok(Self::default());
+        }
+        let min_slots = (expected_items.saturating_mul(10) / 7)
+            .saturating_add(1)
+            .max(64);
+        let Some(cap) = min_slots.checked_next_power_of_two() else {
+            let mut v = Vec::<u32>::new();
+            v.try_reserve_exact(usize::MAX)?;
+            unreachable!()
+        };
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(cap)?;
+        slots.resize(cap, EMPTY_SLOT);
+        Ok(Self {
+            slots,
+            ..Self::default()
+        })
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
     #[inline]
     fn record_insert(&mut self, id: u32) {
         if self.len == 0 {
@@ -126,14 +155,18 @@ impl InternTable {
     }
 
     #[inline]
-    fn find(&self, hash: u64, eq: impl FnMut(u32) -> bool) -> Option<u32> {
+    pub(super) fn find(&self, hash: u64, eq: impl FnMut(u32) -> bool) -> Option<u32> {
         self.find_or_slot(hash, eq).ok()
     }
 
     /// Probe once, returning `Ok(id)` on hit or `Err(empty_slot_idx)` on miss
     /// (`Err(usize::MAX)` when the table is still empty).
     #[inline]
-    fn find_or_slot(&self, hash: u64, mut eq: impl FnMut(u32) -> bool) -> Result<u32, usize> {
+    pub(super) fn find_or_slot(
+        &self,
+        hash: u64,
+        mut eq: impl FnMut(u32) -> bool,
+    ) -> Result<u32, usize> {
         let cap = self.slots.len();
         if cap == 0 {
             return Err(usize::MAX);
@@ -157,7 +190,7 @@ impl InternTable {
     /// Insert `id` directly into the `empty_idx` returned by `find_or_slot`, avoiding a second
     /// linear probe on the common path when neither `widen_ids` nor `grow` is required.
     #[inline]
-    fn insert_at_or_grow(
+    pub(super) fn insert_at_or_grow(
         &mut self,
         empty_idx: usize,
         hash: u64,
@@ -177,12 +210,12 @@ impl InternTable {
     }
 
     #[inline]
-    fn drop_storage(&mut self) {
+    pub(super) fn drop_storage(&mut self) {
         *self = Self::default();
     }
 
     #[inline]
-    fn insert_unique(&mut self, hash: u64, id: u32, rehash_fn: impl Fn(u32) -> u64) {
+    pub(super) fn insert_unique(&mut self, hash: u64, id: u32, rehash_fn: impl Fn(u32) -> u64) {
         if id >= self.id_mask {
             self.widen_ids(id);
         }
@@ -315,7 +348,7 @@ impl InternTable {
         }
     }
 
-    fn rollback_range(
+    pub(super) fn rollback_range(
         &mut self,
         start_base: usize,
         ckpt_len: usize,
@@ -357,7 +390,7 @@ impl InternTable {
 
 /// SplitMix64 finalizer ensuring uniform entropy in low bits for power-of-2 masking.
 #[inline]
-fn mix64(mut x: u64) -> u64 {
+pub(super) fn mix64(mut x: u64) -> u64 {
     x ^= x >> 30;
     x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x ^= x >> 27;
@@ -371,33 +404,6 @@ fn dec_loose(r: u16) -> u16 {
         u16::MAX
     } else {
         r.saturating_sub(1)
-    }
-}
-
-#[inline]
-fn hash_name_str(parent: NameId, s: &str) -> u64 {
-    let mut h = FxHasher::default();
-    1u8.hash(&mut h);
-    parent.0.hash(&mut h);
-    s.as_bytes().hash(&mut h);
-    mix64(h.finish())
-}
-
-#[inline]
-fn hash_name_num(parent: NameId, n: u64) -> u64 {
-    let mut h = FxHasher::default();
-    2u8.hash(&mut h);
-    parent.0.hash(&mut h);
-    n.hash(&mut h);
-    mix64(h.finish())
-}
-
-#[inline]
-fn hash_name_node(node: &NameNode) -> u64 {
-    match node {
-        NameNode::Anonymous => 0,
-        NameNode::Str { parent, s } => hash_name_str(*parent, s),
-        NameNode::Num { parent, n } => hash_name_num(*parent, *n),
     }
 }
 
@@ -699,6 +705,7 @@ impl BinaryExpr {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ArenaCheckpoint {
     pub names_len: usize,
+    pub names_bytes_len: usize,
     pub levels_len: usize,
     pub exprs_len: usize,
     pub cold_binders_len: usize,
@@ -715,7 +722,7 @@ pub struct ArenaCheckpoint {
 /// bounds-checked reconstruction via `GlobalArena::from_snapshot_parts`.
 #[derive(Debug)]
 pub struct SnapshotArenaParts {
-    pub names: Vec<NameNode>,
+    pub names: CompactNames,
     pub levels: Vec<LevelNode>,
     pub expr_hot: Vec<ExprHot>,
     pub expr_uses: Vec<u16>,
@@ -732,7 +739,7 @@ pub struct SnapshotArenaParts {
 /// Global immutable environment tables populated by `EnvSource` (NDJSON or `.olean`).
 #[derive(Debug)]
 pub struct GlobalArena {
-    pub names: Vec<NameNode>,
+    pub names: CompactNames,
     pub levels: Vec<LevelNode>,
     pub expr_hot: Vec<ExprHot>,
     /// Parallel 16-bit free-bvar & open-level bitmask (`expr_uses::*`) per expression.
@@ -757,7 +764,6 @@ pub struct GlobalArena {
     pub format_version: Option<Box<str>>,
 
     // Compact 4-byte-per-slot open-addressing hash-cons tables.
-    name_table: InternTable,
     level_table: InternTable,
     expr_table: InternTable,
     // Binary expressions immediately following their newest child have a unique
@@ -1045,7 +1051,9 @@ impl GlobalArena {
         use crate::types::KernelError;
         let bad = |msg: &str| KernelError::new("SNAPSHOT_CORRUPT", msg);
 
-        if parts.names.is_empty() || !matches!(parts.names[0], NameNode::Anonymous) {
+        if parts.names.is_empty()
+            || !matches!(parts.names.get(NameId::ANONYMOUS), Some(NameRef::Anonymous))
+        {
             return Err(bad("snapshot names table missing root Anonymous entry"));
         }
         if parts.levels.is_empty() || parts.levels[0] != LevelNode::Zero {
@@ -1074,32 +1082,9 @@ impl GlobalArena {
                 .map_err(|_| bad("snapshot expr_uses allocation failed"))?;
         }
 
-        // Validate & index names (`parent < i` guarantees acyclic names).
-        let mut name_table = InternTable::with_capacity(parts.names.len());
-        for (i, n) in parts.names.iter().enumerate() {
-            match n {
-                NameNode::Anonymous => {
-                    if i != 0 {
-                        return Err(bad("duplicate Anonymous name in snapshot"));
-                    }
-                }
-                NameNode::Str { parent, .. } | NameNode::Num { parent, .. } => {
-                    if (parent.0 as usize) >= i {
-                        return Err(bad("out-of-order or out-of-bounds name parent in snapshot"));
-                    }
-                    let h = hash_name_node(n);
-                    let names = &parts.names;
-                    let empty_idx =
-                        match name_table.find_or_slot(h, |slot| &names[slot as usize] == n) {
-                            Ok(_) => return Err(bad("duplicate name entry in snapshot")),
-                            Err(idx) => idx,
-                        };
-                    name_table.insert_at_or_grow(empty_idx, h, i as u32, |slot| {
-                        hash_name_node(&names[slot as usize])
-                    });
-                }
-            }
-        }
+        // `CompactNames` enforces slot-0 Anonymous, parent < i acyclicity, and uniqueness
+        // on construction; ensure its full index is active before exposing the arena.
+        parts.names.ensure_fully_indexed();
 
         // Validate & index levels (`child < i` guarantees acyclic levels).
         let mut level_table = InternTable::with_capacity(parts.levels.len());
@@ -1495,7 +1480,6 @@ impl GlobalArena {
             ind_v320_flags: FxHashMap::default(),
             extra_theorems: parts.extra_theorems,
             format_version: None,
-            name_table,
             level_table,
             expr_table: InternTable::default(),
             adjacent_pairs: Vec::new(),
@@ -1665,8 +1649,7 @@ impl GlobalArena {
         decls_cap: usize,
         reserve_expr_table: bool,
     ) -> Self {
-        let mut names = Vec::with_capacity(names_cap.max(1));
-        names.push(NameNode::Anonymous);
+        let names = CompactNames::with_capacity(names_cap);
 
         let mut levels = Vec::with_capacity(levels_cap.max(1));
         levels.push(LevelNode::Zero);
@@ -1691,7 +1674,6 @@ impl GlobalArena {
             ind_v320_flags: FxHashMap::default(),
             extra_theorems: Vec::new(),
             format_version: None,
-            name_table: InternTable::with_capacity(names_cap),
             level_table: InternTable::with_capacity(levels_cap),
             // Most application and binder nodes in topological exports
             // use their implicit slot. This is only a reservation hint.
@@ -1737,136 +1719,51 @@ impl GlobalArena {
     // -------------------------------------------------------------------------
 
     /// Intern a hierarchical `NameNode` with structural Hash-Consing.
+    #[inline]
     pub fn intern_name(&mut self, node: NameNode) -> NameId {
-        match node {
-            NameNode::Anonymous => NameId::ANONYMOUS,
-            NameNode::Str { parent, s } => self.intern_name_str_boxed(parent, s),
-            NameNode::Num { parent, n } => self.intern_name_num(parent, n),
-        }
+        self.names.intern_node(node)
     }
 
     /// Zero-allocation-on-hit interning for `NameNode::Str`.
+    #[inline]
     pub fn intern_name_str(&mut self, parent: NameId, s: &str) -> NameId {
-        debug_assert!((parent.0 as usize) < self.names.len());
-        let h = hash_name_str(parent, s);
-        let names = &self.names;
-        let empty_idx = match self.name_table.find_or_slot(h, |slot| {
-            matches!(
-                &names[slot as usize],
-                NameNode::Str { parent: p, s: existing } if *p == parent && existing.as_ref() == s
-            )
-        }) {
-            Ok(id) => return NameId(id),
-            Err(idx) => idx,
-        };
-        let id = self.names.len() as u32;
-        self.names.push(NameNode::Str {
-            parent,
-            s: s.into(),
-        });
-        let names = &self.names;
-        self.name_table.insert_at_or_grow(empty_idx, h, id, |slot| {
-            hash_name_node(&names[slot as usize])
-        });
-        NameId(id)
-    }
-
-    fn intern_name_str_boxed(&mut self, parent: NameId, s: Box<str>) -> NameId {
-        debug_assert!((parent.0 as usize) < self.names.len());
-        let h = hash_name_str(parent, &s);
-        let names = &self.names;
-        let empty_idx = match self.name_table.find_or_slot(h, |slot| {
-            matches!(
-                &names[slot as usize],
-                NameNode::Str { parent: p, s: existing } if *p == parent && *existing == s
-            )
-        }) {
-            Ok(id) => return NameId(id),
-            Err(idx) => idx,
-        };
-        let id = self.names.len() as u32;
-        self.names.push(NameNode::Str { parent, s });
-        let names = &self.names;
-        self.name_table.insert_at_or_grow(empty_idx, h, id, |slot| {
-            hash_name_node(&names[slot as usize])
-        });
-        NameId(id)
+        self.names.intern_str(parent, s)
     }
 
     /// Intern `NameNode::Num`.
+    #[inline]
     pub fn intern_name_num(&mut self, parent: NameId, n: u64) -> NameId {
-        debug_assert!((parent.0 as usize) < self.names.len());
-        let h = hash_name_num(parent, n);
-        let names = &self.names;
-        let empty_idx = match self.name_table.find_or_slot(h, |slot| {
-            matches!(
-                names[slot as usize],
-                NameNode::Num { parent: p, n: existing } if p == parent && existing == n
-            )
-        }) {
-            Ok(id) => return NameId(id),
-            Err(idx) => idx,
-        };
-        let id = self.names.len() as u32;
-        self.names.push(NameNode::Num { parent, n });
-        let names = &self.names;
-        self.name_table.insert_at_or_grow(empty_idx, h, id, |slot| {
-            hash_name_node(&names[slot as usize])
-        });
-        NameId(id)
+        self.names.intern_num(parent, n)
     }
 
+    /// Zero-copy borrowed view of an interned `NameId`.
     #[inline]
-    pub fn get_name(&self, id: NameId) -> &NameNode {
-        &self.names[id.0 as usize]
+    pub fn get_name(&self, id: NameId) -> NameRef<'_> {
+        self.names.get(id).expect("NameId out of bounds")
+    }
+
+    /// Owned `NameNode` lookup (allocates only for `Str` segments).
+    #[inline]
+    pub fn get_name_node(&self, id: NameId) -> Option<NameNode> {
+        self.names.get_node(id)
     }
 
     /// Read-only O(1) lookup for a hierarchical `NameNode::Str` without mutating the arena.
     #[inline]
     pub fn lookup_name_str(&self, parent: NameId, s: &str) -> Option<NameId> {
-        let h = hash_name_str(parent, s);
-        let names = &self.names;
-        self.name_table
-            .find(h, |slot| {
-                matches!(
-                    &names[slot as usize],
-                    NameNode::Str { parent: p, s: existing } if *p == parent && existing.as_ref() == s
-                )
-            })
-            .map(NameId)
+        self.names.lookup_str(parent, s)
     }
 
     /// Read-only hierarchical path lookup (e.g. `&["Nat", "add"]`).
+    #[inline]
     pub fn lookup_name_path(&self, path: &[&str]) -> Option<NameId> {
-        let mut cur = NameId::ANONYMOUS;
-        for &seg in path {
-            cur = self.lookup_name_str(cur, seg)?;
-        }
-        Some(cur)
+        self.names.lookup_path(path)
     }
 
     /// Format a hierarchical `NameId` as a dot-separated string (for diagnostics).
+    #[inline]
     pub fn format_name(&self, id: NameId) -> String {
-        if id == NameId::ANONYMOUS {
-            return "[anonymous]".to_string();
-        }
-        let mut parts: Vec<String> = Vec::new();
-        let mut cur = id;
-        while cur != NameId::ANONYMOUS {
-            match &self.names[cur.0 as usize] {
-                NameNode::Anonymous => break,
-                NameNode::Str { parent, s } => {
-                    parts.push(s.to_string());
-                    cur = *parent;
-                }
-                NameNode::Num { parent, n } => {
-                    parts.push(n.to_string());
-                    cur = *parent;
-                }
-            }
-        }
-        parts.reverse();
-        parts.join(".")
+        self.names.format_name(id)
     }
 
     // -------------------------------------------------------------------------
@@ -2125,7 +2022,7 @@ impl GlobalArena {
         shrink_vec(&mut self.expr_uses);
         shrink_vec(&mut self.cold_binders);
         shrink_vec(&mut self.cold_levels);
-        shrink_vec(&mut self.names);
+        self.names.shrink_excess_capacity();
         shrink_vec(&mut self.levels);
         shrink_vec(&mut self.level_has_param);
         shrink_vec(&mut self.decls);
@@ -3332,6 +3229,7 @@ impl GlobalArena {
     pub fn checkpoint(&self) -> ArenaCheckpoint {
         ArenaCheckpoint {
             names_len: self.names.len(),
+            names_bytes_len: self.names.bytes_len(),
             levels_len: self.levels.len(),
             exprs_len: self.expr_hot.len(),
             cold_binders_len: self.cold_binders.len(),
@@ -3353,6 +3251,12 @@ impl GlobalArena {
             "ArenaCheckpoint names_len ({}) out of bounds (1..={})",
             ckpt.names_len,
             self.names.len()
+        );
+        assert!(
+            ckpt.names_bytes_len <= self.names.bytes_len(),
+            "ArenaCheckpoint names_bytes_len ({}) out of bounds (<= {})",
+            ckpt.names_bytes_len,
+            self.names.bytes_len()
         );
         assert!(
             ckpt.levels_len >= 1
@@ -3417,15 +3321,7 @@ impl GlobalArena {
             self.extra_theorems.len()
         );
 
-        let old_names_len = self.names.len();
-        let names = &self.names;
-        self.name_table.rollback_range(
-            1,
-            ckpt.names_len,
-            old_names_len,
-            |_| true,
-            |slot| hash_name_node(&names[slot as usize]),
-        );
+        self.names.rollback(ckpt.names_len, ckpt.names_bytes_len);
 
         let old_levels_len = self.levels.len();
         let levels = &self.levels;
@@ -3506,7 +3402,6 @@ impl GlobalArena {
             }
         }
 
-        self.names.truncate(ckpt.names_len);
         self.levels.truncate(ckpt.levels_len);
         self.level_has_param.truncate(ckpt.levels_len);
         self.expr_hot.truncate(ckpt.exprs_len);
@@ -3530,7 +3425,6 @@ impl GlobalArena {
             }
         }
 
-        maybe_shrink_vec(&mut self.names, ckpt.names_len, 16_384);
         maybe_shrink_vec(&mut self.levels, ckpt.levels_len, 16_384);
         maybe_shrink_vec(&mut self.level_has_param, ckpt.levels_len, 16_384);
         maybe_shrink_vec(&mut self.expr_hot, ckpt.exprs_len, 65_536);
@@ -3793,7 +3687,7 @@ mod tests {
     #[test]
     fn name_and_level_hash_consing() {
         let mut arena = GlobalArena::new();
-        assert_eq!(arena.get_name(NameId::ANONYMOUS), &NameNode::Anonymous);
+        assert_eq!(arena.get_name(NameId::ANONYMOUS), NameRef::Anonymous);
         assert_eq!(arena.get_level(LevelId::ZERO), LevelNode::Zero);
         assert!(!arena.level_has_param(LevelId::ZERO));
 
@@ -4023,7 +3917,7 @@ mod tests {
         let ckpt = arena.checkpoint();
         let base_wk = WellKnownNames::from_arena(&arena);
         let base_decl_by_name_len = arena.decl_by_name.len();
-        assert_eq!(arena.name_table.len, ckpt.names_len - 1);
+        assert_eq!(arena.names.index_len(), ckpt.names_len - 1);
         assert_eq!(arena.level_table.len, ckpt.levels_len - 1);
         assert_eq!(arena.expr_table.len + 1, ckpt.exprs_len); // app_base is implicit
         assert_eq!(base_wk.nat, Some(n_nat));
@@ -4128,7 +4022,7 @@ mod tests {
             assert_eq!(arena.cold_strings.len(), ckpt.cold_strings_len);
             assert_eq!(arena.decls.len(), ckpt.decls_len);
             assert_eq!(arena.inductive_blocks.len(), ckpt.inductive_blocks_len);
-            assert_eq!(arena.name_table.len, ckpt.names_len - 1);
+            assert_eq!(arena.names.index_len(), ckpt.names_len - 1);
             assert_eq!(arena.level_table.len, ckpt.levels_len - 1);
             assert_eq!(arena.expr_table.len + 1, ckpt.exprs_len); // app_base is implicit
             assert_eq!(arena.decl_by_name.len(), base_decl_by_name_len);
@@ -4189,7 +4083,7 @@ mod tests {
         }
         empty_arena.rollback(empty_ckpt);
         assert_eq!(empty_arena.checkpoint(), empty_ckpt);
-        assert_eq!(empty_arena.name_table.len, 0);
+        assert_eq!(empty_arena.names.index_len(), 0);
         assert_eq!(empty_arena.level_table.len, 0);
         assert_eq!(empty_arena.expr_table.len, 0);
         assert_eq!(
@@ -4213,7 +4107,7 @@ mod tests {
             let _ = arena.intern_nat_u64(i as u64);
         }
         arena.rollback(ckpt);
-        assert_eq!(arena.name_table.len, 300);
+        assert_eq!(arena.names.index_len(), 300);
         assert_eq!(arena.expr_table.len, 300);
         for (i, (&n, &e)) in base_names.iter().zip(&base_exprs).enumerate() {
             assert_eq!(

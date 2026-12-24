@@ -26,6 +26,7 @@ use super::{
     },
 };
 use crate::arena::intern::{GlobalArena, InductiveBlockSpan};
+use crate::arena::names::{CompactNames, NameRef};
 use crate::types::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
@@ -285,10 +286,55 @@ pub fn partition_into_waves(
     waves
 }
 
+/// Flat compact name buffer for pre-split `.olean` lazy shards (zero per-name `Box<str>`
+/// heap allocations). Slot `0` is `NameId::ANONYMOUS` iff `has_anon_zero` is `true`
+/// (`PersistShard`); `ProofTailShard` never contains `Anonymous` (`has_anon_zero == false`).
+#[derive(Default)]
+struct CompactNameChunk {
+    nodes: Vec<(u32, u32, u32)>,
+    bytes: String,
+    has_anon_zero: bool,
+}
+
+impl CompactNameChunk {
+    fn with_capacity(n_nodes: usize, has_anon_zero: bool) -> Self {
+        Self {
+            nodes: Vec::with_capacity(n_nodes),
+            bytes: String::with_capacity(n_nodes.saturating_mul(6)),
+            has_anon_zero,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    #[inline]
+    fn push_anon(&mut self) {
+        debug_assert!(self.has_anon_zero && self.nodes.is_empty());
+        self.nodes.push((0, 0, 0));
+    }
+
+    #[inline]
+    fn push_str(&mut self, parent: NameId, s: &str) {
+        let start = self.bytes.len() as u32;
+        let len = s.len() as u32;
+        self.bytes.push_str(s);
+        self.nodes.push((parent.0, start, len));
+    }
+
+    #[inline]
+    fn push_num(&mut self, parent: NameId, n: u64) {
+        self.nodes
+            .push((parent.0 | (1 << 31), n as u32, (n >> 32) as u32));
+    }
+}
+
 /// Persistent (non-proof) portion of one decoded `.olean` module, produced in parallel inside
 /// worker threads and immediately dropped as soon as Phase A bulk-appends it into `GlobalArena`.
 struct PersistShard {
-    names: Vec<NameNode>,
+    names: CompactNameChunk,
     levels: Vec<LevelNode>,
     expr_hot: Vec<ExprHot>,
     expr_uses: Vec<u16>,
@@ -304,7 +350,7 @@ struct PersistShard {
 /// `NameId >= persist_names_len`, `LevelId >= persist_levels_len`), bulk-appended strictly above
 /// `GlobalArena::checkpoint()` in Phase B and immediately dropped before Phase C verification.
 struct ProofTailShard {
-    extra_names: Vec<NameNode>,
+    extra_names: CompactNameChunk,
     extra_levels: Vec<LevelNode>,
     expr_hot: Vec<ExprHot>,
     expr_uses: Vec<u16>,
@@ -408,19 +454,19 @@ fn split_lazy_module(mut raw: GlobalArena) -> (PersistShard, Option<ProofTailSha
     let mut expr_stack: Vec<ExprId> = Vec::new();
 
     #[inline]
-    fn mark_name(names: &[NameNode], name_state: &mut [u8], root: NameId, state: u8) {
+    fn mark_name(names: &CompactNames, name_state: &mut [u8], root: NameId, state: u8) {
         let mut cur = root;
         while (cur.0 as usize) < name_state.len() && name_state[cur.0 as usize] == 0 {
             name_state[cur.0 as usize] = state;
-            match names[cur.0 as usize] {
-                NameNode::Anonymous => break,
-                NameNode::Str { parent, .. } | NameNode::Num { parent, .. } => cur = parent,
-            }
+            let Some(parent) = names.parent_of(cur) else {
+                break;
+            };
+            cur = parent;
         }
     }
 
     fn mark_level(
-        names: &[NameNode],
+        names: &CompactNames,
         levels: &[LevelNode],
         name_state: &mut [u8],
         level_state: &mut [u8],
@@ -800,29 +846,23 @@ fn split_lazy_module(mut raw: GlobalArena) -> (PersistShard, Option<ProofTailSha
         }
     }
 
-    // Consume names with zero string clones.
-    let mut p_names = Vec::with_capacity(p_names_len as usize);
-    let mut t_names = Vec::with_capacity(t_names_len as usize);
-    for (i, node) in std::mem::take(&mut raw.names).into_iter().enumerate() {
+    // Split names into compact flat buffers with zero per-name `Box<str>` allocations.
+    let mut p_names = CompactNameChunk::with_capacity(p_names_len as usize, true);
+    let mut t_names = CompactNameChunk::with_capacity(t_names_len as usize, false);
+    for (i, node) in raw.names.iter().enumerate() {
         let st = name_state[i];
         if st == 0 {
             continue;
         }
-        let remapped = match node {
-            NameNode::Anonymous => NameNode::Anonymous,
-            NameNode::Num { parent, n } => NameNode::Num {
-                parent: NameId(name_remap[parent.0 as usize]),
-                n,
-            },
-            NameNode::Str { parent, s } => NameNode::Str {
-                parent: NameId(name_remap[parent.0 as usize]),
-                s,
-            },
-        };
-        if st == 1 {
-            p_names.push(remapped);
-        } else {
-            t_names.push(remapped);
+        let target = if st == 1 { &mut p_names } else { &mut t_names };
+        match node {
+            NameRef::Anonymous => target.push_anon(),
+            NameRef::Num { parent, n } => {
+                target.push_num(NameId(name_remap[parent.0 as usize]), n);
+            }
+            NameRef::Str { parent, s } => {
+                target.push_str(NameId(name_remap[parent.0 as usize]), s);
+            }
         }
     }
 
@@ -1342,19 +1382,24 @@ fn remap_all_compact(name_map: &[NameId], r_name: NameId, all: &[NameId]) -> Opt
 
 #[inline]
 fn intern_name_nodes_into(
-    nodes: Vec<NameNode>,
+    chunk: CompactNameChunk,
     name_map: &mut Vec<NameId>,
     arena: &mut GlobalArena,
 ) {
-    name_map.reserve(nodes.len());
-    for node in nodes {
-        let id = match node {
-            NameNode::Anonymous => NameId::ANONYMOUS,
-            NameNode::Num { parent, n } => arena.intern_name_num(name_map[parent.0 as usize], n),
-            NameNode::Str { parent, s } => arena.intern_name(NameNode::Str {
-                parent: name_map[parent.0 as usize],
-                s,
-            }),
+    const NUM_BIT: u32 = 1 << 31;
+    name_map.reserve(chunk.nodes.len());
+    for (idx, &(parent_and_tag, a, b)) in chunk.nodes.iter().enumerate() {
+        let id = if idx == 0 && chunk.has_anon_zero {
+            NameId::ANONYMOUS
+        } else if (parent_and_tag & NUM_BIT) != 0 {
+            let parent = name_map[(parent_and_tag & !NUM_BIT) as usize];
+            let n = u64::from(a) | (u64::from(b) << 32);
+            arena.intern_name_num(parent, n)
+        } else {
+            let parent = name_map[parent_and_tag as usize];
+            let start = a as usize;
+            let end = start + (b as usize);
+            arena.intern_name_str(parent, &chunk.bytes[start..end])
         };
         name_map.push(id);
     }

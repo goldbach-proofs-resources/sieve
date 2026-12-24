@@ -59,7 +59,7 @@ fn parse_ndjson_reader_inner<R: std::io::Read>(
             if prealloc_failed
                 || arena.expr_hot.capacity() > arena.expr_hot.len().saturating_mul(4).max(4096)
                 || arena.expr_uses.capacity() > arena.expr_uses.len().saturating_mul(4).max(4096)
-                || arena.names.capacity() > arena.names.len().saturating_mul(4).max(4096)
+                || arena.names.has_excess_capacity()
             {
                 arena.shrink_excess_capacity();
             }
@@ -135,7 +135,8 @@ pub fn parse_ndjson_direct(
     let mut line_no = 0usize;
     let mut saw_non_ws = false;
     parse_complete_slice(&mut parser, bytes, &mut line_no, &mut saw_non_ws)?;
-    Ok(parser.sink.finish())
+    let (sink, _) = parser.into_sink();
+    Ok(sink.finish())
 }
 
 /// Stream-parse `lean4export` v3.1.0 NDJSON from any `Read` source in fixed-size chunks,
@@ -232,8 +233,9 @@ pub fn parse_ndjson(bytes: &[u8]) -> Result<GlobalArena, KernelError> {
     let mut line_no = 0usize;
     let mut saw_non_ws = false;
     parse_complete_slice(&mut parser, bytes, &mut line_no, &mut saw_non_ws)?;
-    parser.sink.shrink_excess_capacity();
-    Ok(parser.sink)
+    let (mut sink, _) = parser.into_sink();
+    sink.shrink_excess_capacity();
+    Ok(sink)
 }
 
 /// Parse and type-check raw NDJSON bytes with default `CheckConfig`.

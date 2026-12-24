@@ -210,7 +210,7 @@ fn compact_and_reordered_records_share_id_maps() {
     assert_eq!(a.num_exprs(), 5);
     assert_eq!(a.cold_bignats[0].to_string(), "18446744073709551616");
     assert!(
-        matches!(&a.names[1], fast_lean_kernel::types::NameNode::Str { s, .. } if &**s == "\u{1f600}")
+        matches!(a.get_name(fast_lean_kernel::types::NameId(1)), fast_lean_kernel::arena::names::NameRef::Str { s, .. } if s == "\u{1f600}")
     );
     let mut duplicate = input.to_vec();
     duplicate.extend_from_slice(b"\n{\"bvar\":1,\"ie\":1000001}");
@@ -254,13 +254,14 @@ fn compact_prefix_never_hides_an_invalid_suffix() {
 
 #[test]
 fn numerical_names_use_the_full_u64_range() {
-    use fast_lean_kernel::types::{NameId, NameNode};
+    use fast_lean_kernel::arena::names::NameRef;
+    use fast_lean_kernel::types::NameId;
     for n in [0, 9_999_999_999, 9_999_999_999_999_999_999, u64::MAX] {
         let row = format!(r#"{{"in":1,"num":{{"i":{n},"pre":0}}}}"#);
         let a = parse_ndjson(row.as_bytes()).unwrap();
         assert_eq!(
-            a.names[1],
-            NameNode::Num {
+            a.get_name(NameId(1)),
+            NameRef::Num {
                 parent: NameId::ANONYMOUS,
                 n
             }

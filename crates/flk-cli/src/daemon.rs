@@ -22,7 +22,8 @@ use flk_frontend::parse::olean_loader::{ModuleClosureSummary, ReexportMergeDelta
 use flk_frontend::receipt::{is_compiler_trust_axiom, is_standard_lean_axiom, VerificationTaint};
 use flk_frontend::snapshot::{SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS, SNAPSHOT_FLAG_PUBLIC_ONLY};
 use flk_ir::arena::intern::{ArenaCheckpoint, GlobalArena, WellKnownNames};
-use flk_ir::types::{Decl, ExprId, ExprTag, KernelError, KernelOutcome, NameId, NameNode};
+use flk_ir::arena::names::NameRef;
+use flk_ir::types::{Decl, ExprId, ExprTag, KernelError, KernelOutcome, NameId};
 use flk_kernel::decl::{topo_sort_arena_range_with_upgrades, CheckConfig};
 use flk_kernel::{CheckPolicy, V2Session};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -108,14 +109,14 @@ pub(crate) fn name_needs_formatted_fallback(arena: &GlobalArena, mut nid: NameId
         return true;
     }
     loop {
-        match arena.names.get(nid.0 as usize) {
-            Some(NameNode::Anonymous) => return false,
-            Some(NameNode::Num { .. }) | None => return true,
-            Some(NameNode::Str { parent, s }) => {
+        match arena.names.get(nid) {
+            Some(NameRef::Anonymous) => return false,
+            Some(NameRef::Num { .. }) | None => return true,
+            Some(NameRef::Str { parent, s }) => {
                 if s.is_empty() || s.contains('.') {
                     return true;
                 }
-                nid = *parent;
+                nid = parent;
             }
         }
     }

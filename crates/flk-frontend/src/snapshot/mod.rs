@@ -21,12 +21,13 @@
 //!   `.olean.server` / `.kproof` files.
 
 use crate::arena::intern::{GlobalArena, InductiveBlockSpan, SnapshotArenaParts};
+use crate::arena::names::{CompactNames, NameRef};
 use crate::kernel::CheckPolicy;
 use crate::sha256::Sha256;
 use crate::types::{
     expr_flags, BinderInfo, ColdBinder, ConstructorInfo, Decl, DefinitionSafety, ExprHot, ExprId,
-    ExprTag, InductiveInfo, KernelError, LevelId, LevelNode, NameId, NameNode, QuotKind,
-    RecursorInfo, RecursorRule, ReducibilityHints,
+    ExprTag, InductiveInfo, KernelError, LevelId, LevelNode, NameId, QuotKind, RecursorInfo,
+    RecursorRule, ReducibilityHints,
 };
 use num_bigint::BigUint;
 use std::fmt::Write as _;
@@ -353,7 +354,7 @@ fn assemble_loaded_snapshot(
     hdr: &ParsedHeader,
     modules: Vec<String>,
     provenance: Vec<SnapshotInputProvenance>,
-    names: Vec<NameNode>,
+    names: CompactNames,
     levels: Vec<LevelNode>,
     expr_hot: Vec<ExprHot>,
     expr_uses: Vec<u16>,

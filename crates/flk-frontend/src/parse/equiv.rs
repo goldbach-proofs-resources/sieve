@@ -1,5 +1,8 @@
 //! Structural comparison of declarations in two independently interned global arenas.
-use crate::{arena::intern::GlobalArena, types::*};
+use crate::{
+    arena::{intern::GlobalArena, names::NameRef},
+    types::*,
+};
 use num_traits::ToPrimitive;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt;
@@ -12,14 +15,14 @@ pub fn name_equiv(a: &GlobalArena, mut na: NameId, b: &GlobalArena, mut nb: Name
             return true;
         }
         match (a.get_name(na), b.get_name(nb)) {
-            (NameNode::Anonymous, NameNode::Anonymous) => return true,
-            (NameNode::Num { parent: x, n }, NameNode::Num { parent: y, n: m }) if n == m => {
-                na = *x;
-                nb = *y
+            (NameRef::Anonymous, NameRef::Anonymous) => return true,
+            (NameRef::Num { parent: x, n }, NameRef::Num { parent: y, n: m }) if n == m => {
+                na = x;
+                nb = y
             }
-            (NameNode::Str { parent: x, s }, NameNode::Str { parent: y, s: t }) if s == t => {
-                na = *x;
-                nb = *y
+            (NameRef::Str { parent: x, s }, NameRef::Str { parent: y, s: t }) if s == t => {
+                na = x;
+                nb = y
             }
             _ => return false,
         }
@@ -383,21 +386,21 @@ fn align_names(a: &GlobalArena, b: &GlobalArena) -> Vec<Option<NameId>> {
     let mut edges = FxHashMap::default();
     for (i, n) in b.names.iter().enumerate() {
         let edge = match n {
-            NameNode::Anonymous => continue,
-            NameNode::Str { parent, s } => Edge::Str(*parent, s),
-            NameNode::Num { parent, n } => Edge::Num(*parent, *n),
+            NameRef::Anonymous => continue,
+            NameRef::Str { parent, s } => Edge::Str(parent, s),
+            NameRef::Num { parent, n } => Edge::Num(parent, n),
         };
         edges.insert(edge, NameId(i as u32));
     }
     let mut ids: Vec<Option<NameId>> = Vec::with_capacity(a.names.len());
     for n in &a.names {
         let aligned = match n {
-            NameNode::Anonymous => Some(NameId::ANONYMOUS),
-            NameNode::Str { parent, s } => {
+            NameRef::Anonymous => Some(NameId::ANONYMOUS),
+            NameRef::Str { parent, s } => {
                 ids[parent.0 as usize].and_then(|p| edges.get(&Edge::Str(p, s)).copied())
             }
-            NameNode::Num { parent, n } => {
-                ids[parent.0 as usize].and_then(|p| edges.get(&Edge::Num(p, *n)).copied())
+            NameRef::Num { parent, n } => {
+                ids[parent.0 as usize].and_then(|p| edges.get(&Edge::Num(p, n)).copied())
             }
         };
         ids.push(aligned)

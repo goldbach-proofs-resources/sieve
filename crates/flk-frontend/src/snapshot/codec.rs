@@ -808,8 +808,8 @@ fn write_sec_names<S: SnapSink>(
     payload.push_u32(n)?;
     for node in &arena.names {
         match node {
-            NameNode::Anonymous => payload.push_u8(0)?,
-            NameNode::Str { parent, s } => {
+            NameRef::Anonymous => payload.push_u8(0)?,
+            NameRef::Str { parent, s } => {
                 let mut hdr = [0u8; 9];
                 let slen = u32::try_from(s.len())
                     .map_err(|_| corrupt("snapshot byte slice exceeds u32"))?;
@@ -819,7 +819,7 @@ fn write_sec_names<S: SnapSink>(
                 payload.sink.write_bytes(&hdr)?;
                 payload.sink.write_bytes(s.as_bytes())?;
             }
-            NameNode::Num { parent, n } => {
+            NameRef::Num { parent, n } => {
                 let mut rec = [0u8; 13];
                 rec[0] = 2;
                 rec[1..5].copy_from_slice(&parent.0.to_le_bytes());
@@ -1265,21 +1265,42 @@ pub(super) fn decode_sec_metadata<S: SnapSource>(
 
 pub(super) fn decode_sec_names<S: SnapSource>(
     r: &mut Reader<S>,
-) -> Result<Vec<NameNode>, KernelError> {
+) -> Result<CompactNames, KernelError> {
     let n = r.read_u32()? as usize;
-    let mut out = r.alloc_vec(n, 1)?;
-    for _ in 0..n {
+    if n == 0 {
+        return Err(corrupt("snapshot names table missing root Anonymous entry"));
+    }
+    if n > r.remaining() {
+        return Err(corrupt(
+            "snapshot section truncated relative to declared count",
+        ));
+    }
+    let est_bytes = r.remaining().saturating_sub(n).min(n.saturating_mul(16));
+    let mut out = CompactNames::try_with_snapshot_capacity(n, est_bytes)?;
+    for i in 0..n {
         match r.read_u8()? {
-            0 => out.push(NameNode::Anonymous),
+            0 => {
+                if i != 0 {
+                    return Err(corrupt("duplicate Anonymous name in snapshot"));
+                }
+            }
             1 => {
+                if i == 0 {
+                    return Err(corrupt("snapshot names table missing root Anonymous entry"));
+                }
                 let parent = NameId(r.read_u32()?);
-                let s = r.read_boxed_str()?;
-                out.push(NameNode::Str { parent, s });
+                let raw = r.read_bytes_into_scratch()?;
+                let s = std::str::from_utf8(raw)
+                    .map_err(|_| corrupt("invalid UTF-8 string in snapshot"))?;
+                out.push_unique_snapshot_str(parent, s)?;
             }
             2 => {
+                if i == 0 {
+                    return Err(corrupt("snapshot names table missing root Anonymous entry"));
+                }
                 let parent = NameId(r.read_u32()?);
                 let num = r.read_u64()?;
-                out.push(NameNode::Num { parent, n: num });
+                out.push_unique_snapshot_num(parent, num)?;
             }
             t => return Err(corrupt(format!("invalid NameNode tag {t}"))),
         }
