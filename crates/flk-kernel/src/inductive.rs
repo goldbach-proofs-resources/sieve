@@ -524,6 +524,11 @@ impl Check<'_> {
             .ok_or_else(|| V2Error::invalid("MISSING_IND_META", "family must be inductive"))?;
         let direct = index < b.count;
         let mut constructors = Vec::with_capacity(info.ctors.len());
+        // Share the opened parameter-telescope environment chain across all constructors of
+        // this family so each constructor avoids rebuilding `push(env, p_i)` and intermediate
+        // `Val::Pi` closures during `open_params`.
+        let mut shared_params_list: Option<List> = None;
+        let mut shared_param_envs: SmallArgs = SmallArgs::new();
 
         for (pos, &name) in info.ctors.iter().enumerate() {
             let Some(c) = self.p.ctor(name) else {
@@ -554,22 +559,63 @@ impl Check<'_> {
                     "bad constructor information",
                 ));
             }
-            let env = self.root(d.params, us);
-            let mut ty = self.eval(d.ty, env)?;
-            ty = self.open_params(ty, &params, direct)?;
+            if shared_params_list != Some(d.params) {
+                shared_param_envs = SmallArgs::new();
+                let mut cur = self.root(d.params, us);
+                shared_param_envs.push(cur);
+                for &p in params.iter() {
+                    cur = self.push(cur, p);
+                    shared_param_envs.push(cur);
+                }
+                shared_params_list = Some(d.params);
+            }
+            let env = shared_param_envs[0];
 
-            let (mut raw, mut scope) = (d.ty, env);
-            for &p in params.iter() {
+            // Fast path: peel all `params.len()` leading raw `TAG_PI` binders directly against
+            // the shared `param` locals & environments, avoiding intermediate `Val::Pi`s.
+            let mut raw = d.ty;
+            let mut all_raw_pis = true;
+            for (pi_idx, &p) in params.iter().enumerate() {
                 let pi = self.p.expr(raw);
                 if pi.tag() != TAG_PI {
-                    return Err(V2Error::invalid(
-                        "CTOR_MISSING_PARAM",
-                        "missing constructor parameter",
-                    ));
+                    all_raw_pis = false;
+                    break;
+                }
+                if direct {
+                    let dom_ty = self.eval(pi.a(), shared_param_envs[pi_idx])?;
+                    let expected = self.local_type(p);
+                    if dom_ty != expected {
+                        self.sort(dom_ty)?;
+                        if !self.eq(dom_ty, expected)? {
+                            return Err(V2Error::invalid(
+                                "IND_NONUNIFORM_PARAM",
+                                "nonuniform parameter type",
+                            ));
+                        }
+                    }
                 }
                 raw = pi.b();
-                scope = self.push(scope, p);
             }
+            let (mut ty, mut raw, mut scope) = if all_raw_pis {
+                let scope = shared_param_envs[params.len()];
+                (self.eval(raw, scope)?, raw, scope)
+            } else {
+                let mut ty = self.eval(d.ty, env)?;
+                ty = self.open_params(ty, &params, direct)?;
+                let (mut r, mut sc) = (d.ty, env);
+                for &p in params.iter() {
+                    let pi = self.p.expr(r);
+                    if pi.tag() != TAG_PI {
+                        return Err(V2Error::invalid(
+                            "CTOR_MISSING_PARAM",
+                            "missing constructor parameter",
+                        ));
+                    }
+                    r = pi.b();
+                    sc = self.push(sc, p);
+                }
+                (ty, r, sc)
+            };
 
             let mut fields = SmallArgs::new();
             let mut children = Vec::new();

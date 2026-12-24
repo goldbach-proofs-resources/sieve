@@ -5,7 +5,6 @@ use rustc_hash::{FxHashMap as Map, FxHashSet as Set};
 use crate::arena::intern::{ArenaCheckpoint, GlobalArena, InductiveBlockSpan};
 use crate::compute::ComputeScratch;
 use crate::decl::{expr_has_loose_bvar_exact, CheckStats};
-use crate::error::V2ErrorKind;
 use crate::nat::Primitives;
 use crate::readback::{format_name, ReadbackScratch};
 use crate::session::{V2Checkpoint, V2Session};
@@ -495,7 +494,7 @@ impl<'a> V2Transaction<'a> {
 
         let reset_heap = match &res {
             Err(V2Error::BudgetExhausted) => true,
-            Err(V2Error::Boxed(kind)) => matches!(kind.as_ref(), V2ErrorKind::Declined(_)),
+            Err(err) => err.is_declined(),
             Ok(_) => false,
         };
         self.query_cache.prim = Some((decl_len, arena_epoch, checker.prim));

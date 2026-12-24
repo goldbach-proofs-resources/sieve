@@ -162,8 +162,10 @@ pub struct Levels {
     pub(crate) lists: Lists,
     subs: Vec<(List, List)>,
     subs_map: Map<(List, List), u32>,
+    subs_fast: Vec<(u64, u32)>,
     done: Map<(U, u32), U>,
     lists_done: Map<(List, u32), List>,
+    lists_fast: Vec<(u64, List)>,
     le: LevelLeqCache,
     scratch: DecideScratch,
 }
@@ -184,8 +186,10 @@ impl Levels {
             lists: Lists::new(),
             subs: Vec::with_capacity(16),
             subs_map: Map::default(),
+            subs_fast: Vec::new(),
             done: Map::default(),
             lists_done: Map::default(),
+            lists_fast: Vec::new(),
             le: LevelLeqCache::default(),
             scratch: DecideScratch::default(),
         };
@@ -211,6 +215,9 @@ impl Levels {
         } else {
             self.subs_map.clear();
         }
+        if !self.subs_fast.is_empty() {
+            self.subs_fast.fill((u64::MAX, 0));
+        }
         if self.done.capacity() > 65_536 {
             self.done = Map::default();
         } else {
@@ -220,6 +227,9 @@ impl Levels {
             self.lists_done = Map::default();
         } else {
             self.lists_done.clear();
+        }
+        if !self.lists_fast.is_empty() {
+            self.lists_fast.fill((u64::MAX, 0));
         }
         self.le.clear();
         if self.scratch.seen.capacity() > 1_024
@@ -317,16 +327,37 @@ impl Levels {
         self.intern(KLevel::IMax(a, b), false)
     }
 
+    #[inline]
     pub(crate) fn bind(&mut self, params: List, us: List) -> u32 {
         if params == 0 && us == 0 && !self.subs.is_empty() {
             return 0;
         }
-        if let Some(&s) = self.subs_map.get(&(params, us)) {
-            return s;
+        const FAST_BITS: u32 = 11;
+        let key = (u64::from(params) << 32) | u64::from(us);
+        let idx = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - FAST_BITS)) as usize;
+        if let Some(&(k, v)) = self.subs_fast.get(idx) {
+            if k == key {
+                return v;
+            }
         }
-        let s = self.subs.len() as u32;
-        self.subs.push((params, us));
-        self.subs_map.insert((params, us), s);
+        self.bind_miss(params, us, key, idx)
+    }
+
+    #[inline(never)]
+    fn bind_miss(&mut self, params: List, us: List, key: u64, idx: usize) -> u32 {
+        const FAST_LEN: usize = 1 << 11;
+        let s = if let Some(&s) = self.subs_map.get(&(params, us)) {
+            s
+        } else {
+            let s = self.subs.len() as u32;
+            self.subs.push((params, us));
+            self.subs_map.insert((params, us), s);
+            s
+        };
+        if self.subs_fast.is_empty() {
+            self.subs_fast = vec![(u64::MAX, 0); FAST_LEN];
+        }
+        self.subs_fast[idx] = (key, s);
         s
     }
 
@@ -457,11 +488,37 @@ impl Levels {
         Ok(if root == 0 { 0 } else { self.done[&(root, s)] })
     }
 
+    #[inline]
     pub(crate) fn apply(&mut self, p: &ProgramView<'_>, xs: List, s: u32) -> R<List> {
         if xs == 0 {
             return Ok(0);
         }
+        const FAST_BITS: u32 = 12;
+        let key = (u64::from(xs) << 32) | u64::from(s);
+        let idx = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - FAST_BITS)) as usize;
+        if let Some(&(k, v)) = self.lists_fast.get(idx) {
+            if k == key {
+                return Ok(v);
+            }
+        }
+        self.apply_miss(p, xs, s, key, idx)
+    }
+
+    #[inline(never)]
+    fn apply_miss(
+        &mut self,
+        p: &ProgramView<'_>,
+        xs: List,
+        s: u32,
+        key: u64,
+        idx: usize,
+    ) -> R<List> {
+        const FAST_LEN: usize = 1 << 12;
         if let Some(&r) = self.lists_done.get(&(xs, s)) {
+            if self.lists_fast.is_empty() {
+                self.lists_fast = vec![(u64::MAX, 0); FAST_LEN];
+            }
+            self.lists_fast[idx] = (key, r);
             return Ok(r);
         }
         let slice = p.lists.get(xs);
@@ -479,13 +536,23 @@ impl Levels {
             self.lists.intern(&vec)
         };
         self.lists_done.insert((xs, s), r);
+        if self.lists_fast.is_empty() {
+            self.lists_fast = vec![(u64::MAX, 0); FAST_LEN];
+        }
+        self.lists_fast[idx] = (key, r);
         Ok(r)
     }
 
+    #[inline(always)]
     pub(crate) fn same_args(&mut self, x: List, y: List) -> R<bool> {
         if x == y {
             return Ok(true);
         }
+        self.same_args_slow(x, y)
+    }
+
+    #[inline(never)]
+    fn same_args_slow(&mut self, x: List, y: List) -> R<bool> {
         let n = self.lists.get(x).len();
         if self.lists.get(y).len() != n {
             return Ok(false);
@@ -508,10 +575,16 @@ impl Levels {
         self.leq(a, b).map_err(V2Error::into_kernel_error)
     }
 
+    #[inline(always)]
     pub(crate) fn eq(&mut self, a: U, b: U) -> R<bool> {
         if a == b {
             return Ok(true);
         }
+        self.eq_slow(a, b)
+    }
+
+    #[inline(never)]
+    fn eq_slow(&mut self, a: U, b: U) -> R<bool> {
         if a == 0 || b == 0 {
             return Ok(false);
         }

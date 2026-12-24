@@ -6,10 +6,11 @@ use rustc_hash::FxHashSet as Set;
 use super::locals::merge;
 use super::nat::{NatOp, NatStep};
 use super::source::{
-    DeclKind, NAME_FLAG_CTOR, NAME_FLAG_DEF, NAME_FLAG_IND, NAME_FLAG_REC, NAME_FLAG_THM, TAG_APP,
-    TAG_BVAR, TAG_CONST, TAG_LAM,
+    DeclKind, BVAR_MASK, NAME_FLAG_CTOR, NAME_FLAG_DEF, NAME_FLAG_HAS_PROP_DOM, NAME_FLAG_IND,
+    NAME_FLAG_QUOT_ELIM, NAME_FLAG_REC, NAME_FLAG_THM, OPEN_LEVELS, TAG_APP, TAG_BVAR, TAG_CONST,
+    TAG_LAM, TAG_PI,
 };
-use super::{Check, Scope, V2Error, Val, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V};
+use super::{Check, Scope, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V};
 
 impl Check<'_> {
     /// Strict alpha comparison without unfolding or proof irrelevance.
@@ -147,12 +148,7 @@ impl Check<'_> {
     }
 
     #[inline]
-    fn args_uf_congruent(&mut self, a: V, b: V) -> bool {
-        let (sa, n) = self.arg_span(a);
-        let (sb, nb) = self.arg_span(b);
-        if n != nb {
-            return false;
-        }
+    fn args_uf_congruent_spans(&mut self, sa: usize, sb: usize, n: usize) -> bool {
         match n {
             0 => true,
             1 => {
@@ -183,11 +179,16 @@ impl Check<'_> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn eq(&mut self, a: V, b: V) -> R<bool> {
         if a == b {
             return Ok(true);
         }
+        self.eq_slow(a, b)
+    }
+
+    #[inline(never)]
+    fn eq_slow(&mut self, a: V, b: V) -> R<bool> {
         if self.verify_active() {
             return self.eq_verifying(a, b);
         }
@@ -210,6 +211,11 @@ impl Check<'_> {
             }
             return Ok(v);
         }
+        self.eq_miss(a, b, use_uf)
+    }
+
+    #[inline(never)]
+    fn eq_miss(&mut self, a: V, b: V, use_uf: bool) -> R<bool> {
         if self.depth >= NATIVE_DEPTH_LIMIT {
             let yes = self.eq_iter(a, b)?;
             if yes {
@@ -304,12 +310,94 @@ impl Check<'_> {
         mut t: Scope,
         is_pi: bool,
     ) -> R<bool> {
+        let raw_tag = if is_pi { TAG_PI } else { TAG_LAM };
         loop {
             if !self.eq(d, e)? {
                 return Ok(false);
             }
             if s == t {
                 return Ok(true);
+            }
+            if (s.0 & ABS) == 0 && (t.0 & ABS) == 0 {
+                let x0 = if (self.p.uses[s.0 as usize] & 1) == 0
+                    && (self.p.uses[t.0 as usize] & 1) == 0
+                {
+                    1
+                } else {
+                    self.eigen(d, merge(self.scope_top(s), self.scope_top(t)))
+                };
+                let mut se = s.0;
+                let mut senv = self.extend(s.1, x0, se);
+                let mut te = t.0;
+                let mut tenv = self.extend(t.1, x0, te);
+                while se != te || senv != tenv {
+                    let snode = self.p.expr(se);
+                    let tnode = self.p.expr(te);
+                    if snode.tag() != raw_tag || tnode.tag() != raw_tag {
+                        break;
+                    }
+                    self.tick_step()?;
+                    let sdom = snode.a();
+                    let tdom = tnode.a();
+                    let next_se = snode.b();
+                    let next_te = tnode.b();
+                    let unused = (self.p.uses[next_se as usize] & 1) == 0
+                        && (self.p.uses[next_te as usize] & 1) == 0;
+                    let same_dom = sdom == tdom
+                        && (senv == tenv
+                            || (self.p.uses[sdom as usize] & (BVAR_MASK | OPEN_LEVELS)) == 0
+                            || self.eval_cache_key(sdom, senv) == self.eval_cache_key(tdom, tenv));
+                    let x = if same_dom {
+                        if unused {
+                            1
+                        } else {
+                            let sd = self.eval(sdom, senv)?;
+                            let used_top = merge(
+                                merge(self.h.env[senv as usize].top, self.h.env[tenv as usize].top),
+                                self.top(sd),
+                            );
+                            self.eigen(sd, used_top)
+                        }
+                    } else {
+                        let sd = self.eval(sdom, senv)?;
+                        let td = self.eval(tdom, tenv)?;
+                        if !self.eq(sd, td)? {
+                            return Ok(false);
+                        }
+                        if unused {
+                            1
+                        } else {
+                            let used_top = merge(
+                                merge(self.h.env[senv as usize].top, self.h.env[tenv as usize].top),
+                                self.top(td),
+                            );
+                            self.eigen(sd, used_top)
+                        }
+                    };
+                    se = next_se;
+                    senv = self.extend(senv, x, se);
+                    te = next_te;
+                    tenv = self.extend(tenv, x, te);
+                }
+                if se == te && senv == tenv {
+                    return Ok(true);
+                }
+                let l = self.eval(se, senv)?;
+                let r = self.eval(te, tenv)?;
+                if l == r {
+                    return Ok(true);
+                }
+                match (is_pi, self.node(l), self.node(r)) {
+                    (true, Val::Pi(nd, ns), Val::Pi(ne, nt))
+                    | (false, Val::Lam(nd, ns), Val::Lam(ne, nt)) => {
+                        d = nd;
+                        s = ns;
+                        e = ne;
+                        t = nt;
+                        continue;
+                    }
+                    _ => return self.eq(l, r),
+                }
             }
             let x = self.eigen(d, merge(self.scope_top(s), self.scope_top(t)));
             let l = self.inst(s, x)?;
@@ -465,14 +553,32 @@ impl Check<'_> {
                 }) && self.case_split(a, b))))
     }
 
-    /// Collect differing argument pairs for `(a, b)` ordered from highest cost to lowest
+    /// Universe-invariant `Prop` parameter bitmask for an application head `f`.
+    #[inline(always)]
+    fn head_prop_dom(&self, f: V) -> u64 {
+        if let Val::Const(k, _) = self.node(f) {
+            if (self.p.name_flag(k) & NAME_FLAG_HAS_PROP_DOM) != 0 {
+                return self.p.prop_dom(k);
+            }
+        }
+        0
+    }
+
+    /// Collect differing non-`Prop` argument pairs for `(a, b)` ordered from highest cost to lowest
     /// cost so `Vec::pop()` visits the cheapest (fastest-refuting) pair first, matching `eq_args`.
-    fn collect_ordered_diff_args(&self, a: V, b: V) -> Vec<(V, V)> {
+    /// Also returns whether any differing argument was skipped via `prop_dom` (marking impurity).
+    fn collect_ordered_diff_args(&self, a: V, b: V) -> (Vec<(V, V)>, bool) {
+        let prop_mask = self.head_prop_dom(self.head(a));
         let sa = self.slice(a);
         let sb = self.slice(b);
         let mut pairs: Vec<(V, V)> = Vec::new();
-        for (&x, &y) in sa.iter().zip(sb.iter()) {
+        let mut skipped_prop = false;
+        for (i, (&x, &y)) in sa.iter().zip(sb.iter()).enumerate() {
             if x != y {
+                if i < 64 && (prop_mask & (1u64 << i)) != 0 {
+                    skipped_prop = true;
+                    continue;
+                }
                 pairs.push((x, y));
             }
         }
@@ -481,7 +587,7 @@ impl Check<'_> {
             // Sort descending by cost so `pop()` yields cheapest first.
             pairs.sort_by_key(|&(x, y)| std::cmp::Reverse(self.arg_pair_cost(x, y, numeric_head)));
         }
-        pairs
+        (pairs, skipped_prop)
     }
 
     #[inline]
@@ -614,6 +720,7 @@ impl Check<'_> {
         }
     }
 
+    #[inline(always)]
     fn proof_argument(&mut self, x: V) -> R<bool> {
         match self.node(self.head(x)) {
             Val::Const(n, _) => {
@@ -635,6 +742,11 @@ impl Check<'_> {
             }
             Val::Local(..) | Val::App(..) | Val::Lam(..) | Val::Let(..) | Val::Proj(..) => {}
         }
+        self.proof_argument_slow(x)
+    }
+
+    #[inline(never)]
+    fn proof_argument_slow(&mut self, x: V) -> R<bool> {
         let ty = self.known_type(x)?;
         if matches!(self.node(ty), Val::Sort(_)) {
             return Ok(false);
@@ -690,9 +802,10 @@ impl Check<'_> {
                 _ => return Ok(false),
             }
         }
+        let prop_mask = self.head_prop_dom(f);
         // O(1) trailing cheap-refutation peek (handles `refute-cheap-last` without scanning
         // or sorting all arguments on every multi-arg congruence check).
-        if n >= 2 {
+        if n >= 2 && (n > 64 || (prop_mask & (1u64 << (n - 1))) == 0) {
             let x = self.h.args[sa + n - 1];
             let y = self.h.args[sb + n - 1];
             if x != y
@@ -714,6 +827,10 @@ impl Check<'_> {
             let x = self.h.args[sa + i];
             let y = self.h.args[sb + i];
             if x == y || (use_uf && self.h.uf_find(x) == self.h.uf_find(y)) {
+                continue;
+            }
+            if i < 64 && (prop_mask & (1u64 << i)) != 0 {
+                self.eq_impure = true;
                 continue;
             }
             if self.proof_argument(x)? {
@@ -747,6 +864,80 @@ impl Check<'_> {
             }
         }
         Err(V2Error::BudgetExhausted)
+    }
+
+    /// True iff `v` is syntactically inert (cannot match any intermediate `Def` head of the
+    /// opposite side via `speculate`, `literal_eta`, `matching_projection`, or `Nat` arithmetic
+    /// shortcuts), allowing the lazy delta loop to fast-forward the opposite side via `whnf`.
+    #[inline(always)]
+    fn is_inert_for_whnf(&self, v: V) -> bool {
+        match self.node(v) {
+            Val::Sort(_) | Val::Pi(..) | Val::Local(..) | Val::Str(_) | Val::Bytes(_) => true,
+            Val::Const(k, _) => {
+                let fl = self.p.name_flag(k);
+                if (fl & (NAME_FLAG_DEF | NAME_FLAG_THM | NAME_FLAG_REC | NAME_FLAG_QUOT_ELIM)) != 0
+                {
+                    return false;
+                }
+                if (fl & NAME_FLAG_CTOR) != 0 {
+                    if k == self.prim.zero || k == self.prim.succ {
+                        return false;
+                    }
+                    if let Some(c) = self.p.ctor(k) {
+                        if self.structure(c.induct).is_some() {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            Val::App(f, ..) => match self.node(f) {
+                Val::Local(..) | Val::Sort(_) | Val::Pi(..) => true,
+                Val::Const(k, _) => {
+                    let fl = self.p.name_flag(k);
+                    if (fl & (NAME_FLAG_DEF | NAME_FLAG_THM | NAME_FLAG_REC | NAME_FLAG_QUOT_ELIM))
+                        != 0
+                    {
+                        return false;
+                    }
+                    if (fl & NAME_FLAG_CTOR) != 0 {
+                        if k == self.prim.zero || k == self.prim.succ {
+                            return false;
+                        }
+                        if let Some(c) = self.p.ctor(k) {
+                            if self.structure(c.induct).is_some() {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                }
+                Val::Lam(..)
+                | Val::Let(..)
+                | Val::Proj(..)
+                | Val::App(..)
+                | Val::Small(_)
+                | Val::Big(_)
+                | Val::Str(_)
+                | Val::Bytes(_) => false,
+            },
+            Val::Lam(..) | Val::Let(..) | Val::Proj(..) | Val::Small(_) | Val::Big(_) => false,
+        }
+    }
+
+    /// Run `self.whnf(v)` from inside `compare`/`eq_iter_compare`, strictly propagating
+    /// any K-reduction / struct-eta / non-`All` impurity into `self.eq_impure`.
+    #[inline]
+    fn whnf_for_eq(&mut self, v: V) -> R<V> {
+        let saved_k = self.whnf_used_k;
+        self.whnf_used_k = false;
+        let res = self.whnf(v);
+        let used_k = self.whnf_used_k;
+        self.whnf_used_k = saved_k || used_k;
+        if used_k {
+            self.eq_impure = true;
+        }
+        res
     }
 
     pub(crate) fn compare(&mut self, mut a: V, mut b: V) -> R<bool> {
@@ -783,10 +974,11 @@ impl Check<'_> {
                 (Val::Bytes(i), Val::Bytes(j)) => {
                     return Ok(self.p_bytes(i) == self.p_bytes(j));
                 }
-                (Val::App(f, ..), Val::App(g, ..))
+                (Val::App(f, sa, na), Val::App(g, sb, nb))
                     if use_uf
+                        && na == nb
                         && (f == g || self.h.uf_find(f) == self.h.uf_find(g))
-                        && self.args_uf_congruent(a, b) =>
+                        && self.args_uf_congruent_spans(sa as usize, sb as usize, na as usize) =>
                 {
                     return Ok(true);
                 }
@@ -846,7 +1038,8 @@ impl Check<'_> {
                 (Val::App(f, ..), Val::App(g, ..))
                     if f == g
                         && !self.in_speculate
-                        && matches!(self.node(f), Val::Const(k, _) if (self.p.name_flag(k) & NAME_FLAG_IND) != 0) =>
+                        && (matches!(self.node(f), Val::Const(k, _) if (self.p.name_flag(k) & NAME_FLAG_IND) != 0)
+                            || self.is_type_ctor_head(f)) =>
                 {
                     return self.eq_args(a, b);
                 }
@@ -1166,6 +1359,19 @@ impl Check<'_> {
             }
             if ha.is_some() || hb.is_some() {
                 self.tick_step()?;
+                if ha.is_none() && !na && !nb && self.is_inert_for_whnf(a) {
+                    let wb = self.whnf_for_eq(b)?;
+                    if wb != b {
+                        b = wb;
+                        continue;
+                    }
+                } else if hb.is_none() && !na && !nb && self.is_inert_for_whnf(b) {
+                    let wa = self.whnf_for_eq(a)?;
+                    if wa != a {
+                        a = wa;
+                        continue;
+                    }
+                }
                 if ha >= hb {
                     a = self.delta(a)?;
                 }
@@ -1287,8 +1493,17 @@ impl Check<'_> {
         {
             return Ok(false);
         }
+        let ctor_prop_mask = if (self.p.name_flag(n) & NAME_FLAG_HAS_PROP_DOM) != 0 {
+            self.p.prop_dom(n)
+        } else {
+            0
+        };
         for i in 0..c.fields {
-            let field = self.slice(v)[c.params as usize + i as usize];
+            let arg_idx = c.params as usize + i as usize;
+            if arg_idx < 64 && (ctor_prop_mask & (1u64 << arg_idx)) != 0 {
+                continue;
+            }
+            let field = self.slice(v)[arg_idx];
             let r = if matches!(self.node(field), Val::Proj(..)) {
                 field
             } else if self.slice(field).last() == Some(&x) {
@@ -1548,9 +1763,19 @@ impl Check<'_> {
             x = self.apps(x, &fvars);
             arg_start = self.arg_span(v).0;
         }
+        let ctor_prop_mask = if (self.p.name_flag(n) & NAME_FLAG_HAS_PROP_DOM) != 0 {
+            self.p.prop_dom(n)
+        } else {
+            0
+        };
         for i in 0..c.fields {
+            let arg_idx = c.params as usize + i as usize;
+            if arg_idx < 64 && (ctor_prop_mask & (1u64 << arg_idx)) != 0 {
+                self.eq_impure = true;
+                continue;
+            }
             let p = self.v(Val::Proj(owner, i, x));
-            let field_val = self.h.args[arg_start + c.params as usize + i as usize];
+            let field_val = self.h.args[arg_start + arg_idx];
             if !self.eq(field_val, p)? {
                 return Ok(false);
             }
@@ -1756,10 +1981,15 @@ impl Check<'_> {
                     (Val::Bytes(i), Val::Bytes(j)) => {
                         return Ok(EqDrive::Deliver(self.p_bytes(i) == self.p_bytes(j)));
                     }
-                    (Val::App(f, ..), Val::App(g, ..))
+                    (Val::App(f, sa, na), Val::App(g, sb, nb))
                         if use_uf
+                            && na == nb
                             && (f == g || self.h.uf_find(f) == self.h.uf_find(g))
-                            && self.args_uf_congruent(a, b) =>
+                            && self.args_uf_congruent_spans(
+                                sa as usize,
+                                sb as usize,
+                                na as usize,
+                            ) =>
                     {
                         return Ok(EqDrive::Deliver(true));
                     }
@@ -1815,7 +2045,8 @@ impl Check<'_> {
                     (Val::App(f, ..), Val::App(g, ..))
                         if f == g
                             && !self.in_speculate
-                            && matches!(self.node(f), Val::Const(k, _) if self.p.ind(k).is_some()) =>
+                            && (matches!(self.node(f), Val::Const(k, _) if (self.p.name_flag(k) & NAME_FLAG_IND) != 0)
+                                || self.is_type_ctor_head(f)) =>
                     {
                         let n = self.slice(a).len();
                         if n != self.slice(b).len() {
@@ -1826,6 +2057,7 @@ impl Check<'_> {
                             b,
                             next_i: 0,
                             n,
+                            prop_mask: self.head_prop_dom(f),
                             fallthrough: None,
                         });
                         return Ok(EqDrive::Deliver(true));
@@ -1838,7 +2070,10 @@ impl Check<'_> {
                             )
                             && self.can_speculate_app(a, b) =>
                     {
-                        let pairs = self.collect_ordered_diff_args(a, b);
+                        let (pairs, skipped_prop) = self.collect_ordered_diff_args(a, b);
+                        if skipped_prop {
+                            self.eq_impure = true;
+                        }
                         if pairs.is_empty() {
                             return Ok(EqDrive::Deliver(true));
                         }
@@ -1940,7 +2175,10 @@ impl Check<'_> {
                                 && self.head(l) == self.head(b)
                                 && self.can_speculate_app(l, b)
                             {
-                                let pairs = self.collect_ordered_diff_args(l, b);
+                                let (pairs, skipped_prop) = self.collect_ordered_diff_args(l, b);
+                                if skipped_prop {
+                                    self.eq_impure = true;
+                                }
                                 if pairs.is_empty() {
                                     return Ok(EqDrive::Deliver(true));
                                 }
@@ -1975,7 +2213,10 @@ impl Check<'_> {
                                 && self.head(r) == self.head(a)
                                 && self.can_speculate_app(a, r)
                             {
-                                let pairs = self.collect_ordered_diff_args(a, r);
+                                let (pairs, skipped_prop) = self.collect_ordered_diff_args(a, r);
+                                if skipped_prop {
+                                    self.eq_impure = true;
+                                }
                                 if pairs.is_empty() {
                                     return Ok(EqDrive::Deliver(true));
                                 }
@@ -2245,6 +2486,21 @@ impl Check<'_> {
             }
             if ha.is_some() || hb.is_some() {
                 self.tick_step()?;
+                if ha.is_none() && !na && !nb && self.is_inert_for_whnf(a) {
+                    let wb = self.whnf_for_eq(b)?;
+                    if wb != b {
+                        b = wb;
+                        stage = SpecStage::Start;
+                        continue;
+                    }
+                } else if hb.is_none() && !na && !nb && self.is_inert_for_whnf(b) {
+                    let wa = self.whnf_for_eq(a)?;
+                    if wa != a {
+                        a = wa;
+                        stage = SpecStage::Start;
+                        continue;
+                    }
+                }
                 if ha >= hb {
                     a = self.delta(a)?;
                 }
@@ -2281,6 +2537,7 @@ impl Check<'_> {
                     b,
                     next_i: 0,
                     n,
+                    prop_mask: self.head_prop_dom(f),
                     fallthrough: Some((a, b)),
                 });
                 if let Some((px, py)) = proj_head_pair {
@@ -2368,6 +2625,7 @@ impl Check<'_> {
                     b,
                     mut next_i,
                     n,
+                    prop_mask,
                     fallthrough,
                 } => {
                     if !result {
@@ -2380,10 +2638,19 @@ impl Check<'_> {
                         continue;
                     }
                     while next_i < n {
-                        let x = self.slice(a)[next_i];
-                        let y = self.slice(b)[next_i];
+                        let idx = next_i;
+                        let x = self.slice(a)[idx];
+                        let y = self.slice(b)[idx];
                         next_i += 1;
-                        if x == y || self.proof_argument(x)? {
+                        if x == y {
+                            continue;
+                        }
+                        if idx < 64 && (prop_mask & (1u64 << idx)) != 0 {
+                            self.eq_impure = true;
+                            continue;
+                        }
+                        if self.proof_argument(x)? {
+                            self.eq_impure = true;
                             continue;
                         }
                         stack.push(EqFrame::Args {
@@ -2391,6 +2658,7 @@ impl Check<'_> {
                             b,
                             next_i,
                             n,
+                            prop_mask,
                             fallthrough,
                         });
                         return Ok(EqDrive::Pair(x, y));
@@ -2421,7 +2689,8 @@ impl Check<'_> {
                     owner,
                     params,
                     nfields,
-                    next_i,
+                    mut next_i,
+                    prop_mask,
                     v,
                     x,
                     fallback_swap,
@@ -2433,14 +2702,21 @@ impl Check<'_> {
                         result = false;
                         continue;
                     }
-                    if next_i < nfields {
-                        let arg_i = self.slice(v)[params as usize + next_i as usize];
+                    while next_i < nfields {
+                        let arg_idx = params as usize + next_i as usize;
+                        if arg_idx < 64 && (prop_mask & (1u64 << arg_idx)) != 0 {
+                            self.eq_impure = true;
+                            next_i += 1;
+                            continue;
+                        }
+                        let arg_i = self.slice(v)[arg_idx];
                         let proj_i = self.v(Val::Proj(owner, next_i, x));
                         stack.push(EqFrame::StructEtaFields {
                             owner,
                             params,
                             nfields,
                             next_i: next_i + 1,
+                            prop_mask,
                             v,
                             x,
                             fallback_swap,
@@ -2584,6 +2860,7 @@ impl Check<'_> {
                         b,
                         next_i: 0,
                         n,
+                        prop_mask: 0,
                         fallthrough: None,
                     });
                     return Ok(Some((x, y)));
@@ -2591,10 +2868,19 @@ impl Check<'_> {
                 _ => return Ok(None),
             }
         }
+        let prop_mask = self.head_prop_dom(f);
         for i in 0..n {
             let x = self.slice(a)[i];
             let y = self.slice(b)[i];
-            if x == y || self.proof_argument(x)? {
+            if x == y {
+                continue;
+            }
+            if i < 64 && (prop_mask & (1u64 << i)) != 0 {
+                self.eq_impure = true;
+                continue;
+            }
+            if self.proof_argument(x)? {
+                self.eq_impure = true;
                 continue;
             }
             stack.push(EqFrame::Args {
@@ -2602,6 +2888,7 @@ impl Check<'_> {
                 b,
                 next_i: i + 1,
                 n,
+                prop_mask,
                 fallthrough: None,
             });
             return Ok(Some((x, y)));
@@ -2661,11 +2948,17 @@ impl Check<'_> {
         if is_second {
             stack.push(EqFrame::AfterStructEtaSecond { a: x, b: v });
         }
+        let prop_mask = if (self.p.name_flag(n) & NAME_FLAG_HAS_PROP_DOM) != 0 {
+            self.p.prop_dom(n)
+        } else {
+            0
+        };
         stack.push(EqFrame::StructEtaFields {
             owner,
             params: c.params,
             nfields: c.fields,
             next_i: 0,
+            prop_mask,
             v: v_full,
             x: x_full,
             fallback_swap: first_fallback,
@@ -2740,6 +3033,7 @@ enum EqFrame {
         b: V,
         next_i: usize,
         n: usize,
+        prop_mask: u64,
         fallthrough: Option<(V, V)>,
     },
     BinderDom {
@@ -2757,6 +3051,7 @@ enum EqFrame {
         params: u32,
         nfields: u32,
         next_i: u32,
+        prop_mask: u64,
         v: V,
         x: V,
         fallback_swap: Option<(V, V)>,
@@ -3242,20 +3537,23 @@ mod tests {
                 c.steps
             );
 
-            // 4. Cached `delta` chain still charges steps in `compare` / `eq_iter_compare`.
+            // 4. Cached `delta` chain still charges steps in `compare` / `eq_iter_compare`
+            //    when single-sided inert WHNF fast-forward does not apply (non-inert RHS).
             let mut c = Check::new(&view, prim.clone(), &nats);
             c.limit = view.decls.len() as u32;
             let vc0 = c.v(Val::Const(nc0.0, 0));
             let vc1 = c.v(Val::Const(nc1.0, 0));
             let vd = c.v(Val::Const(nd_last.0, 0));
-            // Populate `delta` memo via `d_last =?= c1` (leaves `equal[(d_last, c0)]` absent).
-            assert!(!c.eq(vd, vc1).unwrap());
+            let non_inert = c.v(Val::Proj(nconst.0, 0, vc1));
+            // Populate `delta` memo via `d_last =?= non_inert` (leaves `whnf[d_last]` absent).
+            assert!(!c.eq(vd, non_inert).unwrap());
+            let non_inert2 = c.v(Val::Proj(nconst.0, 0, vc0));
             c.steps = 0;
             c.budget = 10;
             let res = if use_iter {
-                c.eq_iter(vd, vc0)
+                c.eq_iter(vd, non_inert2)
             } else {
-                c.eq(vd, vc0)
+                c.eq(vd, non_inert2)
             };
             assert!(matches!(res, Err(V2Error::BudgetExhausted)));
             assert!(!c.in_speculate);

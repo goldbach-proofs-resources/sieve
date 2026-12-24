@@ -15,6 +15,7 @@ struct TestArena {
     nat_succ: ExprId,
     n_last: ExprId,
     nat_ax: ExprId,
+    nat_ax_wrap: ExprId,
 }
 
 fn build_arena_with_nat_and_chains(t_chain_len: u32, nat_chain_len: u32) -> TestArena {
@@ -206,6 +207,17 @@ fn build_arena_with_nat_and_chains(t_chain_len: u32, nat_chain_len: u32) -> Test
         ty: e_nat,
         is_unsafe: false,
     });
+    let n_ax_wrap = a.intern_name_str(NameId::ANONYMOUS, "nat_ax_wrap");
+    let e_ax_wrap = a.intern_const(n_ax_wrap, &[]);
+    a.push_decl(Decl::Definition {
+        name: n_ax_wrap,
+        level_params: Box::default(),
+        ty: e_nat,
+        val: e_ax,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: vec![n_ax_wrap].into(),
+    });
 
     TestArena {
         arena: a,
@@ -215,6 +227,7 @@ fn build_arena_with_nat_and_chains(t_chain_len: u32, nat_chain_len: u32) -> Test
         nat_succ: e_succ,
         n_last: prev_nat,
         nat_ax: e_ax,
+        nat_ax_wrap: e_ax_wrap,
     }
 }
 
@@ -275,6 +288,7 @@ fn finite_step_budget_bounds_speculate_delta_and_nat_compute_and_recovers() {
         nat_succ: e_succ,
         n_last: en_last,
         nat_ax: e_ax,
+        nat_ax_wrap: e_ax_wrap,
     } = build_arena_with_nat_and_chains(4000, 80);
     let cfg = CheckConfig {
         num_threads: 1,
@@ -322,15 +336,23 @@ fn finite_step_budget_bounds_speculate_delta_and_nat_compute_and_recovers() {
         "BUDGET"
     );
 
-    // Warm the `delta` cache for `en_last` via a non-scalar axiom (so `wh` stays unset),
-    // then verify cached `delta` loops still honor a tight budget in both `whnf` and `is_def_eq`.
+    // Warm the `delta` cache for `en_last` via a low-height unfoldable `Def` (so lazy delta
+    // steps through `en_last` while leaving `wh` unset), then verify cached `delta` loops still
+    // honor a tight budget in both `whnf` and `is_def_eq`.
     tx.set_step_budget(u64::MAX);
-    assert!(!tx.is_def_eq(&ctx, en_last, e_ax, &[]).unwrap());
+    assert!(!tx.is_def_eq(&ctx, en_last, e_ax_wrap, &[]).unwrap());
     tx.set_step_budget(5);
     assert_eq!(tx.whnf(&ctx, succ_n, &[]).unwrap_err().code, "BUDGET");
+    assert_eq!(
+        tx.is_def_eq(&ctx, en_last, e_ax_wrap, &[])
+            .unwrap_err()
+            .code,
+        "BUDGET"
+    );
 
     // Restoring unlimited budget recovers cleanly with `in_speculate == false`.
     tx.set_step_budget(u64::MAX);
+    assert!(!tx.is_def_eq(&ctx, en_last, e_ax, &[]).unwrap());
     assert!(tx.is_def_eq(&ctx, succ_n, lit_one, &[]).unwrap());
     assert!(tx.is_def_eq(&ctx, ed_last, ec0, &[]).unwrap());
 }

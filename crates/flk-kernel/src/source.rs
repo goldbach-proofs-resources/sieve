@@ -349,7 +349,7 @@ impl DefFast {
     }
 }
 
-fn is_def_body_binder_free(
+pub(crate) fn is_def_body_binder_free(
     exprs: &[u64],
     uses: &[u16],
     e: E,
@@ -533,6 +533,21 @@ impl IndEntry {
     }
 }
 
+pub(crate) fn level_is_always_zero(levels: &[LevelNode], l: u32, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    match levels.get(l as usize).copied() {
+        Some(LevelNode::Zero) => true,
+        Some(LevelNode::Max(a, b)) => {
+            level_is_always_zero(levels, a.0, depth + 1)
+                && level_is_always_zero(levels, b.0, depth + 1)
+        }
+        Some(LevelNode::IMax(_, b)) => level_is_always_zero(levels, b.0, depth + 1),
+        Some(LevelNode::Succ(_) | LevelNode::Param(_)) | None => false,
+    }
+}
+
 pub(crate) fn level_syntactically_nonzero(levels: &[LevelNode], l: u32, depth: usize) -> bool {
     if depth > 64 {
         return false;
@@ -598,6 +613,359 @@ pub(crate) const NAME_FLAG_IND: u8 = 1 << 2;
 pub(crate) const NAME_FLAG_CTOR: u8 = 1 << 3;
 pub(crate) const NAME_FLAG_REC: u8 = 1 << 4;
 pub(crate) const NAME_FLAG_QUOT_ELIM: u8 = 1 << 5;
+pub(crate) const NAME_FLAG_HAS_PROP_DOM: u8 = 1 << 6;
+/// Set on `DeclKind::Def` whose body (after peeling leading `Lam` and `App` spines)
+/// has a `DeclKind::Ctor` head, gating `try_lazy_proj_def_chain` in O(1).
+pub(crate) const NAME_FLAG_CTOR_DEF: u8 = 1 << 7;
+
+/// Encoded per-declaration syntactic sort return classification (`OwnedProgram::decl_sort_arity`):
+/// - `SORT_ARITY_NONE` (`0xFF`): unknown / universe-polymorphic / `>= 127` binders / `Thm` / `Ctor` / `Rec`
+/// - `0..=126`: `d.ty` is syntactically `Π x_0 .. x_{k-1}, Sort(0)` (universe-invariant `Prop`)
+/// - `SORT_ARITY_TYPE_BIT | k` (`k <= 126`): `d.ty` is syntactically `Π x_0 .. x_{k-1}, Sort(l)` with `l > 0`
+pub(crate) const SORT_ARITY_NONE: u8 = u8::MAX;
+pub(crate) const SORT_ARITY_TYPE_BIT: u8 = 0x80;
+pub(crate) const SORT_ARITY_MASK: u8 = 0x7F;
+
+pub(crate) fn classify_decl_sort_arity(
+    exprs: &[u64],
+    levels: &[LevelNode],
+    ty: E,
+    kind: DeclKind,
+) -> u8 {
+    if matches!(
+        kind,
+        DeclKind::Thm(_) | DeclKind::Ctor(_) | DeclKind::Rec(_)
+    ) {
+        return SORT_ARITY_NONE;
+    }
+    let mut e = ty;
+    let mut n_pis = 0u8;
+    loop {
+        let Some(&raw) = exprs.get(e as usize) else {
+            return SORT_ARITY_NONE;
+        };
+        let node = SrcExpr::from_raw(raw);
+        if node.tag() == TAG_PI {
+            if n_pis >= 126 {
+                return SORT_ARITY_NONE;
+            }
+            e = node.b();
+            n_pis += 1;
+        } else {
+            break;
+        }
+    }
+    let Some(&raw) = exprs.get(e as usize) else {
+        return SORT_ARITY_NONE;
+    };
+    let node = SrcExpr::from_raw(raw);
+    if node.tag() != TAG_SORT {
+        return SORT_ARITY_NONE;
+    }
+    let lvl = node.b();
+    if level_is_always_zero(levels, lvl, 0) {
+        n_pis
+    } else if level_syntactically_nonzero(levels, lvl, 0) {
+        SORT_ARITY_TYPE_BIT | n_pis
+    } else {
+        SORT_ARITY_NONE
+    }
+}
+
+/// If `e` is syntactically a type `Π x_0 .. x_{k-1}, Sort(0)` (modulo certified reducible
+/// `DefFast::KIND_RET_ARG` identity wrappers like `autoParam`/`optParam`/`outParam`),
+/// return `k` (`0..=126`); otherwise return `SORT_ARITY_NONE`.
+#[allow(clippy::too_many_arguments)]
+fn pi_sort0_arity(
+    exprs: &[u64],
+    levels: &[LevelNode],
+    lists: &Lists,
+    decls: &[DeclEntry],
+    by_name: &[u32],
+    mut e: E,
+    depth: usize,
+) -> u8 {
+    if depth > 8 {
+        return SORT_ARITY_NONE;
+    }
+    let mut n_pis = 0u8;
+    loop {
+        let Some(&raw) = exprs.get(e as usize) else {
+            return SORT_ARITY_NONE;
+        };
+        let node = SrcExpr::from_raw(raw);
+        match node.tag() {
+            TAG_PI => {
+                if n_pis >= 126 {
+                    return SORT_ARITY_NONE;
+                }
+                e = node.b();
+                n_pis += 1;
+            }
+            TAG_SORT => {
+                return if level_is_always_zero(levels, node.b(), 0) {
+                    n_pis
+                } else {
+                    SORT_ARITY_NONE
+                };
+            }
+            TAG_APP => {
+                // Unwrap certified reducible identity wrappers (`fun α ... => α`, e.g. `outParam`).
+                let mut rev_args = [0u32; 8];
+                let mut arity = 0usize;
+                let mut cur_e = e;
+                let head = loop {
+                    let Some(&r) = exprs.get(cur_e as usize) else {
+                        return SORT_ARITY_NONE;
+                    };
+                    let n = SrcExpr::from_raw(r);
+                    if n.tag() == TAG_APP {
+                        if arity < 8 {
+                            rev_args[arity] = n.b();
+                        }
+                        arity += 1;
+                        cur_e = n.a();
+                    } else {
+                        break n;
+                    }
+                };
+                if head.tag() != TAG_CONST || arity > 8 {
+                    return SORT_ARITY_NONE;
+                }
+                let Some(&idx) = by_name.get(head.a() as usize) else {
+                    return SORT_ARITY_NONE;
+                };
+                if idx >= PARTIAL_BIT {
+                    return SORT_ARITY_NONE;
+                }
+                let d = decls[idx as usize];
+                if lists.get(head.b()).len() != lists.get(d.params).len() {
+                    return SORT_ARITY_NONE;
+                }
+                if let DeclKind::Def {
+                    height: u32::MAX,
+                    fast,
+                    ..
+                } = d.kind
+                {
+                    if fast.kind() == DefFast::KIND_RET_ARG {
+                        let fa = fast.arity();
+                        let fidx = fast.arg_idx();
+                        if arity == fa && fidx < fa {
+                            let inner_e = rev_args[fa - 1 - fidx];
+                            let inner = pi_sort0_arity(
+                                exprs,
+                                levels,
+                                lists,
+                                decls,
+                                by_name,
+                                inner_e,
+                                depth + 1,
+                            );
+                            if inner != SORT_ARITY_NONE {
+                                return n_pis
+                                    .checked_add(inner)
+                                    .filter(|&s| s <= 126)
+                                    .unwrap_or(SORT_ARITY_NONE);
+                            }
+                        }
+                    }
+                }
+                return SORT_ARITY_NONE;
+            }
+            _ => return SORT_ARITY_NONE,
+        }
+    }
+}
+
+/// True iff syntactic domain expression `e` (under `bvar_prop_arity.len()` outer `TAG_PI` binders
+/// plus `inner_pis` already-peeled inner `TAG_PI` binders) is mathematically guaranteed to inhabit
+/// `Prop` (`Sort 0`) for ALL universe level instantiations and ALL well-typed outer arguments.
+#[allow(clippy::too_many_arguments)]
+fn expr_is_always_prop(
+    exprs: &[u64],
+    lists: &Lists,
+    decls: &[DeclEntry],
+    by_name: &[u32],
+    decl_sort_arity: &[u8],
+    bvar_prop_arity: &[u8],
+    mut e: E,
+    mut inner_pis: usize,
+    depth: usize,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let mut pi_hops = 0usize;
+    while pi_hops < 64 {
+        let Some(&raw) = exprs.get(e as usize) else {
+            return false;
+        };
+        let node = SrcExpr::from_raw(raw);
+        if node.tag() == TAG_PI {
+            e = node.b();
+            inner_pis += 1;
+            pi_hops += 1;
+        } else {
+            break;
+        }
+    }
+    let mut rev_args = [0u32; 32];
+    let mut arity = 0usize;
+    let head = loop {
+        let Some(&raw) = exprs.get(e as usize) else {
+            return false;
+        };
+        let node = SrcExpr::from_raw(raw);
+        if node.tag() == TAG_APP {
+            if arity < 32 {
+                rev_args[arity] = node.b();
+            }
+            arity += 1;
+            e = node.a();
+        } else {
+            break node;
+        }
+    };
+    match head.tag() {
+        TAG_CONST => {
+            let Some(&idx) = by_name.get(head.a() as usize) else {
+                return false;
+            };
+            if idx >= PARTIAL_BIT {
+                return false;
+            }
+            let ix = idx as usize;
+            let d = decls[ix];
+            if lists.get(head.b()).len() != lists.get(d.params).len() {
+                return false;
+            }
+            let sa = decl_sort_arity.get(ix).copied().unwrap_or(SORT_ARITY_NONE);
+            if sa != SORT_ARITY_NONE && (sa & SORT_ARITY_TYPE_BIT) == 0 && arity == usize::from(sa)
+            {
+                return true;
+            }
+            if let DeclKind::Def {
+                height: u32::MAX,
+                fast,
+                ..
+            } = d.kind
+            {
+                if fast.kind() == DefFast::KIND_RET_ARG {
+                    let fa = fast.arity();
+                    let fidx = fast.arg_idx();
+                    if arity == fa && arity <= 32 && fidx < fa {
+                        let inner_e = rev_args[fa - 1 - fidx];
+                        return expr_is_always_prop(
+                            exprs,
+                            lists,
+                            decls,
+                            by_name,
+                            decl_sort_arity,
+                            bvar_prop_arity,
+                            inner_e,
+                            inner_pis,
+                            depth + 1,
+                        );
+                    }
+                }
+            }
+            false
+        }
+        TAG_BVAR => {
+            let bidx = head.b() as usize;
+            if bidx < inner_pis {
+                return false;
+            }
+            let shifted = bidx - inner_pis;
+            if shifted >= bvar_prop_arity.len() {
+                return false;
+            }
+            let outer = bvar_prop_arity.len() - 1 - shifted;
+            let pa = bvar_prop_arity[outer];
+            pa != SORT_ARITY_NONE && arity == usize::from(pa)
+        }
+        _ => false,
+    }
+}
+
+/// True iff `rhs` (after peeling leading `TAG_LAM`s and walking a `TAG_APP` spine)
+/// heads a `DeclKind::Ctor` constant, gating `reduce.rs::try_lazy_proj_def_chain`.
+fn def_rhs_heads_ctor(exprs: &[u64], decls: &[DeclEntry], by_name: &[u32], mut e: E) -> bool {
+    let mut hops = 0usize;
+    while hops < 128 {
+        let Some(&raw) = exprs.get(e as usize) else {
+            return false;
+        };
+        let node = SrcExpr::from_raw(raw);
+        if node.tag() != TAG_LAM {
+            break;
+        }
+        e = node.b();
+        hops += 1;
+    }
+    let mut app_hops = 0usize;
+    while app_hops < 128 {
+        let Some(&raw) = exprs.get(e as usize) else {
+            return false;
+        };
+        let node = SrcExpr::from_raw(raw);
+        if node.tag() == TAG_APP {
+            e = node.a();
+            app_hops += 1;
+            continue;
+        }
+        if node.tag() != TAG_CONST {
+            return false;
+        }
+        let Some(&idx) = by_name.get(node.a() as usize) else {
+            return false;
+        };
+        return idx < PARTIAL_BIT && matches!(decls[idx as usize].kind, DeclKind::Ctor(_));
+    }
+    false
+}
+
+/// Precompute the 64-bit universe-invariant `Prop` parameter bitmask for declaration type `ty`.
+/// Bit `i` (`0 <= i < 64`) is `1` iff parameter `i`'s domain is guaranteed to inhabit `Sort 0`.
+pub(crate) fn compute_decl_prop_dom(
+    exprs: &[u64],
+    levels: &[LevelNode],
+    lists: &Lists,
+    decls: &[DeclEntry],
+    by_name: &[u32],
+    decl_sort_arity: &[u8],
+    mut ty: E,
+) -> u64 {
+    let mut bvar_prop_arity = [SORT_ARITY_NONE; 64];
+    let mut mask = 0u64;
+    for i in 0..64 {
+        let Some(&raw) = exprs.get(ty as usize) else {
+            break;
+        };
+        let node = SrcExpr::from_raw(raw);
+        if node.tag() != TAG_PI {
+            break;
+        }
+        let dom = node.a();
+        if expr_is_always_prop(
+            exprs,
+            lists,
+            decls,
+            by_name,
+            decl_sort_arity,
+            &bvar_prop_arity[..i],
+            dom,
+            0,
+            0,
+        ) {
+            mask |= 1u64 << i;
+        }
+        bvar_prop_arity[i] = pi_sort0_arity(exprs, levels, lists, decls, by_name, dom, 0);
+        ty = node.b();
+    }
+    mask
+}
 
 #[inline]
 pub(crate) fn decl_kind_flag(kind: DeclKind, _inds: &[IndEntry]) -> u8 {
@@ -857,6 +1225,10 @@ pub(crate) struct OwnedProgram {
     pub(crate) by_name: Vec<u32>,
     /// 1-byte declaration class flags indexed by `Name`, kept strictly synced with `by_name`.
     pub(crate) name_flags: Vec<u8>,
+    /// Per-declaration encoded syntactic `Sort` return arity (`decls[i]` -> `SORT_ARITY_*`).
+    pub(crate) decl_sort_arity: Vec<u8>,
+    /// Per-declaration 64-bit universe-invariant `Prop` parameter mask (`decls[i]`).
+    pub(crate) decl_prop_dom: Vec<u64>,
     pub(crate) extra_theorems: Vec<DeclEntry>,
     pub(crate) first_decline: Option<NameId>,
     pub(crate) unsafe_skipped: usize,
@@ -895,6 +1267,8 @@ pub(crate) struct ProgramView<'a> {
     pub(crate) decls: &'a [DeclEntry],
     pub(crate) by_name: &'a [u32],
     pub(crate) name_flags: &'a [u8],
+    pub(crate) decl_sort_arity: &'a [u8],
+    pub(crate) decl_prop_dom: &'a [u64],
     pub(crate) uses: Cow<'a, [u16]>,
     pub(crate) big: &'a [BigUint],
     pub(crate) strings: &'a [Box<str>],
@@ -1556,6 +1930,8 @@ impl OwnedProgram {
             groups: Vec::new(),
             by_name: vec![u32::MAX],
             name_flags: vec![0],
+            decl_sort_arity: Vec::new(),
+            decl_prop_dom: Vec::new(),
             extra_theorems: Vec::new(),
             first_decline: None,
             unsafe_skipped: 0,
@@ -2974,7 +3350,7 @@ impl OwnedProgram {
             ));
         }
 
-        self.sync_name_flags_delta(decls_start, partials_start);
+        self.sync_name_flags_delta(decls_start, partials_start, &arena.levels);
         self.unsafe_skipped += wave_unsafe_skipped;
         self.trust_axioms += wave_trust_axioms;
         self.inductive_block_count += wave_inductive_blocks;
@@ -3123,7 +3499,12 @@ impl OwnedProgram {
                 self.decls[v2_idx] = old_entry;
                 let ni = old_entry.name as usize;
                 if ni < self.name_flags.len() {
-                    self.name_flags[ni] = decl_kind_flag(old_entry.kind, &self.inds);
+                    let prop_bit = if self.decl_prop_dom.get(v2_idx).copied().unwrap_or(0) != 0 {
+                        NAME_FLAG_HAS_PROP_DOM
+                    } else {
+                        0
+                    };
+                    self.name_flags[ni] = decl_kind_flag(old_entry.kind, &self.inds) | prop_bit;
                 }
             }
         }
@@ -3154,6 +3535,28 @@ impl OwnedProgram {
         if self.decls.capacity() > self.decls.len().saturating_mul(2).saturating_add(16_384) {
             self.decls.shrink_to(self.decls.len() + 4_096);
         }
+        self.decl_sort_arity.truncate(ckpt.decls_len);
+        if self.decl_sort_arity.capacity()
+            > self
+                .decl_sort_arity
+                .len()
+                .saturating_mul(2)
+                .saturating_add(16_384)
+        {
+            self.decl_sort_arity
+                .shrink_to(self.decl_sort_arity.len() + 4_096);
+        }
+        self.decl_prop_dom.truncate(ckpt.decls_len);
+        if self.decl_prop_dom.capacity()
+            > self
+                .decl_prop_dom
+                .len()
+                .saturating_mul(2)
+                .saturating_add(16_384)
+        {
+            self.decl_prop_dom
+                .shrink_to(self.decl_prop_dom.len() + 4_096);
+        }
         self.compiler_partials.truncate(ckpt.partials_len);
         self.inds.truncate(ckpt.inds_len);
         self.ctors.truncate(ckpt.ctors_len);
@@ -3177,22 +3580,79 @@ impl OwnedProgram {
         if encoded == u32::MAX || encoded == SKIPPED_UNSAFE || encoded == SKIPPED_PARTIAL {
             return 0;
         }
-        let kind = if (encoded & PARTIAL_BIT) != 0 {
-            self.compiler_partials[(encoded & !PARTIAL_BIT) as usize].kind
+        if (encoded & PARTIAL_BIT) != 0 {
+            let kind = self.compiler_partials[(encoded & !PARTIAL_BIT) as usize].kind;
+            decl_kind_flag(kind, &self.inds)
         } else {
-            self.decls[encoded as usize].kind
-        };
-        decl_kind_flag(kind, &self.inds)
+            let idx = encoded as usize;
+            let kind = self.decls[idx].kind;
+            let prop_bit = if self.decl_prop_dom.get(idx).copied().unwrap_or(0) != 0 {
+                NAME_FLAG_HAS_PROP_DOM
+            } else {
+                0
+            };
+            let ctor_def_bit = if let DeclKind::Def { rhs, .. } = kind {
+                if def_rhs_heads_ctor(&self.exprs, &self.decls, &self.by_name, rhs) {
+                    NAME_FLAG_CTOR_DEF
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            decl_kind_flag(kind, &self.inds) | prop_bit | ctor_def_bit
+        }
     }
 
-    pub(crate) fn sync_name_flags_delta(&mut self, decls_start: usize, partials_start: usize) {
+    pub(crate) fn sync_name_flags_delta(
+        &mut self,
+        decls_start: usize,
+        partials_start: usize,
+        levels: &[LevelNode],
+    ) {
         if self.name_flags.len() < self.by_name.len() {
             self.name_flags.resize(self.by_name.len(), 0);
         }
-        for &d in &self.decls[decls_start..] {
+        if self.decl_sort_arity.len() < self.decls.len() {
+            self.decl_sort_arity
+                .resize(self.decls.len(), SORT_ARITY_NONE);
+        }
+        if self.decl_prop_dom.len() < self.decls.len() {
+            self.decl_prop_dom.resize(self.decls.len(), 0);
+        }
+        for (offset, &d) in self.decls[decls_start..].iter().enumerate() {
+            let idx = decls_start + offset;
+            self.decl_sort_arity[idx] = classify_decl_sort_arity(&self.exprs, levels, d.ty, d.kind);
+        }
+        for (offset, &d) in self.decls[decls_start..].iter().enumerate() {
+            let idx = decls_start + offset;
+            let mask = if matches!(d.kind, DeclKind::Thm(_)) {
+                0
+            } else {
+                compute_decl_prop_dom(
+                    &self.exprs,
+                    levels,
+                    &self.lists,
+                    &self.decls,
+                    &self.by_name,
+                    &self.decl_sort_arity,
+                    d.ty,
+                )
+            };
+            self.decl_prop_dom[idx] = mask;
             let ni = d.name as usize;
             if ni < self.name_flags.len() {
-                self.name_flags[ni] = decl_kind_flag(d.kind, &self.inds);
+                let prop_bit = if mask != 0 { NAME_FLAG_HAS_PROP_DOM } else { 0 };
+                let ctor_def_bit = if let DeclKind::Def { rhs, .. } = d.kind {
+                    if def_rhs_heads_ctor(&self.exprs, &self.decls, &self.by_name, rhs) {
+                        NAME_FLAG_CTOR_DEF
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                self.name_flags[ni] = decl_kind_flag(d.kind, &self.inds) | prop_bit | ctor_def_bit;
             }
         }
         for &d in &self.compiler_partials[partials_start..] {
@@ -3210,16 +3670,67 @@ impl OwnedProgram {
         if ni >= self.name_flags.len() {
             self.name_flags.resize(ni + 1, 0);
         }
-        self.name_flags[ni] = decl_kind_flag(kind, &self.inds);
+        let prop_bit = if self.decl_prop_dom.get(v2_idx).copied().unwrap_or(0) != 0 {
+            NAME_FLAG_HAS_PROP_DOM
+        } else {
+            0
+        };
+        let ctor_def_bit = if let DeclKind::Def { rhs, .. } = kind {
+            if def_rhs_heads_ctor(&self.exprs, &self.decls, &self.by_name, rhs) {
+                NAME_FLAG_CTOR_DEF
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        self.name_flags[ni] = decl_kind_flag(kind, &self.inds) | prop_bit | ctor_def_bit;
+        if matches!(kind, DeclKind::Thm(_)) {
+            if let Some(slot) = self.decl_sort_arity.get_mut(v2_idx) {
+                *slot = SORT_ARITY_NONE;
+            }
+        }
     }
 
-    pub(crate) fn rebuild_name_flags(&mut self) {
+    pub(crate) fn rebuild_name_flags(&mut self, levels: &[LevelNode]) {
         self.name_flags.clear();
         self.name_flags.resize(self.by_name.len(), 0);
-        for &d in &self.decls {
+        self.decl_sort_arity.clear();
+        self.decl_sort_arity
+            .resize(self.decls.len(), SORT_ARITY_NONE);
+        self.decl_prop_dom.clear();
+        self.decl_prop_dom.resize(self.decls.len(), 0);
+        for (idx, &d) in self.decls.iter().enumerate() {
+            self.decl_sort_arity[idx] = classify_decl_sort_arity(&self.exprs, levels, d.ty, d.kind);
+        }
+        for (idx, &d) in self.decls.iter().enumerate() {
+            let mask = if matches!(d.kind, DeclKind::Thm(_)) {
+                0
+            } else {
+                compute_decl_prop_dom(
+                    &self.exprs,
+                    levels,
+                    &self.lists,
+                    &self.decls,
+                    &self.by_name,
+                    &self.decl_sort_arity,
+                    d.ty,
+                )
+            };
+            self.decl_prop_dom[idx] = mask;
             let ni = d.name as usize;
             if ni < self.name_flags.len() {
-                self.name_flags[ni] = decl_kind_flag(d.kind, &self.inds);
+                let prop_bit = if mask != 0 { NAME_FLAG_HAS_PROP_DOM } else { 0 };
+                let ctor_def_bit = if let DeclKind::Def { rhs, .. } = d.kind {
+                    if def_rhs_heads_ctor(&self.exprs, &self.decls, &self.by_name, rhs) {
+                        NAME_FLAG_CTOR_DEF
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                self.name_flags[ni] = decl_kind_flag(d.kind, &self.inds) | prop_bit | ctor_def_bit;
             }
         }
         for &d in &self.compiler_partials {
@@ -3287,6 +3798,8 @@ impl OwnedProgram {
             decls: &self.decls,
             by_name: &self.by_name,
             name_flags: &self.name_flags,
+            decl_sort_arity: &self.decl_sort_arity,
+            decl_prop_dom: &self.decl_prop_dom,
             uses,
             big: &arena.cold_bignats,
             strings: &arena.cold_strings,
@@ -3707,7 +4220,7 @@ impl OwnedProgram {
             owned.decls.push(entry);
         }
 
-        owned.rebuild_name_flags();
+        owned.rebuild_name_flags(&arena.levels);
         Ok((owned, uses))
     }
 
@@ -3730,6 +4243,8 @@ impl OwnedProgram {
             decls: &self.decls,
             by_name: &self.by_name,
             name_flags: &self.name_flags,
+            decl_sort_arity: &self.decl_sort_arity,
+            decl_prop_dom: &self.decl_prop_dom,
             uses: Cow::Borrowed(uses),
             big: &arena.cold_bignats,
             strings: &arena.cold_strings,
@@ -3750,6 +4265,18 @@ impl<'a> ProgramView<'a> {
     #[inline(always)]
     pub(crate) fn name_flag(&self, n: Name) -> u8 {
         self.name_flags.get(n as usize).copied().unwrap_or(0)
+    }
+
+    #[inline(always)]
+    pub(crate) fn prop_dom(&self, n: Name) -> u64 {
+        let Some(&idx) = self.by_name.get(n as usize) else {
+            return 0;
+        };
+        if idx >= PARTIAL_BIT {
+            0
+        } else {
+            self.decl_prop_dom.get(idx as usize).copied().unwrap_or(0)
+        }
     }
 
     #[inline(always)]
@@ -4205,7 +4732,7 @@ mod tests {
         // `flag_for_encoded` and `rebuild_name_flags` must not index empty `compiler_partials`.
         assert_eq!(owned.flag_for_encoded(SKIPPED_PARTIAL), 0);
         assert_eq!(owned.flag_for_encoded(SKIPPED_UNSAFE), 0);
-        owned.rebuild_name_flags();
+        owned.rebuild_name_flags(&a.levels);
         assert_eq!(owned.name_flags[n_part.0 as usize], 0);
         assert_eq!(owned.name_flags[n_unsf.0 as usize], 0);
 

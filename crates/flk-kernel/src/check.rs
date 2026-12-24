@@ -207,6 +207,11 @@ impl<'a> Check<'a> {
         if let Some(existing) = self.h.ids.insert(&self.h.val, t) {
             return existing;
         }
+        self.v_insert_miss(t)
+    }
+
+    #[inline(never)]
+    fn v_insert_miss(&mut self, t: Val) -> V {
         let id = self.h.val.len();
         assert!(id < ABS as usize, "value ID overlaps abstraction tag");
         let (ty, top) = match t {
@@ -651,10 +656,16 @@ impl<'a> Check<'a> {
         Ok(())
     }
 
+    #[inline(always)]
     pub(crate) fn root(&mut self, params: List, us: List) -> Env {
         if params == 0 && us == 0 {
             return 0;
         }
+        self.root_nonempty(params, us)
+    }
+
+    #[inline(never)]
+    fn root_nonempty(&mut self, params: List, us: List) -> Env {
         let sub = self.h.levels.bind(params, us);
         if self.h.roots.len() <= sub as usize {
             let id = self.h.env.len() as Env;
@@ -679,20 +690,63 @@ impl<'a> Check<'a> {
 
     #[inline]
     pub(crate) fn push(&mut self, env: Env, x: V) -> Env {
+        const PUSH_CACHE_BITS: u32 = 14;
         if x == 1 {
             let v = self.h.env[env as usize].pad;
             if v != 0 {
                 return v;
             }
-        } else {
-            let key = u64::from(x) | (u64::from(env) << 32);
-            let hash = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as u32;
-            let nodes = &self.h.env;
-            if let Some(id) = self.h.eids.register(nodes.len(), hash, |i| {
-                nodes[i].jump[1] == env && nodes[i].slot == x
-            }) {
-                return id;
+            return self.push_pad_miss(env);
+        }
+        let key = u64::from(x) | (u64::from(env) << 32);
+        let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let pidx = (mixed >> (64 - PUSH_CACHE_BITS)) as usize;
+        if let Some(&(ck, cid)) = self.h.push_cache.get(pidx) {
+            if ck == key {
+                return cid;
             }
+        }
+        self.push_miss(env, x, key, (mixed >> 32) as u32, pidx)
+    }
+
+    #[inline(never)]
+    fn push_pad_miss(&mut self, env: Env) -> Env {
+        let next_id = self.h.env.len() as Env;
+        let parent = self.h.env[env as usize];
+        let jump = [
+            next_id,
+            env,
+            parent.jump[1],
+            parent.jump[2],
+            parent.jump[3],
+            parent.jump[4],
+            parent.jump[5],
+            parent.jump[6],
+            parent.jump[7],
+        ];
+        let b = Binding {
+            slot: 1,
+            sub: parent.sub,
+            jump,
+            pad: 0,
+            top: parent.top,
+        };
+        self.h.env[env as usize].pad = next_id;
+        self.binding(b)
+    }
+
+    #[inline(never)]
+    fn push_miss(&mut self, env: Env, x: V, key: u64, hash: u32, pidx: usize) -> Env {
+        const PUSH_CACHE_LEN: usize = 1 << 14;
+        let nodes = &self.h.env;
+        if let Some(id) = self.h.eids.register(nodes.len(), hash, |i| {
+            nodes[i].jump[1] == env && nodes[i].slot == x
+        }) {
+            if self.h.push_cache.is_empty() {
+                self.h.push_cache = vec![(0, 0); PUSH_CACHE_LEN];
+            }
+            self.h.push_cache[pidx] = (key, id);
+            return id;
         }
         let next_id = self.h.env.len() as Env;
         let parent = self.h.env[env as usize];
@@ -714,9 +768,10 @@ impl<'a> Check<'a> {
             pad: 0,
             top: merge(parent.top, self.top(x)),
         };
-        if x == 1 {
-            self.h.env[env as usize].pad = next_id;
+        if self.h.push_cache.is_empty() {
+            self.h.push_cache = vec![(0, 0); PUSH_CACHE_LEN];
         }
+        self.h.push_cache[pidx] = (key, next_id);
         self.binding(b)
     }
 
@@ -836,28 +891,31 @@ impl<'a> Check<'a> {
         self.budget.saturating_sub(self.steps) >= 2_000_000_000
     }
 
+    #[cold]
+    #[inline(never)]
+    fn unknown_const_err(&self, n: Name) -> V2Error {
+        V2Error::invalid(
+            "UNKNOWN_CONST",
+            format!("unknown constant {}", self.p.display_name(n)),
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decl_special(&self, n: Name, ix: u32) -> R<DeclEntry> {
+        if ix == u32::MAX || ix == SKIPPED_UNSAFE || ix == SKIPPED_PARTIAL || !self.allow_partials {
+            return Err(self.unknown_const_err(n));
+        }
+        Ok(self.p.compiler_partials[(ix & !PARTIAL_BIT) as usize])
+    }
+
     #[inline(always)]
     pub(crate) fn decl(&self, n: Name) -> R<DeclEntry> {
         let Some(&ix) = self.p.by_name.get(n as usize) else {
-            return Err(V2Error::invalid(
-                "UNKNOWN_CONST",
-                format!("unknown constant {}", self.p.display_name(n)),
-            ));
+            return Err(self.unknown_const_err(n));
         };
-        if ix == u32::MAX || ix == SKIPPED_UNSAFE || ix == SKIPPED_PARTIAL {
-            return Err(V2Error::invalid(
-                "UNKNOWN_CONST",
-                format!("unknown constant {}", self.p.display_name(n)),
-            ));
-        }
-        if (ix & PARTIAL_BIT) != 0 {
-            if !self.allow_partials {
-                return Err(V2Error::invalid(
-                    "UNKNOWN_CONST",
-                    format!("unknown constant {}", self.p.display_name(n)),
-                ));
-            }
-            return Ok(self.p.compiler_partials[(ix & !PARTIAL_BIT) as usize]);
+        if ix >= PARTIAL_BIT {
+            return self.decl_special(n, ix);
         }
         if ix >= self.limit {
             return Err(V2Error::invalid(
@@ -877,21 +935,21 @@ impl<'a> Check<'a> {
         self.h.env[env as usize].jump[(n & 7) as usize]
     }
 
+    #[cold]
+    #[inline(never)]
+    fn loose_bvar_err(i: u32) -> V2Error {
+        V2Error::invalid("LOOSE_BVAR", format!("loose bound variable {i}"))
+    }
+
     #[inline(always)]
     pub(crate) fn slot(&self, env: Env, i: u32) -> R<V> {
         if i >= env {
-            return Err(V2Error::invalid(
-                "LOOSE_BVAR",
-                format!("loose bound variable {i}"),
-            ));
+            return Err(Self::loose_bvar_err(i));
         }
         let e = self.outer(env, i);
         let v = self.h.env[e as usize].slot;
         if v == 0 {
-            return Err(V2Error::invalid(
-                "LOOSE_BVAR",
-                format!("loose bound variable {i}"),
-            ));
+            return Err(Self::loose_bvar_err(i));
         }
         Ok(v)
     }

@@ -301,13 +301,25 @@ impl DenseIndex {
     }
 }
 
-/// Fixed-size direct-mapped evaluation cache `(src_expr, env_key) -> V`.
+/// Packed 24-byte 2-way `ValueCache` bucket (zero alignment padding vs 16B `(u64, V)`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ValueBucket2 {
+    k0: u64,
+    k1: u64,
+    v0: V,
+    v1: V,
+}
+
+const _: () = assert!(std::mem::size_of::<ValueBucket2>() == 24);
+
+/// Fixed-size 2-way set-associative evaluation cache `(src_expr, env_key) -> V`.
 /// Packs a 5-bit non-zero generation (`1..=31`, bits 59..64), 28-bit `src_expr`
 /// (`< MAX_28BIT`, bits 31..59), and 31-bit `env_key` (`< ABS`, bits 0..31) into
-/// a single `u64` key. Gives single-compare `get()` (zero second branch) while
-/// making 31 consecutive `clear()` calls O(1) before zeroing the backing array.
+/// a single `u64` key per way. `1 << 18` 2-way buckets = `524,288` entries in `6.0 MiB`
+/// on native targets (`1 << 17` = `262,144` entries in `3.0 MiB` on `wasm32`), keeping
+/// multi-worker random-access tables L3-resident while doubling entry capacity vs 1-way.
 pub(crate) struct ValueCache {
-    slots: Box<[(u64, V); 1 << Self::BITS]>,
+    buckets: Box<[ValueBucket2; 1 << Self::BITS]>,
     gen_tag: u64,
     dirty: bool,
 }
@@ -315,10 +327,10 @@ pub(crate) struct ValueCache {
 impl Default for ValueCache {
     fn default() -> Self {
         Self {
-            slots: vec![(0u64, 0u32); 1 << Self::BITS]
+            buckets: vec![ValueBucket2::default(); 1 << Self::BITS]
                 .into_boxed_slice()
                 .try_into()
-                .expect("fixed ValueCache slot count"),
+                .expect("fixed ValueCache bucket count"),
             gen_tag: Self::GEN_STEP,
             dirty: false,
         }
@@ -326,7 +338,10 @@ impl Default for ValueCache {
 }
 
 impl ValueCache {
+    #[cfg(not(target_arch = "wasm32"))]
     const BITS: u32 = 18;
+    #[cfg(target_arch = "wasm32")]
+    const BITS: u32 = 17;
     const GEN_SHIFT: u32 = 59;
     const GEN_STEP: u64 = 1u64 << Self::GEN_SHIFT;
     const MAX_A: u32 = 1 << 28;
@@ -338,15 +353,22 @@ impl ValueCache {
     }
 
     #[inline(always)]
-    pub(crate) fn get(&self, a: u32, b: u32) -> V {
+    pub(crate) fn get_opt(&self, a: u32, b: u32) -> Option<V> {
         debug_assert!(a < Self::MAX_A && b < Self::MAX_B);
         let key = self.gen_tag | ((a as u64) << 31) | (b as u64);
-        let (k, v) = self.slots[Self::pos(key)];
-        if k == key {
-            v
+        let bkt = &self.buckets[Self::pos(key)];
+        if bkt.k0 == key {
+            Some(bkt.v0)
+        } else if bkt.k1 == key {
+            Some(bkt.v1)
         } else {
-            0
+            None
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self, a: u32, b: u32) -> V {
+        self.get_opt(a, b).unwrap_or(0)
     }
 
     #[inline(always)]
@@ -354,26 +376,32 @@ impl ValueCache {
         debug_assert!(a < Self::MAX_A && b < Self::MAX_B);
         self.dirty = true;
         let key = self.gen_tag | ((a as u64) << 31) | (b as u64);
-        self.slots[Self::pos(key)] = (key, v);
+        let bkt = &mut self.buckets[Self::pos(key)];
+        if bkt.k0 != key {
+            bkt.k1 = bkt.k0;
+            bkt.v1 = bkt.v0;
+            bkt.k0 = key;
+        }
+        bkt.v0 = v;
     }
 
     #[cfg(any(test, feature = "verify-caches"))]
     #[cold]
     #[inline(never)]
-    pub(crate) fn take_slot(&mut self, a: u32, b: u32) -> (usize, (u64, V)) {
+    pub(crate) fn take_slot(&mut self, a: u32, b: u32) -> (usize, ValueBucket2) {
         debug_assert!(a < Self::MAX_A && b < Self::MAX_B);
         let key = self.gen_tag | ((a as u64) << 31) | (b as u64);
         let idx = Self::pos(key);
-        let prev = self.slots[idx];
-        self.slots[idx] = (0, 0);
+        let prev = self.buckets[idx];
+        self.buckets[idx] = ValueBucket2::default();
         (idx, prev)
     }
 
     #[cfg(any(test, feature = "verify-caches"))]
     #[cold]
     #[inline(never)]
-    pub(crate) fn restore_slot(&mut self, idx: usize, prev: (u64, V)) {
-        self.slots[idx] = prev;
+    pub(crate) fn restore_slot(&mut self, idx: usize, prev: ValueBucket2) {
+        self.buckets[idx] = prev;
     }
 
     #[inline]
@@ -384,7 +412,7 @@ impl ValueCache {
         self.dirty = false;
         self.gen_tag = self.gen_tag.wrapping_add(Self::GEN_STEP);
         if self.gen_tag == 0 {
-            self.slots.fill((0, 0));
+            self.buckets.fill(ValueBucket2::default());
             self.gen_tag = Self::GEN_STEP;
         }
     }
@@ -548,6 +576,46 @@ mod tests {
         cache.clear();
         assert!(!cache.dirty);
         assert_eq!(cache.get(9, 10), 0);
+        assert_eq!(cache.get_opt(9, 10), None);
+    }
+
+    #[test]
+    fn value_cache_two_way_retention_mru_eviction_and_get_opt() {
+        let mut cache = ValueCache::default();
+        let key0 = cache.gen_tag | (1u64 << 31) | 1u64;
+        let target_bucket = ValueCache::pos(key0);
+        let mut colliding = Vec::new();
+        for b in 1u32..4_000_000 {
+            let k = cache.gen_tag | (1u64 << 31) | u64::from(b);
+            if ValueCache::pos(k) == target_bucket {
+                colliding.push(b);
+                if colliding.len() == 3 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(colliding.len(), 3, "must find 3 keys mapping to one bucket");
+
+        // 2-way bucket retains both colliding keys simultaneously.
+        cache.put(1, colliding[0], 100);
+        cache.put(1, colliding[1], 200);
+        assert_eq!(cache.get_opt(1, colliding[0]), Some(100));
+        assert_eq!(cache.get_opt(1, colliding[1]), Some(200));
+
+        // 3rd colliding key evicts the older way (`colliding[0]`) and keeps MRU (`colliding[1]`).
+        cache.put(1, colliding[2], 300);
+        assert_eq!(cache.get_opt(1, colliding[0]), None);
+        assert_eq!(cache.get_opt(1, colliding[1]), Some(200));
+        assert_eq!(cache.get_opt(1, colliding[2]), Some(300));
+
+        // Updating MRU in-place must NOT evict way 1.
+        cache.put(1, colliding[2], 301);
+        assert_eq!(cache.get_opt(1, colliding[1]), Some(200));
+        assert_eq!(cache.get_opt(1, colliding[2]), Some(301));
+
+        cache.clear();
+        assert_eq!(cache.get_opt(1, colliding[1]), None);
+        assert_eq!(cache.get_opt(1, colliding[2]), None);
     }
 
     #[test]

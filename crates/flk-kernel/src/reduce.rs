@@ -5,9 +5,10 @@
 
 use super::nat::NatStep;
 use super::source::{
-    DeclEntry, DeclKind, DefFast, List, Name, RecEntry, RecRuleEntry, BVAR_MASK, E, NAME_FLAG_DEF,
-    NAME_FLAG_IND, NAME_FLAG_QUOT_ELIM, NAME_FLAG_REC, NAME_FLAG_THM, OPEN_LEVELS, TAG_APP,
-    TAG_BVAR, TAG_LAM, TAG_PROJ,
+    is_def_body_binder_free, DeclEntry, DeclKind, DefFast, List, Name, RecEntry, RecRuleEntry,
+    BVAR_MASK, E, HIGH_USE, NAME_FLAG_CTOR, NAME_FLAG_CTOR_DEF, NAME_FLAG_DEF, NAME_FLAG_IND,
+    NAME_FLAG_QUOT_ELIM, NAME_FLAG_REC, NAME_FLAG_THM, OPEN_LEVELS, TAG_APP, TAG_BVAR, TAG_CONST,
+    TAG_LAM, TAG_PROJ,
 };
 use super::{
     Check, Env, SmallArgs, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V,
@@ -17,6 +18,11 @@ use crate::types::QuotKind;
 pub(crate) enum CoreStep {
     Done(V),
     Continue(V),
+}
+
+enum FastProjPeel {
+    Proj(Name, u32, V),
+    Id(V),
 }
 
 impl Check<'_> {
@@ -287,12 +293,18 @@ impl Check<'_> {
 
     /// Weak-head reduction without delta unfolding (`beta`, `zeta`, `proj`, `iota`, `quot`).
     /// Tail-peels `Let`, `Proj`, `beta`, `iota`, and `Quot` chains iteratively in O(1) OS stack.
+    #[inline(always)]
     pub(crate) fn core(&mut self, root: V) -> R<V> {
         let cached = self.h.memo[root as usize].core(root);
         if cached != 0 {
             self.check_core_hit(root, cached);
             return Ok(cached);
         }
+        self.core_miss(root)
+    }
+
+    #[inline(never)]
+    fn core_miss(&mut self, root: V) -> R<V> {
         match self.node(root) {
             Val::Let(..) | Val::Proj(..) | Val::App(..) => {
                 if self.depth >= NATIVE_DEPTH_LIMIT {
@@ -368,6 +380,452 @@ impl Check<'_> {
         self.check_heap_capacity()
     }
 
+    /// Evaluate a single source subexpression `field_e` extracted from under `peeled`
+    /// leading `TAG_LAM` binders of a `Def` (`d.params`, universe args `us`, bound to
+    /// `self.h.args[args_start..args_start+peeled]`) without materializing sibling fields
+    /// or pushing unused `Binding`s.
+    fn eval_def_field_expr(
+        &mut self,
+        field_e: E,
+        params: List,
+        us: List,
+        args_start: usize,
+        peeled: usize,
+    ) -> R<V> {
+        let node = self.p.expr(field_e);
+        if node.tag() == TAG_BVAR {
+            let idx = node.b() as usize;
+            if idx < peeled {
+                return Ok(self.h.args[args_start + peeled - 1 - idx]);
+            }
+        } else if node.tag() == TAG_PROJ {
+            let inner = self.p.expr(node.b());
+            if inner.tag() == TAG_BVAR {
+                let idx = inner.b() as usize;
+                if idx < peeled {
+                    let (pn, pf) = self.p.projs[node.a() as usize];
+                    let arg = self.h.args[args_start + peeled - 1 - idx];
+                    return Ok(self.v(Val::Proj(pn, pf, arg)));
+                }
+            }
+        }
+        let u = self.p.uses[field_e as usize];
+        let root = if (u & OPEN_LEVELS) != 0 {
+            self.root(params, us)
+        } else {
+            0
+        };
+        if (u & BVAR_MASK) == 0 {
+            return self.eval(field_e, root);
+        }
+        if self.depth < NATIVE_DEPTH_LIMIT {
+            let mut fuel = 32u8;
+            if is_def_body_binder_free(self.p.exprs, &self.p.uses, field_e, peeled, 10, &mut fuel) {
+                return self.eval_binder_free(field_e, root, args_start, peeled);
+            }
+        }
+        let mut env = root;
+        if (u & HIGH_USE) == 0 && peeled > 0 {
+            let need = u & BVAR_MASK;
+            let max_bvar = (u16::BITS - 1 - need.leading_zeros()) as usize;
+            if max_bvar < peeled {
+                for bvar in (0..=max_bvar).rev() {
+                    let slot = if (need & (1u16 << bvar)) != 0 {
+                        self.h.args[args_start + peeled - 1 - bvar]
+                    } else {
+                        1
+                    };
+                    env = self.push(env, slot);
+                }
+                return self.eval(field_e, env);
+            }
+        }
+        for i in 0..peeled {
+            let arg = self.h.args[args_start + i];
+            env = self.push(env, arg);
+        }
+        self.eval(field_e, env)
+    }
+
+    /// Inspect `expr_e` (plus `extra_args` over-applied `Val` args) to see if it is
+    /// syntactically a single-constructor application of `sname`'s unique constructor
+    /// eligible for projection, returning either the source `E` of field `idx` or an
+    /// index into the over-applied `Val` tail (`0..extra_args`).
+    #[inline]
+    fn match_ctor_field_src(
+        &self,
+        expr_e: E,
+        sname: Name,
+        field_idx: u32,
+        extra_args: usize,
+    ) -> Option<Result<E, usize>> {
+        let info = self.p.ind(sname)?;
+        if info.ctors.len() != 1 || (self.p.v320 && !info.has_projections()) {
+            return None;
+        }
+        let ctor_name = info.ctors[0];
+        let ctor = self.p.ctor(ctor_name)?;
+        if ctor.induct != sname || field_idx >= ctor.fields {
+            return None;
+        }
+        let want_idx = (ctor.params as usize).checked_add(field_idx as usize)?;
+        let ctor_decl = self.decl(ctor_name).ok()?;
+        let expected_lvls = self.p.lists.get(ctor_decl.params).len();
+
+        let mut cur = expr_e;
+        let mut src_argc = 0usize;
+        let mut inline_rev = [0u32; 32];
+        let mut spill_rev: Vec<E> = Vec::new();
+        loop {
+            let node = self.p.expr(cur);
+            if node.tag() != TAG_APP {
+                if node.tag() != TAG_CONST || node.a() != ctor_name {
+                    return None;
+                }
+                if self.p.lists.get(node.b()).len() != expected_lvls {
+                    return None;
+                }
+                break;
+            }
+            if src_argc < inline_rev.len() {
+                inline_rev[src_argc] = node.b();
+            } else {
+                spill_rev.push(node.b());
+            }
+            src_argc += 1;
+            if src_argc > crate::MAX_CALL_ARITY {
+                return None;
+            }
+            cur = node.a();
+        }
+        if want_idx >= src_argc.saturating_add(extra_args) {
+            return None;
+        }
+        if want_idx >= src_argc {
+            return Some(Err(want_idx - src_argc));
+        }
+        let rev_pos = src_argc - 1 - want_idx;
+        let field_e = if rev_pos < inline_rev.len() {
+            inline_rev[rev_pos]
+        } else {
+            spill_rev[rev_pos - inline_rev.len()]
+        };
+        Some(Ok(field_e))
+    }
+
+    /// Lazy single-field extraction for `Val::Proj(sname, idx, x)` when `x` is an uncached
+    /// unfoldable `Def` whose body is syntactically a constructor application (including
+    /// multi-hop nested constructor bodies along `chain`), avoiding materializing sibling fields.
+    fn try_lazy_proj_def_chain(
+        &mut self,
+        base: V,
+        chain: &mut [(V, Name, u32)],
+        chain_len: &mut usize,
+    ) -> R<Option<V>> {
+        if self.h.memo[base as usize].wh_raw() != 0 {
+            return Ok(None);
+        }
+        let head = self.head(base);
+        let Val::Const(n, us) = self.node(head) else {
+            return Ok(None);
+        };
+        if (self.p.name_flag(n) & NAME_FLAG_CTOR_DEF) == 0 {
+            return Ok(None);
+        }
+        let Ok(d) = self.decl(n) else {
+            return Ok(None);
+        };
+        let DeclKind::Def { rhs, .. } = d.kind else {
+            return Ok(None);
+        };
+        if !self.can_unfold_kind(d.kind) {
+            return Ok(None);
+        }
+        if self.p.lists.get(d.params).len() != self.h.levels.lists.get(us).len() {
+            return Ok(None);
+        }
+        let (args_start, args_len) = self.arg_span(base);
+        let mut body_e = rhs;
+        let mut peeled = 0usize;
+        while peeled < args_len {
+            let node = self.p.expr(body_e);
+            if node.tag() != TAG_LAM {
+                break;
+            }
+            body_e = node.b();
+            peeled += 1;
+        }
+        let extra_args = args_len - peeled;
+        let (_, sname, field_idx) = chain[*chain_len - 1];
+        let Some(first_match) = self.match_ctor_field_src(body_e, sname, field_idx, extra_args)
+        else {
+            return Ok(None);
+        };
+        *chain_len -= 1;
+        self.charge_step()?;
+        let mut cur_e = match first_match {
+            Err(extra_off) => {
+                return Ok(Some(self.h.args[args_start + peeled + extra_off]));
+            }
+            Ok(fe) => fe,
+        };
+        // Follow any immediately nested structure constructors in `SrcExpr` space
+        // (e.g. `CommRing.mk (Semiring.mk (Monoid.mk (Mul.mk ...)))`) without allocating
+        // intermediate `Val`s or evaluating skipped sibling fields.
+        while extra_args == 0 && *chain_len > 0 {
+            let (_, next_sname, next_fidx) = chain[*chain_len - 1];
+            let Some(Ok(next_e)) = self.match_ctor_field_src(cur_e, next_sname, next_fidx, 0)
+            else {
+                break;
+            };
+            *chain_len -= 1;
+            self.charge_step()?;
+            cur_e = next_e;
+        }
+        let val = self.eval_def_field_expr(cur_e, d.params, us, args_start, peeled)?;
+        Ok(Some(val))
+    }
+
+    /// Peel a single uncached `DefFast::KIND_PROJ1` or `DefFast::KIND_RET_ARG` application
+    /// step directly off `base` without materializing intermediate `Val::Proj` nodes.
+    #[inline]
+    fn peel_fast_proj_def(&mut self, base: V) -> R<Option<FastProjPeel>> {
+        if self.h.memo[base as usize].wh_raw() != 0 {
+            return Ok(None);
+        }
+        let head = self.head(base);
+        let Val::Const(n, us) = self.node(head) else {
+            return Ok(None);
+        };
+        if (self.p.name_flag(n) & NAME_FLAG_DEF) == 0 {
+            return Ok(None);
+        }
+        let Ok(d) = self.decl(n) else {
+            return Ok(None);
+        };
+        let DeclKind::Def { fast, .. } = d.kind else {
+            return Ok(None);
+        };
+        let fk = fast.kind();
+        if fk != DefFast::KIND_PROJ1 && fk != DefFast::KIND_RET_ARG {
+            return Ok(None);
+        }
+        if !self.can_unfold_kind(d.kind) {
+            return Ok(None);
+        }
+        if self.p.lists.get(d.params).len() != self.h.levels.lists.get(us).len() {
+            return Ok(None);
+        }
+        let (args_start, args_len) = self.arg_span(base);
+        if args_len != fast.arity() {
+            return Ok(None);
+        }
+        let arg = self.h.args[args_start + fast.arg_idx()];
+        self.charge_step()?;
+        if fk == DefFast::KIND_PROJ1 {
+            let (pn, pf) = self.p.projs[fast.payload() as usize];
+            Ok(Some(FastProjPeel::Proj(pn, pf, arg)))
+        } else {
+            Ok(Some(FastProjPeel::Id(arg)))
+        }
+    }
+
+    /// Outlined iterative projection-chain resolver (`proj_end` + `KIND_PROJ1` fusion +
+    /// lazy single-field constructor extraction) keeping `core_inner` compact in L1i.
+    #[inline(never)]
+    fn reduce_proj_chain(&mut self, t: V, sname: Name, i: u32, x: V) -> R<CoreStep> {
+        let mut chain: [(V, Name, u32); 16] = [(0, 0, 0); 16];
+        let mut chain_len = 1usize;
+        chain[0] = (t, sname, i);
+        let mut base = x;
+        loop {
+            while chain_len < chain.len() {
+                if let Val::Proj(sn, fi, inner) = self.node(base) {
+                    if self.h.memo[base as usize].core(base) != 0 {
+                        break;
+                    }
+                    chain[chain_len] = (base, sn, fi);
+                    chain_len += 1;
+                    base = inner;
+                    continue;
+                }
+                if let Some(peeled) = self.peel_fast_proj_def(base)? {
+                    match peeled {
+                        FastProjPeel::Proj(pn, pf, inner) => {
+                            chain[chain_len] = (0, pn, pf);
+                            chain_len += 1;
+                            base = inner;
+                        }
+                        FastProjPeel::Id(inner) => {
+                            base = inner;
+                        }
+                    }
+                    continue;
+                }
+                break;
+            }
+            if self.is_proj_stuck_neutral(base) {
+                for &(pv, _, _) in &chain[1..chain_len] {
+                    if pv != 0 && self.h.memo[pv as usize].core(pv) == 0 {
+                        self.h.memo[pv as usize].set_core(pv);
+                    }
+                }
+                return Ok(CoreStep::Done(t));
+            }
+            if let Some(val) = self.try_lazy_proj_def_chain(base, &mut chain, &mut chain_len)? {
+                base = val;
+                if chain_len == 0 {
+                    return Ok(CoreStep::Continue(base));
+                }
+                continue;
+            }
+            let a = self.whnf(base)?;
+            let (_, cur_sname, cur_i) = chain[chain_len - 1];
+            if self.p.v320 {
+                if let Val::Str(si) = self.node(a) {
+                    if cur_sname == self.prim.string && cur_i == 0 {
+                        self.validate_string()?;
+                        self.charge_step()?;
+                        chain_len -= 1;
+                        base = self.v(Val::Bytes(si | ABS));
+                        if chain_len == 0 {
+                            return Ok(CoreStep::Continue(base));
+                        }
+                        continue;
+                    }
+                    return Ok(CoreStep::Done(t));
+                } else if let Val::Bytes(bi) = self.node(a) {
+                    if cur_sname == self.prim.byte_array && cur_i == 0 {
+                        self.charge_step()?;
+                        chain_len -= 1;
+                        base = self.byte_array_lit_data(bi)?;
+                        if chain_len == 0 {
+                            return Ok(CoreStep::Continue(base));
+                        }
+                        continue;
+                    }
+                    return Ok(CoreStep::Done(t));
+                }
+            }
+            let a = self.expand_literal(a)?;
+            if let Val::Const(k, _) = self.node(self.head(a)) {
+                if let Some(ctor) = self.p.ctor(k) {
+                    let Some(field) = self.arg_at(a, (ctor.params + cur_i) as usize) else {
+                        return Err(V2Error::invalid(
+                            "PROJ_MISSING_FIELD",
+                            "constructor field missing",
+                        ));
+                    };
+                    self.charge_step()?;
+                    chain_len -= 1;
+                    base = field;
+                    if chain_len == 0 {
+                        return Ok(CoreStep::Continue(base));
+                    }
+                    continue;
+                }
+            }
+            for &(pv, _, _) in &chain[1..chain_len] {
+                if pv != 0 && self.h.memo[pv as usize].core(pv) == 0 {
+                    self.h.memo[pv as usize].set_core(pv);
+                }
+            }
+            return Ok(CoreStep::Done(t));
+        }
+    }
+
+    /// Single-projection wrapper for `reduce_iter_inner` (`force-iter` parity).
+    fn try_lazy_proj_def(&mut self, sname: Name, field_idx: u32, base: V) -> R<Option<V>> {
+        if self.h.memo[base as usize].wh_raw() != 0 {
+            return Ok(None);
+        }
+        let head = self.head(base);
+        let Val::Const(n, us) = self.node(head) else {
+            return Ok(None);
+        };
+        if (self.p.name_flag(n) & NAME_FLAG_CTOR_DEF) == 0 {
+            return Ok(None);
+        }
+        let Ok(d) = self.decl(n) else {
+            return Ok(None);
+        };
+        let DeclKind::Def { rhs, .. } = d.kind else {
+            return Ok(None);
+        };
+        if !self.can_unfold_kind(d.kind) {
+            return Ok(None);
+        }
+        if self.p.lists.get(d.params).len() != self.h.levels.lists.get(us).len() {
+            return Ok(None);
+        }
+        let (args_start, args_len) = self.arg_span(base);
+        let mut body_e = rhs;
+        let mut peeled = 0usize;
+        while peeled < args_len {
+            let node = self.p.expr(body_e);
+            if node.tag() != TAG_LAM {
+                break;
+            }
+            body_e = node.b();
+            peeled += 1;
+        }
+        let extra_args = args_len - peeled;
+        let Some(matched) = self.match_ctor_field_src(body_e, sname, field_idx, extra_args) else {
+            return Ok(None);
+        };
+        self.charge_step()?;
+        match matched {
+            Err(extra_off) => Ok(Some(self.h.args[args_start + peeled + extra_off])),
+            Ok(fe) => Ok(Some(
+                self.eval_def_field_expr(fe, d.params, us, args_start, peeled)?,
+            )),
+        }
+    }
+
+    /// True iff `v` is already in WHNF and can NEVER be a `Ctor` / `Str` / `Bytes`
+    /// reducible by `Val::Proj` (e.g. a local typeclass variable `inst : Ring α`).
+    #[inline(always)]
+    fn is_proj_stuck_neutral(&self, v: V) -> bool {
+        match self.node(v) {
+            Val::Local(..) | Val::Sort(_) | Val::Pi(..) | Val::Lam(..) => true,
+            Val::Const(k, _) => {
+                (self.p.name_flag(k)
+                    & (NAME_FLAG_DEF
+                        | NAME_FLAG_THM
+                        | NAME_FLAG_CTOR
+                        | NAME_FLAG_REC
+                        | NAME_FLAG_QUOT_ELIM))
+                    == 0
+            }
+            Val::App(f, ..) => match self.node(f) {
+                Val::Local(..) | Val::Sort(_) | Val::Pi(..) => true,
+                Val::Const(k, _) => {
+                    (self.p.name_flag(k)
+                        & (NAME_FLAG_DEF
+                            | NAME_FLAG_THM
+                            | NAME_FLAG_CTOR
+                            | NAME_FLAG_REC
+                            | NAME_FLAG_QUOT_ELIM))
+                        == 0
+                }
+                Val::Lam(..)
+                | Val::Let(..)
+                | Val::Proj(..)
+                | Val::App(..)
+                | Val::Small(_)
+                | Val::Big(_)
+                | Val::Str(_)
+                | Val::Bytes(_) => false,
+            },
+            Val::Let(..)
+            | Val::Proj(..)
+            | Val::Small(_)
+            | Val::Big(_)
+            | Val::Str(_)
+            | Val::Bytes(_) => false,
+        }
+    }
+
     fn core_inner(&mut self, root: V) -> R<V> {
         let saved_k = self.whnf_used_k;
         self.whnf_used_k = false;
@@ -389,36 +847,10 @@ impl Check<'_> {
                         continue;
                     }
                     Val::Proj(sname, i, x) => {
-                        let a = self.whnf(x)?;
-                        if self.p.v320 {
-                            if let Val::Str(si) = self.node(a) {
-                                if sname == self.prim.string && i == 0 {
-                                    self.validate_string()?;
-                                    self.steps += 1;
-                                    if self.steps >= self.budget {
-                                        return Err(V2Error::BudgetExhausted);
-                                    }
-                                    t = self.v(Val::Bytes(si | ABS));
-                                    continue;
-                                }
-                                break t;
-                            } else if let Val::Bytes(bi) = self.node(a) {
-                                if sname == self.prim.byte_array && i == 0 {
-                                    self.steps += 1;
-                                    if self.steps >= self.budget {
-                                        return Err(V2Error::BudgetExhausted);
-                                    }
-                                    t = self.byte_array_lit_data(bi)?;
-                                    continue;
-                                }
-                                break t;
-                            }
-                        }
-                        let a = self.expand_literal(a)?;
-                        match self.node(self.head(a)) {
-                            Val::Const(k, _) => {
+                        if let Val::Const(k, _) = self.node(self.head(x)) {
+                            if (self.p.name_flag(k) & NAME_FLAG_CTOR) != 0 {
                                 if let Some(ctor) = self.p.ctor(k) {
-                                    let Some(field) = self.arg_at(a, (ctor.params + i) as usize)
+                                    let Some(field) = self.arg_at(x, (ctor.params + i) as usize)
                                     else {
                                         return Err(V2Error::invalid(
                                             "PROJ_MISSING_FIELD",
@@ -432,19 +864,17 @@ impl Check<'_> {
                                     t = field;
                                     continue;
                                 }
-                                break t;
                             }
-                            Val::Sort(_)
-                            | Val::Local(..)
-                            | Val::App(..)
-                            | Val::Pi(..)
-                            | Val::Lam(..)
-                            | Val::Let(..)
-                            | Val::Proj(..)
-                            | Val::Small(_)
-                            | Val::Big(_)
-                            | Val::Str(_)
-                            | Val::Bytes(_) => break t,
+                        }
+                        if self.is_proj_stuck_neutral(x) {
+                            break t;
+                        }
+                        match self.reduce_proj_chain(t, sname, i, x)? {
+                            CoreStep::Done(res) => break res,
+                            CoreStep::Continue(next) => {
+                                t = next;
+                                continue;
+                            }
                         }
                     }
                     Val::App(..) => match self.reduce_app(t)? {
@@ -784,11 +1214,17 @@ impl Check<'_> {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn delta(&mut self, t: V) -> R<V> {
         let cached = self.h.memo[t as usize].delta();
         if cached != 0 {
             return Ok(cached);
         }
+        self.delta_miss(t)
+    }
+
+    #[inline(never)]
+    fn delta_miss(&mut self, t: V) -> R<V> {
         let Val::Const(n, us) = self.node(self.head(t)) else {
             return Ok(t);
         };
@@ -872,8 +1308,17 @@ impl Check<'_> {
     }
 
     /// Full weak-head normal form (`core` + native `Nat` + `delta`), with Brent cycle detection.
+    #[inline(always)]
     pub(crate) fn whnf(&mut self, t: V) -> R<V> {
         let cached = self.h.memo[t as usize].wh_raw();
+        if cached != 0 && (cached & ABS) == 0 && !self.verify_active() {
+            return Ok(cached);
+        }
+        self.whnf_miss(t, cached)
+    }
+
+    #[inline(never)]
+    fn whnf_miss(&mut self, t: V, cached: V) -> R<V> {
         if cached != 0 {
             let v = self.unpack_whnf_hit(t, cached);
             if self.verify_active() {
@@ -1148,6 +1593,17 @@ impl Check<'_> {
                                 continue;
                             }
                             Val::Proj(sname, idx, x) => {
+                                if self.is_proj_stuck_neutral(x) {
+                                    self.record_core(croot, cur);
+                                    if cur != croot {
+                                        self.h.memo[cur as usize].set_core(cur);
+                                    }
+                                    break cur;
+                                }
+                                if let Some(field) = self.try_lazy_proj_def(sname, idx, x)? {
+                                    cur = field;
+                                    continue;
+                                }
                                 stack.push(Frame::CoreProj {
                                     root: croot,
                                     cur,
