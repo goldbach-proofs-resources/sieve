@@ -2783,3 +2783,793 @@ fn issue450_v2_tx_preserves_verify_cache_rate_across_queries_and_add_decl_refres
         assert_eq!(err.code, "CACHE_VERIFY_MISMATCH");
     }
 }
+
+#[test]
+fn issue447_lazy_ctor_proj_chain_transparency_and_v320_projection_guards() {
+    use crate::arena::intern::ExprInput;
+    use crate::source::NAME_FLAG_CTOR_DEF;
+    use crate::types::{
+        ind_flags, BinderInfo, ConstructorInfo, DefinitionSafety, InductiveInfo, LevelId,
+        LevelNode, RecursorInfo, ReducibilityHints,
+    };
+
+    let mut a = GlobalArena::new();
+    a.format_version = Some(Box::from("3.2.0"));
+    let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = a.intern_sort(l1);
+    let b0 = a.intern_expr(ExprInput::BVar(0));
+    let b1 = a.intern_expr(ExprInput::BVar(1));
+
+    let n_t = a.intern_name_str(NameId::ANONYMOUS, "T");
+    let n_a = a.intern_name_str(NameId::ANONYMOUS, "a0");
+    let n_b = a.intern_name_str(NameId::ANONYMOUS, "b0");
+    let n_c = a.intern_name_str(NameId::ANONYMOUS, "c0");
+    let n_in = a.intern_name_str(NameId::ANONYMOUS, "Inner");
+    let n_in_mk = a.intern_name_str(n_in, "mk");
+    let n_in_rec = a.intern_name_str(n_in, "rec");
+    let n_out = a.intern_name_str(NameId::ANONYMOUS, "Outer");
+    let n_out_mk = a.intern_name_str(n_out, "mk");
+    let n_out_rec = a.intern_name_str(n_out, "rec");
+    let n_noproj = a.intern_name_str(NameId::ANONYMOUS, "NoProj");
+    let n_noproj_mk = a.intern_name_str(n_noproj, "mk");
+    let n_noproj_rec = a.intern_name_str(n_noproj, "rec");
+    let n_build = a.intern_name_str(NameId::ANONYMOUS, "buildOuter");
+    let n_build_np = a.intern_name_str(NameId::ANONYMOUS, "buildNoProj");
+    let n_get_in = a.intern_name_str(NameId::ANONYMOUS, "getIn");
+
+    let e_t = a.intern_const(n_t, &[]);
+    let e_c = a.intern_const(n_c, &[]);
+    let e_in = a.intern_const(n_in, &[]);
+    let e_in_mk = a.intern_const(n_in_mk, &[]);
+    let e_out = a.intern_const(n_out, &[]);
+    let e_out_mk = a.intern_const(n_out_mk, &[]);
+    let e_noproj = a.intern_const(n_noproj, &[]);
+    let e_noproj_mk = a.intern_const(n_noproj_mk, &[]);
+
+    a.set_ind_v320_flags(
+        n_in,
+        ind_flags::HAS_EXPLICIT_V320 | ind_flags::HAS_PROJECTIONS,
+    );
+    a.set_ind_v320_flags(
+        n_out,
+        ind_flags::HAS_EXPLICIT_V320 | ind_flags::HAS_PROJECTIONS,
+    );
+    a.set_ind_v320_flags(n_noproj, ind_flags::HAS_EXPLICIT_V320);
+
+    a.push_decl(Decl::Axiom {
+        name: n_t,
+        level_params: Box::default(),
+        ty: type0,
+        is_unsafe: false,
+    });
+    for nc in [n_a, n_b, n_c] {
+        a.push_decl(Decl::Axiom {
+            name: nc,
+            level_params: Box::default(),
+            ty: e_t,
+            is_unsafe: false,
+        });
+    }
+
+    // Inner : Type, Inner.mk : T -> T -> Inner
+    let ty_in_mk_1 = a.intern_forall(n_b, e_t, e_in, BinderInfo::Default);
+    let ty_in_mk = a.intern_forall(n_a, e_t, ty_in_mk_1, BinderInfo::Default);
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: n_in,
+            level_params: Box::default(),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: vec![n_in].into_boxed_slice(),
+            ctors: vec![n_in_mk].into_boxed_slice(),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: n_in_mk,
+            level_params: Box::default(),
+            ty: ty_in_mk,
+            indep_ind: n_in,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 2,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: n_in_rec,
+            level_params: Box::default(),
+            ty: type0,
+            all: vec![n_in].into_boxed_slice(),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::default(),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // Outer : Type, Outer.mk : Inner -> T -> Outer
+    let ty_out_mk_1 = a.intern_forall(n_b, e_t, e_out, BinderInfo::Default);
+    let ty_out_mk = a.intern_forall(n_a, e_in, ty_out_mk_1, BinderInfo::Default);
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: n_out,
+            level_params: Box::default(),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: vec![n_out].into_boxed_slice(),
+            ctors: vec![n_out_mk].into_boxed_slice(),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: n_out_mk,
+            level_params: Box::default(),
+            ty: ty_out_mk,
+            indep_ind: n_out,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 2,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: n_out_rec,
+            level_params: Box::default(),
+            ty: type0,
+            all: vec![n_out].into_boxed_slice(),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::default(),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // NoProj : Type (recursive single-ctor inductive -> projections forbidden under v320)
+    let ty_np_mk = a.intern_forall(n_a, e_t, e_noproj, BinderInfo::Default);
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: n_noproj,
+            level_params: Box::default(),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: vec![n_noproj].into_boxed_slice(),
+            ctors: vec![n_noproj_mk].into_boxed_slice(),
+            num_nested: 0,
+            is_rec: true,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: n_noproj_mk,
+            level_params: Box::default(),
+            ty: ty_np_mk,
+            indep_ind: n_noproj,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: n_noproj_rec,
+            level_params: Box::default(),
+            ty: type0,
+            all: vec![n_noproj].into_boxed_slice(),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::default(),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // def buildOuter (x y : T) : Outer := Outer.mk (Inner.mk x y) c0   (Regular height=1)
+    let inner_1 = a.intern_app(e_in_mk, b1);
+    let inner_app = a.intern_app(inner_1, b0);
+    let outer_1 = a.intern_app(e_out_mk, inner_app);
+    let outer_app = a.intern_app(outer_1, e_c);
+    let ty_build_1 = a.intern_forall(n_b, e_t, e_out, BinderInfo::Default);
+    let ty_build = a.intern_forall(n_a, e_t, ty_build_1, BinderInfo::Default);
+    let val_build_1 = a.intern_lam(n_b, e_t, outer_app, BinderInfo::Default);
+    let val_build = a.intern_lam(n_a, e_t, val_build_1, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: n_build,
+        level_params: Box::default(),
+        ty: ty_build,
+        val: val_build,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: vec![n_build].into_boxed_slice(),
+    });
+
+    // def buildNoProj (x : T) : NoProj := NoProj.mk x  (Abbrev)
+    let np_body = a.intern_app(e_noproj_mk, b0);
+    let ty_build_np = a.intern_forall(n_a, e_t, e_noproj, BinderInfo::Default);
+    let val_build_np = a.intern_lam(n_a, e_t, np_body, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: n_build_np,
+        level_params: Box::default(),
+        ty: ty_build_np,
+        val: val_build_np,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: vec![n_build_np].into_boxed_slice(),
+    });
+
+    // def getIn (o : Outer) : Inner := Outer.0 o  (KIND_PROJ1)
+    let ty_get_in = a.intern_forall(n_a, e_out, e_in, BinderInfo::Default);
+    let proj_out_0 = a.intern_expr(ExprInput::Proj {
+        struct_name: n_out,
+        field_idx: 0,
+        struct_expr: b0,
+    });
+    let val_get_in = a.intern_lam(n_a, e_out, proj_out_0, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: n_get_in,
+        level_params: Box::default(),
+        ty: ty_get_in,
+        val: val_get_in,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: vec![n_get_in].into_boxed_slice(),
+    });
+
+    a.finalize_readonly();
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    assert_ne!(
+        view.name_flag(n_build.0) & NAME_FLAG_CTOR_DEF,
+        0,
+        "buildOuter returning Outer.mk must carry NAME_FLAG_CTOR_DEF"
+    );
+
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    for force_iter in [false, true] {
+        // 1. Nested projection chain `Inner.1 (getIn (buildOuter a0 b0))` reduces to `b0`
+        //    under TransparencyMode::All in both recursive and iterative paths.
+        let mut c = Check::new(&view, prim.clone(), &nats);
+        c.limit = view.decls.len() as u32;
+        c.depth = if force_iter { NATIVE_DEPTH_LIMIT } else { 0 };
+        let va = c.v(Val::Const(n_a.0, 0));
+        let vb = c.v(Val::Const(n_b.0, 0));
+        let v_build = c.v(Val::Const(n_build.0, 0));
+        let v_get_in = c.v(Val::Const(n_get_in.0, 0));
+        let call = c.app2(v_build, va, vb);
+        let p_mid = c.app(v_get_in, call);
+        let p_leaf = c.v(Val::Proj(n_in.0, 1, p_mid));
+        assert_eq!(
+            c.whnf(p_leaf).unwrap(),
+            vb,
+            "nested lazy ctor + KIND_PROJ1 chain must resolve to b0 (force_iter={force_iter})"
+        );
+        if !force_iter {
+            assert_eq!(
+                c.h.memo[call as usize].wh_raw(),
+                0,
+                "lazy ctor chain must bypass full whnf materialization of buildOuter"
+            );
+        }
+
+        // 2. TransparencyMode::Reducible must NOT lazily unfold Regular(1) `buildOuter`.
+        let mut c_red = Check::new(&view, prim.clone(), &nats);
+        c_red.limit = view.decls.len() as u32;
+        c_red.transparency = TransparencyMode::Reducible;
+        c_red.depth = if force_iter { NATIVE_DEPTH_LIMIT } else { 0 };
+        let va = c_red.v(Val::Const(n_a.0, 0));
+        let vb = c_red.v(Val::Const(n_b.0, 0));
+        let v_build = c_red.v(Val::Const(n_build.0, 0));
+        let call = c_red.app2(v_build, va, vb);
+        let p_out = c_red.v(Val::Proj(n_out.0, 1, call));
+        let res = c_red.whnf(p_out).unwrap();
+        assert_eq!(
+            res, p_out,
+            "Reducible transparency must not unfold Regular(1) ctor def (force_iter={force_iter})"
+        );
+
+        // 3. v320 `has_projections == false` refuses lazy ctor shortcut AND rejects `infer`
+        //    with `PROJ_NOT_ALLOWED` on `NoProj`.
+        let mut c_np = Check::new(&view, prim.clone(), &nats);
+        c_np.limit = view.decls.len() as u32;
+        c_np.depth = if force_iter { NATIVE_DEPTH_LIMIT } else { 0 };
+        let va = c_np.v(Val::Const(n_a.0, 0));
+        let v_build_np = c_np.v(Val::Const(n_build_np.0, 0));
+        let np_call = c_np.app(v_build_np, va);
+        let p_np = c_np.v(Val::Proj(n_noproj.0, 0, np_call));
+        let err = c_np
+            .infer(p_np)
+            .expect_err("NoProj must fail PROJ_NOT_ALLOWED under v320");
+        assert!(
+            matches!(err.into_outcome(), KernelOutcome::Rejected(ref e) if e.code == "PROJ_NOT_ALLOWED"),
+            "force_iter={force_iter}"
+        );
+        let _ = c_np.whnf(p_np).unwrap();
+        assert_ne!(
+            c_np.h.memo[np_call as usize].wh_raw(),
+            0,
+            "v320 !has_projections must bypass lazy ctor shortcut and fall back to normal whnf (force_iter={force_iter})"
+        );
+    }
+}
+
+#[test]
+fn issue447_prop_dom_certified_identity_wrapper_and_impurity_guard() {
+    use crate::arena::intern::ExprInput;
+    use crate::source::NAME_FLAG_HAS_PROP_DOM;
+    use crate::types::{BinderInfo, DefinitionSafety, LevelId, LevelNode, ReducibilityHints};
+
+    let mut a = GlobalArena::new();
+    let u_name = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let lu = a.intern_level(LevelNode::Param(u_name));
+    let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let prop = a.intern_sort(LevelId::ZERO);
+    let type0 = a.intern_sort(l1);
+    let sort_u = a.intern_sort(lu);
+    let b0 = a.intern_expr(ExprInput::BVar(0));
+    let b1 = a.intern_expr(ExprInput::BVar(1));
+
+    let n_p = a.intern_name_str(NameId::ANONYMOUS, "MyP");
+    let n_t = a.intern_name_str(NameId::ANONYMOUS, "MyT");
+    let n_p1 = a.intern_name_str(NameId::ANONYMOUS, "p1");
+    let n_p2 = a.intern_name_str(NameId::ANONYMOUS, "p2");
+    let n_t1 = a.intern_name_str(NameId::ANONYMOUS, "t1");
+    let n_t2 = a.intern_name_str(NameId::ANONYMOUS, "t2");
+    let n_idwrap = a.intern_name_str(NameId::ANONYMOUS, "MyIdWrap");
+    let n_badwrap = a.intern_name_str(NameId::ANONYMOUS, "MyBadWrap");
+    let n_f = a.intern_name_str(NameId::ANONYMOUS, "useAll");
+
+    let e_p = a.intern_const(n_p, &[]);
+    let e_t = a.intern_const(n_t, &[]);
+    let e_t1 = a.intern_const(n_t1, &[]);
+
+    a.push_decl(Decl::Axiom {
+        name: n_p,
+        level_params: Box::default(),
+        ty: prop,
+        is_unsafe: false,
+    });
+    a.push_decl(Decl::Axiom {
+        name: n_t,
+        level_params: Box::default(),
+        ty: type0,
+        is_unsafe: false,
+    });
+    for np in [n_p1, n_p2] {
+        a.push_decl(Decl::Axiom {
+            name: np,
+            level_params: Box::default(),
+            ty: e_p,
+            is_unsafe: false,
+        });
+    }
+    for nt in [n_t1, n_t2] {
+        a.push_decl(Decl::Axiom {
+            name: nt,
+            level_params: Box::default(),
+            ty: e_t,
+            is_unsafe: false,
+        });
+    }
+
+    // Certified reducible identity wrapper `MyIdWrap.{u} (α : Sort u) (_ : MyT) : Sort u := α`
+    let ty_wrap_1 = a.intern_forall(n_t, e_t, sort_u, BinderInfo::Default);
+    let ty_wrap = a.intern_forall(u_name, sort_u, ty_wrap_1, BinderInfo::Default);
+    let val_idwrap_1 = a.intern_lam(n_t, e_t, b1, BinderInfo::Default);
+    let val_idwrap = a.intern_lam(u_name, sort_u, val_idwrap_1, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: n_idwrap,
+        level_params: vec![u_name].into_boxed_slice(),
+        ty: ty_wrap,
+        val: val_idwrap,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: vec![n_idwrap].into_boxed_slice(),
+    });
+
+    // Forged non-identity wrapper `MyBadWrap (_ : Type) (_ : MyT) : Type := MyT`
+    let val_badwrap_1 = a.intern_lam(n_t, e_t, e_t, BinderInfo::Default);
+    let val_badwrap = a.intern_lam(u_name, type0, val_badwrap_1, BinderInfo::Default);
+    let ty_badwrap_1 = a.intern_forall(n_t, e_t, type0, BinderInfo::Default);
+    let ty_badwrap = a.intern_forall(u_name, type0, ty_badwrap_1, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: n_badwrap,
+        level_params: Box::default(),
+        ty: ty_badwrap,
+        val: val_badwrap,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: vec![n_badwrap].into_boxed_slice(),
+    });
+
+    // axiom useAll (Q : Prop) (hq : Q) (hp_wrap : MyIdWrap.{0} MyP t1) (x : MyT) (bad : MyBadWrap MyP t1) (poly : Sort u) (pv : poly) : MyT
+    let c_idwrap = a.intern_const(n_idwrap, &[LevelId::ZERO]);
+    let e_idwrap_1 = a.intern_app(c_idwrap, e_p);
+    let e_idwrap_p = a.intern_app(e_idwrap_1, e_t1);
+    let c_badwrap = a.intern_const(n_badwrap, &[]);
+    let e_badwrap_1 = a.intern_app(c_badwrap, e_p);
+    let e_badwrap_p = a.intern_app(e_badwrap_1, e_t1);
+    let mut ty_f = e_t;
+    let n_pv = n_a_dummy(&mut a, "pv");
+    ty_f = a.intern_forall(n_pv, b0, ty_f, BinderInfo::Default);
+    let n_poly = n_a_dummy(&mut a, "poly");
+    ty_f = a.intern_forall(n_poly, sort_u, ty_f, BinderInfo::Default);
+    let n_bad = n_a_dummy(&mut a, "bad");
+    ty_f = a.intern_forall(n_bad, e_badwrap_p, ty_f, BinderInfo::Default);
+    let n_x = n_a_dummy(&mut a, "x");
+    ty_f = a.intern_forall(n_x, e_t, ty_f, BinderInfo::Default);
+    let n_hpw = n_a_dummy(&mut a, "hpw");
+    ty_f = a.intern_forall(n_hpw, e_idwrap_p, ty_f, BinderInfo::Default);
+    let n_hq = n_a_dummy(&mut a, "hq");
+    ty_f = a.intern_forall(n_hq, b0, ty_f, BinderInfo::Default);
+    let n_q = n_a_dummy(&mut a, "Q");
+    ty_f = a.intern_forall(n_q, prop, ty_f, BinderInfo::Default);
+    a.push_decl(Decl::Axiom {
+        name: n_f,
+        level_params: vec![u_name].into_boxed_slice(),
+        ty: ty_f,
+        is_unsafe: false,
+    });
+
+    a.finalize_readonly();
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    assert_ne!(view.name_flag(n_f.0) & NAME_FLAG_HAS_PROP_DOM, 0);
+    let mask = view.prop_dom(n_f.0);
+    assert_eq!(
+        mask & (1 << 0),
+        0,
+        "arg 0 (Q : Prop) inhabits Type 0, not Prop"
+    );
+    assert_ne!(
+        mask & (1 << 1),
+        0,
+        "arg 1 (hq : Q) is universe-invariant Prop via bvar_prop_arity"
+    );
+    assert_ne!(
+        mask & (1 << 2),
+        0,
+        "arg 2 (MyIdWrap MyP) is universe-invariant Prop via certified identity wrapper"
+    );
+    assert_eq!(mask & (1 << 3), 0, "arg 3 (MyT) is Type 0");
+    assert_eq!(
+        mask & (1 << 4),
+        0,
+        "arg 4 (forged MyBadWrap) must NOT be trusted"
+    );
+    assert_eq!(mask & (1 << 5), 0, "arg 5 (Sort u) is universe-polymorphic");
+    assert_eq!(
+        mask & (1 << 6),
+        0,
+        "arg 6 (pv : poly) is universe-polymorphic"
+    );
+
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    for force_iter in [false, true] {
+        let mut c = Check::new(&view, prim.clone(), &nats);
+        c.limit = view.decls.len() as u32;
+        c.depth = if force_iter { NATIVE_DEPTH_LIMIT } else { 0 };
+        let l_zero = c.h.levels.lists.intern(&[0]);
+        let vf = c.v(Val::Const(n_f.0, l_zero));
+        let vp = c.v(Val::Const(n_p.0, 0));
+        let vp1 = c.v(Val::Const(n_p1.0, 0));
+        let vp2 = c.v(Val::Const(n_p2.0, 0));
+        let vt = c.v(Val::Const(n_t.0, 0));
+        let vt1 = c.v(Val::Const(n_t1.0, 0));
+        let vt2 = c.v(Val::Const(n_t2.0, 0));
+        let a1 = c.apps(vf, &[vp, vp1, vp1, vt1, vt1, vt, vt1]);
+        let a2 = c.apps(vf, &[vp, vp2, vp2, vt1, vt1, vt, vt1]);
+        let a_bad = c.apps(vf, &[vp, vp1, vp1, vt2, vt1, vt, vt1]);
+        assert!(
+            c.eq(a1, a2).unwrap(),
+            "prop_dom differing proofs must compare equal (force_iter={force_iter})"
+        );
+        assert_ne!(
+            c.h.uf_find(a1),
+            c.h.uf_find(a2),
+            "prop_dom skip MUST set eq_impure=true and NEVER union into uf_parent (force_iter={force_iter})"
+        );
+        assert!(
+            !c.eq(a1, a_bad).unwrap(),
+            "non-prop arg 3 difference must remain unequal (force_iter={force_iter})"
+        );
+    }
+}
+
+fn n_a_dummy(a: &mut GlobalArena, s: &str) -> NameId {
+    a.intern_name_str(NameId::ANONYMOUS, s)
+}
+
+#[test]
+fn issue447_inert_whnf_fast_forward_and_k_impurity_propagation() {
+    use crate::arena::intern::ExprInput;
+    use crate::types::{
+        BinderInfo, ConstructorInfo, DefinitionSafety, InductiveInfo, LevelId, LevelNode,
+        RecursorInfo, RecursorRule, ReducibilityHints,
+    };
+
+    let mut a = GlobalArena::new();
+    let u = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let lu = a.intern_level(LevelNode::Param(u));
+    let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let prop = a.intern_sort(LevelId::ZERO);
+    let type0 = a.intern_sort(l1);
+    let sort_u = a.intern_sort(lu);
+    let b0 = a.intern_expr(ExprInput::BVar(0));
+
+    let n_eq = a.intern_name_str(NameId::ANONYMOUS, "KEq");
+    let n_eq_refl = a.intern_name_str(n_eq, "refl");
+    let n_eq_rec = a.intern_name_str(n_eq, "rec");
+    let n_t = a.intern_name_str(NameId::ANONYMOUS, "KT");
+    let n_x = a.intern_name_str(NameId::ANONYMOUS, "kx");
+    let n_h = a.intern_name_str(NameId::ANONYMOUS, "kh");
+    let n_d1 = a.intern_name_str(NameId::ANONYMOUS, "d1");
+    let n_d2 = a.intern_name_str(NameId::ANONYMOUS, "d2");
+    let n_kdef = a.intern_name_str(NameId::ANONYMOUS, "kdef");
+
+    let e_t = a.intern_const(n_t, &[]);
+    let e_x = a.intern_const(n_x, &[]);
+    let e_eq = a.intern_const(n_eq, &[]);
+    let e_eq_rec = a.intern_const(n_eq_rec, &[l1]);
+
+    // KEq : KT -> KT -> Prop (with k = true!)
+    let ty_eq_1 = a.intern_forall(n_x, e_t, prop, BinderInfo::Default);
+    let ty_eq = a.intern_forall(n_x, e_t, ty_eq_1, BinderInfo::Default);
+    let eq_b0 = a.intern_app(e_eq, b0);
+    let eq_b0_b0 = a.intern_app(eq_b0, b0);
+    let ty_refl = a.intern_forall(n_x, e_t, eq_b0_b0, BinderInfo::Default);
+    let eq_x = a.intern_app(e_eq, e_x);
+    let e_h_ty = a.intern_app(eq_x, e_x);
+    a.push_decl(Decl::Axiom {
+        name: n_t,
+        level_params: Box::default(),
+        ty: type0,
+        is_unsafe: false,
+    });
+    a.push_decl(Decl::Axiom {
+        name: n_x,
+        level_params: Box::default(),
+        ty: e_t,
+        is_unsafe: false,
+    });
+    // KEq.rec.{u} (a : KT) (motive : KT -> KEq a b -> Sort u) (minor : motive a (refl a)) (b : KT) (h : KEq a b) : motive b h
+    let rhs_2 = a.intern_lam(n_x, sort_u, b0, BinderInfo::Default);
+    let rhs_1 = a.intern_lam(n_x, sort_u, rhs_2, BinderInfo::Default);
+    let rhs_rule = a.intern_lam(n_x, e_t, rhs_1, BinderInfo::Default);
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: n_eq,
+            level_params: Box::default(),
+            ty: ty_eq,
+            num_params: 1,
+            num_indices: 1,
+            all: vec![n_eq].into_boxed_slice(),
+            ctors: vec![n_eq_refl].into_boxed_slice(),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: n_eq_refl,
+            level_params: Box::default(),
+            ty: ty_refl,
+            indep_ind: n_eq,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 0,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: n_eq_rec,
+            level_params: vec![u].into_boxed_slice(),
+            ty: type0,
+            all: vec![n_eq].into_boxed_slice(),
+            num_params: 1,
+            num_indices: 1,
+            num_motives: 1,
+            num_minors: 1,
+            rules: vec![RecursorRule {
+                ctor: n_eq_refl,
+                nfields: 0,
+                rhs: rhs_rule,
+            }]
+            .into_boxed_slice(),
+            k: true,
+            is_unsafe: false,
+        }],
+    );
+    a.push_decl(Decl::Axiom {
+        name: n_h,
+        level_params: Box::default(),
+        ty: e_h_ty,
+        is_unsafe: false,
+    });
+    // d1 := kx, d2 := d1 (pure delta chain fast-forwarded against inert RHS `kx`)
+    a.push_decl(Decl::Definition {
+        name: n_d1,
+        level_params: Box::default(),
+        ty: e_t,
+        val: e_x,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: vec![n_d1].into_boxed_slice(),
+    });
+    let e_d1 = a.intern_const(n_d1, &[]);
+    a.push_decl(Decl::Definition {
+        name: n_d2,
+        level_params: Box::default(),
+        ty: e_t,
+        val: e_d1,
+        hints: ReducibilityHints::Regular(2),
+        safety: DefinitionSafety::Safe,
+        all: vec![n_d2].into_boxed_slice(),
+    });
+    // kdef := KEq.rec.{1} kx (fun _ _ => KT) kx kx kh  (reduces to kx ONLY via K-reduction!)
+    let motive_1 = a.intern_lam(n_h, e_h_ty, e_t, BinderInfo::Default);
+    let motive = a.intern_lam(n_x, e_t, motive_1, BinderInfo::Default);
+    let e_h = a.intern_const(n_h, &[]);
+    let mut kapp = a.intern_app(e_eq_rec, e_x);
+    kapp = a.intern_app(kapp, motive);
+    kapp = a.intern_app(kapp, e_x);
+    kapp = a.intern_app(kapp, e_x);
+    kapp = a.intern_app(kapp, e_h);
+    a.push_decl(Decl::Definition {
+        name: n_kdef,
+        level_params: Box::default(),
+        ty: e_t,
+        val: kapp,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: vec![n_kdef].into_boxed_slice(),
+    });
+
+    a.finalize_readonly();
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    for force_iter in [false, true] {
+        let mut c = Check::new(&view, prim.clone(), &nats);
+        c.limit = view.decls.len() as u32;
+        c.depth = if force_iter { NATIVE_DEPTH_LIMIT } else { 0 };
+        let vx = c.v(Val::Const(n_x.0, 0));
+        let vd2 = c.v(Val::Const(n_d2.0, 0));
+        let vkdef = c.v(Val::Const(n_kdef.0, 0));
+
+        // 1. Pure inert WHNF fast-forward: `d2 ≡ kx` succeeds.
+        assert!(
+            c.eq(vd2, vx).unwrap(),
+            "inert RHS kx must fast-forward d2 (force_iter={force_iter})"
+        );
+        if !force_iter {
+            assert_eq!(
+                c.h.uf_find(vd2),
+                c.h.uf_find(vx),
+                "pure fast-forward merges UF"
+            );
+        }
+
+        // 2. K-reduced inert WHNF fast-forward: `kdef ≡ kx` succeeds AND MUST NOT merge UF!
+        assert!(
+            c.eq(vkdef, vx).unwrap(),
+            "K-reduced kdef must equal inert kx (force_iter={force_iter})"
+        );
+        assert_ne!(
+            c.h.uf_find(vkdef),
+            c.h.uf_find(vx),
+            "K-reduction via inert WHNF fast-forward MUST propagate eq_impure and never union UF (force_iter={force_iter})"
+        );
+    }
+}
+
+#[test]
+fn issue447_raw_binder_peeling_shadowing_and_copy_v2error() {
+    use crate::arena::intern::ExprInput;
+    use crate::types::{BinderInfo, DefinitionSafety, LevelId, LevelNode, ReducibilityHints};
+
+    // 1. 4-byte Copy V2Error: non-aliasing `at()` and `is_declined()`.
+    assert_eq!(std::mem::size_of::<V2Error>(), 4);
+    assert_eq!(std::mem::size_of::<R<V>>(), 8);
+    let e1 = V2Error::invalid("TEST_ERR", "base detail");
+    let e2 = e1; // Copy
+    let e1_at = e1.at("DeclA");
+    let e2_at = e2.at("DeclB");
+    assert!(!e1.is_declined());
+    assert!(V2Error::declined("limit").is_declined());
+    assert!(!V2Error::BudgetExhausted.is_declined());
+    assert_ne!(e1_at, e2_at);
+    let k1 = e1_at.into_kernel_error();
+    let k2 = e2_at.into_kernel_error();
+    assert!(
+        k1.detail.contains("DeclA") && !k1.detail.contains("DeclB"),
+        "{k1:?}"
+    );
+    assert!(
+        k2.detail.contains("DeclB") && !k2.detail.contains("DeclA"),
+        "{k2:?}"
+    );
+
+    // 2. Unused outer binder shadowing in raw `Val::Lam` peeling (`infer` & `known_type`)
+    //    and `eq_binders` raw `TAG_PI`/`TAG_LAM` telescope peeling:
+    //    `fun (x0 : Type) (x1 : Type) (y : x1) => y` must have type `∀ (_ : Type) (x1 : Type), x1 → x1`
+    //    and MUST NOT capture `x1` under `x0`.
+    let mut a = GlobalArena::new();
+    let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = a.intern_sort(l1);
+    let b0 = a.intern_expr(ExprInput::BVar(0));
+    let b1 = a.intern_expr(ExprInput::BVar(1));
+    let b2 = a.intern_expr(ExprInput::BVar(2));
+    let nx0 = a.intern_name_str(NameId::ANONYMOUS, "x0");
+    let nx1 = a.intern_name_str(NameId::ANONYMOUS, "x1");
+    let ny = a.intern_name_str(NameId::ANONYMOUS, "y");
+    let n_thm = a.intern_name_str(NameId::ANONYMOUS, "shadowLam");
+
+    let lam_2 = a.intern_lam(ny, b0, b0, BinderInfo::Default);
+    let lam_1 = a.intern_lam(nx1, type0, lam_2, BinderInfo::Default);
+    let lam_rhs = a.intern_lam(nx0, type0, lam_1, BinderInfo::Default);
+
+    let pi_good_2 = a.intern_forall(ny, b0, b1, BinderInfo::Default);
+    let pi_good_1 = a.intern_forall(nx1, type0, pi_good_2, BinderInfo::Default);
+    let pi_good = a.intern_forall(nx0, type0, pi_good_1, BinderInfo::Default);
+
+    let pi_bad_2 = a.intern_forall(ny, b1, b2, BinderInfo::Default);
+    let pi_bad_1 = a.intern_forall(nx1, type0, pi_bad_2, BinderInfo::Default);
+    let pi_bad_capture = a.intern_forall(nx0, type0, pi_bad_1, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: n_thm,
+        level_params: Box::default(),
+        ty: pi_good,
+        val: lam_rhs,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: vec![n_thm].into_boxed_slice(),
+    });
+
+    a.finalize_readonly();
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    for force_iter in [false, true] {
+        let mut c = Check::new(&view, prim.clone(), &nats);
+        c.limit = view.decls.len() as u32;
+        c.depth = if force_iter { NATIVE_DEPTH_LIMIT } else { 0 };
+        let v_lam = c.eval(lam_rhs.0, 0).unwrap();
+        let v_good = c.eval(pi_good.0, 0).unwrap();
+        let v_bad = c.eval(pi_bad_capture.0, 0).unwrap();
+
+        let inferred = c.infer(v_lam).unwrap();
+        assert!(
+            c.eq(inferred, v_good).unwrap(),
+            "raw Lam peel must infer `∀ (_ : Type) (x1 : Type), x1 → x1` (force_iter={force_iter})"
+        );
+        assert!(
+            !c.eq(inferred, v_bad).unwrap(),
+            "raw Lam peel must NOT capture x1 under unused outer x0 (force_iter={force_iter})"
+        );
+
+        let mut c2 = Check::new(&view, prim.clone(), &nats);
+        c2.limit = view.decls.len() as u32;
+        c2.depth = if force_iter { NATIVE_DEPTH_LIMIT } else { 0 };
+        let v_lam2 = c2.eval(lam_rhs.0, 0).unwrap();
+        let v_good2 = c2.eval(pi_good.0, 0).unwrap();
+        let v_bad2 = c2.eval(pi_bad_capture.0, 0).unwrap();
+        let kt = c2.known_type(v_lam2).unwrap();
+        assert!(c2.eq(kt, v_good2).unwrap());
+        assert!(!c2.eq(kt, v_bad2).unwrap());
+    }
+}

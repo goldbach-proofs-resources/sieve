@@ -44,8 +44,7 @@ impl Check<'_> {
             return self.slot(env, node.b());
         }
         let key = self.eval_cache_key(e, env);
-        let cached = self.h.eval.get(e, key);
-        if cached != 0 {
+        if let Some(cached) = self.h.eval.get_opt(e, key) {
             if self.verify_active() {
                 self.verify_eval_hit(e, env, cached)?;
             }

@@ -107,7 +107,7 @@ impl WordMask {
     }
 }
 
-const FREE_TABLE_BITS: u32 = 16;
+const FREE_TABLE_BITS: u32 = 15;
 const FREE_TABLE_LEN: usize = 1 << FREE_TABLE_BITS;
 const FREE_DEPTH_LIMIT: u16 = 192;
 #[cfg(not(feature = "force-iter"))]
@@ -125,24 +125,30 @@ fn free_bucket(e: E) -> usize {
     (e.wrapping_mul(0x9e37_79b1) >> (32 - FREE_TABLE_BITS)) as usize
 }
 
-/// Packed 24-byte direct-mapped free-bvar entry (`(u64, u64, u32)` avoids the 12-byte
-/// `align_of::<u128>() == 16` padding wasted by `(E, u128)`, shrinking the 32K table
-/// from 1 MiB to 768 KiB).
+/// Packed 40-byte 2-way set-associative free-bvar bucket (zero padding; `32,768` buckets =
+/// `65,536` entries in `1.25 MiB`), cutting direct-mapped conflict re-walks in `free_mask_rec`
+/// while shrinking the table below the previous `1.5 MiB` direct-mapped footprint.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FreeSlot {
-    lo: u64,
-    hi: u64,
-    /// `0` means empty; occupied slots store `e + 1`.
-    key: E,
+    lo0: u64,
+    hi0: u64,
+    lo1: u64,
+    hi1: u64,
+    /// `0` means empty; occupied ways store `e + 1`.
+    k0: E,
+    k1: E,
 }
 
-const _: () = assert!(std::mem::size_of::<FreeSlot>() == 24);
+const _: () = assert!(std::mem::size_of::<FreeSlot>() == 40);
 
 impl FreeSlot {
     #[inline(always)]
-    fn get(self, e: E) -> Option<u128> {
-        if self.key == e + 1 {
-            Some(u128::from(self.lo) | (u128::from(self.hi) << 64))
+    fn get(&self, e: E) -> Option<u128> {
+        let want = e + 1;
+        if self.k0 == want {
+            Some(u128::from(self.lo0) | (u128::from(self.hi0) << 64))
+        } else if self.k1 == want {
+            Some(u128::from(self.lo1) | (u128::from(self.hi1) << 64))
         } else {
             None
         }
@@ -150,9 +156,15 @@ impl FreeSlot {
 
     #[inline(always)]
     fn set(&mut self, e: E, mask: u128) {
-        self.key = e + 1;
-        self.lo = mask as u64;
-        self.hi = (mask >> 64) as u64;
+        let want = e + 1;
+        if self.k0 != want {
+            self.k1 = self.k0;
+            self.lo1 = self.lo0;
+            self.hi1 = self.hi0;
+            self.k0 = want;
+        }
+        self.lo0 = mask as u64;
+        self.hi0 = (mask >> 64) as u64;
     }
 }
 
@@ -680,7 +692,7 @@ impl Check<'_> {
         )
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn capture(&mut self, e: E, env: Env) -> R<Scope> {
         if env == 0 {
             return Ok(Scope(e, 0));
@@ -696,6 +708,11 @@ impl Check<'_> {
         if top.slot == 0 || (needs & BVAR_MASK) < 2 {
             return Ok(Scope(e, root));
         }
+        self.capture_slow(e, env, root, needs)
+    }
+
+    #[inline(never)]
+    fn capture_slow(&mut self, e: E, env: Env, root: Env, needs: u16) -> R<Scope> {
         if (needs & HIGH_USE) == 0 {
             return self.capture_mask_u32::<13>(e, env, root, u32::from((needs & BVAR_MASK) >> 1));
         }
@@ -740,6 +757,12 @@ impl Check<'_> {
         self.capture_mask_u32::<31>(e, env, root, code >> 1)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn capture_loose_bvar_err() -> V2Error {
+        V2Error::invalid("LOOSE_BVAR", "escaping bound variable")
+    }
+
     #[inline]
     fn capture_mask_u32<const N: usize>(
         &mut self,
@@ -754,18 +777,20 @@ impl Check<'_> {
         let mut len = 0usize;
         let mut last = 0usize;
         while fields != 0 {
-            let row = self.h.env[old as usize];
-            if row.slot == 0 {
-                return Err(V2Error::invalid("LOOSE_BVAR", "escaping bound variable"));
+            let row = &self.h.env[old as usize];
+            let rslot = row.slot;
+            let parent = row.jump[1];
+            if rslot == 0 {
+                return Err(Self::capture_loose_bvar_err());
             }
-            let slot = if (fields & 1) == 0 { 1 } else { row.slot };
+            let slot = if (fields & 1) == 0 { 1 } else { rslot };
             xs[len] = slot;
             len += 1;
-            if slot != row.slot {
+            if slot != rslot {
                 last = len;
-                scope = row.parent();
+                scope = parent;
             }
-            old = row.parent();
+            old = parent;
             fields >>= 1;
         }
         if old != root {
@@ -775,6 +800,13 @@ impl Check<'_> {
             return Ok(Scope(e, env));
         }
         for &slot in xs[..last].iter().rev() {
+            if slot == 1 {
+                let p = self.h.env[scope as usize].pad;
+                if p != 0 {
+                    scope = p;
+                    continue;
+                }
+            }
             scope = self.push(scope, slot);
         }
         Ok(Scope(e, scope))
@@ -793,18 +825,20 @@ impl Check<'_> {
         let mut len = 0usize;
         let mut last = 0usize;
         while fields != 0 {
-            let row = self.h.env[old as usize];
-            if row.slot == 0 {
-                return Err(V2Error::invalid("LOOSE_BVAR", "escaping bound variable"));
+            let row = &self.h.env[old as usize];
+            let rslot = row.slot;
+            let parent = row.jump[1];
+            if rslot == 0 {
+                return Err(Self::capture_loose_bvar_err());
             }
-            let slot = if (fields & 1) == 0 { 1 } else { row.slot };
+            let slot = if (fields & 1) == 0 { 1 } else { rslot };
             xs[len] = slot;
             len += 1;
-            if slot != row.slot {
+            if slot != rslot {
                 last = len;
-                scope = row.parent();
+                scope = parent;
             }
-            old = row.parent();
+            old = parent;
             fields >>= 1;
         }
         if old != root {
@@ -814,6 +848,13 @@ impl Check<'_> {
             return Ok(Scope(e, env));
         }
         for &slot in xs[..last].iter().rev() {
+            if slot == 1 {
+                let p = self.h.env[scope as usize].pad;
+                if p != 0 {
+                    scope = p;
+                    continue;
+                }
+            }
             scope = self.push(scope, slot);
         }
         Ok(Scope(e, scope))

@@ -43,14 +43,15 @@ pub(crate) fn absent(mask: u32, id: u32) -> bool {
     (mark(id) & mask) == 0
 }
 
-/// Select a deterministic unoccupied local slot, rotated by `domain` to
-/// maximize cross-branch sharing of binders with unrelated domain types.
+/// Select a deterministic unoccupied local slot, Fibonacci-hashed by `domain` to
+/// scatter consecutive domain `Val` IDs across slots `0..31` and avoid primary-clustering
+/// collisions across unrelated binder domains in deep telescopes.
 #[inline(always)]
 pub(crate) fn fresh(used: u32, domain: u32) -> u32 {
     if used >= ABS - 1 {
         used - (ABS - 1) + 31
     } else {
-        let off = domain & 31;
+        let off = domain.wrapping_mul(0x9e37_79b1) >> 27;
         (off + (used | ABS).rotate_right(off).trailing_ones()) & 31
     }
 }
@@ -90,6 +91,40 @@ mod tests {
                     assert!(absent(combined, fresh(combined, hint)));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn fibonacci_scatter_avoids_consecutive_domain_clustering_and_preserves_freshness() {
+        // Consecutive domain IDs must scatter non-sequentially across slots `0..31`
+        // rather than colliding linearly at `(d & 31) + 1` in deep telescopes.
+        let mut first_slots = Vec::new();
+        for dom in 1..=16u32 {
+            first_slots.push(fresh(0, dom));
+        }
+        let mut unique = first_slots.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            16,
+            "16 consecutive domains must scatter without colliding"
+        );
+        assert!(
+            first_slots.windows(2).any(|w| w[1] != ((w[0] + 1) & 31)),
+            "scatter must not degenerate to sequential domain & 31"
+        );
+
+        // Nested same-domain shadowing across 40 binders must always allocate fresh slots.
+        let mut used = 0u32;
+        let mut allocated = Vec::new();
+        for _ in 0..40 {
+            let x = fresh(used, 42);
+            assert!(absent(used, x));
+            assert!(!allocated.contains(&x));
+            allocated.push(x);
+            used = merge(used, mark(x));
+            assert!(!absent(used, x));
         }
     }
 }

@@ -8,6 +8,7 @@ use crate::{Check, Env, Scope, SmallArgs, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_D
 
 impl Check<'_> {
     /// Capture-avoiding substitution `v[local := arg]` in the `Val` domain.
+    #[inline(always)]
     pub(crate) fn replace(&mut self, v: V, local: V, arg: V) -> R<V> {
         if v == local {
             return Ok(arg);
@@ -20,6 +21,11 @@ impl Check<'_> {
                 return Ok(v);
             }
         }
+        self.replace_miss(v, local, arg)
+    }
+
+    #[inline(never)]
+    fn replace_miss(&mut self, v: V, local: V, arg: V) -> R<V> {
         if let Some(&r) = self.h.replaced.get(&(v, local, arg)) {
             return Ok(r);
         }

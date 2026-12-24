@@ -191,6 +191,8 @@ impl DirectProgram {
             decls: &self.owned.decls,
             by_name: &self.owned.by_name,
             name_flags: &self.owned.name_flags,
+            decl_sort_arity: &self.owned.decl_sort_arity,
+            decl_prop_dom: &self.owned.decl_prop_dom,
             uses: Cow::Borrowed(&self.uses),
             big: &self.cold.bignats,
             strings: &self.cold.strings,
@@ -210,11 +212,11 @@ impl DirectProgram {
         &self,
         f: impl FnOnce(&AuditProgramView<'_>) -> Result<R, KernelError>,
     ) -> Result<R, KernelError> {
-        if let Some(err) = &self.invalid_ind_block_err {
-            return Err(err.clone().into_kernel_error());
+        if let Some(err) = self.invalid_ind_block_err {
+            return Err(err.into_kernel_error());
         }
-        if let Some((_, err)) = &self.first_validation_err {
-            return Err(err.clone().into_kernel_error());
+        if let Some((_, err)) = self.first_validation_err {
+            return Err(err.into_kernel_error());
         }
         if let Some(decline_name) = self.owned.first_decline {
             return Err(KernelError::new(
@@ -1647,7 +1649,7 @@ impl DirectProgramBuilder {
         if self.owned.by_name.len() < target_names {
             self.owned.by_name.resize(target_names, u32::MAX);
         }
-        self.owned.rebuild_name_flags();
+        self.owned.rebuild_name_flags(&self.levels);
         let shrink_by_name = self.prealloc_failed
             || self.owned.by_name.capacity()
                 > self.owned.by_name.len().saturating_mul(4).max(4_096);
@@ -1668,6 +1670,8 @@ impl DirectProgramBuilder {
         }
         if shrink_decls {
             self.owned.decls.shrink_to_fit();
+            self.owned.decl_sort_arity.shrink_to_fit();
+            self.owned.decl_prop_dom.shrink_to_fit();
         }
         if shrink_groups {
             self.owned.groups.shrink_to_fit();
@@ -1722,9 +1726,9 @@ pub fn check_direct_program(
         );
     }
     let setup_start = Timer::now();
-    if let Some(err) = &program.invalid_ind_block_err {
+    if let Some(err) = program.invalid_ind_block_err {
         stats.dag_time = setup_start.elapsed();
-        return (err.clone().into_outcome(), stats);
+        return (err.into_outcome(), stats);
     }
 
     let workers = resolve_threads(config.num_threads);
@@ -1736,9 +1740,9 @@ pub fn check_direct_program(
         stats.dag_time = setup_start.elapsed();
         return (err.into_outcome(), stats);
     }
-    if let Some((_, err)) = &program.first_validation_err {
+    if let Some((_, err)) = program.first_validation_err {
         stats.dag_time = setup_start.elapsed();
-        return (err.clone().into_outcome(), stats);
+        return (err.into_outcome(), stats);
     }
 
     let view = program.view();

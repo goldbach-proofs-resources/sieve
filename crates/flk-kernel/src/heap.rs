@@ -252,6 +252,9 @@ pub(crate) struct Heap {
     pub(crate) roots: Vec<Env>,
     pub(crate) captures: Captures,
     pub(crate) eids: Index,
+    /// L2-resident 256 KiB direct-mapped `(env << 32 | slot) -> child_env` fast-hit cache
+    /// avoiding 64 MiB `eids` probes + 312 MiB `env[i]` dereferences on repeated `Check::push` calls.
+    pub(crate) push_cache: Vec<(u64, Env)>,
     pub(crate) eval: ValueCache,
     pub(crate) replaced: Map<(V, V, V), V>,
     pub(crate) big: Vec<BigUint>,
@@ -325,6 +328,7 @@ impl Heap {
             roots: Vec::with_capacity(64),
             captures: Captures::default(),
             eids: Index::default(),
+            push_cache: Vec::new(),
             eval: ValueCache::default(),
             replaced: Map::default(),
             big: Vec::new(),
@@ -430,6 +434,9 @@ impl Heap {
         }
         self.ids.clear_and_shrink(ids_cap);
         self.eids.clear_and_shrink(eids_cap);
+        if !self.push_cache.is_empty() {
+            self.push_cache.fill((0, 0));
+        }
         self.eval.clear();
         self.roots.clear();
         if self.roots.capacity() > 1_024 {
