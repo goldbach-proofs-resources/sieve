@@ -8,8 +8,8 @@ use memchr::memchr2;
 pub(super) struct Compact<'a>(pub(super) &'a [u8]);
 
 impl<'a> Compact<'a> {
-    #[inline]
-    fn take(&mut self, literal: &[u8]) -> Option<()> {
+    #[inline(always)]
+    pub(super) fn take(&mut self, literal: &[u8]) -> Option<()> {
         self.0 = self.0.strip_prefix(literal)?;
         Some(())
     }
@@ -44,21 +44,21 @@ impl<'a> Compact<'a> {
         Some(s)
     }
 
-    /// Specialized SWAR 1..=9-digit decimal parser for dense internal `u32` IDs (`< 1_000_000_000`),
-    /// covering the entire 28-bit expression/name ID space (`< 268_435_456`, including Mathlib's
-    /// 9-digit `100M..107M` tail) without falling out of `fast_expr_run`.
+    /// Specialized SWAR 1..=10-digit unsigned decimal parser for `u32` IDs (`0..=u32::MAX`)
+    /// with strict RFC 8259 leading-zero rejection and exact overflow checks.
+    ///
+    /// Keeps the `< 8`-byte tail fallback `#[cold]` so inlining into `fast_expr_run`
+    /// stays tiny and register-resident without bloating I-cache.
     #[inline(always)]
     pub(super) fn number_u32(&mut self) -> Option<u32> {
         let s = self.0;
         if s.len() >= 8 {
-            // Subtracting `'0'` yields exact 0..=9 nibbles for valid digits; bytes < `'0'` set
-            // bit 7 directly and bytes > `'9'` overflow bit 7 after `+ 0x76`. Little-endian
-            // borrows only propagate upward, so bytes `0..n` remain exact before the left shift.
             let x = u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
             let d = x.wrapping_sub(0x3030_3030_3030_3030);
             let d0 = d as u8;
             let bad = (d | d.wrapping_add(0x7676_7676_7676_7676)) & 0x8080_8080_8080_8080;
-            let n = (bad.trailing_zeros() >> 3) as usize;
+            let tz = bad.trailing_zeros();
+            let n = (tz >> 3) as usize;
             if d0.wrapping_sub(1) >= 9 {
                 if d0 == 0 && n == 1 {
                     self.0 = &s[1..];
@@ -66,7 +66,7 @@ impl<'a> Compact<'a> {
                 }
                 return None;
             }
-            let v = d << ((8 - n) * 8);
+            let v = d << (64 - (tz & !7));
             let v = (v.wrapping_mul(2561) >> 8) & 0x00ff_00ff_00ff_00ff;
             let v = (v.wrapping_mul(6_553_601) >> 16) & 0x0000_ffff_0000_ffff;
             let mut value = (v as u32)
@@ -76,38 +76,52 @@ impl<'a> Compact<'a> {
             if n == 8 {
                 let d8 = s.get(8).copied().unwrap_or(0).wrapping_sub(b'0');
                 if d8 <= 9 {
-                    if s.get(9).is_some_and(u8::is_ascii_digit) {
-                        return None;
-                    }
                     value = value * 10 + u32::from(d8);
                     used = 9;
+                    let d9 = s.get(9).copied().unwrap_or(0).wrapping_sub(b'0');
+                    if d9 <= 9 {
+                        if s.get(10).is_some_and(u8::is_ascii_digit) {
+                            return None;
+                        }
+                        value = value.checked_mul(10)?.checked_add(u32::from(d9))?;
+                        used = 10;
+                    }
                 }
             }
             self.0 = &s[used..];
             return Some(value);
         }
+        self.number_u32_short()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn number_u32_short(&mut self) -> Option<u32> {
         u32::try_from(self.number()?).ok()
     }
 
     #[inline(always)]
-    fn binder_u32(&mut self) -> Option<(BinderInfo, u32, u32, u32)> {
+    pub(super) fn binder_u32(&mut self) -> Option<(BinderInfo, u32, u32, u32)> {
         self.take(br#"{"binderInfo":""#)?;
         let info = match *self.0.first()? {
             b'd' => {
                 self.take(b"default")?;
                 BinderInfo::Default
             }
-            b's' => {
-                self.take(b"strictImplicit")?;
-                BinderInfo::StrictImplicit
-            }
-            b'i' => {
-                if self.take(b"implicit").is_some() {
+            b'i' => match self.0.get(1)? {
+                b'm' => {
+                    self.take(b"implicit")?;
                     BinderInfo::Implicit
-                } else {
+                }
+                b'n' => {
                     self.take(b"instImplicit")?;
                     BinderInfo::InstImplicit
                 }
+                _ => return None,
+            },
+            b's' => {
+                self.take(b"strictImplicit")?;
+                BinderInfo::StrictImplicit
             }
             _ => return None,
         };
@@ -350,20 +364,99 @@ impl AsciiIe {
 
     #[inline(always)]
     pub(super) fn inc(&mut self, next_val: u32) {
-        if self.tot >= 8 && ((self.tail8 >> 40) as u8) < b'9' {
-            self.tail8 += 1u64 << 40;
-            self.val = next_val;
-        } else {
-            self.set(next_val);
+        if self.tot >= 8 {
+            if ((self.tail8 >> 40) as u8) < b'9' {
+                self.tail8 += 1u64 << 40;
+                self.val = next_val;
+                return;
+            }
+            // Units digit wrapped '9' -> '0'; tens digit is at byte 4 (`off + 4 >= 4`),
+            // strictly disjoint from `head4` (`0..4`) for all `tot >= 8`, handling 99% of steps inline.
+            if ((self.tail8 >> 32) as u8) < b'9' {
+                self.tail8 = self.tail8 - (9u64 << 40) + (1u64 << 32);
+                self.val = next_val;
+                return;
+            }
         }
+        self.set(next_val);
     }
 }
 
 impl<S: NdjsonSink> NdjsonParser<S> {
-    /// Register-hoisted dense fast-path loop for consecutive canonical `app`, `const` (0/1/2
-    /// universe args), `forallE`, and `ie+lam` lines (~96% of large `lean4export` v3.1.0 streams).
+    /// Outlined fast-path helper for canonical `{"in":N,"str":...}\n` and `{"in":N,"num":...}\n`
+    /// so consecutive name definitions stay inside `fast_expr_run` without bloating the `app` loop.
+    #[inline(never)]
+    fn fast_name_step<'a>(&mut self, rest: &'a [u8]) -> Option<&'a [u8]> {
+        let cur_name = self.name_map.direct_len()?;
+        let after_pfx = rest.strip_prefix(br#"{"in":"#)?;
+        let mut c = Compact(after_pfx);
+        let id = c.number_u32()?;
+        if id != cur_name {
+            return None;
+        }
+        if c.take(br#","str":{"pre":"#).is_some() {
+            let pre = c.number_u32()?;
+            if pre >= cur_name {
+                return None;
+            }
+            c.take(br#","str":""#)?;
+            let name_str = c.unescaped_str()?;
+            c.take(b"}}\n")?;
+            let interned = self.sink.intern_name_str(NameId(pre), name_str).ok()?;
+            self.name_map.set_direct_unchecked_fresh(id, interned.0);
+            Some(c.0)
+        } else if c.take(br#","num":{"i":"#).is_some() {
+            let num = c.number()?;
+            c.take(br#","pre":"#)?;
+            let pre = c.number_u32()?;
+            if pre >= cur_name {
+                return None;
+            }
+            c.take(b"}}\n")?;
+            let interned = self.sink.intern_name_num(NameId(pre), num).ok()?;
+            self.name_map.set_direct_unchecked_fresh(id, interned.0);
+            Some(c.0)
+        } else {
+            None
+        }
+    }
+
+    /// Outlined fast-path helper for canonical `const` with >=3 universe level arguments.
+    #[inline(never)]
+    fn fast_const_many<'a>(
+        &mut self,
+        rest: &'a [u8],
+        name_id: u32,
+        l0: u32,
+        l1: u32,
+        ie: &AsciiIe,
+        cur: u32,
+    ) -> Option<&'a [u8]> {
+        let mut c = Compact(rest);
+        self.levels_scratch.clear();
+        self.levels_scratch.push(LevelId(l0));
+        self.levels_scratch.push(LevelId(l1));
+        while c.take(b",").is_some() {
+            let uk = c.number_u32()?;
+            let lk = self.level_map.get_dense(u64::from(uk))?;
+            self.levels_scratch.push(LevelId(lk));
+        }
+        c.take(br#"]},"ie":"#)?;
+        let after_line = ie.match_with_end(c.0)?;
+        let pushed = self
+            .sink
+            .push_const(NameId(name_id), &self.levels_scratch)
+            .ok()?;
+        debug_assert_eq!(pushed.0, cur);
+        Some(after_line)
+    }
+
+    /// Register-hoisted fixed-byte template fast-path loop for consecutive canonical
+    /// `app`, `ie+lam`, `forallE`, `const` (0/1/2/N universe args), and `in+str`/`in+num`
+    /// lines (~98.5% of large `lean4export` v3.1.0/v3.2.0 streams).
     /// Keeps `cur`, persisted `ie_ascii`, and `rest` in registers and updates `expr_map.direct_len`
-    /// once per run.
+    /// once per run. Any non-canonical byte, key order, escape, overflow, or invalid ID breaks
+    /// cleanly with zero partial mutation to `compact_line` / `parse_line`.
     #[inline]
     pub(super) fn fast_expr_run<'a>(&mut self, mut rest: &'a [u8]) -> (&'a [u8], usize) {
         let Some(mut cur) = self.expr_map.direct_len else {
@@ -373,17 +466,19 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         ie.sync(cur);
         let mut count = 0usize;
         while let Some(&b2) = rest.get(2) {
-            match b2 {
-                b'a' => {
-                    let Some(after_pfx) = rest.strip_prefix(br#"{"app":{"arg":"#) else {
+            if b2 == b'a' {
+                // Dedicated tight inner loop for consecutive `app` runs (~75-80% of all lines).
+                while let Some(after_pfx) = rest.strip_prefix(br#"{"app":{"arg":"#) {
+                    let mut c = Compact(after_pfx);
+                    let Some(arg) = c.number_u32() else {
                         break;
                     };
-                    let mut c = Compact(after_pfx);
-                    let Some(arg) = c.number_u32() else { break };
                     if c.take(br#","fn":"#).is_none() {
                         break;
                     }
-                    let Some(fun) = c.number_u32() else { break };
+                    let Some(fun) = c.number_u32() else {
+                        break;
+                    };
                     if c.take(br#"},"ie":"#).is_none() || fun >= cur || arg >= cur {
                         break;
                     }
@@ -391,6 +486,79 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                         break;
                     };
                     let Some(pushed) = self.sink.push_app_fast(fun, arg) else {
+                        break;
+                    };
+                    debug_assert_eq!(pushed, cur);
+                    cur += 1;
+                    ie.inc(cur);
+                    count += 1;
+                    rest = after_line;
+                }
+                if rest.get(2) == Some(&b'a') {
+                    break;
+                }
+                continue;
+            }
+            match b2 {
+                b'i' => match rest.get(3) {
+                    Some(&b'e') => {
+                        let Some(after_pfx) = rest.strip_prefix(br#"{"ie":"#) else {
+                            break;
+                        };
+                        let Some(after_ie) = ie.match_digits(after_pfx) else {
+                            break;
+                        };
+                        let mut c = Compact(after_ie);
+                        if c.take(br#","lam":"#).is_none() {
+                            break;
+                        }
+                        let Some((info, body, name, ty)) = c.binder_u32() else {
+                            break;
+                        };
+                        if c.take(b"}\n").is_none() || ty >= cur || body >= cur {
+                            break;
+                        }
+                        let Some(name_id) = self.name_map.get_dense(u64::from(name)) else {
+                            break;
+                        };
+                        let Some(pushed) = self.sink.push_lam_fast(NameId(name_id), ty, body, info)
+                        else {
+                            break;
+                        };
+                        debug_assert_eq!(pushed, cur);
+                        cur += 1;
+                        ie.inc(cur);
+                        count += 1;
+                        rest = c.0;
+                    }
+                    Some(&b'n') => {
+                        let Some(after_line) = self.fast_name_step(rest) else {
+                            break;
+                        };
+                        count += 1;
+                        rest = after_line;
+                    }
+                    _ => break,
+                },
+                b'f' => {
+                    let Some(after_pfx) = rest.strip_prefix(br#"{"forallE":"#) else {
+                        break;
+                    };
+                    let mut c = Compact(after_pfx);
+                    let Some((info, body, name, ty)) = c.binder_u32() else {
+                        break;
+                    };
+                    if c.take(br#","ie":"#).is_none() || ty >= cur || body >= cur {
+                        break;
+                    }
+                    let Some(after_line) = ie.match_with_end(c.0) else {
+                        break;
+                    };
+                    let Some(name_id) = self.name_map.get_dense(u64::from(name)) else {
+                        break;
+                    };
+                    let Some(pushed) = self.sink.push_forall_fast(NameId(name_id), ty, body, info)
+                    else {
                         break;
                     };
                     debug_assert_eq!(pushed, cur);
@@ -422,11 +590,11 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                         rest = after_line;
                     } else if c.take(br#","us":["#).is_some() {
                         let Some(u0) = c.number_u32() else { break };
+                        let Some(l0) = self.level_map.get_dense(u64::from(u0)) else {
+                            break;
+                        };
                         if c.take(br#"]},"ie":"#).is_some() {
                             let Some(after_line) = ie.match_with_end(c.0) else {
-                                break;
-                            };
-                            let Some(l0) = self.level_map.get_dense(u64::from(u0)) else {
                                 break;
                             };
                             let Some(pushed) = self.sink.push_const_1_fast(name_id, l0) else {
@@ -439,89 +607,41 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                             rest = after_line;
                         } else if c.take(b",").is_some() {
                             let Some(u1) = c.number_u32() else { break };
-                            if c.take(br#"]},"ie":"#).is_none() {
-                                break;
-                            }
-                            let Some(after_line) = ie.match_with_end(c.0) else {
-                                break;
-                            };
-                            let Some(l0) = self.level_map.get_dense(u64::from(u0)) else {
-                                break;
-                            };
                             let Some(l1) = self.level_map.get_dense(u64::from(u1)) else {
                                 break;
                             };
-                            let Some(pushed) = self.sink.push_const_2_fast(name_id, l0, l1) else {
+                            if c.take(br#"]},"ie":"#).is_some() {
+                                let Some(after_line) = ie.match_with_end(c.0) else {
+                                    break;
+                                };
+                                let Some(pushed) = self.sink.push_const_2_fast(name_id, l0, l1)
+                                else {
+                                    break;
+                                };
+                                debug_assert_eq!(pushed, cur);
+                                cur += 1;
+                                ie.inc(cur);
+                                count += 1;
+                                rest = after_line;
+                            } else if c.0.first() == Some(&b',') {
+                                let Some(after_line) =
+                                    self.fast_const_many(c.0, name_id, l0, l1, &ie, cur)
+                                else {
+                                    break;
+                                };
+                                cur += 1;
+                                ie.inc(cur);
+                                count += 1;
+                                rest = after_line;
+                            } else {
                                 break;
-                            };
-                            debug_assert_eq!(pushed, cur);
-                            cur += 1;
-                            ie.inc(cur);
-                            count += 1;
-                            rest = after_line;
+                            }
                         } else {
                             break;
                         }
                     } else {
                         break;
                     }
-                }
-                b'f' => {
-                    let Some(after_pfx) = rest.strip_prefix(br#"{"forallE":"#) else {
-                        break;
-                    };
-                    let mut c = Compact(after_pfx);
-                    let Some((info, body, name, ty)) = c.binder_u32() else {
-                        break;
-                    };
-                    if c.take(br#","ie":"#).is_none() || ty >= cur || body >= cur {
-                        break;
-                    }
-                    let Some(after_line) = ie.match_with_end(c.0) else {
-                        break;
-                    };
-                    let Some(name_id) = self.name_map.get_dense(u64::from(name)) else {
-                        break;
-                    };
-                    let Some(pushed) = self.sink.push_forall_fast(NameId(name_id), ty, body, info)
-                    else {
-                        break;
-                    };
-                    debug_assert_eq!(pushed, cur);
-                    cur += 1;
-                    ie.inc(cur);
-                    count += 1;
-                    rest = after_line;
-                }
-                b'i' if rest.get(3) == Some(&b'e') => {
-                    let Some(after_pfx) = rest.strip_prefix(br#"{"ie":"#) else {
-                        break;
-                    };
-                    let Some(after_ie) = ie.match_digits(after_pfx) else {
-                        break;
-                    };
-                    let mut c = Compact(after_ie);
-                    if c.take(br#","lam":"#).is_none() {
-                        break;
-                    }
-                    let Some((info, body, name, ty)) = c.binder_u32() else {
-                        break;
-                    };
-                    if c.take(b"}\n").is_none() || ty >= cur || body >= cur {
-                        break;
-                    }
-                    let Some(name_id) = self.name_map.get_dense(u64::from(name)) else {
-                        break;
-                    };
-                    let Some(pushed) = self.sink.push_lam_fast(NameId(name_id), ty, body, info)
-                    else {
-                        break;
-                    };
-                    debug_assert_eq!(pushed, cur);
-                    cur += 1;
-                    ie.inc(cur);
-                    count += 1;
-                    rest = c.0;
                 }
                 _ => break,
             }
@@ -533,7 +653,7 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         (rest, count)
     }
 
-    #[inline(always)]
+    #[inline(never)]
     pub(super) fn compact_line<'a>(
         &mut self,
         input: &'a [u8],

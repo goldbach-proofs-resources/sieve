@@ -1,4 +1,4 @@
-//! Dual-queue Heavy-LPT / contiguous work-stealing scheduler and scoped worker pools.
+//! Name-Tree locality chunk scheduler, work-stealing partitions, and scoped worker pools.
 
 #[cfg(feature = "native-io")]
 use std::sync::{
@@ -317,8 +317,8 @@ pub(crate) fn run_durable_wave_with_slots(
     #[cfg(feature = "native-io")]
     {
         let has_groups = !groups.is_empty();
-        let plan = DualQueuePlan::build(program, groups, eff);
-        let q1_next = AtomicUsize::new(0);
+        let plan = LocalityChunkPlan::build(program, groups, eff);
+        let outlier_next = AtomicUsize::new(0);
         let g_earliest_err = AtomicU32::new(u32::MAX);
 
         let p2a_next = AtomicUsize::new(0);
@@ -340,12 +340,12 @@ pub(crate) fn run_durable_wave_with_slots(
                 let mut checker = Check::with_heap(program, prim.clone(), naturals, heap, compute);
 
                 let (checked_g, err_g) = if has_groups {
-                    run_dual_queue_worker(
+                    run_locality_worker(
                         &mut checker,
                         groups,
                         &plan,
                         worker_id,
-                        &q1_next,
+                        &outlier_next,
                         &g_earliest_err,
                     )
                 } else {
@@ -783,6 +783,14 @@ struct HeavyProofHeads {
 }
 
 #[cfg(feature = "native-io")]
+#[derive(Clone, Copy)]
+enum OutlierKind {
+    None,
+    ComputeProof,
+    SmallCorpusRefl,
+}
+
+#[cfg(feature = "native-io")]
 impl HeavyProofHeads {
     fn from_program(program: &ProgramView<'_>) -> Self {
         Self {
@@ -801,19 +809,19 @@ impl HeavyProofHeads {
     }
 
     #[inline]
-    fn compute_proof_bonus(
+    fn classify_proof(
         &self,
         program: &ProgramView<'_>,
         ty: E,
         mut rhs: E,
         delta_e: u64,
-    ) -> u64 {
+    ) -> OutlierKind {
         if self.eq_refl.is_none()
             && self.of_decide.is_none()
             && self.decide.is_none()
             && self.bv_verify.is_none()
         {
-            return 4;
+            return OutlierKind::None;
         }
         // Peel up to 8 outer lambdas, then up to 8 app spines to inspect the proof root head.
         let mut n_lams = 0u32;
@@ -834,35 +842,110 @@ impl HeavyProofHeads {
                 TAG_CONST => {
                     let k = Some(n.a());
                     if k == self.of_decide || k == self.decide || k == self.bv_verify {
-                        return 8192;
+                        return OutlierKind::ComputeProof;
                     }
-                    if k == self.eq_refl {
-                        if delta_e >= 256 || n_lams == 0 {
-                            // Keep computational `rfl` theorems (ground or large-delta) in Queue 1
-                            // while preventing trivial syntactic `x = x` theorems from thrashing Q1.
-                            let tn = program.expr(ty);
-                            if tn.tag() == TAG_APP {
-                                let lhs_app = program.expr(tn.a());
-                                if lhs_app.tag() == TAG_APP && lhs_app.b() == tn.b() {
-                                    return 4;
-                                }
+                    if k == self.eq_refl && program.groups.len() < 16_384 {
+                        // On small compute-heavy corpora (e.g. `reachability`, `magma-*`),
+                        // non-syntactic `Eq.refl` proofs may trigger heavy WHNF computation.
+                        let tn = program.expr(ty);
+                        if tn.tag() == TAG_APP {
+                            let lhs_app = program.expr(tn.a());
+                            if lhs_app.tag() == TAG_APP && lhs_app.b() == tn.b() {
+                                return OutlierKind::None;
                             }
-                            return 4096;
                         }
-                        // Quantified `fun ... => Eq.refl _` theorems with non-syntactic Eq types
-                        // on small compute-heavy corpora (e.g. reachability) still benefit from Q1
-                        // when their body references definitions; otherwise keep them in Q2.
-                        if program.groups.len() < 16_384 {
-                            return 4096;
+                        if delta_e >= 128 || n_lams == 0 {
+                            return OutlierKind::SmallCorpusRefl;
                         }
                     }
-                    return 4;
+                    return OutlierKind::None;
                 }
-                _ => return 4,
+                _ => return OutlierKind::None,
             }
         }
-        4
+        OutlierKind::None
     }
+}
+
+/// FNV-1a 64-bit hash of a namespace segment byte slice (pure-safe, deterministic, zero-alloc).
+#[cfg(feature = "native-io")]
+#[inline]
+fn hash_seg(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Extract `(root_key, depth2_key, is_private_fallback)` from a group's leading declaration name
+/// via `CompactNames` with zero heap allocation.
+///
+/// For Lean 4 private declarations `_private.<Module>.0.<PubRoot>.<PubSub>...`, locates the
+/// numeric `0` separator and hashes `<PubRoot>` / `<PubRoot>.<PubSub>` identically to public
+/// declarations so private helper lemmas (`_proof_*`, `_simp_*`, `match_*`) cluster directly
+/// with their public namespace family!
+#[cfg(feature = "native-io")]
+#[inline]
+fn group_name_tree_keys(program: &ProgramView<'_>, g: source::Group) -> (u64, u64, bool) {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    let names = match program.cold {
+        source::ColdNames::Arena(a) => &a.names,
+        source::ColdNames::Direct(d) => &d.names,
+    };
+    let leaf = program.decls[g.first as usize].name;
+    let mut chain = [0u32; 32];
+    let mut len = 0usize;
+    let mut cur = leaf;
+    while cur != 0 && len < chain.len() {
+        chain[len] = cur;
+        len += 1;
+        match names.parent_of(crate::types::NameId(cur)) {
+            Some(p) => cur = p.0,
+            None => break,
+        }
+    }
+    if len == 0 {
+        return (0, 0, false);
+    }
+    let top = chain[len - 1];
+    let top_bytes = names.str_seg_bytes(top).map(|(_, seg)| seg);
+    if top_bytes == Some(b"_private") {
+        // Locate the `0` (Num) separator (`str_seg_bytes == None`) in `_private.<Mod>.0.<Pub...>`.
+        for i in (1..len).rev() {
+            if names.str_seg_bytes(chain[i]).is_none() {
+                let pub_root = chain[i - 1];
+                let Some((_, r_bytes)) = names.str_seg_bytes(pub_root) else {
+                    break;
+                };
+                let rk = hash_seg(FNV_OFFSET, r_bytes);
+                let n2k = if i >= 2 {
+                    if let Some((_, s2_bytes)) = names.str_seg_bytes(chain[i - 2]) {
+                        hash_seg(hash_seg(rk, b"."), s2_bytes)
+                    } else {
+                        rk
+                    }
+                } else {
+                    rk
+                };
+                return (rk, n2k, false);
+            }
+        }
+        return (0, 0, true);
+    }
+    let rk = match top_bytes {
+        Some(b) => hash_seg(FNV_OFFSET, b),
+        None => u64::from(top),
+    };
+    let n2k = if len >= 2 {
+        match names.str_seg_bytes(chain[len - 2]) {
+            Some((_, s2)) => hash_seg(hash_seg(rk, b"."), s2),
+            None => rk,
+        }
+    } else {
+        rk
+    };
+    (rk, n2k, false)
 }
 
 /// O(1)-amortized static cost estimate for a verification group (inductive block or decl).
@@ -872,7 +955,7 @@ fn estimate_group_weight(
     g: source::Group,
     prev_max_e: &mut u32,
     heavy_heads: &HeavyProofHeads,
-) -> u64 {
+) -> (u64, Option<u64>) {
     let span = (g.end - g.first) as u64;
     let first = program.decls[g.first as usize];
     let mut cur_max_e = first.ty;
@@ -910,10 +993,27 @@ fn estimate_group_weight(
     }
     let delta_e = cur_max_e.saturating_sub(*prev_max_e) as u64;
     *prev_max_e = (*prev_max_e).max(cur_max_e);
+    let mut outlier_score = if delta_e >= 65_536 {
+        Some(delta_e)
+    } else {
+        None
+    };
     if let Some(rhs) = thm_rhs {
-        bonus = heavy_heads.compute_proof_bonus(program, first.ty, rhs, delta_e);
+        match heavy_heads.classify_proof(program, first.ty, rhs, delta_e) {
+            OutlierKind::ComputeProof => {
+                bonus = 8192;
+                outlier_score = Some(1_000_000_000u64.saturating_add(delta_e));
+            }
+            OutlierKind::SmallCorpusRefl => {
+                bonus = 4096;
+                outlier_score = Some(500_000_000u64.saturating_add(delta_e));
+            }
+            OutlierKind::None => {
+                bonus = 4;
+            }
+        }
     }
-    delta_e.saturating_add(bonus)
+    (delta_e.saturating_add(bonus), outlier_score)
 }
 
 #[cfg(feature = "native-io")]
@@ -1007,66 +1107,258 @@ impl PartitionState {
     }
 }
 
+/// Name-tree / neighboring-declaration locality partition plan:
+/// - Groups declarations by hierarchical Name-Tree namespace (segment-hashed across both public
+///   declarations and `_private.<Module>.0.<PubName>` helpers), automatically splitting dominant
+///   top-level namespaces (> 50% of a worker's share) to depth 2 and packing cohesive namespace
+///   families chronologically onto workers.
+/// - Within every worker's partition (`ordered[start..end]`), group indices are **strictly
+///   ascending** in `g.first`, eliminating intra-partition visibility-monotonicity `Heap::clear()`
+///   wipes while keeping sibling lemmas, instances, and helpers co-located on one warm `Heap`.
+/// - Dispatches dynamically tapered contiguous chunks (`claim_front`, up to 2,048 groups on
+///   large corpora tapering smoothly down to 1 near the tail) plus forward-first upper-half
+///   straggler work-stealing, with a tiny ascending-order extreme compute-outlier queue.
 #[cfg(feature = "native-io")]
-pub(crate) struct DualQueuePlan {
-    /// Queue 1 (Heavy-LPT): indices into `groups`, sorted descending by static weight.
-    pub(crate) heavy: Vec<usize>,
-    /// Queue 2 (Contiguous Equal-Weight Macro-Partitions): remaining indices into `groups`, strictly ascending.
-    pub(crate) light: Vec<usize>,
-    /// One contiguous partition per worker covering `0..light.len()`, with lock-free tail stealing.
-    pub(crate) partitions: Vec<PartitionState>,
+pub(crate) struct LocalityChunkPlan {
+    pub(crate) outliers: Vec<usize>,
+    pub(crate) ordered: Vec<usize>,
+    pub(crate) active: Vec<PartitionState>,
 }
 
 #[cfg(feature = "native-io")]
-impl DualQueuePlan {
-    fn make_partitions(
-        light: &[usize],
+impl LocalityChunkPlan {
+    /// Partition `ordered` (ascending declaration order) into `workers` cohesive Name-Tree
+    /// locality partitions, keeping every worker's assigned groups in **strictly ascending**
+    /// `g.first` order so each worker owns entire namespace families (`List`, `BitVec`,
+    /// `Std.DTreeMap`, `Lean.Grind`, `Mathlib.Algebra.*`, ...) with zero intra-partition
+    /// visibility-monotonicity `Heap::clear()` wipes!
+    fn build_name_tree_partitions(
+        program: &ProgramView<'_>,
+        groups: &[source::Group],
+        ordered: &[usize],
         weights: Option<&[u64]>,
         workers: usize,
-    ) -> Vec<PartitionState> {
+    ) -> (Vec<usize>, Vec<PartitionState>) {
+        use rustc_hash::FxHashMap;
+
         let w_cnt = workers.max(1);
-        let q2_len = light.len();
-        let mut parts = Vec::with_capacity(w_cnt);
-        if q2_len == 0 {
-            for _ in 0..w_cnt {
-                parts.push(PartitionState::new(0, 0));
+        let m = ordered.len();
+        if m == 0 || w_cnt <= 1 || m < w_cnt.saturating_mul(16) {
+            let mut parts = Vec::with_capacity(w_cnt);
+            if m == 0 {
+                for _ in 0..w_cnt {
+                    parts.push(PartitionState::new(0, 0));
+                }
+            } else if w_cnt <= 1 || m < w_cnt {
+                parts.push(PartitionState::new(0, m));
+                for _ in 1..w_cnt {
+                    parts.push(PartitionState::new(m, m));
+                }
+            } else {
+                let mut start = 0usize;
+                for w in 0..w_cnt {
+                    let end = ((w + 1) * m) / w_cnt;
+                    parts.push(PartitionState::new(start, end));
+                    start = end;
+                }
             }
-            return parts;
+            return (ordered.to_vec(), parts);
         }
-        if w_cnt == 1 || q2_len < w_cnt {
-            parts.push(PartitionState::new(0, q2_len));
-            for _ in 1..w_cnt {
-                parts.push(PartitionState::new(q2_len, q2_len));
+
+        // Step 1: Extract segment-hashed `(root_key, ns2_key, is_private_fallback)` so public
+        // declarations and `_private.<Module>.0.<PubName>` helpers share identical namespace keys.
+        let mut keys: Vec<(u64, u64, bool)> = Vec::with_capacity(m);
+        for &gi in ordered {
+            keys.push(group_name_tree_keys(program, groups[gi]));
+        }
+        let mut next_public: Option<(u64, u64)> = None;
+        for k in keys.iter_mut().rev() {
+            if k.2 {
+                if let Some((r, n2)) = next_public {
+                    k.0 = r;
+                    k.1 = n2;
+                }
+            } else {
+                next_public = Some((k.0, k.1));
             }
-            return parts;
         }
-        let Some(ws) = weights else {
+
+        // Step 2: Accumulate weight & count per top-1 namespace root.
+        let mut root_stats: FxHashMap<u64, (u128, usize)> = FxHashMap::default();
+        let mut total_w: u128 = 0;
+        for (i, &(r, _, _)) in keys.iter().enumerate() {
+            let wt = u128::from(weights.map_or(1, |ws| ws[ordered[i]].max(1)));
+            total_w += wt;
+            let e = root_stats.entry(r).or_insert((0, 0));
+            e.0 += wt;
+            e.1 += 1;
+        }
+
+        // Any top-1 namespace holding > 50% of a worker's share (e.g. `Std` = 46% in `std`)
+        // automatically splits into its 2nd-level namespace subtrees (`Std.DTreeMap`, `Std.Time`, ...).
+        let split_root_thresh = (total_w / (w_cnt as u128)).max(1) / 2;
+        // Track `(weight, count, weighted_pos_sum)` per cluster for chronological ordering.
+        let mut cluster_stats: FxHashMap<u64, (u128, usize, u128)> = FxHashMap::default();
+        let mut item_cluster: Vec<u64> = Vec::with_capacity(m);
+        for (i, &(r, n2, _)) in keys.iter().enumerate() {
+            let root_w = root_stats[&r].0;
+            let cid = if root_w > split_root_thresh {
+                n2 ^ 0x9e37_79b9_7f4a_7c15
+            } else {
+                r
+            };
+            let wt = u128::from(weights.map_or(1, |ws| ws[ordered[i]].max(1)));
+            let e = cluster_stats.entry(cid).or_insert((0, 0, 0));
+            e.0 += wt;
+            e.1 += 1;
+            e.2 += wt.saturating_mul(i as u128);
+            item_cluster.push(cid);
+        }
+
+        // Step 3: Cohesive clusters (`count >= 32` or significant weight) stay indivisible.
+        let small_count_thresh = 32usize;
+        let small_weight_thresh = (total_w / ((w_cnt * 64) as u128)).max(1);
+        let mut big_clusters: Vec<(u64, u128, u64)> = cluster_stats
+            .iter()
+            .filter_map(|(&cid, &(wt, cnt, pos_sum))| {
+                if cnt >= small_count_thresh || wt >= small_weight_thresh {
+                    let avg_pos = (pos_sum / wt.max(1)) as u64;
+                    Some((cid, wt, avg_pos))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        // Fallback to contiguous weight-balanced macro-partitions if the corpus lacks clear
+        // namespace clustering (e.g., flat anonymous/unprefixed synthetic test declarations).
+        if big_clusters.len() < w_cnt {
+            let mut parts = Vec::with_capacity(w_cnt);
             let mut start = 0usize;
+            let mut acc = 0u128;
+            let mut idx = 0usize;
             for w in 0..w_cnt {
-                let end = ((w + 1) * q2_len) / w_cnt;
-                parts.push(PartitionState::new(start, end));
-                start = end;
+                if w + 1 == w_cnt {
+                    parts.push(PartitionState::new(start, m));
+                    break;
+                }
+                let target = (total_w * ((w + 1) as u128)) / (w_cnt as u128);
+                while idx < m && acc < target {
+                    acc += u128::from(weights.map_or(1, |ws| ws[ordered[idx]].max(1)));
+                    idx += 1;
+                }
+                parts.push(PartitionState::new(start, idx));
+                start = idx;
             }
-            return parts;
-        };
-        let total_w: u128 = light.iter().map(|&gi| u128::from(ws[gi].max(1))).sum();
-        let mut start = 0usize;
-        let mut acc = 0u128;
-        let mut idx = 0usize;
-        for w in 0..w_cnt {
-            if w + 1 == w_cnt {
-                parts.push(PartitionState::new(start, q2_len));
-                break;
-            }
-            let target = (total_w * ((w + 1) as u128)) / (w_cnt as u128);
-            while idx < q2_len && acc < target {
-                acc += u128::from(ws[light[idx]].max(1));
-                idx += 1;
-            }
-            parts.push(PartitionState::new(start, idx));
-            start = idx;
+            return (ordered.to_vec(), parts);
         }
-        parts
+
+        // Pack cohesive clusters in **chronological declaration-position order** so related
+        // namespaces emitted in the same module wave (`List`+`Array`+`Vector`, `BitVec`+`UInt*`,
+        // `Std.DTreeMap`+`Std.TreeMap`+`Std.TreeSet`, `Ring`+`Ideal`+`Submodule`) co-locate on
+        // the same worker! Fall back to LPT bin-packing only if chronological cuts would cause
+        // severe weight skew (> 1.45x ideal per worker).
+        big_clusters.sort_unstable_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+        let total_big_w: u128 = big_clusters.iter().map(|c| c.1).sum();
+        let ideal_w = (total_big_w / (w_cnt as u128)).max(1);
+
+        let mut chrono_bins: Vec<usize> = Vec::with_capacity(big_clusters.len());
+        let mut chrono_load = vec![0u128; w_cnt];
+        let mut cur_w = 0usize;
+        let mut acc_w = 0u128;
+        for (idx, &(_, wt, _)) in big_clusters.iter().enumerate() {
+            let remaining_clusters = big_clusters.len() - idx;
+            let remaining_workers = w_cnt - cur_w;
+            if cur_w + 1 < w_cnt {
+                let target = (total_big_w * ((cur_w + 1) as u128)) / (w_cnt as u128);
+                // Advance to next worker if keeping this cluster in `cur_w` moves us farther
+                // past `target` than moving it to `cur_w + 1`, or if we must reserve 1 cluster per remaining worker.
+                let must_advance = remaining_clusters < remaining_workers;
+                let overshoot_keep = acc_w.saturating_add(wt).saturating_sub(target);
+                let undershoot_move = target.saturating_sub(acc_w);
+                if must_advance || (chrono_load[cur_w] > 0 && overshoot_keep > undershoot_move) {
+                    cur_w += 1;
+                }
+            }
+            chrono_bins.push(cur_w);
+            chrono_load[cur_w] += wt;
+            acc_w += wt;
+        }
+
+        let max_chrono = chrono_load.iter().copied().max().unwrap_or(0);
+        let mut cluster_bin: FxHashMap<u64, usize> =
+            FxHashMap::with_capacity_and_hasher(big_clusters.len(), Default::default());
+        if max_chrono.saturating_mul(100) <= ideal_w.saturating_mul(145) {
+            for (&(cid, _, _), &b) in big_clusters.iter().zip(chrono_bins.iter()) {
+                cluster_bin.insert(cid, b);
+            }
+        } else {
+            big_clusters.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mut bin_load = vec![0u128; w_cnt];
+            for (cid, wt, _) in big_clusters {
+                let mut best_w = 0usize;
+                for w in 1..w_cnt {
+                    if bin_load[w] < bin_load[best_w] {
+                        best_w = w;
+                    }
+                }
+                bin_load[best_w] += wt;
+                cluster_bin.insert(cid, best_w);
+            }
+        }
+
+        // Assign each group to its cluster's worker bin; tiny/singleton namespaces inherit
+        // their nearest neighbor's bin (backward from next decl, then forward fallback).
+        const UNASSIGNED: u16 = u16::MAX;
+        let mut item_bin: Vec<u16> = Vec::with_capacity(m);
+        for &cid in &item_cluster {
+            if let Some(&b) = cluster_bin.get(&cid) {
+                item_bin.push(b as u16);
+            } else {
+                item_bin.push(UNASSIGNED);
+            }
+        }
+        let mut carry_bin = UNASSIGNED;
+        for b in item_bin.iter_mut().rev() {
+            if *b != UNASSIGNED {
+                carry_bin = *b;
+            } else if carry_bin != UNASSIGNED {
+                *b = carry_bin;
+            }
+        }
+        carry_bin = 0;
+        for b in &mut item_bin {
+            if *b != UNASSIGNED {
+                carry_bin = *b;
+            } else {
+                *b = carry_bin;
+            }
+        }
+
+        // Step 4: Scatter `ordered` into per-worker contiguous slices in ONE linear pass.
+        // Because `ordered` is strictly ascending, each worker's slice is automatically strictly
+        // ascending in `g.first`!
+        let mut counts = vec![0usize; w_cnt];
+        for &b in &item_bin {
+            counts[b as usize] += 1;
+        }
+        let mut offsets = vec![0usize; w_cnt];
+        let mut parts = Vec::with_capacity(w_cnt);
+        let mut cursor = 0usize;
+        for w in 0..w_cnt {
+            offsets[w] = cursor;
+            let end = cursor + counts[w];
+            parts.push(PartitionState::new(cursor, end));
+            cursor = end;
+        }
+        let mut packed = vec![0usize; m];
+        for (i, &gi) in ordered.iter().enumerate() {
+            let w = item_bin[i] as usize;
+            let pos = offsets[w];
+            packed[pos] = gi;
+            offsets[w] = pos + 1;
+        }
+        (packed, parts)
     }
 
     pub(crate) fn build(
@@ -1075,73 +1367,242 @@ impl DualQueuePlan {
         workers: usize,
     ) -> Self {
         let n = groups.len();
-        if workers <= 1 || n < 16 {
-            let light: Vec<usize> = (0..n).collect();
-            let partitions = Self::make_partitions(&light, None, workers);
+        let w = workers.max(1);
+        if w <= 1 || n < 16 {
+            let raw_ordered: Vec<usize> = (0..n).collect();
+            let (ordered, active) =
+                Self::build_name_tree_partitions(program, groups, &raw_ordered, None, w);
             return Self {
-                heavy: Vec::new(),
-                light,
-                partitions,
+                outliers: Vec::new(),
+                ordered,
+                active,
             };
         }
-        let mut weights = Vec::with_capacity(n);
-        let mut prev_max_e = 0u32;
-        let mut sum = 0u64;
+
         let heavy_heads = HeavyProofHeads::from_program(program);
-        for &g in groups {
-            let w = estimate_group_weight(program, g, &mut prev_max_e, &heavy_heads);
-            weights.push(w);
-            sum = sum.saturating_add(w);
-        }
-        let avg = sum / (n as u64);
-        let heavy_threshold = avg.saturating_mul(2).max(32);
-        let k_max = (workers.saturating_mul(16))
-            .min(n / 4)
-            .max(workers.saturating_mul(2))
-            .min(256)
-            .min(n);
-
-        let mut heavy_pairs: Vec<(usize, u64)> = Vec::new();
-        for (idx, &w) in weights.iter().enumerate() {
-            if w >= heavy_threshold {
-                heavy_pairs.push((idx, w));
+        let mut prev_max_e = 0u32;
+        let mut weights = Vec::with_capacity(n);
+        let mut candidates: Vec<(usize, u64)> = Vec::new();
+        for (idx, &g) in groups.iter().enumerate() {
+            let (wt, outlier) = estimate_group_weight(program, g, &mut prev_max_e, &heavy_heads);
+            weights.push(wt);
+            if let Some(score) = outlier {
+                candidates.push((idx, score));
             }
         }
-        if heavy_pairs.is_empty() {
-            let light: Vec<usize> = (0..n).collect();
-            let partitions = Self::make_partitions(&light, Some(&weights), workers);
+        let max_outliers = (w.saturating_mul(2)).min(n / 4).min(16);
+        if candidates.is_empty() || max_outliers == 0 {
+            let raw_ordered: Vec<usize> = (0..n).collect();
+            let (ordered, active) =
+                Self::build_name_tree_partitions(program, groups, &raw_ordered, Some(&weights), w);
             return Self {
-                heavy: Vec::new(),
-                light,
-                partitions,
+                outliers: Vec::new(),
+                ordered,
+                active,
             };
         }
-        if heavy_pairs.len() > k_max {
-            heavy_pairs
-                .select_nth_unstable_by(k_max, |a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            heavy_pairs.truncate(k_max);
+        if candidates.len() > max_outliers {
+            candidates.select_nth_unstable_by(max_outliers, |a, b| {
+                b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+            });
+            candidates.truncate(max_outliers);
         }
-        heavy_pairs.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        // Sort extreme outliers ASCENDING by group index so workers popping outliers never
+        // trigger intra-phase backward `Heap::clear()` wipes.
+        candidates.sort_unstable_by_key(|&(idx, _)| idx);
 
-        let mut is_heavy = vec![false; n];
-        let mut heavy = Vec::with_capacity(heavy_pairs.len());
-        for (idx, _) in heavy_pairs {
-            is_heavy[idx] = true;
-            heavy.push(idx);
+        let mut is_outlier = vec![false; n];
+        let mut outliers = Vec::with_capacity(candidates.len());
+        for (idx, _) in candidates {
+            is_outlier[idx] = true;
+            outliers.push(idx);
         }
-        let mut light = Vec::with_capacity(n - heavy.len());
-        for (idx, &h) in is_heavy.iter().enumerate() {
-            if !h {
-                light.push(idx);
+        let mut raw_ordered = Vec::with_capacity(n - outliers.len());
+        for (idx, &flag) in is_outlier.iter().enumerate() {
+            if !flag {
+                raw_ordered.push(idx);
             }
         }
-        let partitions = Self::make_partitions(&light, Some(&weights), workers);
+        let (ordered, active) =
+            Self::build_name_tree_partitions(program, groups, &raw_ordered, Some(&weights), w);
         Self {
-            heavy,
-            light,
-            partitions,
+            outliers,
+            ordered,
+            active,
         }
     }
+}
+
+/// Worker loop for Name-Tree / Neighboring-Declaration Locality Scheduling:
+/// 1. Extreme compute/giant outliers (ascending `g.first`, zero intra-phase clears).
+/// 2. Own contiguous Name-Tree partition drained in tapered ascending chunks (`claim_front`,
+///    strictly ascending `g.first` -> zero visibility-monotonicity `Heap::clear()` wipes).
+/// 3. End-of-corpus upper-half work-stealing across remaining active partitions (preferring
+///    forward steals, and guarding any backward steal with `Heap::clear()` for soundness).
+#[cfg(feature = "native-io")]
+pub(crate) fn run_locality_worker(
+    checker: &mut Check<'_>,
+    groups: &[source::Group],
+    plan: &LocalityChunkPlan,
+    worker_id: usize,
+    outlier_next: &AtomicUsize,
+    earliest_err: &AtomicU32,
+) -> (usize, Option<(u32, V2Error)>) {
+    let mut checked = 0usize;
+    let mut best_err: Option<(u32, V2Error)> = None;
+    let mut max_decl = 0u32;
+
+    // Phase A: Extreme outliers (strictly ascending `g.first`).
+    let out_len = plan.outliers.len();
+    if out_len > 0 {
+        loop {
+            let pos = outlier_next.fetch_add(1, Ordering::Relaxed);
+            if pos >= out_len {
+                break;
+            }
+            let g = groups[plan.outliers[pos]];
+            if g.first >= earliest_err.load(Ordering::Acquire) {
+                break;
+            }
+            if g.first < max_decl {
+                checker.h.clear();
+            }
+            max_decl = g.first;
+            match checker.check_group(g) {
+                Ok(n) => checked += n,
+                Err(e) => {
+                    earliest_err.fetch_min(g.first, Ordering::AcqRel);
+                    record_earliest_err(&mut best_err, g.first, e);
+                    break;
+                }
+            }
+        }
+    }
+
+    let ordered_len = plan.ordered.len();
+    if ordered_len == 0 {
+        return (checked, best_err);
+    }
+
+    // Tapered contiguous chunk ceiling: up to 2,048 neighboring groups on large corpora
+    // (`mathlib`, `cslib`), scaling down cleanly on medium/small corpora while `claim_front`
+    // (`rem / 16`) tapers smoothly to 1 near each partition's tail.
+    let max_owner_batch: usize = if ordered_len < 512 {
+        16
+    } else if ordered_len < 16_384 {
+        64
+    } else if ordered_len < 128_000 {
+        512
+    } else {
+        2_048
+    };
+
+    let mut run_batch = |checker: &mut Check<'_>, max_decl: &mut u32, s: usize, e: usize| {
+        if s >= e {
+            return;
+        }
+        let first_decl = groups[plan.ordered[s]].first;
+        if first_decl >= earliest_err.load(Ordering::Acquire) {
+            return;
+        }
+        if first_decl < *max_decl {
+            checker.h.clear();
+            *max_decl = 0;
+        }
+        for &gi in &plan.ordered[s..e] {
+            let g = groups[gi];
+            if g.first >= earliest_err.load(Ordering::Acquire) {
+                break;
+            }
+            *max_decl = g.first;
+            match checker.check_group(g) {
+                Ok(n) => checked += n,
+                Err(e) => {
+                    earliest_err.fetch_min(g.first, Ordering::AcqRel);
+                    record_earliest_err(&mut best_err, g.first, e);
+                    break;
+                }
+            }
+        }
+    };
+
+    // Phase B & C: Drain own Name-Tree partition monotonically in ascending tapered chunks,
+    // then steal upper halves from the busiest remaining victim (preferring forward steals).
+    let num_parts = plan.active.len();
+    loop {
+        if let Some(my_part) = plan.active.get(worker_id) {
+            while let Some((s, e)) = my_part.claim_front(max_owner_batch) {
+                if groups[plan.ordered[s]].first >= earliest_err.load(Ordering::Acquire) {
+                    my_part.clear_empty();
+                    break;
+                }
+                run_batch(checker, &mut max_decl, s, e);
+            }
+        }
+        if num_parts <= 1 {
+            break;
+        }
+        let err_bound = earliest_err.load(Ordering::Acquire);
+        let mut best_fwd_victim = None;
+        let mut best_fwd_rem = 0usize;
+        let mut best_any_victim = None;
+        let mut best_any_rem = 0usize;
+        for (v, part) in plan.active.iter().enumerate() {
+            if v == worker_id {
+                continue;
+            }
+            let (h, t) = part.snapshot();
+            let rem = t.saturating_sub(h);
+            if rem == 0 {
+                continue;
+            }
+            let head_decl = groups[plan.ordered[h]].first;
+            if head_decl >= err_bound {
+                continue;
+            }
+            if head_decl >= max_decl && rem > best_fwd_rem {
+                best_fwd_rem = rem;
+                best_fwd_victim = Some(v);
+            }
+            if rem > best_any_rem {
+                best_any_rem = rem;
+                best_any_victim = Some(v);
+            }
+        }
+        let victim = match (best_fwd_victim, best_any_victim) {
+            (Some(fv), _) if best_fwd_rem >= 2 || best_any_rem <= 2 => fv,
+            (_, Some(av)) => av,
+            (Some(fv), None) => fv,
+            (None, None) => break,
+        };
+        if let Some((s, e)) = plan.active[victim].steal_upper_half() {
+            if groups[plan.ordered[s]].first < earliest_err.load(Ordering::Acquire) {
+                let rem = e - s;
+                let take = (rem / 16).clamp(1, max_owner_batch).min(rem);
+                if s + take < e {
+                    if let Some(my_part) = plan.active.get(worker_id) {
+                        my_part.reset(s + take, e);
+                    } else {
+                        run_batch(checker, &mut max_decl, s, e);
+                        continue;
+                    }
+                }
+                run_batch(checker, &mut max_decl, s, s + take);
+            }
+        }
+    }
+
+    (checked, best_err)
+}
+
+#[cfg(all(test, feature = "native-io"))]
+pub(crate) struct DualQueuePlan {
+    /// Queue 1 (Heavy-LPT): indices into `groups`, sorted descending by static weight.
+    pub(crate) heavy: Vec<usize>,
+    /// Queue 2 (Contiguous Equal-Weight Macro-Partitions): remaining indices into `groups`, strictly ascending.
+    pub(crate) light: Vec<usize>,
+    /// One contiguous partition per worker covering `0..light.len()`, with lock-free tail stealing.
+    pub(crate) partitions: Vec<PartitionState>,
 }
 
 #[cfg(feature = "native-io")]
@@ -1155,7 +1616,7 @@ pub(crate) fn record_earliest_err(slot: &mut Option<(u32, V2Error)>, decl_idx: u
 /// Worker loop for Dual-Queue Heavy-LPT (Queue 1, 1-by-1 with `h_max_decl` monotonicity guard)
 /// followed by a single `Heap::clear()` transition into Contiguous Equal-Weight Queue 2
 /// with tail work-stealing (preserving strict `q2_max_decl` backward-steal visibility monotonicity).
-#[cfg(feature = "native-io")]
+#[cfg(all(test, feature = "native-io"))]
 pub(crate) fn run_dual_queue_worker(
     checker: &mut Check<'_>,
     groups: &[source::Group],
@@ -1366,8 +1827,8 @@ fn run_parallel_program_phases(
     has_partials: bool,
     has_extras: bool,
 ) -> R<usize> {
-    let plan = DualQueuePlan::build(program, &program.groups, workers);
-    let q1_next = AtomicUsize::new(0);
+    let plan = LocalityChunkPlan::build(program, &program.groups, workers);
+    let outlier_next = AtomicUsize::new(0);
     let g_earliest_err = AtomicU32::new(u32::MAX);
 
     let p2a_next = AtomicUsize::new(0);
@@ -1394,13 +1855,13 @@ fn run_parallel_program_phases(
                 None,
             );
 
-            // Phase 1: Safe groups (Dual-Queue Heavy-LPT + Contiguous Equal-Weight Q2).
-            let (checked_g, err_g) = run_dual_queue_worker(
+            // Phase 1: Safe groups (Name-tree / neighboring-declaration locality scheduler).
+            let (checked_g, err_g) = run_locality_worker(
                 &mut checker,
                 &program.groups,
                 &plan,
                 worker_id,
-                &q1_next,
+                &outlier_next,
                 &g_earliest_err,
             );
             if !need_barrier {
@@ -1493,8 +1954,8 @@ pub(crate) fn run_parallel_groups(
     naturals: &SharedNaturals,
     workers: usize,
 ) -> R<usize> {
-    let plan = DualQueuePlan::build(program, groups, workers);
-    let q1_next = AtomicUsize::new(0);
+    let plan = LocalityChunkPlan::build(program, groups, workers);
+    let outlier_next = AtomicUsize::new(0);
     let earliest_err = AtomicU32::new(u32::MAX);
     run_scoped_workers("kernel-v2", 0..workers, None, |worker_id, _| {
         let mut checker = Check::with_heap(
@@ -1504,12 +1965,12 @@ pub(crate) fn run_parallel_groups(
             Heap::for_workers(workers),
             None,
         );
-        run_dual_queue_worker(
+        run_locality_worker(
             &mut checker,
             groups,
             &plan,
             worker_id,
-            &q1_next,
+            &outlier_next,
             &earliest_err,
         )
     })
@@ -1549,4 +2010,356 @@ where
         (0, err)
     })?;
     Ok(())
+}
+
+#[cfg(all(test, feature = "native-io"))]
+mod locality_scheduler_tests {
+    use super::*;
+    use crate::arena::intern::ExprInput;
+    use crate::types::{Decl, DefinitionSafety, LevelId, NameId, ReducibilityHints};
+    use crate::CheckPolicy;
+
+    fn intern_path(a: &mut GlobalArena, segs: &[&str]) -> NameId {
+        let mut cur = NameId::ANONYMOUS;
+        for &seg in segs {
+            cur = a.intern_name_str(cur, seg);
+        }
+        cur
+    }
+
+    fn intern_private_path(a: &mut GlobalArena, module: &[&str], pub_segs: &[&str]) -> NameId {
+        let mut cur = a.intern_name_str(NameId::ANONYMOUS, "_private");
+        for &seg in module {
+            cur = a.intern_name_str(cur, seg);
+        }
+        cur = a.intern_name_num(cur, 0);
+        for &seg in pub_segs {
+            cur = a.intern_name_str(cur, seg);
+        }
+        cur
+    }
+
+    #[test]
+    fn issue424_deterministic_earliest_reject_seq_across_thread_counts() {
+        let mut a = GlobalArena::new_uninterned();
+        let prop = a.intern_expr(ExprInput::Sort(LevelId::ZERO));
+        let p_name = intern_path(&mut a, &["Core", "P"]);
+        let p_const = a.intern_expr(ExprInput::Const {
+            name: p_name,
+            levels: &[],
+        });
+        let q_name = intern_path(&mut a, &["Core", "Q"]);
+        let q_const = a.intern_expr(ExprInput::Const {
+            name: q_name,
+            levels: &[],
+        });
+        let hp_name = intern_path(&mut a, &["Core", "hp"]);
+        let hp_const = a.intern_expr(ExprInput::Const {
+            name: hp_name,
+            levels: &[],
+        });
+
+        for (nm, ty) in [(p_name, prop), (q_name, prop), (hp_name, p_const)] {
+            a.push_decl(Decl::Axiom {
+                name: nm,
+                level_params: Box::default(),
+                ty,
+                is_unsafe: false,
+            });
+        }
+
+        // Populate 4 distinct namespaces (`Alpha`, `Beta`, `Gamma`, `Delta`) with private helpers
+        // and inject THREE distinct type mismatches at decl indices 45 (Beta), 110 (Alpha),
+        // and 180 (Delta). Every thread count must deterministically report Beta's decl #45.
+        let namespaces = ["Alpha", "Beta", "Gamma", "Delta"];
+        let mut earliest_bad_name = String::new();
+        for i in 0..240usize {
+            let ns = namespaces[i % namespaces.len()];
+            let priv_name =
+                intern_private_path(&mut a, &["Mod", ns], &[ns, &format!("lem_{i}"), "_proof_1"]);
+            a.push_decl(Decl::Theorem {
+                name: priv_name,
+                level_params: Box::default(),
+                ty: p_const,
+                val: hp_const,
+                all: Box::new([priv_name]),
+            });
+            let pub_name = intern_path(&mut a, &[ns, &format!("lem_{i}")]);
+            let is_bad = matches!(i, 45 | 110 | 180);
+            if i == 45 {
+                earliest_bad_name = format!("{ns}.lem_{i}");
+            }
+            a.push_decl(Decl::Theorem {
+                name: pub_name,
+                level_params: Box::default(),
+                ty: if is_bad { q_const } else { p_const },
+                val: hp_const,
+                all: Box::new([pub_name]),
+            });
+        }
+        a.finalize_readonly();
+
+        for threads in [1usize, 2, 4, 8] {
+            for _ in 0..3 {
+                let cfg = CheckConfig {
+                    num_threads: threads,
+                    ..CheckConfig::default()
+                };
+                let (outcome, _) = check_arena_v2(&a, cfg);
+                match outcome {
+                    KernelOutcome::Rejected(err) => {
+                        assert_eq!(err.code, "TYPE_MISMATCH", "threads={threads}: {err:?}");
+                        assert!(
+                            err.detail.contains(&earliest_bad_name),
+                            "threads={threads}: expected earliest failing decl `{earliest_bad_name}`, got `{}`",
+                            err.detail
+                        );
+                    }
+                    other => panic!("threads={threads}: expected Rejected, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn issue424_locality_plan_bijection_monotonicity_private_clustering_and_outliers() {
+        let mut a = GlobalArena::new_uninterned();
+        let prop = a.intern_expr(ExprInput::Sort(LevelId::ZERO));
+        let p_name = intern_path(&mut a, &["P"]);
+        let p_const = a.intern_expr(ExprInput::Const {
+            name: p_name,
+            levels: &[],
+        });
+        let hp_name = intern_path(&mut a, &["hp"]);
+        let hp_const = a.intern_expr(ExprInput::Const {
+            name: hp_name,
+            levels: &[],
+        });
+        let decide_name = intern_path(&mut a, &["Decidable", "decide"]);
+        let decide_const = a.intern_expr(ExprInput::Const {
+            name: decide_name,
+            levels: &[],
+        });
+
+        for (nm, ty) in [(p_name, prop), (hp_name, p_const), (decide_name, p_const)] {
+            a.push_decl(Decl::Axiom {
+                name: nm,
+                level_params: Box::default(),
+                ty,
+                is_unsafe: false,
+            });
+        }
+
+        // Dominant `Std` namespace (> 50% of decls) across 3 subtrees + 3 sibling namespaces
+        // to exercise automatic depth-2 splitting and `_private.*.0.*` public-key alignment.
+        for i in 0..180usize {
+            let sub = ["DTreeMap", "DHashMap", "Time"][i % 3];
+            let priv_n =
+                intern_private_path(&mut a, &["Std", sub], &["Std", sub, &format!("h_{i}")]);
+            a.push_decl(Decl::Theorem {
+                name: priv_n,
+                level_params: Box::default(),
+                ty: p_const,
+                val: hp_const,
+                all: Box::new([priv_n]),
+            });
+            let pub_n = intern_path(&mut a, &["Std", sub, &format!("t_{i}")]);
+            a.push_decl(Decl::Theorem {
+                name: pub_n,
+                level_params: Box::default(),
+                ty: p_const,
+                val: hp_const,
+                all: Box::new([pub_n]),
+            });
+        }
+        for ns in ["List", "BitVec", "Nat"] {
+            for i in 0..40usize {
+                let nm = intern_path(&mut a, &[ns, &format!("f_{i}")]);
+                a.push_decl(Decl::Theorem {
+                    name: nm,
+                    level_params: Box::default(),
+                    ty: p_const,
+                    val: hp_const,
+                    all: Box::new([nm]),
+                });
+            }
+        }
+        // Inject two tail compute-proof outliers (`Decidable.decide` head).
+        let mut outlier_group_indices = Vec::new();
+        for k in 0..2usize {
+            let nm = intern_path(&mut a, &["Tail", &format!("decide_thm_{k}")]);
+            outlier_group_indices.push(a.num_decls());
+            a.push_decl(Decl::Theorem {
+                name: nm,
+                level_params: Box::default(),
+                ty: p_const,
+                val: decide_const,
+                all: Box::new([nm]),
+            });
+        }
+        a.finalize_readonly();
+
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let n = view.groups.len();
+
+        for workers in [1usize, 2, 4, 8] {
+            let plan = LocalityChunkPlan::build(&view, &view.groups, workers);
+
+            // 1. Outliers must be strictly ascending in `g.first` and promote tail compute proofs.
+            for win in plan.outliers.windows(2) {
+                assert!(view.groups[win[0]].first < view.groups[win[1]].first);
+            }
+            if workers > 1 {
+                for &oi in &outlier_group_indices {
+                    assert!(
+                        plan.outliers.contains(&oi),
+                        "workers={workers}: expected tail compute outlier {oi} in plan.outliers"
+                    );
+                }
+            }
+
+            // 2. Every partition slice in `plan.active` must be strictly ascending in `g.first`
+            //    and the union of `outliers` + all `active` partitions must form an exact bijection over `0..n`.
+            let mut seen = vec![false; n];
+            for &gi in &plan.outliers {
+                assert!(!seen[gi], "duplicate outlier group {gi}");
+                seen[gi] = true;
+            }
+            let mut covered_ordered = 0usize;
+            for part in &plan.active {
+                let (h, t) = part.snapshot();
+                assert!(h <= t && t <= plan.ordered.len());
+                covered_ordered += t - h;
+                for win in plan.ordered[h..t].windows(2) {
+                    assert!(
+                        view.groups[win[0]].first < view.groups[win[1]].first,
+                        "workers={workers}: partition not strictly ascending"
+                    );
+                }
+                for &gi in &plan.ordered[h..t] {
+                    assert!(!seen[gi], "duplicate ordered group {gi}");
+                    seen[gi] = true;
+                }
+            }
+            assert_eq!(covered_ordered, plan.ordered.len());
+            assert!(
+                seen.iter().all(|&b| b),
+                "workers={workers}: missing group from LocalityChunkPlan"
+            );
+
+            // 3. Full verification succeeds identically at every worker count.
+            let cfg = CheckConfig {
+                num_threads: workers,
+                ..CheckConfig::default()
+            };
+            let (outcome, stats) = check_arena_v2(&a, cfg);
+            assert!(matches!(outcome, KernelOutcome::Accepted));
+            assert_eq!(stats.safe_checked, n);
+        }
+    }
+
+    #[test]
+    fn issue424_tiny_corpora_and_backward_steal_visibility_soundness() {
+        // 1. Tiny group counts (0, 1, 3, 7, 15) across 1, 2, 4, 8 workers must never starve or fail.
+        for count in [0usize, 1, 3, 7, 15] {
+            let mut a = GlobalArena::new_uninterned();
+            let prop = a.intern_expr(ExprInput::Sort(LevelId::ZERO));
+            for i in 0..count {
+                let nm = intern_path(&mut a, &["Tiny", &format!("A_{i}")]);
+                a.push_decl(Decl::Axiom {
+                    name: nm,
+                    level_params: Box::default(),
+                    ty: prop,
+                    is_unsafe: false,
+                });
+            }
+            a.finalize_readonly();
+            for workers in [1usize, 2, 4, 8] {
+                let cfg = CheckConfig {
+                    num_threads: workers,
+                    ..CheckConfig::default()
+                };
+                let (outcome, stats) = check_arena_v2(&a, cfg);
+                assert!(matches!(outcome, KernelOutcome::Accepted));
+                assert_eq!(stats.safe_checked, count);
+            }
+        }
+
+        // 2. Backward work-steal in `run_locality_worker` must clear warm Heap and reject forward refs.
+        let mut a = GlobalArena::new_uninterned();
+        let prop = a.intern_expr(ExprInput::Sort(LevelId::ZERO));
+        let p_name = a.intern_name_str(NameId::ANONYMOUS, "P");
+        let p_const = a.intern_expr(ExprInput::Const {
+            name: p_name,
+            levels: &[],
+        });
+        let late_name = a.intern_name_str(NameId::ANONYMOUS, "late_ax");
+        let late_const = a.intern_expr(ExprInput::Const {
+            name: late_name,
+            levels: &[],
+        });
+        a.push_decl(Decl::Axiom {
+            name: p_name,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let early_bad = a.intern_name_str(NameId::ANONYMOUS, "early_bad");
+        a.push_decl(Decl::Definition {
+            name: early_bad,
+            level_params: Box::default(),
+            ty: p_const,
+            val: late_const,
+            hints: ReducibilityHints::Opaque,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([early_bad]),
+        });
+        a.push_decl(Decl::Axiom {
+            name: late_name,
+            level_params: Box::default(),
+            ty: p_const,
+            is_unsafe: false,
+        });
+        let late_ok = a.intern_name_str(NameId::ANONYMOUS, "late_ok");
+        a.push_decl(Decl::Definition {
+            name: late_ok,
+            level_params: Box::default(),
+            ty: p_const,
+            val: late_const,
+            hints: ReducibilityHints::Opaque,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([late_ok]),
+        });
+        a.finalize_readonly();
+
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let ns = SharedNaturals::default();
+        let mut checker = Check::new(&view, Primitives::new(&view), &ns);
+
+        let plan = LocalityChunkPlan {
+            outliers: Vec::new(),
+            ordered: vec![0, 1, 2, 3],
+            active: vec![PartitionState::new(0, 2), PartitionState::new(2, 4)],
+        };
+        let outlier_next = AtomicUsize::new(0);
+        let earliest_err = AtomicU32::new(u32::MAX);
+        let (_, err_opt) = run_locality_worker(
+            &mut checker,
+            &view.groups,
+            &plan,
+            1,
+            &outlier_next,
+            &earliest_err,
+        );
+        let (decl_idx, err) = err_opt.expect(
+            "backward steal in run_locality_worker must clear warm Heap and reject forward ref",
+        );
+        assert_eq!(decl_idx, 1);
+        assert!(
+            matches!(err.into_outcome(), KernelOutcome::Rejected(ref d) if d.code == "UNKNOWN_CONST"),
+            "expected UNKNOWN_CONST on forward ref"
+        );
+    }
 }

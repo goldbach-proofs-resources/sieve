@@ -72,6 +72,33 @@ impl IdMap {
     }
 
     #[inline(always)]
+    pub(super) fn direct_len(&self) -> Option<u32> {
+        self.direct_len
+    }
+
+    /// Fast-path registration when `self.direct_len == Some(ext)`.
+    /// Caller has already verified `self.direct_len == Some(ext)` so `ext` cannot duplicate an
+    /// existing ID. If `internal == ext`, advances `direct_len` in 2 instructions; otherwise
+    /// (semantic deduplication `internal < ext`) materializes the dense table cleanly.
+    #[inline(always)]
+    pub(super) fn set_direct_unchecked_fresh(&mut self, ext: u32, internal: u32) {
+        debug_assert_eq!(self.direct_len, Some(ext));
+        if internal == ext && ext < UNSET_ID {
+            self.direct_len = Some(ext + 1);
+            self.count = (ext as usize) + 1;
+            return;
+        }
+        self.materialize_direct(ext as usize);
+        if (ext as usize) < DENSE_ID_LIMIT {
+            debug_assert_eq!(ext as usize, self.dense.len());
+            self.dense.push(internal);
+        } else {
+            self.sparse.insert(u64::from(ext), internal);
+        }
+        self.count += 1;
+    }
+
+    #[inline(always)]
     pub(super) fn get_dense(&self, ext: u64) -> Option<u32> {
         if let Some(n) = self.direct_len {
             return (ext < u64::from(n)).then_some(ext as u32);

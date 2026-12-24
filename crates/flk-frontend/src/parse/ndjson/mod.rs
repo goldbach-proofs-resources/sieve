@@ -9,6 +9,8 @@
 
 mod compact;
 mod framer;
+#[cfg(feature = "native-io")]
+mod parallel;
 mod schema;
 mod sink;
 #[cfg(test)]
@@ -101,6 +103,21 @@ pub fn parse_ndjson_file_direct_bounded(
     compute_sha256: bool,
     policy: CheckPolicy,
 ) -> Result<(Result<DirectProgram, KernelError>, NdjsonStreamSummary), KernelError> {
+    parse_ndjson_file_direct_bounded_with_threads(path, max_bytes, compute_sha256, policy, 1)
+}
+
+/// Stream-parse a regular NDJSON file (following symlinks to regular files) directly into a
+/// `DirectProgram` within `max_bytes`, using a bounded sliding-window parallel parser when
+/// `num_threads > 1` and the file exceeds `PARALLEL_MIN_FILE_BYTES`, or the zero-overhead
+/// direct-to-sink path for single-threaded / small files.
+#[cfg(feature = "native-io")]
+pub fn parse_ndjson_file_direct_bounded_with_threads(
+    path: &std::path::Path,
+    max_bytes: u64,
+    compute_sha256: bool,
+    policy: CheckPolicy,
+    num_threads: usize,
+) -> Result<(Result<DirectProgram, KernelError>, NdjsonStreamSummary), KernelError> {
     let (mut file, meta) =
         crate::parse::olean_loader::open_regular_file_follow_symlinks(path, "NDJSON_IO")?;
     if meta.len() > max_bytes {
@@ -116,6 +133,17 @@ pub fn parse_ndjson_file_direct_bounded(
     }
     let size_hint = usize::try_from(meta.len().min(max_bytes)).unwrap_or(usize::MAX);
     let label = path.display().to_string();
+    if num_threads > 1 && meta.len() >= parallel::PARALLEL_MIN_FILE_BYTES {
+        return parallel::parse_ndjson_reader_direct_parallel(
+            &mut file,
+            size_hint,
+            max_bytes,
+            &label,
+            compute_sha256,
+            policy,
+            num_threads,
+        );
+    }
     parse_ndjson_reader_direct_with_summary(
         &mut file,
         size_hint,

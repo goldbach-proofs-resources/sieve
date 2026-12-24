@@ -914,7 +914,11 @@ fn swar_number_u32_9digit_and_ascii_ie_boundaries() {
         ("107037711}\n", Some(107_037_711), "}\n"),
         ("268435455,x", Some(268_435_455), ",x"),
         ("999999999,x", Some(999_999_999), ",x"),
-        ("1000000000,x", None, ""),
+        ("1000000000,x", Some(1_000_000_000), ",x"),
+        ("4294967295,x", Some(u32::MAX), ",x"),
+        ("4294967296,x", None, ""),
+        ("9999999999,x", None, ""),
+        ("10000000000,x", None, ""),
         (",xxxxxxxxx", None, ""),
     ] {
         let mut c = Compact(raw.as_bytes());
@@ -1021,4 +1025,423 @@ fn issue422_export_version_and_unified_line_framer_parity() {
         summary.sha256.as_deref(),
         Some(crate::receipt::sha256_hex(doc).as_str())
     );
+}
+
+#[test]
+fn issue424_template_fast_path_vs_strict_parser_parity() {
+    // 1. Canonical template lines covering all dominant kinds (`app`, `lam`, `forallE` with all 4
+    //    `BinderInfo` variants, `const` with 0/1/2/3/4 universe args, `in+str`, `in+num` including
+    //    >u32::MAX hygiene IDs, `bvar`, `sort`) must produce identical verification outcomes to
+    //    whitespace-padded / scrambled-key strict JSON lines.
+    let canonical = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"u\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"v\"}}\n",
+        "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"w\"}}\n",
+        "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"z\"}}\n",
+        "{\"in\":5,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
+        "{\"in\":6,\"str\":{\"pre\":0,\"str\":\"x\"}}\n",
+        "{\"in\":7,\"num\":{\"i\":4294967297,\"pre\":6}}\n",
+        "{\"in\":8,\"str\":{\"pre\":0,\"str\":\"F\"}}\n",
+        "{\"in\":9,\"str\":{\"pre\":0,\"str\":\"T\"}}\n",
+        "{\"il\":1,\"param\":1}\n",
+        "{\"il\":2,\"param\":2}\n",
+        "{\"il\":3,\"param\":3}\n",
+        "{\"il\":4,\"param\":4}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"bvar\":0,\"ie\":1}\n",
+        "{\"const\":{\"name\":5,\"us\":[]},\"ie\":2}\n",
+        "{\"const\":{\"name\":5,\"us\":[1]},\"ie\":3}\n",
+        "{\"const\":{\"name\":5,\"us\":[1,2]},\"ie\":4}\n",
+        "{\"const\":{\"name\":8,\"us\":[1,2,3]},\"ie\":5}\n",
+        "{\"const\":{\"name\":8,\"us\":[1,2,3,4]},\"ie\":6}\n",
+        "{\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":6,\"type\":2},\"ie\":7}\n",
+        "{\"forallE\":{\"binderInfo\":\"implicit\",\"body\":7,\"name\":7,\"type\":0},\"ie\":8}\n",
+        "{\"forallE\":{\"binderInfo\":\"strictImplicit\",\"body\":8,\"name\":6,\"type\":0},\"ie\":9}\n",
+        "{\"forallE\":{\"binderInfo\":\"instImplicit\",\"body\":9,\"name\":7,\"type\":0},\"ie\":10}\n",
+        "{\"ie\":11,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":6,\"type\":2}}\n",
+        "{\"ie\":12,\"lam\":{\"binderInfo\":\"implicit\",\"body\":11,\"name\":7,\"type\":0}}\n",
+        "{\"ie\":13,\"lam\":{\"binderInfo\":\"strictImplicit\",\"body\":12,\"name\":6,\"type\":0}}\n",
+        "{\"ie\":14,\"lam\":{\"binderInfo\":\"instImplicit\",\"body\":13,\"name\":7,\"type\":0}}\n",
+        "{\"app\":{\"arg\":0,\"fn\":11},\"ie\":15}\n",
+        "{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[],\"name\":5,\"type\":0}}\n",
+        "{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[1,2,3,4],\"name\":8,\"type\":0}}\n",
+        "{\"thm\":{\"all\":[9],\"levelParams\":[],\"name\":9,\"type\":7,\"value\":11}}\n",
+    );
+
+    let scrambled = concat!(
+        "{ \"meta\" : { \"format\" : { \"version\" : \"3.1.0\" } } }\n",
+        "{ \"str\" : { \"str\" : \"u\", \"pre\" : 0 }, \"in\" : 1 }\n",
+        "{ \"str\" : { \"str\" : \"v\", \"pre\" : 0 }, \"in\" : 2 }\n",
+        "{ \"str\" : { \"str\" : \"w\", \"pre\" : 0 }, \"in\" : 3 }\n",
+        "{ \"str\" : { \"str\" : \"z\", \"pre\" : 0 }, \"in\" : 4 }\n",
+        "{ \"str\" : { \"str\" : \"P\", \"pre\" : 0 }, \"in\" : 5 }\n",
+        "{ \"str\" : { \"str\" : \"x\", \"pre\" : 0 }, \"in\" : 6 }\n",
+        "{ \"num\" : { \"pre\" : 6, \"i\" : 4294967297 }, \"in\" : 7 }\n",
+        "{ \"str\" : { \"str\" : \"F\", \"pre\" : 0 }, \"in\" : 8 }\n",
+        "{ \"str\" : { \"str\" : \"T\", \"pre\" : 0 }, \"in\" : 9 }\n",
+        "{ \"param\" : 1, \"il\" : 1 }\n",
+        "{ \"param\" : 2, \"il\" : 2 }\n",
+        "{ \"param\" : 3, \"il\" : 3 }\n",
+        "{ \"param\" : 4, \"il\" : 4 }\n",
+        "{ \"sort\" : 0, \"ie\" : 0 }\n",
+        "{ \"ie\" : 1, \"bvar\" : 0 }\n",
+        "{ \"ie\" : 2, \"const\" : { \"us\" : [], \"name\" : 5 } }\n",
+        "{ \"ie\" : 3, \"const\" : { \"us\" : [ 1 ], \"name\" : 5 } }\n",
+        "{ \"ie\" : 4, \"const\" : { \"us\" : [ 1 , 2 ], \"name\" : 5 } }\n",
+        "{ \"ie\" : 5, \"const\" : { \"us\" : [ 1 , 2 , 3 ], \"name\" : 8 } }\n",
+        "{ \"ie\" : 6, \"const\" : { \"us\" : [ 1 , 2 , 3 , 4 ], \"name\" : 8 } }\n",
+        "{ \"ie\" : 7, \"forallE\" : { \"type\" : 2, \"name\" : 6, \"body\" : 2, \"binderInfo\" : \"default\" } }\n",
+        "{ \"ie\" : 8, \"forallE\" : { \"type\" : 0, \"name\" : 7, \"body\" : 7, \"binderInfo\" : \"implicit\" } }\n",
+        "{ \"ie\" : 9, \"forallE\" : { \"type\" : 0, \"name\" : 6, \"body\" : 8, \"binderInfo\" : \"strictImplicit\" } }\n",
+        "{ \"ie\" : 10, \"forallE\" : { \"type\" : 0, \"name\" : 7, \"body\" : 9, \"binderInfo\" : \"instImplicit\" } }\n",
+        "{ \"lam\" : { \"type\" : 2, \"name\" : 6, \"body\" : 1, \"binderInfo\" : \"default\" }, \"ie\" : 11 }\n",
+        "{ \"lam\" : { \"type\" : 0, \"name\" : 7, \"body\" : 11, \"binderInfo\" : \"implicit\" }, \"ie\" : 12 }\n",
+        "{ \"lam\" : { \"type\" : 0, \"name\" : 6, \"body\" : 12, \"binderInfo\" : \"strictImplicit\" }, \"ie\" : 13 }\n",
+        "{ \"lam\" : { \"type\" : 0, \"name\" : 7, \"body\" : 13, \"binderInfo\" : \"instImplicit\" }, \"ie\" : 14 }\n",
+        "{ \"ie\" : 15, \"app\" : { \"fn\" : 11, \"arg\" : 0 } }\n",
+        "{ \"axiom\" : { \"type\" : 0, \"name\" : 5, \"levelParams\" : [], \"isUnsafe\" : false } }\n",
+        "{ \"axiom\" : { \"type\" : 0, \"name\" : 8, \"levelParams\" : [1, 2, 3, 4], \"isUnsafe\" : false } }\n",
+        "{ \"thm\" : { \"value\" : 11, \"type\" : 7, \"name\" : 9, \"levelParams\" : [], \"all\" : [9] } }\n",
+    );
+
+    let p_fast = parse_ndjson_direct(canonical.as_bytes(), CheckPolicy::StrictArena).unwrap();
+    let p_strict = parse_ndjson_direct(scrambled.as_bytes(), CheckPolicy::StrictArena).unwrap();
+    assert_eq!(p_fast.expr_count(), p_strict.expr_count());
+    assert_eq!(p_fast.name_count(), p_strict.name_count());
+    assert_eq!(p_fast.total_decls(), p_strict.total_decls());
+
+    let (o_fast, _) = check_direct_program(&p_fast, crate::kernel::decl::CheckConfig::default());
+    let (o_strict, _) =
+        check_direct_program(&p_strict, crate::kernel::decl::CheckConfig::default());
+    assert!(
+        matches!(o_fast, KernelOutcome::Accepted),
+        "o_fast={o_fast:?}"
+    );
+    assert!(
+        matches!(o_strict, KernelOutcome::Accepted),
+        "o_strict={o_strict:?}"
+    );
+
+    // 2. 9-digit and 10-digit IDs (`100_000_000`, `4_294_967_295`, plus >u32::MAX `4_294_967_296`)
+    //    and escaped `in+str` names must parse cleanly via fast-path or zero-mutation fallback.
+    let big_ids = concat!(
+        "{\"in\":100000000,\"str\":{\"pre\":0,\"str\":\"N9\"}}\n",
+        "{\"in\":4294967295,\"str\":{\"pre\":100000000,\"str\":\"N10\\u03b1\"}}\n",
+        "{\"in\":4294967296,\"num\":{\"i\":1234567890123,\"pre\":4294967295}}\n",
+        "{\"ie\":100000000,\"sort\":0}\n",
+        "{\"app\":{\"arg\":100000000,\"fn\":100000000},\"ie\":4294967295}\n",
+        "{\"app\":{\"arg\":4294967295,\"fn\":100000000},\"ie\":4294967296}\n",
+    );
+    let arena_big = parse_ndjson(big_ids.as_bytes()).expect("9/10/11-digit sparse IDs must parse");
+    assert_eq!(arena_big.num_exprs(), 3);
+    assert_eq!(arena_big.num_names(), 4);
+
+    // 3. Strictly reject malformed templates with ZERO relaxation of JSON validation.
+    let base_hdr = "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"x\"}}\n{\"ie\":0,\"sort\":0}\n";
+    for bad_tail in [
+        "{\"app\":{\"arg\":0,\"fn\":0},\"ie\":1}garbage\n",
+        "{\"app\":{\"arg\":00,\"fn\":0},\"ie\":1}\n",
+        "{\"app\":{\"arg\":0,\"fn\":0,\"arg\":0},\"ie\":1}\n",
+        "{\"ie\":1,\"lam\":{\"binderInfo\":\"bogus\",\"body\":0,\"name\":1,\"type\":0}}\n",
+        "{\"forallE\":{\"binderInfo\":\"default\",\"body\":0,\"name\":1,\"type\":0},\"ie\":1,\"ie\":2}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"bad\x01ctrl\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"ok\",\"str\":\"dup\"}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"dup_id\"}}\n",
+        "{\"const\":{\"name\":1,\"us\":[0,]},\"ie\":1}\n",
+        "{\"const\":{\"name\":1,\"us\":[999]},\"ie\":1}\n",
+    ] {
+        let mut raw = base_hdr.as_bytes().to_vec();
+        raw.extend_from_slice(bad_tail.as_bytes());
+        let err = parse_ndjson_direct(&raw, CheckPolicy::StrictArena)
+            .expect_err(&format!("expected PARSE_ERROR for {bad_tail:?}"));
+        assert_eq!(err.code, "PARSE_ERROR", "tail={bad_tail:?}: {err:?}");
+    }
+}
+
+#[cfg(feature = "native-io")]
+#[test]
+fn issue424_parallel_sliding_window_seams_limits_and_earliest_error_parity() {
+    use super::parallel::parse_ndjson_reader_direct_parallel_with_window;
+
+    // 1. Rich mixed NDJSON document: canonical `app`/`lam`/`forallE`/`const` (0/1/2/3 args),
+    //    `in+str`/`in+num`, escaped unicode, blank lines, CRLF, scrambled keys, long `strVal`,
+    //    and unterminated final line at EOF.
+    let long_str = "w".repeat(1_024);
+    let mut doc = String::from(concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        "\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"u\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"v\"}}\n",
+        "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"w\"}}\n",
+        "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
+        "{\"in\":5,\"str\":{\"pre\":0,\"str\":\"x\"}}\n",
+        "{\"in\":6,\"num\":{\"i\":1793367704,\"pre\":5}}\n",
+        "{\"in\":7,\"str\":{\"pre\":0,\"str\":\"Esc\\u03b1\"}}\n",
+        "{\"il\":1,\"param\":1}\n",
+        "{\"il\":2,\"param\":2}\n",
+        "{\"il\":3,\"param\":3}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"bvar\":0,\"ie\":1}\n",
+        "{\"const\":{\"name\":4,\"us\":[]},\"ie\":2}\n",
+        "{\"const\":{\"name\":4,\"us\":[1]},\"ie\":3}\n",
+        "{\"const\":{\"name\":4,\"us\":[1,2]},\"ie\":4}\n",
+        "{\"const\":{\"name\":4,\"us\":[1,2,3]},\"ie\":5}\n",
+    ));
+    let mut next_ie = 6u32;
+    for k in 0..80u32 {
+        use std::fmt::Write;
+        let prev = next_ie - 1;
+        let _ = writeln!(
+            doc,
+            "{{\"app\":{{\"arg\":{},\"fn\":{prev}}},\"ie\":{next_ie}}}",
+            k % 4
+        );
+        next_ie += 1;
+        let _ = writeln!(
+            doc,
+            "{{\"ie\":{next_ie},\"lam\":{{\"binderInfo\":\"instImplicit\",\"body\":1,\"name\":6,\"type\":0}}}}"
+        );
+        next_ie += 1;
+        let _ = writeln!(
+            doc,
+            "{{\"forallE\":{{\"binderInfo\":\"implicit\",\"body\":0,\"name\":5,\"type\":0}},\"ie\":{next_ie}}}"
+        );
+        next_ie += 1;
+    }
+    doc.push_str(&format!(
+        "{{\"ie\":{next_ie},\"strVal\":\"{long_str}\"}}\r\n"
+    ));
+    doc.push_str("   \t  \r\n");
+    doc.push_str("{\"axiom\":{\"type\":0,\"name\":4,\"levelParams\":[1,2,3],\"isUnsafe\":false}}");
+
+    let raw = doc.as_bytes();
+    let expected_sha = crate::receipt::sha256_hex(raw);
+    let mut base_cur = std::io::Cursor::new(raw);
+    let (base_res, base_sum) = parse_ndjson_reader_direct_with_summary(
+        &mut base_cur,
+        raw.len(),
+        raw.len() as u64,
+        "<base>",
+        true,
+        CheckPolicy::StrictArena,
+    )
+    .unwrap();
+    let base_prog = base_res.unwrap();
+    assert_eq!(base_sum.sha256.as_deref(), Some(expected_sha.as_str()));
+
+    struct ShortReads<'a> {
+        data: &'a [u8],
+        step: usize,
+    }
+    impl std::io::Read for ShortReads<'_> {
+        fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+            let n = dst.len().min(self.step).min(self.data.len());
+            dst[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            Ok(n)
+        }
+    }
+
+    for &(win, step) in &[
+        (64usize, 7usize),
+        (127, 13),
+        (256, 64),
+        (512, 256),
+        (4096, 4096),
+    ] {
+        for threads in [2usize, 4, 8] {
+            let mut reader = ShortReads { data: raw, step };
+            let (res, sum) = parse_ndjson_reader_direct_parallel_with_window(
+                &mut reader,
+                raw.len(),
+                raw.len() as u64,
+                DEFAULT_MAX_NDJSON_LINE_BYTES,
+                win,
+                "<par>",
+                true,
+                CheckPolicy::StrictArena,
+                threads,
+            )
+            .unwrap_or_else(|e| panic!("win={win} step={step} threads={threads}: {e:?}"));
+            let prog = res.unwrap_or_else(|e| {
+                panic!("win={win} step={step} threads={threads} parse err: {e:?}")
+            });
+            assert_eq!(prog.expr_count(), base_prog.expr_count());
+            assert_eq!(prog.name_count(), base_prog.name_count());
+            assert_eq!(prog.total_decls(), base_prog.total_decls());
+            assert_eq!(sum.bytes_read, raw.len() as u64);
+            assert!(sum.has_records);
+            assert_eq!(sum.sha256.as_deref(), Some(expected_sha.as_str()));
+            let (out, _) = check_direct_program(&prog, crate::kernel::decl::CheckConfig::default());
+            assert!(matches!(out, KernelOutcome::Accepted));
+        }
+    }
+
+    // 2. Empty and whitespace-only streams across parallel sliding window.
+    for empty in [b"".as_slice(), b"  \t\r\n\n  \n".as_slice()] {
+        let mut cur = std::io::Cursor::new(empty);
+        let (res, sum) = parse_ndjson_reader_direct_parallel_with_window(
+            &mut cur,
+            0,
+            1024,
+            256,
+            64,
+            "<empty>",
+            true,
+            CheckPolicy::StrictArena,
+            4,
+        )
+        .unwrap();
+        assert!(res.is_ok());
+        assert!(!sum.has_records);
+        assert_eq!(sum.bytes_read, empty.len() as u64);
+        assert_eq!(
+            sum.sha256.as_deref(),
+            Some(crate::receipt::sha256_hex(empty).as_str())
+        );
+    }
+
+    // 3. Exact `max_bytes` and `max_line_bytes` NDJSON_LIMIT enforcement.
+    {
+        let mut over = std::io::Cursor::new(raw);
+        let err = parse_ndjson_reader_direct_parallel_with_window(
+            &mut over,
+            0,
+            (raw.len() - 1) as u64,
+            DEFAULT_MAX_NDJSON_LINE_BYTES,
+            256,
+            "<over_stream>",
+            true,
+            CheckPolicy::StrictArena,
+            4,
+        )
+        .expect_err("exceeding max_bytes must fail with NDJSON_LIMIT");
+        assert_eq!(err.code, "NDJSON_LIMIT");
+    }
+    {
+        let mut over_line = std::io::Cursor::new(raw);
+        let err = parse_ndjson_reader_direct_parallel_with_window(
+            &mut over_line,
+            0,
+            raw.len() as u64,
+            512, // smaller than 1024-byte strVal line
+            256,
+            "<over_line>",
+            false,
+            CheckPolicy::StrictArena,
+            4,
+        )
+        .expect_err("single line exceeding max_line_bytes must fail with NDJSON_LIMIT");
+        assert_eq!(err.code, "NDJSON_LIMIT");
+    }
+
+    // 4. Earliest error line parity when multiple windows contain parse errors.
+    let mut multi_err = String::from("{\"ie\":0,\"sort\":0}\n");
+    for i in 1..10u32 {
+        use std::fmt::Write;
+        let _ = writeln!(multi_err, "{{\"app\":{{\"arg\":0,\"fn\":0}},\"ie\":{i}}}");
+    }
+    // Line 11: undefined expr 999999
+    multi_err.push_str("{\"app\":{\"arg\":999999,\"fn\":0},\"ie\":10}\n");
+    for i in 11..40u32 {
+        use std::fmt::Write;
+        let _ = writeln!(multi_err, "{{\"app\":{{\"arg\":0,\"fn\":0}},\"ie\":{i}}}");
+    }
+    // Line 41: malformed JSON
+    multi_err.push_str("{broken json}\n");
+
+    let err_bytes = multi_err.as_bytes();
+    let mut c1 = std::io::Cursor::new(err_bytes);
+    let (r1, s1) = parse_ndjson_reader_direct_with_summary(
+        &mut c1,
+        err_bytes.len(),
+        err_bytes.len() as u64,
+        "<err1>",
+        true,
+        CheckPolicy::StrictArena,
+    )
+    .unwrap();
+    let e1 = r1.unwrap_err();
+    assert!(e1.detail.contains("line 11"), "got {}", e1.detail);
+
+    for threads in [2usize, 4, 8] {
+        let mut cp = std::io::Cursor::new(err_bytes);
+        let (rp, sp) = parse_ndjson_reader_direct_parallel_with_window(
+            &mut cp,
+            err_bytes.len(),
+            err_bytes.len() as u64,
+            DEFAULT_MAX_NDJSON_LINE_BYTES,
+            128,
+            "<errp>",
+            true,
+            CheckPolicy::StrictArena,
+            threads,
+        )
+        .unwrap();
+        let ep = rp.unwrap_err();
+        assert_eq!(ep.code, e1.code);
+        assert_eq!(
+            ep.detail, e1.detail,
+            "threads={threads} earliest error mismatch"
+        );
+        assert_eq!(sp.bytes_read, s1.bytes_read);
+        assert_eq!(sp.sha256, s1.sha256);
+    }
+
+    // 5. Real file round-trip above `PARALLEL_MIN_FILE_BYTES` (2 MiB) via
+    //    `parse_ndjson_file_direct_bounded_with_threads` at 1, 2, 4 threads.
+    let tmp_path = std::env::temp_dir().join(format!(
+        "flk_issue424_parallel_test_{}.ndjson",
+        std::process::id()
+    ));
+    let mut big = String::with_capacity(2_400_000);
+    big.push_str("{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n");
+    big.push_str("{\"in\":1,\"str\":{\"pre\":0,\"str\":\"P\"}}\n");
+    big.push_str("{\"in\":2,\"str\":{\"pre\":0,\"str\":\"x\"}}\n");
+    big.push_str("{\"ie\":0,\"sort\":0}\n");
+    big.push_str("{\"bvar\":0,\"ie\":1}\n");
+    big.push_str(
+        "{\"forallE\":{\"binderInfo\":\"default\",\"body\":0,\"name\":2,\"type\":0},\"ie\":2}\n",
+    );
+    big.push_str(
+        "{\"ie\":3,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":2,\"type\":0}}\n",
+    );
+    big.push_str("{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"type\":0}}\n");
+    let mut cur_ie = 4u32;
+    while big.len() < 2_200_000 {
+        use std::fmt::Write;
+        let _ = writeln!(big, "{{\"app\":{{\"arg\":0,\"fn\":3}},\"ie\":{cur_ie}}}");
+        cur_ie += 1;
+    }
+    std::fs::write(&tmp_path, big.as_bytes()).expect("write temp ndjson");
+    let expected_file_sha = crate::receipt::sha256_hex(big.as_bytes());
+    let (r1, s1) = parse_ndjson_file_direct_bounded_with_threads(
+        &tmp_path,
+        big.len() as u64,
+        true,
+        CheckPolicy::StrictArena,
+        1,
+    )
+    .unwrap();
+    let p1 = r1.unwrap();
+    for threads in [2usize, 4] {
+        let (rt, st) = parse_ndjson_file_direct_bounded_with_threads(
+            &tmp_path,
+            big.len() as u64,
+            true,
+            CheckPolicy::StrictArena,
+            threads,
+        )
+        .unwrap();
+        let pt = rt.unwrap();
+        assert_eq!(pt.expr_count(), p1.expr_count());
+        assert_eq!(pt.name_count(), p1.name_count());
+        assert_eq!(pt.total_decls(), p1.total_decls());
+        assert_eq!(st.bytes_read, s1.bytes_read);
+        assert_eq!(st.sha256.as_deref(), Some(expected_file_sha.as_str()));
+        let (out, _) = check_direct_program(&pt, crate::kernel::decl::CheckConfig::default());
+        assert!(matches!(out, KernelOutcome::Accepted));
+    }
+    let _ = std::fs::remove_file(&tmp_path);
 }
