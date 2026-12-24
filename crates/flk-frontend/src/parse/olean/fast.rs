@@ -5,8 +5,9 @@ use super::{
         DeferredPropCheck, LoadOptions, LoadedInputDigest, Metadata, ModuleClosureSummary,
         OleanSearchPath, PropCheck, ResolveCache,
     },
-    load_olean_into_arena,
+    load_olean_into_arena_with_scratch,
     remap::RemapBuf,
+    DecodeScratch,
 };
 use crate::{arena::intern::GlobalArena, types::*};
 use std::{
@@ -353,9 +354,11 @@ impl RangeArena {
             return Ok(());
         }
 
-        let (start, first_block) = buf
+        let remapped = buf
             .remap_into(&mut self.arena, src.arena)
             .map_err(|e| (src.first_module, e))?;
+        let start = remapped.start;
+        let first_block = remapped.first_block;
         buf.remap_checks(&mut src.deferred_prop_checks);
         buf.remap_checks(&mut src.upgraded_from_axiom);
 
@@ -429,21 +432,28 @@ impl RangeArena {
             }
         }
 
-        match merge_reexports_range(
-            &mut self.arena,
-            start,
-            first_block,
-            dst_is_global_prefix,
-            &mut self.decl_origins,
-            &src.decl_origins,
-            &mut self.deferred_prop_checks,
-            &mut self.upgraded_from_axiom,
-        ) {
-            Ok(merged_upgrades) => {
-                self.cross_module_upgrades += merged_upgrades;
+        if !remapped.has_duplicates {
+            self.decl_origins.reserve(src.decl_origins.len());
+            for &(off, module) in &src.decl_origins {
+                self.decl_origins.push((off + start as u32, module));
             }
-            Err((m, e)) => {
-                record_err(&mut earliest_err, m, e);
+        } else {
+            match merge_reexports_range(
+                &mut self.arena,
+                start,
+                first_block,
+                dst_is_global_prefix,
+                &mut self.decl_origins,
+                &src.decl_origins,
+                &mut self.deferred_prop_checks,
+                &mut self.upgraded_from_axiom,
+            ) {
+                Ok(_) => {
+                    self.cross_module_upgrades += remapped.axiom_upgrades;
+                }
+                Err((m, e)) => {
+                    record_err(&mut earliest_err, m, e);
+                }
             }
         }
 
@@ -507,16 +517,17 @@ fn build_chunk<J>(
     first_module: usize,
     jobs: Vec<J>,
     is_global_prefix: bool,
-    decode: &(impl Fn(usize, J) -> Result<DecodedShard> + Sync),
+    decode: &(impl Fn(usize, J, &mut DecodeScratch) -> Result<DecodedShard> + Sync),
     buf: &mut RemapBuf,
+    scratch: &mut DecodeScratch,
 ) -> std::result::Result<RangeArena, (usize, KernelError)> {
     let mut iter = jobs.into_iter().enumerate();
     let (_, first_job) = iter.next().expect("non-empty chunk");
-    let first = decode(first_module, first_job).map_err(|e| (first_module, e))?;
+    let first = decode(first_module, first_job, scratch).map_err(|e| (first_module, e))?;
     let mut range = RangeArena::from_single(first_module, first);
     for (offset, job) in iter {
         let mod_idx = first_module + offset;
-        let shard = decode(mod_idx, job).map_err(|e| (mod_idx, e))?;
+        let shard = decode(mod_idx, job, scratch).map_err(|e| (mod_idx, e))?;
         range.merge_range(
             is_global_prefix,
             RangeArena::from_single(mod_idx, shard),
@@ -537,7 +548,7 @@ pub(super) fn load_and_merge_ranges<J: Send>(
     jobs: Vec<J>,
     threads: usize,
     weight: impl Fn(&J) -> usize,
-    decode: impl Fn(usize, J) -> Result<DecodedShard> + Sync,
+    decode: impl Fn(usize, J, &mut DecodeScratch) -> Result<DecodedShard> + Sync,
     final_capacity: impl Fn(bool) -> (usize, usize, usize, usize),
 ) -> Result<MergedClosure> {
     let n = jobs.len();
@@ -552,8 +563,9 @@ pub(super) fn load_and_merge_ranges<J: Send>(
         });
     }
     if n == 1 {
+        let mut scratch = DecodeScratch::default();
         let job = jobs.into_iter().next().expect("single job");
-        let shard = decode(0, job).map_err(|e| context(&load_order[0], e))?;
+        let shard = decode(0, job, &mut scratch).map_err(|e| context(&load_order[0], e))?;
         return Ok(MergedClosure {
             arena: shard.arena,
             total_bytes: shard.bytes,
@@ -565,14 +577,15 @@ pub(super) fn load_and_merge_ranges<J: Send>(
     }
     if threads <= 1 {
         let mut buf = RemapBuf::new();
+        let mut scratch = DecodeScratch::default();
         let mut iter = jobs.into_iter().enumerate();
         let (_, first_job) = iter.next().expect("first job");
-        let first = decode(0, first_job).map_err(|e| context(&load_order[0], e))?;
+        let first = decode(0, first_job, &mut scratch).map_err(|e| context(&load_order[0], e))?;
         let mut acc = RangeArena::with_capacity(0, final_capacity(first.has_private));
         acc.merge_range(true, RangeArena::from_single(0, first), &mut buf)
             .map_err(|(m, e)| context(&load_order[m], e))?;
         for (idx, job) in iter {
-            let shard = decode(idx, job).map_err(|e| context(&load_order[idx], e))?;
+            let shard = decode(idx, job, &mut scratch).map_err(|e| context(&load_order[idx], e))?;
             acc.merge_range(true, RangeArena::from_single(idx, shard), &mut buf)
                 .map_err(|(m, e)| context(&load_order[m], e))?;
         }
@@ -750,7 +763,7 @@ pub(super) fn load_and_merge_ranges<J: Send>(
         cv.notify_all();
     };
 
-    let run_task = |task: WorkerTask<J>, buf: &mut RemapBuf| {
+    let run_task = |task: WorkerTask<J>, buf: &mut RemapBuf, scratch: &mut DecodeScratch| {
         let mut task_guard = WorkerPanicGuard {
             pool: &pool,
             cv: &cv,
@@ -763,8 +776,8 @@ pub(super) fn load_and_merge_ranges<J: Send>(
                 first_module,
                 jobs,
             } => {
-                let res =
-                    build_chunk(first_module, jobs, chunk_idx == 0, &decode, buf).map(Box::new);
+                let res = build_chunk(first_module, jobs, chunk_idx == 0, &decode, buf, scratch)
+                    .map(Box::new);
                 finish_task(chunk_idx, chunk_idx + 1, res, &mut task_guard);
             }
             WorkerTask::Reduce {
@@ -781,6 +794,7 @@ pub(super) fn load_and_merge_ranges<J: Send>(
 
     let workers = (threads - 1).min(num_chunks);
     let mut main_buf = RemapBuf::new();
+    let mut main_scratch = DecodeScratch::default();
     let mut final_acc: Option<RangeArena> = None;
 
     thread::scope(|scope| -> Result<()> {
@@ -794,8 +808,9 @@ pub(super) fn load_and_merge_ranges<J: Send>(
                     armed: true,
                 };
                 let mut buf = RemapBuf::new();
+                let mut scratch = DecodeScratch::default();
                 while let Some(task) = take_work(true, true) {
-                    run_task(task, &mut buf);
+                    run_task(task, &mut buf, &mut scratch);
                 }
                 worker_guard.armed = false;
             }) {
@@ -857,7 +872,7 @@ pub(super) fn load_and_merge_ranges<J: Send>(
                     Next::Failed(mod_idx, err) => return Err(context(&load_order[mod_idx], err)),
                     Next::Steal => {
                         if let Some(task) = take_work(false, false) {
-                            run_task(task, &mut main_buf);
+                            run_task(task, &mut main_buf, &mut main_scratch);
                         }
                     }
                     Next::Ready(range) => {
@@ -945,7 +960,7 @@ pub fn load_module_closure_parallel_with_digests(
         jobs,
         threads,
         |bytes| bytes.len().max(4096),
-        |idx, bytes| {
+        |idx, bytes, scratch| {
             let len = bytes.len() as u64;
             if let Some(sink) = digest_sink.as_ref() {
                 let sha256 = crate::receipt::sha256_hex(&bytes);
@@ -960,7 +975,7 @@ pub fn load_module_closure_parallel_with_digests(
                     });
             }
             let mut local = GlobalArena::new_uninterned();
-            let stats = load_olean_into_arena(&bytes, &mut local)?;
+            let stats = load_olean_into_arena_with_scratch(&bytes, &mut local, scratch)?;
             Ok(DecodedShard {
                 arena: local,
                 bytes: len,
@@ -1189,7 +1204,7 @@ mod tests {
                     jobs,
                     3,
                     |_| 4096,
-                    |idx, _job| {
+                    |idx, _job, _scratch| {
                         if idx == 1 {
                             panic!("simulated decode worker panic");
                         }

@@ -1749,3 +1749,47 @@ fn issue446_verify_caches_and_verify_sample_cli_args_and_flags() {
         "--verify-caches cannot be combined with --diff-receipt"
     );
 }
+
+#[test]
+fn issue310_peak_rss_mib_cross_platform_units_and_live_query() {
+    // Non-positive rusage counts clamp cleanly to 0.0.
+    assert_eq!(ru_maxrss_to_mib(0, false), 0.0);
+    assert_eq!(ru_maxrss_to_mib(-4096, false), 0.0);
+    assert_eq!(ru_maxrss_to_mib(0, true), 0.0);
+    assert_eq!(ru_maxrss_to_mib(-1_048_576, true), 0.0);
+
+    // Linux/BSD `ru_maxrss` is in KiB -> MiB (`/ 1024`).
+    assert!((ru_maxrss_to_mib(1024, false) - 1.0).abs() < 1e-12);
+    assert!((ru_maxrss_to_mib(262_144, false) - 256.0).abs() < 1e-12);
+
+    // Apple/macOS `ru_maxrss` is in bytes -> MiB (`/ 1024^2`).
+    assert!((ru_maxrss_to_mib(1_048_576, true) - 1.0).abs() < 1e-12);
+    assert!((ru_maxrss_to_mib(268_435_456, true) - 256.0).abs() < 1e-12);
+
+    // Windows `PeakWorkingSetSize` is in bytes -> MiB (`/ 1024^2`).
+    assert_eq!(working_set_bytes_to_mib(0), 0.0);
+    assert!((working_set_bytes_to_mib(1_048_576) - 1.0).abs() < 1e-12);
+    assert!((working_set_bytes_to_mib(128 * 1024 * 1024) - 128.0).abs() < 1e-12);
+
+    // Live OS query must return a positive finite MiB value on supported hosts.
+    let rss = peak_rss_mib();
+    assert!(rss.is_finite());
+    #[cfg(any(
+        target_os = "linux",
+        target_vendor = "apple",
+        windows,
+        all(
+            target_pointer_width = "64",
+            any(
+                target_os = "freebsd",
+                target_os = "dragonfly",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            )
+        )
+    ))]
+    assert!(
+        rss > 0.0 && rss < 1024.0 * 1024.0,
+        "expected positive plausible peak RSS in MiB, got {rss}"
+    );
+}

@@ -42,6 +42,24 @@ pub(crate) fn json_non_neg_f64(v: f64) -> f64 {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn ru_maxrss_to_mib(ru_maxrss: i64, unit_is_bytes: bool) -> f64 {
+    if ru_maxrss <= 0 {
+        return 0.0;
+    }
+    let divisor = if unit_is_bytes {
+        1024.0 * 1024.0
+    } else {
+        1024.0
+    };
+    json_non_neg_f64((ru_maxrss as f64) / divisor)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn working_set_bytes_to_mib(bytes: usize) -> f64 {
+    json_non_neg_f64((bytes as f64) / (1024.0 * 1024.0))
+}
+
 pub(crate) fn peak_rss_mib() -> f64 {
     #[cfg(target_os = "linux")]
     {
@@ -65,7 +83,142 @@ pub(crate) fn peak_rss_mib() -> f64 {
         }
         0.0
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(
+        target_vendor = "apple",
+        all(
+            target_pointer_width = "64",
+            any(
+                target_os = "freebsd",
+                target_os = "dragonfly",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            )
+        )
+    ))]
+    {
+        #[cfg(target_vendor = "apple")]
+        #[allow(dead_code)]
+        #[repr(C)]
+        struct TimeVal {
+            tv_sec: std::ffi::c_long,
+            tv_usec: i32,
+        }
+        #[cfg(target_os = "netbsd")]
+        #[allow(dead_code)]
+        #[repr(C)]
+        struct TimeVal {
+            tv_sec: i64,
+            tv_usec: i32,
+        }
+        #[cfg(any(target_os = "freebsd", target_os = "dragonfly", target_os = "openbsd"))]
+        #[allow(dead_code)]
+        #[repr(C)]
+        struct TimeVal {
+            tv_sec: i64,
+            tv_usec: std::ffi::c_long,
+        }
+        #[allow(dead_code)]
+        #[repr(C)]
+        struct RUsage {
+            ru_utime: TimeVal,
+            ru_stime: TimeVal,
+            ru_maxrss: std::ffi::c_long,
+            _rest: [std::ffi::c_long; 13],
+        }
+        const RUSAGE_SELF: std::ffi::c_int = 0;
+        extern "C" {
+            fn getrusage(who: std::ffi::c_int, usage: *mut RUsage) -> std::ffi::c_int;
+        }
+        let mut usage = RUsage {
+            ru_utime: TimeVal {
+                tv_sec: 0,
+                tv_usec: 0,
+            },
+            ru_stime: TimeVal {
+                tv_sec: 0,
+                tv_usec: 0,
+            },
+            ru_maxrss: 0,
+            _rest: [0; 13],
+        };
+        // SAFETY: `usage` is a stack-allocated, initialized `#[repr(C)] struct rusage` matching
+        // the target OS ABI and valid for the duration of `getrusage(RUSAGE_SELF, &mut usage)`.
+        #[allow(unsafe_code)]
+        let rc = unsafe { getrusage(RUSAGE_SELF, &mut usage) };
+        if rc == 0 {
+            #[allow(clippy::unnecessary_cast)]
+            let maxrss = usage.ru_maxrss as i64;
+            ru_maxrss_to_mib(maxrss, cfg!(target_vendor = "apple"))
+        } else {
+            0.0
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[allow(dead_code)]
+        #[repr(C)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn K32GetProcessMemoryInfo(
+                process: *mut std::ffi::c_void,
+                ppsmem_counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+        }
+        let cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+        let mut counters = ProcessMemoryCounters {
+            cb,
+            page_fault_count: 0,
+            peak_working_set_size: 0,
+            working_set_size: 0,
+            quota_peak_paged_pool_usage: 0,
+            quota_paged_pool_usage: 0,
+            quota_peak_non_paged_pool_usage: 0,
+            quota_non_paged_pool_usage: 0,
+            pagefile_usage: 0,
+            peak_pagefile_usage: 0,
+        };
+        // SAFETY: `GetCurrentProcess` returns a pseudo-handle requiring no cleanup; `counters` is
+        // stack-allocated with exact `cb = size_of::<ProcessMemoryCounters>()` for the call.
+        #[allow(unsafe_code)]
+        let process = unsafe { GetCurrentProcess() };
+        // SAFETY: `process` is the current process pseudo-handle and `counters` is a valid,
+        // initialized `PROCESS_MEMORY_COUNTERS` buffer of `cb` bytes.
+        #[allow(unsafe_code)]
+        let ok = unsafe { K32GetProcessMemoryInfo(process, &mut counters, cb) };
+        if ok != 0 {
+            working_set_bytes_to_mib(counters.peak_working_set_size)
+        } else {
+            0.0
+        }
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_vendor = "apple",
+        all(
+            target_pointer_width = "64",
+            any(
+                target_os = "freebsd",
+                target_os = "dragonfly",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            )
+        ),
+        windows
+    )))]
     {
         0.0
     }

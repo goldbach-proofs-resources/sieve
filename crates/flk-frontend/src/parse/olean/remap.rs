@@ -31,6 +31,24 @@ pub(super) struct RemapBuf {
     const_levels: Vec<LevelId>,
 }
 
+pub(super) struct RemapResult {
+    pub(super) start: usize,
+    pub(super) first_block: usize,
+    pub(super) has_duplicates: bool,
+    pub(super) axiom_upgrades: usize,
+}
+
+#[inline]
+fn reserve_tight<T>(v: &mut Vec<T>, extra: usize, max_slack: usize) {
+    let need = v.len().saturating_add(extra);
+    if v.capacity() < need {
+        // Grow by ~1.25x (capped at `max_slack`) instead of Rust's 2x doubling so large
+        // `.olean` closures avoid multi-hundred-MiB over-allocation spikes on tail merges.
+        let slack = (need / 4).min(max_slack).max(16_384);
+        v.reserve_exact(extra.saturating_add(slack));
+    }
+}
+
 impl RemapBuf {
     pub(super) fn new() -> Self {
         Self {
@@ -313,7 +331,7 @@ impl RemapBuf {
         &mut self,
         dst: &mut GlobalArena,
         mut src: GlobalArena,
-    ) -> Result<(usize, usize)> {
+    ) -> Result<RemapResult> {
         let start = dst.num_decls();
         if start
             .checked_add(src.num_decls())
@@ -338,6 +356,10 @@ impl RemapBuf {
 
         if dst.is_uninterned_exprs() {
             self.exprs.clear();
+            reserve_tight(&mut dst.expr_hot, src.expr_hot.len(), 2 * 1024 * 1024);
+            reserve_tight(&mut dst.expr_uses, src.expr_uses.len(), 2 * 1024 * 1024);
+            reserve_tight(&mut dst.cold_binders, src.cold_binders.len(), 512 * 1024);
+            reserve_tight(&mut dst.cold_levels, src.cold_levels.len(), 512 * 1024);
             let base = dst.append_uninterned_exprs_bulk(&mut src, &self.names, &self.levels)?;
             self.expr_offset = Some(base);
         } else {
@@ -345,11 +367,22 @@ impl RemapBuf {
         }
 
         let src_decls = std::mem::take(&mut src.decls);
-        dst.decls.reserve(src_decls.len());
+        reserve_tight(&mut dst.decls, src_decls.len(), 65_536);
+        let mut has_duplicates = false;
+        let mut axiom_upgrades = 0usize;
         for mut d in src_decls {
             self.remap_decl(&mut d);
             let id = DeclId(dst.decls.len() as u32);
-            dst.decl_by_name.entry(d.name()).or_insert(id);
+            if let Some(&existing_id) = dst.decl_by_name.get(&d.name()) {
+                has_duplicates = true;
+                if matches!(dst.decls[existing_id.0 as usize], Decl::Axiom { .. })
+                    && matches!(d, Decl::Theorem { .. })
+                {
+                    axiom_upgrades += 1;
+                }
+            } else {
+                dst.decl_by_name.insert(d.name(), id);
+            }
             dst.decls.push(d);
         }
         let src_blocks = std::mem::take(&mut src.inductive_blocks);
@@ -374,7 +407,12 @@ impl RemapBuf {
             dst.extra_theorems.push(d);
         }
         drop(src);
-        Ok((start, first_block))
+        Ok(RemapResult {
+            start,
+            first_block,
+            has_duplicates,
+            axiom_upgrades,
+        })
     }
 
     pub(super) fn remap_checks(&self, checks: &mut [DeferredPropCheck]) {
