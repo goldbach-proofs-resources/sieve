@@ -154,43 +154,23 @@ impl Check<'_> {
             1 => {
                 let x = self.h.args[sa];
                 let y = self.h.args[sb];
-                if x == y {
-                    return true;
-                }
-                if self.h.uf_parent[x as usize] == x && self.h.uf_parent[y as usize] == y {
-                    return false;
-                }
-                self.h.uf_find(x) == self.h.uf_find(y)
+                x == y || self.h.uf_same(x, y)
             }
             2 => {
                 let x0 = self.h.args[sa];
                 let y0 = self.h.args[sb];
-                if x0 != y0
-                    && ((self.h.uf_parent[x0 as usize] == x0
-                        && self.h.uf_parent[y0 as usize] == y0)
-                        || self.h.uf_find(x0) != self.h.uf_find(y0))
-                {
+                if x0 != y0 && !self.h.uf_same(x0, y0) {
                     return false;
                 }
                 let x1 = self.h.args[sa + 1];
                 let y1 = self.h.args[sb + 1];
-                if x1 == y1 {
-                    return true;
-                }
-                if self.h.uf_parent[x1 as usize] == x1 && self.h.uf_parent[y1 as usize] == y1 {
-                    return false;
-                }
-                self.h.uf_find(x1) == self.h.uf_find(y1)
+                x1 == y1 || self.h.uf_same(x1, y1)
             }
             _ => {
                 for i in 0..n {
                     let x = self.h.args[sa + i];
                     let y = self.h.args[sb + i];
-                    if x != y
-                        && ((self.h.uf_parent[x as usize] == x
-                            && self.h.uf_parent[y as usize] == y)
-                            || self.h.uf_find(x) != self.h.uf_find(y))
-                    {
+                    if x != y && !self.h.uf_same(x, y) {
                         return false;
                     }
                 }
@@ -219,7 +199,7 @@ impl Check<'_> {
         // (never canonical UF roots): `compare` is a sound semi-decision procedure with
         // syntactic asymmetries (e.g. 1-field `struct_eta` succeeds on `(S.mk pf, y)`
         // while returning `false` on two stuck neutrals `(x, y)` even when `x ≡ S.mk pf`).
-        if use_uf && self.h.uf_find(a) == self.h.uf_find(b) {
+        if use_uf && self.h.uf_same(a, b) {
             return Ok(true);
         }
         if let Some(v) = self.h.equal.get(a, b) {
@@ -529,38 +509,51 @@ impl Check<'_> {
     }
 
     fn can_speculate_app(&self, a: V, b: V) -> bool {
-        if self.slice(a).len() != self.slice(b).len() {
+        let sa = self.slice(a);
+        let sb = self.slice(b);
+        if sa.len() != sb.len() {
             return false;
         }
+        let mut head_flags = 0u16;
         if let Val::Const(n, _) = self.node(self.head(a)) {
             let fl = self.p.name_flag(n);
+            head_flags = fl;
             if (fl & NAME_FLAG_REC) != 0 {
                 if let Some(DeclKind::Rec(i)) = self.p.get(n).map(|d| d.kind) {
                     let rec = &self.p.recs[i as usize];
                     let Some(pos) = rec.checked_major() else {
                         return false;
                     };
-                    if self.slice(a).get(pos) != self.slice(b).get(pos)
-                        && (fl & NAME_FLAG_REC_TYPE_FAM) == 0
-                    {
+                    if sa.get(pos) != sb.get(pos) && (fl & NAME_FLAG_REC_TYPE_FAM) == 0 {
                         return false;
                     }
                 }
             }
         }
-        !(self.in_speculate
-            && ((self.top(a) != 0
-                && self.top(b) != 0
-                && self
-                    .slice(a)
-                    .iter()
-                    .zip(self.slice(b))
-                    .any(|(&x, &y)| self.different_tags(x, y)))
-                || (self.slice(a).iter().zip(self.slice(b)).any(|(&x, &y)| {
-                    x != y
-                        && (matches!(self.node(x), Val::Lam(..))
-                            || matches!(self.node(y), Val::Lam(..)))
-                }) && self.case_split(a, b))))
+        if !self.in_speculate {
+            return true;
+        }
+        let check_tags = self.top(a) != 0 && self.top(b) != 0;
+        let check_case = (head_flags & (NAME_FLAG_REC | NAME_FLAG_DEF)) != 0;
+        if !check_tags && !check_case {
+            return true;
+        }
+        let mut has_diff_lam = false;
+        for (&x, &y) in sa.iter().zip(sb.iter()) {
+            if x == y {
+                continue;
+            }
+            if check_tags && self.different_tags(x, y) {
+                return false;
+            }
+            if check_case
+                && !has_diff_lam
+                && (matches!(self.node(x), Val::Lam(..)) || matches!(self.node(y), Val::Lam(..)))
+            {
+                has_diff_lam = true;
+            }
+        }
+        !(has_diff_lam && self.case_split(a, b))
     }
 
     /// Universe-invariant `Prop` parameter bitmask for an application head `f`.
@@ -836,7 +829,7 @@ impl Check<'_> {
         for i in 0..n {
             let x = self.h.args[sa + i];
             let y = self.h.args[sb + i];
-            if x == y || (use_uf && self.h.uf_find(x) == self.h.uf_find(y)) {
+            if x == y || (use_uf && self.h.uf_same(x, y)) {
                 continue;
             }
             if i < 64 && (prop_mask & (1u64 << i)) != 0 {
@@ -961,11 +954,12 @@ impl Check<'_> {
         let use_uf = self.transparency == crate::TransparencyMode::All && !self.verify_bypass_eq();
         loop {
             if a == b
-                || (use_uf && self.h.uf_find(a) == self.h.uf_find(b))
-                || path_buf[..path_len]
-                    .iter()
-                    .rev()
-                    .any(|&(l, r)| l == b || r == a)
+                || (path_len > 0
+                    && ((use_uf && self.h.uf_same(a, b))
+                        || path_buf[..path_len]
+                            .iter()
+                            .rev()
+                            .any(|&(l, r)| l == b || r == a)))
             {
                 return Ok(true);
             }
@@ -984,13 +978,13 @@ impl Check<'_> {
                 (Val::App(f, sa, na), Val::App(g, sb, nb))
                     if use_uf
                         && na == nb
-                        && (f == g || self.h.uf_find(f) == self.h.uf_find(g))
+                        && (f == g || self.h.uf_same(f, g))
                         && self.args_uf_congruent_spans(sa as usize, sb as usize, na as usize) =>
                 {
                     return Ok(true);
                 }
                 (Val::Proj(n, i, x), Val::Proj(m, j, y))
-                    if n == m && i == j && use_uf && self.h.uf_find(x) == self.h.uf_find(y) =>
+                    if n == m && i == j && use_uf && self.h.uf_same(x, y) =>
                 {
                     return Ok(true);
                 }

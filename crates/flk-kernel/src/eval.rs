@@ -14,6 +14,9 @@ use crate::{
 impl Check<'_> {
     #[inline(always)]
     pub(crate) fn eval_cache_key(&self, e: E, env: Env) -> Env {
+        if env == 0 {
+            return 0;
+        }
         let usage = self.p.uses[e as usize];
         if usage == 0 {
             0
@@ -38,11 +41,37 @@ impl Check<'_> {
         }
     }
 
+    /// Evaluate a pre-loaded non-`TAG_BVAR` expression node without re-fetching `self.p.expr(e)`.
+    #[inline(always)]
+    pub(crate) fn eval_loaded_non_bvar(&mut self, e: E, node: source::SrcExpr, env: Env) -> R<V> {
+        const SORT_ZERO_RAW: u64 = source::SrcExpr::new(TAG_SORT, 0, 0).raw();
+        debug_assert_ne!(node.tag(), TAG_BVAR);
+        if node.raw() == SORT_ZERO_RAW {
+            return Ok(1);
+        }
+        let key = self.eval_cache_key(e, env);
+        if let Some(cached) = self.h.eval.get_opt(e, key) {
+            if self.verify_active() {
+                self.verify_eval_hit(e, env, cached)?;
+            }
+            return Ok(cached);
+        }
+        if node.tag() == TAG_APP {
+            self.eval_app(e, env, key, node)
+        } else {
+            self.evaluate(e, env, key, node)
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn eval(&mut self, e: E, env: Env) -> R<V> {
+        const SORT_ZERO_RAW: u64 = source::SrcExpr::new(TAG_SORT, 0, 0).raw();
         let node = self.p.expr(e);
         if node.tag() == TAG_BVAR {
             return self.slot(env, node.b());
+        }
+        if node.raw() == SORT_ZERO_RAW {
+            return Ok(1);
         }
         let key = self.eval_cache_key(e, env);
         if let Some(cached) = self.h.eval.get_opt(e, key) {
@@ -72,33 +101,56 @@ impl Check<'_> {
         Ok(v)
     }
 
+    /// Evaluate a pre-loaded non-`TAG_APP` expression node without re-fetching `self.p.expr(e)`
+    /// or testing `TAG_APP`.
+    #[inline(always)]
+    fn eval_non_app(&mut self, e: E, node: source::SrcExpr, env: Env) -> R<V> {
+        const SORT_ZERO_RAW: u64 = source::SrcExpr::new(TAG_SORT, 0, 0).raw();
+        debug_assert_ne!(node.tag(), TAG_APP);
+        if node.tag() == TAG_BVAR {
+            return self.slot(env, node.b());
+        }
+        if node.raw() == SORT_ZERO_RAW {
+            return Ok(1);
+        }
+        let key = self.eval_cache_key(e, env);
+        if let Some(cached) = self.h.eval.get_opt(e, key) {
+            if self.verify_active() {
+                self.verify_eval_hit(e, env, cached)?;
+            }
+            return Ok(cached);
+        }
+        self.evaluate(e, env, key, node)
+    }
+
     #[inline(always)]
     fn eval_call(&mut self, mut call: source::SrcExpr, env: Env) -> R<V> {
         let last = self.eval(call.b(), env)?;
-        let mut p = self.p.expr(call.a());
+        let mut f = call.a();
+        let mut p = self.p.expr(f);
         if p.tag() != TAG_APP {
-            let f = self.eval(call.a(), env)?;
-            return Ok(self.app(f, last));
+            let head = self.eval_non_app(f, p, env)?;
+            return Ok(self.app(head, last));
         }
         let b = self.eval(p.b(), env)?;
-        let mut f = p.a();
+        f = p.a();
         p = self.p.expr(f);
         if p.tag() != TAG_APP {
-            let head = self.eval(f, env)?;
+            let head = self.eval_non_app(f, p, env)?;
             return Ok(self.app2(head, b, last));
         }
         let c = self.eval(p.b(), env)?;
         f = p.a();
         p = self.p.expr(f);
         if p.tag() != TAG_APP {
-            let head = self.eval(f, env)?;
+            let head = self.eval_non_app(f, p, env)?;
             return Ok(self.fixed(head, &[c, b, last]));
         }
         let d = self.eval(p.b(), env)?;
         f = p.a();
         p = self.p.expr(f);
         if p.tag() != TAG_APP {
-            let head = self.eval(f, env)?;
+            let head = self.eval_non_app(f, p, env)?;
             return Ok(self.fixed(head, &[d, c, b, last]));
         }
         let mut stack = [0u32; 16];
@@ -112,7 +164,7 @@ impl Check<'_> {
             let next_f = call.a();
             call = self.p.expr(next_f);
             if call.tag() != TAG_APP {
-                let head = self.eval(next_f, env)?;
+                let head = self.eval_non_app(next_f, call, env)?;
                 return Ok(self.apps(head, &stack[at..]));
             }
         }
@@ -126,7 +178,7 @@ impl Check<'_> {
             let next_f = call.a();
             call = self.p.expr(next_f);
             if call.tag() != TAG_APP {
-                let head = self.eval(next_f, env)?;
+                let head = self.eval_non_app(next_f, call, env)?;
                 tail.reverse();
                 return Ok(self.apps(head, &tail));
             }

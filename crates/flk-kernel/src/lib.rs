@@ -54,7 +54,9 @@ mod eval_workspace_tests;
 #[cfg(test)]
 mod tests;
 
-pub use self::direct::{check_direct_program, DirectProgram, DirectProgramBuilder};
+pub use self::direct::{
+    check_direct_program, DirectAppWriter, DirectProgram, DirectProgramBuilder,
+};
 pub use self::readback::{format_level, pretty_print_expr, PrettyPrinter};
 pub use self::session::{StreamingV2Session, V2Checkpoint, V2Session};
 pub use self::tx::{LocalCtx, LocalCtxCheckpoint, LocalDecl, V2Transaction};

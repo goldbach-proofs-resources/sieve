@@ -516,6 +516,59 @@ fn src_expr_mentions_const(exprs: &[u64], lets: &[(E, E)], root: E, target: Name
     false
 }
 
+/// Zero-overhead direct `App` writer holding mutable borrows to `OwnedProgram::{exprs,uses,uses_hi}`
+/// across an entire canonical `app` run, hoisting `has_mdata` and unifying `fun/arg < cur` with
+/// the `uses` slice lookup.
+pub struct DirectAppWriter<'a> {
+    exprs: &'a mut Vec<u64>,
+    uses: &'a mut Vec<u32>,
+    uses_hi: &'a mut PagedHighUses,
+}
+
+impl DirectAppWriter<'_> {
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.exprs.len()
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.exprs.is_empty()
+    }
+
+    /// Push one `App(fun, arg)` node if `fun < len`, `arg < len`, and `len < MAX_28BIT`.
+    #[inline(always)]
+    pub fn push_checked(&mut self, fun: u32, arg: u32) -> bool {
+        let id = self.exprs.len();
+        if id >= MAX_28BIT {
+            return false;
+        }
+        self.push_under_limit(id, fun, arg)
+    }
+
+    /// Push one `App(fun, arg)` node when the caller has already proved `id < MAX_28BIT`
+    /// (e.g. `fast_app_run_8` where `c < 100_000_000 < MAX_28BIT`).
+    #[inline(always)]
+    pub fn push_under_limit(&mut self, id: usize, fun: u32, arg: u32) -> bool {
+        debug_assert_eq!(id, self.exprs.len());
+        debug_assert_eq!(id, self.uses.len());
+        debug_assert!(id < MAX_28BIT);
+        let Some(&uf) = self.uses.get(fun as usize) else {
+            return false;
+        };
+        let Some(&ua) = self.uses.get(arg as usize) else {
+            return false;
+        };
+        let u = uf | ua;
+        self.exprs.push(SrcExpr::new(TAG_APP, fun, arg).raw());
+        self.uses.push(u);
+        if (u & HIGH_USE) != 0 {
+            DirectProgramBuilder::propagate_high_use_app(self.uses_hi, id as E, fun, arg, uf, ua);
+        }
+        true
+    }
+}
+
 /// Streaming builder populated directly by `flk-frontend::parse::ndjson` without
 /// materializing `GlobalArena`.
 pub struct DirectProgramBuilder {
@@ -793,7 +846,9 @@ impl DirectProgramBuilder {
         let list_id = if levels.is_empty() {
             0
         } else if levels.len() == 1 {
-            self.owned.lists.intern(&[levels[0].0])
+            self.owned.lists.intern_singleton(levels[0].0)
+        } else if levels.len() == 2 {
+            self.owned.lists.intern_pair(levels[0].0, levels[1].0)
         } else {
             self.lvl_buf.clear();
             for &l in levels {
@@ -828,7 +883,7 @@ impl DirectProgramBuilder {
             return None;
         }
         let has_param = self.level_has_param[l0 as usize];
-        let list_id = self.owned.lists.intern(&[l0]);
+        let list_id = self.owned.lists.intern_singleton(l0);
         let uses = if has_param { OPEN_LEVELS } else { 0 };
         self.owned
             .exprs
@@ -848,13 +903,25 @@ impl DirectProgramBuilder {
             return None;
         }
         let has_param = self.level_has_param[l0 as usize] || self.level_has_param[l1 as usize];
-        let list_id = self.owned.lists.intern(&[l0, l1]);
+        let list_id = self.owned.lists.intern_pair(l0, l1);
         let uses = if has_param { OPEN_LEVELS } else { 0 };
         self.owned
             .exprs
             .push(SrcExpr::new(TAG_CONST, name, list_id).raw());
         self.owned.uses.push(uses);
         Some(id as u32)
+    }
+
+    #[inline(always)]
+    pub fn app_writer(&mut self) -> Option<DirectAppWriter<'_>> {
+        if self.has_mdata || self.owned.exprs.len() != self.owned.uses.len() {
+            return None;
+        }
+        Some(DirectAppWriter {
+            exprs: &mut self.owned.exprs,
+            uses: &mut self.owned.uses,
+            uses_hi: &mut self.owned.uses_hi,
+        })
     }
 
     #[cold]
@@ -899,14 +966,17 @@ impl DirectProgramBuilder {
         Some(id as u32)
     }
 
-    #[inline(always)]
-    pub fn push_lam_fast(&mut self, domain_ty: u32, body: u32) -> Option<u32> {
-        let id = self.owned.exprs.len();
-        if self.has_mdata || id >= MAX_28BIT {
-            return None;
-        }
-        let ud = *self.owned.uses.get(domain_ty as usize)?;
-        let ub = *self.owned.uses.get(body as usize)?;
+    #[cold]
+    #[inline(never)]
+    fn push_binder_high_use_fast(
+        &mut self,
+        tag: u32,
+        id: usize,
+        domain_ty: u32,
+        body: u32,
+        ud: u32,
+        ub: u32,
+    ) -> u32 {
         let hb = if (ub & HIGH_USE) != 0 {
             self.owned.uses_hi.get(body)
         } else {
@@ -916,7 +986,7 @@ impl DirectProgramBuilder {
         let uses = ud | blo;
         self.owned
             .exprs
-            .push(SrcExpr::new(TAG_LAM, domain_ty, body).raw());
+            .push(SrcExpr::new(tag, domain_ty, body).raw());
         self.owned.uses.push(uses);
         if (uses & HIGH_USE) != 0 {
             let hd = if (ud & HIGH_USE) != 0 {
@@ -926,6 +996,25 @@ impl DirectProgramBuilder {
             };
             self.owned.uses_hi.set(id as E, hd | bhi);
         }
+        id as u32
+    }
+
+    #[inline(always)]
+    pub fn push_lam_fast(&mut self, domain_ty: u32, body: u32) -> Option<u32> {
+        let id = self.owned.exprs.len();
+        if self.has_mdata || id >= MAX_28BIT {
+            return None;
+        }
+        let ud = *self.owned.uses.get(domain_ty as usize)?;
+        let ub = *self.owned.uses.get(body as usize)?;
+        if ((ud | ub) & HIGH_USE) != 0 {
+            return Some(self.push_binder_high_use_fast(TAG_LAM, id, domain_ty, body, ud, ub));
+        }
+        let uses = ud | ((ub & LOW_USE_MASK) >> 1) | (ub & OPEN_LEVELS);
+        self.owned
+            .exprs
+            .push(SrcExpr::new(TAG_LAM, domain_ty, body).raw());
+        self.owned.uses.push(uses);
         Some(id as u32)
     }
 
@@ -937,25 +1026,14 @@ impl DirectProgramBuilder {
         }
         let ud = *self.owned.uses.get(domain_ty as usize)?;
         let ub = *self.owned.uses.get(body as usize)?;
-        let hb = if (ub & HIGH_USE) != 0 {
-            self.owned.uses_hi.get(body)
-        } else {
-            0
-        };
-        let (blo, bhi) = uses_under_binder(ub, hb);
-        let uses = ud | blo;
+        if ((ud | ub) & HIGH_USE) != 0 {
+            return Some(self.push_binder_high_use_fast(TAG_PI, id, domain_ty, body, ud, ub));
+        }
+        let uses = ud | ((ub & LOW_USE_MASK) >> 1) | (ub & OPEN_LEVELS);
         self.owned
             .exprs
             .push(SrcExpr::new(TAG_PI, domain_ty, body).raw());
         self.owned.uses.push(uses);
-        if (uses & HIGH_USE) != 0 {
-            let hd = if (ud & HIGH_USE) != 0 {
-                self.owned.uses_hi.get(domain_ty)
-            } else {
-                0
-            };
-            self.owned.uses_hi.set(id as E, hd | bhi);
-        }
         Some(id as u32)
     }
 

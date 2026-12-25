@@ -7,8 +7,8 @@
 use super::level::U;
 use super::locals::merge;
 use super::source::{
-    DeclEntry, DeclKind, List, Name, BVAR_MASK, E, OPEN_LEVELS, SORT_ARITY_MASK, SORT_ARITY_NONE,
-    SORT_ARITY_TYPE_BIT, TAG_BVAR, TAG_LAM, TAG_PI,
+    DeclEntry, DeclKind, List, Name, BVAR_MASK, E, HIGH_USE, OPEN_LEVELS, SORT_ARITY_MASK,
+    SORT_ARITY_NONE, SORT_ARITY_TYPE_BIT, TAG_BVAR, TAG_LAM, TAG_PI,
 };
 use super::{
     Check, Env, Scope, SmallArgs, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V,
@@ -871,8 +871,10 @@ impl Check<'_> {
                         let dn = self.p.expr(dom_e);
                         let dom = if dn.tag() == TAG_BVAR && (dn.b() as usize) < peeled {
                             self.h.args[start_i + peeled - 1 - (dn.b() as usize)]
+                        } else if dn.tag() != TAG_BVAR {
+                            self.eval_loaded_non_bvar(dom_e, dn, env)?
                         } else {
-                            self.eval(dom_e, env)?
+                            self.slot(env, dn.b())?
                         };
                         let x = self.h.args[i];
                         self.check(x, dom)?;
@@ -891,7 +893,7 @@ impl Check<'_> {
                             if peeled == 1 && (u & OPEN_LEVELS) == 0 {
                                 env = 0;
                             }
-                            env = self.extend(env, x, e);
+                            env = self.extend_with_uses(env, x, u);
                         }
                     }
                     let tail_node = self.p.expr(e);
@@ -947,13 +949,44 @@ impl Check<'_> {
                     }
                 }
                 if ty == 0 {
-                    let root_env = if (self.p.uses[e as usize] & OPEN_LEVELS) != 0 {
+                    let u = self.p.uses[e as usize];
+                    let root_env = if (u & OPEN_LEVELS) != 0 {
                         self.root(d.params, us)
                     } else {
                         0
                     };
-                    if (self.p.uses[e as usize] & BVAR_MASK) == 0 {
+                    if (u & BVAR_MASK) == 0 {
                         ty = self.eval(e, root_env)?;
+                    } else if (u & HIGH_USE) == 0 && peeled > 0 {
+                        let need = u & BVAR_MASK;
+                        let max_bvar = (u32::BITS - 1 - need.leading_zeros()) as usize;
+                        let mut env = root_env;
+                        if max_bvar < peeled {
+                            for bvar in (0..=max_bvar).rev() {
+                                let slot = if (need & (1u32 << bvar)) != 0 {
+                                    self.h.args[start_i + peeled - 1 - bvar]
+                                } else {
+                                    1
+                                };
+                                env = self.push(env, slot);
+                            }
+                        } else {
+                            let cached = peeled.min(16);
+                            for (k, &next_e) in bodies.iter().enumerate().take(cached) {
+                                let x = self.h.args[start_i + k];
+                                env = self.extend(env, x, next_e);
+                            }
+                            if peeled > 16 {
+                                let mut cur_e = bodies[15];
+                                for k in 16..peeled {
+                                    let next_e = self.p.expr(cur_e).b();
+                                    let x = self.h.args[start_i + k];
+                                    env = self.extend(env, x, next_e);
+                                    cur_e = next_e;
+                                }
+                            }
+                        }
+                        ty = self.eval(e, env)?;
                     } else {
                         let mut env = root_env;
                         let cached = peeled.min(16);

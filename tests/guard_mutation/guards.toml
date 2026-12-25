@@ -895,8 +895,10 @@ anchor = '''                        let dom_e = pi.a();
                         let dn = self.p.expr(dom_e);
                         let dom = if dn.tag() == TAG_BVAR && (dn.b() as usize) < peeled {
                             self.h.args[start_i + peeled - 1 - (dn.b() as usize)]
+                        } else if dn.tag() != TAG_BVAR {
+                            self.eval_loaded_non_bvar(dom_e, dn, env)?
                         } else {
-                            self.eval(dom_e, env)?
+                            self.slot(env, dn.b())?
                         };
                         let x = self.h.args[i];
                         self.check(x, dom)?;'''
@@ -904,8 +906,10 @@ replacement = '''                        let dom_e = pi.a();
                         let dn = self.p.expr(dom_e);
                         let _dom = if dn.tag() == TAG_BVAR && (dn.b() as usize) < peeled {
                             self.h.args[start_i + peeled - 1 - (dn.b() as usize)]
+                        } else if dn.tag() != TAG_BVAR {
+                            self.eval_loaded_non_bvar(dom_e, dn, env)?
                         } else {
-                            self.eval(dom_e, env)?
+                            self.slot(env, dn.b())?
                         };
                         let x = self.h.args[i];'''
 target = "unit_kernel_v2"

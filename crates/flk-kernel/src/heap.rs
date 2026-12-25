@@ -136,9 +136,16 @@ impl Memo {
 
 pub(crate) const MAX_CHECKED_BINDERS: usize = 65_536;
 
+pub(crate) const PUSH_CACHE_BITS: u32 = 15;
+pub(crate) const PUSH_CACHE_LEN: usize = 1 << PUSH_CACHE_BITS;
+pub(crate) const EIGEN_CACHE_BITS: u32 = 12;
+pub(crate) const EIGEN_CACHE_LEN: usize = 1 << EIGEN_CACHE_BITS;
+pub(crate) const PROJ_DEF_BITS: u32 = 14;
+pub(crate) const PROJ_DEF_LEN: usize = 1 << PROJ_DEF_BITS;
+
 /// Cached syntactic single-field extraction for `try_lazy_proj_def_chain`.
 /// Keyed by `(def_name, sname, field_idx, args_len)`; immutable per `ProgramView`.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ProjDefCacheSlot {
     pub(crate) key: u64,
     pub(crate) sname: Name,
@@ -273,15 +280,15 @@ pub(crate) struct Heap {
     pub(crate) roots: Vec<Env>,
     pub(crate) captures: Captures,
     pub(crate) eids: Index,
-    /// L2-resident 256 KiB direct-mapped `(env << 32 | slot) -> child_env` fast-hit cache
-    /// avoiding 64 MiB `eids` probes + 312 MiB `env[i]` dereferences on repeated `Check::push` calls.
-    pub(crate) push_cache: Vec<(u64, Env)>,
+    /// L2-resident direct-mapped `(env << 32 | slot) -> child_env` fast-hit cache
+    /// (32,768 entries, zero bounds checks) avoiding 64 MiB `eids` probes on `Check::push`.
+    pub(crate) push_cache: Option<Box<[(u64, Env); PUSH_CACHE_LEN]>>,
     /// L1/L2-resident 64 KiB direct-mapped `(local_id << 32 | domain) -> Val::Local` cache
-    /// bypassing 64 MiB `DenseIndex` probes on repeated `Check::eigen` binder allocations.
-    pub(crate) eigen_cache: Vec<(u64, V)>,
+    /// (zero bounds checks) bypassing `DenseIndex` probes on repeated `Check::eigen` allocations.
+    pub(crate) eigen_cache: Option<Box<[(u64, V); EIGEN_CACHE_LEN]>>,
     /// L2-resident 384 KiB direct-mapped `(def_name, field_idx, args_len, sname)` cache for
     /// `try_lazy_proj_def_chain` (immutable per `ProgramView`; cleared on program invalidation).
-    pub(crate) proj_def_cache: Vec<ProjDefCacheSlot>,
+    pub(crate) proj_def_cache: Option<Box<[ProjDefCacheSlot; PROJ_DEF_LEN]>>,
     pub(crate) eval: ValueCache,
     pub(crate) replaced: Map<(V, V, V), V>,
     /// Cold deep-binder `replace` negative memoization: tracks up to 16 hot local variables
@@ -419,9 +426,9 @@ impl Heap {
             roots: Vec::with_capacity(64),
             captures: Captures::default(),
             eids: Index::with_half_cap_limit(table_cap),
-            push_cache: Vec::new(),
-            eigen_cache: Vec::new(),
-            proj_def_cache: Vec::new(),
+            push_cache: None,
+            eigen_cache: None,
+            proj_def_cache: None,
             eval: ValueCache::default(),
             replaced: Map::default(),
             replace_lacks_locals: [0; 16],
@@ -448,9 +455,8 @@ impl Heap {
         s
     }
 
-    #[inline(always)]
-    pub(crate) fn uf_find(&mut self, mut x: V) -> V {
-        let mut p = self.uf_parent[x as usize];
+    #[inline(never)]
+    fn uf_find_slow(&mut self, mut x: V, mut p: V) -> V {
         while p != x {
             let gp = self.uf_parent[p as usize];
             self.uf_parent[x as usize] = gp;
@@ -458,6 +464,31 @@ impl Heap {
             p = self.uf_parent[x as usize];
         }
         x
+    }
+
+    #[inline(always)]
+    pub(crate) fn uf_find(&mut self, x: V) -> V {
+        let p = self.uf_parent[x as usize];
+        if p == x {
+            x
+        } else {
+            self.uf_find_slow(x, p)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn uf_same(&mut self, a: V, b: V) -> bool {
+        let pa = self.uf_parent[a as usize];
+        let pb = self.uf_parent[b as usize];
+        if pa == pb {
+            return true;
+        }
+        if pa == a && pb == b {
+            return false;
+        }
+        let ra = if pa == a { a } else { self.uf_find_slow(a, pa) };
+        let rb = if pb == b { b } else { self.uf_find_slow(b, pb) };
+        ra == rb
     }
 
     #[inline(always)]
@@ -532,11 +563,11 @@ impl Heap {
         }
         self.ids.clear_and_shrink(ids_cap);
         self.eids.clear_and_shrink(eids_cap);
-        if !self.push_cache.is_empty() {
-            self.push_cache.fill((0, 0));
+        if let Some(cache) = self.push_cache.as_deref_mut() {
+            cache.fill((0, 0));
         }
-        if !self.eigen_cache.is_empty() {
-            self.eigen_cache.fill((0, 0));
+        if let Some(cache) = self.eigen_cache.as_deref_mut() {
+            cache.fill((0, 0));
         }
         self.eval.clear();
         self.roots.clear();
@@ -616,7 +647,7 @@ impl Heap {
         if self.env.capacity() > 131_072 {
             self.env.shrink_to(65_536);
         }
-        self.proj_def_cache.clear();
+        self.proj_def_cache = None;
         self.captures.clear_all();
         self.clear_count = next_clear;
         self.init();
@@ -666,10 +697,37 @@ impl Heap {
         if self.checked_binders.capacity() > 16_384 {
             self.checked_binders = Vec::new();
         }
-        self.proj_def_cache = Vec::new();
+        self.proj_def_cache = None;
         self.captures.clear_all();
         self.clear_count = next_clear;
         self.init();
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_push_cache() -> Box<[(u64, Env); PUSH_CACHE_LEN]> {
+        vec![(0, 0); PUSH_CACHE_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed push_cache size")
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_eigen_cache() -> Box<[(u64, V); EIGEN_CACHE_LEN]> {
+        vec![(0, 0); EIGEN_CACHE_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed eigen_cache size")
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_proj_def_cache() -> Box<[ProjDefCacheSlot; PROJ_DEF_LEN]> {
+        vec![ProjDefCacheSlot::default(); PROJ_DEF_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed proj_def_cache size")
     }
 
     #[inline]

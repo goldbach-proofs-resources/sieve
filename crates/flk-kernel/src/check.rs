@@ -269,6 +269,35 @@ impl<'a> Check<'a> {
         self.reg2(f, x0, x1)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn args_offset_overflow() -> ! {
+        panic!("argument slice offset overflow")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn arity_overflow() -> ! {
+        panic!("application arity overflow")
+    }
+
+    #[inline(always)]
+    fn args_start_u32(&self) -> u32 {
+        let n = self.h.args.len();
+        if n > u32::MAX as usize {
+            Self::args_offset_overflow();
+        }
+        n as u32
+    }
+
+    #[inline(always)]
+    fn arity_u32(n: usize) -> u32 {
+        if n > u32::MAX as usize {
+            Self::arity_overflow();
+        }
+        n as u32
+    }
+
     /// Zero-slice specialized 1-argument `Val::App` registration.
     #[inline]
     pub(crate) fn reg1(&mut self, f: V, x0: V) -> V {
@@ -285,7 +314,7 @@ impl<'a> Check<'a> {
         }
         let top = merge(self.top(f), self.top(x0));
         assert!(id < ABS as usize, "value ID overlaps abstraction tag");
-        let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
+        let start = self.args_start_u32();
         self.h.args.push(x0);
         self.h.val.push(Val::App(f, start, 1));
         self.h.memo.push(Memo {
@@ -311,10 +340,52 @@ impl<'a> Check<'a> {
         }
         let top = merge(merge(self.top(f), self.top(x0)), self.top(x1));
         assert!(id < ABS as usize, "value ID overlaps abstraction tag");
-        let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
+        let start = self.args_start_u32();
         self.h.args.push(x0);
         self.h.args.push(x1);
         self.h.val.push(Val::App(f, start, 2));
+        self.h.memo.push(Memo {
+            top,
+            ..Default::default()
+        });
+        self.h.uf_parent.push(id as V);
+        id as V
+    }
+
+    #[inline(never)]
+    fn apps_extend(&mut self, f: V, g: V, f_start: u32, f_len: u32, xs: &[V]) -> V {
+        let f_s = f_start as usize;
+        let f_n = f_len as usize;
+        let total = f_n + xs.len();
+        let mut h = g;
+        for &x in &self.h.args[f_s..f_s + f_n] {
+            h = fold(h, x);
+        }
+        for &x in xs {
+            h = fold(h, x);
+        }
+        let n = Self::arity_u32(total);
+        let vals = &self.h.val;
+        let args = &self.h.args;
+        let id = vals.len();
+        if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
+            matches!(vals[j], Val::App(h_g, start, k)
+                if g == h_g && n == k
+                    && eq_v_slice(&args[f_s..f_s + f_n], &args[start as usize..][..f_n])
+                    && eq_v_slice(xs, &args[start as usize + f_n..][..xs.len()]))
+        }) {
+            return existing;
+        }
+        let mut top = self.top(f);
+        for &x in xs {
+            top = merge(top, self.top(x));
+        }
+        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+        let start = self.args_start_u32();
+        self.h.args.reserve(total);
+        self.h.args.extend_from_within(f_s..f_s + f_n);
+        self.h.args.extend_from_slice(xs);
+        self.h.val.push(Val::App(g, start, n));
         self.h.memo.push(Memo {
             top,
             ..Default::default()
@@ -329,44 +400,7 @@ impl<'a> Check<'a> {
             return f;
         }
         if let Val::App(g, f_start, f_len) = self.node(f) {
-            let f_s = f_start as usize;
-            let f_n = f_len as usize;
-            let total = f_n + xs.len();
-            let mut h = g;
-            for &x in &self.h.args[f_s..f_s + f_n] {
-                h = fold(h, x);
-            }
-            for &x in xs {
-                h = fold(h, x);
-            }
-            let n = u32::try_from(total).expect("application arity overflow");
-            let vals = &self.h.val;
-            let args = &self.h.args;
-            let id = vals.len();
-            if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
-                matches!(vals[j], Val::App(h_g, start, k)
-                    if g == h_g && n == k
-                        && eq_v_slice(&args[f_s..f_s + f_n], &args[start as usize..][..f_n])
-                        && eq_v_slice(xs, &args[start as usize + f_n..][..xs.len()]))
-            }) {
-                return existing;
-            }
-            let mut top = self.top(f);
-            for &x in xs {
-                top = merge(top, self.top(x));
-            }
-            assert!(id < ABS as usize, "value ID overlaps abstraction tag");
-            let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
-            self.h.args.reserve(total);
-            self.h.args.extend_from_within(f_s..f_s + f_n);
-            self.h.args.extend_from_slice(xs);
-            self.h.val.push(Val::App(g, start, n));
-            self.h.memo.push(Memo {
-                top,
-                ..Default::default()
-            });
-            self.h.uf_parent.push(id as V);
-            return id as V;
+            return self.apps_extend(f, g, f_start, f_len, xs);
         }
         self.reg(f, xs)
     }
@@ -401,7 +435,7 @@ impl<'a> Check<'a> {
             top = merge(top, self.top(x));
         }
         assert!(id < ABS as usize, "value ID overlaps abstraction tag");
-        let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
+        let start = self.args_start_u32();
         self.h.args.extend_from_slice(xs);
         self.h.val.push(Val::App(f, start, n));
         self.h.memo.push(Memo {
@@ -418,7 +452,7 @@ impl<'a> Check<'a> {
         for &x in xs {
             h = fold(h, x);
         }
-        let n = u32::try_from(xs.len()).expect("application arity overflow");
+        let n = Self::arity_u32(xs.len());
         let vals = &self.h.val;
         let args = &self.h.args;
         let id = vals.len();
@@ -433,7 +467,7 @@ impl<'a> Check<'a> {
             top = merge(top, self.top(x));
         }
         assert!(id < ABS as usize, "value ID overlaps abstraction tag");
-        let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
+        let start = self.args_start_u32();
         self.h.args.extend_from_slice(xs);
         self.h.val.push(Val::App(f, start, n));
         self.h.memo.push(Memo {
@@ -451,7 +485,7 @@ impl<'a> Check<'a> {
         for &x in &self.h.args[span_start..span_start + span_len] {
             h = fold(h, x);
         }
-        let n = u32::try_from(span_len).expect("application arity overflow");
+        let n = Self::arity_u32(span_len);
         let vals = &self.h.val;
         let args = &self.h.args;
         let id = vals.len();
@@ -467,7 +501,7 @@ impl<'a> Check<'a> {
             top = merge(top, self.top(x));
         }
         assert!(id < ABS as usize, "value ID overlaps abstraction tag");
-        let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
+        let start = self.args_start_u32();
         self.h
             .args
             .extend_from_within(span_start..span_start + span_len);
@@ -495,7 +529,7 @@ impl<'a> Check<'a> {
         }
         h = fold(h, extra);
         let total = span_len + 1;
-        let n = u32::try_from(total).expect("application arity overflow");
+        let n = Self::arity_u32(total);
         let vals = &self.h.val;
         let args = &self.h.args;
         let id = vals.len();
@@ -512,13 +546,65 @@ impl<'a> Check<'a> {
             top = merge(top, self.top(x));
         }
         assert!(id < ABS as usize, "value ID overlaps abstraction tag");
-        let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
+        let start = self.args_start_u32();
         self.h.args.reserve(total);
         self.h
             .args
             .extend_from_within(span_start..span_start + span_len);
         self.h.args.push(extra);
         self.h.val.push(Val::App(f, start, n));
+        self.h.memo.push(Memo {
+            top,
+            ..Default::default()
+        });
+        self.h.uf_parent.push(id as V);
+        id as V
+    }
+
+    #[inline(never)]
+    fn apps_from_span_extend(
+        &mut self,
+        f: V,
+        g: V,
+        f_start: u32,
+        f_len: u32,
+        span_start: usize,
+        span_len: usize,
+    ) -> V {
+        let f_s = f_start as usize;
+        let f_n = f_len as usize;
+        let total = f_n + span_len;
+        let mut h = g;
+        for &x in &self.h.args[f_s..f_s + f_n] {
+            h = fold(h, x);
+        }
+        for &x in &self.h.args[span_start..span_start + span_len] {
+            h = fold(h, x);
+        }
+        let n = Self::arity_u32(total);
+        let vals = &self.h.val;
+        let args = &self.h.args;
+        let id = vals.len();
+        if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
+            matches!(vals[j], Val::App(h_g, start, k)
+                if g == h_g && n == k
+                    && eq_v_slice(&args[f_s..f_s + f_n], &args[start as usize..][..f_n])
+                    && eq_v_slice(&args[span_start..span_start + span_len], &args[start as usize + f_n..][..span_len]))
+        }) {
+            return existing;
+        }
+        let mut top = self.top(f);
+        for &x in &self.h.args[span_start..span_start + span_len] {
+            top = merge(top, self.top(x));
+        }
+        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+        let start = self.args_start_u32();
+        self.h.args.reserve(total);
+        self.h.args.extend_from_within(f_s..f_s + f_n);
+        self.h
+            .args
+            .extend_from_within(span_start..span_start + span_len);
+        self.h.val.push(Val::App(g, start, n));
         self.h.memo.push(Memo {
             top,
             ..Default::default()
@@ -535,46 +621,7 @@ impl<'a> Check<'a> {
             return f;
         }
         if let Val::App(g, f_start, f_len) = self.node(f) {
-            let f_s = f_start as usize;
-            let f_n = f_len as usize;
-            let total = f_n + span_len;
-            let mut h = g;
-            for &x in &self.h.args[f_s..f_s + f_n] {
-                h = fold(h, x);
-            }
-            for &x in &self.h.args[span_start..span_start + span_len] {
-                h = fold(h, x);
-            }
-            let n = u32::try_from(total).expect("application arity overflow");
-            let vals = &self.h.val;
-            let args = &self.h.args;
-            let id = vals.len();
-            if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
-                matches!(vals[j], Val::App(h_g, start, k)
-                    if g == h_g && n == k
-                        && eq_v_slice(&args[f_s..f_s + f_n], &args[start as usize..][..f_n])
-                        && eq_v_slice(&args[span_start..span_start + span_len], &args[start as usize + f_n..][..span_len]))
-            }) {
-                return existing;
-            }
-            let mut top = self.top(f);
-            for &x in &self.h.args[span_start..span_start + span_len] {
-                top = merge(top, self.top(x));
-            }
-            assert!(id < ABS as usize, "value ID overlaps abstraction tag");
-            let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
-            self.h.args.reserve(total);
-            self.h.args.extend_from_within(f_s..f_s + f_n);
-            self.h
-                .args
-                .extend_from_within(span_start..span_start + span_len);
-            self.h.val.push(Val::App(g, start, n));
-            self.h.memo.push(Memo {
-                top,
-                ..Default::default()
-            });
-            self.h.uf_parent.push(id as V);
-            return id as V;
+            return self.apps_from_span_extend(f, g, f_start, f_len, span_start, span_len);
         }
         self.reg_from_span(f, span_start, span_len)
     }
@@ -646,12 +693,13 @@ impl<'a> Check<'a> {
     /// Allocate a deterministic reusable eigen-variable avoiding all slots in `top` and `domain`.
     #[inline(always)]
     pub(crate) fn eigen(&mut self, domain: V, top: u32) -> V {
-        const EIGEN_CACHE_BITS: u32 = 12;
         let used = merge(top, self.top(domain));
         let id = locals::fresh(used, domain);
         let key = (u64::from(id) << 32) | u64::from(domain);
-        let idx = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - EIGEN_CACHE_BITS)) as usize;
-        if let Some(&(ck, cv)) = self.h.eigen_cache.get(idx) {
+        let idx = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - crate::heap::EIGEN_CACHE_BITS))
+            as usize;
+        if let Some(cache) = self.h.eigen_cache.as_deref() {
+            let (ck, cv) = cache[idx];
             if ck == key {
                 return cv;
             }
@@ -661,12 +709,12 @@ impl<'a> Check<'a> {
 
     #[inline(never)]
     fn eigen_miss(&mut self, id: u32, domain: V, key: u64, idx: usize) -> V {
-        const EIGEN_CACHE_LEN: usize = 1 << 12;
         let v = self.v(Val::Local(id, domain));
-        if self.h.eigen_cache.is_empty() {
-            self.h.eigen_cache = vec![(0, 0); EIGEN_CACHE_LEN];
-        }
-        self.h.eigen_cache[idx] = (key, v);
+        let cache = self
+            .h
+            .eigen_cache
+            .get_or_insert_with(Heap::alloc_eigen_cache);
+        cache[idx] = (key, v);
         v
     }
 
@@ -763,7 +811,6 @@ impl<'a> Check<'a> {
 
     #[inline]
     pub(crate) fn push(&mut self, env: Env, x: V) -> Env {
-        const PUSH_CACHE_BITS: u32 = 15;
         if x == 1 {
             let v = self.h.env[env as usize].pad;
             if v != 0 {
@@ -773,8 +820,9 @@ impl<'a> Check<'a> {
         }
         let key = u64::from(x) | (u64::from(env) << 32);
         let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let pidx = (mixed >> (64 - PUSH_CACHE_BITS)) as usize;
-        if let Some(&(ck, cid)) = self.h.push_cache.get(pidx) {
+        let pidx = (mixed >> (64 - crate::heap::PUSH_CACHE_BITS)) as usize;
+        if let Some(cache) = self.h.push_cache.as_deref() {
+            let (ck, cid) = cache[pidx];
             if ck == key {
                 return cid;
             }
@@ -810,51 +858,51 @@ impl<'a> Check<'a> {
 
     #[inline(never)]
     fn push_miss(&mut self, env: Env, x: V, key: u64, hash: u32, pidx: usize) -> Env {
-        const PUSH_CACHE_LEN: usize = 1 << 15;
         let nodes = &self.h.env;
-        if let Some(id) = self.h.eids.register(nodes.len(), hash, |i| {
+        let res = if let Some(id) = self.h.eids.register(nodes.len(), hash, |i| {
             nodes[i].jump[1] == env && nodes[i].slot == x
         }) {
-            if self.h.push_cache.is_empty() {
-                self.h.push_cache = vec![(0, 0); PUSH_CACHE_LEN];
-            }
-            self.h.push_cache[pidx] = (key, id);
-            return id;
-        }
-        let next_id = self.h.env.len() as Env;
-        let parent = self.h.env[env as usize];
-        let jump = [
-            next_id,
-            env,
-            parent.jump[1],
-            parent.jump[2],
-            parent.jump[3],
-            parent.jump[4],
-            parent.jump[5],
-            parent.jump[6],
-            parent.jump[7],
-        ];
-        let b = Binding {
-            slot: x,
-            sub: parent.sub,
-            jump,
-            pad: 0,
-            top: merge(parent.top, self.top(x)),
+            id
+        } else {
+            let next_id = self.h.env.len() as Env;
+            let parent = self.h.env[env as usize];
+            let jump = [
+                next_id,
+                env,
+                parent.jump[1],
+                parent.jump[2],
+                parent.jump[3],
+                parent.jump[4],
+                parent.jump[5],
+                parent.jump[6],
+                parent.jump[7],
+            ];
+            let b = Binding {
+                slot: x,
+                sub: parent.sub,
+                jump,
+                pad: 0,
+                top: merge(parent.top, self.top(x)),
+            };
+            self.binding(b)
         };
-        if self.h.push_cache.is_empty() {
-            self.h.push_cache = vec![(0, 0); PUSH_CACHE_LEN];
-        }
-        self.h.push_cache[pidx] = (key, next_id);
-        self.binding(b)
+        let cache = self.h.push_cache.get_or_insert_with(Heap::alloc_push_cache);
+        cache[pidx] = (key, res);
+        res
     }
 
     #[inline(always)]
-    pub(crate) fn extend(&mut self, env: Env, x: V, body: E) -> Env {
-        match self.p.uses[body as usize] & BVAR_MASK {
+    pub(crate) fn extend_with_uses(&mut self, env: Env, x: V, body_uses: u32) -> Env {
+        match body_uses & BVAR_MASK {
             0 => self.h.roots[self.h.env[env as usize].sub as usize],
             mask if (mask & 1) == 0 => self.push(env, 1),
             _ => self.push(env, x),
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn extend(&mut self, env: Env, x: V, body: E) -> Env {
+        self.extend_with_uses(env, x, self.p.uses[body as usize])
     }
 
     #[inline(always)]
@@ -1016,6 +1064,13 @@ impl<'a> Check<'a> {
 
     #[inline(always)]
     pub(crate) fn slot(&self, env: Env, i: u32) -> R<V> {
+        if i == 0 {
+            let v = self.h.env[env as usize].slot;
+            if v != 0 {
+                return Ok(v);
+            }
+            return Err(Self::loose_bvar_err(0));
+        }
         if i >= env {
             return Err(Self::loose_bvar_err(i));
         }

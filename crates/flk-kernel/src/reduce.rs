@@ -146,10 +146,33 @@ impl Check<'_> {
                         return Ok(self.apps_from_span(pv, start + peeled, len - peeled));
                     }
                 }
-            } else if (self.p.uses[body_e as usize] & BVAR_MASK) == 0 {
-                let root_sub = self.h.roots[self.h.env[env as usize].sub as usize];
+            }
+            let body_u = self.p.uses[body_e as usize];
+            if (body_u & BVAR_MASK) == 0 {
+                let root_sub = if (body_u & OPEN_LEVELS) != 0 {
+                    self.h.roots[self.h.env[env as usize].sub as usize]
+                } else {
+                    0
+                };
                 let body = self.eval(body_e, root_sub)?;
                 return Ok(self.apps_from_span(body, start + peeled, len - peeled));
+            }
+            if self.h.env[env as usize].slot == 0 && (body_u & HIGH_USE) == 0 {
+                let need = body_u & BVAR_MASK;
+                let max_bvar = (u32::BITS - 1 - need.leading_zeros()) as usize;
+                if max_bvar < peeled {
+                    let mut cur_env = if (body_u & OPEN_LEVELS) != 0 { env } else { 0 };
+                    for bvar in (0..=max_bvar).rev() {
+                        let slot = if (need & (1u32 << bvar)) != 0 {
+                            self.h.args[start + peeled - 1 - bvar]
+                        } else {
+                            1
+                        };
+                        cur_env = self.push(cur_env, slot);
+                    }
+                    let body = self.eval(body_e, cur_env)?;
+                    return Ok(self.apps_from_span(body, start + peeled, len - peeled));
+                }
             }
             let cached = peeled.min(8);
             for (i, &next_e) in bodies.iter().enumerate().take(cached) {
@@ -346,7 +369,7 @@ impl Check<'_> {
             && !self.h.k_impure_core.is_empty()
             && self.transparency == crate::TransparencyMode::All
             && self.h.k_impure_core.contains(&t)
-            && self.h.uf_find(t) != self.h.uf_find(c)
+            && !self.h.uf_same(t, c)
         {
             self.whnf_used_k = true;
             self.eq_impure = true;
@@ -358,7 +381,7 @@ impl Check<'_> {
         if (raw & ABS) != 0 {
             let v = raw & !ABS;
             if self.transparency == crate::TransparencyMode::All {
-                if self.h.uf_find(t) != self.h.uf_find(v) {
+                if !self.h.uf_same(t, v) {
                     self.whnf_used_k = true;
                     self.eq_impure = true;
                 } else {
@@ -563,8 +586,6 @@ impl Check<'_> {
         let (_, sname, field_idx) = chain[*chain_len - 1];
         // Fast O(1) cache lookup for single-hop extraction (`*chain_len == 1` or first hop),
         // skipping repeated `TAG_LAM` walks, `match_ctor_field_src`, and `is_def_body_binder_free`.
-        const PROJ_DEF_BITS: u32 = 14;
-        const PROJ_DEF_LEN: usize = 1 << PROJ_DEF_BITS;
         let can_cache = field_idx < 65_536 && args_len < 65_536;
         let cache_key = if can_cache {
             (u64::from(n) << 32) | (u64::from(field_idx) << 16) | (args_len as u64)
@@ -572,9 +593,10 @@ impl Check<'_> {
             0
         };
         let cache_idx = ((cache_key ^ u64::from(sname)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-            >> (64 - PROJ_DEF_BITS)) as usize;
+            >> (64 - crate::heap::PROJ_DEF_BITS)) as usize;
         if can_cache && *chain_len == 1 {
-            if let Some(&slot) = self.h.proj_def_cache.get(cache_idx) {
+            if let Some(cache) = self.h.proj_def_cache.as_deref() {
+                let slot = cache[cache_idx];
                 if slot.key == cache_key && slot.sname == sname && slot.ctor_name != 0 {
                     if slot.target == u32::MAX {
                         return Ok(None);
@@ -616,10 +638,11 @@ impl Check<'_> {
         let Some(first_match) = self.match_ctor_field_src(body_e, sname, field_idx, extra_args)
         else {
             if can_cache && *chain_len == 1 {
-                if self.h.proj_def_cache.is_empty() {
-                    self.h.proj_def_cache = vec![ProjDefCacheSlot::default(); PROJ_DEF_LEN];
-                }
-                self.h.proj_def_cache[cache_idx] = ProjDefCacheSlot {
+                let cache = self
+                    .h
+                    .proj_def_cache
+                    .get_or_insert_with(crate::Heap::alloc_proj_def_cache);
+                cache[cache_idx] = ProjDefCacheSlot {
                     key: cache_key,
                     sname,
                     ctor_name: 1,
@@ -640,10 +663,11 @@ impl Check<'_> {
                     && ctor_name != 0
                     && peeled <= PROJ_DEF_PEELED_MASK as usize
                 {
-                    if self.h.proj_def_cache.is_empty() {
-                        self.h.proj_def_cache = vec![ProjDefCacheSlot::default(); PROJ_DEF_LEN];
-                    }
-                    self.h.proj_def_cache[cache_idx] = ProjDefCacheSlot {
+                    let cache = self
+                        .h
+                        .proj_def_cache
+                        .get_or_insert_with(crate::Heap::alloc_proj_def_cache);
+                    cache[cache_idx] = ProjDefCacheSlot {
                         key: cache_key,
                         sname,
                         ctor_name,
@@ -676,10 +700,11 @@ impl Check<'_> {
             let mut fuel = 32u8;
             let is_bf =
                 is_def_body_binder_free(self.p.exprs, self.p.uses, cur_e, peeled, 10, &mut fuel);
-            if self.h.proj_def_cache.is_empty() {
-                self.h.proj_def_cache = vec![ProjDefCacheSlot::default(); PROJ_DEF_LEN];
-            }
-            self.h.proj_def_cache[cache_idx] = ProjDefCacheSlot {
+            let cache = self
+                .h
+                .proj_def_cache
+                .get_or_insert_with(crate::Heap::alloc_proj_def_cache);
+            cache[cache_idx] = ProjDefCacheSlot {
                 key: cache_key,
                 sname,
                 ctor_name,
@@ -771,6 +796,26 @@ impl Check<'_> {
                     continue;
                 }
                 break;
+            }
+            if let Val::Const(k, _) = self.node(self.head(base)) {
+                if (self.p.name_flag(k) & NAME_FLAG_CTOR) != 0 {
+                    if let Some(ctor) = self.p.ctor(k) {
+                        let (_, _, cur_i) = chain[chain_len - 1];
+                        let Some(field) = self.arg_at(base, (ctor.params + cur_i) as usize) else {
+                            return Err(V2Error::invalid(
+                                "PROJ_MISSING_FIELD",
+                                "constructor field missing",
+                            ));
+                        };
+                        self.charge_step()?;
+                        chain_len -= 1;
+                        base = field;
+                        if chain_len == 0 {
+                            return Ok(CoreStep::Continue(base));
+                        }
+                        continue;
+                    }
+                }
             }
             if self.is_proj_stuck_neutral(base) {
                 for &(pv, _, _) in &chain[1..chain_len] {

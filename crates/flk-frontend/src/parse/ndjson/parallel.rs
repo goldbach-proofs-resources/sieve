@@ -22,7 +22,7 @@ use std::sync::{mpsc, Arc};
 
 use memchr::{memchr, memrchr};
 
-use super::compact::{AsciiIe, Compact};
+use super::compact::{load_u32, load_u64, parse_u32_1to8, AsciiIe, Compact};
 use super::framer::NdjsonStreamSummary;
 use super::schema::NdjsonParser;
 use super::DEFAULT_MAX_NDJSON_LINE_BYTES;
@@ -327,6 +327,67 @@ fn parse_chunk_to_slab(window: &[u8], start: usize, end: usize, slab: &mut Worke
 
         // Dedicated tight inner loop for consecutive canonical `app` lines (~75-80% of stream).
         if b2 == b'a' {
+            if ie_known && cur_ie < 100_000_000 && (8..=10).contains(&ie.tot) && rest.len() >= 64 {
+                const PFX_LO: u64 = u64::from_le_bytes(*b"{\"app\":{");
+                const PFX_HI: u64 = u64::from_le_bytes(*b":{\"arg\":");
+                const SEP_FN: u64 = u64::from_le_bytes(*b",\"fn\":\0\0");
+                const MASK_6: u64 = 0x0000_ffff_ffff_ffff;
+                const SEP_IE: u64 = u64::from_le_bytes(*b"},\"ie\":\0");
+                const MASK_7: u64 = 0x00ff_ffff_ffff_ffff;
+
+                let mut tot = ie.tot as usize;
+                let mut off = tot - 8;
+                let mut head4 = ie.head4;
+                let mut tail8 = ie.tail8;
+                let mut c = cur_ie;
+                while c < 100_000_000 && rest.len() >= 64 {
+                    let w: &[u8; 64] = rest[..64].try_into().unwrap();
+                    if ((load_u64(&w[0..]) ^ PFX_LO) | (load_u64(&w[6..]) ^ PFX_HI)) != 0 {
+                        break;
+                    }
+                    let Some((arg, n1)) = parse_u32_1to8(load_u64(&w[14..])) else {
+                        break;
+                    };
+                    let p_sep1 = 14 + n1;
+                    if (load_u64(&w[p_sep1..]) & MASK_6) != SEP_FN {
+                        break;
+                    }
+                    let p_fn = p_sep1 + 6;
+                    let Some((fun, n2)) = parse_u32_1to8(load_u64(&w[p_fn..])) else {
+                        break;
+                    };
+                    let p_sep2 = p_fn + n2;
+                    if (load_u64(&w[p_sep2..]) & MASK_7) != SEP_IE {
+                        break;
+                    }
+                    let p_ie = p_sep2 + 7;
+                    if load_u32(&w[p_ie..]) != head4 || load_u64(&w[p_ie + off..]) != tail8 {
+                        break;
+                    }
+                    recs.push(PackedRec::new(REC_APP, c, fun, arg, 0));
+                    c += 1;
+                    let adv = (p_ie + tot).min(64);
+                    rest = &rest[adv..];
+                    if ((tail8 >> 40) as u8) < b'9' {
+                        tail8 += 1u64 << 40;
+                    } else if ((tail8 >> 32) as u8) < b'9' {
+                        tail8 = tail8 - (9u64 << 40) + (1u64 << 32);
+                    } else {
+                        ie.set(c);
+                        tot = (ie.tot as usize).min(10);
+                        off = tot.saturating_sub(8);
+                        head4 = ie.head4;
+                        tail8 = ie.tail8;
+                    }
+                }
+                cur_ie = c;
+                ie.val = c;
+                ie.head4 = head4;
+                ie.tail8 = tail8;
+                if rest.is_empty() || rest.get(2) != Some(&b'a') {
+                    continue;
+                }
+            }
             while let Some(after_pfx) = rest.strip_prefix(br#"{"app":{"arg":"#) {
                 let mut c = Compact(after_pfx);
                 let Some(arg) = c.number_u32() else {
@@ -471,6 +532,82 @@ fn parse_chunk_to_slab(window: &[u8], start: usize, end: usize, slab: &mut Worke
                 }
             }
             b'c' => {
+                if ie_known
+                    && cur_ie < MAX_PACKED_ID
+                    && (8..=12).contains(&ie.tot)
+                    && rest.len() >= 72
+                {
+                    const PFX0: u64 = u64::from_le_bytes(*b"{\"const\"");
+                    const PFX1: u64 = u64::from_le_bytes(*b":{\"name\"");
+                    const SEP_US: u64 = u64::from_le_bytes(*b",\"us\":[\0");
+                    const MASK_7: u64 = 0x00ff_ffff_ffff_ffff;
+                    const CLOSE_IE: u64 = u64::from_le_bytes(*b"]},\"ie\":");
+
+                    let w: &[u8; 72] = rest[..72].try_into().unwrap();
+                    if ((load_u64(&w[0..]) ^ PFX0) | (load_u64(&w[8..]) ^ PFX1)) == 0
+                        && w[16] == b':'
+                    {
+                        if let Some((name, n1)) = parse_u32_1to8(load_u64(&w[17..])) {
+                            let p_us = 17 + n1;
+                            if (load_u64(&w[p_us..]) & MASK_7) == SEP_US {
+                                let p = p_us + 7;
+                                let tot = ie.tot as usize;
+                                let off = tot - 8;
+                                if w[p] == b']' {
+                                    if load_u64(&w[p..]) == CLOSE_IE {
+                                        let p_ie = p + 8;
+                                        if load_u32(&w[p_ie..]) == ie.head4
+                                            && load_u64(&w[p_ie + off..]) == ie.tail8
+                                        {
+                                            let id = cur_ie;
+                                            cur_ie = id + 1;
+                                            ie.inc(cur_ie);
+                                            recs.push(PackedRec::new(REC_CONST0, id, name, 0, 0));
+                                            rest = &rest[(p_ie + tot).min(72)..];
+                                            continue;
+                                        }
+                                    }
+                                } else if let Some((u0, m0)) = parse_u32_1to8(load_u64(&w[p..])) {
+                                    let p1 = p + m0;
+                                    if load_u64(&w[p1..]) == CLOSE_IE {
+                                        let p_ie = p1 + 8;
+                                        if load_u32(&w[p_ie..]) == ie.head4
+                                            && load_u64(&w[p_ie + off..]) == ie.tail8
+                                        {
+                                            let id = cur_ie;
+                                            cur_ie = id + 1;
+                                            ie.inc(cur_ie);
+                                            recs.push(PackedRec::new(REC_CONST1, id, name, u0, 0));
+                                            rest = &rest[(p_ie + tot).min(72)..];
+                                            continue;
+                                        }
+                                    } else if w[p1] == b',' {
+                                        let p_u1 = p1 + 1;
+                                        if let Some((u1, m1)) = parse_u32_1to8(load_u64(&w[p_u1..]))
+                                        {
+                                            let p2 = p_u1 + m1;
+                                            if load_u64(&w[p2..]) == CLOSE_IE {
+                                                let p_ie = p2 + 8;
+                                                if load_u32(&w[p_ie..]) == ie.head4
+                                                    && load_u64(&w[p_ie + off..]) == ie.tail8
+                                                {
+                                                    let id = cur_ie;
+                                                    cur_ie = id + 1;
+                                                    ie.inc(cur_ie);
+                                                    recs.push(PackedRec::new(
+                                                        REC_CONST2, id, name, u0, u1,
+                                                    ));
+                                                    rest = &rest[(p_ie + tot).min(72)..];
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(after_pfx) = rest.strip_prefix(br#"{"const":{"name":"#) {
                     let mut c = Compact(after_pfx);
                     if let Some(name) = c.number_u32() {
@@ -614,26 +751,42 @@ fn commit_slab(
             let rec = recs[i];
             let tag = rec.tag();
             if tag == REC_APP {
-                // Dedicated register-hoisted inner loop for consecutive `REC_APP` runs.
+                // Dedicated zero-copy inner loop for consecutive `REC_APP` runs.
                 if let Some(mut cur) = cur_expr {
                     let run_start = i;
-                    while i < recs.len() {
-                        let r = recs[i];
-                        if r.tag() != REC_APP {
-                            break;
-                        }
-                        let id = r.id();
-                        let fun = r.a;
-                        let arg = r.b;
-                        if id == cur && fun < cur && arg < cur {
-                            if let Some(pushed) = parser.sink.push_app_fast(fun, arg) {
-                                debug_assert_eq!(pushed, cur);
+                    if let Some(mut writer) = parser.sink.app_writer() {
+                        if writer.len() == cur as usize {
+                            while i < recs.len() {
+                                let r = recs[i];
+                                if r.tag() != REC_APP || r.id() != cur {
+                                    break;
+                                }
+                                if !writer.push_checked(r.a, r.b) {
+                                    break;
+                                }
                                 cur += 1;
                                 i += 1;
-                                continue;
                             }
                         }
-                        break;
+                    } else {
+                        while i < recs.len() {
+                            let r = recs[i];
+                            if r.tag() != REC_APP {
+                                break;
+                            }
+                            let id = r.id();
+                            let fun = r.a;
+                            let arg = r.b;
+                            if id == cur && fun < cur && arg < cur {
+                                if let Some(pushed) = parser.sink.push_app_fast(fun, arg) {
+                                    debug_assert_eq!(pushed, cur);
+                                    cur += 1;
+                                    i += 1;
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
                     }
                     let ran = i - run_start;
                     if ran > 0 {

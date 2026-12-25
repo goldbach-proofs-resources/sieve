@@ -3170,7 +3170,7 @@ fn issue457_prop_dom_level_inst_decl_raw_eigen_and_replace_lacks() {
     let vp = c.eval(e_p.0, 0).unwrap();
     let x1 = c.eigen(vp, 0);
     assert_eq!(c.eigen(vp, 0), x1);
-    assert!(!c.h.eigen_cache.is_empty());
+    assert!(c.h.eigen_cache.is_some());
     // Exercise `replace_lacks` recording & lookup, then verify `Heap::clear()` wipes both caches.
     let x2 = c.local(vp);
     let y = c.local(vp);
@@ -3179,8 +3179,181 @@ fn issue457_prop_dom_level_inst_decl_raw_eigen_and_replace_lacks() {
     let _ = c.replace(term, x2, y).unwrap();
     assert_eq!(c.replace(term, x2, y).unwrap(), term);
     c.h.clear();
-    assert!(c.h.eigen_cache.iter().all(|&(k, _)| k == 0));
+    assert!(c
+        .h
+        .eigen_cache
+        .as_deref()
+        .is_some_and(|arr| arr.iter().all(|&(k, _)| k == 0)));
     assert_eq!(c.h.replace_lacks_len, 0);
     assert!(c.h.replace_lacks.is_empty());
     assert_eq!(c.v(Val::Sort(0)), 1);
+}
+
+#[test]
+fn issue458_lists_pair_cache_uf_same_sort0_and_sparse_apply_source_span() {
+    use crate::source::Lists;
+    use crate::types::{BinderInfo, DefinitionSafety, LevelId, LevelNode, ReducibilityHints};
+
+    // 1. `Lists::intern_pair` including `(0, 0)` sentinel, rollback, clear, and freeze.
+    let mut lists = Lists::new();
+    let p00 = lists.intern_pair(0, 0);
+    assert_eq!(lists.get(p00), &[0, 0]);
+    assert_eq!(lists.intern_pair(0, 0), p00);
+    let ckpt = lists.checkpoint();
+    let p12 = lists.intern_pair(1, 2);
+    let p34 = lists.intern_pair(3, 4);
+    assert_eq!(lists.intern_pair(1, 2), p12);
+    assert_eq!(lists.intern_pair(3, 4), p34);
+    assert_ne!(p00, p12);
+    lists.rollback(ckpt);
+    let p12_after = lists.intern_pair(1, 2);
+    assert_eq!(lists.get(p12_after), &[1, 2]);
+    lists.freeze();
+    assert_eq!(lists.get(p00), &[0, 0]);
+    lists.clear();
+    let p00_re = lists.intern_pair(0, 0);
+    assert_eq!(lists.get(p00_re), &[0, 0]);
+
+    // 2. `Heap::uf_same` fast paths (equal roots, unmerged distinct roots, transitive chain)
+    //    plus `eval(Sort(0)) == 1`, `apply_source_span` sparse env pushing, and `infer_app::<false>`.
+    let mut a = GlobalArena::new();
+    let n_u = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let n_p = a.intern_name_str(NameId::ANONYMOUS, "P");
+    let n_a = a.intern_name_str(NameId::ANONYMOUS, "a");
+    let n_b = a.intern_name_str(NameId::ANONYMOUS, "b");
+    let n_c = a.intern_name_str(NameId::ANONYMOUS, "c");
+    let n_f = a.intern_name_str(NameId::ANONYMOUS, "f");
+    let n_g = a.intern_name_str(NameId::ANONYMOUS, "g");
+
+    let l_zero = LevelId::ZERO;
+    let l_one = a.intern_level(LevelNode::Succ(l_zero));
+    let l_u = a.intern_level(LevelNode::Param(n_u));
+    let e_prop = a.intern_sort(l_zero);
+    let e_type0 = a.intern_sort(l_one);
+    let e_type_u = a.intern_sort(l_u);
+    let e_p = a.intern_const(n_p, &[]);
+    let e_b1 = a.intern_bvar(1);
+    let e_b2 = a.intern_bvar(2);
+    let e_b4 = a.intern_bvar(4);
+    let e_b5 = a.intern_bvar(5);
+
+    a.push_decl(Decl::Axiom {
+        name: n_p,
+        level_params: Box::new([]),
+        ty: e_type0,
+        is_unsafe: false,
+    });
+    for n in [n_a, n_b, n_c] {
+        a.push_decl(Decl::Axiom {
+            name: n,
+            level_params: Box::new([]),
+            ty: e_p,
+            is_unsafe: false,
+        });
+    }
+    // `f.{u} : (α : Type u) -> P -> P -> (x : α) -> P -> α`
+    // Body returns `x` (BVar(1)) ignoring middle/outer unused args and universe `u`.
+    let pi_f = {
+        let t = a.intern_forall(NameId::ANONYMOUS, e_p, e_b4, BinderInfo::Default);
+        let t = a.intern_forall(NameId::ANONYMOUS, e_b2, t, BinderInfo::Default);
+        let t = a.intern_forall(NameId::ANONYMOUS, e_p, t, BinderInfo::Default);
+        let t = a.intern_forall(NameId::ANONYMOUS, e_p, t, BinderInfo::Default);
+        a.intern_forall(NameId::ANONYMOUS, e_type_u, t, BinderInfo::Default)
+    };
+    let lam_f = {
+        let t = a.intern_lam(NameId::ANONYMOUS, e_p, e_b1, BinderInfo::Default);
+        let t = a.intern_lam(NameId::ANONYMOUS, e_b2, t, BinderInfo::Default);
+        let t = a.intern_lam(NameId::ANONYMOUS, e_p, t, BinderInfo::Default);
+        let t = a.intern_lam(NameId::ANONYMOUS, e_p, t, BinderInfo::Default);
+        a.intern_lam(NameId::ANONYMOUS, e_type_u, t, BinderInfo::Default)
+    };
+    // `g.{u} : (α : Type u) -> P -> P -> (x : α) -> P -> (P -> α)`
+    let ret_g = a.intern_forall(NameId::ANONYMOUS, e_p, e_b5, BinderInfo::Default);
+    let pi_g = {
+        let t = a.intern_forall(NameId::ANONYMOUS, e_p, ret_g, BinderInfo::Default);
+        let t = a.intern_forall(NameId::ANONYMOUS, e_b2, t, BinderInfo::Default);
+        let t = a.intern_forall(NameId::ANONYMOUS, e_p, t, BinderInfo::Default);
+        let t = a.intern_forall(NameId::ANONYMOUS, e_p, t, BinderInfo::Default);
+        a.intern_forall(NameId::ANONYMOUS, e_type_u, t, BinderInfo::Default)
+    };
+    let lam_g = {
+        let body_g = a.intern_lam(NameId::ANONYMOUS, e_p, e_b2, BinderInfo::Default);
+        let t = a.intern_lam(NameId::ANONYMOUS, e_p, body_g, BinderInfo::Default);
+        let t = a.intern_lam(NameId::ANONYMOUS, e_b2, t, BinderInfo::Default);
+        let t = a.intern_lam(NameId::ANONYMOUS, e_p, t, BinderInfo::Default);
+        let t = a.intern_lam(NameId::ANONYMOUS, e_p, t, BinderInfo::Default);
+        a.intern_lam(NameId::ANONYMOUS, e_type_u, t, BinderInfo::Default)
+    };
+    a.push_decl(Decl::Definition {
+        name: n_f,
+        level_params: Box::new([n_u]),
+        ty: pi_f,
+        val: lam_f,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([n_f]),
+    });
+    a.push_decl(Decl::Definition {
+        name: n_g,
+        level_params: Box::new([n_u]),
+        ty: pi_g,
+        val: lam_g,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([n_g]),
+    });
+
+    let (out, _) = crate::check_arena_v2(&a, CheckConfig::default());
+    assert!(matches!(out, KernelOutcome::Accepted));
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let ns = SharedNaturals::default();
+    let mut c = Check::new(&view, Primitives::new(&view), &ns);
+    c.limit = view.decls.len() as u32;
+
+    // `eval(Sort(0))` fast-path returns canonical `1` across recursive and iterative paths.
+    assert_eq!(c.eval(e_prop.0, 0).unwrap(), 1);
+    assert_eq!(
+        c.eval_loaded_non_bvar(e_prop.0, view.expr(e_prop.0), 0)
+            .unwrap(),
+        1
+    );
+    assert_eq!(c.eval_iter(e_prop.0, 0).unwrap(), 1);
+
+    // `Heap::uf_same` across unmerged roots, direct union, and 3-hop chain.
+    let v1 = c.v(Val::Small(10));
+    let v2 = c.v(Val::Small(20));
+    let v3 = c.v(Val::Small(30));
+    let v4 = c.v(Val::Small(40));
+    assert!(c.h.uf_same(v1, v1));
+    assert!(!c.h.uf_same(v1, v2));
+    c.h.uf_union(v1, v2);
+    c.h.uf_union(v2, v3);
+    assert!(c.h.uf_same(v1, v3));
+    assert!(!c.h.uf_same(v1, v4));
+
+    // Exercise `infer_app::<false>` + `apply_source_span` sparse `env` pushing on `g.{1} P a b c a`
+    // (since `P : Sort 1`, `g.{0}` must fail type checking while `g.{1}` succeeds).
+    let vp = c.eval(e_p.0, 0).unwrap();
+    let va = c.v(Val::Const(n_a.0, 0));
+    let vb = c.v(Val::Const(n_b.0, 0));
+    let vc = c.v(Val::Const(n_c.0, 0));
+    let l0_list = c.h.levels.lists.intern_singleton(0);
+    let vg0 = c.v(Val::Const(n_g.0, l0_list));
+    let app_g0 = c.apps(vg0, &[vp, va, vb, vc, va]);
+    assert!(
+        c.infer(app_g0).is_err(),
+        "g.{{0}} P must reject (P : Sort 1)"
+    );
+
+    let u1 = c.h.levels.succ(0);
+    let l1_list = c.h.levels.lists.intern_singleton(u1);
+    let vg = c.v(Val::Const(n_g.0, l1_list));
+    let app_g = c.apps(vg, &[vp, va, vb, vc, va]);
+    let kt = c.known_type(app_g).unwrap();
+    let inf = c.infer(app_g).unwrap();
+    assert!(c.eq(kt, inf).unwrap());
+    let app_g_full = c.app(app_g, vb);
+    assert_eq!(c.whnf(app_g_full).unwrap(), vc);
 }

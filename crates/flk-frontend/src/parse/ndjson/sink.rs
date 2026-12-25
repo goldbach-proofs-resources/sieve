@@ -1,7 +1,7 @@
 //! External ID tables (`IdMap`, `ExprIdMap`) and target sinks (`NdjsonSink`).
 use super::{DENSE_ID_LIMIT, MAX_DENSE_GAP, UNSET_ID};
 use crate::arena::intern::GlobalArena;
-use crate::kernel::DirectProgramBuilder;
+use crate::kernel::{DirectAppWriter, DirectProgramBuilder};
 use crate::types::*;
 use num_bigint::BigUint;
 use rustc_hash::FxHashMap;
@@ -280,6 +280,10 @@ pub(super) trait NdjsonSink {
     fn push_const_2_fast(&mut self, name: u32, l0: u32, l1: u32) -> Option<u32>;
     fn push_app(&mut self, fn_id: ExprId, arg_id: ExprId) -> Result<ExprId, KernelError>;
     fn push_app_fast(&mut self, fn_id: u32, arg_id: u32) -> Option<u32>;
+    #[inline(always)]
+    fn direct_app_writer(&mut self) -> Option<DirectAppWriter<'_>> {
+        None
+    }
     fn push_lam(
         &mut self,
         binder_name: NameId,
@@ -683,6 +687,11 @@ impl NdjsonSink for DirectProgramBuilder {
     #[inline(always)]
     fn push_app_fast(&mut self, fn_id: u32, arg_id: u32) -> Option<u32> {
         DirectProgramBuilder::push_app_fast(self, fn_id, arg_id)
+    }
+
+    #[inline(always)]
+    fn direct_app_writer(&mut self) -> Option<DirectAppWriter<'_>> {
+        DirectProgramBuilder::app_writer(self)
     }
 
     #[inline]
