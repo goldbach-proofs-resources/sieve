@@ -951,75 +951,95 @@ impl GlobalArena {
             }
         }
 
-        // Remap cold_binders first so binder_entries can re-encode inline vs cold cleanly.
-        for b in src_cold_binders.iter_mut() {
-            b.name = name_map[b.name.0 as usize];
-        }
-        let src_cold_binders_taken = std::mem::take(src_cold_binders);
-        let base_cold_binder_for_wide = self.cold_binders.len() as u32;
-        if !src_wide.overflow.is_empty() {
-            self.cold_binders.extend_from_slice(&src_cold_binders_taken);
-        }
+        // Snapshot pre-existing lengths so any error during packing/validation leaves `self`
+        // completely untouched (atomic error handling).
+        let saved_cold_binders = self.cold_binders.len();
+        let saved_cold_levels = self.cold_levels.len();
+        let saved_cold_bignats = self.cold_bignats.len();
+        let saved_cold_strings = self.cold_strings.len();
+        let saved_binder_entries = self.expr_wide.binder_entries.len();
+        let saved_const_spans = self.expr_wide.const_spans.len();
+        let saved_lets = self.expr_wide.lets.len();
+        let saved_let_non_dep_len = self.expr_wide.let_non_dep_bits.len();
+        let saved_let_non_dep_last = self.expr_wide.let_non_dep_bits.last().copied();
+        let saved_projs = self.expr_wide.projs.len();
+        let saved_nat64s = self.expr_wide.nat64s.len();
+        let saved_high_loose = self.expr_wide.high_loose.len();
+        let saved_fvar_exprs = self.expr_wide.fvar_exprs.len();
+        let saved_overflow = self.expr_wide.overflow.len();
+        let saved_first_mdata = self.expr_wide.first_mdata_expr;
 
-        self.expr_wide
-            .binder_entries
-            .reserve(src_wide.binder_entries.len());
-        for (eid, packed) in src_wide.binder_entries.drain(..) {
-            let mut b = WideStore::decode_binder(packed, &src_cold_binders_taken);
-            if (packed & WideStore::BINDER_COLD_BIT) == 0 {
+        let res: Result<(), crate::types::KernelError> = (|| {
+            // Remap cold_binders first so binder_entries can re-encode inline vs cold cleanly.
+            for b in src_cold_binders.iter_mut() {
                 b.name = name_map[b.name.0 as usize];
             }
+            let src_cold_binders_taken = std::mem::take(src_cold_binders);
+            let base_cold_binder_for_wide = self.cold_binders.len() as u32;
+            if !src_wide.overflow.is_empty() {
+                self.cold_binders.extend_from_slice(&src_cold_binders_taken);
+            }
+
             self.expr_wide
-                .push_binder(eid + tail_base, b, &mut self.cold_binders);
-        }
+                .binder_entries
+                .reserve(src_wide.binder_entries.len());
+            for (eid, packed) in src_wide.binder_entries.drain(..) {
+                let mut b = WideStore::decode_binder(packed, &src_cold_binders_taken);
+                if (packed & WideStore::BINDER_COLD_BIT) == 0 {
+                    b.name = name_map[b.name.0 as usize];
+                }
+                self.expr_wide
+                    .push_binder(eid + tail_base, b, &mut self.cold_binders);
+            }
 
-        for l in src_cold_levels.iter_mut() {
-            *l = level_map[l.0 as usize];
-        }
-        self.cold_levels.append(src_cold_levels);
+            for l in src_cold_levels.iter_mut() {
+                *l = level_map[l.0 as usize];
+            }
+            self.cold_levels.append(src_cold_levels);
 
-        for (start, _len) in &mut src_wide.const_spans {
-            *start += base_level;
-        }
-        self.expr_wide.const_spans.append(&mut src_wide.const_spans);
+            for (start, _len) in &mut src_wide.const_spans {
+                *start += base_level;
+            }
+            self.expr_wide.const_spans.append(&mut src_wide.const_spans);
 
-        for (ty, val) in &mut src_wide.lets {
-            *ty = remap_split_expr(*ty, persist_exprs_len, persist_base, tail_base);
-            *val = remap_split_expr(*val, persist_exprs_len, persist_base, tail_base);
-        }
-        self.expr_wide
-            .append_let_non_dep_bits(base_let as usize, &src_wide.let_non_dep_bits);
-        src_wide.let_non_dep_bits.clear();
-        self.expr_wide.lets.append(&mut src_wide.lets);
-
-        for (sname, _fidx) in &mut src_wide.projs {
-            *sname = name_map[*sname as usize].0;
-        }
-        self.expr_wide.projs.append(&mut src_wide.projs);
-        self.expr_wide.nat64s.append(&mut src_wide.nat64s);
-
-        for (eid, _lr) in &mut src_wide.high_loose {
-            *eid += tail_base;
-        }
-        self.expr_wide.high_loose.append(&mut src_wide.high_loose);
-
-        for eid in &mut src_wide.fvar_exprs {
-            *eid += tail_base;
-        }
-        self.expr_wide.fvar_exprs.append(&mut src_wide.fvar_exprs);
-
-        if src_wide.first_mdata_expr != u32::MAX {
+            for (ty, val) in &mut src_wide.lets {
+                *ty = remap_split_expr(*ty, persist_exprs_len, persist_base, tail_base);
+                *val = remap_split_expr(*val, persist_exprs_len, persist_base, tail_base);
+            }
             self.expr_wide
-                .record_mdata(src_wide.first_mdata_expr + tail_base);
-            src_wide.first_mdata_expr = u32::MAX;
-        }
+                .append_let_non_dep_bits(base_let as usize, &src_wide.let_non_dep_bits);
+            src_wide.let_non_dep_bits.clear();
+            self.expr_wide.lets.append(&mut src_wide.lets);
 
-        self.cold_bignats.append(src_cold_bignats);
-        self.cold_strings.append(src_cold_strings);
+            for (sname, _fidx) in &mut src_wide.projs {
+                *sname = name_map[*sname as usize].0;
+            }
+            self.expr_wide.projs.append(&mut src_wide.projs);
+            self.expr_wide.nat64s.append(&mut src_wide.nat64s);
 
-        let src_overflow = std::mem::take(&mut src_wide.overflow);
-        let promote_wide =
-            |dst_wide: &mut WideStore, hot: ExprHot| -> Result<u64, crate::types::KernelError> {
+            for (eid, _lr) in &mut src_wide.high_loose {
+                *eid += tail_base;
+            }
+            self.expr_wide.high_loose.append(&mut src_wide.high_loose);
+
+            for eid in &mut src_wide.fvar_exprs {
+                *eid += tail_base;
+            }
+            self.expr_wide.fvar_exprs.append(&mut src_wide.fvar_exprs);
+
+            if src_wide.first_mdata_expr != u32::MAX {
+                self.expr_wide
+                    .record_mdata(src_wide.first_mdata_expr + tail_base);
+                src_wide.first_mdata_expr = u32::MAX;
+            }
+
+            self.cold_bignats.append(src_cold_bignats);
+            self.cold_strings.append(src_cold_strings);
+
+            let src_overflow = std::mem::take(&mut src_wide.overflow);
+            let promote_wide = |dst_wide: &mut WideStore,
+                                hot: ExprHot|
+             -> Result<u64, crate::types::KernelError> {
                 let ov_idx = u32::try_from(dst_wide.overflow.len()).map_err(|_| {
                     crate::types::KernelError::new("olean_format", "wide overflow table exhausted")
                 })?;
@@ -1027,306 +1047,403 @@ impl GlobalArena {
                 Ok(PackedExpr::new(packed_tag::WIDE, 0, ov_idx).raw())
             };
 
-        for (local_i, slot) in src_expr_packed.iter_mut().enumerate() {
-            let p = PackedExpr::from_raw(*slot);
-            let tag = p.tag();
-            match tag {
-                packed_tag::BVAR | packed_tag::FVAR => {}
-                packed_tag::SORT => {
-                    *slot = PackedExpr::new(packed_tag::SORT, 0, level_map[p.b() as usize].0).raw();
-                }
-                packed_tag::CONST => {
-                    let new_name = name_map[p.a() as usize].0;
-                    let raw_b = p.b();
-                    let new_b = if raw_b == 0 {
-                        0
-                    } else if (raw_b & packed_tag::CONST_SINGLETON_BIT) != 0 {
-                        let lvl = level_map[(raw_b & !packed_tag::CONST_SINGLETON_BIT) as usize];
-                        if (lvl.0 & packed_tag::CONST_SINGLETON_BIT) == 0 {
-                            packed_tag::CONST_SINGLETON_BIT | lvl.0
-                        } else {
-                            let st = u32::try_from(self.cold_levels.len()).map_err(|_| {
-                                crate::types::KernelError::new(
-                                    "olean_format",
-                                    "cold_levels overflow",
-                                )
-                            })?;
-                            self.cold_levels.push(lvl);
-                            let sp =
-                                u32::try_from(self.expr_wide.const_spans.len()).map_err(|_| {
+            for (local_i, slot) in src_expr_packed.iter_mut().enumerate() {
+                let p = PackedExpr::from_raw(*slot);
+                let tag = p.tag();
+                match tag {
+                    packed_tag::BVAR | packed_tag::FVAR => {}
+                    packed_tag::SORT => {
+                        *slot =
+                            PackedExpr::new(packed_tag::SORT, 0, level_map[p.b() as usize].0).raw();
+                    }
+                    packed_tag::CONST => {
+                        let new_name = name_map[p.a() as usize].0;
+                        let raw_b = p.b();
+                        let new_b = if raw_b == 0 {
+                            0
+                        } else if (raw_b & packed_tag::CONST_SINGLETON_BIT) != 0 {
+                            let lvl =
+                                level_map[(raw_b & !packed_tag::CONST_SINGLETON_BIT) as usize];
+                            if (lvl.0 & packed_tag::CONST_SINGLETON_BIT) == 0 {
+                                packed_tag::CONST_SINGLETON_BIT | lvl.0
+                            } else {
+                                let st = u32::try_from(self.cold_levels.len()).map_err(|_| {
                                     crate::types::KernelError::new(
                                         "olean_format",
-                                        "const_spans overflow",
+                                        "cold_levels overflow",
                                     )
                                 })?;
-                            self.expr_wide.const_spans.push((st, 1));
-                            sp + 1
-                        }
-                    } else {
-                        raw_b + base_const_span
-                    };
-                    if new_name < packed_tag::MAX_28BIT {
-                        *slot = PackedExpr::new(packed_tag::CONST, new_name, new_b).raw();
-                    } else {
-                        let (st, ln) = if new_b == 0 {
-                            (0, 0)
-                        } else if (new_b & packed_tag::CONST_SINGLETON_BIT) != 0 {
-                            let st = self.cold_levels.len() as u32;
-                            self.cold_levels
-                                .push(LevelId(new_b & !packed_tag::CONST_SINGLETON_BIT));
-                            (st, 1)
-                        } else {
-                            self.expr_wide.const_spans[(new_b - 1) as usize]
-                        };
-                        let uses = src_expr_uses[local_i];
-                        *slot = promote_wide(
-                            &mut self.expr_wide,
-                            ExprHot {
-                                tag: ExprTag::Const,
-                                flags: if (uses & expr_uses::OPEN_LEVELS) != 0 {
-                                    expr_flags::HAS_LEVEL_PARAM
-                                } else {
-                                    0
-                                },
-                                loose_bvar_range: 0,
-                                a: new_name,
-                                b: st,
-                                c: ln,
-                            },
-                        )?;
-                    }
-                }
-                packed_tag::APP | packed_tag::LAM | packed_tag::PI => {
-                    let na = remap_split_expr(p.a(), persist_exprs_len, persist_base, tail_base);
-                    let nb = remap_split_expr(p.b(), persist_exprs_len, persist_base, tail_base);
-                    if na < packed_tag::MAX_28BIT {
-                        *slot = PackedExpr::new(tag, na, nb).raw();
-                    } else {
-                        let uses = src_expr_uses[local_i];
-                        let eid = tail_base + (local_i as u32);
-                        let loose = if (uses & expr_uses::HIGH) == 0 {
-                            expr_uses::exact_loose_range(uses)
-                        } else {
-                            self.expr_wide.find_high_loose(eid).unwrap_or(u16::MAX)
-                        };
-                        let mut flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
-                            expr_flags::HAS_LEVEL_PARAM
-                        } else {
-                            0
-                        };
-                        if self.expr_wide.has_fvar(eid) {
-                            flags |= expr_flags::HAS_FVAR;
-                        }
-                        let (etag, c) = match tag {
-                            packed_tag::APP => (ExprTag::App, 0),
-                            packed_tag::LAM | packed_tag::PI => {
-                                let b = self
-                                    .expr_wide
-                                    .find_binder(eid, &self.cold_binders)
-                                    .unwrap_or(ColdBinder {
-                                        name: NameId::ANONYMOUS,
-                                        info: BinderInfo::Default,
-                                    });
-                                let cb = self.cold_binders.len() as u32;
-                                self.cold_binders.push(b);
-                                (
-                                    if tag == packed_tag::LAM {
-                                        ExprTag::Lam
-                                    } else {
-                                        ExprTag::ForallE
+                                let sp = u32::try_from(self.expr_wide.const_spans.len()).map_err(
+                                    |_| {
+                                        crate::types::KernelError::new(
+                                            "olean_format",
+                                            "const_spans overflow",
+                                        )
                                     },
-                                    cb,
-                                )
+                                )?;
+                                if sp + 1 >= packed_tag::CONST_SINGLETON_BIT {
+                                    return Err(crate::types::KernelError::new(
+                                        "olean_format",
+                                        "const_spans capacity exceeded",
+                                    ));
+                                }
+                                self.cold_levels.push(lvl);
+                                self.expr_wide.const_spans.push((st, 1));
+                                sp + 1
                             }
-                            _ => unreachable!(),
-                        };
-                        *slot = promote_wide(
-                            &mut self.expr_wide,
-                            ExprHot {
-                                tag: etag,
-                                flags,
-                                loose_bvar_range: loose,
-                                a: na,
-                                b: nb,
-                                c,
-                            },
-                        )?;
-                    }
-                }
-                packed_tag::LET => {
-                    let na = p.a() + base_let;
-                    let nb = remap_split_expr(p.b(), persist_exprs_len, persist_base, tail_base);
-                    if na < packed_tag::MAX_28BIT {
-                        *slot = PackedExpr::new(packed_tag::LET, na, nb).raw();
-                    } else {
-                        let (ty, val) = self.expr_wide.lets[na as usize];
-                        let uses = src_expr_uses[local_i];
-                        let eid = tail_base + (local_i as u32);
-                        let loose = if (uses & expr_uses::HIGH) == 0 {
-                            expr_uses::exact_loose_range(uses)
                         } else {
-                            self.expr_wide.find_high_loose(eid).unwrap_or(u16::MAX)
+                            raw_b + base_const_span
                         };
-                        let mut flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
-                            expr_flags::HAS_LEVEL_PARAM
+                        if new_name < packed_tag::MAX_28BIT {
+                            *slot = PackedExpr::new(packed_tag::CONST, new_name, new_b).raw();
                         } else {
-                            0
-                        };
-                        if self.expr_wide.has_fvar(eid) {
-                            flags |= expr_flags::HAS_FVAR;
+                            let (st, ln) = if new_b == 0 {
+                                (0, 0)
+                            } else if (new_b & packed_tag::CONST_SINGLETON_BIT) != 0 {
+                                let st = u32::try_from(self.cold_levels.len()).map_err(|_| {
+                                    crate::types::KernelError::new(
+                                        "olean_format",
+                                        "cold_levels overflow",
+                                    )
+                                })?;
+                                self.cold_levels
+                                    .push(LevelId(new_b & !packed_tag::CONST_SINGLETON_BIT));
+                                (st, 1)
+                            } else {
+                                self.expr_wide.const_spans[(new_b - 1) as usize]
+                            };
+                            let uses = src_expr_uses[local_i];
+                            *slot = promote_wide(
+                                &mut self.expr_wide,
+                                ExprHot {
+                                    tag: ExprTag::Const,
+                                    flags: if (uses & expr_uses::OPEN_LEVELS) != 0 {
+                                        expr_flags::HAS_LEVEL_PARAM
+                                    } else {
+                                        0
+                                    },
+                                    loose_bvar_range: 0,
+                                    a: new_name,
+                                    b: st,
+                                    c: ln,
+                                },
+                            )?;
                         }
-                        if self.expr_wide.let_is_non_dep(na) {
-                            flags |= expr_flags::NON_DEP_LET;
-                        }
-                        *slot = promote_wide(
-                            &mut self.expr_wide,
-                            ExprHot {
-                                tag: ExprTag::LetE,
-                                flags,
-                                loose_bvar_range: loose,
-                                a: ty,
-                                b: val,
-                                c: nb,
-                            },
-                        )?;
                     }
-                }
-                packed_tag::NAT => match p.a() {
-                    packed_tag::NAT_INLINE_U32 => {}
-                    packed_tag::NAT_TABLE_U64 => {
+                    packed_tag::APP | packed_tag::LAM | packed_tag::PI => {
+                        let na =
+                            remap_split_expr(p.a(), persist_exprs_len, persist_base, tail_base);
+                        let nb =
+                            remap_split_expr(p.b(), persist_exprs_len, persist_base, tail_base);
+                        if na < packed_tag::MAX_28BIT {
+                            *slot = PackedExpr::new(tag, na, nb).raw();
+                        } else {
+                            let uses = src_expr_uses[local_i];
+                            let eid = tail_base + (local_i as u32);
+                            let loose = if (uses & expr_uses::HIGH) == 0 {
+                                expr_uses::exact_loose_range(uses)
+                            } else {
+                                self.expr_wide.find_high_loose(eid).unwrap_or(u16::MAX)
+                            };
+                            let mut flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
+                                expr_flags::HAS_LEVEL_PARAM
+                            } else {
+                                0
+                            };
+                            if self.expr_wide.has_fvar(eid) {
+                                flags |= expr_flags::HAS_FVAR;
+                            }
+                            let (etag, c) = match tag {
+                                packed_tag::APP => (ExprTag::App, 0),
+                                packed_tag::LAM | packed_tag::PI => {
+                                    let b = self
+                                        .expr_wide
+                                        .find_binder(eid, &self.cold_binders)
+                                        .unwrap_or(ColdBinder {
+                                            name: NameId::ANONYMOUS,
+                                            info: BinderInfo::Default,
+                                        });
+                                    let cb =
+                                        u32::try_from(self.cold_binders.len()).map_err(|_| {
+                                            crate::types::KernelError::new(
+                                                "olean_format",
+                                                "cold_binders overflow",
+                                            )
+                                        })?;
+                                    self.cold_binders.push(b);
+                                    (
+                                        if tag == packed_tag::LAM {
+                                            ExprTag::Lam
+                                        } else {
+                                            ExprTag::ForallE
+                                        },
+                                        cb,
+                                    )
+                                }
+                                _ => unreachable!(),
+                            };
+                            *slot = promote_wide(
+                                &mut self.expr_wide,
+                                ExprHot {
+                                    tag: etag,
+                                    flags,
+                                    loose_bvar_range: loose,
+                                    a: na,
+                                    b: nb,
+                                    c,
+                                },
+                            )?;
+                        }
+                    }
+                    packed_tag::LET => {
+                        let na = p.a() + base_let;
+                        let nb =
+                            remap_split_expr(p.b(), persist_exprs_len, persist_base, tail_base);
+                        if na < packed_tag::MAX_28BIT {
+                            *slot = PackedExpr::new(packed_tag::LET, na, nb).raw();
+                        } else {
+                            let (ty, val) = self.expr_wide.lets[na as usize];
+                            let uses = src_expr_uses[local_i];
+                            let eid = tail_base + (local_i as u32);
+                            let loose = if (uses & expr_uses::HIGH) == 0 {
+                                expr_uses::exact_loose_range(uses)
+                            } else {
+                                self.expr_wide.find_high_loose(eid).unwrap_or(u16::MAX)
+                            };
+                            let mut flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
+                                expr_flags::HAS_LEVEL_PARAM
+                            } else {
+                                0
+                            };
+                            if self.expr_wide.has_fvar(eid) {
+                                flags |= expr_flags::HAS_FVAR;
+                            }
+                            if self.expr_wide.let_is_non_dep(na) {
+                                flags |= expr_flags::NON_DEP_LET;
+                            }
+                            *slot = promote_wide(
+                                &mut self.expr_wide,
+                                ExprHot {
+                                    tag: ExprTag::LetE,
+                                    flags,
+                                    loose_bvar_range: loose,
+                                    a: ty,
+                                    b: val,
+                                    c: nb,
+                                },
+                            )?;
+                        }
+                    }
+                    packed_tag::NAT => match p.a() {
+                        packed_tag::NAT_INLINE_U32 => {}
+                        packed_tag::NAT_TABLE_U64 => {
+                            *slot = PackedExpr::new(
+                                packed_tag::NAT,
+                                packed_tag::NAT_TABLE_U64,
+                                p.b() + base_nat64,
+                            )
+                            .raw();
+                        }
+                        packed_tag::NAT_COLD_BIG => {
+                            *slot = PackedExpr::new(
+                                packed_tag::NAT,
+                                packed_tag::NAT_COLD_BIG,
+                                p.b() + base_bignat,
+                            )
+                            .raw();
+                        }
+                        _ => {
+                            return Err(crate::types::KernelError::new(
+                                "olean_format",
+                                "invalid packed LitNat subtag in bulk append",
+                            ));
+                        }
+                    },
+                    packed_tag::STR => {
+                        *slot = PackedExpr::new(packed_tag::STR, 0, p.b() + base_str).raw();
+                    }
+                    packed_tag::PROJ => {
+                        let na = p.a() + base_proj;
+                        let nb =
+                            remap_split_expr(p.b(), persist_exprs_len, persist_base, tail_base);
+                        if na < packed_tag::MAX_28BIT {
+                            *slot = PackedExpr::new(packed_tag::PROJ, na, nb).raw();
+                        } else {
+                            let (sname, fidx) = self.expr_wide.projs[na as usize];
+                            let uses = src_expr_uses[local_i];
+                            let eid = tail_base + (local_i as u32);
+                            let loose = if (uses & expr_uses::HIGH) == 0 {
+                                expr_uses::exact_loose_range(uses)
+                            } else {
+                                self.expr_wide.find_high_loose(eid).unwrap_or(u16::MAX)
+                            };
+                            let mut flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
+                                expr_flags::HAS_LEVEL_PARAM
+                            } else {
+                                0
+                            };
+                            if self.expr_wide.has_fvar(eid) {
+                                flags |= expr_flags::HAS_FVAR;
+                            }
+                            *slot = promote_wide(
+                                &mut self.expr_wide,
+                                ExprHot {
+                                    tag: ExprTag::Proj,
+                                    flags,
+                                    loose_bvar_range: loose,
+                                    a: sname,
+                                    b: fidx,
+                                    c: nb,
+                                },
+                            )?;
+                        }
+                    }
+                    packed_tag::MDATA => {
                         *slot = PackedExpr::new(
-                            packed_tag::NAT,
-                            packed_tag::NAT_TABLE_U64,
-                            p.b() + base_nat64,
+                            packed_tag::MDATA,
+                            0,
+                            remap_split_expr(p.b(), persist_exprs_len, persist_base, tail_base),
                         )
                         .raw();
                     }
-                    packed_tag::NAT_COLD_BIG => {
-                        *slot = PackedExpr::new(
-                            packed_tag::NAT,
-                            packed_tag::NAT_COLD_BIG,
-                            p.b() + base_bignat,
-                        )
-                        .raw();
+                    packed_tag::BYTES => {
+                        return Err(crate::types::KernelError::new(
+                            "olean_format",
+                            "LitBytes unsupported in split bulk append",
+                        ));
+                    }
+                    packed_tag::WIDE => {
+                        let mut e = src_overflow[p.b() as usize];
+                        match e.tag {
+                            ExprTag::BVar | ExprTag::FVar => {}
+                            ExprTag::Sort => {
+                                e.a = level_map[e.a as usize].0;
+                            }
+                            ExprTag::Const => {
+                                e.a = name_map[e.a as usize].0;
+                                if e.c > 0 {
+                                    e.b += base_level;
+                                }
+                            }
+                            ExprTag::App => {
+                                e.a = remap_split_expr(
+                                    e.a,
+                                    persist_exprs_len,
+                                    persist_base,
+                                    tail_base,
+                                );
+                                e.b = remap_split_expr(
+                                    e.b,
+                                    persist_exprs_len,
+                                    persist_base,
+                                    tail_base,
+                                );
+                            }
+                            ExprTag::Lam | ExprTag::ForallE => {
+                                e.a = remap_split_expr(
+                                    e.a,
+                                    persist_exprs_len,
+                                    persist_base,
+                                    tail_base,
+                                );
+                                e.b = remap_split_expr(
+                                    e.b,
+                                    persist_exprs_len,
+                                    persist_base,
+                                    tail_base,
+                                );
+                                e.c += base_cold_binder_for_wide.max(base_binder);
+                            }
+                            ExprTag::LetE => {
+                                e.a = remap_split_expr(
+                                    e.a,
+                                    persist_exprs_len,
+                                    persist_base,
+                                    tail_base,
+                                );
+                                e.b = remap_split_expr(
+                                    e.b,
+                                    persist_exprs_len,
+                                    persist_base,
+                                    tail_base,
+                                );
+                                e.c = remap_split_expr(
+                                    e.c,
+                                    persist_exprs_len,
+                                    persist_base,
+                                    tail_base,
+                                );
+                            }
+                            ExprTag::LitNat => {
+                                if e.c > 0 {
+                                    e.c += base_bignat;
+                                }
+                            }
+                            ExprTag::LitStr => {
+                                e.a += base_str;
+                            }
+                            ExprTag::LitBytes => {
+                                return Err(crate::types::KernelError::new(
+                                    "olean_format",
+                                    "LitBytes unsupported in split bulk append",
+                                ));
+                            }
+                            ExprTag::MData => {
+                                e.a = remap_split_expr(
+                                    e.a,
+                                    persist_exprs_len,
+                                    persist_base,
+                                    tail_base,
+                                );
+                            }
+                            ExprTag::Proj => {
+                                e.a = name_map[e.a as usize].0;
+                                e.c = remap_split_expr(
+                                    e.c,
+                                    persist_exprs_len,
+                                    persist_base,
+                                    tail_base,
+                                );
+                            }
+                        }
+                        *slot = promote_wide(&mut self.expr_wide, e)?;
                     }
                     _ => {
                         return Err(crate::types::KernelError::new(
                             "olean_format",
-                            "invalid packed LitNat subtag in bulk append",
+                            "invalid packed expr tag in bulk append",
                         ));
                     }
-                },
-                packed_tag::STR => {
-                    *slot = PackedExpr::new(packed_tag::STR, 0, p.b() + base_str).raw();
-                }
-                packed_tag::PROJ => {
-                    let na = p.a() + base_proj;
-                    let nb = remap_split_expr(p.b(), persist_exprs_len, persist_base, tail_base);
-                    if na < packed_tag::MAX_28BIT {
-                        *slot = PackedExpr::new(packed_tag::PROJ, na, nb).raw();
-                    } else {
-                        let (sname, fidx) = self.expr_wide.projs[na as usize];
-                        let uses = src_expr_uses[local_i];
-                        let eid = tail_base + (local_i as u32);
-                        let loose = if (uses & expr_uses::HIGH) == 0 {
-                            expr_uses::exact_loose_range(uses)
-                        } else {
-                            self.expr_wide.find_high_loose(eid).unwrap_or(u16::MAX)
-                        };
-                        let mut flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
-                            expr_flags::HAS_LEVEL_PARAM
-                        } else {
-                            0
-                        };
-                        if self.expr_wide.has_fvar(eid) {
-                            flags |= expr_flags::HAS_FVAR;
-                        }
-                        *slot = promote_wide(
-                            &mut self.expr_wide,
-                            ExprHot {
-                                tag: ExprTag::Proj,
-                                flags,
-                                loose_bvar_range: loose,
-                                a: sname,
-                                b: fidx,
-                                c: nb,
-                            },
-                        )?;
-                    }
-                }
-                packed_tag::MDATA => {
-                    *slot = PackedExpr::new(
-                        packed_tag::MDATA,
-                        0,
-                        remap_split_expr(p.b(), persist_exprs_len, persist_base, tail_base),
-                    )
-                    .raw();
-                }
-                packed_tag::BYTES => {
-                    return Err(crate::types::KernelError::new(
-                        "olean_format",
-                        "LitBytes unsupported in split bulk append",
-                    ));
-                }
-                packed_tag::WIDE => {
-                    let mut e = src_overflow[p.b() as usize];
-                    match e.tag {
-                        ExprTag::BVar | ExprTag::FVar => {}
-                        ExprTag::Sort => {
-                            e.a = level_map[e.a as usize].0;
-                        }
-                        ExprTag::Const => {
-                            e.a = name_map[e.a as usize].0;
-                            if e.c > 0 {
-                                e.b += base_level;
-                            }
-                        }
-                        ExprTag::App => {
-                            e.a = remap_split_expr(e.a, persist_exprs_len, persist_base, tail_base);
-                            e.b = remap_split_expr(e.b, persist_exprs_len, persist_base, tail_base);
-                        }
-                        ExprTag::Lam | ExprTag::ForallE => {
-                            e.a = remap_split_expr(e.a, persist_exprs_len, persist_base, tail_base);
-                            e.b = remap_split_expr(e.b, persist_exprs_len, persist_base, tail_base);
-                            e.c += base_cold_binder_for_wide.max(base_binder);
-                        }
-                        ExprTag::LetE => {
-                            e.a = remap_split_expr(e.a, persist_exprs_len, persist_base, tail_base);
-                            e.b = remap_split_expr(e.b, persist_exprs_len, persist_base, tail_base);
-                            e.c = remap_split_expr(e.c, persist_exprs_len, persist_base, tail_base);
-                        }
-                        ExprTag::LitNat => {
-                            if e.c > 0 {
-                                e.c += base_bignat;
-                            }
-                        }
-                        ExprTag::LitStr => {
-                            e.a += base_str;
-                        }
-                        ExprTag::LitBytes => {
-                            return Err(crate::types::KernelError::new(
-                                "olean_format",
-                                "LitBytes unsupported in split bulk append",
-                            ));
-                        }
-                        ExprTag::MData => {
-                            e.a = remap_split_expr(e.a, persist_exprs_len, persist_base, tail_base);
-                        }
-                        ExprTag::Proj => {
-                            e.a = name_map[e.a as usize].0;
-                            e.c = remap_split_expr(e.c, persist_exprs_len, persist_base, tail_base);
-                        }
-                    }
-                    *slot = promote_wide(&mut self.expr_wide, e)?;
-                }
-                _ => {
-                    return Err(crate::types::KernelError::new(
-                        "olean_format",
-                        "invalid packed expr tag in bulk append",
-                    ));
                 }
             }
+            Ok(())
+        })();
+
+        if let Err(err) = res {
+            self.cold_binders.truncate(saved_cold_binders);
+            self.cold_levels.truncate(saved_cold_levels);
+            self.cold_bignats.truncate(saved_cold_bignats);
+            self.cold_strings.truncate(saved_cold_strings);
+            self.expr_wide.binder_entries.truncate(saved_binder_entries);
+            self.expr_wide.const_spans.truncate(saved_const_spans);
+            self.expr_wide.lets.truncate(saved_lets);
+            self.expr_wide
+                .let_non_dep_bits
+                .truncate(saved_let_non_dep_len);
+            if let Some(last) = saved_let_non_dep_last {
+                if let Some(slot) = self.expr_wide.let_non_dep_bits.last_mut() {
+                    *slot = last;
+                }
+            }
+            self.expr_wide.projs.truncate(saved_projs);
+            self.expr_wide.nat64s.truncate(saved_nat64s);
+            self.expr_wide.high_loose.truncate(saved_high_loose);
+            self.expr_wide.fvar_exprs.truncate(saved_fvar_exprs);
+            self.expr_wide.overflow.truncate(saved_overflow);
+            self.expr_wide.first_mdata_expr = saved_first_mdata;
+            return Err(err);
         }
+
         self.expr_packed.append(src_expr_packed);
         self.expr_uses.extend_from_slice(src_expr_uses);
         src_expr_uses.clear();
@@ -1810,13 +1927,15 @@ impl GlobalArena {
 
         // Pack validated `ExprHot` records into compact 8-byte `expr_packed` + `WideStore`
         // (inlining 0/1-level `Const`s and 29-bit binders) before dropping `parts.expr_hot`.
+        // Reuse `parts.cold_levels` in place (zero-copy O(1) memory) so aliased multi-level
+        // `Const` slices in untrusted snapshots cannot cause quadratic memory amplification.
         let mut expr_packed = Vec::new();
         expr_packed
             .try_reserve_exact(n_exprs)
             .map_err(|_| bad("snapshot expr_packed allocation failed"))?;
         let mut expr_wide = WideStore::new();
         let mut new_cold_binders: Vec<ColdBinder> = Vec::new();
-        let mut new_cold_levels: Vec<LevelId> = Vec::new();
+        let mut max_cold_end: usize = 0;
         for (i, e) in parts.expr_hot.into_iter().enumerate() {
             let id = i as u32;
             let uses = parts.expr_uses[i];
@@ -1830,7 +1949,9 @@ impl GlobalArena {
                 ExprTag::BVar => PackedExpr::new(packed_tag::BVAR, 0, e.a).raw(),
                 ExprTag::Sort => PackedExpr::new(packed_tag::SORT, 0, e.a).raw(),
                 ExprTag::Const => {
-                    let lvls = &parts.cold_levels[e.b as usize..(e.b + e.c) as usize];
+                    let start = e.b as usize;
+                    let end = start + e.c as usize;
+                    let lvls = &parts.cold_levels[start..end];
                     if e.a < packed_tag::MAX_28BIT {
                         let b = if lvls.is_empty() {
                             0
@@ -1839,28 +1960,22 @@ impl GlobalArena {
                         {
                             packed_tag::CONST_SINGLETON_BIT | lvls[0].0
                         } else {
-                            let st = u32::try_from(new_cold_levels.len())
-                                .map_err(|_| bad("snapshot cold_levels overflow"))?;
-                            new_cold_levels.extend_from_slice(lvls);
                             let sp = u32::try_from(expr_wide.const_spans.len())
                                 .map_err(|_| bad("snapshot const_spans overflow"))?;
                             if sp + 1 >= packed_tag::CONST_SINGLETON_BIT {
                                 return Err(bad("snapshot const_spans capacity exceeded"));
                             }
-                            expr_wide.const_spans.push((st, lvls.len() as u32));
+                            expr_wide.const_spans.push((e.b, e.c));
+                            max_cold_end = max_cold_end.max(end);
                             sp + 1
                         };
                         PackedExpr::new(packed_tag::CONST, e.a, b).raw()
                     } else {
-                        let st = u32::try_from(new_cold_levels.len())
-                            .map_err(|_| bad("snapshot cold_levels overflow"))?;
-                        new_cold_levels.extend_from_slice(lvls);
+                        if !lvls.is_empty() {
+                            max_cold_end = max_cold_end.max(end);
+                        }
                         let ov = expr_wide.overflow.len() as u32;
-                        expr_wide.overflow.push(ExprHot {
-                            b: st,
-                            c: lvls.len() as u32,
-                            ..e
-                        });
+                        expr_wide.overflow.push(e);
                         PackedExpr::new(packed_tag::WIDE, 0, ov).raw()
                     }
                 }
@@ -1937,6 +2052,16 @@ impl GlobalArena {
             expr_packed.push(raw);
         }
 
+        // Strip trailing inline-singleton levels appended by `write_sec_cold` without copying.
+        if max_cold_end == 0 {
+            parts.cold_levels = Vec::new();
+        } else {
+            parts.cold_levels.truncate(max_cold_end);
+            if parts.cold_levels.capacity() > max_cold_end.saturating_mul(2).saturating_add(1024) {
+                parts.cold_levels.shrink_to_fit();
+            }
+        }
+
         Ok(Self {
             names: parts.names,
             levels: parts.levels,
@@ -1944,7 +2069,7 @@ impl GlobalArena {
             expr_wide,
             expr_uses: parts.expr_uses,
             cold_binders: new_cold_binders,
-            cold_levels: new_cold_levels,
+            cold_levels: parts.cold_levels,
             cold_bignats: parts.cold_bignats,
             cold_strings: parts.cold_strings,
             cold_bytes: Vec::new(),
@@ -1983,6 +2108,7 @@ impl GlobalArena {
 
     /// Fast iterative structural alpha-equivalence within the same `GlobalArena`
     /// (modulo `BinderName`, `BinderInfo`, and `MData`; `NameId` and `LevelId` are already interned).
+    /// Bounds-checked against malformed/unvalidated `PackedExpr` and `WideStore` payloads.
     pub fn expr_alpha_equiv_same_arena(&self, lhs: ExprId, rhs: ExprId) -> bool {
         let strip = |mut id: ExprId| -> Option<ExprId> {
             let mut hops = 0usize;
@@ -1992,7 +2118,7 @@ impl GlobalArena {
                 if p.tag() == packed_tag::MDATA {
                     id = ExprId(p.b());
                 } else if p.tag() == packed_tag::WIDE {
-                    let e = self.expr_wide.overflow[p.b() as usize];
+                    let e = *self.expr_wide.overflow.get(p.b() as usize)?;
                     if e.tag != ExprTag::MData {
                         return Some(id);
                     }
@@ -2021,8 +2147,22 @@ impl GlobalArena {
             if a == b || !seen.insert((a, b)) {
                 continue;
             }
-            let ea = self.get_expr(a);
-            let eb = self.get_expr(b);
+            let (Some(ea), Some(eb)) = (
+                Self::try_unpack_expr_at(
+                    &self.expr_packed,
+                    &self.expr_uses,
+                    &self.expr_wide,
+                    a.0 as usize,
+                ),
+                Self::try_unpack_expr_at(
+                    &self.expr_packed,
+                    &self.expr_uses,
+                    &self.expr_wide,
+                    b.0 as usize,
+                ),
+            ) else {
+                return false;
+            };
             if ea.tag != eb.tag {
                 return false;
             }
@@ -2033,7 +2173,21 @@ impl GlobalArena {
                     }
                 }
                 ExprTag::Const => {
-                    if ea.a != eb.a || self.get_const_levels(a) != self.get_const_levels(b) {
+                    let (Some(la), Some(lb)) = (
+                        Self::try_const_levels_of_packed(
+                            PackedExpr::from_raw(self.expr_packed[a.0 as usize]),
+                            &self.expr_wide,
+                            &self.cold_levels,
+                        ),
+                        Self::try_const_levels_of_packed(
+                            PackedExpr::from_raw(self.expr_packed[b.0 as usize]),
+                            &self.expr_wide,
+                            &self.cold_levels,
+                        ),
+                    ) else {
+                        return false;
+                    };
+                    if ea.a != eb.a || la != lb {
                         return false;
                     }
                 }
@@ -2300,6 +2454,219 @@ impl GlobalArena {
     // -------------------------------------------------------------------------
     // Expression Interning & Queries (Alpha-Equivalence Hash-Consing!)
     // -------------------------------------------------------------------------
+
+    #[inline]
+    fn try_const_levels_of_packed<'a>(
+        p: PackedExpr,
+        wide: &'a WideStore,
+        cold_levels: &'a [LevelId],
+    ) -> Option<ConstLevels<'a>> {
+        match p.tag() {
+            packed_tag::CONST => {
+                let b = p.b();
+                if b == 0 {
+                    Some(ConstLevels::Empty)
+                } else if (b & packed_tag::CONST_SINGLETON_BIT) != 0 {
+                    Some(ConstLevels::Single([LevelId(
+                        b & !packed_tag::CONST_SINGLETON_BIT,
+                    )]))
+                } else {
+                    let &(start, len) = wide.const_spans.get((b - 1) as usize)?;
+                    let start = start as usize;
+                    let end = start.checked_add(len as usize)?;
+                    Some(ConstLevels::Slice(cold_levels.get(start..end)?))
+                }
+            }
+            packed_tag::WIDE => {
+                let hot = *wide.overflow.get(p.b() as usize)?;
+                if hot.tag != ExprTag::Const {
+                    return None;
+                }
+                let start = hot.b as usize;
+                let end = start.checked_add(hot.c as usize)?;
+                Some(ConstLevels::Slice(cold_levels.get(start..end)?))
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn try_unpack_expr_at(
+        expr_packed: &[u64],
+        expr_uses: &[u16],
+        expr_wide: &WideStore,
+        idx: usize,
+    ) -> Option<ExprHot> {
+        let p = PackedExpr::from_raw(*expr_packed.get(idx)?);
+        if p.tag() == packed_tag::WIDE {
+            return expr_wide.overflow.get(p.b() as usize).copied();
+        }
+        let id = idx as u32;
+        let uses = expr_uses.get(idx).copied().unwrap_or(expr_uses::UNKNOWN);
+        let mut flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
+            expr_flags::HAS_LEVEL_PARAM
+        } else {
+            0
+        };
+        if expr_wide.has_fvar(id) {
+            flags |= expr_flags::HAS_FVAR;
+        }
+        let loose_bvar_range = if (uses & expr_uses::HIGH) == 0 {
+            expr_uses::exact_loose_range(uses)
+        } else {
+            expr_wide.find_high_loose(id).unwrap_or(u16::MAX)
+        };
+        let hot = match p.tag() {
+            packed_tag::BVAR => ExprHot {
+                tag: ExprTag::BVar,
+                flags,
+                loose_bvar_range,
+                a: p.b(),
+                b: 0,
+                c: 0,
+            },
+            packed_tag::SORT => ExprHot {
+                tag: ExprTag::Sort,
+                flags,
+                loose_bvar_range,
+                a: p.b(),
+                b: 0,
+                c: 0,
+            },
+            packed_tag::CONST => {
+                let raw_b = p.b();
+                let (b, c) = if raw_b == 0 {
+                    (0, 0)
+                } else if (raw_b & packed_tag::CONST_SINGLETON_BIT) != 0 {
+                    (raw_b, 1)
+                } else {
+                    *expr_wide.const_spans.get((raw_b - 1) as usize)?
+                };
+                ExprHot {
+                    tag: ExprTag::Const,
+                    flags,
+                    loose_bvar_range,
+                    a: p.a(),
+                    b,
+                    c,
+                }
+            }
+            packed_tag::APP => ExprHot {
+                tag: ExprTag::App,
+                flags,
+                loose_bvar_range,
+                a: p.a(),
+                b: p.b(),
+                c: 0,
+            },
+            packed_tag::LAM => ExprHot {
+                tag: ExprTag::Lam,
+                flags,
+                loose_bvar_range,
+                a: p.a(),
+                b: p.b(),
+                c: expr_wide.find_binder_index(id).unwrap_or(0),
+            },
+            packed_tag::PI => ExprHot {
+                tag: ExprTag::ForallE,
+                flags,
+                loose_bvar_range,
+                a: p.a(),
+                b: p.b(),
+                c: expr_wide.find_binder_index(id).unwrap_or(0),
+            },
+            packed_tag::LET => {
+                let let_idx = p.a();
+                let &(ty, val) = expr_wide.lets.get(let_idx as usize)?;
+                if expr_wide.let_is_non_dep(let_idx) {
+                    flags |= expr_flags::NON_DEP_LET;
+                }
+                ExprHot {
+                    tag: ExprTag::LetE,
+                    flags,
+                    loose_bvar_range,
+                    a: ty,
+                    b: val,
+                    c: p.b(),
+                }
+            }
+            packed_tag::NAT => match p.a() {
+                packed_tag::NAT_INLINE_U32 => ExprHot {
+                    tag: ExprTag::LitNat,
+                    flags,
+                    loose_bvar_range,
+                    a: p.b(),
+                    b: 0,
+                    c: 0,
+                },
+                packed_tag::NAT_TABLE_U64 => {
+                    let v = *expr_wide.nat64s.get(p.b() as usize)?;
+                    ExprHot {
+                        tag: ExprTag::LitNat,
+                        flags,
+                        loose_bvar_range,
+                        a: v as u32,
+                        b: (v >> 32) as u32,
+                        c: 0,
+                    }
+                }
+                packed_tag::NAT_COLD_BIG => ExprHot {
+                    tag: ExprTag::LitNat,
+                    flags,
+                    loose_bvar_range,
+                    a: 0,
+                    b: 0,
+                    c: p.b().checked_add(1)?,
+                },
+                _ => return None,
+            },
+            packed_tag::STR => ExprHot {
+                tag: ExprTag::LitStr,
+                flags,
+                loose_bvar_range,
+                a: p.b(),
+                b: 0,
+                c: 0,
+            },
+            packed_tag::PROJ => {
+                let &(sname, fidx) = expr_wide.projs.get(p.a() as usize)?;
+                ExprHot {
+                    tag: ExprTag::Proj,
+                    flags,
+                    loose_bvar_range,
+                    a: sname,
+                    b: fidx,
+                    c: p.b(),
+                }
+            }
+            packed_tag::FVAR => ExprHot {
+                tag: ExprTag::FVar,
+                flags: flags | expr_flags::HAS_FVAR,
+                loose_bvar_range,
+                a: p.b(),
+                b: 0,
+                c: 0,
+            },
+            packed_tag::BYTES => ExprHot {
+                tag: ExprTag::LitBytes,
+                flags,
+                loose_bvar_range,
+                a: p.b(),
+                b: 0,
+                c: 0,
+            },
+            packed_tag::MDATA => ExprHot {
+                tag: ExprTag::MData,
+                flags,
+                loose_bvar_range,
+                a: p.b(),
+                b: 0,
+                c: 0,
+            },
+            _ => return None,
+        };
+        Some(hot)
+    }
 
     #[inline]
     fn const_levels_of_packed<'a>(
@@ -5335,5 +5702,149 @@ mod tests {
         assert!(a.expr_wide.high_loose.is_empty());
         assert!(a.expr_wide.fvar_exprs.is_empty());
         assert_eq!(a.get_const_levels(c1).as_slice(), &[lu]);
+    }
+
+    #[test]
+    fn pr459_p0_snapshot_aliased_cold_levels_zero_copy_no_quadratic_oom() {
+        let mut names = CompactNames::new();
+        let nu = names.intern_str(NameId::ANONYMOUS, "u");
+        let nc = names.intern_str(NameId::ANONYMOUS, "C");
+        let levels = vec![LevelNode::Zero, LevelNode::Param(nu)];
+        // 2048 shared levels + 1 trailing inline-singleton level (mimicking `write_sec_cold`).
+        let mut cold_levels = vec![LevelId(1); 2048];
+        cold_levels.push(LevelId(0));
+
+        // 4096 Const nodes all aliasing the same 2048-level slice (would copy 8.4M LevelIds
+        // under the old copying loop), plus 1 singleton Const pointing at the trailing slot.
+        let mut expr_hot = Vec::with_capacity(4097);
+        for _ in 0..4096 {
+            expr_hot.push(ExprHot {
+                tag: ExprTag::Const,
+                flags: expr_flags::HAS_LEVEL_PARAM,
+                loose_bvar_range: 0,
+                a: nc.0,
+                b: 0,
+                c: 2048,
+            });
+        }
+        expr_hot.push(ExprHot {
+            tag: ExprTag::Const,
+            flags: 0,
+            loose_bvar_range: 0,
+            a: nc.0,
+            b: 2048,
+            c: 1,
+        });
+
+        let arena = GlobalArena::from_snapshot_parts_recomputed(SnapshotArenaParts {
+            names,
+            levels,
+            expr_hot,
+            expr_uses: Vec::new(),
+            cold_binders: Vec::new(),
+            cold_levels,
+            cold_bignats: Vec::new(),
+            cold_strings: Vec::new(),
+            decls: Vec::new(),
+            inductive_blocks: Vec::new(),
+            extra_theorems: Vec::new(),
+            uninterned_exprs: true,
+        })
+        .expect("aliased snapshot cold_levels must load in O(1) cold_levels memory");
+
+        // Zero copying: cold_levels keeps only the 2048 referenced entries, trailing singleton stripped.
+        assert_eq!(arena.cold_levels.len(), 2048);
+        assert_eq!(arena.get_const_levels(ExprId(0)).as_slice().len(), 2048);
+        assert_eq!(arena.get_const_levels(ExprId(4095)).as_slice().len(), 2048);
+        assert_eq!(
+            arena.get_const_levels(ExprId(4096)).as_slice(),
+            &[LevelId(0)]
+        );
+    }
+
+    #[test]
+    fn pr459_p2_append_uninterned_split_bulk_atomic_on_error() {
+        let mut dst = GlobalArena::new_uninterned();
+        let n0 = dst.intern_name_str(NameId::ANONYMOUS, "Base");
+        let l0 = dst.intern_level(LevelNode::Param(n0));
+        let prop = dst.intern_sort(LevelId::ZERO);
+        let let0 = dst.intern_let(n0, prop, prop, prop, true);
+        let _ = let0;
+        let _ = dst.intern_const(n0, &[l0, LevelId::ZERO]);
+        let _ = dst.intern_nat_u64(1u64 << 40);
+        let _ = dst.intern_proj(n0, 0, prop);
+
+        let before_packed_len = dst.expr_packed.len();
+        let before_uses_len = dst.expr_uses.len();
+        let before_cold_binders = dst.cold_binders.len();
+        let before_cold_levels = dst.cold_levels.len();
+        let before_cold_bignats = dst.cold_bignats.len();
+        let before_cold_strings = dst.cold_strings.len();
+        let before_const_spans = dst.expr_wide.const_spans.len();
+        let before_lets = dst.expr_wide.lets.len();
+        let before_let_nd = dst.expr_wide.let_non_dep_bits.clone();
+        let before_projs = dst.expr_wide.projs.len();
+        let before_nat64s = dst.expr_wide.nat64s.len();
+        let before_high_loose = dst.expr_wide.high_loose.len();
+        let before_fvar = dst.expr_wide.fvar_exprs.len();
+        let before_overflow = dst.expr_wide.overflow.len();
+        let before_first_mdata = dst.expr_wide.first_mdata_expr;
+
+        let mut src_packed = vec![
+            PackedExpr::new(packed_tag::SORT, 0, 0).raw(),
+            PackedExpr::new(packed_tag::BYTES, 0, 0).raw(), // triggers Err
+        ];
+        let mut src_uses = vec![0u16, 0u16];
+        let mut src_wide = WideStore::new();
+        src_wide.const_spans.push((0, 1));
+        src_wide.push_let(0, 0, true);
+        src_wide.projs.push((0, 1));
+        src_wide.nat64s.push(12345);
+        src_wide.high_loose.push((0, 100));
+        src_wide.fvar_exprs.push(0);
+        src_wide.record_mdata(0);
+        let mut src_binders = vec![ColdBinder {
+            name: NameId::ANONYMOUS,
+            info: BinderInfo::Default,
+        }];
+        let mut src_levels = vec![LevelId::ZERO];
+        let mut src_bignats = vec![BigUint::from(99u32)];
+        let mut src_strings: Vec<Box<str>> = vec!["tmp".into()];
+
+        let name_map = vec![NameId::ANONYMOUS, n0];
+        let level_map = vec![LevelId::ZERO, l0];
+        let err = dst
+            .append_uninterned_exprs_split_bulk(
+                &mut src_packed,
+                &mut src_uses,
+                &mut src_wide,
+                &mut src_binders,
+                &mut src_levels,
+                &mut src_bignats,
+                &mut src_strings,
+                0,
+                0,
+                &name_map,
+                &level_map,
+            )
+            .expect_err("LitBytes in split bulk append must return Err");
+        assert_eq!(err.code, "olean_format");
+
+        // Destination arena must be 100% untouched on error.
+        assert_eq!(dst.expr_packed.len(), before_packed_len);
+        assert_eq!(dst.expr_uses.len(), before_uses_len);
+        assert_eq!(dst.cold_binders.len(), before_cold_binders);
+        assert_eq!(dst.cold_levels.len(), before_cold_levels);
+        assert_eq!(dst.cold_bignats.len(), before_cold_bignats);
+        assert_eq!(dst.cold_strings.len(), before_cold_strings);
+        assert_eq!(dst.expr_wide.const_spans.len(), before_const_spans);
+        assert_eq!(dst.expr_wide.lets.len(), before_lets);
+        assert_eq!(dst.expr_wide.let_non_dep_bits, before_let_nd);
+        assert_eq!(dst.expr_wide.projs.len(), before_projs);
+        assert_eq!(dst.expr_wide.nat64s.len(), before_nat64s);
+        assert_eq!(dst.expr_wide.high_loose.len(), before_high_loose);
+        assert_eq!(dst.expr_wide.fvar_exprs.len(), before_fvar);
+        assert_eq!(dst.expr_wide.overflow.len(), before_overflow);
+        assert_eq!(dst.expr_wide.first_mdata_expr, before_first_mdata);
     }
 }

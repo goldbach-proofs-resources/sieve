@@ -18,7 +18,11 @@ use super::index::{fold, mix, Index};
 use super::readback::{cold_binder_prefix, format_name};
 use super::{V2Error, R};
 use crate::arena::intern::{expr_uses, GlobalArena, WellKnownNames};
-use crate::decl::{expr_has_loose_bvar_exact, expr_has_loose_bvar_exact_src};
+use crate::decl::{
+    check_reexport_and_upgrade_cycles, check_reexport_cycles_on_src, decl_unit_span,
+    expr_has_loose_bvar_exact, expr_has_loose_bvar_exact_src,
+    validate_extra_theorems_against_arena,
+};
 use crate::types::{
     ind_flags, packed_tag, BinderInfo, ConstructorInfo, Decl, DeclId, DefinitionSafety, ExprHot,
     ExprId, ExprTag, InductiveInfo, LevelId, LevelNode, NameId, PackedExpr, QuotKind, RecursorInfo,
@@ -2192,6 +2196,31 @@ fn validate_packed_expr_in_place(
                     format!("Const level span {span_idx} out of bounds in expr {idx}"),
                 ));
             };
+            if count == 0 {
+                on_const_rewrite(0);
+                return Ok(());
+            }
+            if count == 1 {
+                let Some(&lid) = cold_levels.get(start as usize) else {
+                    return Err(V2Error::invalid(
+                        "INVALID_LEVEL_SLICE",
+                        format!("Const level slice out of bounds in expr {idx}"),
+                    ));
+                };
+                if (lid.0 as usize) >= num_levels {
+                    return Err(V2Error::invalid(
+                        "INVALID_LEVEL",
+                        format!("LevelId({}) out of bounds in Const expr {idx}", lid.0),
+                    ));
+                }
+                if (lid.0 as usize) < reserved_singletons {
+                    on_const_rewrite(SINGLETON_BIT | lid.0);
+                } else {
+                    let list_id = lists.intern(&[lid.0]);
+                    on_const_rewrite(list_id);
+                }
+                return Ok(());
+            }
             validate_const_level_slice(
                 cold_levels,
                 num_levels,
@@ -2399,11 +2428,30 @@ impl OwnedProgram {
     ) -> R<Self> {
         if !arena.expr_wide.overflow.is_empty() {
             let owned = Self::from_arena(arena, policy, workers)?;
+            if owned.first_decline.is_none() && !arena.extra_theorems.is_empty() {
+                validate_extra_theorems_against_arena(
+                    arena,
+                    &arena.extra_theorems,
+                    arena.decls.len(),
+                )
+                .map_err(V2Error::from_outcome)?;
+                check_reexport_and_upgrade_cycles(arena, &[], &arena.extra_theorems)
+                    .map_err(V2Error::from_outcome)?;
+            }
             arena.release_expr_hot_and_tables();
             return Ok(owned);
         }
 
         let n = arena.expr_packed.len();
+        if arena.expr_uses.len() != n {
+            return Err(V2Error::invalid(
+                "INVALID_EXPR",
+                format!(
+                    "expr_uses length {} does not match expr_packed length {n}",
+                    arena.expr_uses.len()
+                ),
+            ));
+        }
         if n >= MAX_28BIT {
             return Err(V2Error::declined(format!(
                 "expression count {n} exceeds 28-bit index limit"
@@ -2426,10 +2474,13 @@ impl OwnedProgram {
         }
 
         // Drop non-checking arena tables upfront to minimize peak RSS during lowering.
+        // Keep `let_non_dep_bits` until after `extra_theorems` alpha-equiv validation if needed.
         arena.drop_expr_intern_tables();
         arena.cold_binders = Vec::new();
         arena.expr_wide.binder_entries = Vec::new();
-        arena.expr_wide.let_non_dep_bits = Vec::new();
+        if arena.extra_theorems.is_empty() {
+            arena.expr_wide.let_non_dep_bits = Vec::new();
+        }
 
         let mut owned = Self::new();
         owned.v320 = arena.format_version.as_deref() == Some("3.2.0");
@@ -2567,7 +2618,11 @@ impl OwnedProgram {
                         scope.spawn(move || {
                             for &(off, local_id) in &chunk.const2_pos {
                                 let cur = SrcExpr::from_raw(out_slice[off as usize]);
-                                let gid = remap[local_id as usize];
+                                let gid = if (local_id & SINGLETON_BIT) != 0 {
+                                    local_id
+                                } else {
+                                    remap[local_id as usize]
+                                };
                                 out_slice[off as usize] =
                                     SrcExpr::new(TAG_CONST, cur.a(), gid).raw();
                             }
@@ -2606,10 +2661,14 @@ impl OwnedProgram {
 
                 if has_mdata {
                     for (ty, val) in &mut owned.lets {
-                        if (owned.mdata_bits[(*ty as usize) >> 6] & (1u64 << (*ty & 63))) != 0 {
+                        if (*ty as usize) < n
+                            && (owned.mdata_bits[(*ty as usize) >> 6] & (1u64 << (*ty & 63))) != 0
+                        {
                             *ty = owned.mdata_target[ty];
                         }
-                        if (owned.mdata_bits[(*val as usize) >> 6] & (1u64 << (*val & 63))) != 0 {
+                        if (*val as usize) < n
+                            && (owned.mdata_bits[(*val as usize) >> 6] & (1u64 << (*val & 63))) != 0
+                        {
                             *val = owned.mdata_target[val];
                         }
                     }
@@ -2697,8 +2756,12 @@ impl OwnedProgram {
                     }
                 }
                 for (ty, val) in &mut owned.lets {
-                    *ty = resolve(*ty);
-                    *val = resolve(*val);
+                    if (*ty as usize) < n {
+                        *ty = resolve(*ty);
+                    }
+                    if (*val as usize) < n {
+                        *val = resolve(*val);
+                    }
                 }
                 for idx in all_mdata {
                     let inner = owned.mdata_target[&idx];
@@ -2714,17 +2777,250 @@ impl OwnedProgram {
 
         let _ = owned.sync_decls(arena, 0, policy)?;
         if owned.first_decline.is_none() && !arena.extra_theorems.is_empty() {
+            owned.validate_extra_theorems_on_owned(arena)?;
             owned.extra_theorems.reserve(arena.extra_theorems.len());
             for td in &arena.extra_theorems {
-                if matches!(td, Decl::Theorem { .. }) {
-                    let entry = owned.translate_theorem_decl(arena, td)?;
-                    owned.extra_theorems.push(entry);
-                }
+                let entry = owned.translate_theorem_decl(arena, td)?;
+                owned.extra_theorems.push(entry);
             }
+            check_reexport_cycles_on_src(
+                arena,
+                &owned.exprs,
+                &owned.lets,
+                &owned.projs,
+                &arena.extra_theorems,
+            )
+            .map_err(V2Error::from_outcome)?;
         }
         owned.freeze();
         arena.release_expr_hot_and_tables();
         Ok(owned)
+    }
+
+    fn expr_alpha_equiv_src(&self, arena: &GlobalArena, lhs: ExprId, rhs: ExprId) -> bool {
+        let n = self.exprs.len();
+        if (lhs.0 as usize) >= n || (rhs.0 as usize) >= n {
+            return false;
+        }
+        if lhs == rhs {
+            return true;
+        }
+        let mut stack: Vec<(u32, u32)> = vec![(lhs.0, rhs.0)];
+        let mut seen: FxHashSet<(u32, u32)> = FxHashSet::default();
+        while let Some((a, b)) = stack.pop() {
+            if a == b || !seen.insert((a, b)) {
+                continue;
+            }
+            let (Some(&raw_a), Some(&raw_b)) =
+                (self.exprs.get(a as usize), self.exprs.get(b as usize))
+            else {
+                return false;
+            };
+            let ea = SrcExpr::from_raw(raw_a);
+            let eb = SrcExpr::from_raw(raw_b);
+            if ea.tag() != eb.tag() {
+                return false;
+            }
+            match ea.tag() {
+                TAG_BVAR | TAG_SORT | TAG_FVAR => {
+                    if ea.b() != eb.b() {
+                        return false;
+                    }
+                }
+                TAG_CONST => {
+                    if ea.a() != eb.a() || self.lists.get(ea.b()) != self.lists.get(eb.b()) {
+                        return false;
+                    }
+                }
+                TAG_APP | TAG_LAM | TAG_PI => {
+                    stack.push((ea.b(), eb.b()));
+                    stack.push((ea.a(), eb.a()));
+                }
+                TAG_LET => {
+                    if arena.expr_wide.let_is_non_dep(ea.a())
+                        != arena.expr_wide.let_is_non_dep(eb.a())
+                    {
+                        return false;
+                    }
+                    let (Some(&(ta, va)), Some(&(tb, vb))) = (
+                        self.lets.get(ea.a() as usize),
+                        self.lets.get(eb.a() as usize),
+                    ) else {
+                        return false;
+                    };
+                    stack.push((ea.b(), eb.b()));
+                    stack.push((va, vb));
+                    stack.push((ta, tb));
+                }
+                TAG_NAT => match (ea.a(), eb.a()) {
+                    (NAT_INLINE_U32, NAT_INLINE_U32) => {
+                        if ea.b() != eb.b() {
+                            return false;
+                        }
+                    }
+                    (NAT_TABLE_U64, NAT_TABLE_U64) => {
+                        let (Some(&va), Some(&vb)) = (
+                            self.nat64s.get(ea.b() as usize),
+                            self.nat64s.get(eb.b() as usize),
+                        ) else {
+                            return false;
+                        };
+                        if va != vb {
+                            return false;
+                        }
+                    }
+                    (NAT_INLINE_U32, NAT_TABLE_U64) => {
+                        if self.nat64s.get(eb.b() as usize).copied() != Some(u64::from(ea.b())) {
+                            return false;
+                        }
+                    }
+                    (NAT_TABLE_U64, NAT_INLINE_U32) => {
+                        if self.nat64s.get(ea.b() as usize).copied() != Some(u64::from(eb.b())) {
+                            return false;
+                        }
+                    }
+                    (NAT_COLD_BIG, NAT_COLD_BIG) => {
+                        let (Some(la), Some(lb)) = (
+                            arena.cold_bignats.get(ea.b() as usize),
+                            arena.cold_bignats.get(eb.b() as usize),
+                        ) else {
+                            return false;
+                        };
+                        if la != lb {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                },
+                TAG_STR => {
+                    let (Some(sa), Some(sb)) = (
+                        arena.cold_strings.get(ea.b() as usize),
+                        arena.cold_strings.get(eb.b() as usize),
+                    ) else {
+                        return false;
+                    };
+                    if sa != sb {
+                        return false;
+                    }
+                }
+                TAG_BYTES => {
+                    let (Some(ba), Some(bb)) = (
+                        arena.cold_bytes.get(ea.b() as usize),
+                        arena.cold_bytes.get(eb.b() as usize),
+                    ) else {
+                        return false;
+                    };
+                    if ba != bb {
+                        return false;
+                    }
+                }
+                TAG_PROJ => {
+                    let (Some(&pa), Some(&pb)) = (
+                        self.projs.get(ea.a() as usize),
+                        self.projs.get(eb.a() as usize),
+                    ) else {
+                        return false;
+                    };
+                    if pa != pb {
+                        return false;
+                    }
+                    stack.push((ea.b(), eb.b()));
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn validate_extra_theorems_on_owned(&self, arena: &GlobalArena) -> R<()> {
+        let slot_bound = arena.decls.len();
+        for extra in &arena.extra_theorems {
+            let Decl::Theorem {
+                name,
+                level_params,
+                ty,
+                ..
+            } = extra
+            else {
+                let nm = format_name(arena, extra.name());
+                return Err(V2Error::invalid(
+                    "INVALID_EXTRA_THEOREM",
+                    format!("re-exported declaration {nm} must be a Theorem"),
+                )
+                .at(&nm));
+            };
+            let Some(did) = arena.get_decl_id(*name) else {
+                let nm = format_name(arena, *name);
+                return Err(V2Error::invalid(
+                    "INVALID_EXTRA_THEOREM",
+                    format!("re-exported theorem {nm} has no verified declaration slot"),
+                )
+                .at(&nm));
+            };
+            let idx = did.0 as usize;
+            if idx >= slot_bound {
+                let nm = format_name(arena, *name);
+                return Err(V2Error::invalid(
+                    "INVALID_EXTRA_THEOREM",
+                    format!(
+                        "re-exported theorem {nm} slot {idx} is outside verified range (< {slot_bound})"
+                    ),
+                )
+                .at(&nm));
+            }
+            if decl_unit_span(arena, idx).2 {
+                let nm = format_name(arena, *name);
+                return Err(V2Error::invalid(
+                    "INVALID_EXTRA_THEOREM",
+                    format!(
+                        "re-exported theorem {nm} target slot {idx} cannot be inside an inductive block"
+                    ),
+                )
+                .at(&nm));
+            }
+            let (main_name, main_lps, main_ty) = match &arena.decls[idx] {
+                Decl::Theorem {
+                    name: main_name,
+                    level_params: main_lps,
+                    ty: main_ty,
+                    ..
+                } => (*main_name, main_lps.as_ref(), *main_ty),
+                Decl::Axiom {
+                    name: main_name,
+                    level_params: main_lps,
+                    ty: main_ty,
+                    is_unsafe: false,
+                } => (*main_name, main_lps.as_ref(), *main_ty),
+                Decl::Axiom { .. }
+                | Decl::Definition { .. }
+                | Decl::Opaque { .. }
+                | Decl::Quot { .. }
+                | Decl::Inductive(_)
+                | Decl::Constructor(_)
+                | Decl::Recursor(_) => {
+                    let nm = format_name(arena, *name);
+                    return Err(V2Error::invalid(
+                        "INVALID_EXTRA_THEOREM",
+                        format!(
+                            "re-exported theorem {nm} target slot {idx} must be a Theorem or safe Axiom"
+                        ),
+                    )
+                    .at(&nm));
+                }
+            };
+            if main_name != *name
+                || level_params.as_ref() != main_lps
+                || !self.expr_alpha_equiv_src(arena, *ty, main_ty)
+            {
+                let nm = format_name(arena, *name);
+                return Err(V2Error::invalid(
+                    "INVALID_EXTRA_THEOREM",
+                    format!("re-exported theorem {nm} signature does not match target slot {idx}"),
+                )
+                .at(&nm));
+            }
+        }
+        Ok(())
     }
 
     fn check_decl_root_expr(
@@ -2752,7 +3048,11 @@ impl OwnedProgram {
                 arena.expr_has_level_param(expr),
             )
         } else {
-            let u = arena.expr_uses.get(idx).copied().unwrap_or(0);
+            let u = arena
+                .expr_uses
+                .get(idx)
+                .copied()
+                .unwrap_or(expr_uses::UNKNOWN);
             let loose = if (u & expr_uses::HIGH) == 0 {
                 expr_uses::exact_loose_range(u)
             } else {
@@ -5801,5 +6101,220 @@ mod tests {
             err.into_outcome(),
             KernelOutcome::Rejected(ref e) if e.code == "INVALID_EXPR"
         ));
+    }
+
+    #[test]
+    fn pr459_p0_consuming_parallel_singleton_in_const_spans_no_panic() {
+        let mut a = GlobalArena::new_uninterned();
+        let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let nc = a.intern_name_str(NameId::ANONYMOUS, "C");
+        let lu = a.intern_level(LevelNode::Param(nu));
+        // Push >= 65_536 expressions so `from_arena_consuming` runs the parallel path.
+        for _ in 0..65_540 {
+            a.expr_packed
+                .push(PackedExpr::new(packed_tag::SORT, 0, LevelId::ZERO.0).raw());
+            a.expr_uses.push(0);
+        }
+        // Explicitly store a `count == 1` span with `lid < SINGLETON_CAP` AND a `count == 0` span
+        // inside `const_spans` (previously panicked OOB on `remap[SINGLETON_BIT | lid]` in parallel path).
+        a.cold_levels.push(lu);
+        a.expr_wide.const_spans.push((0, 1)); // span_id = 1
+        a.expr_wide.const_spans.push((0, 0)); // span_id = 2
+        let c1_idx = a.expr_packed.len();
+        a.expr_packed
+            .push(PackedExpr::new(packed_tag::CONST, nc.0, 1).raw());
+        a.expr_uses.push(expr_uses::OPEN_LEVELS);
+        let c0_idx = a.expr_packed.len();
+        a.expr_packed
+            .push(PackedExpr::new(packed_tag::CONST, nc.0, 2).raw());
+        a.expr_uses.push(0);
+
+        let owned = OwnedProgram::from_arena_consuming(&mut a, CheckPolicy::StrictArena, 4)
+            .expect("parallel consuming lowering must handle singleton/empty const_spans");
+        let c1 = SrcExpr::from_raw(owned.exprs[c1_idx]);
+        let c0 = SrcExpr::from_raw(owned.exprs[c0_idx]);
+        assert_eq!(c1.tag(), TAG_CONST);
+        assert_eq!(owned.lists.get(c1.b()), &[lu.0]);
+        assert_eq!(c0.tag(), TAG_CONST);
+        assert!(owned.lists.get(c0.b()).is_empty());
+    }
+
+    #[test]
+    fn pr459_p1_consuming_unvalidated_arena_with_extra_theorems_rejects_cleanly() {
+        use crate::arena::intern::InductiveBlockSpan;
+        use crate::decl::CheckConfig;
+
+        // 1. Invalid packed tag (14) + non-empty `extra_theorems` -> clean Reject, zero panic.
+        {
+            let mut a = GlobalArena::new_uninterned();
+            let nt = a.intern_name_str(NameId::ANONYMOUS, "T");
+            let prop = a.intern_sort(LevelId::ZERO);
+            let bad_expr = ExprId(a.expr_packed.len() as u32);
+            a.expr_packed.push(PackedExpr::new(14, 0, 0).raw());
+            a.expr_uses.push(0);
+            let td = Decl::Theorem {
+                name: nt,
+                level_params: Box::new([]),
+                ty: bad_expr,
+                val: prop,
+                all: Box::new([nt]),
+            };
+            a.push_decl(td.clone());
+            a.extra_theorems.push(td);
+            let (outcome, _) = crate::check_arena_v2_consuming(&mut a, CheckConfig::default());
+            assert!(
+                matches!(outcome, KernelOutcome::Rejected(_)),
+                "expected clean Rejected, got {outcome:?}"
+            );
+        }
+
+        // 2. OOB `WIDE` overflow index + non-empty `extra_theorems` -> clean Reject, zero panic.
+        {
+            let mut a = GlobalArena::new_uninterned();
+            let nt = a.intern_name_str(NameId::ANONYMOUS, "TWide");
+            let prop = a.intern_sort(LevelId::ZERO);
+            let bad_wide = ExprId(a.expr_packed.len() as u32);
+            a.expr_packed
+                .push(PackedExpr::new(packed_tag::WIDE, 0, 999).raw());
+            a.expr_uses.push(0);
+            let td = Decl::Theorem {
+                name: nt,
+                level_params: Box::new([]),
+                ty: bad_wide,
+                val: prop,
+                all: Box::new([nt]),
+            };
+            a.push_decl(td.clone());
+            a.extra_theorems.push(td);
+            let (outcome, _) = crate::check_arena_v2_consuming(&mut a, CheckConfig::default());
+            assert!(
+                matches!(outcome, KernelOutcome::Rejected(_)),
+                "expected clean Rejected, got {outcome:?}"
+            );
+        }
+
+        // 3. OOB `inductive_blocks` span + non-empty `extra_theorems` -> clean Reject, zero panic.
+        {
+            let mut a = GlobalArena::new_uninterned();
+            let nt = a.intern_name_str(NameId::ANONYMOUS, "TSpan");
+            let prop = a.intern_sort(LevelId::ZERO);
+            let td = Decl::Theorem {
+                name: nt,
+                level_params: Box::new([]),
+                ty: prop,
+                val: prop,
+                all: Box::new([nt]),
+            };
+            a.push_decl(td.clone());
+            a.inductive_blocks.push(InductiveBlockSpan {
+                types_start: 0,
+                types_end: 1,
+                ctors_start: 1,
+                ctors_end: 1,
+                recs_start: 1,
+                recs_end: 99,
+            });
+            a.extra_theorems.push(td);
+            let (outcome, _) = crate::check_arena_v2_consuming(&mut a, CheckConfig::default());
+            assert!(
+                matches!(outcome, KernelOutcome::Rejected(_)),
+                "expected clean Rejected, got {outcome:?}"
+            );
+        }
+
+        // 4. Valid arena + cyclic `extra_theorems` -> still rejected with `CYCLIC_DECL`.
+        {
+            let mut a = GlobalArena::new();
+            let nt = a.intern_name_str(NameId::ANONYMOUS, "TCycle");
+            let prop = a.intern_sort(LevelId::ZERO);
+            let self_ref = a.intern_const(nt, &[]);
+            a.push_decl(Decl::Axiom {
+                name: nt,
+                level_params: Box::new([]),
+                ty: prop,
+                is_unsafe: false,
+            });
+            a.extra_theorems.push(Decl::Theorem {
+                name: nt,
+                level_params: Box::new([]),
+                ty: prop,
+                val: self_ref,
+                all: Box::new([nt]),
+            });
+            let (outcome, _) = crate::check_arena_v2_consuming(&mut a, CheckConfig::default());
+            assert!(
+                matches!(outcome, KernelOutcome::Rejected(ref e) if e.code == "CYCLIC_DECL"),
+                "expected CYCLIC_DECL, got {outcome:?}"
+            );
+        }
+
+        // 5. Valid arena + mismatched signature `extra_theorems` -> rejected with `INVALID_EXTRA_THEOREM`.
+        {
+            let mut a = GlobalArena::new();
+            let nt = a.intern_name_str(NameId::ANONYMOUS, "TMismatch");
+            let prop = a.intern_sort(LevelId::ZERO);
+            let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+            let type0 = a.intern_sort(l1);
+            a.push_decl(Decl::Axiom {
+                name: nt,
+                level_params: Box::new([]),
+                ty: prop,
+                is_unsafe: false,
+            });
+            a.extra_theorems.push(Decl::Theorem {
+                name: nt,
+                level_params: Box::new([]),
+                ty: type0,
+                val: prop,
+                all: Box::new([nt]),
+            });
+            let (outcome, _) = crate::check_arena_v2_consuming(&mut a, CheckConfig::default());
+            assert!(
+                matches!(outcome, KernelOutcome::Rejected(ref e) if e.code == "INVALID_EXTRA_THEOREM"),
+                "expected INVALID_EXTRA_THEOREM, got {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pr459_p1_consuming_expr_uses_len_mismatch_and_unreferenced_oob_lets_mdata() {
+        // 1. Truncated `expr_uses` must fail closed (`INVALID_EXPR`), never defaulting to 0.
+        {
+            let mut a = GlobalArena::new_uninterned();
+            let bv0 = a.intern_bvar(0);
+            let nt = a.intern_name_str(NameId::ANONYMOUS, "Loose");
+            a.push_decl(Decl::Axiom {
+                name: nt,
+                level_params: Box::new([]),
+                ty: bv0,
+                is_unsafe: false,
+            });
+            a.expr_uses.clear();
+            let err = OwnedProgram::from_arena_consuming(&mut a, CheckPolicy::StrictArena, 1)
+                .err()
+                .expect("expr_uses len mismatch must fail closed");
+            assert!(matches!(
+                err.into_outcome(),
+                KernelOutcome::Rejected(ref e) if e.code == "INVALID_EXPR"
+            ));
+        }
+
+        // 2. Unreferenced OOB `expr_wide.lets` entry with `MData` must not panic in sequential or parallel paths.
+        for (extra_nodes, workers) in [(0usize, 1usize), (65_540usize, 4usize)] {
+            let mut a = GlobalArena::new_uninterned();
+            let prop = a.intern_sort(LevelId::ZERO);
+            for _ in 0..extra_nodes {
+                a.expr_packed
+                    .push(PackedExpr::new(packed_tag::SORT, 0, LevelId::ZERO.0).raw());
+                a.expr_uses.push(0);
+            }
+            let _md = a.intern_mdata(prop);
+            // Push an unreferenced out-of-bounds entry into `expr_wide.lets`.
+            a.expr_wide.lets.push((999_999, 999_999));
+            let owned =
+                OwnedProgram::from_arena_consuming(&mut a, CheckPolicy::StrictArena, workers)
+                    .expect("unreferenced OOB lets entry must not panic MData rewrite");
+            assert_eq!(owned.lets.last(), Some(&(999_999, 999_999)));
+        }
     }
 }
