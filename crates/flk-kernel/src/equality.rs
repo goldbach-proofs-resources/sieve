@@ -180,17 +180,24 @@ impl Check<'_> {
     }
 
     #[inline(always)]
-    pub(crate) fn eq(&mut self, a: V, b: V) -> R<bool> {
+    pub(crate) fn eq_opt(&mut self, a: V, b: V) -> Option<bool> {
         if a == b {
-            return Ok(true);
+            return Some(true);
         }
-        self.eq_slow(a, b)
+        self.eq_slow_opt(a, b)
+    }
+
+    #[inline(always)]
+    pub(crate) fn eq(&mut self, a: V, b: V) -> R<bool> {
+        let r = self.eq_opt(a, b);
+        self.ok_opt(r)
     }
 
     #[inline(never)]
-    fn eq_slow(&mut self, a: V, b: V) -> R<bool> {
+    fn eq_slow_opt(&mut self, a: V, b: V) -> Option<bool> {
         if self.verify_active() {
-            return self.eq_verifying(a, b);
+            let r = self.eq_verifying(a, b);
+            return self.try_opt(r);
         }
         let use_uf = self.transparency == crate::TransparencyMode::All;
         // Positive `All` equalities are closed under transitivity in `uf_parent` and
@@ -200,7 +207,7 @@ impl Check<'_> {
         // syntactic asymmetries (e.g. 1-field `struct_eta` succeeds on `(S.mk pf, y)`
         // while returning `false` on two stuck neutrals `(x, y)` even when `x ≡ S.mk pf`).
         if use_uf && self.h.uf_same(a, b) {
-            return Ok(true);
+            return Some(true);
         }
         if let Some(v) = self.h.equal.get(a, b) {
             if v {
@@ -209,32 +216,33 @@ impl Check<'_> {
                 // Propagate impurity so enclosing comparisons cannot merge into `uf_parent`.
                 self.eq_impure = true;
             }
-            return Ok(v);
+            return Some(v);
         }
-        self.eq_miss(a, b, use_uf)
+        self.eq_miss_opt(a, b, use_uf)
     }
 
     #[inline(never)]
-    fn eq_miss(&mut self, a: V, b: V, use_uf: bool) -> R<bool> {
+    fn eq_miss_opt(&mut self, a: V, b: V, use_uf: bool) -> Option<bool> {
         if self.depth >= NATIVE_DEPTH_LIMIT {
-            let yes = self.eq_iter(a, b)?;
+            let r = self.eq_iter(a, b);
+            let yes = self.try_opt(r)?;
             if yes {
                 self.eq_impure = true;
             }
-            return Ok(yes);
+            return Some(yes);
         }
         let saved_impure = self.eq_impure;
         self.eq_impure = false;
-        self.start()?;
-        let res = self.compare(a, b);
+        if !self.start_ok() {
+            self.eq_impure = saved_impure;
+            return None;
+        }
+        let res = self.compare_opt(a, b);
         self.depth -= 1;
         let child_impure = self.eq_impure;
-        let yes = match res {
-            Ok(v) => v,
-            Err(err) => {
-                self.eq_impure = saved_impure;
-                return Err(err);
-            }
+        let Some(yes) = res else {
+            self.eq_impure = saved_impure;
+            return None;
         };
         if use_uf && yes && !child_impure {
             self.h.uf_union(a, b);
@@ -243,7 +251,7 @@ impl Check<'_> {
             self.h.equal.put(a, b, yes);
             self.eq_impure = saved_impure || (yes && child_impure);
         }
-        Ok(yes)
+        Some(yes)
     }
 
     /// Recompute `a =?= b` bypassing persistent `uf_parent` and `EqCache` (used exclusively
@@ -296,21 +304,21 @@ impl Check<'_> {
         (a, b, peeled)
     }
 
-    fn eq_binders(
+    fn eq_binders_opt(
         &mut self,
         mut d: V,
         mut s: Scope,
         mut e: V,
         mut t: Scope,
         is_pi: bool,
-    ) -> R<bool> {
+    ) -> Option<bool> {
         let raw_tag = if is_pi { TAG_PI } else { TAG_LAM };
         loop {
-            if !self.eq(d, e)? {
-                return Ok(false);
+            if !self.eq_opt(d, e)? {
+                return Some(false);
             }
             if s == t {
-                return Ok(true);
+                return Some(true);
             }
             if (s.0 & ABS) == 0 && (t.0 & ABS) == 0 {
                 let x0 = if (self.p.uses[s.0 as usize] & 1) == 0
@@ -330,7 +338,9 @@ impl Check<'_> {
                     if snode.tag() != raw_tag || tnode.tag() != raw_tag {
                         break;
                     }
-                    self.tick_step()?;
+                    if !self.tick_step_ok() {
+                        return None;
+                    }
                     let sdom = snode.a();
                     let tdom = tnode.a();
                     let next_se = snode.b();
@@ -345,7 +355,10 @@ impl Check<'_> {
                         if unused {
                             1
                         } else {
-                            let sd = self.eval(sdom, senv)?;
+                            let sd = self.eval_v(sdom, senv);
+                            if sd == 0 {
+                                return None;
+                            }
                             let used_top = merge(
                                 merge(self.h.env[senv as usize].top, self.h.env[tenv as usize].top),
                                 self.top(sd),
@@ -353,10 +366,16 @@ impl Check<'_> {
                             self.eigen(sd, used_top)
                         }
                     } else {
-                        let sd = self.eval(sdom, senv)?;
-                        let td = self.eval(tdom, tenv)?;
-                        if !self.eq(sd, td)? {
-                            return Ok(false);
+                        let sd = self.eval_v(sdom, senv);
+                        if sd == 0 {
+                            return None;
+                        }
+                        let td = self.eval_v(tdom, tenv);
+                        if td == 0 {
+                            return None;
+                        }
+                        if !self.eq_opt(sd, td)? {
+                            return Some(false);
                         }
                         if unused {
                             1
@@ -374,12 +393,18 @@ impl Check<'_> {
                     tenv = self.extend(tenv, x, te);
                 }
                 if se == te && senv == tenv {
-                    return Ok(true);
+                    return Some(true);
                 }
-                let l = self.eval(se, senv)?;
-                let r = self.eval(te, tenv)?;
+                let l = self.eval_v(se, senv);
+                if l == 0 {
+                    return None;
+                }
+                let r = self.eval_v(te, tenv);
+                if r == 0 {
+                    return None;
+                }
                 if l == r {
-                    return Ok(true);
+                    return Some(true);
                 }
                 match (is_pi, self.node(l), self.node(r)) {
                     (true, Val::Pi(nd, ns), Val::Pi(ne, nt))
@@ -390,14 +415,20 @@ impl Check<'_> {
                         t = nt;
                         continue;
                     }
-                    _ => return self.eq(l, r),
+                    _ => return self.eq_opt(l, r),
                 }
             }
             let x = self.eigen(d, merge(self.scope_top(s), self.scope_top(t)));
-            let l = self.inst(s, x)?;
-            let r = self.inst(t, x)?;
+            let l = self.inst_v(s, x);
+            if l == 0 {
+                return None;
+            }
+            let r = self.inst_v(t, x);
+            if r == 0 {
+                return None;
+            }
             if l == r {
-                return Ok(true);
+                return Some(true);
             }
             match (is_pi, self.node(l), self.node(r)) {
                 (true, Val::Pi(nd, ns), Val::Pi(ne, nt))
@@ -408,7 +439,7 @@ impl Check<'_> {
                     t = nt;
                     continue;
                 }
-                _ => return self.eq(l, r),
+                _ => return self.eq_opt(l, r),
             }
         }
     }
@@ -603,7 +634,8 @@ impl Check<'_> {
         (saved_budget, spec_budget)
     }
 
-    fn speculate(&mut self, a: V, b: V, congr: bool) -> R<Option<bool>> {
+    pub(crate) fn speculate(&mut self, a: V, b: V, congr: bool) -> R<Option<bool>> {
+        debug_assert!(self.last_err.is_none());
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return Ok(None);
         }
@@ -624,7 +656,8 @@ impl Check<'_> {
                 self.eq_impure = false;
                 self.budget = sub_budget;
                 self.spec_depth = 2;
-                let res = self.eq_args(a, b);
+                let opt = self.eq_args_opt(a, b);
+                let res = self.ok_opt(opt);
                 let child_impure = self.eq_impure;
                 let expired = self.steps >= sub_budget;
                 self.spec_depth = 1;
@@ -659,7 +692,8 @@ impl Check<'_> {
             }
             let saved_impure = self.eq_impure;
             self.eq_impure = false;
-            let res = self.eq_args(a, b);
+            let opt = self.eq_args_opt(a, b);
+            let res = self.ok_opt(opt);
             let child_impure = self.eq_impure;
             return match res {
                 Ok(true) => {
@@ -681,11 +715,12 @@ impl Check<'_> {
         let saved_impure = self.eq_impure;
         self.eq_impure = false;
         let (saved_budget, spec_budget) = self.begin_spec_frame();
-        let res = if congr {
-            self.eq_args(a, b)
+        let opt = if congr {
+            self.eq_args_opt(a, b)
         } else {
-            self.eq(a, b)
+            self.eq_opt(a, b)
         };
+        let res = self.ok_opt(opt);
         let child_impure = self.eq_impure;
         let expired = self.steps >= spec_budget;
         self.in_speculate = false;
@@ -724,15 +759,15 @@ impl Check<'_> {
     }
 
     #[inline(always)]
-    fn proof_argument(&mut self, x: V) -> R<bool> {
+    fn proof_argument_opt(&mut self, x: V) -> Option<bool> {
         match self.node(self.head(x)) {
             Val::Const(n, _) => {
                 let fl = self.p.name_flag(n);
                 if (fl & NAME_FLAG_THM) != 0 {
-                    return Ok(true);
+                    return Some(true);
                 }
                 if (fl & NAME_FLAG_IND) != 0 {
-                    return Ok(false);
+                    return Some(false);
                 }
             }
             Val::Sort(_)
@@ -741,20 +776,29 @@ impl Check<'_> {
             | Val::Str(_)
             | Val::Bytes(_)
             | Val::Pi(..) => {
-                return Ok(false);
+                return Some(false);
             }
             Val::Local(..) | Val::App(..) | Val::Lam(..) | Val::Let(..) | Val::Proj(..) => {}
         }
-        self.proof_argument_slow(x)
+        self.proof_argument_slow_opt(x)
+    }
+
+    #[inline(always)]
+    fn proof_argument(&mut self, x: V) -> R<bool> {
+        let r = self.proof_argument_opt(x);
+        self.ok_opt(r)
     }
 
     #[inline(never)]
-    fn proof_argument_slow(&mut self, x: V) -> R<bool> {
-        let ty = self.known_type(x)?;
-        if matches!(self.node(ty), Val::Sort(_)) {
-            return Ok(false);
+    fn proof_argument_slow_opt(&mut self, x: V) -> Option<bool> {
+        let ty = self.known_type_v(x);
+        if ty == 0 {
+            return None;
         }
-        self.prop(ty)
+        if matches!(self.node(ty), Val::Sort(_)) {
+            return Some(false);
+        }
+        self.prop_opt(ty)
     }
 
     #[inline]
@@ -788,21 +832,28 @@ impl Check<'_> {
         4
     }
 
-    fn eq_args(&mut self, a: V, b: V) -> R<bool> {
+    fn eq_args_opt(&mut self, a: V, b: V) -> Option<bool> {
         let f = self.head(a);
         let g = self.head(b);
         let (sa, n) = self.arg_span(a);
         let (sb, nb) = self.arg_span(b);
         if n != nb {
-            return Ok(false);
+            return Some(false);
         }
         if f != g {
             match (self.node(f), self.node(g)) {
-                (Val::Const(k, u), Val::Const(l, v))
-                    if k == l && self.h.levels.same_args(u, v)? => {}
-                (Val::Proj(k, i, x), Val::Proj(l, j, y))
-                    if k == l && i == j && self.eq(x, y)? => {}
-                _ => return Ok(false),
+                (Val::Const(k, u), Val::Const(l, v)) if k == l => {
+                    let rs = self.h.levels.same_args(u, v);
+                    if !self.try_opt(rs)? {
+                        return Some(false);
+                    }
+                }
+                (Val::Proj(k, i, x), Val::Proj(l, j, y)) if k == l && i == j => {
+                    if !self.eq_opt(x, y)? {
+                        return Some(false);
+                    }
+                }
+                _ => return Some(false),
             }
         }
         let prop_mask = self.head_prop_dom(f);
@@ -819,10 +870,10 @@ impl Check<'_> {
                         | (Val::Big(_), Val::Small(_))
                         | (Val::Big(_), Val::Big(_))
                 )
-                && !self.proof_argument(x)?
-                && !self.eq(x, y)?
+                && !self.proof_argument_opt(x)?
+                && !self.eq_opt(x, y)?
             {
-                return Ok(false);
+                return Some(false);
             }
         }
         let use_uf = self.transparency == crate::TransparencyMode::All && !self.verify_bypass_eq();
@@ -836,15 +887,15 @@ impl Check<'_> {
                 self.eq_impure = true;
                 continue;
             }
-            if self.proof_argument(x)? {
+            if self.proof_argument_opt(x)? {
                 self.eq_impure = true;
                 continue;
             }
-            if !self.eq(x, y)? {
-                return Ok(false);
+            if !self.eq_opt(x, y)? {
+                return Some(false);
             }
         }
-        Ok(true)
+        Some(true)
     }
 
     fn matching_projection(&mut self, field: V, original: V) -> R<Option<V>> {
@@ -940,13 +991,20 @@ impl Check<'_> {
         res
     }
 
-    pub(crate) fn compare(&mut self, mut a: V, mut b: V) -> R<bool> {
+    #[cfg(any(test, feature = "verify-caches"))]
+    pub(crate) fn compare(&mut self, a: V, b: V) -> R<bool> {
+        let r = self.compare_opt(a, b);
+        self.ok_opt(r)
+    }
+
+    pub(crate) fn compare_opt(&mut self, mut a: V, mut b: V) -> Option<bool> {
         let start_steps = self.steps;
         let mut proof_tested = false;
         let mut observed = false;
         let mut sep_tested = false;
         let mut spec_failed = false;
-        let mut path_buf = [(0u32, 0u32); 32];
+        let mut path0: (V, V) = (0, 0);
+        let mut path_rest: Option<[(V, V); 31]> = None;
         let mut path_len = 0usize;
         let mut prev_a: V = 0;
         let mut prev_b: V = 0;
@@ -956,24 +1014,32 @@ impl Check<'_> {
             if a == b
                 || (path_len > 0
                     && ((use_uf && self.h.uf_same(a, b))
-                        || path_buf[..path_len]
-                            .iter()
-                            .rev()
-                            .any(|&(l, r)| l == b || r == a)))
+                        || path0.0 == b
+                        || path0.1 == a
+                        || (path_len > 1
+                            && path_rest.as_ref().is_some_and(|rest| {
+                                rest[..path_len - 1]
+                                    .iter()
+                                    .rev()
+                                    .any(|&(l, r)| l == b || r == a)
+                            }))))
             {
-                return Ok(true);
+                return Some(true);
             }
             match (self.node(a), self.node(b)) {
-                (Val::Sort(l), Val::Sort(r)) => return self.h.levels.eq(l, r),
-                (Val::Pi(d, s), Val::Pi(e, t)) => return self.eq_binders(d, s, e, t, true),
-                (Val::Lam(d, s), Val::Lam(e, t)) => return self.eq_binders(d, s, e, t, false),
-                (Val::Small(i), Val::Small(j)) => return Ok(i == j),
-                (Val::Big(i), Val::Big(j)) => return Ok(self.big(i) == self.big(j)),
+                (Val::Sort(l), Val::Sort(r)) => {
+                    let res = self.h.levels.eq(l, r);
+                    return self.try_opt(res);
+                }
+                (Val::Pi(d, s), Val::Pi(e, t)) => return self.eq_binders_opt(d, s, e, t, true),
+                (Val::Lam(d, s), Val::Lam(e, t)) => return self.eq_binders_opt(d, s, e, t, false),
+                (Val::Small(i), Val::Small(j)) => return Some(i == j),
+                (Val::Big(i), Val::Big(j)) => return Some(self.big(i) == self.big(j)),
                 (Val::Str(i), Val::Str(j)) => {
-                    return Ok(self.p.strings[i as usize] == self.p.strings[j as usize]);
+                    return Some(self.p.strings[i as usize] == self.p.strings[j as usize]);
                 }
                 (Val::Bytes(i), Val::Bytes(j)) => {
-                    return Ok(self.p_bytes(i) == self.p_bytes(j));
+                    return Some(self.p_bytes(i) == self.p_bytes(j));
                 }
                 (Val::App(f, sa, na), Val::App(g, sb, nb))
                     if use_uf
@@ -981,12 +1047,12 @@ impl Check<'_> {
                         && (f == g || self.h.uf_same(f, g))
                         && self.args_uf_congruent_spans(sa as usize, sb as usize, na as usize) =>
                 {
-                    return Ok(true);
+                    return Some(true);
                 }
                 (Val::Proj(n, i, x), Val::Proj(m, j, y))
                     if n == m && i == j && use_uf && self.h.uf_same(x, y) =>
                 {
-                    return Ok(true);
+                    return Some(true);
                 }
                 (Val::App(f, ..), Val::App(g, ..))
                     if f == g
@@ -998,7 +1064,7 @@ impl Check<'_> {
                     a = self.slice(a)[0];
                     b = self.slice(b)[0];
                     if a == b || (use_uf && self.h.uf_same(a, b)) {
-                        return Ok(true);
+                        return Some(true);
                     }
                     proof_tested = false;
                     observed = false;
@@ -1025,12 +1091,12 @@ impl Check<'_> {
                     let (na, nb, peeled) = self.peel_unary_type_ctor_chain(f, a0, b0);
                     self.steps = self.steps.saturating_add(1 + (peeled >> 8));
                     if self.steps >= self.budget {
-                        return Err(V2Error::BudgetExhausted);
+                        return self.fail_opt(V2Error::BudgetExhausted);
                     }
                     a = na;
                     b = nb;
                     if a == b || (use_uf && self.h.uf_same(a, b)) {
-                        return Ok(true);
+                        return Some(true);
                     }
                     proof_tested = false;
                     observed = false;
@@ -1050,7 +1116,7 @@ impl Check<'_> {
                                 if (self.p.name_flag(k) & (NAME_FLAG_IND | NAME_FLAG_TYPE_CTOR)) != 0
                         ) =>
                 {
-                    return self.eq_args(a, b);
+                    return self.eq_args_opt(a, b);
                 }
                 (Val::App(..), Val::App(..))
                     if self.head(a) == self.head(b)
@@ -1059,15 +1125,17 @@ impl Check<'_> {
                             Val::Lam(..) | Val::Let(..) | Val::Local(..)
                         ) =>
                 {
-                    match self.speculate(a, b, true)? {
-                        Some(true) => return Ok(true),
+                    let rs = self.speculate(a, b, true);
+                    match self.try_opt(rs)? {
+                        Some(true) => return Some(true),
                         None => spec_failed = true,
                         Some(false) => {}
                     }
                 }
                 (Val::Proj(n, i, x), Val::Proj(m, j, y)) if n == m && i == j => {
-                    match self.speculate(x, y, false)? {
-                        Some(true) => return Ok(true),
+                    let rs = self.speculate(x, y, false);
+                    match self.try_opt(rs)? {
+                        Some(true) => return Some(true),
                         None => spec_failed = true,
                         Some(false) => {}
                     }
@@ -1081,28 +1149,47 @@ impl Check<'_> {
                 if check_b || check_a {
                     let hb_head = if check_b { self.head(b) } else { 0 };
                     let ha_head = if check_a { self.head(a) } else { 0 };
-                    for &(l, r) in path_buf[..path_len].iter().rev() {
-                        if check_b
-                            && l != a
-                            && self.head(l) == hb_head
-                            && self.speculate(l, b, true)? == Some(true)
-                        {
-                            return Ok(true);
+                    if path_len > 1 {
+                        if let Some(rest) = path_rest.as_ref() {
+                            for &(l, r) in rest[..path_len - 1].iter().rev() {
+                                if check_b && l != a && self.head(l) == hb_head {
+                                    let rs = self.speculate(l, b, true);
+                                    if self.try_opt(rs)? == Some(true) {
+                                        return Some(true);
+                                    }
+                                }
+                                if check_a && r != b && self.head(r) == ha_head {
+                                    let rs = self.speculate(a, r, true);
+                                    if self.try_opt(rs)? == Some(true) {
+                                        return Some(true);
+                                    }
+                                }
+                            }
                         }
-                        if check_a
-                            && r != b
-                            && self.head(r) == ha_head
-                            && self.speculate(a, r, true)? == Some(true)
-                        {
-                            return Ok(true);
+                    }
+                    let (l, r) = path0;
+                    if check_b && l != a && self.head(l) == hb_head {
+                        let rs = self.speculate(l, b, true);
+                        if self.try_opt(rs)? == Some(true) {
+                            return Some(true);
+                        }
+                    }
+                    if check_a && r != b && self.head(r) == ha_head {
+                        let rs = self.speculate(a, r, true);
+                        if self.try_opt(rs)? == Some(true) {
+                            return Some(true);
                         }
                     }
                 }
             }
             prev_a = a;
             prev_b = b;
-            if path_len < 32 {
-                path_buf[path_len] = (a, b);
+            if path_len == 0 {
+                path0 = (a, b);
+                path_len = 1;
+            } else if path_len < 32 {
+                let rest = path_rest.get_or_insert([(0u32, 0u32); 31]);
+                rest[path_len - 1] = (a, b);
                 path_len += 1;
             }
 
@@ -1130,7 +1217,8 @@ impl Check<'_> {
                 };
                 if self.is_scalar(a) && candidate(self, b, a) {
                     observed = true;
-                    if let Some(v) = self.compute(b)? {
+                    let rc = self.compute(b);
+                    if let Some(v) = self.try_opt(rc)? {
                         if v != b {
                             self.eq_impure = true;
                             b = v;
@@ -1139,7 +1227,8 @@ impl Check<'_> {
                     }
                 } else if self.is_scalar(b) && candidate(self, a, b) {
                     observed = true;
-                    if let Some(v) = self.compute(a)? {
+                    let rc = self.compute(a);
+                    if let Some(v) = self.try_opt(rc)? {
                         if v != a {
                             self.eq_impure = true;
                             a = v;
@@ -1170,27 +1259,41 @@ impl Check<'_> {
                 )
             {
                 proof_tested = true;
-                let t = self.known_type(a)?;
-                if self.prop(t)? {
+                let t = self.known_type_v(a);
+                if t == 0 {
+                    return None;
+                }
+                if self.prop_opt(t)? {
                     self.eq_impure = true;
-                    let s = self.known_type(b)?;
-                    return self.eq(t, s);
+                    let s = self.known_type_v(b);
+                    if s == 0 {
+                        return None;
+                    }
+                    return self.eq_opt(t, s);
                 }
             }
 
             if self.in_speculate {
-                if let Some(v) = self.matching_projection(a, b)? {
+                let rm = self.matching_projection(a, b);
+                if let Some(v) = self.try_opt(rm)? {
                     b = v;
                     continue;
                 }
-                if let Some(v) = self.matching_projection(b, a)? {
+                let rm = self.matching_projection(b, a);
+                if let Some(v) = self.try_opt(rm)? {
                     a = v;
                     continue;
                 }
             }
 
-            let left = self.core(a)?;
-            let right = self.core(b)?;
+            let left = self.core_v(a);
+            if left == 0 {
+                return None;
+            }
+            let right = self.core_v(b);
+            if right == 0 {
+                return None;
+            }
             if left != a || right != b {
                 a = left;
                 b = right;
@@ -1198,21 +1301,31 @@ impl Check<'_> {
             }
 
             let (mut ha, mut hb) = (self.delta_height(a), self.delta_height(b));
-            if (ha.is_some() && self.literal_eta(b, a)?)
-                || (hb.is_some() && self.literal_eta(a, b)?)
-            {
-                self.eq_impure = true;
-                return Ok(true);
+            if ha.is_some() {
+                let re = self.literal_eta(b, a);
+                if self.try_opt(re)? {
+                    self.eq_impure = true;
+                    return Some(true);
+                }
+            }
+            if hb.is_some() {
+                let re = self.literal_eta(a, b);
+                if self.try_opt(re)? {
+                    self.eq_impure = true;
+                    return Some(true);
+                }
             }
 
             match (self.node(a), self.node(b)) {
                 (Val::Lam(d, s), _) => {
                     self.eq_impure = true;
-                    return self.eta(d, s, b);
+                    let re = self.eta(d, s, b);
+                    return self.try_opt(re);
                 }
                 (_, Val::Lam(d, s)) => {
                     self.eq_impure = true;
-                    return self.eta(d, s, a);
+                    let re = self.eta(d, s, a);
+                    return self.try_opt(re);
                 }
                 _ => {}
             }
@@ -1242,9 +1355,15 @@ impl Check<'_> {
                             (Val::Const(_, 0), Val::Const(_, 0))
                         )
                     {
-                        let t = self.known_type(a)?;
-                        matches!(self.node(self.head(t)), Val::Const(k, _) if self.structure(k).is_some())
-                            && self.known_type(b)? == t
+                        let rt = self.known_type(a);
+                        let t = self.try_opt(rt)?;
+                        if matches!(self.node(self.head(t)), Val::Const(k, _) if self.structure(k).is_some())
+                        {
+                            let rtb = self.known_type(b);
+                            self.try_opt(rtb)? == t
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     }
@@ -1254,7 +1373,7 @@ impl Check<'_> {
                 if trigger {
                     sep_tested = true;
                     if self.separated(a, b) {
-                        return Ok(false);
+                        return Some(false);
                     }
                 }
             }
@@ -1269,9 +1388,11 @@ impl Check<'_> {
                 && self.top(b) == 0
             {
                 observed = true;
-                if let Some(x) = self.compute(a)? {
+                let rx = self.compute(a);
+                if let Some(x) = self.try_opt(rx)? {
                     if self.is_scalar(x) {
-                        if let Some(y) = self.compute(b)? {
+                        let ry = self.compute(b);
+                        if let Some(y) = self.try_opt(ry)? {
                             if self.is_scalar(y) {
                                 self.eq_impure = true;
                                 a = x;
@@ -1284,35 +1405,58 @@ impl Check<'_> {
             }
 
             if na && self.prim.nat_pred != 0 && matches!(self.node(b), Val::App(_, _, 1)) {
-                if let Some(stepped) = self.step_nat_sub_against_pred(a, b)? {
-                    self.tick_step()?;
+                let rs = self.step_nat_sub_against_pred(a, b);
+                if let Some(stepped) = self.try_opt(rs)? {
+                    if !self.tick_step_ok() {
+                        return None;
+                    }
                     a = stepped;
                     continue;
                 }
             }
             if nb && self.prim.nat_pred != 0 && matches!(self.node(a), Val::App(_, _, 1)) {
-                if let Some(stepped) = self.step_nat_sub_against_pred(b, a)? {
-                    self.tick_step()?;
+                let rs = self.step_nat_sub_against_pred(b, a);
+                if let Some(stepped) = self.try_opt(rs)? {
+                    if !self.tick_step_ok() {
+                        return None;
+                    }
                     b = stepped;
                     continue;
                 }
             }
 
             if na && !nb && hb.is_some() {
-                self.tick_step()?;
-                b = self.delta(b)?;
+                if !self.tick_step_ok() {
+                    return None;
+                }
+                b = self.delta_v(b);
+                if b == 0 {
+                    return None;
+                }
                 continue;
             }
             if nb && !na && ha.is_some() {
-                self.tick_step()?;
-                a = self.delta(a)?;
+                if !self.tick_step_ok() {
+                    return None;
+                }
+                a = self.delta_v(a);
+                if a == 0 {
+                    return None;
+                }
                 continue;
             }
 
-            if (na && self.is_nat_pow_app(a) && self.disprove_nat_pow_eq(a, b)?)
-                || (nb && self.is_nat_pow_app(b) && self.disprove_nat_pow_eq(b, a)?)
-            {
-                return Ok(false);
+            if na && self.is_nat_pow_app(a) {
+                let rd = self.disprove_nat_pow_eq(a, b);
+                if self.try_opt(rd)? {
+                    return Some(false);
+                }
+            }
+            if nb && self.is_nat_pow_app(b) {
+                let rd = self.disprove_nat_pow_eq(b, a);
+                if self.try_opt(rd)? {
+                    return Some(false);
+                }
             }
 
             let closed = (na || nb) && self.top(a) == 0 && self.top(b) == 0;
@@ -1323,7 +1467,8 @@ impl Check<'_> {
                 let try_nat_b_early = (closed && self.allow_reduce_nat(b, a))
                     || matches!(self.node(self.head(b)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub) || (self.p.v320 && k != 0 && (k == self.prim.byte_array_size || k == self.prim.byte_array_get_as_nat)));
                 if try_nat_b_early {
-                    match self.reduce_nat(b)? {
+                    let rn = self.reduce_nat(b);
+                    match self.try_opt(rn)? {
                         NatStep::Reduced(v) if v != b => {
                             b = v;
                             continue;
@@ -1336,7 +1481,8 @@ impl Check<'_> {
                 }
             }
             if try_nat_a {
-                match self.reduce_nat(a)? {
+                let rn = self.reduce_nat(a);
+                match self.try_opt(rn)? {
                     NatStep::Reduced(v) if v != a => {
                         a = v;
                         continue;
@@ -1351,7 +1497,8 @@ impl Check<'_> {
                 && ((closed && self.allow_reduce_nat(b, a))
                     || matches!(self.node(self.head(b)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub) || (self.p.v320 && k != 0 && (k == self.prim.byte_array_size || k == self.prim.byte_array_get_as_nat))));
             if try_nat_b {
-                match self.reduce_nat(b)? {
+                let rn = self.reduce_nat(b);
+                match self.try_opt(rn)? {
                     NatStep::Reduced(v) if v != b => {
                         b = v;
                         continue;
@@ -1363,94 +1510,123 @@ impl Check<'_> {
                 }
             }
 
-            if ha.is_none() && hb.is_none() && self.eq_args(a, b)? {
-                return Ok(true);
+            if ha.is_none() && hb.is_none() && self.eq_args_opt(a, b)? {
+                return Some(true);
             }
             if ha.is_some() || hb.is_some() {
-                self.tick_step()?;
+                if !self.tick_step_ok() {
+                    return None;
+                }
                 if ha.is_none() && !na && !nb && self.is_inert_for_whnf(a) {
-                    let wb = self.whnf_for_eq(b)?;
+                    let rw = self.whnf_for_eq(b);
+                    let wb = self.try_opt(rw)?;
                     if wb != b {
                         b = wb;
                         continue;
                     }
                 } else if hb.is_none() && !na && !nb && self.is_inert_for_whnf(b) {
-                    let wa = self.whnf_for_eq(a)?;
+                    let rw = self.whnf_for_eq(a);
+                    let wa = self.try_opt(rw)?;
                     if wa != a {
                         a = wa;
                         continue;
                     }
                 }
                 if ha >= hb {
-                    a = self.delta(a)?;
+                    a = self.delta_v(a);
+                    if a == 0 {
+                        return None;
+                    }
                 }
                 if hb >= ha {
-                    b = self.delta(b)?;
+                    b = self.delta_v(b);
+                    if b == 0 {
+                        return None;
+                    }
                 }
                 continue;
             }
 
             match (self.node(a), self.node(b)) {
                 (Val::Small(_) | Val::Big(_), _) => {
-                    let x = self.expand_literal(a)?;
+                    let rx = self.expand_literal(a);
+                    let x = self.try_opt(rx)?;
                     return if x == a {
-                        Ok(false)
+                        Some(false)
                     } else {
-                        self.eq_args(x, b)
+                        self.eq_args_opt(x, b)
                     };
                 }
                 (Val::Str(_), _) if !self.p.v320 => {
-                    let x = self.expand_literal(a)?;
+                    let rx = self.expand_literal(a);
+                    let x = self.try_opt(rx)?;
                     return if x == a {
-                        Ok(false)
+                        Some(false)
                     } else {
-                        self.eq_args(x, b)
+                        self.eq_args_opt(x, b)
                     };
                 }
                 (_, Val::Small(_) | Val::Big(_)) => {
-                    let y = self.expand_literal(b)?;
+                    let ry = self.expand_literal(b);
+                    let y = self.try_opt(ry)?;
                     return if y == b {
-                        Ok(false)
+                        Some(false)
                     } else {
-                        self.eq_args(a, y)
+                        self.eq_args_opt(a, y)
                     };
                 }
                 (_, Val::Str(_)) if !self.p.v320 => {
-                    let y = self.expand_literal(b)?;
+                    let ry = self.expand_literal(b);
+                    let y = self.try_opt(ry)?;
                     return if y == b {
-                        Ok(false)
+                        Some(false)
                     } else {
-                        self.eq_args(a, y)
+                        self.eq_args_opt(a, y)
                     };
                 }
                 _ => {}
             }
 
             if self.p.v320 {
-                if let Some(new_b) = self.eta_expand_iota_reduce_recursor(b)? {
+                let re = self.eta_expand_iota_reduce_recursor(b);
+                if let Some(new_b) = self.try_opt(re)? {
                     self.eq_impure = true;
-                    if self.eq(a, new_b)? {
-                        return Ok(true);
+                    if self.eq_opt(a, new_b)? {
+                        return Some(true);
                     }
                 }
-                if let Some(new_a) = self.eta_expand_iota_reduce_recursor(a)? {
+                let re = self.eta_expand_iota_reduce_recursor(a);
+                if let Some(new_a) = self.try_opt(re)? {
                     self.eq_impure = true;
-                    if self.eq(new_a, b)? {
-                        return Ok(true);
+                    if self.eq_opt(new_a, b)? {
+                        return Some(true);
                     }
                 }
             }
 
-            if self.struct_eta(a, b)? || self.struct_eta(b, a)? {
+            let rs1 = self.struct_eta(a, b);
+            if self.try_opt(rs1)? {
                 self.eq_impure = true;
-                return Ok(true);
+                return Some(true);
+            }
+            let rs2 = self.struct_eta(b, a);
+            if self.try_opt(rs2)? {
+                self.eq_impure = true;
+                return Some(true);
             }
 
             if !matches!(self.node(a), Val::Sort(_) | Val::Pi(..)) {
-                let ty = self.known_type(a)?;
-                let w = self.whnf(ty)?;
+                let ty = self.known_type_v(a);
+                if ty == 0 {
+                    return None;
+                }
+                let w = self.whnf_v(ty);
+                if w == 0 {
+                    return None;
+                }
                 let is_unit = if self.p.v320 {
-                    self.is_unit_like(w)?
+                    let ru = self.is_unit_like(w);
+                    self.try_opt(ru)?
                 } else if let Val::Const(n, _) = self.node(self.head(w)) {
                     matches!(self.structure(n), Some((_, 0)))
                 } else {
@@ -1458,7 +1634,10 @@ impl Check<'_> {
                 };
                 if is_unit {
                     self.eq_impure = true;
-                    let t = self.known_type(b)?;
+                    let t = self.known_type_v(b);
+                    if t == 0 {
+                        return None;
+                    }
                     a = w;
                     b = t;
                     proof_tested = false;
@@ -1468,7 +1647,7 @@ impl Check<'_> {
                 }
             }
 
-            return Ok(false);
+            return Some(false);
         }
     }
 

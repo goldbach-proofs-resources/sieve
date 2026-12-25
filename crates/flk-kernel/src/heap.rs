@@ -144,6 +144,8 @@ pub(crate) const MAX_CHECKED_BINDERS: usize = 65_536;
 
 pub(crate) const PUSH_CACHE_BITS: u32 = 15;
 pub(crate) const PUSH_CACHE_LEN: usize = 1 << PUSH_CACHE_BITS;
+pub(crate) const ROOT_CACHE_BITS: u32 = 15;
+pub(crate) const ROOT_CACHE_LEN: usize = 1 << ROOT_CACHE_BITS;
 pub(crate) const EIGEN_CACHE_BITS: u32 = 12;
 pub(crate) const EIGEN_CACHE_LEN: usize = 1 << EIGEN_CACHE_BITS;
 pub(crate) const PROJ_DEF_BITS: u32 = 14;
@@ -289,6 +291,9 @@ pub(crate) struct Heap {
     /// L2-resident direct-mapped `(env << 32 | slot) -> child_env` fast-hit cache
     /// (32,768 entries, zero bounds checks) avoiding 64 MiB `eids` probes on `Check::push`.
     pub(crate) push_cache: Option<Box<[(u64, Env); PUSH_CACHE_LEN]>>,
+    /// Direct-mapped `(params << 32 | us) -> root_env` cache bypassing `Levels::bind` and
+    /// `Heap::roots[sub]` indirection on `Check::root`.
+    pub(crate) root_cache: Option<Box<[(u64, Env); ROOT_CACHE_LEN]>>,
     /// L1/L2-resident 64 KiB direct-mapped `(local_id << 32 | domain) -> Val::Local` cache
     /// (zero bounds checks) bypassing `DenseIndex` probes on repeated `Check::eigen` allocations.
     pub(crate) eigen_cache: Option<Box<[(u64, V); EIGEN_CACHE_LEN]>>,
@@ -449,6 +454,7 @@ impl Heap {
             captures: Captures::default(),
             eids: SparseIndex::with_half_cap_limit(table_cap),
             push_cache: None,
+            root_cache: None,
             eigen_cache: None,
             proj_def_cache: None,
             eval: ValueCache::default(),
@@ -592,6 +598,9 @@ impl Heap {
         self.eids.clear_and_shrink(eids_cap);
         if let Some(cache) = self.push_cache.as_deref_mut() {
             cache.fill((0, 0));
+        }
+        if let Some(cache) = self.root_cache.as_deref_mut() {
+            cache.fill((u64::MAX, 0));
         }
         if let Some(cache) = self.eigen_cache.as_deref_mut() {
             cache.fill((0, 0));
@@ -751,6 +760,15 @@ impl Heap {
             .into_boxed_slice()
             .try_into()
             .expect("fixed push_cache size")
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_root_cache() -> Box<[(u64, Env); ROOT_CACHE_LEN]> {
+        vec![(u64::MAX, 0); ROOT_CACHE_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed root_cache size")
     }
 
     #[cold]

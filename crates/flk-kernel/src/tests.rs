@@ -3628,3 +3628,208 @@ fn issue447_raw_binder_peeling_shadowing_and_copy_v2error() {
         assert!(!c2.eq(kt, v_bad2).unwrap());
     }
 }
+
+#[test]
+fn issue465_cold_error_sentinels_root_cache_apps_from_span_and_lazy_compare_path() {
+    use crate::arena::intern::ExprInput;
+    use crate::types::{BinderInfo, DefinitionSafety, LevelId, LevelNode, ReducibilityHints};
+
+    // Build a small arena with:
+    // - universe-polymorphic `id.{u} : Sort u -> Sort u` (for `root_cache` across `Heap::clear`)
+    // - `T : Type`, `a : T`, `b : T`, `f5 : T -> T -> T -> T -> T -> T` (for `apps_from_span 0..=5`)
+    // - 4-hop delta chain `d0 := a`, `d1 := d0`, `d2 := d1`, `d3 := d2` (for `compare_opt` lazy `path0`/`path_rest`)
+    let mut a = GlobalArena::new();
+    let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let l2 = a.intern_level(LevelNode::Succ(l1));
+    let prop = a.intern_sort(LevelId::ZERO);
+    let type0 = a.intern_sort(l1);
+    let type1 = a.intern_sort(l2);
+    let b0 = a.intern_expr(ExprInput::BVar(0));
+
+    let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+    let nt = a.intern_name_str(NameId::ANONYMOUS, "T");
+    let na = a.intern_name_str(NameId::ANONYMOUS, "a");
+    let nb = a.intern_name_str(NameId::ANONYMOUS, "b");
+    let nf = a.intern_name_str(NameId::ANONYMOUS, "f5");
+    let npoly = a.intern_name_str(NameId::ANONYMOUS, "Poly");
+    let nd0 = a.intern_name_str(NameId::ANONYMOUS, "d0");
+    let nd1 = a.intern_name_str(NameId::ANONYMOUS, "d1");
+    let nd2 = a.intern_name_str(NameId::ANONYMOUS, "d2");
+    let nd3 = a.intern_name_str(NameId::ANONYMOUS, "d3");
+
+    let lu = a.intern_level(LevelNode::Param(nu));
+    let sort_u = a.intern_sort(lu);
+    let poly_ty = a.intern_forall(nx, sort_u, sort_u, BinderInfo::Default);
+    a.push_decl(Decl::Axiom {
+        name: npoly,
+        level_params: vec![nu].into_boxed_slice(),
+        ty: poly_ty,
+        is_unsafe: false,
+    });
+    a.push_decl(Decl::Axiom {
+        name: nt,
+        level_params: Box::default(),
+        ty: type0,
+        is_unsafe: false,
+    });
+    let et = a.intern_const(nt, &[]);
+    a.push_decl(Decl::Axiom {
+        name: na,
+        level_params: Box::default(),
+        ty: et,
+        is_unsafe: false,
+    });
+    a.push_decl(Decl::Axiom {
+        name: nb,
+        level_params: Box::default(),
+        ty: et,
+        is_unsafe: false,
+    });
+    let mut f5_ty = et;
+    for _ in 0..5 {
+        f5_ty = a.intern_forall(nx, et, f5_ty, BinderInfo::Default);
+    }
+    a.push_decl(Decl::Axiom {
+        name: nf,
+        level_params: Box::default(),
+        ty: f5_ty,
+        is_unsafe: false,
+    });
+    let ea = a.intern_const(na, &[]);
+    let mut prev = ea;
+    for (idx, dn) in [nd0, nd1, nd2, nd3].into_iter().enumerate() {
+        a.push_decl(Decl::Definition {
+            name: dn,
+            level_params: Box::default(),
+            ty: et,
+            val: prev,
+            hints: ReducibilityHints::Regular((idx + 1) as u32),
+            safety: DefinitionSafety::Safe,
+            all: vec![dn].into_boxed_slice(),
+        });
+        prev = a.intern_const(dn, &[]);
+    }
+    let ed3 = prev;
+    let eb = a.intern_const(nb, &[]);
+    let ef = a.intern_const(nf, &[]);
+
+    a.finalize_readonly();
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+
+    let mut c = Check::new(&view, prim.clone(), &nats);
+    c.limit = view.decls.len() as u32;
+
+    // 1. Cold-error sentinel parity + zero stale-error leakage on `Check::last_err`.
+    let err_bvar = c.eval(b0.0, 0).expect_err("loose bvar must fail");
+    assert_eq!(err_bvar.into_kernel_error().code, "LOOSE_BVAR");
+    assert!(c.last_err.is_none());
+
+    let va = c.eval(ea.0, 0).unwrap();
+    let vb = c.eval(eb.0, 0).unwrap();
+    let vt = c.eval(et.0, 0).unwrap();
+    let vprop = c.eval(prop.0, 0).unwrap();
+    let vtype1 = c.eval(type1.0, 0).unwrap();
+
+    let err_sort = c.sort(va).expect_err("non-sort value must fail NOT_A_SORT");
+    assert_eq!(err_sort.into_kernel_error().code, "NOT_A_SORT");
+    assert!(c.last_err.is_none());
+
+    let err_pi = c
+        .pi(vt)
+        .expect_err("non-pi type must fail FUNCTION_EXPECTED");
+    assert_eq!(err_pi.into_kernel_error().code, "FUNCTION_EXPECTED");
+    assert!(c.last_err.is_none());
+
+    let err_tm = c
+        .check(va, vprop)
+        .expect_err("a : Prop must fail TYPE_MISMATCH");
+    assert_eq!(err_tm.into_kernel_error().code, "TYPE_MISMATCH");
+    assert!(c.last_err.is_none());
+
+    // Speculative outer budget exhaustion must propagate `BudgetExhausted` without leaking `last_err`.
+    let vd3 = c.eval(ed3.0, 0).unwrap();
+    let vf = c.eval(ef.0, 0).unwrap();
+    let fd3 = c.app(vf, vd3);
+    let fb = c.app(vf, vb);
+    let saved_budget = c.budget;
+    c.budget = c.steps.saturating_add(1);
+    let spec_res = c.speculate(fd3, fb, true);
+    c.budget = saved_budget;
+    assert_eq!(
+        spec_res,
+        if NATIVE_DEPTH_LIMIT > 0 {
+            Err(V2Error::BudgetExhausted)
+        } else {
+            Ok(None)
+        }
+    );
+    assert!(
+        c.last_err.is_none(),
+        "speculate BudgetExhausted propagation must never leave stale last_err"
+    );
+    // Subsequent speculative and normal checks must succeed cleanly with zero stale error state.
+    assert_eq!(
+        c.speculate(fd3, fb, true).unwrap(),
+        if NATIVE_DEPTH_LIMIT > 0 {
+            Some(false)
+        } else {
+            None
+        }
+    );
+    assert!(c.last_err.is_none());
+    c.check(va, vt).unwrap();
+    assert!(c.check(vprop, vtype1).is_err());
+    assert!(c.last_err.is_none());
+
+    // 2. `Heap::root_cache` hit parity and clean invalidation across `Heap::clear()`.
+    let poly_decl = c.decl(npoly.0).unwrap();
+    let u_zero = c.h.levels.lists.intern(&[0]);
+    let u_one = c.h.levels.lists.intern(&[1]);
+    let r0_first = c.root(poly_decl.params, u_zero);
+    let r0_hit = c.root(poly_decl.params, u_zero);
+    let r1_first = c.root(poly_decl.params, u_one);
+    assert_eq!(r0_first, r0_hit);
+    assert_ne!(r0_first, r1_first);
+    assert!(c.h.root_cache.is_some());
+    c.h.clear();
+    let u_zero_after = c.h.levels.lists.intern(&[0]);
+    let r0_after = c.root(poly_decl.params, u_zero_after);
+    assert!(
+        (r0_after as usize) < c.h.env.len(),
+        "root_cache must be cleared by Heap::clear() so post-clear root() returns a valid Env"
+    );
+
+    // 3. `apps_from_span` fast dispatch for arities 0..=5 matches `apps()`.
+    let va2 = c.eval(ea.0, 0).unwrap();
+    let vb2 = c.eval(eb.0, 0).unwrap();
+    let vf2 = c.eval(ef.0, 0).unwrap();
+    let all_args = [va2, vb2, va2, vb2, va2];
+    let app5 = c.apps(vf2, &all_args);
+    let (span_start, span_len) = c.arg_span(app5);
+    assert_eq!(span_len, 5);
+    for arity in 0..=5 {
+        let via_slice = c.apps(vf2, &all_args[..arity]);
+        let via_span = c.apps_from_span(vf2, span_start, arity);
+        assert_eq!(
+            via_slice, via_span,
+            "apps_from_span arity {arity} must match apps()"
+        );
+    }
+
+    // 4. `compare_opt` lazy `path0 + path_rest` across >2 reduction hops (`d3 -> d2 -> d1 -> d0 -> a`).
+    for force_iter in [false, true] {
+        let mut c2 = Check::new(&view, prim.clone(), &nats);
+        c2.limit = view.decls.len() as u32;
+        c2.depth = if force_iter { NATIVE_DEPTH_LIMIT } else { 0 };
+        let lhs = c2.eval(ed3.0, 0).unwrap();
+        let rhs = c2.eval(ea.0, 0).unwrap();
+        let rhs_b = c2.eval(eb.0, 0).unwrap();
+        assert!(c2.eq(lhs, rhs).unwrap());
+        assert!(!c2.eq(lhs, rhs_b).unwrap());
+        assert!(c2.last_err.is_none());
+    }
+}

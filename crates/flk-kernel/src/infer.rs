@@ -106,9 +106,17 @@ impl Check<'_> {
             if tnode.a() != vnode.a() {
                 break;
             }
-            self.tick_step()?;
-            let dom = self.eval(tnode.a(), tenv)?;
-            let uk = self.sort(dom)?;
+            if !self.tick_step_ok() {
+                return Err(self.take_err());
+            }
+            let dom = self.eval_v(tnode.a(), tenv);
+            if dom == 0 {
+                return Err(self.take_err());
+            }
+            let uk = self.sort_u(dom);
+            if uk == u32::MAX {
+                return Err(self.take_err());
+            }
             dom_levels.push(uk);
             let next_te = tnode.b();
             let next_ve = vnode.b();
@@ -144,10 +152,18 @@ impl Check<'_> {
         let mut rem_te = te;
         let mut rem_tenv = tenv;
         while self.p.expr(rem_te).tag() == TAG_PI {
-            self.tick_step()?;
+            if !self.tick_step_ok() {
+                return Err(self.take_err());
+            }
             let pi = self.p.expr(rem_te);
-            let dom = self.eval(pi.a(), rem_tenv)?;
-            let uk = self.sort(dom)?;
+            let dom = self.eval_v(pi.a(), rem_tenv);
+            if dom == 0 {
+                return Err(self.take_err());
+            }
+            let uk = self.sort_u(dom);
+            if uk == u32::MAX {
+                return Err(self.take_err());
+            }
             dom_levels.push(uk);
             let next_e = pi.b();
             let xk = if (self.p.uses[next_e as usize] & 1) == 0 {
@@ -158,8 +174,14 @@ impl Check<'_> {
             rem_te = next_e;
             rem_tenv = self.extend(rem_tenv, xk, rem_te);
         }
-        let tail = self.eval(rem_te, rem_tenv)?;
-        let mut level = self.sort(tail)?;
+        let tail = self.eval_v(rem_te, rem_tenv);
+        if tail == 0 {
+            return Err(self.take_err());
+        }
+        let mut level = self.sort_u(tail);
+        if level == u32::MAX {
+            return Err(self.take_err());
+        }
         if level != 0 {
             for &uk in dom_levels.iter().rev() {
                 level = self.h.levels.imax(uk, level);
@@ -174,10 +196,18 @@ impl Check<'_> {
         let target_ty = if rem_te == te {
             tail
         } else {
-            self.eval(te, tenv)?
+            let v = self.eval_v(te, tenv);
+            if v == 0 {
+                return Err(self.take_err());
+            }
+            v
         };
-        let rhs = self.eval(ve, venv)?;
-        self.check(rhs, target_ty)
+        let rhs = self.eval_v(ve, venv);
+        if rhs == 0 {
+            return Err(self.take_err());
+        }
+        let ok = self.check_ok(rhs, target_ty);
+        self.ok_unit(ok)
     }
 
     /// Pass 2a for `OleanLibrary` compiler-generated partial definitions: verify `ty : Sort _`.
@@ -207,22 +237,41 @@ impl Check<'_> {
     }
 
     #[inline(always)]
-    pub(crate) fn sort(&mut self, t: V) -> R<U> {
+    pub(crate) fn sort_u(&mut self, t: V) -> U {
         if self.verify_active() {
-            self.verify_infer_cache_if_hit(t)?;
+            if let Err(err) = self.verify_infer_cache_if_hit(t) {
+                self.fail_v(err);
+                return u32::MAX;
+            }
         }
-        let ty = self.infer(t)?;
+        let ty = self.infer_v(t);
+        if ty == 0 {
+            return u32::MAX;
+        }
         if let Val::Sort(l) = self.node(ty) {
-            return Ok(l);
+            return l;
         }
-        self.sort_miss(t, ty)
+        self.sort_miss_u(t, ty)
+    }
+
+    #[inline(always)]
+    pub(crate) fn sort(&mut self, t: V) -> R<U> {
+        let u = self.sort_u(t);
+        if u != u32::MAX {
+            Ok(u)
+        } else {
+            Err(self.take_err())
+        }
     }
 
     #[inline(never)]
-    fn sort_miss(&mut self, t: V, ty: V) -> R<U> {
-        let w = self.whnf(ty)?;
+    fn sort_miss_u(&mut self, t: V, ty: V) -> U {
+        let w = self.whnf_v(ty);
+        if w == 0 {
+            return u32::MAX;
+        }
         match self.node(w) {
-            Val::Sort(l) => Ok(l),
+            Val::Sort(l) => l,
             Val::Local(..)
             | Val::Const(..)
             | Val::App(..)
@@ -233,14 +282,17 @@ impl Check<'_> {
             | Val::Small(_)
             | Val::Big(_)
             | Val::Str(_)
-            | Val::Bytes(_) => Err(V2Error::invalid(
-                "NOT_A_SORT",
-                format!(
-                    "expected a type, got {} : {}",
-                    self.describe(t, 4),
-                    self.describe(w, 4)
-                ),
-            )),
+            | Val::Bytes(_) => {
+                self.fail_v(V2Error::invalid(
+                    "NOT_A_SORT",
+                    format!(
+                        "expected a type, got {} : {}",
+                        self.describe(t, 4),
+                        self.describe(w, 4)
+                    ),
+                ));
+                u32::MAX
+            }
         }
     }
 
@@ -248,22 +300,31 @@ impl Check<'_> {
     /// Result is tagged with `ABS` in `memo[v].ty` so it can NEVER bypass
     /// full verification in `infer()` or `check()`.
     #[inline(always)]
-    pub(crate) fn known_type(&mut self, v: V) -> R<V> {
+    pub(crate) fn known_type_v(&mut self, v: V) -> V {
         let ty = self.h.memo[v as usize].ty;
         if ty != 0 {
             let out = ty & !ABS;
             if self.verify_active() {
-                self.verify_known_type_hit(v, out)?;
+                if let Err(err) = self.verify_known_type_hit(v, out) {
+                    return self.fail_v(err);
+                }
             }
-            return Ok(out);
+            return out;
         }
-        self.known_type_miss(v)
+        self.known_type_miss_v(v)
+    }
+
+    #[inline(always)]
+    pub(crate) fn known_type(&mut self, v: V) -> R<V> {
+        let ty = self.known_type_v(v);
+        self.ok_v(ty)
     }
 
     #[inline(never)]
-    fn known_type_miss(&mut self, v: V) -> R<V> {
+    fn known_type_miss_v(&mut self, v: V) -> V {
         if self.depth >= NATIVE_DEPTH_LIMIT {
-            return self.known_type_iter(v);
+            let r = self.known_type_iter(v);
+            return self.try_v(r);
         }
         let t = match self.node(v) {
             Val::Local(_, ty) => ty,
@@ -271,20 +332,30 @@ impl Check<'_> {
                 let up = self.h.levels.succ(l);
                 self.v(Val::Sort(up))
             }
-            Val::Const(n, us) => self.const_type(n, us)?,
+            Val::Const(n, us) => self.const_type_v(n, us),
             Val::Small(_) | Val::Big(_) => self.v_const(self.prim.nat, 0),
             Val::Str(_) => self.v_const(self.prim.string, 0),
             Val::Bytes(_) => self.v_const(self.prim.byte_array, 0),
             Val::App(..) | Val::Pi(..) | Val::Lam(..) | Val::Let(..) | Val::Proj(..) => {
-                self.with_depth_guard(|this| this.known_type_inner(v))?
+                if self.depth >= crate::MAX_NATIVE_OS_DEPTH {
+                    let err = self.semantic_depth_exceeded();
+                    return self.fail_v(err);
+                }
+                self.depth += 1;
+                let res = self.known_type_inner_v(v);
+                self.depth -= 1;
+                res
             }
         };
+        if t == 0 {
+            return 0;
+        }
         self.h.memo[v as usize].ty = t | ABS;
-        Ok(t)
+        t
     }
 
     /// Recompute `known_type(v)` bypassing `self.h.memo[v].ty` without adding a second
-    /// call site to `known_type_inner` (preserving single-caller LLVM inlining).
+    /// call site to `known_type_inner_v` (preserving single-caller LLVM inlining).
     #[cfg(any(test, feature = "verify-caches"))]
     #[cold]
     #[inline(never)]
@@ -297,20 +368,29 @@ impl Check<'_> {
     }
 
     #[inline(always)]
-    fn known_type_inner(&mut self, v: V) -> R<V> {
+    fn known_type_inner_v(&mut self, v: V) -> V {
         match self.node(v) {
-            Val::App(..) => self.infer_app::<false>(v),
+            Val::App(..) => self.infer_app_v::<false>(v),
             Val::Pi(d, s) => {
                 if (s.0 & ABS) != 0 {
                     let x = self.eigen(d, self.top(v));
-                    let b = self.inst(s, x)?;
-                    let w = self.known_sort(b)?;
-                    if w == 0 {
-                        return Ok(self.v(Val::Sort(0)));
+                    let b = self.inst_v(s, x);
+                    if b == 0 {
+                        return 0;
                     }
-                    let u = self.known_sort(d)?;
+                    let w = self.known_sort_u(b);
+                    if w == u32::MAX {
+                        return 0;
+                    }
+                    if w == 0 {
+                        return 1;
+                    }
+                    let u = self.known_sort_u(d);
+                    if u == u32::MAX {
+                        return 0;
+                    }
                     let level = self.h.levels.imax(u, w);
-                    return Ok(self.v(Val::Sort(level)));
+                    return self.v(Val::Sort(level));
                 }
                 let x0 = if (self.p.uses[s.0 as usize] & 1) == 0 {
                     1
@@ -320,23 +400,37 @@ impl Check<'_> {
                 let mut e = s.0;
                 let mut env = self.extend(s.1, x0, e);
                 if self.p.expr(e).tag() != TAG_PI {
-                    let b = self.eval(e, env)?;
-                    let w = self.known_sort(b)?;
-                    if w == 0 {
-                        return Ok(self.v(Val::Sort(0)));
+                    let b = self.eval_v(e, env);
+                    if b == 0 {
+                        return 0;
                     }
-                    let u = self.known_sort(d)?;
+                    let w = self.known_sort_u(b);
+                    if w == u32::MAX {
+                        return 0;
+                    }
+                    if w == 0 {
+                        return 1;
+                    }
+                    let u = self.known_sort_u(d);
+                    if u == u32::MAX {
+                        return 0;
+                    }
                     let level = self.h.levels.imax(u, w);
-                    return Ok(self.v(Val::Sort(level)));
+                    return self.v(Val::Sort(level));
                 }
                 // Peel contiguous raw `TAG_PI` spines without intermediate `Val::Pi` / `capture()`
                 // allocations, and skip all domain `known_sort` calls when the body is `Prop`.
                 let mut doms = SmallArgs::new();
                 doms.push(d);
                 while self.p.expr(e).tag() == TAG_PI {
-                    self.tick_step()?;
+                    if !self.tick_step_ok() {
+                        return 0;
+                    }
                     let pi = self.p.expr(e);
-                    let dom = self.eval(pi.a(), env)?;
+                    let dom = self.eval_v(pi.a(), env);
+                    if dom == 0 {
+                        return 0;
+                    }
                     doms.push(dom);
                     let next_e = pi.b();
                     let xk = if (self.p.uses[next_e as usize] & 1) == 0 {
@@ -347,16 +441,25 @@ impl Check<'_> {
                     e = next_e;
                     env = self.extend(env, xk, e);
                 }
-                let tail = self.eval(e, env)?;
-                let mut level = self.known_sort(tail)?;
+                let tail = self.eval_v(e, env);
+                if tail == 0 {
+                    return 0;
+                }
+                let mut level = self.known_sort_u(tail);
+                if level == u32::MAX {
+                    return 0;
+                }
                 if level == 0 {
-                    return Ok(self.v(Val::Sort(0)));
+                    return 1;
                 }
                 for &dom in doms.iter().rev() {
-                    let uk = self.known_sort(dom)?;
+                    let uk = self.known_sort_u(dom);
+                    if uk == u32::MAX {
+                        return 0;
+                    }
                     level = self.h.levels.imax(uk, level);
                 }
-                Ok(self.v(Val::Sort(level)))
+                self.v(Val::Sort(level))
             }
             Val::Lam(d, s) => {
                 if (s.0 & ABS) == 0 && self.p.expr(s.0).tag() == TAG_LAM {
@@ -367,36 +470,56 @@ impl Check<'_> {
                     let mut e = s.0;
                     let mut env = self.extend(s.1, x0, e);
                     while self.p.expr(e).tag() == TAG_LAM {
-                        self.tick_step()?;
+                        if !self.tick_step_ok() {
+                            return 0;
+                        }
                         let lam = self.p.expr(e);
-                        let dom = self.eval(lam.a(), env)?;
+                        let dom = self.eval_v(lam.a(), env);
+                        if dom == 0 {
+                            return 0;
+                        }
                         let xk = self.eigen(dom, merge(self.h.env[env as usize].top, bound_top));
                         bound_top = merge(bound_top, self.top(xk));
                         xs.push(xk);
                         e = lam.b();
                         env = self.extend(env, xk, e);
                     }
-                    let b = self.eval(e, env)?;
-                    let ty = self.known_type(b)?;
-                    Ok(self.pis(&xs, ty))
+                    let b = self.eval_v(e, env);
+                    if b == 0 {
+                        return 0;
+                    }
+                    let ty = self.known_type_v(b);
+                    if ty == 0 {
+                        return 0;
+                    }
+                    self.pis(&xs, ty)
                 } else {
                     let x = self.eigen(d, self.top(v));
-                    let b = self.inst(s, x)?;
-                    let ty = self.known_type(b)?;
-                    Ok(self.abstract_pi(x, ty))
+                    let b = self.inst_v(s, x);
+                    if b == 0 {
+                        return 0;
+                    }
+                    let ty = self.known_type_v(b);
+                    if ty == 0 {
+                        return 0;
+                    }
+                    self.abstract_pi(x, ty)
                 }
             }
             Val::Let(_, _, mut b) => {
                 while let Val::Let(_, _, next) = self.node(b) {
                     let m = self.h.memo[b as usize].ty;
                     if m != 0 {
-                        return Ok(m & !ABS);
+                        return m & !ABS;
                     }
                     b = next;
                 }
-                self.known_type(b)
+                self.known_type_v(b)
             }
-            Val::Proj(n, i, x) => self.project_type(n, i, x, true),
+            Val::Proj(n, i, x) => {
+                let r = self.project_type(n, i, x, true);
+                self.try_v(r)
+            }
             Val::Local(..)
             | Val::Sort(_)
             | Val::Const(..)
@@ -407,14 +530,20 @@ impl Check<'_> {
         }
     }
 
-    fn known_sort(&mut self, v: V) -> R<U> {
-        let t = self.known_type(v)?;
-        if let Val::Sort(l) = self.node(t) {
-            return Ok(l);
+    fn known_sort_u(&mut self, v: V) -> U {
+        let t = self.known_type_v(v);
+        if t == 0 {
+            return u32::MAX;
         }
-        let w = self.whnf(t)?;
+        if let Val::Sort(l) = self.node(t) {
+            return l;
+        }
+        let w = self.whnf_v(t);
+        if w == 0 {
+            return u32::MAX;
+        }
         match self.node(w) {
-            Val::Sort(l) => Ok(l),
+            Val::Sort(l) => l,
             Val::Local(..)
             | Val::Const(..)
             | Val::App(..)
@@ -425,16 +554,29 @@ impl Check<'_> {
             | Val::Small(_)
             | Val::Big(_)
             | Val::Str(_)
-            | Val::Bytes(_) => Err(V2Error::invalid("NOT_A_SORT", "expected a sort")),
+            | Val::Bytes(_) => {
+                self.fail_v(V2Error::invalid("NOT_A_SORT", "expected a sort"));
+                u32::MAX
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn known_sort(&mut self, v: V) -> R<U> {
+        let u = self.known_sort_u(v);
+        if u != u32::MAX {
+            Ok(u)
+        } else {
+            Err(self.take_err())
         }
     }
 
     #[inline]
-    pub(crate) fn prop(&mut self, mut t: V) -> R<bool> {
+    pub(crate) fn prop_opt(&mut self, mut t: V) -> Option<bool> {
         let mut pi_peeled = 0u32;
         loop {
             match self.node(t) {
-                Val::Sort(_) => return Ok(false),
+                Val::Sort(_) => return Some(false),
                 Val::Pi(d, s) if pi_peeled < 64 => {
                     // For any well-typed `∀ x : d, body`, `Sort(imax(u, w)) == Prop` iff `w == 0`.
                     // Peeling raw `TAG_PI` telescopes avoids intermediate `Val::Pi` / `capture()`
@@ -455,16 +597,25 @@ impl Check<'_> {
                             let xk = if (self.p.uses[next_e as usize] & 1) == 0 {
                                 1
                             } else {
-                                let dom = self.eval(pi.a(), env)?;
+                                let dom = self.eval_v(pi.a(), env);
+                                if dom == 0 {
+                                    return None;
+                                }
                                 self.eigen(dom, self.h.env[env as usize].top)
                             };
                             e = next_e;
                             env = self.extend(env, xk, e);
                         }
-                        t = self.eval(e, env)?;
+                        t = self.eval_v(e, env);
+                        if t == 0 {
+                            return None;
+                        }
                     } else {
                         let x = self.eigen(d, self.top(t));
-                        t = self.inst(s, x)?;
+                        t = self.inst_v(s, x);
+                        if t == 0 {
+                            return None;
+                        }
                     }
                     continue;
                 }
@@ -478,7 +629,7 @@ impl Check<'_> {
                                 if self.p.lists.get(d.params).len()
                                     == self.h.levels.lists.get(us).len()
                                 {
-                                    return Ok((sa & SORT_ARITY_TYPE_BIT) == 0);
+                                    return Some((sa & SORT_ARITY_TYPE_BIT) == 0);
                                 }
                             } else if let DeclKind::Ind(iidx) = self.p.decls[ix].kind {
                                 let d = self.p.decls[ix];
@@ -489,10 +640,10 @@ impl Check<'_> {
                                         == self.h.levels.lists.get(us).len()
                                 {
                                     if ind.returns_prop {
-                                        return Ok(true);
+                                        return Some(true);
                                     }
                                     if ind.returns_type {
-                                        return Ok(false);
+                                        return Some(false);
                                     }
                                 }
                             }
@@ -511,7 +662,7 @@ impl Check<'_> {
                                     if self.p.lists.get(d.params).len()
                                         == self.h.levels.lists.get(us).len()
                                     {
-                                        return Ok((sa & SORT_ARITY_TYPE_BIT) == 0);
+                                        return Some((sa & SORT_ARITY_TYPE_BIT) == 0);
                                     }
                                 } else if let DeclKind::Ind(iidx) = self.p.decls[ix].kind {
                                     let d = self.p.decls[ix];
@@ -521,10 +672,10 @@ impl Check<'_> {
                                             == self.h.levels.lists.get(us).len()
                                     {
                                         if ind.returns_prop {
-                                            return Ok(true);
+                                            return Some(true);
                                         }
                                         if ind.returns_type {
-                                            return Ok(false);
+                                            return Some(false);
                                         }
                                     }
                                 }
@@ -542,55 +693,80 @@ impl Check<'_> {
                 | Val::Str(_)
                 | Val::Bytes(_) => {}
             }
-            return Ok(self.known_sort(t)? == 0);
+            let u = self.known_sort_u(t);
+            if u == u32::MAX {
+                return None;
+            }
+            return Some(u == 0);
         }
     }
 
-    /// Bidirectional checking `v : t` with fast non-binder path and iterative peeling for `Lam`/`Let`.
     #[inline(always)]
-    pub(crate) fn check(&mut self, v: V, t: V) -> R<()> {
+    pub(crate) fn prop(&mut self, t: V) -> R<bool> {
+        let r = self.prop_opt(t);
+        self.ok_opt(r)
+    }
+
+    /// Bidirectional checking `v : t` returning 1-byte `bool` (`false` = error in `last_err`).
+    #[inline(always)]
+    pub(crate) fn check_ok(&mut self, v: V, t: V) -> bool {
         let known = self.h.memo[v as usize].ty;
         if t == known {
             if self.verify_active() {
-                self.verify_infer_hit(v, known)?;
+                if let Err(err) = self.verify_infer_hit(v, known) {
+                    return self.fail_bool(err);
+                }
             }
-            return Ok(());
+            return true;
         }
-        self.check_miss(v, t, known)
-    }
-
-    #[inline(never)]
-    fn check_miss(&mut self, v: V, t: V, known: V) -> R<()> {
-        if self.depth >= NATIVE_DEPTH_LIMIT {
-            return self.check_iter(v, t);
-        }
-        if (known == 0 || (known & ABS) != 0) && matches!(self.node(v), Val::Lam(..) | Val::Let(..))
-        {
-            return self.check_binders(v, t);
-        }
-        self.check_inferred(v, t)
+        self.check_miss_ok(v, t, known)
     }
 
     #[inline(always)]
-    fn check_inferred(&mut self, v: V, t: V) -> R<()> {
-        if self.verify_active() {
-            self.verify_infer_cache_if_hit(v)?;
+    pub(crate) fn check(&mut self, v: V, t: V) -> R<()> {
+        let ok = self.check_ok(v, t);
+        self.ok_unit(ok)
+    }
+
+    #[inline(never)]
+    fn check_miss_ok(&mut self, v: V, t: V, known: V) -> bool {
+        if self.depth >= NATIVE_DEPTH_LIMIT {
+            let r = self.check_iter(v, t);
+            return self.try_ok(r);
         }
+        if (known == 0 || (known & ABS) != 0) && matches!(self.node(v), Val::Lam(..) | Val::Let(..))
         {
-            let ty = self.infer(v)?;
-            if !self.eq(ty, t)? {
-                return Err(V2Error::invalid(
-                    "TYPE_MISMATCH",
-                    format!(
-                        "type mismatch: {} has type {} but expected {}",
-                        self.describe(v, 4),
-                        self.describe(ty, 5),
-                        self.describe(t, 5)
-                    ),
-                ));
+            return self.check_binders_ok(v, t);
+        }
+        self.check_inferred_ok(v, t)
+    }
+
+    #[inline(always)]
+    fn check_inferred_ok(&mut self, v: V, t: V) -> bool {
+        if self.verify_active() {
+            if let Err(err) = self.verify_infer_cache_if_hit(v) {
+                return self.fail_bool(err);
             }
         }
-        Ok(())
+        let ty = self.infer_v(v);
+        if ty == 0 {
+            return false;
+        }
+        let Some(eq) = self.eq_opt(ty, t) else {
+            return false;
+        };
+        if !eq {
+            return self.fail_bool(V2Error::invalid(
+                "TYPE_MISMATCH",
+                format!(
+                    "type mismatch: {} has type {} but expected {}",
+                    self.describe(v, 4),
+                    self.describe(ty, 5),
+                    self.describe(t, 5)
+                ),
+            ));
+        }
+        true
     }
 
     #[inline(always)]
@@ -614,32 +790,45 @@ impl Check<'_> {
     }
 
     #[inline(never)]
-    fn check_binders(&mut self, mut v: V, mut t: V) -> R<()> {
+    fn check_binders_ok(&mut self, mut v: V, mut t: V) -> bool {
         let mut peeled_first: Option<(V, V)> = None;
         let mut peeled_rest: Vec<(V, V)> = Vec::new();
         loop {
             let known = self.h.memo[v as usize].ty;
             if t == known {
                 if self.verify_active() {
-                    self.verify_infer_hit(v, known)?;
+                    if let Err(err) = self.verify_infer_hit(v, known) {
+                        return self.fail_bool(err);
+                    }
                 }
                 break;
             }
             if known == 0 || (known & ABS) != 0 {
                 if matches!(self.node(v), Val::Lam(..) | Val::Let(..)) {
                     if let Some(prev) = self.get_checked_binder(v) {
-                        if self.eq(prev, t)? {
+                        let Some(eq) = self.eq_opt(prev, t) else {
+                            return false;
+                        };
+                        if eq {
                             break;
                         }
                     }
                 }
                 match self.node(v) {
                     Val::Lam(d, s) => {
-                        let (e, r) = self.pi(t)?;
+                        let (e, r) = self.pi_v(t);
+                        if e == 0 {
+                            return false;
+                        }
                         if d != e {
-                            self.sort(d)?;
-                            if !self.eq(d, e)? {
-                                return Err(V2Error::invalid(
+                            if self.sort_u(d) == u32::MAX {
+                                return false;
+                            }
+                            let Some(eq) = self.eq_opt(d, e) else {
+                                return false;
+                            };
+                            if !eq {
+                                return self.fail_bool(V2Error::invalid(
                                     "LAM_DOM_MISMATCH",
                                     format!(
                                         "lambda domain mismatch {} vs {}",
@@ -669,7 +858,9 @@ impl Check<'_> {
                             while self.p.expr(ve).tag() == TAG_LAM
                                 && self.p.expr(te).tag() == TAG_PI
                             {
-                                self.tick_step()?;
+                                if !self.tick_step_ok() {
+                                    return false;
+                                }
                                 let vnode = self.p.expr(ve);
                                 let tnode = self.p.expr(te);
                                 let vdom = vnode.a();
@@ -689,7 +880,10 @@ impl Check<'_> {
                                     if unused {
                                         1
                                     } else {
-                                        let vd = self.eval(vdom, venv)?;
+                                        let vd = self.eval_v(vdom, venv);
+                                        if vd == 0 {
+                                            return false;
+                                        }
                                         let used_top = merge(
                                             merge(
                                                 self.h.env[venv as usize].top,
@@ -700,12 +894,23 @@ impl Check<'_> {
                                         self.eigen(vd, used_top)
                                     }
                                 } else {
-                                    let vd = self.eval(vdom, venv)?;
-                                    let td = self.eval(tdom, tenv)?;
+                                    let vd = self.eval_v(vdom, venv);
+                                    if vd == 0 {
+                                        return false;
+                                    }
+                                    let td = self.eval_v(tdom, tenv);
+                                    if td == 0 {
+                                        return false;
+                                    }
                                     if vd != td {
-                                        self.sort(vd)?;
-                                        if !self.eq(vd, td)? {
-                                            return Err(V2Error::invalid(
+                                        if self.sort_u(vd) == u32::MAX {
+                                            return false;
+                                        }
+                                        let Some(eq) = self.eq_opt(vd, td) else {
+                                            return false;
+                                        };
+                                        if !eq {
+                                            return self.fail_bool(V2Error::invalid(
                                                 "LAM_DOM_MISMATCH",
                                                 format!(
                                                     "lambda domain mismatch {} vs {}",
@@ -733,22 +938,38 @@ impl Check<'_> {
                                 te = next_te;
                                 tenv = self.extend(tenv, x, te);
                             }
-                            t = self.eval(te, tenv)?;
-                            v = self.eval(ve, venv)?;
+                            t = self.eval_v(te, tenv);
+                            if t == 0 {
+                                return false;
+                            }
+                            v = self.eval_v(ve, venv);
+                            if v == 0 {
+                                return false;
+                            }
                             continue;
                         }
                         let x = self.eigen(d, merge(self.top(v), self.top(t)));
-                        let rhs = self.inst(s, x)?;
-                        let out = self.inst(r, x)?;
+                        let rhs = self.inst_v(s, x);
+                        if rhs == 0 {
+                            return false;
+                        }
+                        let out = self.inst_v(r, x);
+                        if out == 0 {
+                            return false;
+                        }
                         v = rhs;
                         t = out;
                         continue;
                     }
                     Val::Let(d, x, b) => {
-                        self.with_native_frame(|this| {
-                            this.sort(d)?;
-                            this.check(x, d)
-                        })?;
+                        if !self.start_ok() {
+                            return false;
+                        }
+                        let ok = self.sort_u(d) != u32::MAX && self.check_ok(x, d);
+                        self.depth -= 1;
+                        if !ok {
+                            return false;
+                        }
                         if peeled_first.is_none() {
                             peeled_first = Some((v, t));
                         } else {
@@ -769,7 +990,9 @@ impl Check<'_> {
                     | Val::Bytes(_) => {}
                 }
             }
-            self.check_inferred(v, t)?;
+            if !self.check_inferred_ok(v, t) {
+                return false;
+            }
             break;
         }
         if let Some((bv, bt)) = peeled_first {
@@ -778,28 +1001,41 @@ impl Check<'_> {
         for (bv, bt) in peeled_rest {
             self.put_checked_binder(bv, bt);
         }
-        Ok(())
+        true
     }
 
     #[inline(always)]
-    pub(crate) fn pi(&mut self, t: V) -> R<(V, Scope)> {
+    pub(crate) fn pi_v(&mut self, t: V) -> (V, Scope) {
         if let Val::Pi(d, s) = self.node(t) {
-            return Ok((d, s));
+            return (d, s);
         }
         let cached = self.h.memo[t as usize].wh_raw();
         if cached != 0 && (cached & ABS) == 0 {
             if let Val::Pi(d, s) = self.node(cached) {
-                return Ok((d, s));
+                return (d, s);
             }
         }
-        self.pi_miss(t)
+        self.pi_miss_v(t)
+    }
+
+    #[inline(always)]
+    pub(crate) fn pi(&mut self, t: V) -> R<(V, Scope)> {
+        let (d, s) = self.pi_v(t);
+        if d != 0 {
+            Ok((d, s))
+        } else {
+            Err(self.take_err())
+        }
     }
 
     #[inline(never)]
-    fn pi_miss(&mut self, t: V) -> R<(V, Scope)> {
-        let ty = self.whnf(t)?;
+    fn pi_miss_v(&mut self, t: V) -> (V, Scope) {
+        let ty = self.whnf_v(t);
+        if ty == 0 {
+            return (0, Scope(0, 0));
+        }
         match self.node(ty) {
-            Val::Pi(d, s) => Ok((d, s)),
+            Val::Pi(d, s) => (d, s),
             Val::Sort(_)
             | Val::Local(..)
             | Val::Const(..)
@@ -810,17 +1046,23 @@ impl Check<'_> {
             | Val::Small(_)
             | Val::Big(_)
             | Val::Str(_)
-            | Val::Bytes(_) => Err(V2Error::invalid(
-                "FUNCTION_EXPECTED",
-                format!("expected function type, got {}", self.describe(ty, 5)),
-            )),
+            | Val::Bytes(_) => {
+                self.fail_v(V2Error::invalid(
+                    "FUNCTION_EXPECTED",
+                    format!("expected function type, got {}", self.describe(ty, 5)),
+                ));
+                (0, Scope(0, 0))
+            }
         }
     }
 
-    pub(crate) fn const_type(&mut self, n: Name, us: List) -> R<V> {
-        let d = self.decl(n)?;
+    pub(crate) fn const_type_v(&mut self, n: Name, us: List) -> V {
+        let d = match self.decl(n) {
+            Ok(d) => d,
+            Err(err) => return self.fail_v(err),
+        };
         if self.p.lists.get(d.params).len() != self.h.levels.lists.get(us).len() {
-            return Err(V2Error::invalid(
+            return self.fail_v(V2Error::invalid(
                 "LEVEL_ARITY",
                 format!("wrong number of universes for {}", self.p.display_name(n)),
             ));
@@ -830,13 +1072,17 @@ impl Check<'_> {
         } else {
             0
         };
-        self.eval(d.ty, root)
+        self.eval_v(d.ty, root)
     }
 
-    /// Walk saturated application spines over raw `Pi` source telescopes,
-    /// allocating only the final instantiated codomain type (and avoiding `Binding`
-    /// allocation altogether on pre-classified binder-free `Pi` telescopes).
-    fn infer_app<const VERIFY: bool>(&mut self, v: V) -> R<V> {
+    #[inline(always)]
+    pub(crate) fn const_type(&mut self, n: Name, us: List) -> R<V> {
+        let v = self.const_type_v(n, us);
+        self.ok_v(v)
+    }
+
+    /// Walk saturated application spines over raw `Pi` source telescopes, returning `V` (`0` = error).
+    fn infer_app_v<const VERIFY: bool>(&mut self, v: V) -> V {
         let Val::App(f, start, n) = self.node(v) else {
             unreachable!("infer_app requires Val::App")
         };
@@ -845,9 +1091,12 @@ impl Check<'_> {
         let mut ty: V = 0;
         if VERIFY {
             if let Val::Const(cn, us) = self.node(f) {
-                let d = self.decl(cn)?;
+                let d = match self.decl(cn) {
+                    Ok(d) => d,
+                    Err(err) => return self.fail_v(err),
+                };
                 if self.p.lists.get(d.params).len() != self.h.levels.lists.get(us).len() {
-                    return Err(V2Error::invalid(
+                    return self.fail_v(V2Error::invalid(
                         "LEVEL_ARITY",
                         format!("wrong number of universes for {}", self.p.display_name(cn)),
                     ));
@@ -872,12 +1121,17 @@ impl Check<'_> {
                         let dom = if dn.tag() == TAG_BVAR && (dn.b() as usize) < peeled {
                             self.h.args[start_i + peeled - 1 - (dn.b() as usize)]
                         } else if dn.tag() != TAG_BVAR {
-                            self.eval_loaded_non_bvar(dom_e, dn, env)?
+                            self.eval_loaded_non_bvar_v(dom_e, dn, env)
                         } else {
-                            self.slot(env, dn.b())?
+                            self.slot_v(env, dn.b())
                         };
+                        if dom == 0 {
+                            return 0;
+                        }
                         let x = self.h.args[i];
-                        self.check(x, dom)?;
+                        if !self.check_ok(x, dom) {
+                            return 0;
+                        }
                         e = pi.b();
                         peeled += 1;
                         i += 1;
@@ -904,22 +1158,30 @@ impl Check<'_> {
                         }
                     }
                     if ty == 0 {
-                        ty = self.eval(e, env)?;
+                        ty = self.eval_v(e, env);
+                        if ty == 0 {
+                            return 0;
+                        }
                     }
                 }
             } else {
                 let fm = self.h.memo[f as usize].ty;
                 if fm != 0 && (fm & ABS) == 0 {
                     if self.verify_active() {
-                        self.verify_infer_hit(f, fm)?;
+                        if let Err(err) = self.verify_infer_hit(f, fm) {
+                            return self.fail_v(err);
+                        }
                     }
                     ty = fm;
                 }
             }
         } else if let Val::Const(cn, us) = self.node(f) {
-            let d = self.decl(cn)?;
+            let d = match self.decl(cn) {
+                Ok(d) => d,
+                Err(err) => return self.fail_v(err),
+            };
             if self.p.lists.get(d.params).len() != self.h.levels.lists.get(us).len() {
-                return Err(V2Error::invalid(
+                return self.fail_v(V2Error::invalid(
                     "LEVEL_ARITY",
                     format!("wrong number of universes for {}", self.p.display_name(cn)),
                 ));
@@ -956,7 +1218,7 @@ impl Check<'_> {
                         0
                     };
                     if (u & BVAR_MASK) == 0 {
-                        ty = self.eval(e, root_env)?;
+                        ty = self.eval_v(e, root_env);
                     } else if (u & HIGH_USE) == 0 && peeled > 0 {
                         let need = u & BVAR_MASK;
                         let max_bvar = (u32::BITS - 1 - need.leading_zeros()) as usize;
@@ -986,7 +1248,7 @@ impl Check<'_> {
                                 }
                             }
                         }
-                        ty = self.eval(e, env)?;
+                        ty = self.eval_v(e, env);
                     } else {
                         let mut env = root_env;
                         let cached = peeled.min(16);
@@ -1003,7 +1265,10 @@ impl Check<'_> {
                                 cur_e = next_e;
                             }
                         }
-                        ty = self.eval(e, env)?;
+                        ty = self.eval_v(e, env);
+                    }
+                    if ty == 0 {
+                        return 0;
                     }
                 }
             }
@@ -1011,22 +1276,33 @@ impl Check<'_> {
         if ty == 0 {
             ty = if VERIFY {
                 if self.verify_active() {
-                    self.verify_infer_cache_if_hit(f)?;
+                    if let Err(err) = self.verify_infer_cache_if_hit(f) {
+                        return self.fail_v(err);
+                    }
                 }
-                self.infer(f)?
+                self.infer_v(f)
             } else {
-                self.known_type(f)?
+                self.known_type_v(f)
             };
+            if ty == 0 {
+                return 0;
+            }
         }
         while i < end {
             let arg = self.h.args[i];
             i += 1;
-            let (domain, scope) = self.pi(ty)?;
-            if VERIFY {
-                self.check(arg, domain)?;
+            let (domain, scope) = self.pi_v(ty);
+            if domain == 0 {
+                return 0;
+            }
+            if VERIFY && !self.check_ok(arg, domain) {
+                return 0;
             }
             if (scope.0 & ABS) != 0 {
-                ty = self.inst(scope, arg)?;
+                ty = self.inst_v(scope, arg);
+                if ty == 0 {
+                    return 0;
+                }
                 continue;
             }
             let start_peel = i - 1;
@@ -1054,8 +1330,10 @@ impl Check<'_> {
                 }
                 let x = self.h.args[i];
                 if VERIFY {
-                    let d = self.eval(pi.a(), env)?;
-                    self.check(x, d)?;
+                    let d = self.eval_v(pi.a(), env);
+                    if d == 0 || !self.check_ok(x, d) {
+                        return 0;
+                    }
                 }
                 e = pi.b();
                 i += 1;
@@ -1076,37 +1354,51 @@ impl Check<'_> {
             if tail_node.tag() == TAG_BVAR && (tail_node.b() as usize) < peeled {
                 ty = self.h.args[start_peel + peeled - 1 - (tail_node.b() as usize)];
             } else {
-                ty = self.eval(e, env)?;
+                ty = self.eval_v(e, env);
+                if ty == 0 {
+                    return 0;
+                }
             }
         }
-        Ok(ty)
+        ty
     }
 
-    /// Full type inference `infer(v) -> ty` with verified memoization in `memo[v].ty`.
+    /// Full type inference `infer_v(v) -> ty` (`0` = error in `last_err`) with verified memoization.
     #[inline(always)]
-    pub(crate) fn infer(&mut self, root: V) -> R<V> {
+    pub(crate) fn infer_v(&mut self, root: V) -> V {
         let m = self.h.memo[root as usize].ty;
         if m != 0 && (m & ABS) == 0 {
-            return Ok(m);
+            return m;
         }
-        self.infer_miss(root)
+        self.infer_miss_v(root)
+    }
+
+    #[inline(always)]
+    pub(crate) fn infer(&mut self, root: V) -> R<V> {
+        let ty = self.infer_v(root);
+        self.ok_v(ty)
     }
 
     #[inline(never)]
-    fn infer_miss(&mut self, root: V) -> R<V> {
+    fn infer_miss_v(&mut self, root: V) -> V {
         if self.depth >= NATIVE_DEPTH_LIMIT {
-            return self.infer_iter(root);
+            let r = self.infer_iter(root);
+            return self.try_v(r);
         }
-        self.start()?;
-        let res = self.infer_inner(root);
+        if !self.start_ok() {
+            return 0;
+        }
+        let ty = self.infer_inner_v(root);
         self.depth -= 1;
-        let ty = res?;
+        if ty == 0 {
+            return 0;
+        }
         self.h.memo[root as usize].ty = ty;
-        Ok(ty)
+        ty
     }
 
     /// Recompute `infer(v)` bypassing `self.h.memo[v].ty` without adding a second call site
-    /// to `infer_inner` (preserving single-caller LLVM inlining).
+    /// to `infer_inner_v` (preserving single-caller LLVM inlining).
     #[cfg(any(test, feature = "verify-caches"))]
     #[cold]
     #[inline(never)]
@@ -1119,21 +1411,30 @@ impl Check<'_> {
     }
 
     #[inline(always)]
-    fn infer_inner(&mut self, v: V) -> R<V> {
-        let ty = match self.node(v) {
+    fn infer_inner_v(&mut self, v: V) -> V {
+        match self.node(v) {
             Val::Local(_, ty) => ty,
             Val::Sort(l) => {
                 let up = self.h.levels.succ(l);
                 self.v(Val::Sort(up))
             }
-            Val::Const(n, us) => self.const_type(n, us)?,
-            Val::App(..) => self.infer_app::<true>(v)?,
+            Val::Const(n, us) => self.const_type_v(n, us),
+            Val::App(..) => self.infer_app_v::<true>(v),
             Val::Pi(domain, s) => {
-                let u0 = self.sort(domain)?;
+                let u0 = self.sort_u(domain);
+                if u0 == u32::MAX {
+                    return 0;
+                }
                 if (s.0 & ABS) != 0 {
                     let x = self.eigen(domain, self.top(v));
-                    let body = self.inst(s, x)?;
-                    let w = self.sort(body)?;
+                    let body = self.inst_v(s, x);
+                    if body == 0 {
+                        return 0;
+                    }
+                    let w = self.sort_u(body);
+                    if w == u32::MAX {
+                        return 0;
+                    }
                     let level = self.h.levels.imax(u0, w);
                     self.v(Val::Sort(level))
                 } else {
@@ -1145,18 +1446,32 @@ impl Check<'_> {
                     let mut e = s.0;
                     let mut env = self.extend(s.1, x0, e);
                     if self.p.expr(e).tag() != TAG_PI {
-                        let body = self.eval(e, env)?;
-                        let w = self.sort(body)?;
+                        let body = self.eval_v(e, env);
+                        if body == 0 {
+                            return 0;
+                        }
+                        let w = self.sort_u(body);
+                        if w == u32::MAX {
+                            return 0;
+                        }
                         let level = self.h.levels.imax(u0, w);
                         self.v(Val::Sort(level))
                     } else {
                         let mut dom_levels = SmallArgs::new();
                         dom_levels.push(u0);
                         while self.p.expr(e).tag() == TAG_PI {
-                            self.tick_step()?;
+                            if !self.tick_step_ok() {
+                                return 0;
+                            }
                             let pi = self.p.expr(e);
-                            let dom = self.eval(pi.a(), env)?;
-                            let uk = self.sort(dom)?;
+                            let dom = self.eval_v(pi.a(), env);
+                            if dom == 0 {
+                                return 0;
+                            }
+                            let uk = self.sort_u(dom);
+                            if uk == u32::MAX {
+                                return 0;
+                            }
                             dom_levels.push(uk);
                             let next_e = pi.b();
                             let xk = if (self.p.uses[next_e as usize] & 1) == 0 {
@@ -1167,8 +1482,14 @@ impl Check<'_> {
                             e = next_e;
                             env = self.extend(env, xk, e);
                         }
-                        let tail = self.eval(e, env)?;
-                        let mut level = self.sort(tail)?;
+                        let tail = self.eval_v(e, env);
+                        if tail == 0 {
+                            return 0;
+                        }
+                        let mut level = self.sort_u(tail);
+                        if level == u32::MAX {
+                            return 0;
+                        }
                         if level != 0 {
                             for &uk in dom_levels.iter().rev() {
                                 level = self.h.levels.imax(uk, level);
@@ -1179,7 +1500,9 @@ impl Check<'_> {
                 }
             }
             Val::Lam(domain, s) => {
-                self.sort(domain)?;
+                if self.sort_u(domain) == u32::MAX {
+                    return 0;
+                }
                 if (s.0 & ABS) == 0 && self.p.expr(s.0).tag() == TAG_LAM {
                     let mut xs = SmallArgs::new();
                     let x0 = self.eigen(domain, self.top(v));
@@ -1188,55 +1511,92 @@ impl Check<'_> {
                     let mut e = s.0;
                     let mut env = self.extend(s.1, x0, e);
                     while self.p.expr(e).tag() == TAG_LAM {
-                        self.tick_step()?;
+                        if !self.tick_step_ok() {
+                            return 0;
+                        }
                         let lam = self.p.expr(e);
-                        let dom = self.eval(lam.a(), env)?;
-                        self.sort(dom)?;
+                        let dom = self.eval_v(lam.a(), env);
+                        if dom == 0 {
+                            return 0;
+                        }
+                        if self.sort_u(dom) == u32::MAX {
+                            return 0;
+                        }
                         let xk = self.eigen(dom, merge(self.h.env[env as usize].top, bound_top));
                         bound_top = merge(bound_top, self.top(xk));
                         xs.push(xk);
                         e = lam.b();
                         env = self.extend(env, xk, e);
                     }
-                    let body = self.eval(e, env)?;
-                    if self.verify_active() {
-                        self.verify_infer_cache_if_hit(body)?;
+                    let body = self.eval_v(e, env);
+                    if body == 0 {
+                        return 0;
                     }
-                    let ty = self.infer(body)?;
+                    if self.verify_active() {
+                        if let Err(err) = self.verify_infer_cache_if_hit(body) {
+                            return self.fail_v(err);
+                        }
+                    }
+                    let ty = self.infer_v(body);
+                    if ty == 0 {
+                        return 0;
+                    }
                     self.pis(&xs, ty)
                 } else {
                     let x = self.eigen(domain, self.top(v));
-                    let body = self.inst(s, x)?;
-                    if self.verify_active() {
-                        self.verify_infer_cache_if_hit(body)?;
+                    let body = self.inst_v(s, x);
+                    if body == 0 {
+                        return 0;
                     }
-                    let ty = self.infer(body)?;
+                    if self.verify_active() {
+                        if let Err(err) = self.verify_infer_cache_if_hit(body) {
+                            return self.fail_v(err);
+                        }
+                    }
+                    let ty = self.infer_v(body);
+                    if ty == 0 {
+                        return 0;
+                    }
                     self.abstract_pi(x, ty)
                 }
             }
             Val::Let(t, x, b) => {
-                self.sort(t)?;
-                self.check(x, t)?;
-                if self.verify_active() {
-                    self.verify_infer_cache_if_hit(b)?;
+                if self.sort_u(t) == u32::MAX {
+                    return 0;
                 }
-                self.infer(b)?
+                if !self.check_ok(x, t) {
+                    return 0;
+                }
+                if self.verify_active() {
+                    if let Err(err) = self.verify_infer_cache_if_hit(b) {
+                        return self.fail_v(err);
+                    }
+                }
+                self.infer_v(b)
             }
-            Val::Proj(n, i, x) => self.project_type(n, i, x, false)?,
+            Val::Proj(n, i, x) => {
+                let r = self.project_type(n, i, x, false);
+                self.try_v(r)
+            }
             Val::Small(_) | Val::Big(_) => {
-                self.validate_nat()?;
+                if let Err(err) = self.validate_nat() {
+                    return self.fail_v(err);
+                }
                 self.v_const(self.prim.nat, 0)
             }
             Val::Str(_) => {
-                self.validate_string()?;
+                if let Err(err) = self.validate_string() {
+                    return self.fail_v(err);
+                }
                 self.v_const(self.prim.string, 0)
             }
             Val::Bytes(_) => {
-                self.validate_byte_array()?;
+                if let Err(err) = self.validate_byte_array() {
+                    return self.fail_v(err);
+                }
                 self.v_const(self.prim.byte_array, 0)
             }
-        };
-        Ok(ty)
+        }
     }
 
     fn project_type(&mut self, n: Name, idx: u32, x: V, known: bool) -> R<V> {
