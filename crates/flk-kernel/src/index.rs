@@ -701,13 +701,15 @@ impl EqCache {
 
     #[inline(always)]
     pub(crate) fn get(&self, a: V, b: V) -> Option<bool> {
-        if !self.dirty || ((a | b) & Self::VAL_OOB_MASK) != 0 {
+        let slots = self.slots.as_slice();
+        let len = slots.len();
+        if !self.dirty || len == 0 || ((a | b) & Self::VAL_OOB_MASK) != 0 {
             return None;
         }
         let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
         let key_bits = (u64::from(lo) << 27) | (u64::from(hi) << 1);
         let tag = self.gen_tag | key_bits;
-        let slot = self.slots[self.pos(key_bits)];
+        let slot = slots[self.pos(key_bits) & (len - 1)];
         if (slot & !1) == tag {
             Some((slot & 1) != 0)
         } else {
@@ -728,7 +730,11 @@ impl EqCache {
         let key_bits = (u64::from(lo) << 27) | (u64::from(hi) << 1);
         let entry = self.gen_tag | key_bits | u64::from(res);
         let idx = self.pos(key_bits);
-        self.slots[idx] = entry;
+        let slots = self.slots.as_mut_slice();
+        let len = slots.len();
+        if len != 0 {
+            slots[idx & (len - 1)] = entry;
+        }
     }
 
     #[inline]

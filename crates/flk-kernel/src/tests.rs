@@ -2509,6 +2509,25 @@ fn issue446_type_ctor_chain_peel_and_prop_ctor_soundness() {
                     c_dir.h.uf_find(d_rhs),
                     "pure direct Type ctor chain equality must populate UF union"
                 );
+
+                // Peeling a fresh Type ctor chain onto already UF-unified bases `(o, c)` must
+                // hit `uf_same` immediately after peeling without unfolding `c` again.
+                let o_v = c_dir.v(Val::Const(n_o.0, 0));
+                let c_v = c_dir.v(Val::Const(n_cdef.0, 0));
+                assert!(c_dir.h.uf_same(o_v, c_v));
+                let mut u_lhs = o_v;
+                let mut u_rhs = c_v;
+                for _ in 0..512 {
+                    u_lhs = c_dir.app(s_fn, u_lhs);
+                    u_rhs = c_dir.app(s_fn, u_rhs);
+                }
+                let before_uf = c_dir.steps;
+                assert!(c_dir.eq(u_lhs, u_rhs).unwrap());
+                assert!(
+                    c_dir.steps - before_uf <= 4,
+                    "post-peel UF fast path must avoid re-unfolding already-unified bases (used={})",
+                    c_dir.steps - before_uf
+                );
             }
         }
 

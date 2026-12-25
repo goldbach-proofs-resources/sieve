@@ -265,6 +265,20 @@ pub(crate) struct ListsCheckpoint {
     spans_len: usize,
 }
 
+/// Packed 24-byte 2-way L1-resident cache for 2-element `Lists::intern_pair(l0, l1)` calls
+/// (`v == 0` marks an empty slot; valid 2-element list IDs are always `1..SINGLETON_BIT`).
+#[derive(Clone, Copy, Debug, Default)]
+struct PairBucket2 {
+    k0: u64,
+    k1: u64,
+    v0: List,
+    v1: List,
+}
+
+const _: () = assert!(std::mem::size_of::<PairBucket2>() == 24);
+const PAIR_CACHE_BITS: u32 = 9;
+const PAIR_CACHE_LEN: usize = 1 << PAIR_CACHE_BITS;
+
 /// Deduplicated flat pool of `u32` slices (used for universe parameter/argument lists).
 /// - List ID `0` is always `&[]`.
 /// - List ID `SINGLETON_BIT | x` (for `x < SINGLETON_CAP`) encodes `&[x]` with zero hashing.
@@ -275,6 +289,7 @@ pub(crate) struct Lists {
     spans: Vec<(u32, u32)>,
     singletons: Vec<u32>,
     index: Index,
+    pair_cache: Option<Box<[PairBucket2; PAIR_CACHE_LEN]>>,
 }
 
 impl Lists {
@@ -319,6 +334,52 @@ impl Lists {
             h = fold(h, x);
         }
         mix(h, slice.len() as u32)
+    }
+
+    #[inline(always)]
+    pub(crate) fn intern_singleton(&mut self, l0: u32) -> List {
+        let x = l0 as usize;
+        if x < SINGLETON_CAP {
+            if x >= self.singletons.len() {
+                self.ensure_singletons(x + 1);
+            }
+            return SINGLETON_BIT | l0;
+        }
+        self.intern(&[l0])
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_pair_cache() -> Box<[PairBucket2; PAIR_CACHE_LEN]> {
+        vec![PairBucket2::default(); PAIR_CACHE_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed Lists pair_cache size")
+    }
+
+    #[inline]
+    pub(crate) fn intern_pair(&mut self, l0: u32, l1: u32) -> List {
+        let key = (u64::from(l0) << 32) | u64::from(l1);
+        let idx = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - PAIR_CACHE_BITS)) as usize;
+        if let Some(cache) = self.pair_cache.as_deref() {
+            let bkt = &cache[idx];
+            if bkt.v0 != 0 && bkt.k0 == key {
+                return bkt.v0;
+            }
+            if bkt.v1 != 0 && bkt.k1 == key {
+                return bkt.v1;
+            }
+        }
+        let id = self.intern(&[l0, l1]);
+        let cache = self.pair_cache.get_or_insert_with(Self::alloc_pair_cache);
+        let bkt = &mut cache[idx];
+        if bkt.v0 != 0 {
+            bkt.k1 = bkt.k0;
+            bkt.v1 = bkt.v0;
+        }
+        bkt.k0 = key;
+        bkt.v0 = id;
+        id
     }
 
     #[inline]
@@ -370,6 +431,7 @@ impl Lists {
         }
         self.items.truncate(ckpt.items_len);
         self.spans.truncate(ckpt.spans_len);
+        self.pair_cache = None;
         if self.items.capacity()
             > self
                 .items
@@ -395,12 +457,14 @@ impl Lists {
     /// Release dedup index storage and excess tail slack once read-only.
     pub(crate) fn freeze(&mut self) {
         self.index.drop_storage();
+        self.pair_cache = None;
         self.items.shrink_to_fit();
         self.spans.shrink_to_fit();
     }
 
     /// Clear all interned lists in-place while preserving moderate reusable capacity.
     pub(crate) fn clear(&mut self) {
+        self.pair_cache = None;
         self.items.clear();
         if self.items.capacity() > 65_536 {
             self.items.shrink_to(4_096);

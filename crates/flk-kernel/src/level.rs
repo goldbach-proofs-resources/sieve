@@ -78,7 +78,7 @@ struct DecideScratch {
 /// Compact 32 KiB direct-mapped generation-tagged cache for `Levels::leq(a, b) -> bool`.
 /// Avoids hashbrown `reserve_rehash` churn and gives O(1) generation-bump `clear()`.
 struct LevelLeqCache {
-    slots: Vec<u64>,
+    slots: Option<Box<[u64; Self::SLOTS]>>,
     gen_tag: u64,
     dirty: bool,
 }
@@ -86,7 +86,7 @@ struct LevelLeqCache {
 impl Default for LevelLeqCache {
     fn default() -> Self {
         Self {
-            slots: Vec::new(),
+            slots: None,
             gen_tag: Self::GEN_STEP,
             dirty: false,
         }
@@ -108,18 +108,23 @@ impl LevelLeqCache {
     }
 
     #[cold]
-    fn allocate(&mut self) {
-        self.slots = vec![0u64; Self::SLOTS];
+    #[inline(never)]
+    fn alloc_slots() -> Box<[u64; Self::SLOTS]> {
+        vec![0u64; Self::SLOTS]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed LevelLeqCache size")
     }
 
     #[inline(always)]
     fn get(&self, a: U, b: U) -> Option<bool> {
-        if self.slots.is_empty() || ((a | b) & Self::OOB_MASK) != 0 {
+        let slots = self.slots.as_deref()?;
+        if !self.dirty || ((a | b) & Self::OOB_MASK) != 0 {
             return None;
         }
         let key_bits = (u64::from(a) << 27) | (u64::from(b) << 1);
         let tag = self.gen_tag | key_bits;
-        let slot = self.slots[Self::pos(key_bits)];
+        let slot = slots[Self::pos(key_bits)];
         if (slot & !1) == tag {
             Some((slot & 1) != 0)
         } else {
@@ -132,12 +137,10 @@ impl LevelLeqCache {
         if ((a | b) & Self::OOB_MASK) != 0 {
             return;
         }
-        if self.slots.is_empty() {
-            self.allocate();
-        }
+        let slots = self.slots.get_or_insert_with(Self::alloc_slots);
         self.dirty = true;
         let key_bits = (u64::from(a) << 27) | (u64::from(b) << 1);
-        self.slots[Self::pos(key_bits)] = self.gen_tag | key_bits | u64::from(res);
+        slots[Self::pos(key_bits)] = self.gen_tag | key_bits | u64::from(res);
     }
 
     #[inline]
@@ -148,11 +151,18 @@ impl LevelLeqCache {
         self.dirty = false;
         self.gen_tag = self.gen_tag.wrapping_add(Self::GEN_STEP);
         if self.gen_tag == 0 {
-            self.slots.fill(0);
+            if let Some(slots) = self.slots.as_deref_mut() {
+                slots.fill(0);
+            }
             self.gen_tag = Self::GEN_STEP;
         }
     }
 }
+
+const SUBS_FAST_BITS: u32 = 14;
+const SUBS_FAST_LEN: usize = 1 << SUBS_FAST_BITS;
+const LISTS_FAST_BITS: u32 = 15;
+const LISTS_FAST_LEN: usize = 1 << LISTS_FAST_BITS;
 
 pub struct Levels {
     nodes: Vec<KLevel>,
@@ -162,10 +172,10 @@ pub struct Levels {
     pub(crate) lists: Lists,
     subs: Vec<(List, List)>,
     subs_map: Map<(List, List), u32>,
-    subs_fast: Vec<(u64, u32)>,
+    subs_fast: Option<Box<[(u64, u32); SUBS_FAST_LEN]>>,
     done: Map<(U, u32), U>,
     lists_done: Map<(List, u32), List>,
-    lists_fast: Vec<(u64, List)>,
+    lists_fast: Option<Box<[(u64, List); LISTS_FAST_LEN]>>,
     le: LevelLeqCache,
     scratch: DecideScratch,
 }
@@ -186,10 +196,10 @@ impl Levels {
             lists: Lists::new(),
             subs: Vec::with_capacity(16),
             subs_map: Map::default(),
-            subs_fast: Vec::new(),
+            subs_fast: None,
             done: Map::default(),
             lists_done: Map::default(),
-            lists_fast: Vec::new(),
+            lists_fast: None,
             le: LevelLeqCache::default(),
             scratch: DecideScratch::default(),
         };
@@ -215,8 +225,8 @@ impl Levels {
         } else {
             self.subs_map.clear();
         }
-        if !self.subs_fast.is_empty() {
-            self.subs_fast.fill((u64::MAX, 0));
+        if let Some(cache) = self.subs_fast.as_deref_mut() {
+            cache.fill((u64::MAX, 0));
         }
         if self.done.capacity() > 65_536 {
             self.done = Map::default();
@@ -228,8 +238,8 @@ impl Levels {
         } else {
             self.lists_done.clear();
         }
-        if !self.lists_fast.is_empty() {
-            self.lists_fast.fill((u64::MAX, 0));
+        if let Some(cache) = self.lists_fast.as_deref_mut() {
+            cache.fill((u64::MAX, 0));
         }
         self.le.clear();
         if self.scratch.seen.capacity() > 1_024
@@ -327,15 +337,33 @@ impl Levels {
         self.intern(KLevel::IMax(a, b), false)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn alloc_subs_fast() -> Box<[(u64, u32); SUBS_FAST_LEN]> {
+        vec![(u64::MAX, 0); SUBS_FAST_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed subs_fast size")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_lists_fast() -> Box<[(u64, List); LISTS_FAST_LEN]> {
+        vec![(u64::MAX, 0); LISTS_FAST_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed lists_fast size")
+    }
+
     #[inline]
     pub(crate) fn bind(&mut self, params: List, us: List) -> u32 {
         if params == 0 && us == 0 && !self.subs.is_empty() {
             return 0;
         }
-        const FAST_BITS: u32 = 14;
         let key = (u64::from(params) << 32) | u64::from(us);
-        let idx = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - FAST_BITS)) as usize;
-        if let Some(&(k, v)) = self.subs_fast.get(idx) {
+        let idx = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - SUBS_FAST_BITS)) as usize;
+        if let Some(cache) = self.subs_fast.as_deref() {
+            let (k, v) = cache[idx];
             if k == key {
                 return v;
             }
@@ -345,7 +373,6 @@ impl Levels {
 
     #[inline(never)]
     fn bind_miss(&mut self, params: List, us: List, key: u64, idx: usize) -> u32 {
-        const FAST_LEN: usize = 1 << 14;
         let s = if let Some(&s) = self.subs_map.get(&(params, us)) {
             s
         } else {
@@ -354,10 +381,8 @@ impl Levels {
             self.subs_map.insert((params, us), s);
             s
         };
-        if self.subs_fast.is_empty() {
-            self.subs_fast = vec![(u64::MAX, 0); FAST_LEN];
-        }
-        self.subs_fast[idx] = (key, s);
+        let cache = self.subs_fast.get_or_insert_with(Self::alloc_subs_fast);
+        cache[idx] = (key, s);
         s
     }
 
@@ -493,10 +518,10 @@ impl Levels {
         if xs == 0 {
             return Ok(0);
         }
-        const FAST_BITS: u32 = 15;
         let key = (u64::from(xs) << 32) | u64::from(s);
-        let idx = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - FAST_BITS)) as usize;
-        if let Some(&(k, v)) = self.lists_fast.get(idx) {
+        let idx = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - LISTS_FAST_BITS)) as usize;
+        if let Some(cache) = self.lists_fast.as_deref() {
+            let (k, v) = cache[idx];
             if k == key {
                 return Ok(v);
             }
@@ -513,33 +538,41 @@ impl Levels {
         key: u64,
         idx: usize,
     ) -> R<List> {
-        const FAST_LEN: usize = 1 << 15;
         if let Some(&r) = self.lists_done.get(&(xs, s)) {
-            if self.lists_fast.is_empty() {
-                self.lists_fast = vec![(u64::MAX, 0); FAST_LEN];
-            }
-            self.lists_fast[idx] = (key, r);
+            let cache = self.lists_fast.get_or_insert_with(Self::alloc_lists_fast);
+            cache[idx] = (key, r);
             return Ok(r);
         }
         let slice = p.lists.get(xs);
-        let mut out = [0u32; 8];
-        let r = if slice.len() <= 8 {
-            for (idx, &l) in slice.iter().enumerate() {
-                out[idx] = self.instantiate(p, l, s)?;
+        let r = match slice {
+            [] => 0,
+            &[l0] => {
+                let u0 = self.instantiate(p, l0, s)?;
+                self.lists.intern_singleton(u0)
             }
-            self.lists.intern(&out[..slice.len()])
-        } else {
-            let mut vec = Vec::with_capacity(slice.len());
-            for &l in slice {
-                vec.push(self.instantiate(p, l, s)?);
+            &[l0, l1] => {
+                let u0 = self.instantiate(p, l0, s)?;
+                let u1 = self.instantiate(p, l1, s)?;
+                self.lists.intern_pair(u0, u1)
             }
-            self.lists.intern(&vec)
+            _ if slice.len() <= 8 => {
+                let mut out = [0u32; 8];
+                for (i, &l) in slice.iter().enumerate() {
+                    out[i] = self.instantiate(p, l, s)?;
+                }
+                self.lists.intern(&out[..slice.len()])
+            }
+            _ => {
+                let mut vec = Vec::with_capacity(slice.len());
+                for &l in slice {
+                    vec.push(self.instantiate(p, l, s)?);
+                }
+                self.lists.intern(&vec)
+            }
         };
         self.lists_done.insert((xs, s), r);
-        if self.lists_fast.is_empty() {
-            self.lists_fast = vec![(u64::MAX, 0); FAST_LEN];
-        }
-        self.lists_fast[idx] = (key, r);
+        let cache = self.lists_fast.get_or_insert_with(Self::alloc_lists_fast);
+        cache[idx] = (key, r);
         Ok(r)
     }
 
