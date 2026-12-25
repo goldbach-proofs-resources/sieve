@@ -78,6 +78,9 @@ pub(crate) struct Check<'a> {
     /// Optional per-instance heap capacity cap enforced in both debug and release builds
     /// (used by bounded primitive certification to bound worst-case memory on untrusted inputs).
     pub(crate) heap_cap: usize,
+    /// Cold error side-channel populated ONLY on error paths (`V == 0` sentinel returns),
+    /// allowing hot single-register `V` returns without `Result<V, V2Error>` tag shuffling.
+    pub(crate) last_err: Option<V2Error>,
     #[cfg(test)]
     pub(crate) heap_cap_override: Option<usize>,
 }
@@ -134,6 +137,7 @@ impl<'a> Check<'a> {
             nat_sub_pred_cache: None,
             fvar_vals: None,
             heap_cap: usize::MAX,
+            last_err: None,
             #[cfg(test)]
             heap_cap_override: None,
         }
@@ -724,7 +728,19 @@ impl<'a> Check<'a> {
         if let Val::App(g, f_start, f_len) = self.node(f) {
             return self.apps_from_span_extend(f, g, f_start, f_len, span_start, span_len);
         }
-        self.reg_from_span(f, span_start, span_len)
+        match span_len {
+            1 => self.reg1(f, self.h.args[span_start]),
+            2 => self.reg2(f, self.h.args[span_start], self.h.args[span_start + 1]),
+            3 => {
+                let a = &self.h.args[span_start..span_start + 3];
+                self.reg_fixed(f, &[a[0], a[1], a[2]])
+            }
+            4 => {
+                let a = &self.h.args[span_start..span_start + 4];
+                self.reg_fixed(f, &[a[0], a[1], a[2], a[3]])
+            }
+            _ => self.reg_from_span(f, span_start, span_len),
+        }
     }
 
     #[inline(always)]
@@ -885,9 +901,23 @@ impl<'a> Check<'a> {
 
     #[inline(never)]
     fn root_nonempty(&mut self, params: List, us: List) -> Env {
+        let key = (u64::from(params) << 32) | u64::from(us);
+        let idx = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - crate::heap::ROOT_CACHE_BITS))
+            as usize;
+        if let Some(cache) = self.h.root_cache.as_deref() {
+            let (ck, ce) = cache[idx];
+            if ck == key {
+                return ce;
+            }
+        }
+        self.root_miss(params, us, key, idx)
+    }
+
+    #[inline(never)]
+    fn root_miss(&mut self, params: List, us: List, key: u64, idx: usize) -> Env {
         let sub = self.h.levels.bind(params, us);
-        let idx = sub as usize;
-        if idx >= self.h.roots.len() || self.h.roots[idx] == 0 {
+        let ridx = sub as usize;
+        let env = if ridx >= self.h.roots.len() || self.h.roots[ridx] == 0 {
             let id = self.h.env.len() as Env;
             let env = self.binding(Binding {
                 slots: [0; 4],
@@ -896,13 +926,17 @@ impl<'a> Check<'a> {
                 sub,
                 top: 0,
             });
-            if idx >= self.h.roots.len() {
-                self.h.roots.resize(idx + 1, 0);
+            if ridx >= self.h.roots.len() {
+                self.h.roots.resize(ridx + 1, 0);
             }
-            self.h.roots[idx] = env;
-            return env;
-        }
-        self.h.roots[idx]
+            self.h.roots[ridx] = env;
+            env
+        } else {
+            self.h.roots[ridx]
+        };
+        let cache = self.h.root_cache.get_or_insert_with(Heap::alloc_root_cache);
+        cache[idx] = (key, env);
+        env
     }
 
     pub(crate) fn fresh(&mut self, d: DeclEntry) -> (List, Env) {
@@ -984,12 +1018,19 @@ impl<'a> Check<'a> {
     }
 
     #[inline(always)]
-    pub(crate) fn inst(&mut self, s: Scope, arg: V) -> R<V> {
+    pub(crate) fn inst_v(&mut self, s: Scope, arg: V) -> V {
         if (s.0 & ABS) != 0 {
-            return self.replace(s.1, s.0 & !ABS, arg);
+            let r = self.replace(s.1, s.0 & !ABS, arg);
+            return self.try_v(r);
         }
         let env = self.extend(s.1, arg, s.0);
-        self.eval(s.0, env)
+        self.eval_v(s.0, env)
+    }
+
+    #[inline(always)]
+    pub(crate) fn inst(&mut self, s: Scope, arg: V) -> R<V> {
+        let v = self.inst_v(s, arg);
+        self.ok_v(v)
     }
 
     #[inline(always)]
@@ -1146,6 +1187,151 @@ impl<'a> Check<'a> {
 
     #[cold]
     #[inline(never)]
+    pub(crate) fn fail_v(&mut self, err: V2Error) -> V {
+        if self.last_err.is_none() {
+            self.last_err = Some(err);
+        }
+        0
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn take_err(&mut self) -> V2Error {
+        self.last_err.take().unwrap_or_else(|| {
+            V2Error::invalid("INTERNAL", "missing error payload on fault sentinel")
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn ok_v(&mut self, v: V) -> R<V> {
+        if v != 0 {
+            Ok(v)
+        } else {
+            Err(self.take_err())
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_v(&mut self, r: R<V>) -> V {
+        match r {
+            Ok(v) => v,
+            Err(err) => self.fail_v(err),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fail_bool(&mut self, err: V2Error) -> bool {
+        if self.last_err.is_none() {
+            self.last_err = Some(err);
+        }
+        false
+    }
+
+    #[inline(always)]
+    pub(crate) fn ok_unit(&mut self, ok: bool) -> R<()> {
+        if ok {
+            Ok(())
+        } else {
+            Err(self.take_err())
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_ok(&mut self, r: R<()>) -> bool {
+        match r {
+            Ok(()) => true,
+            Err(err) => self.fail_bool(err),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fail_opt<T>(&mut self, err: V2Error) -> Option<T> {
+        if self.last_err.is_none() {
+            self.last_err = Some(err);
+        }
+        None
+    }
+
+    #[inline(always)]
+    pub(crate) fn ok_opt<T>(&mut self, v: Option<T>) -> R<T> {
+        match v {
+            Some(x) => Ok(x),
+            None => Err(self.take_err()),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_opt<T>(&mut self, r: R<T>) -> Option<T> {
+        match r {
+            Ok(x) => Some(x),
+            Err(err) => self.fail_opt(err),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn start_ok(&mut self) -> bool {
+        if !self.tick_step_ok() {
+            return false;
+        }
+        if self.depth >= MAX_NATIVE_OS_DEPTH {
+            let err = self.semantic_depth_exceeded();
+            self.fail_v(err);
+            return false;
+        }
+        self.depth += 1;
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail_loose_bvar_v(&mut self, i: u32) -> V {
+        self.fail_v(Self::loose_bvar_err(i))
+    }
+
+    #[inline(always)]
+    pub(crate) fn slot_v(&mut self, mut env: Env, i: u32) -> V {
+        if i < 4 {
+            let v = self.h.env[env as usize].slots[i as usize];
+            if v != 0 {
+                return v;
+            }
+            return self.fail_loose_bvar_v(i);
+        }
+        if i >= env {
+            return self.fail_loose_bvar_v(i);
+        }
+        let mut rem = i;
+        while rem >= 4 {
+            env = self.h.env[env as usize].out[3];
+            rem -= 4;
+        }
+        let v = self.h.env[env as usize].slots[rem as usize];
+        if v == 0 {
+            return self.fail_loose_bvar_v(i);
+        }
+        v
+    }
+
+    #[inline(always)]
+    pub(crate) fn tick_step_ok(&mut self) -> bool {
+        self.steps += 1;
+        if self.steps >= self.budget {
+            self.fail_v(V2Error::BudgetExhausted);
+            return false;
+        }
+        if (self.steps & 0x3fff) == 0 {
+            if let Err(err) = self.check_heap_capacity_slow() {
+                self.fail_v(err);
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
     fn loose_bvar_err(i: u32) -> V2Error {
         V2Error::invalid("LOOSE_BVAR", format!("loose bound variable {i}"))
     }
@@ -1180,6 +1366,7 @@ impl<'a> Check<'a> {
         self.depth = 0;
         self.budget = u64::MAX;
         self.in_speculate = false;
+        self.last_err = None;
         self.limit = g.first;
         self.allow_partials = false;
         let res = match first_decl.kind {
@@ -1196,6 +1383,7 @@ impl<'a> Check<'a> {
             let name = self.p.display_name(first_decl.name);
             return Err(err.at(&name));
         }
+        debug_assert!(self.last_err.is_none());
         self.h.maybe_clear();
         Ok((g.end - g.first) as usize)
     }
@@ -1205,12 +1393,14 @@ impl<'a> Check<'a> {
         self.depth = 0;
         self.budget = u64::MAX;
         self.in_speculate = false;
+        self.last_err = None;
         self.limit = self.p.decls.len() as u32;
         self.allow_partials = true;
         if let Err(err) = self.declaration_type_only(d) {
             let name = self.p.display_name(d.name);
             return Err(err.at(&name));
         }
+        debug_assert!(self.last_err.is_none());
         self.h.maybe_clear();
         Ok(())
     }
@@ -1220,12 +1410,14 @@ impl<'a> Check<'a> {
         self.depth = 0;
         self.budget = u64::MAX;
         self.in_speculate = false;
+        self.last_err = None;
         self.limit = self.p.decls.len() as u32;
         self.allow_partials = true;
         if let Err(err) = self.declaration_body_only(d) {
             let name = self.p.display_name(d.name);
             return Err(err.at(&name));
         }
+        debug_assert!(self.last_err.is_none());
         self.h.maybe_clear();
         Ok(())
     }
@@ -1235,12 +1427,14 @@ impl<'a> Check<'a> {
         self.depth = 0;
         self.budget = u64::MAX;
         self.in_speculate = false;
+        self.last_err = None;
         self.limit = self.p.decls.len() as u32;
         self.allow_partials = false;
         if let Err(err) = self.declaration(d) {
             let name = self.p.display_name(d.name);
             return Err(err.at(&name));
         }
+        debug_assert!(self.last_err.is_none());
         self.h.maybe_clear();
         Ok(())
     }

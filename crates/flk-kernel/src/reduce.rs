@@ -16,6 +16,43 @@ use super::{
 };
 use crate::types::QuotKind;
 
+/// Single-register 4-byte result for `core` reduction steps:
+/// - `0`: cold error stored in `Check::last_err`
+/// - `v` (`1 <= v < ABS`): `Done(v)`
+/// - `v | ABS`: `Continue(v)`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub(crate) struct CoreRes(pub(crate) u32);
+
+impl CoreRes {
+    pub(crate) const ERR: Self = Self(0);
+
+    #[inline(always)]
+    pub(crate) const fn done(v: V) -> Self {
+        Self(v)
+    }
+
+    #[inline(always)]
+    pub(crate) const fn cont(v: V) -> Self {
+        Self(v | ABS)
+    }
+
+    #[inline(always)]
+    pub(crate) const fn is_err(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline(always)]
+    pub(crate) const fn is_cont(self) -> bool {
+        (self.0 & ABS) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) const fn val(self) -> V {
+        self.0 & !ABS
+    }
+}
+
 pub(crate) enum CoreStep {
     Done(V),
     Continue(V),
@@ -28,53 +65,74 @@ enum FastProjPeel {
 
 impl Check<'_> {
     /// Single-pass zero-`Binding` evaluator for build-time-classified binder-free `Def` RHS bodies.
-    ///
-    /// - `TAG_BVAR(k)` reads `self.h.args[start + arity - 1 - k]` directly (zero `Binding`).
-    /// - Closed subterms (`uses[e] & BVAR_MASK == 0`, including `Const`/`Sort`/`Nat`/`Str`/closed
-    ///   `App`/`Lam`) delegate to `self.eval(e, root)` so `ValueCache` hits in O(1).
-    /// - Open `TAG_PROJ` and `TAG_APP` nodes construct `Val` directly without polluting `Heap::env`
-    ///   or `ValueCache`.
-    fn eval_binder_free(&mut self, e: E, root: Env, start: usize, arity: usize) -> R<V> {
+    fn eval_binder_free_v(&mut self, e: E, root: Env, start: usize, arity: usize) -> V {
         let node = self.p.expr(e);
         match node.tag() {
-            TAG_BVAR => Ok(self.h.args[start + arity - 1 - node.b() as usize]),
+            TAG_BVAR => self.h.args[start + arity - 1 - node.b() as usize],
             TAG_PROJ => {
                 let (n, idx) = self.p.projs[node.a() as usize];
-                let inner = self.eval_binder_free(node.b(), root, start, arity)?;
-                Ok(self.v_proj(n, idx, inner))
+                let inner = self.eval_binder_free_v(node.b(), root, start, arity);
+                if inner == 0 {
+                    return 0;
+                }
+                self.v_proj(n, idx, inner)
             }
             TAG_APP => {
                 let u = self.p.uses[e as usize];
                 if (u & BVAR_MASK) == 0 {
-                    return self.eval(e, if (u & OPEN_LEVELS) != 0 { root } else { 0 });
+                    return self.eval_v(e, if (u & OPEN_LEVELS) != 0 { root } else { 0 });
                 }
-                let last = self.eval_binder_free(node.b(), root, start, arity)?;
+                let last = self.eval_binder_free_v(node.b(), root, start, arity);
+                if last == 0 {
+                    return 0;
+                }
                 let mut f_e = node.a();
                 let mut cur = self.p.expr(f_e);
                 if cur.tag() != TAG_APP || (self.p.uses[f_e as usize] & BVAR_MASK) == 0 {
-                    let head = self.eval_binder_free(f_e, root, start, arity)?;
-                    return Ok(self.app(head, last));
+                    let head = self.eval_binder_free_v(f_e, root, start, arity);
+                    if head == 0 {
+                        return 0;
+                    }
+                    return self.app(head, last);
                 }
-                let b = self.eval_binder_free(cur.b(), root, start, arity)?;
+                let b = self.eval_binder_free_v(cur.b(), root, start, arity);
+                if b == 0 {
+                    return 0;
+                }
                 f_e = cur.a();
                 cur = self.p.expr(f_e);
                 if cur.tag() != TAG_APP || (self.p.uses[f_e as usize] & BVAR_MASK) == 0 {
-                    let head = self.eval_binder_free(f_e, root, start, arity)?;
-                    return Ok(self.app2(head, b, last));
+                    let head = self.eval_binder_free_v(f_e, root, start, arity);
+                    if head == 0 {
+                        return 0;
+                    }
+                    return self.app2(head, b, last);
                 }
-                let c = self.eval_binder_free(cur.b(), root, start, arity)?;
+                let c = self.eval_binder_free_v(cur.b(), root, start, arity);
+                if c == 0 {
+                    return 0;
+                }
                 f_e = cur.a();
                 cur = self.p.expr(f_e);
                 if cur.tag() != TAG_APP || (self.p.uses[f_e as usize] & BVAR_MASK) == 0 {
-                    let head = self.eval_binder_free(f_e, root, start, arity)?;
-                    return Ok(self.fixed(head, &[c, b, last]));
+                    let head = self.eval_binder_free_v(f_e, root, start, arity);
+                    if head == 0 {
+                        return 0;
+                    }
+                    return self.fixed(head, &[c, b, last]);
                 }
-                let d = self.eval_binder_free(cur.b(), root, start, arity)?;
+                let d = self.eval_binder_free_v(cur.b(), root, start, arity);
+                if d == 0 {
+                    return 0;
+                }
                 f_e = cur.a();
                 cur = self.p.expr(f_e);
                 if cur.tag() != TAG_APP || (self.p.uses[f_e as usize] & BVAR_MASK) == 0 {
-                    let head = self.eval_binder_free(f_e, root, start, arity)?;
-                    return Ok(self.fixed(head, &[d, c, b, last]));
+                    let head = self.eval_binder_free_v(f_e, root, start, arity);
+                    if head == 0 {
+                        return 0;
+                    }
+                    return self.fixed(head, &[d, c, b, last]);
                 }
                 let mut rev_args = SmallArgs::new();
                 rev_args.push(last);
@@ -82,37 +140,46 @@ impl Check<'_> {
                 rev_args.push(c);
                 rev_args.push(d);
                 loop {
-                    rev_args.push(self.eval_binder_free(cur.b(), root, start, arity)?);
+                    let arg = self.eval_binder_free_v(cur.b(), root, start, arity);
+                    if arg == 0 {
+                        return 0;
+                    }
+                    rev_args.push(arg);
                     f_e = cur.a();
                     cur = self.p.expr(f_e);
                     if cur.tag() != TAG_APP || (self.p.uses[f_e as usize] & BVAR_MASK) == 0 {
                         break;
                     }
                 }
-                let head = self.eval_binder_free(f_e, root, start, arity)?;
+                let head = self.eval_binder_free_v(f_e, root, start, arity);
+                if head == 0 {
+                    return 0;
+                }
                 rev_args.reverse();
-                Ok(self.apps(head, &rev_args))
+                self.apps(head, &rev_args)
             }
             _ => {
                 let u = self.p.uses[e as usize];
-                self.eval(e, if (u & OPEN_LEVELS) != 0 { root } else { 0 })
+                self.eval_v(e, if (u & OPEN_LEVELS) != 0 { root } else { 0 })
             }
         }
     }
 
+    #[inline(always)]
+    fn eval_binder_free(&mut self, e: E, root: Env, start: usize, arity: usize) -> R<V> {
+        let v = self.eval_binder_free_v(e, root, start, arity);
+        self.ok_v(v)
+    }
+
     /// Walk-first application of a checked source expression body directly to
-    /// `self.h.args[start..start+len]`.
-    ///
-    /// Counts leading raw `TAG_LAM` binders first; for common shallow bodies
-    /// (`BVar(< peeled)`, `Proj(_, BVar(< peeled))`, or closed bodies with no free bvars),
-    /// resolves directly without allocating any `Binding`s or probing `Heap::eids`.
-    pub(crate) fn apply_source_span(
+    /// `self.h.args[start..start+len]`, returning `V` (`0` = error in `last_err`).
+    pub(crate) fn apply_source_span_v(
         &mut self,
         e: E,
         mut env: Env,
         start: usize,
         len: usize,
-    ) -> R<V> {
+    ) -> V {
         let mut body_e = e;
         let mut peeled = 0usize;
         let mut bodies = [0u32; 8];
@@ -133,7 +200,7 @@ impl Check<'_> {
                 let idx = body_node.b() as usize;
                 if idx < peeled {
                     let arg = self.h.args[start + peeled - 1 - idx];
-                    return Ok(self.apps_from_span(arg, start + peeled, len - peeled));
+                    return self.apps_from_span(arg, start + peeled, len - peeled);
                 }
             } else if body_node.tag() == TAG_PROJ {
                 let inner = self.p.expr(body_node.b());
@@ -143,7 +210,7 @@ impl Check<'_> {
                         let (n, field) = self.p.projs[body_node.a() as usize];
                         let arg = self.h.args[start + peeled - 1 - idx];
                         let pv = self.v_proj(n, field, arg);
-                        return Ok(self.apps_from_span(pv, start + peeled, len - peeled));
+                        return self.apps_from_span(pv, start + peeled, len - peeled);
                     }
                 }
             }
@@ -154,8 +221,11 @@ impl Check<'_> {
                 } else {
                     0
                 };
-                let body = self.eval(body_e, root_sub)?;
-                return Ok(self.apps_from_span(body, start + peeled, len - peeled));
+                let body = self.eval_v(body_e, root_sub);
+                if body == 0 {
+                    return 0;
+                }
+                return self.apps_from_span(body, start + peeled, len - peeled);
             }
             if self.h.env[env as usize].slots[0] == 0 && (body_u & HIGH_USE) == 0 {
                 let need = body_u & BVAR_MASK;
@@ -170,8 +240,11 @@ impl Check<'_> {
                         };
                         cur_env = self.push(cur_env, slot);
                     }
-                    let body = self.eval(body_e, cur_env)?;
-                    return Ok(self.apps_from_span(body, start + peeled, len - peeled));
+                    let body = self.eval_v(body_e, cur_env);
+                    if body == 0 {
+                        return 0;
+                    }
+                    return self.apps_from_span(body, start + peeled, len - peeled);
                 }
             }
             let cached = peeled.min(8);
@@ -189,8 +262,80 @@ impl Check<'_> {
                 }
             }
         }
-        let body = self.eval(body_e, env)?;
-        Ok(self.apps_from_span(body, start + peeled, len - peeled))
+        let body = self.eval_v(body_e, env);
+        if body == 0 {
+            return 0;
+        }
+        self.apps_from_span(body, start + peeled, len - peeled)
+    }
+
+    #[inline(always)]
+    pub(crate) fn apply_source_span(&mut self, e: E, env: Env, start: usize, len: usize) -> R<V> {
+        let v = self.apply_source_span_v(e, env, start, len);
+        self.ok_v(v)
+    }
+
+    fn apply_rule_with_slice_fields_step(
+        &mut self,
+        rule: RecRuleEntry,
+        us: List,
+        d: DeclEntry,
+        prefix: (usize, usize),
+        fields: &[V],
+        tail: (usize, usize),
+    ) -> CoreRes {
+        let (prefix_start, prefix_len) = prefix;
+        let (tail_start, tail_len) = tail;
+        if rule.simple_minor != u32::MAX && (rule.simple_minor as usize) < prefix_len {
+            let minor = self.h.args[prefix_start + rule.simple_minor as usize];
+            if rule.rec_field == u8::MAX {
+                let with_fields = self.apps(minor, fields);
+                let result = self.apps_from_span(with_fields, tail_start, tail_len);
+                return CoreRes::cont(result);
+            }
+            let rf = rule.rec_field as usize;
+            if rf < fields.len() {
+                let rec_head = self.v_const(d.name, us);
+                let ih =
+                    self.reg_from_span_plus_one(rec_head, prefix_start, prefix_len, fields[rf]);
+                let with_fields = self.apps(minor, fields);
+                let with_ih = self.app(with_fields, ih);
+                let result = self.apps_from_span(with_ih, tail_start, tail_len);
+                return CoreRes::cont(result);
+            }
+        }
+        let mut env = self.root(d.params, us);
+        let mut rhs = rule.rhs;
+        for i in 0..prefix_len {
+            let raw = self.p.expr(rhs);
+            if raw.tag() != TAG_LAM {
+                self.fail_v(V2Error::invalid(
+                    "BAD_REC_RULE",
+                    "unabstracted recursor equation",
+                ));
+                return CoreRes::ERR;
+            }
+            let arg = self.h.args[prefix_start + i];
+            env = self.extend(env, arg, raw.b());
+            rhs = raw.b();
+        }
+        for &arg in fields {
+            let raw = self.p.expr(rhs);
+            if raw.tag() != TAG_LAM {
+                self.fail_v(V2Error::invalid(
+                    "BAD_REC_RULE",
+                    "unabstracted recursor equation",
+                ));
+                return CoreRes::ERR;
+            }
+            env = self.extend(env, arg, raw.b());
+            rhs = raw.b();
+        }
+        let result = self.apply_source_span_v(rhs, env, tail_start, tail_len);
+        if result == 0 {
+            return CoreRes::ERR;
+        }
+        CoreRes::cont(result)
     }
 
     fn apply_rule_with_slice_fields(
@@ -202,56 +347,17 @@ impl Check<'_> {
         fields: &[V],
         tail: (usize, usize),
     ) -> R<CoreStep> {
-        let (prefix_start, prefix_len) = prefix;
-        let (tail_start, tail_len) = tail;
-        if rule.simple_minor != u32::MAX && (rule.simple_minor as usize) < prefix_len {
-            let minor = self.h.args[prefix_start + rule.simple_minor as usize];
-            if rule.rec_field == u8::MAX {
-                let with_fields = self.apps(minor, fields);
-                let result = self.apps_from_span(with_fields, tail_start, tail_len);
-                return Ok(CoreStep::Continue(result));
-            }
-            let rf = rule.rec_field as usize;
-            if rf < fields.len() {
-                let rec_head = self.v_const(d.name, us);
-                let ih =
-                    self.reg_from_span_plus_one(rec_head, prefix_start, prefix_len, fields[rf]);
-                let with_fields = self.apps(minor, fields);
-                let with_ih = self.app(with_fields, ih);
-                let result = self.apps_from_span(with_ih, tail_start, tail_len);
-                return Ok(CoreStep::Continue(result));
-            }
+        let r = self.apply_rule_with_slice_fields_step(rule, us, d, prefix, fields, tail);
+        if r.is_err() {
+            Err(self.take_err())
+        } else if r.is_cont() {
+            Ok(CoreStep::Continue(r.val()))
+        } else {
+            Ok(CoreStep::Done(r.val()))
         }
-        let mut env = self.root(d.params, us);
-        let mut rhs = rule.rhs;
-        for i in 0..prefix_len {
-            let raw = self.p.expr(rhs);
-            if raw.tag() != TAG_LAM {
-                return Err(V2Error::invalid(
-                    "BAD_REC_RULE",
-                    "unabstracted recursor equation",
-                ));
-            }
-            let arg = self.h.args[prefix_start + i];
-            env = self.extend(env, arg, raw.b());
-            rhs = raw.b();
-        }
-        for &arg in fields {
-            let raw = self.p.expr(rhs);
-            if raw.tag() != TAG_LAM {
-                return Err(V2Error::invalid(
-                    "BAD_REC_RULE",
-                    "unabstracted recursor equation",
-                ));
-            }
-            env = self.extend(env, arg, raw.b());
-            rhs = raw.b();
-        }
-        let result = self.apply_source_span(rhs, env, tail_start, tail_len)?;
-        Ok(CoreStep::Continue(result))
     }
 
-    fn apply_rule_spans(
+    fn apply_rule_spans_step(
         &mut self,
         rule: RecRuleEntry,
         us: List,
@@ -259,7 +365,7 @@ impl Check<'_> {
         prefix: (usize, usize),
         fields: (usize, usize),
         tail: (usize, usize),
-    ) -> R<CoreStep> {
+    ) -> CoreRes {
         let (prefix_start, prefix_len) = prefix;
         let (fields_start, fields_len) = fields;
         let (tail_start, tail_len) = tail;
@@ -268,7 +374,7 @@ impl Check<'_> {
             if rule.rec_field == u8::MAX {
                 let with_fields = self.apps_from_span(minor, fields_start, fields_len);
                 let result = self.apps_from_span(with_fields, tail_start, tail_len);
-                return Ok(CoreStep::Continue(result));
+                return CoreRes::cont(result);
             }
             let rf = rule.rec_field as usize;
             if rf < fields_len {
@@ -282,7 +388,7 @@ impl Check<'_> {
                     self.app(with_fields, ih)
                 };
                 let result = self.apps_from_span(with_ih, tail_start, tail_len);
-                return Ok(CoreStep::Continue(result));
+                return CoreRes::cont(result);
             }
         }
         let mut env = self.root(d.params, us);
@@ -290,10 +396,11 @@ impl Check<'_> {
         for i in 0..prefix_len {
             let raw = self.p.expr(rhs);
             if raw.tag() != TAG_LAM {
-                return Err(V2Error::invalid(
+                self.fail_v(V2Error::invalid(
                     "BAD_REC_RULE",
                     "unabstracted recursor equation",
                 ));
+                return CoreRes::ERR;
             }
             let arg = self.h.args[prefix_start + i];
             env = self.extend(env, arg, raw.b());
@@ -302,39 +409,74 @@ impl Check<'_> {
         for i in 0..fields_len {
             let raw = self.p.expr(rhs);
             if raw.tag() != TAG_LAM {
-                return Err(V2Error::invalid(
+                self.fail_v(V2Error::invalid(
                     "BAD_REC_RULE",
                     "unabstracted recursor equation",
                 ));
+                return CoreRes::ERR;
             }
             let arg = self.h.args[fields_start + i];
             env = self.extend(env, arg, raw.b());
             rhs = raw.b();
         }
-        let result = self.apply_source_span(rhs, env, tail_start, tail_len)?;
-        Ok(CoreStep::Continue(result))
+        let result = self.apply_source_span_v(rhs, env, tail_start, tail_len);
+        if result == 0 {
+            return CoreRes::ERR;
+        }
+        CoreRes::cont(result)
     }
 
-    /// Weak-head reduction without delta unfolding (`beta`, `zeta`, `proj`, `iota`, `quot`).
-    /// Tail-peels `Let`, `Proj`, `beta`, `iota`, and `Quot` chains iteratively in O(1) OS stack.
+    fn apply_rule_spans(
+        &mut self,
+        rule: RecRuleEntry,
+        us: List,
+        d: DeclEntry,
+        prefix: (usize, usize),
+        fields: (usize, usize),
+        tail: (usize, usize),
+    ) -> R<CoreStep> {
+        let r = self.apply_rule_spans_step(rule, us, d, prefix, fields, tail);
+        if r.is_err() {
+            Err(self.take_err())
+        } else if r.is_cont() {
+            Ok(CoreStep::Continue(r.val()))
+        } else {
+            Ok(CoreStep::Done(r.val()))
+        }
+    }
+
+    /// Weak-head reduction without delta unfolding (`beta`, `zeta`, `proj`, `iota`, `quot`),
+    /// returning `V` (`0` = error in `last_err`).
     #[inline(always)]
-    pub(crate) fn core(&mut self, root: V) -> R<V> {
+    pub(crate) fn core_v(&mut self, root: V) -> V {
         let cached = self.h.memo[root as usize].core(root);
         if cached != 0 {
             self.check_core_hit(root, cached);
-            return Ok(cached);
+            return cached;
         }
-        self.core_miss(root)
+        self.core_miss_v(root)
+    }
+
+    #[inline(always)]
+    pub(crate) fn core(&mut self, root: V) -> R<V> {
+        let v = self.core_v(root);
+        self.ok_v(v)
     }
 
     #[inline(never)]
-    fn core_miss(&mut self, root: V) -> R<V> {
+    fn core_miss_v(&mut self, root: V) -> V {
         match self.node(root) {
             Val::Let(..) | Val::Proj(..) | Val::App(..) => {
                 if self.depth >= NATIVE_DEPTH_LIMIT {
-                    return self.reduce_iter(root, false);
+                    let r = self.reduce_iter(root, false);
+                    return self.try_v(r);
                 }
-                self.with_native_frame(|this| this.core_inner(root))
+                if !self.start_ok() {
+                    return 0;
+                }
+                let v = self.core_inner_v(root);
+                self.depth -= 1;
+                v
             }
             Val::Sort(_)
             | Val::Local(..)
@@ -346,7 +488,7 @@ impl Check<'_> {
             | Val::Str(_)
             | Val::Bytes(_) => {
                 self.h.memo[root as usize].set_core(root);
-                Ok(root)
+                root
             }
         }
     }
@@ -764,9 +906,9 @@ impl Check<'_> {
     }
 
     /// Outlined iterative projection-chain resolver (`proj_end` + `KIND_PROJ1` fusion +
-    /// lazy single-field constructor extraction) keeping `core_inner` compact in L1i.
+    /// lazy single-field constructor extraction) returning 4-byte `CoreRes`.
     #[inline(never)]
-    fn reduce_proj_chain(&mut self, t: V, sname: Name, i: u32, x: V) -> R<CoreStep> {
+    fn reduce_proj_chain_step(&mut self, t: V, sname: Name, i: u32, x: V) -> CoreRes {
         let mut chain: [(V, Name, u32); 16] = [(0, 0, 0); 16];
         let mut chain_len = 1usize;
         chain[0] = (t, sname, i);
@@ -782,18 +924,22 @@ impl Check<'_> {
                     base = inner;
                     continue;
                 }
-                if let Some(peeled) = self.peel_fast_proj_def(base)? {
-                    match peeled {
-                        FastProjPeel::Proj(pn, pf, inner) => {
-                            chain[chain_len] = (0, pn, pf);
-                            chain_len += 1;
-                            base = inner;
-                        }
-                        FastProjPeel::Id(inner) => {
-                            base = inner;
-                        }
+                match self.peel_fast_proj_def(base) {
+                    Ok(Some(FastProjPeel::Proj(pn, pf, inner))) => {
+                        chain[chain_len] = (0, pn, pf);
+                        chain_len += 1;
+                        base = inner;
+                        continue;
                     }
-                    continue;
+                    Ok(Some(FastProjPeel::Id(inner))) => {
+                        base = inner;
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.fail_v(err);
+                        return CoreRes::ERR;
+                    }
                 }
                 break;
             }
@@ -802,16 +948,19 @@ impl Check<'_> {
                     if let Some(ctor) = self.p.ctor(k) {
                         let (_, _, cur_i) = chain[chain_len - 1];
                         let Some(field) = self.arg_at(base, (ctor.params + cur_i) as usize) else {
-                            return Err(V2Error::invalid(
+                            self.fail_v(V2Error::invalid(
                                 "PROJ_MISSING_FIELD",
                                 "constructor field missing",
                             ));
+                            return CoreRes::ERR;
                         };
-                        self.charge_step()?;
+                        if !self.tick_step_ok() {
+                            return CoreRes::ERR;
+                        }
                         chain_len -= 1;
                         base = field;
                         if chain_len == 0 {
-                            return Ok(CoreStep::Continue(base));
+                            return CoreRes::cont(base);
                         }
                         continue;
                     }
@@ -823,57 +972,89 @@ impl Check<'_> {
                         self.h.memo[pv as usize].set_core(pv);
                     }
                 }
-                return Ok(CoreStep::Done(t));
+                return CoreRes::done(t);
             }
-            if let Some(val) = self.try_lazy_proj_def_chain(base, &mut chain, &mut chain_len)? {
-                base = val;
-                if chain_len == 0 {
-                    return Ok(CoreStep::Continue(base));
+            match self.try_lazy_proj_def_chain(base, &mut chain, &mut chain_len) {
+                Ok(Some(val)) => {
+                    base = val;
+                    if chain_len == 0 {
+                        return CoreRes::cont(base);
+                    }
+                    continue;
                 }
-                continue;
+                Ok(None) => {}
+                Err(err) => {
+                    self.fail_v(err);
+                    return CoreRes::ERR;
+                }
             }
-            let a = self.whnf(base)?;
+            let a = self.whnf_v(base);
+            if a == 0 {
+                return CoreRes::ERR;
+            }
             let (_, cur_sname, cur_i) = chain[chain_len - 1];
             if self.p.v320 {
                 if let Val::Str(si) = self.node(a) {
                     if cur_sname == self.prim.string && cur_i == 0 {
-                        self.validate_string()?;
-                        self.charge_step()?;
+                        if let Err(err) = self.validate_string() {
+                            self.fail_v(err);
+                            return CoreRes::ERR;
+                        }
+                        if !self.tick_step_ok() {
+                            return CoreRes::ERR;
+                        }
                         chain_len -= 1;
                         base = self.v(Val::Bytes(si | ABS));
                         if chain_len == 0 {
-                            return Ok(CoreStep::Continue(base));
+                            return CoreRes::cont(base);
                         }
                         continue;
                     }
-                    return Ok(CoreStep::Done(t));
+                    return CoreRes::done(t);
                 } else if let Val::Bytes(bi) = self.node(a) {
                     if cur_sname == self.prim.byte_array && cur_i == 0 {
-                        self.charge_step()?;
+                        if !self.tick_step_ok() {
+                            return CoreRes::ERR;
+                        }
                         chain_len -= 1;
-                        base = self.byte_array_lit_data(bi)?;
+                        base = match self.byte_array_lit_data(bi) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                self.fail_v(err);
+                                return CoreRes::ERR;
+                            }
+                        };
                         if chain_len == 0 {
-                            return Ok(CoreStep::Continue(base));
+                            return CoreRes::cont(base);
                         }
                         continue;
                     }
-                    return Ok(CoreStep::Done(t));
+                    return CoreRes::done(t);
                 }
             }
-            let a = self.expand_literal(a)?;
+            let a = match self.expand_literal(a) {
+                Ok(v) => v,
+                Err(err) => {
+                    self.fail_v(err);
+                    return CoreRes::ERR;
+                }
+            };
             if let Val::Const(k, _) = self.node(self.head(a)) {
                 if let Some(ctor) = self.p.ctor(k) {
                     let Some(field) = self.arg_at(a, (ctor.params + cur_i) as usize) else {
-                        return Err(V2Error::invalid(
+                        self.fail_v(V2Error::invalid(
                             "PROJ_MISSING_FIELD",
                             "constructor field missing",
                         ));
+                        return CoreRes::ERR;
                     };
-                    self.charge_step()?;
+                    if !self.tick_step_ok() {
+                        return CoreRes::ERR;
+                    }
                     chain_len -= 1;
                     base = field;
                     if chain_len == 0 {
-                        return Ok(CoreStep::Continue(base));
+                        return CoreRes::cont(base);
                     }
                     continue;
                 }
@@ -883,7 +1064,7 @@ impl Check<'_> {
                     self.h.memo[pv as usize].set_core(pv);
                 }
             }
-            return Ok(CoreStep::Done(t));
+            return CoreRes::done(t);
         }
     }
 
@@ -979,90 +1160,98 @@ impl Check<'_> {
         }
     }
 
-    fn core_inner(&mut self, root: V) -> R<V> {
+    fn core_inner_v(&mut self, root: V) -> V {
         let saved_k = self.whnf_used_k;
         self.whnf_used_k = false;
-        let res = (|| -> R<V> {
-            let mut t = root;
-            let v = loop {
-                let c = self.h.memo[t as usize].core(t);
-                if c != 0 {
-                    self.check_core_hit(t, c);
-                    break c;
-                }
-                match self.node(t) {
-                    Val::Let(_, _, b) => {
-                        self.steps += 1;
-                        if self.steps >= self.budget {
-                            return Err(V2Error::BudgetExhausted);
-                        }
-                        t = b;
-                        continue;
+        let mut t = root;
+        let v = loop {
+            let c = self.h.memo[t as usize].core(t);
+            if c != 0 {
+                self.check_core_hit(t, c);
+                break c;
+            }
+            match self.node(t) {
+                Val::Let(_, _, b) => {
+                    self.steps += 1;
+                    if self.steps >= self.budget {
+                        self.whnf_used_k |= saved_k;
+                        return self.fail_v(V2Error::BudgetExhausted);
                     }
-                    Val::Proj(sname, i, x) => {
-                        if let Val::Const(k, _) = self.node(self.head(x)) {
-                            if (self.p.name_flag(k) & NAME_FLAG_CTOR) != 0 {
-                                if let Some(ctor) = self.p.ctor(k) {
-                                    let Some(field) = self.arg_at(x, (ctor.params + i) as usize)
-                                    else {
-                                        return Err(V2Error::invalid(
-                                            "PROJ_MISSING_FIELD",
-                                            "constructor field missing",
-                                        ));
-                                    };
-                                    self.steps += 1;
-                                    if self.steps >= self.budget {
-                                        return Err(V2Error::BudgetExhausted);
-                                    }
-                                    t = field;
-                                    continue;
+                    t = b;
+                    continue;
+                }
+                Val::Proj(sname, i, x) => {
+                    if let Val::Const(k, _) = self.node(self.head(x)) {
+                        if (self.p.name_flag(k) & NAME_FLAG_CTOR) != 0 {
+                            if let Some(ctor) = self.p.ctor(k) {
+                                let Some(field) = self.arg_at(x, (ctor.params + i) as usize) else {
+                                    self.whnf_used_k |= saved_k;
+                                    return self.fail_v(V2Error::invalid(
+                                        "PROJ_MISSING_FIELD",
+                                        "constructor field missing",
+                                    ));
+                                };
+                                self.steps += 1;
+                                if self.steps >= self.budget {
+                                    self.whnf_used_k |= saved_k;
+                                    return self.fail_v(V2Error::BudgetExhausted);
                                 }
-                            }
-                        }
-                        if self.is_proj_stuck_neutral(x) {
-                            break t;
-                        }
-                        match self.reduce_proj_chain(t, sname, i, x)? {
-                            CoreStep::Done(res) => break res,
-                            CoreStep::Continue(next) => {
-                                t = next;
+                                t = field;
                                 continue;
                             }
                         }
                     }
-                    Val::App(..) => match self.reduce_app(t)? {
-                        CoreStep::Done(res) => break res,
-                        CoreStep::Continue(next) => {
-                            self.steps += 1;
-                            if self.steps >= self.budget {
-                                return Err(V2Error::BudgetExhausted);
-                            }
-                            t = next;
-                            continue;
-                        }
-                    },
-                    Val::Sort(_)
-                    | Val::Local(..)
-                    | Val::Const(..)
-                    | Val::Pi(..)
-                    | Val::Lam(..)
-                    | Val::Small(_)
-                    | Val::Big(_)
-                    | Val::Str(_)
-                    | Val::Bytes(_) => break t,
+                    if self.is_proj_stuck_neutral(x) {
+                        break t;
+                    }
+                    let step = self.reduce_proj_chain_step(t, sname, i, x);
+                    if step.is_err() {
+                        self.whnf_used_k |= saved_k;
+                        return 0;
+                    }
+                    if !step.is_cont() {
+                        break step.val();
+                    }
+                    t = step.val();
+                    continue;
                 }
-            };
-            self.record_core(root, v);
-            if t != root && self.h.memo[t as usize].core(t) == 0 {
-                self.record_core(t, v);
+                Val::App(..) => {
+                    let step = self.reduce_app_step(t);
+                    if step.is_err() {
+                        self.whnf_used_k |= saved_k;
+                        return 0;
+                    }
+                    if !step.is_cont() {
+                        break step.val();
+                    }
+                    self.steps += 1;
+                    if self.steps >= self.budget {
+                        self.whnf_used_k |= saved_k;
+                        return self.fail_v(V2Error::BudgetExhausted);
+                    }
+                    t = step.val();
+                    continue;
+                }
+                Val::Sort(_)
+                | Val::Local(..)
+                | Val::Const(..)
+                | Val::Pi(..)
+                | Val::Lam(..)
+                | Val::Small(_)
+                | Val::Big(_)
+                | Val::Str(_)
+                | Val::Bytes(_) => break t,
             }
-            Ok(v)
-        })();
+        };
+        self.record_core(root, v);
+        if t != root && self.h.memo[t as usize].core(t) == 0 {
+            self.record_core(t, v);
+        }
         self.whnf_used_k |= saved_k;
-        res
+        v
     }
 
-    fn reduce_app(&mut self, t: V) -> R<CoreStep> {
+    fn reduce_app_step(&mut self, t: V) -> CoreRes {
         let head = self.head(t);
         match self.node(head) {
             Val::Const(n, args) => {
@@ -1070,22 +1259,38 @@ impl Check<'_> {
                     if ix < self.limit
                         && (self.p.name_flag(n) & (NAME_FLAG_REC | NAME_FLAG_QUOT_ELIM)) == 0
                     {
-                        return Ok(CoreStep::Done(t));
+                        return CoreRes::done(t);
                     }
                 }
-                let d = self.decl(n)?;
+                let d = match self.decl(n) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        self.fail_v(err);
+                        return CoreRes::ERR;
+                    }
+                };
                 match d.kind {
-                    DeclKind::Rec(i) => self.iota(t, d, &self.p.recs[i as usize], args),
+                    DeclKind::Rec(i) => self.iota_step(t, d, &self.p.recs[i as usize], args),
                     DeclKind::Quot(qk @ (QuotKind::Lift | QuotKind::Ind)) => {
                         let (xs_start, xs_len) = self.arg_span(t);
                         let pos = if qk == QuotKind::Lift { 5 } else { 4 };
                         if xs_len <= pos {
-                            return Ok(CoreStep::Done(t));
+                            return CoreRes::done(t);
                         }
                         let major_q = self.h.args[xs_start + pos];
-                        let q = self.whnf(major_q)?;
+                        let q = self.whnf_v(major_q);
+                        if q == 0 {
+                            return CoreRes::ERR;
+                        }
                         if let Val::Const(name, _) = self.node(self.head(q)) {
-                            if matches!(self.decl(name)?.kind, DeclKind::Quot(QuotKind::Ctor)) {
+                            let qd = match self.decl(name) {
+                                Ok(qd) => qd,
+                                Err(err) => {
+                                    self.fail_v(err);
+                                    return CoreRes::ERR;
+                                }
+                            };
+                            if matches!(qd.kind, DeclKind::Quot(QuotKind::Ctor)) {
                                 if let [_, _, a] = *self.slice(q) {
                                     let fn_arg = self.h.args[xs_start + 3];
                                     let f = self.app(fn_arg, a);
@@ -1094,11 +1299,11 @@ impl Check<'_> {
                                         xs_start + pos + 1,
                                         xs_len - pos - 1,
                                     );
-                                    return Ok(CoreStep::Continue(r));
+                                    return CoreRes::cont(r);
                                 }
                             }
                         }
-                        Ok(CoreStep::Done(t))
+                        CoreRes::done(t)
                     }
                     DeclKind::Axiom
                     | DeclKind::Def { .. }
@@ -1106,25 +1311,37 @@ impl Check<'_> {
                     | DeclKind::Opaque(_)
                     | DeclKind::Quot(QuotKind::Type | QuotKind::Ctor)
                     | DeclKind::Ind(_)
-                    | DeclKind::Ctor(_) => Ok(CoreStep::Done(t)),
+                    | DeclKind::Ctor(_) => CoreRes::done(t),
                 }
             }
             Val::Lam(..) | Val::Let(..) | Val::Proj(..) => {
                 let (xs_start, xs_len) = self.arg_span(t);
                 let mut f = head;
                 for i in 0..xs_len {
-                    f = self.core(f)?;
+                    f = self.core_v(f);
+                    if f == 0 {
+                        return CoreRes::ERR;
+                    }
                     let x = self.h.args[xs_start + i];
                     match self.node(f) {
                         Val::Lam(_, s) if (s.0 & ABS) == 0 => {
                             let env = self.extend(s.1, x, s.0);
-                            let y =
-                                self.apply_source_span(s.0, env, xs_start + i + 1, xs_len - i - 1)?;
-                            return Ok(CoreStep::Continue(y));
+                            let y = self.apply_source_span_v(
+                                s.0,
+                                env,
+                                xs_start + i + 1,
+                                xs_len - i - 1,
+                            );
+                            if y == 0 {
+                                return CoreRes::ERR;
+                            }
+                            return CoreRes::cont(y);
                         }
                         Val::Lam(_, s) => {
-                            f = self.inst(s, x)?;
-                            self.charge_step()?;
+                            f = self.inst_v(s, x);
+                            if f == 0 || !self.tick_step_ok() {
+                                return CoreRes::ERR;
+                            }
                         }
                         Val::Sort(_)
                         | Val::Local(..)
@@ -1139,13 +1356,13 @@ impl Check<'_> {
                         | Val::Bytes(_) => {
                             let r = self.apps_from_span(f, xs_start + i, xs_len - i);
                             if r == t {
-                                return Ok(CoreStep::Done(t));
+                                return CoreRes::done(t);
                             }
-                            return Ok(CoreStep::Continue(r));
+                            return CoreRes::cont(r);
                         }
                     }
                 }
-                Ok(CoreStep::Continue(f))
+                CoreRes::cont(f)
             }
             Val::Sort(_)
             | Val::Local(..)
@@ -1154,7 +1371,7 @@ impl Check<'_> {
             | Val::Small(_)
             | Val::Big(_)
             | Val::Str(_)
-            | Val::Bytes(_) => Ok(CoreStep::Done(t)),
+            | Val::Bytes(_) => CoreRes::done(t),
         }
     }
 
@@ -1183,16 +1400,16 @@ impl Check<'_> {
         ((fields as usize) <= crate::MAX_CALL_ARITY).then_some((ctor, fields))
     }
 
-    pub(crate) fn iota(&mut self, t: V, d: DeclEntry, r: &RecEntry, us: List) -> R<CoreStep> {
+    pub(crate) fn iota_step(&mut self, t: V, d: DeclEntry, r: &RecEntry, us: List) -> CoreRes {
         if r.rules.is_empty() {
-            return Ok(CoreStep::Done(t));
+            return CoreRes::done(t);
         }
         let (xs_start, xs_len) = self.arg_span(t);
         let Some(pos) = r.checked_major() else {
-            return Ok(CoreStep::Done(t));
+            return CoreRes::done(t);
         };
         if pos >= xs_len {
-            return Ok(CoreStep::Done(t));
+            return CoreRes::done(t);
         }
         let item = self.h.args[xs_start + pos];
 
@@ -1214,15 +1431,16 @@ impl Check<'_> {
                                 if self.h.val.len().saturating_add(nfields) >= self.heap_cap
                                     || self.h.args.len().saturating_add(nfields) >= self.heap_cap
                                 {
-                                    return Err(V2Error::BudgetExhausted);
+                                    self.fail_v(V2Error::BudgetExhausted);
+                                    return CoreRes::ERR;
                                 }
                                 self.eq_impure = true;
                                 self.whnf_used_k = true;
                                 let mut fields = SmallArgs::new();
                                 for i in 0..rule.fields {
-                                    fields.push(self.v(Val::Proj(c.induct, i, item)));
+                                    fields.push(self.v_proj(c.induct, i, item));
                                 }
-                                return self.apply_rule_with_slice_fields(
+                                return self.apply_rule_with_slice_fields_step(
                                     *rule,
                                     us,
                                     d,
@@ -1240,14 +1458,29 @@ impl Check<'_> {
         // For K-reduction (and Prop majors in Lean 4.38 / #15371), do NOT whnf proof majors.
         let skip_major_whnf = r.k
             || (self.p.v320 && {
-                let ty = self.known_type(item)?;
-                self.prop(ty)?
+                let ty = self.known_type_v(item);
+                if ty == 0 {
+                    return CoreRes::ERR;
+                }
+                let Some(is_p) = self.prop_opt(ty) else {
+                    return CoreRes::ERR;
+                };
+                is_p
             });
         let mut major = if skip_major_whnf {
             item
         } else {
-            let m = self.whnf(item)?;
-            self.expand_literal(m)?
+            let m = self.whnf_v(item);
+            if m == 0 {
+                return CoreRes::ERR;
+            }
+            match self.expand_literal(m) {
+                Ok(v) => v,
+                Err(err) => {
+                    self.fail_v(err);
+                    return CoreRes::ERR;
+                }
+            }
         };
 
         if r.rules.len() == 1
@@ -1258,26 +1491,36 @@ impl Check<'_> {
                 ))
         {
             let name = r.rules[0].ctor;
-            let info = self
-                .p
-                .ctor(name)
-                .ok_or_else(|| V2Error::invalid("BAD_REC_CTOR", "recursor for non-constructor"))?;
+            let Some(info) = self.p.ctor(name) else {
+                self.fail_v(V2Error::invalid(
+                    "BAD_REC_CTOR",
+                    "recursor for non-constructor",
+                ));
+                return CoreRes::ERR;
+            };
             let ind = info.induct;
             if r.k
                 || ((info.fields as usize) <= crate::MAX_CALL_ARITY
                     && self.structure(ind).is_some())
             {
-                let ty = self.known_type(item)?;
-                let ty = self.whnf(ty)?;
+                let ty = self.known_type_v(item);
+                if ty == 0 {
+                    return CoreRes::ERR;
+                }
+                let ty = self.whnf_v(ty);
+                if ty == 0 {
+                    return CoreRes::ERR;
+                }
                 if let Val::Const(owner, ls) = self.node(self.head(ty)) {
                     if owner == ind {
                         let (ty_start, ty_len) = self.arg_span(ty);
-                        let ctor = self.v(Val::Const(name, ls));
+                        let ctor = self.v_const(name, ls);
                         if ty_len < info.params as usize {
-                            return Err(V2Error::invalid(
+                            self.fail_v(V2Error::invalid(
                                 "UNSATURATED_MAJOR",
                                 "unsaturated major premise type",
                             ));
+                            return CoreRes::ERR;
                         }
                         let c = self.apps_from_span(ctor, ty_start, info.params as usize);
                         if !r.k {
@@ -1285,23 +1528,40 @@ impl Check<'_> {
                             if self.h.val.len().saturating_add(nfields) >= self.heap_cap
                                 || self.h.args.len().saturating_add(nfields) >= self.heap_cap
                             {
-                                return Err(V2Error::BudgetExhausted);
+                                self.fail_v(V2Error::BudgetExhausted);
+                                return CoreRes::ERR;
                             }
                         }
                         let mut projs = SmallArgs::new();
                         if r.k {
-                            let ct = self.known_type(c)?;
-                            if self.eq(ct, ty)? {
+                            let ct = self.known_type_v(c);
+                            if ct == 0 {
+                                return CoreRes::ERR;
+                            }
+                            let Some(eq) = self.eq_opt(ct, ty) else {
+                                return CoreRes::ERR;
+                            };
+                            if eq {
                                 major = c;
                             }
-                        } else if self.p.v320 || !self.prop(ty)? {
-                            for i in 0..info.fields {
-                                let p = self.v(Val::Proj(ind, i, major));
-                                projs.push(p);
+                        } else {
+                            let ok_eta = if self.p.v320 {
+                                true
+                            } else {
+                                let Some(is_p) = self.prop_opt(ty) else {
+                                    return CoreRes::ERR;
+                                };
+                                !is_p
+                            };
+                            if ok_eta {
+                                for i in 0..info.fields {
+                                    let p = self.v_proj(ind, i, major);
+                                    projs.push(p);
+                                }
+                                major = self.apps(c, &projs);
+                                self.eq_impure = true;
+                                self.whnf_used_k = true;
                             }
-                            major = self.apps(c, &projs);
-                            self.eq_impure = true;
-                            self.whnf_used_k = true;
                         }
                     }
                 }
@@ -1311,7 +1571,10 @@ impl Check<'_> {
         if r.k {
             if major == item {
                 if !self.p.v320 {
-                    major = self.whnf(item)?;
+                    major = self.whnf_v(item);
+                    if major == 0 {
+                        return CoreRes::ERR;
+                    }
                 }
             } else {
                 self.eq_impure = true;
@@ -1320,16 +1583,16 @@ impl Check<'_> {
         }
 
         let Val::Const(k, _) = self.node(self.head(major)) else {
-            return Ok(CoreStep::Done(t));
+            return CoreRes::done(t);
         };
         let Some(&rule) = r.rules.iter().find(|rule| rule.ctor == k) else {
-            return Ok(CoreStep::Done(t));
+            return CoreRes::done(t);
         };
         let (f_start, f_len) = self.arg_span(major);
         let Some(f_off) = f_len.checked_sub(rule.fields as usize) else {
-            return Ok(CoreStep::Done(t));
+            return CoreRes::done(t);
         };
-        self.apply_rule_spans(
+        self.apply_rule_spans_step(
             rule,
             us,
             d,
@@ -1337,6 +1600,17 @@ impl Check<'_> {
             (f_start + f_off, rule.fields as usize),
             (xs_start + pos + 1, xs_len - pos - 1),
         )
+    }
+
+    pub(crate) fn iota(&mut self, t: V, d: DeclEntry, r: &RecEntry, us: List) -> R<CoreStep> {
+        let res = self.iota_step(t, d, r, us);
+        if res.is_err() {
+            Err(self.take_err())
+        } else if res.is_cont() {
+            Ok(CoreStep::Continue(res.val()))
+        } else {
+            Ok(CoreStep::Done(res.val()))
+        }
     }
 
     #[inline(always)]
@@ -1368,27 +1642,36 @@ impl Check<'_> {
     }
 
     #[inline(always)]
-    pub(crate) fn delta(&mut self, t: V) -> R<V> {
+    pub(crate) fn delta_v(&mut self, t: V) -> V {
         let cached = self.h.memo[t as usize].delta();
         if cached != 0 {
-            return Ok(cached);
+            return cached;
         }
-        self.delta_miss(t)
+        self.delta_miss_v(t)
+    }
+
+    #[inline(always)]
+    pub(crate) fn delta(&mut self, t: V) -> R<V> {
+        let v = self.delta_v(t);
+        self.ok_v(v)
     }
 
     #[inline(never)]
-    fn delta_miss(&mut self, t: V) -> R<V> {
+    fn delta_miss_v(&mut self, t: V) -> V {
         let Val::Const(n, us) = self.node(self.head(t)) else {
-            return Ok(t);
+            return t;
         };
-        let d = self.decl(n)?;
+        let d = match self.decl(n) {
+            Ok(d) => d,
+            Err(err) => return self.fail_v(err),
+        };
         match d.kind {
             DeclKind::Def { rhs, fast, .. } => {
                 // Only Def/Thm-headed values have `core(t) == t` identically, so only
                 // these variants may write the `ABS`-tagged `delta` slot in `Memo::step`.
                 if !self.can_unfold_kind(d.kind) {
                     self.h.memo[t as usize].set_delta(t);
-                    return Ok(t);
+                    return t;
                 }
                 let (args_start, args_len) = self.arg_span(t);
                 let fk = fast.kind();
@@ -1398,7 +1681,7 @@ impl Check<'_> {
                         DefFast::KIND_PROJ1 => {
                             let (pn, pf) = self.p.projs[fast.payload() as usize];
                             let arg = self.h.args[args_start + fast.arg_idx()];
-                            let pv = self.v(Val::Proj(pn, pf, arg));
+                            let pv = self.v_proj(pn, pf, arg);
                             self.apps_from_span(pv, args_start + arity, args_len - arity)
                         }
                         DefFast::KIND_RET_ARG => {
@@ -1406,14 +1689,19 @@ impl Check<'_> {
                             self.apps_from_span(arg, args_start + arity, args_len - arity)
                         }
                         _ if self.depth < NATIVE_DEPTH_LIMIT => {
-                            self.tick_step()?;
+                            if !self.tick_step_ok() {
+                                return 0;
+                            }
                             let root = if fast.open_levels() {
                                 self.root(d.params, us)
                             } else {
                                 0
                             };
                             let body =
-                                self.eval_binder_free(fast.payload(), root, args_start, arity)?;
+                                self.eval_binder_free_v(fast.payload(), root, args_start, arity);
+                            if body == 0 {
+                                return 0;
+                            }
                             self.apps_from_span(body, args_start + arity, args_len - arity)
                         }
                         _ => {
@@ -1422,7 +1710,7 @@ impl Check<'_> {
                             } else {
                                 0
                             };
-                            self.apply_source_span(rhs, root, args_start, args_len)?
+                            self.apply_source_span_v(rhs, root, args_start, args_len)
                         }
                     }
                 } else {
@@ -1431,15 +1719,18 @@ impl Check<'_> {
                     } else {
                         0
                     };
-                    self.apply_source_span(rhs, root, args_start, args_len)?
+                    self.apply_source_span_v(rhs, root, args_start, args_len)
                 };
+                if r == 0 {
+                    return 0;
+                }
                 self.h.memo[t as usize].set_delta(r);
-                Ok(r)
+                r
             }
             DeclKind::Thm(rhs) => {
                 if !self.can_unfold_kind(d.kind) {
                     self.h.memo[t as usize].set_delta(t);
-                    return Ok(t);
+                    return t;
                 }
                 let root = if (self.p.uses[rhs as usize] & OPEN_LEVELS) != 0 {
                     self.root(d.params, us)
@@ -1447,44 +1738,63 @@ impl Check<'_> {
                     0
                 };
                 let (args_start, args_len) = self.arg_span(t);
-                let r = self.apply_source_span(rhs, root, args_start, args_len)?;
+                let r = self.apply_source_span_v(rhs, root, args_start, args_len);
+                if r == 0 {
+                    return 0;
+                }
                 self.h.memo[t as usize].set_delta(r);
-                Ok(r)
+                r
             }
             DeclKind::Axiom
             | DeclKind::Opaque(_)
             | DeclKind::Quot(_)
             | DeclKind::Ind(_)
             | DeclKind::Ctor(_)
-            | DeclKind::Rec(_) => Ok(t),
+            | DeclKind::Rec(_) => t,
         }
     }
 
-    /// Full weak-head normal form (`core` + native `Nat` + `delta`), with Brent cycle detection.
+    /// Full weak-head normal form (`core` + native `Nat` + `delta`), returning `V` (`0` = error).
     #[inline(always)]
-    pub(crate) fn whnf(&mut self, t: V) -> R<V> {
+    pub(crate) fn whnf_v(&mut self, t: V) -> V {
         let cached = self.h.memo[t as usize].wh_raw();
         if cached != 0 && (cached & ABS) == 0 && !self.verify_active() {
-            return Ok(cached);
+            return cached;
         }
-        self.whnf_miss(t, cached)
+        self.whnf_miss_v(t, cached)
+    }
+
+    #[inline(always)]
+    pub(crate) fn whnf(&mut self, t: V) -> R<V> {
+        let v = self.whnf_v(t);
+        self.ok_v(v)
     }
 
     #[inline(never)]
-    fn whnf_miss(&mut self, t: V, cached: V) -> R<V> {
+    fn whnf_miss_v(&mut self, t: V, cached: V) -> V {
         if cached != 0 {
             let v = self.unpack_whnf_hit(t, cached);
             if self.verify_active() {
-                self.verify_whnf_hit(t, v)?;
+                if let Err(err) = self.verify_whnf_hit(t, v) {
+                    return self.fail_v(err);
+                }
             }
-            return Ok(v);
+            return v;
         }
         match self.node(t) {
             Val::Const(..) | Val::App(..) | Val::Let(..) | Val::Proj(..) => {
                 if self.depth >= NATIVE_DEPTH_LIMIT {
-                    return self.reduce_iter(t, true);
+                    let r = self.reduce_iter(t, true);
+                    return self.try_v(r);
                 }
-                self.with_depth_guard(|this| this.whnf_inner(t))
+                if self.depth >= crate::MAX_NATIVE_OS_DEPTH {
+                    let err = self.semantic_depth_exceeded();
+                    return self.fail_v(err);
+                }
+                self.depth += 1;
+                let v = self.whnf_inner_v(t);
+                self.depth -= 1;
+                v
             }
             Val::Sort(_)
             | Val::Local(..)
@@ -1495,13 +1805,13 @@ impl Check<'_> {
             | Val::Str(_)
             | Val::Bytes(_) => {
                 self.h.memo[t as usize].set_wh_pure(t);
-                Ok(t)
+                t
             }
         }
     }
 
     /// Recompute `whnf(t)` bypassing `self.h.memo[t].wh` without adding a second call site
-    /// to `whnf_inner` (preserving single-caller LLVM inlining).
+    /// to `whnf_inner_v` (preserving single-caller LLVM inlining).
     #[cfg(any(test, feature = "verify-caches"))]
     #[cold]
     #[inline(never)]
@@ -1526,48 +1836,64 @@ impl Check<'_> {
     }
 
     #[inline]
-    fn whnf_inner(&mut self, t: V) -> R<V> {
+    fn whnf_inner_v(&mut self, t: V) -> V {
         let saved_k = self.whnf_used_k;
         self.whnf_used_k = false;
-        let res = (|| -> R<V> {
-            let mut v = self.core_inner(t)?;
-            let mut anchor = v;
-            let mut steps = 0u64;
-            loop {
-                let prev = self.h.memo[v as usize].wh_raw();
-                if prev != 0 {
-                    v = self.unpack_whnf_hit(v, prev);
+        let mut v = self.core_inner_v(t);
+        if v == 0 {
+            self.whnf_used_k |= saved_k;
+            return 0;
+        }
+        let mut anchor = v;
+        let mut steps = 0u64;
+        loop {
+            let prev = self.h.memo[v as usize].wh_raw();
+            if prev != 0 {
+                v = self.unpack_whnf_hit(v, prev);
+                break;
+            }
+            match self.reduce_nat(v) {
+                Ok(NatStep::Reduced(n)) => {
+                    v = n;
                     break;
                 }
-                match self.reduce_nat(v)? {
-                    NatStep::Reduced(n) => {
-                        v = n;
-                        break;
-                    }
-                    NatStep::DeferDelta => {
-                        break;
-                    }
-                    NatStep::Fallback => {}
-                }
-                let next = self.delta(v)?;
-                if next == v {
+                Ok(NatStep::DeferDelta) => {
                     break;
                 }
-                self.charge_step()?;
-                v = self.core_inner(next)?;
-                if v == anchor {
-                    break;
-                }
-                steps += 1;
-                if steps.is_power_of_two() {
-                    anchor = v;
+                Ok(NatStep::Fallback) => {}
+                Err(err) => {
+                    self.whnf_used_k |= saved_k;
+                    return self.fail_v(err);
                 }
             }
-            self.record_whnf(t, v);
-            Ok(v)
-        })();
+            let next = self.delta_v(v);
+            if next == 0 {
+                self.whnf_used_k |= saved_k;
+                return 0;
+            }
+            if next == v {
+                break;
+            }
+            if !self.tick_step_ok() {
+                self.whnf_used_k |= saved_k;
+                return 0;
+            }
+            v = self.core_inner_v(next);
+            if v == 0 {
+                self.whnf_used_k |= saved_k;
+                return 0;
+            }
+            if v == anchor {
+                break;
+            }
+            steps += 1;
+            if steps.is_power_of_two() {
+                anchor = v;
+            }
+        }
+        self.record_whnf(t, v);
         self.whnf_used_k |= saved_k;
-        res
+        v
     }
 
     /// Finish a recursor application once its `major` premise has been reduced.

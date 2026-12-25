@@ -254,16 +254,19 @@ category = "infer"
 file = "crates/flk-kernel/src/infer.rs"
 description = "Check::sort must reject stuck or non-Sort types instead of forging Prop"
 anchor = '''            | Val::Str(_)
-            | Val::Bytes(_) => Err(V2Error::invalid(
-                "NOT_A_SORT",
-                format!(
-                    "expected a type, got {} : {}",
-                    self.describe(t, 4),
-                    self.describe(w, 4)
-                ),
-            )),'''
+            | Val::Bytes(_) => {
+                self.fail_v(V2Error::invalid(
+                    "NOT_A_SORT",
+                    format!(
+                        "expected a type, got {} : {}",
+                        self.describe(t, 4),
+                        self.describe(w, 4)
+                    ),
+                ));
+                u32::MAX
+            }'''
 replacement = '''            | Val::Str(_)
-            | Val::Bytes(_) => Ok(0),'''
+            | Val::Bytes(_) => 0,'''
 target = "redteam_soundness_m4"
 positive_test = "m4_genuine_out_and_opt_param_accepted"
 negative_test = "m4_is_prop_and_ensure_sort_reject_stuck_sort_14807"
@@ -274,12 +277,15 @@ category = "infer"
 file = "crates/flk-kernel/src/infer.rs"
 description = "Applying an argument to a non-Pi head must fail with FUNCTION_EXPECTED"
 anchor = '''            | Val::Str(_)
-            | Val::Bytes(_) => Err(V2Error::invalid(
-                "FUNCTION_EXPECTED",
-                format!("expected function type, got {}", self.describe(ty, 5)),
-            )),'''
+            | Val::Bytes(_) => {
+                self.fail_v(V2Error::invalid(
+                    "FUNCTION_EXPECTED",
+                    format!("expected function type, got {}", self.describe(ty, 5)),
+                ));
+                (0, Scope(0, 0))
+            }'''
 replacement = '''            | Val::Str(_)
-            | Val::Bytes(_) => Ok((ty, Scope(0, 0))),'''
+            | Val::Bytes(_) => (ty, Scope(0, 0)),'''
 target = "unit_kernel_v2"
 positive_test = "differential_v1_v2_on_ndjson_valid_and_invalid_cases"
 negative_test = "lam_dom_mismatch_fn_expected_and_quot_lift_reduction"
@@ -289,14 +295,18 @@ id = "infer_check_type_mismatch"
 category = "infer"
 file = "crates/flk-kernel/src/infer.rs"
 description = "Bidirectional check must reject terms whose inferred type is not defeq to expected type"
-anchor = '''            let ty = self.infer(v)?;
-            if !self.eq(ty, t)? {
-                return Err(V2Error::invalid(
-                    "TYPE_MISMATCH",'''
-replacement = '''            let ty = self.infer(v)?;
-            if false && !self.eq(ty, t)? {
-                return Err(V2Error::invalid(
-                    "TYPE_MISMATCH",'''
+anchor = '''        let Some(eq) = self.eq_opt(ty, t) else {
+            return false;
+        };
+        if !eq {
+            return self.fail_bool(V2Error::invalid(
+                "TYPE_MISMATCH",'''
+replacement = '''        let Some(eq) = self.eq_opt(ty, t) else {
+            return false;
+        };
+        if false && !eq {
+            return self.fail_bool(V2Error::invalid(
+                "TYPE_MISMATCH",'''
 target = "unit_parallel_kernel"
 positive_test = "valid_rich_arena_equivalent_across_1_4_8_threads"
 negative_test = "adversarial_ill_typed_and_non_prop_theorems_rejected_parallel"
@@ -307,14 +317,24 @@ category = "infer"
 file = "crates/flk-kernel/src/infer.rs"
 description = "Lambda domain type must be definitionally equal to expected Pi domain"
 anchor = '''                        if d != e {
-                            self.sort(d)?;
-                            if !self.eq(d, e)? {
-                                return Err(V2Error::invalid(
+                            if self.sort_u(d) == u32::MAX {
+                                return false;
+                            }
+                            let Some(eq) = self.eq_opt(d, e) else {
+                                return false;
+                            };
+                            if !eq {
+                                return self.fail_bool(V2Error::invalid(
                                     "LAM_DOM_MISMATCH",'''
 replacement = '''                        if d != e {
-                            self.sort(d)?;
-                            if false && !self.eq(d, e)? {
-                                return Err(V2Error::invalid(
+                            if self.sort_u(d) == u32::MAX {
+                                return false;
+                            }
+                            let Some(eq) = self.eq_opt(d, e) else {
+                                return false;
+                            };
+                            if false && !eq {
+                                return self.fail_bool(V2Error::invalid(
                                     "LAM_DOM_MISMATCH",'''
 target = "unit_kernel_v2"
 positive_test = "differential_v1_v2_on_ndjson_valid_and_invalid_cases"
@@ -406,8 +426,15 @@ id = "equality_sort_levels_equiv"
 category = "equality"
 file = "crates/flk-kernel/src/equality.rs"
 description = "Definitional equality on Sort l =?= Sort r must require level equivalence"
-anchor = "                (Val::Sort(l), Val::Sort(r)) => return self.h.levels.eq(l, r),"
-replacement = "                (Val::Sort(l), Val::Sort(r)) => { let _ = self.h.levels.eq(l, r)?; return Ok(true); }"
+anchor = '''                (Val::Sort(l), Val::Sort(r)) => {
+                    let res = self.h.levels.eq(l, r);
+                    return self.try_opt(res);
+                }'''
+replacement = '''                (Val::Sort(l), Val::Sort(r)) => {
+                    let res = self.h.levels.eq(l, r);
+                    let _ = self.try_opt(res)?;
+                    return Some(true);
+                }'''
 target = "redteam_soundness_m4"
 positive_test = "m4_genuine_out_and_opt_param_accepted"
 negative_test = "m4_defeq_closure_level_subst_distinction"
@@ -418,11 +445,17 @@ category = "equality"
 file = "crates/flk-kernel/src/equality.rs"
 description = "Proof irrelevance must ONLY collapse equal-typed terms when their type is Prop (Sort 0)"
 anchor = '''                proof_tested = true;
-                let t = self.known_type(a)?;
-                if self.prop(t)? {'''
+                let t = self.known_type_v(a);
+                if t == 0 {
+                    return None;
+                }
+                if self.prop_opt(t)? {'''
 replacement = '''                proof_tested = true;
-                let t = self.known_type(a)?;
-                if { let _ = self.prop(t)?; true } {'''
+                let t = self.known_type_v(a);
+                if t == 0 {
+                    return None;
+                }
+                if { let _ = self.prop_opt(t)?; true } {'''
 target = "redteam_soundness_m4"
 positive_test = "m4_genuine_out_and_opt_param_accepted"
 negative_test = "m4_defeq_proof_irrelevance_prop_accepted_type0_rejected"
@@ -458,13 +491,25 @@ category = "reduce"
 file = "crates/flk-kernel/src/reduce.rs"
 description = "K-like reduction must verify major premise type is defeq to constructor type (indices match)"
 anchor = '''                        if r.k {
-                            let ct = self.known_type(c)?;
-                            if self.eq(ct, ty)? {
+                            let ct = self.known_type_v(c);
+                            if ct == 0 {
+                                return CoreRes::ERR;
+                            }
+                            let Some(eq) = self.eq_opt(ct, ty) else {
+                                return CoreRes::ERR;
+                            };
+                            if eq {
                                 major = c;
                             }'''
 replacement = '''                        if r.k {
-                            let ct = self.known_type(c)?;
-                            if { let _ = self.eq(ct, ty)?; true } {
+                            let ct = self.known_type_v(c);
+                            if ct == 0 {
+                                return CoreRes::ERR;
+                            }
+                            let Some(_eq) = self.eq_opt(ct, ty) else {
+                                return CoreRes::ERR;
+                            };
+                            if true {
                                 major = c;
                             }'''
 target = "redteam_soundness_m4"
@@ -476,8 +521,8 @@ id = "reduce_quot_ctor_gate"
 category = "reduce"
 file = "crates/flk-kernel/src/reduce.rs"
 description = "Quot.lift / Quot.ind reduction must reduce on registered Quot.mk constructor head"
-anchor = "                            if matches!(self.decl(name)?.kind, DeclKind::Quot(QuotKind::Ctor)) {"
-replacement = "                            if false && matches!(self.decl(name)?.kind, DeclKind::Quot(QuotKind::Ctor)) {"
+anchor = "                            if matches!(qd.kind, DeclKind::Quot(QuotKind::Ctor)) {"
+replacement = "                            if false && matches!(qd.kind, DeclKind::Quot(QuotKind::Ctor)) {"
 target = "unit_kernel_v2"
 positive_test = "differential_v1_v2_on_ndjson_valid_and_invalid_cases"
 negative_test = "lam_dom_mismatch_fn_expected_and_quot_lift_reduction"
@@ -874,13 +919,19 @@ id = "v2_infer_app_verify_arg_type"
 category = "infer"
 file = "crates/flk-kernel/src/infer.rs"
 description = "infer_app::<true> must verify argument type against parameter domain"
-anchor = '''            let (domain, scope) = self.pi(ty)?;
-            if VERIFY {
-                self.check(arg, domain)?;
+anchor = '''            let (domain, scope) = self.pi_v(ty);
+            if domain == 0 {
+                return 0;
+            }
+            if VERIFY && !self.check_ok(arg, domain) {
+                return 0;
             }'''
-replacement = '''            let (domain, scope) = self.pi(ty)?;
-            if false && VERIFY {
-                self.check(arg, domain)?;
+replacement = '''            let (domain, scope) = self.pi_v(ty);
+            if domain == 0 {
+                return 0;
+            }
+            if false && VERIFY && !self.check_ok(arg, domain) {
+                return 0;
             }'''
 target = "unit_kernel_v2"
 positive_test = "differential_v1_v2_on_ndjson_valid_and_invalid_cases"
@@ -896,21 +947,29 @@ anchor = '''                        let dom_e = pi.a();
                         let dom = if dn.tag() == TAG_BVAR && (dn.b() as usize) < peeled {
                             self.h.args[start_i + peeled - 1 - (dn.b() as usize)]
                         } else if dn.tag() != TAG_BVAR {
-                            self.eval_loaded_non_bvar(dom_e, dn, env)?
+                            self.eval_loaded_non_bvar_v(dom_e, dn, env)
                         } else {
-                            self.slot(env, dn.b())?
+                            self.slot_v(env, dn.b())
                         };
+                        if dom == 0 {
+                            return 0;
+                        }
                         let x = self.h.args[i];
-                        self.check(x, dom)?;'''
+                        if !self.check_ok(x, dom) {
+                            return 0;
+                        }'''
 replacement = '''                        let dom_e = pi.a();
                         let dn = self.p.expr(dom_e);
-                        let _dom = if dn.tag() == TAG_BVAR && (dn.b() as usize) < peeled {
+                        let dom = if dn.tag() == TAG_BVAR && (dn.b() as usize) < peeled {
                             self.h.args[start_i + peeled - 1 - (dn.b() as usize)]
                         } else if dn.tag() != TAG_BVAR {
-                            self.eval_loaded_non_bvar(dom_e, dn, env)?
+                            self.eval_loaded_non_bvar_v(dom_e, dn, env)
                         } else {
-                            self.slot(env, dn.b())?
+                            self.slot_v(env, dn.b())
                         };
+                        if dom == 0 {
+                            return 0;
+                        }
                         let x = self.h.args[i];'''
 target = "unit_kernel_v2"
 positive_test = "differential_v1_v2_on_ndjson_valid_and_invalid_cases"
@@ -921,15 +980,15 @@ id = "v2_infer_known_type_abs_tag"
 category = "infer"
 file = "crates/flk-kernel/src/infer.rs"
 description = "infer() must never treat ABS-tagged conversion-only known_type memo entries as verified"
-anchor = '''    pub(crate) fn infer(&mut self, root: V) -> R<V> {
+anchor = '''    pub(crate) fn infer_v(&mut self, root: V) -> V {
         let m = self.h.memo[root as usize].ty;
         if m != 0 && (m & ABS) == 0 {
-            return Ok(m);
+            return m;
         }'''
-replacement = '''    pub(crate) fn infer(&mut self, root: V) -> R<V> {
+replacement = '''    pub(crate) fn infer_v(&mut self, root: V) -> V {
         let m = self.h.memo[root as usize].ty;
         if m != 0 {
-            return Ok(m & !ABS);
+            return m & !ABS;
         }'''
 target = "lib"
 positive_test = "infer::tests::valid_app_infers_and_caches"
@@ -998,12 +1057,24 @@ id = "v2_reduce_iota_struct_eta_non_prop"
 category = "reduce"
 file = "crates/flk-kernel/src/reduce.rs"
 description = "iota() structure-eta major expansion must reject Prop structures (Sort 0)"
-anchor = '''                        } else if self.p.v320 || !self.prop(ty)? {
-                            for i in 0..info.fields {
-                                let p = self.v(Val::Proj(ind, i, major));'''
-replacement = '''                        } else if { let _ = self.prop(ty)?; true } {
-                            for i in 0..info.fields {
-                                let p = self.v(Val::Proj(ind, i, major));'''
+anchor = '''                            let ok_eta = if self.p.v320 {
+                                true
+                            } else {
+                                let Some(is_p) = self.prop_opt(ty) else {
+                                    return CoreRes::ERR;
+                                };
+                                !is_p
+                            };
+                            if ok_eta {'''
+replacement = '''                            let ok_eta = if self.p.v320 {
+                                true
+                            } else {
+                                let Some(_is_p) = self.prop_opt(ty) else {
+                                    return CoreRes::ERR;
+                                };
+                                true
+                            };
+                            if ok_eta {'''
 target = "unit_kernel_v2"
 positive_test = "differential_v1_v2_on_ndjson_valid_and_invalid_cases"
 negative_test = "v2_guard_struct_eta_and_nested_reduction"
@@ -1700,19 +1771,21 @@ negative_test = "eval_workspace_tests::start_eval_app_and_evaluate_enforce_heap_
 id = "v2_eval_app_checks_heap_capacity"
 category = "mod"
 file = "crates/flk-kernel/src/eval.rs"
-description = "Check::eval_app must call tick_step() (including check_heap_capacity) so native shallow App trees cannot bypass heap soft limits"
-anchor = '''    pub(crate) fn eval_app(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> R<V> {
+description = "Check::eval_app_v must call tick_step_ok() (including check_heap_capacity) so native shallow App trees cannot bypass heap soft limits"
+anchor = '''    pub(crate) fn eval_app_v(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> V {
         if self.depth >= NATIVE_DEPTH_LIMIT {
-            return self.eval_iter(e, env);
+            return self.eval_iter_v(e, env);
         }
-        self.tick_step()?;'''
-replacement = '''    pub(crate) fn eval_app(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> R<V> {
+        if !self.tick_step_ok() {
+            return 0;
+        }'''
+replacement = '''    pub(crate) fn eval_app_v(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> V {
         if self.depth >= NATIVE_DEPTH_LIMIT {
-            return self.eval_iter(e, env);
+            return self.eval_iter_v(e, env);
         }
         self.steps += 1;
         if self.steps >= self.budget {
-            return Err(V2Error::BudgetExhausted);
+            return self.fail_v(V2Error::BudgetExhausted);
         }'''
 target = "lib"
 positive_test = "eval_workspace_tests::captures_free_cleared_on_program_invalidation"
@@ -1769,7 +1842,7 @@ anchor = '''            DeclKind::Axiom
             | DeclKind::Quot(_)
             | DeclKind::Ind(_)
             | DeclKind::Ctor(_)
-            | DeclKind::Rec(_) => Ok(t),'''
+            | DeclKind::Rec(_) => t,'''
 replacement = '''            DeclKind::Axiom
             | DeclKind::Opaque(_)
             | DeclKind::Quot(_)
@@ -1777,7 +1850,7 @@ replacement = '''            DeclKind::Axiom
             | DeclKind::Ctor(_)
             | DeclKind::Rec(_) => {
                 self.h.memo[t as usize].set_delta(t);
-                Ok(t)
+                t
             }'''
 target = "lib"
 positive_test = "reduce::tests::reduce_app_abs_lambda_charges_step_budget"
@@ -2173,9 +2246,9 @@ negative_test = "index::tests::value_cache_tiered_upgrade_clears_entries_and_is_
 id = "v2_check_root_nonempty_bounds_guard"
 category = "check"
 file = "crates/flk-kernel/src/check.rs"
-description = "Check::root_nonempty must allocate a root binding when roots[idx] == 0 after an out-of-order levels.bind()"
-anchor = '''        if idx >= self.h.roots.len() || self.h.roots[idx] == 0 {'''
-replacement = '''        if idx >= self.h.roots.len() {'''
+description = "Check::root_miss must allocate a root binding when roots[ridx] == 0 after an out-of-order levels.bind()"
+anchor = '''        let env = if ridx >= self.h.roots.len() || self.h.roots[ridx] == 0 {'''
+replacement = '''        let env = if ridx >= self.h.roots.len() {'''
 target = "lib"
 positive_test = "eval_workspace_tests::captures_free_cleared_on_program_invalidation"
 negative_test = "eval_workspace_tests::issue449_root_nonempty_reg_fixed_and_infer_app_bvar_fast_path"
@@ -2186,10 +2259,12 @@ category = "infer"
 file = "crates/flk-kernel/src/infer.rs"
 description = "infer_app::<true> TAG_BVAR fast path must still check argument x against the resolved domain"
 anchor = '''                        let x = self.h.args[i];
-                        self.check(x, dom)?;'''
+                        if !self.check_ok(x, dom) {
+                            return 0;
+                        }'''
 replacement = '''                        let x = self.h.args[i];
-                        if dn.tag() != TAG_BVAR {
-                            self.check(x, dom)?;
+                        if dn.tag() != TAG_BVAR && !self.check_ok(x, dom) {
+                            return 0;
                         }'''
 target = "lib"
 positive_test = "eval_workspace_tests::captures_free_cleared_on_program_invalidation"

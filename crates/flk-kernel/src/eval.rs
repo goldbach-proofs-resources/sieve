@@ -52,50 +52,68 @@ impl Check<'_> {
         }
     }
 
-    /// Evaluate a pre-loaded non-`TAG_BVAR` expression node without re-fetching `self.p.expr(e)`.
-    #[inline(always)]
+    #[cfg(test)]
     pub(crate) fn eval_loaded_non_bvar(&mut self, e: E, node: source::SrcExpr, env: Env) -> R<V> {
+        let v = self.eval_loaded_non_bvar_v(e, node, env);
+        self.ok_v(v)
+    }
+
+    /// Evaluate a pre-loaded non-`TAG_BVAR` expression node returning `V` (`0` = error in `last_err`).
+    #[inline(always)]
+    pub(crate) fn eval_loaded_non_bvar_v(&mut self, e: E, node: source::SrcExpr, env: Env) -> V {
         const SORT_ZERO_RAW: u64 = source::SrcExpr::new(TAG_SORT, 0, 0).raw();
         debug_assert_ne!(node.tag(), TAG_BVAR);
         if node.raw() == SORT_ZERO_RAW {
-            return Ok(1);
+            return 1;
         }
         let key = self.eval_cache_key(e, env);
         if let Some(cached) = self.h.eval.get_opt(e, key) {
             if self.verify_active() {
-                self.verify_eval_hit(e, env, cached)?;
+                if let Err(err) = self.verify_eval_hit(e, env, cached) {
+                    return self.fail_v(err);
+                }
             }
-            return Ok(cached);
+            return cached;
         }
         if node.tag() == TAG_APP {
-            self.eval_app(e, env, key, node)
+            self.eval_app_v(e, env, key, node)
         } else {
-            self.evaluate(e, env, key, node)
+            self.evaluate_v(e, env, key, node)
+        }
+    }
+
+    /// Evaluate `e` under `env`, returning valid `V >= 1` in a single 32-bit register or `0` on
+    /// cold error (stored in `self.last_err`).
+    #[inline(always)]
+    pub(crate) fn eval_v(&mut self, e: E, env: Env) -> V {
+        const SORT_ZERO_RAW: u64 = source::SrcExpr::new(TAG_SORT, 0, 0).raw();
+        let node = self.p.expr(e);
+        if node.tag() == TAG_BVAR {
+            return self.slot_v(env, node.b());
+        }
+        if node.raw() == SORT_ZERO_RAW {
+            return 1;
+        }
+        let key = self.eval_cache_key(e, env);
+        if let Some(cached) = self.h.eval.get_opt(e, key) {
+            if self.verify_active() {
+                if let Err(err) = self.verify_eval_hit(e, env, cached) {
+                    return self.fail_v(err);
+                }
+            }
+            return cached;
+        }
+        if node.tag() == TAG_APP {
+            self.eval_app_v(e, env, key, node)
+        } else {
+            self.evaluate_v(e, env, key, node)
         }
     }
 
     #[inline(always)]
     pub(crate) fn eval(&mut self, e: E, env: Env) -> R<V> {
-        const SORT_ZERO_RAW: u64 = source::SrcExpr::new(TAG_SORT, 0, 0).raw();
-        let node = self.p.expr(e);
-        if node.tag() == TAG_BVAR {
-            return self.slot(env, node.b());
-        }
-        if node.raw() == SORT_ZERO_RAW {
-            return Ok(1);
-        }
-        let key = self.eval_cache_key(e, env);
-        if let Some(cached) = self.h.eval.get_opt(e, key) {
-            if self.verify_active() {
-                self.verify_eval_hit(e, env, cached)?;
-            }
-            return Ok(cached);
-        }
-        if node.tag() == TAG_APP {
-            self.eval_app(e, env, key, node)
-        } else {
-            self.evaluate(e, env, key, node)
-        }
+        let v = self.eval_v(e, env);
+        self.ok_v(v)
     }
 
     /// Extract up to 4 free-variable values from `env` according to `m` (where
@@ -218,71 +236,116 @@ impl Check<'_> {
         out
     }
 
+    #[cold]
     #[inline(never)]
-    pub(crate) fn eval_app(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> R<V> {
-        if self.depth >= NATIVE_DEPTH_LIMIT {
-            return self.eval_iter(e, env);
+    fn eval_iter_v(&mut self, e: E, env: Env) -> V {
+        match self.eval_iter(e, env) {
+            Ok(v) => v,
+            Err(err) => self.fail_v(err),
         }
-        self.tick_step()?;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn eval_app(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> R<V> {
+        let v = self.eval_app_v(e, env, key, node);
+        self.ok_v(v)
+    }
+
+    #[inline(never)]
+    pub(crate) fn eval_app_v(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> V {
+        if self.depth >= NATIVE_DEPTH_LIMIT {
+            return self.eval_iter_v(e, env);
+        }
+        if !self.tick_step_ok() {
+            return 0;
+        }
         self.depth += 1;
-        let res = self.eval_call(node, env);
+        let v = self.eval_call_v(node, env);
         self.depth -= 1;
-        let v = res?;
+        if v == 0 {
+            return 0;
+        }
         self.h.eval.put(e, key, v);
-        Ok(v)
+        v
     }
 
     /// Evaluate a pre-loaded non-`TAG_APP` expression node without re-fetching `self.p.expr(e)`
     /// or testing `TAG_APP`.
     #[inline(always)]
-    fn eval_non_app(&mut self, e: E, node: source::SrcExpr, env: Env) -> R<V> {
+    fn eval_non_app_v(&mut self, e: E, node: source::SrcExpr, env: Env) -> V {
         const SORT_ZERO_RAW: u64 = source::SrcExpr::new(TAG_SORT, 0, 0).raw();
         debug_assert_ne!(node.tag(), TAG_APP);
         if node.tag() == TAG_BVAR {
-            return self.slot(env, node.b());
+            return self.slot_v(env, node.b());
         }
         if node.raw() == SORT_ZERO_RAW {
-            return Ok(1);
+            return 1;
         }
         let key = self.eval_cache_key(e, env);
         if let Some(cached) = self.h.eval.get_opt(e, key) {
             if self.verify_active() {
-                self.verify_eval_hit(e, env, cached)?;
+                if let Err(err) = self.verify_eval_hit(e, env, cached) {
+                    return self.fail_v(err);
+                }
             }
-            return Ok(cached);
+            return cached;
         }
-        self.evaluate(e, env, key, node)
+        self.evaluate_v(e, env, key, node)
     }
 
     #[inline(always)]
-    fn eval_call(&mut self, mut call: source::SrcExpr, env: Env) -> R<V> {
-        let last = self.eval(call.b(), env)?;
+    fn eval_call_v(&mut self, mut call: source::SrcExpr, env: Env) -> V {
+        let last = self.eval_v(call.b(), env);
+        if last == 0 {
+            return 0;
+        }
         let mut f = call.a();
         let mut p = self.p.expr(f);
         if p.tag() != TAG_APP {
-            let head = self.eval_non_app(f, p, env)?;
-            return Ok(self.app(head, last));
+            let head = self.eval_non_app_v(f, p, env);
+            if head == 0 {
+                return 0;
+            }
+            return self.app(head, last);
         }
-        let b = self.eval(p.b(), env)?;
+        let b = self.eval_v(p.b(), env);
+        if b == 0 {
+            return 0;
+        }
         f = p.a();
         p = self.p.expr(f);
         if p.tag() != TAG_APP {
-            let head = self.eval_non_app(f, p, env)?;
-            return Ok(self.app2(head, b, last));
+            let head = self.eval_non_app_v(f, p, env);
+            if head == 0 {
+                return 0;
+            }
+            return self.app2(head, b, last);
         }
-        let c = self.eval(p.b(), env)?;
+        let c = self.eval_v(p.b(), env);
+        if c == 0 {
+            return 0;
+        }
         f = p.a();
         p = self.p.expr(f);
         if p.tag() != TAG_APP {
-            let head = self.eval_non_app(f, p, env)?;
-            return Ok(self.fixed(head, &[c, b, last]));
+            let head = self.eval_non_app_v(f, p, env);
+            if head == 0 {
+                return 0;
+            }
+            return self.fixed(head, &[c, b, last]);
         }
-        let d = self.eval(p.b(), env)?;
+        let d = self.eval_v(p.b(), env);
+        if d == 0 {
+            return 0;
+        }
         f = p.a();
         p = self.p.expr(f);
         if p.tag() != TAG_APP {
-            let head = self.eval_non_app(f, p, env)?;
-            return Ok(self.fixed(head, &[d, c, b, last]));
+            let head = self.eval_non_app_v(f, p, env);
+            if head == 0 {
+                return 0;
+            }
+            return self.fixed(head, &[d, c, b, last]);
         }
         let mut stack = [0u32; 16];
         stack[15] = last;
@@ -291,132 +354,187 @@ impl Check<'_> {
         stack[12] = d;
         call = p;
         for at in (0..12).rev() {
-            stack[at] = self.eval(call.b(), env)?;
+            let v = self.eval_v(call.b(), env);
+            if v == 0 {
+                return 0;
+            }
+            stack[at] = v;
             let next_f = call.a();
             call = self.p.expr(next_f);
             if call.tag() != TAG_APP {
-                let head = self.eval_non_app(next_f, call, env)?;
-                return Ok(self.apps(head, &stack[at..]));
+                let head = self.eval_non_app_v(next_f, call, env);
+                if head == 0 {
+                    return 0;
+                }
+                return self.apps(head, &stack[at..]);
             }
         }
         let mut tail = SmallArgs::from_slice(&stack);
         tail.reverse();
         loop {
             if tail.len() >= MAX_CALL_ARITY {
-                return Err(V2Error::declined("application arity limit exceeded"));
+                return self.fail_v(V2Error::declined("application arity limit exceeded"));
             }
-            tail.push(self.eval(call.b(), env)?);
+            let v = self.eval_v(call.b(), env);
+            if v == 0 {
+                return 0;
+            }
+            tail.push(v);
             let next_f = call.a();
             call = self.p.expr(next_f);
             if call.tag() != TAG_APP {
-                let head = self.eval_non_app(next_f, call, env)?;
+                let head = self.eval_non_app_v(next_f, call, env);
+                if head == 0 {
+                    return 0;
+                }
                 tail.reverse();
-                return Ok(self.apps(head, &tail));
+                return self.apps(head, &tail);
             }
         }
     }
 
-    #[inline(never)]
+    #[cfg(test)]
     pub(crate) fn evaluate(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> R<V> {
+        let v = self.evaluate_v(e, env, key, node);
+        self.ok_v(v)
+    }
+
+    #[inline(never)]
+    pub(crate) fn evaluate_v(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> V {
         if self.depth >= NATIVE_DEPTH_LIMIT {
-            return self.eval_iter(e, env);
+            return self.eval_iter_v(e, env);
         }
         let (a, b) = (node.a(), node.b());
         if node.tag() == TAG_LET && self.p.expr(b).tag() == TAG_LET {
-            return self.eval_let_chain(e, env, key);
+            return self.eval_let_chain_v(e, env, key);
         }
         if node.tag() == TAG_FVAR {
             if let Some(v) = self.fvar_vals.as_ref().and_then(|m| m.get(&b).copied()) {
                 self.h.eval.put(e, key, v);
-                return Ok(v);
+                return v;
             }
-            return Err(V2Error::invalid("LOOSE_FVAR", "unexpected FVar in source"));
+            return self.fail_v(V2Error::invalid("LOOSE_FVAR", "unexpected FVar in source"));
         }
         if matches!(node.tag(), TAG_LAM | TAG_PI) && env != 0 && !self.verify_bypass_evp() {
             let u = self.p.uses[e as usize];
             if (u & BVAR_MASK) != 0 {
-                if let Some(v) = self.eval_open_binder(e, env, key, node, u)? {
-                    return Ok(v);
+                let v = self.eval_open_binder_v(e, env, key, node, u);
+                if v != u32::MAX {
+                    return v;
                 }
             }
         }
-        self.tick_step()?;
+        if !self.tick_step_ok() {
+            return 0;
+        }
         self.depth += 1;
-        let res: R<V> = (|| match node.tag() {
-            TAG_CONST => {
-                let d = self.decl(a)?;
-                if self.p.lists.get(d.params).len() != self.p.lists.get(b).len() {
-                    return Err(V2Error::invalid(
-                        "LEVEL_ARITY",
-                        format!("incorrect universe arity for {}", self.p.display_name(a)),
-                    ));
-                }
-                let us = if b == 0 {
-                    0
-                } else {
-                    let sub = if (self.p.uses[e as usize] & OPEN_LEVELS) != 0 {
-                        self.h.env[env as usize].sub
+        let v: V = match node.tag() {
+            TAG_CONST => match self.decl(a) {
+                Err(err) => self.fail_v(err),
+                Ok(d) => {
+                    if self.p.lists.get(d.params).len() != self.p.lists.get(b).len() {
+                        self.fail_v(V2Error::invalid(
+                            "LEVEL_ARITY",
+                            format!("incorrect universe arity for {}", self.p.display_name(a)),
+                        ))
+                    } else if b == 0 {
+                        self.v_const(a, 0)
                     } else {
-                        0
-                    };
-                    self.h.levels.apply(self.p, b, sub)?
-                };
-                Ok(self.v_const(a, us))
-            }
+                        let sub = if (self.p.uses[e as usize] & OPEN_LEVELS) != 0 {
+                            self.h.env[env as usize].sub
+                        } else {
+                            0
+                        };
+                        match self.h.levels.apply(self.p, b, sub) {
+                            Ok(us) => self.v_const(a, us),
+                            Err(err) => self.fail_v(err),
+                        }
+                    }
+                }
+            },
             TAG_SORT => {
                 let sub = if (self.p.uses[e as usize] & OPEN_LEVELS) != 0 {
                     self.h.env[env as usize].sub
                 } else {
                     0
                 };
-                let u = self.h.levels.instantiate(self.p, b, sub)?;
-                Ok(self.v(Val::Sort(u)))
+                match self.h.levels.instantiate(self.p, b, sub) {
+                    Ok(u) => self.v(Val::Sort(u)),
+                    Err(err) => self.fail_v(err),
+                }
             }
             TAG_LAM => {
-                let dom = self.eval(a, env)?;
-                let body = self.canonical_closed_binder_body(b);
-                let scope = self.capture(body, env)?;
-                Ok(self.v_lam(dom, scope))
+                let dom = self.eval_v(a, env);
+                if dom == 0 {
+                    0
+                } else {
+                    let body = self.canonical_closed_binder_body(b);
+                    match self.capture(body, env) {
+                        Ok(scope) => self.v_lam(dom, scope),
+                        Err(err) => self.fail_v(err),
+                    }
+                }
             }
             TAG_PI => {
-                let dom = self.eval(a, env)?;
-                let body = self.canonical_closed_binder_body(b);
-                let scope = self.capture(body, env)?;
-                Ok(self.v_pi(dom, scope))
+                let dom = self.eval_v(a, env);
+                if dom == 0 {
+                    0
+                } else {
+                    let body = self.canonical_closed_binder_body(b);
+                    match self.capture(body, env) {
+                        Ok(scope) => self.v_pi(dom, scope),
+                        Err(err) => self.fail_v(err),
+                    }
+                }
             }
             TAG_LET => {
                 let (ty_e, val_e) = self.p.lets[a as usize];
-                let ty_v = self.eval(ty_e, env)?;
-                let val_v = self.eval(val_e, env)?;
-                let env2 = self.push(env, val_v);
-                let body = self.eval(b, env2)?;
-                Ok(self.v(Val::Let(ty_v, val_v, body)))
+                let ty_v = self.eval_v(ty_e, env);
+                if ty_v == 0 {
+                    0
+                } else {
+                    let val_v = self.eval_v(val_e, env);
+                    if val_v == 0 {
+                        0
+                    } else {
+                        let env2 = self.push(env, val_v);
+                        let body = self.eval_v(b, env2);
+                        if body == 0 {
+                            0
+                        } else {
+                            self.v(Val::Let(ty_v, val_v, body))
+                        }
+                    }
+                }
             }
-            TAG_NAT => {
-                let val = match a {
-                    NAT_INLINE_U32 => Val::Small(u64::from(b)),
-                    NAT_TABLE_U64 => Val::Small(self.p.nat64s[b as usize]),
-                    NAT_COLD_BIG => Val::Big(b | ABS),
-                    _ => return Err(V2Error::invalid("INVALID_NAT", "invalid nat encoding")),
-                };
-                Ok(self.v(val))
-            }
-            TAG_STR => Ok(self.v(Val::Str(b))),
-            TAG_BYTES => Ok(self.v(Val::Bytes(b))),
+            TAG_NAT => match a {
+                NAT_INLINE_U32 => self.v(Val::Small(u64::from(b))),
+                NAT_TABLE_U64 => self.v(Val::Small(self.p.nat64s[b as usize])),
+                NAT_COLD_BIG => self.v(Val::Big(b | ABS)),
+                _ => self.fail_v(V2Error::invalid("INVALID_NAT", "invalid nat encoding")),
+            },
+            TAG_STR => self.v(Val::Str(b)),
+            TAG_BYTES => self.v(Val::Bytes(b)),
             TAG_PROJ => {
                 let (n, idx) = self.p.projs[a as usize];
-                let inner = self.eval(b, env)?;
-                Ok(self.v_proj(n, idx, inner))
+                let inner = self.eval_v(b, env);
+                if inner == 0 {
+                    0
+                } else {
+                    self.v_proj(n, idx, inner)
+                }
             }
-            _ => Err(V2Error::invalid("INVALID_EXPR", "missing expression")),
-        })();
+            _ => self.fail_v(V2Error::invalid("INVALID_EXPR", "missing expression")),
+        };
         self.depth -= 1;
-        let v = res?;
+        if v == 0 {
+            return 0;
+        }
         if matches!(node.tag(), TAG_LAM | TAG_PI) {
             self.record_memo_src(v, e);
         }
         self.h.eval.put(e, key, v);
-        Ok(v)
+        v
     }
 
     /// For a closed binder (whose body depends ONLY on `BVar(0)`), canonicalize nested
@@ -448,36 +566,27 @@ impl Check<'_> {
     }
 
     /// Canonicalize a compact open `TAG_LAM` or `TAG_PI` expression via bounded `CopyCache`
-    /// paired with value-keyed `EvpCache` (`<= 4` free vars). Giant one-off proof lambdas
-    /// return `None` from `CopyCache::resolve` and bypass `EvpCache` completely, preventing
-    /// probe overhead and cache pollution while letting all compact alpha-isomorphic binders
-    /// share identical `Scope(fc_body, cap_env)` and hash-consed `Val` IDs across outer envs.
+    /// paired with value-keyed `EvpCache` (`<= 4` free vars). Returns `u32::MAX` when bypassed
+    /// (giant one-off proof lambdas), `0` on error (stored in `self.last_err`), or valid `V >= 1`.
     #[inline(never)]
-    fn eval_open_binder(
-        &mut self,
-        e: E,
-        env: Env,
-        key: Env,
-        node: source::SrcExpr,
-        u: u32,
-    ) -> R<Option<V>> {
+    fn eval_open_binder_v(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr, u: u32) -> V {
         let Some(fc) = self
             .h
             .copies
             .resolve(self.p, e, crate::copies::DEFAULT_COPY_BUDGET)
         else {
-            return Ok(None);
+            return u32::MAX;
         };
         let m_e = if (u & HIGH_USE) == 0 {
             u64::from(u & LOW_USE_MASK)
         } else {
             match self.p.exact_mask61(e) {
                 Some(m) => m,
-                None => return Ok(None),
+                None => return u32::MAX,
             }
         };
         if m_e == 0 {
-            return Ok(None);
+            return u32::MAX;
         }
         let sub = if (u & OPEN_LEVELS) != 0 {
             self.h.env[env as usize].sub
@@ -488,26 +597,28 @@ impl Check<'_> {
         let mut small_miss: Option<(usize, [V; 4])> = None;
         if m_e < 16 || n_vars <= 4 {
             let Some(vals) = self.extract_reads_4(env, m_e) else {
-                return Ok(None);
+                return u32::MAX;
             };
             let (slot_idx, cached) = self.h.evp.probe_small(fc, sub, vals, self.p.exprs.len());
             if cached != 0 {
                 if self.verify_active() {
-                    self.verify_eval_hit(e, env, cached)?;
+                    if let Err(err) = self.verify_eval_hit(e, env, cached) {
+                        return self.fail_v(err);
+                    }
                 }
                 self.h.eval.put(e, key, cached);
-                return Ok(Some(cached));
+                return cached;
             }
             small_miss = Some((slot_idx, vals));
         } else if fc == e {
-            return Ok(None);
+            return u32::MAX;
         }
 
         let (target_e, target_node, target_env) = if fc == e {
             (e, node, env)
         } else if let Some(m_fc) = self.p.exact_mask61(fc) {
             if m_fc.count_ones() != n_vars {
-                return Ok(None);
+                return u32::MAX;
             }
             let env_fc = if m_e == m_fc {
                 env
@@ -521,35 +632,51 @@ impl Check<'_> {
                 if let Some((_, vals)) = small_miss {
                     self.env_of_1_or_2(m_fc, vals[0], vals[1], sub)
                 } else {
-                    self.remap_env_for_copy(env, m_e, m_fc, sub)?
+                    match self.remap_env_for_copy(env, m_e, m_fc, sub) {
+                        Ok(env_fc) => env_fc,
+                        Err(err) => return self.fail_v(err),
+                    }
                 }
             } else {
-                self.remap_env_for_copy(env, m_e, m_fc, sub)?
+                match self.remap_env_for_copy(env, m_e, m_fc, sub) {
+                    Ok(env_fc) => env_fc,
+                    Err(err) => return self.fail_v(err),
+                }
             };
             (fc, self.p.expr(fc), env_fc)
         } else {
             (e, node, env)
         };
 
-        self.tick_step()?;
+        if !self.tick_step_ok() {
+            return 0;
+        }
         self.depth += 1;
-        let res: R<V> = (|| {
-            let dom = self.eval(target_node.a(), target_env)?;
-            let scope = self.capture(target_node.b(), target_env)?;
-            if node.tag() == TAG_LAM {
-                Ok(self.v_lam(dom, scope))
-            } else {
-                Ok(self.v_pi(dom, scope))
+        let dom = self.eval_v(target_node.a(), target_env);
+        let v = if dom == 0 {
+            0
+        } else {
+            match self.capture(target_node.b(), target_env) {
+                Ok(scope) => {
+                    if node.tag() == TAG_LAM {
+                        self.v_lam(dom, scope)
+                    } else {
+                        self.v_pi(dom, scope)
+                    }
+                }
+                Err(err) => self.fail_v(err),
             }
-        })();
+        };
         self.depth -= 1;
-        let v = res?;
+        if v == 0 {
+            return 0;
+        }
         self.record_memo_src(v, target_e);
         if let Some((slot_idx, vals)) = small_miss {
             self.h.evp.put_at(slot_idx, fc, sub, vals, v);
         }
         self.h.eval.put(e, key, v);
-        Ok(Some(v))
+        v
     }
 
     /// Recompute `eval(e, env)` bypassing the cached slot for `(e, env)` without adding
@@ -573,6 +700,15 @@ impl Check<'_> {
         }
         self.h.eval.restore_slot(idx, prev);
         res
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn eval_let_chain_v(&mut self, first_e: E, first_env: Env, first_key: Env) -> V {
+        match self.eval_let_chain(first_e, first_env, first_key) {
+            Ok(v) => v,
+            Err(err) => self.fail_v(err),
+        }
     }
 
     /// Peel arbitrary-length `let x := v in body` chains iteratively in O(1) OS stack.

@@ -161,7 +161,7 @@ impl LevelLeqCache {
 
 const SUBS_FAST_BITS: u32 = 14;
 const SUBS_FAST_LEN: usize = 1 << SUBS_FAST_BITS;
-const LISTS_FAST_BITS: u32 = 15;
+const LISTS_FAST_BITS: u32 = 16;
 const LISTS_FAST_LEN: usize = 1 << LISTS_FAST_BITS;
 
 pub struct Levels {

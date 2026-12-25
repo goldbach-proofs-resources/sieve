@@ -540,16 +540,33 @@ impl DirectAppWriter<'_> {
     #[inline(always)]
     pub fn push_checked(&mut self, fun: u32, arg: u32) -> bool {
         let id = self.exprs.len();
-        if id >= MAX_28BIT {
+        let n = self.uses.len();
+        if id >= MAX_28BIT || (fun.max(arg) as usize) >= n {
             return false;
         }
-        debug_assert_eq!(id, self.uses.len());
-        let Some(&uf) = self.uses.get(fun as usize) else {
+        debug_assert_eq!(id, n);
+        let uf = self.uses[fun as usize];
+        let ua = self.uses[arg as usize];
+        let u = uf | ua;
+        self.exprs.push(SrcExpr::new(TAG_APP, fun, arg).raw());
+        self.uses.push(u);
+        if (u & HIGH_USE) != 0 {
+            DirectProgramBuilder::propagate_high_use_app(self.uses_hi, id as E, fun, arg, uf, ua);
+        }
+        true
+    }
+
+    /// Push one `App(fun, arg)` node when the caller already guarantees `self.len() < MAX_28BIT`.
+    #[inline(always)]
+    pub fn push_checked_sub_max(&mut self, fun: u32, arg: u32) -> bool {
+        let id = self.uses.len();
+        debug_assert_eq!(id, self.exprs.len());
+        debug_assert!(id < MAX_28BIT);
+        if (fun.max(arg) as usize) >= id {
             return false;
-        };
-        let Some(&ua) = self.uses.get(arg as usize) else {
-            return false;
-        };
+        }
+        let uf = self.uses[fun as usize];
+        let ua = self.uses[arg as usize];
         let u = uf | ua;
         self.exprs.push(SrcExpr::new(TAG_APP, fun, arg).raw());
         self.uses.push(u);
@@ -993,11 +1010,12 @@ impl DirectProgramBuilder {
     #[inline(always)]
     pub fn push_lam_fast(&mut self, domain_ty: u32, body: u32) -> Option<u32> {
         let id = self.owned.exprs.len();
-        if self.has_mdata || id >= MAX_28BIT {
+        let n = self.owned.uses.len();
+        if self.has_mdata || id >= MAX_28BIT || (domain_ty.max(body) as usize) >= n {
             return None;
         }
-        let ud = *self.owned.uses.get(domain_ty as usize)?;
-        let ub = *self.owned.uses.get(body as usize)?;
+        let ud = self.owned.uses[domain_ty as usize];
+        let ub = self.owned.uses[body as usize];
         if ((ud | ub) & HIGH_USE) != 0 {
             return Some(self.push_binder_high_use_fast(TAG_LAM, id, domain_ty, body, ud, ub));
         }
@@ -1012,11 +1030,12 @@ impl DirectProgramBuilder {
     #[inline(always)]
     pub fn push_forall_fast(&mut self, domain_ty: u32, body: u32) -> Option<u32> {
         let id = self.owned.exprs.len();
-        if self.has_mdata || id >= MAX_28BIT {
+        let n = self.owned.uses.len();
+        if self.has_mdata || id >= MAX_28BIT || (domain_ty.max(body) as usize) >= n {
             return None;
         }
-        let ud = *self.owned.uses.get(domain_ty as usize)?;
-        let ub = *self.owned.uses.get(body as usize)?;
+        let ud = self.owned.uses[domain_ty as usize];
+        let ub = self.owned.uses[body as usize];
         if ((ud | ub) & HIGH_USE) != 0 {
             return Some(self.push_binder_high_use_fast(TAG_PI, id, domain_ty, body, ud, ub));
         }

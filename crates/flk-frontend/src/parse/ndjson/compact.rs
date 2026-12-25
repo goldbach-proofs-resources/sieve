@@ -717,14 +717,15 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         (rest, count)
     }
 
-    /// Dedicated register-resident fixed-template decoder for consecutive canonical
-    /// `{"app":{"arg":A,"fn":F},"ie":I}\n` lines while `100_000 <= cur < 100_000_000` (6..=8 digits).
+    /// Const-specialized register-resident decoder for consecutive canonical
+    /// `{"app":{"arg":A,"fn":F},"ie":I}\n` lines with exact `ie` suffix length `TOT`
+    /// (`8` -> `100_000..1_000_000`, `9` -> `1_000_000..10_000_000`, `10` -> `10_000_000..100_000_000`).
     ///
-    /// Uses `DirectAppWriter` on `DirectProgramBuilder` to hoist `has_mdata` / `MAX_28BIT`
-    /// out of the loop and unify `fun/arg < cur` with the `uses` lookup (zero extra passes
-    /// or redundant bounds checks).
+    /// Specializing `TOT` fuses `},"ie":` with the leading `ie` digit (`sep_ie_d0`) into a single
+    /// 8-byte `u64` compare, eliminates per-line slice bounds checks and `tot`/`off`/`count` spills,
+    /// and removes the `c < LIMIT` loop check (reaching `LIMIT` always wraps `"99" -> "00"`).
     #[inline(never)]
-    fn fast_app_run_8<'a>(
+    fn fast_app_run_fixed<'a, const TOT: usize, const LIMIT: u32>(
         &mut self,
         mut rest: &'a [u8],
         cur: &mut u32,
@@ -735,11 +736,10 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         const SEP_FN: u64 = u64::from_le_bytes(*b",\"fn\":\0\0");
         const MASK_6: u64 = 0x0000_ffff_ffff_ffff;
         const SEP_IE: u64 = u64::from_le_bytes(*b"},\"ie\":\0");
-        const MASK_7: u64 = 0x00ff_ffff_ffff_ffff;
 
-        let mut c = *cur;
-        let mut tot = ie.tot as usize;
-        if !(8..=10).contains(&tot) {
+        let start_c = *cur;
+        let mut c = start_c;
+        if ie.tot as usize != TOT || c >= LIMIT {
             return (rest, 0);
         }
         let Some(mut writer) = self.sink.direct_app_writer() else {
@@ -748,12 +748,12 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         if writer.len() != c as usize {
             return self.fast_app_run_8_generic(rest, cur, ie);
         }
-        let mut off = tot - 8;
         let mut head4 = ie.head4;
         let mut tail8 = ie.tail8;
-        let mut count = 0usize;
+        let mut sep_ie_d0 = SEP_IE | (u64::from(head4 as u8) << 56);
+        let mut head_d1 = (head4 >> 8) as u8;
 
-        while c < 100_000_000 && rest.len() >= 64 {
+        while rest.len() >= 64 {
             let w: &[u8; 64] = rest[..64].try_into().unwrap();
             if ((load_u64(&w[0..]) ^ PFX_LO) | (load_u64(&w[6..]) ^ PFX_HI)) != 0 {
                 break;
@@ -770,37 +770,58 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                 break;
             };
             let p_sep2 = p_fn + n2;
-            if (load_u64(&w[p_sep2..]) & MASK_7) != SEP_IE {
+            let ie_ok = match TOT {
+                8 => load_u64(&w[p_sep2..]) == sep_ie_d0 && load_u64(&w[p_sep2 + 7..]) == tail8,
+                9 => load_u64(&w[p_sep2..]) == sep_ie_d0 && load_u64(&w[p_sep2 + 8..]) == tail8,
+                _ => {
+                    load_u64(&w[p_sep2..]) == sep_ie_d0
+                        && w[p_sep2 + 8] == head_d1
+                        && load_u64(&w[p_sep2 + 9..]) == tail8
+                }
+            };
+            if !ie_ok {
                 break;
             }
-            let p_ie = p_sep2 + 7;
-            if load_u32(&w[p_ie..]) != head4 || load_u64(&w[p_ie + off..]) != tail8 {
-                break;
-            }
-            if !writer.push_checked(fun, arg) {
+            if !writer.push_checked_sub_max(fun, arg) {
                 break;
             }
             c += 1;
-            count += 1;
-            let adv = (p_ie + tot).min(64);
-            rest = &rest[adv..];
+            rest = &rest[p_sep2 + 7 + TOT..];
             if ((tail8 >> 40) as u8) < b'9' {
                 tail8 += 1u64 << 40;
             } else if ((tail8 >> 32) as u8) < b'9' {
                 tail8 = tail8 - (9u64 << 40) + (1u64 << 32);
             } else {
                 ie.set(c);
-                tot = (ie.tot as usize).min(10);
-                off = tot.saturating_sub(8);
                 head4 = ie.head4;
                 tail8 = ie.tail8;
+                sep_ie_d0 = SEP_IE | (u64::from(head4 as u8) << 56);
+                head_d1 = (head4 >> 8) as u8;
+                if c >= LIMIT {
+                    break;
+                }
             }
         }
         *cur = c;
         ie.val = c;
         ie.head4 = head4;
         ie.tail8 = tail8;
-        (rest, count)
+        (rest, (c - start_c) as usize)
+    }
+
+    #[inline(always)]
+    fn fast_app_run_8<'a>(
+        &mut self,
+        rest: &'a [u8],
+        cur: &mut u32,
+        ie: &mut AsciiIe,
+    ) -> (&'a [u8], usize) {
+        match ie.tot {
+            10 => self.fast_app_run_fixed::<10, 100_000_000>(rest, cur, ie),
+            9 => self.fast_app_run_fixed::<9, 10_000_000>(rest, cur, ie),
+            8 => self.fast_app_run_fixed::<8, 1_000_000>(rest, cur, ie),
+            _ => (rest, 0),
+        }
     }
 
     /// 9-digit twin of `fast_app_run_8` for `100_000_000 <= cur < MAX_28BIT`, keeping the
@@ -2133,5 +2154,216 @@ mod tests {
             builder.app_writer().is_none(),
             "DirectAppWriter must disable once MData is observed"
         );
+    }
+
+    #[test]
+    fn issue465_fast_app_run_fixed_boundaries_and_sub_max_writer() {
+        use crate::kernel::{CheckPolicy, DirectProgramBuilder};
+
+        // 1. Verify `fast_app_run_fixed<TOT, LIMIT>` across all 3 specialized widths
+        //    (6->7 digits @ 1_000_000, 7->8 digits @ 10_000_000, 8->9 digits @ 100_000_000)
+        //    and clean bailout on mismatched `sep_ie_d0` leading digit.
+        struct RecSink {
+            next: u32,
+            apps: Vec<(u32, u32, u32)>,
+        }
+        impl NdjsonSink for RecSink {
+            fn set_format_version(&mut self, _: Box<str>) {}
+            fn intern_name_str(&mut self, _: NameId, _: &str) -> Result<NameId, KernelError> {
+                Ok(NameId(0))
+            }
+            fn intern_name_num(&mut self, _: NameId, _: u64) -> Result<NameId, KernelError> {
+                Ok(NameId(0))
+            }
+            fn intern_level(&mut self, _: LevelNode) -> Result<LevelId, KernelError> {
+                Ok(LevelId(0))
+            }
+            fn push_bvar(&mut self, _: u32) -> Result<ExprId, KernelError> {
+                let id = self.next;
+                self.next += 1;
+                Ok(ExprId(id))
+            }
+            fn push_sort(&mut self, _: LevelId) -> Result<ExprId, KernelError> {
+                self.push_bvar(0)
+            }
+            fn push_const(&mut self, _: NameId, _: &[LevelId]) -> Result<ExprId, KernelError> {
+                self.push_bvar(0)
+            }
+            fn push_const_0_fast(&mut self, _: u32) -> Option<u32> {
+                None
+            }
+            fn push_const_1_fast(&mut self, _: u32, _: u32) -> Option<u32> {
+                None
+            }
+            fn push_const_2_fast(&mut self, _: u32, _: u32, _: u32) -> Option<u32> {
+                None
+            }
+            fn push_app(&mut self, f: ExprId, a: ExprId) -> Result<ExprId, KernelError> {
+                let id = self.next;
+                self.next += 1;
+                self.apps.push((id, f.0, a.0));
+                Ok(ExprId(id))
+            }
+            fn push_app_fast(&mut self, fn_id: u32, arg_id: u32) -> Option<u32> {
+                let id = self.next;
+                self.next += 1;
+                self.apps.push((id, fn_id, arg_id));
+                Some(id)
+            }
+            fn push_lam(
+                &mut self,
+                _: NameId,
+                _: ExprId,
+                _: ExprId,
+                _: BinderInfo,
+            ) -> Result<ExprId, KernelError> {
+                self.push_bvar(0)
+            }
+            fn push_lam_fast(&mut self, _: NameId, _: u32, _: u32, _: BinderInfo) -> Option<u32> {
+                None
+            }
+            fn push_forall(
+                &mut self,
+                _: NameId,
+                _: ExprId,
+                _: ExprId,
+                _: BinderInfo,
+            ) -> Result<ExprId, KernelError> {
+                self.push_bvar(0)
+            }
+            fn push_forall_fast(
+                &mut self,
+                _: NameId,
+                _: u32,
+                _: u32,
+                _: BinderInfo,
+            ) -> Option<u32> {
+                None
+            }
+            fn push_let(
+                &mut self,
+                _: NameId,
+                _: ExprId,
+                _: ExprId,
+                _: ExprId,
+                _: bool,
+            ) -> Result<ExprId, KernelError> {
+                self.push_bvar(0)
+            }
+            fn push_nat_u64(&mut self, _: u64) -> Result<ExprId, KernelError> {
+                self.push_bvar(0)
+            }
+            fn push_nat_big(&mut self, _: &num_bigint::BigUint) -> Result<ExprId, KernelError> {
+                self.push_bvar(0)
+            }
+            fn push_str(&mut self, _: &str) -> Result<ExprId, KernelError> {
+                self.push_bvar(0)
+            }
+            fn push_bytes(&mut self, _: &[u8]) -> Result<ExprId, KernelError> {
+                self.push_bvar(0)
+            }
+            fn push_proj(&mut self, _: NameId, _: u32, _: ExprId) -> Result<ExprId, KernelError> {
+                self.push_bvar(0)
+            }
+            fn push_mdata(&mut self, _: ExprId) -> Result<ExprId, KernelError> {
+                self.push_bvar(0)
+            }
+            fn push_axiom(&mut self, _: NameId, _: &[NameId], _: ExprId, _: bool) {}
+            fn push_def(
+                &mut self,
+                _: NameId,
+                _: &[NameId],
+                _: ExprId,
+                _: ExprId,
+                _: ReducibilityHints,
+                _: DefinitionSafety,
+                _: &[NameId],
+            ) {
+            }
+            fn push_thm(&mut self, _: NameId, _: &[NameId], _: ExprId, _: ExprId, _: &[NameId]) {}
+            fn push_opaque(
+                &mut self,
+                _: NameId,
+                _: &[NameId],
+                _: ExprId,
+                _: ExprId,
+                _: bool,
+                _: &[NameId],
+            ) {
+            }
+            fn push_quot(&mut self, _: NameId, _: &[NameId], _: ExprId, _: QuotKind) {}
+            fn push_inductive_block(
+                &mut self,
+                _: Vec<InductiveInfo>,
+                _: &[u8],
+                _: Vec<ConstructorInfo>,
+                _: Vec<RecursorInfo>,
+            ) {
+            }
+        }
+
+        for start in [999_998u32, 9_999_998, 99_999_998] {
+            let mut parser = NdjsonParser::with_sink(
+                RecSink {
+                    next: start,
+                    apps: Vec::new(),
+                },
+                false,
+                0,
+                0,
+            );
+            parser.expr_map.direct_len = Some(start);
+            let bad_ie = start + 5; // wrong leading digit / non-sequential
+            let stream = format!(
+                concat!(
+                    "{{\"app\":{{\"arg\":0,\"fn\":{f0}}},\"ie\":{i0}}}\n",
+                    "{{\"app\":{{\"arg\":{i0},\"fn\":123}},\"ie\":{i1}}}\n",
+                    "{{\"app\":{{\"arg\":{i1},\"fn\":{i0}}},\"ie\":{i2}}}\n",
+                    "{{\"app\":{{\"arg\":{i2},\"fn\":{i1}}},\"ie\":{i3}}}\n",
+                    "{{\"app\":{{\"arg\":0,\"fn\":0}},\"ie\":{bad}}}\n",
+                    "{{\"bvar\":0,\"ie\":{pad}}}________________________________________________________________________\n"
+                ),
+                f0 = start - 1,
+                i0 = start,
+                i1 = start + 1,
+                i2 = start + 2,
+                i3 = start + 3,
+                bad = bad_ie,
+                pad = start + 4,
+            );
+            let (rem, ran) = parser.fast_expr_run(stream.as_bytes());
+            assert_eq!(ran, 4, "start={start}");
+            assert_eq!(parser.expr_map.direct_len, Some(start + 4));
+            assert!(
+                rem.starts_with(
+                    format!("{{\"app\":{{\"arg\":0,\"fn\":0}},\"ie\":{bad_ie}}}").as_bytes()
+                ),
+                "start={start}: rem={:?}",
+                String::from_utf8_lossy(&rem[..rem.len().min(64)])
+            );
+            assert_eq!(
+                parser.sink.apps,
+                vec![
+                    (start, start - 1, 0),
+                    (start + 1, 123, start),
+                    (start + 2, start, start + 1),
+                    (start + 3, start + 1, start + 2),
+                ]
+            );
+        }
+
+        // 2. Verify `DirectAppWriter::push_checked_sub_max` parity + HIGH_USE + OOB rejection.
+        let mut builder = DirectProgramBuilder::with_input_len(4096, CheckPolicy::StrictArena);
+        let e0 = builder.push_bvar(0).unwrap();
+        let e1 = builder.push_bvar(40).unwrap(); // HIGH_USE
+        {
+            let mut w = builder.app_writer().expect("no mdata");
+            assert!(w.push_checked_sub_max(e0.0, e1.0));
+            assert!(w.push_checked_sub_max(2, e0.0));
+            assert!(!w.push_checked_sub_max(4, 0)); // self-ref fun == id
+            assert!(!w.push_checked_sub_max(0, 4)); // self-ref arg == id
+            assert!(!w.push_checked_sub_max(100, 0));
+            assert_eq!(w.len(), 4);
+        }
     }
 }
