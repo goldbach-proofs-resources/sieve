@@ -2,10 +2,11 @@
 # Lean Kernel Arena build script for fast-lean-kernel.
 #
 # Builds the release binary with `-C target-cpu=native` (unless overridden in RUSTFLAGS)
-# and optional LLVM Profile-Guided Optimization trained solely on Lean's standard `Init`
-# module exported by the host Lean toolchain (`lean --print-prefix`). If `lean4export`
-# (or legacy `leanexport`), a matching `llvm-profdata`, or any PGO stage fails in the
-# container, falls back cleanly to a native release build.
+# and optional LLVM Profile-Guided Optimization trained on Lean's standard `Init`
+# (and `Std`, when exported cleanly by the host Lean toolchain) modules from
+# `lean --print-prefix`. If `lean4export` (or legacy `leanexport`), a matching
+# `llvm-profdata`, or any PGO stage fails in the container, falls back cleanly
+# to a native release build.
 set -euo pipefail
 shopt -s nullglob
 
@@ -77,15 +78,30 @@ if [[ "$TRAIN_INIT" == "1" ]]; then
     trap 'rm -rf -- "$PROFILE_DIR"' EXIT
     mkdir -p "$PROFILE_DIR/raw"
     INIT_NDJSON="$PROFILE_DIR/init.ndjson"
+    STD_NDJSON="$PROFILE_DIR/std.ndjson"
     # Keep -pgo-instr-select=false in both Stage 1 and Stage 3 to avoid LLVM 23
     # select-counter corruption while retaining full block/edge/call PGO.
     PGO_COMMON="-Cllvm-args=-pgo-instr-select=false"
     if "$LEANEXPORT" Init > "$INIT_NDJSON" 2>/dev/null && [[ -s "$INIT_NDJSON" ]]; then
+      # Optional standard-library `Std` export enriches compute/Nat/ByteArray/HashMap
+      # profile weights; silently falls back to `Init`-only if unavailable.
+      if ! "$LEANEXPORT" Std > "$STD_NDJSON" 2>/dev/null || [[ ! -s "$STD_NDJSON" ]]; then
+        rm -f -- "$STD_NDJSON"
+      fi
       if RUSTFLAGS="$RUSTFLAGS $PGO_COMMON -Cprofile-generate=$PROFILE_DIR/raw" "${BUILD_CMD[@]}"; then
-        # Lean's full `Init` includes unsafe/partial/compiler-trust declarations; train
-        # under `--allow-unsafe` and treat any non-zero exit as a safe fallback trigger.
-        if LLVM_PROFILE_FILE="$PROFILE_DIR/raw/%p-%m.profraw" \
+        # Lean's full `Init`/`Std` include unsafe/partial/compiler-trust declarations; train
+        # under `--allow-unsafe` across `-j 1` and `-j 4` so both single-thread and parallel
+        # worker tiers receive profile weights, treating any `Init` failure as a safe fallback.
+        if LLVM_PROFILE_FILE="$PROFILE_DIR/raw/init1-%p-%m.profraw" \
+          "$BINARY" --allow-unsafe -j 1 -- "$INIT_NDJSON" >/dev/null 2>&1 \
+          && LLVM_PROFILE_FILE="$PROFILE_DIR/raw/init4-%p-%m.profraw" \
           "$BINARY" --allow-unsafe -j 4 -- "$INIT_NDJSON" >/dev/null 2>&1; then
+          if [[ -s "$STD_NDJSON" ]]; then
+            LLVM_PROFILE_FILE="$PROFILE_DIR/raw/std1-%p-%m.profraw" \
+              "$BINARY" --allow-unsafe -j 1 -- "$STD_NDJSON" >/dev/null 2>&1 || true
+            LLVM_PROFILE_FILE="$PROFILE_DIR/raw/std4-%p-%m.profraw" \
+              "$BINARY" --allow-unsafe -j 4 -- "$STD_NDJSON" >/dev/null 2>&1 || true
+          fi
           profraws=("$PROFILE_DIR"/raw/*.profraw)
           if [[ ${#profraws[@]} -gt 0 ]] \
             && "$PROFDATA" merge -o "$PROFILE_DIR/merged.profdata" "${profraws[@]}" 2>/dev/null \

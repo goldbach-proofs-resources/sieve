@@ -279,6 +279,7 @@ pub(crate) struct Heap {
     pub(crate) env_limit: usize,
     pub(crate) table_cap: usize,
     eq_bits: u32,
+    eval_target_bits: u32,
     pub(crate) deep_eval: EvalScratch,
 }
 
@@ -298,10 +299,12 @@ impl Heap {
     }
 
     pub(crate) fn new_single_thread() -> Self {
-        Self::with_limits(
+        Self::with_tuning(
             SINGLE_THREAD_HEAP_VAL_LIMIT,
             SINGLE_THREAD_HEAP_ENV_LIMIT,
             SINGLE_THREAD_HEAP_TABLE_CAP,
+            EqCache::DEFAULT_BITS,
+            if cfg!(target_arch = "wasm32") { 17 } else { 21 },
         )
     }
 
@@ -315,59 +318,73 @@ impl Heap {
             if workers <= 1 {
                 return Self::new_single_thread();
             } else if workers <= 4 && !cfg!(target_arch = "wasm32") {
-                return Self::with_limits(
+                return Self::with_tuning(
                     MODERATE_PARALLEL_HEAP_VAL_LIMIT,
                     MODERATE_PARALLEL_HEAP_ENV_LIMIT,
                     MODERATE_PARALLEL_HEAP_TABLE_CAP,
+                    EqCache::DEFAULT_BITS,
+                    20,
                 );
             } else {
                 return Self::new();
             }
         }
         // Budgeted high-throughput session tiers calibrated to power-of-two Vec boundaries
-        // (`< 2^k` avoids 2x Vec doubling; `table_cap = 2^(k+1)` keeps `ids`/`eids` load <= 50%
+        // (`< 2^k` avoids 2x Vec doubling; `table_cap = 2^(k+1)` keeps `ids` load <= 50%
         // for minimal linear-probe chains):
-        // - >= 7800 MiB/w: 47M val/env, 64M table, eq=21 (~8.0 GiB total, 1 clear on Mathlib)
-        // - >= 4800 MiB/w: 33M val/env (< 2^25), 64M table (<=50% load), eq=21 (~5.0 GiB)
-        // - >= 2500 MiB/w: 16.5M val/env (< 2^24), 32M table, eq=20 (~2.8 GiB)
-        // - >= 1300 MiB/w: 8.3M val/env (< 2^23), 16M table, eq=19 (~1.5 GiB/w)
-        // - >=  650 MiB/w: 4.16M val/env (< 2^22), 8M table, eq=19 (~780 MiB/w)
+        // - >= 7800 MiB/w: 47M val/env, 64M table, eq=21, eval=24 (~8.3 GiB total)
+        // - >= 4800 MiB/w: 33M val/env (< 2^25), 64M table, eq=21, eval=24 (~5.5 GiB)
+        // - >= 2500 MiB/w: 16.5M val/env (< 2^24), 32M table, eq=20, eval=21 (~2.9 GiB)
+        // - >= 1300 MiB/w: 8.3M val/env (< 2^23), 16M table, eq=19, eval=21 (~1.5 GiB/w)
+        // - >=  650 MiB/w: 4.16M val/env (< 2^22), 8M table, eq=19, eval=21 (~830 MiB/w)
         let per_w = session_budget_mib / workers.max(1);
-        let (val_limit, env_limit, table_cap, eq_bits) = if per_w >= 7_800 {
-            (47_000_000, 47_000_000, 67_108_864, 21)
+        let (val_limit, env_limit, table_cap, eq_bits, eval_bits) = if per_w >= 7_800 {
+            (47_000_000, 47_000_000, 67_108_864, 21, 24)
         } else if per_w >= 4_800 {
-            (33_000_000, 33_000_000, 67_108_864, 21)
+            (33_000_000, 33_000_000, 67_108_864, 21, 24)
         } else if per_w >= 2_500 {
-            (16_500_000, 16_500_000, 33_554_432, 20)
+            (16_500_000, 16_500_000, 33_554_432, 20, 22)
         } else if per_w >= 1_300 {
-            (8_300_000, 8_300_000, 16_777_216, 19)
+            (8_300_000, 8_300_000, 16_777_216, 19, 21)
         } else if per_w >= 650 {
-            (4_160_000, 4_160_000, 8_388_608, 19)
+            (4_160_000, 4_160_000, 8_388_608, 19, 21)
         } else if per_w >= 320 {
-            (2_080_000, 2_080_000, 4_194_304, 18)
+            (2_080_000, 2_080_000, 4_194_304, 18, 20)
         } else if per_w >= 160 {
-            (1_040_000, 1_040_000, 2_097_152, 18)
+            (1_040_000, 1_040_000, 2_097_152, 18, 19)
         } else {
-            (520_000, 750_000, 1_048_576, 17)
+            (520_000, 750_000, 1_048_576, 17, 18)
         };
-        Self::with_tuning(val_limit, env_limit, table_cap, eq_bits)
+        Self::with_tuning(val_limit, env_limit, table_cap, eq_bits, eval_bits)
     }
 
     fn with_limits(val_limit: usize, env_limit: usize, table_cap: usize) -> Self {
-        Self::with_tuning(val_limit, env_limit, table_cap, EqCache::DEFAULT_BITS)
+        Self::with_tuning(
+            val_limit,
+            env_limit,
+            table_cap,
+            EqCache::DEFAULT_BITS,
+            ValueCache::DEFAULT_BITS,
+        )
     }
 
-    fn with_tuning(val_limit: usize, env_limit: usize, table_cap: usize, eq_bits: u32) -> Self {
+    fn with_tuning(
+        val_limit: usize,
+        env_limit: usize,
+        table_cap: usize,
+        eq_bits: u32,
+        eval_target_bits: u32,
+    ) -> Self {
         let mut s = Self {
             val: Vec::with_capacity(4096),
             args: Vec::with_capacity(8192),
             memo: Vec::with_capacity(4096),
             uf_parent: Vec::with_capacity(4096),
-            ids: DenseIndex::default(),
+            ids: DenseIndex::with_half_cap_limit(table_cap),
             env: Vec::with_capacity(2048),
             roots: Vec::with_capacity(64),
             captures: Captures::default(),
-            eids: Index::default(),
+            eids: Index::with_half_cap_limit(table_cap),
             push_cache: Vec::new(),
             eval: ValueCache::default(),
             replaced: Map::default(),
@@ -385,6 +402,7 @@ impl Heap {
             env_limit,
             table_cap,
             eq_bits,
+            eval_target_bits,
             deep_eval: EvalScratch::default(),
         };
         s.init();
@@ -514,7 +532,13 @@ impl Heap {
         let spike_vals = self.table_cap.saturating_mul(2);
         let spike_envs = self.table_cap.saturating_mul(2);
         if self.val.len() > spike_vals || self.env.len() > spike_envs {
-            *self = Self::with_tuning(self.val_limit, self.env_limit, self.table_cap, self.eq_bits);
+            *self = Self::with_tuning(
+                self.val_limit,
+                self.env_limit,
+                self.table_cap,
+                self.eq_bits,
+                self.eval_target_bits,
+            );
             self.clear_count = next_clear;
             return;
         }
@@ -530,7 +554,13 @@ impl Heap {
         let spike_vals = self.table_cap.saturating_mul(2);
         let spike_envs = self.table_cap.saturating_mul(2);
         if self.val.len() > spike_vals || self.env.len() > spike_envs {
-            *self = Self::with_tuning(self.val_limit, self.env_limit, self.table_cap, self.eq_bits);
+            *self = Self::with_tuning(
+                self.val_limit,
+                self.env_limit,
+                self.table_cap,
+                self.eq_bits,
+                self.eval_target_bits,
+            );
             self.clear_count = next_clear;
             return;
         }
@@ -555,7 +585,13 @@ impl Heap {
     pub(crate) fn clear_for_reuse(&mut self) {
         let next_clear = self.clear_count.wrapping_add(1);
         if self.val.len() > self.table_cap || self.env.len() > self.table_cap {
-            *self = Self::with_tuning(self.val_limit, self.env_limit, self.table_cap, self.eq_bits);
+            *self = Self::with_tuning(
+                self.val_limit,
+                self.env_limit,
+                self.table_cap,
+                self.eq_bits,
+                self.eval_target_bits,
+            );
             self.clear_count = next_clear;
             return;
         }
@@ -588,6 +624,9 @@ impl Heap {
 
     #[inline]
     pub(crate) fn maybe_clear(&mut self) {
+        if self.eval.bits() < self.eval_target_bits && self.val.len() > 131_072 {
+            self.eval.upgrade(self.eval_target_bits);
+        }
         if self.val.len() > self.val_limit
             || self.env.len() > self.env_limit
             || self.big_bytes > (24 << 20)

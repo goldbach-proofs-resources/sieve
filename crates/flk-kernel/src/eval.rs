@@ -14,7 +14,9 @@ impl Check<'_> {
     #[inline(always)]
     pub(crate) fn eval_cache_key(&self, e: E, env: Env) -> Env {
         let usage = self.p.uses[e as usize];
-        if (usage & 1) != 0 {
+        if usage == 0 {
+            0
+        } else if (usage & 1) != 0 {
             if usage == 1 {
                 self.h.env[env as usize].slot
             } else {
@@ -30,8 +32,6 @@ impl Check<'_> {
             } else {
                 first
             }
-        } else if usage == 0 {
-            0
         } else {
             self.h.env[env as usize].sub
         }

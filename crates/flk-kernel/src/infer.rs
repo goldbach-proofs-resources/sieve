@@ -726,7 +726,13 @@ impl Check<'_> {
                         if pi.tag() != TAG_PI {
                             break;
                         }
-                        let dom = self.eval(pi.a(), env)?;
+                        let dom_e = pi.a();
+                        let dn = self.p.expr(dom_e);
+                        let dom = if dn.tag() == TAG_BVAR && (dn.b() as usize) < peeled {
+                            self.h.args[start_i + peeled - 1 - (dn.b() as usize)]
+                        } else {
+                            self.eval(dom_e, env)?
+                        };
                         let x = self.h.args[i];
                         self.check(x, dom)?;
                         e = pi.b();

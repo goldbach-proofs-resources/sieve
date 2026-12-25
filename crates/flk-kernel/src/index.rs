@@ -47,9 +47,19 @@ pub(crate) struct Index {
     entries: Vec<u64>,
     len: usize,
     shift: u32,
+    half_cap_limit: usize,
 }
 
 impl Index {
+    pub(crate) fn with_half_cap_limit(half_cap_limit: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            len: 0,
+            shift: 0,
+            half_cap_limit,
+        }
+    }
+
     pub(crate) fn with_capacity(expected_items: usize) -> Self {
         if expected_items == 0 {
             return Self::default();
@@ -70,6 +80,7 @@ impl Index {
             entries,
             len: 0,
             shift,
+            half_cap_limit: 0,
         }
     }
 
@@ -146,7 +157,9 @@ impl Index {
         hash: u32,
         same: impl Fn(usize) -> bool,
     ) -> Option<u32> {
-        if (self.len + 1) * 4 >= self.entries.len() * 3 {
+        let cap = self.entries.len();
+        if (self.len + 1) * 2 >= cap && (cap < self.half_cap_limit || (self.len + 1) * 4 >= cap * 3)
+        {
             self.grow();
         }
         let mask = self.entries.len() - 1;
@@ -238,9 +251,18 @@ impl Index {
 pub(crate) struct DenseIndex {
     entries: Vec<u64>,
     shift: u32,
+    half_cap_limit: usize,
 }
 
 impl DenseIndex {
+    pub(crate) fn with_half_cap_limit(half_cap_limit: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            shift: 0,
+            half_cap_limit,
+        }
+    }
+
     #[cold]
     fn grow(&mut self) {
         let n = (self.entries.len() * 2).max(2_048);
@@ -282,7 +304,12 @@ impl DenseIndex {
         hash: u32,
         same: impl Fn(usize) -> bool,
     ) -> Option<u32> {
-        if next_id * 4 >= self.entries.len() * 3 {
+        let cap = self.entries.len();
+        // Keep load factor <= 50% while `cap < half_cap_limit` (cutting Knuth unsuccessful
+        // linear-probe chains from 8.5 to 2.5 across the steady-state working range), then
+        // allow up to 75% once `cap >= half_cap_limit` so mid-declaration overshoots past
+        // `val_limit` never double the table and get discarded by `clear_and_shrink`.
+        if next_id * 2 >= cap && (cap < self.half_cap_limit || next_id * 4 >= cap * 3) {
             self.grow();
         }
         let mask = self.entries.len() - 1;
@@ -312,51 +339,153 @@ pub(crate) struct ValueBucket2 {
 
 const _: () = assert!(std::mem::size_of::<ValueBucket2>() == 24);
 
-/// Fixed-size 2-way set-associative evaluation cache `(src_expr, env_key) -> V`.
+#[cfg(not(target_arch = "wasm32"))]
+#[repr(u8)]
+enum ValueStorage {
+    B18(Box<[ValueBucket2; 1 << 18]>) = 64 - 18,
+    B19(Box<[ValueBucket2; 1 << 19]>) = 64 - 19,
+    B20(Box<[ValueBucket2; 1 << 20]>) = 64 - 20,
+    B21(Box<[ValueBucket2; 1 << 21]>) = 64 - 21,
+    B22(Box<[ValueBucket2; 1 << 22]>) = 64 - 22,
+    B23(Box<[ValueBucket2; 1 << 23]>) = 64 - 23,
+    B24(Box<[ValueBucket2; 1 << 24]>) = 64 - 24,
+}
+
+#[cfg(target_arch = "wasm32")]
+enum ValueStorage {
+    B17(Box<[ValueBucket2; 1 << 17]>),
+}
+
+impl ValueStorage {
+    fn alloc_array<const N: usize>() -> Box<[ValueBucket2; N]> {
+        vec![ValueBucket2::default(); N]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed ValueCache bucket count")
+    }
+
+    fn new_bits(bits: u32) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if bits >= 24 {
+                Self::B24(Self::alloc_array::<{ 1 << 24 }>())
+            } else if bits >= 23 {
+                Self::B23(Self::alloc_array::<{ 1 << 23 }>())
+            } else if bits >= 22 {
+                Self::B22(Self::alloc_array::<{ 1 << 22 }>())
+            } else if bits >= 21 {
+                Self::B21(Self::alloc_array::<{ 1 << 21 }>())
+            } else if bits >= 20 {
+                Self::B20(Self::alloc_array::<{ 1 << 20 }>())
+            } else if bits >= 19 {
+                Self::B19(Self::alloc_array::<{ 1 << 19 }>())
+            } else {
+                Self::B18(Self::alloc_array::<{ 1 << 18 }>())
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = bits;
+            Self::B17(Self::alloc_array::<{ 1 << 17 }>())
+        }
+    }
+
+    #[inline(always)]
+    fn bits(&self) -> u32 {
+        #[cfg(not(target_arch = "wasm32"))]
+        match self {
+            Self::B18(_) => 18,
+            Self::B19(_) => 19,
+            Self::B20(_) => 20,
+            Self::B21(_) => 21,
+            Self::B22(_) => 22,
+            Self::B23(_) => 23,
+            Self::B24(_) => 24,
+        }
+        #[cfg(target_arch = "wasm32")]
+        match self {
+            Self::B17(_) => 17,
+        }
+    }
+}
+
+/// Fixed-tier, zero-bounds-check 2-way set-associative evaluation cache `(src_expr, env_key) -> V`.
 /// Packs a 5-bit non-zero generation (`1..=31`, bits 59..64), 28-bit `src_expr`
 /// (`< MAX_28BIT`, bits 31..59), and 31-bit `env_key` (`< ABS`, bits 0..31) into
-/// a single `u64` key per way. `1 << 18` 2-way buckets = `524,288` entries in `6.0 MiB`
-/// on native targets (`1 << 17` = `262,144` entries in `3.0 MiB` on `wasm32`), keeping
-/// multi-worker random-access tables L3-resident while doubling entry capacity vs 1-way.
+/// a single `u64` key per way. Starts at `1 << 18` buckets (`6 MiB`, or `1 << 17` = `3 MiB`
+/// on `wasm32`) and promotes lazily on large corpora to `1 << 21` (`48 MiB`) or `1 << 24`
+/// (`384 MiB` under large `--session-budget`) using compile-time constant shifts with zero
+/// runtime slice bounds checks.
 pub(crate) struct ValueCache {
-    buckets: Box<[ValueBucket2; 1 << Self::BITS]>,
+    storage: ValueStorage,
     gen_tag: u64,
     dirty: bool,
 }
 
 impl Default for ValueCache {
     fn default() -> Self {
-        Self {
-            buckets: vec![ValueBucket2::default(); 1 << Self::BITS]
-                .into_boxed_slice()
-                .try_into()
-                .expect("fixed ValueCache bucket count"),
-            gen_tag: Self::GEN_STEP,
-            dirty: false,
-        }
+        Self::with_bits(Self::DEFAULT_BITS)
     }
 }
 
 impl ValueCache {
     #[cfg(not(target_arch = "wasm32"))]
-    const BITS: u32 = 18;
+    pub(crate) const DEFAULT_BITS: u32 = 18;
     #[cfg(target_arch = "wasm32")]
-    const BITS: u32 = 17;
+    pub(crate) const DEFAULT_BITS: u32 = 17;
     const GEN_SHIFT: u32 = 59;
     const GEN_STEP: u64 = 1u64 << Self::GEN_SHIFT;
     const MAX_A: u32 = 1 << 28;
     const MAX_B: u32 = 1 << 31;
 
+    pub(crate) fn with_bits(bits: u32) -> Self {
+        Self {
+            storage: ValueStorage::new_bits(bits),
+            gen_tag: Self::GEN_STEP,
+            dirty: false,
+        }
+    }
+
     #[inline(always)]
-    fn pos(key: u64) -> usize {
-        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - Self::BITS)) as usize
+    pub(crate) fn bits(&self) -> u32 {
+        self.storage.bits()
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn upgrade(&mut self, bits: u32) {
+        if bits > self.storage.bits() {
+            self.storage = ValueStorage::new_bits(bits);
+            self.gen_tag = Self::GEN_STEP;
+            self.dirty = false;
+        }
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    fn pos(&self, key: u64) -> usize {
+        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - self.bits())) as usize
     }
 
     #[inline(always)]
     pub(crate) fn get_opt(&self, a: u32, b: u32) -> Option<V> {
         debug_assert!(a < Self::MAX_A && b < Self::MAX_B);
         let key = self.gen_tag | ((a as u64) << 31) | (b as u64);
-        let bkt = &self.buckets[Self::pos(key)];
+        let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        #[cfg(not(target_arch = "wasm32"))]
+        let bkt = match &self.storage {
+            ValueStorage::B18(arr) => &arr[(h >> (64 - 18)) as usize],
+            ValueStorage::B19(arr) => &arr[(h >> (64 - 19)) as usize],
+            ValueStorage::B20(arr) => &arr[(h >> (64 - 20)) as usize],
+            ValueStorage::B21(arr) => &arr[(h >> (64 - 21)) as usize],
+            ValueStorage::B22(arr) => &arr[(h >> (64 - 22)) as usize],
+            ValueStorage::B23(arr) => &arr[(h >> (64 - 23)) as usize],
+            ValueStorage::B24(arr) => &arr[(h >> (64 - 24)) as usize],
+        };
+        #[cfg(target_arch = "wasm32")]
+        let bkt = match &self.storage {
+            ValueStorage::B17(arr) => &arr[(h >> (64 - 17)) as usize],
+        };
         if bkt.k0 == key {
             Some(bkt.v0)
         } else if bkt.k1 == key {
@@ -376,7 +505,21 @@ impl ValueCache {
         debug_assert!(a < Self::MAX_A && b < Self::MAX_B);
         self.dirty = true;
         let key = self.gen_tag | ((a as u64) << 31) | (b as u64);
-        let bkt = &mut self.buckets[Self::pos(key)];
+        let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        #[cfg(not(target_arch = "wasm32"))]
+        let bkt = match &mut self.storage {
+            ValueStorage::B18(arr) => &mut arr[(h >> (64 - 18)) as usize],
+            ValueStorage::B19(arr) => &mut arr[(h >> (64 - 19)) as usize],
+            ValueStorage::B20(arr) => &mut arr[(h >> (64 - 20)) as usize],
+            ValueStorage::B21(arr) => &mut arr[(h >> (64 - 21)) as usize],
+            ValueStorage::B22(arr) => &mut arr[(h >> (64 - 22)) as usize],
+            ValueStorage::B23(arr) => &mut arr[(h >> (64 - 23)) as usize],
+            ValueStorage::B24(arr) => &mut arr[(h >> (64 - 24)) as usize],
+        };
+        #[cfg(target_arch = "wasm32")]
+        let bkt = match &mut self.storage {
+            ValueStorage::B17(arr) => &mut arr[(h >> (64 - 17)) as usize],
+        };
         if bkt.k0 != key {
             bkt.k1 = bkt.k0;
             bkt.v1 = bkt.v0;
@@ -391,9 +534,47 @@ impl ValueCache {
     pub(crate) fn take_slot(&mut self, a: u32, b: u32) -> (usize, ValueBucket2) {
         debug_assert!(a < Self::MAX_A && b < Self::MAX_B);
         let key = self.gen_tag | ((a as u64) << 31) | (b as u64);
-        let idx = Self::pos(key);
-        let prev = self.buckets[idx];
-        self.buckets[idx] = ValueBucket2::default();
+        let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        #[cfg(not(target_arch = "wasm32"))]
+        let (idx, slot) = match &mut self.storage {
+            ValueStorage::B18(arr) => {
+                let idx = (h >> (64 - 18)) as usize;
+                (idx, &mut arr[idx])
+            }
+            ValueStorage::B19(arr) => {
+                let idx = (h >> (64 - 19)) as usize;
+                (idx, &mut arr[idx])
+            }
+            ValueStorage::B20(arr) => {
+                let idx = (h >> (64 - 20)) as usize;
+                (idx, &mut arr[idx])
+            }
+            ValueStorage::B21(arr) => {
+                let idx = (h >> (64 - 21)) as usize;
+                (idx, &mut arr[idx])
+            }
+            ValueStorage::B22(arr) => {
+                let idx = (h >> (64 - 22)) as usize;
+                (idx, &mut arr[idx])
+            }
+            ValueStorage::B23(arr) => {
+                let idx = (h >> (64 - 23)) as usize;
+                (idx, &mut arr[idx])
+            }
+            ValueStorage::B24(arr) => {
+                let idx = (h >> (64 - 24)) as usize;
+                (idx, &mut arr[idx])
+            }
+        };
+        #[cfg(target_arch = "wasm32")]
+        let (idx, slot) = match &mut self.storage {
+            ValueStorage::B17(arr) => {
+                let idx = (h >> (64 - 17)) as usize;
+                (idx, &mut arr[idx])
+            }
+        };
+        let prev = *slot;
+        *slot = ValueBucket2::default();
         (idx, prev)
     }
 
@@ -401,7 +582,20 @@ impl ValueCache {
     #[cold]
     #[inline(never)]
     pub(crate) fn restore_slot(&mut self, idx: usize, prev: ValueBucket2) {
-        self.buckets[idx] = prev;
+        #[cfg(not(target_arch = "wasm32"))]
+        match &mut self.storage {
+            ValueStorage::B18(arr) => arr[idx] = prev,
+            ValueStorage::B19(arr) => arr[idx] = prev,
+            ValueStorage::B20(arr) => arr[idx] = prev,
+            ValueStorage::B21(arr) => arr[idx] = prev,
+            ValueStorage::B22(arr) => arr[idx] = prev,
+            ValueStorage::B23(arr) => arr[idx] = prev,
+            ValueStorage::B24(arr) => arr[idx] = prev,
+        }
+        #[cfg(target_arch = "wasm32")]
+        match &mut self.storage {
+            ValueStorage::B17(arr) => arr[idx] = prev,
+        }
     }
 
     #[inline]
@@ -412,7 +606,20 @@ impl ValueCache {
         self.dirty = false;
         self.gen_tag = self.gen_tag.wrapping_add(Self::GEN_STEP);
         if self.gen_tag == 0 {
-            self.buckets.fill(ValueBucket2::default());
+            #[cfg(not(target_arch = "wasm32"))]
+            match &mut self.storage {
+                ValueStorage::B18(arr) => arr.fill(ValueBucket2::default()),
+                ValueStorage::B19(arr) => arr.fill(ValueBucket2::default()),
+                ValueStorage::B20(arr) => arr.fill(ValueBucket2::default()),
+                ValueStorage::B21(arr) => arr.fill(ValueBucket2::default()),
+                ValueStorage::B22(arr) => arr.fill(ValueBucket2::default()),
+                ValueStorage::B23(arr) => arr.fill(ValueBucket2::default()),
+                ValueStorage::B24(arr) => arr.fill(ValueBucket2::default()),
+            }
+            #[cfg(target_arch = "wasm32")]
+            match &mut self.storage {
+                ValueStorage::B17(arr) => arr.fill(ValueBucket2::default()),
+            }
             self.gen_tag = Self::GEN_STEP;
         }
     }
@@ -593,11 +800,11 @@ mod tests {
     fn value_cache_two_way_retention_mru_eviction_and_get_opt() {
         let mut cache = ValueCache::default();
         let key0 = cache.gen_tag | (1u64 << 31) | 1u64;
-        let target_bucket = ValueCache::pos(key0);
+        let target_bucket = cache.pos(key0);
         let mut colliding = Vec::new();
         for b in 1u32..4_000_000 {
             let k = cache.gen_tag | (1u64 << 31) | u64::from(b);
-            if ValueCache::pos(k) == target_bucket {
+            if cache.pos(k) == target_bucket {
                 colliding.push(b);
                 if colliding.len() == 3 {
                     break;
@@ -692,5 +899,105 @@ mod tests {
         assert_eq!(cache.get(EqCache::MAX_VAL, 1), None);
         cache.put(1, EqCache::MAX_VAL + 5, false);
         assert_eq!(cache.get(1, EqCache::MAX_VAL + 5), None);
+    }
+
+    #[test]
+    fn dense_index_and_index_half_cap_limit_transitions_50_to_75_percent() {
+        // DenseIndex: grows at 50% while cap < half_cap_limit (4096), then allows up to 75% at 4096.
+        let mut dense = DenseIndex::with_half_cap_limit(4_096);
+        let mut vals = vec![0u32];
+        for i in 1u32..=1_024 {
+            let h = mix(i, 17);
+            assert_eq!(dense.register(i as usize, h, |j| vals[j] == i), None);
+            vals.push(i);
+        }
+        assert_eq!(
+            dense.entries.len(),
+            4_096,
+            "at next_id=1024 with half_cap_limit=4096, 2048 table must grow at 50% to 4096"
+        );
+        // Reaching 2,500 items (61% load, > 50% and < 75%) must NOT double past 4096.
+        for i in 1_025u32..=2_500 {
+            let h = mix(i, 17);
+            assert_eq!(dense.register(i as usize, h, |j| vals[j] == i), None);
+            vals.push(i);
+        }
+        assert_eq!(
+            dense.entries.len(),
+            4_096,
+            "at cap == half_cap_limit (4096), load up to 75% must not double"
+        );
+        // Reaching 3,072 items (75% load) doubles to 8192.
+        for i in 2_501u32..=3_072 {
+            let h = mix(i, 17);
+            assert_eq!(dense.register(i as usize, h, |j| vals[j] == i), None);
+            vals.push(i);
+        }
+        assert_eq!(dense.entries.len(), 8_192);
+        // Verify lookup still finds earlier items across resizes.
+        assert_eq!(
+            dense.register(vals.len(), mix(42, 17), |j| vals[j] == 42),
+            Some(42)
+        );
+
+        // Index: grows at 50% while cap < half_cap_limit (32_768), then allows up to 75% at 32_768.
+        let mut idx = Index::with_half_cap_limit(32_768);
+        let mut keys = vec![0u32];
+        for i in 1u32..=8_192 {
+            let h = mix(i, 29);
+            assert_eq!(idx.register(i as usize, h, |j| keys[j] == i), None);
+            keys.push(i);
+        }
+        assert_eq!(idx.entries.len(), 32_768);
+        for i in 8_193u32..=20_000 {
+            let h = mix(i, 29);
+            assert_eq!(idx.register(i as usize, h, |j| keys[j] == i), None);
+            keys.push(i);
+        }
+        assert_eq!(
+            idx.entries.len(),
+            32_768,
+            "Index at cap == half_cap_limit must retain 32_768 up to 75% load"
+        );
+        assert_eq!(
+            idx.lookup(mix(12_345, 29), |j| keys[j] == 12_345),
+            Some(12_345)
+        );
+    }
+
+    #[test]
+    fn value_cache_tiered_upgrade_clears_entries_and_is_monotonic() {
+        let mut cache = ValueCache::default();
+        assert_eq!(cache.bits(), ValueCache::DEFAULT_BITS);
+        cache.put(11, 22, 99);
+        assert_eq!(cache.get_opt(11, 22), Some(99));
+        assert!(cache.dirty);
+
+        // Downgrade or same-tier upgrade must be a no-op preserving entries.
+        cache.upgrade(ValueCache::DEFAULT_BITS);
+        assert_eq!(cache.get_opt(11, 22), Some(99));
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            for target_bits in [19u32, 20, 21] {
+                cache.put(33, target_bits, 500 + target_bits);
+                assert_eq!(cache.get_opt(33, target_bits), Some(500 + target_bits));
+                cache.upgrade(target_bits);
+                assert_eq!(cache.bits(), target_bits);
+                assert!(!cache.dirty, "upgrade must reset dirty flag");
+                assert_eq!(
+                    cache.get_opt(33, target_bits),
+                    None,
+                    "upgrade must discard pre-upgrade entries cleanly"
+                );
+                cache.put(44, target_bits, 700 + target_bits);
+                assert_eq!(cache.get_opt(44, target_bits), Some(700 + target_bits));
+                cache.clear();
+                assert_eq!(cache.get_opt(44, target_bits), None);
+            }
+            // Monotonic: requesting a lower tier after upgrading to 21 keeps tier 21.
+            cache.upgrade(19);
+            assert_eq!(cache.bits(), 21);
+        }
     }
 }
