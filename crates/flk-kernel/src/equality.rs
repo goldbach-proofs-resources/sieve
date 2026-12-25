@@ -997,6 +997,9 @@ impl Check<'_> {
                 {
                     a = self.slice(a)[0];
                     b = self.slice(b)[0];
+                    if a == b || (use_uf && self.h.uf_same(a, b)) {
+                        return Ok(true);
+                    }
                     proof_tested = false;
                     observed = false;
                     sep_tested = false;
@@ -1026,7 +1029,7 @@ impl Check<'_> {
                     }
                     a = na;
                     b = nb;
-                    if a == b {
+                    if a == b || (use_uf && self.h.uf_same(a, b)) {
                         return Ok(true);
                     }
                     proof_tested = false;

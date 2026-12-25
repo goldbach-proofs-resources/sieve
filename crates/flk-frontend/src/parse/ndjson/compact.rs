@@ -777,7 +777,7 @@ impl<S: NdjsonSink> NdjsonParser<S> {
             if load_u32(&w[p_ie..]) != head4 || load_u64(&w[p_ie + off..]) != tail8 {
                 break;
             }
-            if !writer.push_under_limit(c as usize, fun, arg) {
+            if !writer.push_checked(fun, arg) {
                 break;
             }
             c += 1;
@@ -2122,7 +2122,7 @@ mod tests {
         {
             let mut w = builder.app_writer().expect("no mdata yet");
             assert_eq!(w.len(), 2);
-            assert!(w.push_under_limit(2, e0.0, e1.0));
+            assert!(w.push_checked(e0.0, e1.0));
             assert!(w.push_checked(2, e0.0));
             assert!(!w.push_checked(99, 0));
             assert!(!w.push_checked(0, 99));

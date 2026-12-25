@@ -543,16 +543,7 @@ impl DirectAppWriter<'_> {
         if id >= MAX_28BIT {
             return false;
         }
-        self.push_under_limit(id, fun, arg)
-    }
-
-    /// Push one `App(fun, arg)` node when the caller has already proved `id < MAX_28BIT`
-    /// (e.g. `fast_app_run_8` where `c < 100_000_000 < MAX_28BIT`).
-    #[inline(always)]
-    pub fn push_under_limit(&mut self, id: usize, fun: u32, arg: u32) -> bool {
-        debug_assert_eq!(id, self.exprs.len());
         debug_assert_eq!(id, self.uses.len());
-        debug_assert!(id < MAX_28BIT);
         let Some(&uf) = self.uses.get(fun as usize) else {
             return false;
         };
