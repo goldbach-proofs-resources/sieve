@@ -1130,6 +1130,7 @@ fn run_ndjson_bench(mode: BenchMode) -> NdjsonBenchReport {
         policy: CheckPolicy::StrictArena,
         cache_shard_limit: 4096,
         verify_cache_rate: 0,
+        session_budget_mib: 0,
     };
     let (check1_t, (out1, st1)) = measure_adaptive(warmups, min_iters, max_iters, budget, || {
         check_ndjson_bytes_with_config(black_box(&bytes), cfg_1t)
@@ -1145,6 +1146,7 @@ fn run_ndjson_bench(mode: BenchMode) -> NdjsonBenchReport {
         policy: CheckPolicy::StrictArena,
         cache_shard_limit: 4096,
         verify_cache_rate: 0,
+        session_budget_mib: 0,
     };
     let (check_mt_t, (out_mt, st_mt)) =
         measure_adaptive(warmups, min_iters, max_iters, budget, || {

@@ -107,6 +107,9 @@ impl WordMask {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+const FREE_TABLE_BITS: u32 = 16;
+#[cfg(target_arch = "wasm32")]
 const FREE_TABLE_BITS: u32 = 15;
 const FREE_TABLE_LEN: usize = 1 << FREE_TABLE_BITS;
 const FREE_DEPTH_LIMIT: u16 = 192;
@@ -538,27 +541,52 @@ impl Check<'_> {
                 }
             }
             TAG_APP => {
-                let sa = p.uses[a as usize] & BVAR_MASK;
-                let ma = if (sa & HIGH_USE) == 0 {
-                    u128::from(sa)
-                } else {
-                    let m = Self::free_mask_rec(p, captures, a, next_rem, budget);
-                    if (m & MASK_RETAIN_ENV) != 0 {
+                let mut acc = 0u128;
+                let mut cur_a = a;
+                let mut cur_b = b;
+                loop {
+                    let sb = p.uses[cur_b as usize] & BVAR_MASK;
+                    let mb = if (sb & HIGH_USE) == 0 {
+                        u128::from(sb)
+                    } else {
+                        let m = Self::free_mask_rec(p, captures, cur_b, next_rem, budget);
+                        if (m & MASK_RETAIN_ENV) != 0 {
+                            return MASK_RETAIN_ENV;
+                        }
+                        m
+                    };
+                    acc |= mb;
+                    let sa = p.uses[cur_a as usize] & BVAR_MASK;
+                    if (sa & HIGH_USE) == 0 {
+                        acc |= u128::from(sa);
+                        break;
+                    }
+                    let abkt = free_bucket(cur_a);
+                    if let Some(cached) = captures.free[abkt].get(cur_a) {
+                        if (cached & MASK_RETAIN_ENV) != 0 {
+                            return MASK_RETAIN_ENV;
+                        }
+                        acc |= cached;
+                        break;
+                    }
+                    let anode = p.expr(cur_a);
+                    if anode.tag() == TAG_APP {
+                        if *budget == 0 {
+                            return MASK_RETAIN_ENV;
+                        }
+                        *budget -= 1;
+                        cur_a = anode.a();
+                        cur_b = anode.b();
+                        continue;
+                    }
+                    let ma = Self::free_mask_rec(p, captures, cur_a, next_rem, budget);
+                    if (ma & MASK_RETAIN_ENV) != 0 {
                         return MASK_RETAIN_ENV;
                     }
-                    m
-                };
-                let sb = p.uses[b as usize] & BVAR_MASK;
-                let mb = if (sb & HIGH_USE) == 0 {
-                    u128::from(sb)
-                } else {
-                    let m = Self::free_mask_rec(p, captures, b, next_rem, budget);
-                    if (m & MASK_RETAIN_ENV) != 0 {
-                        return MASK_RETAIN_ENV;
-                    }
-                    m
-                };
-                ma | mb
+                    acc |= ma;
+                    break;
+                }
+                acc
             }
             TAG_PROJ => {
                 let sb = p.uses[b as usize] & BVAR_MASK;

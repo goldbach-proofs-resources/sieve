@@ -1793,3 +1793,69 @@ fn issue310_peak_rss_mib_cross_platform_units_and_live_query() {
         "expected positive plausible peak RSS in MiB, got {rss}"
     );
 }
+
+#[test]
+fn issue448_cli_session_budget_parsing_and_validation() {
+    let cli_space = parse_args_from(
+        [
+            "--session-budget".to_string(),
+            "6144".to_string(),
+            "foo.ndjson".to_string(),
+        ]
+        .into_iter(),
+    )
+    .unwrap();
+    assert_eq!(cli_space.session_budget_mib, Some(6144));
+
+    let cli_eq = parse_args_from(
+        [
+            "--session-budget=4096".to_string(),
+            "foo.ndjson".to_string(),
+        ]
+        .into_iter(),
+    )
+    .unwrap();
+    assert_eq!(cli_eq.session_budget_mib, Some(4096));
+
+    assert!(
+        parse_args_from(["--session-budget".to_string(), "0".to_string()].into_iter()).is_err(),
+        "--session-budget 0 must be rejected"
+    );
+    assert!(
+        parse_args_from(["--session-budget=0".to_string()].into_iter()).is_err(),
+        "--session-budget=0 must be rejected"
+    );
+    assert!(
+        parse_args_from(["--session-budget".to_string(), "abc".to_string()].into_iter()).is_err(),
+        "non-numeric --session-budget must be rejected"
+    );
+    assert!(
+        parse_args_from(
+            [
+                "--session-budget".to_string(),
+                "18446744073709551615".to_string()
+            ]
+            .into_iter()
+        )
+        .is_err(),
+        "overflowing --session-budget must be rejected"
+    );
+    assert!(
+        parse_args_from(["--session-budget".to_string()].into_iter()).is_err(),
+        "missing --session-budget value must be rejected"
+    );
+    assert!(
+        parse_args_from(
+            [
+                "--session-budget".to_string(),
+                "4096".to_string(),
+                "--diff-receipt".to_string(),
+                "a.json".to_string(),
+                "b.json".to_string(),
+            ]
+            .into_iter()
+        )
+        .is_err(),
+        "--session-budget cannot be combined with --diff-receipt"
+    );
+}

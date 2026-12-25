@@ -495,6 +495,7 @@ pub(crate) fn run_ndjson_mode(cli: &CliArgs) -> ! {
         num_threads: eff_threads,
         policy,
         verify_cache_rate: cli.verify_cache_rate,
+        session_budget_mib: cli.session_budget_mib.unwrap_or(0),
         ..CheckConfig::default()
     };
 

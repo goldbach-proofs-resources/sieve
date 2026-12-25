@@ -1071,7 +1071,7 @@ fn contiguous_q2_tail_steal_makes_strict_progress_without_ping_pong_livelock() {
     let p = owned.view(&a);
     let ns = SharedNaturals::default();
     for _ in 0..32 {
-        let checked = run_program_phases(&p, &Primitives::new(&p), &ns, 4)
+        let checked = run_program_phases(&p, &Primitives::new(&p), &ns, 4, 0)
             .expect("4-worker Q2 tail steal must terminate without livelock");
         assert_eq!(checked, 18);
     }
@@ -2658,4 +2658,190 @@ fn pr442_tx_warm_heap_reuse_clears_unit_like_cache() {
         "warm-heap reuse across add_decl must clear heap.unit_like"
     );
     tx.rollback();
+}
+
+#[test]
+fn issue448_session_budget_tiers_eq_cache_and_spike_reset_invariants() {
+    use crate::index::EqCache;
+    use crate::{MAX_HEAP_ENVS, MAX_HEAP_VALS};
+
+    // 1. Default mode (`session_budget_mib == 0`) must match exact compact default tiers
+    //    and never accidentally enter the budgeted table.
+    let z1 = Heap::for_workers_with_budget(1, 0);
+    let z4 = Heap::for_workers_with_budget(4, 0);
+    let z8 = Heap::for_workers_with_budget(8, 0);
+    assert_eq!(z1.val_limit, crate::heap::SINGLE_THREAD_HEAP_VAL_LIMIT);
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(z4.val_limit, crate::heap::MODERATE_PARALLEL_HEAP_VAL_LIMIT);
+    assert_eq!(z8.val_limit, crate::heap::DEFAULT_HEAP_VAL_LIMIT);
+    for w in [1usize, 2, 4, 8] {
+        let base = Heap::for_workers(w);
+        let zero = Heap::for_workers_with_budget(w, 0);
+        assert_eq!(zero.val_limit, base.val_limit, "w={w} val_limit mismatch");
+        assert_eq!(zero.env_limit, base.env_limit, "w={w} env_limit mismatch");
+        assert_eq!(zero.table_cap, base.table_cap, "w={w} table_cap mismatch");
+    }
+
+    // 2. Monotonic tier scaling & zero-mid-cycle-grow invariants across every budget band.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let budgets = [64usize, 200, 400, 800, 1_600, 3_000, 6_144, 8_192];
+        let mut prev_val = 0usize;
+        let mut prev_cap = 0usize;
+        for b in budgets {
+            let h = Heap::for_workers_with_budget(1, b);
+            assert!(
+                h.table_cap.is_power_of_two(),
+                "budget={b}: table_cap must be power of two"
+            );
+            assert!(
+                h.val_limit * 4 < h.table_cap * 3,
+                "budget={b}: val_limit must stay below 75% grow threshold"
+            );
+            assert!(
+                h.env_limit * 4 < h.table_cap * 3,
+                "budget={b}: env_limit must stay below 75% grow threshold"
+            );
+            assert!(
+                h.val_limit < EqCache::MAX_VAL as usize,
+                "budget={b}: val_limit must fit inside EqCache::MAX_VAL"
+            );
+            assert!(h.val_limit < MAX_HEAP_VALS);
+            assert!(h.env_limit < MAX_HEAP_ENVS);
+            assert!(
+                h.val_limit >= prev_val && h.table_cap >= prev_cap,
+                "budget={b}: tiers must scale monotonically"
+            );
+            prev_val = h.val_limit;
+            prev_cap = h.table_cap;
+        }
+        // Multi-worker budget divides per worker.
+        let h_j1 = Heap::for_workers_with_budget(1, 6_144);
+        let h_j4 = Heap::for_workers_with_budget(4, 6_144);
+        assert!(h_j1.val_limit > h_j4.val_limit);
+        assert_eq!(h_j1.val_limit, 33_000_000);
+        assert_eq!(h_j4.val_limit, 8_300_000);
+
+        // Spike clear must preserve configured budget limits and EqCache tuning.
+        let mut spike = Heap::for_workers_with_budget(1, 200);
+        spike.equal.put(1, 2, true);
+        assert_eq!(spike.equal.get(1, 2), Some(true));
+        spike.clear();
+        assert_eq!(spike.equal.get(1, 2), None);
+        assert_eq!(spike.val_limit, 1_040_000);
+        assert_eq!(spike.table_cap, 2_097_152);
+    }
+
+    // 3. EqCache::with_bits clamps cleanly and isolates entries across clears.
+    for bits in [4u32, 12, 18, 21, 28] {
+        let mut eq = EqCache::with_bits(bits);
+        assert_eq!(eq.get(3, 5), None);
+        eq.put(3, 5, true);
+        eq.put(7, 9, false);
+        assert_eq!(eq.get(5, 3), Some(true));
+        assert_eq!(eq.get(7, 9), Some(false));
+        eq.clear();
+        assert_eq!(eq.get(3, 5), None);
+        assert_eq!(eq.get(7, 9), None);
+    }
+
+    // 4. End-to-end CheckConfig::session_budget_mib smoke check.
+    let mut arena = GlobalArena::new();
+    let prop = arena.intern_expr(ExprInput::Sort(crate::types::LevelId::ZERO));
+    let n_a = arena.intern_name_str(NameId::ANONYMOUS, "BudgetA");
+    arena.push_decl(Decl::Axiom {
+        name: n_a,
+        level_params: Box::default(),
+        ty: prop,
+        is_unsafe: false,
+    });
+    let cfg = CheckConfig {
+        num_threads: 1,
+        policy: CheckPolicy::StrictArena,
+        session_budget_mib: 512,
+        ..CheckConfig::default()
+    };
+    let (out, _) = crate::check_arena_v2(&arena, cfg);
+    assert!(matches!(out, KernelOutcome::Accepted));
+    let (out2, _) = crate::check_arena_v2_consuming(&mut arena, cfg);
+    assert!(matches!(out2, KernelOutcome::Accepted));
+}
+
+#[test]
+fn issue448_free_mask_rec_app_spine_parity_and_budget_cap() {
+    let mut a = GlobalArena::new();
+    let prop = a.intern_expr(ExprInput::Sort(crate::types::LevelId::ZERO));
+    let bv2 = a.intern_expr(ExprInput::BVar(2));
+    let bv16 = a.intern_expr(ExprInput::BVar(16));
+    let bv25 = a.intern_expr(ExprInput::BVar(25));
+
+    // 1. 40-arg left-nested `TAG_APP` spine mixing low BVars, high BVars, and a closed binder.
+    let lam_inner = a.intern_expr(ExprInput::Lam {
+        binder_name: NameId::ANONYMOUS,
+        domain_ty: prop,
+        body: bv25,
+        binder_info: crate::types::BinderInfo::Default,
+    });
+    let mut spine = bv16;
+    for k in 0..40usize {
+        let arg = match k % 5 {
+            0 => bv2,
+            1 => lam_inner,
+            2 => a.intern_expr(ExprInput::BVar(18 + (k as u32 % 4))),
+            _ => prop,
+        };
+        spine = a.intern_expr(ExprInput::App {
+            fn_id: spine,
+            arg_id: arg,
+        });
+    }
+
+    // 2. 1,500-arg left-nested `TAG_APP` spine strictly exceeding `FREE_BUDGET_LIMIT = 1024`,
+    //    with its `BVar(30)` base also appearing in the outermost `arg` (so `BVar(30)` is
+    //    pre-cached in `captures.free` before walking down the spine): must hit
+    //    `MASK_RETAIN_ENV` (`1 << 127`) cleanly in both hybrid and pure-iter modes.
+    let bv30 = a.intern_expr(ExprInput::BVar(30));
+    let mut huge_spine = bv30;
+    for _ in 0..1_500 {
+        huge_spine = a.intern_expr(ExprInput::App {
+            fn_id: huge_spine,
+            arg_id: prop,
+        });
+    }
+    huge_spine = a.intern_expr(ExprInput::App {
+        fn_id: huge_spine,
+        arg_id: bv30,
+    });
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let p = owned.view(&a);
+    let ns = SharedNaturals::default();
+    let mut c = Check::new(&p, Primitives::new(&p), &ns);
+
+    let expected_spine = (1u128 << 16)
+        | (1u128 << 2)
+        | (1u128 << 24)
+        | (1u128 << 18)
+        | (1u128 << 19)
+        | (1u128 << 20)
+        | (1u128 << 21);
+    let m_hyb = c.free_mask_for_test(spine.0);
+    let m_iter = c.free_mask_iter_for_test(spine.0);
+    assert_eq!(m_hyb, expected_spine, "40-arg TAG_APP spine mask mismatch");
+    assert_eq!(
+        m_hyb, m_iter,
+        "hybrid vs iter TAG_APP spine parity mismatch"
+    );
+
+    let huge_hyb = c.free_mask_for_test(huge_spine.0);
+    let huge_iter = c.free_mask_iter_for_test(huge_spine.0);
+    assert_ne!(
+        huge_hyb & (1u128 << 127),
+        0,
+        "1,500-arg TAG_APP spine must respect FREE_BUDGET_LIMIT and return MASK_RETAIN_ENV"
+    );
+    assert_eq!(
+        huge_hyb, huge_iter,
+        "hybrid vs iter budget-cap parity mismatch on 1,500-arg TAG_APP spine"
+    );
 }

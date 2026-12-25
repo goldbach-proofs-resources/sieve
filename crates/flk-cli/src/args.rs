@@ -35,6 +35,7 @@ pub(crate) struct CliArgs {
     pub(crate) no_regressions: bool,
     pub(crate) verify_builtins: bool,
     pub(crate) verify_cache_rate: u32,
+    pub(crate) session_budget_mib: Option<usize>,
     pub(crate) stats: bool,
     pub(crate) json: bool,
     pub(crate) help: bool,
@@ -91,6 +92,7 @@ pub(crate) fn print_usage() {
          \x20 --verify-builtins        Verify canonical signatures & semantics of kernel-accelerated built-in primitives\n\
          \x20 --verify-caches          Cross-audit every kernel cache hit by uncached recomputation (rate 1)\n\
          \x20 --verify-sample <N>      Cross-audit 1 out of every N kernel cache hits (N >= 1)\n\
+         \x20 --session-budget <MiB>   Enable budgeted high-throughput worker heap retention strategy (MiB >= 1)\n\
          \x20 --sandbox-strict         Linux zero-filesystem Landlock+seccomp sandbox (forbids open/openat after input load; in --serve-kproof mode blocks file-path kproofs)\n\
          \x20 --kernel-v2              Compatibility no-op (unified value-domain kernel is the sole engine)\n\
          \x20 --stats                  Print verification statistics to stderr\n\
@@ -125,6 +127,19 @@ fn parse_verify_sample_rate(val: &str) -> Result<u32, String> {
         return Err("--verify-sample must be >= 1".to_string());
     }
     Ok(rate)
+}
+
+fn parse_session_budget_mib(val: &str) -> Result<usize, String> {
+    let mib = val
+        .parse::<usize>()
+        .map_err(|_| format!("invalid --session-budget value: {val:?}"))?;
+    if mib == 0 {
+        return Err("--session-budget must be >= 1".to_string());
+    }
+    if (mib as u64).checked_mul(1024 * 1024).is_none() {
+        return Err(format!("--session-budget overflows byte budget: {val:?}"));
+    }
+    Ok(mib)
 }
 
 fn push_allowed_axioms(slot: &mut Option<Vec<String>>, raw: &str) {
@@ -218,6 +233,14 @@ pub(crate) fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<C
                     "--verify-sample requires a positive integer (>= 1)",
                 )?;
                 cli.verify_cache_rate = parse_verify_sample_rate(&val)?;
+            }
+            ("--session-budget", inline) => {
+                let val = take_opt_val(
+                    inline,
+                    &mut it,
+                    "--session-budget requires a positive integer (MiB >= 1)",
+                )?;
+                cli.session_budget_mib = Some(parse_session_budget_mib(&val)?);
             }
             ("--sandbox-strict", None) => cli.sandbox_strict = true,
             ("--kernel-v2", None) => {
@@ -357,6 +380,7 @@ fn validate_cli_args(cli: &CliArgs) -> Result<(), String> {
             || cli.policy.is_some()
             || cli.verify_builtins
             || cli.verify_cache_rate != 0
+            || cli.session_budget_mib.is_some()
             || cli.allowed_axioms.is_some()
             || !cli.check_axioms_of.is_empty()
             || cli.receipt_out.is_some()

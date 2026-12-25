@@ -156,6 +156,7 @@ fn deep_right_app_and_let_chain_succeed_on_small_1mib_stack() {
                 policy: CheckPolicy::StrictArena,
                 cache_shard_limit: 0,
                 verify_cache_rate: 0,
+                session_budget_mib: 0,
             };
             let (out1, _) = check_arena_v2(&app_arena, cfg);
             assert!(
@@ -326,6 +327,7 @@ fn compiler_partial_two_pass_and_isolation_matches_v1() {
         policy: CheckPolicy::OleanLibrary,
         cache_shard_limit: 0,
         verify_cache_rate: 0,
+        session_budget_mib: 0,
     };
     let (v1_out, v1_stats) = check_arena_chunk_parallel(&arena, cfg);
     let (v2_out, v2_stats) = check_arena_v2(&arena, cfg);
@@ -459,6 +461,7 @@ fn streaming_v2_session_multi_wave_theorems_and_rollback() {
         policy: CheckPolicy::OleanLibrary,
         cache_shard_limit: 0,
         verify_cache_rate: 0,
+        session_budget_mib: 0,
     };
     let mut session = StreamingV2Session::new(cfg);
     assert!(matches!(
@@ -737,6 +740,7 @@ fn mdata_canonical_stripping_matches_v1_in_v2() {
         policy: CheckPolicy::StrictArena,
         cache_shard_limit: 0,
         verify_cache_rate: 0,
+        session_budget_mib: 0,
     };
     let (v1_out, _) = check_arena_chunk_parallel(&arena, cfg);
     let (v2_out, _) = check_arena_v2(&arena, cfg);
@@ -2651,6 +2655,7 @@ fn issue_316_eq_iter_speculative_congruence_and_reduce_iter() {
         policy: CheckPolicy::StrictArena,
         cache_shard_limit: 0,
         verify_cache_rate: 0,
+        session_budget_mib: 0,
     };
     let (v2_out, _) = check_arena_v2(&arena, cfg);
     assert!(
@@ -3075,6 +3080,7 @@ fn issue_316_left_nested_let_and_deep_k_reduction_on_1mib_stack() {
                 policy: CheckPolicy::StrictArena,
                 cache_shard_limit: 0,
                 verify_cache_rate: 0,
+                session_budget_mib: 0,
             };
             let (out1, _) = check_arena_v2(&let_arena, cfg);
             assert!(
@@ -3323,6 +3329,7 @@ fn issue_345_nested_let_and_reduce_app_on_1mib_stack() {
                 policy: CheckPolicy::StrictArena,
                 cache_shard_limit: 0,
                 verify_cache_rate: 0,
+                session_budget_mib: 0,
             };
             let (out, _) = check_arena_v2(&ty_valid_infer, cfg);
             assert!(
@@ -4001,6 +4008,7 @@ fn issue380_native_depth_256_and_high_use_capture_on_1mib_stack() {
                 policy: CheckPolicy::StrictArena,
                 cache_shard_limit: 0,
                 verify_cache_rate: 0,
+                session_budget_mib: 0,
             };
             let (out, _) = check_arena_v2(&arena, cfg);
             assert!(

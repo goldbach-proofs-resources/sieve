@@ -843,6 +843,7 @@ fn assert_accepted_all_threads(arena: &GlobalArena, policy: CheckPolicy, label: 
                 policy,
                 cache_shard_limit: 4096,
                 verify_cache_rate: 0,
+                session_budget_mib: 0,
             },
         );
         assert!(
@@ -873,6 +874,7 @@ fn assert_rejected_all_threads(
                 policy,
                 cache_shard_limit: 4096,
                 verify_cache_rate: 0,
+                session_budget_mib: 0,
             },
         );
         assert!(
@@ -4232,6 +4234,7 @@ fn m4_parallel_olean_library_skips_unsafe_keeps_partial_opaque_and_counts_trust(
                 policy: CheckPolicy::StrictArena,
                 cache_shard_limit: 4096,
                 verify_cache_rate: 0,
+                session_budget_mib: 0,
             },
         );
         assert!(
@@ -4246,6 +4249,7 @@ fn m4_parallel_olean_library_skips_unsafe_keeps_partial_opaque_and_counts_trust(
                 policy: CheckPolicy::OleanLibrary,
                 cache_shard_limit: 4096,
                 verify_cache_rate: 0,
+                session_budget_mib: 0,
             },
         );
         assert!(
@@ -4561,6 +4565,7 @@ fn m4_parallel_valid_multi_branch_dag_identical_check_stats_1_2_4_8() {
                 policy: CheckPolicy::StrictArena,
                 cache_shard_limit: 4096,
                 verify_cache_rate: 0,
+                session_budget_mib: 0,
             },
         );
         assert!(
@@ -4602,6 +4607,7 @@ fn m4_parallel_valid_multi_branch_dag_identical_check_stats_1_2_4_8() {
                 policy: CheckPolicy::OleanLibrary,
                 cache_shard_limit: 4096,
                 verify_cache_rate: 0,
+                session_budget_mib: 0,
             },
         );
         assert!(matches!(outcome, KernelOutcome::Accepted));
@@ -4635,6 +4641,7 @@ fn m4_parallel_cache_isolation_zero_vs_nonzero_shard_limit_1_2_4_8() {
                     policy: CheckPolicy::StrictArena,
                     cache_shard_limit: shard_limit,
                     verify_cache_rate: 0,
+                    session_budget_mib: 0,
                 },
             );
             assert!(matches!(out, KernelOutcome::Accepted));
@@ -4722,6 +4729,7 @@ fn m4_parallel_cache_isolation_zero_vs_nonzero_shard_limit_1_2_4_8() {
                     policy: CheckPolicy::StrictArena,
                     cache_shard_limit: shard_limit,
                     verify_cache_rate: 0,
+                    session_budget_mib: 0,
                 },
             );
             assert!(
@@ -4771,6 +4779,7 @@ fn m4_parallel_ndjson_bad_and_good_equivalence_1_2_4_8() {
                 policy: CheckPolicy::OleanLibrary,
                 cache_shard_limit: 4096,
                 verify_cache_rate: 0,
+                session_budget_mib: 0,
             },
         );
         assert!(matches!(out, KernelOutcome::Accepted));

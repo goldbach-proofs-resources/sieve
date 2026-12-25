@@ -2095,3 +2095,43 @@ replacement = '''        if let Some(b) = nested_block {
 target = "lib"
 positive_test = "tests::issue446_nested_inductive_non_recursive_index_accepted"
 negative_test = "tests::issue446_nested_inductive_index_mentioning_outer_rejected"
+
+[[guards]]
+id = "v2_capture_free_mask_app_spine_budget_gate"
+category = "capture"
+file = "crates/flk-kernel/src/capture.rs"
+description = "free_mask_rec iterative TAG_APP spine walk must enforce FREE_BUDGET_LIMIT"
+anchor = '''                    if anode.tag() == TAG_APP {
+                        if *budget == 0 {
+                            return MASK_RETAIN_ENV;
+                        }
+                        *budget -= 1;
+                        cur_a = anode.a();
+                        cur_b = anode.b();
+                        continue;
+                    }'''
+replacement = '''                    if anode.tag() == TAG_APP {
+                        if false && *budget == 0 {
+                            return MASK_RETAIN_ENV;
+                        }
+                        *budget = budget.saturating_sub(1);
+                        cur_a = anode.a();
+                        cur_b = anode.b();
+                        continue;
+                    }'''
+target = "lib"
+positive_test = "eval_workspace_tests::hybrid_free_mask_deep_tree_safe_on_1mib_stack"
+negative_test = "eval_workspace_tests::issue448_free_mask_rec_app_spine_parity_and_budget_cap"
+
+[[guards]]
+id = "v2_heap_default_session_budget_zero_gate"
+category = "heap"
+file = "crates/flk-kernel/src/heap.rs"
+description = "Heap::for_workers_with_budget must keep session_budget_mib == 0 on compact default tiers"
+anchor = '''    pub(crate) fn for_workers_with_budget(workers: usize, session_budget_mib: usize) -> Self {
+        if session_budget_mib == 0 || cfg!(target_arch = "wasm32") {'''
+replacement = '''    pub(crate) fn for_workers_with_budget(workers: usize, session_budget_mib: usize) -> Self {
+        if false && (session_budget_mib == 0 || cfg!(target_arch = "wasm32")) {'''
+target = "lib"
+positive_test = "eval_workspace_tests::heap_lazy_captures_maybe_clear_env_bound_and_spike_shrink"
+negative_test = "eval_workspace_tests::issue448_session_budget_tiers_eq_cache_and_spike_reset_invariants"
