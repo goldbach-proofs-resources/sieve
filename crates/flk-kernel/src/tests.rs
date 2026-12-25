@@ -953,7 +953,7 @@ fn issue344_internal_owned_rollback_pending_delta_guard_and_compute_cache() {
     {
         let (mut arena, mut session, prop, type0) = make_base();
         let base_by_name_len = session.owned.by_name.len();
-        let base_exprs_len = session.owned.exprs.len();
+        let base_exprs_len = session.owned.nodes.len();
         let n_good = arena.intern_name_str(NameId::ANONYMOUS, "GoodBeforeBad");
         let n_bad = arena.intern_name_str(NameId::ANONYMOUS, "BadDef");
         arena.push_decl(Decl::Axiom {
@@ -977,7 +977,7 @@ fn issue344_internal_owned_rollback_pending_delta_guard_and_compute_cache() {
         assert_eq!(session.owned.decls.len(), 1);
         assert_eq!(session.owned.synced_decls, 1);
         assert_eq!(session.owned.by_name.len(), base_by_name_len);
-        assert_eq!(session.owned.exprs.len(), base_exprs_len);
+        assert_eq!(session.owned.nodes.len(), base_exprs_len);
         assert_eq!(session.owned.synced_exprs, base_exprs_len);
         assert!(session.owned.first_decline.is_none());
         assert_eq!(session.stats.total_decls, 1);
@@ -1020,7 +1020,7 @@ fn issue344_internal_owned_rollback_pending_delta_guard_and_compute_cache() {
     // 3. `sync_exprs` failure mid-wave rolls back partially synced `exprs`.
     {
         let (mut arena, mut session, _prop, _type0) = make_base();
-        let base_exprs_len = session.owned.exprs.len();
+        let base_exprs_len = session.owned.nodes.len();
         let _valid = arena.intern_bvar(0);
         arena.push_forged_expr_hot(
             ExprHot {
@@ -1036,7 +1036,7 @@ fn issue344_internal_owned_rollback_pending_delta_guard_and_compute_cache() {
         let out = session.verify_wave_durable(&arena, 1);
         assert!(matches!(out, KernelOutcome::Rejected(_)), "{out:?}");
         assert!(session.failed);
-        assert_eq!(session.owned.exprs.len(), base_exprs_len);
+        assert_eq!(session.owned.nodes.len(), base_exprs_len);
         assert_eq!(session.owned.synced_exprs, base_exprs_len);
         assert_eq!(session.owned.decls.len(), 1);
     }
@@ -2306,7 +2306,7 @@ fn issue446_type_ctor_chain_peel_and_prop_ctor_soundness() {
     };
 
     let mut a = GlobalArena::new();
-    let prop = a.intern_sort(LevelId::ZERO);
+    let prop = a.intern_sort(crate::types::LevelId::ZERO);
     let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
     let type0 = a.intern_sort(l1);
     let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
@@ -2548,7 +2548,7 @@ fn issue446_verify_caches_passes_and_catches_poisoned_entries() {
     use crate::types::{BinderInfo, DefinitionSafety, LevelId, ReducibilityHints};
 
     let mut a = GlobalArena::new();
-    let prop = a.intern_sort(LevelId::ZERO);
+    let prop = a.intern_sort(crate::types::LevelId::ZERO);
     let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
     let np = a.intern_name_str(NameId::ANONYMOUS, "P");
     let nq = a.intern_name_str(NameId::ANONYMOUS, "Q");
@@ -3170,7 +3170,7 @@ fn issue447_prop_dom_certified_identity_wrapper_and_impurity_guard() {
     let u_name = a.intern_name_str(NameId::ANONYMOUS, "u");
     let lu = a.intern_level(LevelNode::Param(u_name));
     let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
-    let prop = a.intern_sort(LevelId::ZERO);
+    let prop = a.intern_sort(crate::types::LevelId::ZERO);
     let type0 = a.intern_sort(l1);
     let sort_u = a.intern_sort(lu);
     let b0 = a.intern_expr(ExprInput::BVar(0));
@@ -3360,7 +3360,7 @@ fn issue447_inert_whnf_fast_forward_and_k_impurity_propagation() {
     let u = a.intern_name_str(NameId::ANONYMOUS, "u");
     let lu = a.intern_level(LevelNode::Param(u));
     let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
-    let prop = a.intern_sort(LevelId::ZERO);
+    let prop = a.intern_sort(crate::types::LevelId::ZERO);
     let type0 = a.intern_sort(l1);
     let sort_u = a.intern_sort(lu);
     let b0 = a.intern_expr(ExprInput::BVar(0));
@@ -3641,7 +3641,7 @@ fn issue465_cold_error_sentinels_root_cache_apps_from_span_and_lazy_compare_path
     let mut a = GlobalArena::new();
     let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
     let l2 = a.intern_level(LevelNode::Succ(l1));
-    let prop = a.intern_sort(LevelId::ZERO);
+    let prop = a.intern_sort(crate::types::LevelId::ZERO);
     let type0 = a.intern_sort(l1);
     let type1 = a.intern_sort(l2);
     let b0 = a.intern_expr(ExprInput::BVar(0));
@@ -3831,5 +3831,94 @@ fn issue465_cold_error_sentinels_root_cache_apps_from_span_and_lazy_compare_path
         assert!(c2.eq(lhs, rhs).unwrap());
         assert!(!c2.eq(lhs, rhs_b).unwrap());
         assert!(c2.last_err.is_none());
+    }
+}
+
+#[test]
+fn v6_route_a_app_interning_parity_across_all_arities_and_splits() {
+    let mut a = GlobalArena::new();
+    let prop = a.intern_sort(crate::types::LevelId::ZERO);
+    let nf = a.intern_name_str(NameId::ANONYMOUS, "f");
+    let na = a.intern_name_str(NameId::ANONYMOUS, "a");
+    let nb = a.intern_name_str(NameId::ANONYMOUS, "b");
+    let nc = a.intern_name_str(NameId::ANONYMOUS, "c");
+    a.push_decl(Decl::Axiom {
+        name: nf,
+        level_params: Box::default(),
+        ty: prop,
+        is_unsafe: false,
+    });
+    for n in [na, nb, nc] {
+        a.push_decl(Decl::Axiom {
+            name: n,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+    }
+    let ef = a.intern_const(nf, &[]);
+    let ea = a.intern_const(na, &[]);
+    let eb = a.intern_const(nb, &[]);
+    let ec = a.intern_const(nc, &[]);
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    let mut c = Check::new(&view, prim, &nats);
+    c.limit = view.decls.len() as u32;
+
+    let vf = c.eval(ef.0, 0).unwrap();
+    let va = c.eval(ea.0, 0).unwrap();
+    let vb = c.eval(eb.0, 0).unwrap();
+    let vc = c.eval(ec.0, 0).unwrap();
+    let pool = [va, vb, vc, va, vc, vb, vb, va, vc, vc, va, vb];
+
+    let full_app = c.apps(vf, &pool);
+    let (full_span, full_len) = c.arg_span(full_app);
+    assert_eq!(full_len, pool.len());
+
+    for arity in 1..=pool.len() {
+        let slice = &pool[..arity];
+        let v_apps = c.apps(vf, slice);
+        let v_reg = c.reg(vf, slice);
+        let v_span = c.apps_from_span(vf, full_span, arity);
+        let v_reg_span = c.reg_from_span(vf, full_span, arity);
+        let v_plus_one = c.reg_from_span_plus_one(vf, full_span, arity - 1, pool[arity - 1]);
+        assert_eq!(v_reg, v_apps, "reg mismatch at arity {arity}");
+        assert_eq!(v_span, v_apps, "apps_from_span mismatch at arity {arity}");
+        assert_eq!(
+            v_reg_span, v_apps,
+            "reg_from_span mismatch at arity {arity}"
+        );
+        assert_eq!(
+            v_plus_one, v_apps,
+            "reg_from_span_plus_one mismatch at arity {arity}"
+        );
+        match arity {
+            1 => assert_eq!(c.reg1(vf, slice[0]), v_apps),
+            2 => assert_eq!(c.reg2(vf, slice[0], slice[1]), v_apps),
+            3 => assert_eq!(c.reg_fixed::<3>(vf, slice.try_into().unwrap()), v_apps),
+            4 => assert_eq!(c.reg_fixed::<4>(vf, slice.try_into().unwrap()), v_apps),
+            5 => assert_eq!(c.reg_fixed::<5>(vf, slice.try_into().unwrap()), v_apps),
+            6 => assert_eq!(c.reg_fixed::<6>(vf, slice.try_into().unwrap()), v_apps),
+            7 => assert_eq!(c.reg_fixed::<7>(vf, slice.try_into().unwrap()), v_apps),
+            8 => assert_eq!(c.reg_fixed::<8>(vf, slice.try_into().unwrap()), v_apps),
+            _ => {}
+        }
+        // Verify `apps_extend` and `apps_from_span_extend` across every split point `1..arity`.
+        for split in 1..arity {
+            let prefix = c.apps(vf, &slice[..split]);
+            let ext_slice = c.apps(prefix, &slice[split..]);
+            let ext_span = c.apps_from_span(prefix, full_span + split, arity - split);
+            assert_eq!(
+                ext_slice, v_apps,
+                "apps_extend mismatch at arity={arity}, split={split}"
+            );
+            assert_eq!(
+                ext_span, v_apps,
+                "apps_from_span_extend mismatch at arity={arity}, split={split}"
+            );
+        }
     }
 }

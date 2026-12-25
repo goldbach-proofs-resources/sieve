@@ -4,12 +4,15 @@ use num_bigint::BigUint;
 use rustc_hash::FxHashMap as Map;
 
 use crate::compute::{ComputeScratch, SharedNaturals};
-use crate::index::{fold, mix};
+use crate::index::{
+    app_hash_finish, app_hash_init, app_hash_pair, app_hash_slice, app_hash_step,
+    app_hash_two_slices, hash2, hash3,
+};
 use crate::locals::{self, mark, merge};
 use crate::nat::Primitives;
 use crate::source::{
     self, DeclEntry, DeclKind, List, Name, ProgramView, BVAR_MASK, E, PARTIAL_BIT, SKIPPED_PARTIAL,
-    SKIPPED_UNSAFE,
+    SKIPPED_UNSAFE, TAG_BVAR,
 };
 #[cfg(any(test, feature = "verify-caches"))]
 use crate::verify_cache::CacheVerifyState;
@@ -17,19 +20,6 @@ use crate::{
     Binding, Env, Heap, Memo, Scope, SmallArgs, TransparencyMode, V2Error, Val, ABS, MAX_HEAP_ARGS,
     MAX_HEAP_ENVS, MAX_HEAP_VALS, MAX_NATIVE_OS_DEPTH, R, V,
 };
-
-#[inline(always)]
-fn eq_v_slice(a: &[V], b: &[V]) -> bool {
-    debug_assert_eq!(a.len(), b.len());
-    match a.len() {
-        0 => true,
-        1 => a[0] == b[0],
-        2 => a[0] == b[0] && a[1] == b[1],
-        3 => a[0] == b[0] && a[1] == b[1] && a[2] == b[2],
-        4 => a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3],
-        _ => a == b,
-    }
-}
 
 #[repr(C)]
 pub(crate) struct Check<'a> {
@@ -251,7 +241,7 @@ impl<'a> Check<'a> {
         let id = vals.len();
         if let Some(existing) = self.h.ids.register(
             id,
-            mix(n ^ 0x615b_e7ab, l),
+            hash2(n ^ 0x615b_e7ab, l),
             |j| matches!(vals[j], Val::Const(n2, l2) if n2 == n && l2 == l),
         ) {
             return existing;
@@ -266,7 +256,7 @@ impl<'a> Check<'a> {
         let id = vals.len();
         if let Some(existing) = self.h.ids.register(
             id,
-            mix(fold(d, s.0) ^ 0x537a_dc47, s.1),
+            hash3(d ^ 0x537a_dc47, s.0, s.1),
             |j| matches!(vals[j], Val::Lam(d2, s2) if d2 == d && s2 == s),
         ) {
             return existing;
@@ -282,7 +272,7 @@ impl<'a> Check<'a> {
         let id = vals.len();
         if let Some(existing) = self.h.ids.register(
             id,
-            mix(fold(d, s.0) ^ 0x172d_7111, s.1),
+            hash3(d ^ 0x172d_7111, s.0, s.1),
             |j| matches!(vals[j], Val::Pi(d2, s2) if d2 == d && s2 == s),
         ) {
             return existing;
@@ -298,7 +288,7 @@ impl<'a> Check<'a> {
         let id = vals.len();
         if let Some(existing) = self.h.ids.register(
             id,
-            mix(fold(n, i) ^ 0xfb77_836d, x),
+            hash3(n ^ 0xfb77_836d, i, x),
             |j| matches!(vals[j], Val::Proj(n2, i2, x2) if n2 == n && i2 == i && x2 == x),
         ) {
             return existing;
@@ -314,7 +304,7 @@ impl<'a> Check<'a> {
         let id = vals.len();
         if let Some(existing) = self.h.ids.register(
             id,
-            mix(i ^ 0x3972_5e09, ty),
+            hash2(i ^ 0x3972_5e09, ty),
             |j| matches!(vals[j], Val::Local(i2, t2) if i2 == i && t2 == ty),
         ) {
             return existing;
@@ -398,13 +388,13 @@ impl<'a> Check<'a> {
     /// Zero-slice specialized 1-argument `Val::App` registration.
     #[inline]
     pub(crate) fn reg1(&mut self, f: V, x0: V) -> V {
-        let h = fold(f, x0);
+        let hash = hash2(f, x0);
         let vals = &self.h.val;
         let args = &self.h.args;
         let id = vals.len();
         if let Some(existing) = self.h.ids.register(
             id,
-            mix(h, 1),
+            hash,
             |j| matches!(vals[j], Val::App(g, start, 1) if f == g && args[start as usize] == x0),
         ) {
             return existing;
@@ -425,11 +415,11 @@ impl<'a> Check<'a> {
     /// Zero-slice specialized 2-argument `Val::App` registration.
     #[inline]
     pub(crate) fn reg2(&mut self, f: V, x0: V, x1: V) -> V {
-        let h = fold(fold(f, x0), x1);
+        let hash = hash3(f, x0, x1);
         let vals = &self.h.val;
         let args = &self.h.args;
         let id = vals.len();
-        if let Some(existing) = self.h.ids.register(id, mix(h, 2), |j| {
+        if let Some(existing) = self.h.ids.register(id, hash, |j| {
             matches!(vals[j], Val::App(g, start, 2)
                 if f == g && args[start as usize] == x0 && args[start as usize + 1] == x1)
         }) {
@@ -454,22 +444,17 @@ impl<'a> Check<'a> {
         let f_s = f_start as usize;
         let f_n = f_len as usize;
         let total = f_n + xs.len();
-        let mut h = g;
-        for &x in &self.h.args[f_s..f_s + f_n] {
-            h = fold(h, x);
-        }
-        for &x in xs {
-            h = fold(h, x);
-        }
+        let f_args = &self.h.args[f_s..f_s + f_n];
+        let hash = app_hash_two_slices(g, f_args, xs);
         let n = Self::arity_u32(total);
         let vals = &self.h.val;
         let args = &self.h.args;
         let id = vals.len();
-        if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
+        if let Some(existing) = self.h.ids.register(id, hash, |j| {
             matches!(vals[j], Val::App(h_g, start, k)
                 if g == h_g && n == k
-                    && eq_v_slice(&args[f_s..f_s + f_n], &args[start as usize..][..f_n])
-                    && eq_v_slice(xs, &args[start as usize + f_n..][..xs.len()]))
+                    && args[start as usize..][..f_n] == args[f_s..f_s + f_n]
+                    && args[start as usize + f_n..][..xs.len()] == *xs)
         }) {
             return existing;
         }
@@ -499,13 +484,15 @@ impl<'a> Check<'a> {
         if let Val::App(g, f_start, f_len) = self.node(f) {
             return self.apps_extend(f, g, f_start, f_len, xs);
         }
-        match xs {
-            [x0, x1, x2, x3, x4] => self.reg_fixed(f, &[*x0, *x1, *x2, *x3, *x4]),
-            [x0, x1, x2, x3, x4, x5] => self.reg_fixed(f, &[*x0, *x1, *x2, *x3, *x4, *x5]),
-            [x0, x1, x2, x3, x4, x5, x6] => self.reg_fixed(f, &[*x0, *x1, *x2, *x3, *x4, *x5, *x6]),
-            [x0, x1, x2, x3, x4, x5, x6, x7] => {
-                self.reg_fixed(f, &[*x0, *x1, *x2, *x3, *x4, *x5, *x6, *x7])
-            }
+        match xs.len() {
+            1 => self.reg1(f, xs[0]),
+            2 => self.reg2(f, xs[0], xs[1]),
+            3 => self.reg_fixed::<3>(f, xs.try_into().unwrap()),
+            4 => self.reg_fixed::<4>(f, xs.try_into().unwrap()),
+            5 => self.reg_fixed::<5>(f, xs.try_into().unwrap()),
+            6 => self.reg_fixed::<6>(f, xs.try_into().unwrap()),
+            7 => self.reg_fixed::<7>(f, xs.try_into().unwrap()),
+            8 => self.reg_fixed::<8>(f, xs.try_into().unwrap()),
             _ => self.reg(f, xs),
         }
     }
@@ -518,18 +505,24 @@ impl<'a> Check<'a> {
         self.reg_fixed(f, xs)
     }
 
-    /// Compile-time fixed-arity `Val::App` registration avoiding `bcmp` PLT calls on 3/4-arg apps.
+    /// Compile-time fixed-arity `Val::App` registration avoiding `bcmp` PLT calls on 3..=8-arg apps.
     #[inline]
     pub(crate) fn reg_fixed<const N: usize>(&mut self, f: V, xs: &[V; N]) -> V {
-        let mut h = f;
-        for &x in xs {
-            h = fold(h, x);
+        debug_assert!(N >= 1);
+        let mut h = app_hash_init(f, xs[0]);
+        let mut i = 1;
+        while i + 1 < N {
+            h = app_hash_pair(h, xs[i], xs[i + 1]);
+            i += 2;
+        }
+        if i < N {
+            h = app_hash_step(h, xs[i]);
         }
         let n = N as u32;
         let vals = &self.h.val;
         let args = &self.h.args;
         let id = vals.len();
-        if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
+        if let Some(existing) = self.h.ids.register(id, app_hash_finish(h), |j| {
             matches!(vals[j], Val::App(g, start, k)
                 if f == g && n == k && args[start as usize..][..N] == *xs)
         }) {
@@ -551,19 +544,19 @@ impl<'a> Check<'a> {
         id as V
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn reg(&mut self, f: V, xs: &[V]) -> V {
-        let mut h = f;
-        for &x in xs {
-            h = fold(h, x);
+        if xs.is_empty() {
+            return f;
         }
+        let hash = app_hash_slice(f, xs);
         let n = Self::arity_u32(xs.len());
         let vals = &self.h.val;
         let args = &self.h.args;
         let id = vals.len();
-        if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
+        if let Some(existing) = self.h.ids.register(id, hash, |j| {
             matches!(vals[j], Val::App(g, start, k)
-                if f == g && n == k && eq_v_slice(xs, &args[start as usize..][..k as usize]))
+                if f == g && n == k && args[start as usize..][..k as usize] == *xs)
         }) {
             return existing;
         }
@@ -586,18 +579,19 @@ impl<'a> Check<'a> {
     /// Zero-copy `Val::App` registration when arguments already live at `self.h.args[span_start..span_start+span_len]`.
     #[inline]
     pub(crate) fn reg_from_span(&mut self, f: V, span_start: usize, span_len: usize) -> V {
-        let mut h = f;
-        for &x in &self.h.args[span_start..span_start + span_len] {
-            h = fold(h, x);
+        if span_len == 0 {
+            return f;
         }
+        let sp = &self.h.args[span_start..span_start + span_len];
+        let hash = app_hash_slice(f, sp);
         let n = Self::arity_u32(span_len);
         let vals = &self.h.val;
         let args = &self.h.args;
         let id = vals.len();
-        if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
+        if let Some(existing) = self.h.ids.register(id, hash, |j| {
             matches!(vals[j], Val::App(g, start, k)
                 if f == g && n == k
-                    && eq_v_slice(&args[span_start..span_start + span_len], &args[start as usize..][..k as usize]))
+                    && args[start as usize..][..k as usize] == args[span_start..span_start + span_len])
         }) {
             return existing;
         }
@@ -628,20 +622,21 @@ impl<'a> Check<'a> {
         span_len: usize,
         extra: V,
     ) -> V {
-        let mut h = f;
-        for &x in &self.h.args[span_start..span_start + span_len] {
-            h = fold(h, x);
-        }
-        h = fold(h, extra);
+        let sp = &self.h.args[span_start..span_start + span_len];
+        let hash = if sp.is_empty() {
+            hash2(f, extra)
+        } else {
+            app_hash_two_slices(f, sp, &[extra])
+        };
         let total = span_len + 1;
         let n = Self::arity_u32(total);
         let vals = &self.h.val;
         let args = &self.h.args;
         let id = vals.len();
-        if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
+        if let Some(existing) = self.h.ids.register(id, hash, |j| {
             matches!(vals[j], Val::App(g, start, k)
                 if f == g && n == k
-                    && eq_v_slice(&args[span_start..span_start + span_len], &args[start as usize..][..span_len])
+                    && args[start as usize..][..span_len] == args[span_start..span_start + span_len]
                     && args[start as usize + span_len] == extra)
         }) {
             return existing;
@@ -679,22 +674,18 @@ impl<'a> Check<'a> {
         let f_s = f_start as usize;
         let f_n = f_len as usize;
         let total = f_n + span_len;
-        let mut h = g;
-        for &x in &self.h.args[f_s..f_s + f_n] {
-            h = fold(h, x);
-        }
-        for &x in &self.h.args[span_start..span_start + span_len] {
-            h = fold(h, x);
-        }
+        let f_args = &self.h.args[f_s..f_s + f_n];
+        let s_args = &self.h.args[span_start..span_start + span_len];
+        let hash = app_hash_two_slices(g, f_args, s_args);
         let n = Self::arity_u32(total);
         let vals = &self.h.val;
         let args = &self.h.args;
         let id = vals.len();
-        if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
+        if let Some(existing) = self.h.ids.register(id, hash, |j| {
             matches!(vals[j], Val::App(h_g, start, k)
                 if g == h_g && n == k
-                    && eq_v_slice(&args[f_s..f_s + f_n], &args[start as usize..][..f_n])
-                    && eq_v_slice(&args[span_start..span_start + span_len], &args[start as usize + f_n..][..span_len]))
+                    && args[start as usize..][..f_n] == args[f_s..f_s + f_n]
+                    && args[start as usize + f_n..][..span_len] == args[span_start..span_start + span_len])
         }) {
             return existing;
         }
@@ -1005,16 +996,22 @@ impl<'a> Check<'a> {
 
     #[inline(always)]
     pub(crate) fn extend_with_uses(&mut self, env: Env, x: V, body_uses: u32) -> Env {
-        match body_uses & BVAR_MASK {
-            0 => self.h.roots[self.h.env[env as usize].sub as usize],
-            mask if (mask & 1) == 0 => self.push(env, 1),
-            _ => self.push(env, x),
+        if (body_uses & 1) != 0 {
+            self.push(env, x)
+        } else if (body_uses & BVAR_MASK) == 0 {
+            if env == 0 {
+                0
+            } else {
+                self.h.roots[self.h.env[env as usize].sub as usize]
+            }
+        } else {
+            self.push(env, 1)
         }
     }
 
     #[inline(always)]
     pub(crate) fn extend(&mut self, env: Env, x: V, body: E) -> Env {
-        self.extend_with_uses(env, x, self.p.uses[body as usize])
+        self.extend_with_uses(env, x, self.p.uses(body))
     }
 
     #[inline(always)]
@@ -1023,8 +1020,14 @@ impl<'a> Check<'a> {
             let r = self.replace(s.1, s.0 & !ABS, arg);
             return self.try_v(r);
         }
-        let env = self.extend(s.1, arg, s.0);
-        self.eval_v(s.0, env)
+        let slot = self.p.node(s.0);
+        let node = slot.expr();
+        let uses = slot.uses;
+        let env = self.extend_with_uses(s.1, arg, uses);
+        if node.tag() == TAG_BVAR {
+            return self.slot_v(env, node.b());
+        }
+        self.eval_loaded_non_bvar_v(s.0, node, uses, env)
     }
 
     #[inline(always)]

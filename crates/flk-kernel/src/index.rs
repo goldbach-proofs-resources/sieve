@@ -9,6 +9,8 @@ pub(crate) trait Fingerprint: Eq {
     fn fingerprint(self) -> u32;
 }
 
+const HASH64_MUL: u64 = 0x9e37_79b9_7f4a_7c15;
+
 #[inline(always)]
 pub(crate) fn fold(x: u32, y: u32) -> u32 {
     x.wrapping_mul(0x9e37_79b1).rotate_left(11) ^ y
@@ -19,24 +21,94 @@ pub(crate) fn mix(x: u32, y: u32) -> u32 {
     fold(x, y).wrapping_mul(0x85eb_ca6b)
 }
 
+#[inline(always)]
+pub(crate) fn hash2(x: u32, y: u32) -> u32 {
+    ((u64::from(x) | (u64::from(y) << 32)).wrapping_mul(HASH64_MUL) >> 32) as u32
+}
+
+#[inline(always)]
+pub(crate) fn hash3(x: u32, y: u32, z: u32) -> u32 {
+    let h = (u64::from(x) | (u64::from(y) << 32)).wrapping_mul(HASH64_MUL);
+    ((h ^ u64::from(z)).wrapping_mul(HASH64_MUL) >> 32) as u32
+}
+
+#[inline(always)]
+pub(crate) fn app_hash_init(f: u32, x0: u32) -> u64 {
+    (u64::from(f) | (u64::from(x0) << 32)).wrapping_mul(HASH64_MUL)
+}
+
+#[inline(always)]
+pub(crate) fn app_hash_pair(h: u64, x0: u32, x1: u32) -> u64 {
+    (h ^ (u64::from(x0) | (u64::from(x1) << 32))).wrapping_mul(HASH64_MUL)
+}
+
+#[inline(always)]
+pub(crate) fn app_hash_step(h: u64, x: u32) -> u64 {
+    (h ^ u64::from(x)).wrapping_mul(HASH64_MUL)
+}
+
+#[inline(always)]
+pub(crate) fn app_hash_finish(h: u64) -> u32 {
+    (h >> 32) as u32
+}
+
+#[inline(always)]
+pub(crate) fn app_hash_tail(mut h: u64, xs: &[u32]) -> u64 {
+    let (chunks, rem) = xs.as_chunks::<2>();
+    for &[x0, x1] in chunks {
+        h = app_hash_pair(h, x0, x1);
+    }
+    if let [last] = *rem {
+        h = app_hash_step(h, last);
+    }
+    h
+}
+
+#[inline(always)]
+pub(crate) fn app_hash_slice(f: u32, xs: &[u32]) -> u32 {
+    debug_assert!(!xs.is_empty());
+    let h = app_hash_init(f, xs[0]);
+    app_hash_finish(app_hash_tail(h, &xs[1..]))
+}
+
+#[inline(always)]
+pub(crate) fn app_hash_two_slices(f: u32, first: &[u32], second: &[u32]) -> u32 {
+    debug_assert!(!first.is_empty());
+    let mut h = app_hash_init(f, first[0]);
+    let (chunks, rem) = first[1..].as_chunks::<2>();
+    for &[x0, x1] in chunks {
+        h = app_hash_pair(h, x0, x1);
+    }
+    if let [pend] = *rem {
+        if let Some((&s0, s_rest)) = second.split_first() {
+            h = app_hash_pair(h, pend, s0);
+            h = app_hash_tail(h, s_rest);
+        } else {
+            h = app_hash_step(h, pend);
+        }
+    } else {
+        h = app_hash_tail(h, second);
+    }
+    app_hash_finish(h)
+}
+
 impl Fingerprint for Val {
     #[inline(always)]
     fn fingerprint(self) -> u32 {
-        let (x, y) = match self {
+        match self {
             Val::App(..) => unreachable!("App nodes are interned via Check::reg"),
-            Val::Pi(d, s) => (fold(d, s.0) ^ 0x172d_7111, s.1),
-            Val::Lam(d, s) => (fold(d, s.0) ^ 0x537a_dc47, s.1),
-            Val::Let(d, v, b) => (fold(d, v) ^ 0xed4e_7789, b),
-            Val::Proj(n, i, v) => (fold(n, i) ^ 0xfb77_836d, v),
-            Val::Const(n, l) => (n ^ 0x615b_e7ab, l),
-            Val::Local(i, t) => (i ^ 0x3972_5e09, t),
-            Val::Small(n) => (((n >> 32) as u32) ^ 0x1423_3e5d, n as u32),
-            Val::Big(i) => (2, i),
-            Val::Str(i) => (3, i),
-            Val::Sort(u) => (4, u),
-            Val::Bytes(i) => (5, i),
-        };
-        mix(x, y)
+            Val::Pi(d, s) => hash3(d ^ 0x172d_7111, s.0, s.1),
+            Val::Lam(d, s) => hash3(d ^ 0x537a_dc47, s.0, s.1),
+            Val::Let(d, v, b) => hash3(d ^ 0xed4e_7789, v, b),
+            Val::Proj(n, i, v) => hash3(n ^ 0xfb77_836d, i, v),
+            Val::Const(n, l) => hash2(n ^ 0x615b_e7ab, l),
+            Val::Local(i, t) => hash2(i ^ 0x3972_5e09, t),
+            Val::Small(n) => hash2(((n >> 32) as u32) ^ 0x1423_3e5d, n as u32),
+            Val::Big(i) => hash2(0x243f_6a82, i),
+            Val::Str(i) => hash2(0x243f_6a83, i),
+            Val::Sort(u) => hash2(0x243f_6a84, u),
+            Val::Bytes(i) => hash2(0x243f_6a85, i),
+        }
     }
 }
 
@@ -428,6 +500,52 @@ impl DenseStorage {
     }
 
     #[inline(always)]
+    fn probe0_mut(&mut self, hash: u32) -> &mut u64 {
+        #[cfg(target_pointer_width = "64")]
+        match self {
+            Self::B11(a) => &mut a[(hash >> (32 - 11)) as usize],
+            Self::B12(a) => &mut a[(hash >> (32 - 12)) as usize],
+            Self::B13(a) => &mut a[(hash >> (32 - 13)) as usize],
+            Self::B14(a) => &mut a[(hash >> (32 - 14)) as usize],
+            Self::B15(a) => &mut a[(hash >> (32 - 15)) as usize],
+            Self::B16(a) => &mut a[(hash >> (32 - 16)) as usize],
+            Self::B17(a) => &mut a[(hash >> (32 - 17)) as usize],
+            Self::B18(a) => &mut a[(hash >> (32 - 18)) as usize],
+            Self::B19(a) => &mut a[(hash >> (32 - 19)) as usize],
+            Self::B20(a) => &mut a[(hash >> (32 - 20)) as usize],
+            Self::B21(a) => &mut a[(hash >> (32 - 21)) as usize],
+            Self::B22(a) => &mut a[(hash >> (32 - 22)) as usize],
+            Self::B23(a) => &mut a[(hash >> (32 - 23)) as usize],
+            Self::B24(a) => &mut a[(hash >> (32 - 24)) as usize],
+            Self::B25(a) => &mut a[(hash >> (32 - 25)) as usize],
+            Self::B26(a) => &mut a[(hash >> (32 - 26)) as usize],
+            Self::B27(a) => &mut a[(hash >> (32 - 27)) as usize],
+            Self::B28(a) => &mut a[(hash >> (32 - 28)) as usize],
+            Self::B29(a) => &mut a[(hash >> (32 - 29)) as usize],
+            Self::B30(a) => &mut a[(hash >> (32 - 30)) as usize],
+            Self::B31(a) => &mut a[(hash >> (32 - 31)) as usize],
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        match self {
+            Self::B11(a) => &mut a[(hash >> (32 - 11)) as usize],
+            Self::B12(a) => &mut a[(hash >> (32 - 12)) as usize],
+            Self::B13(a) => &mut a[(hash >> (32 - 13)) as usize],
+            Self::B14(a) => &mut a[(hash >> (32 - 14)) as usize],
+            Self::B15(a) => &mut a[(hash >> (32 - 15)) as usize],
+            Self::B16(a) => &mut a[(hash >> (32 - 16)) as usize],
+            Self::B17(a) => &mut a[(hash >> (32 - 17)) as usize],
+            Self::B18(a) => &mut a[(hash >> (32 - 18)) as usize],
+            Self::B19(a) => &mut a[(hash >> (32 - 19)) as usize],
+            Self::B20(a) => &mut a[(hash >> (32 - 20)) as usize],
+            Self::B21(a) => &mut a[(hash >> (32 - 21)) as usize],
+            Self::B22(a) => &mut a[(hash >> (32 - 22)) as usize],
+            Self::B23(a) => &mut a[(hash >> (32 - 23)) as usize],
+            Self::B24(a) => &mut a[(hash >> (32 - 24)) as usize],
+            Self::B25(a) => &mut a[(hash >> (32 - 25)) as usize],
+        }
+    }
+
+    #[inline(always)]
     fn as_mut_slice(&mut self) -> &mut [u64] {
         #[cfg(target_pointer_width = "64")]
         match self {
@@ -562,16 +680,26 @@ impl SparseIndex {
         if next_len >= self.grow_at {
             self.grow();
         }
+        let slot_ref = self.storage.probe0_mut(hash);
+        let slot = *slot_ref;
+        if slot == 0 {
+            *slot_ref = u64::from(hash) | ((next_id as u64) << 32);
+            self.len = next_len;
+            return None;
+        }
+        if (slot as u32) == hash && same((slot >> 32) as usize) {
+            return Some((slot >> 32) as u32);
+        }
         let shift = self.storage.shift();
         let entries = self.storage.as_mut_slice();
         let mask = entries.len() - 1;
-        let mut pos = ((hash >> shift) as usize) & mask;
+        let mut pos = (((hash >> shift) as usize) + 1) & mask;
         loop {
             let slot_ref = &mut entries[pos];
             let slot = *slot_ref;
             if slot == 0 {
                 *slot_ref = u64::from(hash) | ((next_id as u64) << 32);
-                self.len += 1;
+                self.len = next_len;
                 return None;
             }
             if (slot as u32) == hash && same((slot >> 32) as usize) {
@@ -676,10 +804,19 @@ impl DenseIndex {
         if next_id >= self.grow_at {
             self.grow();
         }
+        let slot_ref = self.storage.probe0_mut(hash);
+        let slot = *slot_ref;
+        if slot == 0 {
+            *slot_ref = u64::from(hash) | ((next_id as u64) << 32);
+            return None;
+        }
+        if (slot as u32) == hash && same((slot >> 32) as usize) {
+            return Some((slot >> 32) as u32);
+        }
         let shift = self.storage.shift();
         let entries = self.storage.as_mut_slice();
         let mask = entries.len() - 1;
-        let mut pos = ((hash >> shift) as usize) & mask;
+        let mut pos = (((hash >> shift) as usize) + 1) & mask;
         loop {
             let slot_ref = &mut entries[pos];
             let slot = *slot_ref;
@@ -1586,5 +1723,47 @@ mod tests {
 
         evp.drop_storage();
         assert!(evp.slots.is_empty());
+    }
+
+    #[test]
+    fn app_hash_two_wide_bit_identical_across_all_entry_points_and_splits() {
+        let f = 0x1234_5679u32;
+        let args: Vec<u32> = (1u32..=16)
+            .map(|k| k.wrapping_mul(0x9e37_79b1) | 1)
+            .collect();
+
+        // Arity 1 and 2 must match specialized `hash2` and `hash3` used by `reg1` / `reg2`.
+        assert_eq!(app_hash_slice(f, &args[..1]), hash2(f, args[0]));
+        assert_eq!(app_hash_slice(f, &args[..2]), hash3(f, args[0], args[1]));
+
+        for arity in 1..=args.len() {
+            let full = &args[..arity];
+            let expected = app_hash_slice(f, full);
+
+            // Verify fixed-arity pair loop matches `app_hash_slice`.
+            let mut h = app_hash_init(f, full[0]);
+            let mut i = 1;
+            while i + 1 < arity {
+                h = app_hash_pair(h, full[i], full[i + 1]);
+                i += 2;
+            }
+            if i < arity {
+                h = app_hash_step(h, full[i]);
+            }
+            assert_eq!(
+                app_hash_finish(h),
+                expected,
+                "fixed loop mismatch at arity {arity}"
+            );
+
+            // Verify every two-slice split `(first, second)` with `first.len() >= 1` matches.
+            for split in 1..=arity {
+                assert_eq!(
+                    app_hash_two_slices(f, &full[..split], &full[split..]),
+                    expected,
+                    "two-slice seam mismatch at arity={arity}, split={split}"
+                );
+            }
+        }
     }
 }

@@ -321,23 +321,23 @@ impl Check<'_> {
                 return Some(true);
             }
             if (s.0 & ABS) == 0 && (t.0 & ABS) == 0 {
-                let x0 = if (self.p.uses[s.0 as usize] & 1) == 0
-                    && (self.p.uses[t.0 as usize] & 1) == 0
-                {
+                let mut se = s.0;
+                let mut sslot = self.p.node(se);
+                let mut snode = sslot.expr();
+                let mut su = sslot.uses;
+                let mut te = t.0;
+                let mut tslot = self.p.node(te);
+                let mut tnode = tslot.expr();
+                let mut tu = tslot.uses;
+                let x0 = if (su & 1) == 0 && (tu & 1) == 0 {
                     1
                 } else {
                     self.eigen(d, merge(self.scope_top(s), self.scope_top(t)))
                 };
-                let mut se = s.0;
-                let mut senv = self.extend(s.1, x0, se);
-                let mut te = t.0;
-                let mut tenv = self.extend(t.1, x0, te);
-                while se != te || senv != tenv {
-                    let snode = self.p.expr(se);
-                    let tnode = self.p.expr(te);
-                    if snode.tag() != raw_tag || tnode.tag() != raw_tag {
-                        break;
-                    }
+                let mut senv = self.extend_with_uses(s.1, x0, su);
+                let mut tenv = self.extend_with_uses(t.1, x0, tu);
+                while (se != te || senv != tenv) && snode.tag() == raw_tag && tnode.tag() == raw_tag
+                {
                     if !self.tick_step_ok() {
                         return None;
                     }
@@ -345,11 +345,16 @@ impl Check<'_> {
                     let tdom = tnode.a();
                     let next_se = snode.b();
                     let next_te = tnode.b();
-                    let unused = (self.p.uses[next_se as usize] & 1) == 0
-                        && (self.p.uses[next_te as usize] & 1) == 0;
+                    sslot = self.p.node(next_se);
+                    snode = sslot.expr();
+                    su = sslot.uses;
+                    tslot = self.p.node(next_te);
+                    tnode = tslot.expr();
+                    tu = tslot.uses;
+                    let unused = (su & 1) == 0 && (tu & 1) == 0;
                     let same_dom = sdom == tdom
                         && (senv == tenv
-                            || (self.p.uses[sdom as usize] & (BVAR_MASK | OPEN_LEVELS)) == 0
+                            || (self.p.uses(sdom) & (BVAR_MASK | OPEN_LEVELS)) == 0
                             || self.eval_cache_key(sdom, senv) == self.eval_cache_key(tdom, tenv));
                     let x = if same_dom {
                         if unused {
@@ -388,18 +393,26 @@ impl Check<'_> {
                         }
                     };
                     se = next_se;
-                    senv = self.extend(senv, x, se);
+                    senv = self.extend_with_uses(senv, x, su);
                     te = next_te;
-                    tenv = self.extend(tenv, x, te);
+                    tenv = self.extend_with_uses(tenv, x, tu);
                 }
                 if se == te && senv == tenv {
                     return Some(true);
                 }
-                let l = self.eval_v(se, senv);
+                let l = if snode.tag() == TAG_BVAR {
+                    self.slot_v(senv, snode.b())
+                } else {
+                    self.eval_loaded_non_bvar_v(se, snode, su, senv)
+                };
                 if l == 0 {
                     return None;
                 }
-                let r = self.eval_v(te, tenv);
+                let r = if tnode.tag() == TAG_BVAR {
+                    self.slot_v(tenv, tnode.b())
+                } else {
+                    self.eval_loaded_non_bvar_v(te, tnode, tu, tenv)
+                };
                 if r == 0 {
                     return None;
                 }
@@ -1790,54 +1803,55 @@ impl Check<'_> {
             }
             self.tick_step()?;
             let orig = cur_query;
-            let resolved: Option<bool> = if let Some(&res) =
-                cache_ok.then(|| self.h.unit_like.get(&orig)).flatten()
-            {
-                Some(res)
-            } else {
-                let mut wh = self.whnf(orig)?;
-                while let Val::Pi(dom, body) = self.node(wh) {
-                    self.tick_step()?;
-                    let x = if (body.0 & crate::ABS) == 0 && (self.p.uses[body.0 as usize] & 1) == 0
-                    {
-                        1
-                    } else {
-                        self.eigen(dom, self.top(wh))
-                    };
-                    let next = self.inst(body, x)?;
-                    wh = self.whnf(next)?;
-                }
-                if let Some(&res) = cache_ok.then(|| self.h.unit_like.get(&wh)).flatten() {
-                    if self.h.unit_like.len() < MAX_UNIT_LIKE_CACHE {
-                        self.h.unit_like.insert(orig, res);
-                    }
+            let resolved: Option<bool> =
+                if let Some(&res) = cache_ok.then(|| self.h.unit_like.get(&orig)).flatten() {
                     Some(res)
-                } else if !visiting.insert(wh) {
-                    Some(false)
                 } else {
-                    let mut immediate: Option<bool> = None;
-                    if let Val::Const(n, us) = self.node(self.head(wh)) {
-                        if let Some((ctor_name, nfields)) = self.structure(n) {
-                            if nfields == 0 {
-                                immediate = Some(true);
-                            } else if let Some(info) = self.p.ind(n) {
-                                let (arg_start, arg_len) = self.arg_span(wh);
-                                if arg_len == info.params as usize {
-                                    let mut ctor_ty = self.const_type(ctor_name, us)?;
-                                    let mut ok_params = true;
-                                    for pi in 0..arg_len {
-                                        let p = self.h.args[arg_start + pi];
-                                        let w_ct = self.whnf(ctor_ty)?;
-                                        if let Val::Pi(_, s) = self.node(w_ct) {
-                                            ctor_ty = self.inst(s, p)?;
-                                        } else {
-                                            ok_params = false;
-                                            break;
+                    let mut wh = self.whnf(orig)?;
+                    while let Val::Pi(dom, body) = self.node(wh) {
+                        self.tick_step()?;
+                        let x = if (body.0 & crate::ABS) == 0 && (self.p.uses(body.0) & 1) == 0 {
+                            1
+                        } else {
+                            self.eigen(dom, self.top(wh))
+                        };
+                        let next = self.inst(body, x)?;
+                        wh = self.whnf(next)?;
+                    }
+                    if let Some(&res) = cache_ok.then(|| self.h.unit_like.get(&wh)).flatten() {
+                        if self.h.unit_like.len() < MAX_UNIT_LIKE_CACHE {
+                            self.h.unit_like.insert(orig, res);
+                        }
+                        Some(res)
+                    } else if !visiting.insert(wh) {
+                        Some(false)
+                    } else {
+                        let mut immediate: Option<bool> = None;
+                        if let Val::Const(n, us) = self.node(self.head(wh)) {
+                            if let Some((ctor_name, nfields)) = self.structure(n) {
+                                if nfields == 0 {
+                                    immediate = Some(true);
+                                } else if let Some(info) = self.p.ind(n) {
+                                    let (arg_start, arg_len) = self.arg_span(wh);
+                                    if arg_len == info.params as usize {
+                                        let mut ctor_ty = self.const_type(ctor_name, us)?;
+                                        let mut ok_params = true;
+                                        for pi in 0..arg_len {
+                                            let p = self.h.args[arg_start + pi];
+                                            let w_ct = self.whnf(ctor_ty)?;
+                                            if let Val::Pi(_, s) = self.node(w_ct) {
+                                                ctor_ty = self.inst(s, p)?;
+                                            } else {
+                                                ok_params = false;
+                                                break;
+                                            }
                                         }
-                                    }
-                                    if ok_params {
-                                        ctor_ty = self.whnf(ctor_ty)?;
-                                        stack.push(Frame { orig, wh, ctor_ty });
+                                        if ok_params {
+                                            ctor_ty = self.whnf(ctor_ty)?;
+                                            stack.push(Frame { orig, wh, ctor_ty });
+                                        } else {
+                                            immediate = Some(false);
+                                        }
                                     } else {
                                         immediate = Some(false);
                                     }
@@ -1850,19 +1864,16 @@ impl Check<'_> {
                         } else {
                             immediate = Some(false);
                         }
-                    } else {
-                        immediate = Some(false);
-                    }
-                    if let Some(res) = immediate {
-                        visiting.remove(&wh);
-                        if cache_ok && self.h.unit_like.len() < MAX_UNIT_LIKE_CACHE {
-                            self.h.unit_like.insert(orig, res);
-                            self.h.unit_like.insert(wh, res);
+                        if let Some(res) = immediate {
+                            visiting.remove(&wh);
+                            if cache_ok && self.h.unit_like.len() < MAX_UNIT_LIKE_CACHE {
+                                self.h.unit_like.insert(orig, res);
+                                self.h.unit_like.insert(wh, res);
+                            }
                         }
+                        immediate
                     }
-                    immediate
-                }
-            };
+                };
 
             let mut child_res = resolved.unwrap_or(true);
             while let Some(mut frame) = stack.pop() {
@@ -1876,7 +1887,7 @@ impl Check<'_> {
                 }
                 while let Val::Pi(hd, s) = self.node(frame.ctor_ty) {
                     self.tick_step()?;
-                    let x = if (s.0 & crate::ABS) == 0 && (self.p.uses[s.0 as usize] & 1) == 0 {
+                    let x = if (s.0 & crate::ABS) == 0 && (self.p.uses(s.0) & 1) == 0 {
                         1
                     } else {
                         self.eigen(hd, self.top(frame.ctor_ty))

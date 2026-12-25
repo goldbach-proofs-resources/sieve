@@ -290,7 +290,7 @@ impl Captures {
                 }
             }
             for &(child, bind) in slice {
-                let uses = p.uses[child as usize];
+                let uses = p.uses(child);
                 let code = if uses & HIGH_USE == 0 {
                     uses & LOW_USE_MASK
                 } else if let Some(&code) = self.masks.get(&child) {
@@ -324,7 +324,7 @@ impl Captures {
             mask.push(Word::singleton(node.b()));
         }
         for &(child, bind) in children {
-            let uses = p.uses[child as usize];
+            let uses = p.uses(child);
             let code = if uses & HIGH_USE == 0 {
                 uses & LOW_USE_MASK
             } else {
@@ -369,7 +369,7 @@ impl Captures {
 impl Check<'_> {
     #[inline(always)]
     fn exact_known_mask(p: &ProgramView<'_>, e: E) -> Option<u128> {
-        let small = p.uses[e as usize] & BVAR_MASK;
+        let small = p.uses(e) & BVAR_MASK;
         if (small & HIGH_USE) == 0 {
             return Some(u128::from(small));
         }
@@ -729,7 +729,7 @@ impl Check<'_> {
         if env == 0 {
             return Ok(Scope(e, 0));
         }
-        let needs = self.p.uses[e as usize];
+        let needs = self.p.uses(e);
         let top = self.h.env[env as usize];
         let sub = if (needs & OPEN_LEVELS) != 0 {
             top.sub

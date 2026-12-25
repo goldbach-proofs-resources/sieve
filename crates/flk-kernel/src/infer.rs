@@ -100,9 +100,11 @@ impl Check<'_> {
         let mut ve = rhs_e;
         let mut tenv = ctx;
         let mut venv = ctx;
-        while self.p.expr(te).tag() == TAG_PI && self.p.expr(ve).tag() == TAG_LAM {
-            let tnode = self.p.expr(te);
-            let vnode = self.p.expr(ve);
+        let mut tslot = self.p.node(te);
+        let mut tnode = tslot.expr();
+        let mut vslot = self.p.node(ve);
+        let mut vnode = vslot.expr();
+        while tnode.tag() == TAG_PI && vnode.tag() == TAG_LAM {
             if tnode.a() != vnode.a() {
                 break;
             }
@@ -120,8 +122,12 @@ impl Check<'_> {
             dom_levels.push(uk);
             let next_te = tnode.b();
             let next_ve = vnode.b();
-            let tu = self.p.uses[next_te as usize];
-            let vu = self.p.uses[next_ve as usize];
+            tslot = self.p.node(next_te);
+            tnode = tslot.expr();
+            let tu = tslot.uses;
+            vslot = self.p.node(next_ve);
+            vnode = vslot.expr();
+            let vu = vslot.uses;
             let t_zero = (tu & BVAR_MASK) == 0;
             let v_zero = (vu & BVAR_MASK) == 0;
             let t_b0 = (tu & 1) != 0;
@@ -136,12 +142,12 @@ impl Check<'_> {
                 self.eigen(dom, used_top)
             };
             let was_same = tenv == venv;
-            let next_tenv = self.extend(tenv, x, next_te);
+            let next_tenv = self.extend_with_uses(tenv, x, tu);
             let same_env = was_same && t_zero == v_zero && (t_zero || t_b0 == v_b0);
             let next_venv = if same_env {
                 next_tenv
             } else {
-                self.extend(venv, x, next_ve)
+                self.extend_with_uses(venv, x, vu)
             };
             te = next_te;
             ve = next_ve;
@@ -151,12 +157,12 @@ impl Check<'_> {
         // Finish verifying the remaining type telescope before checking the body.
         let mut rem_te = te;
         let mut rem_tenv = tenv;
-        while self.p.expr(rem_te).tag() == TAG_PI {
+        let mut rem_node = tnode;
+        while rem_node.tag() == TAG_PI {
             if !self.tick_step_ok() {
                 return Err(self.take_err());
             }
-            let pi = self.p.expr(rem_te);
-            let dom = self.eval_v(pi.a(), rem_tenv);
+            let dom = self.eval_v(rem_node.a(), rem_tenv);
             if dom == 0 {
                 return Err(self.take_err());
             }
@@ -165,14 +171,17 @@ impl Check<'_> {
                 return Err(self.take_err());
             }
             dom_levels.push(uk);
-            let next_e = pi.b();
-            let xk = if (self.p.uses[next_e as usize] & 1) == 0 {
+            let next_e = rem_node.b();
+            let next_slot = self.p.node(next_e);
+            rem_node = next_slot.expr();
+            let next_u = next_slot.uses;
+            let xk = if (next_u & 1) == 0 {
                 1
             } else {
                 self.eigen(dom, self.h.env[rem_tenv as usize].top)
             };
             rem_te = next_e;
-            rem_tenv = self.extend(rem_tenv, xk, rem_te);
+            rem_tenv = self.extend_with_uses(rem_tenv, xk, next_u);
         }
         let tail = self.eval_v(rem_te, rem_tenv);
         if tail == 0 {
@@ -392,7 +401,7 @@ impl Check<'_> {
                     let level = self.h.levels.imax(u, w);
                     return self.v(Val::Sort(level));
                 }
-                let x0 = if (self.p.uses[s.0 as usize] & 1) == 0 {
+                let x0 = if (self.p.uses(s.0) & 1) == 0 {
                     1
                 } else {
                     self.eigen(d, self.top(v))
@@ -433,7 +442,7 @@ impl Check<'_> {
                     }
                     doms.push(dom);
                     let next_e = pi.b();
-                    let xk = if (self.p.uses[next_e as usize] & 1) == 0 {
+                    let xk = if (self.p.uses(next_e) & 1) == 0 {
                         1
                     } else {
                         self.eigen(dom, self.h.env[env as usize].top)
@@ -583,30 +592,40 @@ impl Check<'_> {
                     // allocations and skips evaluating unused non-dependent domains altogether.
                     pi_peeled += 1;
                     if (s.0 & ABS) == 0 {
-                        let x0 = if (self.p.uses[s.0 as usize] & 1) == 0 {
+                        let mut e = s.0;
+                        let mut slot = self.p.node(e);
+                        let mut cur = slot.expr();
+                        let mut cur_u = slot.uses;
+                        let x0 = if (cur_u & 1) == 0 {
                             1
                         } else {
                             self.eigen(d, self.top(t))
                         };
-                        let mut e = s.0;
-                        let mut env = self.extend(s.1, x0, e);
-                        while pi_peeled < 64 && self.p.expr(e).tag() == TAG_PI {
+                        let mut env = self.extend_with_uses(s.1, x0, cur_u);
+                        while pi_peeled < 64 && cur.tag() == TAG_PI {
                             pi_peeled += 1;
-                            let pi = self.p.expr(e);
-                            let next_e = pi.b();
-                            let xk = if (self.p.uses[next_e as usize] & 1) == 0 {
+                            let dom_e = cur.a();
+                            let next_e = cur.b();
+                            slot = self.p.node(next_e);
+                            cur = slot.expr();
+                            cur_u = slot.uses;
+                            let xk = if (cur_u & 1) == 0 {
                                 1
                             } else {
-                                let dom = self.eval_v(pi.a(), env);
+                                let dom = self.eval_v(dom_e, env);
                                 if dom == 0 {
                                     return None;
                                 }
                                 self.eigen(dom, self.h.env[env as usize].top)
                             };
                             e = next_e;
-                            env = self.extend(env, xk, e);
+                            env = self.extend_with_uses(env, xk, cur_u);
                         }
-                        t = self.eval_v(e, env);
+                        t = if cur.tag() == TAG_BVAR {
+                            self.slot_v(env, cur.b())
+                        } else {
+                            self.eval_loaded_non_bvar_v(e, cur, cur_u, env)
+                        };
                         if t == 0 {
                             return None;
                         }
@@ -844,36 +863,39 @@ impl Check<'_> {
                             peeled_rest.push((v, t));
                         }
                         if (s.0 & ABS) == 0 && (r.0 & ABS) == 0 {
-                            let x0 = if (self.p.uses[s.0 as usize] & 1) == 0
-                                && (self.p.uses[r.0 as usize] & 1) == 0
-                            {
+                            let mut ve = s.0;
+                            let mut vslot = self.p.node(ve);
+                            let mut vnode = vslot.expr();
+                            let mut vu = vslot.uses;
+                            let mut te = r.0;
+                            let mut tslot = self.p.node(te);
+                            let mut tnode = tslot.expr();
+                            let mut tu = tslot.uses;
+                            let x0 = if (vu & 1) == 0 && (tu & 1) == 0 {
                                 1
                             } else {
                                 self.eigen(d, merge(self.top(v), self.top(t)))
                             };
-                            let mut ve = s.0;
-                            let mut venv = self.extend(s.1, x0, ve);
-                            let mut te = r.0;
-                            let mut tenv = self.extend(r.1, x0, te);
-                            while self.p.expr(ve).tag() == TAG_LAM
-                                && self.p.expr(te).tag() == TAG_PI
-                            {
+                            let mut venv = self.extend_with_uses(s.1, x0, vu);
+                            let mut tenv = self.extend_with_uses(r.1, x0, tu);
+                            while vnode.tag() == TAG_LAM && tnode.tag() == TAG_PI {
                                 if !self.tick_step_ok() {
                                     return false;
                                 }
-                                let vnode = self.p.expr(ve);
-                                let tnode = self.p.expr(te);
                                 let vdom = vnode.a();
                                 let tdom = tnode.a();
                                 let next_ve = vnode.b();
                                 let next_te = tnode.b();
-                                let unused = (self.p.uses[next_ve as usize] & 1) == 0
-                                    && (self.p.uses[next_te as usize] & 1) == 0;
+                                vslot = self.p.node(next_ve);
+                                vnode = vslot.expr();
+                                vu = vslot.uses;
+                                tslot = self.p.node(next_te);
+                                tnode = tslot.expr();
+                                tu = tslot.uses;
+                                let unused = (vu & 1) == 0 && (tu & 1) == 0;
                                 let same_dom = vdom == tdom
                                     && (venv == tenv
-                                        || (self.p.uses[vdom as usize]
-                                            & (BVAR_MASK | OPEN_LEVELS))
-                                            == 0
+                                        || (self.p.uses(vdom) & (BVAR_MASK | OPEN_LEVELS)) == 0
                                         || self.eval_cache_key(vdom, venv)
                                             == self.eval_cache_key(tdom, tenv));
                                 let x = if same_dom {
@@ -934,15 +956,23 @@ impl Check<'_> {
                                     }
                                 };
                                 ve = next_ve;
-                                venv = self.extend(venv, x, ve);
+                                venv = self.extend_with_uses(venv, x, vu);
                                 te = next_te;
-                                tenv = self.extend(tenv, x, te);
+                                tenv = self.extend_with_uses(tenv, x, tu);
                             }
-                            t = self.eval_v(te, tenv);
+                            t = if tnode.tag() == TAG_BVAR {
+                                self.slot_v(tenv, tnode.b())
+                            } else {
+                                self.eval_loaded_non_bvar_v(te, tnode, tu, tenv)
+                            };
                             if t == 0 {
                                 return false;
                             }
-                            v = self.eval_v(ve, venv);
+                            v = if vnode.tag() == TAG_BVAR {
+                                self.slot_v(venv, vnode.b())
+                            } else {
+                                self.eval_loaded_non_bvar_v(ve, vnode, vu, venv)
+                            };
                             if v == 0 {
                                 return false;
                             }
@@ -1067,7 +1097,7 @@ impl Check<'_> {
                 format!("wrong number of universes for {}", self.p.display_name(n)),
             ));
         }
-        let root = if (self.p.uses[d.ty as usize] & OPEN_LEVELS) != 0 {
+        let root = if (self.p.uses(d.ty) & OPEN_LEVELS) != 0 {
             self.root(d.params, us)
         } else {
             0
@@ -1102,28 +1132,30 @@ impl Check<'_> {
                     ));
                 }
                 let mut e = d.ty;
-                if self.p.expr(e).tag() == TAG_PI {
+                let first_node = self.p.node(e);
+                let mut cur_expr = first_node.expr();
+                let mut cur_uses = first_node.uses;
+                if cur_expr.tag() == TAG_PI {
                     let start_i = i;
-                    let ty_open_lvls = (self.p.uses[e as usize] & OPEN_LEVELS) != 0;
-                    let mut env = if ty_open_lvls {
+                    let mut env = if (cur_uses & OPEN_LEVELS) != 0 {
                         self.root(d.params, us)
                     } else {
                         0
                     };
                     let mut peeled = 0usize;
-                    while i < end {
-                        let pi = self.p.expr(e);
-                        if pi.tag() != TAG_PI {
-                            break;
-                        }
-                        let dom_e = pi.a();
-                        let dn = self.p.expr(dom_e);
-                        let dom = if dn.tag() == TAG_BVAR && (dn.b() as usize) < peeled {
-                            self.h.args[start_i + peeled - 1 - (dn.b() as usize)]
-                        } else if dn.tag() != TAG_BVAR {
-                            self.eval_loaded_non_bvar_v(dom_e, dn, env)
+                    while i < end && cur_expr.tag() == TAG_PI {
+                        let dom_e = cur_expr.a();
+                        let dn = self.p.node(dom_e);
+                        let dexpr = dn.expr();
+                        let dom = if dexpr.tag() == TAG_BVAR {
+                            let idx = dexpr.b() as usize;
+                            if idx < peeled {
+                                self.h.args[start_i + peeled - 1 - idx]
+                            } else {
+                                self.slot_v(env, dexpr.b())
+                            }
                         } else {
-                            self.slot_v(env, dn.b())
+                            self.eval_loaded_non_bvar_v(dom_e, dexpr, dn.uses, env)
                         };
                         if dom == 0 {
                             return 0;
@@ -1132,36 +1164,37 @@ impl Check<'_> {
                         if !self.check_ok(x, dom) {
                             return 0;
                         }
-                        e = pi.b();
+                        e = cur_expr.b();
                         peeled += 1;
                         i += 1;
-                        let u = self.p.uses[e as usize];
-                        if (u & (BVAR_MASK | OPEN_LEVELS)) == 0 {
+                        let en = self.p.node(e);
+                        cur_expr = en.expr();
+                        cur_uses = en.uses;
+                        if (cur_uses & (BVAR_MASK | OPEN_LEVELS)) == 0 {
                             env = 0;
                         } else if i < end
-                            || ((u & BVAR_MASK) != 0 && {
-                                let en = self.p.expr(e);
-                                en.tag() != TAG_BVAR || (en.b() as usize) >= peeled
-                            })
+                            || ((cur_uses & BVAR_MASK) != 0
+                                && (cur_expr.tag() != TAG_BVAR
+                                    || (cur_expr.b() as usize) >= peeled))
                         {
-                            if peeled == 1 && (u & OPEN_LEVELS) == 0 {
+                            if peeled == 1 && (cur_uses & OPEN_LEVELS) == 0 {
                                 env = 0;
                             }
-                            env = self.extend_with_uses(env, x, u);
+                            env = self.extend_with_uses(env, x, cur_uses);
                         }
                     }
-                    let tail_node = self.p.expr(e);
-                    if tail_node.tag() == TAG_BVAR {
-                        let idx = tail_node.b() as usize;
-                        if idx < peeled {
-                            ty = self.h.args[start_i + peeled - 1 - idx];
-                        }
+                    if cur_expr.tag() == TAG_BVAR {
+                        let idx = cur_expr.b() as usize;
+                        ty = if idx < peeled {
+                            self.h.args[start_i + peeled - 1 - idx]
+                        } else {
+                            self.slot_v(env, cur_expr.b())
+                        };
+                    } else {
+                        ty = self.eval_loaded_non_bvar_v(e, cur_expr, cur_uses, env);
                     }
                     if ty == 0 {
-                        ty = self.eval_v(e, env);
-                        if ty == 0 {
-                            return 0;
-                        }
+                        return 0;
                     }
                 }
             } else {
@@ -1187,38 +1220,37 @@ impl Check<'_> {
                 ));
             }
             let mut e = d.ty;
-            if self.p.expr(e).tag() == TAG_PI {
+            let mut cur_slot = self.p.node(e);
+            let mut cur_expr = cur_slot.expr();
+            if cur_expr.tag() == TAG_PI {
                 let start_i = i;
                 let mut bodies = [0u32; 16];
                 let mut peeled = 0usize;
-                while i < end {
-                    let pi = self.p.expr(e);
-                    if pi.tag() != TAG_PI {
-                        break;
-                    }
-                    e = pi.b();
+                while i < end && cur_expr.tag() == TAG_PI {
+                    e = cur_expr.b();
                     if peeled < 16 {
                         bodies[peeled] = e;
                     }
                     peeled += 1;
                     i += 1;
+                    cur_slot = self.p.node(e);
+                    cur_expr = cur_slot.expr();
                 }
-                let tail_node = self.p.expr(e);
-                if tail_node.tag() == TAG_BVAR {
-                    let idx = tail_node.b() as usize;
+                let u = cur_slot.uses;
+                if cur_expr.tag() == TAG_BVAR {
+                    let idx = cur_expr.b() as usize;
                     if idx < peeled {
                         ty = self.h.args[start_i + peeled - 1 - idx];
                     }
                 }
                 if ty == 0 {
-                    let u = self.p.uses[e as usize];
                     let root_env = if (u & OPEN_LEVELS) != 0 {
                         self.root(d.params, us)
                     } else {
                         0
                     };
-                    if (u & BVAR_MASK) == 0 {
-                        ty = self.eval_v(e, root_env);
+                    let eval_env = if (u & BVAR_MASK) == 0 {
+                        root_env
                     } else if (u & HIGH_USE) == 0 && peeled > 0 {
                         let need = u & BVAR_MASK;
                         let max_bvar = (u32::BITS - 1 - need.leading_zeros()) as usize;
@@ -1248,7 +1280,7 @@ impl Check<'_> {
                                 }
                             }
                         }
-                        ty = self.eval_v(e, env);
+                        env
                     } else {
                         let mut env = root_env;
                         let cached = peeled.min(16);
@@ -1265,8 +1297,13 @@ impl Check<'_> {
                                 cur_e = next_e;
                             }
                         }
-                        ty = self.eval_v(e, env);
-                    }
+                        env
+                    };
+                    ty = if cur_expr.tag() == TAG_BVAR {
+                        self.slot_v(eval_env, cur_expr.b())
+                    } else {
+                        self.eval_loaded_non_bvar_v(e, cur_expr, u, eval_env)
+                    };
                     if ty == 0 {
                         return 0;
                     }
@@ -1308,56 +1345,54 @@ impl Check<'_> {
             let start_peel = i - 1;
             let mut peeled = 1usize;
             let mut e = scope.0;
-            let mut env = {
-                let u = self.p.uses[e as usize];
-                if (u & (BVAR_MASK | OPEN_LEVELS)) == 0 {
-                    0
-                } else if i < end
-                    || ((u & BVAR_MASK) != 0 && {
-                        let en = self.p.expr(e);
-                        en.tag() != TAG_BVAR || (en.b() as usize) >= peeled
-                    })
-                {
-                    self.extend(scope.1, arg, e)
-                } else {
-                    scope.1
-                }
+            let en0 = self.p.node(e);
+            let mut cur_expr = en0.expr();
+            let mut cur_uses = en0.uses;
+            let mut env = if (cur_uses & (BVAR_MASK | OPEN_LEVELS)) == 0 {
+                0
+            } else if i < end
+                || ((cur_uses & BVAR_MASK) != 0
+                    && (cur_expr.tag() != TAG_BVAR || (cur_expr.b() as usize) >= peeled))
+            {
+                self.extend_with_uses(scope.1, arg, cur_uses)
+            } else {
+                scope.1
             };
-            while i < end {
-                let pi = self.p.expr(e);
-                if pi.tag() != TAG_PI {
-                    break;
-                }
+            while i < end && cur_expr.tag() == TAG_PI {
                 let x = self.h.args[i];
                 if VERIFY {
-                    let d = self.eval_v(pi.a(), env);
+                    let d = self.eval_v(cur_expr.a(), env);
                     if d == 0 || !self.check_ok(x, d) {
                         return 0;
                     }
                 }
-                e = pi.b();
+                e = cur_expr.b();
                 i += 1;
                 peeled += 1;
-                let u = self.p.uses[e as usize];
-                if (u & (BVAR_MASK | OPEN_LEVELS)) == 0 {
+                let en = self.p.node(e);
+                cur_expr = en.expr();
+                cur_uses = en.uses;
+                if (cur_uses & (BVAR_MASK | OPEN_LEVELS)) == 0 {
                     env = 0;
                 } else if i < end
-                    || ((u & BVAR_MASK) != 0 && {
-                        let en = self.p.expr(e);
-                        en.tag() != TAG_BVAR || (en.b() as usize) >= peeled
-                    })
+                    || ((cur_uses & BVAR_MASK) != 0
+                        && (cur_expr.tag() != TAG_BVAR || (cur_expr.b() as usize) >= peeled))
                 {
-                    env = self.extend(env, x, e);
+                    env = self.extend_with_uses(env, x, cur_uses);
                 }
             }
-            let tail_node = self.p.expr(e);
-            if tail_node.tag() == TAG_BVAR && (tail_node.b() as usize) < peeled {
-                ty = self.h.args[start_peel + peeled - 1 - (tail_node.b() as usize)];
+            if cur_expr.tag() == TAG_BVAR {
+                let idx = cur_expr.b() as usize;
+                ty = if idx < peeled {
+                    self.h.args[start_peel + peeled - 1 - idx]
+                } else {
+                    self.slot_v(env, cur_expr.b())
+                };
             } else {
-                ty = self.eval_v(e, env);
-                if ty == 0 {
-                    return 0;
-                }
+                ty = self.eval_loaded_non_bvar_v(e, cur_expr, cur_uses, env);
+            }
+            if ty == 0 {
+                return 0;
             }
         }
         ty
@@ -1438,15 +1473,22 @@ impl Check<'_> {
                     let level = self.h.levels.imax(u0, w);
                     self.v(Val::Sort(level))
                 } else {
-                    let x0 = if (self.p.uses[s.0 as usize] & 1) == 0 {
+                    let mut e = s.0;
+                    let mut slot = self.p.node(e);
+                    let mut cur_expr = slot.expr();
+                    let mut cur_u = slot.uses;
+                    let x0 = if (cur_u & 1) == 0 {
                         1
                     } else {
                         self.eigen(domain, self.top(v))
                     };
-                    let mut e = s.0;
-                    let mut env = self.extend(s.1, x0, e);
-                    if self.p.expr(e).tag() != TAG_PI {
-                        let body = self.eval_v(e, env);
+                    let mut env = self.extend_with_uses(s.1, x0, cur_u);
+                    if cur_expr.tag() != TAG_PI {
+                        let body = if cur_expr.tag() == TAG_BVAR {
+                            self.slot_v(env, cur_expr.b())
+                        } else {
+                            self.eval_loaded_non_bvar_v(e, cur_expr, cur_u, env)
+                        };
                         if body == 0 {
                             return 0;
                         }
@@ -1459,12 +1501,11 @@ impl Check<'_> {
                     } else {
                         let mut dom_levels = SmallArgs::new();
                         dom_levels.push(u0);
-                        while self.p.expr(e).tag() == TAG_PI {
+                        while cur_expr.tag() == TAG_PI {
                             if !self.tick_step_ok() {
                                 return 0;
                             }
-                            let pi = self.p.expr(e);
-                            let dom = self.eval_v(pi.a(), env);
+                            let dom = self.eval_v(cur_expr.a(), env);
                             if dom == 0 {
                                 return 0;
                             }
@@ -1473,16 +1514,23 @@ impl Check<'_> {
                                 return 0;
                             }
                             dom_levels.push(uk);
-                            let next_e = pi.b();
-                            let xk = if (self.p.uses[next_e as usize] & 1) == 0 {
+                            let next_e = cur_expr.b();
+                            slot = self.p.node(next_e);
+                            cur_expr = slot.expr();
+                            cur_u = slot.uses;
+                            let xk = if (cur_u & 1) == 0 {
                                 1
                             } else {
                                 self.eigen(dom, self.h.env[env as usize].top)
                             };
                             e = next_e;
-                            env = self.extend(env, xk, e);
+                            env = self.extend_with_uses(env, xk, cur_u);
                         }
-                        let tail = self.eval_v(e, env);
+                        let tail = if cur_expr.tag() == TAG_BVAR {
+                            self.slot_v(env, cur_expr.b())
+                        } else {
+                            self.eval_loaded_non_bvar_v(e, cur_expr, cur_u, env)
+                        };
                         if tail == 0 {
                             return 0;
                         }
@@ -1509,13 +1557,15 @@ impl Check<'_> {
                     let mut bound_top = merge(self.top(v), self.top(x0));
                     xs.push(x0);
                     let mut e = s.0;
-                    let mut env = self.extend(s.1, x0, e);
-                    while self.p.expr(e).tag() == TAG_LAM {
+                    let mut slot = self.p.node(e);
+                    let mut cur_expr = slot.expr();
+                    let mut cur_u = slot.uses;
+                    let mut env = self.extend_with_uses(s.1, x0, cur_u);
+                    while cur_expr.tag() == TAG_LAM {
                         if !self.tick_step_ok() {
                             return 0;
                         }
-                        let lam = self.p.expr(e);
-                        let dom = self.eval_v(lam.a(), env);
+                        let dom = self.eval_v(cur_expr.a(), env);
                         if dom == 0 {
                             return 0;
                         }
@@ -1525,10 +1575,17 @@ impl Check<'_> {
                         let xk = self.eigen(dom, merge(self.h.env[env as usize].top, bound_top));
                         bound_top = merge(bound_top, self.top(xk));
                         xs.push(xk);
-                        e = lam.b();
-                        env = self.extend(env, xk, e);
+                        e = cur_expr.b();
+                        slot = self.p.node(e);
+                        cur_expr = slot.expr();
+                        cur_u = slot.uses;
+                        env = self.extend_with_uses(env, xk, cur_u);
                     }
-                    let body = self.eval_v(e, env);
+                    let body = if cur_expr.tag() == TAG_BVAR {
+                        self.slot_v(env, cur_expr.b())
+                    } else {
+                        self.eval_loaded_non_bvar_v(e, cur_expr, cur_u, env)
+                    };
                     if body == 0 {
                         return 0;
                     }
@@ -1713,7 +1770,7 @@ impl Check<'_> {
                             return Ok(self.h.args[arg_start + n_params - 1 - param_bidx]);
                         }
                     }
-                    let dom_uses = self.p.uses[dom_e as usize];
+                    let dom_uses = self.p.uses(dom_e);
                     if (dom_uses & BVAR_MASK) == 0 {
                         let env = if (dom_uses & OPEN_LEVELS) == 0 {
                             0
@@ -1737,7 +1794,7 @@ impl Check<'_> {
                         }
                         let val = if k < n_params {
                             self.h.args[arg_start + k]
-                        } else if (self.p.uses[next_e as usize] & 1) != 0 {
+                        } else if (self.p.uses(next_e) & 1) != 0 {
                             self.v_proj(n, (k - n_params) as u32, x)
                         } else {
                             1
@@ -1789,7 +1846,7 @@ impl Check<'_> {
                 }
                 return Ok(field);
             }
-            let dep_on_j = (s.0 & ABS) != 0 || (self.p.uses[s.0 as usize] & 1) != 0;
+            let dep_on_j = (s.0 & ABS) != 0 || (self.p.uses(s.0) & 1) != 0;
             if !dep_on_j && !proof {
                 r = self.inst(s, 1)?;
                 continue;
@@ -2288,7 +2345,7 @@ impl Check<'_> {
                                     if fm != 0 && (fm & ABS) == 0 {
                                         if let Val::Pi(domain, scope) = self.node(fm) {
                                             if (scope.0 & ABS) == 0
-                                                && (self.p.uses[scope.0 as usize]
+                                                && (self.p.uses(scope.0)
                                                     & (BVAR_MASK | OPEN_LEVELS))
                                                     == 0
                                             {

@@ -16,7 +16,7 @@
 //! - **O(1) OS stack**: recursion depth is strictly bounded by the small node budget (`<= 64`).
 
 use crate::source::{
-    PagedHighUses, ProgramView, SrcExpr, BVAR_MASK, E, HIGH_USE, HIGH_USE_HI_OVERFLOW,
+    PagedHighUses, ProgramView, SrcNode, BVAR_MASK, E, HIGH_USE, HIGH_USE_HI_OVERFLOW,
     LOW_USE_MASK, TAG_APP, TAG_BVAR, TAG_LAM, TAG_PI, TAG_PROJ,
 };
 
@@ -36,8 +36,8 @@ const MAX_PROJ_FIDX: u32 = (1u32 << 30) - 1;
 
 /// Extract the exact 61-bit loose-BVar bitmask of `e` if it has no `BVar >= 61`, else `None`.
 #[inline(always)]
-pub(crate) fn exact_mask61(uses: &[u32], uses_hi: &PagedHighUses, e: E) -> Option<u64> {
-    let u = uses[e as usize];
+pub(crate) fn exact_mask61(nodes: &[SrcNode], uses_hi: &PagedHighUses, e: E) -> Option<u64> {
+    let u = nodes[e as usize].uses;
     if (u & HIGH_USE) == 0 {
         Some(u64::from(u & LOW_USE_MASK))
     } else {
@@ -176,7 +176,7 @@ fn rel_masks_u64(ma: u64, mb: u64) -> (u32, u32) {
 
 /// 20-byte exact-key dedup slot (2 ways = 40 bytes, fits inside a single 64B cache line).
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct CopySlot {
     fa: E,
     fb: E,
@@ -192,7 +192,7 @@ const _: () = assert!(std::mem::size_of::<CopySlot>() == 20);
 /// - `fc_raw == u32::MAX`: cached `None` (exceeded budget or ineligible; skip `EvpCache`)
 /// - `fc_raw != u32::MAX`: cached `Some(fc_raw)`
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct CopyMemo {
     e: E,
     fc_raw: E,
@@ -209,149 +209,197 @@ impl Default for CopyMemo {
 
 const _: () = assert!(std::mem::size_of::<CopyMemo>() == 8);
 
+const COPY_NONE: E = u32::MAX;
+const COPY_MISS: E = u32::MAX - 1;
+
 #[inline(always)]
-fn hash_copy_slot(fa: E, fb: E, ra_kind: u32, rb: u32) -> usize {
+fn hash_copy_slot(fa: E, fb: E, ra_kind: u32, rb: u32) -> u32 {
     let k0 = u64::from(fa) | (u64::from(fb) << 32);
     let k1 = u64::from(ra_kind) | (u64::from(rb) << 32);
     let mut h = k0.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     h ^= k1.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     h ^= h >> 31;
     h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
-    (h >> 32) as usize
+    (h >> 32) as u32
 }
 
 #[inline(always)]
-fn hash_expr_id(e: E) -> usize {
-    (u64::from(e).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize
+fn hash_expr_id(e: E) -> u32 {
+    (u64::from(e).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as u32
 }
 
-/// Compact, bounded, program-scoped alpha-isomorphism cache for open binders.
-/// Survives `Heap::clear_tables()` across declarations; cleared only on program
-/// invalidation (`clear_for_new_program`/`clear_for_reuse`) or `V2Transaction` rollback.
-pub(crate) struct CopyCache {
-    memo: Vec<[CopyMemo; 2]>,
-    memo_mask: usize,
-    dedup: Vec<[CopySlot; 2]>,
-    dedup_mask: usize,
-    first_bvar: E,
-    memo_bits: u32,
-    dedup_bits: u32,
+macro_rules! define_copy_storage {
+    ($name:ident, $elem:ty, $default_expr:expr) => {
+        #[cfg(target_pointer_width = "64")]
+        #[repr(u8)]
+        enum $name {
+            B13(Box<[$elem; 1 << 13]>) = 32 - 13,
+            B14(Box<[$elem; 1 << 14]>) = 32 - 14,
+            B15(Box<[$elem; 1 << 15]>) = 32 - 15,
+            B16(Box<[$elem; 1 << 16]>) = 32 - 16,
+            B17(Box<[$elem; 1 << 17]>) = 32 - 17,
+            B18(Box<[$elem; 1 << 18]>) = 32 - 18,
+            B19(Box<[$elem; 1 << 19]>) = 32 - 19,
+            B20(Box<[$elem; 1 << 20]>) = 32 - 20,
+            B21(Box<[$elem; 1 << 21]>) = 32 - 21,
+        }
+
+        #[cfg(not(target_pointer_width = "64"))]
+        #[repr(u8)]
+        enum $name {
+            B13(Box<[$elem; 1 << 13]>) = 32 - 13,
+            B14(Box<[$elem; 1 << 14]>) = 32 - 14,
+            B15(Box<[$elem; 1 << 15]>) = 32 - 15,
+            B16(Box<[$elem; 1 << 16]>) = 32 - 16,
+            B17(Box<[$elem; 1 << 17]>) = 32 - 17,
+            B18(Box<[$elem; 1 << 18]>) = 32 - 18,
+        }
+
+        impl $name {
+            fn alloc<const N: usize>() -> Box<[$elem; N]> {
+                vec![$default_expr; N]
+                    .into_boxed_slice()
+                    .try_into()
+                    .expect("fixed CopyCache bucket count")
+            }
+
+            fn new_bits(bits: u32) -> Self {
+                #[cfg(target_pointer_width = "64")]
+                match bits {
+                    0..=13 => Self::B13(Self::alloc::<{ 1 << 13 }>()),
+                    14 => Self::B14(Self::alloc::<{ 1 << 14 }>()),
+                    15 => Self::B15(Self::alloc::<{ 1 << 15 }>()),
+                    16 => Self::B16(Self::alloc::<{ 1 << 16 }>()),
+                    17 => Self::B17(Self::alloc::<{ 1 << 17 }>()),
+                    18 => Self::B18(Self::alloc::<{ 1 << 18 }>()),
+                    19 => Self::B19(Self::alloc::<{ 1 << 19 }>()),
+                    20 => Self::B20(Self::alloc::<{ 1 << 20 }>()),
+                    _ => Self::B21(Self::alloc::<{ 1 << 21 }>()),
+                }
+                #[cfg(not(target_pointer_width = "64"))]
+                match bits {
+                    0..=13 => Self::B13(Self::alloc::<{ 1 << 13 }>()),
+                    14 => Self::B14(Self::alloc::<{ 1 << 14 }>()),
+                    15 => Self::B15(Self::alloc::<{ 1 << 15 }>()),
+                    16 => Self::B16(Self::alloc::<{ 1 << 16 }>()),
+                    17 => Self::B17(Self::alloc::<{ 1 << 17 }>()),
+                    _ => Self::B18(Self::alloc::<{ 1 << 18 }>()),
+                }
+            }
+
+            #[inline(always)]
+            fn get_mut(&mut self, hash: u32) -> &mut $elem {
+                #[cfg(target_pointer_width = "64")]
+                match self {
+                    Self::B13(a) => &mut a[(hash >> (32 - 13)) as usize],
+                    Self::B14(a) => &mut a[(hash >> (32 - 14)) as usize],
+                    Self::B15(a) => &mut a[(hash >> (32 - 15)) as usize],
+                    Self::B16(a) => &mut a[(hash >> (32 - 16)) as usize],
+                    Self::B17(a) => &mut a[(hash >> (32 - 17)) as usize],
+                    Self::B18(a) => &mut a[(hash >> (32 - 18)) as usize],
+                    Self::B19(a) => &mut a[(hash >> (32 - 19)) as usize],
+                    Self::B20(a) => &mut a[(hash >> (32 - 20)) as usize],
+                    Self::B21(a) => &mut a[(hash >> (32 - 21)) as usize],
+                }
+                #[cfg(not(target_pointer_width = "64"))]
+                match self {
+                    Self::B13(a) => &mut a[(hash >> (32 - 13)) as usize],
+                    Self::B14(a) => &mut a[(hash >> (32 - 14)) as usize],
+                    Self::B15(a) => &mut a[(hash >> (32 - 15)) as usize],
+                    Self::B16(a) => &mut a[(hash >> (32 - 16)) as usize],
+                    Self::B17(a) => &mut a[(hash >> (32 - 17)) as usize],
+                    Self::B18(a) => &mut a[(hash >> (32 - 18)) as usize],
+                }
+            }
+
+            fn clear(&mut self) {
+                #[cfg(target_pointer_width = "64")]
+                match self {
+                    Self::B13(a) => a.fill($default_expr),
+                    Self::B14(a) => a.fill($default_expr),
+                    Self::B15(a) => a.fill($default_expr),
+                    Self::B16(a) => a.fill($default_expr),
+                    Self::B17(a) => a.fill($default_expr),
+                    Self::B18(a) => a.fill($default_expr),
+                    Self::B19(a) => a.fill($default_expr),
+                    Self::B20(a) => a.fill($default_expr),
+                    Self::B21(a) => a.fill($default_expr),
+                }
+                #[cfg(not(target_pointer_width = "64"))]
+                match self {
+                    Self::B13(a) => a.fill($default_expr),
+                    Self::B14(a) => a.fill($default_expr),
+                    Self::B15(a) => a.fill($default_expr),
+                    Self::B16(a) => a.fill($default_expr),
+                    Self::B17(a) => a.fill($default_expr),
+                    Self::B18(a) => a.fill($default_expr),
+                }
+            }
+        }
+    };
 }
 
-impl Default for CopyCache {
-    fn default() -> Self {
-        Self::with_bits(Self::DEFAULT_MEMO_BITS, Self::DEFAULT_DEDUP_BITS)
-    }
-}
+define_copy_storage!(CopyMemoStorage, [CopyMemo; 2], [CopyMemo::default(); 2]);
+define_copy_storage!(CopyDedupStorage, [CopySlot; 2], [CopySlot::default(); 2]);
 
-impl CopyCache {
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) const DEFAULT_MEMO_BITS: u32 = 16;
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) const DEFAULT_MEMO_BITS: u32 = 14;
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) const DEFAULT_DEDUP_BITS: u32 = 16;
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) const DEFAULT_DEDUP_BITS: u32 = 14;
-
-    pub(crate) fn with_bits(memo_bits: u32, dedup_bits: u32) -> Self {
-        Self {
-            memo: Vec::new(),
-            memo_mask: 0,
-            dedup: Vec::new(),
-            dedup_mask: 0,
-            first_bvar: u32::MAX,
-            memo_bits,
-            dedup_bits,
+impl CopyMemoStorage {
+    #[inline(always)]
+    fn get(&self, hash: u32) -> &[CopyMemo; 2] {
+        #[cfg(target_pointer_width = "64")]
+        match self {
+            Self::B13(a) => &a[(hash >> (32 - 13)) as usize],
+            Self::B14(a) => &a[(hash >> (32 - 14)) as usize],
+            Self::B15(a) => &a[(hash >> (32 - 15)) as usize],
+            Self::B16(a) => &a[(hash >> (32 - 16)) as usize],
+            Self::B17(a) => &a[(hash >> (32 - 17)) as usize],
+            Self::B18(a) => &a[(hash >> (32 - 18)) as usize],
+            Self::B19(a) => &a[(hash >> (32 - 19)) as usize],
+            Self::B20(a) => &a[(hash >> (32 - 20)) as usize],
+            Self::B21(a) => &a[(hash >> (32 - 21)) as usize],
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        match self {
+            Self::B13(a) => &a[(hash >> (32 - 13)) as usize],
+            Self::B14(a) => &a[(hash >> (32 - 14)) as usize],
+            Self::B15(a) => &a[(hash >> (32 - 15)) as usize],
+            Self::B16(a) => &a[(hash >> (32 - 16)) as usize],
+            Self::B17(a) => &a[(hash >> (32 - 17)) as usize],
+            Self::B18(a) => &a[(hash >> (32 - 18)) as usize],
         }
     }
+}
 
-    #[cold]
-    #[inline(never)]
-    fn ensure_alloc(&mut self, exprs_len: usize) {
-        let cap_bits = (exprs_len / 8)
-            .max(1)
-            .next_power_of_two()
-            .trailing_zeros()
-            .max(13);
-        let mbits = self.memo_bits.min(cap_bits);
-        let dbits = self.dedup_bits.min(cap_bits);
-        let mlen = 1usize << mbits;
-        self.memo = vec![[CopyMemo::default(); 2]; mlen];
-        self.memo_mask = mlen - 1;
-        let dlen = 1usize << dbits;
-        self.dedup = vec![[CopySlot::default(); 2]; dlen];
-        self.dedup_mask = dlen - 1;
-        self.first_bvar = u32::MAX;
-    }
+struct CopyTables {
+    memo: CopyMemoStorage,
+    dedup: CopyDedupStorage,
+    first_bvar: E,
+}
 
+impl CopyTables {
     #[inline(always)]
-    fn memo_get(&self, e: E) -> Option<Option<E>> {
-        let b = self.memo[hash_expr_id(e) & self.memo_mask];
+    fn memo_get_raw(&self, e: E) -> E {
+        let b = self.memo.get(hash_expr_id(e));
         if b[0].e == e {
-            return Some(if b[0].fc_raw == u32::MAX {
-                None
-            } else {
-                Some(b[0].fc_raw)
-            });
+            return b[0].fc_raw;
         }
         if b[1].e == e {
-            return Some(if b[1].fc_raw == u32::MAX {
-                None
-            } else {
-                Some(b[1].fc_raw)
-            });
+            return b[1].fc_raw;
         }
-        None
+        COPY_MISS
     }
 
     #[inline(always)]
     fn memo_put(&mut self, e: E, fc_raw: E) {
-        let b = &mut self.memo[hash_expr_id(e) & self.memo_mask];
+        let b = self.memo.get_mut(hash_expr_id(e));
         if b[0].e != e {
             b[1] = b[0];
         }
         b[0] = CopyMemo { e, fc_raw };
     }
 
-    /// Clear all cached mappings while keeping allocated backing storage for reuse.
-    pub(crate) fn clear(&mut self) {
-        if !self.memo.is_empty() {
-            self.memo.fill([CopyMemo::default(); 2]);
-        }
-        if !self.dedup.is_empty() {
-            self.dedup.fill([CopySlot::default(); 2]);
-        }
-        self.first_bvar = u32::MAX;
-    }
-
-    /// Release all backing storage on program invalidation or session drop.
-    pub(crate) fn drop_storage(&mut self) {
-        self.memo = Vec::new();
-        self.memo_mask = 0;
-        self.dedup = Vec::new();
-        self.dedup_mask = 0;
-        self.first_bvar = u32::MAX;
-    }
-
-    /// Resolve a canonical order-preserving alpha-isomorphic representative for an open
-    /// binder `e` within `budget` newly walked AST nodes. Returns `None` when `e` exceeds
-    /// `budget` or is ineligible (`> 30` free vars or `BVar >= 61`).
-    #[inline(always)]
-    pub(crate) fn resolve(&mut self, p: &ProgramView<'_>, e: E, budget: u32) -> Option<E> {
-        if !self.memo.is_empty() {
-            if let Some(hit) = self.memo_get(e) {
-                return hit;
-            }
-        }
-        self.resolve_miss(p, e, budget)
-    }
-
     #[inline(always)]
     fn intern_key(&mut self, e: E, fa: E, fb: E, ra_kind: u32, rb: u32) -> E {
-        let bidx = hash_copy_slot(fa, fb, ra_kind, rb) & self.dedup_mask;
-        let bucket = &mut self.dedup[bidx];
+        let bucket = self.dedup.get_mut(hash_copy_slot(fa, fb, ra_kind, rb));
         let s0 = bucket[0];
         if s0.rep_plus1 != 0 && s0.fa == fa && s0.fb == fb && s0.ra_kind == ra_kind && s0.rb == rb {
             return s0.rep_plus1 - 1;
@@ -375,91 +423,84 @@ impl CopyCache {
         e
     }
 
-    #[inline(never)]
-    fn resolve_miss(&mut self, p: &ProgramView<'_>, root_e: E, budget: u32) -> Option<E> {
-        if budget == 0 {
-            return None;
-        }
-        if self.memo.is_empty() {
-            self.ensure_alloc(p.exprs.len());
-        }
-        let mut rem = budget.min(64);
-        match self.resolve_rec_inner(p, root_e, &mut rem, false) {
-            Some(fc) => Some(fc),
-            None => {
-                self.memo_put(root_e, u32::MAX);
-                None
-            }
-        }
-    }
-
+    /// Inline fast path for child resolution: handles closed terms, `TAG_BVAR`, and `memo` hits
+    /// without pushing a recursive `resolve_rec_inner` frame.
     #[inline(always)]
-    fn resolve_rec(&mut self, p: &ProgramView<'_>, e: E, rem: &mut u32) -> Option<E> {
-        self.resolve_rec_inner(p, e, rem, true)
-    }
-
-    fn resolve_rec_inner(
+    fn resolve_child_loaded(
         &mut self,
         p: &ProgramView<'_>,
         e: E,
+        node: &SrcNode,
         rem: &mut u32,
-        check_memo: bool,
-    ) -> Option<E> {
-        let u = p.uses[e as usize];
-        if (u & BVAR_MASK) == 0 {
-            return Some(e);
+    ) -> E {
+        if (node.uses & BVAR_MASK) == 0 {
+            return e;
         }
-        let node = SrcExpr::from_raw(p.exprs[e as usize]);
-        let tag = node.tag();
-        if tag == TAG_BVAR {
+        if node.tag() == TAG_BVAR {
             return if node.b() < 61 {
-                if self.first_bvar == u32::MAX {
+                if self.first_bvar == COPY_NONE {
                     self.first_bvar = e;
                 }
-                Some(self.first_bvar)
+                self.first_bvar
             } else {
-                None
+                COPY_NONE
             };
         }
-        if check_memo {
-            if let Some(hit) = self.memo_get(e) {
-                return hit;
-            }
+        let raw = self.memo_get_raw(e);
+        if raw != COPY_MISS {
+            return raw;
         }
+        self.resolve_rec_inner(p, e, node, rem)
+    }
+
+    fn resolve_rec_inner(&mut self, p: &ProgramView<'_>, e: E, node: &SrcNode, rem: &mut u32) -> E {
         if *rem == 0 {
-            return None;
+            return COPY_NONE;
         }
         *rem -= 1;
 
+        let u = node.uses;
         if (u & HIGH_USE) != 0 {
             let hi = p.uses_hi.get(e);
             if (hi & HIGH_USE_HI_OVERFLOW) != 0 {
-                self.memo_put(e, u32::MAX);
-                return None;
+                self.memo_put(e, COPY_NONE);
+                return COPY_NONE;
             }
             let m_e = u64::from(u & LOW_USE_MASK) | (u64::from(hi) << 30);
             if m_e == 0 || m_e.count_ones() > MAX_COPY_VARS {
-                self.memo_put(e, u32::MAX);
-                return None;
+                self.memo_put(e, COPY_NONE);
+                return COPY_NONE;
             }
         }
+        let tag = node.tag();
         let fc = match tag {
             TAG_APP => {
                 let a = node.a();
                 let b = node.b();
                 if a >= e || b >= e {
-                    return None;
+                    return COPY_NONE;
                 }
-                let fa = self.resolve_rec(p, a, rem)?;
-                let fb = self.resolve_rec(p, b, rem)?;
+                let na = p.node(a);
+                let ua = na.uses;
+                let fa = self.resolve_child_loaded(p, a, na, rem);
+                if fa == COPY_NONE {
+                    return COPY_NONE;
+                }
+                let nb = p.node(b);
+                let ub = nb.uses;
+                let fb = self.resolve_child_loaded(p, b, nb, rem);
+                if fb == COPY_NONE {
+                    return COPY_NONE;
+                }
                 let (ra, rb) = if (u & HIGH_USE) == 0 {
-                    rel_masks_low30(
-                        p.uses[a as usize] & LOW_USE_MASK,
-                        p.uses[b as usize] & LOW_USE_MASK,
-                    )
+                    rel_masks_low30(ua & LOW_USE_MASK, ub & LOW_USE_MASK)
                 } else {
-                    let ma = exact_mask61(p.uses, p.uses_hi, a)?;
-                    let mb = exact_mask61(p.uses, p.uses_hi, b)?;
+                    let Some(ma) = exact_mask61(p.nodes, p.uses_hi, a) else {
+                        return COPY_NONE;
+                    };
+                    let Some(mb) = exact_mask61(p.nodes, p.uses_hi, b) else {
+                        return COPY_NONE;
+                    };
                     rel_masks_u64(ma, mb)
                 };
                 self.intern_key(e, fa, fb, ra | KIND_APP, rb)
@@ -468,20 +509,33 @@ impl CopyCache {
                 let a = node.a();
                 let b = node.b();
                 if a >= e || b >= e {
-                    return None;
+                    return COPY_NONE;
                 }
-                let fa = self.resolve_rec(p, a, rem)?;
-                let fb = self.resolve_rec(p, b, rem)?;
+                let na = p.node(a);
+                let ua = na.uses;
+                let fa = self.resolve_child_loaded(p, a, na, rem);
+                if fa == COPY_NONE {
+                    return COPY_NONE;
+                }
+                let nb = p.node(b);
+                let ub = nb.uses;
+                let fb = self.resolve_child_loaded(p, b, nb, rem);
+                if fb == COPY_NONE {
+                    return COPY_NONE;
+                }
                 let kind_bits = if tag == TAG_LAM { KIND_LAM } else { KIND_PI };
-                let ub = p.uses[b as usize];
                 let (ra, rb) = if (u & HIGH_USE) == 0 && (ub & HIGH_USE) == 0 {
-                    let ma = p.uses[a as usize] & LOW_USE_MASK;
+                    let ma = ua & LOW_USE_MASK;
                     let mb_raw = ub & LOW_USE_MASK;
                     let (ra, rb0) = rel_masks_low30(ma, mb_raw >> 1);
                     (ra, rb0 | ((mb_raw & 1) << 30))
                 } else {
-                    let ma = exact_mask61(p.uses, p.uses_hi, a)?;
-                    let mb_raw = exact_mask61(p.uses, p.uses_hi, b)?;
+                    let Some(ma) = exact_mask61(p.nodes, p.uses_hi, a) else {
+                        return COPY_NONE;
+                    };
+                    let Some(mb_raw) = exact_mask61(p.nodes, p.uses_hi, b) else {
+                        return COPY_NONE;
+                    };
                     let (ra, rb0) = rel_masks_u64(ma, mb_raw >> 1);
                     (ra, rb0 | (((mb_raw & 1) as u32) << 30))
                 };
@@ -491,20 +545,138 @@ impl CopyCache {
                 let b = node.b();
                 let (sname, fidx) = p.projs[node.a() as usize];
                 if b >= e || fidx > MAX_PROJ_FIDX {
-                    return None;
+                    return COPY_NONE;
                 }
-                let fb = self.resolve_rec(p, b, rem)?;
+                let nb = p.node(b);
+                let fb = self.resolve_child_loaded(p, b, nb, rem);
+                if fb == COPY_NONE {
+                    return COPY_NONE;
+                }
                 self.intern_key(e, fb, sname, fidx | KIND_PROJ, 0)
             }
             _ => {
                 // `TAG_LET` stays self-canonical so outer binders referencing the same `Let` node
                 // can still canonicalize when its `exact_mask61` is valid.
                 self.memo_put(e, e);
-                return Some(e);
+                return e;
             }
         };
         self.memo_put(e, fc);
-        Some(fc)
+        fc
+    }
+}
+
+/// Compact, bounded, program-scoped alpha-isomorphism cache for open binders.
+/// Survives `Heap::clear_tables()` across declarations; cleared only on program
+/// invalidation (`clear_for_new_program`/`clear_for_reuse`) or `V2Transaction` rollback.
+pub(crate) struct CopyCache {
+    tables: Option<CopyTables>,
+    memo_bits: u32,
+    dedup_bits: u32,
+}
+
+impl Default for CopyCache {
+    fn default() -> Self {
+        Self::with_bits(Self::DEFAULT_MEMO_BITS, Self::DEFAULT_DEDUP_BITS)
+    }
+}
+
+impl CopyCache {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) const DEFAULT_MEMO_BITS: u32 = 16;
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) const DEFAULT_MEMO_BITS: u32 = 14;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) const DEFAULT_DEDUP_BITS: u32 = 16;
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) const DEFAULT_DEDUP_BITS: u32 = 14;
+
+    pub(crate) fn with_bits(memo_bits: u32, dedup_bits: u32) -> Self {
+        Self {
+            tables: None,
+            memo_bits,
+            dedup_bits,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_tables(&mut self, exprs_len: usize) -> &mut CopyTables {
+        let cap_bits = (exprs_len / 8)
+            .max(1)
+            .next_power_of_two()
+            .trailing_zeros()
+            .max(13);
+        let mbits = self.memo_bits.min(cap_bits);
+        let dbits = self.dedup_bits.min(cap_bits);
+        self.tables.insert(CopyTables {
+            memo: CopyMemoStorage::new_bits(mbits),
+            dedup: CopyDedupStorage::new_bits(dbits),
+            first_bvar: COPY_NONE,
+        })
+    }
+
+    /// Clear all cached mappings while keeping allocated backing storage for reuse.
+    pub(crate) fn clear(&mut self) {
+        if let Some(t) = &mut self.tables {
+            t.memo.clear();
+            t.dedup.clear();
+            t.first_bvar = COPY_NONE;
+        }
+    }
+
+    /// Release all backing storage on program invalidation or session drop.
+    pub(crate) fn drop_storage(&mut self) {
+        self.tables = None;
+    }
+
+    /// Resolve a canonical order-preserving alpha-isomorphic representative for an open
+    /// binder `e` within `budget` newly walked AST nodes. Returns `None` when `e` exceeds
+    /// `budget` or is ineligible (`> 30` free vars or `BVar >= 61`).
+    #[inline(always)]
+    pub(crate) fn resolve(&mut self, p: &ProgramView<'_>, e: E, budget: u32) -> Option<E> {
+        if let Some(t) = &self.tables {
+            let raw = t.memo_get_raw(e);
+            if raw != COPY_MISS {
+                return (raw != COPY_NONE).then_some(raw);
+            }
+        }
+        self.resolve_miss(p, e, budget)
+    }
+
+    #[inline(never)]
+    fn resolve_miss(&mut self, p: &ProgramView<'_>, root_e: E, budget: u32) -> Option<E> {
+        if budget == 0 {
+            return None;
+        }
+        let t = match &mut self.tables {
+            Some(t) => t,
+            None => self.alloc_tables(p.nodes.len()),
+        };
+        let node = p.node(root_e);
+        if (node.uses & BVAR_MASK) == 0 {
+            return Some(root_e);
+        }
+        if node.tag() == TAG_BVAR {
+            return if node.b() < 61 {
+                if t.first_bvar == COPY_NONE {
+                    t.first_bvar = root_e;
+                }
+                Some(t.first_bvar)
+            } else {
+                t.memo_put(root_e, COPY_NONE);
+                None
+            };
+        }
+        let mut rem = budget.min(64);
+        let fc = t.resolve_rec_inner(p, root_e, node, &mut rem);
+        if fc == COPY_NONE {
+            t.memo_put(root_e, COPY_NONE);
+            None
+        } else {
+            Some(fc)
+        }
     }
 }
 

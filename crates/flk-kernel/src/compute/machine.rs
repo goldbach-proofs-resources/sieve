@@ -20,7 +20,7 @@ use crate::types::QuotKind;
 use crate::{Check, Val, ABS, V};
 
 pub(super) fn refined_mask(p: &ProgramView<'_>, cache: &mut Map<E, u32>, e: E, depth: u8) -> u32 {
-    let uses = p.uses[e as usize];
+    let uses = p.uses(e);
     if (uses & HIGH_USE) == 0 {
         return uses & !HIGH_USE & !OPEN_LEVELS;
     }
@@ -1743,7 +1743,7 @@ impl<'a> Machine<'a> {
                         }
                         if ok {
                             let n = self.p.expr(body_e);
-                            if n.tag() == TAG_LAM && (self.p.uses[n.b() as usize] & 1) == 0 {
+                            if n.tag() == TAG_LAM && (self.p.uses(n.b()) & 1) == 0 {
                                 ih_unused = true;
                             }
                         }
@@ -1803,7 +1803,7 @@ impl<'a> Machine<'a> {
             }
             let arg = self.s.args.pop()?;
             let body = node.b();
-            let mask = self.p.uses[body as usize] & BVAR_MASK;
+            let mask = self.p.uses(body) & BVAR_MASK;
             env = if mask == 0 {
                 0
             } else if (mask & 1) == 0 {
@@ -2141,7 +2141,7 @@ impl<'a> Machine<'a> {
                         Cell::Lam(body, env) => {
                             if self.s.args.len() > self.base {
                                 let arg = self.s.args.pop()?;
-                                let mask = self.p.uses[body as usize] & BVAR_MASK;
+                                let mask = self.p.uses(body) & BVAR_MASK;
                                 let next_env = if mask == 0 {
                                     0
                                 } else if (mask & 1) == 0 {
@@ -2199,8 +2199,7 @@ impl<'a> Machine<'a> {
                                 let lh = self.p.expr(node.a());
                                 if lh.tag() == TAG_APP {
                                     let bin_fn = lh.a();
-                                    if (self.p.uses[bin_fn as usize]
-                                        & (BVAR_MASK | HIGH_USE | OPEN_LEVELS))
+                                    if (self.p.uses(bin_fn) & (BVAR_MASK | HIGH_USE | OPEN_LEVELS))
                                         == 0
                                         && matches!(self.p.expr(bin_fn).tag(), TAG_APP | TAG_CONST)
                                     {
@@ -2263,7 +2262,7 @@ impl<'a> Machine<'a> {
                                 for _ in 0..steps {
                                     let arg = self.s.args.pop()?;
                                     let body = node.b();
-                                    let mask = self.p.uses[body as usize] & BVAR_MASK;
+                                    let mask = self.p.uses(body) & BVAR_MASK;
                                     env = if mask == 0 {
                                         0
                                     } else if (mask & 1) == 0 {
@@ -2281,7 +2280,7 @@ impl<'a> Machine<'a> {
                             } else if SYMBOLIC && self.sym_mode != SymMode::Stdlib {
                                 return None;
                             } else {
-                                let lam_env = if (self.p.uses[node.b() as usize] & BVAR_MASK) < 2 {
+                                let lam_env = if (self.p.uses(node.b()) & BVAR_MASK) < 2 {
                                     0
                                 } else {
                                     env
@@ -2291,7 +2290,7 @@ impl<'a> Machine<'a> {
                             }
                         }
                         TAG_LET => {
-                            let mask = self.p.uses[node.b() as usize] & BVAR_MASK;
+                            let mask = self.p.uses(node.b()) & BVAR_MASK;
                             let next_env = if mask == 0 {
                                 0
                             } else if (mask & 1) == 0 {
@@ -2468,7 +2467,7 @@ impl<'a> Machine<'a> {
                     }
                 } else if !SYMBOLIC && arity == 0 {
                     let nat_ret = self.is_syntactic_nat_type(d.ty);
-                    if (self.p.uses[rhs as usize] & (BVAR_MASK | HIGH_USE | OPEN_LEVELS)) == 0 {
+                    if (self.p.uses(rhs) & (BVAR_MASK | HIGH_USE | OPEN_LEVELS)) == 0 {
                         if let Some(&cached) = self.s.closed.get(&rhs) {
                             return Some(Control::Atom(cached));
                         }
@@ -2501,7 +2500,7 @@ impl<'a> Machine<'a> {
                     && self.fuel <= self.memo_warmup_fuel
                     && (1..=4).contains(&arity)
                     && self.p.lists.get(d.params).is_empty()
-                    && (self.p.uses[rhs as usize] & OPEN_LEVELS) == 0
+                    && (self.p.uses(rhs) & OPEN_LEVELS) == 0
                     && self.p.expr(rhs).tag() == TAG_LAM
                 {
                     if let Some(hit) = self.try_answer_lookup(name, arity) {
@@ -2746,9 +2745,9 @@ impl<'a> Machine<'a> {
                         }
                     }
                 }
-                let uses = self.p.uses[e as usize] & (BVAR_MASK | HIGH_USE);
+                let uses = self.p.uses(e) & (BVAR_MASK | HIGH_USE);
                 if uses == 0 {
-                    if !SYMBOLIC && (self.p.uses[e as usize] & OPEN_LEVELS) == 0 {
+                    if !SYMBOLIC && (self.p.uses(e) & OPEN_LEVELS) == 0 {
                         if let Some(&cached) = self.s.closed.get(&e) {
                             return Some(cached);
                         }
@@ -2762,12 +2761,12 @@ impl<'a> Machine<'a> {
                 }
                 if !SYMBOLIC {
                     if self.cap_cooldown == 0 {
-                        if (self.p.uses[e as usize] & (HIGH_USE | OPEN_LEVELS)) == 0
+                        if (self.p.uses(e) & (HIGH_USE | OPEN_LEVELS)) == 0
                             && uses.is_power_of_two()
                         {
                             return self.make_captured_thunk(e, env, uses);
                         }
-                        if (self.p.uses[e as usize] & (HIGH_USE | OPEN_LEVELS)) == 0 {
+                        if (self.p.uses(e) & (HIGH_USE | OPEN_LEVELS)) == 0 {
                             let n_vars = uses.count_ones() as usize;
                             if (2..=4).contains(&n_vars) {
                                 return self.make_shared_thunk(e, env, uses, n_vars);
@@ -2877,7 +2876,7 @@ impl<'a> Machine<'a> {
         if node.tag() == TAG_APP && self.is_erased_src_expr(e) {
             return Some(0);
         }
-        let raw_uses = self.p.uses[e as usize];
+        let raw_uses = self.p.uses(e);
         let bvars = raw_uses & BVAR_MASK;
         if (raw_uses & (HIGH_USE | OPEN_LEVELS)) == 0 && bvars != 0 {
             let n_vars = bvars.count_ones() as usize;

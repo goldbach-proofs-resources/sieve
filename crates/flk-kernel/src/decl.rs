@@ -2487,14 +2487,14 @@ pub(crate) fn check_reexport_and_upgrade_cycles(
 
 pub(crate) fn check_reexport_cycles_on_src(
     arena: &GlobalArena,
-    exprs: &[u64],
+    nodes: &[crate::source::SrcNode],
     lets: &[(u32, u32)],
     projs: &[(u32, u32)],
     extra_theorems: &[Decl],
 ) -> Result<(), KernelOutcome> {
     use crate::source::{
-        SrcExpr, TAG_APP, TAG_BVAR, TAG_BYTES, TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT,
-        TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
+        TAG_APP, TAG_BVAR, TAG_BYTES, TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI,
+        TAG_PROJ, TAG_SORT, TAG_STR,
     };
     let mut extra_by_idx: FxHashMap<usize, Vec<&Decl>> = FxHashMap::default();
     let mut start_units: Vec<usize> = Vec::with_capacity(extra_theorems.len());
@@ -2557,10 +2557,9 @@ pub(crate) fn check_reexport_cycles_on_src(
         let mut saw_nat_cmp = false;
         while let Some(eid) = stack.pop() {
             let idx = eid.0 as usize;
-            let Some(&raw) = exprs.get(idx) else {
+            let Some(&node) = nodes.get(idx) else {
                 continue;
             };
-            let node = SrcExpr::from_raw(raw);
             match node.tag() {
                 TAG_BVAR | TAG_SORT | TAG_FVAR => {}
                 TAG_NAT => saw_lit_nat = true,
@@ -2855,19 +2854,19 @@ pub(crate) fn expr_has_loose_bvar_exact(arena: &GlobalArena, root: ExprId) -> bo
 /// `from_arena_consuming` has already moved `GlobalArena::expr_packed` into `OwnedProgram`).
 #[cold]
 pub(crate) fn expr_has_loose_bvar_exact_src(
-    exprs: &[u64],
+    nodes: &[crate::source::SrcNode],
     lets: &[(u32, u32)],
     uses: &[u16],
     wide: &crate::types::WideStore,
     root: ExprId,
 ) -> bool {
     use crate::arena::intern::expr_uses;
-    use crate::source::{SrcExpr, TAG_APP, TAG_BVAR, TAG_LAM, TAG_LET, TAG_PI, TAG_PROJ};
+    use crate::source::{TAG_APP, TAG_BVAR, TAG_LAM, TAG_LET, TAG_PI, TAG_PROJ};
 
     let mut stack: Vec<(ExprId, u32)> = vec![(root, 0)];
     let mut min_closed_depth: FxHashMap<ExprId, u32> = FxHashMap::default();
     while let Some((e, depth)) = stack.pop() {
-        let Some(&raw) = exprs.get(e.0 as usize) else {
+        let Some(&node) = nodes.get(e.0 as usize) else {
             continue;
         };
         let u = uses
@@ -2891,7 +2890,6 @@ pub(crate) fn expr_has_loose_bvar_exact_src(
             }
         }
         min_closed_depth.insert(e, depth);
-        let node = SrcExpr::from_raw(raw);
         match node.tag() {
             TAG_BVAR => {
                 if node.b() >= depth {
