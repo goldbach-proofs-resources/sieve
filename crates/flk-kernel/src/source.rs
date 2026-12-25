@@ -114,6 +114,26 @@ impl PagedHighUses {
     }
 
     pub(crate) fn truncate(&mut self, expr_len: usize) {
+        #[inline]
+        fn shrink_tail<T>(v: &mut Vec<T>, max_slack: usize, target_slack: usize) {
+            let len = v.len();
+            if len == 0 {
+                if v.capacity() > max_slack {
+                    *v = Vec::new();
+                }
+            } else if v.capacity() > len.saturating_add(len / 2).saturating_add(max_slack) {
+                v.shrink_to(len.saturating_add(len / 4).saturating_add(target_slack));
+            }
+        }
+
+        if expr_len == 0 {
+            self.page_idx.clear();
+            self.data.clear();
+            shrink_tail(&mut self.page_idx, 4_096, 1_024);
+            shrink_tail(&mut self.data, 16_384, 4_096);
+            return;
+        }
+
         let blocks = expr_len.div_ceil(64);
         if blocks < self.page_idx.len() {
             self.page_idx.truncate(blocks);
@@ -124,13 +144,24 @@ impl PagedHighUses {
                 if p != u32::MAX {
                     let base = (p as usize) << 6;
                     self.data[base + rem..base + 64].fill(0);
+                    if self.data[base..base + rem].iter().all(|&v| v == 0) {
+                        self.page_idx[blocks - 1] = u32::MAX;
+                    }
                 }
             }
         }
-        if expr_len == 0 {
-            self.page_idx.clear();
-            self.data.clear();
+        let max_p = self
+            .page_idx
+            .iter()
+            .copied()
+            .filter(|&p| p != u32::MAX)
+            .max();
+        let live_data_len = max_p.map_or(0, |p| (p as usize + 1) << 6);
+        if live_data_len < self.data.len() {
+            self.data.truncate(live_data_len);
         }
+        shrink_tail(&mut self.page_idx, 4_096, 1_024);
+        shrink_tail(&mut self.data, 16_384, 4_096);
     }
 
     pub(crate) fn shrink_to_fit(&mut self) {
@@ -6493,6 +6524,73 @@ mod tests {
                 OwnedProgram::from_arena_consuming(&mut a, CheckPolicy::StrictArena, workers)
                     .expect("unreferenced OOB lets entry must not panic MData rewrite");
             assert_eq!(owned.lets.last(), Some(&(999_999, 999_999)));
+        }
+    }
+
+    #[test]
+    fn pr460_p1_paged_high_uses_rollback_reclaims_data_and_bounds_capacity() {
+        // 1. Direct `PagedHighUses::truncate` stress above a non-empty, non-64-aligned base.
+        let mut hi = PagedHighUses::default();
+        hi.set(5, 1u32 << 3); // base entry in block 0 (page 0)
+        assert_eq!(hi.data.len(), 64);
+
+        let base_expr_len = 70usize; // block 0 full + partial block 1 (rem = 6)
+        for round in 0..500u32 {
+            // Allocate in the shared partial block 1 (index 72 >= 70) AND many higher blocks.
+            hi.set(72, 1u32 << 1);
+            for k in 0..32u32 {
+                hi.set(128 + k * 64 + (round % 64), 1u32 << (k % 30));
+            }
+            hi.truncate(base_expr_len);
+            // Only base page 0 must survive; partial block 1 page (empty below rem=6) and all
+            // higher pages must be reclaimed immediately.
+            assert_eq!(hi.data.len(), 64);
+            assert_eq!(hi.get(5), 1u32 << 3);
+            assert_eq!(hi.get(72), 0);
+            assert_eq!(hi.get(128), 0);
+        }
+        assert!(
+            hi.data.capacity() <= 20_480,
+            "PagedHighUses::data capacity must stay bounded after rollbacks (got {})",
+            hi.data.capacity()
+        );
+        assert!(
+            hi.page_idx.capacity() <= 5_120,
+            "PagedHighUses::page_idx capacity must stay bounded after rollbacks (got {})",
+            hi.page_idx.capacity()
+        );
+
+        // 2. End-to-end `OwnedProgram::rollback_ephemeral` with `BVar >= 30` above a non-empty base.
+        let mut a = GlobalArena::new();
+        let prop = a.intern_sort(LevelId::ZERO);
+        let base_bv = a.intern_bvar(35);
+        for _ in 0..70 {
+            let _ = a.intern_app(prop, prop);
+        }
+        let mut owned = OwnedProgram::from_arena_unfrozen(&a, CheckPolicy::StrictArena, 1)
+            .expect("base arena lowers cleanly");
+        let base_data_len = owned.uses_hi.data.len();
+        assert!(base_data_len > 0);
+        assert_ne!(owned.uses_hi.get(base_bv.0), 0);
+
+        let arena_ckpt = a.checkpoint();
+        let owned_ckpt = owned.checkpoint();
+        for _ in 0..100 {
+            for k in 0..10u32 {
+                let bv = a.intern_bvar(32 + (k % 25));
+                let mut cur = bv;
+                for _ in 0..64 {
+                    cur = a.intern_app(cur, prop);
+                }
+            }
+            owned
+                .sync_exprs_up_to(&a, a.expr_packed.len())
+                .expect("ephemeral high-bvar wave syncs");
+            assert!(owned.uses_hi.data.len() > base_data_len);
+            owned.rollback_ephemeral(owned_ckpt);
+            a.rollback(arena_ckpt);
+            assert_eq!(owned.uses_hi.data.len(), base_data_len);
+            assert_ne!(owned.uses_hi.get(base_bv.0), 0);
         }
     }
 }

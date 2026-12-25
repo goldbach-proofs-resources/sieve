@@ -3,8 +3,9 @@
 //! Keeps only the free de Bruijn slots actually referenced by a binder body,
 //! replacing unused intermediate slots with canonical placeholder `V = 1` and
 //! preserving the exact universe substitution root. For bodies referencing
-//! `BVar(k)` with `k >= 14` (`HIGH_USE`), resolves the exact sparse-word bitset
-//! iteratively on the source DAG.
+//! `BVar(k)` with `k >= 30` (`HIGH_USE`), resolves bits `30..=60` in O(1) from
+//! `PagedHighUses` and falls back to the exact sparse-word bitset on the source
+//! DAG only when `k >= 61` (`HIGH_USE_HI_OVERFLOW`).
 
 use rustc_hash::FxHashMap as Map;
 
