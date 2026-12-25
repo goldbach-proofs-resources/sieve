@@ -5,7 +5,7 @@ use rustc_hash::{FxHashMap as Map, FxHashSet as Set};
 
 use crate::capture::Captures;
 use crate::copies::CopyCache;
-use crate::index::{DenseIndex, EqCache, EvpCache, Index, ValueCache};
+use crate::index::{DenseIndex, EqCache, EvpCache, SparseIndex, ValueCache};
 use crate::level::{Levels, U};
 use crate::source::{List, Name, E};
 use crate::{Env, ABS, MAX_HEAP_ENVS, MAX_HEAP_VALS, V};
@@ -285,7 +285,7 @@ pub(crate) struct Heap {
     pub(crate) env: Vec<Binding>,
     pub(crate) roots: Vec<Env>,
     pub(crate) captures: Captures,
-    pub(crate) eids: Index,
+    pub(crate) eids: SparseIndex,
     /// L2-resident direct-mapped `(env << 32 | slot) -> child_env` fast-hit cache
     /// (32,768 entries, zero bounds checks) avoiding 64 MiB `eids` probes on `Check::push`.
     pub(crate) push_cache: Option<Box<[(u64, Env); PUSH_CACHE_LEN]>>,
@@ -356,7 +356,7 @@ impl Heap {
             SINGLE_THREAD_HEAP_ENV_LIMIT,
             SINGLE_THREAD_HEAP_TABLE_CAP,
             EqCache::DEFAULT_BITS,
-            if cfg!(target_arch = "wasm32") { 17 } else { 21 },
+            if cfg!(target_arch = "wasm32") { 18 } else { 22 },
             if cfg!(target_arch = "wasm32") { 14 } else { 20 },
             if cfg!(target_arch = "wasm32") { 14 } else { 20 },
             if cfg!(target_arch = "wasm32") { 14 } else { 20 },
@@ -378,7 +378,7 @@ impl Heap {
                     MODERATE_PARALLEL_HEAP_ENV_LIMIT,
                     MODERATE_PARALLEL_HEAP_TABLE_CAP,
                     EqCache::DEFAULT_BITS,
-                    20,
+                    21,
                     18,
                     18,
                     18,
@@ -393,21 +393,21 @@ impl Heap {
         let per_w = session_budget_mib / workers.max(1);
         let (val_limit, env_limit, table_cap, eq_bits, eval_bits, evp_bits, cm_bits, cd_bits) =
             if per_w >= 7_800 {
-                (47_000_000, 47_000_000, 67_108_864, 21, 24, 21, 21, 21)
+                (47_000_000, 47_000_000, 67_108_864, 21, 25, 21, 21, 21)
             } else if per_w >= 4_800 {
-                (33_000_000, 33_000_000, 67_108_864, 21, 24, 21, 21, 21)
+                (33_000_000, 33_000_000, 67_108_864, 21, 25, 21, 21, 21)
             } else if per_w >= 2_500 {
-                (16_500_000, 16_500_000, 33_554_432, 20, 22, 20, 20, 20)
+                (16_500_000, 16_500_000, 33_554_432, 20, 23, 20, 20, 20)
             } else if per_w >= 1_300 {
-                (8_300_000, 8_300_000, 16_777_216, 19, 21, 20, 20, 20)
+                (8_300_000, 8_300_000, 16_777_216, 19, 22, 20, 20, 20)
             } else if per_w >= 650 {
-                (4_160_000, 4_160_000, 8_388_608, 19, 21, 19, 19, 19)
+                (4_160_000, 4_160_000, 8_388_608, 19, 22, 19, 19, 19)
             } else if per_w >= 320 {
-                (2_080_000, 2_080_000, 4_194_304, 18, 20, 18, 18, 18)
+                (2_080_000, 2_080_000, 4_194_304, 18, 21, 18, 18, 18)
             } else if per_w >= 160 {
-                (1_040_000, 1_040_000, 2_097_152, 18, 19, 17, 17, 17)
+                (1_040_000, 1_040_000, 2_097_152, 18, 20, 17, 17, 17)
             } else {
-                (520_000, 750_000, 1_048_576, 17, 18, 16, 16, 16)
+                (520_000, 750_000, 1_048_576, 17, 19, 16, 16, 16)
             };
         Self::with_tuning(
             val_limit, env_limit, table_cap, eq_bits, eval_bits, evp_bits, cm_bits, cd_bits,
@@ -447,7 +447,7 @@ impl Heap {
             env: Vec::with_capacity(2048),
             roots: Vec::with_capacity(64),
             captures: Captures::default(),
-            eids: Index::with_half_cap_limit(table_cap),
+            eids: SparseIndex::with_half_cap_limit(table_cap),
             push_cache: None,
             eigen_cache: None,
             proj_def_cache: None,

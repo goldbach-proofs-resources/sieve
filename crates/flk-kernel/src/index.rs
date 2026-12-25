@@ -54,6 +54,7 @@ pub(crate) struct Index {
 }
 
 impl Index {
+    #[cfg(test)]
     pub(crate) fn with_half_cap_limit(half_cap_limit: usize) -> Self {
         Self {
             entries: Vec::new(),
@@ -257,65 +258,365 @@ impl Index {
     }
 }
 
-/// Dense open-addressing index for append-only tables without deletion or skipped IDs
-/// (used exclusively by `Heap::ids`, where `val` IDs are strictly dense `1..val.len()`).
-/// Keeps `Index` (with `len` tracking and `remove()`) strictly separated for sparse callers
-/// like `Heap::eids`.
-#[derive(Default)]
-pub(crate) struct DenseIndex {
-    entries: Vec<u64>,
-    shift: u32,
-    mask: usize,
+#[cfg(not(target_arch = "wasm32"))]
+#[repr(u8)]
+enum DenseStorage {
+    B11(Box<[u64; 1 << 11]>) = 32 - 11,
+    B12(Box<[u64; 1 << 12]>) = 32 - 12,
+    B13(Box<[u64; 1 << 13]>) = 32 - 13,
+    B14(Box<[u64; 1 << 14]>) = 32 - 14,
+    B15(Box<[u64; 1 << 15]>) = 32 - 15,
+    B16(Box<[u64; 1 << 16]>) = 32 - 16,
+    B17(Box<[u64; 1 << 17]>) = 32 - 17,
+    B18(Box<[u64; 1 << 18]>) = 32 - 18,
+    B19(Box<[u64; 1 << 19]>) = 32 - 19,
+    B20(Box<[u64; 1 << 20]>) = 32 - 20,
+    B21(Box<[u64; 1 << 21]>) = 32 - 21,
+    B22(Box<[u64; 1 << 22]>) = 32 - 22,
+    B23(Box<[u64; 1 << 23]>) = 32 - 23,
+    B24(Box<[u64; 1 << 24]>) = 32 - 24,
+    B25(Box<[u64; 1 << 25]>) = 32 - 25,
+    B26(Box<[u64; 1 << 26]>) = 32 - 26,
+    B27(Box<[u64; 1 << 27]>) = 32 - 27,
+    B28(Box<[u64; 1 << 28]>) = 32 - 28,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[repr(u8)]
+enum DenseStorage {
+    B11(Box<[u64; 1 << 11]>) = 32 - 11,
+    B12(Box<[u64; 1 << 12]>) = 32 - 12,
+    B13(Box<[u64; 1 << 13]>) = 32 - 13,
+    B14(Box<[u64; 1 << 14]>) = 32 - 14,
+    B15(Box<[u64; 1 << 15]>) = 32 - 15,
+    B16(Box<[u64; 1 << 16]>) = 32 - 16,
+    B17(Box<[u64; 1 << 17]>) = 32 - 17,
+    B18(Box<[u64; 1 << 18]>) = 32 - 18,
+    B19(Box<[u64; 1 << 19]>) = 32 - 19,
+    B20(Box<[u64; 1 << 20]>) = 32 - 20,
+    B21(Box<[u64; 1 << 21]>) = 32 - 21,
+    B22(Box<[u64; 1 << 22]>) = 32 - 22,
+    B23(Box<[u64; 1 << 23]>) = 32 - 23,
+    B24(Box<[u64; 1 << 24]>) = 32 - 24,
+    B25(Box<[u64; 1 << 25]>) = 32 - 25,
+}
+
+impl DenseStorage {
+    fn alloc_array<const N: usize>() -> Box<[u64; N]> {
+        vec![0u64; N]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed DenseIndex slot count")
+    }
+
+    fn new_bits(bits: u32) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        match bits {
+            0..=11 => Self::B11(Self::alloc_array::<{ 1 << 11 }>()),
+            12 => Self::B12(Self::alloc_array::<{ 1 << 12 }>()),
+            13 => Self::B13(Self::alloc_array::<{ 1 << 13 }>()),
+            14 => Self::B14(Self::alloc_array::<{ 1 << 14 }>()),
+            15 => Self::B15(Self::alloc_array::<{ 1 << 15 }>()),
+            16 => Self::B16(Self::alloc_array::<{ 1 << 16 }>()),
+            17 => Self::B17(Self::alloc_array::<{ 1 << 17 }>()),
+            18 => Self::B18(Self::alloc_array::<{ 1 << 18 }>()),
+            19 => Self::B19(Self::alloc_array::<{ 1 << 19 }>()),
+            20 => Self::B20(Self::alloc_array::<{ 1 << 20 }>()),
+            21 => Self::B21(Self::alloc_array::<{ 1 << 21 }>()),
+            22 => Self::B22(Self::alloc_array::<{ 1 << 22 }>()),
+            23 => Self::B23(Self::alloc_array::<{ 1 << 23 }>()),
+            24 => Self::B24(Self::alloc_array::<{ 1 << 24 }>()),
+            25 => Self::B25(Self::alloc_array::<{ 1 << 25 }>()),
+            26 => Self::B26(Self::alloc_array::<{ 1 << 26 }>()),
+            27 => Self::B27(Self::alloc_array::<{ 1 << 27 }>()),
+            _ => Self::B28(Self::alloc_array::<{ 1 << 28 }>()),
+        }
+        #[cfg(target_arch = "wasm32")]
+        match bits {
+            0..=11 => Self::B11(Self::alloc_array::<{ 1 << 11 }>()),
+            12 => Self::B12(Self::alloc_array::<{ 1 << 12 }>()),
+            13 => Self::B13(Self::alloc_array::<{ 1 << 13 }>()),
+            14 => Self::B14(Self::alloc_array::<{ 1 << 14 }>()),
+            15 => Self::B15(Self::alloc_array::<{ 1 << 15 }>()),
+            16 => Self::B16(Self::alloc_array::<{ 1 << 16 }>()),
+            17 => Self::B17(Self::alloc_array::<{ 1 << 17 }>()),
+            18 => Self::B18(Self::alloc_array::<{ 1 << 18 }>()),
+            19 => Self::B19(Self::alloc_array::<{ 1 << 19 }>()),
+            20 => Self::B20(Self::alloc_array::<{ 1 << 20 }>()),
+            21 => Self::B21(Self::alloc_array::<{ 1 << 21 }>()),
+            22 => Self::B22(Self::alloc_array::<{ 1 << 22 }>()),
+            23 => Self::B23(Self::alloc_array::<{ 1 << 23 }>()),
+            24 => Self::B24(Self::alloc_array::<{ 1 << 24 }>()),
+            _ => Self::B25(Self::alloc_array::<{ 1 << 25 }>()),
+        }
+    }
+
+    #[inline(always)]
+    fn bits(&self) -> u32 {
+        32 - self.shift()
+    }
+
+    #[inline(always)]
+    fn shift(&self) -> u32 {
+        #[cfg(not(target_arch = "wasm32"))]
+        match self {
+            Self::B11(_) => 32 - 11,
+            Self::B12(_) => 32 - 12,
+            Self::B13(_) => 32 - 13,
+            Self::B14(_) => 32 - 14,
+            Self::B15(_) => 32 - 15,
+            Self::B16(_) => 32 - 16,
+            Self::B17(_) => 32 - 17,
+            Self::B18(_) => 32 - 18,
+            Self::B19(_) => 32 - 19,
+            Self::B20(_) => 32 - 20,
+            Self::B21(_) => 32 - 21,
+            Self::B22(_) => 32 - 22,
+            Self::B23(_) => 32 - 23,
+            Self::B24(_) => 32 - 24,
+            Self::B25(_) => 32 - 25,
+            Self::B26(_) => 32 - 26,
+            Self::B27(_) => 32 - 27,
+            Self::B28(_) => 32 - 28,
+        }
+        #[cfg(target_arch = "wasm32")]
+        match self {
+            Self::B11(_) => 32 - 11,
+            Self::B12(_) => 32 - 12,
+            Self::B13(_) => 32 - 13,
+            Self::B14(_) => 32 - 14,
+            Self::B15(_) => 32 - 15,
+            Self::B16(_) => 32 - 16,
+            Self::B17(_) => 32 - 17,
+            Self::B18(_) => 32 - 18,
+            Self::B19(_) => 32 - 19,
+            Self::B20(_) => 32 - 20,
+            Self::B21(_) => 32 - 21,
+            Self::B22(_) => 32 - 22,
+            Self::B23(_) => 32 - 23,
+            Self::B24(_) => 32 - 24,
+            Self::B25(_) => 32 - 25,
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        1usize << self.bits()
+    }
+
+    #[inline(always)]
+    fn as_mut_slice(&mut self) -> &mut [u64] {
+        #[cfg(not(target_arch = "wasm32"))]
+        match self {
+            Self::B11(a) => a.as_mut_slice(),
+            Self::B12(a) => a.as_mut_slice(),
+            Self::B13(a) => a.as_mut_slice(),
+            Self::B14(a) => a.as_mut_slice(),
+            Self::B15(a) => a.as_mut_slice(),
+            Self::B16(a) => a.as_mut_slice(),
+            Self::B17(a) => a.as_mut_slice(),
+            Self::B18(a) => a.as_mut_slice(),
+            Self::B19(a) => a.as_mut_slice(),
+            Self::B20(a) => a.as_mut_slice(),
+            Self::B21(a) => a.as_mut_slice(),
+            Self::B22(a) => a.as_mut_slice(),
+            Self::B23(a) => a.as_mut_slice(),
+            Self::B24(a) => a.as_mut_slice(),
+            Self::B25(a) => a.as_mut_slice(),
+            Self::B26(a) => a.as_mut_slice(),
+            Self::B27(a) => a.as_mut_slice(),
+            Self::B28(a) => a.as_mut_slice(),
+        }
+        #[cfg(target_arch = "wasm32")]
+        match self {
+            Self::B11(a) => a.as_mut_slice(),
+            Self::B12(a) => a.as_mut_slice(),
+            Self::B13(a) => a.as_mut_slice(),
+            Self::B14(a) => a.as_mut_slice(),
+            Self::B15(a) => a.as_mut_slice(),
+            Self::B16(a) => a.as_mut_slice(),
+            Self::B17(a) => a.as_mut_slice(),
+            Self::B18(a) => a.as_mut_slice(),
+            Self::B19(a) => a.as_mut_slice(),
+            Self::B20(a) => a.as_mut_slice(),
+            Self::B21(a) => a.as_mut_slice(),
+            Self::B22(a) => a.as_mut_slice(),
+            Self::B23(a) => a.as_mut_slice(),
+            Self::B24(a) => a.as_mut_slice(),
+            Self::B25(a) => a.as_mut_slice(),
+        }
+    }
+}
+
+/// Zero-bounds-check open-addressing index for append-only tables with sparse IDs
+/// (used exclusively by `Heap::eids`, where `push_pad_miss` creates env IDs that skip `eids`).
+/// Tracks exact inserted `len` so sparse IDs never trigger spurious growth, while sharing
+/// `DenseStorage`'s compile-time power-of-two tiers to eliminate probe-loop bounds checks.
+pub(crate) struct SparseIndex {
+    storage: DenseStorage,
+    len: usize,
     grow_at: usize,
     half_cap_limit: usize,
 }
 
-impl DenseIndex {
+impl SparseIndex {
+    const MIN_BITS: u32 = 14;
+
+    #[inline]
+    fn threshold(cap: usize, half_cap_limit: usize) -> usize {
+        if cap < half_cap_limit {
+            cap / 2
+        } else {
+            (cap * 3) / 4
+        }
+    }
+
     pub(crate) fn with_half_cap_limit(half_cap_limit: usize) -> Self {
+        let cap = 1usize << Self::MIN_BITS;
         Self {
-            entries: Vec::new(),
-            shift: 0,
-            mask: 0,
-            grow_at: 0,
+            storage: DenseStorage::new_bits(Self::MIN_BITS),
+            len: 0,
+            grow_at: Self::threshold(cap, half_cap_limit),
             half_cap_limit,
         }
     }
 
     #[cold]
     fn grow(&mut self) {
-        let n = (self.entries.len() * 2).max(2_048);
-        let mut dest = vec![0u64; n];
-        let shift = n.leading_zeros() + 1 - (usize::BITS - 32);
-        let mask = n - 1;
-        for &slot in &self.entries {
+        let next_bits = self.storage.bits() + 1;
+        let mut next = DenseStorage::new_bits(next_bits);
+        let shift = next.shift();
+        let dest = next.as_mut_slice();
+        let mask = dest.len() - 1;
+        for &slot in self.storage.as_mut_slice().iter() {
             if slot == 0 {
                 continue;
             }
-            let mut j = ((slot as u32) >> shift) as usize;
+            let mut j = ((slot as u32) >> shift) as usize & mask;
             while dest[j] != 0 {
                 j = (j + 1) & mask;
             }
             dest[j] = slot;
         }
-        self.entries = dest;
-        self.shift = shift;
-        self.mask = mask;
-        self.grow_at = if n < self.half_cap_limit {
-            n / 2
-        } else {
-            (n * 3) / 4
-        };
+        let n = dest.len();
+        self.storage = next;
+        self.grow_at = Self::threshold(n, self.half_cap_limit);
     }
 
     pub(crate) fn clear_and_shrink(&mut self, max_len: usize) {
-        if self.entries.len() > max_len {
-            self.entries = Vec::new();
-            self.shift = 0;
-            self.mask = 0;
-            self.grow_at = 0;
+        self.len = 0;
+        if self.storage.len() > max_len {
+            let cap = 1usize << Self::MIN_BITS;
+            self.storage = DenseStorage::new_bits(Self::MIN_BITS);
+            self.grow_at = Self::threshold(cap, self.half_cap_limit);
         } else {
-            self.entries.fill(0);
+            self.storage.as_mut_slice().fill(0);
         }
+    }
+
+    #[inline]
+    pub(crate) fn register(
+        &mut self,
+        next_id: usize,
+        hash: u32,
+        same: impl Fn(usize) -> bool,
+    ) -> Option<u32> {
+        let next_len = self.len + 1;
+        if next_len >= self.grow_at {
+            self.grow();
+        }
+        let shift = self.storage.shift();
+        let entries = self.storage.as_mut_slice();
+        let mask = entries.len() - 1;
+        let mut pos = ((hash >> shift) as usize) & mask;
+        loop {
+            let slot_ref = &mut entries[pos];
+            let slot = *slot_ref;
+            if slot == 0 {
+                *slot_ref = u64::from(hash) | ((next_id as u64) << 32);
+                self.len += 1;
+                return None;
+            }
+            if (slot as u32) == hash && same((slot >> 32) as usize) {
+                return Some((slot >> 32) as u32);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+}
+
+/// Dense open-addressing index for append-only tables without deletion or skipped IDs
+/// (used exclusively by `Heap::ids`, where `val` IDs are strictly dense `1..val.len()`).
+/// Uses compile-time power-of-two `DenseStorage` tiers so probe 0 compiles to a single
+/// branchless `movzbl + shrx` with zero slice bounds checks and zero `mask` load.
+pub(crate) struct DenseIndex {
+    storage: DenseStorage,
+    grow_at: usize,
+    half_cap_limit: usize,
+}
+
+impl Default for DenseIndex {
+    fn default() -> Self {
+        Self::with_half_cap_limit(0)
+    }
+}
+
+impl DenseIndex {
+    const MIN_BITS: u32 = 11;
+
+    #[inline]
+    fn threshold(cap: usize, half_cap_limit: usize) -> usize {
+        if cap < half_cap_limit {
+            cap / 2
+        } else {
+            (cap * 3) / 4
+        }
+    }
+
+    pub(crate) fn with_half_cap_limit(half_cap_limit: usize) -> Self {
+        let cap = 1usize << Self::MIN_BITS;
+        Self {
+            storage: DenseStorage::new_bits(Self::MIN_BITS),
+            grow_at: Self::threshold(cap, half_cap_limit),
+            half_cap_limit,
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let next_bits = self.storage.bits() + 1;
+        let mut next = DenseStorage::new_bits(next_bits);
+        let shift = next.shift();
+        let dest = next.as_mut_slice();
+        let mask = dest.len() - 1;
+        for &slot in self.storage.as_mut_slice().iter() {
+            if slot == 0 {
+                continue;
+            }
+            let mut j = ((slot as u32) >> shift) as usize & mask;
+            while dest[j] != 0 {
+                j = (j + 1) & mask;
+            }
+            dest[j] = slot;
+        }
+        let n = dest.len();
+        self.storage = next;
+        self.grow_at = Self::threshold(n, self.half_cap_limit);
+    }
+
+    pub(crate) fn clear_and_shrink(&mut self, max_len: usize) {
+        if self.storage.len() > max_len {
+            let cap = 1usize << Self::MIN_BITS;
+            self.storage = DenseStorage::new_bits(Self::MIN_BITS);
+            self.grow_at = Self::threshold(cap, self.half_cap_limit);
+        } else {
+            self.storage.as_mut_slice().fill(0);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.storage.len()
     }
 
     #[inline]
@@ -333,12 +634,15 @@ impl DenseIndex {
         if next_id >= self.grow_at {
             self.grow();
         }
-        let mask = self.mask;
-        let mut pos = (hash >> self.shift) as usize;
+        let shift = self.storage.shift();
+        let entries = self.storage.as_mut_slice();
+        let mask = entries.len() - 1;
+        let mut pos = ((hash >> shift) as usize) & mask;
         loop {
-            let slot = self.entries[pos];
+            let slot_ref = &mut entries[pos];
+            let slot = *slot_ref;
             if slot == 0 {
-                self.entries[pos] = u64::from(hash) | ((next_id as u64) << 32);
+                *slot_ref = u64::from(hash) | ((next_id as u64) << 32);
                 return None;
             }
             if (slot as u32) == hash && same((slot >> 32) as usize) {
@@ -349,46 +653,50 @@ impl DenseIndex {
     }
 }
 
-/// Packed 24-byte 2-way `ValueCache` bucket (zero alignment padding vs 16B `(u64, V)`).
+/// Cache-line-aligned 16-byte direct-mapped `ValueCache` slot (4 slots per 64B cache line,
+/// zero cache-line splits, single-compare `get_opt`, and branchless blind-store `put`).
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ValueBucket2 {
-    k0: u64,
-    k1: u64,
-    v0: V,
-    v1: V,
+pub(crate) struct ValueSlot {
+    k: u64,
+    v: V,
+    _pad: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<ValueBucket2>() == 24);
+const _: () = assert!(std::mem::size_of::<ValueSlot>() == 16);
 
 #[cfg(not(target_arch = "wasm32"))]
 #[repr(u8)]
 enum ValueStorage {
-    B18(Box<[ValueBucket2; 1 << 18]>) = 64 - 18,
-    B19(Box<[ValueBucket2; 1 << 19]>) = 64 - 19,
-    B20(Box<[ValueBucket2; 1 << 20]>) = 64 - 20,
-    B21(Box<[ValueBucket2; 1 << 21]>) = 64 - 21,
-    B22(Box<[ValueBucket2; 1 << 22]>) = 64 - 22,
-    B23(Box<[ValueBucket2; 1 << 23]>) = 64 - 23,
-    B24(Box<[ValueBucket2; 1 << 24]>) = 64 - 24,
+    B18(Box<[ValueSlot; 1 << 18]>) = 64 - 18,
+    B19(Box<[ValueSlot; 1 << 19]>) = 64 - 19,
+    B20(Box<[ValueSlot; 1 << 20]>) = 64 - 20,
+    B21(Box<[ValueSlot; 1 << 21]>) = 64 - 21,
+    B22(Box<[ValueSlot; 1 << 22]>) = 64 - 22,
+    B23(Box<[ValueSlot; 1 << 23]>) = 64 - 23,
+    B24(Box<[ValueSlot; 1 << 24]>) = 64 - 24,
+    B25(Box<[ValueSlot; 1 << 25]>) = 64 - 25,
 }
 
 #[cfg(target_arch = "wasm32")]
 enum ValueStorage {
-    B17(Box<[ValueBucket2; 1 << 17]>),
+    B18(Box<[ValueSlot; 1 << 18]>),
 }
 
 impl ValueStorage {
-    fn alloc_array<const N: usize>() -> Box<[ValueBucket2; N]> {
-        vec![ValueBucket2::default(); N]
+    fn alloc_array<const N: usize>() -> Box<[ValueSlot; N]> {
+        vec![ValueSlot::default(); N]
             .into_boxed_slice()
             .try_into()
-            .expect("fixed ValueCache bucket count")
+            .expect("fixed ValueCache slot count")
     }
 
     fn new_bits(bits: u32) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if bits >= 24 {
+            if bits >= 25 {
+                Self::B25(Self::alloc_array::<{ 1 << 25 }>())
+            } else if bits >= 24 {
                 Self::B24(Self::alloc_array::<{ 1 << 24 }>())
             } else if bits >= 23 {
                 Self::B23(Self::alloc_array::<{ 1 << 23 }>())
@@ -407,7 +715,7 @@ impl ValueStorage {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = bits;
-            Self::B17(Self::alloc_array::<{ 1 << 17 }>())
+            Self::B18(Self::alloc_array::<{ 1 << 18 }>())
         }
     }
 
@@ -422,21 +730,22 @@ impl ValueStorage {
             Self::B22(_) => 22,
             Self::B23(_) => 23,
             Self::B24(_) => 24,
+            Self::B25(_) => 25,
         }
         #[cfg(target_arch = "wasm32")]
         match self {
-            Self::B17(_) => 17,
+            Self::B18(_) => 18,
         }
     }
 }
 
-/// Fixed-tier, zero-bounds-check 2-way set-associative evaluation cache `(src_expr, env_key) -> V`.
+/// Fixed-tier, zero-bounds-check direct-mapped 16B evaluation cache `(src_expr, env_key) -> V`.
 /// Packs a 5-bit non-zero generation (`1..=31`, bits 59..64), 28-bit `src_expr`
 /// (`< MAX_28BIT`, bits 31..59), and 31-bit `env_key` (`< ABS`, bits 0..31) into
-/// a single `u64` key per way. Starts at `1 << 18` buckets (`6 MiB`, or `1 << 17` = `3 MiB`
-/// on `wasm32`) and promotes lazily on large corpora to `1 << 21` (`48 MiB`) or `1 << 24`
-/// (`384 MiB` under large `--session-budget`) using compile-time constant shifts with zero
-/// runtime slice bounds checks.
+/// a single `u64` key per slot. Starts at `1 << 19` slots (`8 MiB`, or `1 << 18` = `4 MiB`
+/// on `wasm32`) and promotes lazily on large corpora to `1 << 22` (`64 MiB`) or `1 << 25`
+/// (`512 MiB` under large `--session-budget`) using compile-time constant shifts with zero
+/// runtime slice bounds checks and zero cache-line splits.
 pub(crate) struct ValueCache {
     storage: ValueStorage,
     gen_tag: u64,
@@ -451,9 +760,9 @@ impl Default for ValueCache {
 
 impl ValueCache {
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) const DEFAULT_BITS: u32 = 18;
+    pub(crate) const DEFAULT_BITS: u32 = 19;
     #[cfg(target_arch = "wasm32")]
-    pub(crate) const DEFAULT_BITS: u32 = 17;
+    pub(crate) const DEFAULT_BITS: u32 = 18;
     const GEN_SHIFT: u32 = 59;
     const GEN_STEP: u64 = 1u64 << Self::GEN_SHIFT;
     const MAX_A: u32 = 1 << 28;
@@ -494,7 +803,7 @@ impl ValueCache {
         let key = self.gen_tag | ((a as u64) << 31) | (b as u64);
         let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         #[cfg(not(target_arch = "wasm32"))]
-        let bkt = match &self.storage {
+        let slot = match &self.storage {
             ValueStorage::B18(arr) => &arr[(h >> (64 - 18)) as usize],
             ValueStorage::B19(arr) => &arr[(h >> (64 - 19)) as usize],
             ValueStorage::B20(arr) => &arr[(h >> (64 - 20)) as usize],
@@ -502,15 +811,14 @@ impl ValueCache {
             ValueStorage::B22(arr) => &arr[(h >> (64 - 22)) as usize],
             ValueStorage::B23(arr) => &arr[(h >> (64 - 23)) as usize],
             ValueStorage::B24(arr) => &arr[(h >> (64 - 24)) as usize],
+            ValueStorage::B25(arr) => &arr[(h >> (64 - 25)) as usize],
         };
         #[cfg(target_arch = "wasm32")]
-        let bkt = match &self.storage {
-            ValueStorage::B17(arr) => &arr[(h >> (64 - 17)) as usize],
+        let slot = match &self.storage {
+            ValueStorage::B18(arr) => &arr[(h >> (64 - 18)) as usize],
         };
-        if bkt.k0 == key {
-            Some(bkt.v0)
-        } else if bkt.k1 == key {
-            Some(bkt.v1)
+        if slot.k == key {
+            Some(slot.v)
         } else {
             None
         }
@@ -528,7 +836,7 @@ impl ValueCache {
         let key = self.gen_tag | ((a as u64) << 31) | (b as u64);
         let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         #[cfg(not(target_arch = "wasm32"))]
-        let bkt = match &mut self.storage {
+        let slot = match &mut self.storage {
             ValueStorage::B18(arr) => &mut arr[(h >> (64 - 18)) as usize],
             ValueStorage::B19(arr) => &mut arr[(h >> (64 - 19)) as usize],
             ValueStorage::B20(arr) => &mut arr[(h >> (64 - 20)) as usize],
@@ -536,23 +844,20 @@ impl ValueCache {
             ValueStorage::B22(arr) => &mut arr[(h >> (64 - 22)) as usize],
             ValueStorage::B23(arr) => &mut arr[(h >> (64 - 23)) as usize],
             ValueStorage::B24(arr) => &mut arr[(h >> (64 - 24)) as usize],
+            ValueStorage::B25(arr) => &mut arr[(h >> (64 - 25)) as usize],
         };
         #[cfg(target_arch = "wasm32")]
-        let bkt = match &mut self.storage {
-            ValueStorage::B17(arr) => &mut arr[(h >> (64 - 17)) as usize],
+        let slot = match &mut self.storage {
+            ValueStorage::B18(arr) => &mut arr[(h >> (64 - 18)) as usize],
         };
-        if bkt.k0 != key {
-            bkt.k1 = bkt.k0;
-            bkt.v1 = bkt.v0;
-            bkt.k0 = key;
-        }
-        bkt.v0 = v;
+        slot.k = key;
+        slot.v = v;
     }
 
     #[cfg(any(test, feature = "verify-caches"))]
     #[cold]
     #[inline(never)]
-    pub(crate) fn take_slot(&mut self, a: u32, b: u32) -> (usize, ValueBucket2) {
+    pub(crate) fn take_slot(&mut self, a: u32, b: u32) -> (usize, ValueSlot) {
         debug_assert!(a < Self::MAX_A && b < Self::MAX_B);
         let key = self.gen_tag | ((a as u64) << 31) | (b as u64);
         let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -586,23 +891,27 @@ impl ValueCache {
                 let idx = (h >> (64 - 24)) as usize;
                 (idx, &mut arr[idx])
             }
+            ValueStorage::B25(arr) => {
+                let idx = (h >> (64 - 25)) as usize;
+                (idx, &mut arr[idx])
+            }
         };
         #[cfg(target_arch = "wasm32")]
         let (idx, slot) = match &mut self.storage {
-            ValueStorage::B17(arr) => {
-                let idx = (h >> (64 - 17)) as usize;
+            ValueStorage::B18(arr) => {
+                let idx = (h >> (64 - 18)) as usize;
                 (idx, &mut arr[idx])
             }
         };
         let prev = *slot;
-        *slot = ValueBucket2::default();
+        *slot = ValueSlot::default();
         (idx, prev)
     }
 
     #[cfg(any(test, feature = "verify-caches"))]
     #[cold]
     #[inline(never)]
-    pub(crate) fn restore_slot(&mut self, idx: usize, prev: ValueBucket2) {
+    pub(crate) fn restore_slot(&mut self, idx: usize, prev: ValueSlot) {
         #[cfg(not(target_arch = "wasm32"))]
         match &mut self.storage {
             ValueStorage::B18(arr) => arr[idx] = prev,
@@ -612,10 +921,11 @@ impl ValueCache {
             ValueStorage::B22(arr) => arr[idx] = prev,
             ValueStorage::B23(arr) => arr[idx] = prev,
             ValueStorage::B24(arr) => arr[idx] = prev,
+            ValueStorage::B25(arr) => arr[idx] = prev,
         }
         #[cfg(target_arch = "wasm32")]
         match &mut self.storage {
-            ValueStorage::B17(arr) => arr[idx] = prev,
+            ValueStorage::B18(arr) => arr[idx] = prev,
         }
     }
 
@@ -629,17 +939,18 @@ impl ValueCache {
         if self.gen_tag == 0 {
             #[cfg(not(target_arch = "wasm32"))]
             match &mut self.storage {
-                ValueStorage::B18(arr) => arr.fill(ValueBucket2::default()),
-                ValueStorage::B19(arr) => arr.fill(ValueBucket2::default()),
-                ValueStorage::B20(arr) => arr.fill(ValueBucket2::default()),
-                ValueStorage::B21(arr) => arr.fill(ValueBucket2::default()),
-                ValueStorage::B22(arr) => arr.fill(ValueBucket2::default()),
-                ValueStorage::B23(arr) => arr.fill(ValueBucket2::default()),
-                ValueStorage::B24(arr) => arr.fill(ValueBucket2::default()),
+                ValueStorage::B18(arr) => arr.fill(ValueSlot::default()),
+                ValueStorage::B19(arr) => arr.fill(ValueSlot::default()),
+                ValueStorage::B20(arr) => arr.fill(ValueSlot::default()),
+                ValueStorage::B21(arr) => arr.fill(ValueSlot::default()),
+                ValueStorage::B22(arr) => arr.fill(ValueSlot::default()),
+                ValueStorage::B23(arr) => arr.fill(ValueSlot::default()),
+                ValueStorage::B24(arr) => arr.fill(ValueSlot::default()),
+                ValueStorage::B25(arr) => arr.fill(ValueSlot::default()),
             }
             #[cfg(target_arch = "wasm32")]
             match &mut self.storage {
-                ValueStorage::B17(arr) => arr.fill(ValueBucket2::default()),
+                ValueStorage::B18(arr) => arr.fill(ValueSlot::default()),
             }
             self.gen_tag = Self::GEN_STEP;
         }
@@ -948,42 +1259,37 @@ mod tests {
     }
 
     #[test]
-    fn value_cache_two_way_retention_mru_eviction_and_get_opt() {
+    fn value_cache_direct_mapped_collision_overwrite_and_get_opt() {
         let mut cache = ValueCache::default();
         let key0 = cache.gen_tag | (1u64 << 31) | 1u64;
-        let target_bucket = cache.pos(key0);
+        let target_slot = cache.pos(key0);
         let mut colliding = Vec::new();
         for b in 1u32..4_000_000 {
             let k = cache.gen_tag | (1u64 << 31) | u64::from(b);
-            if cache.pos(k) == target_bucket {
+            if cache.pos(k) == target_slot {
                 colliding.push(b);
-                if colliding.len() == 3 {
+                if colliding.len() == 2 {
                     break;
                 }
             }
         }
-        assert_eq!(colliding.len(), 3, "must find 3 keys mapping to one bucket");
+        assert_eq!(colliding.len(), 2, "must find 2 keys mapping to one slot");
 
-        // 2-way bucket retains both colliding keys simultaneously.
+        // Direct-mapped 16B slot stores and hits first key.
         cache.put(1, colliding[0], 100);
-        cache.put(1, colliding[1], 200);
         assert_eq!(cache.get_opt(1, colliding[0]), Some(100));
-        assert_eq!(cache.get_opt(1, colliding[1]), Some(200));
 
-        // 3rd colliding key evicts the older way (`colliding[0]`) and keeps MRU (`colliding[1]`).
-        cache.put(1, colliding[2], 300);
+        // Colliding key cleanly overwrites slot without stale hit.
+        cache.put(1, colliding[1], 200);
         assert_eq!(cache.get_opt(1, colliding[0]), None);
         assert_eq!(cache.get_opt(1, colliding[1]), Some(200));
-        assert_eq!(cache.get_opt(1, colliding[2]), Some(300));
 
-        // Updating MRU in-place must NOT evict way 1.
-        cache.put(1, colliding[2], 301);
-        assert_eq!(cache.get_opt(1, colliding[1]), Some(200));
-        assert_eq!(cache.get_opt(1, colliding[2]), Some(301));
+        // In-place update preserves exact key match.
+        cache.put(1, colliding[1], 201);
+        assert_eq!(cache.get_opt(1, colliding[1]), Some(201));
 
         cache.clear();
         assert_eq!(cache.get_opt(1, colliding[1]), None);
-        assert_eq!(cache.get_opt(1, colliding[2]), None);
     }
 
     #[test]
@@ -1063,7 +1369,7 @@ mod tests {
             vals.push(i);
         }
         assert_eq!(
-            dense.entries.len(),
+            dense.capacity(),
             4_096,
             "at next_id=1024 with half_cap_limit=4096, 2048 table must grow at 50% to 4096"
         );
@@ -1074,7 +1380,7 @@ mod tests {
             vals.push(i);
         }
         assert_eq!(
-            dense.entries.len(),
+            dense.capacity(),
             4_096,
             "at cap == half_cap_limit (4096), load up to 75% must not double"
         );
@@ -1084,7 +1390,7 @@ mod tests {
             assert_eq!(dense.register(i as usize, h, |j| vals[j] == i), None);
             vals.push(i);
         }
-        assert_eq!(dense.entries.len(), 8_192);
+        assert_eq!(dense.capacity(), 8_192);
         // Verify lookup still finds earlier items across resizes.
         assert_eq!(
             dense.register(vals.len(), mix(42, 17), |j| vals[j] == 42),
@@ -1114,6 +1420,39 @@ mod tests {
             idx.lookup(mix(12_345, 29), |j| keys[j] == 12_345),
             Some(12_345)
         );
+        // SparseIndex: sparse IDs must not trigger spurious growth; grows 50% below half_cap_limit
+        // (32_768) and retains 32_768 up to 75% load, shrinking back to MIN_BITS on clear_and_shrink.
+        let mut sparse = SparseIndex::with_half_cap_limit(32_768);
+        for k in 0..32usize {
+            let sparse_id = (k + 1) * 100_000;
+            let h = fold(sparse_id as u32, 7);
+            assert_eq!(sparse.register(sparse_id, h, |_| false), None);
+        }
+        assert_eq!(sparse.len, 32);
+        assert_eq!(sparse.storage.len(), 16_384);
+        sparse.clear_and_shrink(16_384);
+        assert_eq!(sparse.len, 0);
+
+        let mut skeys = vec![0u32];
+        for i in 1u32..=8_192 {
+            let h = mix(i, 31);
+            assert_eq!(sparse.register(i as usize, h, |j| skeys[j] == i), None);
+            skeys.push(i);
+        }
+        assert_eq!(sparse.storage.len(), 32_768);
+        for i in 8_193u32..=20_000 {
+            let h = mix(i, 31);
+            assert_eq!(sparse.register(i as usize, h, |j| skeys[j] == i), None);
+            skeys.push(i);
+        }
+        assert_eq!(sparse.storage.len(), 32_768);
+        assert_eq!(
+            sparse.register(skeys.len(), mix(12_345, 31), |j| skeys[j] == 12_345),
+            Some(12_345)
+        );
+        sparse.clear_and_shrink(16_384);
+        assert_eq!(sparse.storage.len(), 16_384);
+        assert_eq!(sparse.len, 0);
     }
 
     #[test]
@@ -1130,7 +1469,7 @@ mod tests {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            for target_bits in [19u32, 20, 21] {
+            for target_bits in [20u32, 21, 22] {
                 cache.put(33, target_bits, 500 + target_bits);
                 assert_eq!(cache.get_opt(33, target_bits), Some(500 + target_bits));
                 cache.upgrade(target_bits);
@@ -1146,9 +1485,9 @@ mod tests {
                 cache.clear();
                 assert_eq!(cache.get_opt(44, target_bits), None);
             }
-            // Monotonic: requesting a lower tier after upgrading to 21 keeps tier 21.
-            cache.upgrade(19);
-            assert_eq!(cache.bits(), 21);
+            // Monotonic: requesting a lower tier after upgrading to 22 keeps tier 22.
+            cache.upgrade(20);
+            assert_eq!(cache.bits(), 22);
         }
     }
 

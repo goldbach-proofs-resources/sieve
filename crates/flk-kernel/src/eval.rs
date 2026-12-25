@@ -342,7 +342,7 @@ impl Check<'_> {
         }
         self.tick_step()?;
         self.depth += 1;
-        let res: R<Val> = (|| match node.tag() {
+        let res: R<V> = (|| match node.tag() {
             TAG_CONST => {
                 let d = self.decl(a)?;
                 if self.p.lists.get(d.params).len() != self.p.lists.get(b).len() {
@@ -361,7 +361,7 @@ impl Check<'_> {
                     };
                     self.h.levels.apply(self.p, b, sub)?
                 };
-                Ok(Val::Const(a, us))
+                Ok(self.v_const(a, us))
             }
             TAG_SORT => {
                 let sub = if (self.p.uses[e as usize] & OPEN_LEVELS) != 0 {
@@ -370,45 +370,48 @@ impl Check<'_> {
                     0
                 };
                 let u = self.h.levels.instantiate(self.p, b, sub)?;
-                Ok(Val::Sort(u))
+                Ok(self.v(Val::Sort(u)))
             }
             TAG_LAM => {
                 let dom = self.eval(a, env)?;
                 let body = self.canonical_closed_binder_body(b);
                 let scope = self.capture(body, env)?;
-                Ok(Val::Lam(dom, scope))
+                Ok(self.v_lam(dom, scope))
             }
             TAG_PI => {
                 let dom = self.eval(a, env)?;
                 let body = self.canonical_closed_binder_body(b);
                 let scope = self.capture(body, env)?;
-                Ok(Val::Pi(dom, scope))
+                Ok(self.v_pi(dom, scope))
             }
             TAG_LET => {
                 let (ty_e, val_e) = self.p.lets[a as usize];
                 let ty_v = self.eval(ty_e, env)?;
                 let val_v = self.eval(val_e, env)?;
                 let env2 = self.push(env, val_v);
-                Ok(Val::Let(ty_v, val_v, self.eval(b, env2)?))
+                let body = self.eval(b, env2)?;
+                Ok(self.v(Val::Let(ty_v, val_v, body)))
             }
-            TAG_NAT => match a {
-                NAT_INLINE_U32 => Ok(Val::Small(u64::from(b))),
-                NAT_TABLE_U64 => Ok(Val::Small(self.p.nat64s[b as usize])),
-                NAT_COLD_BIG => Ok(Val::Big(b | ABS)),
-                _ => Err(V2Error::invalid("INVALID_NAT", "invalid nat encoding")),
-            },
-            TAG_STR => Ok(Val::Str(b)),
-            TAG_BYTES => Ok(Val::Bytes(b)),
+            TAG_NAT => {
+                let val = match a {
+                    NAT_INLINE_U32 => Val::Small(u64::from(b)),
+                    NAT_TABLE_U64 => Val::Small(self.p.nat64s[b as usize]),
+                    NAT_COLD_BIG => Val::Big(b | ABS),
+                    _ => return Err(V2Error::invalid("INVALID_NAT", "invalid nat encoding")),
+                };
+                Ok(self.v(val))
+            }
+            TAG_STR => Ok(self.v(Val::Str(b))),
+            TAG_BYTES => Ok(self.v(Val::Bytes(b))),
             TAG_PROJ => {
                 let (n, idx) = self.p.projs[a as usize];
                 let inner = self.eval(b, env)?;
-                Ok(Val::Proj(n, idx, inner))
+                Ok(self.v_proj(n, idx, inner))
             }
             _ => Err(V2Error::invalid("INVALID_EXPR", "missing expression")),
         })();
         self.depth -= 1;
-        let val = res?;
-        let v = self.v(val);
+        let v = res?;
         if matches!(node.tag(), TAG_LAM | TAG_PI) {
             self.record_memo_src(v, e);
         }
@@ -530,18 +533,17 @@ impl Check<'_> {
 
         self.tick_step()?;
         self.depth += 1;
-        let res: R<Val> = (|| {
+        let res: R<V> = (|| {
             let dom = self.eval(target_node.a(), target_env)?;
             let scope = self.capture(target_node.b(), target_env)?;
             if node.tag() == TAG_LAM {
-                Ok(Val::Lam(dom, scope))
+                Ok(self.v_lam(dom, scope))
             } else {
-                Ok(Val::Pi(dom, scope))
+                Ok(self.v_pi(dom, scope))
             }
         })();
         self.depth -= 1;
-        let val = res?;
-        let v = self.v(val);
+        let v = res?;
         self.record_memo_src(v, target_e);
         if let Some((slot_idx, vals)) = small_miss {
             self.h.evp.put_at(slot_idx, fc, sub, vals, v);

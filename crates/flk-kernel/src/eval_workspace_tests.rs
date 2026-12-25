@@ -3508,3 +3508,58 @@ fn issue463_v5_1_copy_cache_evp_binder_canonicalization_and_soundness() {
     let raw_v3 = c.eval_uncached(lam3.0, env3).unwrap();
     assert!(c.same_syntax(v3, raw_v3).unwrap());
 }
+
+#[test]
+fn issue464_v5_2_monomorphic_interners_and_wide_apps_parity() {
+    use crate::types::LevelId;
+    use crate::{Scope, Val};
+
+    let mut a = GlobalArena::new();
+    let prop = a.intern_sort(LevelId::ZERO);
+    let nf = a.intern_name_str(NameId::ANONYMOUS, "f");
+    let ns = a.intern_name_str(NameId::ANONYMOUS, "S");
+    let na = a.intern_name_str(NameId::ANONYMOUS, "a");
+    let _ = a.intern_const(nf, &[]);
+    let _ = prop;
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let ns_shared = SharedNaturals::default();
+    let mut c = Check::new(&view, Primitives::new(&view), &ns_shared);
+
+    // 1. Monomorphic interners MUST hash-cons identically to generic `Check::v` in both directions.
+    let vc_direct = c.v_const(nf.0, 0);
+    assert_eq!(c.v(Val::Const(nf.0, 0)), vc_direct);
+    let vc_generic = c.v(Val::Const(na.0, 0));
+    assert_eq!(c.v_const(na.0, 0), vc_generic);
+
+    let vl_direct = c.v_local(7, 1);
+    assert_eq!(c.v(Val::Local(7, 1)), vl_direct);
+    let vl_generic = c.v(Val::Local(8, 1));
+    assert_eq!(c.v_local(8, 1), vl_generic);
+
+    let scope = Scope(0, 0);
+    let vlam_direct = c.v_lam(1, scope);
+    assert_eq!(c.v(Val::Lam(1, scope)), vlam_direct);
+    let vpi_direct = c.v_pi(1, scope);
+    assert_eq!(c.v(Val::Pi(1, scope)), vpi_direct);
+    let vproj_direct = c.v_proj(ns.0, 2, vl_direct);
+    assert_eq!(c.v(Val::Proj(ns.0, 2, vl_direct)), vproj_direct);
+
+    // 2. Wide `apps` arities 5..=9 must hash-cons identically to `reg` and flatten nested `App`.
+    let args: Vec<u32> = (0..9u32).map(|i| c.v_local(100 + i, 1)).collect();
+    for arity in 5..=9usize {
+        let a_via_apps = c.apps(vc_direct, &args[..arity]);
+        let a_via_reg = c.reg(vc_direct, &args[..arity]);
+        assert_eq!(a_via_apps, a_via_reg, "arity {arity} apps vs reg mismatch");
+        assert_eq!(c.slice(a_via_apps), &args[..arity]);
+        // Extending a partial app to the same arity must unify to the exact same `V`.
+        let partial = c.apps(vc_direct, &args[..3]);
+        let extended = c.apps(partial, &args[3..arity]);
+        assert_eq!(
+            extended, a_via_apps,
+            "arity {arity} extended app must unify"
+        );
+    }
+}
