@@ -1537,14 +1537,14 @@ id = "v2_src_subset_cycle_detection"
 category = "source"
 file = "crates/flk-kernel/src/source.rs"
 description = "from_arena_subset must detect expression graph cycles via active DFS visiting set"
-anchor = '''                        ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+anchor = '''                        packed_tag::APP | packed_tag::LAM | packed_tag::PI => {
                             if !visiting.insert(id.0) {
                                 return Err(V2Error::invalid(
                                     "CYCLIC_EXPR",
                                     format!("cyclic expression graph at ExprId({})", id.0),
                                 ));
                             }'''
-replacement = '''                        ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+replacement = '''                        packed_tag::APP | packed_tag::LAM | packed_tag::PI => {
                             if !visiting.insert(id.0) {
                                 return Ok(0);
                             }'''
@@ -1557,10 +1557,8 @@ id = "v2_tx_validate_expr_u16_max_exact_fallback"
 category = "mod"
 file = "crates/flk-kernel/src/tx.rs"
 description = "validate_tx_expr must fall back to expr_has_loose_bvar_exact when loose_bvar_range saturates at u16::MAX"
-anchor = '''    if hot.loose_bvar_range > 0
-        && (hot.loose_bvar_range != u16::MAX || expr_has_loose_bvar_exact(arena, expr))
-    {'''
-replacement = '''    if hot.loose_bvar_range > 0 {'''
+anchor = '''    if loose > 0 && (loose != u16::MAX || expr_has_loose_bvar_exact(arena, expr)) {'''
+replacement = '''    if loose > 0 {'''
 target = "lib"
 positive_test = "eval_workspace_tests::ancestor_and_single_slot_keys_respect_free_variables"
 negative_test = "eval_workspace_tests::ind205_validate_tx_expr_saturated_u16_max_exact_fallback"

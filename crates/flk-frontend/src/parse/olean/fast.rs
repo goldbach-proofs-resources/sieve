@@ -2,10 +2,12 @@
 use super::{
     discover::{
         check_prop_cheap, clamp_loader_threads, context, merge_reexports_range, metadata,
-        DeferredPropCheck, LoadOptions, LoadedInputDigest, Metadata, ModuleClosureSummary,
-        OleanSearchPath, PropCheck, ResolveCache,
+        open_regular_contained_file, read_exact_file, DeferredPropCheck, LoadOptions,
+        LoadedInputDigest, Metadata, ModuleClosureSummary, OleanSearchPath, PropCheck,
+        ResolveCache,
     },
     load_olean_into_arena_with_scratch,
+    private::{inspect_module_metadata_with_sidecars, FileIdentity},
     remap::RemapBuf,
     DecodeScratch,
 };
@@ -22,13 +24,7 @@ type Result<T> = std::result::Result<T, KernelError>;
 
 pub(super) struct Buffered {
     pub(super) path: std::path::PathBuf,
-    pub(super) bytes: Vec<u8>,
     pub(super) meta: Metadata,
-}
-fn read(cache: &ResolveCache<'_>, name: &str) -> Result<Buffered> {
-    let (path, bytes) = cache.resolve_and_read(name)?;
-    let meta = metadata(Cursor::new(bytes.as_slice()), bytes.len() as u64)?;
-    Ok(Buffered { path, bytes, meta })
 }
 
 type Files = HashMap<String, Result<Buffered>>;
@@ -929,8 +925,9 @@ pub fn load_module_closure_parallel(
     load_module_closure_parallel_with_digests(search, entries, options, num_threads, None)
 }
 
-/// Read each reachable file once, optionally recording exact SHA-256 digests of the decoded
-/// `.olean` buffers for zero-TOCTOU receipt generation.
+/// Stream-discover the public `.olean` import DAG using header-only reads (zero full-file
+/// buffering during discovery), then decode each module on demand with strict `FileIdentity` +
+/// metadata TOCTOU verification and optional SHA-256 digest collection.
 pub fn load_module_closure_parallel_with_digests(
     search: &OleanSearchPath,
     entries: &[impl AsRef<str>],
@@ -941,17 +938,42 @@ pub fn load_module_closure_parallel_with_digests(
     let start = Instant::now();
     let threads = clamp_loader_threads(num_threads);
     let cache = ResolveCache::new(search);
-    let mut files = discover(entries, threads, |n| read(&cache, n));
-    let load_order = postorder(&files, entries, options)?;
+
+    struct PublicDiscovered {
+        path: std::path::PathBuf,
+        canonical_root: std::path::PathBuf,
+        public_bytes: u64,
+        public_id: Option<FileIdentity>,
+        meta: Metadata,
+    }
+
+    let mut discovered = discover_generic(
+        entries,
+        threads,
+        |n| {
+            let (path, meta, sidecar) = inspect_module_metadata_with_sidecars(&cache, n, false)?;
+            Ok(PublicDiscovered {
+                path,
+                canonical_root: sidecar.canonical_root,
+                public_bytes: sidecar.public_bytes,
+                public_id: sidecar.public_id,
+                meta,
+            })
+        },
+        |d| &d.meta.imports,
+    );
+    let load_order =
+        postorder_generic(&discovered, entries, options.strict_toolchain, |d| &d.meta)?;
     let loading = Instant::now();
     let mut public_bytes = 0usize;
     let mut jobs = Vec::with_capacity(load_order.len());
     for name in &load_order {
-        let file = files.remove(name).expect("discovered module")?;
-        public_bytes = public_bytes.saturating_add(file.bytes.len());
-        jobs.push(file.bytes);
+        let item = discovered.remove(name).expect("discovered module")?;
+        public_bytes =
+            public_bytes.saturating_add(usize::try_from(item.public_bytes).unwrap_or(usize::MAX));
+        jobs.push(item);
     }
-    drop(files);
+    drop(discovered);
     let digest_sink = digests
         .as_ref()
         .map(|_| Mutex::new(Vec::<LoadedInputDigest>::with_capacity(load_order.len())));
@@ -959,8 +981,56 @@ pub fn load_module_closure_parallel_with_digests(
         &load_order,
         jobs,
         threads,
-        |bytes| bytes.len().max(4096),
-        |idx, bytes, scratch| {
+        |job| {
+            usize::try_from(job.public_bytes)
+                .unwrap_or(usize::MAX)
+                .max(4096)
+        },
+        |idx, job, scratch| {
+            let (resolved, pub_file, pub_len) =
+                open_regular_contained_file(&job.path, &job.canonical_root, &job.path).map_err(
+                    |_| {
+                        KernelError::new(
+                            "olean_changed_since_discovery",
+                            "public module path became unreadable or escaped root between discovery and decode",
+                        )
+                    },
+                )?;
+            let public_id = Some(FileIdentity::from_metadata(
+                &pub_file
+                    .metadata()
+                    .map_err(|e| KernelError::new("olean_io", e.to_string()))?,
+            ));
+            if resolved != job.path || pub_len != job.public_bytes || public_id != job.public_id {
+                return Err(KernelError::new(
+                    "olean_changed_since_discovery",
+                    "public module path, size, or file identity changed between discovery and decode",
+                ));
+            }
+            let bytes = read_exact_file(pub_file, pub_len, "module")?;
+            if bytes.len() as u64 != job.public_bytes {
+                return Err(KernelError::new(
+                    "olean_changed_since_discovery",
+                    "public module size changed between discovery and decode",
+                ));
+            }
+            let current =
+                metadata(Cursor::new(bytes.as_slice()), bytes.len() as u64).map_err(|_| {
+                    KernelError::new(
+                        "olean_changed_since_discovery",
+                        "public module header became invalid between discovery and decode",
+                    )
+                })?;
+            if current.toolchain != job.meta.toolchain
+                || current.imports != job.meta.imports
+                || current.is_module != job.meta.is_module
+                || current.import_flags != job.meta.import_flags
+            {
+                return Err(KernelError::new(
+                    "olean_changed_since_discovery",
+                    "public module metadata changed between discovery and decode",
+                ));
+            }
             let len = bytes.len() as u64;
             if let Some(sink) = digest_sink.as_ref() {
                 let sha256 = crate::receipt::sha256_hex(&bytes);
@@ -976,6 +1046,7 @@ pub fn load_module_closure_parallel_with_digests(
             }
             let mut local = GlobalArena::new_uninterned();
             let stats = load_olean_into_arena_with_scratch(&bytes, &mut local, scratch)?;
+            drop(bytes);
             Ok(DecodedShard {
                 arena: local,
                 bytes: len,
@@ -1123,7 +1194,6 @@ mod tests {
             meta.imports = deps.iter().map(|s| s.to_string()).collect();
             Ok(Buffered {
                 path: std::path::PathBuf::new(),
-                bytes: b.clone(),
                 meta,
             })
         });
@@ -1157,7 +1227,6 @@ mod tests {
             meta.imports = deps.iter().map(|s| (*s).to_string()).collect();
             Ok(Buffered {
                 path: std::path::PathBuf::new(),
-                bytes: b,
                 meta,
             })
         };

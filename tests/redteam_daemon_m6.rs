@@ -5344,7 +5344,7 @@ fn redteam_issue241_global_arena_rollback_shrinks_peak_capacity() {
         }
     }
 
-    let peak_expr_cap = arena.expr_hot.capacity();
+    let peak_expr_cap = arena.expr_packed.capacity();
     let peak_name_cap = arena.names.capacity();
     let peak_decl_cap = arena.decls.capacity();
     let peak_map_cap = arena.decl_by_name.capacity();
@@ -5358,9 +5358,9 @@ fn redteam_issue241_global_arena_rollback_shrinks_peak_capacity() {
     assert_eq!(arena.num_exprs(), ckpt.exprs_len);
     assert_eq!(arena.num_names(), ckpt.names_len);
     assert!(
-        arena.expr_hot.capacity() < peak_expr_cap,
-        "GlobalArena::rollback leaked expr_hot capacity: {} (peak {peak_expr_cap})",
-        arena.expr_hot.capacity()
+        arena.expr_packed.capacity() < peak_expr_cap,
+        "GlobalArena::rollback leaked expr_packed capacity: {} (peak {peak_expr_cap})",
+        arena.expr_packed.capacity()
     );
     assert!(
         arena.names.capacity() < peak_name_cap,

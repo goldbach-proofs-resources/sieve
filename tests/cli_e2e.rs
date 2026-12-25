@@ -1704,20 +1704,22 @@ fn e2e_issue320_resigned_forged_flksnap_semantic_caches_duplicates_and_ind_block
     type ArenaMutator = fn(&mut GlobalArena);
     let cases: [(&str, ArenaMutator); 4] = [
         ("bad_expr_uses.flksnap", |a: &mut GlobalArena| {
-            let idx = a
-                .expr_hot
-                .iter()
-                .position(|e| e.tag == ExprTag::BVar)
+            let idx = (0..a.expr_packed.len())
+                .find(|&i| {
+                    a.get_expr(fast_lean_kernel::types::ExprId(i as u32)).tag == ExprTag::BVar
+                })
                 .unwrap();
             a.expr_uses[idx] = 0;
         }),
         ("bad_loose_bvar.flksnap", |a: &mut GlobalArena| {
-            let idx = a
-                .expr_hot
-                .iter()
-                .position(|e| e.tag == ExprTag::BVar)
+            let idx = (0..a.expr_packed.len())
+                .find(|&i| {
+                    a.get_expr(fast_lean_kernel::types::ExprId(i as u32)).tag == ExprTag::BVar
+                })
                 .unwrap();
-            a.expr_hot[idx].loose_bvar_range = 0;
+            a.tamper_expr_for_test(fast_lean_kernel::types::ExprId(idx as u32), |hot| {
+                hot.loose_bvar_range = 0;
+            });
         }),
         ("dup_decl.flksnap", |a: &mut GlobalArena| {
             let dup = a.decls[0].clone();

@@ -239,6 +239,18 @@ impl V2Error {
 
     #[cold]
     #[inline(never)]
+    pub(crate) fn from_outcome(outcome: KernelOutcome) -> Self {
+        match outcome {
+            KernelOutcome::Rejected(e) => Self::invalid(e.code, e.detail),
+            KernelOutcome::Declined(s) => Self::declined(s),
+            KernelOutcome::Accepted => {
+                Self::invalid("INTERNAL", "unexpected Accepted outcome in error path")
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
     pub(crate) fn into_outcome(self) -> KernelOutcome {
         match self {
             Self::Diagnostic(id) => match Self::lookup_slab(id) {

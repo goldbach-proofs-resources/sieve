@@ -37,7 +37,8 @@ fn installed_prelude() {
     assert_eq!(differences.len(), 21);
     // The default exporter explicitly clears nonDep in every let. Reproduce just
     // that projection in this final read-only comparison, after the strict audit.
-    for e in &mut a.expr_hot {
+    a.expr_wide.let_non_dep_bits.fill(0);
+    for e in &mut a.expr_wide.overflow {
         if e.tag == ExprTag::LetE {
             e.flags &= !expr_flags::NON_DEP_LET
         }
@@ -673,7 +674,8 @@ fn parallel_range_merge_is_deterministic_and_preserves_reexport_semantics() {
         );
         assert_eq!(arena.names, base_arena.names);
         assert_eq!(arena.levels, base_arena.levels);
-        assert_eq!(arena.expr_hot, base_arena.expr_hot);
+        assert_eq!(arena.expr_packed, base_arena.expr_packed);
+        assert_eq!(arena.expr_wide, base_arena.expr_wide);
         assert_eq!(arena.cold_binders, base_arena.cold_binders);
         assert_eq!(arena.cold_levels, base_arena.cold_levels);
         assert_eq!(arena.decl_by_name, base_arena.decl_by_name);
@@ -697,7 +699,8 @@ fn parallel_range_merge_is_deterministic_and_preserves_reexport_semantics() {
         assert_eq!(pub_p_sum.load_order, pub_s_sum.load_order);
         assert_eq!(pub_par.names, pub_serial.names);
         assert_eq!(pub_par.levels, pub_serial.levels);
-        assert_eq!(pub_par.expr_hot, pub_serial.expr_hot);
+        assert_eq!(pub_par.expr_packed, pub_serial.expr_packed);
+        assert_eq!(pub_par.expr_wide, pub_serial.expr_wide);
         assert_eq!(pub_par.decl_by_name, pub_serial.decl_by_name);
     }
 

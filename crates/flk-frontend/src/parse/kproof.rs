@@ -1801,10 +1801,12 @@ mod tests {
         // Verify alpha-equivalent lambdas (e_lam0 & e_lam1) collapsed in GlobalArena.
         assert_eq!(arena.num_exprs(), 15);
         assert_eq!(arena.cold_bignats, vec![big]);
-        assert!(arena.expr_hot.iter().any(|e| {
+        assert!((0..arena.expr_packed.len()).any(|i| {
+            let e = arena.get_expr(ExprId(i as u32));
             e.tag == ExprTag::LetE && (e.flags & crate::types::expr_flags::NON_DEP_LET) == 0
         }));
-        assert!(arena.expr_hot.iter().any(|e| {
+        assert!((0..arena.expr_packed.len()).any(|i| {
+            let e = arena.get_expr(ExprId(i as u32));
             e.tag == ExprTag::LetE && (e.flags & crate::types::expr_flags::NON_DEP_LET) != 0
         }));
         assert!(arena

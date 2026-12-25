@@ -188,7 +188,9 @@ fn ind205_validate_tx_expr_saturated_u16_max_exact_fallback() {
     let lam_closed =
         tx.arena_mut()
             .intern_lam(NameId::ANONYMOUS, prop2, prop2, BinderInfo::Default);
-    tx.arena_mut().expr_hot[lam_closed.0 as usize].loose_bvar_range = u16::MAX;
+    tx.arena_mut().tamper_expr_for_test(lam_closed, |hot| {
+        hot.loose_bvar_range = u16::MAX;
+    });
     let ctx = LocalCtx::new();
     assert!(tx.infer_expr(&ctx, lam_closed, &[]).is_ok());
 }

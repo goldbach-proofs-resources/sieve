@@ -18,10 +18,14 @@ use super::index::{fold, mix, Index};
 use super::readback::{cold_binder_prefix, format_name};
 use super::{V2Error, R};
 use crate::arena::intern::{expr_uses, GlobalArena, WellKnownNames};
-use crate::decl::expr_has_loose_bvar_exact;
+use crate::decl::{
+    check_reexport_and_upgrade_cycles, check_reexport_cycles_on_src, decl_unit_span,
+    expr_has_loose_bvar_exact, expr_has_loose_bvar_exact_src,
+    validate_extra_theorems_against_arena,
+};
 use crate::types::{
-    expr_flags, ind_flags, BinderInfo, ConstructorInfo, Decl, DeclId, DefinitionSafety, ExprHot,
-    ExprId, ExprTag, InductiveInfo, LevelId, LevelNode, NameId, QuotKind, RecursorInfo,
+    ind_flags, packed_tag, BinderInfo, ConstructorInfo, Decl, DeclId, DefinitionSafety, ExprHot,
+    ExprId, ExprTag, InductiveInfo, LevelId, LevelNode, NameId, PackedExpr, QuotKind, RecursorInfo,
     ReducibilityHints,
 };
 use crate::CheckPolicy;
@@ -109,6 +113,25 @@ impl SrcExpr {
 /// Bit 31 of `List` marks an inline 1-element slice `&[id & !SINGLETON_BIT]` stored in
 /// `Lists::singletons`, bypassing `Lists::index` hashing and rollback entirely.
 const SINGLETON_BIT: u32 = 1 << 31;
+
+// Compile-time bit-identity contract between `flk_ir::types::PackedExpr` and `SrcExpr`
+// enabling zero-copy `GlobalArena::expr_packed -> OwnedProgram::exprs` consuming moves.
+const _: () = assert!(packed_tag::BVAR == TAG_BVAR);
+const _: () = assert!(packed_tag::SORT == TAG_SORT);
+const _: () = assert!(packed_tag::CONST == TAG_CONST);
+const _: () = assert!(packed_tag::APP == TAG_APP);
+const _: () = assert!(packed_tag::LAM == TAG_LAM);
+const _: () = assert!(packed_tag::PI == TAG_PI);
+const _: () = assert!(packed_tag::LET == TAG_LET);
+const _: () = assert!(packed_tag::NAT == TAG_NAT);
+const _: () = assert!(packed_tag::STR == TAG_STR);
+const _: () = assert!(packed_tag::PROJ == TAG_PROJ);
+const _: () = assert!(packed_tag::FVAR == TAG_FVAR);
+const _: () = assert!(packed_tag::BYTES == TAG_BYTES);
+const _: () = assert!(packed_tag::NAT_INLINE_U32 == NAT_INLINE_U32);
+const _: () = assert!(packed_tag::NAT_TABLE_U64 == NAT_TABLE_U64);
+const _: () = assert!(packed_tag::NAT_COLD_BIG == NAT_COLD_BIG);
+const _: () = assert!(packed_tag::CONST_SINGLETON_BIT == SINGLETON_BIT);
 /// Upper bound for direct singleton list encoding (`1M` covers all `LevelId`s and most `NameId`s).
 const SINGLETON_CAP: usize = 1 << 20;
 
@@ -1288,24 +1311,42 @@ impl Deref for ProgramView<'_> {
 }
 
 #[inline]
-fn strip_mdata(arena: &GlobalArena, mut id: u32) -> R<u32> {
+fn strip_mdata_slices(exprs: &[u64], overflow: &[ExprHot], mut id: u32) -> R<u32> {
     let mut hops = 0usize;
     loop {
-        let Some(hot) = arena.expr_hot.get(id as usize) else {
+        let Some(&raw) = exprs.get(id as usize) else {
             return Err(V2Error::invalid(
                 "INVALID_EXPR",
                 format!("ExprId({id}) out of bounds"),
             ));
         };
-        if hot.tag != ExprTag::MData {
+        let p = PackedExpr::from_raw(raw);
+        if p.tag() == packed_tag::MDATA {
+            id = p.b();
+        } else if p.tag() == packed_tag::WIDE {
+            let Some(&hot) = overflow.get(p.b() as usize) else {
+                return Err(V2Error::invalid(
+                    "INVALID_EXPR",
+                    format!("Wide overflow index {} out of bounds", p.b()),
+                ));
+            };
+            if hot.tag != ExprTag::MData {
+                return Ok(id);
+            }
+            id = hot.a;
+        } else {
             return Ok(id);
         }
-        id = hot.a;
         hops += 1;
-        if hops > arena.expr_hot.len() {
+        if hops > exprs.len() {
             return Err(V2Error::invalid("INVALID_EXPR", "cyclic MData chain"));
         }
     }
+}
+
+#[inline]
+fn strip_mdata(arena: &GlobalArena, id: u32) -> R<u32> {
+    strip_mdata_slices(&arena.expr_packed, &arena.expr_wide.overflow, id)
 }
 
 /// Lightweight name-table interface shared by `GlobalArena` (`source.rs`) and
@@ -1385,59 +1426,6 @@ pub(crate) fn check_dup_level_params(
     Ok(())
 }
 
-fn check_decl_root_expr(
-    arena: &GlobalArena,
-    decl_name: NameId,
-    level_params: &[NameId],
-    expr: ExprId,
-) -> R<E> {
-    let Some(hot) = arena.expr_hot.get(expr.0 as usize) else {
-        return Err(V2Error::invalid(
-            "INVALID_EXPR",
-            format!(
-                "ExprId({}) out of bounds in {}",
-                expr.0,
-                format_name(arena, decl_name)
-            ),
-        ));
-    };
-    if hot.loose_bvar_range != 0
-        && (hot.loose_bvar_range != u16::MAX || expr_has_loose_bvar_exact(arena, expr))
-    {
-        return Err(V2Error::invalid(
-            "LOOSE_BVAR",
-            format!(
-                "expression in {} contains loose BVar (range={})",
-                format_name(arena, decl_name),
-                hot.loose_bvar_range
-            ),
-        ));
-    }
-    if (hot.flags & expr_flags::HAS_FVAR) != 0 {
-        return Err(V2Error::invalid(
-            "LOOSE_FVAR",
-            format!(
-                "expression in {} contains free variable (FVar)",
-                format_name(arena, decl_name)
-            ),
-        ));
-    }
-    if level_params.is_empty() && (hot.flags & expr_flags::HAS_LEVEL_PARAM) != 0 {
-        return Err(V2Error::invalid(
-            "UNDECLARED_LEVEL_PARAM",
-            format!(
-                "expression in {} references undeclared universe parameter",
-                format_name(arena, decl_name)
-            ),
-        ));
-    }
-    if hot.tag == ExprTag::MData {
-        strip_mdata(arena, expr.0)
-    } else {
-        Ok(expr.0)
-    }
-}
-
 fn is_decl_unsafe(decl: &Decl) -> bool {
     match decl {
         Decl::Axiom { is_unsafe, .. } | Decl::Opaque { is_unsafe, .. } => *is_unsafe,
@@ -1456,32 +1444,93 @@ fn expr_mentions_const(arena: &GlobalArena, root: ExprId, target: NameId) -> boo
         if !seen.insert(id) {
             continue;
         }
-        let Some(e) = arena.expr_hot.get(id.0 as usize) else {
+        let Some(&raw) = arena.expr_packed.get(id.0 as usize) else {
             continue;
         };
-        match e.tag {
-            ExprTag::Const => {
-                if NameId(e.a) == target {
+        let p = PackedExpr::from_raw(raw);
+        match p.tag() {
+            packed_tag::CONST => {
+                if NameId(p.a()) == target {
                     return true;
                 }
             }
-            ExprTag::Proj => stack.push(ExprId(e.c)),
-            ExprTag::MData => stack.push(ExprId(e.a)),
-            ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                stack.push(ExprId(e.a));
-                stack.push(ExprId(e.b));
+            packed_tag::PROJ | packed_tag::MDATA => stack.push(ExprId(p.b())),
+            packed_tag::APP | packed_tag::LAM | packed_tag::PI => {
+                stack.push(ExprId(p.a()));
+                stack.push(ExprId(p.b()));
             }
-            ExprTag::LetE => {
-                stack.push(ExprId(e.a));
-                stack.push(ExprId(e.b));
-                stack.push(ExprId(e.c));
+            packed_tag::LET => {
+                if let Some(&(ty, val)) = arena.expr_wide.lets.get(p.a() as usize) {
+                    stack.push(ExprId(ty));
+                    stack.push(ExprId(val));
+                }
+                stack.push(ExprId(p.b()));
             }
-            ExprTag::BVar
-            | ExprTag::Sort
-            | ExprTag::LitNat
-            | ExprTag::LitStr
-            | ExprTag::LitBytes
-            | ExprTag::FVar => {}
+            packed_tag::WIDE => {
+                let Some(&e) = arena.expr_wide.overflow.get(p.b() as usize) else {
+                    continue;
+                };
+                match e.tag {
+                    ExprTag::Const => {
+                        if NameId(e.a) == target {
+                            return true;
+                        }
+                    }
+                    ExprTag::Proj => stack.push(ExprId(e.c)),
+                    ExprTag::MData => stack.push(ExprId(e.a)),
+                    ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                        stack.push(ExprId(e.a));
+                        stack.push(ExprId(e.b));
+                    }
+                    ExprTag::LetE => {
+                        stack.push(ExprId(e.a));
+                        stack.push(ExprId(e.b));
+                        stack.push(ExprId(e.c));
+                    }
+                    ExprTag::BVar
+                    | ExprTag::Sort
+                    | ExprTag::LitNat
+                    | ExprTag::LitStr
+                    | ExprTag::LitBytes
+                    | ExprTag::FVar => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn expr_mentions_const_src(exprs: &[u64], lets: &[(E, E)], root: ExprId, target: NameId) -> bool {
+    let mut stack = vec![root.0];
+    let mut seen = FxHashSet::default();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(&raw) = exprs.get(id as usize) else {
+            continue;
+        };
+        let node = SrcExpr::from_raw(raw);
+        match node.tag() {
+            TAG_CONST => {
+                if node.a() == target.0 {
+                    return true;
+                }
+            }
+            TAG_PROJ => stack.push(node.b()),
+            TAG_APP | TAG_LAM | TAG_PI => {
+                stack.push(node.a());
+                stack.push(node.b());
+            }
+            TAG_LET => {
+                if let Some(&(ty, val)) = lets.get(node.a() as usize) {
+                    stack.push(ty);
+                    stack.push(val);
+                }
+                stack.push(node.b());
+            }
+            _ => {}
         }
     }
     false
@@ -1757,6 +1806,7 @@ pub(crate) fn register_name(
 /// Sink trait parameterizing the unified `ExprHot -> SrcExpr` lowering across
 /// parallel chunked translation, sequential incremental sync, and subset extraction.
 trait ExprLowerSink {
+    fn intern_single_level(&mut self, lid: u32) -> R<List>;
     fn intern_const_levels(
         &mut self,
         cold_levels: &[LevelId],
@@ -1914,6 +1964,380 @@ fn lower_expr_hot<S: ExprLowerSink>(
     })
 }
 
+/// Canonical `PackedExpr -> SrcExpr` lowering shared by `translate_exprs_range_parallel_inner`,
+/// `sync_exprs_up_to_inner`, and `from_arena_subset`.
+#[inline(always)]
+fn lower_packed_expr<S: ExprLowerSink>(
+    arena: &GlobalArena,
+    p: PackedExpr,
+    idx: usize,
+    sink: &mut S,
+) -> R<SrcExpr> {
+    let num_names = arena.names.len();
+    let num_levels = arena.levels.len();
+    Ok(match p.tag() {
+        packed_tag::BVAR => SrcExpr::new(TAG_BVAR, 0, p.b()),
+        packed_tag::SORT => {
+            if (p.b() as usize) >= num_levels {
+                return Err(V2Error::invalid(
+                    "INVALID_LEVEL",
+                    format!("LevelId({}) out of bounds in expr {idx}", p.b()),
+                ));
+            }
+            SrcExpr::new(TAG_SORT, 0, p.b())
+        }
+        packed_tag::CONST => {
+            if (p.a() as usize) >= num_names {
+                return Err(V2Error::invalid(
+                    "INVALID_NAME",
+                    format!("NameId({}) out of bounds in Const expr {idx}", p.a()),
+                ));
+            }
+            let b = p.b();
+            let list_id = if b == 0 {
+                0
+            } else if (b & packed_tag::CONST_SINGLETON_BIT) != 0 {
+                let lid = b & !packed_tag::CONST_SINGLETON_BIT;
+                if (lid as usize) >= num_levels {
+                    return Err(V2Error::invalid(
+                        "INVALID_LEVEL",
+                        format!("LevelId({lid}) out of bounds in Const expr {idx}"),
+                    ));
+                }
+                sink.intern_single_level(lid)?
+            } else {
+                let span_idx = (b - 1) as usize;
+                let Some(&(start, count)) = arena.expr_wide.const_spans.get(span_idx) else {
+                    return Err(V2Error::invalid(
+                        "INVALID_LEVEL_SLICE",
+                        format!("Const level span {span_idx} out of bounds in expr {idx}"),
+                    ));
+                };
+                sink.intern_const_levels(
+                    &arena.cold_levels,
+                    num_levels,
+                    start as usize,
+                    count as usize,
+                    idx,
+                )?
+            };
+            SrcExpr::new(TAG_CONST, p.a(), list_id)
+        }
+        packed_tag::APP => {
+            let a = sink.map_child(p.a(), idx, "App")?;
+            let b = sink.map_child(p.b(), idx, "App")?;
+            SrcExpr::new(TAG_APP, a, b)
+        }
+        packed_tag::LAM => {
+            let a = sink.map_child(p.a(), idx, "Lam")?;
+            let b = sink.map_child(p.b(), idx, "Lam")?;
+            SrcExpr::new(TAG_LAM, a, b)
+        }
+        packed_tag::PI => {
+            let a = sink.map_child(p.a(), idx, "ForallE")?;
+            let b = sink.map_child(p.b(), idx, "ForallE")?;
+            SrcExpr::new(TAG_PI, a, b)
+        }
+        packed_tag::LET => {
+            let Some(&(raw_ty, raw_val)) = arena.expr_wide.lets.get(p.a() as usize) else {
+                return Err(V2Error::invalid(
+                    "INVALID_EXPR",
+                    format!("LetE wide index {} out of bounds in expr {idx}", p.a()),
+                ));
+            };
+            let ty = sink.map_child(raw_ty, idx, "LetE")?;
+            let val = sink.map_child(raw_val, idx, "LetE")?;
+            let body = sink.map_child(p.b(), idx, "LetE")?;
+            let let_idx = sink.push_let(ty, val, idx)?;
+            SrcExpr::new(TAG_LET, let_idx, body)
+        }
+        packed_tag::NAT => match p.a() {
+            packed_tag::NAT_INLINE_U32 => SrcExpr::new(TAG_NAT, NAT_INLINE_U32, p.b()),
+            packed_tag::NAT_TABLE_U64 => {
+                let Some(&v) = arena.expr_wide.nat64s.get(p.b() as usize) else {
+                    return Err(V2Error::invalid(
+                        "INVALID_EXPR",
+                        format!("LitNat u64 index {} out of bounds in expr {idx}", p.b()),
+                    ));
+                };
+                let idx64 = sink.push_nat64(v, idx)?;
+                SrcExpr::new(TAG_NAT, NAT_TABLE_U64, idx64)
+            }
+            packed_tag::NAT_COLD_BIG => {
+                let big_idx = p.b();
+                if (big_idx as usize) >= arena.cold_bignats.len() {
+                    return Err(V2Error::invalid(
+                        "INVALID_BIGNAT",
+                        format!("cold_bignats index {big_idx} out of bounds"),
+                    ));
+                }
+                SrcExpr::new(TAG_NAT, NAT_COLD_BIG, big_idx)
+            }
+            _ => {
+                return Err(V2Error::invalid(
+                    "INVALID_EXPR",
+                    format!("invalid LitNat sub-kind {} in expr {idx}", p.a()),
+                ));
+            }
+        },
+        packed_tag::STR => {
+            if (p.b() as usize) >= arena.cold_strings.len() {
+                return Err(V2Error::invalid(
+                    "INVALID_STRING",
+                    format!("cold_strings index {} out of bounds", p.b()),
+                ));
+            }
+            SrcExpr::new(TAG_STR, 0, p.b())
+        }
+        packed_tag::BYTES => {
+            if (p.b() as usize) >= arena.cold_bytes.len() {
+                return Err(V2Error::invalid(
+                    "INVALID_BYTES",
+                    format!("cold_bytes index {} out of bounds", p.b()),
+                ));
+            }
+            SrcExpr::new(TAG_BYTES, 0, p.b())
+        }
+        packed_tag::PROJ => {
+            let Some(&(sname, fidx)) = arena.expr_wide.projs.get(p.a() as usize) else {
+                return Err(V2Error::invalid(
+                    "INVALID_EXPR",
+                    format!("Proj wide index {} out of bounds in expr {idx}", p.a()),
+                ));
+            };
+            let obj = sink.map_child(p.b(), idx, "Proj")?;
+            let proj_idx = sink.push_proj(sname, fidx, idx)?;
+            SrcExpr::new(TAG_PROJ, proj_idx, obj)
+        }
+        packed_tag::MDATA => sink.push_mdata(idx)?,
+        packed_tag::FVAR => SrcExpr::new(TAG_FVAR, 0, p.b()),
+        packed_tag::WIDE => {
+            let Some(&hot) = arena.expr_wide.overflow.get(p.b() as usize) else {
+                return Err(V2Error::invalid(
+                    "INVALID_EXPR",
+                    format!("Wide overflow index {} out of bounds in expr {idx}", p.b()),
+                ));
+            };
+            return lower_expr_hot(arena, hot, idx, sink);
+        }
+        _ => {
+            return Err(V2Error::invalid(
+                "INVALID_EXPR",
+                format!("invalid packed expr tag {} in expr {idx}", p.tag()),
+            ));
+        }
+    })
+}
+
+/// Zero-copy in-place validation for `OwnedProgram::from_arena_consuming`.
+/// Verifies every field against bounds while leaving already-canonical `SrcExpr` slots untouched.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn validate_packed_expr_in_place(
+    p: PackedExpr,
+    idx: usize,
+    n_u32: u32,
+    num_names: usize,
+    num_levels: usize,
+    reserved_singletons: usize,
+    lets: &[(E, E)],
+    projs: &[(Name, u32)],
+    nat64s_len: usize,
+    const_spans: &[(u32, u32)],
+    cold_levels: &[LevelId],
+    cold_bignats_len: usize,
+    cold_strings_len: usize,
+    cold_bytes_len: usize,
+    lvl_buf: &mut Vec<u32>,
+    lists: &mut Lists,
+    mut on_const_rewrite: impl FnMut(List),
+    mut on_mdata: impl FnMut(u32),
+) -> R<()> {
+    match p.tag() {
+        packed_tag::BVAR | packed_tag::FVAR => Ok(()),
+        packed_tag::SORT => {
+            if (p.b() as usize) >= num_levels {
+                return Err(V2Error::invalid(
+                    "INVALID_LEVEL",
+                    format!("LevelId({}) out of bounds in expr {idx}", p.b()),
+                ));
+            }
+            Ok(())
+        }
+        packed_tag::CONST => {
+            if (p.a() as usize) >= num_names {
+                return Err(V2Error::invalid(
+                    "INVALID_NAME",
+                    format!("NameId({}) out of bounds in Const expr {idx}", p.a()),
+                ));
+            }
+            let b = p.b();
+            if b == 0 {
+                return Ok(());
+            }
+            if (b & packed_tag::CONST_SINGLETON_BIT) != 0 {
+                let lid = b & !packed_tag::CONST_SINGLETON_BIT;
+                if (lid as usize) >= num_levels {
+                    return Err(V2Error::invalid(
+                        "INVALID_LEVEL",
+                        format!("LevelId({lid}) out of bounds in Const expr {idx}"),
+                    ));
+                }
+                if (lid as usize) >= reserved_singletons {
+                    let list_id = lists.intern(&[lid]);
+                    on_const_rewrite(list_id);
+                }
+                return Ok(());
+            }
+            let span_idx = (b - 1) as usize;
+            let Some(&(start, count)) = const_spans.get(span_idx) else {
+                return Err(V2Error::invalid(
+                    "INVALID_LEVEL_SLICE",
+                    format!("Const level span {span_idx} out of bounds in expr {idx}"),
+                ));
+            };
+            if count == 0 {
+                on_const_rewrite(0);
+                return Ok(());
+            }
+            if count == 1 {
+                let Some(&lid) = cold_levels.get(start as usize) else {
+                    return Err(V2Error::invalid(
+                        "INVALID_LEVEL_SLICE",
+                        format!("Const level slice out of bounds in expr {idx}"),
+                    ));
+                };
+                if (lid.0 as usize) >= num_levels {
+                    return Err(V2Error::invalid(
+                        "INVALID_LEVEL",
+                        format!("LevelId({}) out of bounds in Const expr {idx}", lid.0),
+                    ));
+                }
+                if (lid.0 as usize) < reserved_singletons {
+                    on_const_rewrite(SINGLETON_BIT | lid.0);
+                } else {
+                    let list_id = lists.intern(&[lid.0]);
+                    on_const_rewrite(list_id);
+                }
+                return Ok(());
+            }
+            validate_const_level_slice(
+                cold_levels,
+                num_levels,
+                start as usize,
+                count as usize,
+                idx,
+                lvl_buf,
+            )?;
+            let list_id = lists.intern(lvl_buf);
+            on_const_rewrite(list_id);
+            Ok(())
+        }
+        packed_tag::APP => {
+            if p.a() >= n_u32 || p.b() >= n_u32 {
+                return Err(V2Error::invalid(
+                    "INVALID_EXPR",
+                    format!("App child out of bounds in expr {idx}"),
+                ));
+            }
+            Ok(())
+        }
+        packed_tag::LAM => {
+            if p.a() >= n_u32 || p.b() >= n_u32 {
+                return Err(V2Error::invalid(
+                    "INVALID_EXPR",
+                    format!("Lam child out of bounds in expr {idx}"),
+                ));
+            }
+            Ok(())
+        }
+        packed_tag::PI => {
+            if p.a() >= n_u32 || p.b() >= n_u32 {
+                return Err(V2Error::invalid(
+                    "INVALID_EXPR",
+                    format!("ForallE child out of bounds in expr {idx}"),
+                ));
+            }
+            Ok(())
+        }
+        packed_tag::LET => {
+            let Some(&(ty, val)) = lets.get(p.a() as usize) else {
+                return Err(V2Error::invalid(
+                    "INVALID_EXPR",
+                    format!("LetE wide index {} out of bounds in expr {idx}", p.a()),
+                ));
+            };
+            if ty >= n_u32 || val >= n_u32 || p.b() >= n_u32 {
+                return Err(V2Error::invalid(
+                    "INVALID_EXPR",
+                    format!("LetE child out of bounds in expr {idx}"),
+                ));
+            }
+            Ok(())
+        }
+        packed_tag::NAT => match p.a() {
+            packed_tag::NAT_INLINE_U32 => Ok(()),
+            packed_tag::NAT_TABLE_U64 => {
+                if (p.b() as usize) >= nat64s_len {
+                    return Err(V2Error::invalid(
+                        "INVALID_EXPR",
+                        format!("LitNat u64 index {} out of bounds in expr {idx}", p.b()),
+                    ));
+                }
+                Ok(())
+            }
+            packed_tag::NAT_COLD_BIG => {
+                if (p.b() as usize) >= cold_bignats_len {
+                    return Err(V2Error::invalid(
+                        "INVALID_BIGNAT",
+                        format!("cold_bignats index {} out of bounds", p.b()),
+                    ));
+                }
+                Ok(())
+            }
+            _ => Err(V2Error::invalid(
+                "INVALID_EXPR",
+                format!("invalid LitNat sub-kind {} in expr {idx}", p.a()),
+            )),
+        },
+        packed_tag::STR => {
+            if (p.b() as usize) >= cold_strings_len {
+                return Err(V2Error::invalid(
+                    "INVALID_STRING",
+                    format!("cold_strings index {} out of bounds", p.b()),
+                ));
+            }
+            Ok(())
+        }
+        packed_tag::BYTES => {
+            if (p.b() as usize) >= cold_bytes_len {
+                return Err(V2Error::invalid(
+                    "INVALID_BYTES",
+                    format!("cold_bytes index {} out of bounds", p.b()),
+                ));
+            }
+            Ok(())
+        }
+        packed_tag::PROJ => {
+            if (p.a() as usize) >= projs.len() || p.b() >= n_u32 {
+                return Err(V2Error::invalid(
+                    "INVALID_EXPR",
+                    format!("Proj child out of bounds in expr {idx}"),
+                ));
+            }
+            Ok(())
+        }
+        packed_tag::MDATA => {
+            on_mdata(idx as u32);
+            Ok(())
+        }
+        _ => Err(V2Error::invalid(
+            "INVALID_EXPR",
+            format!("invalid packed expr tag {} in expr {idx}", p.tag()),
+        )),
+    }
+}
+
 impl OwnedProgram {
     pub(crate) fn new() -> Self {
         Self {
@@ -1994,6 +2418,714 @@ impl OwnedProgram {
         Self::from_arena_with_freeze(arena, policy, workers, false)
     }
 
+    /// True zero-copy consuming lowering: moves `GlobalArena::expr_packed`, `lets`, `projs`,
+    /// and `nat64s` directly into `OwnedProgram`, validates and selectively rewrites multi-level
+    /// `Const`s and `MData` in place, and releases dead arena tables before checking.
+    pub(crate) fn from_arena_consuming(
+        arena: &mut GlobalArena,
+        policy: CheckPolicy,
+        workers: usize,
+    ) -> R<Self> {
+        if !arena.expr_wide.overflow.is_empty() {
+            let owned = Self::from_arena(arena, policy, workers)?;
+            if owned.first_decline.is_none() && !arena.extra_theorems.is_empty() {
+                validate_extra_theorems_against_arena(
+                    arena,
+                    &arena.extra_theorems,
+                    arena.decls.len(),
+                )
+                .map_err(V2Error::from_outcome)?;
+                check_reexport_and_upgrade_cycles(arena, &[], &arena.extra_theorems)
+                    .map_err(V2Error::from_outcome)?;
+            }
+            arena.release_expr_hot_and_tables();
+            return Ok(owned);
+        }
+
+        let n = arena.expr_packed.len();
+        if arena.expr_uses.len() != n {
+            return Err(V2Error::invalid(
+                "INVALID_EXPR",
+                format!(
+                    "expr_uses length {} does not match expr_packed length {n}",
+                    arena.expr_uses.len()
+                ),
+            ));
+        }
+        if n >= MAX_28BIT {
+            return Err(V2Error::declined(format!(
+                "expression count {n} exceeds 28-bit index limit"
+            )));
+        }
+        if arena.names.len() >= MAX_28BIT {
+            return Err(V2Error::declined(format!(
+                "name count {} exceeds 28-bit index limit",
+                arena.names.len()
+            )));
+        }
+        if arena.expr_wide.lets.len() >= MAX_28BIT {
+            return Err(V2Error::declined("Let node count exceeds 28-bit limit"));
+        }
+        if arena.expr_wide.projs.len() >= MAX_28BIT {
+            return Err(V2Error::declined("Proj node count exceeds 28-bit limit"));
+        }
+        if arena.expr_wide.nat64s.len() > u32::MAX as usize {
+            return Err(V2Error::declined("nat64 literal table overflow"));
+        }
+
+        // Drop non-checking arena tables upfront to minimize peak RSS during lowering.
+        // Keep `let_non_dep_bits` until after `extra_theorems` alpha-equiv validation if needed.
+        arena.drop_expr_intern_tables();
+        arena.cold_binders = Vec::new();
+        arena.expr_wide.binder_entries = Vec::new();
+        if arena.extra_theorems.is_empty() {
+            arena.expr_wide.let_non_dep_bits = Vec::new();
+        }
+
+        let mut owned = Self::new();
+        owned.v320 = arena.format_version.as_deref() == Some("3.2.0");
+        owned.lists = Lists::with_singletons(arena.levels.len());
+        let reserved_singletons = owned.lists.singletons.len();
+        owned.exprs = std::mem::take(&mut arena.expr_packed);
+        owned.lets = std::mem::take(&mut arena.expr_wide.lets);
+        owned.projs = std::mem::take(&mut arena.expr_wide.projs);
+        owned.nat64s = std::mem::take(&mut arena.expr_wide.nat64s);
+        owned.decls.reserve(arena.decls.len());
+        owned.groups.reserve(arena.decls.len());
+        owned.inds.reserve(arena.inductive_blocks.len());
+        owned.recs.reserve(arena.inductive_blocks.len());
+        owned.ctors.reserve(arena.inductive_blocks.len() * 2);
+
+        let n_u32 = n as u32;
+        let num_names = arena.names.len();
+        let num_levels = arena.levels.len();
+        let nat64s_len = owned.nat64s.len();
+        let cold_bignats_len = arena.cold_bignats.len();
+        let cold_strings_len = arena.cold_strings.len();
+        let cold_bytes_len = arena.cold_bytes.len();
+
+        #[cfg(feature = "native-io")]
+        let use_parallel = workers > 1 && n >= 65_536;
+        #[cfg(not(feature = "native-io"))]
+        let use_parallel = {
+            let _ = workers;
+            false
+        };
+
+        if use_parallel {
+            #[cfg(feature = "native-io")]
+            {
+                let eff = workers.min(16).min(n / 16_384).max(1);
+                let chunk_len = n.div_ceil(eff);
+                struct ConsumeChunk {
+                    lists: Lists,
+                    const2_pos: Vec<(u32, List)>,
+                    mdata_pos: Vec<u32>,
+                }
+                let const_spans_ref = &arena.expr_wide.const_spans;
+                let cold_levels_ref = &arena.cold_levels;
+                let lets_ref = &owned.lets;
+                let projs_ref = &owned.projs;
+
+                let chunks: Vec<ConsumeChunk> = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(eff);
+                    for (chunk_i, slice) in owned.exprs.chunks(chunk_len).enumerate() {
+                        let base_idx = chunk_i * chunk_len;
+                        handles.push(scope.spawn(move || -> R<ConsumeChunk> {
+                            let mut chunk = ConsumeChunk {
+                                lists: Lists::new(),
+                                const2_pos: Vec::new(),
+                                mdata_pos: Vec::new(),
+                            };
+                            let mut lvl_buf = Vec::with_capacity(8);
+                            for (off, &raw) in slice.iter().enumerate() {
+                                let p = PackedExpr::from_raw(raw);
+                                validate_packed_expr_in_place(
+                                    p,
+                                    base_idx + off,
+                                    n_u32,
+                                    num_names,
+                                    num_levels,
+                                    reserved_singletons,
+                                    lets_ref,
+                                    projs_ref,
+                                    nat64s_len,
+                                    const_spans_ref,
+                                    cold_levels_ref,
+                                    cold_bignats_len,
+                                    cold_strings_len,
+                                    cold_bytes_len,
+                                    &mut lvl_buf,
+                                    &mut chunk.lists,
+                                    |local_id| chunk.const2_pos.push((off as u32, local_id)),
+                                    |m_idx| chunk.mdata_pos.push(m_idx),
+                                )?;
+                            }
+                            Ok(chunk)
+                        }));
+                    }
+                    let mut results = Vec::with_capacity(handles.len());
+                    for h in handles {
+                        results.push(h.join().unwrap_or_else(|_| {
+                            Err(V2Error::declined("ProgramView worker panicked"))
+                        })?);
+                    }
+                    Ok(results)
+                })?;
+
+                let mut list_remaps: Vec<Vec<List>> = Vec::with_capacity(chunks.len());
+                let mut all_mdata: Vec<u32> = Vec::new();
+                for chunk in &chunks {
+                    let mut remap = Vec::with_capacity(chunk.lists.spans.len());
+                    remap.push(0);
+                    for lid in 1..chunk.lists.spans.len() {
+                        remap.push(owned.lists.intern(chunk.lists.get(lid as List)));
+                    }
+                    list_remaps.push(remap);
+                    all_mdata.extend_from_slice(&chunk.mdata_pos);
+                }
+
+                if !all_mdata.is_empty() {
+                    owned.has_any_mdata = true;
+                    owned.mdata_bits.resize(n.div_ceil(64), 0);
+                    owned.mdata_target.reserve(all_mdata.len());
+                    for &idx in &all_mdata {
+                        let inner = strip_mdata_slices(&owned.exprs, &[], idx)?;
+                        if (inner as usize) >= n {
+                            return Err(V2Error::invalid(
+                                "INVALID_EXPR",
+                                format!("MData target ExprId({inner}) exceeds synced prefix {n}"),
+                            ));
+                        }
+                        owned.mdata_bits[(idx as usize) >> 6] |= 1u64 << (idx & 63);
+                        owned.mdata_target.insert(idx, inner);
+                    }
+                }
+                let has_mdata = owned.has_any_mdata;
+                let is_mdata_ref = &owned.mdata_bits;
+                let mdata_target_ref = &owned.mdata_target;
+
+                std::thread::scope(|scope| {
+                    for ((out_slice, chunk), remap) in owned
+                        .exprs
+                        .chunks_mut(chunk_len)
+                        .zip(chunks.iter())
+                        .zip(list_remaps.iter())
+                    {
+                        if !has_mdata && chunk.const2_pos.is_empty() {
+                            continue;
+                        }
+                        scope.spawn(move || {
+                            for &(off, local_id) in &chunk.const2_pos {
+                                let cur = SrcExpr::from_raw(out_slice[off as usize]);
+                                let gid = if (local_id & SINGLETON_BIT) != 0 {
+                                    local_id
+                                } else {
+                                    remap[local_id as usize]
+                                };
+                                out_slice[off as usize] =
+                                    SrcExpr::new(TAG_CONST, cur.a(), gid).raw();
+                            }
+                            if has_mdata {
+                                let resolve = |id: u32| -> u32 {
+                                    if (is_mdata_ref[(id as usize) >> 6] & (1u64 << (id & 63))) != 0
+                                    {
+                                        mdata_target_ref[&id]
+                                    } else {
+                                        id
+                                    }
+                                };
+                                for slot in out_slice.iter_mut() {
+                                    let cur = SrcExpr::from_raw(*slot);
+                                    match cur.tag() {
+                                        TAG_APP | TAG_LAM | TAG_PI => {
+                                            let a = resolve(cur.a());
+                                            let b = resolve(cur.b());
+                                            if a != cur.a() || b != cur.b() {
+                                                *slot = SrcExpr::new(cur.tag(), a, b).raw();
+                                            }
+                                        }
+                                        TAG_LET | TAG_PROJ => {
+                                            let b = resolve(cur.b());
+                                            if b != cur.b() {
+                                                *slot = SrcExpr::new(cur.tag(), cur.a(), b).raw();
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+
+                if has_mdata {
+                    for (ty, val) in &mut owned.lets {
+                        if (*ty as usize) < n
+                            && (owned.mdata_bits[(*ty as usize) >> 6] & (1u64 << (*ty & 63))) != 0
+                        {
+                            *ty = owned.mdata_target[ty];
+                        }
+                        if (*val as usize) < n
+                            && (owned.mdata_bits[(*val as usize) >> 6] & (1u64 << (*val & 63))) != 0
+                        {
+                            *val = owned.mdata_target[val];
+                        }
+                    }
+                    for idx in all_mdata {
+                        let inner = owned.mdata_target[&idx];
+                        owned.exprs[idx as usize] = owned.exprs[inner as usize];
+                    }
+                }
+            }
+        } else {
+            let mut lvl_buf = Vec::with_capacity(8);
+            let mut all_mdata: Vec<u32> = Vec::new();
+            let lets_ref = &owned.lets;
+            let projs_ref = &owned.projs;
+            let const_spans_ref = &arena.expr_wide.const_spans;
+            let cold_levels_ref = &arena.cold_levels;
+            for (idx, slot) in owned.exprs.iter_mut().enumerate() {
+                let p = PackedExpr::from_raw(*slot);
+                let mut rewrite_list: Option<List> = None;
+                validate_packed_expr_in_place(
+                    p,
+                    idx,
+                    n_u32,
+                    num_names,
+                    num_levels,
+                    reserved_singletons,
+                    lets_ref,
+                    projs_ref,
+                    nat64s_len,
+                    const_spans_ref,
+                    cold_levels_ref,
+                    cold_bignats_len,
+                    cold_strings_len,
+                    cold_bytes_len,
+                    &mut lvl_buf,
+                    &mut owned.lists,
+                    |gid| rewrite_list = Some(gid),
+                    |m_idx| all_mdata.push(m_idx),
+                )?;
+                if let Some(gid) = rewrite_list {
+                    *slot = SrcExpr::new(TAG_CONST, p.a(), gid).raw();
+                }
+            }
+            if !all_mdata.is_empty() {
+                owned.has_any_mdata = true;
+                owned.mdata_bits.resize(n.div_ceil(64), 0);
+                owned.mdata_target.reserve(all_mdata.len());
+                for &idx in &all_mdata {
+                    let inner = strip_mdata_slices(&owned.exprs, &[], idx)?;
+                    if (inner as usize) >= n {
+                        return Err(V2Error::invalid(
+                            "INVALID_EXPR",
+                            format!("MData target ExprId({inner}) exceeds synced prefix {n}"),
+                        ));
+                    }
+                    owned.mdata_bits[(idx as usize) >> 6] |= 1u64 << (idx & 63);
+                    owned.mdata_target.insert(idx, inner);
+                }
+                let bits = &owned.mdata_bits;
+                let targets = &owned.mdata_target;
+                let resolve = |id: u32| -> u32 {
+                    if (bits[(id as usize) >> 6] & (1u64 << (id & 63))) != 0 {
+                        targets[&id]
+                    } else {
+                        id
+                    }
+                };
+                for slot in &mut owned.exprs {
+                    let cur = SrcExpr::from_raw(*slot);
+                    match cur.tag() {
+                        TAG_APP | TAG_LAM | TAG_PI => {
+                            let a = resolve(cur.a());
+                            let b = resolve(cur.b());
+                            if a != cur.a() || b != cur.b() {
+                                *slot = SrcExpr::new(cur.tag(), a, b).raw();
+                            }
+                        }
+                        TAG_LET | TAG_PROJ => {
+                            let b = resolve(cur.b());
+                            if b != cur.b() {
+                                *slot = SrcExpr::new(cur.tag(), cur.a(), b).raw();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for (ty, val) in &mut owned.lets {
+                    if (*ty as usize) < n {
+                        *ty = resolve(*ty);
+                    }
+                    if (*val as usize) < n {
+                        *val = resolve(*val);
+                    }
+                }
+                for idx in all_mdata {
+                    let inner = owned.mdata_target[&idx];
+                    owned.exprs[idx as usize] = owned.exprs[inner as usize];
+                }
+            }
+        }
+
+        owned.synced_exprs = n;
+        // Drop level-span tables immediately before syncing declarations.
+        arena.expr_wide.const_spans = Vec::new();
+        arena.cold_levels = Vec::new();
+
+        let _ = owned.sync_decls(arena, 0, policy)?;
+        if owned.first_decline.is_none() && !arena.extra_theorems.is_empty() {
+            owned.validate_extra_theorems_on_owned(arena)?;
+            owned.extra_theorems.reserve(arena.extra_theorems.len());
+            for td in &arena.extra_theorems {
+                let entry = owned.translate_theorem_decl(arena, td)?;
+                owned.extra_theorems.push(entry);
+            }
+            check_reexport_cycles_on_src(
+                arena,
+                &owned.exprs,
+                &owned.lets,
+                &owned.projs,
+                &arena.extra_theorems,
+            )
+            .map_err(V2Error::from_outcome)?;
+        }
+        owned.freeze();
+        arena.release_expr_hot_and_tables();
+        Ok(owned)
+    }
+
+    fn expr_alpha_equiv_src(&self, arena: &GlobalArena, lhs: ExprId, rhs: ExprId) -> bool {
+        let n = self.exprs.len();
+        if (lhs.0 as usize) >= n || (rhs.0 as usize) >= n {
+            return false;
+        }
+        if lhs == rhs {
+            return true;
+        }
+        let mut stack: Vec<(u32, u32)> = vec![(lhs.0, rhs.0)];
+        let mut seen: FxHashSet<(u32, u32)> = FxHashSet::default();
+        while let Some((a, b)) = stack.pop() {
+            if a == b || !seen.insert((a, b)) {
+                continue;
+            }
+            let (Some(&raw_a), Some(&raw_b)) =
+                (self.exprs.get(a as usize), self.exprs.get(b as usize))
+            else {
+                return false;
+            };
+            let ea = SrcExpr::from_raw(raw_a);
+            let eb = SrcExpr::from_raw(raw_b);
+            if ea.tag() != eb.tag() {
+                return false;
+            }
+            match ea.tag() {
+                TAG_BVAR | TAG_SORT | TAG_FVAR => {
+                    if ea.b() != eb.b() {
+                        return false;
+                    }
+                }
+                TAG_CONST => {
+                    if ea.a() != eb.a() || self.lists.get(ea.b()) != self.lists.get(eb.b()) {
+                        return false;
+                    }
+                }
+                TAG_APP | TAG_LAM | TAG_PI => {
+                    stack.push((ea.b(), eb.b()));
+                    stack.push((ea.a(), eb.a()));
+                }
+                TAG_LET => {
+                    if arena.expr_wide.let_is_non_dep(ea.a())
+                        != arena.expr_wide.let_is_non_dep(eb.a())
+                    {
+                        return false;
+                    }
+                    let (Some(&(ta, va)), Some(&(tb, vb))) = (
+                        self.lets.get(ea.a() as usize),
+                        self.lets.get(eb.a() as usize),
+                    ) else {
+                        return false;
+                    };
+                    stack.push((ea.b(), eb.b()));
+                    stack.push((va, vb));
+                    stack.push((ta, tb));
+                }
+                TAG_NAT => match (ea.a(), eb.a()) {
+                    (NAT_INLINE_U32, NAT_INLINE_U32) => {
+                        if ea.b() != eb.b() {
+                            return false;
+                        }
+                    }
+                    (NAT_TABLE_U64, NAT_TABLE_U64) => {
+                        let (Some(&va), Some(&vb)) = (
+                            self.nat64s.get(ea.b() as usize),
+                            self.nat64s.get(eb.b() as usize),
+                        ) else {
+                            return false;
+                        };
+                        if va != vb {
+                            return false;
+                        }
+                    }
+                    (NAT_INLINE_U32, NAT_TABLE_U64) => {
+                        if self.nat64s.get(eb.b() as usize).copied() != Some(u64::from(ea.b())) {
+                            return false;
+                        }
+                    }
+                    (NAT_TABLE_U64, NAT_INLINE_U32) => {
+                        if self.nat64s.get(ea.b() as usize).copied() != Some(u64::from(eb.b())) {
+                            return false;
+                        }
+                    }
+                    (NAT_COLD_BIG, NAT_COLD_BIG) => {
+                        let (Some(la), Some(lb)) = (
+                            arena.cold_bignats.get(ea.b() as usize),
+                            arena.cold_bignats.get(eb.b() as usize),
+                        ) else {
+                            return false;
+                        };
+                        if la != lb {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                },
+                TAG_STR => {
+                    let (Some(sa), Some(sb)) = (
+                        arena.cold_strings.get(ea.b() as usize),
+                        arena.cold_strings.get(eb.b() as usize),
+                    ) else {
+                        return false;
+                    };
+                    if sa != sb {
+                        return false;
+                    }
+                }
+                TAG_BYTES => {
+                    let (Some(ba), Some(bb)) = (
+                        arena.cold_bytes.get(ea.b() as usize),
+                        arena.cold_bytes.get(eb.b() as usize),
+                    ) else {
+                        return false;
+                    };
+                    if ba != bb {
+                        return false;
+                    }
+                }
+                TAG_PROJ => {
+                    let (Some(&pa), Some(&pb)) = (
+                        self.projs.get(ea.a() as usize),
+                        self.projs.get(eb.a() as usize),
+                    ) else {
+                        return false;
+                    };
+                    if pa != pb {
+                        return false;
+                    }
+                    stack.push((ea.b(), eb.b()));
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn validate_extra_theorems_on_owned(&self, arena: &GlobalArena) -> R<()> {
+        let slot_bound = arena.decls.len();
+        for extra in &arena.extra_theorems {
+            let Decl::Theorem {
+                name,
+                level_params,
+                ty,
+                ..
+            } = extra
+            else {
+                let nm = format_name(arena, extra.name());
+                return Err(V2Error::invalid(
+                    "INVALID_EXTRA_THEOREM",
+                    format!("re-exported declaration {nm} must be a Theorem"),
+                )
+                .at(&nm));
+            };
+            let Some(did) = arena.get_decl_id(*name) else {
+                let nm = format_name(arena, *name);
+                return Err(V2Error::invalid(
+                    "INVALID_EXTRA_THEOREM",
+                    format!("re-exported theorem {nm} has no verified declaration slot"),
+                )
+                .at(&nm));
+            };
+            let idx = did.0 as usize;
+            if idx >= slot_bound {
+                let nm = format_name(arena, *name);
+                return Err(V2Error::invalid(
+                    "INVALID_EXTRA_THEOREM",
+                    format!(
+                        "re-exported theorem {nm} slot {idx} is outside verified range (< {slot_bound})"
+                    ),
+                )
+                .at(&nm));
+            }
+            if decl_unit_span(arena, idx).2 {
+                let nm = format_name(arena, *name);
+                return Err(V2Error::invalid(
+                    "INVALID_EXTRA_THEOREM",
+                    format!(
+                        "re-exported theorem {nm} target slot {idx} cannot be inside an inductive block"
+                    ),
+                )
+                .at(&nm));
+            }
+            let (main_name, main_lps, main_ty) = match &arena.decls[idx] {
+                Decl::Theorem {
+                    name: main_name,
+                    level_params: main_lps,
+                    ty: main_ty,
+                    ..
+                } => (*main_name, main_lps.as_ref(), *main_ty),
+                Decl::Axiom {
+                    name: main_name,
+                    level_params: main_lps,
+                    ty: main_ty,
+                    is_unsafe: false,
+                } => (*main_name, main_lps.as_ref(), *main_ty),
+                Decl::Axiom { .. }
+                | Decl::Definition { .. }
+                | Decl::Opaque { .. }
+                | Decl::Quot { .. }
+                | Decl::Inductive(_)
+                | Decl::Constructor(_)
+                | Decl::Recursor(_) => {
+                    let nm = format_name(arena, *name);
+                    return Err(V2Error::invalid(
+                        "INVALID_EXTRA_THEOREM",
+                        format!(
+                            "re-exported theorem {nm} target slot {idx} must be a Theorem or safe Axiom"
+                        ),
+                    )
+                    .at(&nm));
+                }
+            };
+            if main_name != *name
+                || level_params.as_ref() != main_lps
+                || !self.expr_alpha_equiv_src(arena, *ty, main_ty)
+            {
+                let nm = format_name(arena, *name);
+                return Err(V2Error::invalid(
+                    "INVALID_EXTRA_THEOREM",
+                    format!("re-exported theorem {nm} signature does not match target slot {idx}"),
+                )
+                .at(&nm));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_decl_root_expr(
+        &self,
+        arena: &GlobalArena,
+        decl_name: NameId,
+        level_params: &[NameId],
+        expr: ExprId,
+    ) -> R<E> {
+        let idx = expr.0 as usize;
+        if idx >= self.exprs.len() {
+            return Err(V2Error::invalid(
+                "INVALID_EXPR",
+                format!(
+                    "ExprId({}) out of bounds in {}",
+                    expr.0,
+                    format_name(arena, decl_name)
+                ),
+            ));
+        }
+        let (loose, has_fvar, has_lp) = if !arena.expr_wide.overflow.is_empty() {
+            (
+                arena.loose_bvar_range(expr),
+                arena.expr_has_fvar(expr),
+                arena.expr_has_level_param(expr),
+            )
+        } else {
+            let u = arena
+                .expr_uses
+                .get(idx)
+                .copied()
+                .unwrap_or(expr_uses::UNKNOWN);
+            let loose = if (u & expr_uses::HIGH) == 0 {
+                expr_uses::exact_loose_range(u)
+            } else {
+                arena.expr_wide.find_high_loose(expr.0).unwrap_or(u16::MAX)
+            };
+            (
+                loose,
+                arena.expr_wide.has_fvar(expr.0),
+                (u & expr_uses::OPEN_LEVELS) != 0,
+            )
+        };
+        if loose != 0
+            && (loose != u16::MAX
+                || if !arena.expr_packed.is_empty() {
+                    expr_has_loose_bvar_exact(arena, expr)
+                } else {
+                    expr_has_loose_bvar_exact_src(
+                        &self.exprs,
+                        &self.lets,
+                        &arena.expr_uses,
+                        &arena.expr_wide,
+                        expr,
+                    )
+                })
+        {
+            return Err(V2Error::invalid(
+                "LOOSE_BVAR",
+                format!(
+                    "expression in {} contains loose BVar (range={})",
+                    format_name(arena, decl_name),
+                    loose
+                ),
+            ));
+        }
+        if has_fvar {
+            return Err(V2Error::invalid(
+                "LOOSE_FVAR",
+                format!(
+                    "expression in {} contains free variable (FVar)",
+                    format_name(arena, decl_name)
+                ),
+            ));
+        }
+        if level_params.is_empty() && has_lp {
+            return Err(V2Error::invalid(
+                "UNDECLARED_LEVEL_PARAM",
+                format!(
+                    "expression in {} references undeclared universe parameter",
+                    format_name(arena, decl_name)
+                ),
+            ));
+        }
+        if self.has_any_mdata
+            && (self.mdata_bits.get(idx >> 6).copied().unwrap_or(0) & (1u64 << (idx & 63))) != 0
+        {
+            return Ok(self.mdata_target[&expr.0]);
+        }
+        Ok(expr.0)
+    }
+
+    fn is_compiler_partial_src(&self, arena: &GlobalArena, decl: &Decl) -> bool {
+        matches!(
+            decl,
+            Decl::Definition {
+                name,
+                val,
+                safety: DefinitionSafety::Partial,
+                ..
+            } if arena.names.is_last_seg_str(*name, "_unsafe_rec")
+                || expr_mentions_const_src(&self.exprs, &self.lets, *val, *name)
+        )
+    }
+
     fn from_arena_with_freeze(
         arena: &GlobalArena,
         policy: CheckPolicy,
@@ -2011,17 +3143,17 @@ impl OwnedProgram {
 
         #[cfg(feature = "native-io")]
         {
-            if workers > 1 && arena.expr_hot.len() >= 65_536 {
-                owned.sync_exprs_up_to_parallel(arena, arena.expr_hot.len(), workers)?;
+            if workers > 1 && arena.expr_packed.len() >= 65_536 {
+                owned.sync_exprs_up_to_parallel(arena, arena.expr_packed.len(), workers)?;
             } else {
-                owned.exprs.reserve(arena.expr_hot.len());
+                owned.exprs.reserve(arena.expr_packed.len());
                 owned.sync_exprs(arena)?;
             }
         }
         #[cfg(not(feature = "native-io"))]
         {
             let _ = workers;
-            owned.exprs.reserve(arena.expr_hot.len());
+            owned.exprs.reserve(arena.expr_packed.len());
             owned.sync_exprs(arena)?;
         }
 
@@ -2046,7 +3178,7 @@ impl OwnedProgram {
         arena: &GlobalArena,
         workers: usize,
     ) -> R<()> {
-        let n = arena.expr_hot.len();
+        let n = arena.expr_packed.len();
         if n > self.exprs.capacity() {
             self.exprs
                 .reserve_exact((n - self.exprs.len()).saturating_add(262_144));
@@ -2055,12 +3187,12 @@ impl OwnedProgram {
     }
 
     pub(crate) fn sync_exprs_parallel(&mut self, arena: &GlobalArena, workers: usize) -> R<()> {
-        self.sync_exprs_up_to_parallel(arena, arena.expr_hot.len(), workers)
+        self.sync_exprs_up_to_parallel(arena, arena.expr_packed.len(), workers)
     }
 
     #[cfg(all(test, feature = "native-io"))]
     fn translate_exprs_parallel(&mut self, arena: &GlobalArena, workers: usize) -> R<()> {
-        self.translate_exprs_range_parallel(arena, arena.expr_hot.len(), workers)
+        self.translate_exprs_range_parallel(arena, arena.expr_packed.len(), workers)
     }
 
     pub(crate) fn sync_exprs_up_to_parallel(
@@ -2103,7 +3235,7 @@ impl OwnedProgram {
         limit: usize,
         workers: usize,
     ) -> R<()> {
-        let total = arena.expr_hot.len();
+        let total = arena.expr_packed.len();
         if limit > total {
             return Err(V2Error::invalid(
                 "INVALID_EXPR_SYNC",
@@ -2169,6 +3301,16 @@ impl OwnedProgram {
         }
 
         impl ExprLowerSink for ParChunkSink {
+            #[inline]
+            fn intern_single_level(&mut self, lid: u32) -> R<List> {
+                if (lid as usize) < self.reserved_singletons {
+                    return Ok(SINGLETON_BIT | lid);
+                }
+                let local_id = self.out.lists.intern(&[lid]);
+                self.out.const2_pos.push((self.off, local_id));
+                Ok(0)
+            }
+
             #[inline]
             fn intern_const_levels(
                 &mut self,
@@ -2253,50 +3395,56 @@ impl OwnedProgram {
             }
         }
 
-        let chunks_res: R<Vec<ChunkOut>> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(eff);
-            for (chunk_i, (hot_slice, out_slice)) in arena.expr_hot[start..n]
-                .chunks(chunk_len)
-                .zip(self.exprs[start..n].chunks_mut(chunk_len))
-                .enumerate()
-            {
-                let base_idx = start + chunk_i * chunk_len;
-                handles.push(scope.spawn(move || -> R<ChunkOut> {
-                    let mut sink = ParChunkSink {
-                        out: ChunkOut {
-                            lets: Vec::new(),
-                            let_pos: Vec::new(),
-                            projs: Vec::new(),
-                            proj_pos: Vec::new(),
-                            nat64s: Vec::new(),
-                            nat64_pos: Vec::new(),
-                            lists: Lists::new(),
-                            const2_pos: Vec::new(),
-                            mdata_pos: Vec::new(),
-                        },
-                        lvl_buf: Vec::with_capacity(8),
-                        n_u32,
-                        reserved_singletons,
-                        off: 0,
-                    };
-                    for (off, (&hot, dst)) in hot_slice.iter().zip(out_slice.iter_mut()).enumerate()
-                    {
-                        sink.off = off as u32;
-                        *dst = lower_expr_hot(arena, hot, base_idx + off, &mut sink)?.raw();
-                    }
-                    Ok(sink.out)
-                }));
-            }
-            let mut results = Vec::with_capacity(handles.len());
-            for h in handles {
-                results.push(
-                    h.join().unwrap_or_else(|_| {
+        let chunks_res: R<Vec<ChunkOut>> =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(eff);
+                for (chunk_i, (packed_slice, out_slice)) in arena.expr_packed[start..n]
+                    .chunks(chunk_len)
+                    .zip(self.exprs[start..n].chunks_mut(chunk_len))
+                    .enumerate()
+                {
+                    let base_idx = start + chunk_i * chunk_len;
+                    handles.push(scope.spawn(move || -> R<ChunkOut> {
+                        let mut sink = ParChunkSink {
+                            out: ChunkOut {
+                                lets: Vec::new(),
+                                let_pos: Vec::new(),
+                                projs: Vec::new(),
+                                proj_pos: Vec::new(),
+                                nat64s: Vec::new(),
+                                nat64_pos: Vec::new(),
+                                lists: Lists::new(),
+                                const2_pos: Vec::new(),
+                                mdata_pos: Vec::new(),
+                            },
+                            lvl_buf: Vec::with_capacity(8),
+                            n_u32,
+                            reserved_singletons,
+                            off: 0,
+                        };
+                        for (off, (&raw, dst)) in
+                            packed_slice.iter().zip(out_slice.iter_mut()).enumerate()
+                        {
+                            sink.off = off as u32;
+                            *dst = lower_packed_expr(
+                                arena,
+                                PackedExpr::from_raw(raw),
+                                base_idx + off,
+                                &mut sink,
+                            )?
+                            .raw();
+                        }
+                        Ok(sink.out)
+                    }));
+                }
+                let mut results = Vec::with_capacity(handles.len());
+                for h in handles {
+                    results.push(h.join().unwrap_or_else(|_| {
                         Err(V2Error::declined("ProgramView worker panicked"))
-                    })?,
-                );
-            }
-            Ok(results)
-        });
+                    })?);
+                }
+                Ok(results)
+            });
         let chunks = match chunks_res {
             Ok(c) => c,
             Err(e) => {
@@ -2491,7 +3639,7 @@ impl OwnedProgram {
     }
 
     pub(crate) fn sync_exprs(&mut self, arena: &GlobalArena) -> R<()> {
-        self.sync_exprs_up_to(arena, arena.expr_hot.len())
+        self.sync_exprs_up_to(arena, arena.expr_packed.len())
     }
 
     pub(crate) fn sync_exprs_up_to(&mut self, arena: &GlobalArena, limit: usize) -> R<()> {
@@ -2504,7 +3652,7 @@ impl OwnedProgram {
     }
 
     fn sync_exprs_up_to_inner(&mut self, arena: &GlobalArena, limit: usize) -> R<()> {
-        let total = arena.expr_hot.len();
+        let total = arena.expr_packed.len();
         if limit > total {
             return Err(V2Error::invalid(
                 "INVALID_EXPR_SYNC",
@@ -2550,6 +3698,11 @@ impl OwnedProgram {
         }
 
         impl ExprLowerSink for SeqSyncSink<'_> {
+            #[inline]
+            fn intern_single_level(&mut self, lid: u32) -> R<List> {
+                Ok(self.lists.intern(&[lid]))
+            }
+
             #[inline]
             fn intern_const_levels(
                 &mut self,
@@ -2626,8 +3779,9 @@ impl OwnedProgram {
                 mdata_indices: Vec::new(),
                 n_u32,
             };
-            for (offset, &hot) in arena.expr_hot[start..n].iter().enumerate() {
-                let src = lower_expr_hot(arena, hot, start + offset, &mut sink)?;
+            for (offset, &raw) in arena.expr_packed[start..n].iter().enumerate() {
+                let src =
+                    lower_packed_expr(arena, PackedExpr::from_raw(raw), start + offset, &mut sink)?;
                 self.exprs.push(src.raw());
             }
             sink.mdata_indices
@@ -3001,7 +4155,7 @@ impl OwnedProgram {
                         let entry = match d {
                             Decl::Inductive(info) => {
                                 check_dup_level_params(arena, info.name, &info.level_params)?;
-                                let ty = check_decl_root_expr(
+                                let ty = self.check_decl_root_expr(
                                     arena,
                                     info.name,
                                     &info.level_params,
@@ -3023,7 +4177,7 @@ impl OwnedProgram {
                             }
                             Decl::Constructor(info) => {
                                 check_dup_level_params(arena, info.name, &info.level_params)?;
-                                let ty = check_decl_root_expr(
+                                let ty = self.check_decl_root_expr(
                                     arena,
                                     info.name,
                                     &info.level_params,
@@ -3038,7 +4192,7 @@ impl OwnedProgram {
                             }
                             Decl::Recursor(info) => {
                                 check_dup_level_params(arena, info.name, &info.level_params)?;
-                                let ty = check_decl_root_expr(
+                                let ty = self.check_decl_root_expr(
                                     arena,
                                     info.name,
                                     &info.level_params,
@@ -3051,7 +4205,7 @@ impl OwnedProgram {
                                 );
                                 let mut rule_rhss = Vec::with_capacity(info.rules.len());
                                 for rule in info.rules.iter() {
-                                    rule_rhss.push(check_decl_root_expr(
+                                    rule_rhss.push(self.check_decl_root_expr(
                                         arena,
                                         info.name,
                                         &info.level_params,
@@ -3144,7 +4298,7 @@ impl OwnedProgram {
                         &mut by_name_undo,
                     )?;
                     check_dup_level_params(arena, *name, level_params)?;
-                    let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
+                    let ty_src = self.check_decl_root_expr(arena, *name, level_params, *ty)?;
                     let params = intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
                     self.push_single_decl(*name, params, ty_src, DeclKind::Axiom);
                 }
@@ -3185,7 +4339,7 @@ impl OwnedProgram {
                             continue;
                         }
                         (CheckPolicy::OleanLibrary, DefinitionSafety::Partial) => {
-                            if is_compiler_partial(arena, d) {
+                            if self.is_compiler_partial_src(arena, d) {
                                 let pidx = self.compiler_partials.len() as u32;
                                 if pidx >= (SKIPPED_PARTIAL & !PARTIAL_BIT) {
                                     return Err(V2Error::invalid(
@@ -3202,9 +4356,10 @@ impl OwnedProgram {
                                     &mut by_name_undo,
                                 )?;
                                 check_dup_level_params(arena, *name, level_params)?;
-                                let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
+                                let ty_src =
+                                    self.check_decl_root_expr(arena, *name, level_params, *ty)?;
                                 let val_src =
-                                    check_decl_root_expr(arena, *name, level_params, *val)?;
+                                    self.check_decl_root_expr(arena, *name, level_params, *val)?;
                                 let params =
                                     intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
                                 self.compiler_partials.push(DeclEntry {
@@ -3231,8 +4386,8 @@ impl OwnedProgram {
                     )?;
                     check_dup_level_params(arena, *name, level_params)?;
                     check_decl_all(arena, *name, all)?;
-                    let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
-                    let val_src = check_decl_root_expr(arena, *name, level_params, *val)?;
+                    let ty_src = self.check_decl_root_expr(arena, *name, level_params, *ty)?;
+                    let val_src = self.check_decl_root_expr(arena, *name, level_params, *val)?;
                     let params = intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
                     let kind = self.build_def_kind(&arena.expr_uses, val_src, *hints, *safety);
                     self.push_single_decl(*name, params, ty_src, kind);
@@ -3255,12 +4410,13 @@ impl OwnedProgram {
                     )?;
                     check_dup_level_params(arena, *name, level_params)?;
                     check_decl_all(arena, *name, all)?;
-                    let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
+                    let ty_src = self.check_decl_root_expr(arena, *name, level_params, *ty)?;
                     let kind = if ephemeral_theorem_slots.is_some_and(|set| set.contains(&decl_idx))
                     {
                         DeclKind::Axiom
                     } else {
-                        let val_src = check_decl_root_expr(arena, *name, level_params, *val)?;
+                        let val_src =
+                            self.check_decl_root_expr(arena, *name, level_params, *val)?;
                         DeclKind::Thm(val_src)
                     };
                     let params = intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
@@ -3308,8 +4464,8 @@ impl OwnedProgram {
                     )?;
                     check_dup_level_params(arena, *name, level_params)?;
                     check_decl_all(arena, *name, all)?;
-                    let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
-                    let val_src = check_decl_root_expr(arena, *name, level_params, *val)?;
+                    let ty_src = self.check_decl_root_expr(arena, *name, level_params, *ty)?;
+                    let val_src = self.check_decl_root_expr(arena, *name, level_params, *val)?;
                     let params = intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
                     self.push_single_decl(*name, params, ty_src, DeclKind::Opaque(val_src));
                 }
@@ -3329,7 +4485,7 @@ impl OwnedProgram {
                         &mut by_name_undo,
                     )?;
                     check_dup_level_params(arena, *name, level_params)?;
-                    let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
+                    let ty_src = self.check_decl_root_expr(arena, *name, level_params, *ty)?;
                     let params = intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
                     self.push_single_decl(*name, params, ty_src, DeclKind::Quot(*kind));
                 }
@@ -3389,9 +4545,11 @@ impl OwnedProgram {
         };
         check_dup_level_params(arena, *name, level_params)
             .map_err(|e| e.at(&format_name(arena, *name)))?;
-        let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)
+        let ty_src = self
+            .check_decl_root_expr(arena, *name, level_params, *ty)
             .map_err(|e| e.at(&format_name(arena, *name)))?;
-        let val_src = check_decl_root_expr(arena, *name, level_params, *val)
+        let val_src = self
+            .check_decl_root_expr(arena, *name, level_params, *val)
             .map_err(|e| e.at(&format_name(arena, *name)))?;
         let mut lvl_buf: Vec<u32> = Vec::with_capacity(level_params.len());
         let params = intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
@@ -3829,17 +4987,27 @@ impl OwnedProgram {
         let mut uses: Vec<u16> = Vec::new();
         let mut expr_map: FxHashMap<u32, E> = FxHashMap::default();
         let mut lvl_buf: Vec<u32> = Vec::with_capacity(8);
-        let has_arena_uses = arena.expr_uses.len() == arena.expr_hot.len();
+        let has_arena_uses = arena.expr_uses.len() == arena.expr_packed.len();
 
         let strip_mdata_local = |mut cur: ExprId| -> ExprId {
             let mut hops = 0usize;
             while hops < 1024 {
-                let Some(hot) = arena.expr_hot.get(cur.0 as usize) else {
+                let Some(&raw) = arena.expr_packed.get(cur.0 as usize) else {
                     break;
                 };
-                if hot.tag == ExprTag::MData {
-                    cur = ExprId(hot.a);
+                let p = PackedExpr::from_raw(raw);
+                if p.tag() == packed_tag::MDATA {
+                    cur = ExprId(p.b());
                     hops += 1;
+                } else if p.tag() == packed_tag::WIDE {
+                    if let Some(hot) = arena.expr_wide.overflow.get(p.b() as usize) {
+                        if hot.tag == ExprTag::MData {
+                            cur = ExprId(hot.a);
+                            hops += 1;
+                            continue;
+                        }
+                    }
+                    break;
                 } else {
                     break;
                 }
@@ -3864,15 +5032,16 @@ impl OwnedProgram {
                 if expr_map.contains_key(&id.0) {
                     continue;
                 }
-                let Some(&hot) = arena.expr_hot.get(id.0 as usize) else {
+                let Some(&packed_raw) = arena.expr_packed.get(id.0 as usize) else {
                     return Err(V2Error::invalid(
                         "INVALID_EXPR",
                         format!("expression id {} out of bounds", id.0),
                     ));
                 };
+                let p = PackedExpr::from_raw(packed_raw);
                 if !done {
-                    match hot.tag {
-                        ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                    match p.tag() {
+                        packed_tag::APP | packed_tag::LAM | packed_tag::PI => {
                             if !visiting.insert(id.0) {
                                 return Err(V2Error::invalid(
                                     "CYCLIC_EXPR",
@@ -3880,11 +5049,30 @@ impl OwnedProgram {
                                 ));
                             }
                             work.push((id, true));
-                            work.push((ExprId(hot.b), false));
-                            work.push((ExprId(hot.a), false));
+                            work.push((ExprId(p.b()), false));
+                            work.push((ExprId(p.a()), false));
                             continue;
                         }
-                        ExprTag::LetE => {
+                        packed_tag::LET => {
+                            if !visiting.insert(id.0) {
+                                return Err(V2Error::invalid(
+                                    "CYCLIC_EXPR",
+                                    format!("cyclic expression graph at ExprId({})", id.0),
+                                ));
+                            }
+                            let Some(&(ty, val)) = arena.expr_wide.lets.get(p.a() as usize) else {
+                                return Err(V2Error::invalid(
+                                    "INVALID_EXPR",
+                                    format!("LetE wide index {} out of bounds", p.a()),
+                                ));
+                            };
+                            work.push((id, true));
+                            work.push((ExprId(p.b()), false));
+                            work.push((ExprId(val), false));
+                            work.push((ExprId(ty), false));
+                            continue;
+                        }
+                        packed_tag::PROJ => {
                             if !visiting.insert(id.0) {
                                 return Err(V2Error::invalid(
                                     "CYCLIC_EXPR",
@@ -3892,35 +5080,75 @@ impl OwnedProgram {
                                 ));
                             }
                             work.push((id, true));
-                            work.push((ExprId(hot.c), false));
-                            work.push((ExprId(hot.b), false));
-                            work.push((ExprId(hot.a), false));
+                            work.push((ExprId(p.b()), false));
                             continue;
                         }
-                        ExprTag::Proj => {
-                            if !visiting.insert(id.0) {
-                                return Err(V2Error::invalid(
-                                    "CYCLIC_EXPR",
-                                    format!("cyclic expression graph at ExprId({})", id.0),
-                                ));
-                            }
-                            work.push((id, true));
-                            work.push((ExprId(hot.c), false));
-                            continue;
-                        }
-                        ExprTag::MData => {
+                        packed_tag::MDATA => {
                             return Err(V2Error::invalid(
                                 "INVALID_MDATA",
                                 "cyclic or over-deep MData wrapper",
                             ));
                         }
-                        ExprTag::BVar
-                        | ExprTag::Sort
-                        | ExprTag::Const
-                        | ExprTag::FVar
-                        | ExprTag::LitNat
-                        | ExprTag::LitStr
-                        | ExprTag::LitBytes => {}
+                        packed_tag::WIDE => {
+                            let Some(&hot) = arena.expr_wide.overflow.get(p.b() as usize) else {
+                                return Err(V2Error::invalid(
+                                    "INVALID_EXPR",
+                                    format!("Wide overflow index {} out of bounds", p.b()),
+                                ));
+                            };
+                            match hot.tag {
+                                ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                                    if !visiting.insert(id.0) {
+                                        return Err(V2Error::invalid(
+                                            "CYCLIC_EXPR",
+                                            format!("cyclic expression graph at ExprId({})", id.0),
+                                        ));
+                                    }
+                                    work.push((id, true));
+                                    work.push((ExprId(hot.b), false));
+                                    work.push((ExprId(hot.a), false));
+                                    continue;
+                                }
+                                ExprTag::LetE => {
+                                    if !visiting.insert(id.0) {
+                                        return Err(V2Error::invalid(
+                                            "CYCLIC_EXPR",
+                                            format!("cyclic expression graph at ExprId({})", id.0),
+                                        ));
+                                    }
+                                    work.push((id, true));
+                                    work.push((ExprId(hot.c), false));
+                                    work.push((ExprId(hot.b), false));
+                                    work.push((ExprId(hot.a), false));
+                                    continue;
+                                }
+                                ExprTag::Proj => {
+                                    if !visiting.insert(id.0) {
+                                        return Err(V2Error::invalid(
+                                            "CYCLIC_EXPR",
+                                            format!("cyclic expression graph at ExprId({})", id.0),
+                                        ));
+                                    }
+                                    work.push((id, true));
+                                    work.push((ExprId(hot.c), false));
+                                    continue;
+                                }
+                                ExprTag::MData => {
+                                    return Err(V2Error::invalid(
+                                        "INVALID_MDATA",
+                                        "cyclic or over-deep MData wrapper",
+                                    ));
+                                }
+                                ExprTag::BVar
+                                | ExprTag::Sort
+                                | ExprTag::Const
+                                | ExprTag::FVar
+                                | ExprTag::LitNat
+                                | ExprTag::LitStr
+                                | ExprTag::LitBytes => {}
+                            }
+                        }
+                        _ => {}
                     }
                 } else {
                     visiting.remove(&id.0);
@@ -3933,6 +5161,11 @@ impl OwnedProgram {
                 }
 
                 impl ExprLowerSink for SubsetSink<'_> {
+                    #[inline]
+                    fn intern_single_level(&mut self, lid: u32) -> R<List> {
+                        Ok(self.owned.lists.intern(&[lid]))
+                    }
+
                     #[inline]
                     fn intern_const_levels(
                         &mut self,
@@ -3958,12 +5191,23 @@ impl OwnedProgram {
                         let mut cur = ExprId(child);
                         let mut hops = 0usize;
                         while hops < 1024 {
-                            let Some(h) = self.arena.expr_hot.get(cur.0 as usize) else {
+                            let Some(&r) = self.arena.expr_packed.get(cur.0 as usize) else {
                                 break;
                             };
-                            if h.tag == ExprTag::MData {
-                                cur = ExprId(h.a);
+                            let cp = PackedExpr::from_raw(r);
+                            if cp.tag() == packed_tag::MDATA {
+                                cur = ExprId(cp.b());
                                 hops += 1;
+                            } else if cp.tag() == packed_tag::WIDE {
+                                if let Some(h) = self.arena.expr_wide.overflow.get(cp.b() as usize)
+                                {
+                                    if h.tag == ExprTag::MData {
+                                        cur = ExprId(h.a);
+                                        hops += 1;
+                                        continue;
+                                    }
+                                }
+                                break;
                             } else {
                                 break;
                             }
@@ -4011,7 +5255,7 @@ impl OwnedProgram {
                     expr_map,
                     lvl_buf,
                 };
-                let src = lower_expr_hot(arena, hot, id.0 as usize, &mut sink)?;
+                let src = lower_packed_expr(arena, p, id.0 as usize, &mut sink)?;
                 if owned.exprs.len() >= MAX_28BIT {
                     return Err(V2Error::declined("subset expr count exceeds 28-bit limit"));
                 }
@@ -4389,16 +5633,11 @@ impl<'a> ProgramView<'a> {
     #[cold]
     pub(crate) fn cold_binder_meta(&self, src_expr_id: u32) -> (NameId, BinderInfo) {
         match self.cold {
-            ColdNames::Arena(arena) => {
-                if let Some(hot) = arena.expr_hot.get(src_expr_id as usize) {
-                    if matches!(hot.tag, ExprTag::Lam | ExprTag::ForallE) {
-                        if let Some(b) = arena.cold_binders.get(hot.c as usize) {
-                            return (b.name, b.info);
-                        }
-                    }
-                }
-                (NameId::ANONYMOUS, BinderInfo::Default)
-            }
+            ColdNames::Arena(arena) => arena
+                .get_expr_binder(ExprId(src_expr_id))
+                .map_or((NameId::ANONYMOUS, BinderInfo::Default), |b| {
+                    (b.name, b.info)
+                }),
             ColdNames::Direct(_) => (NameId::ANONYMOUS, BinderInfo::Default),
         }
     }
@@ -4435,18 +5674,17 @@ mod tests {
         // Forge a Const whose `hot.a` sets bit 28 on top of `n_valid.0`; without bounds checking
         // `SrcExpr::new` would silently mask `hot.a & A_MASK` back to `n_valid.0`.
         let forged_name = (1u32 << 28) | n_valid.0;
-        let forged_id = ExprId(a.expr_hot.len() as u32);
-        a.expr_hot.push(ExprHot {
-            tag: ExprTag::Const,
-            flags: 0,
-            loose_bvar_range: 0,
-            a: forged_name,
-            b: 0,
-            c: 0,
-        });
-        if a.expr_uses.len() + 1 == a.expr_hot.len() {
-            a.expr_uses.push(0);
-        }
+        let forged_id = a.push_forged_expr_hot(
+            ExprHot {
+                tag: ExprTag::Const,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: forged_name,
+                b: 0,
+                c: 0,
+            },
+            0,
+        );
         let n_bad = a.intern_name_str(NameId::ANONYMOUS, "UsesForged");
         let d_bad = a.push_decl(Decl::Axiom {
             name: n_bad,
@@ -4516,21 +5754,13 @@ mod tests {
             assert!((owned.decls[0].ty as usize) < owned.exprs.len());
         }
 
-        // 2. Direct self-cycle: `e = App(e, e)`.
+        // 2. Direct self-cycle: `e = App(e, e)` (in normal `PackedExpr` storage).
         {
             let mut a = GlobalArena::new();
-            let cyc_id = ExprId(a.expr_hot.len() as u32);
-            a.expr_hot.push(ExprHot {
-                tag: ExprTag::App,
-                flags: 0,
-                loose_bvar_range: 0,
-                a: cyc_id.0,
-                b: cyc_id.0,
-                c: 0,
-            });
-            if a.expr_uses.len() + 1 == a.expr_hot.len() {
-                a.expr_uses.push(0);
-            }
+            let cyc_id = ExprId(a.expr_packed.len() as u32);
+            a.expr_packed
+                .push(PackedExpr::new(packed_tag::APP, cyc_id.0, cyc_id.0).raw());
+            a.expr_uses.push(0);
             let n = a.intern_name_str(NameId::ANONYMOUS, "SelfCycle");
             let did = a.push_decl(Decl::Axiom {
                 name: n,
@@ -4551,27 +5781,30 @@ mod tests {
         {
             let mut a = GlobalArena::new();
             let prop = a.intern_sort(LevelId::ZERO);
-            let e0 = ExprId(a.expr_hot.len() as u32);
+            let e0 = ExprId(a.expr_packed.len() as u32);
             let e1 = ExprId(e0.0 + 1);
-            a.expr_hot.push(ExprHot {
-                tag: ExprTag::Lam,
-                flags: 0,
-                loose_bvar_range: 0,
-                a: prop.0,
-                b: e1.0,
-                c: 0,
-            });
-            a.expr_hot.push(ExprHot {
-                tag: ExprTag::App,
-                flags: 0,
-                loose_bvar_range: 0,
-                a: e0.0,
-                b: prop.0,
-                c: 0,
-            });
-            while a.expr_uses.len() < a.expr_hot.len() {
-                a.expr_uses.push(0);
-            }
+            a.push_forged_expr_hot(
+                ExprHot {
+                    tag: ExprTag::Lam,
+                    flags: 0,
+                    loose_bvar_range: 0,
+                    a: prop.0,
+                    b: e1.0,
+                    c: 0,
+                },
+                0,
+            );
+            a.push_forged_expr_hot(
+                ExprHot {
+                    tag: ExprTag::App,
+                    flags: 0,
+                    loose_bvar_range: 0,
+                    a: e0.0,
+                    b: prop.0,
+                    c: 0,
+                },
+                0,
+            );
             let n = a.intern_name_str(NameId::ANONYMOUS, "MutualCycle");
             let did = a.push_decl(Decl::Axiom {
                 name: n,
@@ -4599,38 +5832,45 @@ mod tests {
             for _ in 0..prefix_extra {
                 cur = a.intern_app(cur, prop);
             }
-            let prefix_len = a.expr_hot.len();
+            let prefix_len = a.expr_packed.len();
             // Add a valid MData followed by an out-of-bounds MData in the new tail.
-            let valid_mdata_id = a.expr_hot.len() as u32;
-            a.expr_hot.push(ExprHot {
-                tag: ExprTag::MData,
-                flags: 0,
-                loose_bvar_range: 0,
-                a: prop.0,
-                b: 0,
-                c: 0,
-            });
-            let bad_mdata_id = a.expr_hot.len() as u32;
-            a.expr_hot.push(ExprHot {
-                tag: ExprTag::MData,
-                flags: 0,
-                loose_bvar_range: 0,
-                a: bad_mdata_id + 10, // out of bounds target
-                b: 0,
-                c: 0,
-            });
+            let valid_mdata_id = a
+                .push_forged_expr_hot(
+                    ExprHot {
+                        tag: ExprTag::MData,
+                        flags: 0,
+                        loose_bvar_range: 0,
+                        a: prop.0,
+                        b: 0,
+                        c: 0,
+                    },
+                    0,
+                )
+                .0;
+            let bad_mdata_id = a.expr_packed.len() as u32;
+            a.push_forged_expr_hot(
+                ExprHot {
+                    tag: ExprTag::MData,
+                    flags: 0,
+                    loose_bvar_range: 0,
+                    a: bad_mdata_id + 10, // out of bounds target
+                    b: 0,
+                    c: 0,
+                },
+                0,
+            );
             // Also include a LetE in the failing tail to verify auxiliary tables roll back too.
-            a.expr_hot.push(ExprHot {
-                tag: ExprTag::LetE,
-                flags: 0,
-                loose_bvar_range: 0,
-                a: prop.0,
-                b: valid_mdata_id,
-                c: prop.0,
-            });
-            while a.expr_uses.len() < a.expr_hot.len() {
-                a.expr_uses.push(0);
-            }
+            a.push_forged_expr_hot(
+                ExprHot {
+                    tag: ExprTag::LetE,
+                    flags: 0,
+                    loose_bvar_range: 0,
+                    a: prop.0,
+                    b: valid_mdata_id,
+                    c: prop.0,
+                },
+                0,
+            );
             (a, prefix_len)
         };
 
@@ -4643,7 +5883,7 @@ mod tests {
                 .sync_exprs_up_to(&a, prefix_len)
                 .expect("clean prefix");
             let err = owned
-                .sync_exprs_up_to(&a, a.expr_hot.len())
+                .sync_exprs_up_to(&a, a.expr_packed.len())
                 .expect_err("malformed MData must fail sync_exprs_up_to");
             assert!(matches!(
                 err.into_outcome(),
@@ -4666,7 +5906,7 @@ mod tests {
                 .sync_exprs_up_to(&a, prefix_len)
                 .expect("clean prefix");
             let err = owned
-                .translate_exprs_range_parallel(&a, a.expr_hot.len(), 2)
+                .translate_exprs_range_parallel(&a, a.expr_packed.len(), 2)
                 .expect_err("malformed MData must fail translate_exprs_range_parallel");
             assert!(matches!(
                 err.into_outcome(),
@@ -4757,5 +5997,324 @@ mod tests {
         let audit_view = AuditProgramView::new(&view);
         assert!(matches!(audit_view.get_slot(n_part), AuditSlot::Partial));
         assert!(matches!(audit_view.get_slot(n_unsf), AuditSlot::Unsafe));
+    }
+
+    #[test]
+    fn issue425_from_arena_consuming_zero_copy_parity_and_oob_rejection() {
+        let build_rich = || -> GlobalArena {
+            let mut a = GlobalArena::new_uninterned();
+            let u_name = a.intern_name_str(NameId::ANONYMOUS, "u");
+            let v_name = a.intern_name_str(NameId::ANONYMOUS, "v");
+            let ax_name = a.intern_name_str(NameId::ANONYMOUS, "Ax425");
+            let def_name = a.intern_name_str(NameId::ANONYMOUS, "Def425");
+            let s_name = a.intern_name_str(NameId::ANONYMOUS, "S425");
+            let lu = a.intern_level(LevelNode::Param(u_name));
+            let lv = a.intern_level(LevelNode::Param(v_name));
+            let prop = a.push_uninterned_sort(LevelId::ZERO);
+            let c0 = a.push_uninterned_const(ax_name, &[]);
+            let c1 = a.push_uninterned_const(ax_name, &[lu]);
+            let c2 = a.push_uninterned_const(ax_name, &[lu, lv]);
+            let md1 = a.push_uninterned_mdata(c1);
+            let md2 = a.push_uninterned_mdata(md1);
+            let app = a.push_uninterned_app(c0, md2);
+            let n32 = a.push_uninterned_nat_u64(42);
+            let n64 = a.push_uninterned_nat_u64(1u64 << 40);
+            let nbig = a.push_uninterned_nat_big(&BigUint::from(1u128 << 80));
+            let st = a.push_uninterned_str("hello425");
+            let proj = a.push_uninterned_proj(s_name, 2, app);
+            let let_e = a.push_uninterned_let(u_name, prop, n64, proj, true);
+            let b0 = a.push_uninterned_bvar(0);
+            let lam = a.push_uninterned_lam(u_name, prop, b0, BinderInfo::Implicit);
+            let pi = a.push_uninterned_forall(v_name, prop, prop, BinderInfo::Default);
+            let lhs0 = a.push_uninterned_app(c2, n32);
+            let lhs = a.push_uninterned_app(lhs0, nbig);
+            let rhs0 = a.push_uninterned_app(st, let_e);
+            let rhs = a.push_uninterned_app(rhs0, lam);
+            let _combo = a.push_uninterned_app(lhs, rhs);
+            a.push_decl(Decl::Axiom {
+                name: ax_name,
+                level_params: Box::new([u_name, v_name]),
+                ty: pi,
+                is_unsafe: false,
+            });
+            a.push_decl(Decl::Definition {
+                name: def_name,
+                level_params: Box::new([u_name, v_name]),
+                ty: pi,
+                val: md2,
+                hints: ReducibilityHints::Abbrev,
+                safety: DefinitionSafety::Safe,
+                all: Box::new([def_name]),
+            });
+            a
+        };
+
+        for workers in [1usize, 2usize] {
+            let base = build_rich();
+            let mut consumed = build_rich();
+            let ptr_before = consumed.expr_packed.as_ptr();
+            let ref_owned =
+                OwnedProgram::from_arena(&base, CheckPolicy::StrictArena, workers).unwrap();
+            let con_owned = OwnedProgram::from_arena_consuming(
+                &mut consumed,
+                CheckPolicy::StrictArena,
+                workers,
+            )
+            .unwrap();
+            // Zero-copy pointer identity: `expr_packed` buffer moved straight into `owned.exprs`.
+            assert_eq!(con_owned.exprs.as_ptr(), ptr_before);
+            assert!(consumed.expr_packed.is_empty());
+            assert!(consumed.decls.is_empty());
+            assert_eq!(con_owned.exprs, ref_owned.exprs);
+            assert_eq!(con_owned.lets, ref_owned.lets);
+            assert_eq!(con_owned.projs, ref_owned.projs);
+            assert_eq!(con_owned.nat64s, ref_owned.nat64s);
+            assert_eq!(con_owned.decls.len(), ref_owned.decls.len());
+            for (c, r) in con_owned.decls.iter().zip(ref_owned.decls.iter()) {
+                assert_eq!(c.name, r.name);
+                assert_eq!(c.ty, r.ty);
+            }
+        }
+
+        // OOB Sort level rejected cleanly by `from_arena_consuming`.
+        let mut bad = GlobalArena::new_uninterned();
+        bad.expr_packed
+            .push(PackedExpr::new(packed_tag::SORT, 0, 999).raw());
+        bad.expr_uses.push(0);
+        let err = OwnedProgram::from_arena_consuming(&mut bad, CheckPolicy::StrictArena, 1)
+            .err()
+            .expect("OOB Sort level must fail from_arena_consuming");
+        assert!(matches!(
+            err.into_outcome(),
+            KernelOutcome::Rejected(ref e) if e.code == "INVALID_LEVEL"
+        ));
+
+        // Cyclic MData rejected cleanly by `from_arena_consuming`.
+        let mut cyc = GlobalArena::new_uninterned();
+        cyc.expr_packed
+            .push(PackedExpr::new(packed_tag::MDATA, 0, 0).raw());
+        cyc.expr_uses.push(0);
+        let err = OwnedProgram::from_arena_consuming(&mut cyc, CheckPolicy::StrictArena, 1)
+            .err()
+            .expect("cyclic MData must fail from_arena_consuming");
+        assert!(matches!(
+            err.into_outcome(),
+            KernelOutcome::Rejected(ref e) if e.code == "INVALID_EXPR"
+        ));
+    }
+
+    #[test]
+    fn pr459_p0_consuming_parallel_singleton_in_const_spans_no_panic() {
+        let mut a = GlobalArena::new_uninterned();
+        let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let nc = a.intern_name_str(NameId::ANONYMOUS, "C");
+        let lu = a.intern_level(LevelNode::Param(nu));
+        // Push >= 65_536 expressions so `from_arena_consuming` runs the parallel path.
+        for _ in 0..65_540 {
+            a.expr_packed
+                .push(PackedExpr::new(packed_tag::SORT, 0, LevelId::ZERO.0).raw());
+            a.expr_uses.push(0);
+        }
+        // Explicitly store a `count == 1` span with `lid < SINGLETON_CAP` AND a `count == 0` span
+        // inside `const_spans` (previously panicked OOB on `remap[SINGLETON_BIT | lid]` in parallel path).
+        a.cold_levels.push(lu);
+        a.expr_wide.const_spans.push((0, 1)); // span_id = 1
+        a.expr_wide.const_spans.push((0, 0)); // span_id = 2
+        let c1_idx = a.expr_packed.len();
+        a.expr_packed
+            .push(PackedExpr::new(packed_tag::CONST, nc.0, 1).raw());
+        a.expr_uses.push(expr_uses::OPEN_LEVELS);
+        let c0_idx = a.expr_packed.len();
+        a.expr_packed
+            .push(PackedExpr::new(packed_tag::CONST, nc.0, 2).raw());
+        a.expr_uses.push(0);
+
+        let owned = OwnedProgram::from_arena_consuming(&mut a, CheckPolicy::StrictArena, 4)
+            .expect("parallel consuming lowering must handle singleton/empty const_spans");
+        let c1 = SrcExpr::from_raw(owned.exprs[c1_idx]);
+        let c0 = SrcExpr::from_raw(owned.exprs[c0_idx]);
+        assert_eq!(c1.tag(), TAG_CONST);
+        assert_eq!(owned.lists.get(c1.b()), &[lu.0]);
+        assert_eq!(c0.tag(), TAG_CONST);
+        assert!(owned.lists.get(c0.b()).is_empty());
+    }
+
+    #[test]
+    fn pr459_p1_consuming_unvalidated_arena_with_extra_theorems_rejects_cleanly() {
+        use crate::arena::intern::InductiveBlockSpan;
+        use crate::decl::CheckConfig;
+
+        // 1. Invalid packed tag (14) + non-empty `extra_theorems` -> clean Reject, zero panic.
+        {
+            let mut a = GlobalArena::new_uninterned();
+            let nt = a.intern_name_str(NameId::ANONYMOUS, "T");
+            let prop = a.intern_sort(LevelId::ZERO);
+            let bad_expr = ExprId(a.expr_packed.len() as u32);
+            a.expr_packed.push(PackedExpr::new(14, 0, 0).raw());
+            a.expr_uses.push(0);
+            let td = Decl::Theorem {
+                name: nt,
+                level_params: Box::new([]),
+                ty: bad_expr,
+                val: prop,
+                all: Box::new([nt]),
+            };
+            a.push_decl(td.clone());
+            a.extra_theorems.push(td);
+            let (outcome, _) = crate::check_arena_v2_consuming(&mut a, CheckConfig::default());
+            assert!(
+                matches!(outcome, KernelOutcome::Rejected(_)),
+                "expected clean Rejected, got {outcome:?}"
+            );
+        }
+
+        // 2. OOB `WIDE` overflow index + non-empty `extra_theorems` -> clean Reject, zero panic.
+        {
+            let mut a = GlobalArena::new_uninterned();
+            let nt = a.intern_name_str(NameId::ANONYMOUS, "TWide");
+            let prop = a.intern_sort(LevelId::ZERO);
+            let bad_wide = ExprId(a.expr_packed.len() as u32);
+            a.expr_packed
+                .push(PackedExpr::new(packed_tag::WIDE, 0, 999).raw());
+            a.expr_uses.push(0);
+            let td = Decl::Theorem {
+                name: nt,
+                level_params: Box::new([]),
+                ty: bad_wide,
+                val: prop,
+                all: Box::new([nt]),
+            };
+            a.push_decl(td.clone());
+            a.extra_theorems.push(td);
+            let (outcome, _) = crate::check_arena_v2_consuming(&mut a, CheckConfig::default());
+            assert!(
+                matches!(outcome, KernelOutcome::Rejected(_)),
+                "expected clean Rejected, got {outcome:?}"
+            );
+        }
+
+        // 3. OOB `inductive_blocks` span + non-empty `extra_theorems` -> clean Reject, zero panic.
+        {
+            let mut a = GlobalArena::new_uninterned();
+            let nt = a.intern_name_str(NameId::ANONYMOUS, "TSpan");
+            let prop = a.intern_sort(LevelId::ZERO);
+            let td = Decl::Theorem {
+                name: nt,
+                level_params: Box::new([]),
+                ty: prop,
+                val: prop,
+                all: Box::new([nt]),
+            };
+            a.push_decl(td.clone());
+            a.inductive_blocks.push(InductiveBlockSpan {
+                types_start: 0,
+                types_end: 1,
+                ctors_start: 1,
+                ctors_end: 1,
+                recs_start: 1,
+                recs_end: 99,
+            });
+            a.extra_theorems.push(td);
+            let (outcome, _) = crate::check_arena_v2_consuming(&mut a, CheckConfig::default());
+            assert!(
+                matches!(outcome, KernelOutcome::Rejected(_)),
+                "expected clean Rejected, got {outcome:?}"
+            );
+        }
+
+        // 4. Valid arena + cyclic `extra_theorems` -> still rejected with `CYCLIC_DECL`.
+        {
+            let mut a = GlobalArena::new();
+            let nt = a.intern_name_str(NameId::ANONYMOUS, "TCycle");
+            let prop = a.intern_sort(LevelId::ZERO);
+            let self_ref = a.intern_const(nt, &[]);
+            a.push_decl(Decl::Axiom {
+                name: nt,
+                level_params: Box::new([]),
+                ty: prop,
+                is_unsafe: false,
+            });
+            a.extra_theorems.push(Decl::Theorem {
+                name: nt,
+                level_params: Box::new([]),
+                ty: prop,
+                val: self_ref,
+                all: Box::new([nt]),
+            });
+            let (outcome, _) = crate::check_arena_v2_consuming(&mut a, CheckConfig::default());
+            assert!(
+                matches!(outcome, KernelOutcome::Rejected(ref e) if e.code == "CYCLIC_DECL"),
+                "expected CYCLIC_DECL, got {outcome:?}"
+            );
+        }
+
+        // 5. Valid arena + mismatched signature `extra_theorems` -> rejected with `INVALID_EXTRA_THEOREM`.
+        {
+            let mut a = GlobalArena::new();
+            let nt = a.intern_name_str(NameId::ANONYMOUS, "TMismatch");
+            let prop = a.intern_sort(LevelId::ZERO);
+            let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+            let type0 = a.intern_sort(l1);
+            a.push_decl(Decl::Axiom {
+                name: nt,
+                level_params: Box::new([]),
+                ty: prop,
+                is_unsafe: false,
+            });
+            a.extra_theorems.push(Decl::Theorem {
+                name: nt,
+                level_params: Box::new([]),
+                ty: type0,
+                val: prop,
+                all: Box::new([nt]),
+            });
+            let (outcome, _) = crate::check_arena_v2_consuming(&mut a, CheckConfig::default());
+            assert!(
+                matches!(outcome, KernelOutcome::Rejected(ref e) if e.code == "INVALID_EXTRA_THEOREM"),
+                "expected INVALID_EXTRA_THEOREM, got {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pr459_p1_consuming_expr_uses_len_mismatch_and_unreferenced_oob_lets_mdata() {
+        // 1. Truncated `expr_uses` must fail closed (`INVALID_EXPR`), never defaulting to 0.
+        {
+            let mut a = GlobalArena::new_uninterned();
+            let bv0 = a.intern_bvar(0);
+            let nt = a.intern_name_str(NameId::ANONYMOUS, "Loose");
+            a.push_decl(Decl::Axiom {
+                name: nt,
+                level_params: Box::new([]),
+                ty: bv0,
+                is_unsafe: false,
+            });
+            a.expr_uses.clear();
+            let err = OwnedProgram::from_arena_consuming(&mut a, CheckPolicy::StrictArena, 1)
+                .err()
+                .expect("expr_uses len mismatch must fail closed");
+            assert!(matches!(
+                err.into_outcome(),
+                KernelOutcome::Rejected(ref e) if e.code == "INVALID_EXPR"
+            ));
+        }
+
+        // 2. Unreferenced OOB `expr_wide.lets` entry with `MData` must not panic in sequential or parallel paths.
+        for (extra_nodes, workers) in [(0usize, 1usize), (65_540usize, 4usize)] {
+            let mut a = GlobalArena::new_uninterned();
+            let prop = a.intern_sort(LevelId::ZERO);
+            for _ in 0..extra_nodes {
+                a.expr_packed
+                    .push(PackedExpr::new(packed_tag::SORT, 0, LevelId::ZERO.0).raw());
+                a.expr_uses.push(0);
+            }
+            let _md = a.intern_mdata(prop);
+            // Push an unreferenced out-of-bounds entry into `expr_wide.lets`.
+            a.expr_wide.lets.push((999_999, 999_999));
+            let owned =
+                OwnedProgram::from_arena_consuming(&mut a, CheckPolicy::StrictArena, workers)
+                    .expect("unreferenced OOB lets entry must not panic MData rewrite");
+            assert_eq!(owned.lets.last(), Some(&(999_999, 999_999)));
+        }
     }
 }

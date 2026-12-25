@@ -293,7 +293,7 @@ fn collect_watched_closure(arena: &GlobalArena) -> ClosureResult {
         }
 
         while let Some(eid) = expr_stack.pop() {
-            let Some(hot) = arena.expr_hot.get(eid.0 as usize) else {
+            let Some(hot) = arena.try_get_expr(eid) else {
                 continue;
             };
             if !seen_exprs.insert(eid) {

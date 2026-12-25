@@ -110,7 +110,7 @@ pub fn drain_expr_stack(
     mut mark_expr: impl FnMut(ExprId) -> bool,
     mut on_name: impl FnMut(NameId),
 ) {
-    let expr_len = arena.expr_hot.len();
+    let expr_len = arena.expr_packed.len();
     let mut push = |eid: ExprId, stack: &mut Vec<ExprId>| {
         if (eid.0 as usize) < expr_len && mark_expr(eid) {
             stack.push(eid);
@@ -382,7 +382,7 @@ pub fn collect_transitive_axioms_core(
 ) -> Vec<String> {
     let base_decls_len = arena.decls.len();
     let total_decls_len = base_decls_len + extra_decls.len();
-    let expr_len = arena.expr_hot.len();
+    let expr_len = arena.expr_packed.len();
 
     let mut decl_stack: Vec<usize> = Vec::with_capacity(roots.len());
     let mut expr_stack: Vec<ExprId> = Vec::new();
@@ -673,8 +673,25 @@ pub fn arena_mentions_sorry_ax(
     if sorry_slots.is_empty() {
         return false;
     }
-    if arena.expr_hot.iter().any(|e| {
-        (e.tag == ExprTag::Const || e.tag == ExprTag::Proj) && sorry_name_ids.contains(&e.a)
+    if arena.expr_packed.iter().any(|&raw| {
+        let p = crate::types::PackedExpr::from_raw(raw);
+        match p.tag() {
+            crate::types::packed_tag::CONST => sorry_name_ids.contains(&p.a()),
+            crate::types::packed_tag::PROJ => arena
+                .expr_wide
+                .projs
+                .get(p.a() as usize)
+                .is_some_and(|&(sname, _)| sorry_name_ids.contains(&sname)),
+            crate::types::packed_tag::WIDE => arena
+                .expr_wide
+                .overflow
+                .get(p.b() as usize)
+                .is_some_and(|e| {
+                    (e.tag == ExprTag::Const || e.tag == ExprTag::Proj)
+                        && sorry_name_ids.contains(&e.a)
+                }),
+            _ => false,
+        }
     }) {
         return true;
     }
@@ -735,7 +752,7 @@ pub fn collect_sorry_declarations_with_lazy(
 
     let wk = WellKnownNames::from_arena(arena);
     let mut rev_adj: Vec<Vec<usize>> = vec![Vec::new(); arena.decls.len()];
-    let mut expr_stamp = vec![0u32; arena.expr_hot.len()];
+    let mut expr_stamp = vec![0u32; arena.expr_packed.len()];
     let mut dep_stamp = vec![0u32; arena.decls.len()];
     let mut expr_stack: Vec<ExprId> = Vec::new();
 

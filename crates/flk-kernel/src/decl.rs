@@ -4,8 +4,7 @@ use crate::arena::intern::{GlobalArena, InductiveBlockSpan, WellKnownNames};
 use crate::readback::format_name;
 use crate::source::is_compiler_partial;
 use crate::types::{
-    expr_flags, Decl, DeclId, DefinitionSafety, ExprId, ExprTag, KernelError, KernelOutcome,
-    NameId, QuotKind,
+    Decl, DeclId, DefinitionSafety, ExprId, ExprTag, KernelError, KernelOutcome, NameId, QuotKind,
 };
 use crate::{check_arena_v2, CheckPolicy, V2Session};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -290,7 +289,7 @@ fn visit_expr_dep_names(
     mut mark_compound: impl FnMut(usize) -> bool,
     mut on_name: impl FnMut(NameId),
 ) -> (bool, bool, bool, bool) {
-    let num_exprs = arena.expr_hot.len();
+    let num_exprs = arena.expr_packed.len();
     let mut saw_lit_nat = false;
     let mut saw_lit_str = false;
     let mut saw_lit_bytes = false;
@@ -301,43 +300,94 @@ fn visit_expr_dep_names(
         if idx >= num_exprs {
             continue;
         }
-        let e = arena.expr_hot[idx];
-        match e.tag {
-            ExprTag::BVar | ExprTag::Sort | ExprTag::FVar => {}
-            ExprTag::LitNat => saw_lit_nat = true,
-            ExprTag::LitStr => saw_lit_str = true,
-            ExprTag::LitBytes => saw_lit_bytes = true,
-            ExprTag::Const => {
-                let cname = NameId(e.a);
+        let p = crate::types::PackedExpr::from_raw(arena.expr_packed[idx]);
+        match p.tag() {
+            crate::types::packed_tag::BVAR
+            | crate::types::packed_tag::SORT
+            | crate::types::packed_tag::FVAR => {}
+            crate::types::packed_tag::NAT => saw_lit_nat = true,
+            crate::types::packed_tag::STR => saw_lit_str = true,
+            crate::types::packed_tag::BYTES => saw_lit_bytes = true,
+            crate::types::packed_tag::CONST => {
+                let cname = NameId(p.a());
                 on_name(cname);
                 if Some(cname) == wk.nat_beq || Some(cname) == wk.nat_ble {
                     saw_nat_cmp = true;
                 }
             }
-            ExprTag::Proj => {
+            crate::types::packed_tag::PROJ => {
                 if mark_compound(idx) {
-                    on_name(NameId(e.a));
-                    stack.push(ExprId(e.c));
+                    if let Some(&(sname, _)) = arena.expr_wide.projs.get(p.a() as usize) {
+                        on_name(NameId(sname));
+                    }
+                    stack.push(ExprId(p.b()));
                 }
             }
-            ExprTag::MData => {
+            crate::types::packed_tag::MDATA => {
                 if mark_compound(idx) {
-                    stack.push(ExprId(e.a));
+                    stack.push(ExprId(p.b()));
                 }
             }
-            ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+            crate::types::packed_tag::APP
+            | crate::types::packed_tag::LAM
+            | crate::types::packed_tag::PI => {
                 if mark_compound(idx) {
-                    stack.push(ExprId(e.a));
-                    stack.push(ExprId(e.b));
+                    stack.push(ExprId(p.a()));
+                    stack.push(ExprId(p.b()));
                 }
             }
-            ExprTag::LetE => {
+            crate::types::packed_tag::LET => {
                 if mark_compound(idx) {
-                    stack.push(ExprId(e.a));
-                    stack.push(ExprId(e.b));
-                    stack.push(ExprId(e.c));
+                    if let Some(&(ty, val)) = arena.expr_wide.lets.get(p.a() as usize) {
+                        stack.push(ExprId(ty));
+                        stack.push(ExprId(val));
+                    }
+                    stack.push(ExprId(p.b()));
                 }
             }
+            crate::types::packed_tag::WIDE => {
+                let Some(&e) = arena.expr_wide.overflow.get(p.b() as usize) else {
+                    continue;
+                };
+                match e.tag {
+                    ExprTag::BVar | ExprTag::Sort | ExprTag::FVar => {}
+                    ExprTag::LitNat => saw_lit_nat = true,
+                    ExprTag::LitStr => saw_lit_str = true,
+                    ExprTag::LitBytes => saw_lit_bytes = true,
+                    ExprTag::Const => {
+                        let cname = NameId(e.a);
+                        on_name(cname);
+                        if Some(cname) == wk.nat_beq || Some(cname) == wk.nat_ble {
+                            saw_nat_cmp = true;
+                        }
+                    }
+                    ExprTag::Proj => {
+                        if mark_compound(idx) {
+                            on_name(NameId(e.a));
+                            stack.push(ExprId(e.c));
+                        }
+                    }
+                    ExprTag::MData => {
+                        if mark_compound(idx) {
+                            stack.push(ExprId(e.a));
+                        }
+                    }
+                    ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                        if mark_compound(idx) {
+                            stack.push(ExprId(e.a));
+                            stack.push(ExprId(e.b));
+                        }
+                    }
+                    ExprTag::LetE => {
+                        if mark_compound(idx) {
+                            stack.push(ExprId(e.a));
+                            stack.push(ExprId(e.b));
+                            stack.push(ExprId(e.c));
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -511,54 +561,127 @@ pub fn topo_sort_olean_arena(arena: &mut GlobalArena) -> Result<(), KernelError>
     // Tier 1: O(E) bottom-up `max_unit[i]` pass verifies whether the arena is already
     // topologically sorted (and computes the exact already-sorted prefix `0..first_bad`
     // for Tier 2 pruning when any unit is out of order).
-    let n_exprs = arena.expr_hot.len();
+    let n_exprs = arena.expr_packed.len();
     let mut max_unit: Vec<u32> = vec![0u32; n_exprs];
     let mut is_bottom_up = true;
-    for (i, e) in arena.expr_hot.iter().enumerate() {
+    for (i, &raw) in arena.expr_packed.iter().enumerate() {
         let i_u32 = i as u32;
-        let m = match e.tag {
-            ExprTag::Const => {
-                let mut u = unit_of_name.get(e.a as usize).copied().unwrap_or(0);
-                if Some(NameId(e.a)) == wk.nat_beq || Some(NameId(e.a)) == wk.nat_ble {
+        let p = crate::types::PackedExpr::from_raw(raw);
+        let m = match p.tag() {
+            crate::types::packed_tag::CONST => {
+                let mut u = unit_of_name.get(p.a() as usize).copied().unwrap_or(0);
+                if Some(NameId(p.a())) == wk.nat_beq || Some(NameId(p.a())) == wk.nat_ble {
                     u = u.max(bool_u);
                 }
                 u
             }
-            ExprTag::Proj => {
-                if e.c >= i_u32 {
+            crate::types::packed_tag::PROJ => {
+                let obj = p.b();
+                if obj >= i_u32 {
                     is_bottom_up = false;
                     break;
                 }
-                let su = unit_of_name.get(e.a as usize).copied().unwrap_or(0);
-                su.max(max_unit[e.c as usize])
+                let su = arena
+                    .expr_wide
+                    .projs
+                    .get(p.a() as usize)
+                    .and_then(|&(sname, _)| unit_of_name.get(sname as usize).copied())
+                    .unwrap_or(0);
+                su.max(max_unit[obj as usize])
             }
-            ExprTag::MData => {
-                if e.a >= i_u32 {
+            crate::types::packed_tag::MDATA => {
+                let inner = p.b();
+                if inner >= i_u32 {
                     is_bottom_up = false;
                     break;
                 }
-                max_unit[e.a as usize]
+                max_unit[inner as usize]
             }
-            ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                if e.a >= i_u32 || e.b >= i_u32 {
+            crate::types::packed_tag::APP
+            | crate::types::packed_tag::LAM
+            | crate::types::packed_tag::PI => {
+                let a = p.a();
+                let b = p.b();
+                if a >= i_u32 || b >= i_u32 {
                     is_bottom_up = false;
                     break;
                 }
-                max_unit[e.a as usize].max(max_unit[e.b as usize])
+                max_unit[a as usize].max(max_unit[b as usize])
             }
-            ExprTag::LetE => {
-                if e.a >= i_u32 || e.b >= i_u32 || e.c >= i_u32 {
+            crate::types::packed_tag::LET => {
+                let Some(&(ty, val)) = arena.expr_wide.lets.get(p.a() as usize) else {
+                    is_bottom_up = false;
+                    break;
+                };
+                let body = p.b();
+                if ty >= i_u32 || val >= i_u32 || body >= i_u32 {
                     is_bottom_up = false;
                     break;
                 }
-                max_unit[e.a as usize]
-                    .max(max_unit[e.b as usize])
-                    .max(max_unit[e.c as usize])
+                max_unit[ty as usize]
+                    .max(max_unit[val as usize])
+                    .max(max_unit[body as usize])
             }
-            ExprTag::LitNat => nat_u,
-            ExprTag::LitStr => str_max_u,
-            ExprTag::LitBytes => bytes_max_u,
-            ExprTag::Sort | ExprTag::BVar | ExprTag::FVar => 0,
+            crate::types::packed_tag::NAT => nat_u,
+            crate::types::packed_tag::STR => str_max_u,
+            crate::types::packed_tag::BYTES => bytes_max_u,
+            crate::types::packed_tag::SORT
+            | crate::types::packed_tag::BVAR
+            | crate::types::packed_tag::FVAR => 0,
+            crate::types::packed_tag::WIDE => {
+                let Some(&e) = arena.expr_wide.overflow.get(p.b() as usize) else {
+                    is_bottom_up = false;
+                    break;
+                };
+                match e.tag {
+                    ExprTag::Const => {
+                        let mut u = unit_of_name.get(e.a as usize).copied().unwrap_or(0);
+                        if Some(NameId(e.a)) == wk.nat_beq || Some(NameId(e.a)) == wk.nat_ble {
+                            u = u.max(bool_u);
+                        }
+                        u
+                    }
+                    ExprTag::Proj => {
+                        if e.c >= i_u32 {
+                            is_bottom_up = false;
+                            break;
+                        }
+                        let su = unit_of_name.get(e.a as usize).copied().unwrap_or(0);
+                        su.max(max_unit[e.c as usize])
+                    }
+                    ExprTag::MData => {
+                        if e.a >= i_u32 {
+                            is_bottom_up = false;
+                            break;
+                        }
+                        max_unit[e.a as usize]
+                    }
+                    ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                        if e.a >= i_u32 || e.b >= i_u32 {
+                            is_bottom_up = false;
+                            break;
+                        }
+                        max_unit[e.a as usize].max(max_unit[e.b as usize])
+                    }
+                    ExprTag::LetE => {
+                        if e.a >= i_u32 || e.b >= i_u32 || e.c >= i_u32 {
+                            is_bottom_up = false;
+                            break;
+                        }
+                        max_unit[e.a as usize]
+                            .max(max_unit[e.b as usize])
+                            .max(max_unit[e.c as usize])
+                    }
+                    ExprTag::LitNat => nat_u,
+                    ExprTag::LitStr => str_max_u,
+                    ExprTag::LitBytes => bytes_max_u,
+                    ExprTag::Sort | ExprTag::BVar | ExprTag::FVar => 0,
+                }
+            }
+            _ => {
+                is_bottom_up = false;
+                break;
+            }
         };
         max_unit[i] = m;
     }
@@ -2071,16 +2194,20 @@ fn run_wave_cycle_dfs(
 /// as one indivisible node whose internal references (e.g. `Nat.rec` referencing `Nat.rec`
 /// or `Nat.succ` referencing `Nat`) are legal intra-block recursion, not theorem cycles.
 pub(crate) fn decl_unit_span(arena: &GlobalArena, decl_idx: usize) -> (usize, usize, bool) {
+    let n_decls = arena.decls.len();
     let pos = arena
         .inductive_blocks
         .partition_point(|s| (s.types_start as usize) <= decl_idx);
     if pos > 0 {
         let span = arena.inductive_blocks[pos - 1];
-        if (span.types_start as usize) <= decl_idx && decl_idx < (span.recs_end as usize) {
-            return (span.types_start as usize, span.recs_end as usize, true);
+        let u_start = span.types_start as usize;
+        let u_end = (span.recs_end as usize).min(n_decls);
+        if u_start <= decl_idx && decl_idx < u_end {
+            return (u_start, u_end, true);
         }
     }
-    (decl_idx, decl_idx + 1, false)
+    let clamped = decl_idx.min(n_decls);
+    (clamped, clamped.saturating_add(1).min(n_decls), false)
 }
 
 fn collect_decl_unit_deps(
@@ -2097,7 +2224,11 @@ fn collect_decl_unit_deps(
 
     let mut add_name_dep = |cname: NameId| {
         if let Some(did) = arena.get_decl_id(cname) {
-            let (dep_unit, _, _) = decl_unit_span(arena, did.0 as usize);
+            let d_idx = did.0 as usize;
+            if d_idx >= arena.decls.len() {
+                return;
+            }
+            let (dep_unit, _, _) = decl_unit_span(arena, d_idx);
             if dep_unit >= min_unit_start
                 && !(is_inductive_block && dep_unit == unit_start)
                 && seen_units.insert(dep_unit)
@@ -2252,6 +2383,9 @@ pub(crate) fn check_reexport_and_upgrade_cycles(
     let mut min_unit_start = usize::MAX;
 
     for &idx in upgraded_base_indices {
+        if idx >= arena.decls.len() {
+            continue;
+        }
         let (unit_start, _, _) = decl_unit_span(arena, idx);
         min_unit_start = min_unit_start.min(unit_start);
         if start_seen.insert(unit_start) {
@@ -2261,6 +2395,9 @@ pub(crate) fn check_reexport_and_upgrade_cycles(
     for extra in extra_theorems {
         if let Some(did) = arena.get_decl_id(extra.name()) {
             let idx = did.0 as usize;
+            if idx >= arena.decls.len() {
+                continue;
+            }
             let (unit_start, _, _) = decl_unit_span(arena, idx);
             min_unit_start = min_unit_start.min(unit_start);
             extra_by_idx.entry(idx).or_default().push(extra);
@@ -2310,6 +2447,182 @@ pub(crate) fn check_reexport_and_upgrade_cycles(
     // Unified 3-color DFS over the merged unit dependency graph (base/upgraded decls + all
     // extra re-exported proof bodies + delta units with `unit_start >= min_unit_start`).
     // 1 = Gray (active DFS path), 2 = Black (proven acyclic).
+    let mut color: FxHashMap<usize, u8> = FxHashMap::default();
+    let mut dfs_stack: Vec<(usize, Vec<usize>, usize)> = Vec::new();
+    for &start_unit in &start_units {
+        if color.get(&start_unit).copied().unwrap_or(0) == 2 {
+            continue;
+        }
+        color.insert(start_unit, 1);
+        dfs_stack.push((start_unit, collect_merged_unit_deps(start_unit), 0));
+        while let Some((node, deps, next_pos)) = dfs_stack.last_mut() {
+            if *next_pos < deps.len() {
+                let dep = deps[*next_pos];
+                *next_pos += 1;
+                match color.get(&dep).copied().unwrap_or(0) {
+                    1 => {
+                        let name = format_name(arena, arena.decls[start_unit].name());
+                        let mut err = KernelError::new(
+                            "CYCLIC_DECL",
+                            format!("cyclic dependency involving {name}"),
+                        );
+                        prefix_decl_name(&mut err, &name);
+                        return Err(KernelOutcome::Rejected(err));
+                    }
+                    2 => continue,
+                    _ => {
+                        color.insert(dep, 1);
+                        dfs_stack.push((dep, collect_merged_unit_deps(dep), 0));
+                    }
+                }
+            } else {
+                let finished = *node;
+                color.insert(finished, 2);
+                dfs_stack.pop();
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_reexport_cycles_on_src(
+    arena: &GlobalArena,
+    exprs: &[u64],
+    lets: &[(u32, u32)],
+    projs: &[(u32, u32)],
+    extra_theorems: &[Decl],
+) -> Result<(), KernelOutcome> {
+    use crate::source::{
+        SrcExpr, TAG_APP, TAG_BVAR, TAG_BYTES, TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT,
+        TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
+    };
+    let mut extra_by_idx: FxHashMap<usize, Vec<&Decl>> = FxHashMap::default();
+    let mut start_units: Vec<usize> = Vec::with_capacity(extra_theorems.len());
+    let mut start_seen: FxHashSet<usize> = FxHashSet::default();
+    let mut min_unit_start = usize::MAX;
+
+    for extra in extra_theorems {
+        if let Some(did) = arena.get_decl_id(extra.name()) {
+            let idx = did.0 as usize;
+            if idx >= arena.decls.len() {
+                continue;
+            }
+            let (unit_start, _, _) = decl_unit_span(arena, idx);
+            min_unit_start = min_unit_start.min(unit_start);
+            extra_by_idx.entry(idx).or_default().push(extra);
+            if start_seen.insert(unit_start) {
+                start_units.push(unit_start);
+            }
+        }
+    }
+    if start_units.is_empty() {
+        return Ok(());
+    }
+
+    let wk = WellKnownNames::from_arena(arena);
+    let collect_decl_deps_src = |decl: &Decl,
+                                 unit_start: usize,
+                                 is_inductive_block: bool,
+                                 seen_units: &mut FxHashSet<usize>,
+                                 out: &mut Vec<usize>| {
+        let mut stack: Vec<ExprId> = Vec::new();
+        push_decl_dep_roots(arena, decl, false, &mut stack);
+
+        let mut add_name_dep = |cname: NameId| {
+            if let Some(did) = arena.get_decl_id(cname) {
+                let d_idx = did.0 as usize;
+                if d_idx >= arena.decls.len() {
+                    return;
+                }
+                let (dep_unit, _, _) = decl_unit_span(arena, d_idx);
+                if dep_unit >= min_unit_start
+                    && !(is_inductive_block && dep_unit == unit_start)
+                    && seen_units.insert(dep_unit)
+                {
+                    out.push(dep_unit);
+                }
+            }
+        };
+
+        if matches!(decl, Decl::Quot { .. }) {
+            if let Some(eq_name) = wk.eq {
+                add_name_dep(eq_name);
+            }
+        }
+
+        let mut seen_exprs: FxHashSet<usize> = FxHashSet::default();
+        let mut saw_lit_nat = false;
+        let mut saw_lit_str = false;
+        let mut saw_lit_bytes = false;
+        let mut saw_nat_cmp = false;
+        while let Some(eid) = stack.pop() {
+            let idx = eid.0 as usize;
+            let Some(&raw) = exprs.get(idx) else {
+                continue;
+            };
+            let node = SrcExpr::from_raw(raw);
+            match node.tag() {
+                TAG_BVAR | TAG_SORT | TAG_FVAR => {}
+                TAG_NAT => saw_lit_nat = true,
+                TAG_STR => saw_lit_str = true,
+                TAG_BYTES => saw_lit_bytes = true,
+                TAG_CONST => {
+                    let cname = NameId(node.a());
+                    add_name_dep(cname);
+                    if Some(cname) == wk.nat_beq || Some(cname) == wk.nat_ble {
+                        saw_nat_cmp = true;
+                    }
+                }
+                TAG_PROJ => {
+                    if seen_exprs.insert(idx) {
+                        if let Some(&(sname, _)) = projs.get(node.a() as usize) {
+                            add_name_dep(NameId(sname));
+                        }
+                        stack.push(ExprId(node.b()));
+                    }
+                }
+                TAG_APP | TAG_LAM | TAG_PI => {
+                    if seen_exprs.insert(idx) {
+                        stack.push(ExprId(node.a()));
+                        stack.push(ExprId(node.b()));
+                    }
+                }
+                TAG_LET if seen_exprs.insert(idx) => {
+                    if let Some(&(ty, val)) = lets.get(node.a() as usize) {
+                        stack.push(ExprId(ty));
+                        stack.push(ExprId(val));
+                    }
+                    stack.push(ExprId(node.b()));
+                }
+                _ => {}
+            }
+        }
+        emit_implicit_wk_deps(
+            &wk,
+            (saw_lit_nat, saw_lit_str, saw_lit_bytes, saw_nat_cmp),
+            &mut add_name_dep,
+        );
+    };
+
+    let collect_merged_unit_deps = |unit_start: usize| -> Vec<usize> {
+        let (u_start, u_end, is_ind_block) = decl_unit_span(arena, unit_start);
+        let skip_main_unit = unit_is_unsafe_block(arena, u_start, u_end, is_ind_block);
+        let mut seen_units = FxHashSet::default();
+        let mut deps = Vec::new();
+        for (off, decl) in arena.decls[u_start..u_end].iter().enumerate() {
+            let idx = u_start + off;
+            if !skip_main_unit {
+                collect_decl_deps_src(decl, u_start, is_ind_block, &mut seen_units, &mut deps);
+            }
+            if let Some(extras) = extra_by_idx.get(&idx) {
+                for extra in extras {
+                    collect_decl_deps_src(extra, u_start, false, &mut seen_units, &mut deps);
+                }
+            }
+        }
+        deps
+    };
+
     let mut color: FxHashMap<usize, u8> = FxHashMap::default();
     let mut dfs_stack: Vec<(usize, Vec<usize>, usize)> = Vec::new();
     for &start_unit in &start_units {
@@ -2487,7 +2800,7 @@ pub(crate) fn expr_has_loose_bvar_exact(arena: &GlobalArena, root: ExprId) -> bo
     // If a node has no escaping BVar at depth `d`, it also has none at any depth >= `d`.
     let mut min_closed_depth: FxHashMap<ExprId, u32> = FxHashMap::default();
     while let Some((e, depth)) = stack.pop() {
-        let Some(hot) = arena.expr_hot.get(e.0 as usize) else {
+        let Some(hot) = arena.try_get_expr(e) else {
             continue;
         };
         if hot.loose_bvar_range == 0 {
@@ -2538,6 +2851,77 @@ pub(crate) fn expr_has_loose_bvar_exact(arena: &GlobalArena, root: ExprId) -> bo
     false
 }
 
+/// Exact iterative closedness check over lowered `OwnedProgram` `SrcExpr` tables (used when
+/// `from_arena_consuming` has already moved `GlobalArena::expr_packed` into `OwnedProgram`).
+#[cold]
+pub(crate) fn expr_has_loose_bvar_exact_src(
+    exprs: &[u64],
+    lets: &[(u32, u32)],
+    uses: &[u16],
+    wide: &crate::types::WideStore,
+    root: ExprId,
+) -> bool {
+    use crate::arena::intern::expr_uses;
+    use crate::source::{SrcExpr, TAG_APP, TAG_BVAR, TAG_LAM, TAG_LET, TAG_PI, TAG_PROJ};
+
+    let mut stack: Vec<(ExprId, u32)> = vec![(root, 0)];
+    let mut min_closed_depth: FxHashMap<ExprId, u32> = FxHashMap::default();
+    while let Some((e, depth)) = stack.pop() {
+        let Some(&raw) = exprs.get(e.0 as usize) else {
+            continue;
+        };
+        let u = uses
+            .get(e.0 as usize)
+            .copied()
+            .unwrap_or(expr_uses::UNKNOWN);
+        let loose = if (u & expr_uses::HIGH) == 0 {
+            expr_uses::exact_loose_range(u)
+        } else {
+            wide.find_high_loose(e.0).unwrap_or(u16::MAX)
+        };
+        if loose == 0 {
+            continue;
+        }
+        if loose != u16::MAX && u32::from(loose) <= depth {
+            continue;
+        }
+        if let Some(&d_prev) = min_closed_depth.get(&e) {
+            if d_prev <= depth {
+                continue;
+            }
+        }
+        min_closed_depth.insert(e, depth);
+        let node = SrcExpr::from_raw(raw);
+        match node.tag() {
+            TAG_BVAR => {
+                if node.b() >= depth {
+                    return true;
+                }
+            }
+            TAG_APP => {
+                stack.push((ExprId(node.a()), depth));
+                stack.push((ExprId(node.b()), depth));
+            }
+            TAG_LAM | TAG_PI => {
+                stack.push((ExprId(node.a()), depth));
+                stack.push((ExprId(node.b()), depth.saturating_add(1)));
+            }
+            TAG_LET => {
+                if let Some(&(ty, val)) = lets.get(node.a() as usize) {
+                    stack.push((ExprId(ty), depth));
+                    stack.push((ExprId(val), depth));
+                }
+                stack.push((ExprId(node.b()), depth.saturating_add(1)));
+            }
+            TAG_PROJ => {
+                stack.push((ExprId(node.b()), depth));
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 pub(crate) fn check_header_without_dup(
     arena: &GlobalArena,
     name: NameId,
@@ -2576,7 +2960,7 @@ pub(crate) fn check_header_without_dup(
         }
     }
     for &e in exprs {
-        let Some(hot) = arena.expr_hot.get(e.0 as usize) else {
+        if (e.0 as usize) >= arena.expr_packed.len() {
             return Err(KernelError::new(
                 "INVALID_EXPR",
                 format!(
@@ -2585,20 +2969,19 @@ pub(crate) fn check_header_without_dup(
                     format_name(arena, name)
                 ),
             ));
-        };
-        if hot.loose_bvar_range != 0
-            && (hot.loose_bvar_range != u16::MAX || expr_has_loose_bvar_exact(arena, e))
-        {
+        }
+        let loose = arena.loose_bvar_range(e);
+        if loose != 0 && (loose != u16::MAX || expr_has_loose_bvar_exact(arena, e)) {
             return Err(KernelError::new(
                 "LOOSE_BVAR",
                 format!(
                     "expression in {} contains loose BVar (range={})",
                     format_name(arena, name),
-                    hot.loose_bvar_range
+                    loose
                 ),
             ));
         }
-        if (hot.flags & expr_flags::HAS_FVAR) != 0 {
+        if arena.expr_has_fvar(e) {
             return Err(KernelError::new(
                 "LOOSE_FVAR",
                 format!(
@@ -2607,7 +2990,7 @@ pub(crate) fn check_header_without_dup(
                 ),
             ));
         }
-        if level_params.is_empty() && (hot.flags & expr_flags::HAS_LEVEL_PARAM) != 0 {
+        if level_params.is_empty() && arena.expr_has_level_param(e) {
             return Err(KernelError::new(
                 "UNDECLARED_LEVEL_PARAM",
                 format!(

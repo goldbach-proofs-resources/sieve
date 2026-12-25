@@ -2368,7 +2368,8 @@ fn differential_kproof_loader_matches_direct_arena_construction() {
     assert_eq!(arena_wire.names, arena_direct.names);
     assert_eq!(arena_wire.levels, arena_direct.levels);
     assert_eq!(arena_wire.level_has_param, arena_direct.level_has_param);
-    assert_eq!(arena_wire.expr_hot, arena_direct.expr_hot);
+    assert_eq!(arena_wire.expr_packed, arena_direct.expr_packed);
+    assert_eq!(arena_wire.expr_wide, arena_direct.expr_wide);
     assert_eq!(arena_wire.cold_binders, arena_direct.cold_binders);
     assert_eq!(arena_wire.cold_levels, arena_direct.cold_levels);
     assert_eq!(arena_wire.decls.len(), arena_direct.decls.len());
@@ -2843,11 +2844,11 @@ fn issue241_kproof_truncated_huge_counts_do_not_overallocate_and_non_regular_rej
             assert_arena_empty(&arena);
             assert!(
                 arena.names.capacity() <= 64
-                    && arena.expr_hot.capacity() == 0
+                    && arena.expr_packed.capacity() == 0
                     && arena.decls.capacity() == 0,
                 "{label}: unexpected arena capacity growth: names={}, exprs={}, decls={}",
                 arena.names.capacity(),
-                arena.expr_hot.capacity(),
+                arena.expr_packed.capacity(),
                 arena.decls.capacity()
             );
         }
@@ -2960,7 +2961,7 @@ fn issue269_kproof_non_empty_arena_and_overlay_rollback_atomically_on_failure() 
     load_kproof_bytes(&base_bytes, &mut arena).unwrap();
     let snap_names = arena.names.clone();
     let snap_levels = arena.levels.clone();
-    let snap_exprs = arena.expr_hot.clone();
+    let snap_exprs = arena.expr_packed.clone();
     let snap_decls = format!("{:?}", arena.decls);
     let snap_by_name = arena.decl_by_name.clone();
     let snap_blocks = arena.inductive_blocks.clone();
@@ -2969,7 +2970,7 @@ fn issue269_kproof_non_empty_arena_and_overlay_rollback_atomically_on_failure() 
     let assert_unchanged = |a: &GlobalArena, label: &str| {
         assert_eq!(a.names, snap_names, "{label}: names leaked");
         assert_eq!(a.levels, snap_levels, "{label}: levels leaked");
-        assert_eq!(a.expr_hot, snap_exprs, "{label}: expr_hot leaked");
+        assert_eq!(a.expr_packed, snap_exprs, "{label}: expr_packed leaked");
         assert_eq!(
             format!("{:?}", a.decls),
             snap_decls,

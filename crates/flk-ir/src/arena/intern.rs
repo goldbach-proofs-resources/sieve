@@ -1,8 +1,9 @@
 //! Tier-1 Global Immutable Arena (Role 1 Exclusive Territory).
 //!
-//! Provides 16-byte cache-aligned hot expression storage with full structural Hash-Consing
-//! for `Name`, `Level`, and `Expr`. Expression Hash-Consing strictly ignores `BinderName`
-//! and `BinderInfo` so alpha-equivalent expressions share the exact same `ExprId`.
+//! Provides compact 8-byte [`PackedExpr`] hot expression storage + append-only [`WideStore`]
+//! side tables with full structural Hash-Consing for `Name`, `Level`, and `Expr`. Expression
+//! Hash-Consing strictly ignores `BinderName` and `BinderInfo` so alpha-equivalent expressions
+//! share the exact same `ExprId`.
 
 use super::names::{CompactNames, NameRef};
 use crate::types::*;
@@ -23,11 +24,12 @@ fn alloc_arena_id() -> u64 {
     id
 }
 
-// Re-verify frozen 16-byte cache-line layout invariant.
+// Re-verify 8-byte PackedExpr and 16-byte ExprHot layout invariants.
+const _: () = assert!(std::mem::size_of::<PackedExpr>() == 8);
 const _: () = assert!(std::mem::size_of::<ExprHot>() == 16);
 
 /// Compact 16-bit free de Bruijn variable bitmask + open universe-level bit,
-/// stored parallel to `GlobalArena::expr_hot`.
+/// stored parallel to `GlobalArena::expr_packed`.
 ///
 /// - Bits `0..14`: exact presence of free `BVar(0..14)`.
 /// - Bit `14` (`HIGH`): presence of any free `BVar(k)` with `k >= 14` (sticky under binders).
@@ -673,30 +675,11 @@ impl BinaryExpr {
     }
 
     #[inline]
-    #[doc(hidden)]
-    pub fn record(
-        self,
-        left: ExprId,
-        right: ExprId,
-        a: ExprHot,
-        b: ExprHot,
-        binders: &mut Vec<ColdBinder>,
-    ) -> ExprHot {
-        let (range, c) = match self {
-            Self::App => (b.loose_bvar_range, 0),
-            Self::Lam(binder) | Self::Forall(binder) => {
-                let index = binders.len() as u32;
-                binders.push(binder);
-                (dec_loose(b.loose_bvar_range), index)
-            }
-        };
-        ExprHot {
-            tag: self.tag(),
-            flags: (a.flags | b.flags) & PROP_FLAGS,
-            loose_bvar_range: a.loose_bvar_range.max(range),
-            a: left.0,
-            b: right.0,
-            c,
+    fn packed_tag(self) -> u32 {
+        match self {
+            Self::App => packed_tag::APP,
+            Self::Lam(_) => packed_tag::LAM,
+            Self::Forall(_) => packed_tag::PI,
         }
     }
 }
@@ -708,6 +691,7 @@ pub struct ArenaCheckpoint {
     pub names_bytes_len: usize,
     pub levels_len: usize,
     pub exprs_len: usize,
+    pub wide: WideCheckpoint,
     pub cold_binders_len: usize,
     pub cold_levels_len: usize,
     pub cold_bignats_len: usize,
@@ -741,10 +725,17 @@ pub struct SnapshotArenaParts {
 pub struct GlobalArena {
     pub names: CompactNames,
     pub levels: Vec<LevelNode>,
-    pub expr_hot: Vec<ExprHot>,
+    /// Compact 8-byte [`PackedExpr`] nodes (`bits 0..28 = a`, `bits 28..32 = tag`, `bits 32..64 = b`).
+    /// Stored as raw `Vec<u64>` so one-shot consuming verification moves ownership into
+    /// `OwnedProgram::exprs` in O(1) without `unsafe` or a second allocation.
+    pub expr_packed: Vec<u64>,
+    /// Append-only side tables for wide/cold expression payloads outside [`PackedExpr`].
+    pub expr_wide: WideStore,
     /// Parallel 16-bit free-bvar & open-level bitmask (`expr_uses::*`) per expression.
     pub expr_uses: Vec<u16>,
+    /// Cold overflow binders (only populated when `binder.name.0 >= 2^29` or for `TAG_WIDE`).
     pub cold_binders: Vec<ColdBinder>,
+    /// Cold universe level slices (only populated for `Const` with `len >= 2` or `LevelId >= 2^31`).
     pub cold_levels: Vec<LevelId>,
     pub cold_bignats: Vec<BigUint>,
     pub cold_strings: Vec<Box<str>>,
@@ -768,7 +759,7 @@ pub struct GlobalArena {
     expr_table: InternTable,
     // Binary expressions immediately following their newest child have a unique
     // implicit slot. Only trust positions assigned by intern_pair or push_uninterned_*,
-    // never a raw record appended to the public expr_hot vector.
+    // never a raw record appended to the public expr_packed vector.
     adjacent_pairs: Vec<u64>,
     /// Monotonically assigned, non-reusable identity for cross-arena cache isolation.
     arena_id: u64,
@@ -808,7 +799,7 @@ impl GlobalArena {
         self.skip_expr_side_caches
     }
 
-    /// Bulk-append all expressions and cold expression tables from `src` into an uninterned
+    /// Bulk-append all expressions and wide/cold expression tables from `src` into an uninterned
     /// `self` with zero `BigUint` / `Box<str>` clones and a single `memcpy` for `expr_uses`.
     /// Returns the base `ExprId` offset so every source `ExprId(i)` maps to `ExprId(base + i)`.
     pub fn append_uninterned_exprs_bulk(
@@ -818,8 +809,9 @@ impl GlobalArena {
         level_map: &[LevelId],
     ) -> Result<u32, crate::types::KernelError> {
         self.append_uninterned_exprs_split_bulk(
-            &mut src.expr_hot,
+            &mut src.expr_packed,
             &mut src.expr_uses,
+            &mut src.expr_wide,
             &mut src.cold_binders,
             &mut src.cold_levels,
             &mut src.cold_bignats,
@@ -841,8 +833,9 @@ impl GlobalArena {
     #[allow(clippy::too_many_arguments)]
     pub fn append_uninterned_exprs_split_bulk(
         &mut self,
-        src_expr_hot: &mut Vec<ExprHot>,
+        src_expr_packed: &mut Vec<u64>,
         src_expr_uses: &mut Vec<u16>,
+        src_wide: &mut WideStore,
         src_cold_binders: &mut Vec<ColdBinder>,
         src_cold_levels: &mut Vec<LevelId>,
         src_cold_bignats: &mut Vec<BigUint>,
@@ -853,16 +846,16 @@ impl GlobalArena {
         level_map: &[LevelId],
     ) -> Result<u32, crate::types::KernelError> {
         debug_assert!(self.skip_expr_side_caches);
-        if src_expr_hot.len() != src_expr_uses.len() {
+        if src_expr_packed.len() != src_expr_uses.len() {
             return Err(crate::types::KernelError::new(
                 "olean_format",
-                "split proof tail expr_hot/expr_uses length mismatch",
+                "split proof tail expr_packed/expr_uses length mismatch",
             ));
         }
         let new_expr_len = self
-            .expr_hot
+            .expr_packed
             .len()
-            .checked_add(src_expr_hot.len())
+            .checked_add(src_expr_packed.len())
             .ok_or_else(|| {
                 crate::types::KernelError::new("olean_format", "expression count overflow")
             })?;
@@ -872,10 +865,19 @@ impl GlobalArena {
                 "GlobalArena ExprId space exhausted (>= 2^31)",
             ));
         }
-        let tail_base = self.expr_hot.len() as u32;
-        if src_expr_hot.is_empty() {
+        let tail_base = self.expr_packed.len() as u32;
+        if src_expr_packed.is_empty() {
             return Ok(tail_base);
         }
+        let base_let = u32::try_from(self.expr_wide.lets.len())
+            .map_err(|_| crate::types::KernelError::new("olean_format", "wide lets overflow"))?;
+        let base_proj = u32::try_from(self.expr_wide.projs.len())
+            .map_err(|_| crate::types::KernelError::new("olean_format", "wide projs overflow"))?;
+        let base_nat64 = u32::try_from(self.expr_wide.nat64s.len())
+            .map_err(|_| crate::types::KernelError::new("olean_format", "wide nat64s overflow"))?;
+        let base_const_span = u32::try_from(self.expr_wide.const_spans.len()).map_err(|_| {
+            crate::types::KernelError::new("olean_format", "wide const_spans overflow")
+        })?;
         let base_binder = u32::try_from(self.cold_binders.len())
             .map_err(|_| crate::types::KernelError::new("olean_format", "cold_binders overflow"))?;
         let base_level = u32::try_from(self.cold_levels.len())
@@ -904,25 +906,36 @@ impl GlobalArena {
                 .len()
                 .checked_add(src_cold_strings.len())
                 .is_none_or(|n| n > u32::MAX as usize)
+            || self
+                .expr_wide
+                .lets
+                .len()
+                .checked_add(src_wide.lets.len())
+                .is_none_or(|n| n > u32::MAX as usize)
+            || self
+                .expr_wide
+                .projs
+                .len()
+                .checked_add(src_wide.projs.len())
+                .is_none_or(|n| n > u32::MAX as usize)
+            || self
+                .expr_wide
+                .nat64s
+                .len()
+                .checked_add(src_wide.nat64s.len())
+                .is_none_or(|n| n > u32::MAX as usize)
+            || self
+                .expr_wide
+                .const_spans
+                .len()
+                .checked_add(src_wide.const_spans.len())
+                .is_none_or(|n| n >= packed_tag::CONST_SINGLETON_BIT as usize)
         {
             return Err(crate::types::KernelError::new(
                 "olean_format",
-                "cold table index space exhausted",
+                "cold/wide table index space exhausted",
             ));
         }
-
-        for b in src_cold_binders.iter_mut() {
-            b.name = name_map[b.name.0 as usize];
-        }
-        self.cold_binders.append(src_cold_binders);
-
-        for l in src_cold_levels.iter_mut() {
-            *l = level_map[l.0 as usize];
-        }
-        self.cold_levels.append(src_cold_levels);
-
-        self.cold_bignats.append(src_cold_bignats);
-        self.cold_strings.append(src_cold_strings);
 
         #[inline(always)]
         fn remap_split_expr(
@@ -938,56 +951,500 @@ impl GlobalArena {
             }
         }
 
-        for e in src_expr_hot.iter_mut() {
-            match e.tag {
-                ExprTag::BVar | ExprTag::FVar => {}
-                ExprTag::Sort => {
-                    e.a = level_map[e.a as usize].0;
+        // Snapshot pre-existing lengths so any error during packing/validation leaves `self`
+        // completely untouched (atomic error handling).
+        let saved_cold_binders = self.cold_binders.len();
+        let saved_cold_levels = self.cold_levels.len();
+        let saved_cold_bignats = self.cold_bignats.len();
+        let saved_cold_strings = self.cold_strings.len();
+        let saved_binder_entries = self.expr_wide.binder_entries.len();
+        let saved_const_spans = self.expr_wide.const_spans.len();
+        let saved_lets = self.expr_wide.lets.len();
+        let saved_let_non_dep_len = self.expr_wide.let_non_dep_bits.len();
+        let saved_let_non_dep_last = self.expr_wide.let_non_dep_bits.last().copied();
+        let saved_projs = self.expr_wide.projs.len();
+        let saved_nat64s = self.expr_wide.nat64s.len();
+        let saved_high_loose = self.expr_wide.high_loose.len();
+        let saved_fvar_exprs = self.expr_wide.fvar_exprs.len();
+        let saved_overflow = self.expr_wide.overflow.len();
+        let saved_first_mdata = self.expr_wide.first_mdata_expr;
+
+        let res: Result<(), crate::types::KernelError> = (|| {
+            // Remap cold_binders first so binder_entries can re-encode inline vs cold cleanly.
+            for b in src_cold_binders.iter_mut() {
+                b.name = name_map[b.name.0 as usize];
+            }
+            let src_cold_binders_taken = std::mem::take(src_cold_binders);
+            let base_cold_binder_for_wide = self.cold_binders.len() as u32;
+            if !src_wide.overflow.is_empty() {
+                self.cold_binders.extend_from_slice(&src_cold_binders_taken);
+            }
+
+            self.expr_wide
+                .binder_entries
+                .reserve(src_wide.binder_entries.len());
+            for (eid, packed) in src_wide.binder_entries.drain(..) {
+                let mut b = WideStore::decode_binder(packed, &src_cold_binders_taken);
+                if (packed & WideStore::BINDER_COLD_BIT) == 0 {
+                    b.name = name_map[b.name.0 as usize];
                 }
-                ExprTag::Const => {
-                    e.a = name_map[e.a as usize].0;
-                    if e.c > 0 {
-                        e.b += base_level;
+                self.expr_wide
+                    .push_binder(eid + tail_base, b, &mut self.cold_binders);
+            }
+
+            for l in src_cold_levels.iter_mut() {
+                *l = level_map[l.0 as usize];
+            }
+            self.cold_levels.append(src_cold_levels);
+
+            for (start, _len) in &mut src_wide.const_spans {
+                *start += base_level;
+            }
+            self.expr_wide.const_spans.append(&mut src_wide.const_spans);
+
+            for (ty, val) in &mut src_wide.lets {
+                *ty = remap_split_expr(*ty, persist_exprs_len, persist_base, tail_base);
+                *val = remap_split_expr(*val, persist_exprs_len, persist_base, tail_base);
+            }
+            self.expr_wide
+                .append_let_non_dep_bits(base_let as usize, &src_wide.let_non_dep_bits);
+            src_wide.let_non_dep_bits.clear();
+            self.expr_wide.lets.append(&mut src_wide.lets);
+
+            for (sname, _fidx) in &mut src_wide.projs {
+                *sname = name_map[*sname as usize].0;
+            }
+            self.expr_wide.projs.append(&mut src_wide.projs);
+            self.expr_wide.nat64s.append(&mut src_wide.nat64s);
+
+            for (eid, _lr) in &mut src_wide.high_loose {
+                *eid += tail_base;
+            }
+            self.expr_wide.high_loose.append(&mut src_wide.high_loose);
+
+            for eid in &mut src_wide.fvar_exprs {
+                *eid += tail_base;
+            }
+            self.expr_wide.fvar_exprs.append(&mut src_wide.fvar_exprs);
+
+            if src_wide.first_mdata_expr != u32::MAX {
+                self.expr_wide
+                    .record_mdata(src_wide.first_mdata_expr + tail_base);
+                src_wide.first_mdata_expr = u32::MAX;
+            }
+
+            self.cold_bignats.append(src_cold_bignats);
+            self.cold_strings.append(src_cold_strings);
+
+            let src_overflow = std::mem::take(&mut src_wide.overflow);
+            let promote_wide = |dst_wide: &mut WideStore,
+                                hot: ExprHot|
+             -> Result<u64, crate::types::KernelError> {
+                let ov_idx = u32::try_from(dst_wide.overflow.len()).map_err(|_| {
+                    crate::types::KernelError::new("olean_format", "wide overflow table exhausted")
+                })?;
+                dst_wide.overflow.push(hot);
+                Ok(PackedExpr::new(packed_tag::WIDE, 0, ov_idx).raw())
+            };
+
+            for (local_i, slot) in src_expr_packed.iter_mut().enumerate() {
+                let p = PackedExpr::from_raw(*slot);
+                let tag = p.tag();
+                match tag {
+                    packed_tag::BVAR | packed_tag::FVAR => {}
+                    packed_tag::SORT => {
+                        *slot =
+                            PackedExpr::new(packed_tag::SORT, 0, level_map[p.b() as usize].0).raw();
                     }
-                }
-                ExprTag::App => {
-                    e.a = remap_split_expr(e.a, persist_exprs_len, persist_base, tail_base);
-                    e.b = remap_split_expr(e.b, persist_exprs_len, persist_base, tail_base);
-                }
-                ExprTag::Lam | ExprTag::ForallE => {
-                    e.a = remap_split_expr(e.a, persist_exprs_len, persist_base, tail_base);
-                    e.b = remap_split_expr(e.b, persist_exprs_len, persist_base, tail_base);
-                    e.c += base_binder;
-                }
-                ExprTag::LetE => {
-                    e.a = remap_split_expr(e.a, persist_exprs_len, persist_base, tail_base);
-                    e.b = remap_split_expr(e.b, persist_exprs_len, persist_base, tail_base);
-                    e.c = remap_split_expr(e.c, persist_exprs_len, persist_base, tail_base);
-                }
-                ExprTag::LitNat => {
-                    if e.c > 0 {
-                        e.c += base_bignat;
+                    packed_tag::CONST => {
+                        let new_name = name_map[p.a() as usize].0;
+                        let raw_b = p.b();
+                        let new_b = if raw_b == 0 {
+                            0
+                        } else if (raw_b & packed_tag::CONST_SINGLETON_BIT) != 0 {
+                            let lvl =
+                                level_map[(raw_b & !packed_tag::CONST_SINGLETON_BIT) as usize];
+                            if (lvl.0 & packed_tag::CONST_SINGLETON_BIT) == 0 {
+                                packed_tag::CONST_SINGLETON_BIT | lvl.0
+                            } else {
+                                let st = u32::try_from(self.cold_levels.len()).map_err(|_| {
+                                    crate::types::KernelError::new(
+                                        "olean_format",
+                                        "cold_levels overflow",
+                                    )
+                                })?;
+                                let sp = u32::try_from(self.expr_wide.const_spans.len()).map_err(
+                                    |_| {
+                                        crate::types::KernelError::new(
+                                            "olean_format",
+                                            "const_spans overflow",
+                                        )
+                                    },
+                                )?;
+                                if sp + 1 >= packed_tag::CONST_SINGLETON_BIT {
+                                    return Err(crate::types::KernelError::new(
+                                        "olean_format",
+                                        "const_spans capacity exceeded",
+                                    ));
+                                }
+                                self.cold_levels.push(lvl);
+                                self.expr_wide.const_spans.push((st, 1));
+                                sp + 1
+                            }
+                        } else {
+                            raw_b + base_const_span
+                        };
+                        if new_name < packed_tag::MAX_28BIT {
+                            *slot = PackedExpr::new(packed_tag::CONST, new_name, new_b).raw();
+                        } else {
+                            let (st, ln) = if new_b == 0 {
+                                (0, 0)
+                            } else if (new_b & packed_tag::CONST_SINGLETON_BIT) != 0 {
+                                let st = u32::try_from(self.cold_levels.len()).map_err(|_| {
+                                    crate::types::KernelError::new(
+                                        "olean_format",
+                                        "cold_levels overflow",
+                                    )
+                                })?;
+                                self.cold_levels
+                                    .push(LevelId(new_b & !packed_tag::CONST_SINGLETON_BIT));
+                                (st, 1)
+                            } else {
+                                self.expr_wide.const_spans[(new_b - 1) as usize]
+                            };
+                            let uses = src_expr_uses[local_i];
+                            *slot = promote_wide(
+                                &mut self.expr_wide,
+                                ExprHot {
+                                    tag: ExprTag::Const,
+                                    flags: if (uses & expr_uses::OPEN_LEVELS) != 0 {
+                                        expr_flags::HAS_LEVEL_PARAM
+                                    } else {
+                                        0
+                                    },
+                                    loose_bvar_range: 0,
+                                    a: new_name,
+                                    b: st,
+                                    c: ln,
+                                },
+                            )?;
+                        }
                     }
-                }
-                ExprTag::LitStr => {
-                    e.a += base_str;
-                }
-                ExprTag::LitBytes => {
-                    return Err(crate::types::KernelError::new(
-                        "olean_format",
-                        "LitBytes unsupported in split bulk append",
-                    ));
-                }
-                ExprTag::MData => {
-                    e.a = remap_split_expr(e.a, persist_exprs_len, persist_base, tail_base);
-                }
-                ExprTag::Proj => {
-                    e.a = name_map[e.a as usize].0;
-                    e.c = remap_split_expr(e.c, persist_exprs_len, persist_base, tail_base);
+                    packed_tag::APP | packed_tag::LAM | packed_tag::PI => {
+                        let na =
+                            remap_split_expr(p.a(), persist_exprs_len, persist_base, tail_base);
+                        let nb =
+                            remap_split_expr(p.b(), persist_exprs_len, persist_base, tail_base);
+                        if na < packed_tag::MAX_28BIT {
+                            *slot = PackedExpr::new(tag, na, nb).raw();
+                        } else {
+                            let uses = src_expr_uses[local_i];
+                            let eid = tail_base + (local_i as u32);
+                            let loose = if (uses & expr_uses::HIGH) == 0 {
+                                expr_uses::exact_loose_range(uses)
+                            } else {
+                                self.expr_wide.find_high_loose(eid).unwrap_or(u16::MAX)
+                            };
+                            let mut flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
+                                expr_flags::HAS_LEVEL_PARAM
+                            } else {
+                                0
+                            };
+                            if self.expr_wide.has_fvar(eid) {
+                                flags |= expr_flags::HAS_FVAR;
+                            }
+                            let (etag, c) = match tag {
+                                packed_tag::APP => (ExprTag::App, 0),
+                                packed_tag::LAM | packed_tag::PI => {
+                                    let b = self
+                                        .expr_wide
+                                        .find_binder(eid, &self.cold_binders)
+                                        .unwrap_or(ColdBinder {
+                                            name: NameId::ANONYMOUS,
+                                            info: BinderInfo::Default,
+                                        });
+                                    let cb =
+                                        u32::try_from(self.cold_binders.len()).map_err(|_| {
+                                            crate::types::KernelError::new(
+                                                "olean_format",
+                                                "cold_binders overflow",
+                                            )
+                                        })?;
+                                    self.cold_binders.push(b);
+                                    (
+                                        if tag == packed_tag::LAM {
+                                            ExprTag::Lam
+                                        } else {
+                                            ExprTag::ForallE
+                                        },
+                                        cb,
+                                    )
+                                }
+                                _ => unreachable!(),
+                            };
+                            *slot = promote_wide(
+                                &mut self.expr_wide,
+                                ExprHot {
+                                    tag: etag,
+                                    flags,
+                                    loose_bvar_range: loose,
+                                    a: na,
+                                    b: nb,
+                                    c,
+                                },
+                            )?;
+                        }
+                    }
+                    packed_tag::LET => {
+                        let na = p.a() + base_let;
+                        let nb =
+                            remap_split_expr(p.b(), persist_exprs_len, persist_base, tail_base);
+                        if na < packed_tag::MAX_28BIT {
+                            *slot = PackedExpr::new(packed_tag::LET, na, nb).raw();
+                        } else {
+                            let (ty, val) = self.expr_wide.lets[na as usize];
+                            let uses = src_expr_uses[local_i];
+                            let eid = tail_base + (local_i as u32);
+                            let loose = if (uses & expr_uses::HIGH) == 0 {
+                                expr_uses::exact_loose_range(uses)
+                            } else {
+                                self.expr_wide.find_high_loose(eid).unwrap_or(u16::MAX)
+                            };
+                            let mut flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
+                                expr_flags::HAS_LEVEL_PARAM
+                            } else {
+                                0
+                            };
+                            if self.expr_wide.has_fvar(eid) {
+                                flags |= expr_flags::HAS_FVAR;
+                            }
+                            if self.expr_wide.let_is_non_dep(na) {
+                                flags |= expr_flags::NON_DEP_LET;
+                            }
+                            *slot = promote_wide(
+                                &mut self.expr_wide,
+                                ExprHot {
+                                    tag: ExprTag::LetE,
+                                    flags,
+                                    loose_bvar_range: loose,
+                                    a: ty,
+                                    b: val,
+                                    c: nb,
+                                },
+                            )?;
+                        }
+                    }
+                    packed_tag::NAT => match p.a() {
+                        packed_tag::NAT_INLINE_U32 => {}
+                        packed_tag::NAT_TABLE_U64 => {
+                            *slot = PackedExpr::new(
+                                packed_tag::NAT,
+                                packed_tag::NAT_TABLE_U64,
+                                p.b() + base_nat64,
+                            )
+                            .raw();
+                        }
+                        packed_tag::NAT_COLD_BIG => {
+                            *slot = PackedExpr::new(
+                                packed_tag::NAT,
+                                packed_tag::NAT_COLD_BIG,
+                                p.b() + base_bignat,
+                            )
+                            .raw();
+                        }
+                        _ => {
+                            return Err(crate::types::KernelError::new(
+                                "olean_format",
+                                "invalid packed LitNat subtag in bulk append",
+                            ));
+                        }
+                    },
+                    packed_tag::STR => {
+                        *slot = PackedExpr::new(packed_tag::STR, 0, p.b() + base_str).raw();
+                    }
+                    packed_tag::PROJ => {
+                        let na = p.a() + base_proj;
+                        let nb =
+                            remap_split_expr(p.b(), persist_exprs_len, persist_base, tail_base);
+                        if na < packed_tag::MAX_28BIT {
+                            *slot = PackedExpr::new(packed_tag::PROJ, na, nb).raw();
+                        } else {
+                            let (sname, fidx) = self.expr_wide.projs[na as usize];
+                            let uses = src_expr_uses[local_i];
+                            let eid = tail_base + (local_i as u32);
+                            let loose = if (uses & expr_uses::HIGH) == 0 {
+                                expr_uses::exact_loose_range(uses)
+                            } else {
+                                self.expr_wide.find_high_loose(eid).unwrap_or(u16::MAX)
+                            };
+                            let mut flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
+                                expr_flags::HAS_LEVEL_PARAM
+                            } else {
+                                0
+                            };
+                            if self.expr_wide.has_fvar(eid) {
+                                flags |= expr_flags::HAS_FVAR;
+                            }
+                            *slot = promote_wide(
+                                &mut self.expr_wide,
+                                ExprHot {
+                                    tag: ExprTag::Proj,
+                                    flags,
+                                    loose_bvar_range: loose,
+                                    a: sname,
+                                    b: fidx,
+                                    c: nb,
+                                },
+                            )?;
+                        }
+                    }
+                    packed_tag::MDATA => {
+                        *slot = PackedExpr::new(
+                            packed_tag::MDATA,
+                            0,
+                            remap_split_expr(p.b(), persist_exprs_len, persist_base, tail_base),
+                        )
+                        .raw();
+                    }
+                    packed_tag::BYTES => {
+                        return Err(crate::types::KernelError::new(
+                            "olean_format",
+                            "LitBytes unsupported in split bulk append",
+                        ));
+                    }
+                    packed_tag::WIDE => {
+                        let mut e = src_overflow[p.b() as usize];
+                        match e.tag {
+                            ExprTag::BVar | ExprTag::FVar => {}
+                            ExprTag::Sort => {
+                                e.a = level_map[e.a as usize].0;
+                            }
+                            ExprTag::Const => {
+                                e.a = name_map[e.a as usize].0;
+                                if e.c > 0 {
+                                    e.b += base_level;
+                                }
+                            }
+                            ExprTag::App => {
+                                e.a = remap_split_expr(
+                                    e.a,
+                                    persist_exprs_len,
+                                    persist_base,
+                                    tail_base,
+                                );
+                                e.b = remap_split_expr(
+                                    e.b,
+                                    persist_exprs_len,
+                                    persist_base,
+                                    tail_base,
+                                );
+                            }
+                            ExprTag::Lam | ExprTag::ForallE => {
+                                e.a = remap_split_expr(
+                                    e.a,
+                                    persist_exprs_len,
+                                    persist_base,
+                                    tail_base,
+                                );
+                                e.b = remap_split_expr(
+                                    e.b,
+                                    persist_exprs_len,
+                                    persist_base,
+                                    tail_base,
+                                );
+                                e.c += base_cold_binder_for_wide.max(base_binder);
+                            }
+                            ExprTag::LetE => {
+                                e.a = remap_split_expr(
+                                    e.a,
+                                    persist_exprs_len,
+                                    persist_base,
+                                    tail_base,
+                                );
+                                e.b = remap_split_expr(
+                                    e.b,
+                                    persist_exprs_len,
+                                    persist_base,
+                                    tail_base,
+                                );
+                                e.c = remap_split_expr(
+                                    e.c,
+                                    persist_exprs_len,
+                                    persist_base,
+                                    tail_base,
+                                );
+                            }
+                            ExprTag::LitNat => {
+                                if e.c > 0 {
+                                    e.c += base_bignat;
+                                }
+                            }
+                            ExprTag::LitStr => {
+                                e.a += base_str;
+                            }
+                            ExprTag::LitBytes => {
+                                return Err(crate::types::KernelError::new(
+                                    "olean_format",
+                                    "LitBytes unsupported in split bulk append",
+                                ));
+                            }
+                            ExprTag::MData => {
+                                e.a = remap_split_expr(
+                                    e.a,
+                                    persist_exprs_len,
+                                    persist_base,
+                                    tail_base,
+                                );
+                            }
+                            ExprTag::Proj => {
+                                e.a = name_map[e.a as usize].0;
+                                e.c = remap_split_expr(
+                                    e.c,
+                                    persist_exprs_len,
+                                    persist_base,
+                                    tail_base,
+                                );
+                            }
+                        }
+                        *slot = promote_wide(&mut self.expr_wide, e)?;
+                    }
+                    _ => {
+                        return Err(crate::types::KernelError::new(
+                            "olean_format",
+                            "invalid packed expr tag in bulk append",
+                        ));
+                    }
                 }
             }
+            Ok(())
+        })();
+
+        if let Err(err) = res {
+            self.cold_binders.truncate(saved_cold_binders);
+            self.cold_levels.truncate(saved_cold_levels);
+            self.cold_bignats.truncate(saved_cold_bignats);
+            self.cold_strings.truncate(saved_cold_strings);
+            self.expr_wide.binder_entries.truncate(saved_binder_entries);
+            self.expr_wide.const_spans.truncate(saved_const_spans);
+            self.expr_wide.lets.truncate(saved_lets);
+            self.expr_wide
+                .let_non_dep_bits
+                .truncate(saved_let_non_dep_len);
+            if let Some(last) = saved_let_non_dep_last {
+                if let Some(slot) = self.expr_wide.let_non_dep_bits.last_mut() {
+                    *slot = last;
+                }
+            }
+            self.expr_wide.projs.truncate(saved_projs);
+            self.expr_wide.nat64s.truncate(saved_nat64s);
+            self.expr_wide.high_loose.truncate(saved_high_loose);
+            self.expr_wide.fvar_exprs.truncate(saved_fvar_exprs);
+            self.expr_wide.overflow.truncate(saved_overflow);
+            self.expr_wide.first_mdata_expr = saved_first_mdata;
+            return Err(err);
         }
-        self.expr_hot.append(src_expr_hot);
+
+        self.expr_packed.append(src_expr_packed);
         self.expr_uses.extend_from_slice(src_expr_uses);
         src_expr_uses.clear();
         self.has_uninterned_exprs = true;
@@ -1002,9 +1459,9 @@ impl GlobalArena {
         extra_binders: usize,
         extra_levels: usize,
     ) {
-        let need_e = self.expr_hot.len().saturating_add(extra_exprs);
-        if self.expr_hot.capacity() < need_e {
-            self.expr_hot
+        let need_e = self.expr_packed.len().saturating_add(extra_exprs);
+        if self.expr_packed.capacity() < need_e {
+            self.expr_packed
                 .reserve_exact(extra_exprs.saturating_add(262_144));
         }
         let need_u = self.expr_uses.len().saturating_add(extra_exprs);
@@ -1012,9 +1469,14 @@ impl GlobalArena {
             self.expr_uses
                 .reserve_exact(extra_exprs.saturating_add(262_144));
         }
-        let need_b = self.cold_binders.len().saturating_add(extra_binders);
-        if self.cold_binders.capacity() < need_b {
-            self.cold_binders
+        let need_b = self
+            .expr_wide
+            .binder_entries
+            .len()
+            .saturating_add(extra_binders);
+        if self.expr_wide.binder_entries.capacity() < need_b {
+            self.expr_wide
+                .binder_entries
                 .reserve_exact(extra_binders.saturating_add(65_536));
         }
         let need_l = self.cold_levels.len().saturating_add(extra_levels);
@@ -1463,12 +1925,150 @@ impl GlobalArena {
             prev_end = span.recs_end;
         }
 
+        // Pack validated `ExprHot` records into compact 8-byte `expr_packed` + `WideStore`
+        // (inlining 0/1-level `Const`s and 29-bit binders) before dropping `parts.expr_hot`.
+        // Reuse `parts.cold_levels` in place (zero-copy O(1) memory) so aliased multi-level
+        // `Const` slices in untrusted snapshots cannot cause quadratic memory amplification.
+        let mut expr_packed = Vec::new();
+        expr_packed
+            .try_reserve_exact(n_exprs)
+            .map_err(|_| bad("snapshot expr_packed allocation failed"))?;
+        let mut expr_wide = WideStore::new();
+        let mut new_cold_binders: Vec<ColdBinder> = Vec::new();
+        let mut max_cold_end: usize = 0;
+        for (i, e) in parts.expr_hot.into_iter().enumerate() {
+            let id = i as u32;
+            let uses = parts.expr_uses[i];
+            if (uses & expr_uses::HIGH) != 0 {
+                expr_wide.high_loose.push((id, e.loose_bvar_range));
+            }
+            if (e.flags & expr_flags::HAS_FVAR) != 0 {
+                expr_wide.fvar_exprs.push(id);
+            }
+            let raw = match e.tag {
+                ExprTag::BVar => PackedExpr::new(packed_tag::BVAR, 0, e.a).raw(),
+                ExprTag::Sort => PackedExpr::new(packed_tag::SORT, 0, e.a).raw(),
+                ExprTag::Const => {
+                    let start = e.b as usize;
+                    let end = start + e.c as usize;
+                    let lvls = &parts.cold_levels[start..end];
+                    if e.a < packed_tag::MAX_28BIT {
+                        let b = if lvls.is_empty() {
+                            0
+                        } else if lvls.len() == 1
+                            && (lvls[0].0 & packed_tag::CONST_SINGLETON_BIT) == 0
+                        {
+                            packed_tag::CONST_SINGLETON_BIT | lvls[0].0
+                        } else {
+                            let sp = u32::try_from(expr_wide.const_spans.len())
+                                .map_err(|_| bad("snapshot const_spans overflow"))?;
+                            if sp + 1 >= packed_tag::CONST_SINGLETON_BIT {
+                                return Err(bad("snapshot const_spans capacity exceeded"));
+                            }
+                            expr_wide.const_spans.push((e.b, e.c));
+                            max_cold_end = max_cold_end.max(end);
+                            sp + 1
+                        };
+                        PackedExpr::new(packed_tag::CONST, e.a, b).raw()
+                    } else {
+                        if !lvls.is_empty() {
+                            max_cold_end = max_cold_end.max(end);
+                        }
+                        let ov = expr_wide.overflow.len() as u32;
+                        expr_wide.overflow.push(e);
+                        PackedExpr::new(packed_tag::WIDE, 0, ov).raw()
+                    }
+                }
+                ExprTag::App => {
+                    if e.a < packed_tag::MAX_28BIT {
+                        PackedExpr::new(packed_tag::APP, e.a, e.b).raw()
+                    } else {
+                        let ov = expr_wide.overflow.len() as u32;
+                        expr_wide.overflow.push(e);
+                        PackedExpr::new(packed_tag::WIDE, 0, ov).raw()
+                    }
+                }
+                ExprTag::Lam | ExprTag::ForallE => {
+                    let b = parts.cold_binders[e.c as usize];
+                    if e.a < packed_tag::MAX_28BIT {
+                        expr_wide.push_binder(id, b, &mut new_cold_binders);
+                        let ptag = if e.tag == ExprTag::Lam {
+                            packed_tag::LAM
+                        } else {
+                            packed_tag::PI
+                        };
+                        PackedExpr::new(ptag, e.a, e.b).raw()
+                    } else {
+                        let cb = new_cold_binders.len() as u32;
+                        new_cold_binders.push(b);
+                        let ov = expr_wide.overflow.len() as u32;
+                        expr_wide.overflow.push(ExprHot { c: cb, ..e });
+                        PackedExpr::new(packed_tag::WIDE, 0, ov).raw()
+                    }
+                }
+                ExprTag::LetE => {
+                    let let_idx =
+                        expr_wide.push_let(e.a, e.b, (e.flags & expr_flags::NON_DEP_LET) != 0);
+                    if let_idx < packed_tag::MAX_28BIT {
+                        PackedExpr::new(packed_tag::LET, let_idx, e.c).raw()
+                    } else {
+                        let ov = expr_wide.overflow.len() as u32;
+                        expr_wide.overflow.push(e);
+                        PackedExpr::new(packed_tag::WIDE, 0, ov).raw()
+                    }
+                }
+                ExprTag::LitNat => {
+                    if e.c == 0 {
+                        if e.b == 0 {
+                            PackedExpr::new(packed_tag::NAT, packed_tag::NAT_INLINE_U32, e.a).raw()
+                        } else {
+                            let idx64 = expr_wide.nat64s.len() as u32;
+                            expr_wide.nat64s.push(((e.b as u64) << 32) | (e.a as u64));
+                            PackedExpr::new(packed_tag::NAT, packed_tag::NAT_TABLE_U64, idx64).raw()
+                        }
+                    } else {
+                        PackedExpr::new(packed_tag::NAT, packed_tag::NAT_COLD_BIG, e.c - 1).raw()
+                    }
+                }
+                ExprTag::LitStr => PackedExpr::new(packed_tag::STR, 0, e.a).raw(),
+                ExprTag::LitBytes => PackedExpr::new(packed_tag::BYTES, 0, e.a).raw(),
+                ExprTag::MData => {
+                    expr_wide.record_mdata(id);
+                    PackedExpr::new(packed_tag::MDATA, 0, e.a).raw()
+                }
+                ExprTag::Proj => {
+                    let proj_idx = expr_wide.projs.len() as u32;
+                    expr_wide.projs.push((e.a, e.b));
+                    if proj_idx < packed_tag::MAX_28BIT {
+                        PackedExpr::new(packed_tag::PROJ, proj_idx, e.c).raw()
+                    } else {
+                        let ov = expr_wide.overflow.len() as u32;
+                        expr_wide.overflow.push(e);
+                        PackedExpr::new(packed_tag::WIDE, 0, ov).raw()
+                    }
+                }
+                ExprTag::FVar => PackedExpr::new(packed_tag::FVAR, 0, e.a).raw(),
+            };
+            expr_packed.push(raw);
+        }
+
+        // Strip trailing inline-singleton levels appended by `write_sec_cold` without copying.
+        if max_cold_end == 0 {
+            parts.cold_levels = Vec::new();
+        } else {
+            parts.cold_levels.truncate(max_cold_end);
+            if parts.cold_levels.capacity() > max_cold_end.saturating_mul(2).saturating_add(1024) {
+                parts.cold_levels.shrink_to_fit();
+            }
+        }
+
         Ok(Self {
             names: parts.names,
             levels: parts.levels,
-            expr_hot: parts.expr_hot,
+            expr_packed,
+            expr_wide,
             expr_uses: parts.expr_uses,
-            cold_binders: parts.cold_binders,
+            cold_binders: new_cold_binders,
             cold_levels: parts.cold_levels,
             cold_bignats: parts.cold_bignats,
             cold_strings: parts.cold_strings,
@@ -1490,12 +2090,13 @@ impl GlobalArena {
         })
     }
 
-    /// Release `expr_hot`, cold binder/level tables, declaration tables, and all expression
-    /// lookup tables once expressions and declarations have been lowered into `OwnedProgram`
-    /// for one-shot consuming verification.
+    /// Release `expr_packed`, `expr_wide`, cold binder/level tables, declaration tables, and all
+    /// expression lookup tables once expressions and declarations have been lowered into
+    /// `OwnedProgram` for one-shot consuming verification.
     pub fn release_expr_hot_and_tables(&mut self) {
         self.drop_expr_intern_tables();
-        self.expr_hot = Vec::new();
+        self.expr_packed = Vec::new();
+        self.expr_wide = WideStore::new();
         self.cold_binders = Vec::new();
         self.cold_levels = Vec::new();
         self.decls = Vec::new();
@@ -1507,17 +2108,26 @@ impl GlobalArena {
 
     /// Fast iterative structural alpha-equivalence within the same `GlobalArena`
     /// (modulo `BinderName`, `BinderInfo`, and `MData`; `NameId` and `LevelId` are already interned).
+    /// Bounds-checked against malformed/unvalidated `PackedExpr` and `WideStore` payloads.
     pub fn expr_alpha_equiv_same_arena(&self, lhs: ExprId, rhs: ExprId) -> bool {
         let strip = |mut id: ExprId| -> Option<ExprId> {
             let mut hops = 0usize;
             loop {
-                let e = self.expr_hot.get(id.0 as usize)?;
-                if e.tag != ExprTag::MData {
+                let raw = *self.expr_packed.get(id.0 as usize)?;
+                let p = PackedExpr::from_raw(raw);
+                if p.tag() == packed_tag::MDATA {
+                    id = ExprId(p.b());
+                } else if p.tag() == packed_tag::WIDE {
+                    let e = *self.expr_wide.overflow.get(p.b() as usize)?;
+                    if e.tag != ExprTag::MData {
+                        return Some(id);
+                    }
+                    id = ExprId(e.a);
+                } else {
                     return Some(id);
                 }
-                id = ExprId(e.a);
                 hops += 1;
-                if hops > self.expr_hot.len() {
+                if hops > self.expr_packed.len() {
                     return None;
                 }
             }
@@ -1537,8 +2147,22 @@ impl GlobalArena {
             if a == b || !seen.insert((a, b)) {
                 continue;
             }
-            let ea = self.expr_hot[a.0 as usize];
-            let eb = self.expr_hot[b.0 as usize];
+            let (Some(ea), Some(eb)) = (
+                Self::try_unpack_expr_at(
+                    &self.expr_packed,
+                    &self.expr_uses,
+                    &self.expr_wide,
+                    a.0 as usize,
+                ),
+                Self::try_unpack_expr_at(
+                    &self.expr_packed,
+                    &self.expr_uses,
+                    &self.expr_wide,
+                    b.0 as usize,
+                ),
+            ) else {
+                return false;
+            };
             if ea.tag != eb.tag {
                 return false;
             }
@@ -1549,10 +2173,21 @@ impl GlobalArena {
                     }
                 }
                 ExprTag::Const => {
-                    if ea.a != eb.a
-                        || ea.c != eb.c
-                        || self.get_const_levels_from_hot(ea) != self.get_const_levels_from_hot(eb)
-                    {
+                    let (Some(la), Some(lb)) = (
+                        Self::try_const_levels_of_packed(
+                            PackedExpr::from_raw(self.expr_packed[a.0 as usize]),
+                            &self.expr_wide,
+                            &self.cold_levels,
+                        ),
+                        Self::try_const_levels_of_packed(
+                            PackedExpr::from_raw(self.expr_packed[b.0 as usize]),
+                            &self.expr_wide,
+                            &self.cold_levels,
+                        ),
+                    ) else {
+                        return false;
+                    };
+                    if ea.a != eb.a || la != lb {
                         return false;
                     }
                 }
@@ -1660,10 +2295,11 @@ impl GlobalArena {
         Self {
             names,
             levels,
-            expr_hot: Vec::with_capacity(exprs_cap),
+            expr_packed: Vec::with_capacity(exprs_cap),
+            expr_wide: WideStore::with_expr_capacity(exprs_cap),
             expr_uses: Vec::with_capacity(exprs_cap),
-            cold_binders: Vec::with_capacity(exprs_cap / 6),
-            cold_levels: Vec::with_capacity(exprs_cap / 12),
+            cold_binders: Vec::new(),
+            cold_levels: Vec::with_capacity(exprs_cap / 24),
             cold_bignats: Vec::new(),
             cold_strings: Vec::new(),
             cold_bytes: Vec::new(),
@@ -1819,61 +2455,538 @@ impl GlobalArena {
     // Expression Interning & Queries (Alpha-Equivalence Hash-Consing!)
     // -------------------------------------------------------------------------
 
-    /// Rehash an already-interned `ExprHot` using the exact alpha-equivalence hash key.
+    #[inline]
+    fn try_const_levels_of_packed<'a>(
+        p: PackedExpr,
+        wide: &'a WideStore,
+        cold_levels: &'a [LevelId],
+    ) -> Option<ConstLevels<'a>> {
+        match p.tag() {
+            packed_tag::CONST => {
+                let b = p.b();
+                if b == 0 {
+                    Some(ConstLevels::Empty)
+                } else if (b & packed_tag::CONST_SINGLETON_BIT) != 0 {
+                    Some(ConstLevels::Single([LevelId(
+                        b & !packed_tag::CONST_SINGLETON_BIT,
+                    )]))
+                } else {
+                    let &(start, len) = wide.const_spans.get((b - 1) as usize)?;
+                    let start = start as usize;
+                    let end = start.checked_add(len as usize)?;
+                    Some(ConstLevels::Slice(cold_levels.get(start..end)?))
+                }
+            }
+            packed_tag::WIDE => {
+                let hot = *wide.overflow.get(p.b() as usize)?;
+                if hot.tag != ExprTag::Const {
+                    return None;
+                }
+                let start = hot.b as usize;
+                let end = start.checked_add(hot.c as usize)?;
+                Some(ConstLevels::Slice(cold_levels.get(start..end)?))
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn try_unpack_expr_at(
+        expr_packed: &[u64],
+        expr_uses: &[u16],
+        expr_wide: &WideStore,
+        idx: usize,
+    ) -> Option<ExprHot> {
+        let p = PackedExpr::from_raw(*expr_packed.get(idx)?);
+        if p.tag() == packed_tag::WIDE {
+            return expr_wide.overflow.get(p.b() as usize).copied();
+        }
+        let id = idx as u32;
+        let uses = expr_uses.get(idx).copied().unwrap_or(expr_uses::UNKNOWN);
+        let mut flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
+            expr_flags::HAS_LEVEL_PARAM
+        } else {
+            0
+        };
+        if expr_wide.has_fvar(id) {
+            flags |= expr_flags::HAS_FVAR;
+        }
+        let loose_bvar_range = if (uses & expr_uses::HIGH) == 0 {
+            expr_uses::exact_loose_range(uses)
+        } else {
+            expr_wide.find_high_loose(id).unwrap_or(u16::MAX)
+        };
+        let hot = match p.tag() {
+            packed_tag::BVAR => ExprHot {
+                tag: ExprTag::BVar,
+                flags,
+                loose_bvar_range,
+                a: p.b(),
+                b: 0,
+                c: 0,
+            },
+            packed_tag::SORT => ExprHot {
+                tag: ExprTag::Sort,
+                flags,
+                loose_bvar_range,
+                a: p.b(),
+                b: 0,
+                c: 0,
+            },
+            packed_tag::CONST => {
+                let raw_b = p.b();
+                let (b, c) = if raw_b == 0 {
+                    (0, 0)
+                } else if (raw_b & packed_tag::CONST_SINGLETON_BIT) != 0 {
+                    (raw_b, 1)
+                } else {
+                    *expr_wide.const_spans.get((raw_b - 1) as usize)?
+                };
+                ExprHot {
+                    tag: ExprTag::Const,
+                    flags,
+                    loose_bvar_range,
+                    a: p.a(),
+                    b,
+                    c,
+                }
+            }
+            packed_tag::APP => ExprHot {
+                tag: ExprTag::App,
+                flags,
+                loose_bvar_range,
+                a: p.a(),
+                b: p.b(),
+                c: 0,
+            },
+            packed_tag::LAM => ExprHot {
+                tag: ExprTag::Lam,
+                flags,
+                loose_bvar_range,
+                a: p.a(),
+                b: p.b(),
+                c: expr_wide.find_binder_index(id).unwrap_or(0),
+            },
+            packed_tag::PI => ExprHot {
+                tag: ExprTag::ForallE,
+                flags,
+                loose_bvar_range,
+                a: p.a(),
+                b: p.b(),
+                c: expr_wide.find_binder_index(id).unwrap_or(0),
+            },
+            packed_tag::LET => {
+                let let_idx = p.a();
+                let &(ty, val) = expr_wide.lets.get(let_idx as usize)?;
+                if expr_wide.let_is_non_dep(let_idx) {
+                    flags |= expr_flags::NON_DEP_LET;
+                }
+                ExprHot {
+                    tag: ExprTag::LetE,
+                    flags,
+                    loose_bvar_range,
+                    a: ty,
+                    b: val,
+                    c: p.b(),
+                }
+            }
+            packed_tag::NAT => match p.a() {
+                packed_tag::NAT_INLINE_U32 => ExprHot {
+                    tag: ExprTag::LitNat,
+                    flags,
+                    loose_bvar_range,
+                    a: p.b(),
+                    b: 0,
+                    c: 0,
+                },
+                packed_tag::NAT_TABLE_U64 => {
+                    let v = *expr_wide.nat64s.get(p.b() as usize)?;
+                    ExprHot {
+                        tag: ExprTag::LitNat,
+                        flags,
+                        loose_bvar_range,
+                        a: v as u32,
+                        b: (v >> 32) as u32,
+                        c: 0,
+                    }
+                }
+                packed_tag::NAT_COLD_BIG => ExprHot {
+                    tag: ExprTag::LitNat,
+                    flags,
+                    loose_bvar_range,
+                    a: 0,
+                    b: 0,
+                    c: p.b().checked_add(1)?,
+                },
+                _ => return None,
+            },
+            packed_tag::STR => ExprHot {
+                tag: ExprTag::LitStr,
+                flags,
+                loose_bvar_range,
+                a: p.b(),
+                b: 0,
+                c: 0,
+            },
+            packed_tag::PROJ => {
+                let &(sname, fidx) = expr_wide.projs.get(p.a() as usize)?;
+                ExprHot {
+                    tag: ExprTag::Proj,
+                    flags,
+                    loose_bvar_range,
+                    a: sname,
+                    b: fidx,
+                    c: p.b(),
+                }
+            }
+            packed_tag::FVAR => ExprHot {
+                tag: ExprTag::FVar,
+                flags: flags | expr_flags::HAS_FVAR,
+                loose_bvar_range,
+                a: p.b(),
+                b: 0,
+                c: 0,
+            },
+            packed_tag::BYTES => ExprHot {
+                tag: ExprTag::LitBytes,
+                flags,
+                loose_bvar_range,
+                a: p.b(),
+                b: 0,
+                c: 0,
+            },
+            packed_tag::MDATA => ExprHot {
+                tag: ExprTag::MData,
+                flags,
+                loose_bvar_range,
+                a: p.b(),
+                b: 0,
+                c: 0,
+            },
+            _ => return None,
+        };
+        Some(hot)
+    }
+
+    #[inline]
+    fn const_levels_of_packed<'a>(
+        p: PackedExpr,
+        wide: &'a WideStore,
+        cold_levels: &'a [LevelId],
+    ) -> ConstLevels<'a> {
+        match p.tag() {
+            packed_tag::CONST => {
+                let b = p.b();
+                if b == 0 {
+                    ConstLevels::Empty
+                } else if (b & packed_tag::CONST_SINGLETON_BIT) != 0 {
+                    ConstLevels::Single([LevelId(b & !packed_tag::CONST_SINGLETON_BIT)])
+                } else {
+                    let (start, len) = wide.const_spans[(b - 1) as usize];
+                    ConstLevels::Slice(&cold_levels[start as usize..start as usize + len as usize])
+                }
+            }
+            packed_tag::WIDE => {
+                let hot = wide.overflow[p.b() as usize];
+                debug_assert_eq!(hot.tag, ExprTag::Const);
+                ConstLevels::Slice(&cold_levels[hot.b as usize..hot.b as usize + hot.c as usize])
+            }
+            _ => unreachable!("const_levels_of_packed called on non-Const expr"),
+        }
+    }
+
+    #[inline]
+    fn unpack_expr_at(
+        expr_packed: &[u64],
+        expr_uses: &[u16],
+        expr_wide: &WideStore,
+        idx: usize,
+    ) -> ExprHot {
+        let p = PackedExpr::from_raw(expr_packed[idx]);
+        if p.tag() == packed_tag::WIDE {
+            return expr_wide.overflow[p.b() as usize];
+        }
+        let id = idx as u32;
+        let uses = expr_uses.get(idx).copied().unwrap_or(0);
+        let mut flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
+            expr_flags::HAS_LEVEL_PARAM
+        } else {
+            0
+        };
+        if expr_wide.has_fvar(id) {
+            flags |= expr_flags::HAS_FVAR;
+        }
+        let loose_bvar_range = if (uses & expr_uses::HIGH) == 0 {
+            expr_uses::exact_loose_range(uses)
+        } else {
+            expr_wide.find_high_loose(id).unwrap_or(u16::MAX)
+        };
+        match p.tag() {
+            packed_tag::BVAR => ExprHot {
+                tag: ExprTag::BVar,
+                flags,
+                loose_bvar_range,
+                a: p.b(),
+                b: 0,
+                c: 0,
+            },
+            packed_tag::SORT => ExprHot {
+                tag: ExprTag::Sort,
+                flags,
+                loose_bvar_range,
+                a: p.b(),
+                b: 0,
+                c: 0,
+            },
+            packed_tag::CONST => {
+                let raw_b = p.b();
+                let (b, c) = if raw_b == 0 {
+                    (0, 0)
+                } else if (raw_b & packed_tag::CONST_SINGLETON_BIT) != 0 {
+                    (raw_b, 1)
+                } else {
+                    expr_wide.const_spans[(raw_b - 1) as usize]
+                };
+                ExprHot {
+                    tag: ExprTag::Const,
+                    flags,
+                    loose_bvar_range,
+                    a: p.a(),
+                    b,
+                    c,
+                }
+            }
+            packed_tag::APP => ExprHot {
+                tag: ExprTag::App,
+                flags,
+                loose_bvar_range,
+                a: p.a(),
+                b: p.b(),
+                c: 0,
+            },
+            packed_tag::LAM => ExprHot {
+                tag: ExprTag::Lam,
+                flags,
+                loose_bvar_range,
+                a: p.a(),
+                b: p.b(),
+                c: expr_wide.find_binder_index(id).unwrap_or(0),
+            },
+            packed_tag::PI => ExprHot {
+                tag: ExprTag::ForallE,
+                flags,
+                loose_bvar_range,
+                a: p.a(),
+                b: p.b(),
+                c: expr_wide.find_binder_index(id).unwrap_or(0),
+            },
+            packed_tag::LET => {
+                let let_idx = p.a();
+                let (ty, val) = expr_wide.lets[let_idx as usize];
+                if expr_wide.let_is_non_dep(let_idx) {
+                    flags |= expr_flags::NON_DEP_LET;
+                }
+                ExprHot {
+                    tag: ExprTag::LetE,
+                    flags,
+                    loose_bvar_range,
+                    a: ty,
+                    b: val,
+                    c: p.b(),
+                }
+            }
+            packed_tag::NAT => match p.a() {
+                packed_tag::NAT_INLINE_U32 => ExprHot {
+                    tag: ExprTag::LitNat,
+                    flags,
+                    loose_bvar_range,
+                    a: p.b(),
+                    b: 0,
+                    c: 0,
+                },
+                packed_tag::NAT_TABLE_U64 => {
+                    let v = expr_wide.nat64s[p.b() as usize];
+                    ExprHot {
+                        tag: ExprTag::LitNat,
+                        flags,
+                        loose_bvar_range,
+                        a: v as u32,
+                        b: (v >> 32) as u32,
+                        c: 0,
+                    }
+                }
+                packed_tag::NAT_COLD_BIG => ExprHot {
+                    tag: ExprTag::LitNat,
+                    flags,
+                    loose_bvar_range,
+                    a: 0,
+                    b: 0,
+                    c: p.b() + 1,
+                },
+                _ => ExprHot {
+                    tag: ExprTag::LitNat,
+                    flags,
+                    loose_bvar_range,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                },
+            },
+            packed_tag::STR => ExprHot {
+                tag: ExprTag::LitStr,
+                flags,
+                loose_bvar_range,
+                a: p.b(),
+                b: 0,
+                c: 0,
+            },
+            packed_tag::PROJ => {
+                let (sname, fidx) = expr_wide.projs[p.a() as usize];
+                ExprHot {
+                    tag: ExprTag::Proj,
+                    flags,
+                    loose_bvar_range,
+                    a: sname,
+                    b: fidx,
+                    c: p.b(),
+                }
+            }
+            packed_tag::FVAR => ExprHot {
+                tag: ExprTag::FVar,
+                flags: flags | expr_flags::HAS_FVAR,
+                loose_bvar_range,
+                a: p.b(),
+                b: 0,
+                c: 0,
+            },
+            packed_tag::BYTES => ExprHot {
+                tag: ExprTag::LitBytes,
+                flags,
+                loose_bvar_range,
+                a: p.b(),
+                b: 0,
+                c: 0,
+            },
+            packed_tag::MDATA => ExprHot {
+                tag: ExprTag::MData,
+                flags,
+                loose_bvar_range,
+                a: p.b(),
+                b: 0,
+                c: 0,
+            },
+            _ => unreachable!("invalid PackedExpr tag {}", p.tag()),
+        }
+    }
+
+    /// Rehash an already-interned packed expression using the exact alpha-equivalence hash key.
     #[inline]
     fn rehash_expr_slot(
-        expr_hot: &[ExprHot],
+        expr_packed: &[u64],
+        expr_wide: &WideStore,
         cold_levels: &[LevelId],
         cold_bignats: &[BigUint],
         cold_strings: &[Box<str>],
         cold_bytes: &[Box<[u8]>],
         slot: u32,
     ) -> u64 {
-        let hot = expr_hot[slot as usize];
-        match hot.tag {
-            ExprTag::BVar => hash_expr_u32_1(ExprTag::BVar, hot.a),
-            ExprTag::Sort => hash_expr_u32_1(ExprTag::Sort, hot.a),
-            ExprTag::Const => {
-                let start = hot.b as usize;
-                let end = start + (hot.c as usize);
-                hash_expr_const(NameId(hot.a), &cold_levels[start..end])
+        let p = PackedExpr::from_raw(expr_packed[slot as usize]);
+        match p.tag() {
+            packed_tag::BVAR => hash_expr_u32_1(ExprTag::BVar, p.b()),
+            packed_tag::SORT => hash_expr_u32_1(ExprTag::Sort, p.b()),
+            packed_tag::CONST => {
+                let lvls = Self::const_levels_of_packed(p, expr_wide, cold_levels);
+                hash_expr_const(NameId(p.a()), lvls.as_slice())
             }
-            ExprTag::App => hash_expr_u32_2(ExprTag::App, hot.a, hot.b),
-            // BinderName & BinderInfo (hot.c) are strictly ignored!
-            ExprTag::Lam => hash_expr_u32_2(ExprTag::Lam, hot.a, hot.b),
-            ExprTag::ForallE => hash_expr_u32_2(ExprTag::ForallE, hot.a, hot.b),
-            ExprTag::LetE => hash_expr_let(
-                ExprId(hot.a),
-                ExprId(hot.b),
-                ExprId(hot.c),
-                (hot.flags & expr_flags::NON_DEP_LET) != 0,
-            ),
-            ExprTag::LitNat => {
-                if hot.c == 0 {
-                    let v = ((hot.b as u64) << 32) | (hot.a as u64);
-                    hash_expr_nat_u64(v)
-                } else {
-                    hash_expr_nat_big(&cold_bignats[(hot.c - 1) as usize])
+            packed_tag::APP => hash_expr_u32_2(ExprTag::App, p.a(), p.b()),
+            // BinderName & BinderInfo are strictly ignored!
+            packed_tag::LAM => hash_expr_u32_2(ExprTag::Lam, p.a(), p.b()),
+            packed_tag::PI => hash_expr_u32_2(ExprTag::ForallE, p.a(), p.b()),
+            packed_tag::LET => {
+                let (ty, val) = expr_wide.lets[p.a() as usize];
+                hash_expr_let(
+                    ExprId(ty),
+                    ExprId(val),
+                    ExprId(p.b()),
+                    expr_wide.let_is_non_dep(p.a()),
+                )
+            }
+            packed_tag::NAT => match p.a() {
+                packed_tag::NAT_INLINE_U32 => hash_expr_nat_u64(u64::from(p.b())),
+                packed_tag::NAT_TABLE_U64 => hash_expr_nat_u64(expr_wide.nat64s[p.b() as usize]),
+                packed_tag::NAT_COLD_BIG => hash_expr_nat_big(&cold_bignats[p.b() as usize]),
+                _ => 0,
+            },
+            packed_tag::STR => hash_expr_str(&cold_strings[p.b() as usize]),
+            packed_tag::BYTES => hash_expr_bytes(&cold_bytes[p.b() as usize]),
+            packed_tag::PROJ => {
+                let (sname, fidx) = expr_wide.projs[p.a() as usize];
+                hash_expr_u32_3(ExprTag::Proj, sname, fidx, p.b())
+            }
+            packed_tag::MDATA => hash_expr_u32_1(ExprTag::MData, p.b()),
+            packed_tag::FVAR => hash_expr_u32_1(ExprTag::FVar, p.b()),
+            packed_tag::WIDE => {
+                let hot = expr_wide.overflow[p.b() as usize];
+                match hot.tag {
+                    ExprTag::BVar => hash_expr_u32_1(ExprTag::BVar, hot.a),
+                    ExprTag::Sort => hash_expr_u32_1(ExprTag::Sort, hot.a),
+                    ExprTag::Const => {
+                        let start = hot.b as usize;
+                        let end = start + (hot.c as usize);
+                        hash_expr_const(NameId(hot.a), &cold_levels[start..end])
+                    }
+                    ExprTag::App => hash_expr_u32_2(ExprTag::App, hot.a, hot.b),
+                    ExprTag::Lam => hash_expr_u32_2(ExprTag::Lam, hot.a, hot.b),
+                    ExprTag::ForallE => hash_expr_u32_2(ExprTag::ForallE, hot.a, hot.b),
+                    ExprTag::LetE => hash_expr_let(
+                        ExprId(hot.a),
+                        ExprId(hot.b),
+                        ExprId(hot.c),
+                        (hot.flags & expr_flags::NON_DEP_LET) != 0,
+                    ),
+                    ExprTag::LitNat => {
+                        if hot.c == 0 {
+                            hash_expr_nat_u64(((hot.b as u64) << 32) | (hot.a as u64))
+                        } else {
+                            hash_expr_nat_big(&cold_bignats[(hot.c - 1) as usize])
+                        }
+                    }
+                    ExprTag::LitStr => hash_expr_str(&cold_strings[hot.a as usize]),
+                    ExprTag::LitBytes => hash_expr_bytes(&cold_bytes[hot.a as usize]),
+                    ExprTag::Proj => hash_expr_u32_3(ExprTag::Proj, hot.a, hot.b, hot.c),
+                    ExprTag::MData => hash_expr_u32_1(ExprTag::MData, hot.a),
+                    ExprTag::FVar => hash_expr_u32_1(ExprTag::FVar, hot.a),
                 }
             }
-            ExprTag::LitStr => hash_expr_str(&cold_strings[hot.a as usize]),
-            ExprTag::LitBytes => hash_expr_bytes(&cold_bytes[hot.a as usize]),
-            ExprTag::Proj => hash_expr_u32_3(ExprTag::Proj, hot.a, hot.b, hot.c),
-            ExprTag::MData => hash_expr_u32_1(ExprTag::MData, hot.a),
-            ExprTag::FVar => hash_expr_u32_1(ExprTag::FVar, hot.a),
+            _ => 0,
         }
     }
 
     #[inline]
-    fn push_new_expr_at(&mut self, empty_idx: usize, hash: u64, hot: ExprHot, uses: u16) -> ExprId {
+    fn push_new_packed_at(
+        &mut self,
+        empty_idx: usize,
+        hash: u64,
+        packed: PackedExpr,
+        uses: u16,
+        high_loose: Option<u16>,
+        has_fvar: bool,
+    ) -> ExprId {
         assert!(
-            self.expr_hot.len() < MAX_GLOBAL_EXPR_ID,
+            self.expr_packed.len() < MAX_GLOBAL_EXPR_ID,
             "GlobalArena ExprId space exhausted (>= 2^31)"
         );
-        let id = self.expr_hot.len() as u32;
-        self.expr_hot.push(hot);
+        let id = self.expr_packed.len() as u32;
+        self.expr_packed.push(packed.raw());
         self.expr_uses.push(uses);
-        let expr_hot = &self.expr_hot;
+        if let Some(lr) = high_loose {
+            self.expr_wide.high_loose.push((id, lr));
+        }
+        if has_fvar {
+            self.expr_wide.fvar_exprs.push(id);
+        }
+        let expr_packed = &self.expr_packed;
+        let expr_wide = &self.expr_wide;
         let cold_levels = &self.cold_levels;
         let cold_bignats = &self.cold_bignats;
         let cold_strings = &self.cold_strings;
@@ -1881,7 +2994,8 @@ impl GlobalArena {
         self.expr_table
             .insert_at_or_grow(empty_idx, hash, id, |slot| {
                 Self::rehash_expr_slot(
-                    expr_hot,
+                    expr_packed,
+                    expr_wide,
                     cold_levels,
                     cold_bignats,
                     cold_strings,
@@ -1892,9 +3006,12 @@ impl GlobalArena {
         ExprId(id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     fn expr_slots_struct_eq(
-        expr_hot: &[ExprHot],
+        expr_packed: &[u64],
+        expr_uses: &[u16],
+        expr_wide: &WideStore,
         cold_levels: &[LevelId],
         cold_bignats: &[BigUint],
         cold_strings: &[Box<str>],
@@ -1902,21 +3019,62 @@ impl GlobalArena {
         s1: u32,
         s2: u32,
     ) -> bool {
-        let e1 = expr_hot[s1 as usize];
-        let e2 = expr_hot[s2 as usize];
+        let p1 = PackedExpr::from_raw(expr_packed[s1 as usize]);
+        let p2 = PackedExpr::from_raw(expr_packed[s2 as usize]);
+        if p1.tag() != packed_tag::WIDE && p2.tag() != packed_tag::WIDE {
+            if p1.tag() != p2.tag() {
+                return false;
+            }
+            return match p1.tag() {
+                packed_tag::BVAR | packed_tag::SORT | packed_tag::MDATA | packed_tag::FVAR => {
+                    p1.b() == p2.b()
+                }
+                packed_tag::APP | packed_tag::LAM | packed_tag::PI => p1.raw() == p2.raw(),
+                packed_tag::CONST => {
+                    p1.a() == p2.a()
+                        && Self::const_levels_of_packed(p1, expr_wide, cold_levels)
+                            == Self::const_levels_of_packed(p2, expr_wide, cold_levels)
+                }
+                packed_tag::LET => {
+                    p1.b() == p2.b()
+                        && expr_wide.lets[p1.a() as usize] == expr_wide.lets[p2.a() as usize]
+                        && expr_wide.let_is_non_dep(p1.a()) == expr_wide.let_is_non_dep(p2.a())
+                }
+                packed_tag::NAT => {
+                    if p1.a() != p2.a() {
+                        return false;
+                    }
+                    match p1.a() {
+                        packed_tag::NAT_INLINE_U32 => p1.b() == p2.b(),
+                        packed_tag::NAT_TABLE_U64 => {
+                            expr_wide.nat64s[p1.b() as usize] == expr_wide.nat64s[p2.b() as usize]
+                        }
+                        packed_tag::NAT_COLD_BIG => {
+                            cold_bignats[p1.b() as usize] == cold_bignats[p2.b() as usize]
+                        }
+                        _ => false,
+                    }
+                }
+                packed_tag::STR => cold_strings[p1.b() as usize] == cold_strings[p2.b() as usize],
+                packed_tag::BYTES => cold_bytes[p1.b() as usize] == cold_bytes[p2.b() as usize],
+                packed_tag::PROJ => {
+                    p1.b() == p2.b()
+                        && expr_wide.projs[p1.a() as usize] == expr_wide.projs[p2.a() as usize]
+                }
+                _ => false,
+            };
+        }
+        let e1 = Self::unpack_expr_at(expr_packed, expr_uses, expr_wide, s1 as usize);
+        let e2 = Self::unpack_expr_at(expr_packed, expr_uses, expr_wide, s2 as usize);
         if e1.tag != e2.tag {
             return false;
         }
         match e1.tag {
             ExprTag::BVar | ExprTag::Sort | ExprTag::MData | ExprTag::FVar => e1.a == e2.a,
             ExprTag::Const => {
-                if e1.a != e2.a || e1.c != e2.c {
-                    return false;
-                }
-                let st1 = e1.b as usize;
-                let st2 = e2.b as usize;
-                let len = e1.c as usize;
-                cold_levels[st1..st1 + len] == cold_levels[st2..st2 + len]
+                e1.a == e2.a
+                    && Self::const_levels_of_packed(p1, expr_wide, cold_levels)
+                        == Self::const_levels_of_packed(p2, expr_wide, cold_levels)
             }
             ExprTag::App | ExprTag::Lam | ExprTag::ForallE => e1.a == e2.a && e1.b == e2.b,
             ExprTag::LetE => {
@@ -1946,12 +3104,14 @@ impl GlobalArena {
         if !self.has_uninterned_exprs {
             return;
         }
-        let expr_hot = &self.expr_hot;
+        let expr_packed = &self.expr_packed;
+        let expr_uses = &self.expr_uses;
+        let expr_wide = &self.expr_wide;
         let cold_levels = &self.cold_levels;
         let cold_bignats = &self.cold_bignats;
         let cold_strings = &self.cold_strings;
         let cold_bytes = &self.cold_bytes;
-        for id in 0..expr_hot.len() as u32 {
+        for id in 0..expr_packed.len() as u32 {
             let idx = id as usize;
             let is_adj = self
                 .adjacent_pairs
@@ -1961,7 +3121,8 @@ impl GlobalArena {
                 continue;
             }
             let h = Self::rehash_expr_slot(
-                expr_hot,
+                expr_packed,
+                expr_wide,
                 cold_levels,
                 cold_bignats,
                 cold_strings,
@@ -1970,7 +3131,9 @@ impl GlobalArena {
             );
             if let Err(empty_idx) = self.expr_table.find_or_slot(h, |slot| {
                 Self::expr_slots_struct_eq(
-                    expr_hot,
+                    expr_packed,
+                    expr_uses,
+                    expr_wide,
                     cold_levels,
                     cold_bignats,
                     cold_strings,
@@ -1981,7 +3144,8 @@ impl GlobalArena {
             }) {
                 self.expr_table.insert_at_or_grow(empty_idx, h, id, |slot| {
                     Self::rehash_expr_slot(
-                        expr_hot,
+                        expr_packed,
+                        expr_wide,
                         cold_levels,
                         cold_bignats,
                         cold_strings,
@@ -1996,16 +3160,85 @@ impl GlobalArena {
     }
 
     #[inline(always)]
-    fn push_raw_expr(&mut self, hot: ExprHot, uses: u16) -> ExprId {
+    fn push_raw_packed(
+        &mut self,
+        packed: PackedExpr,
+        uses: u16,
+        high_loose: Option<u16>,
+        has_fvar: bool,
+    ) -> ExprId {
         assert!(
-            self.expr_hot.len() < MAX_GLOBAL_EXPR_ID,
+            self.expr_packed.len() < MAX_GLOBAL_EXPR_ID,
             "GlobalArena ExprId space exhausted (>= 2^31)"
         );
-        let id = self.expr_hot.len() as u32;
-        self.expr_hot.push(hot);
+        let id = self.expr_packed.len() as u32;
+        self.expr_packed.push(packed.raw());
+        self.expr_uses.push(uses);
+        if let Some(lr) = high_loose {
+            self.expr_wide.high_loose.push((id, lr));
+        }
+        if has_fvar {
+            self.expr_wide.fvar_exprs.push(id);
+        }
+        self.has_uninterned_exprs = true;
+        ExprId(id)
+    }
+
+    /// Push a lossless overflow/forged 16-byte `ExprHot` slot into `WideStore::overflow`
+    /// without altering `adjacent_pairs` or normalizing fields (for overflow & tamper tests).
+    #[doc(hidden)]
+    pub fn push_forged_expr_hot(&mut self, hot: ExprHot, uses: u16) -> ExprId {
+        assert!(
+            self.expr_packed.len() < MAX_GLOBAL_EXPR_ID,
+            "GlobalArena ExprId space exhausted (>= 2^31)"
+        );
+        let id = self.expr_packed.len() as u32;
+        let ov = self.expr_wide.overflow.len() as u32;
+        self.expr_wide.overflow.push(hot);
+        if hot.tag == ExprTag::MData {
+            self.expr_wide.record_mdata(id);
+        }
+        if (hot.flags & expr_flags::HAS_FVAR) != 0 {
+            self.expr_wide.fvar_exprs.push(id);
+        }
+        if (uses & expr_uses::HIGH) != 0 {
+            self.expr_wide.high_loose.push((id, hot.loose_bvar_range));
+        }
+        self.expr_packed
+            .push(PackedExpr::new(packed_tag::WIDE, 0, ov).raw());
         self.expr_uses.push(uses);
         self.has_uninterned_exprs = true;
         ExprId(id)
+    }
+
+    /// Promote expression `id` to `TAG_WIDE` and apply an arbitrary in-place `ExprHot` mutation
+    /// (for snapshot corruption and redteam security tests).
+    #[doc(hidden)]
+    pub fn tamper_expr_for_test(&mut self, id: ExprId, f: impl FnOnce(&mut ExprHot)) {
+        let p = PackedExpr::from_raw(self.expr_packed[id.0 as usize]);
+        let mut hot = self.get_expr(id);
+        if p.tag() == packed_tag::CONST && (p.b() & packed_tag::CONST_SINGLETON_BIT) != 0 {
+            let st = self.cold_levels.len() as u32;
+            self.cold_levels
+                .push(LevelId(p.b() & !packed_tag::CONST_SINGLETON_BIT));
+            hot.b = st;
+            hot.c = 1;
+        } else if matches!(p.tag(), packed_tag::LAM | packed_tag::PI) {
+            let b = self.get_expr_binder(id).unwrap_or(ColdBinder {
+                name: NameId::ANONYMOUS,
+                info: BinderInfo::Default,
+            });
+            let cb = self.cold_binders.len() as u32;
+            self.cold_binders.push(b);
+            hot.c = cb;
+        }
+        f(&mut hot);
+        if hot.tag == ExprTag::MData {
+            self.expr_wide.record_mdata(id.0);
+        }
+        let ov = self.expr_wide.overflow.len() as u32;
+        self.expr_wide.overflow.push(hot);
+        self.expr_packed[id.0 as usize] = PackedExpr::new(packed_tag::WIDE, 0, ov).raw();
     }
 
     /// Reclaim excessive geometric-growth tail capacity on primary arena vectors without
@@ -2018,7 +3251,8 @@ impl GlobalArena {
                 v.shrink_to_fit();
             }
         }
-        shrink_vec(&mut self.expr_hot);
+        shrink_vec(&mut self.expr_packed);
+        self.expr_wide.shrink_excess_capacity();
         shrink_vec(&mut self.expr_uses);
         shrink_vec(&mut self.cold_binders);
         shrink_vec(&mut self.cold_levels);
@@ -2075,18 +3309,149 @@ impl GlobalArena {
     }
 
     #[inline]
-    pub fn push_uninterned_bvar(&mut self, idx: u32) -> ExprId {
-        let loose = idx.saturating_add(1).min(u16::MAX as u32) as u16;
-        self.push_raw_expr(
-            ExprHot {
-                tag: ExprTag::BVar,
-                flags: 0,
-                loose_bvar_range: loose,
-                a: idx,
-                b: 0,
-                c: 0,
+    fn encode_const_packed(
+        &mut self,
+        name: NameId,
+        levels: &[LevelId],
+        has_param: bool,
+    ) -> PackedExpr {
+        if name.0 < packed_tag::MAX_28BIT {
+            if levels.is_empty() {
+                return PackedExpr::new(packed_tag::CONST, name.0, 0);
+            }
+            if levels.len() == 1 && (levels[0].0 & packed_tag::CONST_SINGLETON_BIT) == 0 {
+                return PackedExpr::new(
+                    packed_tag::CONST,
+                    name.0,
+                    packed_tag::CONST_SINGLETON_BIT | levels[0].0,
+                );
+            }
+            let end = self
+                .cold_levels
+                .len()
+                .checked_add(levels.len())
+                .expect("GlobalArena cold_levels length overflow");
+            assert!(
+                end <= u32::MAX as usize,
+                "GlobalArena cold_levels exceeds u32::MAX ({end})"
+            );
+            let start = self.cold_levels.len() as u32;
+            let len = levels.len() as u32;
+            self.cold_levels.extend_from_slice(levels);
+            if self.expr_wide.const_spans.len() + 1 < packed_tag::CONST_SINGLETON_BIT as usize {
+                let sp = self.expr_wide.const_spans.len() as u32;
+                self.expr_wide.const_spans.push((start, len));
+                return PackedExpr::new(packed_tag::CONST, name.0, sp + 1);
+            }
+            let ov = self.expr_wide.overflow.len() as u32;
+            self.expr_wide.overflow.push(ExprHot {
+                tag: ExprTag::Const,
+                flags: if has_param {
+                    expr_flags::HAS_LEVEL_PARAM
+                } else {
+                    0
+                },
+                loose_bvar_range: 0,
+                a: name.0,
+                b: start,
+                c: len,
+            });
+            return PackedExpr::new(packed_tag::WIDE, 0, ov);
+        }
+        let end = self
+            .cold_levels
+            .len()
+            .checked_add(levels.len())
+            .expect("GlobalArena cold_levels length overflow");
+        assert!(
+            end <= u32::MAX as usize,
+            "GlobalArena cold_levels exceeds u32::MAX ({end})"
+        );
+        let start = self.cold_levels.len() as u32;
+        let len = levels.len() as u32;
+        self.cold_levels.extend_from_slice(levels);
+        let ov = self.expr_wide.overflow.len() as u32;
+        self.expr_wide.overflow.push(ExprHot {
+            tag: ExprTag::Const,
+            flags: if has_param {
+                expr_flags::HAS_LEVEL_PARAM
+            } else {
+                0
             },
-            expr_uses::bvar(idx),
+            loose_bvar_range: 0,
+            a: name.0,
+            b: start,
+            c: len,
+        });
+        PackedExpr::new(packed_tag::WIDE, 0, ov)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn encode_binary_packed(
+        &mut self,
+        next_id: u32,
+        ptag: u32,
+        binder: Option<ColdBinder>,
+        a: ExprId,
+        b: ExprId,
+        uses: u16,
+        high_loose: Option<u16>,
+        has_fvar: bool,
+    ) -> PackedExpr {
+        if a.0 < packed_tag::MAX_28BIT {
+            if let Some(cb) = binder {
+                self.expr_wide
+                    .push_binder(next_id, cb, &mut self.cold_binders);
+            }
+            return PackedExpr::new(ptag, a.0, b.0);
+        }
+        let c = if let Some(cb) = binder {
+            let idx = self.cold_binders.len() as u32;
+            self.cold_binders.push(cb);
+            idx
+        } else {
+            0
+        };
+        let mut flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
+            expr_flags::HAS_LEVEL_PARAM
+        } else {
+            0
+        };
+        if has_fvar {
+            flags |= expr_flags::HAS_FVAR;
+        }
+        let loose = high_loose.unwrap_or_else(|| expr_uses::exact_loose_range(uses));
+        let tag = match ptag {
+            packed_tag::APP => ExprTag::App,
+            packed_tag::LAM => ExprTag::Lam,
+            _ => ExprTag::ForallE,
+        };
+        let ov = self.expr_wide.overflow.len() as u32;
+        self.expr_wide.overflow.push(ExprHot {
+            tag,
+            flags,
+            loose_bvar_range: loose,
+            a: a.0,
+            b: b.0,
+            c,
+        });
+        PackedExpr::new(packed_tag::WIDE, 0, ov)
+    }
+
+    #[inline]
+    pub fn push_uninterned_bvar(&mut self, idx: u32) -> ExprId {
+        let uses = expr_uses::bvar(idx);
+        let high_loose = if (uses & expr_uses::HIGH) != 0 {
+            Some(idx.saturating_add(1).min(u16::MAX as u32) as u16)
+        } else {
+            None
+        };
+        self.push_raw_packed(
+            PackedExpr::new(packed_tag::BVAR, 0, idx),
+            uses,
+            high_loose,
+            false,
         )
     }
 
@@ -2094,22 +3459,12 @@ impl GlobalArena {
     pub fn push_uninterned_sort(&mut self, level: LevelId) -> ExprId {
         debug_assert!((level.0 as usize) < self.levels.len());
         let has_param = self.level_has_param[level.0 as usize];
-        let flags = if has_param {
-            expr_flags::HAS_LEVEL_PARAM
-        } else {
-            0
-        };
         let uses = if has_param { expr_uses::OPEN_LEVELS } else { 0 };
-        self.push_raw_expr(
-            ExprHot {
-                tag: ExprTag::Sort,
-                flags,
-                loose_bvar_range: 0,
-                a: level.0,
-                b: 0,
-                c: 0,
-            },
+        self.push_raw_packed(
+            PackedExpr::new(packed_tag::SORT, 0, level.0),
             uses,
+            None,
+            false,
         )
     }
 
@@ -2123,69 +3478,38 @@ impl GlobalArena {
                 break;
             }
         }
-        let (start, len) = if levels.is_empty() {
-            (0u32, 0u32)
-        } else {
-            let end = self
-                .cold_levels
-                .len()
-                .checked_add(levels.len())
-                .expect("GlobalArena cold_levels length overflow");
-            assert!(
-                end <= u32::MAX as usize,
-                "GlobalArena cold_levels exceeds u32::MAX ({end})"
-            );
-            let start = self.cold_levels.len() as u32;
-            let len = levels.len() as u32;
-            self.cold_levels.extend_from_slice(levels);
-            (start, len)
-        };
-        self.push_raw_expr(
-            ExprHot {
-                tag: ExprTag::Const,
-                flags: if has_param {
-                    expr_flags::HAS_LEVEL_PARAM
-                } else {
-                    0
-                },
-                loose_bvar_range: 0,
-                a: name.0,
-                b: start,
-                c: len,
-            },
-            if has_param { expr_uses::OPEN_LEVELS } else { 0 },
-        )
+        let packed = self.encode_const_packed(name, levels, has_param);
+        let uses = if has_param { expr_uses::OPEN_LEVELS } else { 0 };
+        self.push_raw_packed(packed, uses, None, false)
     }
 
     #[inline(always)]
     pub fn push_uninterned_app(&mut self, fn_id: ExprId, arg_id: ExprId) -> ExprId {
-        // Hot path: derive both `flags` (`HAS_LEVEL_PARAM`) and `loose_bvar_range` purely from
-        // the 2-byte `expr_uses` array (8x smaller than `expr_hot`), avoiding two random DRAM
-        // cache misses per `app` line. Only read `expr_hot` on the rare `BVar >= 14` cold path.
+        // Hot path: derive `uses` purely from the 2-byte `expr_uses` array (4x smaller than
+        // `expr_packed`, 8x smaller than legacy `expr_hot`); only touch `high_loose` on BVar >= 14.
         let uses = self.expr_uses[fn_id.0 as usize] | self.expr_uses[arg_id.0 as usize];
-        let flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
-            expr_flags::HAS_LEVEL_PARAM
+        let high_loose = if (uses & expr_uses::HIGH) == 0 {
+            None
         } else {
-            0
+            Some(
+                self.loose_bvar_range(fn_id)
+                    .max(self.loose_bvar_range(arg_id)),
+            )
         };
-        let loose_bvar_range = if (uses & expr_uses::HIGH) == 0 {
-            expr_uses::exact_loose_range(uses)
-        } else {
-            self.expr_hot[fn_id.0 as usize]
-                .loose_bvar_range
-                .max(self.expr_hot[arg_id.0 as usize].loose_bvar_range)
-        };
-        let id = self.push_raw_expr(
-            ExprHot {
-                tag: ExprTag::App,
-                flags,
-                loose_bvar_range,
-                a: fn_id.0,
-                b: arg_id.0,
-                c: 0,
-            },
+        let has_fvar = !self.expr_wide.fvar_exprs.is_empty()
+            && (self.expr_has_fvar(fn_id) || self.expr_has_fvar(arg_id));
+        let next_id = self.expr_packed.len() as u32;
+        let packed = self.encode_binary_packed(
+            next_id,
+            packed_tag::APP,
+            None,
+            fn_id,
+            arg_id,
             uses,
+            high_loose,
+            has_fvar,
         );
+        let id = self.push_raw_packed(packed, uses, high_loose, has_fvar);
         if !self.skip_expr_side_caches {
             self.mark_adjacent_if_next(fn_id, arg_id, id);
         }
@@ -2202,34 +3526,31 @@ impl GlobalArena {
     ) -> ExprId {
         let uses = self.expr_uses[domain_ty.0 as usize]
             | expr_uses::under_binder(self.expr_uses[body.0 as usize]);
-        let flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
-            expr_flags::HAS_LEVEL_PARAM
+        let high_loose = if (uses & expr_uses::HIGH) == 0 {
+            None
         } else {
-            0
+            Some(
+                self.loose_bvar_range(domain_ty)
+                    .max(dec_loose(self.loose_bvar_range(body))),
+            )
         };
-        let loose_bvar_range = if (uses & expr_uses::HIGH) == 0 {
-            expr_uses::exact_loose_range(uses)
-        } else {
-            self.expr_hot[domain_ty.0 as usize]
-                .loose_bvar_range
-                .max(dec_loose(self.expr_hot[body.0 as usize].loose_bvar_range))
-        };
-        let idx = self.cold_binders.len() as u32;
-        self.cold_binders.push(ColdBinder {
-            name: binder_name,
-            info: binder_info,
-        });
-        let id = self.push_raw_expr(
-            ExprHot {
-                tag: ExprTag::Lam,
-                flags,
-                loose_bvar_range,
-                a: domain_ty.0,
-                b: body.0,
-                c: idx,
-            },
+        let has_fvar = !self.expr_wide.fvar_exprs.is_empty()
+            && (self.expr_has_fvar(domain_ty) || self.expr_has_fvar(body));
+        let next_id = self.expr_packed.len() as u32;
+        let packed = self.encode_binary_packed(
+            next_id,
+            packed_tag::LAM,
+            Some(ColdBinder {
+                name: binder_name,
+                info: binder_info,
+            }),
+            domain_ty,
+            body,
             uses,
+            high_loose,
+            has_fvar,
         );
+        let id = self.push_raw_packed(packed, uses, high_loose, has_fvar);
         if !self.skip_expr_side_caches {
             self.mark_adjacent_if_next(domain_ty, body, id);
         }
@@ -2246,34 +3567,31 @@ impl GlobalArena {
     ) -> ExprId {
         let uses = self.expr_uses[domain_ty.0 as usize]
             | expr_uses::under_binder(self.expr_uses[body.0 as usize]);
-        let flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
-            expr_flags::HAS_LEVEL_PARAM
+        let high_loose = if (uses & expr_uses::HIGH) == 0 {
+            None
         } else {
-            0
+            Some(
+                self.loose_bvar_range(domain_ty)
+                    .max(dec_loose(self.loose_bvar_range(body))),
+            )
         };
-        let loose_bvar_range = if (uses & expr_uses::HIGH) == 0 {
-            expr_uses::exact_loose_range(uses)
-        } else {
-            self.expr_hot[domain_ty.0 as usize]
-                .loose_bvar_range
-                .max(dec_loose(self.expr_hot[body.0 as usize].loose_bvar_range))
-        };
-        let idx = self.cold_binders.len() as u32;
-        self.cold_binders.push(ColdBinder {
-            name: binder_name,
-            info: binder_info,
-        });
-        let id = self.push_raw_expr(
-            ExprHot {
-                tag: ExprTag::ForallE,
-                flags,
-                loose_bvar_range,
-                a: domain_ty.0,
-                b: body.0,
-                c: idx,
-            },
+        let has_fvar = !self.expr_wide.fvar_exprs.is_empty()
+            && (self.expr_has_fvar(domain_ty) || self.expr_has_fvar(body));
+        let next_id = self.expr_packed.len() as u32;
+        let packed = self.encode_binary_packed(
+            next_id,
+            packed_tag::PI,
+            Some(ColdBinder {
+                name: binder_name,
+                info: binder_info,
+            }),
+            domain_ty,
+            body,
             uses,
+            high_loose,
+            has_fvar,
         );
+        let id = self.push_raw_packed(packed, uses, high_loose, has_fvar);
         if !self.skip_expr_side_caches {
             self.mark_adjacent_if_next(domain_ty, body, id);
         }
@@ -2292,48 +3610,56 @@ impl GlobalArena {
         let uses = self.expr_uses[ty.0 as usize]
             | self.expr_uses[value.0 as usize]
             | expr_uses::under_binder(self.expr_uses[body.0 as usize]);
-        let mut flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
-            expr_flags::HAS_LEVEL_PARAM
+        let high_loose = if (uses & expr_uses::HIGH) == 0 {
+            None
         } else {
-            0
+            Some(
+                self.loose_bvar_range(ty)
+                    .max(self.loose_bvar_range(value))
+                    .max(dec_loose(self.loose_bvar_range(body))),
+            )
         };
-        if non_dep {
-            flags |= expr_flags::NON_DEP_LET;
-        }
-        let loose = if (uses & expr_uses::HIGH) == 0 {
-            expr_uses::exact_loose_range(uses)
+        let has_fvar = !self.expr_wide.fvar_exprs.is_empty()
+            && (self.expr_has_fvar(ty) || self.expr_has_fvar(value) || self.expr_has_fvar(body));
+        let let_idx = self.expr_wide.push_let(ty.0, value.0, non_dep);
+        let packed = if let_idx < packed_tag::MAX_28BIT {
+            PackedExpr::new(packed_tag::LET, let_idx, body.0)
         } else {
-            self.expr_hot[ty.0 as usize]
-                .loose_bvar_range
-                .max(self.expr_hot[value.0 as usize].loose_bvar_range)
-                .max(dec_loose(self.expr_hot[body.0 as usize].loose_bvar_range))
-        };
-        self.push_raw_expr(
-            ExprHot {
+            let mut flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
+                expr_flags::HAS_LEVEL_PARAM
+            } else {
+                0
+            };
+            if has_fvar {
+                flags |= expr_flags::HAS_FVAR;
+            }
+            if non_dep {
+                flags |= expr_flags::NON_DEP_LET;
+            }
+            let ov = self.expr_wide.overflow.len() as u32;
+            self.expr_wide.overflow.push(ExprHot {
                 tag: ExprTag::LetE,
                 flags,
-                loose_bvar_range: loose,
+                loose_bvar_range: high_loose.unwrap_or_else(|| expr_uses::exact_loose_range(uses)),
                 a: ty.0,
                 b: value.0,
                 c: body.0,
-            },
-            uses,
-        )
+            });
+            PackedExpr::new(packed_tag::WIDE, 0, ov)
+        };
+        self.push_raw_packed(packed, uses, high_loose, has_fvar)
     }
 
     #[inline]
     pub fn push_uninterned_nat_u64(&mut self, v: u64) -> ExprId {
-        self.push_raw_expr(
-            ExprHot {
-                tag: ExprTag::LitNat,
-                flags: 0,
-                loose_bvar_range: 0,
-                a: v as u32,
-                b: (v >> 32) as u32,
-                c: 0,
-            },
-            0,
-        )
+        let packed = if v <= u32::MAX as u64 {
+            PackedExpr::new(packed_tag::NAT, packed_tag::NAT_INLINE_U32, v as u32)
+        } else {
+            let idx = self.expr_wide.nat64s.len() as u32;
+            self.expr_wide.nat64s.push(v);
+            PackedExpr::new(packed_tag::NAT, packed_tag::NAT_TABLE_U64, idx)
+        };
+        self.push_raw_packed(packed, 0, None, false)
     }
 
     #[inline]
@@ -2343,16 +3669,11 @@ impl GlobalArena {
         }
         let idx = self.cold_bignats.len() as u32;
         self.cold_bignats.push(v.clone());
-        self.push_raw_expr(
-            ExprHot {
-                tag: ExprTag::LitNat,
-                flags: 0,
-                loose_bvar_range: 0,
-                a: 0,
-                b: 0,
-                c: idx + 1,
-            },
+        self.push_raw_packed(
+            PackedExpr::new(packed_tag::NAT, packed_tag::NAT_COLD_BIG, idx),
             0,
+            None,
+            false,
         )
     }
 
@@ -2360,34 +3681,14 @@ impl GlobalArena {
     pub fn push_uninterned_str(&mut self, s: &str) -> ExprId {
         let idx = self.cold_strings.len() as u32;
         self.cold_strings.push(s.into());
-        self.push_raw_expr(
-            ExprHot {
-                tag: ExprTag::LitStr,
-                flags: 0,
-                loose_bvar_range: 0,
-                a: idx,
-                b: 0,
-                c: 0,
-            },
-            0,
-        )
+        self.push_raw_packed(PackedExpr::new(packed_tag::STR, 0, idx), 0, None, false)
     }
 
     #[inline]
     pub fn push_uninterned_bytes(&mut self, b: &[u8]) -> ExprId {
         let idx = self.cold_bytes.len() as u32;
         self.cold_bytes.push(b.into());
-        self.push_raw_expr(
-            ExprHot {
-                tag: ExprTag::LitBytes,
-                flags: 0,
-                loose_bvar_range: 0,
-                a: idx,
-                b: 0,
-                c: 0,
-            },
-            0,
-        )
+        self.push_raw_packed(PackedExpr::new(packed_tag::BYTES, 0, idx), 0, None, false)
     }
 
     #[inline]
@@ -2398,68 +3699,61 @@ impl GlobalArena {
         struct_expr: ExprId,
     ) -> ExprId {
         let uses = self.expr_uses[struct_expr.0 as usize];
-        let flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
-            expr_flags::HAS_LEVEL_PARAM
+        let high_loose = if (uses & expr_uses::HIGH) == 0 {
+            None
         } else {
-            0
+            Some(self.loose_bvar_range(struct_expr))
         };
-        let loose_bvar_range = if (uses & expr_uses::HIGH) == 0 {
-            expr_uses::exact_loose_range(uses)
+        let has_fvar = !self.expr_wide.fvar_exprs.is_empty() && self.expr_has_fvar(struct_expr);
+        let proj_idx = self.expr_wide.projs.len() as u32;
+        self.expr_wide.projs.push((struct_name.0, field_idx));
+        let packed = if proj_idx < packed_tag::MAX_28BIT {
+            PackedExpr::new(packed_tag::PROJ, proj_idx, struct_expr.0)
         } else {
-            self.expr_hot[struct_expr.0 as usize].loose_bvar_range
-        };
-        self.push_raw_expr(
-            ExprHot {
+            let mut flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
+                expr_flags::HAS_LEVEL_PARAM
+            } else {
+                0
+            };
+            if has_fvar {
+                flags |= expr_flags::HAS_FVAR;
+            }
+            let ov = self.expr_wide.overflow.len() as u32;
+            self.expr_wide.overflow.push(ExprHot {
                 tag: ExprTag::Proj,
                 flags,
-                loose_bvar_range,
+                loose_bvar_range: high_loose.unwrap_or_else(|| expr_uses::exact_loose_range(uses)),
                 a: struct_name.0,
                 b: field_idx,
                 c: struct_expr.0,
-            },
-            uses,
-        )
+            });
+            PackedExpr::new(packed_tag::WIDE, 0, ov)
+        };
+        self.push_raw_packed(packed, uses, high_loose, has_fvar)
     }
 
     #[inline]
     pub fn push_uninterned_mdata(&mut self, inner: ExprId) -> ExprId {
         let uses = self.expr_uses[inner.0 as usize];
-        let flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
-            expr_flags::HAS_LEVEL_PARAM
+        let high_loose = if (uses & expr_uses::HIGH) == 0 {
+            None
         } else {
-            0
+            Some(self.loose_bvar_range(inner))
         };
-        let loose_bvar_range = if (uses & expr_uses::HIGH) == 0 {
-            expr_uses::exact_loose_range(uses)
-        } else {
-            self.expr_hot[inner.0 as usize].loose_bvar_range
-        };
-        self.push_raw_expr(
-            ExprHot {
-                tag: ExprTag::MData,
-                flags,
-                loose_bvar_range,
-                a: inner.0,
-                b: 0,
-                c: 0,
-            },
+        let has_fvar = !self.expr_wide.fvar_exprs.is_empty() && self.expr_has_fvar(inner);
+        let next_id = self.expr_packed.len() as u32;
+        self.expr_wide.record_mdata(next_id);
+        self.push_raw_packed(
+            PackedExpr::new(packed_tag::MDATA, 0, inner.0),
             uses,
+            high_loose,
+            has_fvar,
         )
     }
 
     #[inline]
     pub fn push_uninterned_fvar(&mut self, fvar: FVarId) -> ExprId {
-        self.push_raw_expr(
-            ExprHot {
-                tag: ExprTag::FVar,
-                flags: expr_flags::HAS_FVAR,
-                loose_bvar_range: 0,
-                a: fvar.0,
-                b: 0,
-                c: 0,
-            },
-            0,
-        )
+        self.push_raw_packed(PackedExpr::new(packed_tag::FVAR, 0, fvar.0), 0, None, true)
     }
 
     /// Unified entry point for interning any expression node.
@@ -2507,27 +3801,35 @@ impl GlobalArena {
             self.ensure_expr_table_indexed();
         }
         let h = hash_expr_u32_1(ExprTag::BVar, idx);
-        let expr_hot = &self.expr_hot;
+        let expr_packed = &self.expr_packed;
+        let expr_wide = &self.expr_wide;
         let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
-            let e = expr_hot[slot as usize];
-            e.tag == ExprTag::BVar && e.a == idx
+            let p = PackedExpr::from_raw(expr_packed[slot as usize]);
+            if p.tag() == packed_tag::BVAR {
+                p.b() == idx
+            } else if p.tag() == packed_tag::WIDE {
+                let e = expr_wide.overflow[p.b() as usize];
+                e.tag == ExprTag::BVar && e.a == idx
+            } else {
+                false
+            }
         }) {
             Ok(id) => return ExprId(id),
             Err(idx) => idx,
         };
-        let loose = idx.saturating_add(1).min(u16::MAX as u32) as u16;
-        self.push_new_expr_at(
+        let uses = expr_uses::bvar(idx);
+        let high_loose = if (uses & expr_uses::HIGH) != 0 {
+            Some(idx.saturating_add(1).min(u16::MAX as u32) as u16)
+        } else {
+            None
+        };
+        self.push_new_packed_at(
             empty_idx,
             h,
-            ExprHot {
-                tag: ExprTag::BVar,
-                flags: 0,
-                loose_bvar_range: loose,
-                a: idx,
-                b: 0,
-                c: 0,
-            },
-            expr_uses::bvar(idx),
+            PackedExpr::new(packed_tag::BVAR, 0, idx),
+            uses,
+            high_loose,
+            false,
         )
     }
 
@@ -2537,33 +3839,31 @@ impl GlobalArena {
             self.ensure_expr_table_indexed();
         }
         let h = hash_expr_u32_1(ExprTag::Sort, level.0);
-        let expr_hot = &self.expr_hot;
+        let expr_packed = &self.expr_packed;
+        let expr_wide = &self.expr_wide;
         let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
-            let e = expr_hot[slot as usize];
-            e.tag == ExprTag::Sort && e.a == level.0
+            let p = PackedExpr::from_raw(expr_packed[slot as usize]);
+            if p.tag() == packed_tag::SORT {
+                p.b() == level.0
+            } else if p.tag() == packed_tag::WIDE {
+                let e = expr_wide.overflow[p.b() as usize];
+                e.tag == ExprTag::Sort && e.a == level.0
+            } else {
+                false
+            }
         }) {
             Ok(id) => return ExprId(id),
             Err(idx) => idx,
         };
         let has_param = self.level_has_param[level.0 as usize];
-        let flags = if has_param {
-            expr_flags::HAS_LEVEL_PARAM
-        } else {
-            0
-        };
         let uses = if has_param { expr_uses::OPEN_LEVELS } else { 0 };
-        self.push_new_expr_at(
+        self.push_new_packed_at(
             empty_idx,
             h,
-            ExprHot {
-                tag: ExprTag::Sort,
-                flags,
-                loose_bvar_range: 0,
-                a: level.0,
-                b: 0,
-                c: 0,
-            },
+            PackedExpr::new(packed_tag::SORT, 0, level.0),
             uses,
+            None,
+            false,
         )
     }
 
@@ -2573,57 +3873,40 @@ impl GlobalArena {
             self.ensure_expr_table_indexed();
         }
         let h = hash_expr_const(name, levels);
-        let expr_hot = &self.expr_hot;
+        let expr_packed = &self.expr_packed;
+        let expr_wide = &self.expr_wide;
         let cold_levels = &self.cold_levels;
         let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
-            let e = expr_hot[slot as usize];
-            if e.tag != ExprTag::Const || e.a != name.0 || (e.c as usize) != levels.len() {
-                return false;
+            let p = PackedExpr::from_raw(expr_packed[slot as usize]);
+            match p.tag() {
+                packed_tag::CONST => {
+                    p.a() == name.0
+                        && Self::const_levels_of_packed(p, expr_wide, cold_levels) == levels
+                }
+                packed_tag::WIDE => {
+                    let e = expr_wide.overflow[p.b() as usize];
+                    e.tag == ExprTag::Const
+                        && e.a == name.0
+                        && (e.c as usize) == levels.len()
+                        && &cold_levels[e.b as usize..e.b as usize + levels.len()] == levels
+                }
+                _ => false,
             }
-            let start = e.b as usize;
-            &cold_levels[start..start + levels.len()] == levels
         }) {
             Ok(id) => return ExprId(id),
             Err(idx) => idx,
         };
 
-        let mut flags = 0u8;
+        let mut has_param = false;
         for &l in levels {
             if self.level_has_param[l.0 as usize] {
-                flags |= expr_flags::HAS_LEVEL_PARAM;
+                has_param = true;
                 break;
             }
         }
-        let end = self
-            .cold_levels
-            .len()
-            .checked_add(levels.len())
-            .expect("GlobalArena cold_levels length overflow");
-        assert!(
-            end <= u32::MAX as usize,
-            "GlobalArena cold_levels exceeds u32::MAX ({end})"
-        );
-        let start = self.cold_levels.len() as u32;
-        let len = levels.len() as u32;
-        self.cold_levels.extend_from_slice(levels);
-        let uses = if flags != 0 {
-            expr_uses::OPEN_LEVELS
-        } else {
-            0
-        };
-        self.push_new_expr_at(
-            empty_idx,
-            h,
-            ExprHot {
-                tag: ExprTag::Const,
-                flags,
-                loose_bvar_range: 0,
-                a: name.0,
-                b: start,
-                c: len,
-            },
-            uses,
-        )
+        let packed = self.encode_const_packed(name, levels, has_param);
+        let uses = if has_param { expr_uses::OPEN_LEVELS } else { 0 };
+        self.push_new_packed_at(empty_idx, h, packed, uses, None, false)
     }
 
     #[inline]
@@ -2637,8 +3920,32 @@ impl GlobalArena {
         if self.adjacent_pairs.get(index / 64)? & (1 << (index % 64)) == 0 {
             return None;
         }
-        let e = self.expr_hot.get(index)?;
-        (e.tag == tag && e.a == left.0 && e.b == right.0).then_some(ExprId(index as u32))
+        let raw = *self.expr_packed.get(index)?;
+        let p = PackedExpr::from_raw(raw);
+        let ptag = match tag {
+            ExprTag::App => packed_tag::APP,
+            ExprTag::Lam => packed_tag::LAM,
+            ExprTag::ForallE => packed_tag::PI,
+            ExprTag::BVar
+            | ExprTag::Sort
+            | ExprTag::Const
+            | ExprTag::LetE
+            | ExprTag::LitNat
+            | ExprTag::LitStr
+            | ExprTag::Proj
+            | ExprTag::MData
+            | ExprTag::FVar
+            | ExprTag::LitBytes => return None,
+        };
+        let matched = if p.tag() == ptag {
+            p.a() == left.0 && p.b() == right.0
+        } else if p.tag() == packed_tag::WIDE {
+            let e = self.expr_wide.overflow[p.b() as usize];
+            e.tag == tag && e.a == left.0 && e.b == right.0
+        } else {
+            false
+        };
+        matched.then_some(ExprId(index as u32))
     }
 
     #[inline]
@@ -2651,39 +3958,58 @@ impl GlobalArena {
         // Otherwise check the unique adjacent candidate before hashing.
         let next = left.0.max(right.0) as usize + 1;
         let tag = kind.tag();
-        let probe = if next == self.expr_hot.len() {
+        let ptag = kind.packed_tag();
+        let probe = if next == self.expr_packed.len() {
             None
         } else {
             if let Some(id) = self.adjacent_pair(next, tag, left, right) {
                 return id;
             }
             let h = hash_expr_u32_2(tag, left.0, right.0);
-            let exprs = &self.expr_hot;
+            let expr_packed = &self.expr_packed;
+            let expr_wide = &self.expr_wide;
             match self.expr_table.find_or_slot(h, |slot| {
-                let e = exprs[slot as usize];
-                e.tag == tag && e.a == left.0 && e.b == right.0
+                let p = PackedExpr::from_raw(expr_packed[slot as usize]);
+                if p.tag() == ptag {
+                    p.a() == left.0 && p.b() == right.0
+                } else if p.tag() == packed_tag::WIDE {
+                    let e = expr_wide.overflow[p.b() as usize];
+                    e.tag == tag && e.a == left.0 && e.b == right.0
+                } else {
+                    false
+                }
             }) {
                 Ok(id) => return ExprId(id),
                 Err(idx) => Some((idx, h)),
             }
         };
-        let hot = kind.record(
-            left,
-            right,
-            self.expr_hot[left.0 as usize],
-            self.expr_hot[right.0 as usize],
-            &mut self.cold_binders,
-        );
         let left_uses = self.get_expr_uses(left);
         let right_uses = self.get_expr_uses(right);
-        let uses = match kind {
-            BinaryExpr::App => left_uses | right_uses,
-            BinaryExpr::Lam(_) | BinaryExpr::Forall(_) => {
-                left_uses | expr_uses::under_binder(right_uses)
+        let (uses, binder) = match kind {
+            BinaryExpr::App => (left_uses | right_uses, None),
+            BinaryExpr::Lam(cb) | BinaryExpr::Forall(cb) => {
+                (left_uses | expr_uses::under_binder(right_uses), Some(cb))
             }
         };
+        let high_loose = if (uses & expr_uses::HIGH) == 0 {
+            None
+        } else {
+            let r_loose = match kind {
+                BinaryExpr::App => self.loose_bvar_range(right),
+                BinaryExpr::Lam(_) | BinaryExpr::Forall(_) => {
+                    dec_loose(self.loose_bvar_range(right))
+                }
+            };
+            Some(self.loose_bvar_range(left).max(r_loose))
+        };
+        let has_fvar = !self.expr_wide.fvar_exprs.is_empty()
+            && (self.expr_has_fvar(left) || self.expr_has_fvar(right));
+        let next_id = self.expr_packed.len() as u32;
+        let packed = self.encode_binary_packed(
+            next_id, ptag, binder, left, right, uses, high_loose, has_fvar,
+        );
         if let Some((idx, h)) = probe {
-            return self.push_new_expr_at(idx, h, hot, uses);
+            return self.push_new_packed_at(idx, h, packed, uses, high_loose, has_fvar);
         }
         assert!(
             next < MAX_GLOBAL_EXPR_ID,
@@ -2693,8 +4019,14 @@ impl GlobalArena {
             self.adjacent_pairs.resize(next / 64 + 1, 0);
         }
         self.adjacent_pairs[next / 64] |= 1 << (next % 64);
-        self.expr_hot.push(hot);
+        self.expr_packed.push(packed.raw());
         self.expr_uses.push(uses);
+        if let Some(lr) = high_loose {
+            self.expr_wide.high_loose.push((next as u32, lr));
+        }
+        if has_fvar {
+            self.expr_wide.fvar_exprs.push(next as u32);
+        }
         ExprId(next as u32)
     }
 
@@ -2751,76 +4083,109 @@ impl GlobalArena {
             self.ensure_expr_table_indexed();
         }
         let h = hash_expr_let(ty, value, body, non_dep);
-        let expr_hot = &self.expr_hot;
+        let expr_packed = &self.expr_packed;
+        let expr_wide = &self.expr_wide;
         let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
-            let e = expr_hot[slot as usize];
-            e.tag == ExprTag::LetE
-                && e.a == ty.0
-                && e.b == value.0
-                && e.c == body.0
-                && ((e.flags & expr_flags::NON_DEP_LET) != 0) == non_dep
+            let p = PackedExpr::from_raw(expr_packed[slot as usize]);
+            match p.tag() {
+                packed_tag::LET => {
+                    p.b() == body.0
+                        && expr_wide.lets[p.a() as usize] == (ty.0, value.0)
+                        && expr_wide.let_is_non_dep(p.a()) == non_dep
+                }
+                packed_tag::WIDE => {
+                    let e = expr_wide.overflow[p.b() as usize];
+                    e.tag == ExprTag::LetE
+                        && e.a == ty.0
+                        && e.b == value.0
+                        && e.c == body.0
+                        && ((e.flags & expr_flags::NON_DEP_LET) != 0) == non_dep
+                }
+                _ => false,
+            }
         }) {
             Ok(id) => return ExprId(id),
             Err(idx) => idx,
         };
-        let t = self.expr_hot[ty.0 as usize];
-        let v = self.expr_hot[value.0 as usize];
-        let b = self.expr_hot[body.0 as usize];
-        let mut flags = (t.flags | v.flags | b.flags) & PROP_FLAGS;
-        if non_dep {
-            flags |= expr_flags::NON_DEP_LET;
-        }
-        let loose = t
-            .loose_bvar_range
-            .max(v.loose_bvar_range)
-            .max(dec_loose(b.loose_bvar_range));
         let uses = self.get_expr_uses(ty)
             | self.get_expr_uses(value)
             | expr_uses::under_binder(self.get_expr_uses(body));
-        self.push_new_expr_at(
-            empty_idx,
-            h,
-            ExprHot {
+        let high_loose = if (uses & expr_uses::HIGH) == 0 {
+            None
+        } else {
+            Some(
+                self.loose_bvar_range(ty)
+                    .max(self.loose_bvar_range(value))
+                    .max(dec_loose(self.loose_bvar_range(body))),
+            )
+        };
+        let has_fvar = !self.expr_wide.fvar_exprs.is_empty()
+            && (self.expr_has_fvar(ty) || self.expr_has_fvar(value) || self.expr_has_fvar(body));
+        let let_idx = self.expr_wide.push_let(ty.0, value.0, non_dep);
+        let packed = if let_idx < packed_tag::MAX_28BIT {
+            PackedExpr::new(packed_tag::LET, let_idx, body.0)
+        } else {
+            let mut flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
+                expr_flags::HAS_LEVEL_PARAM
+            } else {
+                0
+            };
+            if has_fvar {
+                flags |= expr_flags::HAS_FVAR;
+            }
+            if non_dep {
+                flags |= expr_flags::NON_DEP_LET;
+            }
+            let ov = self.expr_wide.overflow.len() as u32;
+            self.expr_wide.overflow.push(ExprHot {
                 tag: ExprTag::LetE,
                 flags,
-                loose_bvar_range: loose,
+                loose_bvar_range: high_loose.unwrap_or_else(|| expr_uses::exact_loose_range(uses)),
                 a: ty.0,
                 b: value.0,
                 c: body.0,
-            },
-            uses,
-        )
+            });
+            PackedExpr::new(packed_tag::WIDE, 0, ov)
+        };
+        self.push_new_packed_at(empty_idx, h, packed, uses, high_loose, has_fvar)
     }
 
-    /// Intern an inline `u64` natural number literal (`c == 0`).
+    /// Intern an inline `u64` natural number literal.
     pub fn intern_nat_u64(&mut self, v: u64) -> ExprId {
         if self.has_uninterned_exprs {
             self.ensure_expr_table_indexed();
         }
-        let lo = v as u32;
-        let hi = (v >> 32) as u32;
         let h = hash_expr_nat_u64(v);
-        let expr_hot = &self.expr_hot;
+        let expr_packed = &self.expr_packed;
+        let expr_wide = &self.expr_wide;
         let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
-            let e = expr_hot[slot as usize];
-            e.tag == ExprTag::LitNat && e.c == 0 && e.a == lo && e.b == hi
+            let p = PackedExpr::from_raw(expr_packed[slot as usize]);
+            match p.tag() {
+                packed_tag::NAT => match p.a() {
+                    packed_tag::NAT_INLINE_U32 => u64::from(p.b()) == v,
+                    packed_tag::NAT_TABLE_U64 => expr_wide.nat64s[p.b() as usize] == v,
+                    _ => false,
+                },
+                packed_tag::WIDE => {
+                    let e = expr_wide.overflow[p.b() as usize];
+                    e.tag == ExprTag::LitNat
+                        && e.c == 0
+                        && (((e.b as u64) << 32) | (e.a as u64)) == v
+                }
+                _ => false,
+            }
         }) {
             Ok(id) => return ExprId(id),
             Err(idx) => idx,
         };
-        self.push_new_expr_at(
-            empty_idx,
-            h,
-            ExprHot {
-                tag: ExprTag::LitNat,
-                flags: 0,
-                loose_bvar_range: 0,
-                a: lo,
-                b: hi,
-                c: 0,
-            },
-            0,
-        )
+        let packed = if v <= u32::MAX as u64 {
+            PackedExpr::new(packed_tag::NAT, packed_tag::NAT_INLINE_U32, v as u32)
+        } else {
+            let idx = self.expr_wide.nat64s.len() as u32;
+            self.expr_wide.nat64s.push(v);
+            PackedExpr::new(packed_tag::NAT, packed_tag::NAT_TABLE_U64, idx)
+        };
+        self.push_new_packed_at(empty_idx, h, packed, 0, None, false)
     }
 
     /// Intern an arbitrary-precision `BigUint` natural literal.
@@ -2833,29 +4198,34 @@ impl GlobalArena {
             self.ensure_expr_table_indexed();
         }
         let h = hash_expr_nat_big(v);
-        let expr_hot = &self.expr_hot;
+        let expr_packed = &self.expr_packed;
+        let expr_wide = &self.expr_wide;
         let cold_bignats = &self.cold_bignats;
         let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
-            let e = expr_hot[slot as usize];
-            e.tag == ExprTag::LitNat && e.c != 0 && &cold_bignats[(e.c - 1) as usize] == v
+            let p = PackedExpr::from_raw(expr_packed[slot as usize]);
+            match p.tag() {
+                packed_tag::NAT => {
+                    p.a() == packed_tag::NAT_COLD_BIG && &cold_bignats[p.b() as usize] == v
+                }
+                packed_tag::WIDE => {
+                    let e = expr_wide.overflow[p.b() as usize];
+                    e.tag == ExprTag::LitNat && e.c != 0 && &cold_bignats[(e.c - 1) as usize] == v
+                }
+                _ => false,
+            }
         }) {
             Ok(id) => return ExprId(id),
             Err(idx) => idx,
         };
         let idx = self.cold_bignats.len() as u32;
         self.cold_bignats.push(v.clone());
-        self.push_new_expr_at(
+        self.push_new_packed_at(
             empty_idx,
             h,
-            ExprHot {
-                tag: ExprTag::LitNat,
-                flags: 0,
-                loose_bvar_range: 0,
-                a: 0,
-                b: 0,
-                c: idx + 1,
-            },
+            PackedExpr::new(packed_tag::NAT, packed_tag::NAT_COLD_BIG, idx),
             0,
+            None,
+            false,
         )
     }
 
@@ -2865,29 +4235,32 @@ impl GlobalArena {
             self.ensure_expr_table_indexed();
         }
         let h = hash_expr_str(s);
-        let expr_hot = &self.expr_hot;
+        let expr_packed = &self.expr_packed;
+        let expr_wide = &self.expr_wide;
         let cold_strings = &self.cold_strings;
         let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
-            let e = expr_hot[slot as usize];
-            e.tag == ExprTag::LitStr && cold_strings[e.a as usize].as_ref() == s
+            let p = PackedExpr::from_raw(expr_packed[slot as usize]);
+            match p.tag() {
+                packed_tag::STR => cold_strings[p.b() as usize].as_ref() == s,
+                packed_tag::WIDE => {
+                    let e = expr_wide.overflow[p.b() as usize];
+                    e.tag == ExprTag::LitStr && cold_strings[e.a as usize].as_ref() == s
+                }
+                _ => false,
+            }
         }) {
             Ok(id) => return ExprId(id),
             Err(idx) => idx,
         };
         let idx = self.cold_strings.len() as u32;
         self.cold_strings.push(s.into());
-        self.push_new_expr_at(
+        self.push_new_packed_at(
             empty_idx,
             h,
-            ExprHot {
-                tag: ExprTag::LitStr,
-                flags: 0,
-                loose_bvar_range: 0,
-                a: idx,
-                b: 0,
-                c: 0,
-            },
+            PackedExpr::new(packed_tag::STR, 0, idx),
             0,
+            None,
+            false,
         )
     }
 
@@ -2897,29 +4270,32 @@ impl GlobalArena {
             self.ensure_expr_table_indexed();
         }
         let h = hash_expr_bytes(b);
-        let expr_hot = &self.expr_hot;
+        let expr_packed = &self.expr_packed;
+        let expr_wide = &self.expr_wide;
         let cold_bytes = &self.cold_bytes;
         let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
-            let e = expr_hot[slot as usize];
-            e.tag == ExprTag::LitBytes && cold_bytes[e.a as usize].as_ref() == b
+            let p = PackedExpr::from_raw(expr_packed[slot as usize]);
+            match p.tag() {
+                packed_tag::BYTES => cold_bytes[p.b() as usize].as_ref() == b,
+                packed_tag::WIDE => {
+                    let e = expr_wide.overflow[p.b() as usize];
+                    e.tag == ExprTag::LitBytes && cold_bytes[e.a as usize].as_ref() == b
+                }
+                _ => false,
+            }
         }) {
             Ok(id) => return ExprId(id),
             Err(idx) => idx,
         };
         let idx = self.cold_bytes.len() as u32;
         self.cold_bytes.push(b.into());
-        self.push_new_expr_at(
+        self.push_new_packed_at(
             empty_idx,
             h,
-            ExprHot {
-                tag: ExprTag::LitBytes,
-                flags: 0,
-                loose_bvar_range: 0,
-                a: idx,
-                b: 0,
-                c: 0,
-            },
+            PackedExpr::new(packed_tag::BYTES, 0, idx),
             0,
+            None,
+            false,
         )
     }
 
@@ -2933,32 +4309,60 @@ impl GlobalArena {
             self.ensure_expr_table_indexed();
         }
         let h = hash_expr_u32_3(ExprTag::Proj, struct_name.0, field_idx, struct_expr.0);
-        let expr_hot = &self.expr_hot;
+        let expr_packed = &self.expr_packed;
+        let expr_wide = &self.expr_wide;
         let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
-            let e = expr_hot[slot as usize];
-            e.tag == ExprTag::Proj
-                && e.a == struct_name.0
-                && e.b == field_idx
-                && e.c == struct_expr.0
+            let p = PackedExpr::from_raw(expr_packed[slot as usize]);
+            match p.tag() {
+                packed_tag::PROJ => {
+                    p.b() == struct_expr.0
+                        && expr_wide.projs[p.a() as usize] == (struct_name.0, field_idx)
+                }
+                packed_tag::WIDE => {
+                    let e = expr_wide.overflow[p.b() as usize];
+                    e.tag == ExprTag::Proj
+                        && e.a == struct_name.0
+                        && e.b == field_idx
+                        && e.c == struct_expr.0
+                }
+                _ => false,
+            }
         }) {
             Ok(id) => return ExprId(id),
             Err(idx) => idx,
         };
-        let s = self.expr_hot[struct_expr.0 as usize];
         let uses = self.get_expr_uses(struct_expr);
-        self.push_new_expr_at(
-            empty_idx,
-            h,
-            ExprHot {
+        let high_loose = if (uses & expr_uses::HIGH) == 0 {
+            None
+        } else {
+            Some(self.loose_bvar_range(struct_expr))
+        };
+        let has_fvar = !self.expr_wide.fvar_exprs.is_empty() && self.expr_has_fvar(struct_expr);
+        let proj_idx = self.expr_wide.projs.len() as u32;
+        self.expr_wide.projs.push((struct_name.0, field_idx));
+        let packed = if proj_idx < packed_tag::MAX_28BIT {
+            PackedExpr::new(packed_tag::PROJ, proj_idx, struct_expr.0)
+        } else {
+            let mut flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
+                expr_flags::HAS_LEVEL_PARAM
+            } else {
+                0
+            };
+            if has_fvar {
+                flags |= expr_flags::HAS_FVAR;
+            }
+            let ov = self.expr_wide.overflow.len() as u32;
+            self.expr_wide.overflow.push(ExprHot {
                 tag: ExprTag::Proj,
-                flags: s.flags & PROP_FLAGS,
-                loose_bvar_range: s.loose_bvar_range,
+                flags,
+                loose_bvar_range: high_loose.unwrap_or_else(|| expr_uses::exact_loose_range(uses)),
                 a: struct_name.0,
                 b: field_idx,
                 c: struct_expr.0,
-            },
-            uses,
-        )
+            });
+            PackedExpr::new(packed_tag::WIDE, 0, ov)
+        };
+        self.push_new_packed_at(empty_idx, h, packed, uses, high_loose, has_fvar)
     }
 
     pub fn intern_mdata(&mut self, inner: ExprId) -> ExprId {
@@ -2966,28 +4370,38 @@ impl GlobalArena {
             self.ensure_expr_table_indexed();
         }
         let h = hash_expr_u32_1(ExprTag::MData, inner.0);
-        let expr_hot = &self.expr_hot;
+        let expr_packed = &self.expr_packed;
+        let expr_wide = &self.expr_wide;
         let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
-            let e = expr_hot[slot as usize];
-            e.tag == ExprTag::MData && e.a == inner.0
+            let p = PackedExpr::from_raw(expr_packed[slot as usize]);
+            if p.tag() == packed_tag::MDATA {
+                p.b() == inner.0
+            } else if p.tag() == packed_tag::WIDE {
+                let e = expr_wide.overflow[p.b() as usize];
+                e.tag == ExprTag::MData && e.a == inner.0
+            } else {
+                false
+            }
         }) {
             Ok(id) => return ExprId(id),
             Err(idx) => idx,
         };
-        let e = self.expr_hot[inner.0 as usize];
         let uses = self.get_expr_uses(inner);
-        self.push_new_expr_at(
+        let high_loose = if (uses & expr_uses::HIGH) == 0 {
+            None
+        } else {
+            Some(self.loose_bvar_range(inner))
+        };
+        let has_fvar = !self.expr_wide.fvar_exprs.is_empty() && self.expr_has_fvar(inner);
+        let next_id = self.expr_packed.len() as u32;
+        self.expr_wide.record_mdata(next_id);
+        self.push_new_packed_at(
             empty_idx,
             h,
-            ExprHot {
-                tag: ExprTag::MData,
-                flags: e.flags & PROP_FLAGS,
-                loose_bvar_range: e.loose_bvar_range,
-                a: inner.0,
-                b: 0,
-                c: 0,
-            },
+            PackedExpr::new(packed_tag::MDATA, 0, inner.0),
             uses,
+            high_loose,
+            has_fvar,
         )
     }
 
@@ -2997,26 +4411,29 @@ impl GlobalArena {
             self.ensure_expr_table_indexed();
         }
         let h = hash_expr_u32_1(ExprTag::FVar, fvar.0);
-        let expr_hot = &self.expr_hot;
+        let expr_packed = &self.expr_packed;
+        let expr_wide = &self.expr_wide;
         let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
-            let e = expr_hot[slot as usize];
-            e.tag == ExprTag::FVar && e.a == fvar.0
+            let p = PackedExpr::from_raw(expr_packed[slot as usize]);
+            if p.tag() == packed_tag::FVAR {
+                p.b() == fvar.0
+            } else if p.tag() == packed_tag::WIDE {
+                let e = expr_wide.overflow[p.b() as usize];
+                e.tag == ExprTag::FVar && e.a == fvar.0
+            } else {
+                false
+            }
         }) {
             Ok(id) => return ExprId(id),
             Err(idx) => idx,
         };
-        self.push_new_expr_at(
+        self.push_new_packed_at(
             empty_idx,
             h,
-            ExprHot {
-                tag: ExprTag::FVar,
-                flags: expr_flags::HAS_FVAR,
-                loose_bvar_range: 0,
-                a: fvar.0,
-                b: 0,
-                c: 0,
-            },
+            PackedExpr::new(packed_tag::FVAR, 0, fvar.0),
             0,
+            None,
+            true,
         )
     }
 
@@ -3024,86 +4441,149 @@ impl GlobalArena {
     // Fast Hot/Cold Expression Query Methods
     // -------------------------------------------------------------------------
 
+    #[inline(always)]
+    pub fn get_packed(&self, id: ExprId) -> PackedExpr {
+        PackedExpr::from_raw(self.expr_packed[id.0 as usize])
+    }
+
     #[inline]
     pub fn get_expr(&self, id: ExprId) -> ExprHot {
-        self.expr_hot[id.0 as usize]
+        Self::unpack_expr_at(
+            &self.expr_packed,
+            &self.expr_uses,
+            &self.expr_wide,
+            id.0 as usize,
+        )
     }
 
     #[inline]
-    pub fn get_expr_ref(&self, id: ExprId) -> &ExprHot {
-        &self.expr_hot[id.0 as usize]
+    pub fn try_get_expr(&self, id: ExprId) -> Option<ExprHot> {
+        let idx = id.0 as usize;
+        if idx < self.expr_packed.len() {
+            Some(Self::unpack_expr_at(
+                &self.expr_packed,
+                &self.expr_uses,
+                &self.expr_wide,
+                idx,
+            ))
+        } else {
+            None
+        }
     }
 
     #[inline]
-    pub fn get_const_levels(&self, id: ExprId) -> &[LevelId] {
-        let hot = self.expr_hot[id.0 as usize];
-        self.get_const_levels_from_hot(hot)
+    pub fn get_const_levels(&self, id: ExprId) -> ConstLevels<'_> {
+        let p = PackedExpr::from_raw(self.expr_packed[id.0 as usize]);
+        Self::const_levels_of_packed(p, &self.expr_wide, &self.cold_levels)
     }
 
     #[inline]
-    pub fn get_const_levels_from_hot(&self, hot: ExprHot) -> &[LevelId] {
-        debug_assert_eq!(hot.tag, ExprTag::Const);
-        let start = hot.b as usize;
-        let len = hot.c as usize;
-        &self.cold_levels[start..start + len]
+    pub fn get_binder(&self, binder_idx: u32) -> ColdBinder {
+        self.expr_wide.binder_at(binder_idx, &self.cold_binders)
     }
 
     #[inline]
-    pub fn get_binder(&self, cold_idx: u32) -> ColdBinder {
-        self.cold_binders[cold_idx as usize]
+    pub fn num_binders(&self) -> usize {
+        self.expr_wide.binder_entries.len()
     }
 
     #[inline]
     pub fn get_expr_binder(&self, id: ExprId) -> Option<ColdBinder> {
-        let hot = self.expr_hot[id.0 as usize];
-        match hot.tag {
-            ExprTag::Lam | ExprTag::ForallE => Some(self.cold_binders[hot.c as usize]),
-            ExprTag::BVar
-            | ExprTag::Sort
-            | ExprTag::Const
-            | ExprTag::App
-            | ExprTag::LetE
-            | ExprTag::LitNat
-            | ExprTag::LitStr
-            | ExprTag::LitBytes
-            | ExprTag::Proj
-            | ExprTag::MData
-            | ExprTag::FVar => None,
+        let raw = *self.expr_packed.get(id.0 as usize)?;
+        let p = PackedExpr::from_raw(raw);
+        match p.tag() {
+            packed_tag::LAM | packed_tag::PI => {
+                self.expr_wide.find_binder(id.0, &self.cold_binders)
+            }
+            packed_tag::WIDE => {
+                let hot = self.expr_wide.overflow.get(p.b() as usize).copied()?;
+                match hot.tag {
+                    ExprTag::Lam | ExprTag::ForallE => {
+                        self.cold_binders.get(hot.c as usize).copied()
+                    }
+                    ExprTag::BVar
+                    | ExprTag::Sort
+                    | ExprTag::Const
+                    | ExprTag::App
+                    | ExprTag::LetE
+                    | ExprTag::LitNat
+                    | ExprTag::LitStr
+                    | ExprTag::Proj
+                    | ExprTag::MData
+                    | ExprTag::FVar
+                    | ExprTag::LitBytes => None,
+                }
+            }
+            _ => None,
         }
     }
 
     #[inline]
     pub fn get_lit_nat_u64(&self, id: ExprId) -> Option<u64> {
-        let hot = self.expr_hot[id.0 as usize];
-        if hot.tag == ExprTag::LitNat && hot.c == 0 {
-            Some(((hot.b as u64) << 32) | (hot.a as u64))
-        } else {
-            None
+        let p = PackedExpr::from_raw(self.expr_packed[id.0 as usize]);
+        match p.tag() {
+            packed_tag::NAT => match p.a() {
+                packed_tag::NAT_INLINE_U32 => Some(u64::from(p.b())),
+                packed_tag::NAT_TABLE_U64 => Some(self.expr_wide.nat64s[p.b() as usize]),
+                _ => None,
+            },
+            packed_tag::WIDE => {
+                let hot = self.expr_wide.overflow[p.b() as usize];
+                if hot.tag == ExprTag::LitNat && hot.c == 0 {
+                    Some(((hot.b as u64) << 32) | (hot.a as u64))
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
     }
 
     #[inline]
     pub fn get_lit_bignat(&self, id: ExprId) -> Option<&BigUint> {
-        let hot = self.expr_hot[id.0 as usize];
-        if hot.tag == ExprTag::LitNat && hot.c != 0 {
-            Some(&self.cold_bignats[(hot.c - 1) as usize])
-        } else {
-            None
+        let p = PackedExpr::from_raw(self.expr_packed[id.0 as usize]);
+        match p.tag() {
+            packed_tag::NAT if p.a() == packed_tag::NAT_COLD_BIG => {
+                Some(&self.cold_bignats[p.b() as usize])
+            }
+            packed_tag::WIDE => {
+                let hot = self.expr_wide.overflow[p.b() as usize];
+                if hot.tag == ExprTag::LitNat && hot.c != 0 {
+                    Some(&self.cold_bignats[(hot.c - 1) as usize])
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
     }
 
     #[inline]
     pub fn get_lit_str(&self, id: ExprId) -> &str {
-        let hot = self.expr_hot[id.0 as usize];
-        debug_assert_eq!(hot.tag, ExprTag::LitStr);
-        &self.cold_strings[hot.a as usize]
+        let p = PackedExpr::from_raw(self.expr_packed[id.0 as usize]);
+        let idx = if p.tag() == packed_tag::WIDE {
+            let hot = self.expr_wide.overflow[p.b() as usize];
+            debug_assert_eq!(hot.tag, ExprTag::LitStr);
+            hot.a
+        } else {
+            debug_assert_eq!(p.tag(), packed_tag::STR);
+            p.b()
+        };
+        &self.cold_strings[idx as usize]
     }
 
     #[inline]
     pub fn get_lit_bytes(&self, id: ExprId) -> &[u8] {
-        let hot = self.expr_hot[id.0 as usize];
-        debug_assert_eq!(hot.tag, ExprTag::LitBytes);
-        &self.cold_bytes[hot.a as usize]
+        let p = PackedExpr::from_raw(self.expr_packed[id.0 as usize]);
+        let idx = if p.tag() == packed_tag::WIDE {
+            let hot = self.expr_wide.overflow[p.b() as usize];
+            debug_assert_eq!(hot.tag, ExprTag::LitBytes);
+            hot.a
+        } else {
+            debug_assert_eq!(p.tag(), packed_tag::BYTES);
+            p.b()
+        };
+        &self.cold_bytes[idx as usize]
     }
 
     #[inline]
@@ -3119,18 +4599,48 @@ impl GlobalArena {
     }
 
     #[inline]
+    pub fn expr_has_fvar(&self, id: ExprId) -> bool {
+        if !self.expr_wide.overflow.is_empty() {
+            let p = PackedExpr::from_raw(self.expr_packed[id.0 as usize]);
+            if p.tag() == packed_tag::WIDE {
+                return (self.expr_wide.overflow[p.b() as usize].flags & expr_flags::HAS_FVAR) != 0;
+            }
+        }
+        self.expr_wide.has_fvar(id.0)
+    }
+
+    #[inline]
     pub fn expr_has_level_param(&self, id: ExprId) -> bool {
-        (self.expr_hot[id.0 as usize].flags & expr_flags::HAS_LEVEL_PARAM) != 0
+        if !self.expr_wide.overflow.is_empty() {
+            let p = PackedExpr::from_raw(self.expr_packed[id.0 as usize]);
+            if p.tag() == packed_tag::WIDE {
+                return (self.expr_wide.overflow[p.b() as usize].flags
+                    & expr_flags::HAS_LEVEL_PARAM)
+                    != 0;
+            }
+        }
+        (self.expr_uses[id.0 as usize] & expr_uses::OPEN_LEVELS) != 0
     }
 
     #[inline]
     pub fn expr_is_closed(&self, id: ExprId) -> bool {
-        self.expr_hot[id.0 as usize].loose_bvar_range == 0
+        self.loose_bvar_range(id) == 0
     }
 
     #[inline]
     pub fn loose_bvar_range(&self, id: ExprId) -> u16 {
-        self.expr_hot[id.0 as usize].loose_bvar_range
+        if !self.expr_wide.overflow.is_empty() {
+            let p = PackedExpr::from_raw(self.expr_packed[id.0 as usize]);
+            if p.tag() == packed_tag::WIDE {
+                return self.expr_wide.overflow[p.b() as usize].loose_bvar_range;
+            }
+        }
+        let u = self.expr_uses[id.0 as usize];
+        if (u & expr_uses::HIGH) == 0 {
+            expr_uses::exact_loose_range(u)
+        } else {
+            self.expr_wide.find_high_loose(id.0).unwrap_or(u16::MAX)
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -3212,7 +4722,7 @@ impl GlobalArena {
 
     #[inline]
     pub fn num_exprs(&self) -> usize {
-        self.expr_hot.len()
+        self.expr_packed.len()
     }
 
     #[inline]
@@ -3231,7 +4741,8 @@ impl GlobalArena {
             names_len: self.names.len(),
             names_bytes_len: self.names.bytes_len(),
             levels_len: self.levels.len(),
-            exprs_len: self.expr_hot.len(),
+            exprs_len: self.expr_packed.len(),
+            wide: self.expr_wide.checkpoint(),
             cold_binders_len: self.cold_binders.len(),
             cold_levels_len: self.cold_levels.len(),
             cold_bignats_len: self.cold_bignats.len(),
@@ -3267,11 +4778,12 @@ impl GlobalArena {
             self.levels.len()
         );
         assert!(
-            ckpt.exprs_len <= self.expr_hot.len(),
+            ckpt.exprs_len <= self.expr_packed.len(),
             "ArenaCheckpoint exprs_len ({}) out of bounds (<= {})",
             ckpt.exprs_len,
-            self.expr_hot.len()
+            self.expr_packed.len()
         );
+        self.expr_wide.assert_checkpoint_valid(ckpt.wide);
         assert!(
             ckpt.cold_binders_len <= self.cold_binders.len(),
             "ArenaCheckpoint cold_binders_len ({}) out of bounds (<= {})",
@@ -3333,7 +4845,7 @@ impl GlobalArena {
             |slot| hash_level_node(levels[slot as usize]),
         );
 
-        let old_exprs_len = self.expr_hot.len();
+        let old_exprs_len = self.expr_packed.len();
         if self.skip_expr_side_caches
             && self.expr_table.len == 0
             && self.expr_table.slots.is_empty()
@@ -3341,7 +4853,8 @@ impl GlobalArena {
             // Pure uninterned mode: O(1) rollback with zero hash-table or side-cache scanning.
             debug_assert!(self.adjacent_pairs.is_empty());
         } else {
-            let expr_hot = &self.expr_hot;
+            let expr_packed = &self.expr_packed;
+            let expr_wide = &self.expr_wide;
             let cold_levels = &self.cold_levels;
             let cold_bignats = &self.cold_bignats;
             let cold_strings = &self.cold_strings;
@@ -3358,7 +4871,8 @@ impl GlobalArena {
                 },
                 |slot| {
                     Self::rehash_expr_slot(
-                        expr_hot,
+                        expr_packed,
+                        expr_wide,
                         cold_levels,
                         cold_bignats,
                         cold_strings,
@@ -3404,7 +4918,8 @@ impl GlobalArena {
 
         self.levels.truncate(ckpt.levels_len);
         self.level_has_param.truncate(ckpt.levels_len);
-        self.expr_hot.truncate(ckpt.exprs_len);
+        self.expr_packed.truncate(ckpt.exprs_len);
+        self.expr_wide.rollback(ckpt.wide, ckpt.exprs_len);
         self.expr_uses.truncate(ckpt.exprs_len);
         self.cold_binders.truncate(ckpt.cold_binders_len);
         self.cold_levels.truncate(ckpt.cold_levels_len);
@@ -3427,7 +4942,7 @@ impl GlobalArena {
 
         maybe_shrink_vec(&mut self.levels, ckpt.levels_len, 16_384);
         maybe_shrink_vec(&mut self.level_has_param, ckpt.levels_len, 16_384);
-        maybe_shrink_vec(&mut self.expr_hot, ckpt.exprs_len, 65_536);
+        maybe_shrink_vec(&mut self.expr_packed, ckpt.exprs_len, 65_536);
         maybe_shrink_vec(&mut self.expr_uses, ckpt.exprs_len, 65_536);
         maybe_shrink_vec(&mut self.adjacent_pairs, ckpt.exprs_len.div_ceil(64), 1024);
         maybe_shrink_vec(&mut self.cold_binders, ckpt.cold_binders_len, 16_384);
@@ -3562,7 +5077,7 @@ mod tests {
             let mark = arena.checkpoint();
             for extra in [1, 2 * n] {
                 let gone = arena.intern_app(tail, first);
-                let raw = arena.get_expr(gone);
+                let raw = arena.get_packed(gone).raw();
                 let _ = arena.intern_app(first, tail);
                 for i in 0..extra {
                     let _ = arena.intern_nat_u64(i as u64);
@@ -3574,11 +5089,11 @@ mod tests {
                 assert_eq!(arena.checkpoint(), mark);
                 assert_eq!(arena.expr_table.len, 2);
                 // A public vector append must not inherit a discarded adjacent_pairs bit.
-                arena.expr_hot.push(raw);
+                arena.expr_packed.push(raw);
                 assert!(arena
                     .adjacent_pair(gone.0 as usize, ExprTag::App, tail, first)
                     .is_none());
-                arena.expr_hot.pop();
+                arena.expr_packed.pop();
                 let new = arena.intern_forall(NameId::ANONYMOUS, tail, first, BinderInfo::Default);
                 assert_eq!(new, gone);
                 assert_eq!(
@@ -3682,6 +5197,7 @@ mod tests {
     #[test]
     fn expr_hot_is_strictly_16_bytes() {
         assert_eq!(std::mem::size_of::<ExprHot>(), 16);
+        assert_eq!(std::mem::size_of::<PackedExpr>(), 8);
     }
 
     #[test]
@@ -3738,7 +5254,8 @@ mod tests {
         assert_eq!(lam_x, lam_y);
         assert_eq!(lam_x, lam_z);
         // Only one cold binder should have been allocated for all 3 alpha-eq lambdas.
-        assert_eq!(arena.cold_binders.len(), 1);
+        assert_eq!(arena.num_binders(), 1);
+        assert_eq!(arena.cold_binders.len(), 0);
 
         let pi_x = arena.intern_forall(nx, prop, b0, BinderInfo::StrictImplicit);
         let pi_y = arena.intern_forall(ny, prop, b0, BinderInfo::Default);
@@ -4015,7 +5532,7 @@ mod tests {
             assert_eq!(arena.names.len(), ckpt.names_len);
             assert_eq!(arena.levels.len(), ckpt.levels_len);
             assert_eq!(arena.level_has_param.len(), ckpt.levels_len);
-            assert_eq!(arena.expr_hot.len(), ckpt.exprs_len);
+            assert_eq!(arena.expr_packed.len(), ckpt.exprs_len);
             assert_eq!(arena.cold_binders.len(), ckpt.cold_binders_len);
             assert_eq!(arena.cold_levels.len(), ckpt.cold_levels_len);
             assert_eq!(arena.cold_bignats.len(), ckpt.cold_bignats_len);
@@ -4124,5 +5641,210 @@ mod tests {
             );
         }
         assert_eq!(arena.intern_nat_u64(300), ExprId(300));
+    }
+
+    #[test]
+    fn issue425_packed_expr_8b_inline_const_wide_store_and_rollback() {
+        assert_eq!(std::mem::size_of::<PackedExpr>(), 8);
+        let mut a = GlobalArena::new();
+        let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let nv = a.intern_name_str(NameId::ANONYMOUS, "v");
+        let nc = a.intern_name_str(NameId::ANONYMOUS, "C425");
+        let lu = a.intern_level(LevelNode::Param(nu));
+        let lv = a.intern_level(LevelNode::Param(nv));
+
+        let c0 = a.intern_const(nc, &[]);
+        let c1 = a.intern_const(nc, &[lu]);
+        // 0- and 1-level Consts stay inline in `PackedExpr`, consuming zero `cold_levels` slots.
+        assert!(a.cold_levels.is_empty());
+        assert!(a.expr_wide.const_spans.is_empty());
+        assert_eq!(a.get_const_levels(c0).as_slice(), &[]);
+        assert_eq!(a.get_const_levels(c1).as_slice(), &[lu]);
+
+        let ckpt = a.checkpoint();
+        let c2 = a.intern_const(nc, &[lu, lv]);
+        assert_eq!(a.cold_levels.len(), 2);
+        assert_eq!(a.expr_wide.const_spans.len(), 1);
+        assert_eq!(a.get_const_levels(c2).as_slice(), &[lu, lv]);
+
+        let prop = a.intern_sort(LevelId::ZERO);
+        let b70 = a.intern_bvar(70);
+        assert_eq!(a.loose_bvar_range(b70), 71);
+        let fvar = a.intern_fvar(FVarId(12));
+        assert!(a.expr_has_fvar(fvar));
+        let lam = a.intern_lam(nu, prop, b70, BinderInfo::Implicit);
+        assert!(a.cold_binders.is_empty(), "29-bit binder must stay inline");
+        assert_eq!(
+            a.get_expr_binder(lam),
+            Some(ColdBinder {
+                name: nu,
+                info: BinderInfo::Implicit
+            })
+        );
+        let let_nd = a.intern_let(nv, prop, c1, fvar, true);
+        assert_ne!(a.get_expr(let_nd).flags & expr_flags::NON_DEP_LET, 0);
+        assert!(a.expr_has_fvar(let_nd));
+        let n64 = a.intern_nat_u64(1u64 << 50);
+        assert_eq!(a.get_lit_nat_u64(n64), Some(1u64 << 50));
+        let proj = a.intern_proj(nc, 3, c2);
+        assert_eq!(a.get_expr(proj).b, 3);
+        let md = a.intern_mdata(proj);
+        assert_eq!(a.get_expr(md).a, proj.0);
+
+        a.rollback(ckpt);
+        assert_eq!(a.checkpoint(), ckpt);
+        assert!(a.cold_levels.is_empty());
+        assert!(a.expr_wide.const_spans.is_empty());
+        assert!(a.expr_wide.binder_entries.is_empty());
+        assert!(a.expr_wide.lets.is_empty());
+        assert!(a.expr_wide.projs.is_empty());
+        assert!(a.expr_wide.nat64s.is_empty());
+        assert!(a.expr_wide.high_loose.is_empty());
+        assert!(a.expr_wide.fvar_exprs.is_empty());
+        assert_eq!(a.get_const_levels(c1).as_slice(), &[lu]);
+    }
+
+    #[test]
+    fn pr459_p0_snapshot_aliased_cold_levels_zero_copy_no_quadratic_oom() {
+        let mut names = CompactNames::new();
+        let nu = names.intern_str(NameId::ANONYMOUS, "u");
+        let nc = names.intern_str(NameId::ANONYMOUS, "C");
+        let levels = vec![LevelNode::Zero, LevelNode::Param(nu)];
+        // 2048 shared levels + 1 trailing inline-singleton level (mimicking `write_sec_cold`).
+        let mut cold_levels = vec![LevelId(1); 2048];
+        cold_levels.push(LevelId(0));
+
+        // 4096 Const nodes all aliasing the same 2048-level slice (would copy 8.4M LevelIds
+        // under the old copying loop), plus 1 singleton Const pointing at the trailing slot.
+        let mut expr_hot = Vec::with_capacity(4097);
+        for _ in 0..4096 {
+            expr_hot.push(ExprHot {
+                tag: ExprTag::Const,
+                flags: expr_flags::HAS_LEVEL_PARAM,
+                loose_bvar_range: 0,
+                a: nc.0,
+                b: 0,
+                c: 2048,
+            });
+        }
+        expr_hot.push(ExprHot {
+            tag: ExprTag::Const,
+            flags: 0,
+            loose_bvar_range: 0,
+            a: nc.0,
+            b: 2048,
+            c: 1,
+        });
+
+        let arena = GlobalArena::from_snapshot_parts_recomputed(SnapshotArenaParts {
+            names,
+            levels,
+            expr_hot,
+            expr_uses: Vec::new(),
+            cold_binders: Vec::new(),
+            cold_levels,
+            cold_bignats: Vec::new(),
+            cold_strings: Vec::new(),
+            decls: Vec::new(),
+            inductive_blocks: Vec::new(),
+            extra_theorems: Vec::new(),
+            uninterned_exprs: true,
+        })
+        .expect("aliased snapshot cold_levels must load in O(1) cold_levels memory");
+
+        // Zero copying: cold_levels keeps only the 2048 referenced entries, trailing singleton stripped.
+        assert_eq!(arena.cold_levels.len(), 2048);
+        assert_eq!(arena.get_const_levels(ExprId(0)).as_slice().len(), 2048);
+        assert_eq!(arena.get_const_levels(ExprId(4095)).as_slice().len(), 2048);
+        assert_eq!(
+            arena.get_const_levels(ExprId(4096)).as_slice(),
+            &[LevelId(0)]
+        );
+    }
+
+    #[test]
+    fn pr459_p2_append_uninterned_split_bulk_atomic_on_error() {
+        let mut dst = GlobalArena::new_uninterned();
+        let n0 = dst.intern_name_str(NameId::ANONYMOUS, "Base");
+        let l0 = dst.intern_level(LevelNode::Param(n0));
+        let prop = dst.intern_sort(LevelId::ZERO);
+        let let0 = dst.intern_let(n0, prop, prop, prop, true);
+        let _ = let0;
+        let _ = dst.intern_const(n0, &[l0, LevelId::ZERO]);
+        let _ = dst.intern_nat_u64(1u64 << 40);
+        let _ = dst.intern_proj(n0, 0, prop);
+
+        let before_packed_len = dst.expr_packed.len();
+        let before_uses_len = dst.expr_uses.len();
+        let before_cold_binders = dst.cold_binders.len();
+        let before_cold_levels = dst.cold_levels.len();
+        let before_cold_bignats = dst.cold_bignats.len();
+        let before_cold_strings = dst.cold_strings.len();
+        let before_const_spans = dst.expr_wide.const_spans.len();
+        let before_lets = dst.expr_wide.lets.len();
+        let before_let_nd = dst.expr_wide.let_non_dep_bits.clone();
+        let before_projs = dst.expr_wide.projs.len();
+        let before_nat64s = dst.expr_wide.nat64s.len();
+        let before_high_loose = dst.expr_wide.high_loose.len();
+        let before_fvar = dst.expr_wide.fvar_exprs.len();
+        let before_overflow = dst.expr_wide.overflow.len();
+        let before_first_mdata = dst.expr_wide.first_mdata_expr;
+
+        let mut src_packed = vec![
+            PackedExpr::new(packed_tag::SORT, 0, 0).raw(),
+            PackedExpr::new(packed_tag::BYTES, 0, 0).raw(), // triggers Err
+        ];
+        let mut src_uses = vec![0u16, 0u16];
+        let mut src_wide = WideStore::new();
+        src_wide.const_spans.push((0, 1));
+        src_wide.push_let(0, 0, true);
+        src_wide.projs.push((0, 1));
+        src_wide.nat64s.push(12345);
+        src_wide.high_loose.push((0, 100));
+        src_wide.fvar_exprs.push(0);
+        src_wide.record_mdata(0);
+        let mut src_binders = vec![ColdBinder {
+            name: NameId::ANONYMOUS,
+            info: BinderInfo::Default,
+        }];
+        let mut src_levels = vec![LevelId::ZERO];
+        let mut src_bignats = vec![BigUint::from(99u32)];
+        let mut src_strings: Vec<Box<str>> = vec!["tmp".into()];
+
+        let name_map = vec![NameId::ANONYMOUS, n0];
+        let level_map = vec![LevelId::ZERO, l0];
+        let err = dst
+            .append_uninterned_exprs_split_bulk(
+                &mut src_packed,
+                &mut src_uses,
+                &mut src_wide,
+                &mut src_binders,
+                &mut src_levels,
+                &mut src_bignats,
+                &mut src_strings,
+                0,
+                0,
+                &name_map,
+                &level_map,
+            )
+            .expect_err("LitBytes in split bulk append must return Err");
+        assert_eq!(err.code, "olean_format");
+
+        // Destination arena must be 100% untouched on error.
+        assert_eq!(dst.expr_packed.len(), before_packed_len);
+        assert_eq!(dst.expr_uses.len(), before_uses_len);
+        assert_eq!(dst.cold_binders.len(), before_cold_binders);
+        assert_eq!(dst.cold_levels.len(), before_cold_levels);
+        assert_eq!(dst.cold_bignats.len(), before_cold_bignats);
+        assert_eq!(dst.cold_strings.len(), before_cold_strings);
+        assert_eq!(dst.expr_wide.const_spans.len(), before_const_spans);
+        assert_eq!(dst.expr_wide.lets.len(), before_lets);
+        assert_eq!(dst.expr_wide.let_non_dep_bits, before_let_nd);
+        assert_eq!(dst.expr_wide.projs.len(), before_projs);
+        assert_eq!(dst.expr_wide.nat64s.len(), before_nat64s);
+        assert_eq!(dst.expr_wide.high_loose.len(), before_high_loose);
+        assert_eq!(dst.expr_wide.fvar_exprs.len(), before_fvar);
+        assert_eq!(dst.expr_wide.overflow.len(), before_overflow);
+        assert_eq!(dst.expr_wide.first_mdata_expr, before_first_mdata);
     }
 }
