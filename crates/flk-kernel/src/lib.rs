@@ -160,18 +160,18 @@ pub(crate) const NATIVE_DEPTH_LIMIT: u32 = 96;
 ))]
 pub(crate) const NATIVE_DEPTH_LIMIT: u32 = 256;
 
-/// Soft capacity thresholds leaving 1 Mi-entry headroom before 31/32-bit index limits
-/// (and below `DenseStorage::B25`'s 75% load threshold on `wasm32`) so untrusted huge
-/// inputs decline cleanly instead of aborting on table overflow or linear-memory OOM.
-#[cfg(not(target_arch = "wasm32"))]
-const MAX_HEAP_VALS: usize = (ABS as usize) - (1 << 20);
-#[cfg(target_arch = "wasm32")]
-const MAX_HEAP_VALS: usize = ((1usize << 25) / 4) * 3 - (1 << 20);
+/// Soft capacity thresholds leaving >= 2 Mi-entry headroom strictly below `DenseStorage`'s
+/// maximum 75% grow threshold (`B31` -> 1.61B on 64-bit, `B25` -> 25.1M on 32-bit/`wasm32`)
+/// so untrusted huge inputs decline cleanly before hitting max table capacity.
+#[cfg(target_pointer_width = "64")]
+pub(crate) const MAX_HEAP_VALS: usize = 1_500_000_000;
+#[cfg(not(target_pointer_width = "64"))]
+pub(crate) const MAX_HEAP_VALS: usize = 22_000_000;
 const MAX_HEAP_ARGS: usize = (u32::MAX as usize) - (1 << 20);
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) const MAX_HEAP_ENVS: usize = (ABS as usize) - (1 << 20);
-#[cfg(target_arch = "wasm32")]
-pub(crate) const MAX_HEAP_ENVS: usize = ((1usize << 25) / 4) * 3 - (1 << 20);
+#[cfg(target_pointer_width = "64")]
+pub(crate) const MAX_HEAP_ENVS: usize = 1_500_000_000;
+#[cfg(not(target_pointer_width = "64"))]
+pub(crate) const MAX_HEAP_ENVS: usize = 22_000_000;
 const MAX_CALL_ARITY: usize = 1 << 24;
 
 /// Hard cap on native OS-stack recursion (`self.depth`) to prevent `SIGABRT` stack
