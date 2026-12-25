@@ -217,6 +217,9 @@ impl<'a> Check<'a> {
 
     #[inline]
     pub(crate) fn v(&mut self, t: Val) -> V {
+        if let Val::Sort(0) = t {
+            return 1;
+        }
         if let Some(existing) = self.h.ids.insert(&self.h.val, t) {
             return existing;
         }
@@ -643,8 +646,28 @@ impl<'a> Check<'a> {
     /// Allocate a deterministic reusable eigen-variable avoiding all slots in `top` and `domain`.
     #[inline(always)]
     pub(crate) fn eigen(&mut self, domain: V, top: u32) -> V {
+        const EIGEN_CACHE_BITS: u32 = 12;
         let used = merge(top, self.top(domain));
-        self.v(Val::Local(locals::fresh(used, domain), domain))
+        let id = locals::fresh(used, domain);
+        let key = (u64::from(id) << 32) | u64::from(domain);
+        let idx = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - EIGEN_CACHE_BITS)) as usize;
+        if let Some(&(ck, cv)) = self.h.eigen_cache.get(idx) {
+            if ck == key {
+                return cv;
+            }
+        }
+        self.eigen_miss(id, domain, key, idx)
+    }
+
+    #[inline(never)]
+    fn eigen_miss(&mut self, id: u32, domain: V, key: u64, idx: usize) -> V {
+        const EIGEN_CACHE_LEN: usize = 1 << 12;
+        let v = self.v(Val::Local(id, domain));
+        if self.h.eigen_cache.is_empty() {
+            self.h.eigen_cache = vec![(0, 0); EIGEN_CACHE_LEN];
+        }
+        self.h.eigen_cache[idx] = (key, v);
+        v
     }
 
     #[inline]
@@ -740,7 +763,7 @@ impl<'a> Check<'a> {
 
     #[inline]
     pub(crate) fn push(&mut self, env: Env, x: V) -> Env {
-        const PUSH_CACHE_BITS: u32 = 14;
+        const PUSH_CACHE_BITS: u32 = 15;
         if x == 1 {
             let v = self.h.env[env as usize].pad;
             if v != 0 {
@@ -787,7 +810,7 @@ impl<'a> Check<'a> {
 
     #[inline(never)]
     fn push_miss(&mut self, env: Env, x: V, key: u64, hash: u32, pidx: usize) -> Env {
-        const PUSH_CACHE_LEN: usize = 1 << 14;
+        const PUSH_CACHE_LEN: usize = 1 << 15;
         let nodes = &self.h.env;
         if let Some(id) = self.h.eids.register(nodes.len(), hash, |i| {
             nodes[i].jump[1] == env && nodes[i].slot == x

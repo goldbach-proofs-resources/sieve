@@ -11,9 +11,11 @@ use super::source::{
     SORT_ARITY_TYPE_BIT, TAG_BVAR, TAG_LAM, TAG_PI,
 };
 use super::{
-    Check, Env, Scope, SmallArgs, V2Error, Val, ABS, MAX_CHECKED_BINDERS, MAX_SEMANTIC_DEPTH,
-    NATIVE_DEPTH_LIMIT, R, V,
+    Check, Env, Scope, SmallArgs, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V,
 };
+
+const CHECKED_BINDERS_BITS: u32 = 15;
+const CHECKED_BINDERS_LEN: usize = 1 << CHECKED_BINDERS_BITS;
 
 impl Check<'_> {
     #[inline]
@@ -38,6 +40,30 @@ impl Check<'_> {
 
     pub(crate) fn declaration(&mut self, d: DeclEntry) -> R<()> {
         let ctx = self.decl_ctx(d);
+        match d.kind {
+            DeclKind::Thm(e)
+                if self.depth < NATIVE_DEPTH_LIMIT
+                    && self.p.expr(d.ty).tag() == TAG_PI
+                    && self.p.expr(e).tag() == TAG_LAM =>
+            {
+                return self.declaration_check_raw(d.ty, e, ctx, true);
+            }
+            DeclKind::Def { rhs: e, .. } | DeclKind::Opaque(e)
+                if self.depth < NATIVE_DEPTH_LIMIT
+                    && self.p.expr(d.ty).tag() == TAG_PI
+                    && self.p.expr(e).tag() == TAG_LAM =>
+            {
+                return self.declaration_check_raw(d.ty, e, ctx, false);
+            }
+            DeclKind::Axiom
+            | DeclKind::Def { .. }
+            | DeclKind::Thm(_)
+            | DeclKind::Opaque(_)
+            | DeclKind::Quot(_)
+            | DeclKind::Ind(_)
+            | DeclKind::Ctor(_)
+            | DeclKind::Rec(_) => {}
+        }
         let ty = self.eval(d.ty, ctx)?;
         let level = self.sort(ty)?;
         match d.kind {
@@ -62,6 +88,96 @@ impl Check<'_> {
                 "orphaned structural declaration",
             )),
         }
+    }
+
+    /// Direct lockstep raw `TAG_PI`/`TAG_LAM` declaration checker: avoids building outermost
+    /// `Val::Pi`/`Val::Lam` closures, `capture()`, `checked_binders`, and duplicate domain
+    /// evaluation/sorting while preserving exact type-before-body error precedence.
+    #[inline(never)]
+    fn declaration_check_raw(&mut self, ty_e: E, rhs_e: E, ctx: Env, is_thm: bool) -> R<()> {
+        let mut dom_levels = SmallArgs::new();
+        let mut te = ty_e;
+        let mut ve = rhs_e;
+        let mut tenv = ctx;
+        let mut venv = ctx;
+        while self.p.expr(te).tag() == TAG_PI && self.p.expr(ve).tag() == TAG_LAM {
+            let tnode = self.p.expr(te);
+            let vnode = self.p.expr(ve);
+            if tnode.a() != vnode.a() {
+                break;
+            }
+            self.tick_step()?;
+            let dom = self.eval(tnode.a(), tenv)?;
+            let uk = self.sort(dom)?;
+            dom_levels.push(uk);
+            let next_te = tnode.b();
+            let next_ve = vnode.b();
+            let tu = self.p.uses[next_te as usize];
+            let vu = self.p.uses[next_ve as usize];
+            let t_zero = (tu & BVAR_MASK) == 0;
+            let v_zero = (vu & BVAR_MASK) == 0;
+            let t_b0 = (tu & 1) != 0;
+            let v_b0 = (vu & 1) != 0;
+            let x = if !t_b0 && !v_b0 {
+                1
+            } else {
+                let used_top = merge(
+                    merge(self.h.env[tenv as usize].top, self.h.env[venv as usize].top),
+                    self.top(dom),
+                );
+                self.eigen(dom, used_top)
+            };
+            let was_same = tenv == venv;
+            let next_tenv = self.extend(tenv, x, next_te);
+            let same_env = was_same && t_zero == v_zero && (t_zero || t_b0 == v_b0);
+            let next_venv = if same_env {
+                next_tenv
+            } else {
+                self.extend(venv, x, next_ve)
+            };
+            te = next_te;
+            ve = next_ve;
+            tenv = next_tenv;
+            venv = next_venv;
+        }
+        // Finish verifying the remaining type telescope before checking the body.
+        let mut rem_te = te;
+        let mut rem_tenv = tenv;
+        while self.p.expr(rem_te).tag() == TAG_PI {
+            self.tick_step()?;
+            let pi = self.p.expr(rem_te);
+            let dom = self.eval(pi.a(), rem_tenv)?;
+            let uk = self.sort(dom)?;
+            dom_levels.push(uk);
+            let next_e = pi.b();
+            let xk = if (self.p.uses[next_e as usize] & 1) == 0 {
+                1
+            } else {
+                self.eigen(dom, self.h.env[rem_tenv as usize].top)
+            };
+            rem_te = next_e;
+            rem_tenv = self.extend(rem_tenv, xk, rem_te);
+        }
+        let tail = self.eval(rem_te, rem_tenv)?;
+        let mut level = self.sort(tail)?;
+        if level != 0 {
+            for &uk in dom_levels.iter().rev() {
+                level = self.h.levels.imax(uk, level);
+            }
+        }
+        if is_thm && level != 0 {
+            return Err(V2Error::invalid(
+                "NON_PROP_THEOREM",
+                "theorem type is not a proposition",
+            ));
+        }
+        let target_ty = if rem_te == te {
+            tail
+        } else {
+            self.eval(te, tenv)?
+        };
+        let rhs = self.eval(ve, venv)?;
+        self.check(rhs, target_ty)
     }
 
     /// Pass 2a for `OleanLibrary` compiler-generated partial definitions: verify `ty : Sort _`.
@@ -477,6 +593,26 @@ impl Check<'_> {
         Ok(())
     }
 
+    #[inline(always)]
+    fn get_checked_binder(&self, v: V) -> Option<V> {
+        let idx = (v.wrapping_mul(0x9e37_79b1) >> (32 - CHECKED_BINDERS_BITS)) as usize;
+        if let Some(&(k, t)) = self.h.checked_binders.get(idx) {
+            if k == v {
+                return Some(t);
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn put_checked_binder(&mut self, v: V, t: V) {
+        if self.h.checked_binders.is_empty() {
+            self.h.checked_binders = vec![(0, 0); CHECKED_BINDERS_LEN];
+        }
+        let idx = (v.wrapping_mul(0x9e37_79b1) >> (32 - CHECKED_BINDERS_BITS)) as usize;
+        self.h.checked_binders[idx] = (v, t);
+    }
+
     #[inline(never)]
     fn check_binders(&mut self, mut v: V, mut t: V) -> R<()> {
         let mut peeled_first: Option<(V, V)> = None;
@@ -491,7 +627,7 @@ impl Check<'_> {
             }
             if known == 0 || (known & ABS) != 0 {
                 if matches!(self.node(v), Val::Lam(..) | Val::Let(..)) {
-                    if let Some(&prev) = self.h.checked_binders.get(&v) {
+                    if let Some(prev) = self.get_checked_binder(v) {
                         if self.eq(prev, t)? {
                             break;
                         }
@@ -636,16 +772,11 @@ impl Check<'_> {
             self.check_inferred(v, t)?;
             break;
         }
-        if peeled_first.is_some()
-            && self.h.checked_binders.len() + 1 + peeled_rest.len() >= MAX_CHECKED_BINDERS
-        {
-            self.h.checked_binders.clear();
-        }
         if let Some((bv, bt)) = peeled_first {
-            self.h.checked_binders.insert(bv, bt);
+            self.put_checked_binder(bv, bt);
         }
         for (bv, bt) in peeled_rest {
-            self.h.checked_binders.insert(bv, bt);
+            self.put_checked_binder(bv, bt);
         }
         Ok(())
     }
@@ -694,12 +825,17 @@ impl Check<'_> {
                 format!("wrong number of universes for {}", self.p.display_name(n)),
             ));
         }
-        let root = self.root(d.params, us);
+        let root = if (self.p.uses[d.ty as usize] & OPEN_LEVELS) != 0 {
+            self.root(d.params, us)
+        } else {
+            0
+        };
         self.eval(d.ty, root)
     }
 
     /// Walk saturated application spines over raw `Pi` source telescopes,
-    /// allocating only the final instantiated codomain type.
+    /// allocating only the final instantiated codomain type (and avoiding `Binding`
+    /// allocation altogether on pre-classified binder-free `Pi` telescopes).
     fn infer_app<const VERIFY: bool>(&mut self, v: V) -> R<V> {
         let Val::App(f, start, n) = self.node(v) else {
             unreachable!("infer_app requires Val::App")
@@ -719,7 +855,12 @@ impl Check<'_> {
                 let mut e = d.ty;
                 if self.p.expr(e).tag() == TAG_PI {
                     let start_i = i;
-                    let mut env = self.root(d.params, us);
+                    let ty_open_lvls = (self.p.uses[e as usize] & OPEN_LEVELS) != 0;
+                    let mut env = if ty_open_lvls {
+                        self.root(d.params, us)
+                    } else {
+                        0
+                    };
                     let mut peeled = 0usize;
                     while i < end {
                         let pi = self.p.expr(e);
@@ -806,7 +947,11 @@ impl Check<'_> {
                     }
                 }
                 if ty == 0 {
-                    let root_env = self.root(d.params, us);
+                    let root_env = if (self.p.uses[e as usize] & OPEN_LEVELS) != 0 {
+                        self.root(d.params, us)
+                    } else {
+                        0
+                    };
                     if (self.p.uses[e as usize] & BVAR_MASK) == 0 {
                         ty = self.eval(e, root_env)?;
                     } else {
@@ -1644,7 +1789,7 @@ impl Check<'_> {
                         result = 0;
                         if known == 0 || (known & ABS) != 0 {
                             if matches!(self.node(v), Val::Lam(..) | Val::Let(..)) {
-                                if let Some(&prev) = self.h.checked_binders.get(&v) {
+                                if let Some(prev) = self.get_checked_binder(v) {
                                     if self.eq(prev, t)? {
                                         result = t;
                                         handled = true;
@@ -2049,10 +2194,7 @@ impl Check<'_> {
                     }
                     Frame::LetBody { let_v, expected } => {
                         if let Some(t) = expected {
-                            if self.h.checked_binders.len() >= MAX_CHECKED_BINDERS {
-                                self.h.checked_binders.clear();
-                            }
-                            self.h.checked_binders.insert(let_v, t);
+                            self.put_checked_binder(let_v, t);
                             result = t;
                         } else {
                             self.h.memo[let_v as usize].ty = result;
@@ -2085,10 +2227,7 @@ impl Check<'_> {
                         continue 'dispatch;
                     }
                     Frame::CheckLamBody { lam_v, t } => {
-                        if self.h.checked_binders.len() >= MAX_CHECKED_BINDERS {
-                            self.h.checked_binders.clear();
-                        }
-                        self.h.checked_binders.insert(lam_v, t);
+                        self.put_checked_binder(lam_v, t);
                         result = t;
                     }
                     Frame::EndoChain { start, ty } => {

@@ -2480,6 +2480,38 @@ fn issue446_type_ctor_chain_peel_and_prop_ctor_soundness() {
             "deep Type ctor chain peel must resolve in O(1) steps (force_iter={force_iter}, used_steps={used_steps})"
         );
 
+        // Direct non-speculative comparison (`!in_speculate`) must ALSO hit `peel_unary_type_ctor_chain`
+        // rather than recursing through `eq_args` into `eq_iter` (preserving O(1) steps, purity, and UF union).
+        if !force_iter {
+            let mut c_dir = Check::new(&view, prim.clone(), &nats);
+            c_dir.limit = view.decls.len() as u32;
+            let s_fn = c_dir.v(Val::Const(n_s.0, 0));
+            let mut d_lhs = c_dir.v(Val::Const(n_o.0, 0));
+            let mut d_rhs = c_dir.v(Val::Const(n_cdef.0, 0));
+            for _ in 0..5000 {
+                d_lhs = c_dir.app(s_fn, d_lhs);
+                d_rhs = c_dir.app(s_fn, d_rhs);
+            }
+            let before = c_dir.steps;
+            assert!(c_dir.eq(d_lhs, d_rhs).unwrap());
+            let used = c_dir.steps - before;
+            assert!(
+                used < 50,
+                "direct non-speculative deep Type ctor chain must peel iteratively (used={used})"
+            );
+            if NATIVE_DEPTH_LIMIT > 0 {
+                assert!(
+                    !c_dir.eq_impure,
+                    "direct non-speculative deep Type ctor chain peel must stay pure"
+                );
+                assert_eq!(
+                    c_dir.h.uf_find(d_lhs),
+                    c_dir.h.uf_find(d_rhs),
+                    "pure direct Type ctor chain equality must populate UF union"
+                );
+            }
+        }
+
         let pw_mk = c.v(Val::Const(n_pw_mk.0, 0));
         let o_v = c.v(Val::Const(n_o.0, 0));
         let so_v = c.app(s_fn, o_v);

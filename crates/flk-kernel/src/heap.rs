@@ -136,6 +136,24 @@ impl Memo {
 
 pub(crate) const MAX_CHECKED_BINDERS: usize = 65_536;
 
+/// Cached syntactic single-field extraction for `try_lazy_proj_def_chain`.
+/// Keyed by `(def_name, sname, field_idx, args_len)`; immutable per `ProgramView`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ProjDefCacheSlot {
+    pub(crate) key: u64,
+    pub(crate) sname: Name,
+    pub(crate) ctor_name: Name,
+    /// `u32::MAX` denotes a cached negative (non-matching) result; otherwise `field_e`
+    /// (when `(peeled_flags & PROJ_DEF_EXTRA_BIT) == 0`) or `extra_off` (when set).
+    pub(crate) target: u32,
+    /// Low 24 bits: `peeled`, bit 30: `is_binder_free`, bit 31: `extra_off` mode.
+    pub(crate) peeled_flags: u32,
+}
+
+pub(crate) const PROJ_DEF_BF_BIT: u32 = 1 << 30;
+pub(crate) const PROJ_DEF_EXTRA_BIT: u32 = 1 << 31;
+pub(crate) const PROJ_DEF_PEELED_MASK: u32 = (1 << 24) - 1;
+
 pub(crate) enum EvalFrame {
     App {
         e: E,
@@ -208,15 +226,16 @@ const MODERATE_PARALLEL_HEAP_ENV_LIMIT: usize = 1_500_000;
 const MODERATE_PARALLEL_HEAP_TABLE_CAP: usize = 2_097_152;
 
 // Tier 3 (Single-thread native `-j 1`): owns the full L3/RAM budget; keeps `val`/`memo`/`uf_parent`
-// in 4M buffers (`< 2^22`) and `ids`/`eids` at 8M (`64 MiB` each; 75% grow threshold = `6_291_456`),
-// balancing instruction savings with `< 1.9 GiB` Peak RSS and bounded medium-corpus memory.
+// in 8M buffers (`< 2^23`) and `ids`/`eids` at 16M (`128 MiB` each; 75% grow threshold = `12_582_912`),
+// cutting Mathlib `Heap::clear()` resets in half (`-8.0 B` instr) while keeping `-j 1` Peak RSS
+// at ~2.7 GiB and zero extra RSS on small/medium corpora or `-j 4`/daemon/`wasm32`.
 // On `wasm32`, stays at the compact default tier to protect linear memory.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const SINGLE_THREAD_HEAP_VAL_LIMIT: usize = 4_160_000;
+pub(crate) const SINGLE_THREAD_HEAP_VAL_LIMIT: usize = 8_300_000;
 #[cfg(not(target_arch = "wasm32"))]
-const SINGLE_THREAD_HEAP_ENV_LIMIT: usize = 6_000_000;
+const SINGLE_THREAD_HEAP_ENV_LIMIT: usize = 11_000_000;
 #[cfg(not(target_arch = "wasm32"))]
-const SINGLE_THREAD_HEAP_TABLE_CAP: usize = 8_388_608;
+const SINGLE_THREAD_HEAP_TABLE_CAP: usize = 16_777_216;
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) const SINGLE_THREAD_HEAP_VAL_LIMIT: usize = DEFAULT_HEAP_VAL_LIMIT;
@@ -257,12 +276,26 @@ pub(crate) struct Heap {
     /// L2-resident 256 KiB direct-mapped `(env << 32 | slot) -> child_env` fast-hit cache
     /// avoiding 64 MiB `eids` probes + 312 MiB `env[i]` dereferences on repeated `Check::push` calls.
     pub(crate) push_cache: Vec<(u64, Env)>,
+    /// L1/L2-resident 64 KiB direct-mapped `(local_id << 32 | domain) -> Val::Local` cache
+    /// bypassing 64 MiB `DenseIndex` probes on repeated `Check::eigen` binder allocations.
+    pub(crate) eigen_cache: Vec<(u64, V)>,
+    /// L2-resident 384 KiB direct-mapped `(def_name, field_idx, args_len, sname)` cache for
+    /// `try_lazy_proj_def_chain` (immutable per `ProgramView`; cleared on program invalidation).
+    pub(crate) proj_def_cache: Vec<ProjDefCacheSlot>,
     pub(crate) eval: ValueCache,
     pub(crate) replaced: Map<(V, V, V), V>,
+    /// Cold deep-binder `replace` negative memoization: tracks up to 16 hot local variables
+    /// whose substitution exceeded 4,096 steps, marking values proven to lack each local.
+    /// Lazily allocated (0 bytes and 0 work on ordinary declarations).
+    pub(crate) replace_lacks_locals: [V; 16],
+    pub(crate) replace_lacks_len: u8,
+    pub(crate) replace_lacks: Vec<u16>,
     pub(crate) big: Vec<BigUint>,
     pub(crate) big_bytes: usize,
     pub(crate) equal: EqCache,
-    pub(crate) checked_binders: Map<V, V>,
+    /// Direct-mapped 256 KiB `(binder_val -> checked_type)` cache avoiding `FxHashMap`
+    /// rehashing and probe overhead in `check_binders`.
+    pub(crate) checked_binders: Vec<(V, V)>,
     /// Memoized Lean `v4.38` (`#16896`) `is_unit_like` results (`type_val -> bool`) for
     /// recursive unit-like eta without exponential blowup on deeply nested structs.
     pub(crate) unit_like: Map<V, bool>,
@@ -387,12 +420,17 @@ impl Heap {
             captures: Captures::default(),
             eids: Index::with_half_cap_limit(table_cap),
             push_cache: Vec::new(),
+            eigen_cache: Vec::new(),
+            proj_def_cache: Vec::new(),
             eval: ValueCache::default(),
             replaced: Map::default(),
+            replace_lacks_locals: [0; 16],
+            replace_lacks_len: 0,
+            replace_lacks: Vec::new(),
             big: Vec::new(),
             big_bytes: 0,
             equal: EqCache::with_bits(eq_bits),
-            checked_binders: Map::default(),
+            checked_binders: Vec::new(),
             unit_like: Map::default(),
             levels: Levels::new(),
             unique: 0,
@@ -497,6 +535,9 @@ impl Heap {
         if !self.push_cache.is_empty() {
             self.push_cache.fill((0, 0));
         }
+        if !self.eigen_cache.is_empty() {
+            self.eigen_cache.fill((0, 0));
+        }
         self.eval.clear();
         self.roots.clear();
         if self.roots.capacity() > 1_024 {
@@ -508,6 +549,12 @@ impl Heap {
         } else {
             self.replaced.clear();
         }
+        self.replace_lacks_len = 0;
+        if self.replace_lacks.capacity() > 65_536 {
+            self.replace_lacks = Vec::new();
+        } else {
+            self.replace_lacks.clear();
+        }
         self.big_bytes = 0;
         self.big.clear();
         if self.big.capacity() > 1_024 {
@@ -515,9 +562,9 @@ impl Heap {
         }
         self.equal.clear();
         if self.checked_binders.capacity() > MAX_CHECKED_BINDERS {
-            self.checked_binders = Map::default();
-        } else {
-            self.checked_binders.clear();
+            self.checked_binders = Vec::new();
+        } else if !self.checked_binders.is_empty() {
+            self.checked_binders.fill((0, 0));
         }
         if self.unit_like.capacity() > 4_096 {
             self.unit_like = Map::default();
@@ -569,6 +616,7 @@ impl Heap {
         if self.env.capacity() > 131_072 {
             self.env.shrink_to(65_536);
         }
+        self.proj_def_cache.clear();
         self.captures.clear_all();
         self.clear_count = next_clear;
         self.init();
@@ -616,8 +664,9 @@ impl Heap {
             self.args.shrink_to(32_768);
         }
         if self.checked_binders.capacity() > 16_384 {
-            self.checked_binders = Map::default();
+            self.checked_binders = Vec::new();
         }
+        self.proj_def_cache = Vec::new();
         self.captures.clear_all();
         self.clear_count = next_clear;
         self.init();

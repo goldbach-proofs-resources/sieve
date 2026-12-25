@@ -7,8 +7,8 @@ use super::locals::merge;
 use super::nat::{NatOp, NatStep};
 use super::source::{
     DeclKind, BVAR_MASK, NAME_FLAG_CTOR, NAME_FLAG_DEF, NAME_FLAG_HAS_PROP_DOM, NAME_FLAG_IND,
-    NAME_FLAG_QUOT_ELIM, NAME_FLAG_REC, NAME_FLAG_THM, OPEN_LEVELS, TAG_APP, TAG_BVAR, TAG_CONST,
-    TAG_LAM, TAG_PI,
+    NAME_FLAG_QUOT_ELIM, NAME_FLAG_REC, NAME_FLAG_REC_TYPE_FAM, NAME_FLAG_STRUCT_CTOR,
+    NAME_FLAG_THM, NAME_FLAG_TYPE_CTOR, OPEN_LEVELS, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM, TAG_PI,
 };
 use super::{Check, Scope, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V};
 
@@ -154,23 +154,43 @@ impl Check<'_> {
             1 => {
                 let x = self.h.args[sa];
                 let y = self.h.args[sb];
-                x == y || self.h.uf_find(x) == self.h.uf_find(y)
+                if x == y {
+                    return true;
+                }
+                if self.h.uf_parent[x as usize] == x && self.h.uf_parent[y as usize] == y {
+                    return false;
+                }
+                self.h.uf_find(x) == self.h.uf_find(y)
             }
             2 => {
                 let x0 = self.h.args[sa];
                 let y0 = self.h.args[sb];
-                if x0 != y0 && self.h.uf_find(x0) != self.h.uf_find(y0) {
+                if x0 != y0
+                    && ((self.h.uf_parent[x0 as usize] == x0
+                        && self.h.uf_parent[y0 as usize] == y0)
+                        || self.h.uf_find(x0) != self.h.uf_find(y0))
+                {
                     return false;
                 }
                 let x1 = self.h.args[sa + 1];
                 let y1 = self.h.args[sb + 1];
-                x1 == y1 || self.h.uf_find(x1) == self.h.uf_find(y1)
+                if x1 == y1 {
+                    return true;
+                }
+                if self.h.uf_parent[x1 as usize] == x1 && self.h.uf_parent[y1 as usize] == y1 {
+                    return false;
+                }
+                self.h.uf_find(x1) == self.h.uf_find(y1)
             }
             _ => {
                 for i in 0..n {
                     let x = self.h.args[sa + i];
                     let y = self.h.args[sb + i];
-                    if x != y && self.h.uf_find(x) != self.h.uf_find(y) {
+                    if x != y
+                        && ((self.h.uf_parent[x as usize] == x
+                            && self.h.uf_parent[y as usize] == y)
+                            || self.h.uf_find(x) != self.h.uf_find(y))
+                    {
                         return false;
                     }
                 }
@@ -260,18 +280,12 @@ impl Check<'_> {
     ///
     /// Sound & complete for unary peeling: no application of such a constructor can ever
     /// inhabit `Prop` or fire delta/iota/quot reduction.
-    #[inline]
+    #[inline(always)]
     fn is_type_ctor_head(&self, f: V) -> bool {
-        let Val::Const(k, _) = self.node(f) else {
-            return false;
-        };
-        if (self.p.name_flag(k) & NAME_FLAG_CTOR) == 0 {
-            return false;
-        }
-        self.p
-            .ctor(k)
-            .and_then(|ctor| self.p.ind(ctor.induct))
-            .is_some_and(|ind| ind.returns_type)
+        matches!(
+            self.node(f),
+            Val::Const(k, _) if (self.p.name_flag(k) & NAME_FLAG_TYPE_CTOR) != 0
+        )
     }
 
     /// Peel a pre-existing depth >= 2 chain of matching unary `Type`-valued constructor
@@ -519,19 +533,15 @@ impl Check<'_> {
             return false;
         }
         if let Val::Const(n, _) = self.node(self.head(a)) {
-            if (self.p.name_flag(n) & NAME_FLAG_REC) != 0 {
+            let fl = self.p.name_flag(n);
+            if (fl & NAME_FLAG_REC) != 0 {
                 if let Some(DeclKind::Rec(i)) = self.p.get(n).map(|d| d.kind) {
                     let rec = &self.p.recs[i as usize];
                     let Some(pos) = rec.checked_major() else {
                         return false;
                     };
                     if self.slice(a).get(pos) != self.slice(b).get(pos)
-                        && !rec
-                            .rules
-                            .first()
-                            .and_then(|rule| self.p.ctor(rule.ctor))
-                            .and_then(|ctor| self.p.get(ctor.induct))
-                            .is_some_and(|family| self.p.returns_type(family.ty))
+                        && (fl & NAME_FLAG_REC_TYPE_FAM) == 0
                     {
                         return false;
                     }
@@ -875,19 +885,18 @@ impl Check<'_> {
             Val::Sort(_) | Val::Pi(..) | Val::Local(..) | Val::Str(_) | Val::Bytes(_) => true,
             Val::Const(k, _) => {
                 let fl = self.p.name_flag(k);
-                if (fl & (NAME_FLAG_DEF | NAME_FLAG_THM | NAME_FLAG_REC | NAME_FLAG_QUOT_ELIM)) != 0
+                if (fl
+                    & (NAME_FLAG_DEF
+                        | NAME_FLAG_THM
+                        | NAME_FLAG_REC
+                        | NAME_FLAG_QUOT_ELIM
+                        | NAME_FLAG_STRUCT_CTOR))
+                    != 0
                 {
                     return false;
                 }
-                if (fl & NAME_FLAG_CTOR) != 0 {
-                    if k == self.prim.zero || k == self.prim.succ {
-                        return false;
-                    }
-                    if let Some(c) = self.p.ctor(k) {
-                        if self.structure(c.induct).is_some() {
-                            return false;
-                        }
-                    }
+                if (fl & NAME_FLAG_CTOR) != 0 && (k == self.prim.zero || k == self.prim.succ) {
+                    return false;
                 }
                 true
             }
@@ -895,20 +904,18 @@ impl Check<'_> {
                 Val::Local(..) | Val::Sort(_) | Val::Pi(..) => true,
                 Val::Const(k, _) => {
                     let fl = self.p.name_flag(k);
-                    if (fl & (NAME_FLAG_DEF | NAME_FLAG_THM | NAME_FLAG_REC | NAME_FLAG_QUOT_ELIM))
+                    if (fl
+                        & (NAME_FLAG_DEF
+                            | NAME_FLAG_THM
+                            | NAME_FLAG_REC
+                            | NAME_FLAG_QUOT_ELIM
+                            | NAME_FLAG_STRUCT_CTOR))
                         != 0
                     {
                         return false;
                     }
-                    if (fl & NAME_FLAG_CTOR) != 0 {
-                        if k == self.prim.zero || k == self.prim.succ {
-                            return false;
-                        }
-                        if let Some(c) = self.p.ctor(k) {
-                            if self.structure(c.induct).is_some() {
-                                return false;
-                            }
-                        }
+                    if (fl & NAME_FLAG_CTOR) != 0 && (k == self.prim.zero || k == self.prim.succ) {
+                        return false;
                     }
                     true
                 }
@@ -998,6 +1005,8 @@ impl Check<'_> {
                     b = self.slice(b)[0];
                     proof_tested = false;
                     observed = false;
+                    sep_tested = false;
+                    spec_failed = false;
                     path_len = 0;
                     prev_a = 0;
                     prev_b = 0;
@@ -1038,8 +1047,11 @@ impl Check<'_> {
                 (Val::App(f, ..), Val::App(g, ..))
                     if f == g
                         && !self.in_speculate
-                        && (matches!(self.node(f), Val::Const(k, _) if (self.p.name_flag(k) & NAME_FLAG_IND) != 0)
-                            || self.is_type_ctor_head(f)) =>
+                        && matches!(
+                            self.node(f),
+                            Val::Const(k, _)
+                                if (self.p.name_flag(k) & (NAME_FLAG_IND | NAME_FLAG_TYPE_CTOR)) != 0
+                        ) =>
                 {
                     return self.eq_args(a, b);
                 }

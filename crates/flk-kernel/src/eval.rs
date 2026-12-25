@@ -2,8 +2,9 @@
 
 use crate::heap::{EvalFrame, EvalScratch};
 use crate::source::{
-    self, BVAR_MASK, E, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64, TAG_APP, TAG_BVAR, TAG_BYTES,
-    TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
+    self, BVAR_MASK, E, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64, OPEN_LEVELS, TAG_APP,
+    TAG_BVAR, TAG_BYTES, TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ,
+    TAG_SORT, TAG_STR,
 };
 use crate::{
     Check, Env, SmallArgs, V2Error, Val, ABS, MAX_CALL_ARITY, MAX_SEMANTIC_DEPTH,
@@ -162,17 +163,22 @@ impl Check<'_> {
                 let us = if b == 0 {
                     0
                 } else {
-                    self.h
-                        .levels
-                        .apply(self.p, b, self.h.env[env as usize].sub)?
+                    let sub = if (self.p.uses[e as usize] & OPEN_LEVELS) != 0 {
+                        self.h.env[env as usize].sub
+                    } else {
+                        0
+                    };
+                    self.h.levels.apply(self.p, b, sub)?
                 };
                 Ok(Val::Const(a, us))
             }
             TAG_SORT => {
-                let u = self
-                    .h
-                    .levels
-                    .instantiate(self.p, b, self.h.env[env as usize].sub)?;
+                let sub = if (self.p.uses[e as usize] & OPEN_LEVELS) != 0 {
+                    self.h.env[env as usize].sub
+                } else {
+                    0
+                };
+                let u = self.h.levels.instantiate(self.p, b, sub)?;
                 Ok(Val::Sort(u))
             }
             TAG_LAM => {
@@ -389,7 +395,6 @@ impl Check<'_> {
                         }
                         TAG_CONST => {
                             let d = self.decl(node.a())?;
-                            let sub = self.h.env[cur_env as usize].sub;
                             if self.p.lists.get(d.params).len() != self.p.lists.get(node.b()).len()
                             {
                                 return Err(V2Error::invalid(
@@ -400,17 +405,23 @@ impl Check<'_> {
                                     ),
                                 ));
                             }
+                            let sub = if (self.p.uses[cur_e as usize] & OPEN_LEVELS) != 0 {
+                                self.h.env[cur_env as usize].sub
+                            } else {
+                                0
+                            };
                             let us = self.h.levels.apply(self.p, node.b(), sub)?;
                             let v = self.v(Val::Const(node.a(), us));
                             self.h.eval.put(cur_e, key, v);
                             result = v;
                         }
                         TAG_SORT => {
-                            let u = self.h.levels.instantiate(
-                                self.p,
-                                node.b(),
-                                self.h.env[cur_env as usize].sub,
-                            )?;
+                            let sub = if (self.p.uses[cur_e as usize] & OPEN_LEVELS) != 0 {
+                                self.h.env[cur_env as usize].sub
+                            } else {
+                                0
+                            };
+                            let u = self.h.levels.instantiate(self.p, node.b(), sub)?;
                             let v = self.v(Val::Sort(u));
                             self.h.eval.put(cur_e, key, v);
                             result = v;

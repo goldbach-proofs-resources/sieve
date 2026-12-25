@@ -47,6 +47,8 @@ pub(crate) struct Index {
     entries: Vec<u64>,
     len: usize,
     shift: u32,
+    mask: usize,
+    grow_at: usize,
     half_cap_limit: usize,
 }
 
@@ -56,6 +58,8 @@ impl Index {
             entries: Vec::new(),
             len: 0,
             shift: 0,
+            mask: 0,
+            grow_at: 0,
             half_cap_limit,
         }
     }
@@ -80,6 +84,8 @@ impl Index {
             entries,
             len: 0,
             shift,
+            mask: cap - 1,
+            grow_at: (cap * 3) / 4,
             half_cap_limit: 0,
         }
     }
@@ -102,6 +108,12 @@ impl Index {
         }
         self.entries = dest;
         self.shift = shift;
+        self.mask = mask;
+        self.grow_at = if n < self.half_cap_limit {
+            n / 2
+        } else {
+            (n * 3) / 4
+        };
     }
 
     #[cold]
@@ -114,6 +126,8 @@ impl Index {
         if self.entries.len() > max_len {
             self.entries = Vec::new();
             self.shift = 0;
+            self.mask = 0;
+            self.grow_at = 0;
         } else {
             self.entries.fill(0);
         }
@@ -128,15 +142,16 @@ impl Index {
         self.entries = Vec::new();
         self.len = 0;
         self.shift = 0;
+        self.mask = 0;
+        self.grow_at = 0;
     }
 
     #[inline(always)]
     pub(crate) fn lookup(&self, hash: u32, same: impl Fn(usize) -> bool) -> Option<u32> {
-        let cap = self.entries.len();
-        if cap == 0 {
+        if self.entries.is_empty() {
             return None;
         }
-        let mask = cap - 1;
+        let mask = self.mask;
         let mut pos = (hash >> self.shift) as usize;
         loop {
             let slot = self.entries[pos];
@@ -157,12 +172,10 @@ impl Index {
         hash: u32,
         same: impl Fn(usize) -> bool,
     ) -> Option<u32> {
-        let cap = self.entries.len();
-        if (self.len + 1) * 2 >= cap && (cap < self.half_cap_limit || (self.len + 1) * 4 >= cap * 3)
-        {
+        if self.len + 1 >= self.grow_at {
             self.grow();
         }
-        let mask = self.entries.len() - 1;
+        let mask = self.mask;
         let mut pos = (hash >> self.shift) as usize;
         loop {
             let slot = self.entries[pos];
@@ -185,10 +198,10 @@ impl Index {
         hash: u32,
         same: impl Fn(usize) -> bool,
     ) -> Option<u32> {
-        if (self.len + 1) * 4 >= self.entries.len() * 3 {
+        if self.len + 1 >= self.grow_at {
             self.grow_with_min(64);
         }
-        let mask = self.entries.len() - 1;
+        let mask = self.mask;
         let mut pos = (hash >> self.shift) as usize;
         loop {
             let slot = self.entries[pos];
@@ -251,6 +264,8 @@ impl Index {
 pub(crate) struct DenseIndex {
     entries: Vec<u64>,
     shift: u32,
+    mask: usize,
+    grow_at: usize,
     half_cap_limit: usize,
 }
 
@@ -259,6 +274,8 @@ impl DenseIndex {
         Self {
             entries: Vec::new(),
             shift: 0,
+            mask: 0,
+            grow_at: 0,
             half_cap_limit,
         }
     }
@@ -281,12 +298,20 @@ impl DenseIndex {
         }
         self.entries = dest;
         self.shift = shift;
+        self.mask = mask;
+        self.grow_at = if n < self.half_cap_limit {
+            n / 2
+        } else {
+            (n * 3) / 4
+        };
     }
 
     pub(crate) fn clear_and_shrink(&mut self, max_len: usize) {
         if self.entries.len() > max_len {
             self.entries = Vec::new();
             self.shift = 0;
+            self.mask = 0;
+            self.grow_at = 0;
         } else {
             self.entries.fill(0);
         }
@@ -304,15 +329,10 @@ impl DenseIndex {
         hash: u32,
         same: impl Fn(usize) -> bool,
     ) -> Option<u32> {
-        let cap = self.entries.len();
-        // Keep load factor <= 50% while `cap < half_cap_limit` (cutting Knuth unsuccessful
-        // linear-probe chains from 8.5 to 2.5 across the steady-state working range), then
-        // allow up to 75% once `cap >= half_cap_limit` so mid-declaration overshoots past
-        // `val_limit` never double the table and get discarded by `clear_and_shrink`.
-        if next_id * 2 >= cap && (cap < self.half_cap_limit || next_id * 4 >= cap * 3) {
+        if next_id >= self.grow_at {
             self.grow();
         }
-        let mask = self.entries.len() - 1;
+        let mask = self.mask;
         let mut pos = (hash >> self.shift) as usize;
         loop {
             let slot = self.entries[pos];

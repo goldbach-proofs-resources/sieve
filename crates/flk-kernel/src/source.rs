@@ -695,6 +695,34 @@ pub(crate) fn level_is_always_zero(levels: &[LevelNode], l: u32, depth: usize) -
     }
 }
 
+fn level_inst_is_always_zero(
+    levels: &[LevelNode],
+    l: u32,
+    params: &[u32],
+    args: &[u32],
+    depth: usize,
+) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    match levels.get(l as usize).copied() {
+        Some(LevelNode::Zero) => true,
+        Some(LevelNode::Max(a, b)) => {
+            level_inst_is_always_zero(levels, a.0, params, args, depth + 1)
+                && level_inst_is_always_zero(levels, b.0, params, args, depth + 1)
+        }
+        Some(LevelNode::IMax(_, b)) => {
+            level_inst_is_always_zero(levels, b.0, params, args, depth + 1)
+        }
+        Some(LevelNode::Param(p)) => params
+            .iter()
+            .position(|&q| q == p.0)
+            .and_then(|pos| args.get(pos).copied())
+            .is_some_and(|arg_l| level_is_always_zero(levels, arg_l, 0)),
+        Some(LevelNode::Succ(_)) | None => false,
+    }
+}
+
 pub(crate) fn level_syntactically_nonzero(levels: &[LevelNode], l: u32, depth: usize) -> bool {
     if depth > 64 {
         return false;
@@ -752,18 +780,24 @@ pub(crate) struct CtorEntry {
     pub(crate) fields: u32,
 }
 
-/// 1-byte per-`Name` declaration class flags for O(1) L1-cache fast paths in
-/// `delta_height`, `structure`, `proof_argument`, `reduce_app`, and `compare`.
-pub(crate) const NAME_FLAG_DEF: u8 = 1 << 0;
-pub(crate) const NAME_FLAG_THM: u8 = 1 << 1;
-pub(crate) const NAME_FLAG_IND: u8 = 1 << 2;
-pub(crate) const NAME_FLAG_CTOR: u8 = 1 << 3;
-pub(crate) const NAME_FLAG_REC: u8 = 1 << 4;
-pub(crate) const NAME_FLAG_QUOT_ELIM: u8 = 1 << 5;
-pub(crate) const NAME_FLAG_HAS_PROP_DOM: u8 = 1 << 6;
+/// 2-byte per-`Name` declaration class & fast-path flags for O(1) L1-cache dispatch in
+/// `delta_height`, `structure`, `proof_argument`, `reduce_app`, `infer_app`, and `compare`.
+pub(crate) const NAME_FLAG_DEF: u16 = 1 << 0;
+pub(crate) const NAME_FLAG_THM: u16 = 1 << 1;
+pub(crate) const NAME_FLAG_IND: u16 = 1 << 2;
+pub(crate) const NAME_FLAG_CTOR: u16 = 1 << 3;
+pub(crate) const NAME_FLAG_REC: u16 = 1 << 4;
+pub(crate) const NAME_FLAG_QUOT_ELIM: u16 = 1 << 5;
+pub(crate) const NAME_FLAG_HAS_PROP_DOM: u16 = 1 << 6;
 /// Set on `DeclKind::Def` whose body (after peeling leading `Lam` and `App` spines)
-/// has a `DeclKind::Ctor` head, gating `try_lazy_proj_def_chain` in O(1).
-pub(crate) const NAME_FLAG_CTOR_DEF: u8 = 1 << 7;
+/// has a `DeclKind::Ctor` head, gating `reduce.rs::try_lazy_proj_def_chain` in O(1).
+pub(crate) const NAME_FLAG_CTOR_DEF: u16 = 1 << 7;
+/// Set on `DeclKind::Ctor` whose inductive family syntactically returns a nonzero `Sort` (`returns_type`).
+pub(crate) const NAME_FLAG_TYPE_CTOR: u16 = 1 << 8;
+/// Set on `DeclKind::Ctor` whose inductive family is an eta-eligible single-ctor structure.
+pub(crate) const NAME_FLAG_STRUCT_CTOR: u16 = 1 << 9;
+/// Set on `DeclKind::Rec` whose first rule's inductive family syntactically returns a nonzero `Sort`.
+pub(crate) const NAME_FLAG_REC_TYPE_FAM: u16 = 1 << 10;
 
 /// Encoded per-declaration syntactic sort return classification (`OwnedProgram::decl_sort_arity`):
 /// - `SORT_ARITY_NONE` (`0xFF`): unknown / universe-polymorphic / `>= 127` binders / `Thm` / `Ctor` / `Rec`
@@ -931,11 +965,13 @@ fn pi_sort0_arity(
 #[allow(clippy::too_many_arguments)]
 fn expr_is_always_prop(
     exprs: &[u64],
+    levels: &[LevelNode],
     lists: &Lists,
     decls: &[DeclEntry],
     by_name: &[u32],
     decl_sort_arity: &[u8],
     bvar_prop_arity: &[u8],
+    max_decl_idx: usize,
     mut e: E,
     mut inner_pis: usize,
     depth: usize,
@@ -979,18 +1015,61 @@ fn expr_is_always_prop(
             let Some(&idx) = by_name.get(head.a() as usize) else {
                 return false;
             };
-            if idx >= PARTIAL_BIT {
+            if idx >= PARTIAL_BIT || (idx as usize) >= max_decl_idx {
                 return false;
             }
             let ix = idx as usize;
             let d = decls[ix];
-            if lists.get(head.b()).len() != lists.get(d.params).len() {
+            let head_lvls = lists.get(head.b());
+            let decl_params = lists.get(d.params);
+            if head_lvls.len() != decl_params.len() {
                 return false;
             }
             let sa = decl_sort_arity.get(ix).copied().unwrap_or(SORT_ARITY_NONE);
             if sa != SORT_ARITY_NONE && (sa & SORT_ARITY_TYPE_BIT) == 0 && arity == usize::from(sa)
             {
                 return true;
+            }
+            // Instantiate universe-polymorphic `Sort`-returning constants (e.g. `autoParam.{0} P _`,
+            // `optParam.{0} P _`, `outParam.{0} P`) at their explicit call-site level args.
+            if sa == SORT_ARITY_NONE
+                && !head_lvls.is_empty()
+                && arity <= 32
+                && !matches!(
+                    d.kind,
+                    DeclKind::Thm(_) | DeclKind::Ctor(_) | DeclKind::Rec(_)
+                )
+            {
+                let mut cur = d.ty;
+                let mut ok = true;
+                for _ in 0..arity {
+                    let Some(&r) = exprs.get(cur as usize) else {
+                        ok = false;
+                        break;
+                    };
+                    let n = SrcExpr::from_raw(r);
+                    if n.tag() != TAG_PI {
+                        ok = false;
+                        break;
+                    }
+                    cur = n.b();
+                }
+                if ok {
+                    if let Some(&r) = exprs.get(cur as usize) {
+                        let tail = SrcExpr::from_raw(r);
+                        if tail.tag() == TAG_SORT
+                            && level_inst_is_always_zero(
+                                levels,
+                                tail.b(),
+                                decl_params,
+                                head_lvls,
+                                0,
+                            )
+                        {
+                            return true;
+                        }
+                    }
+                }
             }
             if let DeclKind::Def {
                 height: u32::MAX,
@@ -1005,11 +1084,13 @@ fn expr_is_always_prop(
                         let inner_e = rev_args[fa - 1 - fidx];
                         return expr_is_always_prop(
                             exprs,
+                            levels,
                             lists,
                             decls,
                             by_name,
                             decl_sort_arity,
                             bvar_prop_arity,
+                            max_decl_idx,
                             inner_e,
                             inner_pis,
                             depth + 1,
@@ -1075,6 +1156,7 @@ fn def_rhs_heads_ctor(exprs: &[u64], decls: &[DeclEntry], by_name: &[u32], mut e
 
 /// Precompute the 64-bit universe-invariant `Prop` parameter bitmask for declaration type `ty`.
 /// Bit `i` (`0 <= i < 64`) is `1` iff parameter `i`'s domain is guaranteed to inhabit `Sort 0`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_decl_prop_dom(
     exprs: &[u64],
     levels: &[LevelNode],
@@ -1082,6 +1164,7 @@ pub(crate) fn compute_decl_prop_dom(
     decls: &[DeclEntry],
     by_name: &[u32],
     decl_sort_arity: &[u8],
+    max_decl_idx: usize,
     mut ty: E,
 ) -> u64 {
     let mut bvar_prop_arity = [SORT_ARITY_NONE; 64];
@@ -1097,11 +1180,13 @@ pub(crate) fn compute_decl_prop_dom(
         let dom = node.a();
         if expr_is_always_prop(
             exprs,
+            levels,
             lists,
             decls,
             by_name,
             decl_sort_arity,
             &bvar_prop_arity[..i],
+            max_decl_idx,
             dom,
             0,
             0,
@@ -1114,14 +1199,83 @@ pub(crate) fn compute_decl_prop_dom(
     mask
 }
 
-#[inline]
-pub(crate) fn decl_kind_flag(kind: DeclKind, _inds: &[IndEntry]) -> u8 {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decl_kind_flag(
+    kind: DeclKind,
+    exprs: &[u64],
+    decls: &[DeclEntry],
+    by_name: &[u32],
+    inds: &[IndEntry],
+    ctors: &[CtorEntry],
+    recs: &[RecEntry],
+    v320: bool,
+) -> u16 {
     match kind {
-        DeclKind::Def { .. } => NAME_FLAG_DEF,
+        DeclKind::Def { rhs, .. } => {
+            if def_rhs_heads_ctor(exprs, decls, by_name, rhs) {
+                NAME_FLAG_DEF | NAME_FLAG_CTOR_DEF
+            } else {
+                NAME_FLAG_DEF
+            }
+        }
         DeclKind::Thm(_) => NAME_FLAG_THM,
         DeclKind::Ind(_) => NAME_FLAG_IND,
-        DeclKind::Ctor(_) => NAME_FLAG_CTOR,
-        DeclKind::Rec(_) => NAME_FLAG_REC,
+        DeclKind::Ctor(ci) => {
+            let mut flags = NAME_FLAG_CTOR;
+            if let Some(c) = ctors.get(ci as usize) {
+                if let Some(&ind_ix) = by_name.get(c.induct as usize) {
+                    if ind_ix < PARTIAL_BIT {
+                        if let DeclKind::Ind(ii) = decls[ind_ix as usize].kind {
+                            if let Some(ind) = inds.get(ii as usize) {
+                                if ind.returns_type {
+                                    flags |= NAME_FLAG_TYPE_CTOR;
+                                }
+                                let is_struct = if v320 {
+                                    ind.has_eta() && ind.ctors.len() == 1
+                                } else {
+                                    ind.all.len() == 1
+                                        && ind.nested == 0
+                                        && !ind.rec
+                                        && ind.indices == 0
+                                        && ind.ctors.len() == 1
+                                };
+                                if is_struct && (c.fields as usize) <= crate::MAX_CALL_ARITY {
+                                    flags |= NAME_FLAG_STRUCT_CTOR;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            flags
+        }
+        DeclKind::Rec(ri) => {
+            let mut flags = NAME_FLAG_REC;
+            if let Some(rec) = recs.get(ri as usize) {
+                if let Some(rule) = rec.rules.first() {
+                    if let Some(&c_ix) = by_name.get(rule.ctor as usize) {
+                        if c_ix < PARTIAL_BIT {
+                            if let DeclKind::Ctor(ci) = decls[c_ix as usize].kind {
+                                if let Some(c) = ctors.get(ci as usize) {
+                                    if let Some(&ind_ix) = by_name.get(c.induct as usize) {
+                                        if ind_ix < PARTIAL_BIT {
+                                            if let DeclKind::Ind(ii) = decls[ind_ix as usize].kind {
+                                                if let Some(ind) = inds.get(ii as usize) {
+                                                    if ind.returns_type {
+                                                        flags |= NAME_FLAG_REC_TYPE_FAM;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            flags
+        }
         DeclKind::Quot(QuotKind::Lift | QuotKind::Ind) => NAME_FLAG_QUOT_ELIM,
         DeclKind::Axiom | DeclKind::Opaque(_) | DeclKind::Quot(QuotKind::Type | QuotKind::Ctor) => {
             0
@@ -1372,8 +1526,8 @@ pub(crate) struct OwnedProgram {
     /// - `PARTIAL_BIT | pidx`: `compiler_partials[pidx]` (`pidx < SKIPPED_PARTIAL & !PARTIAL_BIT`)
     /// - `0..PARTIAL_BIT`: logical `decls[idx]`
     pub(crate) by_name: Vec<u32>,
-    /// 1-byte declaration class flags indexed by `Name`, kept strictly synced with `by_name`.
-    pub(crate) name_flags: Vec<u8>,
+    /// 2-byte declaration class & fast-path flags indexed by `Name`, kept strictly synced with `by_name`.
+    pub(crate) name_flags: Vec<u16>,
     /// Per-declaration encoded syntactic `Sort` return arity (`decls[i]` -> `SORT_ARITY_*`).
     pub(crate) decl_sort_arity: Vec<u8>,
     /// Per-declaration 64-bit universe-invariant `Prop` parameter mask (`decls[i]`).
@@ -1415,7 +1569,7 @@ pub(crate) struct ProgramView<'a> {
     pub(crate) exprs: &'a [u64],
     pub(crate) decls: &'a [DeclEntry],
     pub(crate) by_name: &'a [u32],
-    pub(crate) name_flags: &'a [u8],
+    pub(crate) name_flags: &'a [u16],
     pub(crate) decl_sort_arity: &'a [u8],
     pub(crate) decl_prop_dom: &'a [u64],
     pub(crate) uses: &'a [u32],
@@ -4931,12 +5085,7 @@ impl OwnedProgram {
                 self.decls[v2_idx] = old_entry;
                 let ni = old_entry.name as usize;
                 if ni < self.name_flags.len() {
-                    let prop_bit = if self.decl_prop_dom.get(v2_idx).copied().unwrap_or(0) != 0 {
-                        NAME_FLAG_HAS_PROP_DOM
-                    } else {
-                        0
-                    };
-                    self.name_flags[ni] = decl_kind_flag(old_entry.kind, &self.inds) | prop_bit;
+                    self.name_flags[ni] = self.flag_for_encoded(v2_idx as u32);
                 }
             }
         }
@@ -5008,13 +5157,22 @@ impl OwnedProgram {
     }
 
     #[inline]
-    fn flag_for_encoded(&self, encoded: u32) -> u8 {
+    fn flag_for_encoded(&self, encoded: u32) -> u16 {
         if encoded == u32::MAX || encoded == SKIPPED_UNSAFE || encoded == SKIPPED_PARTIAL {
             return 0;
         }
         if (encoded & PARTIAL_BIT) != 0 {
             let kind = self.compiler_partials[(encoded & !PARTIAL_BIT) as usize].kind;
-            decl_kind_flag(kind, &self.inds)
+            decl_kind_flag(
+                kind,
+                &self.exprs,
+                &self.decls,
+                &self.by_name,
+                &self.inds,
+                &self.ctors,
+                &self.recs,
+                self.v320,
+            )
         } else {
             let idx = encoded as usize;
             let kind = self.decls[idx].kind;
@@ -5023,16 +5181,16 @@ impl OwnedProgram {
             } else {
                 0
             };
-            let ctor_def_bit = if let DeclKind::Def { rhs, .. } = kind {
-                if def_rhs_heads_ctor(&self.exprs, &self.decls, &self.by_name, rhs) {
-                    NAME_FLAG_CTOR_DEF
-                } else {
-                    0
-                }
-            } else {
-                0
-            };
-            decl_kind_flag(kind, &self.inds) | prop_bit | ctor_def_bit
+            decl_kind_flag(
+                kind,
+                &self.exprs,
+                &self.decls,
+                &self.by_name,
+                &self.inds,
+                &self.ctors,
+                &self.recs,
+                self.v320,
+            ) | prop_bit
         }
     }
 
@@ -5068,6 +5226,7 @@ impl OwnedProgram {
                     &self.decls,
                     &self.by_name,
                     &self.decl_sort_arity,
+                    idx,
                     d.ty,
                 )
             };
@@ -5075,22 +5234,31 @@ impl OwnedProgram {
             let ni = d.name as usize;
             if ni < self.name_flags.len() {
                 let prop_bit = if mask != 0 { NAME_FLAG_HAS_PROP_DOM } else { 0 };
-                let ctor_def_bit = if let DeclKind::Def { rhs, .. } = d.kind {
-                    if def_rhs_heads_ctor(&self.exprs, &self.decls, &self.by_name, rhs) {
-                        NAME_FLAG_CTOR_DEF
-                    } else {
-                        0
-                    }
-                } else {
-                    0
-                };
-                self.name_flags[ni] = decl_kind_flag(d.kind, &self.inds) | prop_bit | ctor_def_bit;
+                self.name_flags[ni] = decl_kind_flag(
+                    d.kind,
+                    &self.exprs,
+                    &self.decls,
+                    &self.by_name,
+                    &self.inds,
+                    &self.ctors,
+                    &self.recs,
+                    self.v320,
+                ) | prop_bit;
             }
         }
         for &d in &self.compiler_partials[partials_start..] {
             let ni = d.name as usize;
             if ni < self.name_flags.len() {
-                self.name_flags[ni] = decl_kind_flag(d.kind, &self.inds);
+                self.name_flags[ni] = decl_kind_flag(
+                    d.kind,
+                    &self.exprs,
+                    &self.decls,
+                    &self.by_name,
+                    &self.inds,
+                    &self.ctors,
+                    &self.recs,
+                    self.v320,
+                );
             }
         }
     }
@@ -5107,16 +5275,16 @@ impl OwnedProgram {
         } else {
             0
         };
-        let ctor_def_bit = if let DeclKind::Def { rhs, .. } = kind {
-            if def_rhs_heads_ctor(&self.exprs, &self.decls, &self.by_name, rhs) {
-                NAME_FLAG_CTOR_DEF
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-        self.name_flags[ni] = decl_kind_flag(kind, &self.inds) | prop_bit | ctor_def_bit;
+        self.name_flags[ni] = decl_kind_flag(
+            kind,
+            &self.exprs,
+            &self.decls,
+            &self.by_name,
+            &self.inds,
+            &self.ctors,
+            &self.recs,
+            self.v320,
+        ) | prop_bit;
         if matches!(kind, DeclKind::Thm(_)) {
             if let Some(slot) = self.decl_sort_arity.get_mut(v2_idx) {
                 *slot = SORT_ARITY_NONE;
@@ -5146,6 +5314,7 @@ impl OwnedProgram {
                     &self.decls,
                     &self.by_name,
                     &self.decl_sort_arity,
+                    idx,
                     d.ty,
                 )
             };
@@ -5153,22 +5322,31 @@ impl OwnedProgram {
             let ni = d.name as usize;
             if ni < self.name_flags.len() {
                 let prop_bit = if mask != 0 { NAME_FLAG_HAS_PROP_DOM } else { 0 };
-                let ctor_def_bit = if let DeclKind::Def { rhs, .. } = d.kind {
-                    if def_rhs_heads_ctor(&self.exprs, &self.decls, &self.by_name, rhs) {
-                        NAME_FLAG_CTOR_DEF
-                    } else {
-                        0
-                    }
-                } else {
-                    0
-                };
-                self.name_flags[ni] = decl_kind_flag(d.kind, &self.inds) | prop_bit | ctor_def_bit;
+                self.name_flags[ni] = decl_kind_flag(
+                    d.kind,
+                    &self.exprs,
+                    &self.decls,
+                    &self.by_name,
+                    &self.inds,
+                    &self.ctors,
+                    &self.recs,
+                    self.v320,
+                ) | prop_bit;
             }
         }
         for &d in &self.compiler_partials {
             let ni = d.name as usize;
             if ni < self.name_flags.len() {
-                self.name_flags[ni] = decl_kind_flag(d.kind, &self.inds);
+                self.name_flags[ni] = decl_kind_flag(
+                    d.kind,
+                    &self.exprs,
+                    &self.decls,
+                    &self.by_name,
+                    &self.inds,
+                    &self.ctors,
+                    &self.recs,
+                    self.v320,
+                );
             }
         }
     }
@@ -5716,7 +5894,7 @@ impl<'a> ProgramView<'a> {
     }
 
     #[inline(always)]
-    pub(crate) fn name_flag(&self, n: Name) -> u8 {
+    pub(crate) fn name_flag(&self, n: Name) -> u16 {
         self.name_flags.get(n as usize).copied().unwrap_or(0)
     }
 
@@ -6592,5 +6770,109 @@ mod tests {
             assert_eq!(owned.uses_hi.data.len(), base_data_len);
             assert_ne!(owned.uses_hi.get(base_bv.0), 0);
         }
+    }
+
+    #[test]
+    fn pr461_p2_rec_type_fam_name_flag_survives_rollback_and_set_decl_kind() {
+        use crate::types::{
+            BinderInfo, ConstructorInfo, InductiveInfo, LevelId, LevelNode, RecursorInfo,
+            RecursorRule,
+        };
+
+        let mut a = GlobalArena::new();
+        let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_sort(l1);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let n_n = a.intern_name_str(NameId::ANONYMOUS, "N461");
+        let n_o = a.intern_name_str(n_n, "O");
+        let n_s = a.intern_name_str(n_n, "S");
+        let n_rec = a.intern_name_str(n_n, "rec");
+        let n_c = a.intern_const(n_n, &[]);
+        let s_ty = a.intern_forall(nx, n_c, n_c, BinderInfo::Default);
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: n_n,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_n]),
+                ctors: Box::new([n_o, n_s]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: n_o,
+                    level_params: Box::new([]),
+                    ty: n_c,
+                    indep_ind: n_n,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: n_s,
+                    level_params: Box::new([]),
+                    ty: s_ty,
+                    indep_ind: n_n,
+                    cidx: 1,
+                    num_params: 0,
+                    num_fields: 1,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: n_rec,
+                level_params: Box::new([]),
+                ty: type0,
+                all: Box::new([n_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 0,
+                num_minors: 0,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: n_o,
+                        nfields: 0,
+                        rhs: n_c,
+                    },
+                    RecursorRule {
+                        ctor: n_s,
+                        nfields: 1,
+                        rhs: n_c,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let mut owned = OwnedProgram::from_arena_unfrozen(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let rec_encoded = owned.by_name[n_rec.0 as usize];
+        let rec_idx = rec_encoded as usize;
+        let rec_kind = owned.decls[rec_idx].kind;
+        let expected_flags = owned.name_flags[n_rec.0 as usize];
+        assert_ne!(
+            expected_flags & NAME_FLAG_REC_TYPE_FAM,
+            0,
+            "initial sync must set NAME_FLAG_REC_TYPE_FAM on Type-valued recursor"
+        );
+
+        // 1. `set_decl_kind` must preserve `NAME_FLAG_REC_TYPE_FAM`.
+        owned.name_flags[n_rec.0 as usize] = 0;
+        owned.set_decl_kind(rec_idx, rec_kind);
+        assert_eq!(owned.name_flags[n_rec.0 as usize], expected_flags);
+
+        // 2. `rollback_full` replaying `by_name_undo` must preserve `NAME_FLAG_REC_TYPE_FAM`.
+        let ckpt = owned.full_checkpoint();
+        owned.name_flags[n_rec.0 as usize] = 0;
+        let mut by_name_undo = vec![(n_rec.0, rec_encoded)];
+        let mut decl_upgrade_undo = Vec::new();
+        owned.rollback_full(ckpt, &mut by_name_undo, &mut decl_upgrade_undo);
+        assert_eq!(owned.name_flags[n_rec.0 as usize], expected_flags);
     }
 }
