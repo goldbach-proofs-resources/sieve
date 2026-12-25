@@ -981,18 +981,18 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         Some(false)
     }
 
-    fn build_env_regs(&mut self, env_id: u16, mask_u16: u16) -> Option<(u32, u16)> {
-        if (mask_u16 & HIGH_USE) != 0 {
+    fn build_env_regs(&mut self, env_id: u16, mask: u32) -> Option<(u32, u16)> {
+        if (mask & HIGH_USE) != 0 {
             return None;
         }
-        let m = mask_u16 & BVAR_MASK;
+        let m = mask & BVAR_MASK;
         if m == 0 {
             return Some((0, 0));
         }
-        let env_len = (16 - m.leading_zeros()) as usize;
+        let env_len = (32 - m.leading_zeros()) as usize;
         let mut out = Vec::with_capacity(env_len);
         for k in (0..env_len).rev() {
-            if (m & (1u16 << k)) != 0 {
+            if (m & (1u32 << k)) != 0 {
                 match self.resolve_bvar(env_id, k as u32)? {
                     CompileBinding::Reg(r) => out.push(r),
                     CompileBinding::Unused => out.push(UNUSED_REG),
@@ -2628,8 +2628,10 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                     }
                     cur = ln.b();
                 }
-                let ih_mask = if rc == 0 { 0u16 } else { (1u16 << rc) - 1 };
-                let ih_ok = rc == 0 || (ok_lams && (self.m.p.uses[cur as usize] & ih_mask) == 0);
+                let ih_ok = rc == 0
+                    || (ok_lams
+                        && rc < 30
+                        && (self.m.p.uses[cur as usize] & ((1u32 << rc) - 1)) == 0);
                 if ih_ok && (ok_lams || n_fields == 0) {
                     let mut arm_extra =
                         Vec::with_capacity((spine.len() - major_pos - 1) + extra.len());
@@ -2924,7 +2926,10 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                         }
                         cur = ln.b();
                     }
-                    let ih_mask = (1u16 << rc) - 1;
+                    if rc >= 30 {
+                        return None;
+                    }
+                    let ih_mask = (1u32 << rc) - 1;
                     if (self.m.p.uses[cur as usize] & ih_mask) != 0 {
                         return None;
                     }

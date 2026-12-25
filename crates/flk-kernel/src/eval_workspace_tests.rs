@@ -25,7 +25,7 @@ use crate::arena::intern::ExprInput;
 fn compact_capture_trims_all_low_masks_and_preserves_shared_suffixes() {
     let mut arena = GlobalArena::new();
     let mut bodies = vec![arena.intern_expr(ExprInput::BVar(0))];
-    for i in 1..source::HIGH_USE.trailing_zeros() {
+    for i in 1..14u32 {
         let arg_id = arena.intern_expr(ExprInput::BVar(i));
         for j in 0..bodies.len() {
             let fn_id = bodies[j];
@@ -197,20 +197,20 @@ fn ind205_validate_tx_expr_saturated_u16_max_exact_fallback() {
 
 #[test]
 fn captures_free_cleared_on_program_invalidation() {
-    // Program 1: `e` is `App(Sort(0), BVar(20))` (HIGH_USE, free bit 20).
+    // Program 1: `e` is `App(Sort(0), BVar(70))` (`>= 61`, hits `captures.free`, free bit 70).
     let mut a1 = GlobalArena::new();
     let prop1 = a1.intern_expr(ExprInput::Sort(crate::types::LevelId::ZERO));
-    let b20 = a1.intern_expr(ExprInput::BVar(20));
+    let b70 = a1.intern_expr(ExprInput::BVar(70));
     let e1 = a1.intern_expr(ExprInput::App {
         fn_id: prop1,
-        arg_id: b20,
+        arg_id: b70,
     });
     let owned1 = OwnedProgram::from_arena(&a1, CheckPolicy::StrictArena, 1).unwrap();
     let p1 = owned1.view(&a1);
     let ns = SharedNaturals::default();
     let mut c1 = Check::new(&p1, Primitives::new(&p1), &ns);
     let mut env1 = 0;
-    for i in 0..25u64 {
+    for i in 0..75u64 {
         let v = c1.v(Val::Small(100 + i));
         env1 = c1.push(env1, v);
     }
@@ -218,29 +218,29 @@ fn captures_free_cleared_on_program_invalidation() {
     assert_ne!(s1.1, 0);
 
     // Reuse the same `Heap` on Program 2 where the SAME `ExprId` (`e1.0`) holds a
-    // DIFFERENT `HIGH_USE` expression (`App(Sort(0), BVar(22))`).
+    // DIFFERENT `>= 61` expression (`App(Sort(0), BVar(72))`).
     let mut heap = c1.h;
     heap.clear_for_new_program();
     let mut a2 = GlobalArena::new();
     let prop2 = a2.intern_expr(ExprInput::Sort(crate::types::LevelId::ZERO));
-    let b22 = a2.intern_expr(ExprInput::BVar(22));
+    let b72 = a2.intern_expr(ExprInput::BVar(72));
     let e2 = a2.intern_expr(ExprInput::App {
         fn_id: prop2,
-        arg_id: b22,
+        arg_id: b72,
     });
     assert_eq!(e1.0, e2.0);
     let owned2 = OwnedProgram::from_arena(&a2, CheckPolicy::StrictArena, 1).unwrap();
     let p2 = owned2.view(&a2);
     let mut c2 = Check::with_heap(&p2, Primitives::new(&p2), &ns, heap, None);
     let mut env2 = 0;
-    for i in 0..25u64 {
+    for i in 0..75u64 {
         let v = c2.v(Val::Small(200 + i));
         env2 = c2.push(env2, v);
     }
-    // Only slot 21 (22 - 1) must be kept; slot 19 (20 - 1) must be padded to 1.
+    // Only slot 71 (72 - 1) must be kept; slot 69 (70 - 1) must be padded to 1.
     let s2 = c2.capture(e2.0, env2).unwrap();
-    assert_eq!(c2.slot(s2.1, 19).unwrap(), 1);
-    assert_eq!(c2.slot(s2.1, 21).unwrap(), c2.slot(env2, 21).unwrap());
+    assert_eq!(c2.slot(s2.1, 69).unwrap(), 1);
+    assert_eq!(c2.slot(s2.1, 71).unwrap(), c2.slot(env2, 71).unwrap());
 }
 
 #[test]
@@ -867,9 +867,9 @@ fn uf_parent_k_reduce_memo_core_hit_and_iota_struct_eta_stay_impure() {
 fn iterative_free_mask_handles_deep_and_wide_bvars_without_recursion() {
     let mut a = GlobalArena::new();
     let prop = a.intern_expr(ExprInput::Sort(crate::types::LevelId::ZERO));
-    // 1. Deep chain (> 192 layers) wrapping `BVar(20)` (HIGH_USE) must hit depth cap
+    // 1. Deep chain (> 192 layers) wrapping `BVar(70)` (`>= 61` overflow) must hit depth cap
     //    conservatively (`MASK_RETAIN_ENV` -> retains original `env`) without native recursion.
-    let mut deep = a.intern_expr(ExprInput::BVar(20));
+    let mut deep = a.intern_expr(ExprInput::BVar(70));
     for _ in 0..250 {
         deep = a.intern_expr(ExprInput::App {
             fn_id: prop,
@@ -956,13 +956,13 @@ fn hybrid_free_mask_deep_tree_safe_on_1mib_stack() {
         .spawn(|| {
             let mut a = GlobalArena::new();
             let prop = a.intern_expr(ExprInput::Sort(crate::types::LevelId::ZERO));
-            let bv20 = a.intern_expr(ExprInput::BVar(20));
+            let bv70 = a.intern_expr(ExprInput::BVar(70));
 
             // 1. Right-nested `App` chain with depth = 150 strictly inside
             //    `(FREE_NATIVE_DEPTH, FREE_DEPTH_LIMIT=192)` in EVERY profile (debug=24,
             //    wasm32=48, release=64), forcing a real `free_mask_rec -> free_mask_iter_inner`
             //    exact-mask handoff.
-            let mut mid_app = bv20;
+            let mut mid_app = bv70;
             for _ in 0..150 {
                 mid_app = a.intern_expr(ExprInput::App {
                     fn_id: prop,
@@ -973,7 +973,7 @@ fn hybrid_free_mask_deep_tree_safe_on_1mib_stack() {
             // 2. Left-leaning `App` spine combined with cross-boundary `Lam`/`ForallE` binders
             //    straddling `FREE_NATIVE_DEPTH` (depth = 150 < 192), verifying `spine_acc | tail`
             //    and `shift_under_binder` across the exact native->iterative handoff boundary.
-            let mut mid_binder = a.intern_expr(ExprInput::BVar(23));
+            let mut mid_binder = a.intern_expr(ExprInput::BVar(73));
             for step in 0..150 {
                 if step == 63 || step == 64 || step == 23 || step == 24 {
                     mid_binder = if step % 2 == 0 {
@@ -992,11 +992,11 @@ fn hybrid_free_mask_deep_tree_safe_on_1mib_stack() {
                         })
                     };
                 } else if step % 7 == 0 {
-                    // Left-spine app node carrying an additional free var `BVar(17)` in arg
-                    let bv17 = a.intern_expr(ExprInput::BVar(17));
+                    // Left-spine app node carrying an additional free var `BVar(67)` in arg
+                    let bv67 = a.intern_expr(ExprInput::BVar(67));
                     mid_binder = a.intern_expr(ExprInput::App {
                         fn_id: mid_binder,
-                        arg_id: bv17,
+                        arg_id: bv67,
                     });
                 } else {
                     mid_binder = a.intern_expr(ExprInput::App {
@@ -1008,7 +1008,7 @@ fn hybrid_free_mask_deep_tree_safe_on_1mib_stack() {
 
             // 3. Very deep uncached chain (depth = 250 > 192) must hit depth cap conservatively
             //    on 1 MiB stack without relying on cached subtrees from `mid_app`.
-            let mut deep = a.intern_expr(ExprInput::BVar(21));
+            let mut deep = a.intern_expr(ExprInput::BVar(71));
             for _ in 0..250 {
                 deep = a.intern_expr(ExprInput::App {
                     fn_id: prop,
@@ -1021,7 +1021,7 @@ fn hybrid_free_mask_deep_tree_safe_on_1mib_stack() {
             let ns = SharedNaturals::default();
             let mut c = Check::new(&p, Primitives::new(&p), &ns);
             let mut env = 0;
-            for i in 0..25u64 {
+            for i in 0..75u64 {
                 let v = c.v(Val::Small(500 + i));
                 env = c.push(env, v);
             }
@@ -1031,7 +1031,7 @@ fn hybrid_free_mask_deep_tree_safe_on_1mib_stack() {
             let m_app_hyb = c.free_mask_for_test(mid_app.0);
             let m_app_iter = c.free_mask_iter_for_test(mid_app.0);
             assert_eq!(m_app_hyb, m_app_iter, "mid_app handoff mask mismatch");
-            assert_eq!(m_app_hyb, 1u128 << 20);
+            assert_eq!(m_app_hyb, 1u128 << 70);
 
             let m_bind_hyb = c.free_mask_for_test(mid_binder.0);
             let m_bind_iter = c.free_mask_iter_for_test(mid_binder.0);
@@ -1042,8 +1042,8 @@ fn hybrid_free_mask_deep_tree_safe_on_1mib_stack() {
             assert_eq!(m_bind_hyb & (1u128 << 127), 0, "must compute exact mask");
 
             let s_mid = c.capture(mid_app.0, env).unwrap();
-            assert_eq!(c.slot(s_mid.1, 18).unwrap(), 1);
-            assert_eq!(c.slot(s_mid.1, 19).unwrap(), c.slot(env, 19).unwrap());
+            assert_eq!(c.slot(s_mid.1, 68).unwrap(), 1);
+            assert_eq!(c.slot(s_mid.1, 69).unwrap(), c.slot(env, 69).unwrap());
             let s_deep = c.capture(deep.0, env).unwrap();
             assert_eq!(s_deep.1, env);
         })
@@ -2774,22 +2774,22 @@ fn issue448_free_mask_rec_app_spine_parity_and_budget_cap() {
     let mut a = GlobalArena::new();
     let prop = a.intern_expr(ExprInput::Sort(crate::types::LevelId::ZERO));
     let bv2 = a.intern_expr(ExprInput::BVar(2));
-    let bv16 = a.intern_expr(ExprInput::BVar(16));
-    let bv25 = a.intern_expr(ExprInput::BVar(25));
+    let bv66 = a.intern_expr(ExprInput::BVar(66));
+    let bv75 = a.intern_expr(ExprInput::BVar(75));
 
-    // 1. 40-arg left-nested `TAG_APP` spine mixing low BVars, high BVars, and a closed binder.
+    // 1. 40-arg left-nested `TAG_APP` spine mixing low BVars, `>= 61` BVars, and a closed binder.
     let lam_inner = a.intern_expr(ExprInput::Lam {
         binder_name: NameId::ANONYMOUS,
         domain_ty: prop,
-        body: bv25,
+        body: bv75,
         binder_info: crate::types::BinderInfo::Default,
     });
-    let mut spine = bv16;
+    let mut spine = bv66;
     for k in 0..40usize {
         let arg = match k % 5 {
             0 => bv2,
             1 => lam_inner,
-            2 => a.intern_expr(ExprInput::BVar(18 + (k as u32 % 4))),
+            2 => a.intern_expr(ExprInput::BVar(68 + (k as u32 % 4))),
             _ => prop,
         };
         spine = a.intern_expr(ExprInput::App {
@@ -2799,11 +2799,11 @@ fn issue448_free_mask_rec_app_spine_parity_and_budget_cap() {
     }
 
     // 2. 1,500-arg left-nested `TAG_APP` spine strictly exceeding `FREE_BUDGET_LIMIT = 1024`,
-    //    with its `BVar(30)` base also appearing in the outermost `arg` (so `BVar(30)` is
+    //    with its `BVar(70)` base also appearing in the outermost `arg` (so `BVar(70)` is
     //    pre-cached in `captures.free` before walking down the spine): must hit
     //    `MASK_RETAIN_ENV` (`1 << 127`) cleanly in both hybrid and pure-iter modes.
-    let bv30 = a.intern_expr(ExprInput::BVar(30));
-    let mut huge_spine = bv30;
+    let bv70 = a.intern_expr(ExprInput::BVar(70));
+    let mut huge_spine = bv70;
     for _ in 0..1_500 {
         huge_spine = a.intern_expr(ExprInput::App {
             fn_id: huge_spine,
@@ -2812,7 +2812,7 @@ fn issue448_free_mask_rec_app_spine_parity_and_budget_cap() {
     }
     huge_spine = a.intern_expr(ExprInput::App {
         fn_id: huge_spine,
-        arg_id: bv30,
+        arg_id: bv70,
     });
 
     let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
@@ -2820,13 +2820,13 @@ fn issue448_free_mask_rec_app_spine_parity_and_budget_cap() {
     let ns = SharedNaturals::default();
     let mut c = Check::new(&p, Primitives::new(&p), &ns);
 
-    let expected_spine = (1u128 << 16)
+    let expected_spine = (1u128 << 66)
         | (1u128 << 2)
-        | (1u128 << 24)
-        | (1u128 << 18)
-        | (1u128 << 19)
-        | (1u128 << 20)
-        | (1u128 << 21);
+        | (1u128 << 74)
+        | (1u128 << 68)
+        | (1u128 << 69)
+        | (1u128 << 70)
+        | (1u128 << 71);
     let m_hyb = c.free_mask_for_test(spine.0);
     let m_iter = c.free_mask_iter_for_test(spine.0);
     assert_eq!(m_hyb, expected_spine, "40-arg TAG_APP spine mask mismatch");

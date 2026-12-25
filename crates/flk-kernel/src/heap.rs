@@ -35,9 +35,10 @@ pub(crate) enum Val {
 
 const _: () = assert!(std::mem::size_of::<Val>() == 16);
 
-/// Lexical environment binding (48 bytes) with 8-step ancestor skip pointers
-/// (`jump[0] = parent`, ..., `jump[7] = 8th ancestor`), eliminating the redundant `self`
-/// slot from `jump` so `outer(env, 0)` performs zero memory reads while keeping 8-step hops.
+/// Lexical environment binding (52 bytes) with 8-step ancestor skip pointers
+/// (`jump[0] = self`, `jump[1] = parent`, ..., `jump[8] = 8th ancestor`), avoiding
+/// branchy `n == 0` / `n - 1` adjustments in `outer(env, n)` while preserving 8-step hops
+/// and zero-hash `pad` caching for `push(env, 1)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Binding {
     pub(crate) slot: V,
@@ -453,8 +454,8 @@ impl Heap {
         self.roots.push(0);
         self.env.push(Binding {
             slot: 0,
-            jump: [0; 9],
             sub: 0,
+            jump: [0; 9],
             pad: 0,
             top: 0,
         });

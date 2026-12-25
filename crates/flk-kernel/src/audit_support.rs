@@ -304,7 +304,6 @@ impl<'a> AuditProgramView<'a> {
 
 pub struct AuditProgram {
     owned: OwnedProgram,
-    uses: Vec<u16>,
 }
 
 impl AuditProgram {
@@ -312,9 +311,9 @@ impl AuditProgram {
         arena: &GlobalArena,
         ordered_decls: &[DeclId],
     ) -> Result<Self, KernelError> {
-        let (owned, uses) = OwnedProgram::from_arena_subset(arena, ordered_decls)
+        let owned = OwnedProgram::from_arena_subset(arena, ordered_decls)
             .map_err(super::V2Error::into_kernel_error)?;
-        Ok(Self { owned, uses })
+        Ok(Self { owned })
     }
 
     pub fn with_view<R>(
@@ -322,7 +321,7 @@ impl AuditProgram {
         arena: &GlobalArena,
         f: impl FnOnce(&AuditProgramView<'_>) -> R,
     ) -> R {
-        let view = self.owned.view_with_uses(arena, &self.uses);
+        let view = self.owned.view(arena);
         let audit_view = AuditProgramView::new(&view);
         f(&audit_view)
     }

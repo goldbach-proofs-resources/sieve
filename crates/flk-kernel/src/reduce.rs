@@ -420,17 +420,17 @@ impl Check<'_> {
         }
         if self.depth < NATIVE_DEPTH_LIMIT {
             let mut fuel = 32u8;
-            if is_def_body_binder_free(self.p.exprs, &self.p.uses, field_e, peeled, 10, &mut fuel) {
+            if is_def_body_binder_free(self.p.exprs, self.p.uses, field_e, peeled, 10, &mut fuel) {
                 return self.eval_binder_free(field_e, root, args_start, peeled);
             }
         }
         let mut env = root;
         if (u & HIGH_USE) == 0 && peeled > 0 {
             let need = u & BVAR_MASK;
-            let max_bvar = (u16::BITS - 1 - need.leading_zeros()) as usize;
+            let max_bvar = (u32::BITS - 1 - need.leading_zeros()) as usize;
             if max_bvar < peeled {
                 for bvar in (0..=max_bvar).rev() {
-                    let slot = if (need & (1u16 << bvar)) != 0 {
+                    let slot = if (need & (1u32 << bvar)) != 0 {
                         self.h.args[args_start + peeled - 1 - bvar]
                     } else {
                         1

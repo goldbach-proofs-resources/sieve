@@ -22,7 +22,7 @@ use crate::{Check, Val, ABS, V};
 pub(super) fn refined_mask(p: &ProgramView<'_>, cache: &mut Map<E, u32>, e: E, depth: u8) -> u32 {
     let uses = p.uses[e as usize];
     if (uses & HIGH_USE) == 0 {
-        return u32::from(uses & !HIGH_USE & !OPEN_LEVELS);
+        return uses & !HIGH_USE & !OPEN_LEVELS;
     }
     if depth == 0 {
         return u32::MAX;
@@ -2809,17 +2809,17 @@ impl<'a> Machine<'a> {
         &self,
         e: E,
         env: T,
-        uses: u16,
+        uses: u32,
         n_vars: usize,
     ) -> Option<ShareKey> {
         let mut vals = [0u32; 4];
         let mut out_idx = 0usize;
         let mut cur = env;
-        let mut bit = 0u16;
+        let mut bit = 0u32;
         let mut rem = uses;
         let mut has_heap_whnf = false;
         while rem != 0 {
-            let skip = rem.trailing_zeros() as u16;
+            let skip = rem.trailing_zeros();
             let mut steps = skip - bit;
             while steps > 0 {
                 if cur == 0 || (cur & KIND) != 0 {
@@ -2850,7 +2850,7 @@ impl<'a> Machine<'a> {
             out_idx += 1;
             cur = prev;
             bit = skip + 1;
-            rem &= !(1u16 << skip);
+            rem &= !(1u32 << skip);
         }
         if !has_heap_whnf || out_idx != n_vars {
             return None;
@@ -2911,7 +2911,7 @@ impl<'a> Machine<'a> {
         &mut self,
         e: E,
         env: T,
-        uses: u16,
+        uses: u32,
         n_vars: usize,
     ) -> Option<T> {
         self.cap_probes += 1;
@@ -3234,7 +3234,7 @@ impl<'a> Machine<'a> {
     /// hit-rate gating so `drive()` stays L1 I-Cache tight and low-hit streaming workloads
     /// (e.g. BFS queues or scalar numeric loops) automatically gate off caching after a brief probe window.
     #[inline(never)]
-    pub(super) fn make_captured_thunk(&mut self, e: E, env: T, uses: u16) -> Option<T> {
+    pub(super) fn make_captured_thunk(&mut self, e: E, env: T, uses: u32) -> Option<T> {
         self.cap_probes += 1;
         let mut idx = uses.trailing_zeros();
         let mut cur = env;

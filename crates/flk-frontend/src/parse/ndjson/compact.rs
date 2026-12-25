@@ -7,6 +7,41 @@ use memchr::memchr2;
 
 pub(super) struct Compact<'a>(pub(super) &'a [u8]);
 
+#[inline(always)]
+fn load_u64(s: &[u8]) -> u64 {
+    let bytes: [u8; 8] = s[..8].try_into().unwrap();
+    u64::from_le_bytes(bytes)
+}
+
+#[inline(always)]
+fn load_u32(s: &[u8]) -> u32 {
+    let bytes: [u8; 4] = s[..4].try_into().unwrap();
+    u32::from_le_bytes(bytes)
+}
+
+/// Pure-safe SWAR 1..=8-digit decimal parser over a pre-loaded 8-byte little-endian word.
+/// Rejects empty runs (`n == 0`) and leading zeros (`"01"`) while accepting `"0"` in a
+/// single branchless multiply path. Caller must verify the byte immediately following the
+/// returned digit count (`n`) is a non-digit delimiter (which simultaneously proves there
+/// is no 9th digit when `n == 8`).
+#[inline(always)]
+fn parse_u32_1to8(x: u64) -> Option<(u32, usize)> {
+    let d = x.wrapping_sub(0x3030_3030_3030_3030);
+    let d0 = d as u8;
+    let bad = (d | d.wrapping_add(0x7676_7676_7676_7676)) & 0x8080_8080_8080_8080;
+    let tz = bad.trailing_zeros();
+    if d0.wrapping_sub(1) >= 9 && (d0 != 0 || tz != 15) {
+        return None;
+    }
+    let v = d << (64 - (tz & !7));
+    let v = (v.wrapping_mul(2561) >> 8) & 0x00ff_00ff_00ff_00ff;
+    let v = (v.wrapping_mul(6_553_601) >> 16) & 0x0000_ffff_0000_ffff;
+    let value = (v as u32)
+        .wrapping_mul(10_000)
+        .wrapping_add((v >> 32) as u32);
+    Some((value, (tz >> 3) as usize))
+}
+
 impl<'a> Compact<'a> {
     #[inline(always)]
     pub(super) fn take(&mut self, literal: &[u8]) -> Option<()> {
@@ -47,20 +82,20 @@ impl<'a> Compact<'a> {
     /// Specialized SWAR 1..=10-digit unsigned decimal parser for `u32` IDs (`0..=u32::MAX`)
     /// with strict RFC 8259 leading-zero rejection and exact overflow checks.
     ///
-    /// Keeps the `< 8`-byte tail fallback `#[cold]` so inlining into `fast_expr_run`
-    /// stays tiny and register-resident without bloating I-cache.
+    /// Checks `(bad == 0) & (s[8] is digit)` branchlessly when `s.len() >= 9` so 8-digit
+    /// Mathlib IDs (`10M..99.99M`) stay strictly inline without jumping into cold PGO blocks
+    /// trained on `< 10M` Init/Std corpora.
     #[inline(always)]
     pub(super) fn number_u32(&mut self) -> Option<u32> {
         let s = self.0;
-        if s.len() >= 8 {
-            let x = u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+        if s.len() >= 9 {
+            let x = load_u64(s);
             let d = x.wrapping_sub(0x3030_3030_3030_3030);
             let d0 = d as u8;
             let bad = (d | d.wrapping_add(0x7676_7676_7676_7676)) & 0x8080_8080_8080_8080;
             let tz = bad.trailing_zeros();
-            let n = (tz >> 3) as usize;
             if d0.wrapping_sub(1) >= 9 {
-                if d0 == 0 && n == 1 {
+                if d0 == 0 && tz == 15 {
                     self.0 = &s[1..];
                     return Some(0);
                 }
@@ -69,29 +104,34 @@ impl<'a> Compact<'a> {
             let v = d << (64 - (tz & !7));
             let v = (v.wrapping_mul(2561) >> 8) & 0x00ff_00ff_00ff_00ff;
             let v = (v.wrapping_mul(6_553_601) >> 16) & 0x0000_ffff_0000_ffff;
-            let mut value = (v as u32)
+            let value = (v as u32)
                 .wrapping_mul(10_000)
                 .wrapping_add((v >> 32) as u32);
-            let mut used = n;
-            if n == 8 {
-                let d8 = s.get(8).copied().unwrap_or(0).wrapping_sub(b'0');
-                if d8 <= 9 {
-                    value = value * 10 + u32::from(d8);
-                    used = 9;
-                    let d9 = s.get(9).copied().unwrap_or(0).wrapping_sub(b'0');
-                    if d9 <= 9 {
-                        if s.get(10).is_some_and(u8::is_ascii_digit) {
-                            return None;
-                        }
-                        value = value.checked_mul(10)?.checked_add(u32::from(d9))?;
-                        used = 10;
-                    }
-                }
+            if (bad == 0) & (s[8].wrapping_sub(b'0') <= 9) {
+                return self.number_u32_9plus(s, value);
             }
-            self.0 = &s[used..];
+            self.0 = &s[(tz >> 3) as usize..];
             return Some(value);
         }
         self.number_u32_short()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn number_u32_9plus(&mut self, s: &'a [u8], mut value: u32) -> Option<u32> {
+        let d8 = s[8].wrapping_sub(b'0');
+        value = value * 10 + u32::from(d8);
+        let mut used = 9usize;
+        let d9 = s.get(9).copied().unwrap_or(0).wrapping_sub(b'0');
+        if d9 <= 9 {
+            if s.get(10).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+            value = value.checked_mul(10)?.checked_add(u32::from(d9))?;
+            used = 10;
+        }
+        self.0 = &s[used..];
+        Some(value)
     }
 
     #[cold]
@@ -102,6 +142,70 @@ impl<'a> Compact<'a> {
 
     #[inline(always)]
     pub(super) fn binder_u32(&mut self) -> Option<(BinderInfo, u32, u32, u32)> {
+        const PFX_LO: u64 = u64::from_le_bytes(*b"{\"binder");
+        const PFX_HI: u64 = u64::from_le_bytes(*b"rInfo\":\"");
+        const BI_DEFAULT: u64 = u64::from_le_bytes(*b"default\"");
+        const BI_IMPLICIT: u64 = u64::from_le_bytes(*b"implicit");
+        const SEP_BODY: u64 = u64::from_le_bytes(*b",\"body\":");
+        const SEP_NAME: u64 = u64::from_le_bytes(*b",\"name\":");
+        const SEP_TYPE: u64 = u64::from_le_bytes(*b",\"type\":");
+
+        let s = self.0;
+        if s.len() >= 96 {
+            let w: &[u8; 96] = s[..96].try_into().unwrap();
+            if ((load_u64(&w[0..]) ^ PFX_LO) | (load_u64(&w[7..]) ^ PFX_HI)) != 0 {
+                return None;
+            }
+            let (info, mut p) = if load_u64(&w[15..]) == BI_DEFAULT {
+                (BinderInfo::Default, 23usize)
+            } else if load_u64(&w[15..]) == BI_IMPLICIT && w[23] == b'"' {
+                (BinderInfo::Implicit, 24usize)
+            } else if &w[15..28] == b"instImplicit\"" {
+                (BinderInfo::InstImplicit, 28usize)
+            } else if &w[15..30] == b"strictImplicit\"" {
+                (BinderInfo::StrictImplicit, 30usize)
+            } else {
+                return None;
+            };
+            if load_u64(&w[p..]) != SEP_BODY {
+                return None;
+            }
+            p += 8;
+            let (body, n1) = parse_u32_1to8(load_u64(&w[p..]))?;
+            p += n1;
+            if (n1 == 8) & (w[p].wrapping_sub(b'0') <= 9) {
+                return self.binder_u32_slow();
+            }
+            if load_u64(&w[p..]) != SEP_NAME {
+                return None;
+            }
+            p += 8;
+            let (name, n2) = parse_u32_1to8(load_u64(&w[p..]))?;
+            p += n2;
+            if (n2 == 8) & (w[p].wrapping_sub(b'0') <= 9) {
+                return self.binder_u32_slow();
+            }
+            if load_u64(&w[p..]) != SEP_TYPE {
+                return None;
+            }
+            p += 8;
+            let (ty, n3) = parse_u32_1to8(load_u64(&w[p..]))?;
+            p += n3;
+            if (n3 == 8) & (w[p].wrapping_sub(b'0') <= 9) {
+                return self.binder_u32_slow();
+            }
+            if w[p] != b'}' {
+                return None;
+            }
+            self.0 = &s[p + 1..];
+            return Some((info, body, name, ty));
+        }
+        self.binder_u32_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn binder_u32_slow(&mut self) -> Option<(BinderInfo, u32, u32, u32)> {
         self.take(br#"{"binderInfo":""#)?;
         let info = match *self.0.first()? {
             b'd' => {
@@ -140,7 +244,7 @@ impl<'a> Compact<'a> {
         let s = self.0;
         if s.len() >= 8 {
             // SWAR 8-digit decimal parser: checks and converts 1..=8 ASCII digits in one word.
-            let x = u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+            let x = load_u64(s);
             let bad = (x.wrapping_sub(0x3030_3030_3030_3030)
                 | x.wrapping_add(0x4646_4646_4646_4646))
                 & 0x8080_8080_8080_8080;
@@ -315,17 +419,8 @@ impl AsciiIe {
         if tot >= 8 {
             if s.len() >= tot {
                 let off = tot - 8;
-                let h = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
-                let t = u64::from_le_bytes([
-                    s[off],
-                    s[off + 1],
-                    s[off + 2],
-                    s[off + 3],
-                    s[off + 4],
-                    s[off + 5],
-                    s[off + 6],
-                    s[off + 7],
-                ]);
+                let h = load_u32(s);
+                let t = load_u64(&s[off..]);
                 if h == self.head4 && t == self.tail8 {
                     return Some(&s[tot..]);
                 }
@@ -342,17 +437,8 @@ impl AsciiIe {
         if tot >= 8 {
             if s.len() >= tot {
                 let off = tot - 8;
-                let h = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
-                let t = u64::from_le_bytes([
-                    s[off],
-                    s[off + 1],
-                    s[off + 2],
-                    s[off + 3],
-                    s[off + 4],
-                    s[off + 5],
-                    s[off + 6],
-                    s[off + 7],
-                ]);
+                let h = load_u32(s);
+                let t = load_u64(&s[off..]);
                 if h == self.head4 && ((t ^ self.tail8) << 16) == 0 {
                     return Some(&s[dlen..]);
                 }
@@ -451,13 +537,186 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         Some(after_line)
     }
 
+    /// Dedicated register-resident fixed-template decoder for consecutive canonical
+    /// `{"app":{"arg":A,"fn":F},"ie":I}\n` lines while `100_000 <= cur < 100_000_000` (6..=8 digits).
+    ///
+    /// Keeps `head4`/`tail8`/`tot`/`off` in scalar registers (zero `AsciiIe::buf` spills),
+    /// uses single-instruction unaligned `load_u64`/`load_u32`, a single `rest.len() >= 64`
+    /// check per line, and 1-word masked separator checks (`,"fn":` and `},"ie":`, which also
+    /// prove no 9th digit exists, eliminating the cold `n == 8` PGO jump on 8-digit Mathlib IDs).
+    #[inline(never)]
+    fn fast_app_run_8<'a>(
+        &mut self,
+        mut rest: &'a [u8],
+        cur: &mut u32,
+        ie: &mut AsciiIe,
+    ) -> (&'a [u8], usize) {
+        const PFX_LO: u64 = u64::from_le_bytes(*b"{\"app\":{");
+        const PFX_HI: u64 = u64::from_le_bytes(*b":{\"arg\":");
+        const SEP_FN: u64 = u64::from_le_bytes(*b",\"fn\":\0\0");
+        const MASK_6: u64 = 0x0000_ffff_ffff_ffff;
+        const SEP_IE: u64 = u64::from_le_bytes(*b"},\"ie\":\0");
+        const MASK_7: u64 = 0x00ff_ffff_ffff_ffff;
+
+        let mut c = *cur;
+        let mut tot = ie.tot as usize;
+        debug_assert!(tot >= 8);
+        let mut off = (tot - 8) & 7;
+        let mut head4 = ie.head4;
+        let mut tail8 = ie.tail8;
+        let mut count = 0usize;
+
+        while c < 100_000_000 && rest.len() >= 64 {
+            let w: &[u8; 64] = rest[..64].try_into().unwrap();
+            if ((load_u64(&w[0..]) ^ PFX_LO) | (load_u64(&w[6..]) ^ PFX_HI)) != 0 {
+                break;
+            }
+            let Some((arg, n1)) = parse_u32_1to8(load_u64(&w[14..])) else {
+                break;
+            };
+            let p_sep1 = 14 + n1;
+            if (load_u64(&w[p_sep1..]) & MASK_6) != SEP_FN {
+                break;
+            }
+            let p_fn = p_sep1 + 6;
+            let Some((fun, n2)) = parse_u32_1to8(load_u64(&w[p_fn..])) else {
+                break;
+            };
+            if fun >= c || arg >= c {
+                break;
+            }
+            let p_sep2 = p_fn + n2;
+            if (load_u64(&w[p_sep2..]) & MASK_7) != SEP_IE {
+                break;
+            }
+            let p_ie = p_sep2 + 7;
+            if load_u32(&w[p_ie..]) != head4 || load_u64(&w[p_ie + off..]) != tail8 {
+                break;
+            }
+            let Some(pushed) = self.sink.push_app_fast(fun, arg) else {
+                break;
+            };
+            debug_assert_eq!(pushed, c);
+            c += 1;
+            count += 1;
+            rest = &rest[p_ie + tot..];
+            if ((tail8 >> 40) as u8) < b'9' {
+                tail8 += 1u64 << 40;
+            } else if ((tail8 >> 32) as u8) < b'9' {
+                tail8 = tail8 - (9u64 << 40) + (1u64 << 32);
+            } else {
+                ie.set(c);
+                tot = ie.tot as usize;
+                off = (tot - 8) & 7;
+                head4 = ie.head4;
+                tail8 = ie.tail8;
+            }
+        }
+        *cur = c;
+        ie.val = c;
+        ie.head4 = head4;
+        ie.tail8 = tail8;
+        (rest, count)
+    }
+
+    /// 9-digit twin of `fast_app_run_8` for `100_000_000 <= cur < MAX_28BIT`, keeping the
+    /// `< 100_000_000` hot loop free of 9th-digit branches and Init/Std PGO cold-splits.
+    #[inline(never)]
+    fn fast_app_run_9<'a>(
+        &mut self,
+        mut rest: &'a [u8],
+        cur: &mut u32,
+        ie: &mut AsciiIe,
+    ) -> (&'a [u8], usize) {
+        const PFX_LO: u64 = u64::from_le_bytes(*b"{\"app\":{");
+        const PFX_HI: u64 = u64::from_le_bytes(*b":{\"arg\":");
+        const SEP_FN: u64 = u64::from_le_bytes(*b",\"fn\":\0\0");
+        const MASK_6: u64 = 0x0000_ffff_ffff_ffff;
+        const SEP_IE: u64 = u64::from_le_bytes(*b"},\"ie\":\0");
+        const MASK_7: u64 = 0x00ff_ffff_ffff_ffff;
+
+        let mut c = *cur;
+        let mut tot = ie.tot as usize;
+        debug_assert!(tot >= 8);
+        let mut off = (tot - 8) & 7;
+        let mut head4 = ie.head4;
+        let mut tail8 = ie.tail8;
+        let mut count = 0usize;
+
+        while rest.len() >= 64 {
+            let w: &[u8; 64] = rest[..64].try_into().unwrap();
+            if ((load_u64(&w[0..]) ^ PFX_LO) | (load_u64(&w[6..]) ^ PFX_HI)) != 0 {
+                break;
+            }
+            let Some((mut arg, mut n1)) = parse_u32_1to8(load_u64(&w[14..])) else {
+                break;
+            };
+            if n1 == 8 {
+                let d8 = w[22].wrapping_sub(b'0');
+                if d8 <= 9 {
+                    arg = arg * 10 + u32::from(d8);
+                    n1 = 9;
+                }
+            }
+            let p_sep1 = 14 + n1;
+            if (load_u64(&w[p_sep1..]) & MASK_6) != SEP_FN {
+                break;
+            }
+            let p_fn = p_sep1 + 6;
+            let Some((mut fun, mut n2)) = parse_u32_1to8(load_u64(&w[p_fn..])) else {
+                break;
+            };
+            if n2 == 8 {
+                let d8 = w[p_fn + 8].wrapping_sub(b'0');
+                if d8 <= 9 {
+                    fun = fun * 10 + u32::from(d8);
+                    n2 = 9;
+                }
+            }
+            if fun >= c || arg >= c {
+                break;
+            }
+            let p_sep2 = p_fn + n2;
+            if (load_u64(&w[p_sep2..]) & MASK_7) != SEP_IE {
+                break;
+            }
+            let p_ie = p_sep2 + 7;
+            if load_u32(&w[p_ie..]) != head4 || load_u64(&w[p_ie + off..]) != tail8 {
+                break;
+            }
+            let Some(pushed) = self.sink.push_app_fast(fun, arg) else {
+                break;
+            };
+            debug_assert_eq!(pushed, c);
+            c += 1;
+            count += 1;
+            rest = &rest[p_ie + tot..];
+            if ((tail8 >> 40) as u8) < b'9' {
+                tail8 += 1u64 << 40;
+            } else if ((tail8 >> 32) as u8) < b'9' {
+                tail8 = tail8 - (9u64 << 40) + (1u64 << 32);
+            } else {
+                ie.set(c);
+                tot = ie.tot as usize;
+                off = (tot - 8) & 7;
+                head4 = ie.head4;
+                tail8 = ie.tail8;
+            }
+        }
+        *cur = c;
+        ie.val = c;
+        ie.head4 = head4;
+        ie.tail8 = tail8;
+        (rest, count)
+    }
+
     /// Register-hoisted fixed-byte template fast-path loop for consecutive canonical
     /// `app`, `ie+lam`, `forallE`, `const` (0/1/2/N universe args), and `in+str`/`in+num`
     /// lines (~98.5% of large `lean4export` v3.1.0/v3.2.0 streams).
     /// Keeps `cur`, persisted `ie_ascii`, and `rest` in registers and updates `expr_map.direct_len`
     /// once per run. Any non-canonical byte, key order, escape, overflow, or invalid ID breaks
     /// cleanly with zero partial mutation to `compact_line` / `parse_line`.
-    #[inline]
+    #[inline(never)]
     pub(super) fn fast_expr_run<'a>(&mut self, mut rest: &'a [u8]) -> (&'a [u8], usize) {
         let Some(mut cur) = self.expr_map.direct_len else {
             return (rest, 0);
@@ -467,7 +726,22 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         let mut count = 0usize;
         while let Some(&b2) = rest.get(2) {
             if b2 == b'a' {
-                // Dedicated tight inner loop for consecutive `app` runs (~75-80% of all lines).
+                if ie.tot >= 8 && rest.len() >= 64 {
+                    if cur < 100_000_000 {
+                        let (next_rest, n) = self.fast_app_run_8(rest, &mut cur, &mut ie);
+                        rest = next_rest;
+                        count += n;
+                    }
+                    if cur >= 100_000_000 && rest.get(2) == Some(&b'a') && rest.len() >= 64 {
+                        let (next_rest, n) = self.fast_app_run_9(rest, &mut cur, &mut ie);
+                        rest = next_rest;
+                        count += n;
+                    }
+                    if rest.get(2) != Some(&b'a') {
+                        continue;
+                    }
+                }
+                // Short-ID (`cur < 100_000`) / tail (`< 64` bytes) fallback loop for `app` runs.
                 while let Some(after_pfx) = rest.strip_prefix(br#"{"app":{"arg":"#) {
                     let mut c = Compact(after_pfx);
                     let Some(arg) = c.number_u32() else {
@@ -576,7 +850,13 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                     let Some(name_id) = self.name_map.get_dense(u64::from(name)) else {
                         break;
                     };
-                    if c.take(br#","us":[]},"ie":"#).is_some() {
+                    if c.take(br#","us":["#).is_none() {
+                        break;
+                    }
+                    if c.0.first() == Some(&b']') {
+                        if c.take(br#"]},"ie":"#).is_none() {
+                            break;
+                        }
                         let Some(after_line) = ie.match_with_end(c.0) else {
                             break;
                         };
@@ -588,7 +868,7 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                         ie.inc(cur);
                         count += 1;
                         rest = after_line;
-                    } else if c.take(br#","us":["#).is_some() {
+                    } else {
                         let Some(u0) = c.number_u32() else { break };
                         let Some(l0) = self.level_map.get_dense(u64::from(u0)) else {
                             break;
@@ -639,8 +919,6 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                         } else {
                             break;
                         }
-                    } else {
-                        break;
                     }
                 }
                 _ => break,
@@ -1112,5 +1390,274 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         } else {
             self.sink.push_forall(name, ty, body, info)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_u32_1to8_and_number_u32_cover_zero_8_9_10_digits_and_reject_leading_zeros() {
+        type ParseCase = (&'static [u8], Option<(u32, usize)>);
+        type NumCase = (&'static [u8], Option<(u32, &'static [u8])>);
+        let cases: &[ParseCase] = &[
+            (b"0,\"fn\":1", Some((0, 1))),
+            (b"7,\"fn\":1", Some((7, 1))),
+            (b"42,\"fn\":", Some((42, 2))),
+            (b"9999999,", Some((9_999_999, 7))),
+            (b"12345678", Some((12_345_678, 8))),
+            (b"99999999", Some((99_999_999, 8))),
+            (b"00,\"fn\":", None),
+            (b"01,\"fn\":", None),
+            (b",\"fn\":12", None),
+            (b"-1,\"fn\":", None),
+        ];
+        for &(raw, expected) in cases {
+            assert_eq!(
+                parse_u32_1to8(load_u64(raw)),
+                expected,
+                "raw={}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+
+        let num_cases: &[NumCase] = &[
+            (b"0,\"fn\":1234", Some((0, b",\"fn\":1234"))),
+            (b"01,\"fn\":123", None),
+            (b"99999999,\"fn\":1", Some((99_999_999, b",\"fn\":1"))),
+            (b"100000000,\"fn\":1", Some((100_000_000, b",\"fn\":1"))),
+            (b"268435455,\"fn\":1", Some((268_435_455, b",\"fn\":1"))),
+            (b"4294967295,\"fn\":", Some((u32::MAX, b",\"fn\":"))),
+            (b"4294967296,\"fn\":", None),
+            (b"10000000000,\"fn\":", None),
+            // Short tail (< 9 bytes) exercises `number_u32_short`.
+            (b"12345678", Some((12_345_678, b""))),
+            (b"0}", Some((0, b"}"))),
+            (b"00}", None),
+        ];
+        for &(raw, expected) in num_cases {
+            let mut c = Compact(raw);
+            let got = c.number_u32().map(|v| (v, c.0));
+            assert_eq!(got, expected, "raw={}", String::from_utf8_lossy(raw));
+        }
+    }
+
+    #[test]
+    fn binder_u32_fast_and_slow_paths_match_all_binder_kinds_and_9_digit_ids() {
+        let kinds = [
+            ("default", BinderInfo::Default),
+            ("implicit", BinderInfo::Implicit),
+            ("instImplicit", BinderInfo::InstImplicit),
+            ("strictImplicit", BinderInfo::StrictImplicit),
+        ];
+        for (label, expected_info) in kinds {
+            // Long buffer (>= 96 bytes) exercises the single-check fast path.
+            let long = format!(
+                r#"{{"binderInfo":"{label}","body":99999999,"name":1234567,"type":88888888}},"ie":100000000}}padding_to_exceed_96_bytes"#
+            );
+            let mut c = Compact(long.as_bytes());
+            assert_eq!(
+                c.binder_u32(),
+                Some((expected_info, 99_999_999, 1_234_567, 88_888_888))
+            );
+            assert!(c.0.starts_with(br#","ie":100000000}"#));
+
+            // 9-digit body/type falls back cleanly to `binder_u32_slow` without losing bytes.
+            let nine = format!(
+                r#"{{"binderInfo":"{label}","body":100000001,"name":1234567,"type":100000002}},"ie":100000003}}padding_to_exceed_96_bytes"#
+            );
+            let mut c9 = Compact(nine.as_bytes());
+            assert_eq!(
+                c9.binder_u32(),
+                Some((expected_info, 100_000_001, 1_234_567, 100_000_002))
+            );
+            assert!(c9.0.starts_with(br#","ie":100000003}"#));
+
+            // Short buffer (< 96 bytes) exercises `binder_u32_slow`.
+            let short = format!(r#"{{"binderInfo":"{label}","body":1,"name":2,"type":3}}"#);
+            let mut cs = Compact(short.as_bytes());
+            assert_eq!(cs.binder_u32(), Some((expected_info, 1, 2, 3)));
+            assert!(cs.0.is_empty());
+        }
+    }
+
+    #[test]
+    fn fast_app_run_8_and_9_boundary_and_malformed_breaks_match_schema() {
+        // Synthetic sink tracking `(fn_id, arg_id)` without allocating 100M expressions.
+        struct CountSink {
+            next: u32,
+            apps: Vec<(u32, u32, u32)>,
+        }
+        impl NdjsonSink for CountSink {
+            fn set_format_version(&mut self, _: Box<str>) {}
+            fn intern_name_str(&mut self, _: NameId, _: &str) -> Result<NameId, KernelError> {
+                Ok(NameId(0))
+            }
+            fn intern_name_num(&mut self, _: NameId, _: u64) -> Result<NameId, KernelError> {
+                Ok(NameId(0))
+            }
+            fn intern_level(&mut self, _: LevelNode) -> Result<LevelId, KernelError> {
+                Ok(LevelId(0))
+            }
+            fn push_bvar(&mut self, _: u32) -> Result<ExprId, KernelError> {
+                let id = self.next;
+                self.next += 1;
+                Ok(ExprId(id))
+            }
+            fn push_sort(&mut self, _: LevelId) -> Result<ExprId, KernelError> {
+                self.push_bvar(0)
+            }
+            fn push_const(&mut self, _: NameId, _: &[LevelId]) -> Result<ExprId, KernelError> {
+                self.push_bvar(0)
+            }
+            fn push_const_0_fast(&mut self, _: u32) -> Option<u32> {
+                None
+            }
+            fn push_const_1_fast(&mut self, _: u32, _: u32) -> Option<u32> {
+                None
+            }
+            fn push_const_2_fast(&mut self, _: u32, _: u32, _: u32) -> Option<u32> {
+                None
+            }
+            fn push_app(&mut self, f: ExprId, a: ExprId) -> Result<ExprId, KernelError> {
+                let id = self.next;
+                self.next += 1;
+                self.apps.push((id, f.0, a.0));
+                Ok(ExprId(id))
+            }
+            fn push_app_fast(&mut self, fn_id: u32, arg_id: u32) -> Option<u32> {
+                let id = self.next;
+                self.next += 1;
+                self.apps.push((id, fn_id, arg_id));
+                Some(id)
+            }
+            fn push_lam(
+                &mut self,
+                _: NameId,
+                _: ExprId,
+                _: ExprId,
+                _: BinderInfo,
+            ) -> Result<ExprId, KernelError> {
+                self.push_bvar(0)
+            }
+            fn push_lam_fast(&mut self, _: NameId, _: u32, _: u32, _: BinderInfo) -> Option<u32> {
+                None
+            }
+            fn push_forall(
+                &mut self,
+                _: NameId,
+                _: ExprId,
+                _: ExprId,
+                _: BinderInfo,
+            ) -> Result<ExprId, KernelError> {
+                self.push_bvar(0)
+            }
+            fn push_forall_fast(
+                &mut self,
+                _: NameId,
+                _: u32,
+                _: u32,
+                _: BinderInfo,
+            ) -> Option<u32> {
+                None
+            }
+            fn push_let(
+                &mut self,
+                _: NameId,
+                _: ExprId,
+                _: ExprId,
+                _: ExprId,
+                _: bool,
+            ) -> Result<ExprId, KernelError> {
+                self.push_bvar(0)
+            }
+            fn push_nat_u64(&mut self, _: u64) -> Result<ExprId, KernelError> {
+                self.push_bvar(0)
+            }
+            fn push_nat_big(&mut self, _: &num_bigint::BigUint) -> Result<ExprId, KernelError> {
+                self.push_bvar(0)
+            }
+            fn push_str(&mut self, _: &str) -> Result<ExprId, KernelError> {
+                self.push_bvar(0)
+            }
+            fn push_bytes(&mut self, _: &[u8]) -> Result<ExprId, KernelError> {
+                self.push_bvar(0)
+            }
+            fn push_proj(&mut self, _: NameId, _: u32, _: ExprId) -> Result<ExprId, KernelError> {
+                self.push_bvar(0)
+            }
+            fn push_mdata(&mut self, _: ExprId) -> Result<ExprId, KernelError> {
+                self.push_bvar(0)
+            }
+            fn push_axiom(&mut self, _: NameId, _: &[NameId], _: ExprId, _: bool) {}
+            fn push_def(
+                &mut self,
+                _: NameId,
+                _: &[NameId],
+                _: ExprId,
+                _: ExprId,
+                _: ReducibilityHints,
+                _: DefinitionSafety,
+                _: &[NameId],
+            ) {
+            }
+            fn push_thm(&mut self, _: NameId, _: &[NameId], _: ExprId, _: ExprId, _: &[NameId]) {}
+            fn push_opaque(
+                &mut self,
+                _: NameId,
+                _: &[NameId],
+                _: ExprId,
+                _: ExprId,
+                _: bool,
+                _: &[NameId],
+            ) {
+            }
+            fn push_quot(&mut self, _: NameId, _: &[NameId], _: ExprId, _: QuotKind) {}
+            fn push_inductive_block(
+                &mut self,
+                _: Vec<InductiveInfo>,
+                _: &[u8],
+                _: Vec<ConstructorInfo>,
+                _: Vec<RecursorInfo>,
+            ) {
+            }
+        }
+
+        // Cross the 8-digit -> 9-digit boundary (99_999_998 -> 100_000_002) with >= 64 bytes lookahead.
+        let mut parser = NdjsonParser::with_sink(
+            CountSink {
+                next: 99_999_998,
+                apps: Vec::new(),
+            },
+            false,
+            0,
+            0,
+        );
+        parser.expr_map.direct_len = Some(99_999_998);
+        let stream = concat!(
+            "{\"app\":{\"arg\":0,\"fn\":99999997},\"ie\":99999998}\n",
+            "{\"app\":{\"arg\":99999998,\"fn\":12345678},\"ie\":99999999}\n",
+            "{\"app\":{\"arg\":99999999,\"fn\":99999998},\"ie\":100000000}\n",
+            "{\"app\":{\"arg\":100000000,\"fn\":99999999},\"ie\":100000001}\n",
+            "{\"app\":{\"arg\":100000001,\"fn\":100000000},\"ie\":100000002}\n",
+            // Stop cleanly on forward reference (arg == cur) with >64 bytes padding.
+            "{\"app\":{\"arg\":100000003,\"fn\":0},\"ie\":100000003}\n",
+            "{\"bvar\":0,\"ie\":100000004}________________________________________\n"
+        );
+        let (rem, ran) = parser.fast_expr_run(stream.as_bytes());
+        assert_eq!(ran, 5);
+        assert_eq!(parser.expr_map.direct_len, Some(100_000_003));
+        assert!(rem.starts_with(b"{\"app\":{\"arg\":100000003"));
+        assert_eq!(
+            parser.sink.apps,
+            vec![
+                (99_999_998, 99_999_997, 0),
+                (99_999_999, 12_345_678, 99_999_998),
+                (100_000_000, 99_999_998, 99_999_999),
+                (100_000_001, 99_999_999, 100_000_000),
+                (100_000_002, 100_000_000, 100_000_001),
+            ]
+        );
     }
 }

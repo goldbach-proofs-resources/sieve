@@ -750,7 +750,12 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         (self.sink, self.prealloc_failed)
     }
 
-    fn with_sink(sink: S, prealloc_failed: bool, est_names: usize, est_levels: usize) -> Self {
+    pub(super) fn with_sink(
+        sink: S,
+        prealloc_failed: bool,
+        est_names: usize,
+        est_levels: usize,
+    ) -> Self {
         Self {
             sink,
             prealloc_failed,

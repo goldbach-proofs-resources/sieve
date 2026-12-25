@@ -5,8 +5,6 @@
 //! and the `OwnedProgram::from_arena` lowering pass) while preserving exact kernel
 //! verification semantics, name deduplication, `MData` canonical stripping, and error codes.
 
-use std::borrow::Cow;
-
 use num_bigint::BigUint;
 use num_traits::ToPrimitive;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -17,14 +15,15 @@ use super::decl::{CheckConfig, CheckStats};
 use super::index::{fold, mix, Index};
 use super::nat::Primitives;
 use super::source::{
-    check_decl_all, check_dup_level_params, intern_name_list, register_name, ColdNames, DeclEntry,
-    DeclKind, Group, List, Lists, Name, NameAccess, OwnedProgram, ProgramView, SrcExpr, BVAR_MASK,
-    E, HIGH_USE, MAX_28BIT, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64, OPEN_LEVELS, PARTIAL_BIT,
-    SKIPPED_PARTIAL, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_BYTES, TAG_CONST, TAG_LAM, TAG_LET,
-    TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
+    check_decl_all, check_dup_level_params, intern_name_list, register_name, uses_bvar,
+    uses_under_binder, ColdNames, DeclEntry, DeclKind, Group, List, Lists, Name, NameAccess,
+    OwnedProgram, PagedHighUses, ProgramView, SrcExpr, BVAR_MASK, E, HIGH_USE,
+    HIGH_USE_HI_OVERFLOW, LOW_USE_MASK, MAX_28BIT, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64,
+    OPEN_LEVELS, PARTIAL_BIT, SKIPPED_PARTIAL, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_BYTES,
+    TAG_CONST, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
 };
 use super::{resolve_threads, run_program_phases, CheckPolicy, Timer, V2Error, R};
-use crate::arena::intern::{expr_uses, WellKnownNames};
+use crate::arena::intern::WellKnownNames;
 use crate::arena::names::CompactNames;
 use crate::types::{
     ConstructorInfo, DefinitionSafety, ExprId, InductiveInfo, KernelError, KernelOutcome, LevelId,
@@ -140,7 +139,6 @@ impl DirectCold {
 /// + `DirectCold`, avoiding `GlobalArena` dual residency and `OwnedProgram::from_arena`.
 pub struct DirectProgram {
     pub(crate) owned: OwnedProgram,
-    pub(crate) uses: Vec<u16>,
     pub(crate) cold: DirectCold,
     pub(crate) policy: CheckPolicy,
     pub(crate) total_decls: usize,
@@ -193,7 +191,8 @@ impl DirectProgram {
             name_flags: &self.owned.name_flags,
             decl_sort_arity: &self.owned.decl_sort_arity,
             decl_prop_dom: &self.owned.decl_prop_dom,
-            uses: Cow::Borrowed(&self.uses),
+            uses: &self.owned.uses,
+            uses_hi: &self.owned.uses_hi,
             big: &self.cold.bignats,
             strings: &self.cold.strings,
             byte_arrays: &self.cold.byte_arrays,
@@ -259,10 +258,12 @@ impl DirectProgram {
 /// storing `(e << 32) | depth` across proven-closed declaration roots. If a single root exceeds
 /// `FAST_STEP_LIMIT` (e.g., an adversarial diamond DAG with cache collisions), it seamlessly
 /// upgrades to an exact per-root `FxHashMap` ensuring strict O(V) worst-case complexity.
+#[allow(clippy::too_many_arguments)]
 fn src_expr_has_loose_bvar_exact_with_scratch(
     exprs: &[u64],
     lets: &[(E, E)],
-    uses: &[u16],
+    uses: &[u32],
+    uses_hi: &PagedHighUses,
     root: E,
     stack: &mut Vec<(E, u32)>,
     dm_cache: &mut [u64; 1 << 14],
@@ -283,7 +284,17 @@ fn src_expr_has_loose_bvar_exact_with_scratch(
                 break;
             }
             if (u & HIGH_USE) == 0 {
-                let exact = u32::from(expr_uses::exact_loose_range(u));
+                let low = u & LOW_USE_MASK;
+                let exact = u32::BITS - low.leading_zeros();
+                if exact <= depth {
+                    break;
+                }
+                dm_cache.fill(u64::MAX);
+                return true;
+            }
+            let hi = uses_hi.get(e);
+            if (hi & HIGH_USE_HI_OVERFLOW) == 0 {
+                let exact = 30 + (u32::BITS - hi.leading_zeros());
                 if exact <= depth {
                     break;
                 }
@@ -405,7 +416,8 @@ fn verify_pending_high_roots(
 
     let exprs = &program.owned.exprs;
     let lets = &program.owned.lets;
-    let uses = &program.uses;
+    let uses = &program.owned.uses;
+    let uses_hi = &program.owned.uses_hi;
 
     let check_slice = |items: &[(usize, NameId, E)]| -> Option<(usize, NameId)> {
         let mut stack: Vec<(E, u32)> = Vec::with_capacity(128);
@@ -419,6 +431,7 @@ fn verify_pending_high_roots(
                 exprs,
                 lets,
                 uses,
+                uses_hi,
                 root,
                 &mut stack,
                 &mut dm_cache,
@@ -507,7 +520,6 @@ fn src_expr_mentions_const(exprs: &[u64], lets: &[(E, E)], root: E, target: Name
 /// materializing `GlobalArena`.
 pub struct DirectProgramBuilder {
     owned: OwnedProgram,
-    uses: Vec<u16>,
     names: CompactNames,
     levels: Vec<LevelNode>,
     level_has_param: Vec<bool>,
@@ -524,9 +536,6 @@ pub struct DirectProgramBuilder {
     first_validation_err: Option<(usize, V2Error)>,
     pending_high_roots: Vec<(usize, NameId, E)>,
     skipped_unsafe_axioms: Vec<Name>,
-    /// Exact maximum loose `BVar` binder depth (`0..=254`, sticky `255` = `>= 255`).
-    /// Dropped at `finish()` before kernel checking begins (zero Peak RSS overhead).
-    max_loose: Vec<u8>,
     prealloc_failed: bool,
     format_version: Option<Box<str>>,
 }
@@ -563,8 +572,6 @@ impl DirectProgramBuilder {
 
         let mut owned = OwnedProgram::new();
         owned.lists = Lists::with_singletons(est_levels.min(4_096));
-        let mut uses = Vec::new();
-        let mut max_loose = Vec::new();
         let mut levels = Vec::new();
         let mut level_has_param = Vec::new();
 
@@ -578,8 +585,7 @@ impl DirectProgramBuilder {
             }
         };
         let _ = try_res(owned.exprs.try_reserve(est_exprs))
-            && try_res(uses.try_reserve(est_exprs))
-            && try_res(max_loose.try_reserve(est_exprs))
+            && try_res(owned.uses.try_reserve(est_exprs))
             && try_res(owned.decls.try_reserve(est_decls))
             && try_res(owned.groups.try_reserve(est_decls))
             && try_res(owned.by_name.try_reserve(est_names))
@@ -612,7 +618,6 @@ impl DirectProgramBuilder {
 
         Self {
             owned,
-            uses,
             names,
             levels,
             level_has_param,
@@ -629,7 +634,6 @@ impl DirectProgramBuilder {
             first_validation_err: None,
             pending_high_roots: Vec::new(),
             skipped_unsafe_axioms: Vec::new(),
-            max_loose,
             prealloc_failed,
             format_version: None,
         }
@@ -732,8 +736,8 @@ impl DirectProgramBuilder {
     fn push_expr_raw(
         &mut self,
         src: SrcExpr,
-        uses: u16,
-        max_loose: u8,
+        uses: u32,
+        uses_hi: u32,
     ) -> Result<ExprId, KernelError> {
         let id = self.owned.exprs.len();
         if id >= MAX_28BIT {
@@ -743,24 +747,17 @@ impl DirectProgramBuilder {
             ));
         }
         self.owned.exprs.push(src.raw());
-        self.uses.push(uses);
-        self.max_loose.push(max_loose);
-        Ok(ExprId(id as u32))
-    }
-
-    #[inline(always)]
-    fn max_loose_under_binder(lb: u8) -> u8 {
-        if lb == u8::MAX {
-            u8::MAX
-        } else {
-            lb.saturating_sub(1)
+        self.owned.uses.push(uses);
+        if uses_hi != 0 {
+            self.owned.uses_hi.set(id as E, uses_hi);
         }
+        Ok(ExprId(id as u32))
     }
 
     #[inline]
     pub fn push_bvar(&mut self, idx: u32) -> Result<ExprId, KernelError> {
-        let ml = idx.saturating_add(1).min(u32::from(u8::MAX)) as u8;
-        self.push_expr_raw(SrcExpr::new(TAG_BVAR, 0, idx), expr_uses::bvar(idx), ml)
+        let (lo, hi) = uses_bvar(idx);
+        self.push_expr_raw(SrcExpr::new(TAG_BVAR, 0, idx), lo, hi)
     }
 
     #[inline]
@@ -817,8 +814,7 @@ impl DirectProgramBuilder {
         self.owned
             .exprs
             .push(SrcExpr::new(TAG_CONST, name, 0).raw());
-        self.uses.push(0);
-        self.max_loose.push(0);
+        self.owned.uses.push(0);
         Some(id as u32)
     }
 
@@ -837,8 +833,7 @@ impl DirectProgramBuilder {
         self.owned
             .exprs
             .push(SrcExpr::new(TAG_CONST, name, list_id).raw());
-        self.uses.push(uses);
-        self.max_loose.push(0);
+        self.owned.uses.push(uses);
         Some(id as u32)
     }
 
@@ -858,9 +853,31 @@ impl DirectProgramBuilder {
         self.owned
             .exprs
             .push(SrcExpr::new(TAG_CONST, name, list_id).raw());
-        self.uses.push(uses);
-        self.max_loose.push(0);
+        self.owned.uses.push(uses);
         Some(id as u32)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn propagate_high_use_app(
+        uses_hi: &mut PagedHighUses,
+        id: E,
+        fn_id: u32,
+        arg_id: u32,
+        uf: u32,
+        ua: u32,
+    ) {
+        let hf = if (uf & HIGH_USE) != 0 {
+            uses_hi.get(fn_id)
+        } else {
+            0
+        };
+        let ha = if (ua & HIGH_USE) != 0 {
+            uses_hi.get(arg_id)
+        } else {
+            0
+        };
+        uses_hi.set(id, hf | ha);
     }
 
     #[inline(always)]
@@ -869,17 +886,16 @@ impl DirectProgramBuilder {
         if self.has_mdata || id >= MAX_28BIT {
             return None;
         }
-        let uses = *self.uses.get(fn_id as usize)? | *self.uses.get(arg_id as usize)?;
-        let ml = if (uses & HIGH_USE) == 0 {
-            expr_uses::exact_loose_range(uses) as u8
-        } else {
-            (*self.max_loose.get(fn_id as usize)?).max(*self.max_loose.get(arg_id as usize)?)
-        };
+        let uf = *self.owned.uses.get(fn_id as usize)?;
+        let ua = *self.owned.uses.get(arg_id as usize)?;
+        let uses = uf | ua;
         self.owned
             .exprs
             .push(SrcExpr::new(TAG_APP, fn_id, arg_id).raw());
-        self.uses.push(uses);
-        self.max_loose.push(ml);
+        self.owned.uses.push(uses);
+        if (uses & HIGH_USE) != 0 {
+            Self::propagate_high_use_app(&mut self.owned.uses_hi, id as E, fn_id, arg_id, uf, ua);
+        }
         Some(id as u32)
     }
 
@@ -889,20 +905,27 @@ impl DirectProgramBuilder {
         if self.has_mdata || id >= MAX_28BIT {
             return None;
         }
-        let uses = *self.uses.get(domain_ty as usize)?
-            | expr_uses::under_binder(*self.uses.get(body as usize)?);
-        let ml = if (uses & HIGH_USE) == 0 {
-            expr_uses::exact_loose_range(uses) as u8
+        let ud = *self.owned.uses.get(domain_ty as usize)?;
+        let ub = *self.owned.uses.get(body as usize)?;
+        let hb = if (ub & HIGH_USE) != 0 {
+            self.owned.uses_hi.get(body)
         } else {
-            (*self.max_loose.get(domain_ty as usize)?).max(Self::max_loose_under_binder(
-                *self.max_loose.get(body as usize)?,
-            ))
+            0
         };
+        let (blo, bhi) = uses_under_binder(ub, hb);
+        let uses = ud | blo;
         self.owned
             .exprs
             .push(SrcExpr::new(TAG_LAM, domain_ty, body).raw());
-        self.uses.push(uses);
-        self.max_loose.push(ml);
+        self.owned.uses.push(uses);
+        if (uses & HIGH_USE) != 0 {
+            let hd = if (ud & HIGH_USE) != 0 {
+                self.owned.uses_hi.get(domain_ty)
+            } else {
+                0
+            };
+            self.owned.uses_hi.set(id as E, hd | bhi);
+        }
         Some(id as u32)
     }
 
@@ -912,20 +935,27 @@ impl DirectProgramBuilder {
         if self.has_mdata || id >= MAX_28BIT {
             return None;
         }
-        let uses = *self.uses.get(domain_ty as usize)?
-            | expr_uses::under_binder(*self.uses.get(body as usize)?);
-        let ml = if (uses & HIGH_USE) == 0 {
-            expr_uses::exact_loose_range(uses) as u8
+        let ud = *self.owned.uses.get(domain_ty as usize)?;
+        let ub = *self.owned.uses.get(body as usize)?;
+        let hb = if (ub & HIGH_USE) != 0 {
+            self.owned.uses_hi.get(body)
         } else {
-            (*self.max_loose.get(domain_ty as usize)?).max(Self::max_loose_under_binder(
-                *self.max_loose.get(body as usize)?,
-            ))
+            0
         };
+        let (blo, bhi) = uses_under_binder(ub, hb);
+        let uses = ud | blo;
         self.owned
             .exprs
             .push(SrcExpr::new(TAG_PI, domain_ty, body).raw());
-        self.uses.push(uses);
-        self.max_loose.push(ml);
+        self.owned.uses.push(uses);
+        if (uses & HIGH_USE) != 0 {
+            let hd = if (ud & HIGH_USE) != 0 {
+                self.owned.uses_hi.get(domain_ty)
+            } else {
+                0
+            };
+            self.owned.uses_hi.set(id as E, hd | bhi);
+        }
         Some(id as u32)
     }
 
@@ -933,7 +963,7 @@ impl DirectProgramBuilder {
     pub fn push_app(&mut self, fn_id: ExprId, arg_id: ExprId) -> Result<ExprId, KernelError> {
         let f = self.resolve_mdata(fn_id.0);
         let a = self.resolve_mdata(arg_id.0);
-        let n = self.uses.len();
+        let n = self.owned.uses.len();
         if (f as usize) >= n || (a as usize) >= n {
             return Err(KernelError::new(
                 "INVALID_EXPR",
@@ -943,20 +973,32 @@ impl DirectProgramBuilder {
                 ),
             ));
         }
-        let uses = self.uses[f as usize] | self.uses[a as usize];
-        let ml = if (uses & HIGH_USE) == 0 {
-            expr_uses::exact_loose_range(uses) as u8
+        let uf = self.owned.uses[f as usize];
+        let ua = self.owned.uses[a as usize];
+        let uses = uf | ua;
+        let hi = if (uses & HIGH_USE) != 0 {
+            let hf = if (uf & HIGH_USE) != 0 {
+                self.owned.uses_hi.get(f)
+            } else {
+                0
+            };
+            let ha = if (ua & HIGH_USE) != 0 {
+                self.owned.uses_hi.get(a)
+            } else {
+                0
+            };
+            hf | ha
         } else {
-            self.max_loose[f as usize].max(self.max_loose[a as usize])
+            0
         };
-        self.push_expr_raw(SrcExpr::new(TAG_APP, f, a), uses, ml)
+        self.push_expr_raw(SrcExpr::new(TAG_APP, f, a), uses, hi)
     }
 
     #[inline]
     pub fn push_lam(&mut self, domain_ty: ExprId, body: ExprId) -> Result<ExprId, KernelError> {
         let d = self.resolve_mdata(domain_ty.0);
         let b = self.resolve_mdata(body.0);
-        let n = self.uses.len();
+        let n = self.owned.uses.len();
         if (d as usize) >= n || (b as usize) >= n {
             return Err(KernelError::new(
                 "INVALID_EXPR",
@@ -966,20 +1008,33 @@ impl DirectProgramBuilder {
                 ),
             ));
         }
-        let uses = self.uses[d as usize] | expr_uses::under_binder(self.uses[b as usize]);
-        let ml = if (uses & HIGH_USE) == 0 {
-            expr_uses::exact_loose_range(uses) as u8
+        let ud = self.owned.uses[d as usize];
+        let ub = self.owned.uses[b as usize];
+        let hb = if (ub & HIGH_USE) != 0 {
+            self.owned.uses_hi.get(b)
         } else {
-            self.max_loose[d as usize].max(Self::max_loose_under_binder(self.max_loose[b as usize]))
+            0
         };
-        self.push_expr_raw(SrcExpr::new(TAG_LAM, d, b), uses, ml)
+        let (blo, bhi) = uses_under_binder(ub, hb);
+        let uses = ud | blo;
+        let hi = if (uses & HIGH_USE) != 0 {
+            let hd = if (ud & HIGH_USE) != 0 {
+                self.owned.uses_hi.get(d)
+            } else {
+                0
+            };
+            hd | bhi
+        } else {
+            0
+        };
+        self.push_expr_raw(SrcExpr::new(TAG_LAM, d, b), uses, hi)
     }
 
     #[inline]
     pub fn push_forall(&mut self, domain_ty: ExprId, body: ExprId) -> Result<ExprId, KernelError> {
         let d = self.resolve_mdata(domain_ty.0);
         let b = self.resolve_mdata(body.0);
-        let n = self.uses.len();
+        let n = self.owned.uses.len();
         if (d as usize) >= n || (b as usize) >= n {
             return Err(KernelError::new(
                 "INVALID_EXPR",
@@ -989,13 +1044,26 @@ impl DirectProgramBuilder {
                 ),
             ));
         }
-        let uses = self.uses[d as usize] | expr_uses::under_binder(self.uses[b as usize]);
-        let ml = if (uses & HIGH_USE) == 0 {
-            expr_uses::exact_loose_range(uses) as u8
+        let ud = self.owned.uses[d as usize];
+        let ub = self.owned.uses[b as usize];
+        let hb = if (ub & HIGH_USE) != 0 {
+            self.owned.uses_hi.get(b)
         } else {
-            self.max_loose[d as usize].max(Self::max_loose_under_binder(self.max_loose[b as usize]))
+            0
         };
-        self.push_expr_raw(SrcExpr::new(TAG_PI, d, b), uses, ml)
+        let (blo, bhi) = uses_under_binder(ub, hb);
+        let uses = ud | blo;
+        let hi = if (uses & HIGH_USE) != 0 {
+            let hd = if (ud & HIGH_USE) != 0 {
+                self.owned.uses_hi.get(d)
+            } else {
+                0
+            };
+            hd | bhi
+        } else {
+            0
+        };
+        self.push_expr_raw(SrcExpr::new(TAG_PI, d, b), uses, hi)
     }
 
     #[inline]
@@ -1008,7 +1076,7 @@ impl DirectProgramBuilder {
         let t = self.resolve_mdata(ty.0);
         let v = self.resolve_mdata(val.0);
         let b = self.resolve_mdata(body.0);
-        let n = self.uses.len();
+        let n = self.owned.uses.len();
         if (t as usize) >= n || (v as usize) >= n || (b as usize) >= n {
             return Err(KernelError::new(
                 "INVALID_EXPR",
@@ -1025,17 +1093,32 @@ impl DirectProgramBuilder {
                 "Let node count exceeds 28-bit limit",
             ));
         }
-        let uses = self.uses[t as usize]
-            | self.uses[v as usize]
-            | expr_uses::under_binder(self.uses[b as usize]);
-        let ml = if (uses & HIGH_USE) == 0 {
-            expr_uses::exact_loose_range(uses) as u8
+        let ut = self.owned.uses[t as usize];
+        let uv = self.owned.uses[v as usize];
+        let ub = self.owned.uses[b as usize];
+        let hb = if (ub & HIGH_USE) != 0 {
+            self.owned.uses_hi.get(b)
         } else {
-            self.max_loose[t as usize]
-                .max(self.max_loose[v as usize])
-                .max(Self::max_loose_under_binder(self.max_loose[b as usize]))
+            0
         };
-        let id = self.push_expr_raw(SrcExpr::new(TAG_LET, let_idx as u32, b), uses, ml)?;
+        let (blo, bhi) = uses_under_binder(ub, hb);
+        let uses = ut | uv | blo;
+        let hi = if (uses & HIGH_USE) != 0 {
+            let ht = if (ut & HIGH_USE) != 0 {
+                self.owned.uses_hi.get(t)
+            } else {
+                0
+            };
+            let hv = if (uv & HIGH_USE) != 0 {
+                self.owned.uses_hi.get(v)
+            } else {
+                0
+            };
+            ht | hv | bhi
+        } else {
+            0
+        };
+        let id = self.push_expr_raw(SrcExpr::new(TAG_LET, let_idx as u32, b), uses, hi)?;
         self.owned.lets.push((t, v));
         Ok(id)
     }
@@ -1097,7 +1180,7 @@ impl DirectProgramBuilder {
             ));
         }
         let se = self.resolve_mdata(struct_expr.0);
-        if (se as usize) >= self.uses.len() {
+        if (se as usize) >= self.owned.uses.len() {
             return Err(KernelError::new(
                 "INVALID_EXPR",
                 format!("ExprId({}) out of bounds in Proj expr", struct_expr.0),
@@ -1110,9 +1193,13 @@ impl DirectProgramBuilder {
                 "Proj node count exceeds 28-bit limit",
             ));
         }
-        let uses = self.uses[se as usize];
-        let ml = self.max_loose[se as usize];
-        let id = self.push_expr_raw(SrcExpr::new(TAG_PROJ, proj_idx as u32, se), uses, ml)?;
+        let uses = self.owned.uses[se as usize];
+        let hi = if (uses & HIGH_USE) != 0 {
+            self.owned.uses_hi.get(se)
+        } else {
+            0
+        };
+        let id = self.push_expr_raw(SrcExpr::new(TAG_PROJ, proj_idx as u32, se), uses, hi)?;
         self.owned.projs.push((struct_name.0, field_idx));
         Ok(id)
     }
@@ -1127,9 +1214,13 @@ impl DirectProgramBuilder {
             ));
         }
         let raw = self.owned.exprs[canon as usize];
-        let uses = self.uses[canon as usize];
-        let ml = self.max_loose[canon as usize];
-        let id = self.push_expr_raw(SrcExpr::from_raw(raw), uses, ml)?;
+        let uses = self.owned.uses[canon as usize];
+        let hi = if (uses & HIGH_USE) != 0 {
+            self.owned.uses_hi.get(canon)
+        } else {
+            0
+        };
+        let id = self.push_expr_raw(SrcExpr::from_raw(raw), uses, hi)?;
         self.mdata_alias.insert(id.0, canon);
         self.has_mdata = true;
         self.owned.has_any_mdata = true;
@@ -1178,7 +1269,7 @@ impl DirectProgramBuilder {
         expr: ExprId,
     ) -> R<E> {
         let e = self.resolve_mdata(expr.0);
-        let Some(&u) = self.uses.get(e as usize) else {
+        let Some(&u) = self.owned.uses.get(e as usize) else {
             return Err(V2Error::invalid(
                 "INVALID_EXPR",
                 format!(
@@ -1188,9 +1279,8 @@ impl DirectProgramBuilder {
                 ),
             ));
         };
-        let ml = self.max_loose[e as usize];
-        if ml != 0 {
-            if ml < u8::MAX {
+        if (u & BVAR_MASK) != 0 {
+            if (u & HIGH_USE) == 0 || (self.owned.uses_hi.get(e) & HIGH_USE_HI_OVERFLOW) == 0 {
                 return Err(V2Error::invalid(
                     "LOOSE_BVAR",
                     format!(
@@ -1199,8 +1289,8 @@ impl DirectProgramBuilder {
                     ),
                 ));
             }
-            // Saturated `max_loose == 255` (binder depth >= 255): defer exact check to
-            // parallel `verify_pending_high_roots` (preserving declaration-order precedence).
+            // Sticky `>= 61` bit reached root: defer exact DFS check to `verify_pending_high_roots`
+            // (preserving declaration-order error precedence).
             self.pending_high_roots
                 .push((self.total_decls, decl_name, e));
         }
@@ -1364,7 +1454,9 @@ impl DirectProgramBuilder {
             let ty_src = s.check_decl_root_expr(name, level_params, ty)?;
             let val_src = s.check_decl_root_expr(name, level_params, val)?;
             let params = s.intern_name_list(level_params);
-            let kind = s.owned.build_def_kind(&s.uses, val_src, hints, safety);
+            let kind = s
+                .owned
+                .build_def_kind(&s.owned.uses, val_src, hints, safety);
             s.owned.push_single_decl(name, params, ty_src, kind);
             Ok(())
         });
@@ -1589,7 +1681,6 @@ impl DirectProgramBuilder {
         // Drop parse-only intern tables & scratch before freezing / checking.
         self.level_index.drop_storage();
         self.level_has_param = Vec::new();
-        self.max_loose = Vec::new();
         self.mdata_alias = FxHashMap::default();
         self.lvl_buf = Vec::new();
 
@@ -1601,7 +1692,7 @@ impl DirectProgramBuilder {
         let shrink_exprs = self.prealloc_failed
             || self.owned.exprs.capacity() > self.owned.exprs.len().saturating_mul(4).max(4_096);
         let shrink_uses = self.prealloc_failed
-            || self.uses.capacity() > self.uses.len().saturating_mul(4).max(4_096);
+            || self.owned.uses.capacity() > self.owned.uses.len().saturating_mul(4).max(4_096);
         let shrink_names = self.prealloc_failed || self.names.has_excess_capacity();
         let shrink_decls = self.prealloc_failed
             || self.owned.decls.capacity() > self.owned.decls.len().saturating_mul(4).max(4_096);
@@ -1666,7 +1757,7 @@ impl DirectProgramBuilder {
             self.owned.exprs.shrink_to_fit();
         }
         if shrink_uses {
-            self.uses.shrink_to_fit();
+            self.owned.uses.shrink_to_fit();
         }
         if shrink_decls {
             self.owned.decls.shrink_to_fit();
@@ -1694,7 +1785,6 @@ impl DirectProgramBuilder {
         };
         DirectProgram {
             owned: self.owned,
-            uses: self.uses,
             cold,
             policy: self.policy,
             total_decls: self.total_decls,
@@ -1822,9 +1912,9 @@ mod tests {
             prog.owned.exprs.capacity()
         );
         assert!(
-            prog.uses.capacity() <= 1024,
+            prog.owned.uses.capacity() <= 1024,
             "uses capacity not shrunk: {}",
-            prog.uses.capacity()
+            prog.owned.uses.capacity()
         );
         assert!(
             prog.cold.names.capacity() <= 1024,
@@ -1861,7 +1951,7 @@ mod tests {
         // were over-reserved (simulating partial preallocation failure), `finish()` must
         // still shrink every over-reserved table.
         let mut b2 = DirectProgramBuilder::with_input_len(0, CheckPolicy::StrictArena);
-        b2.uses.reserve(16_384);
+        b2.owned.uses.reserve(16_384);
         b2.owned.groups.reserve(16_384);
         b2.owned.decls.reserve(16_384);
         b2.owned.by_name.reserve(16_384);
@@ -1870,7 +1960,7 @@ mod tests {
         let prop2 = b2.push_sort(LevelId::ZERO).unwrap();
         b2.push_axiom(n2, &[], prop2, false);
         let prog2 = b2.finish();
-        assert!(prog2.uses.capacity() <= 1024);
+        assert!(prog2.owned.uses.capacity() <= 1024);
         assert!(prog2.owned.groups.capacity() <= 1024);
         assert!(prog2.owned.decls.capacity() <= 1024);
         assert!(prog2.owned.by_name.capacity() <= 1024);
@@ -2028,8 +2118,8 @@ mod tests {
         assert_eq!(fast.push_forall_fast(0, 999), None);
 
         assert_eq!(fast.owned.exprs, slow.owned.exprs);
-        assert_eq!(fast.uses, slow.uses);
-        assert_eq!(fast.max_loose, slow.max_loose);
+        assert_eq!(fast.owned.uses, slow.owned.uses);
+        assert_eq!(fast.owned.uses_hi, slow.owned.uses_hi);
     }
 
     #[test]
