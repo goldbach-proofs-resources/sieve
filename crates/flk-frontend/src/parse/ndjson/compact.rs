@@ -782,7 +782,7 @@ impl<S: NdjsonSink> NdjsonParser<S> {
             if !ie_ok {
                 break;
             }
-            if !writer.push_checked_sub_max(fun, arg) {
+            if !writer.push_checked(fun, arg) {
                 break;
             }
             c += 1;
@@ -1007,10 +1007,13 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         while let Some(&b2) = rest.get(2) {
             if b2 == b'a' {
                 if ie.tot >= 8 && rest.len() >= 64 {
-                    if cur < 100_000_000 {
+                    while cur < 100_000_000 && rest.len() >= 64 && rest.get(2) == Some(&b'a') {
                         let (next_rest, n) = self.fast_app_run_8(rest, &mut cur, &mut ie);
                         rest = next_rest;
                         count += n;
+                        if n == 0 {
+                            break;
+                        }
                     }
                     if cur >= 100_000_000 && rest.get(2) == Some(&b'a') && rest.len() >= 64 {
                         let (next_rest, n) = self.fast_app_run_9(rest, &mut cur, &mut ie);
@@ -2352,18 +2355,66 @@ mod tests {
             );
         }
 
-        // 2. Verify `DirectAppWriter::push_checked_sub_max` parity + HIGH_USE + OOB rejection.
+        // 2. Verify `DirectAppWriter::push_checked` parity + HIGH_USE + OOB rejection.
         let mut builder = DirectProgramBuilder::with_input_len(4096, CheckPolicy::StrictArena);
         let e0 = builder.push_bvar(0).unwrap();
         let e1 = builder.push_bvar(40).unwrap(); // HIGH_USE
         {
             let mut w = builder.app_writer().expect("no mdata");
-            assert!(w.push_checked_sub_max(e0.0, e1.0));
-            assert!(w.push_checked_sub_max(2, e0.0));
-            assert!(!w.push_checked_sub_max(4, 0)); // self-ref fun == id
-            assert!(!w.push_checked_sub_max(0, 4)); // self-ref arg == id
-            assert!(!w.push_checked_sub_max(100, 0));
+            assert!(w.push_checked(e0.0, e1.0));
+            assert!(w.push_checked(2, e0.0));
+            assert!(!w.push_checked(4, 0)); // self-ref fun == id
+            assert!(!w.push_checked(0, 4)); // self-ref arg == id
+            assert!(!w.push_checked(100, 0));
             assert_eq!(w.len(), 4);
         }
+
+        // 3. Exercise the actual `fast_app_run_fixed<TOT, LIMIT>` hot loop with `DirectProgramBuilder`
+        //    (`direct_app_writer() == Some(...)`):
+        //    - `TOT = 8` leading-digit carry (`199_998 -> 200_001`) + mismatched `sep_ie_d0` bailout
+        //    - `TOT = 8 -> 9` width transition across `LIMIT = 1_000_000` (`999_998..=1_000_002`)
+        //      verifying `fast_expr_run` re-enters `fast_app_run_fixed::<9, 10_000_000>` + bailout.
+        let mut direct_builder =
+            DirectProgramBuilder::with_input_len(1 << 20, CheckPolicy::StrictArena);
+        let _ = direct_builder.push_bvar(0).unwrap();
+        let _ = direct_builder.push_bvar(40).unwrap(); // HIGH_USE at id 1
+        while direct_builder.app_writer().unwrap().len() < 199_998 {
+            let _ = direct_builder.push_bvar(0).unwrap();
+        }
+        let mut dp = NdjsonParser::with_sink(direct_builder, false, 0, 0);
+        dp.expr_map.direct_len = Some(199_998);
+        let stream_carry = concat!(
+            "{\"app\":{\"arg\":0,\"fn\":1},\"ie\":199998}\n",
+            "{\"app\":{\"arg\":199998,\"fn\":1},\"ie\":199999}\n",
+            "{\"app\":{\"arg\":199999,\"fn\":199998},\"ie\":200000}\n",
+            "{\"app\":{\"arg\":200000,\"fn\":199999},\"ie\":200001}\n",
+            "{\"app\":{\"arg\":0,\"fn\":0},\"ie\":300002}\n",
+            "{\"bvar\":0,\"ie\":200003}________________________________________________________________________\n"
+        );
+        let (rem, ran) = dp.fast_expr_run(stream_carry.as_bytes());
+        assert_eq!(ran, 4);
+        assert_eq!(dp.expr_map.direct_len, Some(200_002));
+        assert_eq!(dp.sink.app_writer().unwrap().len(), 200_002);
+        assert!(rem.starts_with(b"{\"app\":{\"arg\":0,\"fn\":0},\"ie\":300002}"));
+
+        // Advance to `999_998` and verify contiguous `TOT = 8 -> 9` rollover across `1_000_000`.
+        while dp.sink.app_writer().unwrap().len() < 999_998 {
+            let _ = dp.sink.push_bvar(0).unwrap();
+        }
+        dp.expr_map.direct_len = Some(999_998);
+        let stream_width = concat!(
+            "{\"app\":{\"arg\":0,\"fn\":1},\"ie\":999998}\n",
+            "{\"app\":{\"arg\":999998,\"fn\":1},\"ie\":999999}\n",
+            "{\"app\":{\"arg\":999999,\"fn\":999998},\"ie\":1000000}\n",
+            "{\"app\":{\"arg\":1000000,\"fn\":999999},\"ie\":1000001}\n",
+            "{\"app\":{\"arg\":1000001,\"fn\":1000000},\"ie\":1000002}\n",
+            "{\"app\":{\"arg\":0,\"fn\":0},\"ie\":2000003}\n",
+            "{\"bvar\":0,\"ie\":1000004}________________________________________________________________________\n"
+        );
+        let (rem2, ran2) = dp.fast_expr_run(stream_width.as_bytes());
+        assert_eq!(ran2, 5);
+        assert_eq!(dp.expr_map.direct_len, Some(1_000_003));
+        assert_eq!(dp.sink.app_writer().unwrap().len(), 1_000_003);
+        assert!(rem2.starts_with(b"{\"app\":{\"arg\":0,\"fn\":0},\"ie\":2000003}"));
     }
 }

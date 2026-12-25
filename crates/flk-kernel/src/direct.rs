@@ -539,30 +539,9 @@ impl DirectAppWriter<'_> {
     /// Push one `App(fun, arg)` node if `fun < len`, `arg < len`, and `len < MAX_28BIT`.
     #[inline(always)]
     pub fn push_checked(&mut self, fun: u32, arg: u32) -> bool {
-        let id = self.exprs.len();
-        let n = self.uses.len();
-        if id >= MAX_28BIT || (fun.max(arg) as usize) >= n {
-            return false;
-        }
-        debug_assert_eq!(id, n);
-        let uf = self.uses[fun as usize];
-        let ua = self.uses[arg as usize];
-        let u = uf | ua;
-        self.exprs.push(SrcExpr::new(TAG_APP, fun, arg).raw());
-        self.uses.push(u);
-        if (u & HIGH_USE) != 0 {
-            DirectProgramBuilder::propagate_high_use_app(self.uses_hi, id as E, fun, arg, uf, ua);
-        }
-        true
-    }
-
-    /// Push one `App(fun, arg)` node when the caller already guarantees `self.len() < MAX_28BIT`.
-    #[inline(always)]
-    pub fn push_checked_sub_max(&mut self, fun: u32, arg: u32) -> bool {
         let id = self.uses.len();
         debug_assert_eq!(id, self.exprs.len());
-        debug_assert!(id < MAX_28BIT);
-        if (fun.max(arg) as usize) >= id {
+        if id >= MAX_28BIT || (fun.max(arg) as usize) >= id {
             return false;
         }
         let uf = self.uses[fun as usize];
