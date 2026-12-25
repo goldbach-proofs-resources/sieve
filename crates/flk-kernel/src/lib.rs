@@ -161,10 +161,17 @@ pub(crate) const NATIVE_DEPTH_LIMIT: u32 = 96;
 pub(crate) const NATIVE_DEPTH_LIMIT: u32 = 256;
 
 /// Soft capacity thresholds leaving 1 Mi-entry headroom before 31/32-bit index limits
-/// so untrusted huge inputs decline cleanly instead of aborting on table overflow.
+/// (and below `DenseStorage::B25`'s 75% load threshold on `wasm32`) so untrusted huge
+/// inputs decline cleanly instead of aborting on table overflow or linear-memory OOM.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_HEAP_VALS: usize = (ABS as usize) - (1 << 20);
+#[cfg(target_arch = "wasm32")]
+const MAX_HEAP_VALS: usize = ((1usize << 25) / 4) * 3 - (1 << 20);
 const MAX_HEAP_ARGS: usize = (u32::MAX as usize) - (1 << 20);
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const MAX_HEAP_ENVS: usize = (ABS as usize) - (1 << 20);
+#[cfg(target_arch = "wasm32")]
+pub(crate) const MAX_HEAP_ENVS: usize = ((1usize << 25) / 4) * 3 - (1 << 20);
 const MAX_CALL_ARITY: usize = 1 << 24;
 
 /// Hard cap on native OS-stack recursion (`self.depth`) to prevent `SIGABRT` stack

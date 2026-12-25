@@ -258,9 +258,15 @@ impl Index {
     }
 }
 
+struct OverflowStorage {
+    entries: Box<[u64]>,
+    shift: u32,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[repr(u8)]
 enum DenseStorage {
+    Overflow(Box<OverflowStorage>) = 0,
     B11(Box<[u64; 1 << 11]>) = 32 - 11,
     B12(Box<[u64; 1 << 12]>) = 32 - 12,
     B13(Box<[u64; 1 << 13]>) = 32 - 13,
@@ -284,6 +290,7 @@ enum DenseStorage {
 #[cfg(target_arch = "wasm32")]
 #[repr(u8)]
 enum DenseStorage {
+    Overflow(Box<OverflowStorage>) = 0,
     B11(Box<[u64; 1 << 11]>) = 32 - 11,
     B12(Box<[u64; 1 << 12]>) = 32 - 12,
     B13(Box<[u64; 1 << 13]>) = 32 - 13,
@@ -301,7 +308,14 @@ enum DenseStorage {
     B25(Box<[u64; 1 << 25]>) = 32 - 25,
 }
 
+const _: () = assert!(std::mem::size_of::<DenseStorage>() == 2 * std::mem::size_of::<usize>());
+
 impl DenseStorage {
+    #[cfg(not(target_arch = "wasm32"))]
+    const MAX_FIXED_BITS: u32 = 28;
+    #[cfg(target_arch = "wasm32")]
+    const MAX_FIXED_BITS: u32 = 25;
+
     fn alloc_array<const N: usize>() -> Box<[u64; N]> {
         vec![0u64; N]
             .into_boxed_slice()
@@ -309,7 +323,32 @@ impl DenseStorage {
             .expect("fixed DenseIndex slot count")
     }
 
+    #[cold]
+    #[inline(never)]
+    fn new_overflow(bits: u32) -> Self {
+        const MAX_OVERFLOW_BITS: u32 = if cfg!(target_pointer_width = "64") {
+            32
+        } else {
+            27
+        };
+        assert!(
+            bits <= MAX_OVERFLOW_BITS
+                && (1usize << bits)
+                    .checked_mul(std::mem::size_of::<u64>())
+                    .is_some_and(|bytes| bytes <= isize::MAX as usize),
+            "DenseStorage capacity exceeded: 2^{bits} slots"
+        );
+        let len = 1usize << bits;
+        Self::Overflow(Box::new(OverflowStorage {
+            entries: vec![0u64; len].into_boxed_slice(),
+            shift: 32 - bits,
+        }))
+    }
+
     fn new_bits(bits: u32) -> Self {
+        if bits > Self::MAX_FIXED_BITS {
+            return Self::new_overflow(bits);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         match bits {
             0..=11 => Self::B11(Self::alloc_array::<{ 1 << 11 }>()),
@@ -329,7 +368,8 @@ impl DenseStorage {
             25 => Self::B25(Self::alloc_array::<{ 1 << 25 }>()),
             26 => Self::B26(Self::alloc_array::<{ 1 << 26 }>()),
             27 => Self::B27(Self::alloc_array::<{ 1 << 27 }>()),
-            _ => Self::B28(Self::alloc_array::<{ 1 << 28 }>()),
+            28 => Self::B28(Self::alloc_array::<{ 1 << 28 }>()),
+            _ => unreachable!("bits > MAX_FIXED_BITS handled above"),
         }
         #[cfg(target_arch = "wasm32")]
         match bits {
@@ -347,7 +387,8 @@ impl DenseStorage {
             22 => Self::B22(Self::alloc_array::<{ 1 << 22 }>()),
             23 => Self::B23(Self::alloc_array::<{ 1 << 23 }>()),
             24 => Self::B24(Self::alloc_array::<{ 1 << 24 }>()),
-            _ => Self::B25(Self::alloc_array::<{ 1 << 25 }>()),
+            25 => Self::B25(Self::alloc_array::<{ 1 << 25 }>()),
+            _ => unreachable!("bits > MAX_FIXED_BITS handled above"),
         }
     }
 
@@ -360,6 +401,7 @@ impl DenseStorage {
     fn shift(&self) -> u32 {
         #[cfg(not(target_arch = "wasm32"))]
         match self {
+            Self::Overflow(o) => o.shift,
             Self::B11(_) => 32 - 11,
             Self::B12(_) => 32 - 12,
             Self::B13(_) => 32 - 13,
@@ -381,6 +423,7 @@ impl DenseStorage {
         }
         #[cfg(target_arch = "wasm32")]
         match self {
+            Self::Overflow(o) => o.shift,
             Self::B11(_) => 32 - 11,
             Self::B12(_) => 32 - 12,
             Self::B13(_) => 32 - 13,
@@ -401,6 +444,9 @@ impl DenseStorage {
 
     #[inline(always)]
     fn len(&self) -> usize {
+        if let Self::Overflow(o) = self {
+            return o.entries.len();
+        }
         1usize << self.bits()
     }
 
@@ -408,6 +454,7 @@ impl DenseStorage {
     fn as_mut_slice(&mut self) -> &mut [u64] {
         #[cfg(not(target_arch = "wasm32"))]
         match self {
+            Self::Overflow(o) => &mut o.entries,
             Self::B11(a) => a.as_mut_slice(),
             Self::B12(a) => a.as_mut_slice(),
             Self::B13(a) => a.as_mut_slice(),
@@ -429,6 +476,7 @@ impl DenseStorage {
         }
         #[cfg(target_arch = "wasm32")]
         match self {
+            Self::Overflow(o) => &mut o.entries,
             Self::B11(a) => a.as_mut_slice(),
             Self::B12(a) => a.as_mut_slice(),
             Self::B13(a) => a.as_mut_slice(),
@@ -444,6 +492,51 @@ impl DenseStorage {
             Self::B23(a) => a.as_mut_slice(),
             Self::B24(a) => a.as_mut_slice(),
             Self::B25(a) => a.as_mut_slice(),
+        }
+    }
+
+    #[inline(always)]
+    fn shift_and_mut_slice(&mut self) -> (u32, &mut [u64]) {
+        #[cfg(not(target_arch = "wasm32"))]
+        match self {
+            Self::Overflow(o) => (o.shift, &mut o.entries),
+            Self::B11(a) => (32 - 11, a.as_mut_slice()),
+            Self::B12(a) => (32 - 12, a.as_mut_slice()),
+            Self::B13(a) => (32 - 13, a.as_mut_slice()),
+            Self::B14(a) => (32 - 14, a.as_mut_slice()),
+            Self::B15(a) => (32 - 15, a.as_mut_slice()),
+            Self::B16(a) => (32 - 16, a.as_mut_slice()),
+            Self::B17(a) => (32 - 17, a.as_mut_slice()),
+            Self::B18(a) => (32 - 18, a.as_mut_slice()),
+            Self::B19(a) => (32 - 19, a.as_mut_slice()),
+            Self::B20(a) => (32 - 20, a.as_mut_slice()),
+            Self::B21(a) => (32 - 21, a.as_mut_slice()),
+            Self::B22(a) => (32 - 22, a.as_mut_slice()),
+            Self::B23(a) => (32 - 23, a.as_mut_slice()),
+            Self::B24(a) => (32 - 24, a.as_mut_slice()),
+            Self::B25(a) => (32 - 25, a.as_mut_slice()),
+            Self::B26(a) => (32 - 26, a.as_mut_slice()),
+            Self::B27(a) => (32 - 27, a.as_mut_slice()),
+            Self::B28(a) => (32 - 28, a.as_mut_slice()),
+        }
+        #[cfg(target_arch = "wasm32")]
+        match self {
+            Self::Overflow(o) => (o.shift, &mut o.entries),
+            Self::B11(a) => (32 - 11, a.as_mut_slice()),
+            Self::B12(a) => (32 - 12, a.as_mut_slice()),
+            Self::B13(a) => (32 - 13, a.as_mut_slice()),
+            Self::B14(a) => (32 - 14, a.as_mut_slice()),
+            Self::B15(a) => (32 - 15, a.as_mut_slice()),
+            Self::B16(a) => (32 - 16, a.as_mut_slice()),
+            Self::B17(a) => (32 - 17, a.as_mut_slice()),
+            Self::B18(a) => (32 - 18, a.as_mut_slice()),
+            Self::B19(a) => (32 - 19, a.as_mut_slice()),
+            Self::B20(a) => (32 - 20, a.as_mut_slice()),
+            Self::B21(a) => (32 - 21, a.as_mut_slice()),
+            Self::B22(a) => (32 - 22, a.as_mut_slice()),
+            Self::B23(a) => (32 - 23, a.as_mut_slice()),
+            Self::B24(a) => (32 - 24, a.as_mut_slice()),
+            Self::B25(a) => (32 - 25, a.as_mut_slice()),
         }
     }
 }
@@ -467,7 +560,7 @@ impl SparseIndex {
         if cap < half_cap_limit {
             cap / 2
         } else {
-            (cap * 3) / 4
+            (cap / 4) * 3
         }
     }
 
@@ -482,12 +575,15 @@ impl SparseIndex {
     }
 
     #[cold]
-    fn grow(&mut self) {
-        let next_bits = self.storage.bits() + 1;
-        let mut next = DenseStorage::new_bits(next_bits);
-        let shift = next.shift();
-        let dest = next.as_mut_slice();
-        let mask = dest.len() - 1;
+    fn grow_to(&mut self, mut next: DenseStorage) {
+        let old_len = self.storage.len();
+        let (shift, dest) = next.shift_and_mut_slice();
+        let n = dest.len();
+        assert!(
+            n > old_len,
+            "SparseIndex::grow must strictly increase capacity"
+        );
+        let mask = n - 1;
         for &slot in self.storage.as_mut_slice().iter() {
             if slot == 0 {
                 continue;
@@ -498,9 +594,14 @@ impl SparseIndex {
             }
             dest[j] = slot;
         }
-        let n = dest.len();
         self.storage = next;
         self.grow_at = Self::threshold(n, self.half_cap_limit);
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let next_bits = self.storage.bits() + 1;
+        self.grow_to(DenseStorage::new_bits(next_bits));
     }
 
     pub(crate) fn clear_and_shrink(&mut self, max_len: usize) {
@@ -525,8 +626,7 @@ impl SparseIndex {
         if next_len >= self.grow_at {
             self.grow();
         }
-        let shift = self.storage.shift();
-        let entries = self.storage.as_mut_slice();
+        let (shift, entries) = self.storage.shift_and_mut_slice();
         let mask = entries.len() - 1;
         let mut pos = ((hash >> shift) as usize) & mask;
         loop {
@@ -569,7 +669,7 @@ impl DenseIndex {
         if cap < half_cap_limit {
             cap / 2
         } else {
-            (cap * 3) / 4
+            (cap / 4) * 3
         }
     }
 
@@ -583,12 +683,15 @@ impl DenseIndex {
     }
 
     #[cold]
-    fn grow(&mut self) {
-        let next_bits = self.storage.bits() + 1;
-        let mut next = DenseStorage::new_bits(next_bits);
-        let shift = next.shift();
-        let dest = next.as_mut_slice();
-        let mask = dest.len() - 1;
+    fn grow_to(&mut self, mut next: DenseStorage) {
+        let old_len = self.storage.len();
+        let (shift, dest) = next.shift_and_mut_slice();
+        let n = dest.len();
+        assert!(
+            n > old_len,
+            "DenseIndex::grow must strictly increase capacity"
+        );
+        let mask = n - 1;
         for &slot in self.storage.as_mut_slice().iter() {
             if slot == 0 {
                 continue;
@@ -599,9 +702,14 @@ impl DenseIndex {
             }
             dest[j] = slot;
         }
-        let n = dest.len();
         self.storage = next;
         self.grow_at = Self::threshold(n, self.half_cap_limit);
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let next_bits = self.storage.bits() + 1;
+        self.grow_to(DenseStorage::new_bits(next_bits));
     }
 
     pub(crate) fn clear_and_shrink(&mut self, max_len: usize) {
@@ -634,8 +742,7 @@ impl DenseIndex {
         if next_id >= self.grow_at {
             self.grow();
         }
-        let shift = self.storage.shift();
-        let entries = self.storage.as_mut_slice();
+        let (shift, entries) = self.storage.shift_and_mut_slice();
         let mask = entries.len() - 1;
         let mut pos = ((hash >> shift) as usize) & mask;
         loop {
@@ -1453,6 +1560,70 @@ mod tests {
         sparse.clear_and_shrink(16_384);
         assert_eq!(sparse.storage.len(), 16_384);
         assert_eq!(sparse.len, 0);
+    }
+
+    #[test]
+    fn dense_and_sparse_overflow_storage_grows_preserves_entries_and_shrinks() {
+        // Exercise `DenseStorage::Overflow` transitions (fixed -> Overflow -> larger Overflow)
+        // directly at small bit-widths without allocating gigabytes.
+        let mut dense = DenseIndex::with_half_cap_limit(0);
+        let mut vals = vec![0u32];
+        for i in 1u32..=1_400 {
+            let h = mix(i, 41);
+            assert_eq!(dense.register(i as usize, h, |j| vals[j] == i), None);
+            vals.push(i);
+        }
+        assert_eq!(dense.capacity(), 2_048);
+
+        // Grow from fixed `B11` into `Overflow(12)` and then `Overflow(13)`.
+        dense.grow_to(DenseStorage::new_overflow(12));
+        assert!(matches!(dense.storage, DenseStorage::Overflow(_)));
+        assert_eq!(dense.capacity(), 4_096);
+        assert_eq!(dense.grow_at, 3_072);
+        for i in 1_401u32..=3_000 {
+            let h = mix(i, 41);
+            assert_eq!(dense.register(i as usize, h, |j| vals[j] == i), None);
+            vals.push(i);
+        }
+        dense.grow_to(DenseStorage::new_overflow(13));
+        assert!(matches!(dense.storage, DenseStorage::Overflow(_)));
+        assert_eq!(dense.capacity(), 8_192);
+        assert_eq!(dense.grow_at, 6_144);
+        for probe in [1u32, 777, 1_400, 2_500, 3_000] {
+            assert_eq!(
+                dense.register(vals.len(), mix(probe, 41), |j| vals[j] == probe),
+                Some(probe)
+            );
+        }
+        dense.clear_and_shrink(4_096);
+        assert_eq!(dense.capacity(), 2_048);
+
+        // Same invariant for `SparseIndex`.
+        let mut sparse = SparseIndex::with_half_cap_limit(0);
+        let mut skeys = vec![0u32];
+        for i in 1u32..=2_000 {
+            let h = mix(i, 53);
+            assert_eq!(sparse.register(i as usize, h, |j| skeys[j] == i), None);
+            skeys.push(i);
+        }
+        sparse.grow_to(DenseStorage::new_overflow(15));
+        assert!(matches!(sparse.storage, DenseStorage::Overflow(_)));
+        assert_eq!(sparse.storage.len(), 32_768);
+        assert_eq!(sparse.grow_at, 24_576);
+        assert_eq!(
+            sparse.register(skeys.len(), mix(1_999, 53), |j| skeys[j] == 1_999),
+            Some(1_999)
+        );
+        sparse.clear_and_shrink(16_384);
+        assert_eq!(sparse.storage.len(), 16_384);
+        assert_eq!(sparse.len, 0);
+
+        // Verify 75% threshold arithmetic never overflows even at 2^31 slots on 64-bit.
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(DenseIndex::threshold(1usize << 31, 0), 3 * (1usize << 29));
+            assert_eq!(SparseIndex::threshold(1usize << 31, 0), 3 * (1usize << 29));
+        }
     }
 
     #[test]
