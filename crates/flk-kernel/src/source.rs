@@ -1199,28 +1199,10 @@ pub(crate) fn compute_decl_prop_dom(
     mask
 }
 
-fn expr_returns_type_raw(exprs: &[u64], levels: &[LevelNode], mut e: E) -> bool {
-    let mut hops = 0usize;
-    while hops < 128 {
-        let Some(&raw) = exprs.get(e as usize) else {
-            return false;
-        };
-        let node = SrcExpr::from_raw(raw);
-        if node.tag() == TAG_PI {
-            e = node.b();
-            hops += 1;
-        } else {
-            return node.tag() == TAG_SORT && level_syntactically_nonzero(levels, node.b(), 0);
-        }
-    }
-    false
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decl_kind_flag(
     kind: DeclKind,
     exprs: &[u64],
-    levels: &[LevelNode],
     decls: &[DeclEntry],
     by_name: &[u32],
     inds: &[IndEntry],
@@ -1276,14 +1258,14 @@ pub(crate) fn decl_kind_flag(
                             if let DeclKind::Ctor(ci) = decls[c_ix as usize].kind {
                                 if let Some(c) = ctors.get(ci as usize) {
                                     if let Some(&ind_ix) = by_name.get(c.induct as usize) {
-                                        if ind_ix < PARTIAL_BIT
-                                            && expr_returns_type_raw(
-                                                exprs,
-                                                levels,
-                                                decls[ind_ix as usize].ty,
-                                            )
-                                        {
-                                            flags |= NAME_FLAG_REC_TYPE_FAM;
+                                        if ind_ix < PARTIAL_BIT {
+                                            if let DeclKind::Ind(ii) = decls[ind_ix as usize].kind {
+                                                if let Some(ind) = inds.get(ii as usize) {
+                                                    if ind.returns_type {
+                                                        flags |= NAME_FLAG_REC_TYPE_FAM;
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -5184,7 +5166,6 @@ impl OwnedProgram {
             decl_kind_flag(
                 kind,
                 &self.exprs,
-                &[],
                 &self.decls,
                 &self.by_name,
                 &self.inds,
@@ -5203,7 +5184,6 @@ impl OwnedProgram {
             decl_kind_flag(
                 kind,
                 &self.exprs,
-                &[],
                 &self.decls,
                 &self.by_name,
                 &self.inds,
@@ -5257,7 +5237,6 @@ impl OwnedProgram {
                 self.name_flags[ni] = decl_kind_flag(
                     d.kind,
                     &self.exprs,
-                    levels,
                     &self.decls,
                     &self.by_name,
                     &self.inds,
@@ -5273,7 +5252,6 @@ impl OwnedProgram {
                 self.name_flags[ni] = decl_kind_flag(
                     d.kind,
                     &self.exprs,
-                    levels,
                     &self.decls,
                     &self.by_name,
                     &self.inds,
@@ -5300,7 +5278,6 @@ impl OwnedProgram {
         self.name_flags[ni] = decl_kind_flag(
             kind,
             &self.exprs,
-            &[],
             &self.decls,
             &self.by_name,
             &self.inds,
@@ -5348,7 +5325,6 @@ impl OwnedProgram {
                 self.name_flags[ni] = decl_kind_flag(
                     d.kind,
                     &self.exprs,
-                    levels,
                     &self.decls,
                     &self.by_name,
                     &self.inds,
@@ -5364,7 +5340,6 @@ impl OwnedProgram {
                 self.name_flags[ni] = decl_kind_flag(
                     d.kind,
                     &self.exprs,
-                    levels,
                     &self.decls,
                     &self.by_name,
                     &self.inds,
@@ -6795,5 +6770,109 @@ mod tests {
             assert_eq!(owned.uses_hi.data.len(), base_data_len);
             assert_ne!(owned.uses_hi.get(base_bv.0), 0);
         }
+    }
+
+    #[test]
+    fn pr461_p2_rec_type_fam_name_flag_survives_rollback_and_set_decl_kind() {
+        use crate::types::{
+            BinderInfo, ConstructorInfo, InductiveInfo, LevelId, LevelNode, RecursorInfo,
+            RecursorRule,
+        };
+
+        let mut a = GlobalArena::new();
+        let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_sort(l1);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let n_n = a.intern_name_str(NameId::ANONYMOUS, "N461");
+        let n_o = a.intern_name_str(n_n, "O");
+        let n_s = a.intern_name_str(n_n, "S");
+        let n_rec = a.intern_name_str(n_n, "rec");
+        let n_c = a.intern_const(n_n, &[]);
+        let s_ty = a.intern_forall(nx, n_c, n_c, BinderInfo::Default);
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: n_n,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_n]),
+                ctors: Box::new([n_o, n_s]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: n_o,
+                    level_params: Box::new([]),
+                    ty: n_c,
+                    indep_ind: n_n,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: n_s,
+                    level_params: Box::new([]),
+                    ty: s_ty,
+                    indep_ind: n_n,
+                    cidx: 1,
+                    num_params: 0,
+                    num_fields: 1,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: n_rec,
+                level_params: Box::new([]),
+                ty: type0,
+                all: Box::new([n_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 0,
+                num_minors: 0,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: n_o,
+                        nfields: 0,
+                        rhs: n_c,
+                    },
+                    RecursorRule {
+                        ctor: n_s,
+                        nfields: 1,
+                        rhs: n_c,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let mut owned = OwnedProgram::from_arena_unfrozen(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let rec_encoded = owned.by_name[n_rec.0 as usize];
+        let rec_idx = rec_encoded as usize;
+        let rec_kind = owned.decls[rec_idx].kind;
+        let expected_flags = owned.name_flags[n_rec.0 as usize];
+        assert_ne!(
+            expected_flags & NAME_FLAG_REC_TYPE_FAM,
+            0,
+            "initial sync must set NAME_FLAG_REC_TYPE_FAM on Type-valued recursor"
+        );
+
+        // 1. `set_decl_kind` must preserve `NAME_FLAG_REC_TYPE_FAM`.
+        owned.name_flags[n_rec.0 as usize] = 0;
+        owned.set_decl_kind(rec_idx, rec_kind);
+        assert_eq!(owned.name_flags[n_rec.0 as usize], expected_flags);
+
+        // 2. `rollback_full` replaying `by_name_undo` must preserve `NAME_FLAG_REC_TYPE_FAM`.
+        let ckpt = owned.full_checkpoint();
+        owned.name_flags[n_rec.0 as usize] = 0;
+        let mut by_name_undo = vec![(n_rec.0, rec_encoded)];
+        let mut decl_upgrade_undo = Vec::new();
+        owned.rollback_full(ckpt, &mut by_name_undo, &mut decl_upgrade_undo);
+        assert_eq!(owned.name_flags[n_rec.0 as usize], expected_flags);
     }
 }

@@ -981,17 +981,6 @@ impl Check<'_> {
                 (Val::Bytes(i), Val::Bytes(j)) => {
                     return Ok(self.p_bytes(i) == self.p_bytes(j));
                 }
-                (Val::App(f, ..), Val::App(g, ..))
-                    if f == g
-                        && !self.in_speculate
-                        && matches!(
-                            self.node(f),
-                            Val::Const(k, _)
-                                if (self.p.name_flag(k) & (NAME_FLAG_IND | NAME_FLAG_TYPE_CTOR)) != 0
-                        ) =>
-                {
-                    return self.eq_args(a, b);
-                }
                 (Val::App(f, sa, na), Val::App(g, sb, nb))
                     if use_uf
                         && na == nb
@@ -1016,6 +1005,8 @@ impl Check<'_> {
                     b = self.slice(b)[0];
                     proof_tested = false;
                     observed = false;
+                    sep_tested = false;
+                    spec_failed = false;
                     path_len = 0;
                     prev_a = 0;
                     prev_b = 0;
@@ -1052,6 +1043,17 @@ impl Check<'_> {
                     prev_a = 0;
                     prev_b = 0;
                     continue;
+                }
+                (Val::App(f, ..), Val::App(g, ..))
+                    if f == g
+                        && !self.in_speculate
+                        && matches!(
+                            self.node(f),
+                            Val::Const(k, _)
+                                if (self.p.name_flag(k) & (NAME_FLAG_IND | NAME_FLAG_TYPE_CTOR)) != 0
+                        ) =>
+                {
+                    return self.eq_args(a, b);
                 }
                 (Val::App(..), Val::App(..))
                     if self.head(a) == self.head(b)
