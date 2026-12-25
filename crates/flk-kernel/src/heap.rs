@@ -4,7 +4,8 @@ use num_bigint::BigUint;
 use rustc_hash::{FxHashMap as Map, FxHashSet as Set};
 
 use crate::capture::Captures;
-use crate::index::{DenseIndex, EqCache, Index, ValueCache};
+use crate::copies::CopyCache;
+use crate::index::{DenseIndex, EqCache, EvpCache, Index, ValueCache};
 use crate::level::{Levels, U};
 use crate::source::{List, Name, E};
 use crate::{Env, ABS, MAX_HEAP_ENVS, MAX_HEAP_VALS, V};
@@ -35,23 +36,28 @@ pub(crate) enum Val {
 
 const _: () = assert!(std::mem::size_of::<Val>() == 16);
 
-/// Lexical environment binding (52 bytes) with 8-step ancestor skip pointers
-/// (`jump[0] = self`, `jump[1] = parent`, ..., `jump[8] = 8th ancestor`), avoiding
-/// branchy `n == 0` / `n - 1` adjustments in `outer(env, n)` while preserving 8-step hops
-/// and zero-hash `pad` caching for `push(env, 1)`.
+/// Compact 44-byte 4-slot lexical environment block with 4-step ancestor skip & `pad` cache:
+/// - `slots[0..4]` cache `BVar(0)..BVar(3)` inline (`0` = past root) for single-load `slot(0..4)`,
+///   4-wide `evp` variable extraction, and 4-wide `same_values` comparison.
+/// - `out[0..4]` cache `outer(self, 1..=4)` (self on root) via a single shift on `push_miss`,
+///   giving O(1) `outer(1..=4)` and 4-step hops with zero ancestor pointer chases on push.
+/// - `pad` caches `push(self, 1)` directly without polluting `push_cache` or `Heap::eids`.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Binding {
-    pub(crate) slot: V,
-    pub(crate) sub: u32,
-    pub(crate) jump: [Env; 9],
+    pub(crate) slots: [V; 4],
+    pub(crate) out: [Env; 4],
     pub(crate) pad: Env,
+    pub(crate) sub: u32,
     pub(crate) top: u32,
 }
+
+const _: () = assert!(std::mem::size_of::<Binding>() == 44);
 
 impl Binding {
     #[inline(always)]
     pub(crate) fn parent(self) -> Env {
-        self.jump[1]
+        self.out[0]
     }
 }
 
@@ -290,6 +296,8 @@ pub(crate) struct Heap {
     /// `try_lazy_proj_def_chain` (immutable per `ProgramView`; cleared on program invalidation).
     pub(crate) proj_def_cache: Option<Box<[ProjDefCacheSlot; PROJ_DEF_LEN]>>,
     pub(crate) eval: ValueCache,
+    pub(crate) evp: EvpCache,
+    pub(crate) copies: CopyCache,
     pub(crate) replaced: Map<(V, V, V), V>,
     /// Cold deep-binder `replace` negative memoization: tracks up to 16 hot local variables
     /// whose substitution exceeded 4,096 steps, marking values proven to lack each local.
@@ -321,6 +329,9 @@ pub(crate) struct Heap {
     pub(crate) table_cap: usize,
     eq_bits: u32,
     eval_target_bits: u32,
+    evp_target_bits: u32,
+    copy_memo_bits: u32,
+    copy_dedup_bits: u32,
     pub(crate) deep_eval: EvalScratch,
 }
 
@@ -346,6 +357,9 @@ impl Heap {
             SINGLE_THREAD_HEAP_TABLE_CAP,
             EqCache::DEFAULT_BITS,
             if cfg!(target_arch = "wasm32") { 17 } else { 21 },
+            if cfg!(target_arch = "wasm32") { 14 } else { 20 },
+            if cfg!(target_arch = "wasm32") { 14 } else { 20 },
+            if cfg!(target_arch = "wasm32") { 14 } else { 20 },
         )
     }
 
@@ -365,6 +379,9 @@ impl Heap {
                     MODERATE_PARALLEL_HEAP_TABLE_CAP,
                     EqCache::DEFAULT_BITS,
                     20,
+                    18,
+                    18,
+                    18,
                 );
             } else {
                 return Self::new();
@@ -373,30 +390,28 @@ impl Heap {
         // Budgeted high-throughput session tiers calibrated to power-of-two Vec boundaries
         // (`< 2^k` avoids 2x Vec doubling; `table_cap = 2^(k+1)` keeps `ids` load <= 50%
         // for minimal linear-probe chains):
-        // - >= 7800 MiB/w: 47M val/env, 64M table, eq=21, eval=24 (~8.3 GiB total)
-        // - >= 4800 MiB/w: 33M val/env (< 2^25), 64M table, eq=21, eval=24 (~5.5 GiB)
-        // - >= 2500 MiB/w: 16.5M val/env (< 2^24), 32M table, eq=20, eval=21 (~2.9 GiB)
-        // - >= 1300 MiB/w: 8.3M val/env (< 2^23), 16M table, eq=19, eval=21 (~1.5 GiB/w)
-        // - >=  650 MiB/w: 4.16M val/env (< 2^22), 8M table, eq=19, eval=21 (~830 MiB/w)
         let per_w = session_budget_mib / workers.max(1);
-        let (val_limit, env_limit, table_cap, eq_bits, eval_bits) = if per_w >= 7_800 {
-            (47_000_000, 47_000_000, 67_108_864, 21, 24)
-        } else if per_w >= 4_800 {
-            (33_000_000, 33_000_000, 67_108_864, 21, 24)
-        } else if per_w >= 2_500 {
-            (16_500_000, 16_500_000, 33_554_432, 20, 22)
-        } else if per_w >= 1_300 {
-            (8_300_000, 8_300_000, 16_777_216, 19, 21)
-        } else if per_w >= 650 {
-            (4_160_000, 4_160_000, 8_388_608, 19, 21)
-        } else if per_w >= 320 {
-            (2_080_000, 2_080_000, 4_194_304, 18, 20)
-        } else if per_w >= 160 {
-            (1_040_000, 1_040_000, 2_097_152, 18, 19)
-        } else {
-            (520_000, 750_000, 1_048_576, 17, 18)
-        };
-        Self::with_tuning(val_limit, env_limit, table_cap, eq_bits, eval_bits)
+        let (val_limit, env_limit, table_cap, eq_bits, eval_bits, evp_bits, cm_bits, cd_bits) =
+            if per_w >= 7_800 {
+                (47_000_000, 47_000_000, 67_108_864, 21, 24, 21, 21, 21)
+            } else if per_w >= 4_800 {
+                (33_000_000, 33_000_000, 67_108_864, 21, 24, 21, 21, 21)
+            } else if per_w >= 2_500 {
+                (16_500_000, 16_500_000, 33_554_432, 20, 22, 20, 20, 20)
+            } else if per_w >= 1_300 {
+                (8_300_000, 8_300_000, 16_777_216, 19, 21, 20, 20, 20)
+            } else if per_w >= 650 {
+                (4_160_000, 4_160_000, 8_388_608, 19, 21, 19, 19, 19)
+            } else if per_w >= 320 {
+                (2_080_000, 2_080_000, 4_194_304, 18, 20, 18, 18, 18)
+            } else if per_w >= 160 {
+                (1_040_000, 1_040_000, 2_097_152, 18, 19, 17, 17, 17)
+            } else {
+                (520_000, 750_000, 1_048_576, 17, 18, 16, 16, 16)
+            };
+        Self::with_tuning(
+            val_limit, env_limit, table_cap, eq_bits, eval_bits, evp_bits, cm_bits, cd_bits,
+        )
     }
 
     fn with_limits(val_limit: usize, env_limit: usize, table_cap: usize) -> Self {
@@ -406,15 +421,22 @@ impl Heap {
             table_cap,
             EqCache::DEFAULT_BITS,
             ValueCache::DEFAULT_BITS,
+            EvpCache::DEFAULT_BITS,
+            CopyCache::DEFAULT_MEMO_BITS,
+            CopyCache::DEFAULT_DEDUP_BITS,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_tuning(
         val_limit: usize,
         env_limit: usize,
         table_cap: usize,
         eq_bits: u32,
         eval_target_bits: u32,
+        evp_target_bits: u32,
+        copy_memo_bits: u32,
+        copy_dedup_bits: u32,
     ) -> Self {
         let mut s = Self {
             val: Vec::with_capacity(4096),
@@ -430,6 +452,8 @@ impl Heap {
             eigen_cache: None,
             proj_def_cache: None,
             eval: ValueCache::default(),
+            evp: EvpCache::with_bits(evp_target_bits),
+            copies: CopyCache::with_bits(copy_memo_bits, copy_dedup_bits),
             replaced: Map::default(),
             replace_lacks_locals: [0; 16],
             replace_lacks_len: 0,
@@ -449,6 +473,9 @@ impl Heap {
             table_cap,
             eq_bits,
             eval_target_bits,
+            evp_target_bits,
+            copy_memo_bits,
+            copy_dedup_bits,
             deep_eval: EvalScratch::default(),
         };
         s.init();
@@ -522,10 +549,10 @@ impl Heap {
         // Env 0: empty root environment with empty universe substitution `sub = 0`.
         self.roots.push(0);
         self.env.push(Binding {
-            slot: 0,
-            sub: 0,
-            jump: [0; 9],
+            slots: [0; 4],
+            out: [0; 4],
             pad: 0,
+            sub: 0,
             top: 0,
         });
     }
@@ -570,6 +597,7 @@ impl Heap {
             cache.fill((0, 0));
         }
         self.eval.clear();
+        self.evp.clear();
         self.roots.clear();
         if self.roots.capacity() > 1_024 {
             self.roots.shrink_to(64);
@@ -617,6 +645,9 @@ impl Heap {
                 self.table_cap,
                 self.eq_bits,
                 self.eval_target_bits,
+                self.evp_target_bits,
+                self.copy_memo_bits,
+                self.copy_dedup_bits,
             );
             self.clear_count = next_clear;
             return;
@@ -639,6 +670,9 @@ impl Heap {
                 self.table_cap,
                 self.eq_bits,
                 self.eval_target_bits,
+                self.evp_target_bits,
+                self.copy_memo_bits,
+                self.copy_dedup_bits,
             );
             self.clear_count = next_clear;
             return;
@@ -648,6 +682,8 @@ impl Heap {
             self.env.shrink_to(65_536);
         }
         self.proj_def_cache = None;
+        self.evp.drop_storage();
+        self.copies.drop_storage();
         self.captures.clear_all();
         self.clear_count = next_clear;
         self.init();
@@ -671,6 +707,9 @@ impl Heap {
                 self.table_cap,
                 self.eq_bits,
                 self.eval_target_bits,
+                self.evp_target_bits,
+                self.copy_memo_bits,
+                self.copy_dedup_bits,
             );
             self.clear_count = next_clear;
             return;
@@ -698,6 +737,8 @@ impl Heap {
             self.checked_binders = Vec::new();
         }
         self.proj_def_cache = None;
+        self.evp.drop_storage();
+        self.copies.drop_storage();
         self.captures.clear_all();
         self.clear_count = next_clear;
         self.init();

@@ -33,6 +33,7 @@ pub(crate) struct CacheVerifyState {
     pub(crate) counter: u64,
     pub(crate) in_verify: bool,
     pub(crate) bypass_eq_cache: bool,
+    pub(crate) bypass_evp: bool,
     pub(crate) eq_memo: Map<(V, V), bool>,
 }
 
@@ -44,6 +45,7 @@ impl CacheVerifyState {
             counter: 0,
             in_verify: false,
             bypass_eq_cache: false,
+            bypass_evp: false,
             eq_memo: Map::default(),
         }
     }
@@ -146,6 +148,18 @@ impl Check<'_> {
         #[cfg(not(any(test, feature = "verify-caches")))]
         {
             let _ = active;
+            false
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn verify_bypass_evp(&self) -> bool {
+        #[cfg(any(test, feature = "verify-caches"))]
+        {
+            self.verify.as_deref().is_some_and(|st| st.bypass_evp)
+        }
+        #[cfg(not(any(test, feature = "verify-caches")))]
+        {
             false
         }
     }

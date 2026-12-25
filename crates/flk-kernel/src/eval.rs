@@ -1,10 +1,11 @@
 //! Hybrid shallow-recursive / heap-iterative source-expression evaluator into `Val`.
 
+use crate::copies::MAX_COPY_VARS;
 use crate::heap::{EvalFrame, EvalScratch};
 use crate::source::{
-    self, BVAR_MASK, E, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64, OPEN_LEVELS, TAG_APP,
-    TAG_BVAR, TAG_BYTES, TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ,
-    TAG_SORT, TAG_STR,
+    self, BVAR_MASK, E, HIGH_USE, LOW_USE_MASK, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64,
+    OPEN_LEVELS, TAG_APP, TAG_BVAR, TAG_BYTES, TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT,
+    TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
 };
 use crate::{
     Check, Env, SmallArgs, V2Error, Val, ABS, MAX_CALL_ARITY, MAX_SEMANTIC_DEPTH,
@@ -22,19 +23,29 @@ impl Check<'_> {
             0
         } else if (usage & 1) != 0 {
             if usage == 1 {
-                self.h.env[env as usize].slot
+                self.h.env[env as usize].slots[0]
             } else {
                 env
             }
         } else if (usage & BVAR_MASK) != 0 {
-            let first = self.outer(env, usage.trailing_zeros());
+            let tz = usage.trailing_zeros();
             // For this fixed expression a single low bit and no open
             // universes make that slot the entire substitution. HIGH_USE
             // summarizes multiple possible slots and must keep its chain.
             if usage < source::HIGH_USE && usage.is_power_of_two() {
-                self.h.env[first as usize].slot
+                if tz < 4 {
+                    self.h.env[env as usize].slots[tz as usize]
+                } else {
+                    let mut cur = env;
+                    let mut rem = tz;
+                    while rem >= 4 {
+                        cur = self.h.env[cur as usize].out[3];
+                        rem -= 4;
+                    }
+                    self.h.env[cur as usize].slots[rem as usize]
+                }
             } else {
-                first
+                self.outer(env, tz)
             }
         } else {
             self.h.env[env as usize].sub
@@ -85,6 +96,126 @@ impl Check<'_> {
         } else {
             self.evaluate(e, env, key, node)
         }
+    }
+
+    /// Extract up to 4 free-variable values from `env` according to `m` (where
+    /// `0 < m.count_ones() <= 4` and `m < (1 << 61)`), in ascending de Bruijn order.
+    /// Returns `None` if any referenced slot is unbound (`0`, i.e., loose BVar).
+    #[inline(always)]
+    fn extract_reads_4(&self, env: Env, m: u64) -> Option<[V; 4]> {
+        let mut out = [0u32; 4];
+        let mut k = 0usize;
+        if m < 16 {
+            let slots = self.h.env[env as usize].slots;
+            let mut rem = m as u32;
+            while rem != 0 {
+                let v = slots[rem.trailing_zeros() as usize];
+                if v == 0 {
+                    return None;
+                }
+                out[k] = v;
+                k += 1;
+                rem &= rem - 1;
+            }
+            return Some(out);
+        }
+        let mut cur = env;
+        let mut rem = m;
+        loop {
+            let low = (rem as u32) & 0xF;
+            if low != 0 {
+                let slots = self.h.env[cur as usize].slots;
+                let mut b = low;
+                while b != 0 {
+                    let v = slots[b.trailing_zeros() as usize];
+                    if v == 0 {
+                        return None;
+                    }
+                    out[k] = v;
+                    k += 1;
+                    b &= b - 1;
+                }
+            }
+            rem >>= 4;
+            if rem == 0 {
+                break;
+            }
+            cur = self.h.env[cur as usize].out[3];
+        }
+        Some(out)
+    }
+
+    /// Build a canonical environment for `fc = first_copy[e]` so that each `k`-th set bit
+    /// of `m_fc` maps to the value of the `k`-th set bit of `m_e` in `env`.
+    #[inline(never)]
+    fn remap_env_for_copy(&mut self, env: Env, m_e: u64, m_fc: u64, sub: u32) -> R<Env> {
+        debug_assert_eq!(m_e.count_ones(), m_fc.count_ones());
+        let mut vals = [0u32; MAX_COPY_VARS as usize];
+        let mut count = 0usize;
+        let mut cur = env;
+        let mut rem = m_e;
+        let mut base = 0u32;
+        loop {
+            let low = (rem as u32) & 0xF;
+            if low != 0 {
+                let slots = self.h.env[cur as usize].slots;
+                let mut b = low;
+                while b != 0 {
+                    let tz = b.trailing_zeros();
+                    let v = slots[tz as usize];
+                    if v == 0 {
+                        return Err(V2Error::invalid(
+                            "LOOSE_BVAR",
+                            format!("loose bound variable {}", base + tz),
+                        ));
+                    }
+                    vals[count] = v;
+                    count += 1;
+                    b &= b - 1;
+                }
+            }
+            rem >>= 4;
+            if rem == 0 {
+                break;
+            }
+            base += 4;
+            cur = self.h.env[cur as usize].out[3];
+        }
+        let hi_bit = 63 - m_fc.leading_zeros();
+        let mut out = self.h.roots[sub as usize];
+        let mut idx = count;
+        for pos in (0..=hi_bit).rev() {
+            if (m_fc & (1u64 << pos)) != 0 {
+                idx -= 1;
+                out = self.push(out, vals[idx]);
+            } else {
+                out = self.push(out, 1);
+            }
+        }
+        debug_assert_eq!(idx, 0);
+        Ok(out)
+    }
+
+    /// Fast 1-or-2-variable environment builder from already-extracted values `[v0, v1]`.
+    #[inline]
+    fn env_of_1_or_2(&mut self, m: u64, v0: V, v1: V, sub: u32) -> Env {
+        let mut i = 63 - m.leading_zeros();
+        let low = m.trailing_zeros();
+        let mut out = self.h.roots[sub as usize];
+        if i != low {
+            out = self.push(out, v1);
+            i -= 1;
+            while i > low {
+                out = self.push(out, 1);
+                i -= 1;
+            }
+        }
+        out = self.push(out, v0);
+        while i > 0 {
+            out = self.push(out, 1);
+            i -= 1;
+        }
+        out
     }
 
     #[inline(never)]
@@ -201,6 +332,14 @@ impl Check<'_> {
             }
             return Err(V2Error::invalid("LOOSE_FVAR", "unexpected FVar in source"));
         }
+        if matches!(node.tag(), TAG_LAM | TAG_PI) && env != 0 && !self.verify_bypass_evp() {
+            let u = self.p.uses[e as usize];
+            if (u & BVAR_MASK) != 0 {
+                if let Some(v) = self.eval_open_binder(e, env, key, node, u)? {
+                    return Ok(v);
+                }
+            }
+        }
         self.tick_step()?;
         self.depth += 1;
         let res: R<Val> = (|| match node.tag() {
@@ -235,12 +374,14 @@ impl Check<'_> {
             }
             TAG_LAM => {
                 let dom = self.eval(a, env)?;
-                let scope = self.capture(b, env)?;
+                let body = self.canonical_closed_binder_body(b);
+                let scope = self.capture(body, env)?;
                 Ok(Val::Lam(dom, scope))
             }
             TAG_PI => {
                 let dom = self.eval(a, env)?;
-                let scope = self.capture(b, env)?;
+                let body = self.canonical_closed_binder_body(b);
+                let scope = self.capture(body, env)?;
                 Ok(Val::Pi(dom, scope))
             }
             TAG_LET => {
@@ -275,6 +416,140 @@ impl Check<'_> {
         Ok(v)
     }
 
+    /// For a closed binder (whose body depends ONLY on `BVar(0)`), canonicalize nested
+    /// binder bodies differing only in inner binder names/`BinderInfo` so `Scope(fc_b, root)`
+    /// hash-conses to the exact same `Val::Lam`/`Val::Pi` with zero environment remapping.
+    #[inline]
+    fn canonical_closed_binder_body(&mut self, b: E) -> E {
+        if self.verify_bypass_evp() {
+            return b;
+        }
+        let ub = self.p.uses[b as usize];
+        if (ub & BVAR_MASK) != 1 {
+            return b;
+        }
+        let bnode = self.p.expr(b);
+        if !matches!(bnode.tag(), TAG_LAM | TAG_PI) {
+            return b;
+        }
+        if let Some(fc_b) = self
+            .h
+            .copies
+            .resolve(self.p, b, crate::copies::DEFAULT_COPY_BUDGET)
+        {
+            if fc_b != b && (self.p.uses[fc_b as usize] & BVAR_MASK) == 1 {
+                return fc_b;
+            }
+        }
+        b
+    }
+
+    /// Canonicalize a compact open `TAG_LAM` or `TAG_PI` expression via bounded `CopyCache`
+    /// paired with value-keyed `EvpCache` (`<= 4` free vars). Giant one-off proof lambdas
+    /// return `None` from `CopyCache::resolve` and bypass `EvpCache` completely, preventing
+    /// probe overhead and cache pollution while letting all compact alpha-isomorphic binders
+    /// share identical `Scope(fc_body, cap_env)` and hash-consed `Val` IDs across outer envs.
+    #[inline(never)]
+    fn eval_open_binder(
+        &mut self,
+        e: E,
+        env: Env,
+        key: Env,
+        node: source::SrcExpr,
+        u: u32,
+    ) -> R<Option<V>> {
+        let Some(fc) = self
+            .h
+            .copies
+            .resolve(self.p, e, crate::copies::DEFAULT_COPY_BUDGET)
+        else {
+            return Ok(None);
+        };
+        let m_e = if (u & HIGH_USE) == 0 {
+            u64::from(u & LOW_USE_MASK)
+        } else {
+            match self.p.exact_mask61(e) {
+                Some(m) => m,
+                None => return Ok(None),
+            }
+        };
+        if m_e == 0 {
+            return Ok(None);
+        }
+        let sub = if (u & OPEN_LEVELS) != 0 {
+            self.h.env[env as usize].sub
+        } else {
+            0
+        };
+        let n_vars = m_e.count_ones();
+        let mut small_miss: Option<(usize, [V; 4])> = None;
+        if m_e < 16 || n_vars <= 4 {
+            let Some(vals) = self.extract_reads_4(env, m_e) else {
+                return Ok(None);
+            };
+            let (slot_idx, cached) = self.h.evp.probe_small(fc, sub, vals, self.p.exprs.len());
+            if cached != 0 {
+                if self.verify_active() {
+                    self.verify_eval_hit(e, env, cached)?;
+                }
+                self.h.eval.put(e, key, cached);
+                return Ok(Some(cached));
+            }
+            small_miss = Some((slot_idx, vals));
+        } else if fc == e {
+            return Ok(None);
+        }
+
+        let (target_e, target_node, target_env) = if fc == e {
+            (e, node, env)
+        } else if let Some(m_fc) = self.p.exact_mask61(fc) {
+            if m_fc.count_ones() != n_vars {
+                return Ok(None);
+            }
+            let env_fc = if m_e == m_fc {
+                env
+            } else if m_e > m_fc && {
+                let by = m_e.trailing_zeros().wrapping_sub(m_fc.trailing_zeros());
+                by < 64 && (m_e >> by) == m_fc
+            } {
+                let by = m_e.trailing_zeros() - m_fc.trailing_zeros();
+                self.outer(env, by)
+            } else if n_vars <= 2 {
+                if let Some((_, vals)) = small_miss {
+                    self.env_of_1_or_2(m_fc, vals[0], vals[1], sub)
+                } else {
+                    self.remap_env_for_copy(env, m_e, m_fc, sub)?
+                }
+            } else {
+                self.remap_env_for_copy(env, m_e, m_fc, sub)?
+            };
+            (fc, self.p.expr(fc), env_fc)
+        } else {
+            (e, node, env)
+        };
+
+        self.tick_step()?;
+        self.depth += 1;
+        let res: R<Val> = (|| {
+            let dom = self.eval(target_node.a(), target_env)?;
+            let scope = self.capture(target_node.b(), target_env)?;
+            if node.tag() == TAG_LAM {
+                Ok(Val::Lam(dom, scope))
+            } else {
+                Ok(Val::Pi(dom, scope))
+            }
+        })();
+        self.depth -= 1;
+        let val = res?;
+        let v = self.v(val);
+        self.record_memo_src(v, target_e);
+        if let Some((slot_idx, vals)) = small_miss {
+            self.h.evp.put_at(slot_idx, fc, sub, vals, v);
+        }
+        self.h.eval.put(e, key, v);
+        Ok(Some(v))
+    }
+
     /// Recompute `eval(e, env)` bypassing the cached slot for `(e, env)` without adding
     /// a second call site to `eval_call` (preserving single-caller LLVM inlining).
     #[cfg(any(test, feature = "verify-caches"))]
@@ -283,7 +558,17 @@ impl Check<'_> {
     pub(crate) fn eval_uncached(&mut self, e: E, env: Env) -> R<V> {
         let key = self.eval_cache_key(e, env);
         let (idx, prev) = self.h.eval.take_slot(e, key);
+        let prev_bypass = if let Some(st) = self.verify.as_deref_mut() {
+            let p = st.bypass_evp;
+            st.bypass_evp = true;
+            Some(p)
+        } else {
+            None
+        };
         let res = self.eval(e, env);
+        if let (Some(p), Some(st)) = (prev_bypass, self.verify.as_deref_mut()) {
+            st.bypass_evp = p;
+        }
         self.h.eval.restore_slot(idx, prev);
         res
     }

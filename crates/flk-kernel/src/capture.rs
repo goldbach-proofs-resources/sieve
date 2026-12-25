@@ -737,7 +737,7 @@ impl Check<'_> {
             0
         };
         let root = self.h.roots[sub as usize];
-        if top.slot == 0 || (needs & BVAR_MASK) < 2 {
+        if top.slots[0] == 0 || (needs & BVAR_MASK) < 2 {
             return Ok(Scope(e, root));
         }
         self.capture_slow(e, env, root, needs)
@@ -818,8 +818,8 @@ impl Check<'_> {
         let mut last = 0usize;
         while fields != 0 {
             let row = &self.h.env[old as usize];
-            let rslot = row.slot;
-            let parent = row.jump[1];
+            let rslot = row.slots[0];
+            let parent = row.out[0];
             if rslot == 0 {
                 return Err(Self::capture_loose_bvar_err());
             }
@@ -866,8 +866,8 @@ impl Check<'_> {
         let mut last = 0usize;
         while fields != 0 {
             let row = &self.h.env[old as usize];
-            let rslot = row.slot;
-            let parent = row.jump[1];
+            let rslot = row.slots[0];
+            let parent = row.out[0];
             if rslot == 0 {
                 return Err(Self::capture_loose_bvar_err());
             }
@@ -914,8 +914,8 @@ impl Check<'_> {
         let mut last = 0usize;
         while fields != 0 {
             let row = &self.h.env[old as usize];
-            let rslot = row.slot;
-            let parent = row.jump[1];
+            let rslot = row.slots[0];
+            let parent = row.out[0];
             if rslot == 0 {
                 return Err(Self::capture_loose_bvar_err());
             }
@@ -961,13 +961,13 @@ impl Check<'_> {
         for i in words.iter().copied().flat_map(Word::slots) {
             while xs.len() < i {
                 let row = self.h.env[old as usize];
-                if row.slot == 0 {
+                if row.slots[0] == 0 {
                     return Err(V2Error::invalid("LOOSE_BVAR", "escaping bound variable"));
                 }
-                let slot = if xs.len() + 1 == i { row.slot } else { 1 };
+                let slot = if xs.len() + 1 == i { row.slots[0] } else { 1 };
                 xs.push(slot);
                 old = row.parent();
-                if slot != row.slot {
+                if slot != row.slots[0] {
                     last = xs.len();
                     scope = old;
                 }

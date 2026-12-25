@@ -157,7 +157,7 @@ impl Check<'_> {
                 let body = self.eval(body_e, root_sub)?;
                 return Ok(self.apps_from_span(body, start + peeled, len - peeled));
             }
-            if self.h.env[env as usize].slot == 0 && (body_u & HIGH_USE) == 0 {
+            if self.h.env[env as usize].slots[0] == 0 && (body_u & HIGH_USE) == 0 {
                 let need = body_u & BVAR_MASK;
                 let max_bvar = (u32::BITS - 1 - need.leading_zeros()) as usize;
                 if max_bvar < peeled {

@@ -26,6 +26,7 @@ pub mod audit_support;
 mod capture;
 mod check;
 mod compute;
+mod copies;
 pub mod decl;
 mod direct;
 mod equality;

@@ -2,6 +2,7 @@
 //!
 //! All hash fingerprints are lookup hints only; every hit checks full key equality.
 
+use super::source::E;
 use super::{Val, V};
 
 pub(crate) trait Fingerprint: Eq {
@@ -756,6 +757,130 @@ impl EqCache {
     }
 }
 
+/// Direct-mapped 32-byte `EvpCache` slot (2 slots per 64B cache line) storing
+/// `(fc, sub, vals[0..4]) -> V` for compact `<= 4`-var open binders canonicalized
+/// by `CopyCache`. Uses a 32-bit generation counter for O(1) instant `clear()`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct EvpSlot {
+    pub(crate) vals: [V; 4],
+    pub(crate) fc: E,
+    pub(crate) sub: u32,
+    pub(crate) val: V,
+    pub(crate) gen: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<EvpSlot>() == 32);
+
+/// Lazily allocated, direct-mapped value-keyed cross-copy binder evaluation cache (`evp`).
+pub(crate) struct EvpCache {
+    slots: Vec<EvpSlot>,
+    mask: usize,
+    gen: u32,
+    target_bits: u32,
+}
+
+impl Default for EvpCache {
+    fn default() -> Self {
+        Self::with_bits(Self::DEFAULT_BITS)
+    }
+}
+
+impl EvpCache {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) const DEFAULT_BITS: u32 = 16;
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) const DEFAULT_BITS: u32 = 14;
+
+    pub(crate) fn with_bits(target_bits: u32) -> Self {
+        Self {
+            slots: Vec::new(),
+            mask: 0,
+            gen: 1,
+            target_bits,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_alloc(&mut self, exprs_len: usize) {
+        let cap_bits = (exprs_len / 8)
+            .max(1)
+            .next_power_of_two()
+            .trailing_zeros()
+            .max(13);
+        let len = 1usize << self.target_bits.min(cap_bits);
+        self.slots = vec![EvpSlot::default(); len];
+        self.mask = len - 1;
+        self.gen = 1;
+    }
+
+    #[inline(always)]
+    fn hash_small(fc: E, sub: u32, vals: [V; 4]) -> usize {
+        let k0 = u64::from(fc) | (u64::from(sub) << 32);
+        let k1 = u64::from(vals[0]) | (u64::from(vals[1]) << 32);
+        let k2 = u64::from(vals[2]) | (u64::from(vals[3]) << 32);
+        let mut h = k0.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^= k1.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= k2.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 31;
+        h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (h >> 32) as usize
+    }
+
+    /// Probe the `<= 4`-variable value-keyed slot. Returns `(slot_idx, cached_val_or_0)`.
+    #[inline(always)]
+    pub(crate) fn probe_small(
+        &mut self,
+        fc: E,
+        sub: u32,
+        vals: [V; 4],
+        exprs_len: usize,
+    ) -> (usize, V) {
+        if self.slots.is_empty() {
+            self.ensure_alloc(exprs_len);
+        }
+        let idx = Self::hash_small(fc, sub, vals) & self.mask;
+        let s = &self.slots[idx];
+        if s.gen == self.gen && s.fc == fc && s.sub == sub && s.vals == vals {
+            (idx, s.val)
+        } else {
+            (idx, 0)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn put_at(&mut self, idx: usize, fc: E, sub: u32, vals: [V; 4], val: V) {
+        debug_assert!(idx < self.slots.len());
+        self.slots[idx] = EvpSlot {
+            vals,
+            fc,
+            sub,
+            val,
+            gen: self.gen,
+        };
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        if self.slots.is_empty() {
+            return;
+        }
+        if self.gen == u32::MAX {
+            self.slots.fill(EvpSlot::default());
+            self.gen = 1;
+        } else {
+            self.gen += 1;
+        }
+    }
+
+    pub(crate) fn drop_storage(&mut self) {
+        self.slots = Vec::new();
+        self.mask = 0;
+        self.gen = 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1025,5 +1150,38 @@ mod tests {
             cache.upgrade(19);
             assert_eq!(cache.bits(), 21);
         }
+    }
+
+    #[test]
+    fn evp_cache_o1_clear_generation_wraparound_and_exact_key_match() {
+        let mut evp = EvpCache::with_bits(8);
+        // Empty clear is a no-op and stays lazily unallocated.
+        evp.clear();
+        assert!(evp.slots.is_empty());
+
+        let vals = [11, 22, 0, 0];
+        let (idx, hit) = evp.probe_small(7, 3, vals, 1024);
+        assert_eq!(hit, 0);
+        evp.put_at(idx, 7, 3, vals, 99);
+        assert_eq!(evp.probe_small(7, 3, vals, 1024).1, 99);
+        // Distinct sub, fc, or vals must miss.
+        assert_eq!(evp.probe_small(7, 4, vals, 1024).1, 0);
+        assert_eq!(evp.probe_small(8, 3, vals, 1024).1, 0);
+        assert_eq!(evp.probe_small(7, 3, [11, 23, 0, 0], 1024).1, 0);
+
+        // O(1) clear invalidates prior generation without zeroing slots.
+        evp.clear();
+        assert_eq!(evp.probe_small(7, 3, vals, 1024).1, 0);
+
+        // Generation wraparound at `u32::MAX` zeroes storage and resets generation to 1.
+        let (idx2, _) = evp.probe_small(7, 3, vals, 1024);
+        evp.put_at(idx2, 7, 3, vals, 123);
+        evp.gen = u32::MAX;
+        evp.clear();
+        assert_eq!(evp.gen, 1);
+        assert_eq!(evp.probe_small(7, 3, vals, 1024).1, 0);
+
+        evp.drop_storage();
+        assert!(evp.slots.is_empty());
     }
 }

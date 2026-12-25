@@ -5958,6 +5958,11 @@ impl<'a> ProgramView<'a> {
     }
 
     #[inline(always)]
+    pub(crate) fn exact_mask61(&self, e: E) -> Option<u64> {
+        crate::copies::exact_mask61(self.uses, self.uses_hi, e)
+    }
+
+    #[inline(always)]
     pub(crate) fn name_flag(&self, n: Name) -> u16 {
         self.name_flags.get(n as usize).copied().unwrap_or(0)
     }
