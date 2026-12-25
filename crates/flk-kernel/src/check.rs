@@ -227,6 +227,99 @@ impl<'a> Check<'a> {
     }
 
     #[inline(never)]
+    fn v_push_direct(&mut self, t: Val, ty: V, top: u32) -> V {
+        let id = self.h.val.len();
+        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+        self.h.memo.push(Memo {
+            ty,
+            top,
+            ..Default::default()
+        });
+        self.h.val.push(t);
+        self.h.uf_parent.push(id as V);
+        id as V
+    }
+
+    /// Monomorphic `Val::Const` interner bypassing `Val::fingerprint` and `Val::eq` jump tables.
+    #[inline]
+    pub(crate) fn v_const(&mut self, n: Name, l: List) -> V {
+        let vals = &self.h.val;
+        let id = vals.len();
+        if let Some(existing) = self.h.ids.register(
+            id,
+            mix(n ^ 0x615b_e7ab, l),
+            |j| matches!(vals[j], Val::Const(n2, l2) if n2 == n && l2 == l),
+        ) {
+            return existing;
+        }
+        self.v_push_direct(Val::Const(n, l), 0, 0)
+    }
+
+    /// Monomorphic `Val::Lam` interner bypassing `Val::fingerprint` and `Val::eq` jump tables.
+    #[inline]
+    pub(crate) fn v_lam(&mut self, d: V, s: Scope) -> V {
+        let vals = &self.h.val;
+        let id = vals.len();
+        if let Some(existing) = self.h.ids.register(
+            id,
+            mix(fold(d, s.0) ^ 0x537a_dc47, s.1),
+            |j| matches!(vals[j], Val::Lam(d2, s2) if d2 == d && s2 == s),
+        ) {
+            return existing;
+        }
+        let top = merge(self.top(d), self.scope_top(s));
+        self.v_push_direct(Val::Lam(d, s), 0, top)
+    }
+
+    /// Monomorphic `Val::Pi` interner bypassing `Val::fingerprint` and `Val::eq` jump tables.
+    #[inline]
+    pub(crate) fn v_pi(&mut self, d: V, s: Scope) -> V {
+        let vals = &self.h.val;
+        let id = vals.len();
+        if let Some(existing) = self.h.ids.register(
+            id,
+            mix(fold(d, s.0) ^ 0x172d_7111, s.1),
+            |j| matches!(vals[j], Val::Pi(d2, s2) if d2 == d && s2 == s),
+        ) {
+            return existing;
+        }
+        let top = merge(self.top(d), self.scope_top(s));
+        self.v_push_direct(Val::Pi(d, s), 0, top)
+    }
+
+    /// Monomorphic `Val::Proj` interner bypassing `Val::fingerprint` and `Val::eq` jump tables.
+    #[inline]
+    pub(crate) fn v_proj(&mut self, n: Name, i: u32, x: V) -> V {
+        let vals = &self.h.val;
+        let id = vals.len();
+        if let Some(existing) = self.h.ids.register(
+            id,
+            mix(fold(n, i) ^ 0xfb77_836d, x),
+            |j| matches!(vals[j], Val::Proj(n2, i2, x2) if n2 == n && i2 == i && x2 == x),
+        ) {
+            return existing;
+        }
+        let top = self.top(x);
+        self.v_push_direct(Val::Proj(n, i, x), 0, top)
+    }
+
+    /// Monomorphic `Val::Local` interner bypassing `Val::fingerprint` and `Val::eq` jump tables.
+    #[inline]
+    pub(crate) fn v_local(&mut self, i: u32, ty: V) -> V {
+        let vals = &self.h.val;
+        let id = vals.len();
+        if let Some(existing) = self.h.ids.register(
+            id,
+            mix(i ^ 0x3972_5e09, ty),
+            |j| matches!(vals[j], Val::Local(i2, t2) if i2 == i && t2 == ty),
+        ) {
+            return existing;
+        }
+        let top = merge(self.top(ty), mark(i));
+        self.v_push_direct(Val::Local(i, ty), ty, top)
+    }
+
+    #[inline(never)]
     fn v_insert_miss(&mut self, t: Val) -> V {
         let id = self.h.val.len();
         assert!(id < ABS as usize, "value ID overlaps abstraction tag");
@@ -402,7 +495,15 @@ impl<'a> Check<'a> {
         if let Val::App(g, f_start, f_len) = self.node(f) {
             return self.apps_extend(f, g, f_start, f_len, xs);
         }
-        self.reg(f, xs)
+        match xs {
+            [x0, x1, x2, x3, x4] => self.reg_fixed(f, &[*x0, *x1, *x2, *x3, *x4]),
+            [x0, x1, x2, x3, x4, x5] => self.reg_fixed(f, &[*x0, *x1, *x2, *x3, *x4, *x5]),
+            [x0, x1, x2, x3, x4, x5, x6] => self.reg_fixed(f, &[*x0, *x1, *x2, *x3, *x4, *x5, *x6]),
+            [x0, x1, x2, x3, x4, x5, x6, x7] => {
+                self.reg_fixed(f, &[*x0, *x1, *x2, *x3, *x4, *x5, *x6, *x7])
+            }
+            _ => self.reg(f, xs),
+        }
     }
 
     #[inline(always)]
@@ -674,7 +775,7 @@ impl<'a> Check<'a> {
             .expect("unique local counter overflow");
         assert!(next < ABS, "unique local counter exceeded 31-bit tag space");
         self.h.unique = next;
-        self.v(Val::Local(ABS | next, ty))
+        self.v_local(ABS | next, ty)
     }
 
     /// Fallible unique local allocation returning `Declined` instead of panicking on 31-bit exhaustion.
@@ -687,7 +788,7 @@ impl<'a> Check<'a> {
             return Err(V2Error::declined("unique local counter limit"));
         }
         self.h.unique = next;
-        Ok(self.v(Val::Local(ABS | next, ty)))
+        Ok(self.v_local(ABS | next, ty))
     }
 
     /// Allocate a deterministic reusable eigen-variable avoiding all slots in `top` and `domain`.
@@ -709,7 +810,7 @@ impl<'a> Check<'a> {
 
     #[inline(never)]
     fn eigen_miss(&mut self, id: u32, domain: V, key: u64, idx: usize) -> V {
-        let v = self.v(Val::Local(id, domain));
+        let v = self.v_local(id, domain);
         let cache = self
             .h
             .eigen_cache
@@ -723,7 +824,7 @@ impl<'a> Check<'a> {
         let Val::Local(_, ty) = self.node(x) else {
             unreachable!("abstract_pi requires Local")
         };
-        self.v(Val::Pi(ty, Scope(ABS | x, body)))
+        self.v_pi(ty, Scope(ABS | x, body))
     }
 
     #[inline]
@@ -731,7 +832,7 @@ impl<'a> Check<'a> {
         let Val::Local(_, ty) = self.node(x) else {
             unreachable!("abstract_lam requires Local")
         };
-        self.v(Val::Lam(ty, Scope(ABS | x, body)))
+        self.v_lam(ty, Scope(ABS | x, body))
     }
 
     pub(crate) fn pis(&mut self, xs: &[V], mut body: V) -> V {

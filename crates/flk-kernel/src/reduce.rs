@@ -41,7 +41,7 @@ impl Check<'_> {
             TAG_PROJ => {
                 let (n, idx) = self.p.projs[node.a() as usize];
                 let inner = self.eval_binder_free(node.b(), root, start, arity)?;
-                Ok(self.v(Val::Proj(n, idx, inner)))
+                Ok(self.v_proj(n, idx, inner))
             }
             TAG_APP => {
                 let u = self.p.uses[e as usize];
@@ -142,7 +142,7 @@ impl Check<'_> {
                     if idx < peeled {
                         let (n, field) = self.p.projs[body_node.a() as usize];
                         let arg = self.h.args[start + peeled - 1 - idx];
-                        let pv = self.v(Val::Proj(n, field, arg));
+                        let pv = self.v_proj(n, field, arg);
                         return Ok(self.apps_from_span(pv, start + peeled, len - peeled));
                     }
                 }
@@ -213,7 +213,7 @@ impl Check<'_> {
             }
             let rf = rule.rec_field as usize;
             if rf < fields.len() {
-                let rec_head = self.v(Val::Const(d.name, us));
+                let rec_head = self.v_const(d.name, us);
                 let ih =
                     self.reg_from_span_plus_one(rec_head, prefix_start, prefix_len, fields[rf]);
                 let with_fields = self.apps(minor, fields);
@@ -272,7 +272,7 @@ impl Check<'_> {
             }
             let rf = rule.rec_field as usize;
             if rf < fields_len {
-                let rec_head = self.v(Val::Const(d.name, us));
+                let rec_head = self.v_const(d.name, us);
                 let rec_arg = self.h.args[fields_start + rf];
                 let ih = self.reg_from_span_plus_one(rec_head, prefix_start, prefix_len, rec_arg);
                 let with_ih = if !matches!(self.node(minor), Val::App(..)) {
@@ -430,7 +430,7 @@ impl Check<'_> {
                 if idx < peeled {
                     let (pn, pf) = self.p.projs[node.a() as usize];
                     let arg = self.h.args[args_start + peeled - 1 - idx];
-                    return Ok(self.v(Val::Proj(pn, pf, arg)));
+                    return Ok(self.v_proj(pn, pf, arg));
                 }
             }
         }

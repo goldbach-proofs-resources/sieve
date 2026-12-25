@@ -272,9 +272,9 @@ impl Check<'_> {
                 self.v(Val::Sort(up))
             }
             Val::Const(n, us) => self.const_type(n, us)?,
-            Val::Small(_) | Val::Big(_) => self.v(Val::Const(self.prim.nat, 0)),
-            Val::Str(_) => self.v(Val::Const(self.prim.string, 0)),
-            Val::Bytes(_) => self.v(Val::Const(self.prim.byte_array, 0)),
+            Val::Small(_) | Val::Big(_) => self.v_const(self.prim.nat, 0),
+            Val::Str(_) => self.v_const(self.prim.string, 0),
+            Val::Bytes(_) => self.v_const(self.prim.byte_array, 0),
             Val::App(..) | Val::Pi(..) | Val::Lam(..) | Val::Let(..) | Val::Proj(..) => {
                 self.with_depth_guard(|this| this.known_type_inner(v))?
             }
@@ -1225,15 +1225,15 @@ impl Check<'_> {
             Val::Proj(n, i, x) => self.project_type(n, i, x, false)?,
             Val::Small(_) | Val::Big(_) => {
                 self.validate_nat()?;
-                self.v(Val::Const(self.prim.nat, 0))
+                self.v_const(self.prim.nat, 0)
             }
             Val::Str(_) => {
                 self.validate_string()?;
-                self.v(Val::Const(self.prim.string, 0))
+                self.v_const(self.prim.string, 0)
             }
             Val::Bytes(_) => {
                 self.validate_byte_array()?;
-                self.v(Val::Const(self.prim.byte_array, 0))
+                self.v_const(self.prim.byte_array, 0)
             }
         };
         Ok(ty)
@@ -1378,7 +1378,7 @@ impl Check<'_> {
                         let val = if k < n_params {
                             self.h.args[arg_start + k]
                         } else if (self.p.uses[next_e as usize] & 1) != 0 {
-                            self.v(Val::Proj(n, (k - n_params) as u32, x))
+                            self.v_proj(n, (k - n_params) as u32, x)
                         } else {
                             1
                         };
@@ -1434,11 +1434,7 @@ impl Check<'_> {
                 r = self.inst(s, 1)?;
                 continue;
             }
-            let p = if dep_on_j {
-                self.v(Val::Proj(n, j, x))
-            } else {
-                1
-            };
+            let p = if dep_on_j { self.v_proj(n, j, x) } else { 1 };
             let body = self.inst(s, p)?;
             if proof && !self.prop(field)? {
                 let fresh = self.local(field);
