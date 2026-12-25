@@ -259,6 +259,10 @@ impl<'a> CertTc<'a> {
     fn set_limit(&mut self, limit: u32) {
         if self.c.limit != limit {
             self.c.h.equal.clear();
+            if limit < self.c.limit {
+                self.c.h.eval.clear();
+                self.c.h.evp.clear();
+            }
             self.c.limit = limit;
         }
     }

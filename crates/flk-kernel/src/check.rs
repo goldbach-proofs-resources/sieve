@@ -789,10 +789,10 @@ impl<'a> Check<'a> {
         if idx >= self.h.roots.len() || self.h.roots[idx] == 0 {
             let id = self.h.env.len() as Env;
             let env = self.binding(Binding {
-                slot: 0,
-                jump: [id; 9],
-                sub,
+                slots: [0; 4],
+                out: [id; 4],
                 pad: 0,
+                sub,
                 top: 0,
             });
             if idx >= self.h.roots.len() {
@@ -834,22 +834,11 @@ impl<'a> Check<'a> {
     fn push_pad_miss(&mut self, env: Env) -> Env {
         let next_id = self.h.env.len() as Env;
         let parent = self.h.env[env as usize];
-        let jump = [
-            next_id,
-            env,
-            parent.jump[1],
-            parent.jump[2],
-            parent.jump[3],
-            parent.jump[4],
-            parent.jump[5],
-            parent.jump[6],
-            parent.jump[7],
-        ];
         let b = Binding {
-            slot: 1,
-            sub: parent.sub,
-            jump,
+            slots: [1, parent.slots[0], parent.slots[1], parent.slots[2]],
+            out: [env, parent.out[0], parent.out[1], parent.out[2]],
             pad: 0,
+            sub: parent.sub,
             top: parent.top,
         };
         self.h.env[env as usize].pad = next_id;
@@ -860,28 +849,16 @@ impl<'a> Check<'a> {
     fn push_miss(&mut self, env: Env, x: V, key: u64, hash: u32, pidx: usize) -> Env {
         let nodes = &self.h.env;
         let res = if let Some(id) = self.h.eids.register(nodes.len(), hash, |i| {
-            nodes[i].jump[1] == env && nodes[i].slot == x
+            nodes[i].out[0] == env && nodes[i].slots[0] == x
         }) {
             id
         } else {
-            let next_id = self.h.env.len() as Env;
             let parent = self.h.env[env as usize];
-            let jump = [
-                next_id,
-                env,
-                parent.jump[1],
-                parent.jump[2],
-                parent.jump[3],
-                parent.jump[4],
-                parent.jump[5],
-                parent.jump[6],
-                parent.jump[7],
-            ];
             let b = Binding {
-                slot: x,
-                sub: parent.sub,
-                jump,
+                slots: [x, parent.slots[0], parent.slots[1], parent.slots[2]],
+                out: [env, parent.out[0], parent.out[1], parent.out[2]],
                 pad: 0,
+                sub: parent.sub,
                 top: merge(parent.top, self.top(x)),
             };
             self.binding(b)
@@ -1049,11 +1026,21 @@ impl<'a> Check<'a> {
 
     #[inline(always)]
     pub(crate) fn outer(&self, mut env: Env, mut n: u32) -> Env {
-        while n >= 8 {
-            env = self.h.env[env as usize].jump[8];
-            n -= 8;
+        if n <= 4 {
+            return if n == 0 {
+                env
+            } else {
+                self.h.env[env as usize].out[(n - 1) as usize]
+            };
         }
-        self.h.env[env as usize].jump[(n & 7) as usize]
+        while n >= 4 {
+            env = self.h.env[env as usize].out[3];
+            n -= 4;
+        }
+        if n > 0 {
+            env = self.h.env[env as usize].out[(n - 1) as usize];
+        }
+        env
     }
 
     #[cold]
@@ -1063,19 +1050,23 @@ impl<'a> Check<'a> {
     }
 
     #[inline(always)]
-    pub(crate) fn slot(&self, env: Env, i: u32) -> R<V> {
-        if i == 0 {
-            let v = self.h.env[env as usize].slot;
+    pub(crate) fn slot(&self, mut env: Env, i: u32) -> R<V> {
+        if i < 4 {
+            let v = self.h.env[env as usize].slots[i as usize];
             if v != 0 {
                 return Ok(v);
             }
-            return Err(Self::loose_bvar_err(0));
+            return Err(Self::loose_bvar_err(i));
         }
         if i >= env {
             return Err(Self::loose_bvar_err(i));
         }
-        let e = self.outer(env, i);
-        let v = self.h.env[e as usize].slot;
+        let mut rem = i;
+        while rem >= 4 {
+            env = self.h.env[env as usize].out[3];
+            rem -= 4;
+        }
+        let v = self.h.env[env as usize].slots[rem as usize];
         if v == 0 {
             return Err(Self::loose_bvar_err(i));
         }

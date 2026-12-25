@@ -263,10 +263,10 @@ fn heap_lazy_captures_maybe_clear_env_bound_and_spike_shrink() {
         "Heap::maybe_clear must not wipe warm fixed-size ValueCache on cumulative writes"
     );
     let dummy = Binding {
-        slot: 1,
-        sub: 0,
-        jump: [0; 9],
+        slots: [1, 0, 0, 0],
+        out: [0; 4],
         pad: 0,
+        sub: 0,
         top: 0,
     };
     let env_trigger = h.env_limit + 1;
@@ -3356,4 +3356,155 @@ fn issue458_lists_pair_cache_uf_same_sort0_and_sparse_apply_source_span() {
     assert!(c.eq(kt, inf).unwrap());
     let app_g_full = c.app(app_g, vb);
     assert_eq!(c.whnf(app_g_full).unwrap(), vc);
+}
+
+#[test]
+fn issue463_v5_1_copy_cache_evp_binder_canonicalization_and_soundness() {
+    use crate::types::{BinderInfo, LevelId, LevelNode};
+    let mut a = GlobalArena::new();
+    let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let nv = a.intern_name_str(NameId::ANONYMOUS, "v");
+    let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+    let ny = a.intern_name_str(NameId::ANONYMOUS, "y");
+    let nf = a.intern_name_str(NameId::ANONYMOUS, "f");
+    let np = a.intern_name_str(NameId::ANONYMOUS, "P");
+
+    let l_zero = LevelId::ZERO;
+    let l_one = a.intern_level(LevelNode::Succ(l_zero));
+    let prop = a.intern_sort(l_zero);
+    let type0 = a.intern_sort(l_one);
+    let e_p = a.intern_const(np, &[]);
+    let e_f = a.intern_const(nf, &[]);
+
+    a.push_decl(Decl::Axiom {
+        name: np,
+        level_params: Box::new([]),
+        ty: type0,
+        is_unsafe: false,
+    });
+    // `f : P -> P -> P -> P`
+    let f_ty = {
+        let t = a.intern_forall(nx, e_p, e_p, BinderInfo::Default);
+        let t = a.intern_forall(nx, e_p, t, BinderInfo::Default);
+        a.intern_forall(nx, e_p, t, BinderInfo::Default)
+    };
+    a.push_decl(Decl::Axiom {
+        name: nf,
+        level_params: Box::new([]),
+        ty: f_ty,
+        is_unsafe: false,
+    });
+
+    let b0 = a.intern_bvar(0);
+    let b1 = a.intern_bvar(1);
+    let b2 = a.intern_bvar(2);
+    let b3 = a.intern_bvar(3);
+    let b4 = a.intern_bvar(4);
+    let b6 = a.intern_bvar(6);
+
+    // 1. Open `Lam` alpha-copies at shifted & non-contiguous de Bruijn masks:
+    //    `lam1 = fun (x : P) => f b0 b1 b2` (free vars {0, 1})
+    //    `lam2 = fun (y : P) => f b0 b3 b4` (free vars {2, 3}, shifted by +2)
+    //    `lam3 = fun (u : P) => f b0 b1 b6` (free vars {0, 5}, non-contiguous remap)
+    //    `lam_rev = fun (v : P) => f b0 b2 b1` (reversed variable order: MUST NOT match!)
+    let mk_body = |arena: &mut GlobalArena, x0, x1, x2| {
+        let t = arena.intern_app(e_f, x0);
+        let t = arena.intern_app(t, x1);
+        arena.intern_app(t, x2)
+    };
+    let body1 = mk_body(&mut a, b0, b1, b2);
+    let body2 = mk_body(&mut a, b0, b3, b4);
+    let body3 = mk_body(&mut a, b0, b1, b6);
+    let body_rev = mk_body(&mut a, b0, b2, b1);
+
+    let lam1 = a.intern_lam(nx, e_p, body1, BinderInfo::Default);
+    let lam2 = a.intern_lam(ny, e_p, body2, BinderInfo::Implicit);
+    let lam3 = a.intern_lam(nu, e_p, body3, BinderInfo::Default);
+    let lam_rev = a.intern_lam(nv, e_p, body_rev, BinderInfo::Default);
+
+    // 2. Closed nested binders differing only in inner binder names & BinderInfo:
+    let inner_a = a.intern_lam(nx, e_p, b1, BinderInfo::Default);
+    let closed_a = a.intern_lam(nx, e_p, inner_a, BinderInfo::Default);
+    let inner_b = a.intern_lam(ny, e_p, b1, BinderInfo::Implicit);
+    let closed_b = a.intern_lam(ny, e_p, inner_b, BinderInfo::Default);
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let ns = SharedNaturals::default();
+    let mut c = Check::new(&view, Primitives::new(&view), &ns);
+    c.limit = view.decls.len() as u32;
+
+    let va = c.v(Val::Small(101));
+    let vb = c.v(Val::Small(202));
+    let vc = c.v(Val::Small(303));
+    let vd = c.v(Val::Small(404));
+
+    // env1: b0=va, b1=vb, b2=vc (outer unused = vc)
+    let env1 = c.push(0, vc);
+    let env1 = c.push(env1, vb);
+    let env1 = c.push(env1, va);
+
+    // env2: b0=vc, b1=vd, b2=va, b3=vb, b4=vd (different outer unused = vd, shifted by 2)
+    let env2 = c.push(0, vd);
+    let env2 = c.push(env2, vb);
+    let env2 = c.push(env2, va);
+    let env2 = c.push(env2, vd);
+    let env2 = c.push(env2, vc);
+
+    // env3: b0=va, b1=vc, b2=vd, b3=vc, b4=vd, b5=vb (non-contiguous {0, 5})
+    let env3 = c.push(0, vb);
+    let env3 = c.push(env3, vd);
+    let env3 = c.push(env3, vc);
+    let env3 = c.push(env3, vd);
+    let env3 = c.push(env3, vc);
+    let env3 = c.push(env3, va);
+
+    let v1 = c.eval(lam1.0, env1).unwrap();
+    let v2 = c.eval(lam2.0, env2).unwrap();
+    let v3 = c.eval(lam3.0, env3).unwrap();
+    let v_rev = c.eval(lam_rev.0, env1).unwrap();
+
+    assert!(c.same_syntax(v1, v2).unwrap());
+    assert!(c.same_syntax(v1, v3).unwrap());
+    if crate::NATIVE_DEPTH_LIMIT > 0 {
+        assert_eq!(v1, v2, "shifted alpha-copy open Lam must unify to same V");
+        assert_eq!(
+            v1, v3,
+            "non-contiguous alpha-copy open Lam must unify to same V"
+        );
+    }
+    assert_ne!(
+        v1, v_rev,
+        "reversed variable order open Lam must never unify with v1"
+    );
+    assert!(!c.same_syntax(v1, v_rev).unwrap());
+
+    // Loose BVar in an alpha-copy open binder MUST still reject cleanly (`LOOSE_BVAR`).
+    let shallow_env = c.push(0, va);
+    assert!(
+        c.eval(lam2.0, shallow_env).is_err(),
+        "open binder copy with loose BVar must reject"
+    );
+    assert!(
+        c.eval(lam3.0, shallow_env).is_err(),
+        "non-contiguous open binder copy with loose BVar must reject"
+    );
+
+    // Closed nested binders differing only in inner binder name/info must hash-cons identically.
+    let vc1 = c.eval(closed_a.0, 0).unwrap();
+    let vc2 = c.eval(closed_b.0, 0).unwrap();
+    assert!(c.same_syntax(vc1, vc2).unwrap());
+    if crate::NATIVE_DEPTH_LIMIT > 0 {
+        assert_eq!(
+            vc1, vc2,
+            "closed binders with alpha-isomorphic inner binder bodies must unify to same V"
+        );
+    }
+
+    // `verify_eval_hit` (bypassing EvpCache & CopyCache) must agree on every cached hit.
+    let _ = prop;
+    let raw_v2 = c.eval_uncached(lam2.0, env2).unwrap();
+    assert!(c.same_syntax(v2, raw_v2).unwrap());
+    let raw_v3 = c.eval_uncached(lam3.0, env3).unwrap();
+    assert!(c.same_syntax(v3, raw_v3).unwrap());
 }

@@ -1231,10 +1231,10 @@ impl Check<'_> {
                     }
                     todo.push(d);
                     let mut env = s.1;
-                    while self.h.env[env as usize].slot != 0 {
+                    while self.h.env[env as usize].slots[0] != 0 {
                         let row = self.h.env[env as usize];
-                        if row.slot != 1 {
-                            todo.push(row.slot);
+                        if row.slots[0] != 1 {
+                            todo.push(row.slots[0]);
                         }
                         env = row.parent();
                     }

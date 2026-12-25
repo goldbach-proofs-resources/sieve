@@ -253,6 +253,8 @@ impl Check<'_> {
             }
             // Clear `ExprId -> Val` cache so removed or replaced FVars cannot hit stale entries.
             self.h.eval.clear();
+            self.h.evp.clear();
+            self.h.copies.clear();
         }
 
         let root_env = cached.root_env;
@@ -311,6 +313,8 @@ impl Check<'_> {
                 cached.local_to_fvar.remove(&raw_id);
             }
             self.h.eval.clear();
+            self.h.evp.clear();
+            self.h.copies.clear();
             cached.fvar_vals = fvar_vals;
             return Err(err);
         }
@@ -846,6 +850,8 @@ impl<'a> V2Transaction<'a> {
                     heap.equal.clear();
                     heap.unit_like.clear();
                 }
+                heap.evp.clear();
+                heap.copies.clear();
                 let mut checker = Check::with_heap(
                     &program,
                     new_prim.clone(),

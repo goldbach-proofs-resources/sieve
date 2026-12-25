@@ -352,9 +352,9 @@ impl Check<'_> {
                         } else {
                             let mut env = scope.1;
                             let mut slots = Vec::new();
-                            while self.h.env[env as usize].slot != 0 {
+                            while self.h.env[env as usize].slots[0] != 0 {
                                 let row = self.h.env[env as usize];
-                                slots.push(row.slot);
+                                slots.push(row.slots[0]);
                                 env = row.parent();
                             }
                             if let Some(first_slot) = slots.pop() {
@@ -479,9 +479,9 @@ impl Check<'_> {
                         }
                     } else {
                         let mut env = s.1;
-                        while self.h.env[env as usize].slot != 0 {
+                        while self.h.env[env as usize].slots[0] != 0 {
                             let row = self.h.env[env as usize];
-                            todo.push(row.slot);
+                            todo.push(row.slots[0]);
                             env = row.parent();
                         }
                     }
@@ -530,9 +530,9 @@ impl Check<'_> {
         }
         let mut env = s.1;
         let mut args = SmallArgs::new();
-        while self.h.env[env as usize].slot != 0 {
+        while self.h.env[env as usize].slots[0] != 0 {
             let row = self.h.env[env as usize];
-            args.push(self.replace(row.slot, x, a)?);
+            args.push(self.replace(row.slots[0], x, a)?);
             env = row.parent();
         }
         for &k in args.iter().rev() {

@@ -1089,12 +1089,12 @@ impl<'a> Machine<'a> {
                         }
                         let start = slots.len();
                         let mut cur = scope.1;
-                        while c.h.env[cur as usize].slot != 0 {
+                        while c.h.env[cur as usize].slots[0] != 0 {
                             let row = c.h.env[cur as usize];
                             if slots.len() >= MAX_VALUES {
                                 return None;
                             }
-                            slots.push(row.slot);
+                            slots.push(row.slots[0]);
                             cur = row.parent();
                         }
                         let mut env = 0;
