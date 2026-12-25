@@ -3020,3 +3020,167 @@ fn issue449_root_nonempty_reg_fixed_and_infer_app_bvar_fast_path() {
         "expected rejection for mismatched arg under TAG_BVAR domain fast path, got {out_bad:?}"
     );
 }
+
+#[test]
+fn issue457_prop_dom_level_inst_decl_raw_eigen_and_replace_lacks() {
+    use crate::types::{BinderInfo, DefinitionSafety, LevelId, LevelNode, ReducibilityHints};
+
+    // 1. `expr_is_always_prop` with `level_inst_is_always_zero`:
+    //    `wrap.{u} (α : Sort u) : Sort u := α`.
+    //    `wrap.{0} P` MUST be classified as `Prop` in `decl_prop_dom`,
+    //    while `wrap.{1} T` and `wrap.{v} A` MUST NOT!
+    let mut a = GlobalArena::new();
+    let l0 = LevelId::ZERO;
+    let l1 = a.intern_level(LevelNode::Succ(l0));
+    let n_u = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let n_v = a.intern_name_str(NameId::ANONYMOUS, "v");
+    let lu = a.intern_level(LevelNode::Param(n_u));
+    let lv = a.intern_level(LevelNode::Param(n_v));
+    let prop = a.intern_sort(l0);
+    let type0 = a.intern_sort(l1);
+    let sort_u = a.intern_sort(lu);
+    let sort_v = a.intern_sort(lv);
+    let b0 = a.intern_bvar(0);
+    let b1 = a.intern_bvar(1);
+    let b2 = a.intern_bvar(2);
+
+    let n_wrap = a.intern_name_str(NameId::ANONYMOUS, "wrap");
+    let wrap_ty = a.intern_forall(NameId::ANONYMOUS, sort_u, sort_u, BinderInfo::Default);
+    let wrap_rhs = a.intern_lam(NameId::ANONYMOUS, sort_u, b0, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: n_wrap,
+        level_params: vec![n_u].into_boxed_slice(),
+        ty: wrap_ty,
+        val: wrap_rhs,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: vec![n_wrap].into_boxed_slice(),
+    });
+
+    // `use_wrap.{v} (P : Prop) (T : Type 0) (A : Sort v) (_ : wrap.{0} P) (_ : wrap.{1} T) (_ : wrap.{v} A) : Prop`
+    let e_wrap0 = a.intern_const(n_wrap, &[l0]);
+    let e_wrap1 = a.intern_const(n_wrap, &[l1]);
+    let e_wrapv = a.intern_const(n_wrap, &[lv]);
+    // At binder 3 (`_ : wrap.{0} P`): P is bvar 2
+    let dom3 = a.intern_app(e_wrap0, b2);
+    // At binder 4 (`_ : wrap.{1} T`): T is bvar 2
+    let dom4 = a.intern_app(e_wrap1, b2);
+    // At binder 5 (`_ : wrap.{v} A`): A is bvar 2
+    let dom5 = a.intern_app(e_wrapv, b2);
+    let p5 = a.intern_forall(NameId::ANONYMOUS, dom5, prop, BinderInfo::Default);
+    let p4 = a.intern_forall(NameId::ANONYMOUS, dom4, p5, BinderInfo::Default);
+    let p3 = a.intern_forall(NameId::ANONYMOUS, dom3, p4, BinderInfo::Default);
+    let p2 = a.intern_forall(NameId::ANONYMOUS, sort_v, p3, BinderInfo::Default);
+    let p1 = a.intern_forall(NameId::ANONYMOUS, type0, p2, BinderInfo::Default);
+    let p0 = a.intern_forall(NameId::ANONYMOUS, prop, p1, BinderInfo::Default);
+    let n_use = a.intern_name_str(NameId::ANONYMOUS, "use_wrap");
+    a.push_decl(Decl::Axiom {
+        name: n_use,
+        level_params: vec![n_v].into_boxed_slice(),
+        ty: p0,
+        is_unsafe: false,
+    });
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let mask = view.prop_dom(n_use.0);
+    assert_ne!(
+        mask & (1u64 << 3),
+        0,
+        "wrap.{{0}} P (arg 3) must be recognized as universe-invariant Prop"
+    );
+    assert_eq!(
+        mask & (1u64 << 4),
+        0,
+        "wrap.{{1}} T (arg 4) must NOT be classified as Prop"
+    );
+    assert_eq!(
+        mask & (1u64 << 5),
+        0,
+        "wrap.{{v}} A (arg 5) must NOT be classified as Prop"
+    );
+
+    // 2. `declaration_check_raw` lockstep non-dependent `tenv != venv` continuation,
+    //    error precedence (`NON_PROP_THEOREM` & `NOT_A_SORT` before body check),
+    //    and closed-level `sub = 0` sharing in polymorphic declarations.
+    let n_p = a.intern_name_str(NameId::ANONYMOUS, "P");
+    a.push_decl(Decl::Axiom {
+        name: n_p,
+        level_params: Box::default(),
+        ty: prop,
+        is_unsafe: false,
+    });
+    let e_p = a.intern_const(n_p, &[]);
+    // `thm_ok.{u} (A : Sort u) (h : P) (x : A) : P := fun A h x => h`
+    // Binder 1 (`h : P`) is unused in remaining type (`A -> P`) so `tenv` pads `1`
+    // while `venv` binds `h`; binder 2 (`x : A`) still shares `tnode.a() == vnode.a()`!
+    let ty_ok2 = a.intern_forall(NameId::ANONYMOUS, b1, e_p, BinderInfo::Default);
+    let ty_ok1 = a.intern_forall(NameId::ANONYMOUS, e_p, ty_ok2, BinderInfo::Default);
+    let ty_ok = a.intern_forall(NameId::ANONYMOUS, sort_u, ty_ok1, BinderInfo::Default);
+    let val_ok2 = a.intern_lam(NameId::ANONYMOUS, b1, b1, BinderInfo::Default);
+    let val_ok1 = a.intern_lam(NameId::ANONYMOUS, e_p, val_ok2, BinderInfo::Default);
+    let val_ok = a.intern_lam(NameId::ANONYMOUS, sort_u, val_ok1, BinderInfo::Default);
+    let n_thm_ok = a.intern_name_str(NameId::ANONYMOUS, "thm_ok");
+    a.push_decl(Decl::Theorem {
+        name: n_thm_ok,
+        level_params: vec![n_u].into_boxed_slice(),
+        ty: ty_ok,
+        val: val_ok,
+        all: vec![n_thm_ok].into_boxed_slice(),
+    });
+    let (out, _) = crate::check_arena_v2(&a, CheckConfig::default());
+    assert!(
+        matches!(out, KernelOutcome::Accepted),
+        "lockstep non-dependent theorem must be accepted, got {out:?}"
+    );
+
+    // Theorem returning `Type 0` with ill-typed body must reject with `NON_PROP_THEOREM` first.
+    let mut a_np = GlobalArena::new();
+    let prop_np = a_np.intern_sort(LevelId::ZERO);
+    let l1_np = a_np.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0_np = a_np.intern_sort(l1_np);
+    let b0_np = a_np.intern_bvar(0);
+    let ty_np = a_np.intern_forall(NameId::ANONYMOUS, prop_np, type0_np, BinderInfo::Default);
+    let val_np = a_np.intern_lam(NameId::ANONYMOUS, prop_np, b0_np, BinderInfo::Default);
+    let n_np = a_np.intern_name_str(NameId::ANONYMOUS, "thm_non_prop");
+    a_np.push_decl(Decl::Theorem {
+        name: n_np,
+        level_params: Box::default(),
+        ty: ty_np,
+        val: val_np,
+        all: vec![n_np].into_boxed_slice(),
+    });
+    let (out_np, _) = crate::check_arena_v2(&a_np, CheckConfig::default());
+    match out_np {
+        KernelOutcome::Rejected(err) => {
+            assert_eq!(
+                err.code, "NON_PROP_THEOREM",
+                "type check must precede body check: got {err:?}"
+            );
+        }
+        other => panic!("expected NON_PROP_THEOREM, got {other:?}"),
+    }
+
+    // 3. `eigen_cache` & `replace_lacks` reset cleanly across `Heap::clear()`.
+    let owned2 = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view2 = owned2.view(&a);
+    let ns = SharedNaturals::default();
+    let mut c = Check::new(&view2, Primitives::new(&view2), &ns);
+    c.limit = view2.decls.len() as u32;
+    let vp = c.eval(e_p.0, 0).unwrap();
+    let x1 = c.eigen(vp, 0);
+    assert_eq!(c.eigen(vp, 0), x1);
+    assert!(!c.h.eigen_cache.is_empty());
+    // Exercise `replace_lacks` recording & lookup, then verify `Heap::clear()` wipes both caches.
+    let x2 = c.local(vp);
+    let y = c.local(vp);
+    let term = c.app(vp, x1);
+    c.steps = 5_000;
+    let _ = c.replace(term, x2, y).unwrap();
+    assert_eq!(c.replace(term, x2, y).unwrap(), term);
+    c.h.clear();
+    assert!(c.h.eigen_cache.iter().all(|&(k, _)| k == 0));
+    assert_eq!(c.h.replace_lacks_len, 0);
+    assert!(c.h.replace_lacks.is_empty());
+    assert_eq!(c.v(Val::Sort(0)), 1);
+}

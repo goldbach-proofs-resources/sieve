@@ -24,14 +24,52 @@ impl Check<'_> {
         self.replace_miss(v, local, arg)
     }
 
+    #[inline]
+    fn replace_lacks_bit(&self, local: V) -> u16 {
+        let len = self.h.replace_lacks_len as usize;
+        for (i, &cand) in self.h.replace_lacks_locals.iter().enumerate().take(len) {
+            if cand == local {
+                return 1u16 << i;
+            }
+        }
+        0
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_replace_lacks(&mut self, v: V, local: V) {
+        let mut bit = self.replace_lacks_bit(local);
+        if bit == 0 {
+            let len = self.h.replace_lacks_len as usize;
+            if len >= 16 {
+                return;
+            }
+            self.h.replace_lacks_locals[len] = local;
+            self.h.replace_lacks_len = (len + 1) as u8;
+            bit = 1u16 << len;
+        }
+        let idx = v as usize;
+        if idx >= self.h.replace_lacks.len() {
+            self.h.replace_lacks.resize(idx + 1, 0);
+        }
+        self.h.replace_lacks[idx] |= bit;
+    }
+
     #[inline(never)]
     fn replace_miss(&mut self, v: V, local: V, arg: V) -> R<V> {
+        if !self.h.replace_lacks.is_empty() {
+            let bit = self.replace_lacks_bit(local);
+            if bit != 0 && (self.h.replace_lacks.get(v as usize).copied().unwrap_or(0) & bit) != 0 {
+                return Ok(v);
+            }
+        }
         if let Some(&r) = self.h.replaced.get(&(v, local, arg)) {
             return Ok(r);
         }
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return self.replace_iter(v, local, arg);
         }
+        let start_steps = self.steps;
         let r = self.with_native_frame(|this| match this.node(v) {
             Val::App(f, ..) => {
                 let mut xs = this.args(v);
@@ -69,6 +107,11 @@ impl Check<'_> {
             | Val::Str(_)
             | Val::Bytes(_) => Ok(v),
         })?;
+        if r == v
+            && (!self.h.replace_lacks.is_empty() || self.steps.saturating_sub(start_steps) >= 4_096)
+        {
+            self.record_replace_lacks(v, local);
+        }
         self.h.replaced.insert((v, local, arg), r);
         Ok(r)
     }

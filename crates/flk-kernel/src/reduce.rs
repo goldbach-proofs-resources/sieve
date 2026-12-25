@@ -3,6 +3,7 @@
 //! All reduction results are memoized directly into the flat parallel `Heap::memo[v]`
 //! array (`core`, `wh`, `delta`) with zero hash lookups.
 
+use super::heap::{ProjDefCacheSlot, PROJ_DEF_BF_BIT, PROJ_DEF_EXTRA_BIT, PROJ_DEF_PEELED_MASK};
 use super::nat::NatStep;
 use super::source::{
     is_def_body_binder_free, DeclEntry, DeclKind, DefFast, List, Name, RecEntry, RecRuleEntry,
@@ -391,6 +392,7 @@ impl Check<'_> {
         us: List,
         args_start: usize,
         peeled: usize,
+        known_bf: Option<bool>,
     ) -> R<V> {
         let node = self.p.expr(field_e);
         if node.tag() == TAG_BVAR {
@@ -419,8 +421,21 @@ impl Check<'_> {
             return self.eval(field_e, root);
         }
         if self.depth < NATIVE_DEPTH_LIMIT {
-            let mut fuel = 32u8;
-            if is_def_body_binder_free(self.p.exprs, self.p.uses, field_e, peeled, 10, &mut fuel) {
+            let is_bf = match known_bf {
+                Some(b) => b,
+                None => {
+                    let mut fuel = 32u8;
+                    is_def_body_binder_free(
+                        self.p.exprs,
+                        self.p.uses,
+                        field_e,
+                        peeled,
+                        10,
+                        &mut fuel,
+                    )
+                }
+            };
+            if is_bf {
                 return self.eval_binder_free(field_e, root, args_start, peeled);
             }
         }
@@ -545,6 +560,48 @@ impl Check<'_> {
             return Ok(None);
         }
         let (args_start, args_len) = self.arg_span(base);
+        let (_, sname, field_idx) = chain[*chain_len - 1];
+        // Fast O(1) cache lookup for single-hop extraction (`*chain_len == 1` or first hop),
+        // skipping repeated `TAG_LAM` walks, `match_ctor_field_src`, and `is_def_body_binder_free`.
+        const PROJ_DEF_BITS: u32 = 14;
+        const PROJ_DEF_LEN: usize = 1 << PROJ_DEF_BITS;
+        let can_cache = field_idx < 65_536 && args_len < 65_536;
+        let cache_key = if can_cache {
+            (u64::from(n) << 32) | (u64::from(field_idx) << 16) | (args_len as u64)
+        } else {
+            0
+        };
+        let cache_idx = ((cache_key ^ u64::from(sname)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            >> (64 - PROJ_DEF_BITS)) as usize;
+        if can_cache && *chain_len == 1 {
+            if let Some(&slot) = self.h.proj_def_cache.get(cache_idx) {
+                if slot.key == cache_key && slot.sname == sname && slot.ctor_name != 0 {
+                    if slot.target == u32::MAX {
+                        return Ok(None);
+                    }
+                    if self.decl(slot.ctor_name).is_ok() {
+                        *chain_len -= 1;
+                        self.charge_step()?;
+                        let peeled = (slot.peeled_flags & PROJ_DEF_PEELED_MASK) as usize;
+                        if (slot.peeled_flags & PROJ_DEF_EXTRA_BIT) != 0 {
+                            return Ok(Some(
+                                self.h.args[args_start + peeled + slot.target as usize],
+                            ));
+                        }
+                        let is_bf = (slot.peeled_flags & PROJ_DEF_BF_BIT) != 0;
+                        let val = self.eval_def_field_expr(
+                            slot.target,
+                            d.params,
+                            us,
+                            args_start,
+                            peeled,
+                            Some(is_bf),
+                        )?;
+                        return Ok(Some(val));
+                    }
+                }
+            }
+        }
         let mut body_e = rhs;
         let mut peeled = 0usize;
         while peeled < args_len {
@@ -556,15 +613,44 @@ impl Check<'_> {
             peeled += 1;
         }
         let extra_args = args_len - peeled;
-        let (_, sname, field_idx) = chain[*chain_len - 1];
         let Some(first_match) = self.match_ctor_field_src(body_e, sname, field_idx, extra_args)
         else {
+            if can_cache && *chain_len == 1 {
+                if self.h.proj_def_cache.is_empty() {
+                    self.h.proj_def_cache = vec![ProjDefCacheSlot::default(); PROJ_DEF_LEN];
+                }
+                self.h.proj_def_cache[cache_idx] = ProjDefCacheSlot {
+                    key: cache_key,
+                    sname,
+                    ctor_name: 1,
+                    target: u32::MAX,
+                    peeled_flags: 0,
+                };
+            }
             return Ok(None);
         };
+        let single_hop_start = *chain_len == 1;
+        let ctor_name = self.p.ind(sname).map(|info| info.ctors[0]).unwrap_or(0);
         *chain_len -= 1;
         self.charge_step()?;
         let mut cur_e = match first_match {
             Err(extra_off) => {
+                if can_cache
+                    && single_hop_start
+                    && ctor_name != 0
+                    && peeled <= PROJ_DEF_PEELED_MASK as usize
+                {
+                    if self.h.proj_def_cache.is_empty() {
+                        self.h.proj_def_cache = vec![ProjDefCacheSlot::default(); PROJ_DEF_LEN];
+                    }
+                    self.h.proj_def_cache[cache_idx] = ProjDefCacheSlot {
+                        key: cache_key,
+                        sname,
+                        ctor_name,
+                        target: extra_off as u32,
+                        peeled_flags: (peeled as u32) | PROJ_DEF_EXTRA_BIT,
+                    };
+                }
                 return Ok(Some(self.h.args[args_start + peeled + extra_off]));
             }
             Ok(fe) => fe,
@@ -582,7 +668,29 @@ impl Check<'_> {
             self.charge_step()?;
             cur_e = next_e;
         }
-        let val = self.eval_def_field_expr(cur_e, d.params, us, args_start, peeled)?;
+        let known_bf = if can_cache
+            && single_hop_start
+            && ctor_name != 0
+            && peeled <= PROJ_DEF_PEELED_MASK as usize
+        {
+            let mut fuel = 32u8;
+            let is_bf =
+                is_def_body_binder_free(self.p.exprs, self.p.uses, cur_e, peeled, 10, &mut fuel);
+            if self.h.proj_def_cache.is_empty() {
+                self.h.proj_def_cache = vec![ProjDefCacheSlot::default(); PROJ_DEF_LEN];
+            }
+            self.h.proj_def_cache[cache_idx] = ProjDefCacheSlot {
+                key: cache_key,
+                sname,
+                ctor_name,
+                target: cur_e,
+                peeled_flags: (peeled as u32) | if is_bf { PROJ_DEF_BF_BIT } else { 0 },
+            };
+            Some(is_bf)
+        } else {
+            None
+        };
+        let val = self.eval_def_field_expr(cur_e, d.params, us, args_start, peeled, known_bf)?;
         Ok(Some(val))
     }
 
@@ -777,7 +885,7 @@ impl Check<'_> {
         match matched {
             Err(extra_off) => Ok(Some(self.h.args[args_start + peeled + extra_off])),
             Ok(fe) => Ok(Some(
-                self.eval_def_field_expr(fe, d.params, us, args_start, peeled)?,
+                self.eval_def_field_expr(fe, d.params, us, args_start, peeled, None)?,
             )),
         }
     }

@@ -332,7 +332,7 @@ impl Levels {
         if params == 0 && us == 0 && !self.subs.is_empty() {
             return 0;
         }
-        const FAST_BITS: u32 = 11;
+        const FAST_BITS: u32 = 14;
         let key = (u64::from(params) << 32) | u64::from(us);
         let idx = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - FAST_BITS)) as usize;
         if let Some(&(k, v)) = self.subs_fast.get(idx) {
@@ -345,7 +345,7 @@ impl Levels {
 
     #[inline(never)]
     fn bind_miss(&mut self, params: List, us: List, key: u64, idx: usize) -> u32 {
-        const FAST_LEN: usize = 1 << 11;
+        const FAST_LEN: usize = 1 << 14;
         let s = if let Some(&s) = self.subs_map.get(&(params, us)) {
             s
         } else {
@@ -493,7 +493,7 @@ impl Levels {
         if xs == 0 {
             return Ok(0);
         }
-        const FAST_BITS: u32 = 12;
+        const FAST_BITS: u32 = 15;
         let key = (u64::from(xs) << 32) | u64::from(s);
         let idx = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - FAST_BITS)) as usize;
         if let Some(&(k, v)) = self.lists_fast.get(idx) {
@@ -513,7 +513,7 @@ impl Levels {
         key: u64,
         idx: usize,
     ) -> R<List> {
-        const FAST_LEN: usize = 1 << 12;
+        const FAST_LEN: usize = 1 << 15;
         if let Some(&r) = self.lists_done.get(&(xs, s)) {
             if self.lists_fast.is_empty() {
                 self.lists_fast = vec![(u64::MAX, 0); FAST_LEN];

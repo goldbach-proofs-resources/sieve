@@ -1656,11 +1656,10 @@ id = "v2_index_sparse_register_uses_len"
 category = "mod"
 file = "crates/flk-kernel/src/index.rs"
 description = "Index::register must use live self.len (not sparse next_id) for load-factor growth so Heap::eids does not bloat on pad bindings"
-anchor = '''        if (self.len + 1) * 2 >= cap && (cap < self.half_cap_limit || (self.len + 1) * 4 >= cap * 3)
-        {
+anchor = '''        if self.len + 1 >= self.grow_at {
             self.grow();
         }'''
-replacement = '''        if next_id * 4 >= cap * 3 {
+replacement = '''        if next_id >= self.grow_at {
             self.grow();
         }'''
 target = "lib"
