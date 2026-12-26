@@ -153,8 +153,8 @@ fn fast_app_run_slab<'a, const TOT: usize, const LIMIT: u32>(
         if ((load_u64(&w[0..]) ^ PFX_LO) | (load_u64(&w[6..]) ^ PFX_HI)) != 0 {
             break;
         }
-        let (fun, arg, adv) =
-            if TOT == 10 && (load_u64(&w[22..]) & MASK_6) == SEP_FN && w[36] == b'}' {
+        let (fun, arg, adv) = if TOT == 10 && (load_u64(&w[22..]) & MASK_6) == SEP_FN {
+            if w[36] == b'}' {
                 let ie_diff = (load_u64(&w[36..]) ^ sep_ie_d0)
                     | (load_u64(&w[45..]) ^ tail8)
                     | u64::from(w[44] ^ head_d1);
@@ -168,9 +168,25 @@ fn fast_app_run_slab<'a, const TOT: usize, const LIMIT: u32>(
                     break;
                 };
                 (fun, arg, 53usize)
-            } else if TOT == 9 && (load_u64(&w[21..]) & MASK_6) == SEP_FN && w[34] == b'}' {
-                let ie_diff =
-                    (load_u64(&w[34..]) ^ sep_ie_d0) | (load_u64(&w[42..]) ^ tail8);
+            } else {
+                let Some(arg) = parse_u32_exact8(load_u64(&w[14..])) else {
+                    break;
+                };
+                let Some((fun, n2)) = parse_u32_1to8(load_u64(&w[28..])) else {
+                    break;
+                };
+                let p_sep2 = 28 + n2;
+                let ie_diff = (load_u64(&w[p_sep2..]) ^ sep_ie_d0)
+                    | (load_u64(&w[p_sep2 + 9..]) ^ tail8)
+                    | u64::from(w[p_sep2 + 8] ^ head_d1);
+                if ie_diff != 0 {
+                    break;
+                }
+                (fun, arg, p_sep2 + 17)
+            }
+        } else if TOT == 9 && (load_u64(&w[21..]) & MASK_6) == SEP_FN {
+            if w[34] == b'}' {
+                let ie_diff = (load_u64(&w[34..]) ^ sep_ie_d0) | (load_u64(&w[42..]) ^ tail8);
                 if ie_diff != 0 {
                     break;
                 }
@@ -182,6 +198,21 @@ fn fast_app_run_slab<'a, const TOT: usize, const LIMIT: u32>(
                 };
                 (fun, arg, 50usize)
             } else {
+                let Some(arg) = parse_u32_exact7(load_u64(&w[14..])) else {
+                    break;
+                };
+                let Some((fun, n2)) = parse_u32_1to8(load_u64(&w[27..])) else {
+                    break;
+                };
+                let p_sep2 = 27 + n2;
+                let ie_diff = (load_u64(&w[p_sep2..]) ^ sep_ie_d0)
+                    | (load_u64(&w[p_sep2 + 8..]) ^ tail8);
+                if ie_diff != 0 {
+                    break;
+                }
+                (fun, arg, p_sep2 + 16)
+            }
+        } else {
             let Some((arg, n1)) = parse_u32_1to8(load_u64(&w[14..])) else {
                 break;
             };
@@ -190,8 +221,21 @@ fn fast_app_run_slab<'a, const TOT: usize, const LIMIT: u32>(
                 break;
             }
             let p_fn = p_sep1 + 6;
-            let Some((fun, n2)) = parse_u32_1to8(load_u64(&w[p_fn..])) else {
-                break;
+            let (fun, n2) = if TOT == 10 && w[p_fn + 8] == b'}' {
+                let Some(fun) = parse_u32_exact8(load_u64(&w[p_fn..])) else {
+                    break;
+                };
+                (fun, 8usize)
+            } else if TOT == 9 && w[p_fn + 7] == b'}' {
+                let Some(fun) = parse_u32_exact7(load_u64(&w[p_fn..])) else {
+                    break;
+                };
+                (fun, 7usize)
+            } else {
+                let Some(parsed) = parse_u32_1to8(load_u64(&w[p_fn..])) else {
+                    break;
+                };
+                parsed
             };
             let p_sep2 = p_fn + n2;
             let ie_diff = match TOT {
