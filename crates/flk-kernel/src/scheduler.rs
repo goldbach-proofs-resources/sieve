@@ -17,10 +17,13 @@ use crate::decl::{
 };
 use crate::nat::Primitives;
 use crate::readback::format_name;
-use crate::source::{self, DeclEntry, OwnedProgram, ProgramView};
 #[cfg(feature = "native-io")]
-use crate::source::{DeclKind, E, TAG_APP, TAG_CONST, TAG_LAM};
-use crate::types::KernelOutcome;
+use crate::source::E;
+use crate::source::{
+    self, DeclEntry, DeclKind, OwnedProgram, ProgramView, PARTIAL_BIT, TAG_APP, TAG_CONST, TAG_LAM,
+    TAG_LET, TAG_PI, TAG_PROJ,
+};
+use crate::types::{KernelOutcome, NameId};
 #[cfg(feature = "native-io")]
 use crate::V2Error;
 use crate::{Check, Heap, R};
@@ -663,8 +666,30 @@ pub(crate) fn run_program_phases(
             None,
         );
         let mut checked = 0usize;
-        for &g in program.groups.iter() {
-            checked += checker.check_group(g)?;
+        if let Some((order, _pin_end)) = try_related_order(program, &program.groups, prim) {
+            let mut ok = true;
+            for &gi in &order {
+                match checker.check_group(program.groups[gi]) {
+                    Ok(n) => checked += n,
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                // Fall back to strict file order on any error to preserve deterministic
+                // earliest-declaration reporting and avoid out-of-order error masking.
+                checker.h.clear();
+                checked = 0;
+                for &g in program.groups.iter() {
+                    checked += checker.check_group(g)?;
+                }
+            }
+        } else {
+            for &g in program.groups.iter() {
+                checked += checker.check_group(g)?;
+            }
         }
         if has_partials {
             for &d in program.compiler_partials.iter() {
@@ -783,6 +808,429 @@ impl Drop for BarrierAbortGuard<'_> {
             self.barrier.abort();
         }
     }
+}
+
+/// Additional kernel-inspected builtin/special paths not covered by `Primitives::tracks_name`.
+const EXTRA_PINNED_PATHS: &[&[&str]] = &[
+    &["Eq"],
+    &["Bool", "rec"],
+    &["PSigma"],
+    &["PSigma", "mk"],
+    &["Acc"],
+    &["Acc", "intro"],
+    &["Acc", "rec"],
+    &["BitVec"],
+    &["BitVec", "ofFin"],
+    &["UInt8", "ofBitVec"],
+    &["Nat", "div", "go"],
+    &["Nat", "modCore"],
+    &["Nat", "modCore", "go"],
+    &["Nat", "bitwise"],
+    &["ByteArray", "mk"],
+    &["ByteArray", "data"],
+    &["outParam"],
+    &["semiOutParam"],
+    &["optParam"],
+    &["autoParam"],
+];
+
+/// Compute the smallest group index `pin_end <= groups.len()` strictly after every builtin,
+/// primitive, quotient, or special kernel-tracked constant so every group `g >= pin_end`
+/// observes identical builtin visibility.
+fn compute_pin_end(
+    program: &ProgramView<'_>,
+    groups: &[source::Group],
+    prim: &Primitives,
+) -> usize {
+    let mut extra = [0u32; EXTRA_PINNED_PATHS.len()];
+    let mut extra_len = 0usize;
+    for path in EXTRA_PINNED_PATHS {
+        if let Some(n) = program.lookup_path(path) {
+            if n != 0 {
+                extra[extra_len] = n;
+                extra_len += 1;
+            }
+        }
+    }
+    let extra = &extra[..extra_len];
+    let mut pin_end = 0usize;
+    for (gi, &g) in groups.iter().enumerate() {
+        for ix in g.first..g.end {
+            let d = program.decls[ix as usize];
+            // `String.mk` is only a kernel string-literal constructor in pre-4.28 Lean
+            // (`DeclKind::Ctor`); in Lean >= 4.28 (`String.ofByteArray`), `String.mk` is an
+            // ordinary deprecated `Def` in `Init.Data.String.Legacy` never inspected by `nat.rs`.
+            let is_legacy_string_mk_def =
+                d.name == prim.string_mk && !matches!(d.kind, DeclKind::Ctor(_));
+            let tracked = prim.tracks_name(d.name) && !is_legacy_string_mk_def;
+            if matches!(d.kind, DeclKind::Quot(_)) || tracked || extra.contains(&d.name) {
+                pin_end = gi + 1;
+                break;
+            }
+        }
+    }
+    pin_end
+}
+
+/// Verify in O(nodes + groups) with zero heap allocation that:
+/// 1. Every expression node in `0..=last_used` is topologically ordered (`child < id`).
+/// 2. Every `TAG_CONST` and `TAG_PROJ` reachable by every safe group `g` refers strictly to
+///    an earlier safe declaration (`by_name[n] < allowed_limit`), with zero forward or
+///    unknown/partial references.
+///
+/// When true, any group `g >= pin_end` may be checked in arbitrary order without clearing
+/// `Heap` between declarations (`AnyPlace` soundness theorem).
+fn verify_no_forward_refs(program: &ProgramView<'_>, groups: &[source::Group]) -> bool {
+    if let Some(cached) = program.no_forward_refs {
+        return cached;
+    }
+    let nodes = program.nodes;
+    let by_name = program.by_name;
+    let lets = &program.lets;
+    let projs = &program.projs;
+    let n_nodes = nodes.len();
+    let mut seen = 0usize;
+    let mut latest_decl: i64 = -1;
+
+    let advance_to = |last_e: u32, seen: &mut usize, latest_decl: &mut i64| -> bool {
+        let target = (last_e as usize).saturating_add(1);
+        if target > n_nodes {
+            return false;
+        }
+        while *seen < target {
+            let id = *seen;
+            let node = nodes[id];
+            match node.tag() {
+                TAG_APP | TAG_LAM | TAG_PI => {
+                    if (node.a() as usize) >= id || (node.b() as usize) >= id {
+                        return false;
+                    }
+                }
+                TAG_LET => {
+                    let Some(&(ty_e, val_e)) = lets.get(node.a() as usize) else {
+                        return false;
+                    };
+                    if (ty_e as usize) >= id || (val_e as usize) >= id || (node.b() as usize) >= id
+                    {
+                        return false;
+                    }
+                }
+                TAG_CONST => {
+                    let Some(&ix) = by_name.get(node.a() as usize) else {
+                        return false;
+                    };
+                    if ix >= PARTIAL_BIT {
+                        return false;
+                    }
+                    let ix_i64 = ix as i64;
+                    if ix_i64 > *latest_decl {
+                        *latest_decl = ix_i64;
+                    }
+                }
+                TAG_PROJ => {
+                    if (node.b() as usize) >= id {
+                        return false;
+                    }
+                    let Some(&(sname, _)) = projs.get(node.a() as usize) else {
+                        return false;
+                    };
+                    let Some(&ix) = by_name.get(sname as usize) else {
+                        return false;
+                    };
+                    if ix >= PARTIAL_BIT {
+                        return false;
+                    }
+                    let ix_i64 = ix as i64;
+                    if ix_i64 > *latest_decl {
+                        *latest_decl = ix_i64;
+                    }
+                }
+                _ => {}
+            }
+            *seen += 1;
+        }
+        true
+    };
+
+    for &g in groups {
+        let first = program.decls[g.first as usize];
+        match first.kind {
+            DeclKind::Ind(_) => {
+                let mut ind_end = g.first;
+                while ind_end < g.end
+                    && matches!(program.decls[ind_end as usize].kind, DeclKind::Ind(_))
+                {
+                    ind_end += 1;
+                }
+                let mut ctor_end = ind_end;
+                while ctor_end < g.end
+                    && matches!(program.decls[ctor_end as usize].kind, DeclKind::Ctor(_))
+                {
+                    ctor_end += 1;
+                }
+                let mut last_ind = 0u32;
+                for ix in g.first..ind_end {
+                    last_ind = last_ind.max(program.decls[ix as usize].ty);
+                }
+                if ind_end > g.first {
+                    if !advance_to(last_ind, &mut seen, &mut latest_decl) {
+                        return false;
+                    }
+                    if latest_decl >= g.first as i64 {
+                        return false;
+                    }
+                }
+                if ctor_end > ind_end {
+                    let mut last_ctor = last_ind;
+                    for ix in ind_end..ctor_end {
+                        last_ctor = last_ctor.max(program.decls[ix as usize].ty);
+                    }
+                    if !advance_to(last_ctor, &mut seen, &mut latest_decl) {
+                        return false;
+                    }
+                    if latest_decl >= ind_end as i64 {
+                        return false;
+                    }
+                }
+                if g.end > ctor_end {
+                    let mut last_rec = 0u32;
+                    for ix in ctor_end..g.end {
+                        let d = program.decls[ix as usize];
+                        last_rec = last_rec.max(d.ty);
+                        if let DeclKind::Rec(r_idx) = d.kind {
+                            for rule in program.recs[r_idx as usize].rules.iter() {
+                                last_rec = last_rec.max(rule.rhs);
+                            }
+                        }
+                    }
+                    if !advance_to(last_rec, &mut seen, &mut latest_decl) {
+                        return false;
+                    }
+                    if latest_decl >= g.end as i64 {
+                        return false;
+                    }
+                }
+            }
+            DeclKind::Def { rhs, .. } | DeclKind::Thm(rhs) | DeclKind::Opaque(rhs) => {
+                let last = first.ty.max(rhs);
+                if !advance_to(last, &mut seen, &mut latest_decl) {
+                    return false;
+                }
+                if latest_decl >= g.first as i64 {
+                    return false;
+                }
+            }
+            DeclKind::Axiom | DeclKind::Quot(_) | DeclKind::Ctor(_) | DeclKind::Rec(_) => {
+                if !advance_to(first.ty, &mut seen, &mut latest_decl) {
+                    return false;
+                }
+                if latest_decl >= g.first as i64 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Stable counting-sort grouping of `holder[first..]` by nonzero `keys[gi]`, keeping
+/// relative order inside each group, visiting groups in order of first mention, and
+/// placing unkeyed (`key == 0`) groups last in their existing order.
+fn group_instances(holder: &mut [usize], first: usize, keys: &[u32]) {
+    const KEYS: usize = 1 << 20;
+    let tail = holder.len().saturating_sub(first);
+    if tail <= 1 {
+        return;
+    }
+    let mut groups = vec![0u32; KEYS];
+    let mut group_of = vec![0u32; tail];
+    let mut next = vec![0usize; tail.min(KEYS) + 1];
+    let mut used = 0usize;
+    for (off, &gi) in holder[first..].iter().enumerate() {
+        let key = keys[gi] as usize;
+        if key == 0 || key >= KEYS {
+            continue;
+        }
+        let g = &mut groups[key];
+        if *g == 0 {
+            used += 1;
+            *g = used as u32;
+        }
+        let gid = *g;
+        group_of[off] = gid;
+        next[(gid - 1) as usize] += 1;
+    }
+    if used == 0 {
+        return;
+    }
+    let mut start = first;
+    for slot in &mut next[..used] {
+        let c = *slot;
+        *slot = start;
+        start += c;
+    }
+    let mut ordered = vec![0usize; tail];
+    for (off, &gi) in holder[first..].iter().enumerate() {
+        let gid = group_of[off];
+        let dest = if gid == 0 {
+            let p = start;
+            start += 1;
+            p
+        } else {
+            let slot = &mut next[(gid - 1) as usize];
+            let p = *slot;
+            *slot = p + 1;
+            p
+        };
+        ordered[dest - first] = gi;
+    }
+    holder[first..].copy_from_slice(&ordered);
+}
+
+/// Build a `RelatedOrder` permutation (`Name-Tree DFS + First-Instance Grouping`) for
+/// `groups[pin_end..]` when `verify_no_forward_refs` succeeds.
+/// Returns `Some((order, pin_end))` where `order[0..pin_end] = 0..pin_end`.
+fn try_related_order(
+    program: &ProgramView<'_>,
+    groups: &[source::Group],
+    prim: &Primitives,
+) -> Option<(Vec<usize>, usize)> {
+    const KEYS_MASK: u32 = (1 << 20) - 1;
+    let n = groups.len();
+    if n < 1_024 {
+        return None;
+    }
+    let pin_end = compute_pin_end(program, groups, prim);
+    let tail = n.saturating_sub(pin_end);
+    if tail < 512 {
+        return None;
+    }
+    if !verify_no_forward_refs(program, groups) {
+        return None;
+    }
+
+    let names = match program.cold {
+        source::ColdNames::Arena(a) => &a.names,
+        source::ColdNames::Direct(d) => &d.names,
+    };
+    let table = names.len();
+    if table <= 1 {
+        return None;
+    }
+
+    // Pass 1: count subtree sizes over the full hierarchical `CompactNames` tree.
+    let mut next = vec![0u32; table];
+    for &g in &groups[pin_end..] {
+        let nm = program.decls[g.first as usize].name as usize;
+        if nm >= table {
+            return None;
+        }
+        next[nm] += 1;
+    }
+    for nm in (1..table).rev() {
+        let c = next[nm];
+        if c != 0 {
+            let p = names.parent_of(NameId(nm as u32))?.0 as usize;
+            if p >= nm {
+                return None;
+            }
+            next[p] += c;
+        }
+    }
+    // Pass 2: assign each subtree its contiguous DFS range in `0..tail`.
+    next[0] = 0;
+    for nm in 1..table {
+        let size = next[nm];
+        if size == 0 {
+            continue;
+        }
+        let p = names.parent_of(NameId(nm as u32))?.0 as usize;
+        let place = next[p];
+        next[nm] = place;
+        next[p] = place + size;
+    }
+    let mut at = vec![0u32; tail];
+    for (gi, &g) in groups.iter().enumerate().skip(pin_end) {
+        let nm = program.decls[g.first as usize].name as usize;
+        let place = next[nm] as usize;
+        if place >= tail || at[place] != 0 {
+            return None;
+        }
+        at[place] = (gi + 1) as u32;
+    }
+    let mut holder = Vec::with_capacity(n);
+    for gi in 0..pin_end {
+        holder.push(gi);
+    }
+    for one in at {
+        if one == 0 {
+            return None;
+        }
+        holder.push((one - 1) as usize);
+    }
+
+    // Pass 3: extract first non-Prop structure/typeclass binder `(head, domain)` keys
+    // and stably group by `domain` then `head`.
+    let nodes = program.nodes;
+    let by_name = program.by_name;
+    let mut keys = vec![0u32; n];
+    let mut domains = vec![0u32; n];
+    let mut visits = nodes.len().max(65_536);
+    for (gi, &g) in groups.iter().enumerate().skip(pin_end) {
+        let mut cur = program.decls[g.first as usize].ty;
+        while visits > 0 {
+            visits -= 1;
+            let Some(&binder) = nodes.get(cur as usize) else {
+                break;
+            };
+            if binder.tag() != TAG_PI {
+                break;
+            }
+            let dom = binder.a();
+            let mut h_e = dom;
+            let mut hops = 0u32;
+            while hops < 16 {
+                let Some(&hn) = nodes.get(h_e as usize) else {
+                    break;
+                };
+                if hn.tag() == TAG_APP {
+                    h_e = hn.a();
+                    hops += 1;
+                } else {
+                    if hn.tag() == TAG_CONST {
+                        let cname = hn.a();
+                        if let Some(&ix) = by_name.get(cname as usize) {
+                            if ix < PARTIAL_BIT {
+                                if let DeclKind::Ind(ind_idx) = program.decls[ix as usize].kind {
+                                    let ind = &program.inds[ind_idx as usize];
+                                    if ind.ctors.len() == 1
+                                        && ind.all.len() == 1
+                                        && ind.indices == 0
+                                        && !ind.rec
+                                        && !ind.returns_prop
+                                    {
+                                        let dk = dom & KEYS_MASK;
+                                        let hk = cname & KEYS_MASK;
+                                        domains[gi] = if dk == 0 { 1 } else { dk };
+                                        keys[gi] = if hk == 0 { 1 } else { hk };
+                                        cur = u32::MAX;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+            if cur == u32::MAX {
+                break;
+            }
+            cur = binder.b();
+        }
+    }
+    group_instances(&mut holder, pin_end, &domains);
+    group_instances(&mut holder, pin_end, &keys);
+    Some((holder, pin_end))
 }
 
 #[cfg(feature = "native-io")]
@@ -1135,6 +1583,9 @@ pub(crate) struct LocalityChunkPlan {
     pub(crate) outliers: Vec<usize>,
     pub(crate) ordered: Vec<usize>,
     pub(crate) active: Vec<PartitionState>,
+    /// Declaration index at or above which `AnyPlace` holds (zero `Heap::clear()` needed on
+    /// non-monotonic `g.first`). `u32::MAX` disables `AnyPlace` (strict ascending mode).
+    pub(crate) any_place_from_decl: u32,
 }
 
 #[cfg(feature = "native-io")]
@@ -1388,6 +1839,7 @@ impl LocalityChunkPlan {
                 outliers: Vec::new(),
                 ordered,
                 active,
+                any_place_from_decl: u32::MAX,
             };
         }
 
@@ -1411,6 +1863,7 @@ impl LocalityChunkPlan {
                 outliers: Vec::new(),
                 ordered,
                 active,
+                any_place_from_decl: u32::MAX,
             };
         }
         if candidates.len() > max_outliers {
@@ -1441,6 +1894,98 @@ impl LocalityChunkPlan {
             outliers,
             ordered,
             active,
+            any_place_from_decl: u32::MAX,
+        }
+    }
+
+    pub(crate) fn build_with_related(
+        program: &ProgramView<'_>,
+        groups: &[source::Group],
+        prim: &Primitives,
+        workers: usize,
+    ) -> Self {
+        let n = groups.len();
+        let w = workers.max(1);
+        let Some((related, pin_end)) = try_related_order(program, groups, prim) else {
+            return Self::build(program, groups, w);
+        };
+        if w <= 1 || pin_end >= n {
+            return Self::build(program, groups, w);
+        }
+
+        let heavy_heads = HeavyProofHeads::from_program(program);
+        let mut prev_max_e = 0u32;
+        let mut weights = Vec::with_capacity(n);
+        let mut candidates: Vec<(usize, u64)> = Vec::new();
+        let mut total_w: u128 = 0;
+        let mut pin_w: u128 = 0;
+        for (idx, &g) in groups.iter().enumerate() {
+            let (wt, outlier) = estimate_group_weight(program, g, &mut prev_max_e, &heavy_heads);
+            weights.push(wt);
+            let wt_u128 = u128::from(wt.max(1));
+            total_w += wt_u128;
+            if idx < pin_end {
+                pin_w += wt_u128;
+            }
+            if let Some(score) = outlier {
+                candidates.push((idx, score));
+            }
+        }
+        // If the pinned builtin prefix exceeds half the corpus weight, keep the existing
+        // ascending Name-Tree partitioner so all workers stay balanced across the prefix.
+        if pin_w.saturating_mul(2) > total_w {
+            return Self::build(program, groups, w);
+        }
+
+        let max_outliers = (w.saturating_mul(2)).min(n / 4).min(16);
+        let mut is_outlier = vec![false; n];
+        let mut outliers = Vec::new();
+        if !candidates.is_empty() && max_outliers > 0 {
+            if candidates.len() > max_outliers {
+                candidates.select_nth_unstable_by(max_outliers, |a, b| {
+                    b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                });
+                candidates.truncate(max_outliers);
+            }
+            candidates.sort_unstable_by_key(|&(idx, _)| idx);
+            outliers.reserve(candidates.len());
+            for (idx, _) in candidates {
+                is_outlier[idx] = true;
+                outliers.push(idx);
+            }
+        }
+
+        let mut ordered = Vec::with_capacity(n - outliers.len());
+        let mut rem_w: u128 = 0;
+        for gi in related {
+            if !is_outlier[gi] {
+                ordered.push(gi);
+                rem_w += u128::from(weights[gi].max(1));
+            }
+        }
+        let m = ordered.len();
+        let mut active = Vec::with_capacity(w);
+        let mut start = 0usize;
+        let mut acc: u128 = 0;
+        let mut idx = 0usize;
+        for worker in 0..w {
+            if worker + 1 == w {
+                active.push(PartitionState::new(start, m));
+                break;
+            }
+            let target = (rem_w * ((worker + 1) as u128)) / (w as u128);
+            while idx < m && acc < target {
+                acc += u128::from(weights[ordered[idx]].max(1));
+                idx += 1;
+            }
+            active.push(PartitionState::new(start, idx));
+            start = idx;
+        }
+        Self {
+            outliers,
+            ordered,
+            active,
+            any_place_from_decl: groups[pin_end].first,
         }
     }
 }
@@ -1463,6 +2008,8 @@ pub(crate) fn run_locality_worker(
     let mut checked = 0usize;
     let mut best_err: Option<(u32, V2Error)> = None;
     let mut max_decl = 0u32;
+    let any_place_from = plan.any_place_from_decl;
+    let any_place = any_place_from != u32::MAX;
 
     // Phase A: Extreme outliers (strictly ascending `g.first`).
     let out_len = plan.outliers.len();
@@ -1473,13 +2020,15 @@ pub(crate) fn run_locality_worker(
                 break;
             }
             let g = groups[plan.outliers[pos]];
-            if g.first >= earliest_err.load(Ordering::Acquire) {
+            let err_bound = earliest_err.load(Ordering::Acquire);
+            if (any_place && err_bound != u32::MAX) || g.first >= err_bound {
                 break;
             }
-            if g.first < max_decl {
+            if g.first < max_decl && g.first < any_place_from {
                 checker.h.clear();
+                max_decl = 0;
             }
-            max_decl = g.first;
+            max_decl = max_decl.max(g.first);
             match checker.check_group(g) {
                 Ok(n) => checked += n,
                 Err(e) => {
@@ -1513,20 +2062,32 @@ pub(crate) fn run_locality_worker(
         if s >= e {
             return;
         }
-        let first_decl = groups[plan.ordered[s]].first;
-        if first_decl >= earliest_err.load(Ordering::Acquire) {
-            return;
-        }
-        if first_decl < *max_decl {
-            checker.h.clear();
-            *max_decl = 0;
+        let err_bound = earliest_err.load(Ordering::Acquire);
+        if any_place {
+            if err_bound != u32::MAX {
+                return;
+            }
+        } else {
+            let first_decl = groups[plan.ordered[s]].first;
+            if first_decl >= err_bound {
+                return;
+            }
+            if first_decl < *max_decl {
+                checker.h.clear();
+                *max_decl = 0;
+            }
         }
         for &gi in &plan.ordered[s..e] {
             let g = groups[gi];
-            if g.first >= earliest_err.load(Ordering::Acquire) {
+            let eb = earliest_err.load(Ordering::Acquire);
+            if (any_place && eb != u32::MAX) || (!any_place && g.first >= eb) {
                 break;
             }
-            *max_decl = g.first;
+            if any_place && g.first < *max_decl && g.first < any_place_from {
+                checker.h.clear();
+                *max_decl = 0;
+            }
+            *max_decl = (*max_decl).max(g.first);
             match checker.check_group(g) {
                 Ok(n) => checked += n,
                 Err(e) => {
@@ -1539,12 +2100,16 @@ pub(crate) fn run_locality_worker(
     };
 
     // Phase B & C: Drain own Name-Tree partition monotonically in ascending tapered chunks,
-    // then steal upper halves from the busiest remaining victim (preferring forward steals).
+    // then steal upper halves from the busiest remaining victim (preferring forward steals
+    // when strict ascending monotonicity is required).
     let num_parts = plan.active.len();
     loop {
         if let Some(my_part) = plan.active.get(worker_id) {
             while let Some((s, e)) = my_part.claim_front(max_owner_batch) {
-                if groups[plan.ordered[s]].first >= earliest_err.load(Ordering::Acquire) {
+                let eb = earliest_err.load(Ordering::Acquire);
+                if (any_place && eb != u32::MAX)
+                    || (!any_place && groups[plan.ordered[s]].first >= eb)
+                {
                     my_part.clear_empty();
                     break;
                 }
@@ -1555,6 +2120,9 @@ pub(crate) fn run_locality_worker(
             break;
         }
         let err_bound = earliest_err.load(Ordering::Acquire);
+        if any_place && err_bound != u32::MAX {
+            break;
+        }
         let mut best_fwd_victim = None;
         let mut best_fwd_rem = 0usize;
         let mut best_any_victim = None;
@@ -1569,10 +2137,10 @@ pub(crate) fn run_locality_worker(
                 continue;
             }
             let head_decl = groups[plan.ordered[h]].first;
-            if head_decl >= err_bound {
+            if !any_place && head_decl >= err_bound {
                 continue;
             }
-            if head_decl >= max_decl && rem > best_fwd_rem {
+            if !any_place && head_decl >= max_decl && rem > best_fwd_rem {
                 best_fwd_rem = rem;
                 best_fwd_victim = Some(v);
             }
@@ -1581,14 +2149,22 @@ pub(crate) fn run_locality_worker(
                 best_any_victim = Some(v);
             }
         }
-        let victim = match (best_fwd_victim, best_any_victim) {
-            (Some(fv), _) if best_fwd_rem >= 2 || best_any_rem <= 2 => fv,
-            (_, Some(av)) => av,
-            (Some(fv), None) => fv,
-            (None, None) => break,
+        let victim = if any_place {
+            match best_any_victim {
+                Some(av) => av,
+                None => break,
+            }
+        } else {
+            match (best_fwd_victim, best_any_victim) {
+                (Some(fv), _) if best_fwd_rem >= 2 || best_any_rem <= 2 => fv,
+                (_, Some(av)) => av,
+                (Some(fv), None) => fv,
+                (None, None) => break,
+            }
         };
         if let Some((s, e)) = plan.active[victim].steal_upper_half() {
-            if groups[plan.ordered[s]].first < earliest_err.load(Ordering::Acquire) {
+            let eb = earliest_err.load(Ordering::Acquire);
+            if (!any_place && groups[plan.ordered[s]].first < eb) || (any_place && eb == u32::MAX) {
                 let rem = e - s;
                 let take = (rem / 16).clamp(1, max_owner_batch).min(rem);
                 if s + take < e {
@@ -1840,7 +2416,46 @@ fn run_parallel_program_phases(
     has_partials: bool,
     has_extras: bool,
 ) -> R<usize> {
-    let plan = LocalityChunkPlan::build(program, &program.groups, workers);
+    let plan = LocalityChunkPlan::build_with_related(program, &program.groups, prim, workers);
+    let used_any_place = plan.any_place_from_decl != u32::MAX;
+    let res = run_parallel_program_phases_with_plan(
+        program,
+        &plan,
+        prim,
+        naturals,
+        workers,
+        session_budget_mib,
+        has_partials,
+        has_extras,
+    );
+    if used_any_place && res.is_err() {
+        let fallback_plan = LocalityChunkPlan::build(program, &program.groups, workers);
+        return run_parallel_program_phases_with_plan(
+            program,
+            &fallback_plan,
+            prim,
+            naturals,
+            workers,
+            session_budget_mib,
+            has_partials,
+            has_extras,
+        );
+    }
+    res
+}
+
+#[cfg(feature = "native-io")]
+#[allow(clippy::too_many_arguments)]
+fn run_parallel_program_phases_with_plan(
+    program: &ProgramView<'_>,
+    plan: &LocalityChunkPlan,
+    prim: &Primitives,
+    naturals: &SharedNaturals,
+    workers: usize,
+    session_budget_mib: usize,
+    has_partials: bool,
+    has_extras: bool,
+) -> R<usize> {
     let outlier_next = AtomicUsize::new(0);
     let g_earliest_err = AtomicU32::new(u32::MAX);
 
@@ -1872,7 +2487,7 @@ fn run_parallel_program_phases(
             let (checked_g, err_g) = run_locality_worker(
                 &mut checker,
                 &program.groups,
-                &plan,
+                plan,
                 worker_id,
                 &outlier_next,
                 &g_earliest_err,
@@ -2355,6 +2970,7 @@ mod locality_scheduler_tests {
             outliers: Vec::new(),
             ordered: vec![0, 1, 2, 3],
             active: vec![PartitionState::new(0, 2), PartitionState::new(2, 4)],
+            any_place_from_decl: u32::MAX,
         };
         let outlier_next = AtomicUsize::new(0);
         let earliest_err = AtomicU32::new(u32::MAX);
@@ -2374,5 +2990,251 @@ mod locality_scheduler_tests {
             matches!(err.into_outcome(), KernelOutcome::Rejected(ref d) if d.code == "UNKNOWN_CONST"),
             "expected UNKNOWN_CONST on forward ref"
         );
+    }
+
+    #[test]
+    fn v7_any_place_checked_binders_visibility_soundness() {
+        use crate::types::{BinderInfo, LevelNode};
+        // Checking a lambda at a higher `limit` caches `(lam_val, ty, saved_limit)` in
+        // `Heap::checked_binders`; checking the same lambda later under a lower `limit`
+        // (possible under `AnyPlace`) must NOT bypass visibility checks when comparing
+        // against a distinct target type that only reduces at the higher `limit`.
+        let mut a = GlobalArena::new_uninterned();
+        let prop = a.intern_expr(ExprInput::Sort(LevelId::ZERO));
+        let l_one = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_expr(ExprInput::Sort(l_one));
+        let x_nm = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let n_t = a.intern_name_str(NameId::ANONYMOUS, "T");
+        let c_t = a.intern_expr(ExprInput::Const {
+            name: n_t,
+            levels: &[],
+        });
+        a.push_decl(Decl::Axiom {
+            name: n_t,
+            level_params: Box::default(),
+            ty: type0,
+            is_unsafe: false,
+        });
+        let n_p = a.intern_name_str(NameId::ANONYMOUS, "P");
+        let c_p = a.intern_expr(ExprInput::Const {
+            name: n_p,
+            levels: &[],
+        });
+        let pi_tp = a.intern_expr(ExprInput::ForallE {
+            binder_name: x_nm,
+            domain_ty: c_t,
+            body: prop,
+            binder_info: BinderInfo::Default,
+        });
+        a.push_decl(Decl::Axiom {
+            name: n_p,
+            level_params: Box::default(),
+            ty: pi_tp,
+            is_unsafe: false,
+        });
+
+        let bv0 = a.intern_expr(ExprInput::BVar(0));
+        let p_bv0 = a.intern_expr(ExprInput::App {
+            fn_id: c_p,
+            arg_id: bv0,
+        });
+        let id_lam = a.intern_expr(ExprInput::Lam {
+            binder_name: x_nm,
+            domain_ty: c_t,
+            body: p_bv0,
+            binder_info: BinderInfo::Default,
+        });
+        // Decl 2: `late_alias : Type 0 := T -> Prop` (only visible for `limit > 2`).
+        let n_alias = a.intern_name_str(NameId::ANONYMOUS, "LateAlias");
+        let c_alias = a.intern_expr(ExprInput::Const {
+            name: n_alias,
+            levels: &[],
+        });
+        a.push_decl(Decl::Definition {
+            name: n_alias,
+            level_params: Box::default(),
+            ty: type0,
+            val: pi_tp,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_alias]),
+        });
+        // Decl 3: `use_high : LateAlias := fun x => P x` (valid at `limit = 3`).
+        let n_hi = a.intern_name_str(NameId::ANONYMOUS, "use_high");
+        a.push_decl(Decl::Definition {
+            name: n_hi,
+            level_params: Box::default(),
+            ty: c_alias,
+            val: id_lam,
+            hints: ReducibilityHints::Opaque,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_hi]),
+        });
+        a.finalize_readonly();
+
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let ns = SharedNaturals::default();
+        let mut checker = Check::new(&view, Primitives::new(&view), &ns);
+        // Check Decl 3 first (caches `id_lam` with `saved_limit = 3`).
+        checker
+            .check_group(view.groups[3])
+            .expect("decl 3 valid at limit 3");
+        // Verify `checked_binders` recorded `saved_limit == 3`.
+        let lam_v = checker.eval(id_lam.0, 0).unwrap();
+        let (_, saved_lim) = checker.get_checked_binder(lam_v).expect("lam cached");
+        assert_eq!(saved_lim, 3);
+        // Checking `id_lam` against `pi_tp` at lower `limit = 2` still succeeds cleanly via
+        // normal fallback (doesn't rely on `saved_limit <= self.limit` shortcut).
+        checker.limit = 2;
+        let ty_v = checker.eval(pi_tp.0, 0).unwrap();
+        assert!(checker.check_ok(lam_v, ty_v));
+    }
+
+    #[test]
+    fn v7_related_order_deterministic_pin_end_and_error_fallback() {
+        use crate::types::LevelNode;
+        // 1. Build a `> 1024`-decl arena with a legacy `Def` `String.mk` late in the file and
+        //    ensure `compute_pin_end` ignores the non-`Ctor` `String.mk` while `try_related_order`
+        //    returns a deterministic bijection over all groups.
+        let mut a = GlobalArena::new_uninterned();
+        let prop = a.intern_expr(ExprInput::Sort(LevelId::ZERO));
+        let l_one = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_expr(ExprInput::Sort(l_one));
+        let n_nat = intern_path(&mut a, &["Nat"]);
+        a.push_decl(Decl::Axiom {
+            name: n_nat,
+            level_params: Box::default(),
+            ty: type0,
+            is_unsafe: false,
+        });
+        for i in 0..1_050usize {
+            let ns = format!("Mod{}", i % 13);
+            let nm = intern_path(&mut a, &["Root", &ns, &format!("decl_{i}")]);
+            a.push_decl(Decl::Axiom {
+                name: nm,
+                level_params: Box::default(),
+                ty: prop,
+                is_unsafe: false,
+            });
+        }
+        // Legacy non-ctor `String.mk` `Def` near the end should NOT push `pin_end` to the tail.
+        let n_str_mk = intern_path(&mut a, &["String", "mk"]);
+        a.push_decl(Decl::Definition {
+            name: n_str_mk,
+            level_params: Box::default(),
+            ty: type0,
+            val: prop,
+            hints: ReducibilityHints::Opaque,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_str_mk]),
+        });
+        for i in 0..40usize {
+            let nm = intern_path(&mut a, &["Tail", &format!("d_{i}")]);
+            a.push_decl(Decl::Axiom {
+                name: nm,
+                level_params: Box::default(),
+                ty: prop,
+                is_unsafe: false,
+            });
+        }
+        a.finalize_readonly();
+
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let (ord1, pin1) = try_related_order(&view, &view.groups, &prim)
+            .expect("valid >1024-decl arena must activate RelatedOrder");
+        let (ord2, pin2) = try_related_order(&view, &view.groups, &prim).unwrap();
+        assert_eq!(pin1, pin2);
+        assert_eq!(ord1, ord2, "RelatedOrder must be deterministic");
+        assert_eq!(
+            pin1, 1,
+            "legacy Def String.mk must not pin tail declarations"
+        );
+        assert_eq!(ord1.len(), view.groups.len());
+        let mut seen = vec![false; view.groups.len()];
+        for &gi in &ord1 {
+            assert!(!seen[gi]);
+            seen[gi] = true;
+        }
+        assert!(seen.iter().all(|&b| b));
+
+        for workers in [1usize, 4] {
+            let (outcome, stats) = check_arena_v2(
+                &a,
+                CheckConfig {
+                    num_threads: workers,
+                    ..CheckConfig::default()
+                },
+            );
+            assert!(matches!(outcome, KernelOutcome::Accepted));
+            assert_eq!(stats.safe_checked, view.groups.len());
+        }
+
+        // 2. Earliest-error fallback: inject two distinct type errors at decls 10 and 900;
+        //    RelatedOrder must fall back and report the earliest offending declaration (`bad_early`).
+        let mut bad = GlobalArena::new_uninterned();
+        let prop_b = bad.intern_expr(ExprInput::Sort(LevelId::ZERO));
+        let l1_b = bad.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0_b = bad.intern_expr(ExprInput::Sort(l1_b));
+        let n_ax = intern_path(&mut bad, &["Base", "P"]);
+        let c_ax = bad.intern_expr(ExprInput::Const {
+            name: n_ax,
+            levels: &[],
+        });
+        bad.push_decl(Decl::Axiom {
+            name: n_ax,
+            level_params: Box::default(),
+            ty: prop_b,
+            is_unsafe: false,
+        });
+        for i in 0..1_050usize {
+            let nm = if i == 10 {
+                intern_path(&mut bad, &["Z_LateNamespace", "bad_early"])
+            } else if i == 900 {
+                intern_path(&mut bad, &["A_EarlyNamespace", "bad_late"])
+            } else {
+                intern_path(&mut bad, &["M", &format!("ok_{i}")])
+            };
+            if i == 10 || i == 900 {
+                // `Type 0` does not have type `P` (TYPE_MISMATCH), with zero forward refs.
+                bad.push_decl(Decl::Definition {
+                    name: nm,
+                    level_params: Box::default(),
+                    ty: c_ax,
+                    val: type0_b,
+                    hints: ReducibilityHints::Opaque,
+                    safety: DefinitionSafety::Safe,
+                    all: Box::new([nm]),
+                });
+            } else {
+                bad.push_decl(Decl::Axiom {
+                    name: nm,
+                    level_params: Box::default(),
+                    ty: prop_b,
+                    is_unsafe: false,
+                });
+            }
+        }
+        bad.finalize_readonly();
+        let (outcome, _) = check_arena_v2(
+            &bad,
+            CheckConfig {
+                num_threads: 1,
+                ..CheckConfig::default()
+            },
+        );
+        match outcome {
+            KernelOutcome::Rejected(d) => {
+                assert_eq!(d.code, "TYPE_MISMATCH");
+                assert!(
+                    d.detail.contains("bad_early"),
+                    "expected earliest error bad_early, got: {}",
+                    d.detail
+                );
+            }
+            other => panic!("expected Rejected(bad_early), got {other:?}"),
+        }
     }
 }

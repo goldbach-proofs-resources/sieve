@@ -209,6 +209,22 @@ impl Levels {
         s
     }
 
+    /// True when `Levels` has grown beyond its reusable warm cap and should be reset
+    /// on the next `Heap::clear()`. Below this cap, `Levels` only references immutable
+    /// `ProgramView` level/list tables and can persist safely across `Heap::maybe_clear()`.
+    #[inline]
+    pub(crate) fn should_clear_on_heap_reset(&self) -> bool {
+        self.nodes.len() > 262_144
+            || self.subs.len() > 131_072
+            || self.done.len() > 524_288
+            || self.lists_done.len() > 524_288
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nodes_len(&self) -> usize {
+        self.nodes.len()
+    }
+
     pub(crate) fn clear(&mut self) {
         self.nodes.clear();
         self.depth.clear();

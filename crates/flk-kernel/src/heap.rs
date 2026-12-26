@@ -8,6 +8,7 @@ use crate::copies::CopyCache;
 use crate::index::{DenseIndex, EqCache, EvpCache, SparseIndex, ValueCache};
 use crate::level::{Levels, U};
 use crate::source::{List, Name, E};
+use crate::telescope::TelescopeTable;
 use crate::{Env, ABS, MAX_HEAP_ENVS, MAX_HEAP_VALS, V};
 
 /// Either a delayed source closure `Scope(body_src_e, env)` (`0 & ABS == 0`),
@@ -313,13 +314,14 @@ pub(crate) struct Heap {
     pub(crate) big: Vec<BigUint>,
     pub(crate) big_bytes: usize,
     pub(crate) equal: EqCache,
-    /// Direct-mapped 256 KiB `(binder_val -> checked_type)` cache avoiding `FxHashMap`
-    /// rehashing and probe overhead in `check_binders`.
-    pub(crate) checked_binders: Vec<(V, V)>,
+    /// Direct-mapped 384 KiB `(binder_val, checked_type, decl_limit)` cache avoiding `FxHashMap`
+    /// rehashing and probe overhead in `check_binders` while preserving `AnyPlace` visibility.
+    pub(crate) checked_binders: Vec<(V, V, u32)>,
     /// Memoized Lean `v4.38` (`#16896`) `is_unit_like` results (`type_val -> bool`) for
     /// recursive unit-like eta without exponential blowup on deeply nested structs.
     pub(crate) unit_like: Map<V, bool>,
     pub(crate) levels: Levels,
+    pub(crate) telescopes: TelescopeTable,
     pub(crate) unique: u32,
     /// Cold lazy binder source map (`Val` -> enclosing `Lam`/`Pi` `ExprId`, `u32::MAX` if absent),
     /// kept out of hot `Memo` cache lines and only grown on `Lam`/`Pi` evaluation.
@@ -470,6 +472,7 @@ impl Heap {
             checked_binders: Vec::new(),
             unit_like: Map::default(),
             levels: Levels::new(),
+            telescopes: TelescopeTable::new(),
             unique: 0,
             memo_src: Vec::new(),
             k_impure_core: Set::default(),
@@ -563,7 +566,7 @@ impl Heap {
         });
     }
 
-    fn clear_tables(&mut self, ids_cap: usize, eids_cap: usize) {
+    fn clear_tables(&mut self, ids_cap: usize, eids_cap: usize, clear_levels: bool) {
         self.env.clear();
         if self.env.capacity() > eids_cap {
             self.env.shrink_to(eids_cap.min(262_144));
@@ -632,14 +635,17 @@ impl Heap {
         if self.checked_binders.capacity() > MAX_CHECKED_BINDERS {
             self.checked_binders = Vec::new();
         } else if !self.checked_binders.is_empty() {
-            self.checked_binders.fill((0, 0));
+            self.checked_binders.fill((0, 0, 0));
         }
         if self.unit_like.capacity() > 4_096 {
             self.unit_like = Map::default();
         } else {
             self.unit_like.clear();
         }
-        self.levels.clear();
+        if clear_levels {
+            self.levels.clear();
+            self.telescopes.clear();
+        }
         self.unique = 0;
     }
 
@@ -647,7 +653,10 @@ impl Heap {
         let next_clear = self.clear_count.wrapping_add(1);
         let spike_vals = self.table_cap.saturating_mul(2);
         let spike_envs = self.table_cap.saturating_mul(2);
+        let keep_levels = !self.levels.should_clear_on_heap_reset();
         if self.val.len() > spike_vals || self.env.len() > spike_envs {
+            let saved_levels = keep_levels.then(|| std::mem::take(&mut self.levels));
+            let saved_telescopes = keep_levels.then(|| std::mem::take(&mut self.telescopes));
             *self = Self::with_tuning(
                 self.val_limit,
                 self.env_limit,
@@ -658,10 +667,16 @@ impl Heap {
                 self.copy_memo_bits,
                 self.copy_dedup_bits,
             );
+            if let Some(levels) = saved_levels {
+                self.levels = levels;
+            }
+            if let Some(telescopes) = saved_telescopes {
+                self.telescopes = telescopes;
+            }
             self.clear_count = next_clear;
             return;
         }
-        self.clear_tables(self.table_cap, self.table_cap);
+        self.clear_tables(self.table_cap, self.table_cap, !keep_levels);
         self.clear_count = next_clear;
         self.init();
     }
@@ -686,7 +701,7 @@ impl Heap {
             self.clear_count = next_clear;
             return;
         }
-        self.clear_tables(self.table_cap, self.table_cap);
+        self.clear_tables(self.table_cap, self.table_cap, true);
         if self.env.capacity() > 131_072 {
             self.env.shrink_to(65_536);
         }
@@ -723,7 +738,7 @@ impl Heap {
             self.clear_count = next_clear;
             return;
         }
-        self.clear_tables(131_072, 131_072);
+        self.clear_tables(131_072, 131_072, true);
         if self.val.capacity() > 65_536 {
             self.val.shrink_to(16_384);
         }
@@ -800,5 +815,56 @@ impl Heap {
         {
             self.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod v7_tests {
+    use super::*;
+
+    #[test]
+    fn v7_persistent_levels_and_telescopes_across_heap_clear() {
+        let mut h = Heap::new();
+        // Populate warm `Levels` entries below the reset cap and a synthetic telescope header.
+        let u2 = h.levels.succ(1);
+        let u3 = h.levels.succ(u2);
+        assert!(u3 > u2);
+        assert!(!h.levels.should_clear_on_heap_reset());
+        h.telescopes.headers.push(crate::telescope::TeleHeader {
+            binder_start: 0,
+            ret_a: 1,
+            ret_b: 0,
+            ret_e: 0,
+            root_pi: 0,
+            arity: 1,
+            ret_kind: 0,
+            all_binders_fast: 1,
+        });
+        let saved_nodes = h.levels.nodes_len();
+        let saved_hdrs = h.telescopes.headers.len();
+
+        // 1. Ordinary `Heap::clear()` retains warm `Levels` and `TelescopeTable` when under cap.
+        h.clear();
+        assert_eq!(h.levels.nodes_len(), saved_nodes);
+        assert_eq!(h.telescopes.headers.len(), saved_hdrs);
+
+        // 2. `clear_for_new_program()` and `clear_for_reuse()` MUST unconditionally clear both.
+        h.clear_for_new_program();
+        assert!(h.levels.nodes_len() < saved_nodes);
+        assert_eq!(h.telescopes.headers.len(), 1);
+
+        let _ = h.levels.succ(1);
+        h.telescopes.headers.push(crate::telescope::TeleHeader {
+            binder_start: 0,
+            ret_a: 2,
+            ret_b: 0,
+            ret_e: 0,
+            root_pi: 0,
+            arity: 2,
+            ret_kind: 0,
+            all_binders_fast: 1,
+        });
+        h.clear_for_reuse();
+        assert_eq!(h.telescopes.headers.len(), 1);
     }
 }

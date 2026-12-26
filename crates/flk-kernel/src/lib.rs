@@ -47,6 +47,7 @@ mod replace;
 mod scheduler;
 mod session;
 mod source;
+mod telescope;
 mod tx;
 mod verify_cache;
 

@@ -1,0 +1,1530 @@
+//! Compiled Constant Telescopes (`V7-E2c`) for zero-`Env`, zero-`eval` application checking
+//! and return-type synthesis in `infer_app_v`.
+//!
+//! Pure-safe (`#![forbid(unsafe_code)]`), `wasm32`-clean, non-recursive design:
+//! - Compiled once per called constant declaration (`ProgramView`-immutable; persists across
+//!   `Heap::clear()` alongside `Levels`, cleared on `clear_for_new_program` / `clear_for_reuse`).
+//! - `VERIFY == false` (`known_type_v`) uses compiled return-type synthesis on ALL `TAG_PI`
+//!   constants, skipping `d.ty` `TAG_PI` walks and `bodies[16]` setup.
+//! - `VERIFY == true` (`infer_app_v`) routes every `all_binders_fast` constant (zero compound
+//!   fallback binders) through a zero-`Env` fast verifier (`BVar`, `Sort`, `MonoConst`, `Arrow`,
+//!   and flat `TeleApp` with zero-allocation congruence fallback), while constants with compound
+//!   domains stay on `infer_app_v`'s tight canonical `extend_with_uses` loop (eliminating
+//!   `catch_up_env` overhead completely).
+
+use crate::level::{LevelView, U};
+use crate::source::{
+    List, Name, ProgramView, BVAR_MASK, E, HIGH_USE, OPEN_LEVELS, PARTIAL_BIT, TAG_APP, TAG_BVAR,
+    TAG_CONST, TAG_PI, TAG_SORT,
+};
+use crate::types::LevelNode;
+use crate::{Check, Env, TransparencyMode, V2Error, Val, ABS, V};
+
+/// Maximum leading `TAG_PI` binders compiled per constant telescope.
+pub(crate) const MAX_TELE_ARITY: usize = 32;
+
+// Operand tag layout in `TeleBinder::operand`:
+//   0 .. APP_BASE                : `BVar(operand)` referencing `args[start + k - 1 - operand]`
+//   APP_BASE .. ARROW_BVAR_BASE  : `TeleApp` index (`operand - APP_BASE`)
+//   OP_FALLBACK                  : compound domain (marks telescope `!all_binders_fast`)
+//   ARROW_BVAR_BASE .. +1024     : `BVar(a) -> BVar(b)` (`a in 0..32`, outer `b in 0..32`)
+//   ARROW_PROP_BASE .. +32       : `BVar(a) -> Prop` (`a in 0..32`)
+//   SORT_PROP                    : `Sort(0)` (`Prop`, matches `actual == 1`)
+//   SORT_ONE                     : `Sort(1)` (`Type 0`, matches `Val::Sort(1)`)
+//   SORT_PARAM_BASE .. +65536    : `Sort(Param(p_idx))`
+//   SORT_SUCC_PARAM_BASE..+65536 : `Sort(Succ(Param(p_idx)))` (`Type u`)
+//   SORT_GENERAL_BASE .. MONO    : `Sort(src_lvl)` (`src_lvl = operand - SORT_GENERAL_BASE`)
+//   MONO_BASE .. u32::MAX        : `Const(name, [])` (`name = operand - MONO_BASE`)
+const APP_BASE: u32 = 1 << 27;
+const OP_FALLBACK: u32 = 0x5FFF_FFFF;
+const ARROW_BVAR_BASE: u32 = 0x6000_0000;
+const ARROW_PROP_BASE: u32 = ARROW_BVAR_BASE + 1024;
+const SORT_PROP: u32 = 0x7000_0000;
+const SORT_ONE: u32 = 0x7000_0001;
+const SORT_PARAM_BASE: u32 = 0x7001_0000;
+const SORT_SUCC_PARAM_BASE: u32 = 0x7002_0000;
+const SORT_GENERAL_BASE: u32 = 0x7003_0000;
+const MONO_BASE: u32 = 0x8000_0000;
+const MAX_SORT_GENERAL_ID: u32 = MONO_BASE - SORT_GENERAL_BASE;
+const MAX_MONO_NAME: u32 = u32::MAX - MONO_BASE;
+
+// Specialized level-list encodings for `TeleApp`:
+const LVL_MONO: u8 = 0;
+const LVL_ZERO1: u8 = 1;
+const LVL_ONE1: u8 = 2;
+const LVL_PARAM1: u8 = 3;
+const LVL_SUCC_PARAM1: u8 = 4;
+const LVL_PARAM2: u8 = 5;
+const LVL_GENERAL: u8 = 6;
+
+// Return type classifications in `TeleHeader::ret_kind`:
+const RET_BVAR: u8 = 0;
+const RET_SORT_PROP: u8 = 1;
+const RET_SORT_ONE: u8 = 2;
+const RET_SORT_PARAM: u8 = 3;
+const RET_SORT_SUCC_PARAM: u8 = 4;
+const RET_SORT_GENERAL: u8 = 5;
+const RET_MONO_CONST: u8 = 6;
+const RET_APP_CONST: u8 = 7;
+const RET_EXPR: u8 = 8;
+
+/// 8-byte compiled telescope binder (8 binders per 64B cache line; only allocated for
+/// `all_binders_fast` telescopes).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TeleBinder {
+    pub(crate) operand: u32,
+    pub(crate) dom_e: E,
+}
+
+const _: () = assert!(std::mem::size_of::<TeleBinder>() == 8);
+
+/// 24-byte compiled flat `App(Const(head, lvls), BVar(j0)..BVar(jm))` descriptor (1..=8 args).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TeleApp {
+    pub(crate) head_name: Name,
+    pub(crate) src_lvl_list: List,
+    /// Packed 1-byte BVar indices (`arg j` is `(bvars >> (8 * j)) & 0xFF`).
+    pub(crate) bvars: u64,
+    pub(crate) lvl_p0: u16,
+    pub(crate) lvl_p1: u16,
+    pub(crate) arity: u8,
+    pub(crate) lvl_kind: u8,
+    pub(crate) _pad: u16,
+}
+
+const _: () = assert!(std::mem::size_of::<TeleApp>() == 24);
+
+/// 24-byte compiled constant telescope header.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TeleHeader {
+    pub(crate) binder_start: u32,
+    pub(crate) ret_a: u32,
+    pub(crate) ret_b: u32,
+    pub(crate) ret_e: E,
+    pub(crate) root_pi: E,
+    pub(crate) arity: u16,
+    pub(crate) ret_kind: u8,
+    /// `1` iff every leading binder `0..arity` compiled to an O(1) zero-`Env` operand.
+    pub(crate) all_binders_fast: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<TeleHeader>() == 24);
+
+const TELE_NOT_PI: u32 = u32::MAX;
+
+/// Worker-local compiled telescope cache (persists across `Heap::clear()`).
+pub(crate) struct TelescopeTable {
+    by_decl: Vec<u32>,
+    pub(crate) headers: Vec<TeleHeader>,
+    pub(crate) binders: Vec<TeleBinder>,
+    pub(crate) apps: Vec<TeleApp>,
+}
+
+impl Default for TelescopeTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TelescopeTable {
+    pub(crate) fn new() -> Self {
+        Self {
+            by_decl: Vec::new(),
+            headers: vec![TeleHeader {
+                binder_start: 0,
+                ret_a: 0,
+                ret_b: 0,
+                ret_e: 0,
+                root_pi: 0,
+                arity: 0,
+                ret_kind: RET_EXPR,
+                all_binders_fast: 0,
+            }],
+            binders: Vec::new(),
+            apps: Vec::new(),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.by_decl = Vec::new();
+        self.headers.truncate(1);
+        if self.headers.capacity() > 4_096 {
+            self.headers.shrink_to(256);
+        }
+        self.binders.clear();
+        if self.binders.capacity() > 16_384 {
+            self.binders.shrink_to(1_024);
+        }
+        self.apps.clear();
+        if self.apps.capacity() > 8_192 {
+            self.apps.shrink_to(512);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn lookup(&self, decl_ix: usize) -> u32 {
+        self.by_decl.get(decl_ix).copied().unwrap_or(0)
+    }
+}
+
+#[inline]
+fn param_index_of(params: &[u32], name: u32) -> Option<u16> {
+    params
+        .iter()
+        .position(|&p| p == name)
+        .and_then(|i| u16::try_from(i).ok())
+}
+
+#[inline]
+fn classify_level_node(levels: &[LevelNode], lvl_id: u32, params: &[u32]) -> (u8, u16) {
+    if lvl_id == 0 {
+        return (LVL_ZERO1, 0);
+    }
+    let Some(&node) = levels.get(lvl_id as usize) else {
+        return (LVL_GENERAL, 0);
+    };
+    match node {
+        LevelNode::Zero => (LVL_ZERO1, 0),
+        LevelNode::Param(n) => match param_index_of(params, n.0) {
+            Some(idx) => (LVL_PARAM1, idx),
+            None => (LVL_GENERAL, 0),
+        },
+        LevelNode::Succ(inner) => match levels.get(inner.0 as usize).copied() {
+            Some(LevelNode::Zero) => (LVL_ONE1, 0),
+            Some(LevelNode::Param(n)) => match param_index_of(params, n.0) {
+                Some(idx) => (LVL_SUCC_PARAM1, idx),
+                None => (LVL_GENERAL, 0),
+            },
+            None | Some(LevelNode::Succ(_) | LevelNode::Max(_, _) | LevelNode::IMax(_, _)) => {
+                (LVL_GENERAL, 0)
+            }
+        },
+        LevelNode::Max(_, _) | LevelNode::IMax(_, _) => (LVL_GENERAL, 0),
+    }
+}
+
+#[inline]
+fn classify_level_list(p: &ProgramView<'_>, src_list: List, params: &[u32]) -> (u8, u16, u16) {
+    if src_list == 0 {
+        return (LVL_MONO, 0, 0);
+    }
+    let slice = p.lists.get(src_list);
+    match slice {
+        [] => (LVL_MONO, 0, 0),
+        &[l0] => {
+            let (k, p0) = classify_level_node(p.levels, l0, params);
+            (k, p0, 0)
+        }
+        &[l0, l1] => {
+            let (k0, p0) = classify_level_node(p.levels, l0, params);
+            let (k1, p1) = classify_level_node(p.levels, l1, params);
+            if k0 == LVL_PARAM1 && k1 == LVL_PARAM1 {
+                (LVL_PARAM2, p0, p1)
+            } else {
+                (LVL_GENERAL, 0, 0)
+            }
+        }
+        _ => (LVL_GENERAL, 0, 0),
+    }
+}
+
+/// Verify once at telescope-compile time that `Const(name, src_lvl_list)` inside `decl_ix`'s
+/// declared type refers strictly to an earlier safe declaration with matching universe arity.
+/// Malformed or forward-referencing constants safely decline compilation (`OP_FALLBACK` /
+/// `RET_EXPR`) so the canonical `eval` path surfaces the exact error even under out-of-order
+/// `AnyPlace` or parallel execution.
+#[inline]
+fn valid_const_in_decl_type(
+    p: &ProgramView<'_>,
+    decl_ix: usize,
+    name: Name,
+    src_lvl_list: List,
+) -> bool {
+    let Some(&target_ix) = p.by_name.get(name as usize) else {
+        return false;
+    };
+    if target_ix >= PARTIAL_BIT || (target_ix as usize) >= p.decls.len() {
+        return false;
+    }
+    if (target_ix as usize) >= decl_ix {
+        return false;
+    }
+    let expected_arity = p.lists.get(p.decls[target_ix as usize].params).len();
+    let actual_arity = p.lists.get(src_lvl_list).len();
+    expected_arity == actual_arity
+}
+
+/// Try to compile `expr` as a flat `App(Const(head, lvls), BVar(j0)..BVar(jm))` (`1..=max_arity` BVar args).
+fn try_compile_flat_app(
+    p: &ProgramView<'_>,
+    decl_ix: usize,
+    expr: E,
+    params: &[u32],
+    max_allowed_bvar: usize,
+    max_arity: usize,
+) -> Option<TeleApp> {
+    let mut rev_bvars = [0u8; 8];
+    let mut arity = 0usize;
+    let mut cur = expr;
+    loop {
+        let node = p.node(cur).expr();
+        if node.tag() != TAG_APP {
+            if node.tag() != TAG_CONST || arity == 0 {
+                return None;
+            }
+            let src_lvl_list = node.b();
+            if !valid_const_in_decl_type(p, decl_ix, node.a(), src_lvl_list) {
+                return None;
+            }
+            let (lvl_kind, lvl_p0, lvl_p1) = classify_level_list(p, src_lvl_list, params);
+            let mut bvars = 0u64;
+            for j in 0..arity {
+                let bv = rev_bvars[arity - 1 - j];
+                bvars |= u64::from(bv) << (8 * j);
+            }
+            return Some(TeleApp {
+                head_name: node.a(),
+                src_lvl_list,
+                bvars,
+                lvl_p0,
+                lvl_p1,
+                arity: arity as u8,
+                lvl_kind,
+                _pad: 0,
+            });
+        }
+        if arity >= max_arity {
+            return None;
+        }
+        let arg_node = p.node(node.b()).expr();
+        if arg_node.tag() != TAG_BVAR {
+            return None;
+        }
+        let bv = arg_node.b() as usize;
+        if bv >= max_allowed_bvar || bv > 255 {
+            return None;
+        }
+        rev_bvars[arity] = bv as u8;
+        arity += 1;
+        cur = node.a();
+    }
+}
+
+fn compile_binder_operand(
+    apps: &mut Vec<TeleApp>,
+    p: &ProgramView<'_>,
+    decl_ix: usize,
+    dom_e: E,
+    params: &[u32],
+    depth: usize,
+) -> u32 {
+    let node = p.node(dom_e).expr();
+    match node.tag() {
+        TAG_BVAR => {
+            let bv = node.b();
+            if (bv as usize) < depth && bv < APP_BASE {
+                bv
+            } else {
+                OP_FALLBACK
+            }
+        }
+        TAG_CONST => {
+            if node.b() == 0
+                && node.a() < MAX_MONO_NAME
+                && valid_const_in_decl_type(p, decl_ix, node.a(), 0)
+            {
+                MONO_BASE + node.a()
+            } else {
+                OP_FALLBACK
+            }
+        }
+        TAG_SORT => {
+            let lvl = node.b();
+            let (kind, pidx) = classify_level_node(p.levels, lvl, params);
+            match kind {
+                LVL_ZERO1 => SORT_PROP,
+                LVL_ONE1 => SORT_ONE,
+                LVL_PARAM1 => SORT_PARAM_BASE + u32::from(pidx),
+                LVL_SUCC_PARAM1 => SORT_SUCC_PARAM_BASE + u32::from(pidx),
+                _ if lvl < MAX_SORT_GENERAL_ID => SORT_GENERAL_BASE + lvl,
+                _ => OP_FALLBACK,
+            }
+        }
+        TAG_APP => {
+            if (apps.len() as u32) < (OP_FALLBACK - APP_BASE) {
+                if let Some(tapp) = try_compile_flat_app(p, decl_ix, dom_e, params, depth, 8) {
+                    let idx = apps.len() as u32;
+                    apps.push(tapp);
+                    return APP_BASE + idx;
+                }
+            }
+            OP_FALLBACK
+        }
+        TAG_PI => {
+            let dn = p.node(node.a()).expr();
+            if dn.tag() == TAG_BVAR && dn.b() < 32 && (dn.b() as usize) < depth {
+                let bn = p.node(node.b()).expr();
+                if bn.tag() == TAG_SORT && bn.b() == 0 {
+                    return ARROW_PROP_BASE + dn.b();
+                }
+                if bn.tag() == TAG_BVAR
+                    && bn.b() >= 1
+                    && bn.b() <= 32
+                    && ((bn.b() - 1) as usize) < depth
+                {
+                    return ARROW_BVAR_BASE + ((dn.b() << 5) | (bn.b() - 1));
+                }
+            }
+            OP_FALLBACK
+        }
+        _ => OP_FALLBACK,
+    }
+}
+
+impl Check<'_> {
+    #[inline(always)]
+    pub(crate) fn get_or_compile_telescope(
+        &mut self,
+        decl_ix: usize,
+        root_pi: E,
+        params: List,
+    ) -> u32 {
+        let cached = self.h.telescopes.lookup(decl_ix);
+        if cached != 0 {
+            return if cached == TELE_NOT_PI { 0 } else { cached };
+        }
+        self.compile_telescope_slow(decl_ix, root_pi, params)
+    }
+
+    #[inline(never)]
+    fn compile_telescope_slow(&mut self, decl_ix: usize, root_pi: E, params: List) -> u32 {
+        let first = self.p.node(root_pi).expr();
+        if decl_ix >= self.h.telescopes.by_decl.len() {
+            let need = (decl_ix + 1).max(self.p.decls.len().min(decl_ix + 4096));
+            self.h.telescopes.by_decl.resize(need, 0);
+        }
+        if first.tag() != TAG_PI {
+            self.h.telescopes.by_decl[decl_ix] = TELE_NOT_PI;
+            return 0;
+        }
+        let param_slice = self.p.lists.get(params);
+        let binder_start = self.h.telescopes.binders.len();
+        let apps_start = self.h.telescopes.apps.len();
+        let mut cur = root_pi;
+        let mut arity = 0usize;
+        let mut all_fast = true;
+        while arity < MAX_TELE_ARITY {
+            let node = self.p.node(cur).expr();
+            if node.tag() != TAG_PI {
+                break;
+            }
+            if all_fast {
+                let dom_e = node.a();
+                let operand = compile_binder_operand(
+                    &mut self.h.telescopes.apps,
+                    self.p,
+                    decl_ix,
+                    dom_e,
+                    param_slice,
+                    arity,
+                );
+                if operand == OP_FALLBACK {
+                    all_fast = false;
+                    self.h.telescopes.binders.truncate(binder_start);
+                    self.h.telescopes.apps.truncate(apps_start);
+                } else {
+                    self.h
+                        .telescopes
+                        .binders
+                        .push(TeleBinder { operand, dom_e });
+                }
+            }
+            cur = node.b();
+            arity += 1;
+        }
+
+        let ret_slot = self.p.node(cur);
+        let ret_node = ret_slot.expr();
+        let ret_uses = ret_slot.uses;
+        let (ret_kind, ret_a, ret_b) = match ret_node.tag() {
+            TAG_BVAR if (ret_node.b() as usize) < arity => (RET_BVAR, ret_node.b(), 0),
+            TAG_SORT => {
+                let lvl = ret_node.b();
+                let (k, pidx) = classify_level_node(self.p.levels, lvl, param_slice);
+                match k {
+                    LVL_ZERO1 => (RET_SORT_PROP, 0, 0),
+                    LVL_ONE1 => (RET_SORT_ONE, 0, 0),
+                    LVL_PARAM1 => (RET_SORT_PARAM, u32::from(pidx), 0),
+                    LVL_SUCC_PARAM1 => (RET_SORT_SUCC_PARAM, u32::from(pidx), 0),
+                    _ => (RET_SORT_GENERAL, lvl, 0),
+                }
+            }
+            TAG_CONST
+                if ret_node.b() == 0
+                    && valid_const_in_decl_type(self.p, decl_ix, ret_node.a(), 0) =>
+            {
+                (RET_MONO_CONST, ret_node.a(), 0)
+            }
+            TAG_APP => {
+                if let Some(tapp) =
+                    try_compile_flat_app(self.p, decl_ix, cur, param_slice, arity, 4)
+                {
+                    if tapp.lvl_kind != LVL_GENERAL {
+                        let app_idx = self.h.telescopes.apps.len() as u32;
+                        self.h.telescopes.apps.push(tapp);
+                        (RET_APP_CONST, app_idx, 0)
+                    } else {
+                        (RET_EXPR, cur, ret_uses)
+                    }
+                } else {
+                    (RET_EXPR, cur, ret_uses)
+                }
+            }
+            _ => (RET_EXPR, cur, ret_uses),
+        };
+
+        let id = self.h.telescopes.headers.len() as u32;
+        self.h.telescopes.headers.push(TeleHeader {
+            binder_start: binder_start as u32,
+            ret_a,
+            ret_b,
+            ret_e: cur,
+            root_pi,
+            arity: arity as u16,
+            ret_kind,
+            all_binders_fast: u8::from(all_fast),
+        });
+        self.h.telescopes.by_decl[decl_ix] = id;
+        id
+    }
+
+    #[inline(always)]
+    fn slot_non_failing(&self, mut env: Env, mut i: u32) -> Option<V> {
+        if i < 4 {
+            let v = self.h.env[env as usize].slots[i as usize];
+            return (v != 0).then_some(v);
+        }
+        if i >= env {
+            return None;
+        }
+        while i >= 4 {
+            env = self.h.env[env as usize].out[3];
+            i -= 4;
+        }
+        let v = self.h.env[env as usize].slots[i as usize];
+        (v != 0).then_some(v)
+    }
+
+    #[inline(always)]
+    fn tele_sub(&mut self, params: List, us: List, sub: &mut u32) -> u32 {
+        if *sub == u32::MAX {
+            *sub = self.h.levels.bind(params, us);
+        }
+        *sub
+    }
+
+    #[inline(always)]
+    fn match_tele_level_list(
+        &mut self,
+        act_us: List,
+        tapp: &TeleApp,
+        params: List,
+        us: List,
+        sub: &mut u32,
+    ) -> Option<bool> {
+        match tapp.lvl_kind {
+            LVL_MONO => Some(act_us == 0),
+            LVL_ZERO1 => {
+                let s = self.h.levels.lists.get(act_us);
+                Some(s.len() == 1 && s[0] == 0)
+            }
+            LVL_ONE1 => {
+                let s = self.h.levels.lists.get(act_us);
+                Some(s.len() == 1 && s[0] == 1)
+            }
+            LVL_PARAM1 => {
+                let u0 = self.h.levels.lists.get(us)[tapp.lvl_p0 as usize];
+                let s = self.h.levels.lists.get(act_us);
+                Some(s.len() == 1 && s[0] == u0)
+            }
+            LVL_SUCC_PARAM1 => {
+                let u0 = self.h.levels.lists.get(us)[tapp.lvl_p0 as usize];
+                let s = self.h.levels.lists.get(act_us);
+                if s.len() != 1 {
+                    return Some(false);
+                }
+                Some(matches!(self.h.levels.view_node(s[0]), LevelView::Succ(x) if x == u0))
+            }
+            LVL_PARAM2 => {
+                let us_slice = self.h.levels.lists.get(us);
+                let u0 = us_slice[tapp.lvl_p0 as usize];
+                let u1 = us_slice[tapp.lvl_p1 as usize];
+                let s = self.h.levels.lists.get(act_us);
+                Some(s.len() == 2 && s[0] == u0 && s[1] == u1)
+            }
+            _ => {
+                let s = self.tele_sub(params, us, sub);
+                let exp = match self.h.levels.apply(self.p, tapp.src_lvl_list, s) {
+                    Ok(l) => l,
+                    Err(err) => {
+                        self.fail_v(err);
+                        return None;
+                    }
+                };
+                Some(act_us == exp)
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn eval_tele_level_list(
+        &mut self,
+        tapp: &TeleApp,
+        params: List,
+        us: List,
+        sub: &mut u32,
+    ) -> Option<List> {
+        match tapp.lvl_kind {
+            LVL_MONO => Some(0),
+            LVL_ZERO1 => Some(self.h.levels.lists.intern_singleton(0)),
+            LVL_ONE1 => Some(self.h.levels.lists.intern_singleton(1)),
+            LVL_PARAM1 => {
+                let u0 = self.h.levels.lists.get(us)[tapp.lvl_p0 as usize];
+                Some(self.h.levels.lists.intern_singleton(u0))
+            }
+            LVL_SUCC_PARAM1 => {
+                let u0 = self.h.levels.lists.get(us)[tapp.lvl_p0 as usize];
+                let su0 = self.h.levels.succ(u0);
+                Some(self.h.levels.lists.intern_singleton(su0))
+            }
+            LVL_PARAM2 => {
+                let us_slice = self.h.levels.lists.get(us);
+                let u0 = us_slice[tapp.lvl_p0 as usize];
+                let u1 = us_slice[tapp.lvl_p1 as usize];
+                Some(self.h.levels.lists.intern_pair(u0, u1))
+            }
+            _ => {
+                let s = self.tele_sub(params, us, sub);
+                match self.h.levels.apply(self.p, tapp.src_lvl_list, s) {
+                    Ok(l) => Some(l),
+                    Err(err) => {
+                        self.fail_v(err);
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn match_tele_arrow_prop(&self, actual: V, exp_dom: V) -> bool {
+        if let Val::Pi(act_d, act_s) = self.node(actual) {
+            if act_d == exp_dom && (act_s.0 & ABS) == 0 {
+                let bn = self.p.node(act_s.0).expr();
+                return bn.tag() == TAG_SORT && bn.b() == 0;
+            }
+        }
+        false
+    }
+
+    #[inline(always)]
+    fn match_tele_arrow_bvar(&self, actual: V, exp_dom: V, exp_cod: V) -> bool {
+        if let Val::Pi(act_d, act_s) = self.node(actual) {
+            if act_d == exp_dom && (act_s.0 & ABS) == 0 {
+                let bn = self.p.node(act_s.0).expr();
+                if bn.tag() == TAG_BVAR && bn.b() >= 1 {
+                    return self.slot_non_failing(act_s.1, bn.b() - 1) == Some(exp_cod);
+                }
+            }
+        }
+        false
+    }
+
+    /// Check `actual` against flat `TeleApp`: fast exact/E-graph match first, then zero-allocation
+    /// same-head argument congruence before ever materializing `dom` via `gather_tele_app`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn check_tele_app(
+        &mut self,
+        tapp: TeleApp,
+        x: V,
+        actual: V,
+        start: usize,
+        k: usize,
+        params: List,
+        us: List,
+        sub: &mut u32,
+    ) -> bool {
+        if let Val::App(act_h, act_s, act_len) = self.node(actual) {
+            if act_len == u32::from(tapp.arity) {
+                if let Val::Const(an, a_us) = self.node(act_h) {
+                    if an == tapp.head_name {
+                        let Some(lvl_ok) = self.match_tele_level_list(a_us, &tapp, params, us, sub)
+                        else {
+                            return false;
+                        };
+                        if lvl_ok {
+                            let act_base = act_s as usize;
+                            let reg_top = start + k - 1;
+                            let mut ops = tapp.bvars;
+                            let pure_uf = self.transparency == TransparencyMode::All;
+                            let mut first_diff = tapp.arity as usize;
+                            for j in 0..tapp.arity as usize {
+                                let bv = (ops & 0xFF) as usize;
+                                ops >>= 8;
+                                let a = self.h.args[act_base + j];
+                                let b = self.h.args[reg_top - bv];
+                                if a != b && !(pure_uf && self.h.uf_same(a, b)) {
+                                    first_diff = j;
+                                    break;
+                                }
+                            }
+                            if first_diff == tapp.arity as usize {
+                                return true;
+                            }
+                            // Same head, arity, and exact levels: verify remaining mismatching
+                            // arguments directly by congruence without allocating `dom`!
+                            if self.check_tele_app_congruence(tapp, act_base, reg_top, first_diff) {
+                                return true;
+                            }
+                            if self.last_err.is_some() {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let dom = self.gather_tele_app(tapp, start, k, params, us, sub);
+        if dom == 0 {
+            return false;
+        }
+        self.verify_eq_or_mismatch(x, actual, dom)
+    }
+
+    #[inline(never)]
+    fn check_tele_app_congruence(
+        &mut self,
+        tapp: TeleApp,
+        act_base: usize,
+        reg_top: usize,
+        first_diff: usize,
+    ) -> bool {
+        let mut ops = tapp.bvars >> (8 * first_diff);
+        for j in first_diff..tapp.arity as usize {
+            let bv = (ops & 0xFF) as usize;
+            ops >>= 8;
+            let a = self.h.args[act_base + j];
+            let b = self.h.args[reg_top - bv];
+            if a != b {
+                let Some(eq) = self.eq_opt(a, b) else {
+                    return false;
+                };
+                if !eq {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[inline(never)]
+    fn gather_tele_app(
+        &mut self,
+        tapp: TeleApp,
+        start: usize,
+        k: usize,
+        params: List,
+        us: List,
+        sub: &mut u32,
+    ) -> V {
+        let Some(exp_us) = self.eval_tele_level_list(&tapp, params, us, sub) else {
+            return 0;
+        };
+        let head = self.v_const(tapp.head_name, exp_us);
+        let reg_top = start + k - 1;
+        let ops = tapp.bvars;
+        match tapp.arity {
+            1 => {
+                let a0 = self.h.args[reg_top - (ops & 0xFF) as usize];
+                self.reg1(head, a0)
+            }
+            2 => {
+                let a0 = self.h.args[reg_top - (ops & 0xFF) as usize];
+                let a1 = self.h.args[reg_top - ((ops >> 8) & 0xFF) as usize];
+                self.reg2(head, a0, a1)
+            }
+            3 => {
+                let a = [
+                    self.h.args[reg_top - (ops & 0xFF) as usize],
+                    self.h.args[reg_top - ((ops >> 8) & 0xFF) as usize],
+                    self.h.args[reg_top - ((ops >> 16) & 0xFF) as usize],
+                ];
+                self.reg_fixed(head, &a)
+            }
+            4 => {
+                let a = [
+                    self.h.args[reg_top - (ops & 0xFF) as usize],
+                    self.h.args[reg_top - ((ops >> 8) & 0xFF) as usize],
+                    self.h.args[reg_top - ((ops >> 16) & 0xFF) as usize],
+                    self.h.args[reg_top - ((ops >> 24) & 0xFF) as usize],
+                ];
+                self.reg_fixed(head, &a)
+            }
+            n => {
+                let mut buf = [0u32; 8];
+                let mut o = ops;
+                for slot in buf.iter_mut().take(n as usize) {
+                    *slot = self.h.args[reg_top - (o & 0xFF) as usize];
+                    o >>= 8;
+                }
+                self.reg(head, &buf[..n as usize])
+            }
+        }
+    }
+
+    #[inline]
+    fn build_sparse_ret_env(
+        &mut self,
+        uses: u32,
+        start: usize,
+        k: usize,
+        params: List,
+        us: List,
+    ) -> Env {
+        let root_env = if (uses & OPEN_LEVELS) != 0 {
+            self.root(params, us)
+        } else {
+            0
+        };
+        if (uses & BVAR_MASK) == 0 || k == 0 {
+            return root_env;
+        }
+        let mut env = root_env;
+        if (uses & HIGH_USE) == 0 {
+            let need = uses & BVAR_MASK;
+            let max_bvar = (u32::BITS - 1 - need.leading_zeros()) as usize;
+            if max_bvar < k {
+                let reg_top = start + k - 1;
+                for bv in (0..=max_bvar).rev() {
+                    let slot = if (need & (1u32 << bv)) != 0 {
+                        self.h.args[reg_top - bv]
+                    } else {
+                        1
+                    };
+                    env = self.push(env, slot);
+                }
+                return env;
+            }
+        }
+        for j in 0..k {
+            let x = self.h.args[start + j];
+            env = self.push(env, x);
+        }
+        env
+    }
+
+    #[inline(never)]
+    fn fail_type_mismatch(&mut self, x: V, actual: V, expected: V) -> bool {
+        self.fail_v(V2Error::invalid(
+            "TYPE_MISMATCH",
+            format!(
+                "type mismatch: {} has type {} but expected {}",
+                self.describe(x, 4),
+                self.describe(actual, 5),
+                self.describe(expected, 5)
+            ),
+        ));
+        false
+    }
+
+    #[inline(always)]
+    fn verify_eq_or_mismatch(&mut self, x: V, actual: V, expected: V) -> bool {
+        if actual == expected {
+            return true;
+        }
+        let Some(eq) = self.eq_opt(actual, expected) else {
+            return false;
+        };
+        if !eq {
+            return self.fail_type_mismatch(x, actual, expected);
+        }
+        true
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn check_binder_leaf_miss(
+        &mut self,
+        binder: TeleBinder,
+        x: V,
+        actual: V,
+        start: usize,
+        k: usize,
+        params: List,
+        us: List,
+        sub: &mut u32,
+    ) -> bool {
+        let op = binder.operand;
+        let dom = if op >= MONO_BASE {
+            self.v_const(op - MONO_BASE, 0)
+        } else if op >= SORT_PROP {
+            let exp_u: U = if op == SORT_PROP {
+                0
+            } else if op == SORT_ONE {
+                1
+            } else if op < SORT_SUCC_PARAM_BASE {
+                self.h.levels.lists.get(us)[(op - SORT_PARAM_BASE) as usize]
+            } else if op < SORT_GENERAL_BASE {
+                let u0 = self.h.levels.lists.get(us)[(op - SORT_SUCC_PARAM_BASE) as usize];
+                self.h.levels.succ(u0)
+            } else {
+                let s = self.tele_sub(params, us, sub);
+                match self.h.levels.instantiate(self.p, op - SORT_GENERAL_BASE, s) {
+                    Ok(u) => u,
+                    Err(err) => {
+                        self.fail_v(err);
+                        return false;
+                    }
+                }
+            };
+            self.v(Val::Sort(exp_u))
+        } else {
+            let slot = self.p.node(binder.dom_e);
+            let env = self.build_sparse_ret_env(slot.uses, start, k, params, us);
+            self.eval_loaded_non_bvar_v(binder.dom_e, slot.expr(), slot.uses, env)
+        };
+        if dom == 0 {
+            return false;
+        }
+        self.verify_eq_or_mismatch(x, actual, dom)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn check_binder_lam_or_let(
+        &mut self,
+        binder: TeleBinder,
+        x: V,
+        start: usize,
+        k: usize,
+        params: List,
+        us: List,
+        sub: &mut u32,
+    ) -> bool {
+        let op = binder.operand;
+        let dom = if op < APP_BASE {
+            self.h.args[start + k - 1 - op as usize]
+        } else if op < OP_FALLBACK {
+            let tapp = self.h.telescopes.apps[(op - APP_BASE) as usize];
+            self.gather_tele_app(tapp, start, k, params, us, sub)
+        } else if op >= MONO_BASE {
+            self.v_const(op - MONO_BASE, 0)
+        } else {
+            let slot = self.p.node(binder.dom_e);
+            let env = self.build_sparse_ret_env(slot.uses, start, k, params, us);
+            self.eval_loaded_non_bvar_v(binder.dom_e, slot.expr(), slot.uses, env)
+        };
+        if dom == 0 {
+            return false;
+        }
+        self.check_ok(x, dom)
+    }
+
+    #[inline(always)]
+    fn eval_tele_return(
+        &mut self,
+        hdr: TeleHeader,
+        steps: usize,
+        start: usize,
+        params: List,
+        us: List,
+        sub: &mut u32,
+    ) -> V {
+        if steps == hdr.arity as usize {
+            match hdr.ret_kind {
+                RET_BVAR => self.h.args[start + steps - 1 - hdr.ret_a as usize],
+                RET_SORT_PROP => 1,
+                RET_SORT_ONE => self.v(Val::Sort(1)),
+                RET_SORT_PARAM => {
+                    let u0 = self.h.levels.lists.get(us)[hdr.ret_a as usize];
+                    self.v(Val::Sort(u0))
+                }
+                RET_SORT_SUCC_PARAM => {
+                    let u0 = self.h.levels.lists.get(us)[hdr.ret_a as usize];
+                    let su0 = self.h.levels.succ(u0);
+                    self.v(Val::Sort(su0))
+                }
+                RET_SORT_GENERAL => {
+                    let s = self.tele_sub(params, us, sub);
+                    match self.h.levels.instantiate(self.p, hdr.ret_a, s) {
+                        Ok(u) => self.v(Val::Sort(u)),
+                        Err(err) => self.fail_v(err),
+                    }
+                }
+                RET_MONO_CONST => self.v_const(hdr.ret_a, 0),
+                RET_APP_CONST => {
+                    let tapp = self.h.telescopes.apps[hdr.ret_a as usize];
+                    self.gather_tele_app(tapp, start, steps, params, us, sub)
+                }
+                _ => {
+                    let env = self.build_sparse_ret_env(hdr.ret_b, start, steps, params, us);
+                    let node = self.p.node(hdr.ret_e).expr();
+                    if node.tag() == TAG_BVAR {
+                        self.slot_v(env, node.b())
+                    } else {
+                        self.eval_loaded_non_bvar_v(hdr.ret_e, node, hdr.ret_b, env)
+                    }
+                }
+            }
+        } else {
+            let mut rem_e = hdr.root_pi;
+            for _ in 0..steps {
+                rem_e = self.p.node(rem_e).expr().b();
+            }
+            let slot = self.p.node(rem_e);
+            let env = self.build_sparse_ret_env(slot.uses, start, steps, params, us);
+            self.eval_loaded_non_bvar_v(rem_e, slot.expr(), slot.uses, env)
+        }
+    }
+
+    /// Zero-`Env` argument verifier for `all_binders_fast` telescopes in `infer_app_v::<true>`.
+    /// Returns `(next_arg_idx, ty)` (`ty == 0` on error).
+    #[inline(never)]
+    pub(crate) fn infer_app_tele_fast_verify(
+        &mut self,
+        hdr: TeleHeader,
+        params: List,
+        us: List,
+        start: usize,
+        n: usize,
+    ) -> (usize, V) {
+        let steps = n.min(hdr.arity as usize);
+        let binder_base = hdr.binder_start as usize;
+        let mut sub = u32::MAX;
+
+        for k in 0..steps {
+            let x = self.h.args[start + k];
+            let binder = self.h.telescopes.binders[binder_base + k];
+            let known = self.h.memo[x as usize].ty;
+            let actual = if known != 0 && (known & ABS) == 0 {
+                if self.verify_active() {
+                    if let Err(err) = self.verify_infer_hit(x, known) {
+                        return (start + k, self.fail_v(err));
+                    }
+                }
+                known
+            } else if matches!(self.node(x), Val::Lam(..) | Val::Let(..)) {
+                if !self.check_binder_lam_or_let(binder, x, start, k, params, us, &mut sub) {
+                    return (start + k, 0);
+                }
+                continue;
+            } else {
+                let a = self.infer_v(x);
+                if a == 0 {
+                    return (start + k, 0);
+                }
+                a
+            };
+
+            let op = binder.operand;
+            if op < APP_BASE {
+                let expected = self.h.args[start + k - 1 - op as usize];
+                if actual != expected && !self.verify_eq_or_mismatch(x, actual, expected) {
+                    return (start + k, 0);
+                }
+            } else if op < OP_FALLBACK {
+                let tapp = self.h.telescopes.apps[(op - APP_BASE) as usize];
+                if !self.check_tele_app(tapp, x, actual, start, k, params, us, &mut sub) {
+                    return (start + k, 0);
+                }
+            } else if op >= MONO_BASE {
+                if !matches!(self.node(actual), Val::Const(an, 0) if an == op - MONO_BASE)
+                    && !self
+                        .check_binder_leaf_miss(binder, x, actual, start, k, params, us, &mut sub)
+                {
+                    return (start + k, 0);
+                }
+            } else if op >= SORT_PROP {
+                let matched = if op == SORT_PROP {
+                    actual == 1
+                } else if op == SORT_ONE {
+                    matches!(self.node(actual), Val::Sort(1))
+                } else if op < SORT_SUCC_PARAM_BASE {
+                    matches!(self.node(actual), Val::Sort(act_u) if act_u == self.h.levels.lists.get(us)[(op - SORT_PARAM_BASE) as usize])
+                } else if op < SORT_GENERAL_BASE {
+                    if let Val::Sort(act_u) = self.node(actual) {
+                        let u0 = self.h.levels.lists.get(us)[(op - SORT_SUCC_PARAM_BASE) as usize];
+                        matches!(self.h.levels.view_node(act_u), LevelView::Succ(inner) if inner == u0)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !matched
+                    && !self
+                        .check_binder_leaf_miss(binder, x, actual, start, k, params, us, &mut sub)
+                {
+                    return (start + k, 0);
+                }
+            } else {
+                let matched = if op >= ARROW_PROP_BASE {
+                    let exp_dom = self.h.args[start + k - 1 - (op - ARROW_PROP_BASE) as usize];
+                    self.match_tele_arrow_prop(actual, exp_dom)
+                } else {
+                    let code = op - ARROW_BVAR_BASE;
+                    let exp_dom = self.h.args[start + k - 1 - (code >> 5) as usize];
+                    let exp_cod = self.h.args[start + k - 1 - (code & 31) as usize];
+                    self.match_tele_arrow_bvar(actual, exp_dom, exp_cod)
+                };
+                if !matched
+                    && !self
+                        .check_binder_leaf_miss(binder, x, actual, start, k, params, us, &mut sub)
+                {
+                    return (start + k, 0);
+                }
+            }
+        }
+
+        let ty = self.eval_tele_return(hdr, steps, start, params, us, &mut sub);
+        (start + steps, ty)
+    }
+
+    /// Compiled-telescope return-type synthesis for `infer_app_v::<false>` (`known_type_v`).
+    #[inline(always)]
+    pub(crate) fn infer_app_tele_known(
+        &mut self,
+        tele_id: u32,
+        params: List,
+        us: List,
+        start: usize,
+        n: usize,
+    ) -> (usize, V) {
+        let hdr = self.h.telescopes.headers[tele_id as usize];
+        let steps = n.min(hdr.arity as usize);
+        let mut sub = u32::MAX;
+        let ty = self.eval_tele_return(hdr, steps, start, params, us, &mut sub);
+        (start + steps, ty)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arena::intern::{ExprInput, GlobalArena};
+    use crate::decl::CheckConfig;
+    use crate::types::{
+        BinderInfo, Decl, DefinitionSafety, KernelOutcome, LevelId, NameId, ReducibilityHints,
+    };
+    use crate::{check_arena_v2, CheckPolicy};
+
+    fn mk_pi(
+        a: &mut GlobalArena,
+        name: NameId,
+        dom: crate::types::ExprId,
+        body: crate::types::ExprId,
+    ) -> crate::types::ExprId {
+        a.intern_expr(ExprInput::ForallE {
+            binder_name: name,
+            domain_ty: dom,
+            body,
+            binder_info: BinderInfo::Default,
+        })
+    }
+
+    fn mk_lam(
+        a: &mut GlobalArena,
+        name: NameId,
+        dom: crate::types::ExprId,
+        body: crate::types::ExprId,
+    ) -> crate::types::ExprId {
+        a.intern_expr(ExprInput::Lam {
+            binder_name: name,
+            domain_ty: dom,
+            body,
+            binder_info: BinderInfo::Default,
+        })
+    }
+
+    fn mk_app(
+        a: &mut GlobalArena,
+        f: crate::types::ExprId,
+        x: crate::types::ExprId,
+    ) -> crate::types::ExprId {
+        a.intern_expr(ExprInput::App {
+            fn_id: f,
+            arg_id: x,
+        })
+    }
+
+    #[test]
+    fn v7_compiled_telescope_operands_congruence_and_partial_over_app() {
+        let mut a = GlobalArena::new_uninterned();
+        let u_name = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let l_zero = LevelId::ZERO;
+        let l_one = a.intern_level(LevelNode::Succ(l_zero));
+        let l_u = a.intern_level(LevelNode::Param(u_name));
+        let l_su = a.intern_level(LevelNode::Succ(l_u));
+        let prop = a.intern_expr(ExprInput::Sort(l_zero));
+        let type0 = a.intern_expr(ExprInput::Sort(l_one));
+        let sort_u = a.intern_expr(ExprInput::Sort(l_u));
+        let sort_su = a.intern_expr(ExprInput::Sort(l_su));
+        let bv0 = a.intern_expr(ExprInput::BVar(0));
+        let bv1 = a.intern_expr(ExprInput::BVar(1));
+        let bv2 = a.intern_expr(ExprInput::BVar(2));
+        let bv3 = a.intern_expr(ExprInput::BVar(3));
+        let x_nm = a.intern_name_str(NameId::ANONYMOUS, "x");
+
+        // Monomorphic base type `Base : Type 0` + inhabitant `base0 : Base` + alias `base1 := base0`.
+        let n_base = a.intern_name_str(NameId::ANONYMOUS, "Base");
+        let c_base = a.intern_expr(ExprInput::Const {
+            name: n_base,
+            levels: &[],
+        });
+        a.push_decl(Decl::Axiom {
+            name: n_base,
+            level_params: Box::default(),
+            ty: type0,
+            is_unsafe: false,
+        });
+
+        let n_b0 = a.intern_name_str(NameId::ANONYMOUS, "base0");
+        let c_b0 = a.intern_expr(ExprInput::Const {
+            name: n_b0,
+            levels: &[],
+        });
+        a.push_decl(Decl::Axiom {
+            name: n_b0,
+            level_params: Box::default(),
+            ty: c_base,
+            is_unsafe: false,
+        });
+
+        let n_b1 = a.intern_name_str(NameId::ANONYMOUS, "base1");
+        let c_b1 = a.intern_expr(ExprInput::Const {
+            name: n_b1,
+            levels: &[],
+        });
+        a.push_decl(Decl::Definition {
+            name: n_b1,
+            level_params: Box::default(),
+            ty: c_base,
+            val: c_b0,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_b1]),
+        });
+
+        // Polymorphic unary family `Box.{u} : Sort u -> Sort u` + `mkBox.{u} : (α : Sort u) -> α -> Box.{u} α`.
+        let n_box = a.intern_name_str(NameId::ANONYMOUS, "Box");
+        let ty_box = mk_pi(&mut a, x_nm, sort_u, sort_u);
+        a.push_decl(Decl::Axiom {
+            name: n_box,
+            level_params: Box::new([u_name]),
+            ty: ty_box,
+            is_unsafe: false,
+        });
+
+        let c_box_u = a.intern_expr(ExprInput::Const {
+            name: n_box,
+            levels: &[l_u],
+        });
+        let box_bv1 = mk_app(&mut a, c_box_u, bv1);
+        let n_mkbox = a.intern_name_str(NameId::ANONYMOUS, "mkBox");
+        let ty_mkbox_inner = mk_pi(&mut a, x_nm, bv0, box_bv1);
+        let ty_mkbox = mk_pi(&mut a, x_nm, sort_u, ty_mkbox_inner);
+        a.push_decl(Decl::Axiom {
+            name: n_mkbox,
+            level_params: Box::new([u_name]),
+            ty: ty_mkbox,
+            is_unsafe: false,
+        });
+
+        // Unary dependent predicate `Wrap : Base -> Prop` + `wrap0 : Wrap base0`.
+        let n_wrap = a.intern_name_str(NameId::ANONYMOUS, "Wrap");
+        let c_wrap = a.intern_expr(ExprInput::Const {
+            name: n_wrap,
+            levels: &[],
+        });
+        let ty_wrap = mk_pi(&mut a, x_nm, c_base, prop);
+        a.push_decl(Decl::Axiom {
+            name: n_wrap,
+            level_params: Box::default(),
+            ty: ty_wrap,
+            is_unsafe: false,
+        });
+
+        let n_w0 = a.intern_name_str(NameId::ANONYMOUS, "wrap0");
+        let c_w0 = a.intern_expr(ExprInput::Const {
+            name: n_w0,
+            levels: &[],
+        });
+        let wrap_b0 = mk_app(&mut a, c_wrap, c_b0);
+        a.push_decl(Decl::Axiom {
+            name: n_w0,
+            level_params: Box::default(),
+            ty: wrap_b0,
+            is_unsafe: false,
+        });
+
+        // Multi-operand `all_binders_fast` constant:
+        // `Big.{u} (α : Type u) (b : Base) (w : Wrap b) (p : α -> Prop) (f : α -> α) (bx : Box.{u+1} α) : Box.{u+1} α`
+        // Exercises: SORT_SUCC_PARAM, MONO_CONST, TeleApp(Wrap b), ARROW_PROP, ARROW_BVAR, TeleApp(LVL_SUCC_PARAM1), RET_APP_CONST.
+        let bv4 = a.intern_expr(ExprInput::BVar(4));
+        let bv5 = a.intern_expr(ExprInput::BVar(5));
+        let c_box_su = a.intern_expr(ExprInput::Const {
+            name: n_box,
+            levels: &[l_su],
+        });
+        let wrap_bv0 = mk_app(&mut a, c_wrap, bv0);
+        let arrow_prop = mk_pi(&mut a, x_nm, bv2, prop);
+        let arrow_bvar = mk_pi(&mut a, x_nm, bv3, bv4);
+        let box_su_bv4 = mk_app(&mut a, c_box_su, bv4);
+        let box_su_bv5 = mk_app(&mut a, c_box_su, bv5);
+        let p5 = mk_pi(&mut a, x_nm, box_su_bv4, box_su_bv5);
+        let p4 = mk_pi(&mut a, x_nm, arrow_bvar, p5);
+        let p3 = mk_pi(&mut a, x_nm, arrow_prop, p4);
+        let p2 = mk_pi(&mut a, x_nm, wrap_bv0, p3);
+        let p1 = mk_pi(&mut a, x_nm, c_base, p2);
+        let ty_big = mk_pi(&mut a, x_nm, sort_su, p1);
+        let n_big = a.intern_name_str(NameId::ANONYMOUS, "Big");
+        a.push_decl(Decl::Axiom {
+            name: n_big,
+            level_params: Box::new([u_name]),
+            ty: ty_big,
+            is_unsafe: false,
+        });
+
+        // Apply `Big.{0}` with `b = base1` (delta-equal to `base0` -> triggers `check_tele_app_congruence` on `Wrap base0 ≡ Wrap base1`!),
+        // `p = fun (_ : Base) => Prop` (lam binder path), `f = fun (y : Base) => y`, `bx = mkBox.{1} Base base0`.
+        let c_big0 = a.intern_expr(ExprInput::Const {
+            name: n_big,
+            levels: &[l_zero],
+        });
+        let c_mkbox1 = a.intern_expr(ExprInput::Const {
+            name: n_mkbox,
+            levels: &[l_one],
+        });
+        let bx_head = mk_app(&mut a, c_mkbox1, c_base);
+        let bx_val = mk_app(&mut a, bx_head, c_b0);
+        // `Wrap base0 : Prop`, so `fun (_ : Base) => Wrap base0` has type `Base -> Prop`.
+        let p_lam = mk_lam(&mut a, x_nm, c_base, wrap_b0);
+        let f_lam = mk_lam(&mut a, x_nm, c_base, bv0);
+        let call = mk_app(&mut a, c_big0, c_base);
+        let call = mk_app(&mut a, call, c_b1);
+        let call = mk_app(&mut a, call, c_w0);
+        let call = mk_app(&mut a, call, p_lam);
+        let call = mk_app(&mut a, call, f_lam);
+        let call = mk_app(&mut a, call, bx_val);
+        let c_box1 = a.intern_expr(ExprInput::Const {
+            name: n_box,
+            levels: &[l_one],
+        });
+        let ret_ty = mk_app(&mut a, c_box1, c_base);
+        let n_use = a.intern_name_str(NameId::ANONYMOUS, "useBig");
+        a.push_decl(Decl::Definition {
+            name: n_use,
+            level_params: Box::default(),
+            ty: ret_ty,
+            val: call,
+            hints: ReducibilityHints::Opaque,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_use]),
+        });
+
+        // Partial application of `mkBox.{1} Base` (n < arity).
+        let partial_ty = mk_pi(&mut a, x_nm, c_base, ret_ty);
+        let partial_val = mk_app(&mut a, c_mkbox1, c_base);
+        let n_partial = a.intern_name_str(NameId::ANONYMOUS, "usePartial");
+        a.push_decl(Decl::Definition {
+            name: n_partial,
+            level_params: Box::default(),
+            ty: partial_ty,
+            val: partial_val,
+            hints: ReducibilityHints::Opaque,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_partial]),
+        });
+
+        a.finalize_readonly();
+
+        let (outcome, _) = check_arena_v2(
+            &a,
+            CheckConfig {
+                num_threads: 1,
+                ..CheckConfig::default()
+            },
+        );
+        assert!(
+            matches!(outcome, KernelOutcome::Accepted),
+            "expected Accepted, got {outcome:?}"
+        );
+
+        // Verify `Big` compiled as `all_binders_fast == 1` with `RET_APP_CONST`.
+        let owned =
+            crate::source::OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let ns = crate::compute::SharedNaturals::default();
+        let mut checker = Check::new(&view, crate::nat::Primitives::new(&view), &ns);
+        let big_ix = view.by_name[n_big.0 as usize] as usize;
+        let big_d = view.decls[big_ix];
+        let tid = checker.get_or_compile_telescope(big_ix, big_d.ty, big_d.params);
+        assert_ne!(tid, 0);
+        let hdr = checker.h.telescopes.headers[tid as usize];
+        assert_eq!(hdr.all_binders_fast, 1);
+        assert_eq!(hdr.arity, 6);
+        assert_eq!(hdr.ret_kind, RET_APP_CONST);
+    }
+
+    #[test]
+    fn v7_compiled_telescope_rejects_type_mismatch_and_malformed_const_decl() {
+        // 1. Type mismatch on a `TeleApp` binder must still reject with `TYPE_MISMATCH`.
+        let mut a = GlobalArena::new_uninterned();
+        let l_one = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_expr(ExprInput::Sort(l_one));
+        let prop = a.intern_expr(ExprInput::Sort(LevelId::ZERO));
+        let x_nm = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let n_t = a.intern_name_str(NameId::ANONYMOUS, "T");
+        let c_t = a.intern_expr(ExprInput::Const {
+            name: n_t,
+            levels: &[],
+        });
+        a.push_decl(Decl::Axiom {
+            name: n_t,
+            level_params: Box::default(),
+            ty: type0,
+            is_unsafe: false,
+        });
+        let n_a = a.intern_name_str(NameId::ANONYMOUS, "a");
+        let c_a = a.intern_expr(ExprInput::Const {
+            name: n_a,
+            levels: &[],
+        });
+        a.push_decl(Decl::Axiom {
+            name: n_a,
+            level_params: Box::default(),
+            ty: c_t,
+            is_unsafe: false,
+        });
+        let n_b = a.intern_name_str(NameId::ANONYMOUS, "b");
+        let c_b = a.intern_expr(ExprInput::Const {
+            name: n_b,
+            levels: &[],
+        });
+        a.push_decl(Decl::Axiom {
+            name: n_b,
+            level_params: Box::default(),
+            ty: c_t,
+            is_unsafe: false,
+        });
+        let n_p = a.intern_name_str(NameId::ANONYMOUS, "P");
+        let c_p = a.intern_expr(ExprInput::Const {
+            name: n_p,
+            levels: &[],
+        });
+        let ty_p = mk_pi(&mut a, x_nm, c_t, prop);
+        a.push_decl(Decl::Axiom {
+            name: n_p,
+            level_params: Box::default(),
+            ty: ty_p,
+            is_unsafe: false,
+        });
+        let n_pa = a.intern_name_str(NameId::ANONYMOUS, "pa");
+        let c_pa = a.intern_expr(ExprInput::Const {
+            name: n_pa,
+            levels: &[],
+        });
+        let p_a = mk_app(&mut a, c_p, c_a);
+        a.push_decl(Decl::Axiom {
+            name: n_pa,
+            level_params: Box::default(),
+            ty: p_a,
+            is_unsafe: false,
+        });
+        let bv0 = a.intern_expr(ExprInput::BVar(0));
+        let p_bv0 = mk_app(&mut a, c_p, bv0);
+        let n_use_p = a.intern_name_str(NameId::ANONYMOUS, "useP");
+        let c_use_p = a.intern_expr(ExprInput::Const {
+            name: n_use_p,
+            levels: &[],
+        });
+        let ty_use_p_inner = mk_pi(&mut a, x_nm, p_bv0, prop);
+        let ty_use_p = mk_pi(&mut a, x_nm, c_t, ty_use_p_inner);
+        a.push_decl(Decl::Axiom {
+            name: n_use_p,
+            level_params: Box::default(),
+            ty: ty_use_p,
+            is_unsafe: false,
+        });
+        // Pass `pa : P a` where `P b` is expected -> must reject!
+        let bad_head = mk_app(&mut a, c_use_p, c_b);
+        let bad_val = mk_app(&mut a, bad_head, c_pa);
+        let n_bad = a.intern_name_str(NameId::ANONYMOUS, "badCall");
+        a.push_decl(Decl::Definition {
+            name: n_bad,
+            level_params: Box::default(),
+            ty: prop,
+            val: bad_val,
+            hints: ReducibilityHints::Opaque,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_bad]),
+        });
+        a.finalize_readonly();
+        let (outcome, _) = check_arena_v2(
+            &a,
+            CheckConfig {
+                num_threads: 1,
+                ..CheckConfig::default()
+            },
+        );
+        assert!(
+            matches!(outcome, KernelOutcome::Rejected(ref d) if d.code == "TYPE_MISMATCH"),
+            "expected TYPE_MISMATCH, got {outcome:?}"
+        );
+
+        // 2. Malformed declaration referencing a future constant in its type must NOT compile
+        //    to `all_binders_fast == 1` or `RET_MONO_CONST`.
+        let mut m = GlobalArena::new_uninterned();
+        let prop_m = m.intern_expr(ExprInput::Sort(LevelId::ZERO));
+        let xm = m.intern_name_str(NameId::ANONYMOUS, "x");
+        let n_future = m.intern_name_str(NameId::ANONYMOUS, "Future");
+        let c_future = m.intern_expr(ExprInput::Const {
+            name: n_future,
+            levels: &[],
+        });
+        let n_early = m.intern_name_str(NameId::ANONYMOUS, "Early");
+        let ty_early = mk_pi(&mut m, xm, c_future, c_future);
+        m.push_decl(Decl::Axiom {
+            name: n_early,
+            level_params: Box::default(),
+            ty: ty_early,
+            is_unsafe: false,
+        });
+        m.push_decl(Decl::Axiom {
+            name: n_future,
+            level_params: Box::default(),
+            ty: prop_m,
+            is_unsafe: false,
+        });
+        m.finalize_readonly();
+
+        let owned =
+            crate::source::OwnedProgram::from_arena(&m, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&m);
+        let ns = crate::compute::SharedNaturals::default();
+        let mut checker = Check::new(&view, crate::nat::Primitives::new(&view), &ns);
+        let early_ix = view.by_name[n_early.0 as usize] as usize;
+        let early_d = view.decls[early_ix];
+        let tid = checker.get_or_compile_telescope(early_ix, early_d.ty, early_d.params);
+        let hdr = checker.h.telescopes.headers[tid as usize];
+        assert_eq!(
+            hdr.all_binders_fast, 0,
+            "forward-ref binder must decline fast compile"
+        );
+        assert_eq!(
+            hdr.ret_kind, RET_EXPR,
+            "forward-ref return must decline RET_MONO_CONST"
+        );
+    }
+}

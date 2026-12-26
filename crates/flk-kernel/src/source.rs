@@ -1627,6 +1627,10 @@ pub(crate) struct OwnedProgram {
     pub(crate) cached_wk_names_len: usize,
     /// True when the program uses Lean `v4.38` (`lean4export 3.2.0`) semantics.
     pub(crate) v320: bool,
+    /// Precomputed global `NamesOnlyEarlierConstants` certificate (`Some(true)` iff every
+    /// `TAG_CONST`/`TAG_PROJ` reachable from every safe group strictly precedes its
+    /// visibility limit and all nodes are DAG-ordered). `None` when not precomputed.
+    pub(crate) no_forward_refs: Option<bool>,
 }
 
 /// Cold name/metadata backend for `ProgramView`: either a full `GlobalArena`
@@ -2856,6 +2860,7 @@ impl OwnedProgram {
             cached_type_anns: [None; 4],
             cached_wk_names_len: 0,
             v320: false,
+            no_forward_refs: None,
         }
     }
 

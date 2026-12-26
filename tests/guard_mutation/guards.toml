@@ -940,45 +940,17 @@ negative_test = "v2_guard_level_app_and_quot_arity"
 [[guards]]
 id = "v2_infer_app_const_raw_pi_verify_arg_type"
 category = "infer"
-file = "crates/flk-kernel/src/infer.rs"
-description = "infer_app::<true> Val::Const raw TAG_PI fast path must verify argument type against parameter domain"
-anchor = '''                        let dom_e = cur_expr.a();
-                        let dn = self.p.node(dom_e);
-                        let dexpr = dn.expr();
-                        let dom = if dexpr.tag() == TAG_BVAR {
-                            let idx = dexpr.b() as usize;
-                            if idx < peeled {
-                                self.h.args[start_i + peeled - 1 - idx]
-                            } else {
-                                self.slot_v(env, dexpr.b())
-                            }
-                        } else {
-                            self.eval_loaded_non_bvar_v(dom_e, dexpr, dn.uses, env)
-                        };
-                        if dom == 0 {
-                            return 0;
-                        }
-                        let x = self.h.args[i];
-                        if !self.check_ok(x, dom) {
-                            return 0;
-                        }'''
-replacement = '''                        let dom_e = cur_expr.a();
-                        let dn = self.p.node(dom_e);
-                        let dexpr = dn.expr();
-                        let dom = if dexpr.tag() == TAG_BVAR {
-                            let idx = dexpr.b() as usize;
-                            if idx < peeled {
-                                self.h.args[start_i + peeled - 1 - idx]
-                            } else {
-                                self.slot_v(env, dexpr.b())
-                            }
-                        } else {
-                            self.eval_loaded_non_bvar_v(dom_e, dexpr, dn.uses, env)
-                        };
-                        if dom == 0 {
-                            return 0;
-                        }
-                        let x = self.h.args[i];'''
+file = "crates/flk-kernel/src/telescope.rs"
+description = "infer_app_tele_fast_verify mono-const binder fast path must verify argument type against parameter domain"
+anchor = '''            } else if op >= MONO_BASE {
+                if !matches!(self.node(actual), Val::Const(an, 0) if an == op - MONO_BASE)
+                    && !self
+                        .check_binder_leaf_miss(binder, x, actual, start, k, params, us, &mut sub)
+                {
+                    return (start + k, 0);
+                }'''
+replacement = '''            } else if op >= MONO_BASE {
+                let _ = (binder, x, actual, start, k, params, us, &mut sub);'''
 target = "unit_kernel_v2"
 positive_test = "differential_v1_v2_on_ndjson_valid_and_invalid_cases"
 negative_test = "v2_guard_level_app_and_quot_arity"
@@ -2264,16 +2236,31 @@ negative_test = "eval_workspace_tests::issue449_root_nonempty_reg_fixed_and_infe
 [[guards]]
 id = "v2_infer_app_bvar_domain_check_gate"
 category = "infer"
-file = "crates/flk-kernel/src/infer.rs"
-description = "infer_app::<true> TAG_BVAR fast path must still check argument x against the resolved domain"
-anchor = '''                        let x = self.h.args[i];
-                        if !self.check_ok(x, dom) {
-                            return 0;
-                        }'''
-replacement = '''                        let x = self.h.args[i];
-                        if dn.tag() != TAG_BVAR && !self.check_ok(x, dom) {
-                            return 0;
-                        }'''
+file = "crates/flk-kernel/src/telescope.rs"
+description = "infer_app_tele_fast_verify BVar binder fast path must still check argument x against the resolved domain"
+anchor = '''            if op < APP_BASE {
+                let expected = self.h.args[start + k - 1 - op as usize];
+                if actual != expected && !self.verify_eq_or_mismatch(x, actual, expected) {
+                    return (start + k, 0);
+                }'''
+replacement = '''            if op < APP_BASE {
+                let _expected = self.h.args[start + k - 1 - op as usize];'''
 target = "lib"
 positive_test = "eval_workspace_tests::captures_free_cleared_on_program_invalidation"
 negative_test = "eval_workspace_tests::issue449_root_nonempty_reg_fixed_and_infer_app_bvar_fast_path"
+
+[[guards]]
+id = "v7_tele_app_verify_arg_type"
+category = "infer"
+file = "crates/flk-kernel/src/telescope.rs"
+description = "infer_app_tele_fast_verify TeleApp binder fast path must verify argument type against compiled application domain"
+anchor = '''            } else if op < OP_FALLBACK {
+                let tapp = self.h.telescopes.apps[(op - APP_BASE) as usize];
+                if !self.check_tele_app(tapp, x, actual, start, k, params, us, &mut sub) {
+                    return (start + k, 0);
+                }'''
+replacement = '''            } else if op < OP_FALLBACK {
+                let _tapp = self.h.telescopes.apps[(op - APP_BASE) as usize];'''
+target = "lib"
+positive_test = "telescope::tests::v7_compiled_telescope_operands_congruence_and_partial_over_app"
+negative_test = "telescope::tests::v7_compiled_telescope_rejects_type_mismatch_and_malformed_const_decl"
