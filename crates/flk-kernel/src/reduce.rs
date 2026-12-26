@@ -815,20 +815,14 @@ impl Check<'_> {
                             cur_e = next_e;
                             peeled_nested = true;
                         }
-                        let known_bf = if !peeled_nested
-                            && (slot.peeled_flags & PROJ_DEF_BF_KNOWN_BIT) != 0
-                        {
-                            Some((slot.peeled_flags & PROJ_DEF_BF_BIT) != 0)
-                        } else {
-                            None
-                        };
+                        let known_bf =
+                            if !peeled_nested && (slot.peeled_flags & PROJ_DEF_BF_KNOWN_BIT) != 0 {
+                                Some((slot.peeled_flags & PROJ_DEF_BF_BIT) != 0)
+                            } else {
+                                None
+                            };
                         let val = self.eval_def_field_expr(
-                            cur_e,
-                            d.params,
-                            us,
-                            args_start,
-                            peeled,
-                            known_bf,
+                            cur_e, d.params, us, args_start, peeled, known_bf,
                         )?;
                         return Ok(Some(val));
                     }

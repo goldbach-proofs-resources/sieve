@@ -1020,7 +1020,7 @@ impl Check<'_> {
             let h = ((u64::from(f) | (u64::from(pfx_arg0) << 32))
                 .wrapping_mul(0x9e37_79b9_7f4a_7c15)
                 ^ u64::from(arg1))
-                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
             pfx_idx = (h >> (64 - crate::heap::FAST_PREFIX_BITS)) as usize;
             if let Some(cache) = self.h.fast_prefix_cache.as_deref() {
                 let slot = cache[pfx_idx];
@@ -1743,11 +1743,7 @@ mod tests {
         };
 
         assert!(matches!(run_case(0), KernelOutcome::Accepted));
-        assert!(
-            matches!(run_case(1), KernelOutcome::Rejected(ref d) if d.code == "TYPE_MISMATCH")
-        );
-        assert!(
-            matches!(run_case(2), KernelOutcome::Rejected(ref d) if d.code == "TYPE_MISMATCH")
-        );
+        assert!(matches!(run_case(1), KernelOutcome::Rejected(ref d) if d.code == "TYPE_MISMATCH"));
+        assert!(matches!(run_case(2), KernelOutcome::Rejected(ref d) if d.code == "TYPE_MISMATCH"));
     }
 }

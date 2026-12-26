@@ -223,7 +223,7 @@ fn fast_app_run_slab_9<'a>(
 
     let start_c = *cur_ie;
     let mut c = start_c;
-    if ie.tot != 11 || c < 100_000_000 || c >= MAX_PACKED_ID {
+    if ie.tot != 11 || !(100_000_000..MAX_PACKED_ID).contains(&c) {
         return rest;
     }
     let pair_start = app_pairs.len();
@@ -546,7 +546,7 @@ fn parse_chunk_to_slab(window: &[u8], start: usize, end: usize, slab: &mut Worke
                         app_pairs,
                         recs,
                     ),
-                    11 if cur_ie >= 100_000_000 && cur_ie < MAX_PACKED_ID => {
+                    11 if (100_000_000..MAX_PACKED_ID).contains(&cur_ie) => {
                         fast_app_run_slab_9(rest, &mut cur_ie, &mut ie, app_pairs, recs)
                     }
                     _ => rest,

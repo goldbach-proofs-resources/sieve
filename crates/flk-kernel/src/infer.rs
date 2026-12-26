@@ -1255,7 +1255,7 @@ impl Check<'_> {
             let h = ((u64::from(f) | (u64::from(pfx_arg0) << 32))
                 .wrapping_mul(0x9e37_79b9_7f4a_7c15)
                 ^ u64::from(arg1))
-                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
             pfx_idx = (h >> (64 - crate::heap::SLOW_PREFIX_BITS)) as usize;
             if let Some(cache) = self.h.slow_prefix_cache.as_deref() {
                 let slot = &cache[pfx_idx];
@@ -1381,14 +1381,8 @@ impl Check<'_> {
                     let hdr = self.h.telescopes.headers[tele_id as usize];
                     if VERIFY {
                         if hdr.all_binders_fast != 0 {
-                            let (next_i, ret_ty) = self.infer_app_tele_fast_verify(
-                                f,
-                                hdr,
-                                d.params,
-                                us,
-                                i,
-                                n as usize,
-                            );
+                            let (next_i, ret_ty) = self
+                                .infer_app_tele_fast_verify(f, hdr, d.params, us, i, n as usize);
                             if ret_ty == 0 {
                                 return 0;
                             }

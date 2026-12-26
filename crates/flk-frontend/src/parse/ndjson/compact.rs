@@ -875,7 +875,7 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         const LIMIT: u32 = 1 << 28;
 
         let start_c = *cur;
-        if ie.tot != 11 || start_c < 100_000_000 || start_c >= LIMIT {
+        if ie.tot != 11 || !(100_000_000..LIMIT).contains(&start_c) {
             return self.fast_app_run_9_generic(rest, cur, ie);
         }
         let Some(mut writer) = self.sink.direct_app_writer() else {

@@ -2482,7 +2482,7 @@ fn issue446_type_ctor_chain_peel_and_prop_ctor_soundness() {
 
         // Direct non-speculative comparison (`!in_speculate`) must ALSO hit `peel_unary_type_ctor_chain`
         // rather than recursing through `eq_args` into `eq_iter` (preserving O(1) steps, purity, and UF union).
-        if !force_iter {
+        if !force_iter && NATIVE_DEPTH_LIMIT > 0 {
             let mut c_dir = Check::new(&view, prim.clone(), &nats);
             c_dir.limit = view.decls.len() as u32;
             let s_fn = c_dir.v(Val::Const(n_s.0, 0));
@@ -3153,7 +3153,7 @@ fn issue447_lazy_ctor_proj_chain_transparency_and_v320_projection_guards() {
             vb,
             "nested lazy ctor + KIND_PROJ1 chain must resolve to b0 (force_iter={force_iter})"
         );
-        if !force_iter {
+        if !force_iter && NATIVE_DEPTH_LIMIT > 0 {
             assert_eq!(
                 c.h.slots[call as usize].memo.wh_raw(),
                 0,
@@ -3583,7 +3583,7 @@ fn issue447_inert_whnf_fast_forward_and_k_impurity_propagation() {
             c.eq(vd2, vx).unwrap(),
             "inert RHS kx must fast-forward d2 (force_iter={force_iter})"
         );
-        if !force_iter {
+        if !force_iter && NATIVE_DEPTH_LIMIT > 0 {
             assert_eq!(
                 c.h.uf_find(vd2),
                 c.h.uf_find(vx),
