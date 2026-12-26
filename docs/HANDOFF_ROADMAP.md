@@ -71,6 +71,25 @@
 
 ---
 
+### CI 测试配置对照
+
+提交前可运行 `python3 scripts/bench_ci_profiles.py --preflight`。它在独立的
+`target/ci-preflight` 中依次执行工作区和两组 `force-iter` 测试。仅在这三个
+Cargo 命令中覆盖 `release-fast` 的 LTO 为 `off`，保留 16 个代码生成单元。
+这组配置记为 `release-fast-no-lto`，仓库原有的 `release-fast` 仍使用 ThinLTO。
+
+手动运行 `Paired Cargo test profiles`，或在干净的 Linux 检出中用 GNU time 执行
+`python3 scripts/bench_ci_profiles.py --out /tmp/sieve-profiles`（输出目录须不存在）。
+脚本先用锁文件预取依赖，再在独立空目标目录中分别执行正式 `release` 和上述
+预检的同一套测试，随后按相反顺序复用各自的目录重跑。冷启动只指目标目录，
+文件系统缓存仍由两组共享。可用 `--reverse` 交换首轮顺序，或用 `--thin` 对照
+原有的 `release-fast`。
+
+检查产物中的 `report.json`、每阶段测试日志及 GNU time 原始值。只有四轮测试
+均成功、分阶段测试名和忽略状态一致时才写入 `matched=true`。墙钟、CPU 和单进程
+峰值 RSS 用于衡量 CI 测试成本。该对照不测 Arena 内核性能，也不替代正式发布、
+差分、CLI 冒烟或 Arena 检查。
+
 ## 四、下次会话唤醒步骤
 
 1. 阅读本文件与 [`docs/agents/TEAM_CHARTER.md`](./agents/TEAM_CHARTER.md)，确认当前活跃 PR 与文件锁。
