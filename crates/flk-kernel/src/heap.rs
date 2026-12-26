@@ -141,6 +141,17 @@ impl Memo {
     }
 }
 
+/// Unified 32-byte value + memoization entry (`#[repr(C)]`, exact power-of-two stride `shl $5`,
+/// two entries per 64B cache line, 0 extra bytes vs separate `Vec<Val>` + `Vec<Memo>`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ValEntry {
+    pub(crate) val: Val,
+    pub(crate) memo: Memo,
+}
+
+const _: () = assert!(std::mem::size_of::<ValEntry>() == 32);
+
 pub(crate) const MAX_CHECKED_BINDERS: usize = 65_536;
 
 pub(crate) const PUSH_CACHE_BITS: u32 = 15;
@@ -279,10 +290,9 @@ const _: () = {
 };
 
 pub(crate) struct Heap {
-    pub(crate) val: Vec<Val>,
+    pub(crate) slots: Vec<ValEntry>,
     pub(crate) args: Vec<V>,
-    pub(crate) memo: Vec<Memo>,
-    /// Pure-safe Union-Find parent array (`uf_parent[v] == v` for roots), parallel to `val`/`memo`.
+    /// Pure-safe Union-Find parent array (`uf_parent[v] == v` for roots), parallel to `slots`.
     /// Merges proven definitional equalities under `TransparencyMode::All` for O(α(n)) transitivity
     /// and zero-fuel E-graph congruence closure.
     pub(crate) uf_parent: Vec<V>,
@@ -448,9 +458,8 @@ impl Heap {
         copy_dedup_bits: u32,
     ) -> Self {
         let mut s = Self {
-            val: Vec::with_capacity(4096),
+            slots: Vec::with_capacity(4096),
             args: Vec::with_capacity(8192),
-            memo: Vec::with_capacity(4096),
             uf_parent: Vec::with_capacity(4096),
             ids: DenseIndex::with_half_cap_limit(table_cap),
             env: Vec::with_capacity(2048),
@@ -544,17 +553,21 @@ impl Heap {
 
     fn init(&mut self) {
         // ID 0: reserved empty sentinel (`Sort(0)` never returned by `v()`).
-        self.val.push(Val::Sort(0));
-        self.memo.push(Memo::default());
+        self.slots.push(ValEntry {
+            val: Val::Sort(0),
+            memo: Memo::default(),
+        });
         self.uf_parent.push(0);
         // ID 1: canonical `Sort(0)` (`Prop`), also used as the closed unused-slot pad.
-        let _ = self.ids.insert(&self.val, Val::Sort(0));
-        self.val.push(Val::Sort(0));
-        self.memo.push(Memo {
-            ty: 0,
-            step: 1,
-            wh: 1,
-            top: 0,
+        let _ = self.ids.insert_val(&self.slots, Val::Sort(0));
+        self.slots.push(ValEntry {
+            val: Val::Sort(0),
+            memo: Memo {
+                ty: 0,
+                step: 1,
+                wh: 1,
+                top: 0,
+            },
         });
         self.uf_parent.push(1);
         // Env 0: empty root environment with empty universe substitution `sub = 0`.
@@ -573,13 +586,9 @@ impl Heap {
         if self.env.capacity() > eids_cap {
             self.env.shrink_to(eids_cap.min(262_144));
         }
-        self.val.clear();
-        if self.val.capacity() > ids_cap {
-            self.val.shrink_to(ids_cap.min(262_144));
-        }
-        self.memo.clear();
-        if self.memo.capacity() > ids_cap {
-            self.memo.shrink_to(ids_cap.min(262_144));
+        self.slots.clear();
+        if self.slots.capacity() > ids_cap {
+            self.slots.shrink_to(ids_cap.min(262_144));
         }
         self.uf_parent.clear();
         if self.uf_parent.capacity() > ids_cap {
@@ -656,7 +665,7 @@ impl Heap {
         let spike_vals = self.table_cap.saturating_mul(2);
         let spike_envs = self.table_cap.saturating_mul(2);
         let keep_levels = !self.levels.should_clear_on_heap_reset();
-        if self.val.len() > spike_vals || self.env.len() > spike_envs {
+        if self.slots.len() > spike_vals || self.env.len() > spike_envs {
             let saved_levels = keep_levels.then(|| std::mem::take(&mut self.levels));
             let saved_telescopes = keep_levels.then(|| std::mem::take(&mut self.telescopes));
             *self = Self::with_tuning(
@@ -689,7 +698,7 @@ impl Heap {
         let next_clear = self.clear_count.wrapping_add(1);
         let spike_vals = self.table_cap.saturating_mul(2);
         let spike_envs = self.table_cap.saturating_mul(2);
-        if self.val.len() > spike_vals || self.env.len() > spike_envs {
+        if self.slots.len() > spike_vals || self.env.len() > spike_envs {
             *self = Self::with_tuning(
                 self.val_limit,
                 self.env_limit,
@@ -726,7 +735,7 @@ impl Heap {
     /// allocations (especially the 4 MiB `ValueCache`) while shrinking large spikes.
     pub(crate) fn clear_for_reuse(&mut self) {
         let next_clear = self.clear_count.wrapping_add(1);
-        if self.val.len() > self.table_cap || self.env.len() > self.table_cap {
+        if self.slots.len() > self.table_cap || self.env.len() > self.table_cap {
             *self = Self::with_tuning(
                 self.val_limit,
                 self.env_limit,
@@ -741,11 +750,8 @@ impl Heap {
             return;
         }
         self.clear_tables(131_072, 131_072, true);
-        if self.val.capacity() > 65_536 {
-            self.val.shrink_to(16_384);
-        }
-        if self.memo.capacity() > 65_536 {
-            self.memo.shrink_to(16_384);
+        if self.slots.capacity() > 65_536 {
+            self.slots.shrink_to(16_384);
         }
         if self.uf_parent.capacity() > 65_536 {
             self.uf_parent.shrink_to(16_384);
@@ -808,10 +814,10 @@ impl Heap {
 
     #[inline]
     pub(crate) fn maybe_clear(&mut self) {
-        if self.eval.bits() < self.eval_target_bits && self.val.len() > 131_072 {
+        if self.eval.bits() < self.eval_target_bits && self.slots.len() > 131_072 {
             self.eval.upgrade(self.eval_target_bits);
         }
-        if self.val.len() > self.val_limit
+        if self.slots.len() > self.val_limit
             || self.env.len() > self.env_limit
             || self.big_bytes > (24 << 20)
         {

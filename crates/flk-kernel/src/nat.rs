@@ -1644,7 +1644,7 @@ impl Check<'_> {
         if self.steps >= self.budget {
             return Err(V2Error::BudgetExhausted);
         }
-        let try_compute = self.h.memo[x as usize].wh_raw() == 0
+        let try_compute = self.h.slots[x as usize].memo.wh_raw() == 0
             && !self.in_speculate
             && self.has_compute_budget()
             && self.top(x) == 0
@@ -2389,7 +2389,7 @@ impl Check<'_> {
     /// iteratively by `reduce_nat_iter`.
     fn whnf_for_nat_iter(&mut self, orig: V, start: V, after_failed_nat: bool) -> R<Result<V, V>> {
         if !after_failed_nat {
-            let cached = self.h.memo[orig as usize].wh_raw();
+            let cached = self.h.slots[orig as usize].memo.wh_raw();
             if cached != 0 {
                 return Ok(Ok(self.unpack_whnf_hit(orig, cached)));
             }
@@ -2413,7 +2413,7 @@ impl Check<'_> {
         let mut v = if after_failed_nat {
             let next = self.delta(start)?;
             if next == start {
-                self.h.memo[orig as usize].set_wh_maybe_impure(orig, start);
+                self.h.slots[orig as usize].memo.set_wh_maybe_impure(orig, start);
                 return Ok(Ok(start));
             }
             self.core(next)?
@@ -2423,10 +2423,10 @@ impl Check<'_> {
         let mut anchor = v;
         let mut steps = 0u64;
         loop {
-            let prev = self.h.memo[v as usize].wh_raw();
+            let prev = self.h.slots[v as usize].memo.wh_raw();
             if prev != 0 {
                 let pv = self.unpack_whnf_hit(v, prev);
-                self.h.memo[orig as usize].set_wh_maybe_impure(orig, pv);
+                self.h.slots[orig as usize].memo.set_wh_maybe_impure(orig, pv);
                 return Ok(Ok(pv));
             }
             if self.numeric(v) {
@@ -2434,13 +2434,13 @@ impl Check<'_> {
             }
             let next = self.delta(v)?;
             if next == v {
-                self.h.memo[orig as usize].set_wh_maybe_impure(orig, v);
+                self.h.slots[orig as usize].memo.set_wh_maybe_impure(orig, v);
                 return Ok(Ok(v));
             }
             self.tick_step()?;
             v = self.core(next)?;
             if v == anchor {
-                self.h.memo[orig as usize].set_wh_maybe_impure(orig, v);
+                self.h.slots[orig as usize].memo.set_wh_maybe_impure(orig, v);
                 return Ok(Ok(v));
             }
             steps += 1;
@@ -2523,11 +2523,11 @@ impl Check<'_> {
 
             match work {
                 Work::ReduceNat { orig, nat_v } => {
-                    let cached = self.h.memo[nat_v as usize].wh_raw();
+                    let cached = self.h.slots[nat_v as usize].memo.wh_raw();
                     if cached != 0 {
                         let cv = self.unpack_whnf_hit(nat_v, cached);
                         if orig != 0 {
-                            self.h.memo[orig as usize].set_wh_maybe_impure(orig, cv);
+                            self.h.slots[orig as usize].memo.set_wh_maybe_impure(orig, cv);
                             work = Work::Deliver(self.as_nat_from_whnf(cv));
                             continue;
                         }
@@ -2562,11 +2562,11 @@ impl Check<'_> {
                             let arg = self.whnf(self.slice(nat_v)[0])?;
                             if let Val::Bytes(bi) = self.node(arg) {
                                 let res = self.v(Val::Small(self.p_bytes(bi).len() as u64));
-                                self.h.memo[nat_v as usize].set_wh_maybe_impure(nat_v, res);
+                                self.h.slots[nat_v as usize].memo.set_wh_maybe_impure(nat_v, res);
                                 if orig == 0 {
                                     return Ok(NatStep::Reduced(res));
                                 }
-                                self.h.memo[orig as usize].set_wh_maybe_impure(orig, res);
+                                self.h.slots[orig as usize].memo.set_wh_maybe_impure(orig, res);
                                 work = Work::Deliver(Some(res));
                             } else if orig == 0 {
                                 return Ok(NatStep::Fallback);
@@ -2761,11 +2761,11 @@ impl Check<'_> {
                                 };
                                 self.intern_big(big)?
                             };
-                            self.h.memo[nat_v as usize].set_wh_maybe_impure(nat_v, res);
+                            self.h.slots[nat_v as usize].memo.set_wh_maybe_impure(nat_v, res);
                             if orig == 0 {
                                 return Ok(NatStep::Reduced(res));
                             }
-                            self.h.memo[orig as usize].set_wh_maybe_impure(orig, res);
+                            self.h.slots[orig as usize].memo.set_wh_maybe_impure(orig, res);
                             work = Work::Deliver(Some(res));
                         }
                         NatFrame::RhsFirst {
@@ -2788,11 +2788,11 @@ impl Check<'_> {
                             };
                             if op == NatOp::Pow && matches!(self.node(y), Val::Small(0)) {
                                 let res = self.v(Val::Small(1));
-                                self.h.memo[nat_v as usize].set_wh_maybe_impure(nat_v, res);
+                                self.h.slots[nat_v as usize].memo.set_wh_maybe_impure(nat_v, res);
                                 if orig == 0 {
                                     return Ok(NatStep::Reduced(res));
                                 }
-                                self.h.memo[orig as usize].set_wh_maybe_impure(orig, res);
+                                self.h.slots[orig as usize].memo.set_wh_maybe_impure(orig, res);
                                 work = Work::Deliver(Some(res));
                                 continue;
                             }
@@ -2837,11 +2837,11 @@ impl Check<'_> {
                                         Val::Big(_) | Val::Small(4096..)
                                     )
                                 {
-                                    self.h.memo[nat_v as usize].set_wh_pure(nat_v);
+                                    self.h.slots[nat_v as usize].memo.set_wh_pure(nat_v);
                                     if orig == 0 {
                                         return Ok(NatStep::DeferDelta);
                                     }
-                                    self.h.memo[orig as usize].set_wh_maybe_impure(orig, nat_v);
+                                    self.h.slots[orig as usize].memo.set_wh_maybe_impure(orig, nat_v);
                                     work = Work::Deliver(None);
                                     continue;
                                 }
@@ -2856,11 +2856,11 @@ impl Check<'_> {
                                 continue;
                             };
                             let res = self.binary_nat(op, x, rhs_val)?;
-                            self.h.memo[nat_v as usize].set_wh_maybe_impure(nat_v, res);
+                            self.h.slots[nat_v as usize].memo.set_wh_maybe_impure(nat_v, res);
                             if orig == 0 {
                                 return Ok(NatStep::Reduced(res));
                             }
-                            self.h.memo[orig as usize].set_wh_maybe_impure(orig, res);
+                            self.h.slots[orig as usize].memo.set_wh_maybe_impure(orig, res);
                             work = Work::Deliver(self.as_nat_from_whnf(res));
                         }
                         NatFrame::BinLhs {
@@ -2910,11 +2910,11 @@ impl Check<'_> {
                                 continue;
                             };
                             let res = self.binary_nat(op, lhs_val, y)?;
-                            self.h.memo[nat_v as usize].set_wh_maybe_impure(nat_v, res);
+                            self.h.slots[nat_v as usize].memo.set_wh_maybe_impure(nat_v, res);
                             if orig == 0 {
                                 return Ok(NatStep::Reduced(res));
                             }
-                            self.h.memo[orig as usize].set_wh_maybe_impure(orig, res);
+                            self.h.slots[orig as usize].memo.set_wh_maybe_impure(orig, res);
                             work = Work::Deliver(self.as_nat_from_whnf(res));
                         }
                         NatFrame::ByteArrayGetIdx { orig, nat_v, bi } => {
@@ -2940,11 +2940,11 @@ impl Check<'_> {
                                 0
                             };
                             let res = self.v(Val::Small(out));
-                            self.h.memo[nat_v as usize].set_wh_maybe_impure(nat_v, res);
+                            self.h.slots[nat_v as usize].memo.set_wh_maybe_impure(nat_v, res);
                             if orig == 0 {
                                 return Ok(NatStep::Reduced(res));
                             }
-                            self.h.memo[orig as usize].set_wh_maybe_impure(orig, res);
+                            self.h.slots[orig as usize].memo.set_wh_maybe_impure(orig, res);
                             work = Work::Deliver(Some(res));
                         }
                     }

@@ -360,7 +360,7 @@ impl Check<'_> {
     #[cold]
     #[inline(never)]
     pub(crate) fn verify_infer_cache_if_hit(&mut self, v: V) -> R<()> {
-        let m = self.h.memo[v as usize].ty;
+        let m = self.h.slots[v as usize].memo.ty;
         if m != 0 && (m & crate::ABS) == 0 {
             self.verify_infer_hit(v, m)?;
         }

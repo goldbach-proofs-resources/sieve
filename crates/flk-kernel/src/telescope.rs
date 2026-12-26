@@ -1006,7 +1006,7 @@ impl Check<'_> {
         for k in 0..steps {
             let x = self.h.args[start + k];
             let binder = self.h.telescopes.binders[binder_base + k];
-            let known = self.h.memo[x as usize].ty;
+            let known = self.h.slots[x as usize].memo.ty;
             let actual = if known != 0 && (known & ABS) == 0 {
                 if self.verify_active() {
                     if let Err(err) = self.verify_infer_hit(x, known) {

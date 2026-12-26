@@ -271,7 +271,7 @@ fn heap_lazy_captures_maybe_clear_env_bound_and_spike_shrink() {
     };
     let env_trigger = h.env_limit + 1;
     h.env.resize(env_trigger, dummy);
-    assert!(h.val.len() <= h.val_limit);
+    assert!(h.slots.len() <= h.val_limit);
     h.maybe_clear();
     assert!(
         h.env.len() <= 4,
@@ -290,8 +290,7 @@ fn heap_lazy_captures_maybe_clear_env_bound_and_spike_shrink() {
     // 3. `Heap::clear()` must shrink peak capacities across `val`, `memo`, `uf_parent`,
     //    `roots`, `big`, `replaced`, and `checked_binders` on spikes above `table_cap`,
     //    and clear `equal`.
-    h.val.reserve(h.table_cap + 200_000);
-    h.memo.reserve(h.table_cap + 200_000);
+    h.slots.reserve(h.table_cap + 200_000);
     h.uf_parent.reserve(h.table_cap + 200_000);
     h.roots.reserve(4_096);
     h.big.reserve(4_096);
@@ -299,8 +298,7 @@ fn heap_lazy_captures_maybe_clear_env_bound_and_spike_shrink() {
     h.equal.put(1, 2, true);
     h.checked_binders.reserve(MAX_CHECKED_BINDERS + 8_192);
     h.clear();
-    assert!(h.val.capacity() <= 262_144);
-    assert!(h.memo.capacity() <= 262_144);
+    assert!(h.slots.capacity() <= 262_144);
     assert!(h.uf_parent.capacity() <= 262_144);
     assert!(h.roots.capacity() <= 256);
     assert!(h.big.capacity() <= 256);
@@ -412,8 +410,8 @@ fn uf_parent_transitivity_congruence_transparency_isolation_and_clear() {
 
     // 2. Switching to `TransparencyMode::Reducible` MUST ignore `uf_parent` (soundness isolation!).
     c.transparency = TransparencyMode::Reducible;
-    c.h.memo[vd1 as usize] = Memo::default();
-    c.h.memo[vd2 as usize] = Memo::default();
+    c.h.slots[vd1 as usize].memo = Memo::default();
+    c.h.slots[vd2 as usize].memo = Memo::default();
     assert!(
         !c.eq(vd1, vx).unwrap(),
         "Reducible query must not inherit TransparencyMode::All uf_parent union"
@@ -425,7 +423,7 @@ fn uf_parent_transitivity_congruence_transparency_isolation_and_clear() {
 
     // 3. `Heap::clear()` resets `uf_parent` cleanly.
     c.h.clear();
-    assert_eq!(c.h.uf_parent.len(), c.h.val.len());
+    assert_eq!(c.h.uf_parent.len(), c.h.slots.len());
     assert_eq!(c.h.uf_find(1), 1);
 }
 
@@ -816,7 +814,7 @@ fn uf_parent_k_reduce_memo_core_hit_and_iota_struct_eta_stay_impure() {
     let vk = c.eval(k_app.0, 0).unwrap();
     let vprop = c.eval(prop.0, 0).unwrap();
     assert_eq!(c.core(vk).unwrap(), vprop);
-    assert_eq!(c.h.memo[vk as usize].wh_raw(), 0);
+    assert_eq!(c.h.slots[vk as usize].memo.wh_raw(), 0);
     assert!(
         c.h.k_impure_core.contains(&vk),
         "K-reduced core() must record vk in k_impure_core"
@@ -824,7 +822,7 @@ fn uf_parent_k_reduce_memo_core_hit_and_iota_struct_eta_stay_impure() {
     assert_ne!(c.h.uf_find(vk), c.h.uf_find(vprop));
     assert_eq!(c.whnf(vk).unwrap(), vprop);
     assert_eq!(
-        c.h.memo[vk as usize].wh_raw(),
+        c.h.slots[vk as usize].memo.wh_raw(),
         vprop | ABS,
         "whnf() hitting K-reduced core must tag Memo::wh with ABS"
     );
@@ -847,7 +845,7 @@ fn uf_parent_k_reduce_memo_core_hit_and_iota_struct_eta_stay_impure() {
     assert!(c.h.k_impure_core.contains(&vbox));
     assert_ne!(c.h.uf_find(vbox), c.h.uf_find(vbox_res));
     assert_eq!(c.whnf(vbox).unwrap(), vbox_res);
-    assert_eq!(c.h.memo[vbox as usize].wh_raw(), vbox_res | ABS);
+    assert_eq!(c.h.slots[vbox as usize].memo.wh_raw(), vbox_res | ABS);
     assert_ne!(c.h.uf_find(vbox), c.h.uf_find(vbox_res));
     assert!(c.eq(vbox, vbox_res).unwrap());
     assert_ne!(c.h.uf_find(vbox), c.h.uf_find(vbox_res));
@@ -1447,19 +1445,21 @@ fn issue389_p1_heap_clear_for_wave_reuse_preserves_canonical_sort0() {
     let mut heap = Heap::new();
     // Force growth beyond wave-reuse shrink thresholds before resetting.
     for i in 0..70_000u32 {
-        heap.val.push(Val::Sort(i));
-        heap.memo.push(Memo::default());
+        heap.slots.push(crate::ValEntry {
+            val: Val::Sort(i),
+            memo: Memo::default(),
+        });
     }
     heap.clear_for_wave_reuse();
     let mut checker = Check::with_heap(&program, prim, &naturals, heap, None);
-    assert_eq!(checker.h.val.len(), 2);
+    assert_eq!(checker.h.slots.len(), 2);
     assert_eq!(
         checker.v(Val::Sort(0)),
         1,
         "canonical Val::Sort(0) must map to V=1 after clear_for_wave_reuse"
     );
     assert_eq!(
-        checker.h.val.len(),
+        checker.h.slots.len(),
         2,
         "v(Val::Sort(0)) must hit existing ids entry instead of allocating duplicate V=2"
     );
@@ -1555,7 +1555,7 @@ fn issue390_v2tx_monotonic_add_decl_preserves_cache_and_rollback_invalidates() {
             .query_cache
             .heap
             .as_ref()
-            .map(|h| h.val.len())
+            .map(|h| h.slots.len())
             .unwrap_or(0);
         assert!(vals_before_add > 2, "heap should be warm before add_decl");
 
@@ -1578,7 +1578,7 @@ fn issue390_v2tx_monotonic_add_decl_preserves_cache_and_rollback_invalidates() {
             .query_cache
             .heap
             .as_ref()
-            .map(|h| h.val.len())
+            .map(|h| h.slots.len())
             .unwrap_or(0);
         assert!(
             vals_after_add >= vals_before_add,
@@ -1994,10 +1994,15 @@ fn issue390_p0_tx_add_decl_heap_maybe_clear_invalidates_cached_local_ctx() {
     let h = tx.query_cache.heap.as_mut().expect("warm heap");
     h.val_limit = 350_000;
     let target_pre = 260_000usize;
-    if h.val.len() < target_pre {
-        let start = h.val.len();
-        h.val.resize(target_pre, Val::Sort(0));
-        h.memo.resize(target_pre, Memo::default());
+    if h.slots.len() < target_pre {
+        let start = h.slots.len();
+        h.slots.resize(
+            target_pre,
+            crate::ValEntry {
+                val: Val::Sort(0),
+                memo: Memo::default(),
+            },
+        );
         h.uf_parent.extend((start as u32)..(target_pre as u32));
     }
     let clears_before = h.clear_count;
@@ -2059,20 +2064,22 @@ fn issue390_p1_heap_clear_for_reuse_preserves_canonical_sort0() {
     let naturals = SharedNaturals::default();
     let mut heap = Heap::new();
     for i in 0..70_000u32 {
-        heap.val.push(Val::Sort(i));
-        heap.memo.push(Memo::default());
+        heap.slots.push(crate::ValEntry {
+            val: Val::Sort(i),
+            memo: Memo::default(),
+        });
     }
     let prev_clears = heap.clear_count;
     heap.clear_for_reuse();
     assert_eq!(heap.clear_count, prev_clears + 1);
     let mut checker = Check::with_heap(&program, prim, &naturals, heap, None);
-    assert_eq!(checker.h.val.len(), 2);
+    assert_eq!(checker.h.slots.len(), 2);
     assert_eq!(
         checker.v(Val::Sort(0)),
         1,
         "canonical Val::Sort(0) must remain V=1 after clear_for_reuse"
     );
-    assert_eq!(checker.h.val.len(), 2);
+    assert_eq!(checker.h.slots.len(), 2);
 }
 
 #[test]
@@ -2386,14 +2393,14 @@ fn issue390_r2_p1_tx_add_decl_clears_stale_eq_cache_for_new_def() {
     let (v_axa, v_axb) = {
         let h = tx.query_cache.heap.as_ref().expect("warm heap");
         let va = h
-            .val
+            .slots
             .iter()
-            .position(|v| matches!(v, Val::Const(n, 0) if *n == n_axa.0))
+            .position(|e| matches!(e.val, Val::Const(n, 0) if n == n_axa.0))
             .expect("AxA interned in heap") as V;
         let vb = h
-            .val
+            .slots
             .iter()
-            .position(|v| matches!(v, Val::Const(n, 0) if *n == n_axb.0))
+            .position(|e| matches!(e.val, Val::Const(n, 0) if n == n_axb.0))
             .expect("AxB interned in heap") as V;
         assert_eq!(
             h.equal.get(va, vb),

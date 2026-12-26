@@ -73,7 +73,7 @@ pub(crate) use self::compute::SharedNaturals;
 pub(crate) use self::error::{SmallArgs, V2Error, R};
 #[cfg(test)]
 pub(crate) use self::heap::MAX_CHECKED_BINDERS;
-pub(crate) use self::heap::{Binding, Heap, Memo, Scope, Val};
+pub(crate) use self::heap::{Binding, Heap, Memo, Scope, Val, ValEntry};
 #[cfg(test)]
 pub(crate) use self::nat::Primitives;
 pub(crate) use self::scheduler::{resolve_threads, run_program_phases, Timer};

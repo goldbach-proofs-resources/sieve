@@ -790,8 +790,8 @@ impl DenseIndex {
     }
 
     #[inline]
-    pub(crate) fn insert<T: Fingerprint + Copy>(&mut self, keys: &[T], k: T) -> Option<u32> {
-        self.register(keys.len(), k.fingerprint(), |id| keys[id] == k)
+    pub(crate) fn insert_val(&mut self, slots: &[crate::ValEntry], k: Val) -> Option<u32> {
+        self.register(slots.len(), k.fingerprint(), |id| slots[id].val == k)
     }
 
     #[inline]

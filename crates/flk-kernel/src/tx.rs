@@ -461,7 +461,7 @@ impl<'a> V2Transaction<'a> {
         };
 
         let mut heap = self.query_cache.heap.take().unwrap_or_default();
-        if heap.val.len() > 262_144 || heap.env.len() > 262_144 || heap.big_bytes > (16 << 20) {
+        if heap.slots.len() > 262_144 || heap.env.len() > 262_144 || heap.big_bytes > (16 << 20) {
             heap.clear();
             self.query_cache.local_ctx = None;
         }
@@ -838,7 +838,7 @@ impl<'a> V2Transaction<'a> {
                 if tx_transparency != TransparencyMode::All
                     || prim_or_epoch_changed
                     || delta_touches_prim
-                    || heap.val.len() > 262_144
+                    || heap.slots.len() > 262_144
                     || heap.env.len() > 262_144
                     || heap.big_bytes > (16 << 20)
                 {
