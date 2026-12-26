@@ -494,6 +494,14 @@ impl<'a> Check<'a> {
         if let Val::App(g, f_start, f_len) = self.node(f) {
             return self.apps_extend(f, g, f_start, f_len, xs);
         }
+        self.apps_non_app(f, xs)
+    }
+
+    /// Register `f` applied to `xs` when caller statically knows `f` is not `Val::App(..)`
+    /// (e.g. `TAG_CONST` application head, avoiding a `slots[f]` load).
+    #[inline]
+    pub(crate) fn apps_non_app(&mut self, f: V, xs: &[V]) -> V {
+        debug_assert!(!matches!(self.node(f), Val::App(..)));
         match xs.len() {
             1 => self.reg1(f, xs[0]),
             2 => self.reg2(f, xs[0], xs[1]),

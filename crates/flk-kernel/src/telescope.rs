@@ -1005,9 +1005,9 @@ impl Check<'_> {
         let binder_base = hdr.binder_start as usize;
         let mut sub = u32::MAX;
 
-        // Checked leading-prefix cache (`GroupFact`) for wide spines (`steps >= 4`):
+        // Checked leading-prefix cache (`GroupFact`) for `steps >= 3`:
         // skips re-verifying identical leading `(f, args[0..start_k])` tuples within one session.
-        let use_prefix = steps >= 4
+        let use_prefix = steps >= 3
             && self.transparency == TransparencyMode::All
             && !self.allow_partials
             && !self.verify_active();

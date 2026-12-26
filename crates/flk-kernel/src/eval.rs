@@ -305,6 +305,67 @@ impl Check<'_> {
         v
     }
 
+    /// Fast `ValueCache` lookup for a pre-loaded `TAG_CONST` application head:
+    /// skips `TAG_BVAR`, `SORT_ZERO_RAW`, and `eval_cache_key_uses`'s BVar branches while
+    /// sharing the unified `ValueCache` with zero extra cache tables or conflict misses.
+    #[inline(always)]
+    fn eval_const_head_v(&mut self, e: E, node: source::SrcExpr, uses: u32, env: Env) -> V {
+        debug_assert_eq!(node.tag(), TAG_CONST);
+        let key = if uses != 0 && env != 0 {
+            self.h.env[env as usize].sub
+        } else {
+            0
+        };
+        let (cache_key, slot_idx, cached) = self.h.eval.probe_slot(e, key);
+        if let Some(cached) = cached {
+            if self.verify_active() {
+                if let Err(err) = self.verify_eval_hit(e, env, cached) {
+                    return self.fail_v(err);
+                }
+            }
+            return cached;
+        }
+        self.evaluate_v(e, env, cache_key, slot_idx, node, uses)
+    }
+
+    /// Outlined `arity > 16` tail for `eval_call_v`, keeping `SmallArgs` / AVX-512 reverse
+    /// and `vzeroupper` completely out of the hot `arity 1..=16` `eval_app_v` body.
+    #[cold]
+    #[inline(never)]
+    fn eval_call_wide_v(&mut self, mut call: source::SrcExpr, stack: &[V; 16], env: Env) -> V {
+        let mut tail = SmallArgs::from_slice(stack);
+        tail.reverse();
+        loop {
+            if tail.len() >= MAX_CALL_ARITY {
+                return self.fail_v(V2Error::declined("application arity limit exceeded"));
+            }
+            let v = self.eval_v(call.b(), env);
+            if v == 0 {
+                return 0;
+            }
+            tail.push(v);
+            let next_f = call.a();
+            let nslot = &self.p.nodes[next_f as usize];
+            call = nslot.expr();
+            if call.tag() != TAG_APP {
+                if call.tag() == TAG_CONST {
+                    let head = self.eval_const_head_v(next_f, call, nslot.uses, env);
+                    if head == 0 {
+                        return 0;
+                    }
+                    tail.reverse();
+                    return self.apps_non_app(head, &tail);
+                }
+                let head = self.eval_non_app_v(next_f, call, nslot.uses, env);
+                if head == 0 {
+                    return 0;
+                }
+                tail.reverse();
+                return self.apps(head, &tail);
+            }
+        }
+    }
+
     /// Evaluate a pre-loaded non-`TAG_APP` expression node without re-fetching `self.p.nodes[e]`
     /// or testing `TAG_APP`.
     #[inline(always)]
@@ -340,6 +401,13 @@ impl Check<'_> {
         let mut pslot = &self.p.nodes[f as usize];
         let mut p = pslot.expr();
         if p.tag() != TAG_APP {
+            if p.tag() == TAG_CONST {
+                let head = self.eval_const_head_v(f, p, pslot.uses, env);
+                if head == 0 {
+                    return 0;
+                }
+                return self.reg1(head, last);
+            }
             let head = self.eval_non_app_v(f, p, pslot.uses, env);
             if head == 0 {
                 return 0;
@@ -354,6 +422,13 @@ impl Check<'_> {
         pslot = &self.p.nodes[f as usize];
         p = pslot.expr();
         if p.tag() != TAG_APP {
+            if p.tag() == TAG_CONST {
+                let head = self.eval_const_head_v(f, p, pslot.uses, env);
+                if head == 0 {
+                    return 0;
+                }
+                return self.reg2(head, b, last);
+            }
             let head = self.eval_non_app_v(f, p, pslot.uses, env);
             if head == 0 {
                 return 0;
@@ -368,6 +443,13 @@ impl Check<'_> {
         pslot = &self.p.nodes[f as usize];
         p = pslot.expr();
         if p.tag() != TAG_APP {
+            if p.tag() == TAG_CONST {
+                let head = self.eval_const_head_v(f, p, pslot.uses, env);
+                if head == 0 {
+                    return 0;
+                }
+                return self.reg_fixed(head, &[c, b, last]);
+            }
             let head = self.eval_non_app_v(f, p, pslot.uses, env);
             if head == 0 {
                 return 0;
@@ -382,6 +464,13 @@ impl Check<'_> {
         pslot = &self.p.nodes[f as usize];
         p = pslot.expr();
         if p.tag() != TAG_APP {
+            if p.tag() == TAG_CONST {
+                let head = self.eval_const_head_v(f, p, pslot.uses, env);
+                if head == 0 {
+                    return 0;
+                }
+                return self.reg_fixed(head, &[d, c, b, last]);
+            }
             let head = self.eval_non_app_v(f, p, pslot.uses, env);
             if head == 0 {
                 return 0;
@@ -404,6 +493,13 @@ impl Check<'_> {
             let nslot = &self.p.nodes[next_f as usize];
             call = nslot.expr();
             if call.tag() != TAG_APP {
+                if call.tag() == TAG_CONST {
+                    let head = self.eval_const_head_v(next_f, call, nslot.uses, env);
+                    if head == 0 {
+                        return 0;
+                    }
+                    return self.apps_non_app(head, &stack[at..]);
+                }
                 let head = self.eval_non_app_v(next_f, call, nslot.uses, env);
                 if head == 0 {
                     return 0;
@@ -411,29 +507,7 @@ impl Check<'_> {
                 return self.apps(head, &stack[at..]);
             }
         }
-        let mut tail = SmallArgs::from_slice(&stack);
-        tail.reverse();
-        loop {
-            if tail.len() >= MAX_CALL_ARITY {
-                return self.fail_v(V2Error::declined("application arity limit exceeded"));
-            }
-            let v = self.eval_v(call.b(), env);
-            if v == 0 {
-                return 0;
-            }
-            tail.push(v);
-            let next_f = call.a();
-            let nslot = &self.p.nodes[next_f as usize];
-            call = nslot.expr();
-            if call.tag() != TAG_APP {
-                let head = self.eval_non_app_v(next_f, call, nslot.uses, env);
-                if head == 0 {
-                    return 0;
-                }
-                tail.reverse();
-                return self.apps(head, &tail);
-            }
-        }
+        self.eval_call_wide_v(call, &stack, env)
     }
 
     #[cfg(test)]

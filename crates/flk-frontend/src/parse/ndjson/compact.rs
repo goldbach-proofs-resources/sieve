@@ -772,14 +772,13 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         const SEP_IE: u64 = u64::from_le_bytes(*b"},\"ie\":\0");
 
         let start_c = *cur;
-        let mut c = start_c;
-        if ie.tot as usize != TOT || c >= LIMIT {
+        if ie.tot as usize != TOT || start_c >= LIMIT {
             return (rest, 0);
         }
         let Some(mut writer) = self.sink.direct_app_writer() else {
             return self.fast_app_run_8_generic(rest, cur, ie);
         };
-        if writer.len() != c as usize {
+        if writer.len() != start_c as usize {
             return self.fast_app_run_8_generic(rest, cur, ie);
         }
         let mut head4 = ie.head4;
@@ -819,13 +818,13 @@ impl<S: NdjsonSink> NdjsonParser<S> {
             if !writer.push_checked(fun, arg) {
                 break;
             }
-            c += 1;
             rest = &rest[p_sep2 + 7 + TOT..];
             if ((tail8 >> 40) as u8) < b'9' {
                 tail8 += 1u64 << 40;
             } else if ((tail8 >> 32) as u8) < b'9' {
                 tail8 = tail8 - (9u64 << 40) + (1u64 << 32);
             } else {
+                let c = writer.len() as u32;
                 ie.set(c);
                 head4 = ie.head4;
                 tail8 = ie.tail8;
@@ -836,11 +835,12 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                 }
             }
         }
-        *cur = c;
-        ie.val = c;
+        let end_c = writer.len() as u32;
+        *cur = end_c;
+        ie.val = end_c;
         ie.head4 = head4;
         ie.tail8 = tail8;
-        (rest, (c - start_c) as usize)
+        (rest, (end_c - start_c) as usize)
     }
 
     #[inline(always)]
@@ -875,14 +875,13 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         const LIMIT: u32 = 1 << 28;
 
         let start_c = *cur;
-        let mut c = start_c;
-        if ie.tot != 11 || c < 100_000_000 || c >= LIMIT {
+        if ie.tot != 11 || start_c < 100_000_000 || start_c >= LIMIT {
             return self.fast_app_run_9_generic(rest, cur, ie);
         }
         let Some(mut writer) = self.sink.direct_app_writer() else {
             return self.fast_app_run_9_generic(rest, cur, ie);
         };
-        if writer.len() != c as usize {
+        if writer.len() != start_c as usize {
             return self.fast_app_run_9_generic(rest, cur, ie);
         }
         let mut head4 = ie.head4;
@@ -930,13 +929,13 @@ impl<S: NdjsonSink> NdjsonParser<S> {
             if !writer.push_checked(fun, arg) {
                 break;
             }
-            c += 1;
             rest = &rest[p_sep2 + 18..];
             if ((tail8 >> 40) as u8) < b'9' {
                 tail8 += 1u64 << 40;
             } else if ((tail8 >> 32) as u8) < b'9' {
                 tail8 = tail8 - (9u64 << 40) + (1u64 << 32);
             } else {
+                let c = writer.len() as u32;
                 ie.set(c);
                 head4 = ie.head4;
                 tail8 = ie.tail8;
@@ -947,11 +946,12 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                 }
             }
         }
-        *cur = c;
-        ie.val = c;
+        let end_c = writer.len() as u32;
+        *cur = end_c;
+        ie.val = end_c;
         ie.head4 = head4;
         ie.tail8 = tail8;
-        (rest, (c - start_c) as usize)
+        (rest, (end_c - start_c) as usize)
     }
 
     /// Word-level fixed-template decoder for canonical `const` records with 0, 1, or 2 universe
