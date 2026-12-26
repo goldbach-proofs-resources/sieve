@@ -71,7 +71,13 @@ struct DecideScratch {
     known: Vec<(Name, bool)>,
     left: Form,
     right: Form,
+    shared_rhs: Form,
     seen: Map<U, u32>,
+    pos_seen: Map<U, PosState>,
+    flat_stack: Vec<(U, u32)>,
+    pos_stack: Vec<(U, bool)>,
+    pos_chain: Vec<U>,
+    max_stack: Vec<(U, U, bool)>,
     branches: usize,
 }
 
@@ -94,6 +100,9 @@ impl Default for LevelLeqCache {
 }
 
 impl LevelLeqCache {
+    #[cfg(not(target_arch = "wasm32"))]
+    const BITS: u32 = 15;
+    #[cfg(target_arch = "wasm32")]
     const BITS: u32 = 12;
     const SLOTS: usize = 1 << Self::BITS;
     const GEN_SHIFT: u32 = 53;
@@ -717,14 +726,26 @@ impl Levels {
         }
     }
 
+    #[inline]
+    fn form_leq(left: &Form, right: &Form) -> bool {
+        left.min <= right.min
+            && left
+                .args
+                .iter()
+                .all(|(x, k)| right.args.iter().any(|(y, j)| x == y && j >= k))
+    }
+
     fn leq_max_iter(&mut self, root_a: U, x: U, y: U, root_b: U) -> R<bool> {
-        let mut stack: Vec<(U, U, bool)> = vec![
-            (root_a, root_b, true),
-            (y, root_b, false),
-            (x, root_b, false),
-        ];
         let mut scratch = std::mem::take(&mut self.scratch);
         scratch.branches = 0;
+        let mut stack = std::mem::take(&mut scratch.max_stack);
+        stack.clear();
+        stack.push((root_a, root_b, true));
+        stack.push((y, root_b, false));
+        stack.push((x, root_b, false));
+        // Lazily flattened `root_b` form under `known = []` (`None` = uncomputed,
+        // `Some(true)` = `shared_rhs` valid & IMax-free, `Some(false)` = has undecided IMax).
+        let mut shared_rhs_state: Option<bool> = None;
         let res = (|| {
             while let Some((mut a, mut b, post)) = stack.pop() {
                 if post {
@@ -768,7 +789,43 @@ impl Levels {
                     stack.push((mx, b, false));
                     continue;
                 }
-                let r = self.leq_non_max(a, b, &mut scratch)?;
+                let r = if b == root_b {
+                    match (self.nodes[a as usize], self.nodes[b as usize]) {
+                        (_, KLevel::Succ(sy)) if a == sy => true,
+                        (_, KLevel::Max(mx, my)) if a == mx || a == my => true,
+                        (_, KLevel::IMax(_, my)) if a == my => true,
+                        _ => {
+                            if shared_rhs_state.is_none() {
+                                scratch.shared_rhs.clear();
+                                let mut need_b = None;
+                                let mut shared_rhs = std::mem::take(&mut scratch.shared_rhs);
+                                self.flatten(root_b, 0, &[], &mut shared_rhs, &mut need_b, &mut scratch)?;
+                                scratch.shared_rhs = shared_rhs;
+                                shared_rhs_state = Some(need_b.is_none());
+                            }
+                            if shared_rhs_state == Some(true) {
+                                scratch.left.clear();
+                                let mut need_a = None;
+                                let mut left = std::mem::take(&mut scratch.left);
+                                self.flatten(a, 0, &[], &mut left, &mut need_a, &mut scratch)?;
+                                let res_opt = if need_a.is_none() {
+                                    Some(Self::form_leq(&left, &scratch.shared_rhs))
+                                } else {
+                                    None
+                                };
+                                scratch.left = left;
+                                match res_opt {
+                                    Some(ans) => ans,
+                                    None => self.decide(a, b, &mut scratch)?,
+                                }
+                            } else {
+                                self.decide(a, b, &mut scratch)?
+                            }
+                        }
+                    }
+                } else {
+                    self.leq_non_max(a, b, &mut scratch)?
+                };
                 self.le.put(a, b, r);
                 if !r {
                     self.cache_open_leq_false(&stack);
@@ -777,6 +834,8 @@ impl Levels {
             }
             Ok(true)
         })();
+        stack.clear();
+        scratch.max_stack = stack;
         self.scratch = scratch;
         res
     }
@@ -815,48 +874,44 @@ impl Levels {
     }
 
     fn decide_step(&self, a: U, b: U, scratch: &mut DecideScratch) -> R<DecideStep> {
-        let known = &scratch.known;
+        let known = std::mem::take(&mut scratch.known);
         let mut left = std::mem::take(&mut scratch.left);
         let mut right = std::mem::take(&mut scratch.right);
-        let mut seen = std::mem::take(&mut scratch.seen);
         left.clear();
         right.clear();
-        seen.clear();
         let mut need: Option<Name> = None;
-        self.flatten(a, 0, known, &mut left, &mut need, &mut seen)?;
+        self.flatten(a, 0, &known, &mut left, &mut need, scratch)?;
         if let Some(var) = need {
+            scratch.known = known;
             scratch.left = left;
             scratch.right = right;
-            scratch.seen = seen;
             return Ok(DecideStep::Split(var));
         }
-        seen.clear();
-        self.flatten(b, 0, known, &mut right, &mut need, &mut seen)?;
+        self.flatten(b, 0, &known, &mut right, &mut need, scratch)?;
         let r = if need.is_some() {
+            let mut seen = std::mem::take(&mut scratch.seen);
             seen.clear();
-            if self.at(b, known, None, &mut seen)? < left.min {
+            let res = if self.at(b, &known, None, &mut seen)? < left.min {
                 false
             } else {
                 let mut ok = true;
                 for &(n, k) in &left.args {
                     seen.clear();
-                    if self.at(b, known, Some(n), &mut seen)? < HIGH_VALUE + k {
+                    if self.at(b, &known, Some(n), &mut seen)? < HIGH_VALUE + k {
                         ok = false;
                         break;
                     }
                 }
                 ok
-            }
+            };
+            scratch.seen = seen;
+            res
         } else {
-            left.min <= right.min
-                && left
-                    .args
-                    .iter()
-                    .all(|(x, k)| right.args.iter().any(|(y, j)| x == y && j >= k))
+            Self::form_leq(&left, &right)
         };
+        scratch.known = known;
         scratch.left = left;
         scratch.right = right;
-        scratch.seen = seen;
         Ok(DecideStep::Done(r))
     }
 
@@ -953,9 +1008,28 @@ impl Levels {
         root: U,
         known: &[(Name, bool)],
         seen: &mut Map<U, PosState>,
+        stack: &mut Vec<(U, bool)>,
+        imax_chain: &mut Vec<U>,
     ) -> R<PosState> {
-        let mut stack: Vec<(U, bool)> = vec![(root, false)];
-        let mut imax_chain: Vec<U> = Vec::new();
+        // Fast inline leaf/nonzero check before touching `seen` HashMap.
+        if root == 0 {
+            return Ok(PosState::Zero);
+        }
+        if self.nonzero(root) {
+            return Ok(PosState::Positive);
+        }
+        if let Some(&st) = seen.get(&root) {
+            return Ok(st);
+        }
+        if let KLevel::Param(n) = self.nodes[root as usize] {
+            return Ok(match known.iter().find(|x| x.0 == n) {
+                None => PosState::Undecided(n),
+                Some((_, false)) => PosState::Zero,
+                Some((_, true)) => PosState::Positive,
+            });
+        }
+        stack.clear();
+        stack.push((root, false));
         while let Some((mut a, post)) = stack.pop() {
             if seen.contains_key(&a) {
                 continue;
@@ -964,35 +1038,35 @@ impl Levels {
                 imax_chain.clear();
                 loop {
                     if a == 0 {
-                        for &id in &imax_chain {
+                        for &id in imax_chain.iter() {
                             seen.insert(id, PosState::Zero);
                         }
                         seen.insert(0, PosState::Zero);
                         break;
                     }
                     if self.nonzero(a) {
-                        for &id in &imax_chain {
+                        for &id in imax_chain.iter() {
                             seen.insert(id, PosState::Positive);
                         }
                         seen.insert(a, PosState::Positive);
                         break;
                     }
                     if let Some(&st) = seen.get(&a) {
-                        for &id in &imax_chain {
+                        for &id in imax_chain.iter() {
                             seen.insert(id, st);
                         }
                         break;
                     }
                     match self.nodes[a as usize] {
                         KLevel::Zero => {
-                            for &id in &imax_chain {
+                            for &id in imax_chain.iter() {
                                 seen.insert(id, PosState::Zero);
                             }
                             seen.insert(a, PosState::Zero);
                             break;
                         }
                         KLevel::Succ(_) => {
-                            for &id in &imax_chain {
+                            for &id in imax_chain.iter() {
                                 seen.insert(id, PosState::Positive);
                             }
                             seen.insert(a, PosState::Positive);
@@ -1004,7 +1078,7 @@ impl Levels {
                                 Some((_, false)) => PosState::Zero,
                                 Some((_, true)) => PosState::Positive,
                             };
-                            for &id in &imax_chain {
+                            for &id in imax_chain.iter() {
                                 seen.insert(id, st);
                             }
                             seen.insert(a, st);
@@ -1015,7 +1089,7 @@ impl Levels {
                             a = y;
                         }
                         KLevel::Max(x, y) => {
-                            for &id in &imax_chain {
+                            for &id in imax_chain.iter() {
                                 stack.push((id, true));
                             }
                             stack.push((a, true));
@@ -1062,16 +1136,19 @@ impl Levels {
         known: &[(Name, bool)],
         out: &mut Form,
         need: &mut Option<Name>,
-        seen: &mut Map<U, u32>,
+        scratch: &mut DecideScratch,
     ) -> R<()> {
-        let mut pos_seen: Map<U, PosState> = Map::default();
-        let mut stack: Vec<(U, u32)> = vec![(root, root_add)];
-        while let Some((mut a, mut add)) = stack.pop() {
+        let mut inline_seen = [(0u32, 0u32); 16];
+        let mut inline_len = 0usize;
+        let mut using_map = false;
+        let mut pos_ready = false;
+
+        let mut stack = std::mem::take(&mut scratch.flat_stack);
+        stack.clear();
+        let mut a = root;
+        let mut add = root_add;
+        let res = 'outer: loop {
             loop {
-                if seen.get(&a).is_some_and(|&n| n >= add) {
-                    break;
-                }
-                seen.insert(a, add);
                 match self.nodes[a as usize] {
                     KLevel::Zero => {
                         out.min = out.min.max(add);
@@ -1093,27 +1170,123 @@ impl Levels {
                         add += 1;
                     }
                     KLevel::Max(x, y) => {
+                        if using_map {
+                            if scratch.seen.get(&a).is_some_and(|&n| n >= add) {
+                                break;
+                            }
+                            scratch.seen.insert(a, add);
+                        } else {
+                            let mut found = false;
+                            let mut skip = false;
+                            for entry in &mut inline_seen[..inline_len] {
+                                if entry.0 == a {
+                                    found = true;
+                                    if entry.1 >= add {
+                                        skip = true;
+                                    } else {
+                                        entry.1 = add;
+                                    }
+                                    break;
+                                }
+                            }
+                            if skip {
+                                break;
+                            }
+                            if !found {
+                                if inline_len < 16 {
+                                    inline_seen[inline_len] = (a, add);
+                                    inline_len += 1;
+                                } else {
+                                    scratch.seen.clear();
+                                    for &(k, v) in &inline_seen {
+                                        scratch.seen.insert(k, v);
+                                    }
+                                    scratch.seen.insert(a, add);
+                                    using_map = true;
+                                }
+                            }
+                        }
                         stack.push((y, add));
                         a = x;
                     }
-                    KLevel::IMax(x, y) => match self.positive(y, known, &mut pos_seen)? {
-                        PosState::Positive => {
-                            stack.push((y, add));
-                            a = x;
+                    KLevel::IMax(x, y) => {
+                        if using_map {
+                            if scratch.seen.get(&a).is_some_and(|&n| n >= add) {
+                                break;
+                            }
+                            scratch.seen.insert(a, add);
+                        } else {
+                            let mut found = false;
+                            let mut skip = false;
+                            for entry in &mut inline_seen[..inline_len] {
+                                if entry.0 == a {
+                                    found = true;
+                                    if entry.1 >= add {
+                                        skip = true;
+                                    } else {
+                                        entry.1 = add;
+                                    }
+                                    break;
+                                }
+                            }
+                            if skip {
+                                break;
+                            }
+                            if !found {
+                                if inline_len < 16 {
+                                    inline_seen[inline_len] = (a, add);
+                                    inline_len += 1;
+                                } else {
+                                    scratch.seen.clear();
+                                    for &(k, v) in &inline_seen {
+                                        scratch.seen.insert(k, v);
+                                    }
+                                    scratch.seen.insert(a, add);
+                                    using_map = true;
+                                }
+                            }
                         }
-                        PosState::Undecided(guard) => {
-                            *need = Some(guard);
-                            return Ok(());
+                        if !pos_ready {
+                            scratch.pos_seen.clear();
+                            pos_ready = true;
                         }
-                        PosState::Zero => {
-                            out.min = out.min.max(add);
-                            break;
+                        let st = match self.positive(
+                            y,
+                            known,
+                            &mut scratch.pos_seen,
+                            &mut scratch.pos_stack,
+                            &mut scratch.pos_chain,
+                        ) {
+                            Ok(st) => st,
+                            Err(err) => break 'outer Err(err),
+                        };
+                        match st {
+                            PosState::Positive => {
+                                stack.push((y, add));
+                                a = x;
+                            }
+                            PosState::Undecided(guard) => {
+                                *need = Some(guard);
+                                break 'outer Ok(());
+                            }
+                            PosState::Zero => {
+                                out.min = out.min.max(add);
+                                break;
+                            }
                         }
-                    },
+                    }
                 }
             }
-        }
-        Ok(())
+            if let Some((na, nadd)) = stack.pop() {
+                a = na;
+                add = nadd;
+            } else {
+                break Ok(());
+            }
+        };
+        stack.clear();
+        scratch.flat_stack = stack;
+        res
     }
 }
 
