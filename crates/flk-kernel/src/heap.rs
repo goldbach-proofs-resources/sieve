@@ -162,6 +162,48 @@ pub(crate) const EIGEN_CACHE_BITS: u32 = 12;
 pub(crate) const EIGEN_CACHE_LEN: usize = 1 << EIGEN_CACHE_BITS;
 pub(crate) const PROJ_DEF_BITS: u32 = 14;
 pub(crate) const PROJ_DEF_LEN: usize = 1 << PROJ_DEF_BITS;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const FAST_PREFIX_BITS: u32 = 16;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const FAST_PREFIX_BITS: u32 = 13;
+pub(crate) const FAST_PREFIX_LEN: usize = 1 << FAST_PREFIX_BITS;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const SLOW_PREFIX_BITS: u32 = 15;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const SLOW_PREFIX_BITS: u32 = 12;
+pub(crate) const SLOW_PREFIX_LEN: usize = 1 << SLOW_PREFIX_BITS;
+
+/// 16-byte direct-mapped checked leading-prefix entry for `infer_app_tele_fast_verify`
+/// (`all_binders_fast == 1`). References immutable `Heap::args[prev_start..+prev_steps]`
+/// within the current `Heap` session (`gen` bumped O(1) on `Heap::clear()`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FastPrefixSlot {
+    pub(crate) f: V,
+    pub(crate) prev_start: u32,
+    pub(crate) arg0: V,
+    pub(crate) prev_steps: u16,
+    pub(crate) gen: u16,
+}
+
+const _: () = assert!(std::mem::size_of::<FastPrefixSlot>() == 16);
+
+/// 64-byte (1 cache line) direct-mapped checked leading-prefix entry for `infer_app_v::<true>`
+/// (`all_binders_fast == 0`), caching the exact incremental `Env` after each of the first
+/// `saved_len <= 12` verified binders so sibling calls skip domain `eval`, `check_ok`, and `push`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SlowPrefixSlot {
+    pub(crate) f: V,
+    pub(crate) prev_start: u32,
+    pub(crate) arg0: V,
+    pub(crate) gen: u16,
+    pub(crate) saved_len: u8,
+    pub(crate) _pad: u8,
+    pub(crate) envs: [Env; 12],
+}
+
+const _: () = assert!(std::mem::size_of::<SlowPrefixSlot>() == 64);
 
 /// Cached syntactic single-field extraction for `try_lazy_proj_def_chain`.
 /// Keyed by `(def_name, sname, field_idx, args_len)`; immutable per `ProgramView`.
@@ -313,6 +355,11 @@ pub(crate) struct Heap {
     /// L2-resident 384 KiB direct-mapped `(def_name, field_idx, args_len, sname)` cache for
     /// `try_lazy_proj_def_chain` (immutable per `ProgramView`; cleared on program invalidation).
     pub(crate) proj_def_cache: Option<Box<[ProjDefCacheSlot; PROJ_DEF_LEN]>>,
+    /// Lazily allocated 256 KiB direct-mapped checked leading-prefix cache for `all_binders_fast`.
+    pub(crate) fast_prefix_cache: Option<Box<[FastPrefixSlot; FAST_PREFIX_LEN]>>,
+    /// Lazily allocated 512 KiB direct-mapped checked leading-prefix cache for `!all_binders_fast`.
+    pub(crate) slow_prefix_cache: Option<Box<[SlowPrefixSlot; SLOW_PREFIX_LEN]>>,
+    pub(crate) prefix_gen: u16,
     pub(crate) eval: ValueCache,
     pub(crate) evp: EvpCache,
     pub(crate) copies: CopyCache,
@@ -473,6 +520,9 @@ impl Heap {
             root_cache: None,
             eigen_cache: None,
             proj_def_cache: None,
+            fast_prefix_cache: None,
+            slow_prefix_cache: None,
+            prefix_gen: 1,
             eval: ValueCache::default(),
             evp: EvpCache::with_bits(evp_target_bits),
             copies: CopyCache::with_bits(copy_memo_bits, copy_dedup_bits),
@@ -622,6 +672,19 @@ impl Heap {
         if let Some(cache) = self.eigen_cache.as_deref_mut() {
             cache.fill((0, 0));
         }
+        if self.fast_prefix_cache.is_some() || self.slow_prefix_cache.is_some() {
+            if self.prefix_gen == u16::MAX {
+                if let Some(c) = self.fast_prefix_cache.as_deref_mut() {
+                    c.fill(FastPrefixSlot::default());
+                }
+                if let Some(c) = self.slow_prefix_cache.as_deref_mut() {
+                    c.fill(SlowPrefixSlot::default());
+                }
+                self.prefix_gen = 1;
+            } else {
+                self.prefix_gen += 1;
+            }
+        }
         self.eval.clear();
         self.evp.clear();
         self.roots.clear();
@@ -720,6 +783,8 @@ impl Heap {
             self.env.shrink_to(65_536);
         }
         self.proj_def_cache = None;
+        self.fast_prefix_cache = None;
+        self.slow_prefix_cache = None;
         self.evp.drop_storage();
         self.copies.drop_storage();
         self.captures.clear_all();
@@ -772,6 +837,8 @@ impl Heap {
             self.checked_binders = Vec::new();
         }
         self.proj_def_cache = None;
+        self.fast_prefix_cache = None;
+        self.slow_prefix_cache = None;
         self.evp.drop_storage();
         self.copies.drop_storage();
         self.captures.clear_all();
@@ -813,6 +880,24 @@ impl Heap {
             .into_boxed_slice()
             .try_into()
             .expect("fixed proj_def_cache size")
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_fast_prefix_cache() -> Box<[FastPrefixSlot; FAST_PREFIX_LEN]> {
+        vec![FastPrefixSlot::default(); FAST_PREFIX_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed fast_prefix_cache size")
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_slow_prefix_cache() -> Box<[SlowPrefixSlot; SLOW_PREFIX_LEN]> {
+        vec![SlowPrefixSlot::default(); SLOW_PREFIX_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed slow_prefix_cache size")
     }
 
     #[inline]
