@@ -756,6 +756,10 @@ pub(crate) struct IndEntry {
     pub(crate) returns_prop: bool,
     /// True iff `ty` is syntactically `∀ (params + indices binders), Sort(l)` with `l` syntactically non-zero.
     pub(crate) returns_type: bool,
+    /// Bit `i` (`i < 64`) is set for single-constructor structures iff field `i`'s type
+    /// syntactically ends in a WHNF-rigid non-`Pi` type (`Sort(_)` or fully-applied `Ind` with
+    /// `returns_type`), guaranteeing `Proj(ind, i, _)` and any application of it is never a proof.
+    pub(crate) not_proof_fields: u64,
     pub(crate) ctors: Box<[Name]>,
     pub(crate) all: Box<[Name]>,
 }
@@ -1144,6 +1148,8 @@ pub(crate) const NAME_FLAG_REC_TYPE_FAM: u16 = 1 << 10;
 /// `Ind`, `TYPE_CTOR`, `Quot::Type`, and `Def`/`Axiom`/`Opaque` whose type syntactically ends
 /// (after peeling `Pi`s) in `Sort(_)` or a fully-applied `Ind` with `returns_type`.
 pub(crate) const NAME_FLAG_NOT_PROOF: u16 = 1 << 11;
+/// Set on `DeclKind::Ind` whose inductive family syntactically returns a nonzero `Sort` (`returns_type`).
+pub(crate) const NAME_FLAG_TYPE_IND: u16 = 1 << 12;
 
 /// Encoded per-declaration syntactic sort return classification (`OwnedProgram::decl_sort_arity`):
 /// - `SORT_ARITY_NONE` (`0xFF`): unknown / universe-polymorphic / `>= 127` binders / `Thm` / `Ctor` / `Rec`
@@ -1597,6 +1603,54 @@ fn ty_syntactically_not_proof(
     false
 }
 
+/// Compute `IndEntry::not_proof_fields` bitmask for a single-constructor structure `ind`:
+/// bit `i < 64` is set iff field `i`'s domain type satisfies `ty_syntactically_not_proof`.
+fn compute_ind_not_proof_fields(
+    ind: &IndEntry,
+    nodes: &[SrcNode],
+    decls: &[DeclEntry],
+    by_name: &[u32],
+    inds: &[IndEntry],
+) -> u64 {
+    if ind.ctors.len() != 1 {
+        return 0;
+    }
+    let ctor_name = ind.ctors[0] as usize;
+    let Some(&ctor_ix) = by_name.get(ctor_name) else {
+        return 0;
+    };
+    if ctor_ix >= PARTIAL_BIT {
+        return 0;
+    }
+    let DeclKind::Ctor(_) = decls[ctor_ix as usize].kind else {
+        return 0;
+    };
+    let mut e = decls[ctor_ix as usize].ty;
+    for _ in 0..ind.params {
+        let Some(&node) = nodes.get(e as usize) else {
+            return 0;
+        };
+        if node.tag() != TAG_PI {
+            return 0;
+        }
+        e = node.b();
+    }
+    let mut mask = 0u64;
+    for fidx in 0..64u32 {
+        let Some(&node) = nodes.get(e as usize) else {
+            break;
+        };
+        if node.tag() != TAG_PI {
+            break;
+        }
+        if ty_syntactically_not_proof(node.a(), nodes, decls, by_name, inds) {
+            mask |= 1u64 << fidx;
+        }
+        e = node.b();
+    }
+    mask
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decl_kind_flag(
     kind: DeclKind,
@@ -1622,7 +1676,13 @@ pub(crate) fn decl_kind_flag(
             flags
         }
         DeclKind::Thm(_) => NAME_FLAG_THM,
-        DeclKind::Ind(_) => NAME_FLAG_IND | NAME_FLAG_NOT_PROOF,
+        DeclKind::Ind(ii) => {
+            if inds.get(ii as usize).is_some_and(|ind| ind.returns_type) {
+                NAME_FLAG_IND | NAME_FLAG_NOT_PROOF | NAME_FLAG_TYPE_IND
+            } else {
+                NAME_FLAG_IND | NAME_FLAG_NOT_PROOF
+            }
+        }
         DeclKind::Ctor(ci) => {
             let mut flags = NAME_FLAG_CTOR;
             if let Some(c) = ctors.get(ci as usize) {
@@ -4688,6 +4748,7 @@ impl OwnedProgram {
             v320_flags,
             returns_prop,
             returns_type,
+            not_proof_fields: 0,
             ctors: info.ctors.iter().map(|c| c.0).collect(),
             all: info.all.iter().map(|a| a.0).collect(),
         });
@@ -5558,6 +5619,16 @@ impl OwnedProgram {
         for (offset, &d) in self.decls[decls_start..].iter().enumerate() {
             let idx = decls_start + offset;
             self.decl_sort_arity[idx] = classify_decl_sort_arity(&self.nodes, levels, d.ty, d.kind);
+            if let DeclKind::Ind(ii) = d.kind {
+                let mask = compute_ind_not_proof_fields(
+                    &self.inds[ii as usize],
+                    &self.nodes,
+                    &self.decls,
+                    &self.by_name,
+                    &self.inds,
+                );
+                self.inds[ii as usize].not_proof_fields = mask;
+            }
         }
         for (offset, &d) in self.decls[decls_start..].iter().enumerate() {
             let idx = decls_start + offset;
@@ -5651,6 +5722,16 @@ impl OwnedProgram {
         self.decl_prop_dom.resize(self.decls.len(), 0);
         for (idx, &d) in self.decls.iter().enumerate() {
             self.decl_sort_arity[idx] = classify_decl_sort_arity(&self.nodes, levels, d.ty, d.kind);
+            if let DeclKind::Ind(ii) = d.kind {
+                let mask = compute_ind_not_proof_fields(
+                    &self.inds[ii as usize],
+                    &self.nodes,
+                    &self.decls,
+                    &self.by_name,
+                    &self.inds,
+                );
+                self.inds[ii as usize].not_proof_fields = mask;
+            }
         }
         for (idx, &d) in self.decls.iter().enumerate() {
             let mask = if matches!(d.kind, DeclKind::Thm(_)) {

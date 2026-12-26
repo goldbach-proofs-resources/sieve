@@ -8,8 +8,8 @@ use super::nat::{NatOp, NatStep};
 use super::source::{
     DeclKind, BVAR_MASK, NAME_FLAG_CTOR, NAME_FLAG_DEF, NAME_FLAG_HAS_PROP_DOM, NAME_FLAG_IND,
     NAME_FLAG_NOT_PROOF, NAME_FLAG_QUOT_ELIM, NAME_FLAG_REC, NAME_FLAG_REC_TYPE_FAM,
-    NAME_FLAG_STRUCT_CTOR, NAME_FLAG_THM, NAME_FLAG_TYPE_CTOR, OPEN_LEVELS, TAG_APP, TAG_BVAR,
-    TAG_CONST, TAG_LAM, TAG_PI,
+    NAME_FLAG_STRUCT_CTOR, NAME_FLAG_THM, NAME_FLAG_TYPE_CTOR, NAME_FLAG_TYPE_IND, OPEN_LEVELS,
+    TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM, TAG_PI,
 };
 use super::{Check, Scope, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V};
 
@@ -806,6 +806,36 @@ impl Check<'_> {
     }
 
     #[inline(always)]
+    fn is_non_prop_type_val(&self, ty: V) -> bool {
+        match self.node(ty) {
+            Val::Sort(_) => true,
+            Val::Const(n, _) => (self.p.name_flag(n) & NAME_FLAG_TYPE_IND) != 0,
+            Val::App(f, ..) => matches!(
+                self.node(f),
+                Val::Const(n, _) if (self.p.name_flag(n) & NAME_FLAG_TYPE_IND) != 0
+            ),
+            Val::Local(..)
+            | Val::Pi(..)
+            | Val::Lam(..)
+            | Val::Let(..)
+            | Val::Proj(..)
+            | Val::Small(_)
+            | Val::Big(_)
+            | Val::Str(_)
+            | Val::Bytes(_) => false,
+        }
+    }
+
+    #[inline(always)]
+    fn is_not_proof_proj(&self, sname: u32, fidx: u32) -> bool {
+        fidx < 64
+            && self
+                .p
+                .ind(sname)
+                .is_some_and(|ind| (ind.not_proof_fields & (1u64 << fidx)) != 0)
+    }
+
+    #[inline(always)]
     fn not_proof_val(&self, v: V) -> bool {
         match self.node(v) {
             Val::Sort(_)
@@ -814,18 +844,26 @@ impl Check<'_> {
             | Val::Big(_)
             | Val::Str(_)
             | Val::Bytes(_) => true,
+            Val::Local(_, ty) => self.is_non_prop_type_val(ty),
             Val::Const(n, _) => (self.p.name_flag(n) & NAME_FLAG_NOT_PROOF) != 0,
-            Val::App(f, ..) => matches!(
-                self.node(f),
-                Val::Const(n, _) if (self.p.name_flag(n) & NAME_FLAG_NOT_PROOF) != 0
-            ),
-            Val::Local(..) | Val::Lam(..) | Val::Let(..) | Val::Proj(..) => false,
+            Val::Proj(sname, fidx, _) => self.is_not_proof_proj(sname, fidx),
+            Val::App(f, ..) => match self.node(f) {
+                Val::Const(n, _) => (self.p.name_flag(n) & NAME_FLAG_NOT_PROOF) != 0,
+                Val::Proj(sname, fidx, _) => self.is_not_proof_proj(sname, fidx),
+                _ => false,
+            },
+            Val::Lam(..) | Val::Let(..) => false,
         }
     }
 
     #[inline(always)]
     fn proof_argument_opt(&mut self, x: V) -> Option<bool> {
-        match self.node(self.head(x)) {
+        match self.node(x) {
+            Val::Local(_, ty) => {
+                if self.is_non_prop_type_val(ty) {
+                    return Some(false);
+                }
+            }
             Val::Const(n, _) => {
                 let fl = self.p.name_flag(n);
                 if (fl & NAME_FLAG_THM) != 0 {
@@ -835,6 +873,36 @@ impl Check<'_> {
                     return Some(false);
                 }
             }
+            Val::Proj(sname, fidx, _) => {
+                if self.is_not_proof_proj(sname, fidx) {
+                    return Some(false);
+                }
+            }
+            Val::App(f, ..) => match self.node(f) {
+                Val::Const(n, _) => {
+                    let fl = self.p.name_flag(n);
+                    if (fl & NAME_FLAG_THM) != 0 {
+                        return Some(true);
+                    }
+                    if (fl & NAME_FLAG_NOT_PROOF) != 0 {
+                        return Some(false);
+                    }
+                }
+                Val::Proj(sname, fidx, _) => {
+                    if self.is_not_proof_proj(sname, fidx) {
+                        return Some(false);
+                    }
+                }
+                Val::Sort(_)
+                | Val::Small(_)
+                | Val::Big(_)
+                | Val::Str(_)
+                | Val::Bytes(_)
+                | Val::Pi(..) => {
+                    return Some(false);
+                }
+                Val::Local(..) | Val::App(..) | Val::Lam(..) | Val::Let(..) => {}
+            },
             Val::Sort(_)
             | Val::Small(_)
             | Val::Big(_)
@@ -843,7 +911,7 @@ impl Check<'_> {
             | Val::Pi(..) => {
                 return Some(false);
             }
-            Val::Local(..) | Val::App(..) | Val::Lam(..) | Val::Let(..) | Val::Proj(..) => {}
+            Val::Lam(..) | Val::Let(..) => {}
         }
         self.proof_argument_slow_opt(x)
     }
