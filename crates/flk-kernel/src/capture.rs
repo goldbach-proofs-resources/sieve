@@ -816,6 +816,37 @@ impl Check<'_> {
         let mut xs = [0u32; N];
         let mut len = 0usize;
         let mut last = 0usize;
+        while fields >= 8 && len + 4 <= N {
+            let row = self.h.env[old as usize];
+            if row.slots[3] == 0 {
+                return Err(Self::capture_loose_bvar_err());
+            }
+            debug_assert!(row.slots[0] != 0 && row.slots[1] != 0 && row.slots[2] != 0);
+            let s0 = if (fields & 1) == 0 { 1 } else { row.slots[0] };
+            let s1 = if (fields & 2) == 0 { 1 } else { row.slots[1] };
+            let s2 = if (fields & 4) == 0 { 1 } else { row.slots[2] };
+            let s3 = if (fields & 8) == 0 { 1 } else { row.slots[3] };
+            xs[len] = s0;
+            xs[len + 1] = s1;
+            xs[len + 2] = s2;
+            xs[len + 3] = s3;
+            if s3 != row.slots[3] {
+                last = len + 4;
+                scope = row.out[3];
+            } else if s2 != row.slots[2] {
+                last = len + 3;
+                scope = row.out[2];
+            } else if s1 != row.slots[1] {
+                last = len + 2;
+                scope = row.out[1];
+            } else if s0 != row.slots[0] {
+                last = len + 1;
+                scope = row.out[0];
+            }
+            len += 4;
+            old = row.out[3];
+            fields >>= 4;
+        }
         while fields != 0 {
             let row = &self.h.env[old as usize];
             let rslot = row.slots[0];
@@ -864,6 +895,37 @@ impl Check<'_> {
         let mut xs = [0u32; N];
         let mut len = 0usize;
         let mut last = 0usize;
+        while fields >= 8 && len + 4 <= N {
+            let row = self.h.env[old as usize];
+            if row.slots[3] == 0 {
+                return Err(Self::capture_loose_bvar_err());
+            }
+            debug_assert!(row.slots[0] != 0 && row.slots[1] != 0 && row.slots[2] != 0);
+            let s0 = if (fields & 1) == 0 { 1 } else { row.slots[0] };
+            let s1 = if (fields & 2) == 0 { 1 } else { row.slots[1] };
+            let s2 = if (fields & 4) == 0 { 1 } else { row.slots[2] };
+            let s3 = if (fields & 8) == 0 { 1 } else { row.slots[3] };
+            xs[len] = s0;
+            xs[len + 1] = s1;
+            xs[len + 2] = s2;
+            xs[len + 3] = s3;
+            if s3 != row.slots[3] {
+                last = len + 4;
+                scope = row.out[3];
+            } else if s2 != row.slots[2] {
+                last = len + 3;
+                scope = row.out[2];
+            } else if s1 != row.slots[1] {
+                last = len + 2;
+                scope = row.out[1];
+            } else if s0 != row.slots[0] {
+                last = len + 1;
+                scope = row.out[0];
+            }
+            len += 4;
+            old = row.out[3];
+            fields >>= 4;
+        }
         while fields != 0 {
             let row = &self.h.env[old as usize];
             let rslot = row.slots[0];

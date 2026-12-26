@@ -576,7 +576,9 @@ impl<'a> Check<'a> {
         id as V
     }
 
-    /// Zero-copy `Val::App` registration when arguments already live at `self.h.args[span_start..span_start+span_len]`.
+    /// Zero-copy `Val::App` registration when arguments already live at
+    /// `self.h.args[span_start..span_start+span_len]`, aliasing the immutable slice directly
+    /// instead of duplicating it at the tail of `self.h.args`.
     #[inline]
     pub(crate) fn reg_from_span(&mut self, f: V, span_start: usize, span_len: usize) -> V {
         if span_len == 0 {
@@ -600,10 +602,48 @@ impl<'a> Check<'a> {
             top = merge(top, self.top(x));
         }
         assert!(id < ABS as usize, "value ID overlaps abstraction tag");
-        let start = self.args_start_u32();
-        self.h
-            .args
-            .extend_from_within(span_start..span_start + span_len);
+        let start = u32::try_from(span_start).unwrap_or_else(|_| Self::args_offset_overflow());
+        self.h.val.push(Val::App(f, start, n));
+        self.h.memo.push(Memo {
+            top,
+            ..Default::default()
+        });
+        self.h.uf_parent.push(id as V);
+        id as V
+    }
+
+    /// Zero-copy fixed-arity `Val::App` registration aliasing `self.h.args[span_start..+N]`.
+    #[inline]
+    fn reg_from_span_fixed<const N: usize>(&mut self, f: V, span_start: usize) -> V {
+        debug_assert!(N >= 1);
+        let xs: [V; N] = self.h.args[span_start..span_start + N]
+            .try_into()
+            .unwrap();
+        let mut h = app_hash_init(f, xs[0]);
+        let mut i = 1;
+        while i + 1 < N {
+            h = app_hash_pair(h, xs[i], xs[i + 1]);
+            i += 2;
+        }
+        if i < N {
+            h = app_hash_step(h, xs[i]);
+        }
+        let n = N as u32;
+        let vals = &self.h.val;
+        let args = &self.h.args;
+        let id = vals.len();
+        if let Some(existing) = self.h.ids.register(id, app_hash_finish(h), |j| {
+            matches!(vals[j], Val::App(g, start, k)
+                if f == g && n == k && args[start as usize..][..N] == xs)
+        }) {
+            return existing;
+        }
+        let mut top = self.top(f);
+        for &x in &xs {
+            top = merge(top, self.top(x));
+        }
+        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+        let start = u32::try_from(span_start).unwrap_or_else(|_| Self::args_offset_overflow());
         self.h.val.push(Val::App(f, start, n));
         self.h.memo.push(Memo {
             top,
@@ -720,16 +760,10 @@ impl<'a> Check<'a> {
             return self.apps_from_span_extend(f, g, f_start, f_len, span_start, span_len);
         }
         match span_len {
-            1 => self.reg1(f, self.h.args[span_start]),
-            2 => self.reg2(f, self.h.args[span_start], self.h.args[span_start + 1]),
-            3 => {
-                let a = &self.h.args[span_start..span_start + 3];
-                self.reg_fixed(f, &[a[0], a[1], a[2]])
-            }
-            4 => {
-                let a = &self.h.args[span_start..span_start + 4];
-                self.reg_fixed(f, &[a[0], a[1], a[2], a[3]])
-            }
+            1 => self.reg_from_span_fixed::<1>(f, span_start),
+            2 => self.reg_from_span_fixed::<2>(f, span_start),
+            3 => self.reg_from_span_fixed::<3>(f, span_start),
+            4 => self.reg_from_span_fixed::<4>(f, span_start),
             _ => self.reg_from_span(f, span_start, span_len),
         }
     }
