@@ -8,7 +8,11 @@ on:
       reverse:
         type: boolean
         default: false
-        description: Start with release-fast
+        description: Start with the candidate
+      thin:
+        type: boolean
+        default: false
+        description: Compare unmodified release-fast instead of the no-LTO preflight
 
 permissions:
   contents: read
@@ -25,10 +29,12 @@ jobs:
       - name: Compare both profiles on the same checkout
         env:
           REVERSE: ${{ inputs.reverse }}
+          THIN: ${{ inputs.thin }}
         run: |
           set -euo pipefail
           args=()
           if [[ "$REVERSE" == true ]]; then args+=(--reverse); fi
+          if [[ "$THIN" == true ]]; then args+=(--thin); fi
           python3 scripts/bench_ci_profiles.py --self-test
           python3 scripts/bench_ci_profiles.py --out "$RUNNER_TEMP/profiles" "${args[@]}"
       - name: Keep raw test results and measurements
