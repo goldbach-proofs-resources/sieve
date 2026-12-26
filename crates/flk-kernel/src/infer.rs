@@ -95,7 +95,6 @@ impl Check<'_> {
     /// evaluation/sorting while preserving exact type-before-body error precedence.
     #[inline(never)]
     fn declaration_check_raw(&mut self, ty_e: E, rhs_e: E, ctx: Env, is_thm: bool) -> R<()> {
-        let mut dom_levels = SmallArgs::new();
         let mut te = ty_e;
         let mut ve = rhs_e;
         let mut tenv = ctx;
@@ -115,11 +114,9 @@ impl Check<'_> {
             if dom == 0 {
                 return Err(self.take_err());
             }
-            let uk = self.sort_u(dom);
-            if uk == u32::MAX {
+            if self.sort_u(dom) == u32::MAX {
                 return Err(self.take_err());
             }
-            dom_levels.push(uk);
             let next_te = tnode.b();
             let next_ve = vnode.b();
             tslot = self.p.node(next_te);
@@ -166,11 +163,9 @@ impl Check<'_> {
             if dom == 0 {
                 return Err(self.take_err());
             }
-            let uk = self.sort_u(dom);
-            if uk == u32::MAX {
+            if self.sort_u(dom) == u32::MAX {
                 return Err(self.take_err());
             }
-            dom_levels.push(uk);
             let next_e = rem_node.b();
             let next_slot = self.p.node(next_e);
             rem_node = next_slot.expr();
@@ -187,14 +182,12 @@ impl Check<'_> {
         if tail == 0 {
             return Err(self.take_err());
         }
-        let mut level = self.sort_u(tail);
+        // In Lean 4, `imax(u_0, imax(..., tail_level)) == 0` iff `tail_level == 0`, so
+        // non-theorem declarations never need the folded Pi level and theorems only need
+        // `tail_level == 0` after verifying each domain is a valid `Sort`.
+        let level = self.sort_u(tail);
         if level == u32::MAX {
             return Err(self.take_err());
-        }
-        if level != 0 {
-            for &uk in dom_levels.iter().rev() {
-                level = self.h.levels.imax(uk, level);
-            }
         }
         if is_thm && level != 0 {
             return Err(V2Error::invalid(
@@ -881,8 +874,17 @@ impl Check<'_> {
                             } else {
                                 self.eigen(d, merge(self.top(v), self.top(t)))
                             };
+                            let v_zero0 = (vu & BVAR_MASK) == 0;
+                            let t_zero0 = (tu & BVAR_MASK) == 0;
+                            let same_env0 = s.1 == r.1
+                                && v_zero0 == t_zero0
+                                && (v_zero0 || ((vu & 1) != 0) == ((tu & 1) != 0));
                             let mut venv = self.extend_with_uses(s.1, x0, vu);
-                            let mut tenv = self.extend_with_uses(r.1, x0, tu);
+                            let mut tenv = if same_env0 {
+                                venv
+                            } else {
+                                self.extend_with_uses(r.1, x0, tu)
+                            };
                             while vnode.tag() == TAG_LAM && tnode.tag() == TAG_PI {
                                 if !self.tick_step_ok() {
                                     return false;
@@ -961,9 +963,18 @@ impl Check<'_> {
                                     }
                                 };
                                 ve = next_ve;
-                                venv = self.extend_with_uses(venv, x, vu);
                                 te = next_te;
-                                tenv = self.extend_with_uses(tenv, x, tu);
+                                let v_zero = (vu & BVAR_MASK) == 0;
+                                let t_zero = (tu & BVAR_MASK) == 0;
+                                let same_env = venv == tenv
+                                    && v_zero == t_zero
+                                    && (v_zero || ((vu & 1) != 0) == ((tu & 1) != 0));
+                                venv = self.extend_with_uses(venv, x, vu);
+                                tenv = if same_env {
+                                    venv
+                                } else {
+                                    self.extend_with_uses(tenv, x, tu)
+                                };
                             }
                             t = if tnode.tag() == TAG_BVAR {
                                 self.slot_v(tenv, tnode.b())

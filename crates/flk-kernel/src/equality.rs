@@ -148,33 +148,37 @@ impl Check<'_> {
     }
 
     #[inline]
-    fn args_uf_congruent_spans(&mut self, sa: usize, sb: usize, n: usize) -> bool {
+    fn args_uf_first_diff(&mut self, sa: usize, sb: usize, n: usize) -> usize {
         match n {
-            0 => true,
+            0 => 0,
             1 => {
                 let x = self.h.args[sa];
                 let y = self.h.args[sb];
-                x == y || self.h.uf_same(x, y)
+                usize::from(x == y || self.h.uf_same(x, y))
             }
             2 => {
                 let x0 = self.h.args[sa];
                 let y0 = self.h.args[sb];
                 if x0 != y0 && !self.h.uf_same(x0, y0) {
-                    return false;
+                    return 0;
                 }
                 let x1 = self.h.args[sa + 1];
                 let y1 = self.h.args[sb + 1];
-                x1 == y1 || self.h.uf_same(x1, y1)
+                if x1 == y1 || self.h.uf_same(x1, y1) {
+                    2
+                } else {
+                    1
+                }
             }
             _ => {
                 for i in 0..n {
                     let x = self.h.args[sa + i];
                     let y = self.h.args[sb + i];
                     if x != y && !self.h.uf_same(x, y) {
-                        return false;
+                        return i;
                     }
                 }
-                true
+                n
             }
         }
     }
@@ -334,8 +338,17 @@ impl Check<'_> {
                 } else {
                     self.eigen(d, merge(self.scope_top(s), self.scope_top(t)))
                 };
+                let s_zero0 = (su & BVAR_MASK) == 0;
+                let t_zero0 = (tu & BVAR_MASK) == 0;
+                let same_env0 = s.1 == t.1
+                    && s_zero0 == t_zero0
+                    && (s_zero0 || ((su & 1) != 0) == ((tu & 1) != 0));
                 let mut senv = self.extend_with_uses(s.1, x0, su);
-                let mut tenv = self.extend_with_uses(t.1, x0, tu);
+                let mut tenv = if same_env0 {
+                    senv
+                } else {
+                    self.extend_with_uses(t.1, x0, tu)
+                };
                 while (se != te || senv != tenv) && snode.tag() == raw_tag && tnode.tag() == raw_tag
                 {
                     if !self.tick_step_ok() {
@@ -393,9 +406,18 @@ impl Check<'_> {
                         }
                     };
                     se = next_se;
-                    senv = self.extend_with_uses(senv, x, su);
                     te = next_te;
-                    tenv = self.extend_with_uses(tenv, x, tu);
+                    let s_zero = (su & BVAR_MASK) == 0;
+                    let t_zero = (tu & BVAR_MASK) == 0;
+                    let same_env = senv == tenv
+                        && s_zero == t_zero
+                        && (s_zero || ((su & 1) != 0) == ((tu & 1) != 0));
+                    senv = self.extend_with_uses(senv, x, su);
+                    tenv = if same_env {
+                        senv
+                    } else {
+                        self.extend_with_uses(tenv, x, tu)
+                    };
                 }
                 if se == te && senv == tenv {
                     return Some(true);
@@ -845,7 +867,12 @@ impl Check<'_> {
         4
     }
 
+    #[inline(always)]
     fn eq_args_opt(&mut self, a: V, b: V) -> Option<bool> {
+        self.eq_args_opt_from(a, b, 0)
+    }
+
+    fn eq_args_opt_from(&mut self, a: V, b: V, start_i: usize) -> Option<bool> {
         let f = self.head(a);
         let g = self.head(b);
         let (sa, n) = self.arg_span(a);
@@ -872,7 +899,7 @@ impl Check<'_> {
         let prop_mask = self.head_prop_dom(f);
         // O(1) trailing cheap-refutation peek (handles `refute-cheap-last` without scanning
         // or sorting all arguments on every multi-arg congruence check).
-        if n >= 2 && (n > 64 || (prop_mask & (1u64 << (n - 1))) == 0) {
+        if n >= 2 && start_i + 1 < n && (n > 64 || (prop_mask & (1u64 << (n - 1))) == 0) {
             let x = self.h.args[sa + n - 1];
             let y = self.h.args[sb + n - 1];
             if x != y
@@ -890,7 +917,7 @@ impl Check<'_> {
             }
         }
         let use_uf = self.transparency == crate::TransparencyMode::All && !self.verify_bypass_eq();
-        for i in 0..n {
+        for i in start_i..n {
             let x = self.h.args[sa + i];
             let y = self.h.args[sb + i];
             if x == y || (use_uf && self.h.uf_same(x, y)) {
@@ -1021,6 +1048,8 @@ impl Check<'_> {
         let mut path0: (V, V) = (0, 0);
         let mut path_rest: Option<[(V, V); 31]> = None;
         let mut path_len = 0usize;
+        let mut path_heads_l: u64 = 0;
+        let mut path_heads_r: u64 = 0;
         let mut prev_a: V = 0;
         let mut prev_b: V = 0;
 
@@ -1042,6 +1071,7 @@ impl Check<'_> {
                 return Some(true);
             }
             let mut spec_timed_out = false;
+            let mut known_eq_prefix = 0usize;
             match (self.node(a), self.node(b)) {
                 (Val::Sort(l), Val::Sort(r)) => {
                     let res = self.h.levels.eq(l, r);
@@ -1057,44 +1087,44 @@ impl Check<'_> {
                 (Val::Bytes(i), Val::Bytes(j)) => {
                     return Some(self.p_bytes(i) == self.p_bytes(j));
                 }
-                (Val::App(f, sa, na), Val::App(g, sb, nb))
-                    if use_uf
-                        && na == nb
-                        && (f == g || self.h.uf_same(f, g))
-                        && self.args_uf_congruent_spans(sa as usize, sb as usize, na as usize) =>
-                {
-                    return Some(true);
-                }
-                (Val::Proj(n, i, x), Val::Proj(m, j, y))
-                    if n == m && i == j && use_uf && self.h.uf_same(x, y) =>
-                {
-                    return Some(true);
-                }
-                (Val::App(f, ..), Val::App(g, ..))
+                (Val::App(f, sa, na), Val::App(g, sb, nb)) => {
+                    if use_uf && na == nb && (f == g || self.h.uf_same(f, g)) {
+                        let first_diff =
+                            self.args_uf_first_diff(sa as usize, sb as usize, na as usize);
+                        if first_diff == na as usize {
+                            return Some(true);
+                        }
+                        if f == g {
+                            known_eq_prefix = first_diff;
+                        }
+                    }
                     if f == g
+                        && na == 1
+                        && nb == 1
                         && self.prim.nat_canonical
                         && matches!(self.node(f), Val::Const(k, 0) if k == self.prim.succ && k != 0)
-                        && self.slice(a).len() == 1
-                        && self.slice(b).len() == 1 =>
-                {
-                    a = self.slice(a)[0];
-                    b = self.slice(b)[0];
-                    if a == b || (use_uf && self.h.uf_same(a, b)) {
-                        return Some(true);
+                    {
+                        a = self.h.args[sa as usize];
+                        b = self.h.args[sb as usize];
+                        if a == b || (use_uf && self.h.uf_same(a, b)) {
+                            return Some(true);
+                        }
+                        proof_tested = false;
+                        observed = false;
+                        sep_tested = false;
+                        spec_failed = false;
+                        spec_skip = 0;
+                        spec_backoff = 1;
+                        path_len = 0;
+                        path_heads_l = 0;
+                        path_heads_r = 0;
+                        prev_a = 0;
+                        prev_b = 0;
+                        continue;
                     }
-                    proof_tested = false;
-                    observed = false;
-                    sep_tested = false;
-                    spec_failed = false;
-                    spec_skip = 0;
-                    spec_backoff = 1;
-                    path_len = 0;
-                    prev_a = 0;
-                    prev_b = 0;
-                    continue;
-                }
-                (Val::App(f, sa, 1), Val::App(g, sb, 1))
                     if f == g
+                        && na == 1
+                        && nb == 1
                         && matches!(
                             (
                                 self.node(self.h.args[sa as usize]),
@@ -1102,79 +1132,82 @@ impl Check<'_> {
                             ),
                             (Val::App(f2, _, 1), Val::App(g2, _, 1)) if f2 == f && g2 == f
                         )
-                        && self.is_type_ctor_head(f) =>
-                {
-                    let a0 = self.h.args[sa as usize];
-                    let b0 = self.h.args[sb as usize];
-                    let (na, nb, peeled) = self.peel_unary_type_ctor_chain(f, a0, b0);
-                    self.steps = self.steps.saturating_add(1 + (peeled >> 8));
-                    if self.steps >= self.budget {
-                        return self.fail_opt(V2Error::BudgetExhausted);
+                        && self.is_type_ctor_head(f)
+                    {
+                        let a0 = self.h.args[sa as usize];
+                        let b0 = self.h.args[sb as usize];
+                        let (na, nb, peeled) = self.peel_unary_type_ctor_chain(f, a0, b0);
+                        self.steps = self.steps.saturating_add(1 + (peeled >> 8));
+                        if self.steps >= self.budget {
+                            return self.fail_opt(V2Error::BudgetExhausted);
+                        }
+                        a = na;
+                        b = nb;
+                        if a == b || (use_uf && self.h.uf_same(a, b)) {
+                            return Some(true);
+                        }
+                        proof_tested = false;
+                        observed = false;
+                        sep_tested = false;
+                        spec_failed = false;
+                        spec_skip = 0;
+                        spec_backoff = 1;
+                        path_len = 0;
+                        path_heads_l = 0;
+                        path_heads_r = 0;
+                        prev_a = 0;
+                        prev_b = 0;
+                        continue;
                     }
-                    a = na;
-                    b = nb;
-                    if a == b || (use_uf && self.h.uf_same(a, b)) {
-                        return Some(true);
-                    }
-                    proof_tested = false;
-                    observed = false;
-                    sep_tested = false;
-                    spec_failed = false;
-                    spec_skip = 0;
-                    spec_backoff = 1;
-                    path_len = 0;
-                    prev_a = 0;
-                    prev_b = 0;
-                    continue;
-                }
-                (Val::App(f, ..), Val::App(g, ..))
                     if f == g
                         && !self.in_speculate
                         && matches!(
                             self.node(f),
                             Val::Const(k, _)
                                 if (self.p.name_flag(k) & (NAME_FLAG_IND | NAME_FLAG_TYPE_CTOR)) != 0
-                        ) =>
-                {
-                    return self.eq_args_opt(a, b);
-                }
-                (Val::App(..), Val::App(..))
+                        )
+                    {
+                        return self.eq_args_opt_from(a, b, known_eq_prefix);
+                    }
                     if spec_skip == 0
-                        && self.head(a) == self.head(b)
-                        && !matches!(
-                            self.node(self.head(a)),
-                            Val::Lam(..) | Val::Let(..) | Val::Local(..)
-                        ) =>
-                {
-                    let steps_before = self.steps;
-                    let rs = self.speculate(a, b, true);
-                    match self.try_opt(rs)? {
-                        Some(true) => return Some(true),
-                        None => {
-                            spec_failed = true;
-                            if self.steps > steps_before {
-                                spec_timed_out = true;
-                                spec_skip = spec_backoff;
-                                spec_backoff = spec_backoff.saturating_mul(2).min(1024);
+                        && f == g
+                        && !matches!(self.node(f), Val::Lam(..) | Val::Let(..) | Val::Local(..))
+                    {
+                        let steps_before = self.steps;
+                        let rs = self.speculate(a, b, true);
+                        match self.try_opt(rs)? {
+                            Some(true) => return Some(true),
+                            None => {
+                                spec_failed = true;
+                                if self.steps > steps_before {
+                                    spec_timed_out = true;
+                                    spec_skip = spec_backoff;
+                                    spec_backoff = spec_backoff.saturating_mul(2).min(1024);
+                                }
                             }
+                            Some(false) => {}
                         }
-                        Some(false) => {}
                     }
                 }
-                (Val::Proj(n, i, x), Val::Proj(m, j, y)) if spec_skip == 0 && n == m && i == j => {
-                    let steps_before = self.steps;
-                    let rs = self.speculate(x, y, false);
-                    match self.try_opt(rs)? {
-                        Some(true) => return Some(true),
-                        None => {
-                            spec_failed = true;
-                            if self.steps > steps_before {
-                                spec_timed_out = true;
-                                spec_skip = spec_backoff;
-                                spec_backoff = spec_backoff.saturating_mul(2).min(1024);
+                (Val::Proj(n, i, x), Val::Proj(m, j, y)) if n == m && i == j => {
+                    if use_uf && self.h.uf_same(x, y) {
+                        return Some(true);
+                    }
+                    if spec_skip == 0 {
+                        let steps_before = self.steps;
+                        let rs = self.speculate(x, y, false);
+                        match self.try_opt(rs)? {
+                            Some(true) => return Some(true),
+                            None => {
+                                spec_failed = true;
+                                if self.steps > steps_before {
+                                    spec_timed_out = true;
+                                    spec_skip = spec_backoff;
+                                    spec_backoff = spec_backoff.saturating_mul(2).min(1024);
+                                }
                             }
+                            Some(false) => {}
                         }
-                        Some(false) => {}
                     }
                 }
                 _ => {}
@@ -1185,11 +1218,19 @@ impl Check<'_> {
             } else if spec_skip > 0 {
                 spec_skip -= 1;
             } else if !self.in_speculate && path_len > 0 {
-                let check_b = b != prev_b && matches!(self.node(b), Val::App(..));
-                let check_a = a != prev_a && matches!(self.node(a), Val::App(..));
+                let hb_head = if b != prev_b && matches!(self.node(b), Val::App(..)) {
+                    self.head(b)
+                } else {
+                    0
+                };
+                let ha_head = if a != prev_a && matches!(self.node(a), Val::App(..)) {
+                    self.head(a)
+                } else {
+                    0
+                };
+                let check_b = hb_head != 0 && (path_heads_l & (1u64 << (hb_head & 63))) != 0;
+                let check_a = ha_head != 0 && (path_heads_r & (1u64 << (ha_head & 63))) != 0;
                 if check_b || check_a {
-                    let hb_head = if check_b { self.head(b) } else { 0 };
-                    let ha_head = if check_a { self.head(a) } else { 0 };
                     'path_scan: {
                         if path_len > 1 {
                             if let Some(rest) = path_rest.as_ref() {
@@ -1264,10 +1305,14 @@ impl Check<'_> {
             if path_len == 0 {
                 path0 = (a, b);
                 path_len = 1;
+                path_heads_l |= 1u64 << (self.head(a) & 63);
+                path_heads_r |= 1u64 << (self.head(b) & 63);
             } else if path_len < 32 {
                 let rest = path_rest.get_or_insert([(0u32, 0u32); 31]);
                 rest[path_len - 1] = (a, b);
                 path_len += 1;
+                path_heads_l |= 1u64 << (self.head(a) & 63);
+                path_heads_r |= 1u64 << (self.head(b) & 63);
             }
 
             if !observed
@@ -1377,7 +1422,8 @@ impl Check<'_> {
                 continue;
             }
 
-            let (mut ha, mut hb) = (self.delta_height(a), self.delta_height(b));
+            let (mut ha, da) = self.delta_height_decl(a);
+            let (mut hb, db) = self.delta_height_decl(b);
             if ha.is_some() {
                 let re = self.literal_eta(b, a);
                 if self.try_opt(re)? {
@@ -1506,7 +1552,7 @@ impl Check<'_> {
                 if !self.tick_step_ok() {
                     return None;
                 }
-                b = self.delta_v(b);
+                b = self.delta_v_with_decl(b, db);
                 if b == 0 {
                     return None;
                 }
@@ -1516,7 +1562,7 @@ impl Check<'_> {
                 if !self.tick_step_ok() {
                     return None;
                 }
-                a = self.delta_v(a);
+                a = self.delta_v_with_decl(a, da);
                 if a == 0 {
                     return None;
                 }
@@ -1610,13 +1656,13 @@ impl Check<'_> {
                     }
                 }
                 if ha >= hb {
-                    a = self.delta_v(a);
+                    a = self.delta_v_with_decl(a, da);
                     if a == 0 {
                         return None;
                     }
                 }
                 if hb >= ha {
-                    b = self.delta_v(b);
+                    b = self.delta_v_with_decl(b, db);
                     if b == 0 {
                         return None;
                     }
@@ -2273,11 +2319,8 @@ impl Check<'_> {
                         if use_uf
                             && na == nb
                             && (f == g || self.h.uf_find(f) == self.h.uf_find(g))
-                            && self.args_uf_congruent_spans(
-                                sa as usize,
-                                sb as usize,
-                                na as usize,
-                            ) =>
+                            && self.args_uf_first_diff(sa as usize, sb as usize, na as usize)
+                                == na as usize =>
                     {
                         return Ok(EqDrive::Deliver(true));
                     }
