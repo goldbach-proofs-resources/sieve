@@ -17,8 +17,8 @@ use crate::source::{
 #[cfg(any(test, feature = "verify-caches"))]
 use crate::verify_cache::CacheVerifyState;
 use crate::{
-    Binding, Env, Heap, Memo, Scope, SmallArgs, TransparencyMode, V2Error, Val, ABS, MAX_HEAP_ARGS,
-    MAX_HEAP_ENVS, MAX_HEAP_VALS, MAX_NATIVE_OS_DEPTH, R, V,
+    Binding, Env, Heap, Memo, Scope, SmallArgs, TransparencyMode, V2Error, Val, ValEntry, ABS,
+    MAX_HEAP_ARGS, MAX_HEAP_ENVS, MAX_HEAP_VALS, MAX_NATIVE_OS_DEPTH, R, V,
 };
 
 #[repr(C)]
@@ -173,12 +173,12 @@ impl<'a> Check<'a> {
 
     #[inline(always)]
     pub(crate) fn node(&self, v: V) -> Val {
-        self.h.val[v as usize]
+        self.h.slots[v as usize].val
     }
 
     #[inline(always)]
     pub(crate) fn top(&self, v: V) -> u32 {
-        self.h.memo[v as usize].top
+        self.h.slots[v as usize].memo.top
     }
 
     #[inline(always)]
@@ -214,7 +214,7 @@ impl<'a> Check<'a> {
         if let Val::Sort(0) = t {
             return 1;
         }
-        if let Some(existing) = self.h.ids.insert(&self.h.val, t) {
+        if let Some(existing) = self.h.ids.insert_val(&self.h.slots, t) {
             return existing;
         }
         self.v_insert_miss(t)
@@ -222,14 +222,16 @@ impl<'a> Check<'a> {
 
     #[inline(never)]
     fn v_push_direct(&mut self, t: Val, ty: V, top: u32) -> V {
-        let id = self.h.val.len();
+        let id = self.h.slots.len();
         assert!(id < ABS as usize, "value ID overlaps abstraction tag");
-        self.h.memo.push(Memo {
-            ty,
-            top,
-            ..Default::default()
+        self.h.slots.push(ValEntry {
+            val: t,
+            memo: Memo {
+                ty,
+                top,
+                ..Default::default()
+            },
         });
-        self.h.val.push(t);
         self.h.uf_parent.push(id as V);
         id as V
     }
@@ -237,12 +239,12 @@ impl<'a> Check<'a> {
     /// Monomorphic `Val::Const` interner bypassing `Val::fingerprint` and `Val::eq` jump tables.
     #[inline]
     pub(crate) fn v_const(&mut self, n: Name, l: List) -> V {
-        let vals = &self.h.val;
-        let id = vals.len();
+        let slots = &self.h.slots;
+        let id = slots.len();
         if let Some(existing) = self.h.ids.register(
             id,
             hash2(n ^ 0x615b_e7ab, l),
-            |j| matches!(vals[j], Val::Const(n2, l2) if n2 == n && l2 == l),
+            |j| matches!(slots[j].val, Val::Const(n2, l2) if n2 == n && l2 == l),
         ) {
             return existing;
         }
@@ -252,12 +254,12 @@ impl<'a> Check<'a> {
     /// Monomorphic `Val::Lam` interner bypassing `Val::fingerprint` and `Val::eq` jump tables.
     #[inline]
     pub(crate) fn v_lam(&mut self, d: V, s: Scope) -> V {
-        let vals = &self.h.val;
-        let id = vals.len();
+        let slots = &self.h.slots;
+        let id = slots.len();
         if let Some(existing) = self.h.ids.register(
             id,
             hash3(d ^ 0x537a_dc47, s.0, s.1),
-            |j| matches!(vals[j], Val::Lam(d2, s2) if d2 == d && s2 == s),
+            |j| matches!(slots[j].val, Val::Lam(d2, s2) if d2 == d && s2 == s),
         ) {
             return existing;
         }
@@ -268,12 +270,12 @@ impl<'a> Check<'a> {
     /// Monomorphic `Val::Pi` interner bypassing `Val::fingerprint` and `Val::eq` jump tables.
     #[inline]
     pub(crate) fn v_pi(&mut self, d: V, s: Scope) -> V {
-        let vals = &self.h.val;
-        let id = vals.len();
+        let slots = &self.h.slots;
+        let id = slots.len();
         if let Some(existing) = self.h.ids.register(
             id,
             hash3(d ^ 0x172d_7111, s.0, s.1),
-            |j| matches!(vals[j], Val::Pi(d2, s2) if d2 == d && s2 == s),
+            |j| matches!(slots[j].val, Val::Pi(d2, s2) if d2 == d && s2 == s),
         ) {
             return existing;
         }
@@ -284,12 +286,12 @@ impl<'a> Check<'a> {
     /// Monomorphic `Val::Proj` interner bypassing `Val::fingerprint` and `Val::eq` jump tables.
     #[inline]
     pub(crate) fn v_proj(&mut self, n: Name, i: u32, x: V) -> V {
-        let vals = &self.h.val;
-        let id = vals.len();
+        let slots = &self.h.slots;
+        let id = slots.len();
         if let Some(existing) = self.h.ids.register(
             id,
             hash3(n ^ 0xfb77_836d, i, x),
-            |j| matches!(vals[j], Val::Proj(n2, i2, x2) if n2 == n && i2 == i && x2 == x),
+            |j| matches!(slots[j].val, Val::Proj(n2, i2, x2) if n2 == n && i2 == i && x2 == x),
         ) {
             return existing;
         }
@@ -300,12 +302,12 @@ impl<'a> Check<'a> {
     /// Monomorphic `Val::Local` interner bypassing `Val::fingerprint` and `Val::eq` jump tables.
     #[inline]
     pub(crate) fn v_local(&mut self, i: u32, ty: V) -> V {
-        let vals = &self.h.val;
-        let id = vals.len();
+        let slots = &self.h.slots;
+        let id = slots.len();
         if let Some(existing) = self.h.ids.register(
             id,
             hash2(i ^ 0x3972_5e09, ty),
-            |j| matches!(vals[j], Val::Local(i2, t2) if i2 == i && t2 == ty),
+            |j| matches!(slots[j].val, Val::Local(i2, t2) if i2 == i && t2 == ty),
         ) {
             return existing;
         }
@@ -315,7 +317,7 @@ impl<'a> Check<'a> {
 
     #[inline(never)]
     fn v_insert_miss(&mut self, t: Val) -> V {
-        let id = self.h.val.len();
+        let id = self.h.slots.len();
         assert!(id < ABS as usize, "value ID overlaps abstraction tag");
         let (ty, top) = match t {
             Val::Local(i, ty) => (ty, merge(self.top(ty), mark(i))),
@@ -330,12 +332,14 @@ impl<'a> Check<'a> {
             | Val::Str(_)
             | Val::Bytes(_) => (0, 0),
         };
-        self.h.memo.push(Memo {
-            ty,
-            top,
-            ..Default::default()
+        self.h.slots.push(ValEntry {
+            val: t,
+            memo: Memo {
+                ty,
+                top,
+                ..Default::default()
+            },
         });
-        self.h.val.push(t);
         self.h.uf_parent.push(id as V);
         id as V
     }
@@ -389,13 +393,13 @@ impl<'a> Check<'a> {
     #[inline]
     pub(crate) fn reg1(&mut self, f: V, x0: V) -> V {
         let hash = hash2(f, x0);
-        let vals = &self.h.val;
+        let slots = &self.h.slots;
         let args = &self.h.args;
-        let id = vals.len();
+        let id = slots.len();
         if let Some(existing) = self.h.ids.register(
             id,
             hash,
-            |j| matches!(vals[j], Val::App(g, start, 1) if f == g && args[start as usize] == x0),
+            |j| matches!(slots[j].val, Val::App(g, start, 1) if f == g && args[start as usize] == x0),
         ) {
             return existing;
         }
@@ -403,10 +407,12 @@ impl<'a> Check<'a> {
         assert!(id < ABS as usize, "value ID overlaps abstraction tag");
         let start = self.args_start_u32();
         self.h.args.push(x0);
-        self.h.val.push(Val::App(f, start, 1));
-        self.h.memo.push(Memo {
-            top,
-            ..Default::default()
+        self.h.slots.push(ValEntry {
+            val: Val::App(f, start, 1),
+            memo: Memo {
+                top,
+                ..Default::default()
+            },
         });
         self.h.uf_parent.push(id as V);
         id as V
@@ -416,11 +422,11 @@ impl<'a> Check<'a> {
     #[inline]
     pub(crate) fn reg2(&mut self, f: V, x0: V, x1: V) -> V {
         let hash = hash3(f, x0, x1);
-        let vals = &self.h.val;
+        let slots = &self.h.slots;
         let args = &self.h.args;
-        let id = vals.len();
+        let id = slots.len();
         if let Some(existing) = self.h.ids.register(id, hash, |j| {
-            matches!(vals[j], Val::App(g, start, 2)
+            matches!(slots[j].val, Val::App(g, start, 2)
                 if f == g && args[start as usize] == x0 && args[start as usize + 1] == x1)
         }) {
             return existing;
@@ -430,10 +436,12 @@ impl<'a> Check<'a> {
         let start = self.args_start_u32();
         self.h.args.push(x0);
         self.h.args.push(x1);
-        self.h.val.push(Val::App(f, start, 2));
-        self.h.memo.push(Memo {
-            top,
-            ..Default::default()
+        self.h.slots.push(ValEntry {
+            val: Val::App(f, start, 2),
+            memo: Memo {
+                top,
+                ..Default::default()
+            },
         });
         self.h.uf_parent.push(id as V);
         id as V
@@ -447,14 +455,14 @@ impl<'a> Check<'a> {
         let f_args = &self.h.args[f_s..f_s + f_n];
         let hash = app_hash_two_slices(g, f_args, xs);
         let n = Self::arity_u32(total);
-        let vals = &self.h.val;
+        let slots = &self.h.slots;
         let args = &self.h.args;
-        let id = vals.len();
+        let id = slots.len();
         if let Some(existing) = self.h.ids.register(id, hash, |j| {
-            matches!(vals[j], Val::App(h_g, start, k)
+            matches!(slots[j].val, Val::App(h_g, start, k)
                 if g == h_g && n == k
-                    && args[start as usize..][..f_n] == args[f_s..f_s + f_n]
-                    && args[start as usize + f_n..][..xs.len()] == *xs)
+                    && args[start as usize..start as usize + f_n] == args[f_s..f_s + f_n]
+                    && args[start as usize + f_n..start as usize + total] == *xs)
         }) {
             return existing;
         }
@@ -467,10 +475,12 @@ impl<'a> Check<'a> {
         self.h.args.reserve(total);
         self.h.args.extend_from_within(f_s..f_s + f_n);
         self.h.args.extend_from_slice(xs);
-        self.h.val.push(Val::App(g, start, n));
-        self.h.memo.push(Memo {
-            top,
-            ..Default::default()
+        self.h.slots.push(ValEntry {
+            val: Val::App(g, start, n),
+            memo: Memo {
+                top,
+                ..Default::default()
+            },
         });
         self.h.uf_parent.push(id as V);
         id as V
@@ -519,12 +529,12 @@ impl<'a> Check<'a> {
             h = app_hash_step(h, xs[i]);
         }
         let n = N as u32;
-        let vals = &self.h.val;
+        let slots = &self.h.slots;
         let args = &self.h.args;
-        let id = vals.len();
+        let id = slots.len();
         if let Some(existing) = self.h.ids.register(id, app_hash_finish(h), |j| {
-            matches!(vals[j], Val::App(g, start, k)
-                if f == g && n == k && args[start as usize..][..N] == *xs)
+            matches!(slots[j].val, Val::App(g, start, k)
+                if f == g && n == k && args[start as usize..start as usize + N] == *xs)
         }) {
             return existing;
         }
@@ -535,10 +545,12 @@ impl<'a> Check<'a> {
         assert!(id < ABS as usize, "value ID overlaps abstraction tag");
         let start = self.args_start_u32();
         self.h.args.extend_from_slice(xs);
-        self.h.val.push(Val::App(f, start, n));
-        self.h.memo.push(Memo {
-            top,
-            ..Default::default()
+        self.h.slots.push(ValEntry {
+            val: Val::App(f, start, n),
+            memo: Memo {
+                top,
+                ..Default::default()
+            },
         });
         self.h.uf_parent.push(id as V);
         id as V
@@ -551,12 +563,12 @@ impl<'a> Check<'a> {
         }
         let hash = app_hash_slice(f, xs);
         let n = Self::arity_u32(xs.len());
-        let vals = &self.h.val;
+        let slots = &self.h.slots;
         let args = &self.h.args;
-        let id = vals.len();
+        let id = slots.len();
         if let Some(existing) = self.h.ids.register(id, hash, |j| {
-            matches!(vals[j], Val::App(g, start, k)
-                if f == g && n == k && args[start as usize..][..k as usize] == *xs)
+            matches!(slots[j].val, Val::App(g, start, k)
+                if f == g && n == k && args[start as usize..start as usize + k as usize] == *xs)
         }) {
             return existing;
         }
@@ -567,16 +579,20 @@ impl<'a> Check<'a> {
         assert!(id < ABS as usize, "value ID overlaps abstraction tag");
         let start = self.args_start_u32();
         self.h.args.extend_from_slice(xs);
-        self.h.val.push(Val::App(f, start, n));
-        self.h.memo.push(Memo {
-            top,
-            ..Default::default()
+        self.h.slots.push(ValEntry {
+            val: Val::App(f, start, n),
+            memo: Memo {
+                top,
+                ..Default::default()
+            },
         });
         self.h.uf_parent.push(id as V);
         id as V
     }
 
-    /// Zero-copy `Val::App` registration when arguments already live at `self.h.args[span_start..span_start+span_len]`.
+    /// Zero-copy `Val::App` registration when arguments already live at
+    /// `self.h.args[span_start..span_start+span_len]`, aliasing the immutable slice directly
+    /// instead of duplicating it at the tail of `self.h.args`.
     #[inline]
     pub(crate) fn reg_from_span(&mut self, f: V, span_start: usize, span_len: usize) -> V {
         if span_len == 0 {
@@ -585,13 +601,13 @@ impl<'a> Check<'a> {
         let sp = &self.h.args[span_start..span_start + span_len];
         let hash = app_hash_slice(f, sp);
         let n = Self::arity_u32(span_len);
-        let vals = &self.h.val;
+        let slots = &self.h.slots;
         let args = &self.h.args;
-        let id = vals.len();
+        let id = slots.len();
         if let Some(existing) = self.h.ids.register(id, hash, |j| {
-            matches!(vals[j], Val::App(g, start, k)
+            matches!(slots[j].val, Val::App(g, start, k)
                 if f == g && n == k
-                    && args[start as usize..][..k as usize] == args[span_start..span_start + span_len])
+                    && args[start as usize..start as usize + k as usize] == args[span_start..span_start + span_len])
         }) {
             return existing;
         }
@@ -600,14 +616,54 @@ impl<'a> Check<'a> {
             top = merge(top, self.top(x));
         }
         assert!(id < ABS as usize, "value ID overlaps abstraction tag");
-        let start = self.args_start_u32();
-        self.h
-            .args
-            .extend_from_within(span_start..span_start + span_len);
-        self.h.val.push(Val::App(f, start, n));
-        self.h.memo.push(Memo {
-            top,
-            ..Default::default()
+        let start = u32::try_from(span_start).unwrap_or_else(|_| Self::args_offset_overflow());
+        self.h.slots.push(ValEntry {
+            val: Val::App(f, start, n),
+            memo: Memo {
+                top,
+                ..Default::default()
+            },
+        });
+        self.h.uf_parent.push(id as V);
+        id as V
+    }
+
+    /// Zero-copy fixed-arity `Val::App` registration aliasing `self.h.args[span_start..+N]`.
+    #[inline]
+    fn reg_from_span_fixed<const N: usize>(&mut self, f: V, span_start: usize) -> V {
+        debug_assert!(N >= 1);
+        let xs: [V; N] = self.h.args[span_start..span_start + N].try_into().unwrap();
+        let mut h = app_hash_init(f, xs[0]);
+        let mut i = 1;
+        while i + 1 < N {
+            h = app_hash_pair(h, xs[i], xs[i + 1]);
+            i += 2;
+        }
+        if i < N {
+            h = app_hash_step(h, xs[i]);
+        }
+        let n = N as u32;
+        let slots = &self.h.slots;
+        let args = &self.h.args;
+        let id = slots.len();
+        if let Some(existing) = self.h.ids.register(id, app_hash_finish(h), |j| {
+            matches!(slots[j].val, Val::App(g, start, k)
+                if f == g && n == k && args[start as usize..start as usize + N] == xs)
+        }) {
+            return existing;
+        }
+        let mut top = self.top(f);
+        for &x in &xs {
+            top = merge(top, self.top(x));
+        }
+        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+        let start = u32::try_from(span_start).unwrap_or_else(|_| Self::args_offset_overflow());
+        self.h.slots.push(ValEntry {
+            val: Val::App(f, start, n),
+            memo: Memo {
+                top,
+                ..Default::default()
+            },
         });
         self.h.uf_parent.push(id as V);
         id as V
@@ -630,13 +686,13 @@ impl<'a> Check<'a> {
         };
         let total = span_len + 1;
         let n = Self::arity_u32(total);
-        let vals = &self.h.val;
+        let slots = &self.h.slots;
         let args = &self.h.args;
-        let id = vals.len();
+        let id = slots.len();
         if let Some(existing) = self.h.ids.register(id, hash, |j| {
-            matches!(vals[j], Val::App(g, start, k)
+            matches!(slots[j].val, Val::App(g, start, k)
                 if f == g && n == k
-                    && args[start as usize..][..span_len] == args[span_start..span_start + span_len]
+                    && args[start as usize..start as usize + span_len] == args[span_start..span_start + span_len]
                     && args[start as usize + span_len] == extra)
         }) {
             return existing;
@@ -652,10 +708,12 @@ impl<'a> Check<'a> {
             .args
             .extend_from_within(span_start..span_start + span_len);
         self.h.args.push(extra);
-        self.h.val.push(Val::App(f, start, n));
-        self.h.memo.push(Memo {
-            top,
-            ..Default::default()
+        self.h.slots.push(ValEntry {
+            val: Val::App(f, start, n),
+            memo: Memo {
+                top,
+                ..Default::default()
+            },
         });
         self.h.uf_parent.push(id as V);
         id as V
@@ -678,14 +736,14 @@ impl<'a> Check<'a> {
         let s_args = &self.h.args[span_start..span_start + span_len];
         let hash = app_hash_two_slices(g, f_args, s_args);
         let n = Self::arity_u32(total);
-        let vals = &self.h.val;
+        let slots = &self.h.slots;
         let args = &self.h.args;
-        let id = vals.len();
+        let id = slots.len();
         if let Some(existing) = self.h.ids.register(id, hash, |j| {
-            matches!(vals[j], Val::App(h_g, start, k)
+            matches!(slots[j].val, Val::App(h_g, start, k)
                 if g == h_g && n == k
-                    && args[start as usize..][..f_n] == args[f_s..f_s + f_n]
-                    && args[start as usize + f_n..][..span_len] == args[span_start..span_start + span_len])
+                    && args[start as usize..start as usize + f_n] == args[f_s..f_s + f_n]
+                    && args[start as usize + f_n..start as usize + total] == args[span_start..span_start + span_len])
         }) {
             return existing;
         }
@@ -700,10 +758,12 @@ impl<'a> Check<'a> {
         self.h
             .args
             .extend_from_within(span_start..span_start + span_len);
-        self.h.val.push(Val::App(g, start, n));
-        self.h.memo.push(Memo {
-            top,
-            ..Default::default()
+        self.h.slots.push(ValEntry {
+            val: Val::App(g, start, n),
+            memo: Memo {
+                top,
+                ..Default::default()
+            },
         });
         self.h.uf_parent.push(id as V);
         id as V
@@ -720,16 +780,10 @@ impl<'a> Check<'a> {
             return self.apps_from_span_extend(f, g, f_start, f_len, span_start, span_len);
         }
         match span_len {
-            1 => self.reg1(f, self.h.args[span_start]),
-            2 => self.reg2(f, self.h.args[span_start], self.h.args[span_start + 1]),
-            3 => {
-                let a = &self.h.args[span_start..span_start + 3];
-                self.reg_fixed(f, &[a[0], a[1], a[2]])
-            }
-            4 => {
-                let a = &self.h.args[span_start..span_start + 4];
-                self.reg_fixed(f, &[a[0], a[1], a[2], a[3]])
-            }
+            1 => self.reg_from_span_fixed::<1>(f, span_start),
+            2 => self.reg_from_span_fixed::<2>(f, span_start),
+            3 => self.reg_from_span_fixed::<3>(f, span_start),
+            4 => self.reg_from_span_fixed::<4>(f, span_start),
             _ => self.reg_from_span(f, span_start, span_len),
         }
     }
@@ -1049,17 +1103,17 @@ impl<'a> Check<'a> {
     fn check_heap_capacity_slow(&self) -> R<()> {
         #[cfg(test)]
         if let Some(cap) = self.heap_cap_override {
-            if self.h.val.len() >= cap || self.h.args.len() >= cap || self.h.env.len() >= cap {
+            if self.h.slots.len() >= cap || self.h.args.len() >= cap || self.h.env.len() >= cap {
                 return Err(V2Error::declined("checker heap capacity limit"));
             }
         }
-        if self.h.val.len() >= self.heap_cap
+        if self.h.slots.len() >= self.heap_cap
             || self.h.args.len() >= self.heap_cap
             || self.h.env.len() >= self.heap_cap
         {
             return Err(V2Error::BudgetExhausted);
         }
-        if self.h.val.len() >= MAX_HEAP_VALS
+        if self.h.slots.len() >= MAX_HEAP_VALS
             || self.h.args.len() >= MAX_HEAP_ARGS
             || self.h.env.len() >= MAX_HEAP_ENVS
         {

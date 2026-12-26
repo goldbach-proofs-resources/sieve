@@ -50,6 +50,7 @@ const REC_BVAR: u32 = 9;
 const REC_SORT: u32 = 10;
 const REC_RAW: u32 = 11;
 const REC_BLANKS: u32 = 12;
+const REC_APP_RUN: u32 = 13;
 
 #[derive(Clone, Copy)]
 struct PackedRec {
@@ -86,28 +87,122 @@ impl PackedRec {
 #[derive(Default)]
 struct WorkerSlab {
     recs: Vec<PackedRec>,
+    app_pairs: Vec<(u32, u32)>,
     levels: Vec<u32>,
-    strings: String,
 }
 
 impl WorkerSlab {
     fn reset_for_chunk(&mut self, chunk_bytes: usize) {
         self.recs.clear();
+        self.app_pairs.clear();
         self.levels.clear();
-        self.strings.clear();
-        let est_recs = (chunk_bytes / 36).max(64);
+        let est_pairs = (chunk_bytes / 44).max(64);
+        if self.app_pairs.capacity() < est_pairs {
+            let _ = self.app_pairs.try_reserve(est_pairs - self.app_pairs.len());
+        } else if self.app_pairs.capacity() > est_pairs.saturating_mul(4).max(8_192) {
+            self.app_pairs.shrink_to(est_pairs.saturating_mul(2));
+        }
+        let est_recs = (chunk_bytes / 128).max(64);
         if self.recs.capacity() < est_recs {
             let _ = self.recs.try_reserve(est_recs - self.recs.len());
-        } else if self.recs.capacity() > est_recs.saturating_mul(4).max(8_192) {
+        } else if self.recs.capacity() > est_recs.saturating_mul(4).max(4_096) {
             self.recs.shrink_to(est_recs.saturating_mul(2));
-        }
-        if self.strings.capacity() > (chunk_bytes / 4).max(64 * 1024) {
-            self.strings.shrink_to(16 * 1024);
         }
         if self.levels.capacity() > 65_536 {
             self.levels.shrink_to(4_096);
         }
     }
+}
+
+/// Const-specialized register-resident decoder for consecutive canonical
+/// `{"app":{"arg":A,"fn":F},"ie":I}\n` lines into 8-byte `(fun, arg)` pairs (`REC_APP_RUN`).
+#[inline(never)]
+fn fast_app_run_slab<'a, const TOT: usize, const LIMIT: u32>(
+    mut rest: &'a [u8],
+    cur_ie: &mut u32,
+    ie: &mut AsciiIe,
+    app_pairs: &mut Vec<(u32, u32)>,
+    recs: &mut Vec<PackedRec>,
+) -> &'a [u8] {
+    const PFX_LO: u64 = u64::from_le_bytes(*b"{\"app\":{");
+    const PFX_HI: u64 = u64::from_le_bytes(*b":{\"arg\":");
+    const SEP_FN: u64 = u64::from_le_bytes(*b",\"fn\":\0\0");
+    const MASK_6: u64 = 0x0000_ffff_ffff_ffff;
+    const SEP_IE: u64 = u64::from_le_bytes(*b"},\"ie\":\0");
+
+    let start_c = *cur_ie;
+    let mut c = start_c;
+    if ie.tot as usize != TOT || c >= LIMIT {
+        return rest;
+    }
+    let pair_start = app_pairs.len();
+    let mut head4 = ie.head4;
+    let mut tail8 = ie.tail8;
+    let mut sep_ie_d0 = SEP_IE | (u64::from(head4 as u8) << 56);
+    let mut head_d1 = (head4 >> 8) as u8;
+
+    while rest.len() >= 64 {
+        let w: &[u8; 64] = rest[..64].try_into().unwrap();
+        if ((load_u64(&w[0..]) ^ PFX_LO) | (load_u64(&w[6..]) ^ PFX_HI)) != 0 {
+            break;
+        }
+        let Some((arg, n1)) = parse_u32_1to8(load_u64(&w[14..])) else {
+            break;
+        };
+        let p_sep1 = 14 + n1;
+        if (load_u64(&w[p_sep1..]) & MASK_6) != SEP_FN {
+            break;
+        }
+        let p_fn = p_sep1 + 6;
+        let Some((fun, n2)) = parse_u32_1to8(load_u64(&w[p_fn..])) else {
+            break;
+        };
+        let p_sep2 = p_fn + n2;
+        let ie_diff = match TOT {
+            8 => (load_u64(&w[p_sep2..]) ^ sep_ie_d0) | (load_u64(&w[p_sep2 + 7..]) ^ tail8),
+            9 => (load_u64(&w[p_sep2..]) ^ sep_ie_d0) | (load_u64(&w[p_sep2 + 8..]) ^ tail8),
+            _ => {
+                (load_u64(&w[p_sep2..]) ^ sep_ie_d0)
+                    | (load_u64(&w[p_sep2 + 9..]) ^ tail8)
+                    | u64::from(w[p_sep2 + 8] ^ head_d1)
+            }
+        };
+        if ie_diff != 0 {
+            break;
+        }
+        app_pairs.push((fun, arg));
+        c += 1;
+        rest = &rest[p_sep2 + 7 + TOT..];
+        if ((tail8 >> 40) as u8) < b'9' {
+            tail8 += 1u64 << 40;
+        } else if ((tail8 >> 32) as u8) < b'9' {
+            tail8 = tail8 - (9u64 << 40) + (1u64 << 32);
+        } else {
+            ie.set(c);
+            head4 = ie.head4;
+            tail8 = ie.tail8;
+            sep_ie_d0 = SEP_IE | (u64::from(head4 as u8) << 56);
+            head_d1 = (head4 >> 8) as u8;
+            if c >= LIMIT {
+                break;
+            }
+        }
+    }
+    let count = c - start_c;
+    if count > 0 {
+        recs.push(PackedRec::new(
+            REC_APP_RUN,
+            start_c,
+            pair_start as u32,
+            count,
+            0,
+        ));
+    }
+    *cur_ie = c;
+    ie.val = c;
+    ie.head4 = head4;
+    ie.tail8 = tail8;
+    rest
 }
 
 #[inline(always)]
@@ -302,6 +397,7 @@ fn parse_chunk_to_slab(window: &[u8], start: usize, end: usize, slab: &mut Worke
 
     let mut rest = &window[start..end];
     let recs = &mut slab.recs;
+    let app_pairs = &mut slab.app_pairs;
 
     while !rest.is_empty() {
         let Some(&b2) = rest.get(2) else {
@@ -327,63 +423,31 @@ fn parse_chunk_to_slab(window: &[u8], start: usize, end: usize, slab: &mut Worke
 
         // Dedicated tight inner loop for consecutive canonical `app` lines (~75-80% of stream).
         if b2 == b'a' {
-            if ie_known && cur_ie < 100_000_000 && (8..=10).contains(&ie.tot) && rest.len() >= 64 {
-                const PFX_LO: u64 = u64::from_le_bytes(*b"{\"app\":{");
-                const PFX_HI: u64 = u64::from_le_bytes(*b":{\"arg\":");
-                const SEP_FN: u64 = u64::from_le_bytes(*b",\"fn\":\0\0");
-                const MASK_6: u64 = 0x0000_ffff_ffff_ffff;
-                const SEP_IE: u64 = u64::from_le_bytes(*b"},\"ie\":\0");
-                const MASK_7: u64 = 0x00ff_ffff_ffff_ffff;
-
-                let mut tot = ie.tot as usize;
-                let mut off = tot - 8;
-                let mut head4 = ie.head4;
-                let mut tail8 = ie.tail8;
-                let mut c = cur_ie;
-                while c < 100_000_000 && rest.len() >= 64 {
-                    let w: &[u8; 64] = rest[..64].try_into().unwrap();
-                    if ((load_u64(&w[0..]) ^ PFX_LO) | (load_u64(&w[6..]) ^ PFX_HI)) != 0 {
-                        break;
-                    }
-                    let Some((arg, n1)) = parse_u32_1to8(load_u64(&w[14..])) else {
-                        break;
-                    };
-                    let p_sep1 = 14 + n1;
-                    if (load_u64(&w[p_sep1..]) & MASK_6) != SEP_FN {
-                        break;
-                    }
-                    let p_fn = p_sep1 + 6;
-                    let Some((fun, n2)) = parse_u32_1to8(load_u64(&w[p_fn..])) else {
-                        break;
-                    };
-                    let p_sep2 = p_fn + n2;
-                    if (load_u64(&w[p_sep2..]) & MASK_7) != SEP_IE {
-                        break;
-                    }
-                    let p_ie = p_sep2 + 7;
-                    if load_u32(&w[p_ie..]) != head4 || load_u64(&w[p_ie + off..]) != tail8 {
-                        break;
-                    }
-                    recs.push(PackedRec::new(REC_APP, c, fun, arg, 0));
-                    c += 1;
-                    let adv = (p_ie + tot).min(64);
-                    rest = &rest[adv..];
-                    if ((tail8 >> 40) as u8) < b'9' {
-                        tail8 += 1u64 << 40;
-                    } else if ((tail8 >> 32) as u8) < b'9' {
-                        tail8 = tail8 - (9u64 << 40) + (1u64 << 32);
-                    } else {
-                        ie.set(c);
-                        tot = (ie.tot as usize).min(10);
-                        off = tot.saturating_sub(8);
-                        head4 = ie.head4;
-                        tail8 = ie.tail8;
-                    }
-                }
-                cur_ie = c;
-                ie.val = c;
-                ie.head4 = head4;
-                ie.tail8 = tail8;
+            if ie_known && cur_ie < 100_000_000 && rest.len() >= 64 {
+                rest = match ie.tot {
+                    10 => fast_app_run_slab::<10, 100_000_000>(
+                        rest,
+                        &mut cur_ie,
+                        &mut ie,
+                        app_pairs,
+                        recs,
+                    ),
+                    9 => fast_app_run_slab::<9, 10_000_000>(
+                        rest,
+                        &mut cur_ie,
+                        &mut ie,
+                        app_pairs,
+                        recs,
+                    ),
+                    8 => fast_app_run_slab::<8, 1_000_000>(
+                        rest,
+                        &mut cur_ie,
+                        &mut ie,
+                        app_pairs,
+                        recs,
+                    ),
+                    _ => rest,
+                };
                 if rest.is_empty() || rest.get(2) != Some(&b'a') {
                     continue;
                 }
@@ -463,28 +527,22 @@ fn parse_chunk_to_slab(window: &[u8], start: usize, end: usize, slab: &mut Worke
                                 if c.take(br#","str":{"pre":"#).is_some() {
                                     if let Some(pre) = c.number_u32() {
                                         if c.take(br#","str":""#).is_some() {
-                                            if let Some(s) = c.unescaped_str() {
+                                            let str_off = end - c.0.len();
+                                            if let Some(raw_bytes) = c.unescaped_str_bytes() {
                                                 if c.take(b"}}\n").is_some() {
-                                                    let str_start = slab.strings.len();
                                                     if let (Ok(st), Ok(ln)) = (
-                                                        u32::try_from(str_start),
-                                                        u32::try_from(s.len()),
+                                                        u32::try_from(str_off),
+                                                        u32::try_from(raw_bytes.len()),
                                                     ) {
-                                                        if str_start
-                                                            .checked_add(s.len())
-                                                            .is_some_and(|e| e <= u32::MAX as usize)
-                                                        {
-                                                            slab.strings.push_str(s);
-                                                            recs.push(PackedRec::new(
-                                                                REC_NAME_STR,
-                                                                id,
-                                                                pre,
-                                                                st,
-                                                                ln,
-                                                            ));
-                                                            rest = c.0;
-                                                            continue;
-                                                        }
+                                                        recs.push(PackedRec::new(
+                                                            REC_NAME_STR,
+                                                            id,
+                                                            pre,
+                                                            st,
+                                                            ln,
+                                                        ));
+                                                        rest = c.0;
+                                                        continue;
                                                     }
                                                 }
                                             }
@@ -742,14 +800,63 @@ fn commit_slab(
     let mut lno = *line_no;
     let mut non_ws = *saw_non_ws;
     let recs = &slab.recs;
+    let app_pairs = &slab.app_pairs;
     let levels = &slab.levels;
-    let strings = slab.strings.as_str();
 
     let res: Result<(), KernelError> = (|| {
         let mut i = 0usize;
         while i < recs.len() {
             let rec = recs[i];
             let tag = rec.tag();
+            if tag == REC_APP_RUN {
+                i += 1;
+                let first_id = rec.id();
+                let pair_start = rec.a as usize;
+                let pair_len = rec.b as usize;
+                let pairs = &app_pairs[pair_start..pair_start + pair_len];
+                let mut pushed_fast = 0usize;
+                if let Some(mut cur) = cur_expr {
+                    if first_id == cur {
+                        if let Some(mut writer) = parser.sink.app_writer() {
+                            if writer.len() == cur as usize {
+                                pushed_fast = writer.push_pairs_checked(pairs);
+                                cur += pushed_fast as u32;
+                                cur_expr = Some(cur);
+                            }
+                        } else {
+                            while pushed_fast < pairs.len() {
+                                let (fun, arg) = pairs[pushed_fast];
+                                if fun < cur && arg < cur {
+                                    if let Some(pushed) = parser.sink.push_app_fast(fun, arg) {
+                                        debug_assert_eq!(pushed, cur);
+                                        cur += 1;
+                                        pushed_fast += 1;
+                                        continue;
+                                    }
+                                }
+                                break;
+                            }
+                            cur_expr = Some(cur);
+                        }
+                    }
+                }
+                if pushed_fast > 0 {
+                    lno += pushed_fast;
+                    non_ws = true;
+                }
+                for (offset, &(fun, arg)) in pairs[pushed_fast..].iter().enumerate() {
+                    lno += 1;
+                    non_ws = true;
+                    let id = first_id + (pushed_fast + offset) as u32;
+                    parser.expr_map.direct_len = cur_expr;
+                    let f = parser.get_expr(u64::from(fun), lno)?;
+                    let a = parser.get_expr(u64::from(arg), lno)?;
+                    let e = parser.sink.push_app(f, a)?;
+                    parser.expr_map.set(u64::from(id), e.0, lno)?;
+                    cur_expr = parser.expr_map.direct_len;
+                }
+                continue;
+            }
             if tag == REC_APP {
                 // Dedicated zero-copy inner loop for consecutive `REC_APP` runs.
                 if let Some(mut cur) = cur_expr {
@@ -877,7 +984,24 @@ fn commit_slab(
                     non_ws = true;
                     let id = rec.id();
                     let pre = rec.a;
-                    let s = &strings[rec.b as usize..(rec.b as usize + rec.c as usize)];
+                    let str_off = rec.b as usize;
+                    let str_len = rec.c as usize;
+                    let s = match std::str::from_utf8(&window[str_off..str_off + str_len]) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            let line_start =
+                                memrchr(b'\n', &window[..str_off]).map_or(0, |p| p + 1);
+                            let line_end = memchr(b'\n', &window[str_off + str_len..])
+                                .map_or(window.len(), |rel| str_off + str_len + rel);
+                            let line = window[line_start..line_end]
+                                .strip_suffix(b"\r")
+                                .unwrap_or(&window[line_start..line_end]);
+                            parser.expr_map.direct_len = cur_expr;
+                            parser.parse_line(line, lno)?;
+                            cur_expr = parser.expr_map.direct_len;
+                            continue;
+                        }
+                    };
                     if let Some(cur_name) = parser.name_map.direct_len() {
                         if id == cur_name && pre < cur_name {
                             let interned = parser.sink.intern_name_str(NameId(pre), s)?;

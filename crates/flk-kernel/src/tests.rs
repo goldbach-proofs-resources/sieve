@@ -2650,7 +2650,7 @@ fn issue446_verify_caches_passes_and_catches_poisoned_entries() {
             let v_p = c.v(Val::Const(np.0, 0));
             let v_q = c.v(Val::Const(nq.0, 0));
             let _ = c.infer(v_p).unwrap();
-            c.h.memo[v_p as usize].ty = v_q;
+            c.h.slots[v_p as usize].memo.ty = v_q;
             let err_check = c
                 .check(v_p, v_q)
                 .expect_err("poisoned memo.ty must fail closed in check");
@@ -2708,13 +2708,53 @@ fn issue446_verify_caches_passes_and_catches_poisoned_entries() {
             c.depth = if force_iter { NATIVE_DEPTH_LIMIT } else { 0 };
             let v_p = c.v(Val::Const(np.0, 0));
             let v_q = c.v(Val::Const(nq.0, 0));
-            c.h.memo[v_p as usize].set_wh_pure(v_q);
+            c.h.slots[v_p as usize].memo.set_wh_pure(v_q);
             let err = c
                 .whnf(v_p)
                 .expect_err("poisoned whnf cache entry must fail closed");
             assert!(
                 matches!(err.into_outcome(), KernelOutcome::Rejected(ref e) if e.code == "CACHE_VERIFY_MISMATCH"),
                 "force_iter={force_iter}"
+            );
+        }
+
+        // 6. Poisoned `checked_binders` cache entry for both `Val::Lam` and `Val::Let` (#498):
+        {
+            let mut c = Check::new(&view, prim.clone(), &nats);
+            c.limit = view.decls.len() as u32;
+            c.depth = if force_iter { NATIVE_DEPTH_LIMIT } else { 0 };
+            let v_p = c.v(Val::Const(np.0, 0));
+            let v_q = c.v(Val::Const(nq.0, 0));
+            let v_prop = c.v(Val::Sort(0));
+            // `fun (x : P) => x` actually has type `P -> P`, NOT `P -> Q`.
+            let x_lam = c.local(v_p);
+            let v_lam = c.abstract_lam(x_lam, x_lam);
+            let x_pi = c.local(v_p);
+            let bogus_lam_ty = c.abstract_pi(x_pi, v_q);
+            // `let x : Prop := P in x` actually has type `Prop`, NOT `P`.
+            let v_let = c.v(Val::Let(v_prop, v_p, v_p));
+            let bogus_let_ty = v_p;
+
+            let idx_lam = (v_lam.wrapping_mul(0x9e37_79b1) >> (32 - 15)) as usize;
+            let idx_let = (v_let.wrapping_mul(0x9e37_79b1) >> (32 - 15)) as usize;
+            c.h.checked_binders = vec![(0, 0, 0); 1 << 15];
+            c.h.checked_binders[idx_lam] = (v_lam, bogus_lam_ty, c.limit);
+            c.h.checked_binders[idx_let] = (v_let, bogus_let_ty, c.limit);
+
+            let err_lam = c
+                .check(v_lam, bogus_lam_ty)
+                .expect_err("poisoned checked_binders entry for Val::Lam must fail closed");
+            assert!(
+                matches!(err_lam.into_outcome(), KernelOutcome::Rejected(ref e) if e.code == "CACHE_VERIFY_MISMATCH"),
+                "force_iter={force_iter}, err={err_lam:?}"
+            );
+
+            let err_let = c
+                .check(v_let, bogus_let_ty)
+                .expect_err("poisoned checked_binders entry for Val::Let must fail closed");
+            assert!(
+                matches!(err_let.into_outcome(), KernelOutcome::Rejected(ref e) if e.code == "CACHE_VERIFY_MISMATCH"),
+                "force_iter={force_iter}, err={err_let:?}"
             );
         }
     }
@@ -2825,13 +2865,15 @@ fn issue450_v2_tx_preserves_verify_cache_rate_across_queries_and_add_decl_refres
             .infer_expr(&LocalCtx::new(), e_base, &[])
             .expect("warm query");
         let heap = tx.query_cache.heap.as_mut().expect("warm heap present");
-        let v_base = (1..heap.val.len())
-            .find(|&idx| matches!(heap.val[idx], Val::Const(n, 0) if n == n_base.0))
+        let v_base = (1..heap.slots.len())
+            .find(|&idx| matches!(heap.slots[idx].val, Val::Const(n, 0) if n == n_base.0))
             .expect("BaseP value in warm heap");
-        let v_bad_ty = (1..heap.val.len())
-            .find(|&idx| idx != v_base && matches!(heap.val[idx], Val::Sort(1) | Val::Const(..)))
+        let v_bad_ty = (1..heap.slots.len())
+            .find(|&idx| {
+                idx != v_base && matches!(heap.slots[idx].val, Val::Sort(1) | Val::Const(..))
+            })
             .unwrap_or(v_base);
-        heap.memo[v_base].ty = v_bad_ty as V;
+        heap.slots[v_base].memo.ty = v_bad_ty as V;
         let err = tx
             .infer_expr(&LocalCtx::new(), e_base, &[])
             .expect_err("poisoned warm heap memo must still be caught after primitive refresh");
@@ -3113,7 +3155,7 @@ fn issue447_lazy_ctor_proj_chain_transparency_and_v320_projection_guards() {
         );
         if !force_iter {
             assert_eq!(
-                c.h.memo[call as usize].wh_raw(),
+                c.h.slots[call as usize].memo.wh_raw(),
                 0,
                 "lazy ctor chain must bypass full whnf materialization of buildOuter"
             );
@@ -3153,7 +3195,7 @@ fn issue447_lazy_ctor_proj_chain_transparency_and_v320_projection_guards() {
         );
         let _ = c_np.whnf(p_np).unwrap();
         assert_ne!(
-            c_np.h.memo[np_call as usize].wh_raw(),
+            c_np.h.slots[np_call as usize].memo.wh_raw(),
             0,
             "v320 !has_projections must bypass lazy ctor shortcut and fall back to normal whnf (force_iter={force_iter})"
         );

@@ -955,7 +955,7 @@ impl V2Session {
                     match checker.check_extra_theorem(entry) {
                         Ok(()) => {
                             outcomes[orig_idx] = Some(KernelOutcome::Accepted);
-                            if checker.h.val.len() > 32_768 || checker.h.env.len() > 32_768 {
+                            if checker.h.slots.len() > 32_768 || checker.h.env.len() > 32_768 {
                                 checker.h.clear_for_reuse();
                             }
                         }
@@ -1003,7 +1003,7 @@ impl V2Session {
                                                 Ok(()) => {
                                                     local_out
                                                         .push((orig_idx, KernelOutcome::Accepted));
-                                                    if checker.h.val.len() > 32_768
+                                                    if checker.h.slots.len() > 32_768
                                                         || checker.h.env.len() > 32_768
                                                     {
                                                         checker.h.clear_for_reuse();
@@ -2009,7 +2009,7 @@ impl V2Session {
                         .reusable_heaps
                         .iter_mut()
                         .find_map(Option::take)
-                        .filter(|h| !h.val.is_empty())
+                        .filter(|h| !h.slots.is_empty())
                         .unwrap_or_default();
                     let mut checker =
                         Check::with_heap(&program, delta_prim.clone(), &self.naturals, heap, None);

@@ -1583,6 +1583,10 @@ pub(crate) struct LocalityChunkPlan {
     pub(crate) outliers: Vec<usize>,
     pub(crate) ordered: Vec<usize>,
     pub(crate) active: Vec<PartitionState>,
+    /// Unstarted whole-partition ranges dynamically claimed by workers finishing Phase A
+    /// outliers (preserving whole-family Name-Tree locality when outlier proofs are skewed).
+    pub(crate) pending_ranges: Vec<(usize, usize)>,
+    pub(crate) next_unclaimed: AtomicUsize,
     /// Declaration index at or above which `AnyPlace` holds (zero `Heap::clear()` needed on
     /// non-monotonic `g.first`). `u32::MAX` disables `AnyPlace` (strict ascending mode).
     pub(crate) any_place_from_decl: u32,
@@ -1824,6 +1828,42 @@ impl LocalityChunkPlan {
         (packed, parts)
     }
 
+    fn finalize_plan(
+        outliers: Vec<usize>,
+        ordered: Vec<usize>,
+        active: Vec<PartitionState>,
+        any_place_from_decl: u32,
+    ) -> Self {
+        if !outliers.is_empty() && active.len() > 1 {
+            let mut pending_ranges = Vec::with_capacity(active.len());
+            let mut empty_active = Vec::with_capacity(active.len());
+            for part in &active {
+                let (s, e) = part.snapshot();
+                if s < e {
+                    pending_ranges.push((s, e));
+                }
+                empty_active.push(PartitionState::new(0, 0));
+            }
+            Self {
+                outliers,
+                ordered,
+                active: empty_active,
+                pending_ranges,
+                next_unclaimed: AtomicUsize::new(0),
+                any_place_from_decl,
+            }
+        } else {
+            Self {
+                outliers,
+                ordered,
+                active,
+                pending_ranges: Vec::new(),
+                next_unclaimed: AtomicUsize::new(0),
+                any_place_from_decl,
+            }
+        }
+    }
+
     pub(crate) fn build(
         program: &ProgramView<'_>,
         groups: &[source::Group],
@@ -1835,12 +1875,7 @@ impl LocalityChunkPlan {
             let raw_ordered: Vec<usize> = (0..n).collect();
             let (ordered, active) =
                 Self::build_name_tree_partitions(program, groups, &raw_ordered, None, w);
-            return Self {
-                outliers: Vec::new(),
-                ordered,
-                active,
-                any_place_from_decl: u32::MAX,
-            };
+            return Self::finalize_plan(Vec::new(), ordered, active, u32::MAX);
         }
 
         let heavy_heads = HeavyProofHeads::from_program(program);
@@ -1859,12 +1894,7 @@ impl LocalityChunkPlan {
             let raw_ordered: Vec<usize> = (0..n).collect();
             let (ordered, active) =
                 Self::build_name_tree_partitions(program, groups, &raw_ordered, Some(&weights), w);
-            return Self {
-                outliers: Vec::new(),
-                ordered,
-                active,
-                any_place_from_decl: u32::MAX,
-            };
+            return Self::finalize_plan(Vec::new(), ordered, active, u32::MAX);
         }
         if candidates.len() > max_outliers {
             candidates.select_nth_unstable_by(max_outliers, |a, b| {
@@ -1890,12 +1920,7 @@ impl LocalityChunkPlan {
         }
         let (ordered, active) =
             Self::build_name_tree_partitions(program, groups, &raw_ordered, Some(&weights), w);
-        Self {
-            outliers,
-            ordered,
-            active,
-            any_place_from_decl: u32::MAX,
-        }
+        Self::finalize_plan(outliers, ordered, active, u32::MAX)
     }
 
     pub(crate) fn build_with_related(
@@ -1981,12 +2006,7 @@ impl LocalityChunkPlan {
             active.push(PartitionState::new(start, idx));
             start = idx;
         }
-        Self {
-            outliers,
-            ordered,
-            active,
-            any_place_from_decl: groups[pin_end].first,
-        }
+        Self::finalize_plan(outliers, ordered, active, groups[pin_end].first)
     }
 }
 
@@ -2099,9 +2119,9 @@ pub(crate) fn run_locality_worker(
         }
     };
 
-    // Phase B & C: Drain own Name-Tree partition monotonically in ascending tapered chunks,
-    // then steal upper halves from the busiest remaining victim (preferring forward steals
-    // when strict ascending monotonicity is required).
+    // Phase B & C: Drain own Name-Tree partition monotonically in ascending tapered chunks;
+    // when empty, first dynamically claim any unstarted whole partition (`pending_ranges`)
+    // before falling back to upper-half work-stealing across running victims.
     let num_parts = plan.active.len();
     loop {
         if let Some(my_part) = plan.active.get(worker_id) {
@@ -2114,6 +2134,29 @@ pub(crate) fn run_locality_worker(
                     break;
                 }
                 run_batch(checker, &mut max_decl, s, e);
+            }
+        }
+        if plan.next_unclaimed.load(Ordering::Relaxed) < plan.pending_ranges.len() {
+            let p_idx = plan.next_unclaimed.fetch_add(1, Ordering::AcqRel);
+            if let Some(&(s, e)) = plan.pending_ranges.get(p_idx) {
+                let eb = earliest_err.load(Ordering::Acquire);
+                if (any_place && eb == u32::MAX)
+                    || (!any_place && groups[plan.ordered[s]].first < eb)
+                {
+                    let rem = e - s;
+                    let take = (rem / 16).clamp(1, max_owner_batch).min(rem);
+                    if s + take < e {
+                        if let Some(my_part) = plan.active.get(worker_id) {
+                            my_part.reset(s + take, e);
+                        } else {
+                            run_batch(checker, &mut max_decl, s, e);
+                            continue;
+                        }
+                    }
+                    run_batch(checker, &mut max_decl, s, s + take);
+                    continue;
+                }
+                continue;
             }
         }
         if num_parts <= 1 {
@@ -2855,8 +2898,12 @@ mod locality_scheduler_tests {
                 seen[gi] = true;
             }
             let mut covered_ordered = 0usize;
-            for part in &plan.active {
-                let (h, t) = part.snapshot();
+            let mut ranges: Vec<(usize, usize)> = if !plan.pending_ranges.is_empty() {
+                plan.pending_ranges.clone()
+            } else {
+                plan.active.iter().map(PartitionState::snapshot).collect()
+            };
+            for (h, t) in ranges.drain(..) {
                 assert!(h <= t && t <= plan.ordered.len());
                 covered_ordered += t - h;
                 for win in plan.ordered[h..t].windows(2) {
@@ -2970,6 +3017,8 @@ mod locality_scheduler_tests {
             outliers: Vec::new(),
             ordered: vec![0, 1, 2, 3],
             active: vec![PartitionState::new(0, 2), PartitionState::new(2, 4)],
+            pending_ranges: Vec::new(),
+            next_unclaimed: AtomicUsize::new(0),
             any_place_from_decl: u32::MAX,
         };
         let outlier_next = AtomicUsize::new(0);

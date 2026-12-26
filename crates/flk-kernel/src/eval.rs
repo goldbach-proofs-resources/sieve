@@ -89,7 +89,8 @@ impl Check<'_> {
             return 1;
         }
         let key = self.eval_cache_key_uses(uses, env);
-        if let Some(cached) = self.h.eval.get_opt(e, key) {
+        let (cache_key, slot_idx, cached) = self.h.eval.probe_slot(e, key);
+        if let Some(cached) = cached {
             if self.verify_active() {
                 if let Err(err) = self.verify_eval_hit(e, env, cached) {
                     return self.fail_v(err);
@@ -98,9 +99,9 @@ impl Check<'_> {
             return cached;
         }
         if node.tag() == TAG_APP {
-            self.eval_app_v(e, env, key, node)
+            self.eval_app_v(env, cache_key, slot_idx, node)
         } else {
-            self.evaluate_v(e, env, key, node, uses)
+            self.evaluate_v(e, env, cache_key, slot_idx, node, uses)
         }
     }
 
@@ -122,7 +123,8 @@ impl Check<'_> {
         } else {
             self.eval_cache_key_uses(slot.uses, env)
         };
-        if let Some(cached) = self.h.eval.get_opt(e, key) {
+        let (cache_key, slot_idx, cached) = self.h.eval.probe_slot(e, key);
+        if let Some(cached) = cached {
             if self.verify_active() {
                 if let Err(err) = self.verify_eval_hit(e, env, cached) {
                     return self.fail_v(err);
@@ -131,9 +133,9 @@ impl Check<'_> {
             return cached;
         }
         if node.tag() == TAG_APP {
-            self.eval_app_v(e, env, key, node)
+            self.eval_app_v(env, cache_key, slot_idx, node)
         } else {
-            self.evaluate_v(e, env, key, node, slot.uses)
+            self.evaluate_v(e, env, cache_key, slot_idx, node, slot.uses)
         }
     }
 
@@ -274,14 +276,21 @@ impl Check<'_> {
 
     #[cfg(test)]
     pub(crate) fn eval_app(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> R<V> {
-        let v = self.eval_app_v(e, env, key, node);
+        let (cache_key, slot_idx, _) = self.h.eval.probe_slot(e, key);
+        let v = self.eval_app_v(env, cache_key, slot_idx, node);
         self.ok_v(v)
     }
 
     #[inline(never)]
-    pub(crate) fn eval_app_v(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> V {
+    pub(crate) fn eval_app_v(
+        &mut self,
+        env: Env,
+        cache_key: u64,
+        slot_idx: u32,
+        node: source::SrcExpr,
+    ) -> V {
         if self.depth >= NATIVE_DEPTH_LIMIT {
-            return self.eval_iter_v(e, env);
+            return self.eval_iter_v(crate::index::ValueCache::expr_from_key(cache_key), env);
         }
         if !self.tick_step_ok() {
             return 0;
@@ -292,7 +301,7 @@ impl Check<'_> {
         if v == 0 {
             return 0;
         }
-        self.h.eval.put(e, key, v);
+        self.h.eval.put_slot(slot_idx, cache_key, v);
         v
     }
 
@@ -309,7 +318,8 @@ impl Check<'_> {
             return 1;
         }
         let key = self.eval_cache_key_uses(uses, env);
-        if let Some(cached) = self.h.eval.get_opt(e, key) {
+        let (cache_key, slot_idx, cached) = self.h.eval.probe_slot(e, key);
+        if let Some(cached) = cached {
             if self.verify_active() {
                 if let Err(err) = self.verify_eval_hit(e, env, cached) {
                     return self.fail_v(err);
@@ -317,7 +327,7 @@ impl Check<'_> {
             }
             return cached;
         }
-        self.evaluate_v(e, env, key, node, uses)
+        self.evaluate_v(e, env, cache_key, slot_idx, node, uses)
     }
 
     #[inline(always)]
@@ -429,7 +439,8 @@ impl Check<'_> {
     #[cfg(test)]
     pub(crate) fn evaluate(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> R<V> {
         let uses = self.p.uses(e);
-        let v = self.evaluate_v(e, env, key, node, uses);
+        let (cache_key, slot_idx, _) = self.h.eval.probe_slot(e, key);
+        let v = self.evaluate_v(e, env, cache_key, slot_idx, node, uses);
         self.ok_v(v)
     }
 
@@ -438,7 +449,8 @@ impl Check<'_> {
         &mut self,
         e: E,
         env: Env,
-        key: Env,
+        cache_key: u64,
+        slot_idx: u32,
         node: source::SrcExpr,
         uses: u32,
     ) -> V {
@@ -447,11 +459,15 @@ impl Check<'_> {
         }
         let (a, b) = (node.a(), node.b());
         if node.tag() == TAG_LET && self.p.node(b).tag() == TAG_LET {
-            return self.eval_let_chain_v(e, env, key);
+            return self.eval_let_chain_v(
+                e,
+                env,
+                crate::index::ValueCache::env_from_key(cache_key),
+            );
         }
         if node.tag() == TAG_FVAR {
             if let Some(v) = self.fvar_vals.as_ref().and_then(|m| m.get(&b).copied()) {
-                self.h.eval.put(e, key, v);
+                self.h.eval.put_slot(slot_idx, cache_key, v);
                 return v;
             }
             return self.fail_v(V2Error::invalid("LOOSE_FVAR", "unexpected FVar in source"));
@@ -459,7 +475,7 @@ impl Check<'_> {
         if matches!(node.tag(), TAG_LAM | TAG_PI) && env != 0 && !self.verify_bypass_evp() {
             let u = uses;
             if (u & BVAR_MASK) != 0 {
-                let v = self.eval_open_binder_v(e, env, key, node, u);
+                let v = self.eval_open_binder_v(e, env, cache_key, slot_idx, node, u);
                 if v != u32::MAX {
                     return v;
                 }
@@ -473,7 +489,7 @@ impl Check<'_> {
             TAG_CONST => match self.decl(a) {
                 Err(err) => self.fail_v(err),
                 Ok(d) => {
-                    if self.p.lists.get(d.params).len() != self.p.lists.get(b).len() {
+                    if self.p.lists.len_of(d.params) != self.p.lists.len_of(b) {
                         self.fail_v(V2Error::invalid(
                             "LEVEL_ARITY",
                             format!("incorrect universe arity for {}", self.p.display_name(a)),
@@ -574,7 +590,7 @@ impl Check<'_> {
         if matches!(node.tag(), TAG_LAM | TAG_PI) {
             self.record_memo_src(v, e);
         }
-        self.h.eval.put(e, key, v);
+        self.h.eval.put_slot(slot_idx, cache_key, v);
         v
     }
 
@@ -609,7 +625,15 @@ impl Check<'_> {
     /// paired with value-keyed `EvpCache` (`<= 4` free vars). Returns `u32::MAX` when bypassed
     /// (giant one-off proof lambdas), `0` on error (stored in `self.last_err`), or valid `V >= 1`.
     #[inline(never)]
-    fn eval_open_binder_v(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr, u: u32) -> V {
+    fn eval_open_binder_v(
+        &mut self,
+        e: E,
+        env: Env,
+        cache_key: u64,
+        eval_slot_idx: u32,
+        node: source::SrcExpr,
+        u: u32,
+    ) -> V {
         let Some(fc) = self
             .h
             .copies
@@ -639,17 +663,17 @@ impl Check<'_> {
             let Some(vals) = self.extract_reads_4(env, m_e) else {
                 return u32::MAX;
             };
-            let (slot_idx, cached) = self.h.evp.probe_small(fc, sub, vals, self.p.nodes.len());
+            let (evp_slot_idx, cached) = self.h.evp.probe_small(fc, sub, vals, self.p.nodes.len());
             if cached != 0 {
                 if self.verify_active() {
                     if let Err(err) = self.verify_eval_hit(e, env, cached) {
                         return self.fail_v(err);
                     }
                 }
-                self.h.eval.put(e, key, cached);
+                self.h.eval.put_slot(eval_slot_idx, cache_key, cached);
                 return cached;
             }
-            small_miss = Some((slot_idx, vals));
+            small_miss = Some((evp_slot_idx, vals));
         } else if fc == e {
             return u32::MAX;
         }
@@ -712,10 +736,10 @@ impl Check<'_> {
             return 0;
         }
         self.record_memo_src(v, target_e);
-        if let Some((slot_idx, vals)) = small_miss {
-            self.h.evp.put_at(slot_idx, fc, sub, vals, v);
+        if let Some((evp_slot_idx, vals)) = small_miss {
+            self.h.evp.put_at(evp_slot_idx, fc, sub, vals, v);
         }
-        self.h.eval.put(e, key, v);
+        self.h.eval.put_slot(eval_slot_idx, cache_key, v);
         v
     }
 
@@ -910,8 +934,7 @@ impl Check<'_> {
                         }
                         TAG_CONST => {
                             let d = self.decl(node.a())?;
-                            if self.p.lists.get(d.params).len() != self.p.lists.get(node.b()).len()
-                            {
+                            if self.p.lists.len_of(d.params) != self.p.lists.len_of(node.b()) {
                                 return Err(V2Error::invalid(
                                     "LEVEL_ARITY",
                                     format!(

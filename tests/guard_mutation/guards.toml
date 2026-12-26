@@ -27,9 +27,9 @@ id = "level_imax_split"
 category = "level"
 file = "crates/flk-kernel/src/level.rs"
 description = "Levels::decide must perform case-splitting on undecided IMax guard variables"
-anchor = '''        self.flatten(a, 0, known, &mut left, &mut need, &mut seen)?;
+anchor = '''        self.flatten(a, 0, &known, &mut left, &mut need, scratch)?;
         if let Some(var) = need {'''
-replacement = '''        self.flatten(a, 0, known, &mut left, &mut need, &mut seen)?;
+replacement = '''        self.flatten(a, 0, &known, &mut left, &mut need, scratch)?;
         if let Some(var) = Option::<Name>::None {
             let _ = need;'''
 target = "level_nat_boundary"
@@ -961,12 +961,12 @@ category = "infer"
 file = "crates/flk-kernel/src/infer.rs"
 description = "infer() must never treat ABS-tagged conversion-only known_type memo entries as verified"
 anchor = '''    pub(crate) fn infer_v(&mut self, root: V) -> V {
-        let m = self.h.memo[root as usize].ty;
+        let m = self.h.slots[root as usize].memo.ty;
         if m != 0 && (m & ABS) == 0 {
             return m;
         }'''
 replacement = '''    pub(crate) fn infer_v(&mut self, root: V) -> V {
-        let m = self.h.memo[root as usize].ty;
+        let m = self.h.slots[root as usize].memo.ty;
         if m != 0 {
             return m & !ABS;
         }'''
@@ -1272,12 +1272,14 @@ id = "v2_eq_nat_succ_canonical_gate"
 category = "equality"
 file = "crates/flk-kernel/src/equality.rs"
 description = "equality::compare must require nat_canonical before stripping Nat.succ wrappers"
-anchor = '''                (Val::App(f, ..), Val::App(g, ..))
-                    if f == g
+anchor = '''                    if f == g
+                        && na == 1
+                        && nb == 1
                         && self.prim.nat_canonical
                         && matches!(self.node(f), Val::Const(k, 0) if k == self.prim.succ && k != 0)'''
-replacement = '''                (Val::App(f, ..), Val::App(g, ..))
-                    if f == g
+replacement = '''                    if f == g
+                        && na == 1
+                        && nb == 1
                         && matches!(self.node(f), Val::Const(k, 0) if k == self.prim.succ && k != 0)'''
 target = "redteam_canonical_primitives"
 positive_test = "canonical_string_and_nat_positive_accepts"
@@ -1728,10 +1730,10 @@ id = "v2_heap_maybe_clear_bounds_env"
 category = "mod"
 file = "crates/flk-kernel/src/heap.rs"
 description = "Heap::maybe_clear must bound cross-declaration env growth when val.len() stays below val_limit"
-anchor = '''        if self.val.len() > self.val_limit
+anchor = '''        if self.slots.len() > self.val_limit
             || self.env.len() > self.env_limit
             || self.big_bytes > (24 << 20)'''
-replacement = '''        if self.val.len() > self.val_limit
+replacement = '''        if self.slots.len() > self.val_limit
             || self.big_bytes > (24 << 20)'''
 target = "lib"
 positive_test = "eval_workspace_tests::captures_free_cleared_on_program_invalidation"
@@ -1754,16 +1756,28 @@ id = "v2_eval_app_checks_heap_capacity"
 category = "mod"
 file = "crates/flk-kernel/src/eval.rs"
 description = "Check::eval_app_v must call tick_step_ok() (including check_heap_capacity) so native shallow App trees cannot bypass heap soft limits"
-anchor = '''    pub(crate) fn eval_app_v(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> V {
+anchor = '''    pub(crate) fn eval_app_v(
+        &mut self,
+        env: Env,
+        cache_key: u64,
+        slot_idx: u32,
+        node: source::SrcExpr,
+    ) -> V {
         if self.depth >= NATIVE_DEPTH_LIMIT {
-            return self.eval_iter_v(e, env);
+            return self.eval_iter_v(crate::index::ValueCache::expr_from_key(cache_key), env);
         }
         if !self.tick_step_ok() {
             return 0;
         }'''
-replacement = '''    pub(crate) fn eval_app_v(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> V {
+replacement = '''    pub(crate) fn eval_app_v(
+        &mut self,
+        env: Env,
+        cache_key: u64,
+        slot_idx: u32,
+        node: source::SrcExpr,
+    ) -> V {
         if self.depth >= NATIVE_DEPTH_LIMIT {
-            return self.eval_iter_v(e, env);
+            return self.eval_iter_v(crate::index::ValueCache::expr_from_key(cache_key), env);
         }
         self.steps += 1;
         if self.steps >= self.budget {
@@ -1831,7 +1845,7 @@ replacement = '''            DeclKind::Axiom
             | DeclKind::Ind(_)
             | DeclKind::Ctor(_)
             | DeclKind::Rec(_) => {
-                self.h.memo[t as usize].set_delta(t);
+                self.h.slots[t as usize].memo.set_delta(t);
                 t
             }'''
 target = "lib"

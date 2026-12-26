@@ -1,7 +1,7 @@
 //! Weak-head normalization (`core`, `whnf`, `delta`, `iota`, `Quot`) in the `Val` domain.
 //!
-//! All reduction results are memoized directly into the flat parallel `Heap::memo[v]`
-//! array (`core`, `wh`, `delta`) with zero hash lookups.
+//! All reduction results are memoized directly into the flat `Heap::slots[v].memo`
+//! table (`core`, `wh`, `delta`) with zero hash lookups.
 
 use super::heap::{ProjDefCacheSlot, PROJ_DEF_BF_BIT, PROJ_DEF_EXTRA_BIT, PROJ_DEF_PEELED_MASK};
 use super::nat::NatStep;
@@ -171,6 +171,53 @@ impl Check<'_> {
                 if (u & OPEN_LEVELS) != 0 { root } else { 0 },
             ),
         }
+    }
+
+    /// Fused single-registration binder-free body evaluation when trailing args
+    /// `self.h.args[tail_start..tail_start+tail_len]` follow an open `TAG_APP` body,
+    /// avoiding an intermediate `Val::App` + `apps_from_span_extend` copy.
+    fn eval_binder_free_with_tail_v(
+        &mut self,
+        e: E,
+        root: Env,
+        start: usize,
+        arity: usize,
+        tail_start: usize,
+        tail_len: usize,
+    ) -> V {
+        let node = self.p.node(e);
+        let expr = node.expr();
+        if expr.tag() == TAG_APP && (node.uses & BVAR_MASK) != 0 {
+            let mut rev_args = SmallArgs::new();
+            let mut cur_e;
+            let mut cur = node;
+            loop {
+                let arg = self.eval_binder_free_v(cur.b(), root, start, arity);
+                if arg == 0 {
+                    return 0;
+                }
+                rev_args.push(arg);
+                cur_e = cur.a();
+                cur = self.p.node(cur_e);
+                if cur.tag() != TAG_APP || (cur.uses & BVAR_MASK) == 0 {
+                    break;
+                }
+            }
+            let head = self.eval_binder_free_v(cur_e, root, start, arity);
+            if head == 0 {
+                return 0;
+            }
+            rev_args.reverse();
+            for j in 0..tail_len {
+                rev_args.push(self.h.args[tail_start + j]);
+            }
+            return self.apps(head, &rev_args);
+        }
+        let body = self.eval_binder_free_v(e, root, start, arity);
+        if body == 0 {
+            return 0;
+        }
+        self.apps_from_span(body, tail_start, tail_len)
     }
 
     #[inline(always)]
@@ -453,7 +500,7 @@ impl Check<'_> {
     /// returning `V` (`0` = error in `last_err`).
     #[inline(always)]
     pub(crate) fn core_v(&mut self, root: V) -> V {
-        let cached = self.h.memo[root as usize].core(root);
+        let cached = self.h.slots[root as usize].memo.core(root);
         if cached != 0 {
             self.check_core_hit(root, cached);
             return cached;
@@ -491,7 +538,7 @@ impl Check<'_> {
             | Val::Big(_)
             | Val::Str(_)
             | Val::Bytes(_) => {
-                self.h.memo[root as usize].set_core(root);
+                self.h.slots[root as usize].memo.set_core(root);
                 root
             }
         }
@@ -499,7 +546,7 @@ impl Check<'_> {
 
     #[inline(always)]
     fn record_core(&mut self, t: V, v: V) {
-        self.h.memo[t as usize].set_core(v);
+        self.h.slots[t as usize].memo.set_core(v);
         if v != t {
             if !self.whnf_used_k && self.transparency == crate::TransparencyMode::All {
                 self.h.uf_union(t, v);
@@ -532,7 +579,7 @@ impl Check<'_> {
                     self.eq_impure = true;
                 } else {
                     // Pure E-graph subsequently proved `t ≡ v`; promote slot so future hits stay fast.
-                    self.h.memo[t as usize].set_wh_pure(v);
+                    self.h.slots[t as usize].memo.set_wh_pure(v);
                 }
             }
             v
@@ -699,7 +746,7 @@ impl Check<'_> {
         chain: &mut [(V, Name, u32)],
         chain_len: &mut usize,
     ) -> R<Option<V>> {
-        if self.h.memo[base as usize].wh_raw() != 0 {
+        if self.h.slots[base as usize].memo.wh_raw() != 0 {
             return Ok(None);
         }
         let head = self.head(base);
@@ -861,7 +908,7 @@ impl Check<'_> {
     /// step directly off `base` without materializing intermediate `Val::Proj` nodes.
     #[inline]
     fn peel_fast_proj_def(&mut self, base: V) -> R<Option<FastProjPeel>> {
-        if self.h.memo[base as usize].wh_raw() != 0 {
+        if self.h.slots[base as usize].memo.wh_raw() != 0 {
             return Ok(None);
         }
         let head = self.head(base);
@@ -912,7 +959,7 @@ impl Check<'_> {
         loop {
             while chain_len < chain.len() {
                 if let Val::Proj(sn, fi, inner) = self.node(base) {
-                    if self.h.memo[base as usize].core(base) != 0 {
+                    if self.h.slots[base as usize].memo.core(base) != 0 {
                         break;
                     }
                     chain[chain_len] = (base, sn, fi);
@@ -964,8 +1011,8 @@ impl Check<'_> {
             }
             if self.is_proj_stuck_neutral(base) {
                 for &(pv, _, _) in &chain[1..chain_len] {
-                    if pv != 0 && self.h.memo[pv as usize].core(pv) == 0 {
-                        self.h.memo[pv as usize].set_core(pv);
+                    if pv != 0 && self.h.slots[pv as usize].memo.core(pv) == 0 {
+                        self.h.slots[pv as usize].memo.set_core(pv);
                     }
                 }
                 return CoreRes::done(t);
@@ -1056,8 +1103,8 @@ impl Check<'_> {
                 }
             }
             for &(pv, _, _) in &chain[1..chain_len] {
-                if pv != 0 && self.h.memo[pv as usize].core(pv) == 0 {
-                    self.h.memo[pv as usize].set_core(pv);
+                if pv != 0 && self.h.slots[pv as usize].memo.core(pv) == 0 {
+                    self.h.slots[pv as usize].memo.set_core(pv);
                 }
             }
             return CoreRes::done(t);
@@ -1066,7 +1113,7 @@ impl Check<'_> {
 
     /// Single-projection wrapper for `reduce_iter_inner` (`force-iter` parity).
     fn try_lazy_proj_def(&mut self, sname: Name, field_idx: u32, base: V) -> R<Option<V>> {
-        if self.h.memo[base as usize].wh_raw() != 0 {
+        if self.h.slots[base as usize].memo.wh_raw() != 0 {
             return Ok(None);
         }
         let head = self.head(base);
@@ -1161,10 +1208,12 @@ impl Check<'_> {
         self.whnf_used_k = false;
         let mut t = root;
         let v = loop {
-            let c = self.h.memo[t as usize].core(t);
-            if c != 0 {
-                self.check_core_hit(t, c);
-                break c;
+            if t != root {
+                let c = self.h.slots[t as usize].memo.core(t);
+                if c != 0 {
+                    self.check_core_hit(t, c);
+                    break c;
+                }
             }
             match self.node(t) {
                 Val::Let(_, _, b) => {
@@ -1240,7 +1289,7 @@ impl Check<'_> {
             }
         };
         self.record_core(root, v);
-        if t != root && self.h.memo[t as usize].core(t) == 0 {
+        if t != root && self.h.slots[t as usize].memo.core(t) == 0 {
             self.record_core(t, v);
         }
         self.whnf_used_k |= saved_k;
@@ -1321,6 +1370,48 @@ impl Check<'_> {
                     let x = self.h.args[xs_start + i];
                     match self.node(f) {
                         Val::Lam(_, s) if (s.0 & ABS) == 0 => {
+                            let rem_args = xs_len - i;
+                            let mut body_e = s.0;
+                            let mut k = 1usize;
+                            let mut body_slot = self.p.node(body_e);
+                            let mut body_node = body_slot.expr();
+                            while k < rem_args && k < 8 && body_node.tag() == TAG_LAM {
+                                body_e = body_node.b();
+                                k += 1;
+                                body_slot = self.p.node(body_e);
+                                body_node = body_slot.expr();
+                            }
+                            if body_node.tag() == TAG_BVAR {
+                                let idx = body_node.b() as usize;
+                                if idx < k {
+                                    let arg = self.h.args[xs_start + i + k - 1 - idx];
+                                    return CoreRes::cont(self.apps_from_span(
+                                        arg,
+                                        xs_start + i + k,
+                                        rem_args - k,
+                                    ));
+                                }
+                            } else if (body_slot.uses & BVAR_MASK) == 0 {
+                                let root_sub = if (body_slot.uses & OPEN_LEVELS) != 0 {
+                                    self.h.roots[self.h.env[s.1 as usize].sub as usize]
+                                } else {
+                                    0
+                                };
+                                let bv = self.eval_loaded_non_bvar_v(
+                                    body_e,
+                                    body_node,
+                                    body_slot.uses,
+                                    root_sub,
+                                );
+                                if bv == 0 {
+                                    return CoreRes::ERR;
+                                }
+                                return CoreRes::cont(self.apps_from_span(
+                                    bv,
+                                    xs_start + i + k,
+                                    rem_args - k,
+                                ));
+                            }
                             let env = self.extend(s.1, x, s.0);
                             let y = self.apply_source_span_v(
                                 s.0,
@@ -1424,7 +1515,7 @@ impl Check<'_> {
                             if (self.p.v320 || self.p.returns_type(fam.ty)) && d.group == fam.group
                             {
                                 let nfields = rule.fields as usize;
-                                if self.h.val.len().saturating_add(nfields) >= self.heap_cap
+                                if self.h.slots.len().saturating_add(nfields) >= self.heap_cap
                                     || self.h.args.len().saturating_add(nfields) >= self.heap_cap
                                 {
                                     self.fail_v(V2Error::BudgetExhausted);
@@ -1521,7 +1612,7 @@ impl Check<'_> {
                         let c = self.apps_from_span(ctor, ty_start, info.params as usize);
                         if !r.k {
                             let nfields = info.fields as usize;
-                            if self.h.val.len().saturating_add(nfields) >= self.heap_cap
+                            if self.h.slots.len().saturating_add(nfields) >= self.heap_cap
                                 || self.h.args.len().saturating_add(nfields) >= self.heap_cap
                             {
                                 self.fail_v(V2Error::BudgetExhausted);
@@ -1637,9 +1728,53 @@ impl Check<'_> {
         }
     }
 
+    /// Combined `delta_height` + verified in-scope `decl_ix` lookup (`u32::MAX` if not
+    /// fast-unfoldable) so `compare_opt` passes the resolved declaration directly to
+    /// `delta_v_with_decl` without re-indexing `by_name`.
+    #[inline(always)]
+    pub(crate) fn delta_height_decl(&self, t: V) -> (Option<u32>, u32) {
+        let Val::Const(n, _) = self.node(self.head(t)) else {
+            return (None, u32::MAX);
+        };
+        if (self.p.name_flag(n) & (NAME_FLAG_DEF | NAME_FLAG_THM)) == 0 {
+            return (None, u32::MAX);
+        }
+        let Some(&ix) = self.p.by_name.get(n as usize) else {
+            return (None, u32::MAX);
+        };
+        if ix >= super::source::PARTIAL_BIT {
+            return (self.delta_height(t), u32::MAX);
+        }
+        let Some(&d) = self.p.decls.get(ix as usize) else {
+            return (None, u32::MAX);
+        };
+        let h = match d.kind {
+            DeclKind::Def { height, .. } => match self.transparency {
+                crate::TransparencyMode::All => Some(height),
+                crate::TransparencyMode::Default | crate::TransparencyMode::Instances => {
+                    (height > 0).then_some(height)
+                }
+                crate::TransparencyMode::Reducible => (height == u32::MAX).then_some(height),
+            },
+            DeclKind::Thm(_) => (self.transparency == crate::TransparencyMode::All).then_some(0),
+            DeclKind::Axiom
+            | DeclKind::Opaque(_)
+            | DeclKind::Quot(_)
+            | DeclKind::Ind(_)
+            | DeclKind::Ctor(_)
+            | DeclKind::Rec(_) => None,
+        };
+        let fast_ix = if h.is_some() && ix < self.limit {
+            ix
+        } else {
+            u32::MAX
+        };
+        (h, fast_ix)
+    }
+
     #[inline(always)]
     pub(crate) fn delta_v(&mut self, t: V) -> V {
-        let cached = self.h.memo[t as usize].delta();
+        let cached = self.h.slots[t as usize].memo.delta();
         if cached != 0 {
             return cached;
         }
@@ -1647,9 +1782,31 @@ impl Check<'_> {
     }
 
     #[inline(always)]
+    pub(crate) fn delta_v_with_decl(&mut self, t: V, decl_ix: u32) -> V {
+        let cached = self.h.slots[t as usize].memo.delta();
+        if cached != 0 {
+            return cached;
+        }
+        if decl_ix != u32::MAX {
+            self.delta_miss_decl_v(t, decl_ix)
+        } else {
+            self.delta_miss_v(t)
+        }
+    }
+
+    #[inline(always)]
     pub(crate) fn delta(&mut self, t: V) -> R<V> {
         let v = self.delta_v(t);
         self.ok_v(v)
+    }
+
+    #[inline(never)]
+    fn delta_miss_decl_v(&mut self, t: V, decl_ix: u32) -> V {
+        let Val::Const(_, us) = self.node(self.head(t)) else {
+            return t;
+        };
+        let d = self.p.decls[decl_ix as usize];
+        self.delta_miss_resolved_v(t, d, us)
     }
 
     #[inline(never)]
@@ -1661,12 +1818,17 @@ impl Check<'_> {
             Ok(d) => d,
             Err(err) => return self.fail_v(err),
         };
+        self.delta_miss_resolved_v(t, d, us)
+    }
+
+    #[inline(always)]
+    fn delta_miss_resolved_v(&mut self, t: V, d: DeclEntry, us: List) -> V {
         match d.kind {
             DeclKind::Def { rhs, fast, .. } => {
                 // Only Def/Thm-headed values have `core(t) == t` identically, so only
                 // these variants may write the `ABS`-tagged `delta` slot in `Memo::step`.
                 if !self.can_unfold_kind(d.kind) {
-                    self.h.memo[t as usize].set_delta(t);
+                    self.h.slots[t as usize].memo.set_delta(t);
                     return t;
                 }
                 let (args_start, args_len) = self.arg_span(t);
@@ -1693,12 +1855,19 @@ impl Check<'_> {
                             } else {
                                 0
                             };
-                            let body =
-                                self.eval_binder_free_v(fast.payload(), root, args_start, arity);
-                            if body == 0 {
-                                return 0;
+                            let tail_len = args_len - arity;
+                            if tail_len > 0 {
+                                self.eval_binder_free_with_tail_v(
+                                    fast.payload(),
+                                    root,
+                                    args_start,
+                                    arity,
+                                    args_start + arity,
+                                    tail_len,
+                                )
+                            } else {
+                                self.eval_binder_free_v(fast.payload(), root, args_start, arity)
                             }
-                            self.apps_from_span(body, args_start + arity, args_len - arity)
                         }
                         _ => {
                             let root = if (self.p.uses(rhs) & OPEN_LEVELS) != 0 {
@@ -1720,12 +1889,12 @@ impl Check<'_> {
                 if r == 0 {
                     return 0;
                 }
-                self.h.memo[t as usize].set_delta(r);
+                self.h.slots[t as usize].memo.set_delta(r);
                 r
             }
             DeclKind::Thm(rhs) => {
                 if !self.can_unfold_kind(d.kind) {
-                    self.h.memo[t as usize].set_delta(t);
+                    self.h.slots[t as usize].memo.set_delta(t);
                     return t;
                 }
                 let root = if (self.p.uses(rhs) & OPEN_LEVELS) != 0 {
@@ -1738,7 +1907,7 @@ impl Check<'_> {
                 if r == 0 {
                     return 0;
                 }
-                self.h.memo[t as usize].set_delta(r);
+                self.h.slots[t as usize].memo.set_delta(r);
                 r
             }
             DeclKind::Axiom
@@ -1753,7 +1922,7 @@ impl Check<'_> {
     /// Full weak-head normal form (`core` + native `Nat` + `delta`), returning `V` (`0` = error).
     #[inline(always)]
     pub(crate) fn whnf_v(&mut self, t: V) -> V {
-        let cached = self.h.memo[t as usize].wh_raw();
+        let cached = self.h.slots[t as usize].memo.wh_raw();
         if cached != 0 && (cached & ABS) == 0 && !self.verify_active() {
             return cached;
         }
@@ -1800,31 +1969,31 @@ impl Check<'_> {
             | Val::Big(_)
             | Val::Str(_)
             | Val::Bytes(_) => {
-                self.h.memo[t as usize].set_wh_pure(t);
+                self.h.slots[t as usize].memo.set_wh_pure(t);
                 t
             }
         }
     }
 
-    /// Recompute `whnf(t)` bypassing `self.h.memo[t].wh` without adding a second call site
+    /// Recompute `whnf(t)` bypassing `self.h.slots[t].memo.wh` without adding a second call site
     /// to `whnf_inner_v` (preserving single-caller LLVM inlining).
     #[cfg(any(test, feature = "verify-caches"))]
     #[cold]
     #[inline(never)]
     pub(crate) fn whnf_uncached(&mut self, t: V) -> R<V> {
-        let saved_wh = self.h.memo[t as usize].wh;
-        self.h.memo[t as usize].wh = 0;
+        let saved_wh = self.h.slots[t as usize].memo.wh;
+        self.h.slots[t as usize].memo.wh = 0;
         let res = self.whnf(t);
-        self.h.memo[t as usize].wh = saved_wh;
+        self.h.slots[t as usize].memo.wh = saved_wh;
         res
     }
 
     #[inline(always)]
     fn record_whnf(&mut self, t: V, v: V) {
         if v != t && (self.whnf_used_k || self.transparency != crate::TransparencyMode::All) {
-            self.h.memo[t as usize].set_wh_impure(v);
+            self.h.slots[t as usize].memo.set_wh_impure(v);
         } else {
-            self.h.memo[t as usize].set_wh_pure(v);
+            self.h.slots[t as usize].memo.set_wh_pure(v);
             if v != t {
                 self.h.uf_union(t, v);
             }
@@ -1835,7 +2004,13 @@ impl Check<'_> {
     fn whnf_inner_v(&mut self, t: V) -> V {
         let saved_k = self.whnf_used_k;
         self.whnf_used_k = false;
-        let mut v = self.core_inner_v(t);
+        let c0 = self.h.slots[t as usize].memo.core(t);
+        let mut v = if c0 != 0 {
+            self.check_core_hit(t, c0);
+            c0
+        } else {
+            self.core_inner_v(t)
+        };
         if v == 0 {
             self.whnf_used_k |= saved_k;
             return 0;
@@ -1843,7 +2018,7 @@ impl Check<'_> {
         let mut anchor = v;
         let mut steps = 0u64;
         loop {
-            let prev = self.h.memo[v as usize].wh_raw();
+            let prev = self.h.slots[v as usize].memo.wh_raw();
             if prev != 0 {
                 v = self.unpack_whnf_hit(v, prev);
                 break;
@@ -1874,7 +2049,13 @@ impl Check<'_> {
                 self.whnf_used_k |= saved_k;
                 return 0;
             }
-            v = self.core_inner_v(next);
+            let cn = self.h.slots[next as usize].memo.core(next);
+            v = if cn != 0 {
+                self.check_core_hit(next, cn);
+                cn
+            } else {
+                self.core_inner_v(next)
+            };
             if v == 0 {
                 self.whnf_used_k |= saved_k;
                 return 0;
@@ -2027,14 +2208,14 @@ impl Check<'_> {
 
             match goal {
                 Goal::Whnf(t) => {
-                    let cached = self.h.memo[t as usize].wh_raw();
+                    let cached = self.h.slots[t as usize].memo.wh_raw();
                     if cached != 0 {
                         result = self.unpack_whnf_hit(t, cached);
                     } else if !matches!(
                         self.node(t),
                         Val::Const(..) | Val::App(..) | Val::Let(..) | Val::Proj(..)
                     ) {
-                        self.h.memo[t as usize].set_wh_pure(t);
+                        self.h.slots[t as usize].memo.set_wh_pure(t);
                         result = t;
                     } else {
                         stack.push(Frame::WhnfStep {
@@ -2052,7 +2233,7 @@ impl Check<'_> {
                     mut cur,
                 } => {
                     result = loop {
-                        let c = self.h.memo[cur as usize].core(cur);
+                        let c = self.h.slots[cur as usize].memo.core(cur);
                         if c != 0 {
                             self.check_core_hit(cur, c);
                             self.record_core(croot, c);
@@ -2071,7 +2252,7 @@ impl Check<'_> {
                                 if self.is_proj_stuck_neutral(x) {
                                     self.record_core(croot, cur);
                                     if cur != croot {
-                                        self.h.memo[cur as usize].set_core(cur);
+                                        self.h.slots[cur as usize].memo.set_core(cur);
                                     }
                                     break cur;
                                 }
@@ -2103,7 +2284,9 @@ impl Check<'_> {
                                                 else {
                                                     self.record_core(croot, cur);
                                                     if cur != croot {
-                                                        self.h.memo[cur as usize].set_core(cur);
+                                                        self.h.slots[cur as usize]
+                                                            .memo
+                                                            .set_core(cur);
                                                     }
                                                     break cur;
                                                 };
@@ -2136,7 +2319,7 @@ impl Check<'_> {
                                                                             rule.fields as usize;
                                                                         if self
                                                                             .h
-                                                                            .val
+                                                                            .slots
                                                                             .len()
                                                                             .saturating_add(nfields)
                                                                             >= self.heap_cap
@@ -2317,7 +2500,9 @@ impl Check<'_> {
                                                 if xs_len <= pos {
                                                     self.record_core(croot, cur);
                                                     if cur != croot {
-                                                        self.h.memo[cur as usize].set_core(cur);
+                                                        self.h.slots[cur as usize]
+                                                            .memo
+                                                            .set_core(cur);
                                                     }
                                                     break cur;
                                                 }
@@ -2339,7 +2524,7 @@ impl Check<'_> {
                                             | DeclKind::Ctor(_) => {
                                                 self.record_core(croot, cur);
                                                 if cur != croot {
-                                                    self.h.memo[cur as usize].set_core(cur);
+                                                    self.h.slots[cur as usize].memo.set_core(cur);
                                                 }
                                                 break cur;
                                             }
@@ -2367,7 +2552,7 @@ impl Check<'_> {
                                     | Val::Bytes(_) => {
                                         self.record_core(croot, cur);
                                         if cur != croot {
-                                            self.h.memo[cur as usize].set_core(cur);
+                                            self.h.slots[cur as usize].memo.set_core(cur);
                                         }
                                         break cur;
                                     }
@@ -2384,7 +2569,7 @@ impl Check<'_> {
                             | Val::Bytes(_) => {
                                 self.record_core(croot, cur);
                                 if cur != croot {
-                                    self.h.memo[cur as usize].set_core(cur);
+                                    self.h.slots[cur as usize].memo.set_core(cur);
                                 }
                                 break cur;
                             }
@@ -2416,7 +2601,7 @@ impl Check<'_> {
                                 anchor = v;
                             }
                         }
-                        let prev = self.h.memo[v as usize].wh_raw();
+                        let prev = self.h.slots[v as usize].memo.wh_raw();
                         if prev != 0 {
                             let pv = self.unpack_whnf_hit(v, prev);
                             self.record_whnf(orig, pv);
@@ -2475,7 +2660,7 @@ impl Check<'_> {
                                 }
                                 self.record_core(croot, cur);
                                 if cur != croot {
-                                    self.h.memo[cur as usize].set_core(cur);
+                                    self.h.slots[cur as usize].memo.set_core(cur);
                                 }
                                 result = cur;
                                 continue;
@@ -2491,7 +2676,7 @@ impl Check<'_> {
                                 }
                                 self.record_core(croot, cur);
                                 if cur != croot {
-                                    self.h.memo[cur as usize].set_core(cur);
+                                    self.h.slots[cur as usize].memo.set_core(cur);
                                 }
                                 result = cur;
                                 continue;
@@ -2517,7 +2702,7 @@ impl Check<'_> {
                         }
                         self.record_core(croot, cur);
                         if cur != croot {
-                            self.h.memo[cur as usize].set_core(cur);
+                            self.h.slots[cur as usize].memo.set_core(cur);
                         }
                         result = cur;
                     }
@@ -2549,7 +2734,7 @@ impl Check<'_> {
                         }
                         self.record_core(croot, cur);
                         if cur != croot {
-                            self.h.memo[cur as usize].set_core(cur);
+                            self.h.slots[cur as usize].memo.set_core(cur);
                         }
                         result = cur;
                     }
@@ -2613,7 +2798,7 @@ impl Check<'_> {
                                 if r == cur {
                                     self.record_core(croot, cur);
                                     if cur != croot {
-                                        self.h.memo[cur as usize].set_core(cur);
+                                        self.h.slots[cur as usize].memo.set_core(cur);
                                     }
                                     result = cur;
                                 } else {
@@ -2712,7 +2897,7 @@ impl Check<'_> {
                                     && (self.p.v320 || !self.prop(ty)?)
                                 {
                                     let nfields = info.fields as usize;
-                                    if self.h.val.len().saturating_add(nfields) >= self.heap_cap
+                                    if self.h.slots.len().saturating_add(nfields) >= self.heap_cap
                                         || self.h.args.len().saturating_add(nfields)
                                             >= self.heap_cap
                                     {

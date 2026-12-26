@@ -28,12 +28,8 @@ impl Check<'_> {
         } else if d.params == 0 {
             0
         } else {
-            let n = self.p.lists.get(d.params).len();
-            let mut xs = SmallArgs::new();
-            for i in 1..=n {
-                xs.push(self.h.levels.param(i as u32));
-            }
-            let args = self.h.levels.lists.intern(&xs);
+            let n = self.p.lists.len_of(d.params);
+            let args = self.h.levels.positional_params(n);
             self.root(d.params, args)
         }
     }
@@ -95,7 +91,6 @@ impl Check<'_> {
     /// evaluation/sorting while preserving exact type-before-body error precedence.
     #[inline(never)]
     fn declaration_check_raw(&mut self, ty_e: E, rhs_e: E, ctx: Env, is_thm: bool) -> R<()> {
-        let mut dom_levels = SmallArgs::new();
         let mut te = ty_e;
         let mut ve = rhs_e;
         let mut tenv = ctx;
@@ -115,11 +110,9 @@ impl Check<'_> {
             if dom == 0 {
                 return Err(self.take_err());
             }
-            let uk = self.sort_u(dom);
-            if uk == u32::MAX {
+            if self.sort_u(dom) == u32::MAX {
                 return Err(self.take_err());
             }
-            dom_levels.push(uk);
             let next_te = tnode.b();
             let next_ve = vnode.b();
             tslot = self.p.node(next_te);
@@ -166,11 +159,9 @@ impl Check<'_> {
             if dom == 0 {
                 return Err(self.take_err());
             }
-            let uk = self.sort_u(dom);
-            if uk == u32::MAX {
+            if self.sort_u(dom) == u32::MAX {
                 return Err(self.take_err());
             }
-            dom_levels.push(uk);
             let next_e = rem_node.b();
             let next_slot = self.p.node(next_e);
             rem_node = next_slot.expr();
@@ -187,14 +178,12 @@ impl Check<'_> {
         if tail == 0 {
             return Err(self.take_err());
         }
-        let mut level = self.sort_u(tail);
+        // In Lean 4, `imax(u_0, imax(..., tail_level)) == 0` iff `tail_level == 0`, so
+        // non-theorem declarations never need the folded Pi level and theorems only need
+        // `tail_level == 0` after verifying each domain is a valid `Sort`.
+        let level = self.sort_u(tail);
         if level == u32::MAX {
             return Err(self.take_err());
-        }
-        if level != 0 {
-            for &uk in dom_levels.iter().rev() {
-                level = self.h.levels.imax(uk, level);
-            }
         }
         if is_thm && level != 0 {
             return Err(V2Error::invalid(
@@ -310,7 +299,7 @@ impl Check<'_> {
     /// full verification in `infer()` or `check()`.
     #[inline(always)]
     pub(crate) fn known_type_v(&mut self, v: V) -> V {
-        let ty = self.h.memo[v as usize].ty;
+        let ty = self.h.slots[v as usize].memo.ty;
         if ty != 0 {
             let out = ty & !ABS;
             if self.verify_active() {
@@ -359,20 +348,20 @@ impl Check<'_> {
         if t == 0 {
             return 0;
         }
-        self.h.memo[v as usize].ty = t | ABS;
+        self.h.slots[v as usize].memo.ty = t | ABS;
         t
     }
 
-    /// Recompute `known_type(v)` bypassing `self.h.memo[v].ty` without adding a second
+    /// Recompute `known_type(v)` bypassing `self.h.slots[v].memo.ty` without adding a second
     /// call site to `known_type_inner_v` (preserving single-caller LLVM inlining).
     #[cfg(any(test, feature = "verify-caches"))]
     #[cold]
     #[inline(never)]
     pub(crate) fn known_type_uncached(&mut self, v: V) -> R<V> {
-        let saved = self.h.memo[v as usize].ty;
-        self.h.memo[v as usize].ty = 0;
+        let saved = self.h.slots[v as usize].memo.ty;
+        self.h.slots[v as usize].memo.ty = 0;
         let res = self.known_type(v);
-        self.h.memo[v as usize].ty = saved;
+        self.h.slots[v as usize].memo.ty = saved;
         res
     }
 
@@ -517,7 +506,7 @@ impl Check<'_> {
             }
             Val::Let(_, _, mut b) => {
                 while let Val::Let(_, _, next) = self.node(b) {
-                    let m = self.h.memo[b as usize].ty;
+                    let m = self.h.slots[b as usize].memo.ty;
                     if m != 0 {
                         return m & !ABS;
                     }
@@ -645,9 +634,7 @@ impl Check<'_> {
                             let sa = self.p.decl_sort_arity[ix];
                             if sa != SORT_ARITY_NONE && (sa & SORT_ARITY_MASK) == 0 {
                                 let d = self.p.decls[ix];
-                                if self.p.lists.get(d.params).len()
-                                    == self.h.levels.lists.get(us).len()
-                                {
+                                if self.p.lists.len_of(d.params) == self.h.levels.lists.len_of(us) {
                                     return Some((sa & SORT_ARITY_TYPE_BIT) == 0);
                                 }
                             } else if let DeclKind::Ind(iidx) = self.p.decls[ix].kind {
@@ -655,8 +642,8 @@ impl Check<'_> {
                                 let ind = &self.p.inds[iidx as usize];
                                 if ind.params == 0
                                     && ind.indices == 0
-                                    && self.p.lists.get(d.params).len()
-                                        == self.h.levels.lists.get(us).len()
+                                    && self.p.lists.len_of(d.params)
+                                        == self.h.levels.lists.len_of(us)
                                 {
                                     if ind.returns_prop {
                                         return Some(true);
@@ -678,8 +665,8 @@ impl Check<'_> {
                                 if sa != SORT_ARITY_NONE && u32::from(sa & SORT_ARITY_MASK) == arity
                                 {
                                     let d = self.p.decls[ix];
-                                    if self.p.lists.get(d.params).len()
-                                        == self.h.levels.lists.get(us).len()
+                                    if self.p.lists.len_of(d.params)
+                                        == self.h.levels.lists.len_of(us)
                                     {
                                         return Some((sa & SORT_ARITY_TYPE_BIT) == 0);
                                     }
@@ -687,8 +674,8 @@ impl Check<'_> {
                                     let d = self.p.decls[ix];
                                     let ind = &self.p.inds[iidx as usize];
                                     if ind.params.checked_add(ind.indices) == Some(arity)
-                                        && self.p.lists.get(d.params).len()
-                                            == self.h.levels.lists.get(us).len()
+                                        && self.p.lists.len_of(d.params)
+                                            == self.h.levels.lists.len_of(us)
                                     {
                                         if ind.returns_prop {
                                             return Some(true);
@@ -729,7 +716,7 @@ impl Check<'_> {
     /// Bidirectional checking `v : t` returning 1-byte `bool` (`false` = error in `last_err`).
     #[inline(always)]
     pub(crate) fn check_ok(&mut self, v: V, t: V) -> bool {
-        let known = self.h.memo[v as usize].ty;
+        let known = self.h.slots[v as usize].memo.ty;
         if t == known {
             if self.verify_active() {
                 if let Err(err) = self.verify_infer_hit(v, known) {
@@ -790,6 +777,9 @@ impl Check<'_> {
 
     #[inline(always)]
     pub(crate) fn get_checked_binder(&self, v: V) -> Option<(V, u32)> {
+        if self.verify_bypass_checked_binders() {
+            return None;
+        }
         let idx = (v.wrapping_mul(0x9e37_79b1) >> (32 - CHECKED_BINDERS_BITS)) as usize;
         if let Some(&(k, t, lim)) = self.h.checked_binders.get(idx) {
             if k == v {
@@ -801,6 +791,9 @@ impl Check<'_> {
 
     #[inline(always)]
     fn put_checked_binder(&mut self, v: V, t: V) {
+        if self.verify_bypass_checked_binders() {
+            return;
+        }
         if self.h.checked_binders.is_empty() {
             self.h.checked_binders = vec![(0, 0, 0); CHECKED_BINDERS_LEN];
         }
@@ -813,7 +806,7 @@ impl Check<'_> {
         let mut peeled_first: Option<(V, V)> = None;
         let mut peeled_rest: Vec<(V, V)> = Vec::new();
         loop {
-            let known = self.h.memo[v as usize].ty;
+            let known = self.h.slots[v as usize].memo.ty;
             if t == known {
                 if self.verify_active() {
                     if let Err(err) = self.verify_infer_hit(v, known) {
@@ -826,6 +819,13 @@ impl Check<'_> {
                 if matches!(self.node(v), Val::Lam(..) | Val::Let(..)) {
                     if let Some((prev, saved_limit)) = self.get_checked_binder(v) {
                         if prev == t {
+                            if self.verify_active() {
+                                if let Err(err) =
+                                    self.verify_checked_binder_hit(v, prev, t, saved_limit)
+                                {
+                                    return self.fail_bool(err);
+                                }
+                            }
                             break;
                         }
                         if saved_limit <= self.limit {
@@ -833,6 +833,13 @@ impl Check<'_> {
                                 return false;
                             };
                             if eq {
+                                if self.verify_active() {
+                                    if let Err(err) =
+                                        self.verify_checked_binder_hit(v, prev, t, saved_limit)
+                                    {
+                                        return self.fail_bool(err);
+                                    }
+                                }
                                 break;
                             }
                         }
@@ -881,8 +888,17 @@ impl Check<'_> {
                             } else {
                                 self.eigen(d, merge(self.top(v), self.top(t)))
                             };
+                            let v_zero0 = (vu & BVAR_MASK) == 0;
+                            let t_zero0 = (tu & BVAR_MASK) == 0;
+                            let same_env0 = s.1 == r.1
+                                && v_zero0 == t_zero0
+                                && (v_zero0 || ((vu & 1) != 0) == ((tu & 1) != 0));
                             let mut venv = self.extend_with_uses(s.1, x0, vu);
-                            let mut tenv = self.extend_with_uses(r.1, x0, tu);
+                            let mut tenv = if same_env0 {
+                                venv
+                            } else {
+                                self.extend_with_uses(r.1, x0, tu)
+                            };
                             while vnode.tag() == TAG_LAM && tnode.tag() == TAG_PI {
                                 if !self.tick_step_ok() {
                                     return false;
@@ -961,9 +977,18 @@ impl Check<'_> {
                                     }
                                 };
                                 ve = next_ve;
-                                venv = self.extend_with_uses(venv, x, vu);
                                 te = next_te;
-                                tenv = self.extend_with_uses(tenv, x, tu);
+                                let v_zero = (vu & BVAR_MASK) == 0;
+                                let t_zero = (tu & BVAR_MASK) == 0;
+                                let same_env = venv == tenv
+                                    && v_zero == t_zero
+                                    && (v_zero || ((vu & 1) != 0) == ((tu & 1) != 0));
+                                venv = self.extend_with_uses(venv, x, vu);
+                                tenv = if same_env {
+                                    venv
+                                } else {
+                                    self.extend_with_uses(tenv, x, tu)
+                                };
                             }
                             t = if tnode.tag() == TAG_BVAR {
                                 self.slot_v(tenv, tnode.b())
@@ -1044,7 +1069,7 @@ impl Check<'_> {
         if let Val::Pi(d, s) = self.node(t) {
             return (d, s);
         }
-        let cached = self.h.memo[t as usize].wh_raw();
+        let cached = self.h.slots[t as usize].memo.wh_raw();
         if cached != 0 && (cached & ABS) == 0 {
             if let Val::Pi(d, s) = self.node(cached) {
                 return (d, s);
@@ -1096,7 +1121,7 @@ impl Check<'_> {
             Ok(d) => d,
             Err(err) => return self.fail_v(err),
         };
-        if self.p.lists.get(d.params).len() != self.h.levels.lists.get(us).len() {
+        if self.p.lists.len_of(d.params) != self.h.levels.lists.len_of(us) {
             return self.fail_v(V2Error::invalid(
                 "LEVEL_ARITY",
                 format!("wrong number of universes for {}", self.p.display_name(n)),
@@ -1129,7 +1154,7 @@ impl Check<'_> {
             Ok(d) => d,
             Err(err) => return (start, self.fail_v(err)),
         };
-        if self.p.lists.get(d.params).len() != self.h.levels.lists.get(us).len() {
+        if self.p.lists.len_of(d.params) != self.h.levels.lists.len_of(us) {
             return (
                 start,
                 self.fail_v(V2Error::invalid(
@@ -1212,7 +1237,7 @@ impl Check<'_> {
             let decl_ix = self.p.by_name.get(cn as usize).copied().unwrap_or(u32::MAX);
             if decl_ix < self.limit && decl_ix < super::source::PARTIAL_BIT {
                 let d = self.p.decls[decl_ix as usize];
-                if self.p.lists.get(d.params).len() != self.h.levels.lists.get(us).len() {
+                if self.p.lists.len_of(d.params) != self.h.levels.lists.len_of(us) {
                     return self.fail_v(V2Error::invalid(
                         "LEVEL_ARITY",
                         format!("wrong number of universes for {}", self.p.display_name(cn)),
@@ -1307,7 +1332,7 @@ impl Check<'_> {
                 ty = ret_ty;
             }
         } else if VERIFY {
-            let fm = self.h.memo[f as usize].ty;
+            let fm = self.h.slots[f as usize].memo.ty;
             if fm != 0 && (fm & ABS) == 0 {
                 if self.verify_active() {
                     if let Err(err) = self.verify_infer_hit(f, fm) {
@@ -1408,7 +1433,7 @@ impl Check<'_> {
     /// Full type inference `infer_v(v) -> ty` (`0` = error in `last_err`) with verified memoization.
     #[inline(always)]
     pub(crate) fn infer_v(&mut self, root: V) -> V {
-        let m = self.h.memo[root as usize].ty;
+        let m = self.h.slots[root as usize].memo.ty;
         if m != 0 && (m & ABS) == 0 {
             return m;
         }
@@ -1435,20 +1460,20 @@ impl Check<'_> {
         if ty == 0 {
             return 0;
         }
-        self.h.memo[root as usize].ty = ty;
+        self.h.slots[root as usize].memo.ty = ty;
         ty
     }
 
-    /// Recompute `infer(v)` bypassing `self.h.memo[v].ty` without adding a second call site
+    /// Recompute `infer(v)` bypassing `self.h.slots[v].memo.ty` without adding a second call site
     /// to `infer_inner_v` (preserving single-caller LLVM inlining).
     #[cfg(any(test, feature = "verify-caches"))]
     #[cold]
     #[inline(never)]
     pub(crate) fn infer_uncached(&mut self, v: V) -> R<V> {
-        let saved = self.h.memo[v as usize].ty;
-        self.h.memo[v as usize].ty = 0;
+        let saved = self.h.slots[v as usize].memo.ty;
+        self.h.slots[v as usize].memo.ty = 0;
         let res = self.infer(v);
-        self.h.memo[v as usize].ty = saved;
+        self.h.slots[v as usize].memo.ty = saved;
         res
     }
 
@@ -1733,7 +1758,7 @@ impl Check<'_> {
         }
         let proof = if self.p.v320 { false } else { self.prop(ty)? };
         let ctor_decl = self.decl(ctor)?;
-        if self.p.lists.get(ctor_decl.params).len() != self.h.levels.lists.get(levels).len() {
+        if self.p.lists.len_of(ctor_decl.params) != self.h.levels.lists.len_of(levels) {
             return Err(V2Error::invalid(
                 "LEVEL_ARITY",
                 format!(
@@ -1926,20 +1951,20 @@ impl Check<'_> {
             }
             let orig = cur;
             while let Val::Let(_, _, b) = self.node(cur) {
-                let m = self.h.memo[cur as usize].ty;
+                let m = self.h.slots[cur as usize].memo.ty;
                 if m != 0 {
                     break;
                 }
                 cur = b;
             }
-            let cached = self.h.memo[cur as usize].ty;
+            let cached = self.h.slots[cur as usize].memo.ty;
             if cached != 0 {
                 result = cached & !ABS;
                 if self.verify_active() {
                     self.verify_known_type_hit(cur, result)?;
                 }
-                if orig != cur && self.h.memo[orig as usize].ty == 0 {
-                    self.h.memo[orig as usize].ty = result | ABS;
+                if orig != cur && self.h.slots[orig as usize].memo.ty == 0 {
+                    self.h.slots[orig as usize].memo.ty = result | ABS;
                 }
             } else {
                 if orig != cur {
@@ -1947,33 +1972,33 @@ impl Check<'_> {
                 }
                 match self.node(cur) {
                     Val::Local(_, ty) => {
-                        self.h.memo[cur as usize].ty = ty | ABS;
+                        self.h.slots[cur as usize].memo.ty = ty | ABS;
                         result = ty;
                     }
                     Val::Sort(l) => {
                         let up = self.h.levels.succ(l);
                         let ty = self.v(Val::Sort(up));
-                        self.h.memo[cur as usize].ty = ty | ABS;
+                        self.h.slots[cur as usize].memo.ty = ty | ABS;
                         result = ty;
                     }
                     Val::Const(n, us) => {
                         let ty = self.const_type(n, us)?;
-                        self.h.memo[cur as usize].ty = ty | ABS;
+                        self.h.slots[cur as usize].memo.ty = ty | ABS;
                         result = ty;
                     }
                     Val::Small(_) | Val::Big(_) => {
                         let ty = self.v(Val::Const(self.prim.nat, 0));
-                        self.h.memo[cur as usize].ty = ty | ABS;
+                        self.h.slots[cur as usize].memo.ty = ty | ABS;
                         result = ty;
                     }
                     Val::Str(_) => {
                         let ty = self.v(Val::Const(self.prim.string, 0));
-                        self.h.memo[cur as usize].ty = ty | ABS;
+                        self.h.slots[cur as usize].memo.ty = ty | ABS;
                         result = ty;
                     }
                     Val::Bytes(_) => {
                         let ty = self.v(Val::Const(self.prim.byte_array, 0));
-                        self.h.memo[cur as usize].ty = ty | ABS;
+                        self.h.slots[cur as usize].memo.ty = ty | ABS;
                         result = ty;
                     }
                     Val::App(f, start, n) => {
@@ -2017,8 +2042,8 @@ impl Check<'_> {
             while let Some(frame) = stack.pop() {
                 match frame {
                     KFrame::LetChain { orig } => {
-                        if self.h.memo[orig as usize].ty == 0 {
-                            self.h.memo[orig as usize].ty = result | ABS;
+                        if self.h.slots[orig as usize].memo.ty == 0 {
+                            self.h.slots[orig as usize].memo.ty = result | ABS;
                         }
                     }
                     KFrame::AppHead { app_v, start, end } => {
@@ -2046,7 +2071,7 @@ impl Check<'_> {
                             }
                             ty = self.eval(e, env)?;
                         }
-                        self.h.memo[app_v as usize].ty = ty | ABS;
+                        self.h.slots[app_v as usize].memo.ty = ty | ABS;
                         result = ty;
                     }
                     KFrame::Proj {
@@ -2056,7 +2081,7 @@ impl Check<'_> {
                         x,
                     } => {
                         let ty = self.project_type_from_obj_ty(name, idx, x, result)?;
-                        self.h.memo[proj_v as usize].ty = ty | ABS;
+                        self.h.slots[proj_v as usize].memo.ty = ty | ABS;
                         result = ty;
                     }
                     KFrame::PiDom { pi_v, body } => {
@@ -2107,12 +2132,12 @@ impl Check<'_> {
                         };
                         let level = self.h.levels.imax(u, w_lvl);
                         let ty = self.v(Val::Sort(level));
-                        self.h.memo[pi_v as usize].ty = ty | ABS;
+                        self.h.slots[pi_v as usize].memo.ty = ty | ABS;
                         result = ty;
                     }
                     KFrame::LamBody { lam_v, x } => {
                         let ty = self.abstract_pi(x, result);
-                        self.h.memo[lam_v as usize].ty = ty | ABS;
+                        self.h.slots[lam_v as usize].memo.ty = ty | ABS;
                         result = ty;
                     }
                 }
@@ -2234,7 +2259,7 @@ impl Check<'_> {
 
             match goal {
                 IterGoal::Check(v, t) => {
-                    let known = self.h.memo[v as usize].ty;
+                    let known = self.h.slots[v as usize].memo.ty;
                     if t == known {
                         result = t;
                     } else {
@@ -2246,6 +2271,14 @@ impl Check<'_> {
                                     if prev == t
                                         || (saved_limit <= self.limit && self.eq(prev, t)?)
                                     {
+                                        if self.verify_active() {
+                                            self.verify_checked_binder_hit(
+                                                v,
+                                                prev,
+                                                t,
+                                                saved_limit,
+                                            )?;
+                                        }
                                         result = t;
                                         handled = true;
                                     }
@@ -2306,7 +2339,7 @@ impl Check<'_> {
                     }
                 }
                 IterGoal::Infer(v) => {
-                    let m = self.h.memo[v as usize].ty;
+                    let m = self.h.slots[v as usize].memo.ty;
                     if m != 0 && (m & ABS) == 0 {
                         if self.verify_active() {
                             self.verify_infer_hit(v, m)?;
@@ -2315,42 +2348,42 @@ impl Check<'_> {
                     } else {
                         match self.node(v) {
                             Val::Local(_, ty) => {
-                                self.h.memo[v as usize].ty = ty;
+                                self.h.slots[v as usize].memo.ty = ty;
                                 result = ty;
                             }
                             Val::Sort(l) => {
                                 let up = self.h.levels.succ(l);
                                 let ty = self.v(Val::Sort(up));
-                                self.h.memo[v as usize].ty = ty;
+                                self.h.slots[v as usize].memo.ty = ty;
                                 result = ty;
                             }
                             Val::Const(n, us) => {
                                 let ty = self.const_type(n, us)?;
-                                self.h.memo[v as usize].ty = ty;
+                                self.h.slots[v as usize].memo.ty = ty;
                                 result = ty;
                             }
                             Val::Small(_) | Val::Big(_) => {
                                 self.validate_nat()?;
                                 let ty = self.v(Val::Const(self.prim.nat, 0));
-                                self.h.memo[v as usize].ty = ty;
+                                self.h.slots[v as usize].memo.ty = ty;
                                 result = ty;
                             }
                             Val::Str(_) => {
                                 self.validate_string()?;
                                 let ty = self.v(Val::Const(self.prim.string, 0));
-                                self.h.memo[v as usize].ty = ty;
+                                self.h.slots[v as usize].memo.ty = ty;
                                 result = ty;
                             }
                             Val::Bytes(_) => {
                                 self.validate_byte_array()?;
                                 let ty = self.v(Val::Const(self.prim.byte_array, 0));
-                                self.h.memo[v as usize].ty = ty;
+                                self.h.slots[v as usize].memo.ty = ty;
                                 result = ty;
                             }
                             Val::App(f, start, n) => {
                                 let st = start as usize;
                                 if n == 1 && !self.verify_active() {
-                                    let fm = self.h.memo[f as usize].ty;
+                                    let fm = self.h.slots[f as usize].memo.ty;
                                     if fm != 0 && (fm & ABS) == 0 {
                                         if let Val::Pi(domain, scope) = self.node(fm) {
                                             if (scope.0 & ABS) == 0
@@ -2373,7 +2406,8 @@ impl Check<'_> {
                                                             if f2 != f {
                                                                 break;
                                                             }
-                                                            let cm = self.h.memo[cur as usize].ty;
+                                                            let cm =
+                                                                self.h.slots[cur as usize].memo.ty;
                                                             if cm != 0 && (cm & ABS) == 0 {
                                                                 break;
                                                             }
@@ -2474,7 +2508,7 @@ impl Check<'_> {
                     }
                     Frame::AppHead { app_v, start, end } => {
                         if start >= end {
-                            self.h.memo[app_v as usize].ty = result;
+                            self.h.slots[app_v as usize].memo.ty = result;
                         } else {
                             let arg = self.h.args[start];
                             let (domain, scope) = self.pi(result)?;
@@ -2500,7 +2534,7 @@ impl Check<'_> {
                             if (scope.0 & ABS) != 0 {
                                 let ty = self.inst(scope, arg)?;
                                 if next_i >= end {
-                                    self.h.memo[app_v as usize].ty = ty;
+                                    self.h.slots[app_v as usize].memo.ty = ty;
                                     result = ty;
                                 } else {
                                     let next_arg = self.h.args[next_i];
@@ -2534,7 +2568,7 @@ impl Check<'_> {
                                 }
                                 let ty = self.eval(e, env)?;
                                 if next_i >= end {
-                                    self.h.memo[app_v as usize].ty = ty;
+                                    self.h.slots[app_v as usize].memo.ty = ty;
                                     result = ty;
                                 } else {
                                     let next_arg = self.h.args[next_i];
@@ -2572,7 +2606,7 @@ impl Check<'_> {
                             }
                             let ty = self.eval(e, next_env)?;
                             if next_i >= end {
-                                self.h.memo[app_v as usize].ty = ty;
+                                self.h.slots[app_v as usize].memo.ty = ty;
                                 result = ty;
                             } else {
                                 let next_arg = self.h.args[next_i];
@@ -2596,7 +2630,7 @@ impl Check<'_> {
                         x,
                     } => {
                         let ty = self.project_type_from_obj_ty(name, idx, x, result)?;
-                        self.h.memo[proj_v as usize].ty = ty;
+                        self.h.slots[proj_v as usize].memo.ty = ty;
                         result = ty;
                     }
                     Frame::PiDom { pi_v, d, s } => {
@@ -2611,7 +2645,7 @@ impl Check<'_> {
                         let w = self.expect_sort_val(pi_v, result)?;
                         let level = self.h.levels.imax(u, w);
                         let ty = self.v(Val::Sort(level));
-                        self.h.memo[pi_v as usize].ty = ty;
+                        self.h.slots[pi_v as usize].memo.ty = ty;
                         result = ty;
                     }
                     Frame::LamDom { lam_v, d, s } => {
@@ -2624,7 +2658,7 @@ impl Check<'_> {
                     }
                     Frame::LamBody { lam_v, x } => {
                         let ty = self.abstract_pi(x, result);
-                        self.h.memo[lam_v as usize].ty = ty;
+                        self.h.slots[lam_v as usize].memo.ty = ty;
                         result = ty;
                     }
                     Frame::LetDom {
@@ -2652,7 +2686,7 @@ impl Check<'_> {
                             self.put_checked_binder(let_v, t);
                             result = t;
                         } else {
-                            self.h.memo[let_v as usize].ty = result;
+                            self.h.slots[let_v as usize].memo.ty = result;
                         }
                     }
                     Frame::CheckLamDom {
@@ -2687,7 +2721,7 @@ impl Check<'_> {
                     }
                     Frame::EndoChain { start, ty } => {
                         for node in endo_nodes.drain(start..) {
-                            self.h.memo[node as usize].ty = ty;
+                            self.h.slots[node as usize].memo.ty = ty;
                         }
                         result = ty;
                     }

@@ -47,19 +47,18 @@ impl<'a> Compact<'a> {
         Some(())
     }
 
-    /// Called just after the opening quote. Leave escapes and invalid strings
-    /// to JsonCursor, including a newline before the closing quote.
+    /// Scan an unescaped, control-char-free JSON string body immediately after the opening `"`,
+    /// advancing past the closing `"` and returning raw bytes without UTF-8 validation.
     #[inline]
-    pub(super) fn unescaped_str(&mut self) -> Option<&'a str> {
+    pub(super) fn unescaped_str_bytes(&mut self) -> Option<&'a [u8]> {
         let bytes = self.0;
         let fast_limit = bytes.len().min(32);
         let mut i = 0usize;
         while i < fast_limit {
             let b = bytes[i];
             if b == b'"' {
-                let s = std::str::from_utf8(&bytes[..i]).ok()?;
                 self.0 = &bytes[i + 1..];
-                return Some(s);
+                return Some(&bytes[..i]);
             }
             if b < 0x20 || b == b'\\' {
                 return None;
@@ -72,9 +71,16 @@ impl<'a> Compact<'a> {
             return None;
         }
         let end = i + rel;
-        let s = std::str::from_utf8(&bytes[..end]).ok()?;
         self.0 = &bytes[end + 1..];
-        Some(s)
+        Some(&bytes[..end])
+    }
+
+    /// Called just after the opening quote. Leave escapes and invalid strings
+    /// to JsonCursor, including a newline before the closing quote.
+    #[inline]
+    pub(super) fn unescaped_str(&mut self) -> Option<&'a str> {
+        let raw = self.unescaped_str_bytes()?;
+        std::str::from_utf8(raw).ok()
     }
 
     /// Specialized SWAR 1..=10-digit unsigned decimal parser for `u32` IDs (`0..=u32::MAX`)

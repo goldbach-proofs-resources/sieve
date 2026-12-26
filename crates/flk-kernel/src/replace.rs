@@ -528,10 +528,20 @@ impl Check<'_> {
             let t = self.replace(s.1, y, z)?;
             return Ok(Scope(ABS | z, self.replace(t, x, a)?));
         }
+        let local_id = if let Val::Local(i, _) = self.node(x) {
+            Some(i)
+        } else {
+            None
+        };
         let mut env = s.1;
         let mut args = SmallArgs::new();
         while self.h.env[env as usize].slots[0] != 0 {
             let row = self.h.env[env as usize];
+            if let Some(i) = local_id {
+                if absent(row.top, i) {
+                    break;
+                }
+            }
             args.push(self.replace(row.slots[0], x, a)?);
             env = row.parent();
         }
