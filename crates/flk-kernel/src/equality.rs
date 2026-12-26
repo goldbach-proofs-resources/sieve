@@ -670,11 +670,22 @@ impl Check<'_> {
     }
 
     pub(crate) fn speculate(&mut self, a: V, b: V, congr: bool) -> R<Option<bool>> {
+        self.speculate_inner(a, b, congr, 0, false)
+    }
+
+    fn speculate_inner(
+        &mut self,
+        a: V,
+        b: V,
+        congr: bool,
+        start_i: usize,
+        skip_can_check: bool,
+    ) -> R<Option<bool>> {
         debug_assert!(self.last_err.is_none());
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return Ok(None);
         }
-        if congr && !self.can_speculate_app(a, b) {
+        if congr && !skip_can_check && !self.can_speculate_app(a, b) {
             return Ok(None);
         }
         if self.in_speculate {
@@ -691,7 +702,7 @@ impl Check<'_> {
                 self.eq_impure = false;
                 self.budget = sub_budget;
                 self.spec_depth = 2;
-                let opt = self.eq_args_opt(a, b);
+                let opt = self.eq_args_opt_from(a, b, start_i);
                 let res = self.ok_opt(opt);
                 let child_impure = self.eq_impure;
                 let expired = self.steps >= sub_budget;
@@ -727,7 +738,7 @@ impl Check<'_> {
             }
             let saved_impure = self.eq_impure;
             self.eq_impure = false;
-            let opt = self.eq_args_opt(a, b);
+            let opt = self.eq_args_opt_from(a, b, start_i);
             let res = self.ok_opt(opt);
             let child_impure = self.eq_impure;
             return match res {
@@ -751,7 +762,7 @@ impl Check<'_> {
         self.eq_impure = false;
         let (saved_budget, spec_budget) = self.begin_spec_frame();
         let opt = if congr {
-            self.eq_args_opt(a, b)
+            self.eq_args_opt_from(a, b, start_i)
         } else {
             self.eq_opt(a, b)
         };
@@ -1159,33 +1170,41 @@ impl Check<'_> {
                         prev_b = 0;
                         continue;
                     }
-                    if f == g
-                        && !self.in_speculate
-                        && matches!(
-                            self.node(f),
-                            Val::Const(k, _)
-                                if (self.p.name_flag(k) & (NAME_FLAG_IND | NAME_FLAG_TYPE_CTOR)) != 0
-                        )
-                    {
-                        return self.eq_args_opt_from(a, b, known_eq_prefix);
-                    }
-                    if spec_skip == 0
-                        && f == g
-                        && !matches!(self.node(f), Val::Lam(..) | Val::Let(..) | Val::Local(..))
-                    {
-                        let steps_before = self.steps;
-                        let rs = self.speculate(a, b, true);
-                        match self.try_opt(rs)? {
-                            Some(true) => return Some(true),
-                            None => {
+                    if f == g {
+                        let fnode = self.node(f);
+                        let fl = match fnode {
+                            Val::Const(k, _) => self.p.name_flag(k),
+                            _ => 0,
+                        };
+                        if !self.in_speculate && (fl & (NAME_FLAG_IND | NAME_FLAG_TYPE_CTOR)) != 0 {
+                            if na != nb {
+                                return Some(false);
+                            }
+                            return self.eq_args_opt_from(a, b, known_eq_prefix);
+                        }
+                        if spec_skip == 0
+                            && !matches!(fnode, Val::Lam(..) | Val::Let(..) | Val::Local(..))
+                        {
+                            if na != nb {
                                 spec_failed = true;
-                                if self.steps > steps_before {
-                                    spec_timed_out = true;
-                                    spec_skip = spec_backoff;
-                                    spec_backoff = spec_backoff.saturating_mul(2).min(1024);
+                            } else {
+                                let skip_can = !self.in_speculate && (fl & NAME_FLAG_REC) == 0;
+                                let steps_before = self.steps;
+                                let rs =
+                                    self.speculate_inner(a, b, true, known_eq_prefix, skip_can);
+                                match self.try_opt(rs)? {
+                                    Some(true) => return Some(true),
+                                    None => {
+                                        spec_failed = true;
+                                        if self.steps > steps_before {
+                                            spec_timed_out = true;
+                                            spec_skip = spec_backoff;
+                                            spec_backoff = spec_backoff.saturating_mul(2).min(1024);
+                                        }
+                                    }
+                                    Some(false) => {}
                                 }
                             }
-                            Some(false) => {}
                         }
                     }
                 }
