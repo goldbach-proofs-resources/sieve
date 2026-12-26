@@ -37,23 +37,25 @@ pub(crate) enum Val {
 
 const _: () = assert!(std::mem::size_of::<Val>() == 16);
 
-/// Compact 44-byte 4-slot lexical environment block with 4-step ancestor skip & `pad` cache:
-/// - `slots[0..4]` cache `BVar(0)..BVar(3)` inline (`0` = past root) for single-load `slot(0..4)`,
-///   4-wide `evp` variable extraction, and 4-wide `same_values` comparison.
-/// - `out[0..4]` cache `outer(self, 1..=4)` (self on root) via a single shift on `push_miss`,
-///   giving O(1) `outer(1..=4)` and 4-step hops with zero ancestor pointer chases on push.
+/// Cache-line-aligned 64-byte (`shl $6`, zero `imul $0x2c`, zero line splits) 8-slot lexical
+/// environment block with 8-step ancestor skip & `pad` cache:
+/// - `slots[0..8]` cache `BVar(0)..BVar(7)` inline (`0` = past root) for zero-hop `slot(0..8)`
+///   and single-load 8-wide `evp` variable extraction (`m < 256`).
+/// - `out[0..4]` cache `outer(self, 1..=4)` and `out8` caches `outer(self, 8)` (self on root),
+///   giving O(1) `outer(1..=4)` and 8-step hops for deep `BVar(8+)` lookups.
 /// - `pad` caches `push(self, 1)` directly without polluting `push_cache` or `Heap::eids`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Binding {
-    pub(crate) slots: [V; 4],
+    pub(crate) slots: [V; 8],
     pub(crate) out: [Env; 4],
+    pub(crate) out8: Env,
     pub(crate) pad: Env,
     pub(crate) sub: u32,
     pub(crate) top: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<Binding>() == 44);
+const _: () = assert!(std::mem::size_of::<Binding>() == 64);
 
 impl Binding {
     #[inline(always)]
@@ -162,6 +164,68 @@ pub(crate) const EIGEN_CACHE_BITS: u32 = 12;
 pub(crate) const EIGEN_CACHE_LEN: usize = 1 << EIGEN_CACHE_BITS;
 pub(crate) const PROJ_DEF_BITS: u32 = 14;
 pub(crate) const PROJ_DEF_LEN: usize = 1 << PROJ_DEF_BITS;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const FAST_PREFIX_BITS: u32 = 16;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const FAST_PREFIX_BITS: u32 = 13;
+pub(crate) const FAST_PREFIX_LEN: usize = 1 << FAST_PREFIX_BITS;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const SLOW_PREFIX_BITS: u32 = 15;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const SLOW_PREFIX_BITS: u32 = 12;
+pub(crate) const SLOW_PREFIX_LEN: usize = 1 << SLOW_PREFIX_BITS;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const PROJ_STEP_BITS: u32 = 14;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const PROJ_STEP_BITS: u32 = 12;
+pub(crate) const PROJ_STEP_LEN: usize = 1 << PROJ_STEP_BITS;
+
+/// 16-byte direct-mapped value-level projection step cache for `reduce_proj_chain_step`
+/// (`(base, sname, field_idx) -> result` under `TransparencyMode::All && !allow_partials`,
+/// pure `!whnf_used_k`). Generation-tagged via `Heap::prefix_gen` (high 16 bits of `fidx_gen`)
+/// for O(1) invalidation on `Heap::clear()`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ProjStepSlot {
+    pub(crate) base: V,
+    pub(crate) sname: Name,
+    pub(crate) fidx_gen: u32,
+    pub(crate) result: V,
+}
+
+const _: () = assert!(std::mem::size_of::<ProjStepSlot>() == 16);
+
+/// 16-byte direct-mapped checked leading-prefix entry for `infer_app_tele_fast_verify`
+/// (`all_binders_fast == 1`). References immutable `Heap::args[prev_start..+prev_steps]`
+/// within the current `Heap` session (`gen` bumped O(1) on `Heap::clear()`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FastPrefixSlot {
+    pub(crate) f: V,
+    pub(crate) prev_start: u32,
+    pub(crate) arg0: V,
+    pub(crate) prev_steps: u16,
+    pub(crate) gen: u16,
+}
+
+const _: () = assert!(std::mem::size_of::<FastPrefixSlot>() == 16);
+
+/// 64-byte (1 cache line) direct-mapped checked leading-prefix entry for `infer_app_v::<true>`
+/// (`all_binders_fast == 0`), caching the exact incremental `Env` after each of the first
+/// `saved_len <= 12` verified binders so sibling calls skip domain `eval`, `check_ok`, and `push`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SlowPrefixSlot {
+    pub(crate) f: V,
+    pub(crate) prev_start: u32,
+    pub(crate) arg0: V,
+    pub(crate) gen: u16,
+    pub(crate) saved_len: u8,
+    pub(crate) _pad: u8,
+    pub(crate) envs: [Env; 12],
+}
+
+const _: () = assert!(std::mem::size_of::<SlowPrefixSlot>() == 64);
 
 /// Cached syntactic single-field extraction for `try_lazy_proj_def_chain`.
 /// Keyed by `(def_name, sname, field_idx, args_len)`; immutable per `ProgramView`.
@@ -173,10 +237,12 @@ pub(crate) struct ProjDefCacheSlot {
     /// `u32::MAX` denotes a cached negative (non-matching) result; otherwise `field_e`
     /// (when `(peeled_flags & PROJ_DEF_EXTRA_BIT) == 0`) or `extra_off` (when set).
     pub(crate) target: u32,
-    /// Low 24 bits: `peeled`, bit 30: `is_binder_free`, bit 31: `extra_off` mode.
+    /// Low 24 bits: `peeled`, bit 29: `is_binder_free` known, bit 30: `is_binder_free`,
+    /// bit 31: `extra_off` mode.
     pub(crate) peeled_flags: u32,
 }
 
+pub(crate) const PROJ_DEF_BF_KNOWN_BIT: u32 = 1 << 29;
 pub(crate) const PROJ_DEF_BF_BIT: u32 = 1 << 30;
 pub(crate) const PROJ_DEF_EXTRA_BIT: u32 = 1 << 31;
 pub(crate) const PROJ_DEF_PEELED_MASK: u32 = (1 << 24) - 1;
@@ -313,6 +379,16 @@ pub(crate) struct Heap {
     /// L2-resident 384 KiB direct-mapped `(def_name, field_idx, args_len, sname)` cache for
     /// `try_lazy_proj_def_chain` (immutable per `ProgramView`; cleared on program invalidation).
     pub(crate) proj_def_cache: Option<Box<[ProjDefCacheSlot; PROJ_DEF_LEN]>>,
+    /// Lazily allocated 1 MiB (128 KiB on wasm32) direct-mapped checked leading-prefix cache
+    /// for `all_binders_fast`.
+    pub(crate) fast_prefix_cache: Option<Box<[FastPrefixSlot; FAST_PREFIX_LEN]>>,
+    /// Lazily allocated 2 MiB (256 KiB on wasm32) direct-mapped checked leading-prefix cache
+    /// for `!all_binders_fast`.
+    pub(crate) slow_prefix_cache: Option<Box<[SlowPrefixSlot; SLOW_PREFIX_LEN]>>,
+    /// Lazily allocated 256 KiB (64 KiB on wasm32) direct-mapped value-level projection-step
+    /// cache (`reduce_proj_chain_step`).
+    pub(crate) proj_step_cache: Option<Box<[ProjStepSlot; PROJ_STEP_LEN]>>,
+    pub(crate) prefix_gen: u16,
     pub(crate) eval: ValueCache,
     pub(crate) evp: EvpCache,
     pub(crate) copies: CopyCache,
@@ -473,6 +549,10 @@ impl Heap {
             root_cache: None,
             eigen_cache: None,
             proj_def_cache: None,
+            fast_prefix_cache: None,
+            slow_prefix_cache: None,
+            proj_step_cache: None,
+            prefix_gen: 1,
             eval: ValueCache::default(),
             evp: EvpCache::with_bits(evp_target_bits),
             copies: CopyCache::with_bits(copy_memo_bits, copy_dedup_bits),
@@ -576,8 +656,9 @@ impl Heap {
         // Env 0: empty root environment with empty universe substitution `sub = 0`.
         self.roots.push(0);
         self.env.push(Binding {
-            slots: [0; 4],
+            slots: [0; 8],
             out: [0; 4],
+            out8: 0,
             pad: 0,
             sub: 0,
             top: 0,
@@ -622,6 +703,7 @@ impl Heap {
         if let Some(cache) = self.eigen_cache.as_deref_mut() {
             cache.fill((0, 0));
         }
+        self.invalidate_prefix_caches();
         self.eval.clear();
         self.evp.clear();
         self.roots.clear();
@@ -720,6 +802,9 @@ impl Heap {
             self.env.shrink_to(65_536);
         }
         self.proj_def_cache = None;
+        self.fast_prefix_cache = None;
+        self.slow_prefix_cache = None;
+        self.proj_step_cache = None;
         self.evp.drop_storage();
         self.copies.drop_storage();
         self.captures.clear_all();
@@ -772,6 +857,9 @@ impl Heap {
             self.checked_binders = Vec::new();
         }
         self.proj_def_cache = None;
+        self.fast_prefix_cache = None;
+        self.slow_prefix_cache = None;
+        self.proj_step_cache = None;
         self.evp.drop_storage();
         self.copies.drop_storage();
         self.captures.clear_all();
@@ -813,6 +901,60 @@ impl Heap {
             .into_boxed_slice()
             .try_into()
             .expect("fixed proj_def_cache size")
+    }
+
+    /// O(1) generation bump invalidating `fast_prefix_cache`, `slow_prefix_cache`, and
+    /// `proj_step_cache` (clearing slots only on `u16::MAX` wraparound). Must be called
+    /// whenever `Check::limit` decreases or a warm heap crosses a transactional boundary
+    /// without a full `Heap::clear()`.
+    #[inline]
+    pub(crate) fn invalidate_prefix_caches(&mut self) {
+        if self.fast_prefix_cache.is_some()
+            || self.slow_prefix_cache.is_some()
+            || self.proj_step_cache.is_some()
+        {
+            if self.prefix_gen == u16::MAX {
+                if let Some(c) = self.fast_prefix_cache.as_deref_mut() {
+                    c.fill(FastPrefixSlot::default());
+                }
+                if let Some(c) = self.slow_prefix_cache.as_deref_mut() {
+                    c.fill(SlowPrefixSlot::default());
+                }
+                if let Some(c) = self.proj_step_cache.as_deref_mut() {
+                    c.fill(ProjStepSlot::default());
+                }
+                self.prefix_gen = 1;
+            } else {
+                self.prefix_gen += 1;
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_fast_prefix_cache() -> Box<[FastPrefixSlot; FAST_PREFIX_LEN]> {
+        vec![FastPrefixSlot::default(); FAST_PREFIX_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed fast_prefix_cache size")
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_slow_prefix_cache() -> Box<[SlowPrefixSlot; SLOW_PREFIX_LEN]> {
+        vec![SlowPrefixSlot::default(); SLOW_PREFIX_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed slow_prefix_cache size")
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_proj_step_cache() -> Box<[ProjStepSlot; PROJ_STEP_LEN]> {
+        vec![ProjStepSlot::default(); PROJ_STEP_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed proj_step_cache size")
     }
 
     #[inline]

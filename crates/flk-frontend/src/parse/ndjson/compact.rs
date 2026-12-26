@@ -19,6 +19,12 @@ pub(super) fn load_u32(s: &[u8]) -> u32 {
     u32::from_le_bytes(bytes)
 }
 
+#[inline(always)]
+pub(super) fn load_u16(s: &[u8]) -> u16 {
+    let bytes: [u8; 2] = s[..2].try_into().unwrap();
+    u16::from_le_bytes(bytes)
+}
+
 /// Pure-safe SWAR 1..=8-digit decimal parser over a pre-loaded 8-byte little-endian word.
 /// Rejects empty runs (`n == 0`) and leading zeros (`"01"`) while accepting `"0"` in a
 /// single branchless multiply path. Caller must verify the byte immediately following the
@@ -178,14 +184,27 @@ impl<'a> Compact<'a> {
                 return None;
             }
             p += 8;
-            let (body, n1) = parse_u32_1to8(load_u64(&w[p..]))?;
+            let (mut body, n1) = parse_u32_1to8(load_u64(&w[p..]))?;
             p += n1;
             if load_u64(&w[p..]) != SEP_NAME {
-                return if n1 == 8 && w[p].wrapping_sub(b'0') <= 9 {
-                    self.binder_u32_slow()
+                if n1 == 8 {
+                    let d8 = w[p].wrapping_sub(b'0');
+                    if d8 <= 9 {
+                        body = body * 10 + u32::from(d8);
+                        p += 1;
+                        if load_u64(&w[p..]) != SEP_NAME {
+                            return if w[p].wrapping_sub(b'0') <= 9 {
+                                self.binder_u32_slow()
+                            } else {
+                                None
+                            };
+                        }
+                    } else {
+                        return None;
+                    }
                 } else {
-                    None
-                };
+                    return None;
+                }
             }
             p += 8;
             let (name, n2) = parse_u32_1to8(load_u64(&w[p..]))?;
@@ -198,14 +217,27 @@ impl<'a> Compact<'a> {
                 };
             }
             p += 8;
-            let (ty, n3) = parse_u32_1to8(load_u64(&w[p..]))?;
+            let (mut ty, n3) = parse_u32_1to8(load_u64(&w[p..]))?;
             p += n3;
             if w[p] != b'}' {
-                return if n3 == 8 && w[p].wrapping_sub(b'0') <= 9 {
-                    self.binder_u32_slow()
+                if n3 == 8 {
+                    let d8 = w[p].wrapping_sub(b'0');
+                    if d8 <= 9 {
+                        ty = ty * 10 + u32::from(d8);
+                        p += 1;
+                        if w[p] != b'}' {
+                            return if w[p].wrapping_sub(b'0') <= 9 {
+                                self.binder_u32_slow()
+                            } else {
+                                None
+                            };
+                        }
+                    } else {
+                        return None;
+                    }
                 } else {
-                    None
-                };
+                    return None;
+                }
             }
             self.0 = &s[p + 1..];
             return Some((info, body, name, ty));
@@ -740,14 +772,13 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         const SEP_IE: u64 = u64::from_le_bytes(*b"},\"ie\":\0");
 
         let start_c = *cur;
-        let mut c = start_c;
-        if ie.tot as usize != TOT || c >= LIMIT {
+        if ie.tot as usize != TOT || start_c >= LIMIT {
             return (rest, 0);
         }
         let Some(mut writer) = self.sink.direct_app_writer() else {
             return self.fast_app_run_8_generic(rest, cur, ie);
         };
-        if writer.len() != c as usize {
+        if writer.len() != start_c as usize {
             return self.fast_app_run_8_generic(rest, cur, ie);
         }
         let mut head4 = ie.head4;
@@ -787,13 +818,13 @@ impl<S: NdjsonSink> NdjsonParser<S> {
             if !writer.push_checked(fun, arg) {
                 break;
             }
-            c += 1;
             rest = &rest[p_sep2 + 7 + TOT..];
             if ((tail8 >> 40) as u8) < b'9' {
                 tail8 += 1u64 << 40;
             } else if ((tail8 >> 32) as u8) < b'9' {
                 tail8 = tail8 - (9u64 << 40) + (1u64 << 32);
             } else {
+                let c = writer.len() as u32;
                 ie.set(c);
                 head4 = ie.head4;
                 tail8 = ie.tail8;
@@ -804,11 +835,12 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                 }
             }
         }
-        *cur = c;
-        ie.val = c;
+        let end_c = writer.len() as u32;
+        *cur = end_c;
+        ie.val = end_c;
         ie.head4 = head4;
         ie.tail8 = tail8;
-        (rest, (c - start_c) as usize)
+        (rest, (end_c - start_c) as usize)
     }
 
     #[inline(always)]
@@ -826,8 +858,8 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         }
     }
 
-    /// 9-digit twin of `fast_app_run_8` for `100_000_000 <= cur < MAX_28BIT`, keeping the
-    /// `< 100_000_000` hot loop free of 9th-digit branches and Init/Std PGO cold-splits.
+    /// Register-hoisted `TOT = 11` (`100_000_000 <= cur < 268_435_456`) decoder for 9-digit
+    /// Mathlib `app` runs, eliminating `tot`/`off`/`count`/`MASK_7` spills and `.min(64)` clamps.
     #[inline(never)]
     fn fast_app_run_9<'a>(
         &mut self,
@@ -840,23 +872,22 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         const SEP_FN: u64 = u64::from_le_bytes(*b",\"fn\":\0\0");
         const MASK_6: u64 = 0x0000_ffff_ffff_ffff;
         const SEP_IE: u64 = u64::from_le_bytes(*b"},\"ie\":\0");
-        const MASK_7: u64 = 0x00ff_ffff_ffff_ffff;
+        const LIMIT: u32 = 1 << 28;
 
-        let mut c = *cur;
-        let mut tot = ie.tot as usize;
-        if !(8..=12).contains(&tot) {
-            return (rest, 0);
+        let start_c = *cur;
+        if ie.tot != 11 || !(100_000_000..LIMIT).contains(&start_c) {
+            return self.fast_app_run_9_generic(rest, cur, ie);
         }
         let Some(mut writer) = self.sink.direct_app_writer() else {
             return self.fast_app_run_9_generic(rest, cur, ie);
         };
-        if writer.len() != c as usize {
+        if writer.len() != start_c as usize {
             return self.fast_app_run_9_generic(rest, cur, ie);
         }
-        let mut off = tot - 8;
         let mut head4 = ie.head4;
         let mut tail8 = ie.tail8;
-        let mut count = 0usize;
+        let mut sep_ie_d0 = SEP_IE | (u64::from(head4 as u8) << 56);
+        let mut head_d12 = (head4 >> 8) as u16;
 
         while rest.len() >= 64 {
             let w: &[u8; 64] = rest[..64].try_into().unwrap();
@@ -889,37 +920,38 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                 }
             }
             let p_sep2 = p_fn + n2;
-            if (load_u64(&w[p_sep2..]) & MASK_7) != SEP_IE {
-                break;
-            }
-            let p_ie = p_sep2 + 7;
-            if load_u32(&w[p_ie..]) != head4 || load_u64(&w[p_ie + off..]) != tail8 {
+            let ie_diff = (load_u64(&w[p_sep2..]) ^ sep_ie_d0)
+                | (load_u64(&w[p_sep2 + 10..]) ^ tail8)
+                | u64::from(load_u16(&w[p_sep2 + 8..]) ^ head_d12);
+            if ie_diff != 0 {
                 break;
             }
             if !writer.push_checked(fun, arg) {
                 break;
             }
-            c += 1;
-            count += 1;
-            let adv = (p_ie + tot).min(64);
-            rest = &rest[adv..];
+            rest = &rest[p_sep2 + 18..];
             if ((tail8 >> 40) as u8) < b'9' {
                 tail8 += 1u64 << 40;
             } else if ((tail8 >> 32) as u8) < b'9' {
                 tail8 = tail8 - (9u64 << 40) + (1u64 << 32);
             } else {
+                let c = writer.len() as u32;
                 ie.set(c);
-                tot = (ie.tot as usize).min(12);
-                off = tot.saturating_sub(8);
                 head4 = ie.head4;
                 tail8 = ie.tail8;
+                sep_ie_d0 = SEP_IE | (u64::from(head4 as u8) << 56);
+                head_d12 = (head4 >> 8) as u16;
+                if c >= LIMIT {
+                    break;
+                }
             }
         }
-        *cur = c;
-        ie.val = c;
+        let end_c = writer.len() as u32;
+        *cur = end_c;
+        ie.val = end_c;
         ie.head4 = head4;
         ie.tail8 = tail8;
-        (rest, count)
+        (rest, (end_c - start_c) as usize)
     }
 
     /// Word-level fixed-template decoder for canonical `const` records with 0, 1, or 2 universe

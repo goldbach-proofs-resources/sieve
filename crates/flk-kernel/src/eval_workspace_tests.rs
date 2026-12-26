@@ -263,8 +263,9 @@ fn heap_lazy_captures_maybe_clear_env_bound_and_spike_shrink() {
         "Heap::maybe_clear must not wipe warm fixed-size ValueCache on cumulative writes"
     );
     let dummy = Binding {
-        slots: [1, 0, 0, 0],
+        slots: [1, 0, 0, 0, 0, 0, 0, 0],
         out: [0; 4],
+        out8: 0,
         pad: 0,
         sub: 0,
         top: 0,

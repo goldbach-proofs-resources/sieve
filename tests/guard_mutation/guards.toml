@@ -2034,10 +2034,12 @@ anchor = '''                } else {
                     heap.eval.clear();
                     heap.equal.clear();
                     heap.unit_like.clear();
+                    heap.invalidate_prefix_caches();
                 }'''
 replacement = '''                } else {
                     heap.eval.clear();
                     heap.equal.clear();
+                    heap.invalidate_prefix_caches();
                 }'''
 target = "lib"
 positive_test = "eval_workspace_tests::issue390_r2_p1_tx_add_decl_clears_stale_eq_cache_for_new_def"

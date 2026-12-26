@@ -500,16 +500,16 @@ impl Check<'_> {
 
     #[inline(always)]
     fn slot_non_failing(&self, mut env: Env, mut i: u32) -> Option<V> {
-        if i < 4 {
+        if i < 8 {
             let v = self.h.env[env as usize].slots[i as usize];
             return (v != 0).then_some(v);
         }
         if i >= env {
             return None;
         }
-        while i >= 4 {
-            env = self.h.env[env as usize].out[3];
-            i -= 4;
+        while i >= 8 {
+            env = self.h.env[env as usize].out8;
+            i -= 8;
         }
         let v = self.h.env[env as usize].slots[i as usize];
         (v != 0).then_some(v)
@@ -991,8 +991,10 @@ impl Check<'_> {
     /// Zero-`Env` argument verifier for `all_binders_fast` telescopes in `infer_app_v::<true>`.
     /// Returns `(next_arg_idx, ty)` (`ty == 0` on error).
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn infer_app_tele_fast_verify(
         &mut self,
+        f: V,
         hdr: TeleHeader,
         params: List,
         us: List,
@@ -1003,7 +1005,45 @@ impl Check<'_> {
         let binder_base = hdr.binder_start as usize;
         let mut sub = u32::MAX;
 
-        for k in 0..steps {
+        // Checked leading-prefix cache (`GroupFact`) for `steps >= 3`:
+        // skips re-verifying identical leading `(f, args[0..start_k])` tuples within one session.
+        let use_prefix = steps >= 3
+            && self.transparency == TransparencyMode::All
+            && !self.allow_partials
+            && !self.verify_bypass_v9_caches();
+        let mut start_k = 0usize;
+        let mut pfx_idx = 0usize;
+        let mut pfx_arg0 = 0u32;
+        if use_prefix {
+            pfx_arg0 = self.h.args[start];
+            let arg1 = self.h.args[start + 1];
+            let h = ((u64::from(f) | (u64::from(pfx_arg0) << 32))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ u64::from(arg1))
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            pfx_idx = (h >> (64 - crate::heap::FAST_PREFIX_BITS)) as usize;
+            if let Some(cache) = self.h.fast_prefix_cache.as_deref() {
+                let slot = cache[pfx_idx];
+                if slot.gen == self.h.prefix_gen && slot.f == f && slot.arg0 == pfx_arg0 {
+                    let ps = slot.prev_start as usize;
+                    if self.h.args[ps + 1] == arg1 {
+                        let lim = steps.min(slot.prev_steps as usize);
+                        let mut k = 2usize;
+                        while k < lim && self.h.args[start + k] == self.h.args[ps + k] {
+                            k += 1;
+                        }
+                        start_k = k;
+                    }
+                }
+            }
+            if start_k > 0 && self.verify_active() {
+                if let Err(err) = self.verify_fast_prefix_hit(f, hdr, params, us, start, start_k) {
+                    return (start, self.fail_v(err));
+                }
+            }
+        }
+
+        for k in start_k..steps {
             let x = self.h.args[start + k];
             let binder = self.h.telescopes.binders[binder_base + k];
             let known = self.h.slots[x as usize].memo.ty;
@@ -1085,6 +1125,21 @@ impl Check<'_> {
                     return (start + k, 0);
                 }
             }
+        }
+
+        if use_prefix && start_k < steps {
+            let gen = self.h.prefix_gen;
+            let cache = self
+                .h
+                .fast_prefix_cache
+                .get_or_insert_with(crate::Heap::alloc_fast_prefix_cache);
+            cache[pfx_idx] = crate::heap::FastPrefixSlot {
+                f,
+                prev_start: start as u32,
+                arg0: pfx_arg0,
+                prev_steps: steps as u16,
+                gen,
+            };
         }
 
         let ty = self.eval_tele_return(hdr, steps, start, params, us, &mut sub);
@@ -1526,5 +1581,174 @@ mod tests {
             hdr.ret_kind, RET_EXPR,
             "forward-ref return must decline RET_MONO_CONST"
         );
+    }
+
+    #[test]
+    fn v9_group_fact_prefix_cache_skips_shared_prefix_and_rejects_tail_mismatch() {
+        let run_case = |bad_mode: u8| -> KernelOutcome {
+            let mut a = GlobalArena::new_uninterned();
+            let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+            let type0 = a.intern_expr(ExprInput::Sort(l1));
+            let x_nm = a.intern_name_str(NameId::ANONYMOUS, "x");
+            let bv1 = a.intern_expr(ExprInput::BVar(1));
+            let bv2 = a.intern_expr(ExprInput::BVar(2));
+
+            let n_t1 = a.intern_name_str(NameId::ANONYMOUS, "T1");
+            let c_t1 = a.intern_expr(ExprInput::Const {
+                name: n_t1,
+                levels: &[],
+            });
+            let n_t2 = a.intern_name_str(NameId::ANONYMOUS, "T2");
+            let c_t2 = a.intern_expr(ExprInput::Const {
+                name: n_t2,
+                levels: &[],
+            });
+            let n_v1 = a.intern_name_str(NameId::ANONYMOUS, "v1");
+            let c_v1 = a.intern_expr(ExprInput::Const {
+                name: n_v1,
+                levels: &[],
+            });
+            let n_v2a = a.intern_name_str(NameId::ANONYMOUS, "v2a");
+            let c_v2a = a.intern_expr(ExprInput::Const {
+                name: n_v2a,
+                levels: &[],
+            });
+            let n_v2b = a.intern_name_str(NameId::ANONYMOUS, "v2b");
+            let c_v2b = a.intern_expr(ExprInput::Const {
+                name: n_v2b,
+                levels: &[],
+            });
+            for (nm, ty) in [
+                (n_t1, type0),
+                (n_t2, type0),
+                (n_v1, c_t1),
+                (n_v2a, c_t2),
+                (n_v2b, c_t2),
+            ] {
+                a.push_decl(Decl::Axiom {
+                    name: nm,
+                    level_params: Box::default(),
+                    ty,
+                    is_unsafe: false,
+                });
+            }
+
+            let n_quad = a.intern_name_str(NameId::ANONYMOUS, "Quad");
+            let c_quad = a.intern_expr(ExprInput::Const {
+                name: n_quad,
+                levels: &[],
+            });
+            let q3 = mk_pi(&mut a, x_nm, bv1, bv2);
+            let q2 = mk_pi(&mut a, x_nm, bv1, q3);
+            let q1 = mk_pi(&mut a, x_nm, type0, q2);
+            let ty_quad = mk_pi(&mut a, x_nm, type0, q1);
+            a.push_decl(Decl::Axiom {
+                name: n_quad,
+                level_params: Box::default(),
+                ty: ty_quad,
+                is_unsafe: false,
+            });
+
+            // Compound higher-order domain `(A -> B) -> B` forces `!all_binders_fast`.
+            let n_qs = a.intern_name_str(NameId::ANONYMOUS, "QuadSlow");
+            let c_qs = a.intern_expr(ExprInput::Const {
+                name: n_qs,
+                levels: &[],
+            });
+            let a_to_b = mk_pi(&mut a, x_nm, bv1, bv1);
+            let ho_dom = mk_pi(&mut a, x_nm, a_to_b, bv1);
+            let qs3 = mk_pi(&mut a, x_nm, bv1, bv2);
+            let qs2 = mk_pi(&mut a, x_nm, ho_dom, qs3);
+            let qs1 = mk_pi(&mut a, x_nm, type0, qs2);
+            let ty_qs = mk_pi(&mut a, x_nm, type0, qs1);
+            a.push_decl(Decl::Axiom {
+                name: n_qs,
+                level_params: Box::default(),
+                ty: ty_qs,
+                is_unsafe: false,
+            });
+
+            let n_ho = a.intern_name_str(NameId::ANONYMOUS, "ho");
+            let c_ho = a.intern_expr(ExprInput::Const {
+                name: n_ho,
+                levels: &[],
+            });
+            let t1_to_t2 = mk_pi(&mut a, x_nm, c_t1, c_t2);
+            let ty_ho = mk_pi(&mut a, x_nm, t1_to_t2, c_t2);
+            a.push_decl(Decl::Axiom {
+                name: n_ho,
+                level_params: Box::default(),
+                ty: ty_ho,
+                is_unsafe: false,
+            });
+
+            let q1a = mk_app(&mut a, c_quad, c_t1);
+            let q2a = mk_app(&mut a, q1a, c_t2);
+            let q_pfx = mk_app(&mut a, q2a, c_v1);
+            let q_call1 = mk_app(&mut a, q_pfx, c_v2a);
+            let q_call2 = mk_app(&mut a, q_pfx, c_v2b);
+
+            let qs1a = mk_app(&mut a, c_qs, c_t1);
+            let qs2a = mk_app(&mut a, qs1a, c_t2);
+            let qs_pfx = mk_app(&mut a, qs2a, c_ho);
+            let qs_call1 = mk_app(&mut a, qs_pfx, c_v2a);
+            let qs_call2 = mk_app(&mut a, qs_pfx, c_v2b);
+
+            for (nm, val) in [
+                ("ok1", q_call1),
+                ("ok2", q_call2),
+                ("ok3", qs_call1),
+                ("ok4", qs_call2),
+            ] {
+                let id = a.intern_name_str(NameId::ANONYMOUS, nm);
+                a.push_decl(Decl::Definition {
+                    name: id,
+                    level_params: Box::default(),
+                    ty: c_t2,
+                    val,
+                    hints: ReducibilityHints::Opaque,
+                    safety: DefinitionSafety::Safe,
+                    all: Box::new([id]),
+                });
+            }
+            if bad_mode == 1 {
+                let bad_call = mk_app(&mut a, q_pfx, c_v1);
+                let id = a.intern_name_str(NameId::ANONYMOUS, "badFast");
+                a.push_decl(Decl::Definition {
+                    name: id,
+                    level_params: Box::default(),
+                    ty: c_t2,
+                    val: bad_call,
+                    hints: ReducibilityHints::Opaque,
+                    safety: DefinitionSafety::Safe,
+                    all: Box::new([id]),
+                });
+            } else if bad_mode == 2 {
+                let bad_call = mk_app(&mut a, qs_pfx, c_v1);
+                let id = a.intern_name_str(NameId::ANONYMOUS, "badSlow");
+                a.push_decl(Decl::Definition {
+                    name: id,
+                    level_params: Box::default(),
+                    ty: c_t2,
+                    val: bad_call,
+                    hints: ReducibilityHints::Opaque,
+                    safety: DefinitionSafety::Safe,
+                    all: Box::new([id]),
+                });
+            }
+            a.finalize_readonly();
+            check_arena_v2(
+                &a,
+                CheckConfig {
+                    num_threads: 1,
+                    ..CheckConfig::default()
+                },
+            )
+            .0
+        };
+
+        assert!(matches!(run_case(0), KernelOutcome::Accepted));
+        assert!(matches!(run_case(1), KernelOutcome::Rejected(ref d) if d.code == "TYPE_MISMATCH"));
+        assert!(matches!(run_case(2), KernelOutcome::Rejected(ref d) if d.code == "TYPE_MISMATCH"));
     }
 }

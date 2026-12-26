@@ -1225,6 +1225,217 @@ impl Check<'_> {
         (i, ty)
     }
 
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn infer_app_slow_verify(
+        &mut self,
+        f: V,
+        d: DeclEntry,
+        us: List,
+        arity: u16,
+        start: usize,
+        end: usize,
+    ) -> (usize, V) {
+        // `if k < steps_cap && k < 12` relies on `MAX_TELE_ARITY >= 12` so `k == steps_cap < 12`
+        // implies either `i == end` or `cur_expr.tag() != TAG_PI` (never re-entering the loop).
+        const _: () = assert!(crate::telescope::MAX_TELE_ARITY >= 12);
+        let n = end - start;
+        let steps_cap = n.min(arity as usize);
+        let use_prefix = steps_cap >= 3
+            && self.transparency == crate::TransparencyMode::All
+            && !self.allow_partials
+            && !self.verify_bypass_v9_caches();
+        let mut pfx_idx = 0usize;
+        let mut pfx_arg0 = 0u32;
+        let mut start_k = 0usize;
+        let mut local_envs = [0u32; 12];
+        let mut e = d.ty;
+        let mut env: Env = 0;
+
+        if use_prefix {
+            pfx_arg0 = self.h.args[start];
+            let arg1 = self.h.args[start + 1];
+            let h = ((u64::from(f) | (u64::from(pfx_arg0) << 32))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ u64::from(arg1))
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            pfx_idx = (h >> (64 - crate::heap::SLOW_PREFIX_BITS)) as usize;
+            if let Some(cache) = self.h.slow_prefix_cache.as_deref() {
+                let slot = &cache[pfx_idx];
+                if slot.gen == self.h.prefix_gen && slot.f == f && slot.arg0 == pfx_arg0 {
+                    let ps = slot.prev_start as usize;
+                    if self.h.args[ps + 1] == arg1 {
+                        let lim = steps_cap.min(slot.saved_len as usize);
+                        let mut k = 2usize;
+                        while k < lim && self.h.args[start + k] == self.h.args[ps + k] {
+                            k += 1;
+                        }
+                        start_k = k;
+                        if k < steps_cap && k < 12 {
+                            local_envs[..k].copy_from_slice(&slot.envs[..k]);
+                        }
+                        env = slot.envs[k - 1];
+                        for _ in 0..k {
+                            e = self.p.node(e).expr().b();
+                        }
+                    }
+                }
+            }
+            if start_k > 0 && self.verify_active() {
+                if let Err(err) = self.verify_slow_prefix_hit(d, us, start, start_k, pfx_idx, env) {
+                    return (start, self.fail_v(err));
+                }
+            }
+        }
+
+        let first_node = self.p.node(e);
+        let mut cur_expr = first_node.expr();
+        let mut cur_uses = first_node.uses;
+        if start_k == 0 {
+            env = if (cur_uses & OPEN_LEVELS) != 0 {
+                self.root(d.params, us)
+            } else {
+                0
+            };
+        }
+        let mut peeled = start_k;
+        let mut i = start + start_k;
+        while i < end && cur_expr.tag() == TAG_PI {
+            let x = self.h.args[i];
+            let dom_e = cur_expr.a();
+            let dn = self.p.node(dom_e);
+            let dexpr = dn.expr();
+            let dom = if dexpr.tag() == TAG_BVAR {
+                let idx = dexpr.b() as usize;
+                if idx < peeled {
+                    self.h.args[start + peeled - 1 - idx]
+                } else {
+                    self.slot_v(env, dexpr.b())
+                }
+            } else {
+                self.eval_loaded_non_bvar_v(dom_e, dexpr, dn.uses, env)
+            };
+            if dom == 0 || !self.check_ok(x, dom) {
+                return (i, 0);
+            }
+            e = cur_expr.b();
+            peeled += 1;
+            i += 1;
+            let en = self.p.node(e);
+            cur_expr = en.expr();
+            cur_uses = en.uses;
+            if (cur_uses & (BVAR_MASK | OPEN_LEVELS)) == 0 {
+                env = 0;
+            } else {
+                if peeled == 1 && (cur_uses & OPEN_LEVELS) == 0 {
+                    env = 0;
+                }
+                env = self.extend_with_uses(env, x, cur_uses);
+            }
+            if use_prefix && peeled <= 12 {
+                local_envs[peeled - 1] = env;
+            }
+        }
+        if use_prefix && peeled >= 2 && peeled > start_k && start_k < 12 {
+            let gen = self.h.prefix_gen;
+            let saved = peeled.min(12) as u8;
+            let cache = self
+                .h
+                .slow_prefix_cache
+                .get_or_insert_with(crate::Heap::alloc_slow_prefix_cache);
+            cache[pfx_idx] = crate::heap::SlowPrefixSlot {
+                f,
+                prev_start: start as u32,
+                arg0: pfx_arg0,
+                gen,
+                saved_len: saved,
+                _pad: 0,
+                envs: local_envs,
+            };
+        }
+        let ty = if cur_expr.tag() == TAG_BVAR {
+            let idx = cur_expr.b() as usize;
+            if idx < peeled {
+                self.h.args[start + peeled - 1 - idx]
+            } else {
+                self.slot_v(env, cur_expr.b())
+            }
+        } else {
+            self.eval_loaded_non_bvar_v(e, cur_expr, cur_uses, env)
+        };
+        (i, ty)
+    }
+
+    /// Cold replay helper for `--features verify-caches` auditing of `slow_prefix_cache` hits:
+    /// re-verifies `args[start..start + count]` from scratch and returns all `count` per-step
+    /// `Env`s (`envs[0..count]`).
+    #[cfg(any(test, feature = "verify-caches"))]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn replay_slow_prefix_envs(
+        &mut self,
+        d: DeclEntry,
+        us: List,
+        start: usize,
+        count: usize,
+    ) -> R<[Env; 12]> {
+        if count == 0 || count > 12 {
+            return Err(V2Error::invalid(
+                "CACHE_VERIFY_MISMATCH",
+                format!("slow_prefix_cache hit has invalid prefix length {count}"),
+            ));
+        }
+        let mut envs = [0u32; 12];
+        let mut e = d.ty;
+        let first_node = self.p.node(e);
+        let mut cur_expr = first_node.expr();
+        let mut cur_uses = first_node.uses;
+        let mut env = if (cur_uses & OPEN_LEVELS) != 0 {
+            self.root(d.params, us)
+        } else {
+            0
+        };
+        for peeled in 0..count {
+            if cur_expr.tag() != TAG_PI {
+                return Err(V2Error::invalid(
+                    "CACHE_VERIFY_MISMATCH",
+                    "slow_prefix_cache hit exceeded Pi arity during replay",
+                ));
+            }
+            let x = self.h.args[start + peeled];
+            let dom_e = cur_expr.a();
+            let dn = self.p.node(dom_e);
+            let dexpr = dn.expr();
+            let dom = if dexpr.tag() == TAG_BVAR {
+                let idx = dexpr.b() as usize;
+                if idx < peeled {
+                    self.h.args[start + peeled - 1 - idx]
+                } else {
+                    self.slot_v(env, dexpr.b())
+                }
+            } else {
+                self.eval_loaded_non_bvar_v(dom_e, dexpr, dn.uses, env)
+            };
+            if dom == 0 || !self.check_ok(x, dom) {
+                return Err(self.take_err());
+            }
+            e = cur_expr.b();
+            let en = self.p.node(e);
+            cur_expr = en.expr();
+            cur_uses = en.uses;
+            if (cur_uses & (BVAR_MASK | OPEN_LEVELS)) == 0 {
+                env = 0;
+            } else {
+                if peeled == 0 && (cur_uses & OPEN_LEVELS) == 0 {
+                    env = 0;
+                }
+                env = self.extend_with_uses(env, x, cur_uses);
+            }
+            envs[peeled] = env;
+        }
+        Ok(envs)
+    }
+
     /// Walk saturated application spines over compiled `Pi` telescopes, returning `V` (`0` = error).
     fn infer_app_v<const VERIFY: bool>(&mut self, v: V) -> V {
         let Val::App(f, start, n) = self.node(v) else {
@@ -1248,70 +1459,21 @@ impl Check<'_> {
                     let hdr = self.h.telescopes.headers[tele_id as usize];
                     if VERIFY {
                         if hdr.all_binders_fast != 0 {
-                            let (next_i, ret_ty) =
-                                self.infer_app_tele_fast_verify(hdr, d.params, us, i, n as usize);
+                            let (next_i, ret_ty) = self
+                                .infer_app_tele_fast_verify(f, hdr, d.params, us, i, n as usize);
                             if ret_ty == 0 {
                                 return 0;
                             }
                             i = next_i;
                             ty = ret_ty;
                         } else {
-                            let mut e = d.ty;
-                            let first_node = self.p.node(e);
-                            let mut cur_expr = first_node.expr();
-                            let mut cur_uses = first_node.uses;
-                            let mut env = if (cur_uses & OPEN_LEVELS) != 0 {
-                                self.root(d.params, us)
-                            } else {
-                                0
-                            };
-                            let mut peeled = 0usize;
-                            while i < end && cur_expr.tag() == TAG_PI {
-                                let x = self.h.args[i];
-                                let dom_e = cur_expr.a();
-                                let dn = self.p.node(dom_e);
-                                let dexpr = dn.expr();
-                                let dom = if dexpr.tag() == TAG_BVAR {
-                                    let idx = dexpr.b() as usize;
-                                    if idx < peeled {
-                                        self.h.args[start as usize + peeled - 1 - idx]
-                                    } else {
-                                        self.slot_v(env, dexpr.b())
-                                    }
-                                } else {
-                                    self.eval_loaded_non_bvar_v(dom_e, dexpr, dn.uses, env)
-                                };
-                                if dom == 0 || !self.check_ok(x, dom) {
-                                    return 0;
-                                }
-                                e = cur_expr.b();
-                                peeled += 1;
-                                i += 1;
-                                let en = self.p.node(e);
-                                cur_expr = en.expr();
-                                cur_uses = en.uses;
-                                if (cur_uses & (BVAR_MASK | OPEN_LEVELS)) == 0 {
-                                    env = 0;
-                                } else {
-                                    if peeled == 1 && (cur_uses & OPEN_LEVELS) == 0 {
-                                        env = 0;
-                                    }
-                                    env = self.extend_with_uses(env, x, cur_uses);
-                                }
-                            }
-                            ty = if cur_expr.tag() == TAG_BVAR {
-                                let idx = cur_expr.b() as usize;
-                                if idx < peeled {
-                                    self.h.args[start as usize + peeled - 1 - idx]
-                                } else {
-                                    self.slot_v(env, cur_expr.b())
-                                }
-                            } else {
-                                self.eval_loaded_non_bvar_v(e, cur_expr, cur_uses, env)
-                            };
-                            if ty == 0 {
+                            let (next_i, ret_ty) =
+                                self.infer_app_slow_verify(f, d, us, hdr.arity, i, end);
+                            if ret_ty == 0 {
                                 return 0;
                             }
+                            i = next_i;
+                            ty = ret_ty;
                         }
                     } else {
                         let (next_i, ret_ty) =

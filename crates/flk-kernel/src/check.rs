@@ -494,6 +494,14 @@ impl<'a> Check<'a> {
         if let Val::App(g, f_start, f_len) = self.node(f) {
             return self.apps_extend(f, g, f_start, f_len, xs);
         }
+        self.apps_non_app(f, xs)
+    }
+
+    /// Register `f` applied to `xs` when caller statically knows `f` is not `Val::App(..)`
+    /// (e.g. `TAG_CONST` application head, avoiding a `slots[f]` load).
+    #[inline]
+    pub(crate) fn apps_non_app(&mut self, f: V, xs: &[V]) -> V {
+        debug_assert!(!matches!(self.node(f), Val::App(..)));
         match xs.len() {
             1 => self.reg1(f, xs[0]),
             2 => self.reg2(f, xs[0], xs[1]),
@@ -965,8 +973,9 @@ impl<'a> Check<'a> {
         let env = if ridx >= self.h.roots.len() || self.h.roots[ridx] == 0 {
             let id = self.h.env.len() as Env;
             let env = self.binding(Binding {
-                slots: [0; 4],
+                slots: [0; 8],
                 out: [id; 4],
+                out8: id,
                 pad: 0,
                 sub,
                 top: 0,
@@ -1013,10 +1022,21 @@ impl<'a> Check<'a> {
     #[inline(never)]
     fn push_pad_miss(&mut self, env: Env) -> Env {
         let next_id = self.h.env.len() as Env;
-        let parent = self.h.env[env as usize];
+        let parent = &self.h.env[env as usize];
+        let out8 = self.h.env[parent.out[2] as usize].out[3];
         let b = Binding {
-            slots: [1, parent.slots[0], parent.slots[1], parent.slots[2]],
+            slots: [
+                1,
+                parent.slots[0],
+                parent.slots[1],
+                parent.slots[2],
+                parent.slots[3],
+                parent.slots[4],
+                parent.slots[5],
+                parent.slots[6],
+            ],
             out: [env, parent.out[0], parent.out[1], parent.out[2]],
+            out8,
             pad: 0,
             sub: parent.sub,
             top: parent.top,
@@ -1033,10 +1053,21 @@ impl<'a> Check<'a> {
         }) {
             id
         } else {
-            let parent = self.h.env[env as usize];
+            let parent = &self.h.env[env as usize];
+            let out8 = self.h.env[parent.out[2] as usize].out[3];
             let b = Binding {
-                slots: [x, parent.slots[0], parent.slots[1], parent.slots[2]],
+                slots: [
+                    x,
+                    parent.slots[0],
+                    parent.slots[1],
+                    parent.slots[2],
+                    parent.slots[3],
+                    parent.slots[4],
+                    parent.slots[5],
+                    parent.slots[6],
+                ],
                 out: [env, parent.out[0], parent.out[1], parent.out[2]],
+                out8,
                 pad: 0,
                 sub: parent.sub,
                 top: merge(parent.top, self.top(x)),
@@ -1232,7 +1263,11 @@ impl<'a> Check<'a> {
                 self.h.env[env as usize].out[(n - 1) as usize]
             };
         }
-        while n >= 4 {
+        while n >= 8 {
+            env = self.h.env[env as usize].out8;
+            n -= 8;
+        }
+        if n > 4 {
             env = self.h.env[env as usize].out[3];
             n -= 4;
         }
@@ -1349,7 +1384,7 @@ impl<'a> Check<'a> {
 
     #[inline(always)]
     pub(crate) fn slot_v(&mut self, mut env: Env, i: u32) -> V {
-        if i < 4 {
+        if i < 8 {
             let v = self.h.env[env as usize].slots[i as usize];
             if v != 0 {
                 return v;
@@ -1360,9 +1395,9 @@ impl<'a> Check<'a> {
             return self.fail_loose_bvar_v(i);
         }
         let mut rem = i;
-        while rem >= 4 {
-            env = self.h.env[env as usize].out[3];
-            rem -= 4;
+        while rem >= 8 {
+            env = self.h.env[env as usize].out8;
+            rem -= 8;
         }
         let v = self.h.env[env as usize].slots[rem as usize];
         if v == 0 {
@@ -1395,7 +1430,7 @@ impl<'a> Check<'a> {
 
     #[inline(always)]
     pub(crate) fn slot(&self, mut env: Env, i: u32) -> R<V> {
-        if i < 4 {
+        if i < 8 {
             let v = self.h.env[env as usize].slots[i as usize];
             if v != 0 {
                 return Ok(v);
@@ -1406,9 +1441,9 @@ impl<'a> Check<'a> {
             return Err(Self::loose_bvar_err(i));
         }
         let mut rem = i;
-        while rem >= 4 {
-            env = self.h.env[env as usize].out[3];
-            rem -= 4;
+        while rem >= 8 {
+            env = self.h.env[env as usize].out8;
+            rem -= 8;
         }
         let v = self.h.env[env as usize].slots[rem as usize];
         if v == 0 {

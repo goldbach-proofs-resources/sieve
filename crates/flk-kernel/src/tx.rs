@@ -849,6 +849,7 @@ impl<'a> V2Transaction<'a> {
                     heap.eval.clear();
                     heap.equal.clear();
                     heap.unit_like.clear();
+                    heap.invalidate_prefix_caches();
                 }
                 heap.evp.clear();
                 heap.copies.clear();

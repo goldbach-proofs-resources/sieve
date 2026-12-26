@@ -2482,7 +2482,7 @@ fn issue446_type_ctor_chain_peel_and_prop_ctor_soundness() {
 
         // Direct non-speculative comparison (`!in_speculate`) must ALSO hit `peel_unary_type_ctor_chain`
         // rather than recursing through `eq_args` into `eq_iter` (preserving O(1) steps, purity, and UF union).
-        if !force_iter {
+        if !force_iter && NATIVE_DEPTH_LIMIT > 0 {
             let mut c_dir = Check::new(&view, prim.clone(), &nats);
             c_dir.limit = view.decls.len() as u32;
             let s_fn = c_dir.v(Val::Const(n_s.0, 0));
@@ -2760,6 +2760,335 @@ fn issue446_verify_caches_passes_and_catches_poisoned_entries() {
     }
 }
 
+#[cfg(not(feature = "force-iter"))]
+#[test]
+fn v9_verify_caches_catches_poisoned_prefix_and_proj_step_slots() {
+    use crate::heap::{
+        FastPrefixSlot, ProjStepSlot, SlowPrefixSlot, FAST_PREFIX_BITS, PROJ_STEP_BITS,
+        SLOW_PREFIX_BITS,
+    };
+    use crate::types::{
+        BinderInfo, ConstructorInfo, DefinitionSafety, InductiveInfo, LevelId, LevelNode,
+        RecursorInfo, ReducibilityHints,
+    };
+
+    let mut a = GlobalArena::new();
+    let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = a.intern_sort(l1);
+    let b0 = a.intern_bvar(0);
+    let b1 = a.intern_bvar(1);
+    let b2 = a.intern_bvar(2);
+
+    let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+    let ny = a.intern_name_str(NameId::ANONYMOUS, "y");
+    let nz = a.intern_name_str(NameId::ANONYMOUS, "z");
+    let n_t = a.intern_name_str(NameId::ANONYMOUS, "T");
+    let n_u = a.intern_name_str(NameId::ANONYMOUS, "U");
+    let n_a1 = a.intern_name_str(NameId::ANONYMOUS, "a1");
+    let n_a2 = a.intern_name_str(NameId::ANONYMOUS, "a2");
+    let n_b1 = a.intern_name_str(NameId::ANONYMOUS, "b1");
+    let n_ffast = a.intern_name_str(NameId::ANONYMOUS, "fFast");
+    let n_fslow = a.intern_name_str(NameId::ANONYMOUS, "fSlow");
+    let n_pair = a.intern_name_str(NameId::ANONYMOUS, "PairT");
+    let n_pair_mk = a.intern_name_str(n_pair, "mk");
+    let n_pair_rec = a.intern_name_str(n_pair, "rec");
+    let n_mk_pair = a.intern_name_str(NameId::ANONYMOUS, "mkPair");
+
+    let e_t = a.intern_const(n_t, &[]);
+    let e_u = a.intern_const(n_u, &[]);
+    let e_a2 = a.intern_const(n_a2, &[]);
+    let e_pair = a.intern_const(n_pair, &[]);
+    let e_pair_mk = a.intern_const(n_pair_mk, &[]);
+
+    for (name, ty) in [
+        (n_t, type0),
+        (n_u, type0),
+        (n_a1, e_t),
+        (n_a2, e_t),
+        (n_b1, e_u),
+    ] {
+        a.push_decl(Decl::Axiom {
+            name,
+            level_params: Box::default(),
+            ty,
+            is_unsafe: false,
+        });
+    }
+
+    // `fFast : T -> T -> T -> T` (`all_binders_fast == true`).
+    let ffast_t2 = a.intern_forall(nz, e_t, e_t, BinderInfo::Default);
+    let ffast_t1 = a.intern_forall(ny, e_t, ffast_t2, BinderInfo::Default);
+    let ffast_ty = a.intern_forall(nx, e_t, ffast_t1, BinderInfo::Default);
+    a.push_decl(Decl::Axiom {
+        name: n_ffast,
+        level_params: Box::default(),
+        ty: ffast_ty,
+        is_unsafe: false,
+    });
+
+    // `fSlow : (A : Type) -> (x : let _ : Type := A in A) -> (y : A) -> A` (`all_binders_fast == false`).
+    let let_dom = a.intern_let(nx, type0, b0, b0, false);
+    let fslow_t2 = a.intern_forall(nz, b1, b2, BinderInfo::Default);
+    let fslow_t1 = a.intern_forall(ny, let_dom, fslow_t2, BinderInfo::Default);
+    let fslow_ty = a.intern_forall(nx, type0, fslow_t1, BinderInfo::Default);
+    a.push_decl(Decl::Axiom {
+        name: n_fslow,
+        level_params: Box::default(),
+        ty: fslow_ty,
+        is_unsafe: false,
+    });
+
+    // `PairT : Type`, `PairT.mk : T -> T -> PairT`, `mkPair : T -> PairT := fun x => PairT.mk x a2`.
+    let pair_mk_t1 = a.intern_forall(ny, e_t, e_pair, BinderInfo::Default);
+    let pair_mk_ty = a.intern_forall(nx, e_t, pair_mk_t1, BinderInfo::Default);
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: n_pair,
+            level_params: Box::default(),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: vec![n_pair].into_boxed_slice(),
+            ctors: vec![n_pair_mk].into_boxed_slice(),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: n_pair_mk,
+            level_params: Box::default(),
+            ty: pair_mk_ty,
+            indep_ind: n_pair,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 2,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: n_pair_rec,
+            level_params: Box::default(),
+            ty: type0,
+            all: vec![n_pair].into_boxed_slice(),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::default(),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+    let mk_pair_ty = a.intern_forall(nx, e_t, e_pair, BinderInfo::Default);
+    let mk_pair_app1 = a.intern_app(e_pair_mk, b0);
+    let mk_pair_body = a.intern_app(mk_pair_app1, e_a2);
+    let mk_pair_val = a.intern_lam(nx, e_t, mk_pair_body, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: n_mk_pair,
+        level_params: Box::default(),
+        ty: mk_pair_ty,
+        val: mk_pair_val,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: vec![n_mk_pair].into_boxed_slice(),
+    });
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new_with_verify_rate(&view, 1);
+    let nats = SharedNaturals::default();
+
+    // 1. `fast_prefix_cache`: legitimate hit passes under verify-caches; poisoned slot fails closed.
+    {
+        let mut c = Check::new(&view, prim.clone(), &nats);
+        c.limit = view.decls.len() as u32;
+        let v_f = c.v(Val::Const(n_ffast.0, 0));
+        let v_a1 = c.v(Val::Const(n_a1.0, 0));
+        let v_a2 = c.v(Val::Const(n_a2.0, 0));
+        let v_b1 = c.v(Val::Const(n_b1.0, 0));
+
+        let app3 = |c: &mut Check<'_>, f: V, a0: V, a1: V, a2: V| {
+            let x1 = c.app(f, a0);
+            let x2 = c.app(x1, a1);
+            c.app(x2, a2)
+        };
+        let app_ok1 = app3(&mut c, v_f, v_a1, v_a2, v_a1);
+        let app_ok2 = app3(&mut c, v_f, v_a1, v_a2, v_a2);
+        assert!(c.infer(app_ok1).is_ok());
+        assert!(
+            c.h.fast_prefix_cache.is_some(),
+            "fast_prefix_cache should be populated"
+        );
+        assert!(
+            c.infer(app_ok2).is_ok(),
+            "legitimate fast_prefix_cache hit must pass verification"
+        );
+
+        let app_bad = app3(&mut c, v_f, v_b1, v_a2, v_a1);
+        let Val::App(_, bad_start, 3) = c.node(app_bad) else {
+            panic!("expected 3-arg Val::App");
+        };
+        let h = ((u64::from(v_f) | (u64::from(v_b1) << 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ u64::from(v_a2))
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let pfx_idx = (h >> (64 - FAST_PREFIX_BITS)) as usize;
+        let gen = c.h.prefix_gen;
+        c.h.fast_prefix_cache.as_deref_mut().unwrap()[pfx_idx] = FastPrefixSlot {
+            f: v_f,
+            prev_start: bad_start,
+            arg0: v_b1,
+            prev_steps: 3,
+            gen,
+        };
+        let err = c
+            .infer(app_bad)
+            .expect_err("poisoned fast_prefix_cache slot must fail closed");
+        assert!(
+            matches!(err.into_outcome(), KernelOutcome::Rejected(ref e) if e.code == "CACHE_VERIFY_MISMATCH")
+        );
+    }
+
+    // 2. `slow_prefix_cache`: legitimate hit passes; poisoned `envs[0]`, `envs[1]`, and bad arg fail closed.
+    {
+        let mut c = Check::new(&view, prim.clone(), &nats);
+        c.limit = view.decls.len() as u32;
+        let v_f = c.v(Val::Const(n_fslow.0, 0));
+        let v_t = c.v(Val::Const(n_t.0, 0));
+        let v_a1 = c.v(Val::Const(n_a1.0, 0));
+        let v_a2 = c.v(Val::Const(n_a2.0, 0));
+        let v_b1 = c.v(Val::Const(n_b1.0, 0));
+
+        let app3 = |c: &mut Check<'_>, f: V, a0: V, a1: V, a2: V| {
+            let x1 = c.app(f, a0);
+            let x2 = c.app(x1, a1);
+            c.app(x2, a2)
+        };
+        let app_ok1 = app3(&mut c, v_f, v_t, v_a1, v_a1);
+        let app_ok2 = app3(&mut c, v_f, v_t, v_a1, v_a2);
+        assert!(c.infer(app_ok1).is_ok());
+        assert!(
+            c.h.slow_prefix_cache.is_some(),
+            "slow_prefix_cache should be populated"
+        );
+        assert!(
+            c.infer(app_ok2).is_ok(),
+            "legitimate slow_prefix_cache hit must pass verification"
+        );
+
+        let h_ok = ((u64::from(v_f) | (u64::from(v_t) << 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ u64::from(v_a1))
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let idx_ok = (h_ok >> (64 - SLOW_PREFIX_BITS)) as usize;
+        let good_slot = c.h.slow_prefix_cache.as_deref().unwrap()[idx_ok];
+        assert_ne!(good_slot.envs[0], 0);
+        assert_ne!(good_slot.envs[1], 0);
+
+        // 2a. Poison `envs[0]` while keeping `envs[1]` valid.
+        c.h.slots[app_ok2 as usize].memo.ty = 0;
+        c.h.slow_prefix_cache.as_deref_mut().unwrap()[idx_ok].envs[0] = 0;
+        let err_e0 = c
+            .infer(app_ok2)
+            .expect_err("poisoned slow_prefix_cache envs[0] must fail closed");
+        assert!(
+            matches!(err_e0.into_outcome(), KernelOutcome::Rejected(ref e) if e.code == "CACHE_VERIFY_MISMATCH")
+        );
+
+        // 2b. Restore `envs[0]`, poison `envs[1]`.
+        c.h.slots[app_ok2 as usize].memo.ty = 0;
+        c.h.slow_prefix_cache.as_deref_mut().unwrap()[idx_ok] = good_slot;
+        c.h.slow_prefix_cache.as_deref_mut().unwrap()[idx_ok].envs[1] = 0;
+        let err_e1 = c
+            .infer(app_ok2)
+            .expect_err("poisoned slow_prefix_cache envs[1] must fail closed");
+        assert!(
+            matches!(err_e1.into_outcome(), KernelOutcome::Rejected(ref e) if e.code == "CACHE_VERIFY_MISMATCH")
+        );
+
+        // 2c. Poisoned bad arg (`b1 : U` instead of `T`).
+        let app_bad = app3(&mut c, v_f, v_t, v_b1, v_a1);
+        let Val::App(_, bad_start, 3) = c.node(app_bad) else {
+            panic!("expected 3-arg Val::App");
+        };
+        let h_bad = ((u64::from(v_f) | (u64::from(v_t) << 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ u64::from(v_b1))
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let idx_bad = (h_bad >> (64 - SLOW_PREFIX_BITS)) as usize;
+        let gen = c.h.prefix_gen;
+        c.h.slow_prefix_cache.as_deref_mut().unwrap()[idx_bad] = SlowPrefixSlot {
+            f: v_f,
+            prev_start: bad_start,
+            arg0: v_t,
+            gen,
+            saved_len: 3,
+            _pad: 0,
+            envs: good_slot.envs,
+        };
+        let err_bad = c
+            .infer(app_bad)
+            .expect_err("poisoned slow_prefix_cache bad arg must fail closed");
+        assert!(
+            matches!(err_bad.into_outcome(), KernelOutcome::Rejected(ref e) if e.code == "CACHE_VERIFY_MISMATCH")
+        );
+    }
+
+    // 3. `proj_step_cache`: legitimate hit passes; poisoned result fails closed.
+    {
+        let mut c = Check::new(&view, prim.clone(), &nats);
+        c.limit = view.decls.len() as u32;
+        let v_mk_pair = c.v(Val::Const(n_mk_pair.0, 0));
+        let v_a1 = c.v(Val::Const(n_a1.0, 0));
+        let v_a2 = c.v(Val::Const(n_a2.0, 0));
+        let v_base = c.app(v_mk_pair, v_a1);
+        let v_proj0 = c.v_proj(n_pair.0, 0, v_base);
+
+        let w1 = c.whnf(v_proj0).expect("first projection succeeds");
+        assert_eq!(w1, v_a1);
+        assert!(
+            c.h.proj_step_cache.is_some(),
+            "proj_step_cache should be populated by lazy proj-def chain"
+        );
+        assert_eq!(
+            c.h.slots[v_base as usize].memo.wh_raw(),
+            0,
+            "lazy proj-def chain must not force base WHNF"
+        );
+
+        // Clear `v_proj0` memo so the next `whnf` hits `proj_step_cache` legitimately.
+        c.h.slots[v_proj0 as usize].memo.wh = 0;
+        c.h.slots[v_proj0 as usize].memo.step = 0;
+        let w2 = c
+            .whnf(v_proj0)
+            .expect("legitimate proj_step_cache hit must pass verification");
+        assert_eq!(w2, v_a1);
+        assert_eq!(
+            c.h.slots[v_base as usize].memo.wh_raw(),
+            0,
+            "verify_proj_step_hit must preserve unforced base WHNF"
+        );
+
+        // Poison the `proj_step_cache` slot to claim field 0 is `a2` instead of `a1`.
+        let h = u64::from(v_base).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ u64::from(n_pair.0).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let step_idx = (h >> (64 - PROJ_STEP_BITS)) as usize;
+        let step_fidx_gen = u32::from(c.h.prefix_gen) << 16;
+        c.h.proj_step_cache.as_deref_mut().unwrap()[step_idx] = ProjStepSlot {
+            base: v_base,
+            sname: n_pair.0,
+            fidx_gen: step_fidx_gen,
+            result: v_a2,
+        };
+        c.h.slots[v_proj0 as usize].memo.wh = 0;
+        c.h.slots[v_proj0 as usize].memo.step = 0;
+        let err = c
+            .whnf(v_proj0)
+            .expect_err("poisoned proj_step_cache slot must fail closed");
+        assert!(
+            matches!(err.into_outcome(), KernelOutcome::Rejected(ref e) if e.code == "CACHE_VERIFY_MISMATCH")
+        );
+    }
+}
+
 #[test]
 fn issue450_v2_tx_preserves_verify_cache_rate_across_queries_and_add_decl_refresh() {
     use crate::decl::CheckConfig;
@@ -2837,6 +3166,16 @@ fn issue450_v2_tx_preserves_verify_cache_rate_across_queries_and_add_decl_refres
         // without spurious `*old != fresh` mismatch.
         let n_other = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "OtherQ");
         let clears_before = tx.query_cache.heap.as_ref().map_or(0, |h| h.clear_count);
+        let prefix_gen_before = tx
+            .query_cache
+            .heap
+            .as_mut()
+            .map(|h| {
+                h.proj_step_cache
+                    .get_or_insert_with(crate::Heap::alloc_proj_step_cache);
+                h.prefix_gen
+            })
+            .unwrap_or(0);
         tx.add_decl(Decl::Axiom {
             name: n_other,
             level_params: Box::default(),
@@ -2857,6 +3196,11 @@ fn issue450_v2_tx_preserves_verify_cache_rate_across_queries_and_add_decl_refres
         assert_eq!(
             clears_before, clears_after,
             "non-primitive add_decl must not spuriously wipe warm heap"
+        );
+        let prefix_gen_after = tx.query_cache.heap.as_ref().map_or(0, |h| h.prefix_gen);
+        assert_ne!(
+            prefix_gen_before, prefix_gen_after,
+            "add_decl reusing warm heap must bump prefix_gen to invalidate v9 prefix/proj caches"
         );
 
         // 3. Prove verification is genuinely active on subsequent queries after primitive refresh:
@@ -3153,11 +3497,42 @@ fn issue447_lazy_ctor_proj_chain_transparency_and_v320_projection_guards() {
             vb,
             "nested lazy ctor + KIND_PROJ1 chain must resolve to b0 (force_iter={force_iter})"
         );
-        if !force_iter {
+        if !force_iter && NATIVE_DEPTH_LIMIT > 0 {
             assert_eq!(
                 c.h.slots[call as usize].memo.wh_raw(),
                 0,
                 "lazy ctor chain must bypass full whnf materialization of buildOuter"
+            );
+            assert!(
+                c.h.proj_def_cache.is_some(),
+                "multi-hop lazy ctor chain must populate proj_def_cache"
+            );
+            // Second nested projection hits multi-hop `proj_def_cache` and resolves `Inner.0 -> a0`.
+            let p_leaf0 = c.v(Val::Proj(n_in.0, 0, p_mid));
+            assert_eq!(c.whnf(p_leaf0).unwrap(), va);
+            // Single-hop projection `Outer.1 (buildOuter a0 b0)` populates `proj_step_cache`,
+            // while switching to `TransparencyMode::Reducible` must ignore `proj_step_cache`.
+            let vc = c.v(Val::Const(n_c.0, 0));
+            let p_out1 = c.v(Val::Proj(n_out.0, 1, call));
+            assert_eq!(c.whnf(p_out1).unwrap(), vc);
+            assert!(c.h.proj_step_cache.is_some());
+            let call2 = c.app2(v_build, vb, va);
+            let p_out1_all = c.v(Val::Proj(n_out.0, 1, call2));
+            assert_eq!(c.whnf(p_out1_all).unwrap(), vc);
+            c.transparency = TransparencyMode::Reducible;
+            let p_mid2 = c.app(v_get_in, call2);
+            let p_out1_all_wrap = c.v(Val::Proj(n_in.0, 0, p_mid2));
+            assert_eq!(
+                c.whnf(p_out1_all_wrap).unwrap(),
+                p_out1_all_wrap,
+                "Reducible transparency must bypass warm proj_step_cache / proj_def_cache"
+            );
+            c.transparency = TransparencyMode::All;
+            let prev_gen = c.h.prefix_gen;
+            c.h.clear();
+            assert_ne!(
+                c.h.prefix_gen, prev_gen,
+                "Heap::clear must bump prefix_gen to invalidate proj_step_cache in O(1)"
             );
         }
 
@@ -3552,7 +3927,7 @@ fn issue447_inert_whnf_fast_forward_and_k_impurity_propagation() {
             c.eq(vd2, vx).unwrap(),
             "inert RHS kx must fast-forward d2 (force_iter={force_iter})"
         );
-        if !force_iter {
+        if !force_iter && NATIVE_DEPTH_LIMIT > 0 {
             assert_eq!(
                 c.h.uf_find(vd2),
                 c.h.uf_find(vx),
