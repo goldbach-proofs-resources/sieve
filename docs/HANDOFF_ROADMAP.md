@@ -71,6 +71,19 @@
 
 ---
 
+### CI 测试配置对照
+
+手动运行 `Paired Cargo test profiles`，或在干净的 Linux 检出中用 GNU time 执行
+`python3 scripts/bench_ci_profiles.py --out /tmp/sieve-profiles`（输出目录须不存在）。
+脚本先用锁文件预取依赖，再在独立空目标目录中分别执行 `release` 和 `release-fast`
+的工作区测试与两组 `force-iter` 测试，随后按相反顺序复用各自的目录重跑。
+冷启动只指目标目录，文件系统缓存仍由两组共享。可用 `--reverse` 交换首轮顺序。
+
+检查产物中的 `report.json`、每阶段测试日志及 GNU time 原始值。只有四轮测试
+均成功、分阶段测试名和忽略状态一致时才写入 `matched=true`。墙钟、CPU 和单进程
+峰值 RSS 用于衡量 CI 测试成本。该对照不测 Arena 内核性能，也不替代正式发布、
+差分、CLI 冒烟或 Arena 检查。
+
 ## 四、下次会话唤醒步骤
 
 1. 阅读本文件与 [`docs/agents/TEAM_CHARTER.md`](./agents/TEAM_CHARTER.md)，确认当前活跃 PR 与文件锁。

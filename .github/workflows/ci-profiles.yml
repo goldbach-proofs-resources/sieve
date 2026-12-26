@@ -1,0 +1,41 @@
+name: Paired Cargo test profiles
+
+on:
+  push:
+    branches: [ci/compare-test-profiles]
+  workflow_dispatch:
+    inputs:
+      reverse:
+        type: boolean
+        default: false
+        description: Start with release-fast
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compare both profiles on the same checkout
+        env:
+          REVERSE: ${{ inputs.reverse }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "$REVERSE" == true ]]; then args+=(--reverse); fi
+          python3 scripts/bench_ci_profiles.py --self-test
+          python3 scripts/bench_ci_profiles.py --out "$RUNNER_TEMP/profiles" "${args[@]}"
+      - name: Keep raw test results and measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-profiles
+          path: ${{ runner.temp }}/profiles/
+          if-no-files-found: error
+          retention-days: 7
