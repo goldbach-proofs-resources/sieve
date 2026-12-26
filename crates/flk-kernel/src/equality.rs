@@ -7,8 +7,9 @@ use super::locals::merge;
 use super::nat::{NatOp, NatStep};
 use super::source::{
     DeclKind, BVAR_MASK, NAME_FLAG_CTOR, NAME_FLAG_DEF, NAME_FLAG_HAS_PROP_DOM, NAME_FLAG_IND,
-    NAME_FLAG_QUOT_ELIM, NAME_FLAG_REC, NAME_FLAG_REC_TYPE_FAM, NAME_FLAG_STRUCT_CTOR,
-    NAME_FLAG_THM, NAME_FLAG_TYPE_CTOR, OPEN_LEVELS, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM, TAG_PI,
+    NAME_FLAG_NOT_PROOF, NAME_FLAG_QUOT_ELIM, NAME_FLAG_REC, NAME_FLAG_REC_TYPE_FAM,
+    NAME_FLAG_STRUCT_CTOR, NAME_FLAG_THM, NAME_FLAG_TYPE_CTOR, OPEN_LEVELS, TAG_APP, TAG_BVAR,
+    TAG_CONST, TAG_LAM, TAG_PI,
 };
 use super::{Check, Scope, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V};
 
@@ -813,13 +814,10 @@ impl Check<'_> {
             | Val::Big(_)
             | Val::Str(_)
             | Val::Bytes(_) => true,
-            Val::Const(n, _) => {
-                (self.p.name_flag(n) & (NAME_FLAG_IND | NAME_FLAG_TYPE_CTOR)) != 0
-            }
+            Val::Const(n, _) => (self.p.name_flag(n) & NAME_FLAG_NOT_PROOF) != 0,
             Val::App(f, ..) => matches!(
                 self.node(f),
-                Val::Const(n, _)
-                    if (self.p.name_flag(n) & (NAME_FLAG_IND | NAME_FLAG_TYPE_CTOR)) != 0
+                Val::Const(n, _) if (self.p.name_flag(n) & NAME_FLAG_NOT_PROOF) != 0
             ),
             Val::Local(..) | Val::Lam(..) | Val::Let(..) | Val::Proj(..) => false,
         }
@@ -833,7 +831,7 @@ impl Check<'_> {
                 if (fl & NAME_FLAG_THM) != 0 {
                     return Some(true);
                 }
-                if (fl & (NAME_FLAG_IND | NAME_FLAG_TYPE_CTOR)) != 0 {
+                if (fl & NAME_FLAG_NOT_PROOF) != 0 {
                     return Some(false);
                 }
             }
