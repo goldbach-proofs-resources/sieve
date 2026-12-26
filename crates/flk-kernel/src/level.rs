@@ -173,12 +173,16 @@ const SUBS_FAST_LEN: usize = 1 << SUBS_FAST_BITS;
 const LISTS_FAST_BITS: u32 = 16;
 const LISTS_FAST_LEN: usize = 1 << LISTS_FAST_BITS;
 
+const SUCC_FAST_CAP: usize = 4_096;
+
 pub struct Levels {
     nodes: Vec<KLevel>,
     depth: Vec<u16>,
     nz: Vec<bool>,
+    succ_of: Vec<U>,
     ids: Map<KLevel, U>,
     pub(crate) lists: Lists,
+    pos_params: [List; 16],
     subs: Vec<(List, List)>,
     subs_map: Map<(List, List), u32>,
     subs_fast: Option<Box<[(u64, u32); SUBS_FAST_LEN]>>,
@@ -201,8 +205,10 @@ impl Levels {
             nodes: Vec::with_capacity(64),
             depth: Vec::with_capacity(64),
             nz: Vec::with_capacity(64),
+            succ_of: Vec::with_capacity(64),
             ids: Map::default(),
             lists: Lists::new(),
+            pos_params: [0; 16],
             subs: Vec::with_capacity(16),
             subs_map: Map::default(),
             subs_fast: None,
@@ -238,6 +244,8 @@ impl Levels {
         self.nodes.clear();
         self.depth.clear();
         self.nz.clear();
+        self.succ_of.clear();
+        self.pos_params = [0; 16];
         if self.ids.capacity() > 65_536 {
             self.ids = Map::default();
         } else {
@@ -328,7 +336,53 @@ impl Levels {
 
     #[inline]
     pub fn succ(&mut self, l: U) -> U {
-        self.intern(KLevel::Succ(l), true)
+        if let Some(&s) = self.succ_of.get(l as usize) {
+            if s != 0 {
+                return s;
+            }
+        }
+        self.succ_miss(l)
+    }
+
+    #[inline(never)]
+    fn succ_miss(&mut self, l: U) -> U {
+        let id = self.intern(KLevel::Succ(l), true);
+        let idx = l as usize;
+        if idx < SUCC_FAST_CAP {
+            if idx >= self.succ_of.len() {
+                self.succ_of.resize(idx + 1, 0);
+            }
+            self.succ_of[idx] = id;
+        }
+        id
+    }
+
+    /// Return the canonical positional universe argument list `[Param(1), ..., Param(n)]`,
+    /// reusing the cached list ID for `n in 1..=16` within this `Levels` epoch.
+    #[inline]
+    pub(crate) fn positional_params(&mut self, n: usize) -> List {
+        if n == 0 {
+            return 0;
+        }
+        if n <= self.pos_params.len() {
+            let cached = self.pos_params[n - 1];
+            if cached != 0 {
+                return cached;
+            }
+            let list = self.build_positional_params(n);
+            self.pos_params[n - 1] = list;
+            return list;
+        }
+        self.build_positional_params(n)
+    }
+
+    #[inline(never)]
+    fn build_positional_params(&mut self, n: usize) -> List {
+        let mut xs = crate::SmallArgs::new();
+        for i in 1..=n {
+            xs.push(self.param(i as u32));
+        }
+        self.lists.intern(&xs)
     }
 
     pub fn max(&mut self, a: U, b: U) -> U {

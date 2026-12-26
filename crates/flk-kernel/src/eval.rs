@@ -489,7 +489,7 @@ impl Check<'_> {
             TAG_CONST => match self.decl(a) {
                 Err(err) => self.fail_v(err),
                 Ok(d) => {
-                    if self.p.lists.get(d.params).len() != self.p.lists.get(b).len() {
+                    if self.p.lists.len_of(d.params) != self.p.lists.len_of(b) {
                         self.fail_v(V2Error::invalid(
                             "LEVEL_ARITY",
                             format!("incorrect universe arity for {}", self.p.display_name(a)),
@@ -934,8 +934,7 @@ impl Check<'_> {
                         }
                         TAG_CONST => {
                             let d = self.decl(node.a())?;
-                            if self.p.lists.get(d.params).len() != self.p.lists.get(node.b()).len()
-                            {
+                            if self.p.lists.len_of(d.params) != self.p.lists.len_of(node.b()) {
                                 return Err(V2Error::invalid(
                                     "LEVEL_ARITY",
                                     format!(

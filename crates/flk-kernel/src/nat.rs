@@ -131,7 +131,7 @@ pub(crate) struct Primitives {
     pub(crate) fin_canonical: bool,
     pub(crate) min_op: Name,
     pub(crate) max_op: Name,
-    pub(crate) ops_bloom: u64,
+    pub(crate) ops_slot: [u8; 64],
     pub(crate) ops_len: u8,
     pub(crate) ops_names: [Name; 16],
     pub(crate) ops_vals: [NatOp; 16],
@@ -144,6 +144,25 @@ pub(crate) struct Primitives {
 }
 
 impl Primitives {
+    const OPS_SLOT_EMPTY: u8 = 0xFE;
+    const OPS_SLOT_COLLISION: u8 = 0xFF;
+
+    #[inline(always)]
+    fn op_slot_bucket(n: Name) -> usize {
+        (n.wrapping_mul(0x9e37_79b1) >> 26) as usize
+    }
+
+    #[inline(always)]
+    fn record_op_slot(ops_slot: &mut [u8; 64], n: Name, slot_val: u8) {
+        let b = Self::op_slot_bucket(n);
+        let cur = ops_slot[b];
+        if cur == Self::OPS_SLOT_EMPTY || cur == slot_val {
+            ops_slot[b] = slot_val;
+        } else {
+            ops_slot[b] = Self::OPS_SLOT_COLLISION;
+        }
+    }
+
     #[inline(always)]
     fn op_bloom_mask(n: Name) -> u64 {
         let h = n.wrapping_mul(0x9e37_79b1);
@@ -225,9 +244,13 @@ impl Primitives {
         if n < self.min_op || n > self.max_op {
             return None;
         }
-        let m = Self::op_bloom_mask(n);
-        if (self.ops_bloom & m) != m {
+        let slot = self.ops_slot[Self::op_slot_bucket(n)];
+        if slot == Self::OPS_SLOT_EMPTY {
             return None;
+        }
+        if slot < 16 {
+            let idx = slot as usize;
+            return (self.ops_names[idx] == n).then_some(self.ops_vals[idx]);
         }
         self.nat_op_lookup(n)
     }
@@ -272,7 +295,7 @@ impl Primitives {
     pub(crate) fn clear_ops(&mut self) {
         self.min_op = u32::MAX;
         self.max_op = 0;
-        self.ops_bloom = 0;
+        self.ops_slot = [Self::OPS_SLOT_EMPTY; 64];
         self.ops_len = 0;
         self.ops_overflow.clear();
         self.byte_array_size = 0;
@@ -282,11 +305,11 @@ impl Primitives {
     pub(crate) fn insert_op(&mut self, n: Name, op: NatOp) {
         self.min_op = self.min_op.min(n);
         self.max_op = self.max_op.max(n);
-        self.ops_bloom |= Self::op_bloom_mask(n);
         let len = self.ops_len as usize;
         for i in 0..len {
             if self.ops_names[i] == n {
                 self.ops_vals[i] = op;
+                Self::record_op_slot(&mut self.ops_slot, n, i as u8);
                 return;
             }
         }
@@ -294,8 +317,10 @@ impl Primitives {
             self.ops_names[len] = n;
             self.ops_vals[len] = op;
             self.ops_len = (len + 1) as u8;
+            Self::record_op_slot(&mut self.ops_slot, n, len as u8);
             return;
         }
+        Self::record_op_slot(&mut self.ops_slot, n, Self::OPS_SLOT_COLLISION);
         for (k, v) in &mut self.ops_overflow {
             if *k == n {
                 *v = op;
@@ -328,7 +353,7 @@ impl Primitives {
 
         let mut min_op = u32::MAX;
         let mut max_op = 0u32;
-        let mut ops_bloom = 0u64;
+        let mut ops_slot = [Self::OPS_SLOT_EMPTY; 64];
         let mut ops_len = 0u8;
         let mut ops_names = [0u32; 16];
         let mut ops_vals = [NatOp::Add; 16];
@@ -353,11 +378,11 @@ impl Primitives {
                 let id = n.0;
                 min_op = min_op.min(id);
                 max_op = max_op.max(id);
-                ops_bloom |= Self::op_bloom_mask(id);
                 let mut found = false;
                 for i in 0..ops_len as usize {
                     if ops_names[i] == id {
                         ops_vals[i] = op;
+                        Self::record_op_slot(&mut ops_slot, id, i as u8);
                         found = true;
                         break;
                     }
@@ -365,6 +390,7 @@ impl Primitives {
                 if !found {
                     ops_names[ops_len as usize] = id;
                     ops_vals[ops_len as usize] = op;
+                    Self::record_op_slot(&mut ops_slot, id, ops_len);
                     ops_len += 1;
                 }
             }
@@ -674,7 +700,7 @@ impl Primitives {
             fin_canonical,
             min_op,
             max_op,
-            ops_bloom,
+            ops_slot,
             ops_len,
             ops_names,
             ops_vals,

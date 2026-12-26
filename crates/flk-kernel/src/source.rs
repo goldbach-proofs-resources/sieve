@@ -371,13 +371,25 @@ impl Lists {
     }
 
     #[inline(always)]
+    pub(crate) fn len_of(&self, id: List) -> usize {
+        if id == 0 {
+            0
+        } else if (id & SINGLETON_BIT) != 0 {
+            1
+        } else {
+            self.spans[id as usize].1 as usize
+        }
+    }
+
+    #[inline(always)]
     pub(crate) fn get(&self, id: List) -> &[u32] {
         if (id & SINGLETON_BIT) != 0 {
             let x = (id & !SINGLETON_BIT) as usize;
             return &self.singletons[x..x + 1];
         }
         let (start, len) = self.spans[id as usize];
-        &self.items[start as usize..][..len as usize]
+        let s = start as usize;
+        &self.items[s..s + len as usize]
     }
 
     #[inline]
@@ -1014,7 +1026,7 @@ fn pi_sort0_arity(
                     return SORT_ARITY_NONE;
                 }
                 let d = decls[idx as usize];
-                if lists.get(head.b()).len() != lists.get(d.params).len() {
+                if lists.len_of(head.b()) != lists.len_of(d.params) {
                     return SORT_ARITY_NONE;
                 }
                 if let DeclKind::Def {
