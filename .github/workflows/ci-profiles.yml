@@ -1,8 +1,6 @@
 name: Paired Cargo test profiles
 
 on:
-  push:
-    branches: [ci/compare-test-profiles]
   workflow_dispatch:
     inputs:
       reverse:
