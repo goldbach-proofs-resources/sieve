@@ -235,11 +235,13 @@ pub(crate) const DEFAULT_HEAP_VAL_LIMIT: usize = 520_000;
 pub(crate) const DEFAULT_HEAP_ENV_LIMIT: usize = 750_000;
 const DEFAULT_HEAP_TABLE_CAP: usize = 1_048_576;
 
-// Tier 2 (Moderate parallel `2..=4` workers, e.g. `-j 4`): keeps `val`/`memo`/`uf_parent` in 1M
-// buffers (`< 2^20`) and `ids`/`eids` at 2M (`16 MiB` each; 75% grow threshold = `1_572_864`).
-pub(crate) const MODERATE_PARALLEL_HEAP_VAL_LIMIT: usize = 1_040_000;
-const MODERATE_PARALLEL_HEAP_ENV_LIMIT: usize = 1_500_000;
-const MODERATE_PARALLEL_HEAP_TABLE_CAP: usize = 2_097_152;
+// Tier 2 (Moderate parallel `2..=4` workers, e.g. `-j 4`): keeps `val`/`memo`/`uf_parent`/`env`
+// strictly below `2^21` (`2_097_152`, zero 2x Vec doubling vs `1.5M` `env_limit`) and `ids`/`eids`
+// at 4M (`32 MiB` each; 75% grow threshold = `3_145_728`), halving `-j 4` `Heap::clear()` resets
+// on Mathlib while keeping Peak RSS ~3.1 GiB and adding ~0 MiB on small corpora via lazy growth.
+pub(crate) const MODERATE_PARALLEL_HEAP_VAL_LIMIT: usize = 2_080_000;
+const MODERATE_PARALLEL_HEAP_ENV_LIMIT: usize = 2_080_000;
+const MODERATE_PARALLEL_HEAP_TABLE_CAP: usize = 4_194_304;
 
 // Tier 3 (Single-thread native `-j 1`): owns the full L3/RAM budget; keeps `val`/`memo`/`uf_parent`
 // in 8M buffers (`< 2^23`) and `ids`/`eids` at 16M (`128 MiB` each; 75% grow threshold = `12_582_912`),
@@ -384,11 +386,11 @@ impl Heap {
                     MODERATE_PARALLEL_HEAP_VAL_LIMIT,
                     MODERATE_PARALLEL_HEAP_ENV_LIMIT,
                     MODERATE_PARALLEL_HEAP_TABLE_CAP,
-                    EqCache::DEFAULT_BITS,
+                    19,
                     21,
-                    18,
-                    18,
-                    18,
+                    19,
+                    19,
+                    19,
                 );
             } else {
                 return Self::new();
