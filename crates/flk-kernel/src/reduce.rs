@@ -252,10 +252,16 @@ impl Check<'_> {
         if peeled > 0 {
             if body_node.tag() == TAG_BVAR {
                 let idx = body_node.b() as usize;
-                if idx < peeled {
-                    let arg = self.h.args[start + peeled - 1 - idx];
-                    return self.apps_from_span(arg, start + peeled, len - peeled);
-                }
+                let arg = if idx < peeled {
+                    self.h.args[start + peeled - 1 - idx]
+                } else {
+                    let v = self.slot_v(env, (idx - peeled) as u32);
+                    if v == 0 {
+                        return 0;
+                    }
+                    v
+                };
+                return self.apps_from_span(arg, start + peeled, len - peeled);
             } else if body_node.tag() == TAG_PROJ {
                 let inner = self.p.expr(body_node.b());
                 if inner.tag() == TAG_BVAR {
@@ -280,11 +286,15 @@ impl Check<'_> {
                 }
                 return self.apps_from_span(body, start + peeled, len - peeled);
             }
-            if self.h.env[env as usize].slots[0] == 0 && (body_u & HIGH_USE) == 0 {
+            if (body_u & HIGH_USE) == 0 {
                 let need = body_u & BVAR_MASK;
                 let max_bvar = (u32::BITS - 1 - need.leading_zeros()) as usize;
                 if max_bvar < peeled {
-                    let mut cur_env = if (body_u & OPEN_LEVELS) != 0 { env } else { 0 };
+                    let mut cur_env = if (body_u & OPEN_LEVELS) != 0 {
+                        self.h.roots[self.h.env[env as usize].sub as usize]
+                    } else {
+                        0
+                    };
                     for bvar in (0..=max_bvar).rev() {
                         let slot = if (need & (1u32 << bvar)) != 0 {
                             self.h.args[start + peeled - 1 - bvar]
@@ -317,6 +327,98 @@ impl Check<'_> {
         } else {
             self.eval_loaded_non_bvar_v(body_e, body_node, body_u, env)
         };
+        if body == 0 {
+            return 0;
+        }
+        self.apps_from_span(body, start + peeled, len - peeled)
+    }
+
+    /// Outlined multi-lambda beta reduction for `Val::Lam(_, Scope(s0, s1))` applied to
+    /// `self.h.args[start..start+len]` (`len >= 1`), peeling nested `TAG_LAM`s before ever
+    /// extending `s1` so bodies whose free `BVar`s all lie within the peeled args drop `s1`
+    /// without allocating intermediate `Binding`s.
+    #[inline(never)]
+    fn apply_lam_scope_span_v(&mut self, s0: E, s1: Env, start: usize, len: usize) -> V {
+        let mut body_e = s0;
+        let mut peeled = 1usize;
+        let mut body_slot = self.p.node(body_e);
+        let mut body_node = body_slot.expr();
+        while peeled < len && body_node.tag() == TAG_LAM {
+            body_e = body_node.b();
+            peeled += 1;
+            body_slot = self.p.node(body_e);
+            body_node = body_slot.expr();
+        }
+        let body_u = body_slot.uses;
+        if body_node.tag() == TAG_BVAR {
+            let idx = body_node.b() as usize;
+            let arg = if idx < peeled {
+                self.h.args[start + peeled - 1 - idx]
+            } else {
+                let v = self.slot_v(s1, (idx - peeled) as u32);
+                if v == 0 {
+                    return 0;
+                }
+                v
+            };
+            return self.apps_from_span(arg, start + peeled, len - peeled);
+        } else if body_node.tag() == TAG_PROJ {
+            let inner = self.p.expr(body_node.b());
+            if inner.tag() == TAG_BVAR {
+                let idx = inner.b() as usize;
+                if idx < peeled {
+                    let (n, field) = self.p.projs[body_node.a() as usize];
+                    let arg = self.h.args[start + peeled - 1 - idx];
+                    let pv = self.v_proj(n, field, arg);
+                    return self.apps_from_span(pv, start + peeled, len - peeled);
+                }
+            }
+        }
+        if (body_u & BVAR_MASK) == 0 {
+            let root_sub = if (body_u & OPEN_LEVELS) != 0 {
+                self.h.roots[self.h.env[s1 as usize].sub as usize]
+            } else {
+                0
+            };
+            let body = self.eval_loaded_non_bvar_v(body_e, body_node, body_u, root_sub);
+            if body == 0 {
+                return 0;
+            }
+            return self.apps_from_span(body, start + peeled, len - peeled);
+        }
+        if (body_u & HIGH_USE) == 0 {
+            let need = body_u & BVAR_MASK;
+            let max_bvar = (u32::BITS - 1 - need.leading_zeros()) as usize;
+            if max_bvar < peeled {
+                let mut cur_env = if (body_u & OPEN_LEVELS) != 0 {
+                    self.h.roots[self.h.env[s1 as usize].sub as usize]
+                } else {
+                    0
+                };
+                for bvar in (0..=max_bvar).rev() {
+                    let slot = if (need & (1u32 << bvar)) != 0 {
+                        self.h.args[start + peeled - 1 - bvar]
+                    } else {
+                        1
+                    };
+                    cur_env = self.push(cur_env, slot);
+                }
+                let body = self.eval_loaded_non_bvar_v(body_e, body_node, body_u, cur_env);
+                if body == 0 {
+                    return 0;
+                }
+                return self.apps_from_span(body, start + peeled, len - peeled);
+            }
+        }
+        let mut env = self.extend(s1, self.h.args[start], s0);
+        let mut cur_e = s0;
+        for j in 1..peeled {
+            let next_e = self.p.expr(cur_e).b();
+            let arg = self.h.args[start + j];
+            env = self.extend(env, arg, next_e);
+            cur_e = next_e;
+        }
+        let body = self.eval_loaded_non_bvar_v(body_e, body_node, body_u, env);
         if body == 0 {
             return 0;
         }
@@ -1454,54 +1556,11 @@ impl Check<'_> {
                     let x = self.h.args[xs_start + i];
                     match self.node(f) {
                         Val::Lam(_, s) if (s.0 & ABS) == 0 => {
-                            let rem_args = xs_len - i;
-                            let mut body_e = s.0;
-                            let mut k = 1usize;
-                            let mut body_slot = self.p.node(body_e);
-                            let mut body_node = body_slot.expr();
-                            while k < rem_args && k < 8 && body_node.tag() == TAG_LAM {
-                                body_e = body_node.b();
-                                k += 1;
-                                body_slot = self.p.node(body_e);
-                                body_node = body_slot.expr();
-                            }
-                            if body_node.tag() == TAG_BVAR {
-                                let idx = body_node.b() as usize;
-                                if idx < k {
-                                    let arg = self.h.args[xs_start + i + k - 1 - idx];
-                                    return CoreRes::cont(self.apps_from_span(
-                                        arg,
-                                        xs_start + i + k,
-                                        rem_args - k,
-                                    ));
-                                }
-                            } else if (body_slot.uses & BVAR_MASK) == 0 {
-                                let root_sub = if (body_slot.uses & OPEN_LEVELS) != 0 {
-                                    self.h.roots[self.h.env[s.1 as usize].sub as usize]
-                                } else {
-                                    0
-                                };
-                                let bv = self.eval_loaded_non_bvar_v(
-                                    body_e,
-                                    body_node,
-                                    body_slot.uses,
-                                    root_sub,
-                                );
-                                if bv == 0 {
-                                    return CoreRes::ERR;
-                                }
-                                return CoreRes::cont(self.apps_from_span(
-                                    bv,
-                                    xs_start + i + k,
-                                    rem_args - k,
-                                ));
-                            }
-                            let env = self.extend(s.1, x, s.0);
-                            let y = self.apply_source_span_v(
+                            let y = self.apply_lam_scope_span_v(
                                 s.0,
-                                env,
-                                xs_start + i + 1,
-                                xs_len - i - 1,
+                                s.1,
+                                xs_start + i,
+                                xs_len - i,
                             );
                             if y == 0 {
                                 return CoreRes::ERR;
