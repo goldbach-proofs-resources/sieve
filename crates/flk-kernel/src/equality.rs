@@ -805,6 +805,27 @@ impl Check<'_> {
     }
 
     #[inline(always)]
+    fn not_proof_val(&self, v: V) -> bool {
+        match self.node(v) {
+            Val::Sort(_)
+            | Val::Pi(..)
+            | Val::Small(_)
+            | Val::Big(_)
+            | Val::Str(_)
+            | Val::Bytes(_) => true,
+            Val::Const(n, _) => {
+                (self.p.name_flag(n) & (NAME_FLAG_IND | NAME_FLAG_TYPE_CTOR)) != 0
+            }
+            Val::App(f, ..) => matches!(
+                self.node(f),
+                Val::Const(n, _)
+                    if (self.p.name_flag(n) & (NAME_FLAG_IND | NAME_FLAG_TYPE_CTOR)) != 0
+            ),
+            Val::Local(..) | Val::Lam(..) | Val::Let(..) | Val::Proj(..) => false,
+        }
+    }
+
+    #[inline(always)]
     fn proof_argument_opt(&mut self, x: V) -> Option<bool> {
         match self.node(self.head(x)) {
             Val::Const(n, _) => {
@@ -812,7 +833,7 @@ impl Check<'_> {
                 if (fl & NAME_FLAG_THM) != 0 {
                     return Some(true);
                 }
-                if (fl & NAME_FLAG_IND) != 0 {
+                if (fl & (NAME_FLAG_IND | NAME_FLAG_TYPE_CTOR)) != 0 {
                     return Some(false);
                 }
             }
@@ -1379,26 +1400,7 @@ impl Check<'_> {
                 }
             }
 
-            if !proof_tested
-                && !matches!(
-                    self.node(a),
-                    Val::Sort(_)
-                        | Val::Pi(..)
-                        | Val::Small(_)
-                        | Val::Big(_)
-                        | Val::Str(_)
-                        | Val::Bytes(_)
-                )
-                && !matches!(
-                    self.node(b),
-                    Val::Sort(_)
-                        | Val::Pi(..)
-                        | Val::Small(_)
-                        | Val::Big(_)
-                        | Val::Str(_)
-                        | Val::Bytes(_)
-                )
-            {
+            if !proof_tested && !self.not_proof_val(a) && !self.not_proof_val(b) {
                 proof_tested = true;
                 let t = self.known_type_v(a);
                 if t == 0 {
@@ -1415,15 +1417,19 @@ impl Check<'_> {
             }
 
             if self.in_speculate {
-                let rm = self.matching_projection(a, b);
-                if let Some(v) = self.try_opt(rm)? {
-                    b = v;
-                    continue;
+                if matches!(self.node(a), Val::Proj(..)) {
+                    let rm = self.matching_projection(a, b);
+                    if let Some(v) = self.try_opt(rm)? {
+                        b = v;
+                        continue;
+                    }
                 }
-                let rm = self.matching_projection(b, a);
-                if let Some(v) = self.try_opt(rm)? {
-                    a = v;
-                    continue;
+                if matches!(self.node(b), Val::Proj(..)) {
+                    let rm = self.matching_projection(b, a);
+                    if let Some(v) = self.try_opt(rm)? {
+                        a = v;
+                        continue;
+                    }
                 }
             }
 
@@ -2665,26 +2671,7 @@ impl Check<'_> {
                     }
                 }
             }
-            if !proof_tested
-                && !matches!(
-                    self.node(a),
-                    Val::Sort(_)
-                        | Val::Pi(..)
-                        | Val::Small(_)
-                        | Val::Big(_)
-                        | Val::Str(_)
-                        | Val::Bytes(_)
-                )
-                && !matches!(
-                    self.node(b),
-                    Val::Sort(_)
-                        | Val::Pi(..)
-                        | Val::Small(_)
-                        | Val::Big(_)
-                        | Val::Str(_)
-                        | Val::Bytes(_)
-                )
-            {
+            if !proof_tested && !self.not_proof_val(a) && !self.not_proof_val(b) {
                 proof_tested = true;
                 let ty_a = self.known_type(a)?;
                 if self.prop(ty_a)? {
