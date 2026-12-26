@@ -869,7 +869,16 @@ impl Check<'_> {
             Val::App(f, ..) => match self.node(f) {
                 Val::Const(n, _) => (self.p.name_flag(n) & NAME_FLAG_NOT_PROOF) != 0,
                 Val::Proj(sname, fidx, _) => self.is_not_proof_proj(sname, fidx),
-                _ => false,
+                Val::Sort(_)
+                | Val::Local(..)
+                | Val::App(..)
+                | Val::Pi(..)
+                | Val::Lam(..)
+                | Val::Let(..)
+                | Val::Small(_)
+                | Val::Big(_)
+                | Val::Str(_)
+                | Val::Bytes(_) => false,
             },
             Val::Lam(..) | Val::Let(..) => false,
         }
@@ -1278,9 +1287,10 @@ impl Check<'_> {
                     }
                     if f == g {
                         let fnode = self.node(f);
-                        let fl = match fnode {
-                            Val::Const(k, _) => self.p.name_flag(k),
-                            _ => 0,
+                        let fl = if let Val::Const(k, _) = fnode {
+                            self.p.name_flag(k)
+                        } else {
+                            0
                         };
                         if !self.in_speculate && (fl & (NAME_FLAG_IND | NAME_FLAG_TYPE_CTOR)) != 0 {
                             if na != nb {

@@ -924,8 +924,8 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                         break;
                     };
                     let p_sep2 = 27 + n2;
-                    let ie_diff = (load_u64(&w[p_sep2..]) ^ sep_ie_d0)
-                        | (load_u64(&w[p_sep2 + 8..]) ^ tail8);
+                    let ie_diff =
+                        (load_u64(&w[p_sep2..]) ^ sep_ie_d0) | (load_u64(&w[p_sep2 + 8..]) ^ tail8);
                     if ie_diff != 0 {
                         break;
                     }
@@ -958,8 +958,12 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                 };
                 let p_sep2 = p_fn + n2;
                 let ie_diff = match TOT {
-                    8 => (load_u64(&w[p_sep2..]) ^ sep_ie_d0) | (load_u64(&w[p_sep2 + 7..]) ^ tail8),
-                    9 => (load_u64(&w[p_sep2..]) ^ sep_ie_d0) | (load_u64(&w[p_sep2 + 8..]) ^ tail8),
+                    8 => {
+                        (load_u64(&w[p_sep2..]) ^ sep_ie_d0) | (load_u64(&w[p_sep2 + 7..]) ^ tail8)
+                    }
+                    9 => {
+                        (load_u64(&w[p_sep2..]) ^ sep_ie_d0) | (load_u64(&w[p_sep2 + 8..]) ^ tail8)
+                    }
                     _ => {
                         (load_u64(&w[p_sep2..]) ^ sep_ie_d0)
                             | (load_u64(&w[p_sep2 + 9..]) ^ tail8)
@@ -1068,7 +1072,11 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                 if d1 > 9 || d2 > 9 {
                     break;
                 }
-                (fun8 * 10 + u32::from(d2), arg8 * 10 + u32::from(d1), 56usize)
+                (
+                    fun8 * 10 + u32::from(d2),
+                    arg8 * 10 + u32::from(d1),
+                    56usize,
+                )
             } else {
                 let Some((mut arg, mut n1)) = parse_u32_1to8(load_u64(&w[14..])) else {
                     break;

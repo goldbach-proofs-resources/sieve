@@ -1556,12 +1556,7 @@ impl Check<'_> {
                     let x = self.h.args[xs_start + i];
                     match self.node(f) {
                         Val::Lam(_, s) if (s.0 & ABS) == 0 => {
-                            let y = self.apply_lam_scope_span_v(
-                                s.0,
-                                s.1,
-                                xs_start + i,
-                                xs_len - i,
-                            );
+                            let y = self.apply_lam_scope_span_v(s.0, s.1, xs_start + i, xs_len - i);
                             if y == 0 {
                                 return CoreRes::ERR;
                             }

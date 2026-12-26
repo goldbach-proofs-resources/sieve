@@ -3571,3 +3571,352 @@ fn issue464_v5_2_monomorphic_interners_and_wide_apps_parity() {
         );
     }
 }
+
+#[test]
+fn v10_not_proof_flags_and_ind_not_proof_fields_soundness() {
+    use crate::arena::intern::InductiveBlockSpan;
+    use crate::source::{NAME_FLAG_NOT_PROOF, NAME_FLAG_TYPE_IND};
+    use crate::types::{
+        BinderInfo, ConstructorInfo, Decl, InductiveInfo, LevelId, LevelNode, RecursorInfo,
+    };
+
+    let mut a = GlobalArena::new();
+    let prop = a.intern_sort(LevelId::ZERO);
+    let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = a.intern_sort(l1);
+    let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let lu = a.intern_level(LevelNode::Param(nu));
+    let lsucc_u = a.intern_level(LevelNode::Succ(lu));
+    let sort_u = a.intern_sort(lu);
+    let type_u = a.intern_sort(lsucc_u);
+    let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+    let np = a.intern_name_str(NameId::ANONYMOUS, "p");
+
+    // 1. Type-returning inductive `MyNat : Type 0` + ctor `MyNat.z : MyNat` + rec `MyNat.rec`.
+    let n_nat = a.intern_name_str(NameId::ANONYMOUS, "MyNat");
+    let n_nat_z = a.intern_name_str(n_nat, "z");
+    let n_nat_rec = a.intern_name_str(n_nat, "rec");
+    let e_nat = a.intern_const(n_nat, &[]);
+    let b0_start = a.decls.len() as u32;
+    a.push_decl(Decl::Inductive(InductiveInfo {
+        name: n_nat,
+        level_params: Box::new([]),
+        ty: type0,
+        num_params: 0,
+        num_indices: 0,
+        num_nested: 0,
+        is_rec: false,
+        is_reflexive: false,
+        is_unsafe: false,
+        ctors: Box::new([n_nat_z]),
+        all: Box::new([n_nat]),
+    }));
+    a.push_decl(Decl::Constructor(ConstructorInfo {
+        name: n_nat_z,
+        level_params: Box::new([]),
+        ty: e_nat,
+        indep_ind: n_nat,
+        cidx: 0,
+        num_params: 0,
+        num_fields: 0,
+        is_unsafe: false,
+    }));
+    a.push_decl(Decl::Recursor(RecursorInfo {
+        name: n_nat_rec,
+        level_params: Box::new([nu]),
+        ty: prop,
+        all: Box::new([n_nat]),
+        num_params: 0,
+        num_indices: 0,
+        num_motives: 1,
+        num_minors: 1,
+        rules: Box::new([]),
+        k: false,
+        is_unsafe: false,
+    }));
+    a.inductive_blocks.push(InductiveBlockSpan {
+        types_start: b0_start,
+        types_end: b0_start + 1,
+        ctors_start: b0_start + 1,
+        ctors_end: b0_start + 2,
+        recs_start: b0_start + 2,
+        recs_end: b0_start + 3,
+    });
+
+    // 2. Prop-returning inductive `MyTrue : Prop` + ctor `MyTrue.intro : MyTrue`.
+    let n_true = a.intern_name_str(NameId::ANONYMOUS, "MyTrue");
+    let n_true_i = a.intern_name_str(n_true, "intro");
+    let e_true = a.intern_const(n_true, &[]);
+    let b1_start = a.decls.len() as u32;
+    a.push_decl(Decl::Inductive(InductiveInfo {
+        name: n_true,
+        level_params: Box::new([]),
+        ty: prop,
+        num_params: 0,
+        num_indices: 0,
+        num_nested: 0,
+        is_rec: false,
+        is_reflexive: false,
+        is_unsafe: false,
+        ctors: Box::new([n_true_i]),
+        all: Box::new([n_true]),
+    }));
+    a.push_decl(Decl::Constructor(ConstructorInfo {
+        name: n_true_i,
+        level_params: Box::new([]),
+        ty: e_true,
+        indep_ind: n_true,
+        cidx: 0,
+        num_params: 0,
+        num_fields: 0,
+        is_unsafe: false,
+    }));
+    a.inductive_blocks.push(InductiveBlockSpan {
+        types_start: b1_start,
+        types_end: b1_start + 1,
+        ctors_start: b1_start + 1,
+        ctors_end: b1_start + 2,
+        recs_start: b1_start + 2,
+        recs_end: b1_start + 2,
+    });
+
+    // 3. Structure `MyBox (α : Type u) : Type u` with 3 fields:
+    //    f0 : MyNat (WHNF-rigid Type-Ind -> bit 0 SET)
+    //    f1 : MyTrue (Prop-Ind -> bit 1 CLEAR)
+    //    f2 : α (polymorphic BVar -> bit 2 CLEAR; α can instantiate to `(p : Prop) -> p`!)
+    let n_box = a.intern_name_str(NameId::ANONYMOUS, "MyBox");
+    let n_box_mk = a.intern_name_str(n_box, "mk");
+    let e_box_ty = a.intern_forall(nx, type_u, type_u, BinderInfo::Default);
+    let b0 = a.intern_bvar(0);
+    let b2 = a.intern_bvar(2);
+    let b3 = a.intern_bvar(3);
+    let e_box_u = a.intern_const(n_box, &[lu]);
+    let ret_box = a.intern_app(e_box_u, b3);
+    let c2 = a.intern_forall(nx, b2, ret_box, BinderInfo::Default);
+    let c1 = a.intern_forall(nx, e_true, c2, BinderInfo::Default);
+    let c0 = a.intern_forall(nx, e_nat, c1, BinderInfo::Default);
+    let c_ty = a.intern_forall(nx, type_u, c0, BinderInfo::Default);
+    let b2_start = a.decls.len() as u32;
+    a.push_decl(Decl::Inductive(InductiveInfo {
+        name: n_box,
+        level_params: Box::new([nu]),
+        ty: e_box_ty,
+        num_params: 1,
+        num_indices: 0,
+        num_nested: 0,
+        is_rec: false,
+        is_reflexive: false,
+        is_unsafe: false,
+        ctors: Box::new([n_box_mk]),
+        all: Box::new([n_box]),
+    }));
+    a.push_decl(Decl::Constructor(ConstructorInfo {
+        name: n_box_mk,
+        level_params: Box::new([nu]),
+        ty: c_ty,
+        indep_ind: n_box,
+        cidx: 0,
+        num_params: 1,
+        num_fields: 3,
+        is_unsafe: false,
+    }));
+    a.inductive_blocks.push(InductiveBlockSpan {
+        types_start: b2_start,
+        types_end: b2_start + 1,
+        ctors_start: b2_start + 1,
+        ctors_end: b2_start + 2,
+        recs_start: b2_start + 2,
+        recs_end: b2_start + 2,
+    });
+
+    // 4. `def H : Type 0 := (p : Prop) -> p` (Sort-returning Def -> NOT_PROOF),
+    //    AND `axiom bad : H` (Def-returning Axiom -> MUST NOT get NOT_PROOF because
+    //    `bad False : False : Prop` is a proof!).
+    let n_h = a.intern_name_str(NameId::ANONYMOUS, "H");
+    let e_h_rhs = a.intern_forall(np, prop, b0, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: n_h,
+        level_params: Box::new([]),
+        ty: type0,
+        val: e_h_rhs,
+        hints: crate::types::ReducibilityHints::Abbrev,
+        safety: crate::types::DefinitionSafety::Safe,
+        all: Box::new([n_h]),
+    });
+    let n_bad = a.intern_name_str(NameId::ANONYMOUS, "bad");
+    let e_h = a.intern_const(n_h, &[]);
+    a.push_decl(Decl::Axiom {
+        name: n_bad,
+        level_params: Box::new([]),
+        ty: e_h,
+        is_unsafe: false,
+    });
+
+    // 5. `def nat_id : MyNat -> MyNat := fun x => x` (Ind(returns_type) -> NOT_PROOF)
+    //    and `def pred : MyNat -> Prop := fun _ => MyTrue` (Sort(0) -> NOT_PROOF)
+    //    and `thm th : MyTrue := MyTrue.intro` (Thm -> MUST NOT get NOT_PROOF)
+    //    and `axiom poly : (α : Sort u) -> α` (BVar -> MUST NOT get NOT_PROOF).
+    let n_nat_id = a.intern_name_str(NameId::ANONYMOUS, "nat_id");
+    let nat_to_nat = a.intern_forall(nx, e_nat, e_nat, BinderInfo::Default);
+    let nat_id_val = a.intern_lam(nx, e_nat, b0, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: n_nat_id,
+        level_params: Box::new([]),
+        ty: nat_to_nat,
+        val: nat_id_val,
+        hints: crate::types::ReducibilityHints::Regular(1),
+        safety: crate::types::DefinitionSafety::Safe,
+        all: Box::new([n_nat_id]),
+    });
+    let n_pred = a.intern_name_str(NameId::ANONYMOUS, "pred");
+    let nat_to_prop = a.intern_forall(nx, e_nat, prop, BinderInfo::Default);
+    let pred_val = a.intern_lam(nx, e_nat, e_true, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: n_pred,
+        level_params: Box::new([]),
+        ty: nat_to_prop,
+        val: pred_val,
+        hints: crate::types::ReducibilityHints::Regular(1),
+        safety: crate::types::DefinitionSafety::Safe,
+        all: Box::new([n_pred]),
+    });
+    let n_thm = a.intern_name_str(NameId::ANONYMOUS, "th");
+    let e_true_i = a.intern_const(n_true_i, &[]);
+    a.push_decl(Decl::Theorem {
+        name: n_thm,
+        level_params: Box::new([]),
+        ty: e_true,
+        val: e_true_i,
+        all: Box::new([n_thm]),
+    });
+    let n_poly = a.intern_name_str(NameId::ANONYMOUS, "poly");
+    let poly_ty = a.intern_forall(nx, sort_u, b0, BinderInfo::Default);
+    a.push_decl(Decl::Axiom {
+        name: n_poly,
+        level_params: Box::new([nu]),
+        ty: poly_ty,
+        is_unsafe: false,
+    });
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let p = owned.view(&a);
+
+    // Positive assertions
+    assert_ne!(p.name_flag(n_nat.0) & NAME_FLAG_NOT_PROOF, 0);
+    assert_ne!(p.name_flag(n_nat.0) & NAME_FLAG_TYPE_IND, 0);
+    assert_ne!(p.name_flag(n_nat_z.0) & NAME_FLAG_NOT_PROOF, 0);
+    assert_ne!(p.name_flag(n_true.0) & NAME_FLAG_NOT_PROOF, 0);
+    assert_eq!(p.name_flag(n_true.0) & NAME_FLAG_TYPE_IND, 0);
+    assert_ne!(p.name_flag(n_h.0) & NAME_FLAG_NOT_PROOF, 0);
+    assert_ne!(p.name_flag(n_nat_id.0) & NAME_FLAG_NOT_PROOF, 0);
+    assert_ne!(p.name_flag(n_pred.0) & NAME_FLAG_NOT_PROOF, 0);
+
+    // Critical negative soundness assertions
+    assert_eq!(
+        p.name_flag(n_true_i.0) & NAME_FLAG_NOT_PROOF,
+        0,
+        "Prop constructor must NOT be marked NOT_PROOF"
+    );
+    assert_eq!(
+        p.name_flag(n_bad.0) & NAME_FLAG_NOT_PROOF,
+        0,
+        "Def-returning axiom (`bad : H` where `H := (p:Prop)->p`) must NOT be marked NOT_PROOF"
+    );
+    assert_eq!(
+        p.name_flag(n_thm.0) & NAME_FLAG_NOT_PROOF,
+        0,
+        "Theorem must NOT be marked NOT_PROOF"
+    );
+    assert_eq!(
+        p.name_flag(n_nat_rec.0) & NAME_FLAG_NOT_PROOF,
+        0,
+        "Recursor must NOT be marked NOT_PROOF (motive may target Prop)"
+    );
+    assert_eq!(
+        p.name_flag(n_poly.0) & NAME_FLAG_NOT_PROOF,
+        0,
+        "Polymorphic BVar-returning axiom must NOT be marked NOT_PROOF"
+    );
+
+    // Structure `not_proof_fields` bitmask check: bit 0 (MyNat) set; bit 1 (MyTrue) & bit 2 (α) clear!
+    let box_ind = p.ind(n_box.0).expect("MyBox inductive");
+    assert_eq!(
+        box_ind.not_proof_fields, 0b001,
+        "only WHNF-rigid non-Prop field 0 (MyNat) may be marked not_proof"
+    );
+}
+
+#[test]
+fn v10_multi_lambda_beta_peel_with_captured_env_and_outer_bvar() {
+    use crate::types::{BinderInfo, Decl, LevelId, LevelNode};
+
+    let mut a = GlobalArena::new();
+    let prop = a.intern_sort(LevelId::ZERO);
+    let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let lu = a.intern_level(LevelNode::Param(nu));
+    let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+    let nf = a.intern_name_str(NameId::ANONYMOUS, "f");
+    let b0 = a.intern_bvar(0);
+    let b2 = a.intern_bvar(2);
+    let b3 = a.intern_bvar(3);
+    let f_u = a.intern_const(nf, &[lu]);
+    a.push_decl(Decl::Axiom {
+        name: nf,
+        level_params: Box::new([nu]),
+        ty: prop,
+        is_unsafe: false,
+    });
+
+    // Outer binder binds `y` (outermost captured env slot); inner 3-lambda body returns
+    // `f.{u} y a c` (`App(App(App(f_u, b3), b2), b0)`), exercising:
+    //  - 3-lambda peeling in `apply_lam_scope_span_v`
+    //  - `BVar(idx >= peeled)` (`b3` -> captured `y` from outer env)
+    //  - `OPEN_LEVELS` propagation from `f.{u}` under non-zero universe substitution `u := 1`
+    //  - Direct `BVar(idx >= peeled)` body (`fun a b => y`)
+    let app1 = a.intern_app(f_u, b3);
+    let app2 = a.intern_app(app1, b2);
+    let app3 = a.intern_app(app2, b0);
+    let lam_c = a.intern_lam(nx, prop, app3, BinderInfo::Default);
+    let lam_b = a.intern_lam(nx, prop, lam_c, BinderInfo::Default);
+    let lam_a = a.intern_lam(nx, prop, lam_b, BinderInfo::Default);
+
+    // Second multi-lambda whose body is directly `BVar(2)` (= captured outer `y` after peeling 2 lambdas).
+    let lam_const2 = a.intern_lam(nx, prop, b2, BinderInfo::Default);
+    let lam_const1 = a.intern_lam(nx, prop, lam_const2, BinderInfo::Default);
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let ns_shared = SharedNaturals::default();
+    let mut c = Check::new(&view, Primitives::new(&view), &ns_shared);
+    c.limit = owned.decls.len() as u32;
+
+    let d_f = view.get(nf.0).expect("f decl");
+    let l1 = c.h.levels.succ(0);
+    let us1 = c.h.levels.lists.intern(&[l1]);
+    let root_u1 = c.root(d_f.params, us1);
+    let vy = c.v_local(10, 1);
+    let va = c.v_local(11, 1);
+    let vb = c.v_local(12, 1);
+    let vc = c.v_local(13, 1);
+    let env_y = c.push(root_u1, vy);
+
+    let v_lam3 = c.eval(lam_a.0, env_y).unwrap();
+    let app_full = c.apps(v_lam3, &[va, vb, vc]);
+    let reduced = c.core(app_full).unwrap();
+    let vf = c.v_const(nf.0, us1);
+    let expected = c.apps(vf, &[vy, va, vc]);
+    assert!(
+        c.same_syntax(reduced, expected).unwrap(),
+        "3-lambda peel with captured env and OPEN_LEVELS must reduce to f.{{1}} y a c"
+    );
+
+    let v_lam2 = c.eval(lam_const1.0, env_y).unwrap();
+    let app_const = c.apps(v_lam2, &[va, vb]);
+    let reduced_const = c.core(app_const).unwrap();
+    assert_eq!(
+        reduced_const, vy,
+        "2-lambda peel returning outer BVar(2) must resolve directly to captured y"
+    );
+}

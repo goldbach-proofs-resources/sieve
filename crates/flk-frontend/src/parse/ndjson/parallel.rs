@@ -205,8 +205,8 @@ fn fast_app_run_slab<'a, const TOT: usize, const LIMIT: u32>(
                     break;
                 };
                 let p_sep2 = 27 + n2;
-                let ie_diff = (load_u64(&w[p_sep2..]) ^ sep_ie_d0)
-                    | (load_u64(&w[p_sep2 + 8..]) ^ tail8);
+                let ie_diff =
+                    (load_u64(&w[p_sep2..]) ^ sep_ie_d0) | (load_u64(&w[p_sep2 + 8..]) ^ tail8);
                 if ie_diff != 0 {
                     break;
                 }
@@ -337,7 +337,11 @@ fn fast_app_run_slab_9<'a>(
             if d1 > 9 || d2 > 9 {
                 break;
             }
-            (fun8 * 10 + u32::from(d2), arg8 * 10 + u32::from(d1), 56usize)
+            (
+                fun8 * 10 + u32::from(d2),
+                arg8 * 10 + u32::from(d1),
+                56usize,
+            )
         } else {
             let Some((mut arg, mut n1)) = parse_u32_1to8(load_u64(&w[14..])) else {
                 break;
