@@ -179,7 +179,13 @@ fn wave0_decl_all_reserved_quot_and_future_format_declined() {
          {{\"in\":2,\"str\":{{\"pre\":0,\"str\":\"E\"}}}}\n\
          {{\"il\":1,\"succ\":0}}\n\
          {{\"ie\":0,\"sort\":0}}\n\
-         {{\"ie\":1,\"sort\":1}}\n"
+         {{\"ie\":1,\"sort\":1}}\n\
+         {{\"ie\":2,\"bvar\":0}}\n\
+         {{\"ie\":3,\"bvar\":1}}\n\
+         {{\"ie\":4,\"forallE\":{{\"binderInfo\":\"default\",\"body\":3,\"name\":0,\"type\":2}}}}\n\
+         {{\"ie\":5,\"forallE\":{{\"binderInfo\":\"default\",\"body\":4,\"name\":0,\"type\":0}}}}\n\
+         {{\"ie\":6,\"lam\":{{\"binderInfo\":\"default\",\"body\":2,\"name\":0,\"type\":2}}}}\n\
+         {{\"ie\":7,\"lam\":{{\"binderInfo\":\"default\",\"body\":6,\"name\":0,\"type\":0}}}}\n"
     );
     for ok_all in ["[]", "[2]", "[1,1]", "[1,2]"] {
         // Canonical fast def
@@ -200,9 +206,9 @@ fn wave0_decl_all_reserved_quot_and_future_format_declined() {
             matches!(out, KernelOutcome::Accepted),
             "general def all={ok_all} should accept (matching Lean 4.38 kernel), got {out:?}"
         );
-        // Canonical fast thm
+        // Canonical fast thm (`∀ (P : Prop), P → P := fun P h => h`)
         let thm_fast = format!(
-            "{hdr}{{\"thm\":{{\"all\":{ok_all},\"levelParams\":[],\"name\":1,\"type\":0,\"value\":0}}}}\n"
+            "{hdr}{{\"thm\":{{\"all\":{ok_all},\"levelParams\":[],\"name\":1,\"type\":5,\"value\":7}}}}\n"
         );
         let out = check_ndjson_bytes(thm_fast.as_bytes());
         assert!(
@@ -231,7 +237,7 @@ fn wave0_decl_all_reserved_quot_and_future_format_declined() {
             ),
             (
                 "fast thm",
-                format!("{{\"thm\":{{\"all\":{oob_all},\"levelParams\":[],\"name\":1,\"type\":0,\"value\":0}}}}\n"),
+                format!("{{\"thm\":{{\"all\":{oob_all},\"levelParams\":[],\"name\":1,\"type\":5,\"value\":7}}}}\n"),
             ),
             (
                 "opaque",
