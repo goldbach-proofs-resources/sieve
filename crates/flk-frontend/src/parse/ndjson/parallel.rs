@@ -22,7 +22,10 @@ use std::sync::{mpsc, Arc};
 
 use memchr::{memchr, memrchr};
 
-use super::compact::{load_u16, load_u32, load_u64, parse_u32_1to8, AsciiIe, Compact};
+use super::compact::{
+    load_u16, load_u32, load_u64, parse_u32_1to8, parse_u32_exact7, parse_u32_exact8, AsciiIe,
+    Compact,
+};
 use super::framer::NdjsonStreamSummary;
 use super::schema::NdjsonParser;
 use super::DEFAULT_MAX_NDJSON_LINE_BYTES;
@@ -150,33 +153,64 @@ fn fast_app_run_slab<'a, const TOT: usize, const LIMIT: u32>(
         if ((load_u64(&w[0..]) ^ PFX_LO) | (load_u64(&w[6..]) ^ PFX_HI)) != 0 {
             break;
         }
-        let Some((arg, n1)) = parse_u32_1to8(load_u64(&w[14..])) else {
-            break;
-        };
-        let p_sep1 = 14 + n1;
-        if (load_u64(&w[p_sep1..]) & MASK_6) != SEP_FN {
-            break;
-        }
-        let p_fn = p_sep1 + 6;
-        let Some((fun, n2)) = parse_u32_1to8(load_u64(&w[p_fn..])) else {
-            break;
-        };
-        let p_sep2 = p_fn + n2;
-        let ie_diff = match TOT {
-            8 => (load_u64(&w[p_sep2..]) ^ sep_ie_d0) | (load_u64(&w[p_sep2 + 7..]) ^ tail8),
-            9 => (load_u64(&w[p_sep2..]) ^ sep_ie_d0) | (load_u64(&w[p_sep2 + 8..]) ^ tail8),
-            _ => {
-                (load_u64(&w[p_sep2..]) ^ sep_ie_d0)
-                    | (load_u64(&w[p_sep2 + 9..]) ^ tail8)
-                    | u64::from(w[p_sep2 + 8] ^ head_d1)
+        let (fun, arg, adv) =
+            if TOT == 10 && (load_u64(&w[22..]) & MASK_6) == SEP_FN && w[36] == b'}' {
+                let ie_diff = (load_u64(&w[36..]) ^ sep_ie_d0)
+                    | (load_u64(&w[45..]) ^ tail8)
+                    | u64::from(w[44] ^ head_d1);
+                if ie_diff != 0 {
+                    break;
+                }
+                let Some(arg) = parse_u32_exact8(load_u64(&w[14..])) else {
+                    break;
+                };
+                let Some(fun) = parse_u32_exact8(load_u64(&w[28..])) else {
+                    break;
+                };
+                (fun, arg, 53usize)
+            } else if TOT == 9 && (load_u64(&w[21..]) & MASK_6) == SEP_FN && w[34] == b'}' {
+                let ie_diff =
+                    (load_u64(&w[34..]) ^ sep_ie_d0) | (load_u64(&w[42..]) ^ tail8);
+                if ie_diff != 0 {
+                    break;
+                }
+                let Some(arg) = parse_u32_exact7(load_u64(&w[14..])) else {
+                    break;
+                };
+                let Some(fun) = parse_u32_exact7(load_u64(&w[27..])) else {
+                    break;
+                };
+                (fun, arg, 50usize)
+            } else {
+            let Some((arg, n1)) = parse_u32_1to8(load_u64(&w[14..])) else {
+                break;
+            };
+            let p_sep1 = 14 + n1;
+            if (load_u64(&w[p_sep1..]) & MASK_6) != SEP_FN {
+                break;
             }
+            let p_fn = p_sep1 + 6;
+            let Some((fun, n2)) = parse_u32_1to8(load_u64(&w[p_fn..])) else {
+                break;
+            };
+            let p_sep2 = p_fn + n2;
+            let ie_diff = match TOT {
+                8 => (load_u64(&w[p_sep2..]) ^ sep_ie_d0) | (load_u64(&w[p_sep2 + 7..]) ^ tail8),
+                9 => (load_u64(&w[p_sep2..]) ^ sep_ie_d0) | (load_u64(&w[p_sep2 + 8..]) ^ tail8),
+                _ => {
+                    (load_u64(&w[p_sep2..]) ^ sep_ie_d0)
+                        | (load_u64(&w[p_sep2 + 9..]) ^ tail8)
+                        | u64::from(w[p_sep2 + 8] ^ head_d1)
+                }
+            };
+            if ie_diff != 0 {
+                break;
+            }
+            (fun, arg, p_sep2 + 7 + TOT)
         };
-        if ie_diff != 0 {
-            break;
-        }
         app_pairs.push((fun, arg));
         c += 1;
-        rest = &rest[p_sep2 + 7 + TOT..];
+        rest = &rest[adv..];
         if ((tail8 >> 40) as u8) < b'9' {
             tail8 += 1u64 << 40;
         } else if ((tail8 >> 32) as u8) < b'9' {
@@ -241,41 +275,63 @@ fn fast_app_run_slab_9<'a>(
         if ((load_u64(&w[0..]) ^ PFX_LO) | (load_u64(&w[6..]) ^ PFX_HI)) != 0 {
             break;
         }
-        let Some((mut arg, mut n1)) = parse_u32_1to8(load_u64(&w[14..])) else {
-            break;
-        };
-        if n1 == 8 {
-            let d8 = w[22].wrapping_sub(b'0');
-            if d8 <= 9 {
-                arg = arg * 10 + u32::from(d8);
-                n1 = 9;
+        let (fun, arg, adv) = if (load_u64(&w[23..]) & MASK_6) == SEP_FN && w[38] == b'}' {
+            let ie_diff = (load_u64(&w[38..]) ^ sep_ie_d0)
+                | (load_u64(&w[48..]) ^ tail8)
+                | u64::from(load_u16(&w[46..]) ^ head_d12);
+            if ie_diff != 0 {
+                break;
             }
-        }
-        let p_sep1 = 14 + n1;
-        if (load_u64(&w[p_sep1..]) & MASK_6) != SEP_FN {
-            break;
-        }
-        let p_fn = p_sep1 + 6;
-        let Some((mut fun, mut n2)) = parse_u32_1to8(load_u64(&w[p_fn..])) else {
-            break;
-        };
-        if n2 == 8 {
-            let d8 = w[p_fn + 8].wrapping_sub(b'0');
-            if d8 <= 9 {
-                fun = fun * 10 + u32::from(d8);
-                n2 = 9;
+            let Some(arg8) = parse_u32_exact8(load_u64(&w[14..])) else {
+                break;
+            };
+            let d1 = w[22].wrapping_sub(b'0');
+            let Some(fun8) = parse_u32_exact8(load_u64(&w[29..])) else {
+                break;
+            };
+            let d2 = w[37].wrapping_sub(b'0');
+            if d1 > 9 || d2 > 9 {
+                break;
             }
-        }
-        let p_sep2 = p_fn + n2;
-        let ie_diff = (load_u64(&w[p_sep2..]) ^ sep_ie_d0)
-            | (load_u64(&w[p_sep2 + 10..]) ^ tail8)
-            | u64::from(load_u16(&w[p_sep2 + 8..]) ^ head_d12);
-        if ie_diff != 0 {
-            break;
-        }
+            (fun8 * 10 + u32::from(d2), arg8 * 10 + u32::from(d1), 56usize)
+        } else {
+            let Some((mut arg, mut n1)) = parse_u32_1to8(load_u64(&w[14..])) else {
+                break;
+            };
+            if n1 == 8 {
+                let d8 = w[22].wrapping_sub(b'0');
+                if d8 <= 9 {
+                    arg = arg * 10 + u32::from(d8);
+                    n1 = 9;
+                }
+            }
+            let p_sep1 = 14 + n1;
+            if (load_u64(&w[p_sep1..]) & MASK_6) != SEP_FN {
+                break;
+            }
+            let p_fn = p_sep1 + 6;
+            let Some((mut fun, mut n2)) = parse_u32_1to8(load_u64(&w[p_fn..])) else {
+                break;
+            };
+            if n2 == 8 {
+                let d8 = w[p_fn + 8].wrapping_sub(b'0');
+                if d8 <= 9 {
+                    fun = fun * 10 + u32::from(d8);
+                    n2 = 9;
+                }
+            }
+            let p_sep2 = p_fn + n2;
+            let ie_diff = (load_u64(&w[p_sep2..]) ^ sep_ie_d0)
+                | (load_u64(&w[p_sep2 + 10..]) ^ tail8)
+                | u64::from(load_u16(&w[p_sep2 + 8..]) ^ head_d12);
+            if ie_diff != 0 {
+                break;
+            }
+            (fun, arg, p_sep2 + 18)
+        };
         app_pairs.push((fun, arg));
         c += 1;
-        rest = &rest[p_sep2 + 18..];
+        rest = &rest[adv..];
         if ((tail8 >> 40) as u8) < b'9' {
             tail8 += 1u64 << 40;
         } else if ((tail8 >> 32) as u8) < b'9' {
