@@ -36,9 +36,7 @@ pub(super) fn parse_u32_1to8(x: u64) -> Option<(u32, usize)> {
     let v = d << (64 - (tz & !7));
     let v = (v.wrapping_mul(2561) >> 8) & 0x00ff_00ff_00ff_00ff;
     let v = (v.wrapping_mul(6_553_601) >> 16) & 0x0000_ffff_0000_ffff;
-    let value = (v as u32)
-        .wrapping_mul(10_000)
-        .wrapping_add((v >> 32) as u32);
+    let value = (v.wrapping_mul(0x0000_2710_0000_0001) >> 32) as u32;
     Some((value, (tz >> 3) as usize))
 }
 
@@ -104,9 +102,7 @@ impl<'a> Compact<'a> {
             let v = d << (64 - (tz & !7));
             let v = (v.wrapping_mul(2561) >> 8) & 0x00ff_00ff_00ff_00ff;
             let v = (v.wrapping_mul(6_553_601) >> 16) & 0x0000_ffff_0000_ffff;
-            let value = (v as u32)
-                .wrapping_mul(10_000)
-                .wrapping_add((v >> 32) as u32);
+            let value = (v.wrapping_mul(0x0000_2710_0000_0001) >> 32) as u32;
             if (bad == 0) & (s[8].wrapping_sub(b'0') <= 9) {
                 return self.number_u32_9plus(s, value);
             }
@@ -770,16 +766,16 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                 break;
             };
             let p_sep2 = p_fn + n2;
-            let ie_ok = match TOT {
-                8 => load_u64(&w[p_sep2..]) == sep_ie_d0 && load_u64(&w[p_sep2 + 7..]) == tail8,
-                9 => load_u64(&w[p_sep2..]) == sep_ie_d0 && load_u64(&w[p_sep2 + 8..]) == tail8,
+            let ie_diff = match TOT {
+                8 => (load_u64(&w[p_sep2..]) ^ sep_ie_d0) | (load_u64(&w[p_sep2 + 7..]) ^ tail8),
+                9 => (load_u64(&w[p_sep2..]) ^ sep_ie_d0) | (load_u64(&w[p_sep2 + 8..]) ^ tail8),
                 _ => {
-                    load_u64(&w[p_sep2..]) == sep_ie_d0
-                        && w[p_sep2 + 8] == head_d1
-                        && load_u64(&w[p_sep2 + 9..]) == tail8
+                    (load_u64(&w[p_sep2..]) ^ sep_ie_d0)
+                        | (load_u64(&w[p_sep2 + 9..]) ^ tail8)
+                        | u64::from(w[p_sep2 + 8] ^ head_d1)
                 }
             };
-            if !ie_ok {
+            if ie_diff != 0 {
                 break;
             }
             if !writer.push_checked(fun, arg) {
@@ -2416,5 +2412,29 @@ mod tests {
         assert_eq!(dp.expr_map.direct_len, Some(1_000_003));
         assert_eq!(dp.sink.app_writer().unwrap().len(), 1_000_003);
         assert!(rem2.starts_with(b"{\"app\":{\"arg\":0,\"fn\":0},\"ie\":2000003}"));
+    }
+
+    #[test]
+    fn v7_parse_u32_1to8_1mul_swar_boundaries() {
+        type Case<'a> = (&'a [u8], Option<(u32, usize)>);
+        let cases: &[Case<'_>] = &[
+            (b"0,______", Some((0, 1))),
+            (b"9}______", Some((9, 1))),
+            (b"10,_____", Some((10, 2))),
+            (b"9999,___", Some((9_999, 4))),
+            (b"10000,__", Some((10_000, 5))),
+            (b"1234567,", Some((1_234_567, 7))),
+            (b"99999999", Some((99_999_999, 8))),
+            (b"10000001", Some((10_000_001, 8))),
+            (b"00000001", None),
+            (b"01,_____", None),
+            (b"87654321", Some((87_654_321, 8))),
+            (b",1234567", None),
+            (b"a1234567", None),
+        ];
+        for &(buf, expected) in cases {
+            let word = u64::from_le_bytes(buf.try_into().unwrap());
+            assert_eq!(parse_u32_1to8(word), expected, "buf={buf:?}");
+        }
     }
 }

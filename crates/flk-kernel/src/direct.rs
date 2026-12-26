@@ -530,16 +530,47 @@ impl DirectAppWriter<'_> {
         self.nodes.is_empty()
     }
 
+    #[cold]
+    #[inline(never)]
+    fn push_checked_grow(
+        &mut self,
+        id: usize,
+        fun: u32,
+        arg: u32,
+        uf: u32,
+        ua: u32,
+        u: u32,
+    ) -> bool {
+        if id >= MAX_28BIT {
+            return false;
+        }
+        let extra = id.clamp(1_024, MAX_28BIT - id);
+        if self.nodes.try_reserve_exact(extra).is_err() {
+            return false;
+        }
+        debug_assert!(self.nodes.capacity() <= MAX_28BIT);
+        self.nodes.push(SrcNode::new(TAG_APP, fun, arg, u));
+        if (u & HIGH_USE) != 0 {
+            DirectProgramBuilder::propagate_high_use_app(self.uses_hi, id as E, fun, arg, uf, ua);
+        }
+        true
+    }
+
     /// Push one `App(fun, arg)` node if `fun < len`, `arg < len`, and `len < MAX_28BIT`.
+    /// Relies on `app_writer()` invariant `self.nodes.capacity() <= MAX_28BIT` (preserved by
+    /// `push_checked_grow`), folding `id < MAX_28BIT` into the single `id == capacity()` check.
     #[inline(always)]
     pub fn push_checked(&mut self, fun: u32, arg: u32) -> bool {
         let id = self.nodes.len();
-        if id >= MAX_28BIT || (fun.max(arg) as usize) >= id {
+        if (fun.max(arg) as usize) >= id {
             return false;
         }
         let uf = self.nodes[fun as usize].uses;
         let ua = self.nodes[arg as usize].uses;
         let u = uf | ua;
+        if id == self.nodes.capacity() {
+            return self.push_checked_grow(id, fun, arg, uf, ua, u);
+        }
         self.nodes.push(SrcNode::new(TAG_APP, fun, arg, u));
         if (u & HIGH_USE) != 0 {
             DirectProgramBuilder::propagate_high_use_app(self.uses_hi, id as E, fun, arg, uf, ua);
@@ -555,6 +586,7 @@ pub struct DirectProgramBuilder {
     names: CompactNames,
     levels: Vec<LevelNode>,
     level_has_param: Vec<bool>,
+    first_name_expr: Vec<u32>,
     level_index: Index,
     bignats: Vec<BigUint>,
     strings: Vec<Box<str>>,
@@ -606,6 +638,7 @@ impl DirectProgramBuilder {
         owned.lists = Lists::with_singletons(est_levels.min(4_096));
         let mut levels = Vec::new();
         let mut level_has_param = Vec::new();
+        let mut first_name_expr = Vec::new();
 
         let mut prealloc_failed = false;
         let mut try_res = |res: Result<(), std::collections::TryReserveError>| {
@@ -620,6 +653,7 @@ impl DirectProgramBuilder {
             && try_res(owned.decls.try_reserve(est_decls))
             && try_res(owned.groups.try_reserve(est_decls))
             && try_res(owned.by_name.try_reserve(est_names))
+            && try_res(first_name_expr.try_reserve(est_names))
             && try_res(levels.try_reserve(est_levels.max(1)))
             && try_res(level_has_param.try_reserve(est_levels.max(1)));
 
@@ -652,6 +686,7 @@ impl DirectProgramBuilder {
             names,
             levels,
             level_has_param,
+            first_name_expr,
             level_index,
             bignats: Vec::new(),
             strings: Vec::new(),
@@ -834,7 +869,161 @@ impl DirectProgramBuilder {
             self.owned.lists.intern(&self.lvl_buf)
         };
         let uses = if has_param { OPEN_LEVELS } else { 0 };
-        self.push_expr_raw(SrcExpr::new(TAG_CONST, name.0, list_id), uses, 0)
+        let id = self.push_expr_raw(SrcExpr::new(TAG_CONST, name.0, list_id), uses, 0)?;
+        self.record_name_expr(name.0, id.0);
+        Ok(id)
+    }
+
+    #[inline(always)]
+    fn record_name_expr(&mut self, name: u32, id: u32) {
+        let idx = name as usize;
+        if idx >= self.first_name_expr.len() {
+            let new_len = self.names.len();
+            if idx >= new_len {
+                return;
+            }
+            self.first_name_expr.resize(new_len, 0);
+        }
+        let slot = &mut self.first_name_expr[idx];
+        if *slot == 0 {
+            *slot = id + 1;
+        }
+    }
+
+    fn compute_no_forward_refs(&self) -> bool {
+        let n_decls = self.owned.decls.len();
+        if n_decls == 0 || self.owned.groups.is_empty() {
+            return true;
+        }
+        let n_nodes = self.owned.nodes.len() as u32;
+        let mut reach = vec![0u32; n_decls + 1];
+        let mut total_looked = 0u32;
+        for &g in &self.owned.groups {
+            let first = self.owned.decls[g.first as usize];
+            match first.kind {
+                DeclKind::Ind(_) => {
+                    let mut ind_end = g.first;
+                    while ind_end < g.end
+                        && matches!(self.owned.decls[ind_end as usize].kind, DeclKind::Ind(_))
+                    {
+                        ind_end += 1;
+                    }
+                    let mut ctor_end = ind_end;
+                    while ctor_end < g.end
+                        && matches!(self.owned.decls[ctor_end as usize].kind, DeclKind::Ctor(_))
+                    {
+                        ctor_end += 1;
+                    }
+                    let mut last_ind = 0u32;
+                    for ix in g.first..ind_end {
+                        let e = self.owned.decls[ix as usize].ty;
+                        if e >= n_nodes {
+                            return false;
+                        }
+                        last_ind = last_ind.max(e + 1);
+                    }
+                    if ind_end > g.first {
+                        let r = &mut reach[g.first as usize];
+                        if last_ind > *r {
+                            *r = last_ind;
+                        }
+                        total_looked = total_looked.max(last_ind);
+                    }
+                    if ctor_end > ind_end {
+                        let mut last_ctor = 0u32;
+                        for ix in ind_end..ctor_end {
+                            let e = self.owned.decls[ix as usize].ty;
+                            if e >= n_nodes {
+                                return false;
+                            }
+                            last_ctor = last_ctor.max(e + 1);
+                        }
+                        let r = &mut reach[ind_end as usize];
+                        if last_ctor > *r {
+                            *r = last_ctor;
+                        }
+                        total_looked = total_looked.max(last_ctor);
+                    }
+                    if g.end > ctor_end {
+                        let mut last_rec = 0u32;
+                        for ix in ctor_end..g.end {
+                            let d = self.owned.decls[ix as usize];
+                            if d.ty >= n_nodes {
+                                return false;
+                            }
+                            last_rec = last_rec.max(d.ty + 1);
+                            if let DeclKind::Rec(r_idx) = d.kind {
+                                for rule in self.owned.recs[r_idx as usize].rules.iter() {
+                                    if rule.rhs >= n_nodes {
+                                        return false;
+                                    }
+                                    last_rec = last_rec.max(rule.rhs + 1);
+                                }
+                            }
+                        }
+                        let r = &mut reach[g.end as usize];
+                        if last_rec > *r {
+                            *r = last_rec;
+                        }
+                        total_looked = total_looked.max(last_rec);
+                    }
+                }
+                DeclKind::Def { rhs, .. } | DeclKind::Thm(rhs) | DeclKind::Opaque(rhs) => {
+                    if g.end != g.first + 1 {
+                        return false;
+                    }
+                    let last = first.ty.max(rhs);
+                    if last >= n_nodes {
+                        return false;
+                    }
+                    let end = last + 1;
+                    let r = &mut reach[g.first as usize];
+                    if end > *r {
+                        *r = end;
+                    }
+                    total_looked = total_looked.max(end);
+                }
+                DeclKind::Axiom | DeclKind::Quot(_) | DeclKind::Ctor(_) | DeclKind::Rec(_) => {
+                    if g.end != g.first + 1 {
+                        return false;
+                    }
+                    if first.ty >= n_nodes {
+                        return false;
+                    }
+                    let end = first.ty + 1;
+                    let r = &mut reach[g.first as usize];
+                    if end > *r {
+                        *r = end;
+                    }
+                    total_looked = total_looked.max(end);
+                }
+            }
+        }
+        for i in 1..reach.len() {
+            if reach[i - 1] > reach[i] {
+                reach[i] = reach[i - 1];
+            }
+        }
+        let by_name = &self.owned.by_name;
+        for (name, &first_plus1) in self.first_name_expr.iter().enumerate() {
+            if first_plus1 == 0 {
+                continue;
+            }
+            let first_e = first_plus1 - 1;
+            if first_e >= total_looked {
+                continue;
+            }
+            let Some(&ix) = by_name.get(name) else {
+                return false;
+            };
+            if ix >= PARTIAL_BIT || (ix as usize) >= n_decls {
+                return false;
+            }
+            if first_e < reach[ix as usize] {
+                return false;
+            }
+        }
+        true
     }
 
     #[inline(always)]
@@ -843,6 +1032,7 @@ impl DirectProgramBuilder {
         if id >= MAX_28BIT || (name as usize) >= self.names.len() {
             return None;
         }
+        self.record_name_expr(name, id as u32);
         self.owned.nodes.push(SrcNode::new(TAG_CONST, name, 0, 0));
         Some(id as u32)
     }
@@ -859,6 +1049,7 @@ impl DirectProgramBuilder {
         let has_param = self.level_has_param[l0 as usize];
         let list_id = self.owned.lists.intern_singleton(l0);
         let uses = if has_param { OPEN_LEVELS } else { 0 };
+        self.record_name_expr(name, id as u32);
         self.owned
             .nodes
             .push(SrcNode::new(TAG_CONST, name, list_id, uses));
@@ -878,6 +1069,7 @@ impl DirectProgramBuilder {
         let has_param = self.level_has_param[l0 as usize] || self.level_has_param[l1 as usize];
         let list_id = self.owned.lists.intern_pair(l0, l1);
         let uses = if has_param { OPEN_LEVELS } else { 0 };
+        self.record_name_expr(name, id as u32);
         self.owned
             .nodes
             .push(SrcNode::new(TAG_CONST, name, list_id, uses));
@@ -886,7 +1078,7 @@ impl DirectProgramBuilder {
 
     #[inline(always)]
     pub fn app_writer(&mut self) -> Option<DirectAppWriter<'_>> {
-        if self.has_mdata {
+        if self.has_mdata || self.owned.nodes.capacity() > MAX_28BIT {
             return None;
         }
         Some(DirectAppWriter {
@@ -1245,6 +1437,7 @@ impl DirectProgramBuilder {
             0
         };
         let id = self.push_expr_raw(SrcExpr::new(TAG_PROJ, proj_idx as u32, se), uses, hi)?;
+        self.record_name_expr(struct_name.0, id.0);
         self.owned.projs.push((struct_name.0, field_idx));
         Ok(id)
     }
@@ -1781,6 +1974,8 @@ impl DirectProgramBuilder {
         if self.owned.by_name.len() < target_names {
             self.owned.by_name.resize(target_names, u32::MAX);
         }
+        self.owned.no_forward_refs = Some(self.compute_no_forward_refs());
+        self.first_name_expr = Vec::new();
         self.owned.rebuild_name_flags(&self.levels);
         let shrink_by_name = self.prealloc_failed
             || self.owned.by_name.capacity()
@@ -2203,5 +2398,76 @@ mod tests {
             .with_audit_view(|_| Ok(()))
             .expect_err("deferred decline axiom must fail closed in with_audit_view");
         assert_eq!(err_dec.code, "DECLINED");
+    }
+
+    #[test]
+    fn v7_compute_no_forward_refs_and_app_writer_capacity_invariants() {
+        // 1. Valid DAG program with only earlier constant references -> `no_forward_refs == Some(true)`.
+        let mut ok = DirectProgramBuilder::with_input_len(0, CheckPolicy::StrictArena);
+        let n_p = ok.intern_name_str(NameId::ANONYMOUS, "P").unwrap();
+        let n_q = ok.intern_name_str(NameId::ANONYMOUS, "Q").unwrap();
+        let prop = ok.push_sort(LevelId::ZERO).unwrap();
+        ok.push_axiom(n_p, &[], prop, false);
+        let c_p = ok.push_const(n_p, &[]).unwrap();
+        ok.push_def(
+            n_q,
+            &[],
+            prop,
+            c_p,
+            crate::types::ReducibilityHints::Opaque,
+            crate::types::DefinitionSafety::Safe,
+        );
+        let ok_prog = ok.finish();
+        assert_eq!(ok_prog.owned.no_forward_refs, Some(true));
+
+        // 2. Forward reference (`Early` references `Late`) -> `no_forward_refs == Some(false)`.
+        let mut fwd = DirectProgramBuilder::with_input_len(0, CheckPolicy::StrictArena);
+        let n_early = fwd.intern_name_str(NameId::ANONYMOUS, "Early").unwrap();
+        let n_late = fwd.intern_name_str(NameId::ANONYMOUS, "Late").unwrap();
+        let prop_f = fwd.push_sort(LevelId::ZERO).unwrap();
+        let c_late = fwd.push_const(n_late, &[]).unwrap();
+        fwd.push_def(
+            n_early,
+            &[],
+            prop_f,
+            c_late,
+            crate::types::ReducibilityHints::Opaque,
+            crate::types::DefinitionSafety::Safe,
+        );
+        fwd.push_axiom(n_late, &[], prop_f, false);
+        let fwd_prog = fwd.finish();
+        assert_eq!(fwd_prog.owned.no_forward_refs, Some(false));
+
+        // 3. Self reference (`SelfDef` references itself) -> `no_forward_refs == Some(false)`.
+        let mut self_ref = DirectProgramBuilder::with_input_len(0, CheckPolicy::StrictArena);
+        let n_self = self_ref
+            .intern_name_str(NameId::ANONYMOUS, "SelfDef")
+            .unwrap();
+        let prop_s = self_ref.push_sort(LevelId::ZERO).unwrap();
+        let c_self = self_ref.push_const(n_self, &[]).unwrap();
+        self_ref.push_def(
+            n_self,
+            &[],
+            prop_s,
+            c_self,
+            crate::types::ReducibilityHints::Opaque,
+            crate::types::DefinitionSafety::Safe,
+        );
+        let self_prog = self_ref.finish();
+        assert_eq!(self_prog.owned.no_forward_refs, Some(false));
+
+        // 4. `DirectAppWriter` enforces `nodes.capacity() <= MAX_28BIT` across growth boundaries.
+        let mut aw = DirectProgramBuilder::with_input_len(0, CheckPolicy::StrictArena);
+        let b0 = aw.push_bvar(0).unwrap();
+        let b40 = aw.push_bvar(40).unwrap();
+        {
+            let mut w = aw.app_writer().expect("app_writer available");
+            for k in 0..512u32 {
+                let prev = if k == 0 { b0.0 } else { k + 1 };
+                assert!(w.push_checked(prev, b40.0));
+            }
+            assert_eq!(w.len(), 514);
+        }
+        assert!(aw.owned.nodes.capacity() <= MAX_28BIT);
     }
 }

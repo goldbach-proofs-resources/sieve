@@ -7,8 +7,8 @@
 use super::level::U;
 use super::locals::merge;
 use super::source::{
-    DeclEntry, DeclKind, List, Name, BVAR_MASK, E, HIGH_USE, OPEN_LEVELS, SORT_ARITY_MASK,
-    SORT_ARITY_NONE, SORT_ARITY_TYPE_BIT, TAG_BVAR, TAG_LAM, TAG_PI,
+    DeclEntry, DeclKind, List, Name, BVAR_MASK, E, OPEN_LEVELS, SORT_ARITY_MASK, SORT_ARITY_NONE,
+    SORT_ARITY_TYPE_BIT, TAG_BVAR, TAG_LAM, TAG_PI,
 };
 use super::{
     Check, Env, Scope, SmallArgs, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V,
@@ -789,11 +789,11 @@ impl Check<'_> {
     }
 
     #[inline(always)]
-    fn get_checked_binder(&self, v: V) -> Option<V> {
+    pub(crate) fn get_checked_binder(&self, v: V) -> Option<(V, u32)> {
         let idx = (v.wrapping_mul(0x9e37_79b1) >> (32 - CHECKED_BINDERS_BITS)) as usize;
-        if let Some(&(k, t)) = self.h.checked_binders.get(idx) {
+        if let Some(&(k, t, lim)) = self.h.checked_binders.get(idx) {
             if k == v {
-                return Some(t);
+                return Some((t, lim));
             }
         }
         None
@@ -802,10 +802,10 @@ impl Check<'_> {
     #[inline(always)]
     fn put_checked_binder(&mut self, v: V, t: V) {
         if self.h.checked_binders.is_empty() {
-            self.h.checked_binders = vec![(0, 0); CHECKED_BINDERS_LEN];
+            self.h.checked_binders = vec![(0, 0, 0); CHECKED_BINDERS_LEN];
         }
         let idx = (v.wrapping_mul(0x9e37_79b1) >> (32 - CHECKED_BINDERS_BITS)) as usize;
-        self.h.checked_binders[idx] = (v, t);
+        self.h.checked_binders[idx] = (v, t, self.limit);
     }
 
     #[inline(never)]
@@ -824,12 +824,17 @@ impl Check<'_> {
             }
             if known == 0 || (known & ABS) != 0 {
                 if matches!(self.node(v), Val::Lam(..) | Val::Let(..)) {
-                    if let Some(prev) = self.get_checked_binder(v) {
-                        let Some(eq) = self.eq_opt(prev, t) else {
-                            return false;
-                        };
-                        if eq {
+                    if let Some((prev, saved_limit)) = self.get_checked_binder(v) {
+                        if prev == t {
                             break;
+                        }
+                        if saved_limit <= self.limit {
+                            let Some(eq) = self.eq_opt(prev, t) else {
+                                return false;
+                            };
+                            if eq {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1111,7 +1116,91 @@ impl Check<'_> {
         self.ok_v(v)
     }
 
-    /// Walk saturated application spines over raw `Pi` source telescopes, returning `V` (`0` = error).
+    #[cold]
+    #[inline(never)]
+    fn infer_app_partial_const<const VERIFY: bool>(
+        &mut self,
+        cn: Name,
+        us: List,
+        start: usize,
+        end: usize,
+    ) -> (usize, V) {
+        let d = match self.decl(cn) {
+            Ok(d) => d,
+            Err(err) => return (start, self.fail_v(err)),
+        };
+        if self.p.lists.get(d.params).len() != self.h.levels.lists.get(us).len() {
+            return (
+                start,
+                self.fail_v(V2Error::invalid(
+                    "LEVEL_ARITY",
+                    format!("wrong number of universes for {}", self.p.display_name(cn)),
+                )),
+            );
+        }
+        let mut i = start;
+        let mut e = d.ty;
+        let first_node = self.p.node(e);
+        let mut cur_expr = first_node.expr();
+        let mut cur_uses = first_node.uses;
+        if cur_expr.tag() != TAG_PI {
+            return (i, 0);
+        }
+        let mut env = if (cur_uses & OPEN_LEVELS) != 0 {
+            self.root(d.params, us)
+        } else {
+            0
+        };
+        let mut peeled = 0usize;
+        while i < end && cur_expr.tag() == TAG_PI {
+            let x = self.h.args[i];
+            if VERIFY {
+                let dom_e = cur_expr.a();
+                let dn = self.p.node(dom_e);
+                let dexpr = dn.expr();
+                let dom = if dexpr.tag() == TAG_BVAR {
+                    let idx = dexpr.b() as usize;
+                    if idx < peeled {
+                        self.h.args[start + peeled - 1 - idx]
+                    } else {
+                        self.slot_v(env, dexpr.b())
+                    }
+                } else {
+                    self.eval_loaded_non_bvar_v(dom_e, dexpr, dn.uses, env)
+                };
+                if dom == 0 || !self.check_ok(x, dom) {
+                    return (i, 0);
+                }
+            }
+            e = cur_expr.b();
+            peeled += 1;
+            i += 1;
+            let en = self.p.node(e);
+            cur_expr = en.expr();
+            cur_uses = en.uses;
+            if (cur_uses & (BVAR_MASK | OPEN_LEVELS)) == 0 {
+                env = 0;
+            } else {
+                if peeled == 1 && (cur_uses & OPEN_LEVELS) == 0 {
+                    env = 0;
+                }
+                env = self.extend_with_uses(env, x, cur_uses);
+            }
+        }
+        let ty = if cur_expr.tag() == TAG_BVAR {
+            let idx = cur_expr.b() as usize;
+            if idx < peeled {
+                self.h.args[start + peeled - 1 - idx]
+            } else {
+                self.slot_v(env, cur_expr.b())
+            }
+        } else {
+            self.eval_loaded_non_bvar_v(e, cur_expr, cur_uses, env)
+        };
+        (i, ty)
+    }
+
+    /// Walk saturated application spines over compiled `Pi` telescopes, returning `V` (`0` = error).
     fn infer_app_v<const VERIFY: bool>(&mut self, v: V) -> V {
         let Val::App(f, start, n) = self.node(v) else {
             unreachable!("infer_app requires Val::App")
@@ -1119,195 +1208,113 @@ impl Check<'_> {
         let mut i = start as usize;
         let end = i + n as usize;
         let mut ty: V = 0;
-        if VERIFY {
-            if let Val::Const(cn, us) = self.node(f) {
-                let d = match self.decl(cn) {
-                    Ok(d) => d,
-                    Err(err) => return self.fail_v(err),
-                };
+        if let Val::Const(cn, us) = self.node(f) {
+            let decl_ix = self.p.by_name.get(cn as usize).copied().unwrap_or(u32::MAX);
+            if decl_ix < self.limit && decl_ix < super::source::PARTIAL_BIT {
+                let d = self.p.decls[decl_ix as usize];
                 if self.p.lists.get(d.params).len() != self.h.levels.lists.get(us).len() {
                     return self.fail_v(V2Error::invalid(
                         "LEVEL_ARITY",
                         format!("wrong number of universes for {}", self.p.display_name(cn)),
                     ));
                 }
-                let mut e = d.ty;
-                let first_node = self.p.node(e);
-                let mut cur_expr = first_node.expr();
-                let mut cur_uses = first_node.uses;
-                if cur_expr.tag() == TAG_PI {
-                    let start_i = i;
-                    let mut env = if (cur_uses & OPEN_LEVELS) != 0 {
-                        self.root(d.params, us)
-                    } else {
-                        0
-                    };
-                    let mut peeled = 0usize;
-                    while i < end && cur_expr.tag() == TAG_PI {
-                        let dom_e = cur_expr.a();
-                        let dn = self.p.node(dom_e);
-                        let dexpr = dn.expr();
-                        let dom = if dexpr.tag() == TAG_BVAR {
-                            let idx = dexpr.b() as usize;
-                            if idx < peeled {
-                                self.h.args[start_i + peeled - 1 - idx]
+                let tele_id = self.get_or_compile_telescope(decl_ix as usize, d.ty, d.params);
+                if tele_id != 0 {
+                    let hdr = self.h.telescopes.headers[tele_id as usize];
+                    if VERIFY {
+                        if hdr.all_binders_fast != 0 {
+                            let (next_i, ret_ty) =
+                                self.infer_app_tele_fast_verify(hdr, d.params, us, i, n as usize);
+                            if ret_ty == 0 {
+                                return 0;
+                            }
+                            i = next_i;
+                            ty = ret_ty;
+                        } else {
+                            let mut e = d.ty;
+                            let first_node = self.p.node(e);
+                            let mut cur_expr = first_node.expr();
+                            let mut cur_uses = first_node.uses;
+                            let mut env = if (cur_uses & OPEN_LEVELS) != 0 {
+                                self.root(d.params, us)
                             } else {
-                                self.slot_v(env, dexpr.b())
+                                0
+                            };
+                            let mut peeled = 0usize;
+                            while i < end && cur_expr.tag() == TAG_PI {
+                                let x = self.h.args[i];
+                                let dom_e = cur_expr.a();
+                                let dn = self.p.node(dom_e);
+                                let dexpr = dn.expr();
+                                let dom = if dexpr.tag() == TAG_BVAR {
+                                    let idx = dexpr.b() as usize;
+                                    if idx < peeled {
+                                        self.h.args[start as usize + peeled - 1 - idx]
+                                    } else {
+                                        self.slot_v(env, dexpr.b())
+                                    }
+                                } else {
+                                    self.eval_loaded_non_bvar_v(dom_e, dexpr, dn.uses, env)
+                                };
+                                if dom == 0 || !self.check_ok(x, dom) {
+                                    return 0;
+                                }
+                                e = cur_expr.b();
+                                peeled += 1;
+                                i += 1;
+                                let en = self.p.node(e);
+                                cur_expr = en.expr();
+                                cur_uses = en.uses;
+                                if (cur_uses & (BVAR_MASK | OPEN_LEVELS)) == 0 {
+                                    env = 0;
+                                } else {
+                                    if peeled == 1 && (cur_uses & OPEN_LEVELS) == 0 {
+                                        env = 0;
+                                    }
+                                    env = self.extend_with_uses(env, x, cur_uses);
+                                }
                             }
-                        } else {
-                            self.eval_loaded_non_bvar_v(dom_e, dexpr, dn.uses, env)
-                        };
-                        if dom == 0 {
-                            return 0;
-                        }
-                        let x = self.h.args[i];
-                        if !self.check_ok(x, dom) {
-                            return 0;
-                        }
-                        e = cur_expr.b();
-                        peeled += 1;
-                        i += 1;
-                        let en = self.p.node(e);
-                        cur_expr = en.expr();
-                        cur_uses = en.uses;
-                        if (cur_uses & (BVAR_MASK | OPEN_LEVELS)) == 0 {
-                            env = 0;
-                        } else if i < end
-                            || ((cur_uses & BVAR_MASK) != 0
-                                && (cur_expr.tag() != TAG_BVAR
-                                    || (cur_expr.b() as usize) >= peeled))
-                        {
-                            if peeled == 1 && (cur_uses & OPEN_LEVELS) == 0 {
-                                env = 0;
+                            ty = if cur_expr.tag() == TAG_BVAR {
+                                let idx = cur_expr.b() as usize;
+                                if idx < peeled {
+                                    self.h.args[start as usize + peeled - 1 - idx]
+                                } else {
+                                    self.slot_v(env, cur_expr.b())
+                                }
+                            } else {
+                                self.eval_loaded_non_bvar_v(e, cur_expr, cur_uses, env)
+                            };
+                            if ty == 0 {
+                                return 0;
                             }
-                            env = self.extend_with_uses(env, x, cur_uses);
                         }
-                    }
-                    if cur_expr.tag() == TAG_BVAR {
-                        let idx = cur_expr.b() as usize;
-                        ty = if idx < peeled {
-                            self.h.args[start_i + peeled - 1 - idx]
-                        } else {
-                            self.slot_v(env, cur_expr.b())
-                        };
                     } else {
-                        ty = self.eval_loaded_non_bvar_v(e, cur_expr, cur_uses, env);
-                    }
-                    if ty == 0 {
-                        return 0;
+                        let (next_i, ret_ty) =
+                            self.infer_app_tele_known(tele_id, d.params, us, i, n as usize);
+                        if ret_ty == 0 {
+                            return 0;
+                        }
+                        i = next_i;
+                        ty = ret_ty;
                     }
                 }
             } else {
-                let fm = self.h.memo[f as usize].ty;
-                if fm != 0 && (fm & ABS) == 0 {
-                    if self.verify_active() {
-                        if let Err(err) = self.verify_infer_hit(f, fm) {
-                            return self.fail_v(err);
-                        }
-                    }
-                    ty = fm;
+                let (next_i, ret_ty) = self.infer_app_partial_const::<VERIFY>(cn, us, i, end);
+                if self.last_err.is_some() {
+                    return 0;
                 }
+                i = next_i;
+                ty = ret_ty;
             }
-        } else if let Val::Const(cn, us) = self.node(f) {
-            let d = match self.decl(cn) {
-                Ok(d) => d,
-                Err(err) => return self.fail_v(err),
-            };
-            if self.p.lists.get(d.params).len() != self.h.levels.lists.get(us).len() {
-                return self.fail_v(V2Error::invalid(
-                    "LEVEL_ARITY",
-                    format!("wrong number of universes for {}", self.p.display_name(cn)),
-                ));
-            }
-            let mut e = d.ty;
-            let mut cur_slot = self.p.node(e);
-            let mut cur_expr = cur_slot.expr();
-            if cur_expr.tag() == TAG_PI {
-                let start_i = i;
-                let mut bodies = [0u32; 16];
-                let mut peeled = 0usize;
-                while i < end && cur_expr.tag() == TAG_PI {
-                    e = cur_expr.b();
-                    if peeled < 16 {
-                        bodies[peeled] = e;
-                    }
-                    peeled += 1;
-                    i += 1;
-                    cur_slot = self.p.node(e);
-                    cur_expr = cur_slot.expr();
-                }
-                let u = cur_slot.uses;
-                if cur_expr.tag() == TAG_BVAR {
-                    let idx = cur_expr.b() as usize;
-                    if idx < peeled {
-                        ty = self.h.args[start_i + peeled - 1 - idx];
+        } else if VERIFY {
+            let fm = self.h.memo[f as usize].ty;
+            if fm != 0 && (fm & ABS) == 0 {
+                if self.verify_active() {
+                    if let Err(err) = self.verify_infer_hit(f, fm) {
+                        return self.fail_v(err);
                     }
                 }
-                if ty == 0 {
-                    let root_env = if (u & OPEN_LEVELS) != 0 {
-                        self.root(d.params, us)
-                    } else {
-                        0
-                    };
-                    let eval_env = if (u & BVAR_MASK) == 0 {
-                        root_env
-                    } else if (u & HIGH_USE) == 0 && peeled > 0 {
-                        let need = u & BVAR_MASK;
-                        let max_bvar = (u32::BITS - 1 - need.leading_zeros()) as usize;
-                        let mut env = root_env;
-                        if max_bvar < peeled {
-                            for bvar in (0..=max_bvar).rev() {
-                                let slot = if (need & (1u32 << bvar)) != 0 {
-                                    self.h.args[start_i + peeled - 1 - bvar]
-                                } else {
-                                    1
-                                };
-                                env = self.push(env, slot);
-                            }
-                        } else {
-                            let cached = peeled.min(16);
-                            for (k, &next_e) in bodies.iter().enumerate().take(cached) {
-                                let x = self.h.args[start_i + k];
-                                env = self.extend(env, x, next_e);
-                            }
-                            if peeled > 16 {
-                                let mut cur_e = bodies[15];
-                                for k in 16..peeled {
-                                    let next_e = self.p.expr(cur_e).b();
-                                    let x = self.h.args[start_i + k];
-                                    env = self.extend(env, x, next_e);
-                                    cur_e = next_e;
-                                }
-                            }
-                        }
-                        env
-                    } else {
-                        let mut env = root_env;
-                        let cached = peeled.min(16);
-                        for (k, &next_e) in bodies.iter().enumerate().take(cached) {
-                            let x = self.h.args[start_i + k];
-                            env = self.extend(env, x, next_e);
-                        }
-                        if peeled > 16 {
-                            let mut cur_e = bodies[15];
-                            for k in 16..peeled {
-                                let next_e = self.p.expr(cur_e).b();
-                                let x = self.h.args[start_i + k];
-                                env = self.extend(env, x, next_e);
-                                cur_e = next_e;
-                            }
-                        }
-                        env
-                    };
-                    ty = if cur_expr.tag() == TAG_BVAR {
-                        self.slot_v(eval_env, cur_expr.b())
-                    } else {
-                        self.eval_loaded_non_bvar_v(e, cur_expr, u, eval_env)
-                    };
-                    if ty == 0 {
-                        return 0;
-                    }
-                }
+                ty = fm;
             }
         }
         if ty == 0 {
@@ -2235,8 +2242,10 @@ impl Check<'_> {
                         result = 0;
                         if known == 0 || (known & ABS) != 0 {
                             if matches!(self.node(v), Val::Lam(..) | Val::Let(..)) {
-                                if let Some(prev) = self.get_checked_binder(v) {
-                                    if self.eq(prev, t)? {
+                                if let Some((prev, saved_limit)) = self.get_checked_binder(v) {
+                                    if prev == t
+                                        || (saved_limit <= self.limit && self.eq(prev, t)?)
+                                    {
                                         result = t;
                                         handled = true;
                                     }
