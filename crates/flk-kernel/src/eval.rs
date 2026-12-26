@@ -14,11 +14,10 @@ use crate::{
 
 impl Check<'_> {
     #[inline(always)]
-    pub(crate) fn eval_cache_key(&self, e: E, env: Env) -> Env {
+    pub(crate) fn eval_cache_key_uses(&self, usage: u32, env: Env) -> Env {
         if env == 0 {
             return 0;
         }
-        let usage = self.p.uses[e as usize];
         if usage == 0 {
             0
         } else if (usage & 1) != 0 {
@@ -29,13 +28,14 @@ impl Check<'_> {
             }
         } else if (usage & BVAR_MASK) != 0 {
             let tz = usage.trailing_zeros();
-            // For this fixed expression a single low bit and no open
-            // universes make that slot the entire substitution. HIGH_USE
-            // summarizes multiple possible slots and must keep its chain.
-            if usage < source::HIGH_USE && usage.is_power_of_two() {
+            // Since `(usage & BVAR_MASK) != 0` and `(usage & 1) == 0`, at least one bit in
+            // `1..=30` is set. Thus `(usage & (usage - 1)) == 0` guarantees `OPEN_LEVELS == 0`
+            // and a single bit at `tz in 1..=30`; only `tz == 30` (`usage == HIGH_USE`)
+            // summarizes multiple possible high BVars and must keep its env chain.
+            if (usage & (usage - 1)) == 0 {
                 if tz < 4 {
                     self.h.env[env as usize].slots[tz as usize]
-                } else {
+                } else if tz < 30 {
                     let mut cur = env;
                     let mut rem = tz;
                     while rem >= 4 {
@@ -43,6 +43,8 @@ impl Check<'_> {
                         rem -= 4;
                     }
                     self.h.env[cur as usize].slots[rem as usize]
+                } else {
+                    self.outer(env, tz)
                 }
             } else {
                 self.outer(env, tz)
@@ -52,21 +54,41 @@ impl Check<'_> {
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn eval_cache_key(&self, e: E, env: Env) -> Env {
+        if env == 0 {
+            return 0;
+        }
+        self.eval_cache_key_uses(self.p.uses(e), env)
+    }
+
     #[cfg(test)]
-    pub(crate) fn eval_loaded_non_bvar(&mut self, e: E, node: source::SrcExpr, env: Env) -> R<V> {
-        let v = self.eval_loaded_non_bvar_v(e, node, env);
+    pub(crate) fn eval_loaded_non_bvar(
+        &mut self,
+        e: E,
+        node: source::SrcExpr,
+        uses: u32,
+        env: Env,
+    ) -> R<V> {
+        let v = self.eval_loaded_non_bvar_v(e, node, uses, env);
         self.ok_v(v)
     }
 
     /// Evaluate a pre-loaded non-`TAG_BVAR` expression node returning `V` (`0` = error in `last_err`).
     #[inline(always)]
-    pub(crate) fn eval_loaded_non_bvar_v(&mut self, e: E, node: source::SrcExpr, env: Env) -> V {
+    pub(crate) fn eval_loaded_non_bvar_v(
+        &mut self,
+        e: E,
+        node: source::SrcExpr,
+        uses: u32,
+        env: Env,
+    ) -> V {
         const SORT_ZERO_RAW: u64 = source::SrcExpr::new(TAG_SORT, 0, 0).raw();
         debug_assert_ne!(node.tag(), TAG_BVAR);
         if node.raw() == SORT_ZERO_RAW {
             return 1;
         }
-        let key = self.eval_cache_key(e, env);
+        let key = self.eval_cache_key_uses(uses, env);
         if let Some(cached) = self.h.eval.get_opt(e, key) {
             if self.verify_active() {
                 if let Err(err) = self.verify_eval_hit(e, env, cached) {
@@ -78,7 +100,7 @@ impl Check<'_> {
         if node.tag() == TAG_APP {
             self.eval_app_v(e, env, key, node)
         } else {
-            self.evaluate_v(e, env, key, node)
+            self.evaluate_v(e, env, key, node, uses)
         }
     }
 
@@ -87,14 +109,19 @@ impl Check<'_> {
     #[inline(always)]
     pub(crate) fn eval_v(&mut self, e: E, env: Env) -> V {
         const SORT_ZERO_RAW: u64 = source::SrcExpr::new(TAG_SORT, 0, 0).raw();
-        let node = self.p.expr(e);
+        let slot = &self.p.nodes[e as usize];
+        let node = slot.expr();
         if node.tag() == TAG_BVAR {
             return self.slot_v(env, node.b());
         }
         if node.raw() == SORT_ZERO_RAW {
             return 1;
         }
-        let key = self.eval_cache_key(e, env);
+        let key = if env == 0 {
+            0
+        } else {
+            self.eval_cache_key_uses(slot.uses, env)
+        };
         if let Some(cached) = self.h.eval.get_opt(e, key) {
             if self.verify_active() {
                 if let Err(err) = self.verify_eval_hit(e, env, cached) {
@@ -106,7 +133,7 @@ impl Check<'_> {
         if node.tag() == TAG_APP {
             self.eval_app_v(e, env, key, node)
         } else {
-            self.evaluate_v(e, env, key, node)
+            self.evaluate_v(e, env, key, node, slot.uses)
         }
     }
 
@@ -269,10 +296,10 @@ impl Check<'_> {
         v
     }
 
-    /// Evaluate a pre-loaded non-`TAG_APP` expression node without re-fetching `self.p.expr(e)`
+    /// Evaluate a pre-loaded non-`TAG_APP` expression node without re-fetching `self.p.nodes[e]`
     /// or testing `TAG_APP`.
     #[inline(always)]
-    fn eval_non_app_v(&mut self, e: E, node: source::SrcExpr, env: Env) -> V {
+    fn eval_non_app_v(&mut self, e: E, node: source::SrcExpr, uses: u32, env: Env) -> V {
         const SORT_ZERO_RAW: u64 = source::SrcExpr::new(TAG_SORT, 0, 0).raw();
         debug_assert_ne!(node.tag(), TAG_APP);
         if node.tag() == TAG_BVAR {
@@ -281,7 +308,7 @@ impl Check<'_> {
         if node.raw() == SORT_ZERO_RAW {
             return 1;
         }
-        let key = self.eval_cache_key(e, env);
+        let key = self.eval_cache_key_uses(uses, env);
         if let Some(cached) = self.h.eval.get_opt(e, key) {
             if self.verify_active() {
                 if let Err(err) = self.verify_eval_hit(e, env, cached) {
@@ -290,7 +317,7 @@ impl Check<'_> {
             }
             return cached;
         }
-        self.evaluate_v(e, env, key, node)
+        self.evaluate_v(e, env, key, node, uses)
     }
 
     #[inline(always)]
@@ -300,9 +327,10 @@ impl Check<'_> {
             return 0;
         }
         let mut f = call.a();
-        let mut p = self.p.expr(f);
+        let mut pslot = &self.p.nodes[f as usize];
+        let mut p = pslot.expr();
         if p.tag() != TAG_APP {
-            let head = self.eval_non_app_v(f, p, env);
+            let head = self.eval_non_app_v(f, p, pslot.uses, env);
             if head == 0 {
                 return 0;
             }
@@ -313,9 +341,10 @@ impl Check<'_> {
             return 0;
         }
         f = p.a();
-        p = self.p.expr(f);
+        pslot = &self.p.nodes[f as usize];
+        p = pslot.expr();
         if p.tag() != TAG_APP {
-            let head = self.eval_non_app_v(f, p, env);
+            let head = self.eval_non_app_v(f, p, pslot.uses, env);
             if head == 0 {
                 return 0;
             }
@@ -326,9 +355,10 @@ impl Check<'_> {
             return 0;
         }
         f = p.a();
-        p = self.p.expr(f);
+        pslot = &self.p.nodes[f as usize];
+        p = pslot.expr();
         if p.tag() != TAG_APP {
-            let head = self.eval_non_app_v(f, p, env);
+            let head = self.eval_non_app_v(f, p, pslot.uses, env);
             if head == 0 {
                 return 0;
             }
@@ -339,9 +369,10 @@ impl Check<'_> {
             return 0;
         }
         f = p.a();
-        p = self.p.expr(f);
+        pslot = &self.p.nodes[f as usize];
+        p = pslot.expr();
         if p.tag() != TAG_APP {
-            let head = self.eval_non_app_v(f, p, env);
+            let head = self.eval_non_app_v(f, p, pslot.uses, env);
             if head == 0 {
                 return 0;
             }
@@ -360,9 +391,10 @@ impl Check<'_> {
             }
             stack[at] = v;
             let next_f = call.a();
-            call = self.p.expr(next_f);
+            let nslot = &self.p.nodes[next_f as usize];
+            call = nslot.expr();
             if call.tag() != TAG_APP {
-                let head = self.eval_non_app_v(next_f, call, env);
+                let head = self.eval_non_app_v(next_f, call, nslot.uses, env);
                 if head == 0 {
                     return 0;
                 }
@@ -381,9 +413,10 @@ impl Check<'_> {
             }
             tail.push(v);
             let next_f = call.a();
-            call = self.p.expr(next_f);
+            let nslot = &self.p.nodes[next_f as usize];
+            call = nslot.expr();
             if call.tag() != TAG_APP {
-                let head = self.eval_non_app_v(next_f, call, env);
+                let head = self.eval_non_app_v(next_f, call, nslot.uses, env);
                 if head == 0 {
                     return 0;
                 }
@@ -395,17 +428,25 @@ impl Check<'_> {
 
     #[cfg(test)]
     pub(crate) fn evaluate(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> R<V> {
-        let v = self.evaluate_v(e, env, key, node);
+        let uses = self.p.uses(e);
+        let v = self.evaluate_v(e, env, key, node, uses);
         self.ok_v(v)
     }
 
     #[inline(never)]
-    pub(crate) fn evaluate_v(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> V {
+    pub(crate) fn evaluate_v(
+        &mut self,
+        e: E,
+        env: Env,
+        key: Env,
+        node: source::SrcExpr,
+        uses: u32,
+    ) -> V {
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return self.eval_iter_v(e, env);
         }
         let (a, b) = (node.a(), node.b());
-        if node.tag() == TAG_LET && self.p.expr(b).tag() == TAG_LET {
+        if node.tag() == TAG_LET && self.p.node(b).tag() == TAG_LET {
             return self.eval_let_chain_v(e, env, key);
         }
         if node.tag() == TAG_FVAR {
@@ -416,7 +457,7 @@ impl Check<'_> {
             return self.fail_v(V2Error::invalid("LOOSE_FVAR", "unexpected FVar in source"));
         }
         if matches!(node.tag(), TAG_LAM | TAG_PI) && env != 0 && !self.verify_bypass_evp() {
-            let u = self.p.uses[e as usize];
+            let u = uses;
             if (u & BVAR_MASK) != 0 {
                 let v = self.eval_open_binder_v(e, env, key, node, u);
                 if v != u32::MAX {
@@ -440,7 +481,7 @@ impl Check<'_> {
                     } else if b == 0 {
                         self.v_const(a, 0)
                     } else {
-                        let sub = if (self.p.uses[e as usize] & OPEN_LEVELS) != 0 {
+                        let sub = if (uses & OPEN_LEVELS) != 0 {
                             self.h.env[env as usize].sub
                         } else {
                             0
@@ -453,7 +494,7 @@ impl Check<'_> {
                 }
             },
             TAG_SORT => {
-                let sub = if (self.p.uses[e as usize] & OPEN_LEVELS) != 0 {
+                let sub = if (uses & OPEN_LEVELS) != 0 {
                     self.h.env[env as usize].sub
                 } else {
                     0
@@ -545,11 +586,10 @@ impl Check<'_> {
         if self.verify_bypass_evp() {
             return b;
         }
-        let ub = self.p.uses[b as usize];
-        if (ub & BVAR_MASK) != 1 {
+        let bnode = self.p.node(b);
+        if (bnode.uses & BVAR_MASK) != 1 {
             return b;
         }
-        let bnode = self.p.expr(b);
         if !matches!(bnode.tag(), TAG_LAM | TAG_PI) {
             return b;
         }
@@ -558,7 +598,7 @@ impl Check<'_> {
             .copies
             .resolve(self.p, b, crate::copies::DEFAULT_COPY_BUDGET)
         {
-            if fc_b != b && (self.p.uses[fc_b as usize] & BVAR_MASK) == 1 {
+            if fc_b != b && (self.p.uses(fc_b) & BVAR_MASK) == 1 {
                 return fc_b;
             }
         }
@@ -599,7 +639,7 @@ impl Check<'_> {
             let Some(vals) = self.extract_reads_4(env, m_e) else {
                 return u32::MAX;
             };
-            let (slot_idx, cached) = self.h.evp.probe_small(fc, sub, vals, self.p.exprs.len());
+            let (slot_idx, cached) = self.h.evp.probe_small(fc, sub, vals, self.p.nodes.len());
             if cached != 0 {
                 if self.verify_active() {
                     if let Err(err) = self.verify_eval_hit(e, env, cached) {
@@ -789,11 +829,11 @@ impl Check<'_> {
                 return Err(self.semantic_depth_exceeded());
             }
             self.tick_step()?;
-            let node = self.p.expr(cur_e);
+            let node = self.p.node(cur_e);
             if node.tag() == TAG_BVAR {
                 result = self.slot(cur_env, node.b())?;
             } else {
-                let key = self.eval_cache_key(cur_e, cur_env);
+                let key = self.eval_cache_key_uses(node.uses, cur_env);
                 let cached = self.h.eval.get(cur_e, key);
                 if cached != 0 {
                     if self.verify_active() {
@@ -808,7 +848,7 @@ impl Check<'_> {
                             loop {
                                 calls.push(cursor.b());
                                 let next_f = cursor.a();
-                                cursor = self.p.expr(next_f);
+                                cursor = self.p.node(next_f);
                                 if cursor.tag() != TAG_APP {
                                     calls.push(next_f);
                                     break;
@@ -880,7 +920,7 @@ impl Check<'_> {
                                     ),
                                 ));
                             }
-                            let sub = if (self.p.uses[cur_e as usize] & OPEN_LEVELS) != 0 {
+                            let sub = if (node.uses & OPEN_LEVELS) != 0 {
                                 self.h.env[cur_env as usize].sub
                             } else {
                                 0
@@ -891,7 +931,7 @@ impl Check<'_> {
                             result = v;
                         }
                         TAG_SORT => {
-                            let sub = if (self.p.uses[cur_e as usize] & OPEN_LEVELS) != 0 {
+                            let sub = if (node.uses & OPEN_LEVELS) != 0 {
                                 self.h.env[cur_env as usize].sub
                             } else {
                                 0

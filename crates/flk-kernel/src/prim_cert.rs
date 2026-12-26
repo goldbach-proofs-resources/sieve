@@ -20,8 +20,8 @@ use rustc_hash::FxHashSet;
 use crate::compute::SharedNaturals;
 use crate::nat::{NatOp, Primitives};
 use crate::source::{
-    DeclEntry, DeclKind, Name, ProgramView, SrcExpr, BVAR_MASK, E, HIGH_USE, TAG_APP, TAG_BVAR,
-    TAG_BYTES, TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
+    DeclEntry, DeclKind, Name, ProgramView, BVAR_MASK, E, HIGH_USE, TAG_APP, TAG_BVAR, TAG_BYTES,
+    TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
 };
 use crate::types::{LevelNode, NameId};
 use crate::{Check, Scope, Val, ABS, V};
@@ -74,7 +74,7 @@ impl CertifiedNatOps {
 
 /// True iff source expression `e` in `p` contains no loose bound variables.
 pub(crate) fn expr_is_closed_bvars(p: &ProgramView<'_>, e: E) -> bool {
-    let Some(&u) = p.uses.get(e as usize) else {
+    let Some(u) = p.nodes.get(e as usize).map(|n| n.uses) else {
         return false;
     };
     if (u & BVAR_MASK) == 0 {
@@ -89,10 +89,9 @@ pub(crate) fn expr_is_closed_bvars(p: &ProgramView<'_>, e: E) -> bool {
         if !seen.insert((cur, depth)) {
             continue;
         }
-        let Some(&raw) = p.exprs.get(cur as usize) else {
+        let Some(&node) = p.nodes.get(cur as usize) else {
             return false;
         };
-        let node = SrcExpr::from_raw(raw);
         match node.tag() {
             TAG_BVAR => {
                 if node.b() >= depth {

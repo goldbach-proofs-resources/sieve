@@ -6,9 +6,8 @@ use crate::arena::intern::GlobalArena;
 use crate::compute::SharedNaturals;
 use crate::nat::Primitives;
 use crate::source::{
-    ColdNames, DeclEntry, DeclKind, OwnedProgram, ProgramView, RecRuleEntry, SrcExpr, E,
-    PARTIAL_BIT, SKIPPED_PARTIAL, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM, TAG_PI,
-    TAG_SORT,
+    ColdNames, DeclEntry, DeclKind, OwnedProgram, ProgramView, RecRuleEntry, E, PARTIAL_BIT,
+    SKIPPED_PARTIAL, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM, TAG_PI, TAG_SORT,
 };
 use crate::types::{DeclId, KernelError, LevelId, LevelNode, NameId, QuotKind};
 use crate::{Check, Scope, Val, ABS, V};
@@ -258,8 +257,7 @@ impl<'a> AuditProgramView<'a> {
 
     #[inline]
     pub fn expr_kind(&self, e: AuditExpr) -> Option<AuditExprKind<'a>> {
-        let &raw = self.program.exprs.get(e.0 as usize)?;
-        let node = SrcExpr::from_raw(raw);
+        let &node = self.program.nodes.get(e.0 as usize)?;
         Some(match node.tag() {
             TAG_SORT => AuditExprKind::Sort(LevelId(node.b())),
             TAG_BVAR => AuditExprKind::BVar(node.b()),
@@ -448,7 +446,7 @@ impl AuditEval<'_> {
 
     #[inline]
     pub fn eval_expr(&mut self, expr: AuditExpr) -> Result<AuditVal, KernelError> {
-        if (expr.0 as usize) >= self.c.p.exprs.len() {
+        if (expr.0 as usize) >= self.c.p.nodes.len() {
             return Err(KernelError::new(
                 "BUILTINS_PIN_ERROR",
                 "built-in expression missing from scoped program",

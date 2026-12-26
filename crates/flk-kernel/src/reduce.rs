@@ -66,29 +66,35 @@ enum FastProjPeel {
 impl Check<'_> {
     /// Single-pass zero-`Binding` evaluator for build-time-classified binder-free `Def` RHS bodies.
     fn eval_binder_free_v(&mut self, e: E, root: Env, start: usize, arity: usize) -> V {
-        let node = self.p.expr(e);
-        match node.tag() {
-            TAG_BVAR => self.h.args[start + arity - 1 - node.b() as usize],
+        let node = self.p.node(e);
+        let expr = node.expr();
+        let u = node.uses;
+        match expr.tag() {
+            TAG_BVAR => self.h.args[start + arity - 1 - expr.b() as usize],
             TAG_PROJ => {
-                let (n, idx) = self.p.projs[node.a() as usize];
-                let inner = self.eval_binder_free_v(node.b(), root, start, arity);
+                let (n, idx) = self.p.projs[expr.a() as usize];
+                let inner = self.eval_binder_free_v(expr.b(), root, start, arity);
                 if inner == 0 {
                     return 0;
                 }
                 self.v_proj(n, idx, inner)
             }
             TAG_APP => {
-                let u = self.p.uses[e as usize];
                 if (u & BVAR_MASK) == 0 {
-                    return self.eval_v(e, if (u & OPEN_LEVELS) != 0 { root } else { 0 });
+                    return self.eval_loaded_non_bvar_v(
+                        e,
+                        expr,
+                        u,
+                        if (u & OPEN_LEVELS) != 0 { root } else { 0 },
+                    );
                 }
-                let last = self.eval_binder_free_v(node.b(), root, start, arity);
+                let last = self.eval_binder_free_v(expr.b(), root, start, arity);
                 if last == 0 {
                     return 0;
                 }
-                let mut f_e = node.a();
-                let mut cur = self.p.expr(f_e);
-                if cur.tag() != TAG_APP || (self.p.uses[f_e as usize] & BVAR_MASK) == 0 {
+                let mut f_e = expr.a();
+                let mut cur = self.p.node(f_e);
+                if cur.tag() != TAG_APP || (cur.uses & BVAR_MASK) == 0 {
                     let head = self.eval_binder_free_v(f_e, root, start, arity);
                     if head == 0 {
                         return 0;
@@ -100,8 +106,8 @@ impl Check<'_> {
                     return 0;
                 }
                 f_e = cur.a();
-                cur = self.p.expr(f_e);
-                if cur.tag() != TAG_APP || (self.p.uses[f_e as usize] & BVAR_MASK) == 0 {
+                cur = self.p.node(f_e);
+                if cur.tag() != TAG_APP || (cur.uses & BVAR_MASK) == 0 {
                     let head = self.eval_binder_free_v(f_e, root, start, arity);
                     if head == 0 {
                         return 0;
@@ -113,8 +119,8 @@ impl Check<'_> {
                     return 0;
                 }
                 f_e = cur.a();
-                cur = self.p.expr(f_e);
-                if cur.tag() != TAG_APP || (self.p.uses[f_e as usize] & BVAR_MASK) == 0 {
+                cur = self.p.node(f_e);
+                if cur.tag() != TAG_APP || (cur.uses & BVAR_MASK) == 0 {
                     let head = self.eval_binder_free_v(f_e, root, start, arity);
                     if head == 0 {
                         return 0;
@@ -126,8 +132,8 @@ impl Check<'_> {
                     return 0;
                 }
                 f_e = cur.a();
-                cur = self.p.expr(f_e);
-                if cur.tag() != TAG_APP || (self.p.uses[f_e as usize] & BVAR_MASK) == 0 {
+                cur = self.p.node(f_e);
+                if cur.tag() != TAG_APP || (cur.uses & BVAR_MASK) == 0 {
                     let head = self.eval_binder_free_v(f_e, root, start, arity);
                     if head == 0 {
                         return 0;
@@ -146,8 +152,8 @@ impl Check<'_> {
                     }
                     rev_args.push(arg);
                     f_e = cur.a();
-                    cur = self.p.expr(f_e);
-                    if cur.tag() != TAG_APP || (self.p.uses[f_e as usize] & BVAR_MASK) == 0 {
+                    cur = self.p.node(f_e);
+                    if cur.tag() != TAG_APP || (cur.uses & BVAR_MASK) == 0 {
                         break;
                     }
                 }
@@ -158,10 +164,12 @@ impl Check<'_> {
                 rev_args.reverse();
                 self.apps(head, &rev_args)
             }
-            _ => {
-                let u = self.p.uses[e as usize];
-                self.eval_v(e, if (u & OPEN_LEVELS) != 0 { root } else { 0 })
-            }
+            _ => self.eval_loaded_non_bvar_v(
+                e,
+                expr,
+                u,
+                if (u & OPEN_LEVELS) != 0 { root } else { 0 },
+            ),
         }
     }
 
@@ -182,20 +190,16 @@ impl Check<'_> {
     ) -> V {
         let mut body_e = e;
         let mut peeled = 0usize;
-        let mut bodies = [0u32; 8];
-        while peeled < len {
-            let raw = self.p.expr(body_e);
-            if raw.tag() != TAG_LAM {
-                break;
-            }
-            body_e = raw.b();
-            if peeled < 8 {
-                bodies[peeled] = body_e;
-            }
+        let mut body_slot = self.p.node(body_e);
+        let mut body_node = body_slot.expr();
+        while peeled < len && body_node.tag() == TAG_LAM {
+            body_e = body_node.b();
             peeled += 1;
+            body_slot = self.p.node(body_e);
+            body_node = body_slot.expr();
         }
+        let body_u = body_slot.uses;
         if peeled > 0 {
-            let body_node = self.p.expr(body_e);
             if body_node.tag() == TAG_BVAR {
                 let idx = body_node.b() as usize;
                 if idx < peeled {
@@ -214,14 +218,13 @@ impl Check<'_> {
                     }
                 }
             }
-            let body_u = self.p.uses[body_e as usize];
             if (body_u & BVAR_MASK) == 0 {
                 let root_sub = if (body_u & OPEN_LEVELS) != 0 {
                     self.h.roots[self.h.env[env as usize].sub as usize]
                 } else {
                     0
                 };
-                let body = self.eval_v(body_e, root_sub);
+                let body = self.eval_loaded_non_bvar_v(body_e, body_node, body_u, root_sub);
                 if body == 0 {
                     return 0;
                 }
@@ -240,29 +243,30 @@ impl Check<'_> {
                         };
                         cur_env = self.push(cur_env, slot);
                     }
-                    let body = self.eval_v(body_e, cur_env);
+                    let body = if body_node.tag() == TAG_BVAR {
+                        self.slot_v(cur_env, body_node.b())
+                    } else {
+                        self.eval_loaded_non_bvar_v(body_e, body_node, body_u, cur_env)
+                    };
                     if body == 0 {
                         return 0;
                     }
                     return self.apps_from_span(body, start + peeled, len - peeled);
                 }
             }
-            let cached = peeled.min(8);
-            for (i, &next_e) in bodies.iter().enumerate().take(cached) {
+            let mut cur_e = e;
+            for i in 0..peeled {
+                let next_e = self.p.expr(cur_e).b();
                 let arg = self.h.args[start + i];
                 env = self.extend(env, arg, next_e);
-            }
-            if peeled > 8 {
-                let mut cur_e = bodies[7];
-                for i in 8..peeled {
-                    let next_e = self.p.expr(cur_e).b();
-                    let arg = self.h.args[start + i];
-                    env = self.extend(env, arg, next_e);
-                    cur_e = next_e;
-                }
+                cur_e = next_e;
             }
         }
-        let body = self.eval_v(body_e, env);
+        let body = if body_node.tag() == TAG_BVAR {
+            self.slot_v(env, body_node.b())
+        } else {
+            self.eval_loaded_non_bvar_v(body_e, body_node, body_u, env)
+        };
         if body == 0 {
             return 0;
         }
@@ -576,7 +580,7 @@ impl Check<'_> {
                 }
             }
         }
-        let u = self.p.uses[field_e as usize];
+        let u = self.p.uses(field_e);
         let root = if (u & OPEN_LEVELS) != 0 {
             self.root(params, us)
         } else {
@@ -590,14 +594,7 @@ impl Check<'_> {
                 Some(b) => b,
                 None => {
                     let mut fuel = 32u8;
-                    is_def_body_binder_free(
-                        self.p.exprs,
-                        self.p.uses,
-                        field_e,
-                        peeled,
-                        10,
-                        &mut fuel,
-                    )
+                    is_def_body_binder_free(self.p.nodes, field_e, peeled, 10, &mut fuel)
                 }
             };
             if is_bf {
@@ -840,8 +837,7 @@ impl Check<'_> {
             && peeled <= PROJ_DEF_PEELED_MASK as usize
         {
             let mut fuel = 32u8;
-            let is_bf =
-                is_def_body_binder_free(self.p.exprs, self.p.uses, cur_e, peeled, 10, &mut fuel);
+            let is_bf = is_def_body_binder_free(self.p.nodes, cur_e, peeled, 10, &mut fuel);
             let cache = self
                 .h
                 .proj_def_cache
@@ -1705,7 +1701,7 @@ impl Check<'_> {
                             self.apps_from_span(body, args_start + arity, args_len - arity)
                         }
                         _ => {
-                            let root = if (self.p.uses[rhs as usize] & OPEN_LEVELS) != 0 {
+                            let root = if (self.p.uses(rhs) & OPEN_LEVELS) != 0 {
                                 self.root(d.params, us)
                             } else {
                                 0
@@ -1714,7 +1710,7 @@ impl Check<'_> {
                         }
                     }
                 } else {
-                    let root = if (self.p.uses[rhs as usize] & OPEN_LEVELS) != 0 {
+                    let root = if (self.p.uses(rhs) & OPEN_LEVELS) != 0 {
                         self.root(d.params, us)
                     } else {
                         0
@@ -1732,7 +1728,7 @@ impl Check<'_> {
                     self.h.memo[t as usize].set_delta(t);
                     return t;
                 }
-                let root = if (self.p.uses[rhs as usize] & OPEN_LEVELS) != 0 {
+                let root = if (self.p.uses(rhs) & OPEN_LEVELS) != 0 {
                     self.root(d.params, us)
                 } else {
                     0

@@ -686,7 +686,7 @@ impl<'a> Machine<'a> {
                 .lists
                 .get(self.p.decls[decl_ix as usize].params)
                 .is_empty()
-            && (self.p.uses[rhs as usize] & OPEN_LEVELS) == 0;
+            && (self.p.uses(rhs) & OPEN_LEVELS) == 0;
         let id = store.insert_compiled(
             name,
             CompiledDef {
@@ -1136,7 +1136,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                 let DeclKind::Def { rhs, .. } = self.m.p.decls[ix as usize].kind else {
                     return None;
                 };
-                if (self.m.p.uses[rhs as usize] & (BVAR_MASK | HIGH_USE)) != 0 {
+                if (self.m.p.uses(rhs) & (BVAR_MASK | HIGH_USE)) != 0 {
                     return None;
                 }
                 cur = rhs;
@@ -1161,7 +1161,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
             return None;
         }
         let field_e = args[(ctor.params + idx) as usize];
-        if cur_env == 0 && (self.m.p.uses[field_e as usize] & (BVAR_MASK | HIGH_USE)) != 0 {
+        if cur_env == 0 && (self.m.p.uses(field_e) & (BVAR_MASK | HIGH_USE)) != 0 {
             return None;
         }
         Some((field_e, cur_env))
@@ -1494,7 +1494,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
             TAG_LET => {
                 let (_, val_e) = self.m.p.lets[node.a() as usize];
                 let body_e = node.b();
-                let b = if (self.m.p.uses[body_e as usize] & 1) == 0 {
+                let b = if (self.m.p.uses(body_e) & 1) == 0 {
                     CompileBinding::Unused
                 } else {
                     let b =
@@ -1514,7 +1514,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                 self.compile_val_expr(body_e, next_env, block_ops, base_reg, depth - 1)
             }
             TAG_LAM => {
-                let uses_e = self.m.p.uses[e as usize];
+                let uses_e = self.m.p.uses(e);
                 let free_e = uses_e & BVAR_MASK;
                 if free_e == 0 {
                     return self.emit_op(block_ops, base_reg, TemplateOp::Closed(e));
@@ -1529,7 +1529,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                     }
                 }
                 let body_e = node.b();
-                let uses = self.m.p.uses[body_e as usize];
+                let uses = self.m.p.uses(body_e);
                 let (env_start, env_len) = if (uses & HIGH_USE) != 0 {
                     return None;
                 } else if (uses & BVAR_MASK) < 2 {
@@ -1551,7 +1551,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                 let lh = self.m.p.expr(node.a());
                 if lh.tag() == TAG_APP {
                     let bin_fn = lh.a();
-                    if (self.m.p.uses[bin_fn as usize] & (BVAR_MASK | HIGH_USE | OPEN_LEVELS)) == 0
+                    if (self.m.p.uses(bin_fn) & (BVAR_MASK | HIGH_USE | OPEN_LEVELS)) == 0
                         && matches!(self.m.p.expr(bin_fn).tag(), TAG_APP | TAG_CONST)
                     {
                         if let Some((op, bin_min_l)) = self.m.lookup_binary_with_limit(bin_fn) {
@@ -1917,7 +1917,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                 }
 
                 // General lazy `TAG_APP`: share closed expressions or build a lazy `Cell::Thunk`.
-                let uses = self.m.p.uses[e as usize];
+                let uses = self.m.p.uses(e);
                 if (uses & BVAR_MASK) == 0 {
                     return self.emit_op(block_ops, base_reg, TemplateOp::Closed(e));
                 }
@@ -1987,7 +1987,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                 TAG_LET => {
                     let (_, val_e) = self.m.p.lets[node.a() as usize];
                     let body_e = node.b();
-                    let b = if (self.m.p.uses[body_e as usize] & 1) == 0 {
+                    let b = if (self.m.p.uses(body_e) & 1) == 0 {
                         CompileBinding::Unused
                     } else {
                         let b = self.compile_binding_arg(
@@ -2014,7 +2014,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                 }
                 TAG_LAM if !extra.is_empty() => {
                     let body_e = node.b();
-                    let b = if (self.m.p.uses[body_e as usize] & 1) == 0 {
+                    let b = if (self.m.p.uses(body_e) & 1) == 0 {
                         CompileBinding::Unused
                     } else {
                         extra[0]
@@ -2142,9 +2142,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                         let lh = self.m.p.expr(node.a());
                         if lh.tag() == TAG_APP {
                             let bin_fn = lh.a();
-                            if (self.m.p.uses[bin_fn as usize]
-                                & (BVAR_MASK | HIGH_USE | OPEN_LEVELS))
-                                == 0
+                            if (self.m.p.uses(bin_fn) & (BVAR_MASK | HIGH_USE | OPEN_LEVELS)) == 0
                                 && matches!(self.m.p.expr(bin_fn).tag(), TAG_APP | TAG_CONST)
                             {
                                 if let Some((op, bin_min_l)) =
@@ -2247,7 +2245,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                         if peeled > 0 {
                             let mut bindings = Vec::with_capacity(peeled);
                             for k in 0..peeled {
-                                if (self.m.p.uses[bodies[k] as usize] & 1) == 0 {
+                                if (self.m.p.uses(bodies[k]) & 1) == 0 {
                                     bindings.push(CompileBinding::Unused);
                                 } else {
                                     bindings.push(self.compile_binding_arg(
@@ -2629,9 +2627,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                     cur = ln.b();
                 }
                 let ih_ok = rc == 0
-                    || (ok_lams
-                        && rc < 30
-                        && (self.m.p.uses[cur as usize] & ((1u32 << rc) - 1)) == 0);
+                    || (ok_lams && rc < 30 && (self.m.p.uses(cur) & ((1u32 << rc) - 1)) == 0);
                 if ih_ok && (ok_lams || n_fields == 0) {
                     let mut arm_extra =
                         Vec::with_capacity((spine.len() - major_pos - 1) + extra.len());
@@ -2721,7 +2717,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                         if sl2.tag() == TAG_LAM {
                             let s_body = sl2.b();
                             let sn = self.m.p.expr(s_body);
-                            if (self.m.p.uses[s_body as usize] & 1) == 0 && sn.tag() == TAG_APP {
+                            if (self.m.p.uses(s_body) & 1) == 0 && sn.tag() == TAG_APP {
                                 let succ_arg = self.m.p.expr(sn.b());
                                 let is_succ_m = succ_arg.tag() == TAG_APP && {
                                     let h = self.m.p.expr(succ_arg.a());
@@ -2734,7 +2730,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                                 let fz = zn.a();
                                 let fs = sn.a();
                                 let same_fn = (fz == fs
-                                    && (self.m.p.uses[fz as usize] & (BVAR_MASK | HIGH_USE)) == 0)
+                                    && (self.m.p.uses(fz) & (BVAR_MASK | HIGH_USE)) == 0)
                                     || {
                                         let fzn = self.m.p.expr(fz);
                                         let fsn = self.m.p.expr(fs);
@@ -2753,7 +2749,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                                     let (ch_fz, ch_zenv) = self.chase_deferred(fz, z_env)?;
                                     let cont_block = if self.m.p.expr(ch_fz).tag() == TAG_LAM {
                                         let lam_body = self.m.p.expr(ch_fz).b();
-                                        let bind = if (self.m.p.uses[lam_body as usize] & 1) == 0 {
+                                        let bind = if (self.m.p.uses(lam_body) & 1) == 0 {
                                             CompileBinding::Unused
                                         } else {
                                             CompileBinding::Reg(major_reg)
@@ -2930,7 +2926,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                         return None;
                     }
                     let ih_mask = (1u32 << rc) - 1;
-                    if (self.m.p.uses[cur as usize] & ih_mask) != 0 {
+                    if (self.m.p.uses(cur) & ih_mask) != 0 {
                         return None;
                     }
                     let mut fbind = Vec::with_capacity(n_fields + rc);
@@ -2965,7 +2961,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                         }
                         cur = ln.b();
                     }
-                    if ok_lams && (self.m.p.uses[cur as usize] & 1) == 0 {
+                    if ok_lams && (self.m.p.uses(cur) & 1) == 0 {
                         // Unused induction hypothesis (`Nat.casesOn`, `List.casesOn`, all `match`es)!
                         let mut fbind = Vec::with_capacity(n_fields + 1);
                         for k in 0..n_fields {
@@ -3203,7 +3199,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                                             fuel - 1,
                                         );
                                     }
-                                    if (self.m.p.uses[fv as usize] & (BVAR_MASK | HIGH_USE)) == 0 {
+                                    if (self.m.p.uses(fv) & (BVAR_MASK | HIGH_USE)) == 0 {
                                         return self.is_verified_nat_zero_expr(fv, fuel - 1);
                                     }
                                 }
@@ -3389,7 +3385,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                 TAG_LAM => stack.push((n.b(), depth + 1)),
                 TAG_LET => {
                     let (_, val_e) = self.m.p.lets[n.a() as usize];
-                    if (self.m.p.uses[n.b() as usize] & 1) != 0 {
+                    if (self.m.p.uses(n.b()) & 1) != 0 {
                         stack.push((val_e, depth));
                     }
                     stack.push((n.b(), depth + 1));
@@ -3660,8 +3656,8 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                     return None;
                 }
                 let body = l2.b();
-                let below_used = (self.m.p.uses[body as usize] & 1) != 0;
-                let x_used = (self.m.p.uses[l1.b() as usize] & 1) != 0;
+                let below_used = (self.m.p.uses(body) & 1) != 0;
+                let x_used = (self.m.p.uses(l1.b()) & 1) != 0;
                 StepFn::InlineLam {
                     body,
                     x_used,
@@ -3700,11 +3696,11 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                     return None;
                 }
                 let body = l2.b();
-                let below_used = (self.m.p.uses[body as usize] & 1) != 0;
-                let x_used = (self.m.p.uses[l1.b() as usize] & 1) != 0;
+                let below_used = (self.m.p.uses(body) & 1) != 0;
+                let x_used = (self.m.p.uses(l1.b()) & 1) != 0;
                 let mut prefix_bindings = Vec::with_capacity(f_prefix.len());
                 for (k, &pe) in f_prefix.iter().enumerate() {
-                    if (self.m.p.uses[prefix_bodies[k] as usize] & 1) == 0 {
+                    if (self.m.p.uses(prefix_bodies[k]) & 1) == 0 {
                         prefix_bindings.push(CompileBinding::Unused);
                     } else {
                         let r = self.compile_val_expr(pe, 0, block_ops, base_reg, depth - 1)?;

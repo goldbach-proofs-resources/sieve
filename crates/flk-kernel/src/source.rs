@@ -195,8 +195,61 @@ pub(crate) const fn uses_under_binder(body_lo: u32, body_hi: u32) -> (u32, u32) 
     }
 }
 
-/// Compact 8-byte hot source expression node (packed in a single `u64` so
-/// `OwnedProgram::exprs: Vec<u64>` allocates via OS demand-zero CoW pages).
+/// Fused 12-byte hot source expression node pairing `(a_tag, b)` with its 32-bit
+/// free-variable and open-level `uses` summary (zero extra RSS vs separate `Vec<u64>`
+/// and `Vec<u32>`, while unifying bounds checks, pointer loads, cache-line fetches, and
+/// `DirectAppWriter` pushes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SrcNode {
+    pub(crate) a_tag: u32,
+    pub(crate) b: u32,
+    pub(crate) uses: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<SrcNode>() == 12);
+
+impl SrcNode {
+    #[inline(always)]
+    pub(crate) const fn new(tag: u32, a: u32, b: u32, uses: u32) -> Self {
+        Self {
+            a_tag: (tag << 28) | (a & A_MASK),
+            b,
+            uses,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn from_expr(expr: SrcExpr, uses: u32) -> Self {
+        Self {
+            a_tag: expr.0 as u32,
+            b: (expr.0 >> 32) as u32,
+            uses,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn expr(self) -> SrcExpr {
+        SrcExpr((self.a_tag as u64) | ((self.b as u64) << 32))
+    }
+
+    #[inline(always)]
+    pub(crate) const fn tag(self) -> u32 {
+        self.a_tag >> 28
+    }
+
+    #[inline(always)]
+    pub(crate) const fn a(self) -> u32 {
+        self.a_tag & A_MASK
+    }
+
+    #[inline(always)]
+    pub(crate) const fn b(self) -> u32 {
+        self.b
+    }
+}
+
+/// Compact 8-byte hot source expression node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SrcExpr(pub(crate) u64);
 
@@ -561,8 +614,7 @@ impl DefFast {
 }
 
 pub(crate) fn is_def_body_binder_free(
-    exprs: &[u64],
-    uses: &[u32],
+    nodes: &[SrcNode],
     e: E,
     arity: usize,
     depth: u8,
@@ -572,41 +624,31 @@ pub(crate) fn is_def_body_binder_free(
         return false;
     }
     *fuel -= 1;
-    let Some(&u) = uses.get(e as usize) else {
+    let Some(&node) = nodes.get(e as usize) else {
         return false;
     };
-    if (u & BVAR_MASK) == 0 {
+    if (node.uses & BVAR_MASK) == 0 {
         return true;
     }
-    let Some(&raw) = exprs.get(e as usize) else {
-        return false;
-    };
-    let node = SrcExpr::from_raw(raw);
     match node.tag() {
         TAG_BVAR => (node.b() as usize) < arity,
-        TAG_PROJ => {
-            depth > 0 && is_def_body_binder_free(exprs, uses, node.b(), arity, depth - 1, fuel)
-        }
+        TAG_PROJ => depth > 0 && is_def_body_binder_free(nodes, node.b(), arity, depth - 1, fuel),
         TAG_APP => {
             if depth == 0 {
                 return false;
             }
             let mut cur = node;
             loop {
-                if !is_def_body_binder_free(exprs, uses, cur.b(), arity, depth - 1, fuel) {
+                if !is_def_body_binder_free(nodes, cur.b(), arity, depth - 1, fuel) {
                     return false;
                 }
                 let next_e = cur.a();
-                let Some(&nu) = uses.get(next_e as usize) else {
+                let Some(&next) = nodes.get(next_e as usize) else {
                     return false;
                 };
-                if (nu & BVAR_MASK) == 0 {
+                if (next.uses & BVAR_MASK) == 0 {
                     return true;
                 }
-                let Some(&nraw) = exprs.get(next_e as usize) else {
-                    return false;
-                };
-                let next = SrcExpr::from_raw(nraw);
                 if next.tag() == TAG_APP {
                     if *fuel == 0 {
                         return false;
@@ -615,7 +657,7 @@ pub(crate) fn is_def_body_binder_free(
                     cur = next;
                     continue;
                 }
-                return is_def_body_binder_free(exprs, uses, next_e, arity, depth - 1, fuel);
+                return is_def_body_binder_free(nodes, next_e, arity, depth - 1, fuel);
             }
         }
         _ => false,
@@ -623,15 +665,14 @@ pub(crate) fn is_def_body_binder_free(
 }
 
 /// Classify a `Def` RHS once at build time into a zero-overhead `DefFast` template.
-pub(crate) fn classify_def_fast(exprs: &[u64], uses: &[u32], rhs: E) -> DefFast {
+pub(crate) fn classify_def_fast(nodes: &[SrcNode], rhs: E) -> DefFast {
     const MAX_ARITY: usize = 8191;
     let mut body_e = rhs;
     let mut arity = 0usize;
     while arity < MAX_ARITY {
-        let Some(&raw) = exprs.get(body_e as usize) else {
+        let Some(&node) = nodes.get(body_e as usize) else {
             return DefFast::NONE;
         };
-        let node = SrcExpr::from_raw(raw);
         if node.tag() != TAG_LAM {
             break;
         }
@@ -641,10 +682,9 @@ pub(crate) fn classify_def_fast(exprs: &[u64], uses: &[u32], rhs: E) -> DefFast 
     if arity == 0 {
         return DefFast::NONE;
     }
-    let Some(&raw) = exprs.get(body_e as usize) else {
+    let Some(&node) = nodes.get(body_e as usize) else {
         return DefFast::NONE;
     };
-    let node = SrcExpr::from_raw(raw);
     if node.tag() == TAG_BVAR {
         let idx = node.b() as usize;
         if idx < arity {
@@ -653,8 +693,7 @@ pub(crate) fn classify_def_fast(exprs: &[u64], uses: &[u32], rhs: E) -> DefFast 
         return DefFast::NONE;
     }
     if node.tag() == TAG_PROJ {
-        if let Some(&iraw) = exprs.get(node.b() as usize) {
-            let inner = SrcExpr::from_raw(iraw);
+        if let Some(&inner) = nodes.get(node.b() as usize) {
             if inner.tag() == TAG_BVAR {
                 let idx = inner.b() as usize;
                 if idx < arity {
@@ -663,12 +702,9 @@ pub(crate) fn classify_def_fast(exprs: &[u64], uses: &[u32], rhs: E) -> DefFast 
             }
         }
     }
-    let Some(&bu) = uses.get(body_e as usize) else {
-        return DefFast::NONE;
-    };
-    let open_levels = (bu & OPEN_LEVELS) != 0;
+    let open_levels = (node.uses & OPEN_LEVELS) != 0;
     let mut fuel = 32u8;
-    if is_def_body_binder_free(exprs, uses, body_e, arity, 10, &mut fuel) {
+    if is_def_body_binder_free(nodes, body_e, arity, 10, &mut fuel) {
         return DefFast::binder_free(arity as u16, body_e, open_levels);
     }
     DefFast::NONE
@@ -806,27 +842,25 @@ pub(crate) fn level_syntactically_nonzero(levels: &[LevelNode], l: u32, depth: u
 /// or a syntactically non-zero `Sort(l)` (`returns_type`) after peeling exact `expected_pis`
 /// (`num_params + num_indices`) `Pi` binders. Conservative: returns `(false, false)` otherwise.
 pub(crate) fn classify_ind_sort(
-    exprs: &[u64],
+    nodes: &[SrcNode],
     levels: &[LevelNode],
     mut e: E,
     expected_pis: u32,
 ) -> (bool, bool) {
     let mut n_pis = 0u32;
     while n_pis < expected_pis {
-        let Some(&raw) = exprs.get(e as usize) else {
+        let Some(&node) = nodes.get(e as usize) else {
             return (false, false);
         };
-        let node = SrcExpr::from_raw(raw);
         if node.tag() != TAG_PI {
             return (false, false);
         }
         e = node.b();
         n_pis += 1;
     }
-    let Some(&raw) = exprs.get(e as usize) else {
+    let Some(&node) = nodes.get(e as usize) else {
         return (false, false);
     };
-    let node = SrcExpr::from_raw(raw);
     if node.tag() != TAG_SORT {
         return (false, false);
     }
@@ -872,7 +906,7 @@ pub(crate) const SORT_ARITY_TYPE_BIT: u8 = 0x80;
 pub(crate) const SORT_ARITY_MASK: u8 = 0x7F;
 
 pub(crate) fn classify_decl_sort_arity(
-    exprs: &[u64],
+    nodes: &[SrcNode],
     levels: &[LevelNode],
     ty: E,
     kind: DeclKind,
@@ -886,10 +920,9 @@ pub(crate) fn classify_decl_sort_arity(
     let mut e = ty;
     let mut n_pis = 0u8;
     loop {
-        let Some(&raw) = exprs.get(e as usize) else {
+        let Some(&node) = nodes.get(e as usize) else {
             return SORT_ARITY_NONE;
         };
-        let node = SrcExpr::from_raw(raw);
         if node.tag() == TAG_PI {
             if n_pis >= 126 {
                 return SORT_ARITY_NONE;
@@ -900,10 +933,9 @@ pub(crate) fn classify_decl_sort_arity(
             break;
         }
     }
-    let Some(&raw) = exprs.get(e as usize) else {
+    let Some(&node) = nodes.get(e as usize) else {
         return SORT_ARITY_NONE;
     };
-    let node = SrcExpr::from_raw(raw);
     if node.tag() != TAG_SORT {
         return SORT_ARITY_NONE;
     }
@@ -922,7 +954,7 @@ pub(crate) fn classify_decl_sort_arity(
 /// return `k` (`0..=126`); otherwise return `SORT_ARITY_NONE`.
 #[allow(clippy::too_many_arguments)]
 fn pi_sort0_arity(
-    exprs: &[u64],
+    nodes: &[SrcNode],
     levels: &[LevelNode],
     lists: &Lists,
     decls: &[DeclEntry],
@@ -935,10 +967,9 @@ fn pi_sort0_arity(
     }
     let mut n_pis = 0u8;
     loop {
-        let Some(&raw) = exprs.get(e as usize) else {
+        let Some(&node) = nodes.get(e as usize) else {
             return SORT_ARITY_NONE;
         };
-        let node = SrcExpr::from_raw(raw);
         match node.tag() {
             TAG_PI => {
                 if n_pis >= 126 {
@@ -960,10 +991,9 @@ fn pi_sort0_arity(
                 let mut arity = 0usize;
                 let mut cur_e = e;
                 let head = loop {
-                    let Some(&r) = exprs.get(cur_e as usize) else {
+                    let Some(&n) = nodes.get(cur_e as usize) else {
                         return SORT_ARITY_NONE;
                     };
-                    let n = SrcExpr::from_raw(r);
                     if n.tag() == TAG_APP {
                         if arity < 8 {
                             rev_args[arity] = n.b();
@@ -999,7 +1029,7 @@ fn pi_sort0_arity(
                         if arity == fa && fidx < fa {
                             let inner_e = rev_args[fa - 1 - fidx];
                             let inner = pi_sort0_arity(
-                                exprs,
+                                nodes,
                                 levels,
                                 lists,
                                 decls,
@@ -1028,7 +1058,7 @@ fn pi_sort0_arity(
 /// `Prop` (`Sort 0`) for ALL universe level instantiations and ALL well-typed outer arguments.
 #[allow(clippy::too_many_arguments)]
 fn expr_is_always_prop(
-    exprs: &[u64],
+    nodes: &[SrcNode],
     levels: &[LevelNode],
     lists: &Lists,
     decls: &[DeclEntry],
@@ -1045,10 +1075,9 @@ fn expr_is_always_prop(
     }
     let mut pi_hops = 0usize;
     while pi_hops < 64 {
-        let Some(&raw) = exprs.get(e as usize) else {
+        let Some(&node) = nodes.get(e as usize) else {
             return false;
         };
-        let node = SrcExpr::from_raw(raw);
         if node.tag() == TAG_PI {
             e = node.b();
             inner_pis += 1;
@@ -1060,10 +1089,9 @@ fn expr_is_always_prop(
     let mut rev_args = [0u32; 32];
     let mut arity = 0usize;
     let head = loop {
-        let Some(&raw) = exprs.get(e as usize) else {
+        let Some(&node) = nodes.get(e as usize) else {
             return false;
         };
-        let node = SrcExpr::from_raw(raw);
         if node.tag() == TAG_APP {
             if arity < 32 {
                 rev_args[arity] = node.b();
@@ -1107,11 +1135,10 @@ fn expr_is_always_prop(
                 let mut cur = d.ty;
                 let mut ok = true;
                 for _ in 0..arity {
-                    let Some(&r) = exprs.get(cur as usize) else {
+                    let Some(&n) = nodes.get(cur as usize) else {
                         ok = false;
                         break;
                     };
-                    let n = SrcExpr::from_raw(r);
                     if n.tag() != TAG_PI {
                         ok = false;
                         break;
@@ -1119,8 +1146,7 @@ fn expr_is_always_prop(
                     cur = n.b();
                 }
                 if ok {
-                    if let Some(&r) = exprs.get(cur as usize) {
-                        let tail = SrcExpr::from_raw(r);
+                    if let Some(&tail) = nodes.get(cur as usize) {
                         if tail.tag() == TAG_SORT
                             && level_inst_is_always_zero(
                                 levels,
@@ -1147,7 +1173,7 @@ fn expr_is_always_prop(
                     if arity == fa && arity <= 32 && fidx < fa {
                         let inner_e = rev_args[fa - 1 - fidx];
                         return expr_is_always_prop(
-                            exprs,
+                            nodes,
                             levels,
                             lists,
                             decls,
@@ -1183,13 +1209,12 @@ fn expr_is_always_prop(
 
 /// True iff `rhs` (after peeling leading `TAG_LAM`s and walking a `TAG_APP` spine)
 /// heads a `DeclKind::Ctor` constant, gating `reduce.rs::try_lazy_proj_def_chain`.
-fn def_rhs_heads_ctor(exprs: &[u64], decls: &[DeclEntry], by_name: &[u32], mut e: E) -> bool {
+fn def_rhs_heads_ctor(nodes: &[SrcNode], decls: &[DeclEntry], by_name: &[u32], mut e: E) -> bool {
     let mut hops = 0usize;
     while hops < 128 {
-        let Some(&raw) = exprs.get(e as usize) else {
+        let Some(&node) = nodes.get(e as usize) else {
             return false;
         };
-        let node = SrcExpr::from_raw(raw);
         if node.tag() != TAG_LAM {
             break;
         }
@@ -1198,10 +1223,9 @@ fn def_rhs_heads_ctor(exprs: &[u64], decls: &[DeclEntry], by_name: &[u32], mut e
     }
     let mut app_hops = 0usize;
     while app_hops < 128 {
-        let Some(&raw) = exprs.get(e as usize) else {
+        let Some(&node) = nodes.get(e as usize) else {
             return false;
         };
-        let node = SrcExpr::from_raw(raw);
         if node.tag() == TAG_APP {
             e = node.a();
             app_hops += 1;
@@ -1222,7 +1246,7 @@ fn def_rhs_heads_ctor(exprs: &[u64], decls: &[DeclEntry], by_name: &[u32], mut e
 /// Bit `i` (`0 <= i < 64`) is `1` iff parameter `i`'s domain is guaranteed to inhabit `Sort 0`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_decl_prop_dom(
-    exprs: &[u64],
+    nodes: &[SrcNode],
     levels: &[LevelNode],
     lists: &Lists,
     decls: &[DeclEntry],
@@ -1234,16 +1258,15 @@ pub(crate) fn compute_decl_prop_dom(
     let mut bvar_prop_arity = [SORT_ARITY_NONE; 64];
     let mut mask = 0u64;
     for i in 0..64 {
-        let Some(&raw) = exprs.get(ty as usize) else {
+        let Some(&node) = nodes.get(ty as usize) else {
             break;
         };
-        let node = SrcExpr::from_raw(raw);
         if node.tag() != TAG_PI {
             break;
         }
         let dom = node.a();
         if expr_is_always_prop(
-            exprs,
+            nodes,
             levels,
             lists,
             decls,
@@ -1257,7 +1280,7 @@ pub(crate) fn compute_decl_prop_dom(
         ) {
             mask |= 1u64 << i;
         }
-        bvar_prop_arity[i] = pi_sort0_arity(exprs, levels, lists, decls, by_name, dom, 0);
+        bvar_prop_arity[i] = pi_sort0_arity(nodes, levels, lists, decls, by_name, dom, 0);
         ty = node.b();
     }
     mask
@@ -1266,7 +1289,7 @@ pub(crate) fn compute_decl_prop_dom(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decl_kind_flag(
     kind: DeclKind,
-    exprs: &[u64],
+    nodes: &[SrcNode],
     decls: &[DeclEntry],
     by_name: &[u32],
     inds: &[IndEntry],
@@ -1276,7 +1299,7 @@ pub(crate) fn decl_kind_flag(
 ) -> u16 {
     match kind {
         DeclKind::Def { rhs, .. } => {
-            if def_rhs_heads_ctor(exprs, decls, by_name, rhs) {
+            if def_rhs_heads_ctor(nodes, decls, by_name, rhs) {
                 NAME_FLAG_DEF | NAME_FLAG_CTOR_DEF
             } else {
                 NAME_FLAG_DEF
@@ -1364,7 +1387,7 @@ pub(crate) struct RecRuleEntry {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn detect_rec_rule_shape(
-    exprs: &[u64],
+    nodes: &[SrcNode],
     lists: &Lists,
     levels: &[LevelNode],
     rec_name: Name,
@@ -1379,10 +1402,9 @@ pub(crate) fn detect_rec_rule_shape(
     };
     let mut cur = rhs;
     for _ in 0..total_lams {
-        let Some(&raw) = exprs.get(cur as usize) else {
+        let Some(&node) = nodes.get(cur as usize) else {
             return (u32::MAX, u8::MAX);
         };
-        let node = SrcExpr::from_raw(raw);
         if node.tag() != TAG_LAM {
             return (u32::MAX, u8::MAX);
         }
@@ -1393,26 +1415,23 @@ pub(crate) fn detect_rec_rule_shape(
     // 1. Try standard non-recursive shape: `p_m f_0 .. f_{F-1}`.
     let check_head_and_fields = |mut c: E| -> u32 {
         for expected_bvar in 0..n_fields {
-            let Some(&raw) = exprs.get(c as usize) else {
+            let Some(&node) = nodes.get(c as usize) else {
                 return u32::MAX;
             };
-            let node = SrcExpr::from_raw(raw);
             if node.tag() != TAG_APP {
                 return u32::MAX;
             }
-            let Some(&arg_raw) = exprs.get(node.b() as usize) else {
+            let Some(&arg) = nodes.get(node.b() as usize) else {
                 return u32::MAX;
             };
-            let arg = SrcExpr::from_raw(arg_raw);
             if arg.tag() != TAG_BVAR || arg.b() != expected_bvar {
                 return u32::MAX;
             }
             c = node.a();
         }
-        let Some(&head_raw) = exprs.get(c as usize) else {
+        let Some(&head) = nodes.get(c as usize) else {
             return u32::MAX;
         };
-        let head = SrcExpr::from_raw(head_raw);
         if head.tag() != TAG_BVAR {
             return u32::MAX;
         }
@@ -1433,10 +1452,9 @@ pub(crate) fn detect_rec_rule_shape(
     if num_indices != 0 || n_fields == 0 || n_fields > u32::from(u8::MAX) {
         return (u32::MAX, u8::MAX);
     }
-    let Some(&outer_raw) = exprs.get(body_root as usize) else {
+    let Some(&outer) = nodes.get(body_root as usize) else {
         return (u32::MAX, u8::MAX);
     };
-    let outer = SrcExpr::from_raw(outer_raw);
     if outer.tag() != TAG_APP {
         return (u32::MAX, u8::MAX);
     }
@@ -1445,43 +1463,38 @@ pub(crate) fn detect_rec_rule_shape(
         return (u32::MAX, u8::MAX);
     }
     // Verify `outer.b()` is `rec_name.{rec_level_params} p_0 .. p_{P-1} f_r`.
-    let Some(&ih_raw) = exprs.get(outer.b() as usize) else {
+    let Some(&ih) = nodes.get(outer.b() as usize) else {
         return (u32::MAX, u8::MAX);
     };
-    let ih = SrcExpr::from_raw(ih_raw);
     if ih.tag() != TAG_APP {
         return (u32::MAX, u8::MAX);
     }
-    let Some(&rf_raw) = exprs.get(ih.b() as usize) else {
+    let Some(&rf_node) = nodes.get(ih.b() as usize) else {
         return (u32::MAX, u8::MAX);
     };
-    let rf_node = SrcExpr::from_raw(rf_raw);
     if rf_node.tag() != TAG_BVAR || rf_node.b() >= n_fields {
         return (u32::MAX, u8::MAX);
     }
     let rec_field = (n_fields - 1 - rf_node.b()) as u8;
     let mut rc = ih.a();
     for p_from_end in 0..n_prefix {
-        let Some(&r_raw) = exprs.get(rc as usize) else {
+        let Some(&r_node) = nodes.get(rc as usize) else {
             return (u32::MAX, u8::MAX);
         };
-        let r_node = SrcExpr::from_raw(r_raw);
         if r_node.tag() != TAG_APP {
             return (u32::MAX, u8::MAX);
         }
-        let Some(&a_raw) = exprs.get(r_node.b() as usize) else {
+        let Some(&a_node) = nodes.get(r_node.b() as usize) else {
             return (u32::MAX, u8::MAX);
         };
-        let a_node = SrcExpr::from_raw(a_raw);
         if a_node.tag() != TAG_BVAR || a_node.b() != n_fields + p_from_end {
             return (u32::MAX, u8::MAX);
         }
         rc = r_node.a();
     }
-    let Some(&head_raw) = exprs.get(rc as usize) else {
+    let Some(&head_node) = nodes.get(rc as usize) else {
         return (u32::MAX, u8::MAX);
     };
-    let head_node = SrcExpr::from_raw(head_raw);
     if head_node.tag() != TAG_CONST || head_node.a() != rec_name {
         return (u32::MAX, u8::MAX);
     }
@@ -1570,8 +1583,7 @@ pub(crate) struct SyncWaveDelta {
 /// Owned, incrementally extendable hot source tables for `kernel_v2`.
 /// Shared by both one-shot `check_arena_v2` and multi-wave `StreamingV2Session`.
 pub(crate) struct OwnedProgram {
-    pub(crate) exprs: Vec<u64>,
-    pub(crate) uses: Vec<u32>,
+    pub(crate) nodes: Vec<SrcNode>,
     pub(crate) uses_hi: PagedHighUses,
     pub(crate) lets: Vec<(E, E)>,
     pub(crate) projs: Vec<(Name, u32)>,
@@ -1630,13 +1642,12 @@ pub(crate) struct ProgramView<'a> {
     pub(crate) owned: &'a OwnedProgram,
     pub(crate) cold: ColdNames<'a>,
     /// Direct slice caches eliminating double indirection through `owned` on the hottest reads.
-    pub(crate) exprs: &'a [u64],
+    pub(crate) nodes: &'a [SrcNode],
     pub(crate) decls: &'a [DeclEntry],
     pub(crate) by_name: &'a [u32],
     pub(crate) name_flags: &'a [u16],
     pub(crate) decl_sort_arity: &'a [u8],
     pub(crate) decl_prop_dom: &'a [u64],
-    pub(crate) uses: &'a [u32],
     pub(crate) uses_hi: &'a PagedHighUses,
     pub(crate) big: &'a [BigUint],
     pub(crate) strings: &'a [Box<str>],
@@ -1846,17 +1857,21 @@ fn expr_mentions_const(arena: &GlobalArena, root: ExprId, target: NameId) -> boo
     false
 }
 
-fn expr_mentions_const_src(exprs: &[u64], lets: &[(E, E)], root: ExprId, target: NameId) -> bool {
+fn expr_mentions_const_src(
+    nodes: &[SrcNode],
+    lets: &[(E, E)],
+    root: ExprId,
+    target: NameId,
+) -> bool {
     let mut stack = vec![root.0];
     let mut seen = FxHashSet::default();
     while let Some(id) = stack.pop() {
         if !seen.insert(id) {
             continue;
         }
-        let Some(&raw) = exprs.get(id as usize) else {
+        let Some(&node) = nodes.get(id as usize) else {
             continue;
         };
-        let node = SrcExpr::from_raw(raw);
         match node.tag() {
             TAG_CONST => {
                 if node.a() == target.0 {
@@ -1916,7 +1931,7 @@ fn compute_node_uses(
     lets: &[(E, E)],
     lists: &Lists,
     level_open: &[bool],
-    uses: &[u32],
+    nodes: &[SrcNode],
     uses_hi: &PagedHighUses,
 ) -> (u32, u32) {
     match node.tag() {
@@ -1942,8 +1957,8 @@ fn compute_node_uses(
         TAG_APP => {
             let a = node.a();
             let b = node.b();
-            let ua = uses.get(a as usize).copied().unwrap_or(0);
-            let ub = uses.get(b as usize).copied().unwrap_or(0);
+            let ua = nodes.get(a as usize).map_or(0, |n| n.uses);
+            let ub = nodes.get(b as usize).map_or(0, |n| n.uses);
             let lo = ua | ub;
             let hi = if (lo & HIGH_USE) != 0 {
                 let ha = if (ua & HIGH_USE) != 0 {
@@ -1965,8 +1980,8 @@ fn compute_node_uses(
         TAG_LAM | TAG_PI => {
             let a = node.a();
             let b = node.b();
-            let ua = uses.get(a as usize).copied().unwrap_or(0);
-            let ub = uses.get(b as usize).copied().unwrap_or(0);
+            let ua = nodes.get(a as usize).map_or(0, |n| n.uses);
+            let ub = nodes.get(b as usize).map_or(0, |n| n.uses);
             let hb = if (ub & HIGH_USE) != 0 {
                 uses_hi.get(b)
             } else {
@@ -1989,9 +2004,9 @@ fn compute_node_uses(
         TAG_LET => {
             let (ty, val) = lets[node.a() as usize];
             let b = node.b();
-            let ut = uses.get(ty as usize).copied().unwrap_or(0);
-            let uv = uses.get(val as usize).copied().unwrap_or(0);
-            let ub = uses.get(b as usize).copied().unwrap_or(0);
+            let ut = nodes.get(ty as usize).map_or(0, |n| n.uses);
+            let uv = nodes.get(val as usize).map_or(0, |n| n.uses);
+            let ub = nodes.get(b as usize).map_or(0, |n| n.uses);
             let hb = if (ub & HIGH_USE) != 0 {
                 uses_hi.get(b)
             } else {
@@ -2018,7 +2033,7 @@ fn compute_node_uses(
         }
         TAG_PROJ => {
             let b = node.b();
-            let ub = uses.get(b as usize).copied().unwrap_or(0);
+            let ub = nodes.get(b as usize).map_or(0, |n| n.uses);
             let hb = if (ub & HIGH_USE) != 0 {
                 uses_hi.get(b)
             } else {
@@ -2030,29 +2045,27 @@ fn compute_node_uses(
     }
 }
 
-/// Populate exact 61-bit `(uses[start..n], uses_hi)` for `exprs[start..n]`.
+/// Populate exact 61-bit `(nodes[start..n].uses, uses_hi)` in place.
 /// Fast-paths strictly topological arenas (`child < i`) in a single linear pass with zero
 /// auxiliary stack/visited allocations, seamlessly falling back to iterative post-order DFS
 /// if any node in `start..n` references a forward `ExprId >= i`.
 fn sync_uses_range(
-    exprs: &[u64],
+    nodes: &mut [SrcNode],
     lets: &[(E, E)],
     levels: &[LevelNode],
     lists: &Lists,
     start: usize,
-    uses: &mut Vec<u32>,
     uses_hi: &mut PagedHighUses,
 ) {
-    let n = exprs.len();
+    let n = nodes.len();
     if start >= n {
         return;
     }
     let level_open = compute_level_open(levels);
-    uses.resize(n, 0);
 
     let mut non_topo = false;
     for i in start..n {
-        let node = SrcExpr::from_raw(exprs[i]);
+        let node = nodes[i].expr();
         let has_fwd = match node.tag() {
             TAG_APP | TAG_LAM | TAG_PI => (node.a() as usize) >= i || (node.b() as usize) >= i,
             TAG_LET => {
@@ -2066,8 +2079,8 @@ fn sync_uses_range(
             non_topo = true;
             break;
         }
-        let (lo, hi) = compute_node_uses(node, lets, lists, &level_open, uses, uses_hi);
-        uses[i] = lo;
+        let (lo, hi) = compute_node_uses(node, lets, lists, &level_open, nodes, uses_hi);
+        nodes[i].uses = lo;
         if hi != 0 {
             uses_hi.set(i as E, hi);
         }
@@ -2092,7 +2105,7 @@ fn sync_uses_range(
                 }
                 visited[i] = 1;
                 stack.push((i, true));
-                let node = SrcExpr::from_raw(exprs[i]);
+                let node = nodes[i].expr();
                 match node.tag() {
                     TAG_APP | TAG_LAM | TAG_PI => {
                         let a = node.a() as usize;
@@ -2121,9 +2134,9 @@ fn sync_uses_range(
                     _ => {}
                 }
             } else {
-                let node = SrcExpr::from_raw(exprs[i]);
-                let (lo, hi) = compute_node_uses(node, lets, lists, &level_open, uses, uses_hi);
-                uses[i] = lo;
+                let node = nodes[i].expr();
+                let (lo, hi) = compute_node_uses(node, lets, lists, &level_open, nodes, uses_hi);
+                nodes[i].uses = lo;
                 if hi != 0 {
                     uses_hi.set(i as E, hi);
                 }
@@ -2812,8 +2825,7 @@ fn validate_packed_expr_in_place(
 impl OwnedProgram {
     pub(crate) fn new() -> Self {
         Self {
-            exprs: Vec::new(),
-            uses: Vec::new(),
+            nodes: Vec::new(),
             uses_hi: PagedHighUses::default(),
             lets: Vec::new(),
             projs: Vec::new(),
@@ -2959,7 +2971,7 @@ impl OwnedProgram {
         owned.v320 = arena.format_version.as_deref() == Some("3.2.0");
         owned.lists = Lists::with_singletons(arena.levels.len());
         let reserved_singletons = owned.lists.singletons.len();
-        owned.exprs = std::mem::take(&mut arena.expr_packed);
+        let mut raw_exprs = std::mem::take(&mut arena.expr_packed);
         owned.lets = std::mem::take(&mut arena.expr_wide.lets);
         owned.projs = std::mem::take(&mut arena.expr_wide.projs);
         owned.nat64s = std::mem::take(&mut arena.expr_wide.nat64s);
@@ -3002,7 +3014,7 @@ impl OwnedProgram {
 
                 let chunks: Vec<ConsumeChunk> = std::thread::scope(|scope| {
                     let mut handles = Vec::with_capacity(eff);
-                    for (chunk_i, slice) in owned.exprs.chunks(chunk_len).enumerate() {
+                    for (chunk_i, slice) in raw_exprs.chunks(chunk_len).enumerate() {
                         let base_idx = chunk_i * chunk_len;
                         handles.push(scope.spawn(move || -> R<ConsumeChunk> {
                             let mut chunk = ConsumeChunk {
@@ -3063,7 +3075,7 @@ impl OwnedProgram {
                     owned.mdata_bits.resize(n.div_ceil(64), 0);
                     owned.mdata_target.reserve(all_mdata.len());
                     for &idx in &all_mdata {
-                        let inner = strip_mdata_slices(&owned.exprs, &[], idx)?;
+                        let inner = strip_mdata_slices(&raw_exprs, &[], idx)?;
                         if (inner as usize) >= n {
                             return Err(V2Error::invalid(
                                 "INVALID_EXPR",
@@ -3079,8 +3091,7 @@ impl OwnedProgram {
                 let mdata_target_ref = &owned.mdata_target;
 
                 std::thread::scope(|scope| {
-                    for ((out_slice, chunk), remap) in owned
-                        .exprs
+                    for ((out_slice, chunk), remap) in raw_exprs
                         .chunks_mut(chunk_len)
                         .zip(chunks.iter())
                         .zip(list_remaps.iter())
@@ -3147,7 +3158,7 @@ impl OwnedProgram {
                     }
                     for idx in all_mdata {
                         let inner = owned.mdata_target[&idx];
-                        owned.exprs[idx as usize] = owned.exprs[inner as usize];
+                        raw_exprs[idx as usize] = raw_exprs[inner as usize];
                     }
                 }
             }
@@ -3158,7 +3169,7 @@ impl OwnedProgram {
             let projs_ref = &owned.projs;
             let const_spans_ref = &arena.expr_wide.const_spans;
             let cold_levels_ref = &arena.cold_levels;
-            for (idx, slot) in owned.exprs.iter_mut().enumerate() {
+            for (idx, slot) in raw_exprs.iter_mut().enumerate() {
                 let p = PackedExpr::from_raw(*slot);
                 let mut rewrite_list: Option<List> = None;
                 validate_packed_expr_in_place(
@@ -3190,7 +3201,7 @@ impl OwnedProgram {
                 owned.mdata_bits.resize(n.div_ceil(64), 0);
                 owned.mdata_target.reserve(all_mdata.len());
                 for &idx in &all_mdata {
-                    let inner = strip_mdata_slices(&owned.exprs, &[], idx)?;
+                    let inner = strip_mdata_slices(&raw_exprs, &[], idx)?;
                     if (inner as usize) >= n {
                         return Err(V2Error::invalid(
                             "INVALID_EXPR",
@@ -3209,7 +3220,7 @@ impl OwnedProgram {
                         id
                     }
                 };
-                for slot in &mut owned.exprs {
+                for slot in &mut raw_exprs {
                     let cur = SrcExpr::from_raw(*slot);
                     match cur.tag() {
                         TAG_APP | TAG_LAM | TAG_PI => {
@@ -3238,13 +3249,17 @@ impl OwnedProgram {
                 }
                 for idx in all_mdata {
                     let inner = owned.mdata_target[&idx];
-                    owned.exprs[idx as usize] = owned.exprs[inner as usize];
+                    raw_exprs[idx as usize] = raw_exprs[inner as usize];
                 }
             }
         }
 
+        owned.nodes = raw_exprs
+            .into_iter()
+            .map(|r| SrcNode::from_expr(SrcExpr::from_raw(r), 0))
+            .collect();
         owned.synced_exprs = n;
-        owned.sync_uses(&arena.levels);
+        owned.sync_uses_from(0, &arena.levels);
         // Drop level-span tables immediately before syncing declarations.
         arena.expr_wide.const_spans = Vec::new();
         arena.cold_levels = Vec::new();
@@ -3259,7 +3274,7 @@ impl OwnedProgram {
             }
             check_reexport_cycles_on_src(
                 arena,
-                &owned.exprs,
+                &owned.nodes,
                 &owned.lets,
                 &owned.projs,
                 &arena.extra_theorems,
@@ -3272,7 +3287,7 @@ impl OwnedProgram {
     }
 
     fn expr_alpha_equiv_src(&self, arena: &GlobalArena, lhs: ExprId, rhs: ExprId) -> bool {
-        let n = self.exprs.len();
+        let n = self.nodes.len();
         if (lhs.0 as usize) >= n || (rhs.0 as usize) >= n {
             return false;
         }
@@ -3285,13 +3300,10 @@ impl OwnedProgram {
             if a == b || !seen.insert((a, b)) {
                 continue;
             }
-            let (Some(&raw_a), Some(&raw_b)) =
-                (self.exprs.get(a as usize), self.exprs.get(b as usize))
+            let (Some(&ea), Some(&eb)) = (self.nodes.get(a as usize), self.nodes.get(b as usize))
             else {
                 return false;
             };
-            let ea = SrcExpr::from_raw(raw_a);
-            let eb = SrcExpr::from_raw(raw_b);
             if ea.tag() != eb.tag() {
                 return false;
             }
@@ -3505,7 +3517,7 @@ impl OwnedProgram {
         expr: ExprId,
     ) -> R<E> {
         let idx = expr.0 as usize;
-        if idx >= self.exprs.len() {
+        if idx >= self.nodes.len() {
             return Err(V2Error::invalid(
                 "INVALID_EXPR",
                 format!(
@@ -3544,7 +3556,7 @@ impl OwnedProgram {
                     expr_has_loose_bvar_exact(arena, expr)
                 } else {
                     expr_has_loose_bvar_exact_src(
-                        &self.exprs,
+                        &self.nodes,
                         &self.lets,
                         &arena.expr_uses,
                         &arena.expr_wide,
@@ -3596,7 +3608,7 @@ impl OwnedProgram {
                 safety: DefinitionSafety::Partial,
                 ..
             } if arena.names.is_last_seg_str(*name, "_unsafe_rec")
-                || expr_mentions_const_src(&self.exprs, &self.lets, *val, *name)
+                || expr_mentions_const_src(&self.nodes, &self.lets, *val, *name)
         )
     }
 
@@ -3620,14 +3632,14 @@ impl OwnedProgram {
             if workers > 1 && arena.expr_packed.len() >= 65_536 {
                 owned.sync_exprs_up_to_parallel(arena, arena.expr_packed.len(), workers)?;
             } else {
-                owned.exprs.reserve(arena.expr_packed.len());
+                owned.nodes.reserve(arena.expr_packed.len());
                 owned.sync_exprs(arena)?;
             }
         }
         #[cfg(not(feature = "native-io"))]
         {
             let _ = workers;
-            owned.exprs.reserve(arena.expr_packed.len());
+            owned.nodes.reserve(arena.expr_packed.len());
             owned.sync_exprs(arena)?;
         }
 
@@ -3653,9 +3665,9 @@ impl OwnedProgram {
         workers: usize,
     ) -> R<()> {
         let n = arena.expr_packed.len();
-        if n > self.exprs.capacity() {
-            self.exprs
-                .reserve_exact((n - self.exprs.len()).saturating_add(262_144));
+        if n > self.nodes.capacity() {
+            self.nodes
+                .reserve_exact((n - self.nodes.len()).saturating_add(262_144));
         }
         self.sync_exprs_up_to_parallel(arena, n, workers)
     }
@@ -3744,12 +3756,12 @@ impl OwnedProgram {
         let reserved_singletons = self.lists.singletons.len();
 
         // When starting from empty (`start == 0`), allocate via OS demand-zero CoW
-        // (`vec![0u64; n]`) so page faults happen in parallel across workers instead of
-        // single-core memset.
-        if start == 0 && self.exprs.is_empty() {
-            self.exprs = vec![0u64; n];
+        // (`vec![SrcNode::default(); n]`) so page faults happen in parallel across workers instead
+        // of single-core memset.
+        if start == 0 && self.nodes.is_empty() {
+            self.nodes = vec![SrcNode::default(); n];
         } else {
-            self.exprs.resize(n, 0);
+            self.nodes.resize(n, SrcNode::default());
         }
         let eff = workers.min(16).min(new_len / 16_384).max(1);
         let chunk_len = new_len.div_ceil(eff);
@@ -3874,7 +3886,7 @@ impl OwnedProgram {
                 let mut handles = Vec::with_capacity(eff);
                 for (chunk_i, (packed_slice, out_slice)) in arena.expr_packed[start..n]
                     .chunks(chunk_len)
-                    .zip(self.exprs[start..n].chunks_mut(chunk_len))
+                    .zip(self.nodes[start..n].chunks_mut(chunk_len))
                     .enumerate()
                 {
                     let base_idx = start + chunk_i * chunk_len;
@@ -3900,13 +3912,15 @@ impl OwnedProgram {
                             packed_slice.iter().zip(out_slice.iter_mut()).enumerate()
                         {
                             sink.off = off as u32;
-                            *dst = lower_packed_expr(
-                                arena,
-                                PackedExpr::from_raw(raw),
-                                base_idx + off,
-                                &mut sink,
-                            )?
-                            .raw();
+                            *dst = SrcNode::from_expr(
+                                lower_packed_expr(
+                                    arena,
+                                    PackedExpr::from_raw(raw),
+                                    base_idx + off,
+                                    &mut sink,
+                                )?,
+                                0,
+                            );
                         }
                         Ok(sink.out)
                     }));
@@ -3922,7 +3936,7 @@ impl OwnedProgram {
         let chunks = match chunks_res {
             Ok(c) => c,
             Err(e) => {
-                self.exprs.truncate(start);
+                self.nodes.truncate(start);
                 return Err(e);
             }
         };
@@ -3933,15 +3947,15 @@ impl OwnedProgram {
         let total_projs: usize = chunks.iter().map(|c| c.projs.len()).sum();
         let total_nat64s: usize = chunks.iter().map(|c| c.nat64s.len()).sum();
         if let_start.saturating_add(total_lets) >= MAX_28BIT {
-            self.exprs.truncate(start);
+            self.nodes.truncate(start);
             return Err(V2Error::declined("Let node count exceeds 28-bit limit"));
         }
         if self.projs.len().saturating_add(total_projs) >= MAX_28BIT {
-            self.exprs.truncate(start);
+            self.nodes.truncate(start);
             return Err(V2Error::declined("Proj node count exceeds 28-bit limit"));
         }
         if self.nat64s.len().saturating_add(total_nat64s) > u32::MAX as usize {
-            self.exprs.truncate(start);
+            self.nodes.truncate(start);
             return Err(V2Error::declined("nat64 literal table overflow"));
         }
 
@@ -3997,12 +4011,12 @@ impl OwnedProgram {
                 let inner = match strip_mdata(arena, idx) {
                     Ok(inner) => inner,
                     Err(e) => {
-                        self.exprs.truncate(start);
+                        self.nodes.truncate(start);
                         return Err(e);
                     }
                 };
                 if (inner as usize) >= n {
-                    self.exprs.truncate(start);
+                    self.nodes.truncate(start);
                     return Err(V2Error::invalid(
                         "INVALID_EXPR",
                         format!("MData target ExprId({inner}) exceeds synced prefix {n}"),
@@ -4017,7 +4031,7 @@ impl OwnedProgram {
 
         // Parallel sparse patch of relocated auxiliary indices + canonical MData child rewrite.
         std::thread::scope(|scope| {
-            for ((out_slice, chunk), patch) in self.exprs[start..n]
+            for ((out_slice, chunk), patch) in self.nodes[start..n]
                 .chunks_mut(chunk_len)
                 .zip(chunks.iter())
                 .zip(patches.iter())
@@ -4036,30 +4050,29 @@ impl OwnedProgram {
                 scope.spawn(move || {
                     if need_let {
                         for &off in &chunk.let_pos {
-                            let cur = SrcExpr::from_raw(out_slice[off as usize]);
+                            let cur = out_slice[off as usize];
                             out_slice[off as usize] =
-                                SrcExpr::new(TAG_LET, cur.a() + patch.let_base, cur.b()).raw();
+                                SrcNode::new(TAG_LET, cur.a() + patch.let_base, cur.b(), 0);
                         }
                     }
                     if need_proj {
                         for &off in &chunk.proj_pos {
-                            let cur = SrcExpr::from_raw(out_slice[off as usize]);
+                            let cur = out_slice[off as usize];
                             out_slice[off as usize] =
-                                SrcExpr::new(TAG_PROJ, cur.a() + patch.proj_base, cur.b()).raw();
+                                SrcNode::new(TAG_PROJ, cur.a() + patch.proj_base, cur.b(), 0);
                         }
                     }
                     if need_nat64 {
                         for &off in &chunk.nat64_pos {
-                            let cur = SrcExpr::from_raw(out_slice[off as usize]);
+                            let cur = out_slice[off as usize];
                             out_slice[off as usize] =
-                                SrcExpr::new(TAG_NAT, NAT_TABLE_U64, cur.b() + patch.nat64_base)
-                                    .raw();
+                                SrcNode::new(TAG_NAT, NAT_TABLE_U64, cur.b() + patch.nat64_base, 0);
                         }
                     }
                     for &(off, local_id) in &chunk.const2_pos {
-                        let cur = SrcExpr::from_raw(out_slice[off as usize]);
+                        let cur = out_slice[off as usize];
                         let gid = patch.list_remap[local_id as usize];
-                        out_slice[off as usize] = SrcExpr::new(TAG_CONST, cur.a(), gid).raw();
+                        out_slice[off as usize] = SrcNode::new(TAG_CONST, cur.a(), gid, 0);
                     }
                     if has_mdata {
                         let resolve = |id: u32| -> u32 {
@@ -4070,19 +4083,19 @@ impl OwnedProgram {
                             }
                         };
                         for slot in out_slice.iter_mut() {
-                            let cur = SrcExpr::from_raw(*slot);
+                            let cur = *slot;
                             match cur.tag() {
                                 TAG_APP | TAG_LAM | TAG_PI => {
                                     let a = resolve(cur.a());
                                     let b = resolve(cur.b());
                                     if a != cur.a() || b != cur.b() {
-                                        *slot = SrcExpr::new(cur.tag(), a, b).raw();
+                                        *slot = SrcNode::new(cur.tag(), a, b, 0);
                                     }
                                 }
                                 TAG_LET | TAG_PROJ => {
                                     let b = resolve(cur.b());
                                     if b != cur.b() {
-                                        *slot = SrcExpr::new(cur.tag(), cur.a(), b).raw();
+                                        *slot = SrcNode::new(cur.tag(), cur.a(), b, 0);
                                     }
                                 }
                                 _ => {}
@@ -4104,24 +4117,22 @@ impl OwnedProgram {
             }
             for idx in all_mdata {
                 let inner = self.mdata_target[&idx];
-                self.exprs[idx as usize] = self.exprs[inner as usize];
+                self.nodes[idx as usize] = self.nodes[inner as usize];
             }
         }
 
         self.synced_exprs = n;
-        self.sync_uses(&arena.levels);
+        self.sync_uses_from(start, &arena.levels);
         Ok(())
     }
 
-    pub(crate) fn sync_uses(&mut self, levels: &[LevelNode]) {
-        let start = self.uses.len();
+    pub(crate) fn sync_uses_from(&mut self, start: usize, levels: &[LevelNode]) {
         sync_uses_range(
-            &self.exprs,
+            &mut self.nodes,
             &self.lets,
             levels,
             &self.lists,
             start,
-            &mut self.uses,
             &mut self.uses_hi,
         );
     }
@@ -4173,7 +4184,7 @@ impl OwnedProgram {
         let n_u32 = n as u32;
         let new_len = n - start;
         let let_start = self.lets.len();
-        self.exprs.reserve(new_len);
+        self.nodes.reserve(new_len);
 
         struct SeqSyncSink<'a> {
             lists: &'a mut Lists,
@@ -4270,7 +4281,7 @@ impl OwnedProgram {
             for (offset, &raw) in arena.expr_packed[start..n].iter().enumerate() {
                 let src =
                     lower_packed_expr(arena, PackedExpr::from_raw(raw), start + offset, &mut sink)?;
-                self.exprs.push(src.raw());
+                self.nodes.push(SrcNode::from_expr(src, 0));
             }
             sink.mdata_indices
         };
@@ -4306,20 +4317,20 @@ impl OwnedProgram {
                     id
                 }
             };
-            for slot in &mut self.exprs[start..n] {
-                let cur = SrcExpr::from_raw(*slot);
+            for slot in &mut self.nodes[start..n] {
+                let cur = *slot;
                 match cur.tag() {
                     TAG_APP | TAG_LAM | TAG_PI => {
                         let a = resolve(cur.a());
                         let b = resolve(cur.b());
                         if a != cur.a() || b != cur.b() {
-                            *slot = SrcExpr::new(cur.tag(), a, b).raw();
+                            *slot = SrcNode::new(cur.tag(), a, b, 0);
                         }
                     }
                     TAG_LET | TAG_PROJ => {
                         let b = resolve(cur.b());
                         if b != cur.b() {
-                            *slot = SrcExpr::new(cur.tag(), cur.a(), b).raw();
+                            *slot = SrcNode::new(cur.tag(), cur.a(), b, 0);
                         }
                     }
                     _ => {}
@@ -4331,12 +4342,12 @@ impl OwnedProgram {
             }
             for idx in mdata_indices {
                 let inner = self.mdata_target[&(idx as u32)];
-                self.exprs[idx] = self.exprs[inner as usize];
+                self.nodes[idx] = self.nodes[inner as usize];
             }
         }
 
         self.synced_exprs = n;
-        self.sync_uses(&arena.levels);
+        self.sync_uses_from(start, &arena.levels);
         Ok(())
     }
 
@@ -4360,7 +4371,6 @@ impl OwnedProgram {
     #[inline]
     pub(crate) fn build_def_kind(
         &self,
-        uses: &[u32],
         val: E,
         hints: ReducibilityHints,
         safety: DefinitionSafety,
@@ -4373,7 +4383,7 @@ impl OwnedProgram {
                 ReducibilityHints::Abbrev => u32::MAX,
                 ReducibilityHints::Regular(h) => h,
             };
-            let fast = classify_def_fast(&self.exprs, uses, val);
+            let fast = classify_def_fast(&self.nodes, val);
             DeclKind::Def {
                 rhs: val,
                 height,
@@ -4396,7 +4406,7 @@ impl OwnedProgram {
             .num_params
             .checked_add(info.num_indices)
             .map_or((false, false), |n| {
-                classify_ind_sort(&self.exprs, levels, ty, n)
+                classify_ind_sort(&self.nodes, levels, ty, n)
             });
         self.inds.push(IndEntry {
             params: info.num_params,
@@ -4458,7 +4468,7 @@ impl OwnedProgram {
         let mut rules = Vec::with_capacity(info.rules.len());
         for (rule, &rhs) in info.rules.iter().zip(rule_rhss.iter()) {
             let (simple_minor, rec_field) = detect_rec_rule_shape(
-                &self.exprs,
+                &self.nodes,
                 &self.lists,
                 levels,
                 info.name.0,
@@ -4878,7 +4888,7 @@ impl OwnedProgram {
                     let ty_src = self.check_decl_root_expr(arena, *name, level_params, *ty)?;
                     let val_src = self.check_decl_root_expr(arena, *name, level_params, *val)?;
                     let params = intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
-                    let kind = self.build_def_kind(&self.uses, val_src, *hints, *safety);
+                    let kind = self.build_def_kind(val_src, *hints, *safety);
                     self.push_single_decl(*name, params, ty_src, kind);
                 }
                 Decl::Theorem {
@@ -5053,7 +5063,7 @@ impl OwnedProgram {
 
     pub(crate) fn checkpoint(&self) -> OwnedCheckpoint {
         OwnedCheckpoint {
-            exprs_len: self.exprs.len(),
+            exprs_len: self.nodes.len(),
             lets_len: self.lets.len(),
             projs_len: self.projs.len(),
             nat64s_len: self.nat64s.len(),
@@ -5073,10 +5083,8 @@ impl OwnedProgram {
             }
         }
 
-        self.exprs.truncate(ckpt.exprs_len);
-        shrink_tail(&mut self.exprs, 262_144, 65_536);
-        self.uses.truncate(ckpt.exprs_len);
-        shrink_tail(&mut self.uses, 262_144, 65_536);
+        self.nodes.truncate(ckpt.exprs_len);
+        shrink_tail(&mut self.nodes, 262_144, 65_536);
         self.uses_hi.truncate(ckpt.exprs_len);
         self.lets.truncate(ckpt.lets_len);
         shrink_tail(&mut self.lets, 16_384, 4_096);
@@ -5229,7 +5237,7 @@ impl OwnedProgram {
             let kind = self.compiler_partials[(encoded & !PARTIAL_BIT) as usize].kind;
             decl_kind_flag(
                 kind,
-                &self.exprs,
+                &self.nodes,
                 &self.decls,
                 &self.by_name,
                 &self.inds,
@@ -5247,7 +5255,7 @@ impl OwnedProgram {
             };
             decl_kind_flag(
                 kind,
-                &self.exprs,
+                &self.nodes,
                 &self.decls,
                 &self.by_name,
                 &self.inds,
@@ -5276,7 +5284,7 @@ impl OwnedProgram {
         }
         for (offset, &d) in self.decls[decls_start..].iter().enumerate() {
             let idx = decls_start + offset;
-            self.decl_sort_arity[idx] = classify_decl_sort_arity(&self.exprs, levels, d.ty, d.kind);
+            self.decl_sort_arity[idx] = classify_decl_sort_arity(&self.nodes, levels, d.ty, d.kind);
         }
         for (offset, &d) in self.decls[decls_start..].iter().enumerate() {
             let idx = decls_start + offset;
@@ -5284,7 +5292,7 @@ impl OwnedProgram {
                 0
             } else {
                 compute_decl_prop_dom(
-                    &self.exprs,
+                    &self.nodes,
                     levels,
                     &self.lists,
                     &self.decls,
@@ -5300,7 +5308,7 @@ impl OwnedProgram {
                 let prop_bit = if mask != 0 { NAME_FLAG_HAS_PROP_DOM } else { 0 };
                 self.name_flags[ni] = decl_kind_flag(
                     d.kind,
-                    &self.exprs,
+                    &self.nodes,
                     &self.decls,
                     &self.by_name,
                     &self.inds,
@@ -5315,7 +5323,7 @@ impl OwnedProgram {
             if ni < self.name_flags.len() {
                 self.name_flags[ni] = decl_kind_flag(
                     d.kind,
-                    &self.exprs,
+                    &self.nodes,
                     &self.decls,
                     &self.by_name,
                     &self.inds,
@@ -5341,7 +5349,7 @@ impl OwnedProgram {
         };
         self.name_flags[ni] = decl_kind_flag(
             kind,
-            &self.exprs,
+            &self.nodes,
             &self.decls,
             &self.by_name,
             &self.inds,
@@ -5365,14 +5373,14 @@ impl OwnedProgram {
         self.decl_prop_dom.clear();
         self.decl_prop_dom.resize(self.decls.len(), 0);
         for (idx, &d) in self.decls.iter().enumerate() {
-            self.decl_sort_arity[idx] = classify_decl_sort_arity(&self.exprs, levels, d.ty, d.kind);
+            self.decl_sort_arity[idx] = classify_decl_sort_arity(&self.nodes, levels, d.ty, d.kind);
         }
         for (idx, &d) in self.decls.iter().enumerate() {
             let mask = if matches!(d.kind, DeclKind::Thm(_)) {
                 0
             } else {
                 compute_decl_prop_dom(
-                    &self.exprs,
+                    &self.nodes,
                     levels,
                     &self.lists,
                     &self.decls,
@@ -5388,7 +5396,7 @@ impl OwnedProgram {
                 let prop_bit = if mask != 0 { NAME_FLAG_HAS_PROP_DOM } else { 0 };
                 self.name_flags[ni] = decl_kind_flag(
                     d.kind,
-                    &self.exprs,
+                    &self.nodes,
                     &self.decls,
                     &self.by_name,
                     &self.inds,
@@ -5403,7 +5411,7 @@ impl OwnedProgram {
             if ni < self.name_flags.len() {
                 self.name_flags[ni] = decl_kind_flag(
                     d.kind,
-                    &self.exprs,
+                    &self.nodes,
                     &self.decls,
                     &self.by_name,
                     &self.inds,
@@ -5459,13 +5467,12 @@ impl OwnedProgram {
         ProgramView {
             owned: self,
             cold: ColdNames::Arena(arena),
-            exprs: &self.exprs,
+            nodes: &self.nodes,
             decls: &self.decls,
             by_name: &self.by_name,
             name_flags: &self.name_flags,
             decl_sort_arity: &self.decl_sort_arity,
             decl_prop_dom: &self.decl_prop_dom,
-            uses: &self.uses,
             uses_hi: &self.uses_hi,
             big: &arena.cold_bignats,
             strings: &arena.cold_strings,
@@ -5759,20 +5766,19 @@ impl OwnedProgram {
                     lvl_buf,
                 };
                 let src = lower_packed_expr(arena, p, id.0 as usize, &mut sink)?;
-                if owned.exprs.len() >= MAX_28BIT {
+                if owned.nodes.len() >= MAX_28BIT {
                     return Err(V2Error::declined("subset expr count exceeds 28-bit limit"));
                 }
-                let e = owned.exprs.len() as E;
+                let e = owned.nodes.len() as E;
                 let (lo, hi) = compute_node_uses(
                     src,
                     &owned.lets,
                     &owned.lists,
                     &level_open,
-                    &owned.uses,
+                    &owned.nodes,
                     &owned.uses_hi,
                 );
-                owned.exprs.push(src.raw());
-                owned.uses.push(lo);
+                owned.nodes.push(SrcNode::from_expr(src, lo));
                 if hi != 0 {
                     owned.uses_hi.set(e, hi);
                 }
@@ -5831,7 +5837,7 @@ impl OwnedProgram {
                     let ty_e = translate_expr(*ty, &mut owned, &mut expr_map, &mut lvl_buf)?;
                     let val_e = translate_expr(*val, &mut owned, &mut expr_map, &mut lvl_buf)?;
                     let params = intern_name_list(&mut owned.lists, &mut lvl_buf, level_params);
-                    let kind = owned.build_def_kind(&owned.uses, val_e, *hints, *safety);
+                    let kind = owned.build_def_kind(val_e, *hints, *safety);
                     DeclEntry {
                         name: name.0,
                         params,
@@ -5953,13 +5959,23 @@ impl OwnedProgram {
 
 impl<'a> ProgramView<'a> {
     #[inline(always)]
+    pub(crate) fn node(&self, e: E) -> &SrcNode {
+        &self.nodes[e as usize]
+    }
+
+    #[inline(always)]
     pub(crate) fn expr(&self, e: E) -> SrcExpr {
-        SrcExpr::from_raw(self.exprs[e as usize])
+        self.nodes[e as usize].expr()
+    }
+
+    #[inline(always)]
+    pub(crate) fn uses(&self, e: E) -> u32 {
+        self.nodes[e as usize].uses
     }
 
     #[inline(always)]
     pub(crate) fn exact_mask61(&self, e: E) -> Option<u64> {
-        crate::copies::exact_mask61(self.uses, self.uses_hi, e)
+        crate::copies::exact_mask61(self.nodes, self.uses_hi, e)
     }
 
     #[inline(always)]
@@ -6207,7 +6223,7 @@ mod tests {
             let owned = OwnedProgram::from_arena_subset(&a, &[did])
                 .expect("valid shared DAG diamond must succeed");
             assert_eq!(owned.decls.len(), 1);
-            assert!((owned.decls[0].ty as usize) < owned.exprs.len());
+            assert!((owned.decls[0].ty as usize) < owned.nodes.len());
         }
 
         // 2. Direct self-cycle: `e = App(e, e)` (in normal `PackedExpr` storage).
@@ -6346,7 +6362,7 @@ mod tests {
                 KernelOutcome::Rejected(ref e) if e.code == "INVALID_EXPR"
             ));
             assert_eq!(owned.synced_exprs, prefix_len);
-            assert_eq!(owned.exprs.len(), prefix_len);
+            assert_eq!(owned.nodes.len(), prefix_len);
             assert!(owned.lets.is_empty());
             assert!(!owned.has_any_mdata);
             assert!(owned.mdata_target.is_empty());
@@ -6369,7 +6385,7 @@ mod tests {
                 KernelOutcome::Rejected(ref e) if e.code == "INVALID_EXPR"
             ));
             assert_eq!(owned.synced_exprs, prefix_len);
-            assert_eq!(owned.exprs.len(), prefix_len);
+            assert_eq!(owned.nodes.len(), prefix_len);
             assert!(owned.lets.is_empty());
             assert!(!owned.has_any_mdata);
             assert!(owned.mdata_target.is_empty());
@@ -6508,7 +6524,6 @@ mod tests {
         for workers in [1usize, 2usize] {
             let base = build_rich();
             let mut consumed = build_rich();
-            let ptr_before = consumed.expr_packed.as_ptr();
             let ref_owned =
                 OwnedProgram::from_arena(&base, CheckPolicy::StrictArena, workers).unwrap();
             let con_owned = OwnedProgram::from_arena_consuming(
@@ -6517,11 +6532,9 @@ mod tests {
                 workers,
             )
             .unwrap();
-            // Zero-copy pointer identity: `expr_packed` buffer moved straight into `owned.exprs`.
-            assert_eq!(con_owned.exprs.as_ptr(), ptr_before);
             assert!(consumed.expr_packed.is_empty());
             assert!(consumed.decls.is_empty());
-            assert_eq!(con_owned.exprs, ref_owned.exprs);
+            assert_eq!(con_owned.nodes, ref_owned.nodes);
             assert_eq!(con_owned.lets, ref_owned.lets);
             assert_eq!(con_owned.projs, ref_owned.projs);
             assert_eq!(con_owned.nat64s, ref_owned.nat64s);
@@ -6587,8 +6600,8 @@ mod tests {
 
         let owned = OwnedProgram::from_arena_consuming(&mut a, CheckPolicy::StrictArena, 4)
             .expect("parallel consuming lowering must handle singleton/empty const_spans");
-        let c1 = SrcExpr::from_raw(owned.exprs[c1_idx]);
-        let c0 = SrcExpr::from_raw(owned.exprs[c0_idx]);
+        let c1 = owned.nodes[c1_idx];
+        let c0 = owned.nodes[c0_idx];
         assert_eq!(c1.tag(), TAG_CONST);
         assert_eq!(owned.lists.get(c1.b()), &[lu.0]);
         assert_eq!(c0.tag(), TAG_CONST);

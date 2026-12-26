@@ -3315,7 +3315,7 @@ fn issue458_lists_pair_cache_uf_same_sort0_and_sparse_apply_source_span() {
     // `eval(Sort(0))` fast-path returns canonical `1` across recursive and iterative paths.
     assert_eq!(c.eval(e_prop.0, 0).unwrap(), 1);
     assert_eq!(
-        c.eval_loaded_non_bvar(e_prop.0, view.expr(e_prop.0), 0)
+        c.eval_loaded_non_bvar(e_prop.0, view.expr(e_prop.0), view.uses(e_prop.0), 0)
             .unwrap(),
         1
     );

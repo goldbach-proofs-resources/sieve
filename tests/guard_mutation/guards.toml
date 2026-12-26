@@ -942,14 +942,18 @@ id = "v2_infer_app_const_raw_pi_verify_arg_type"
 category = "infer"
 file = "crates/flk-kernel/src/infer.rs"
 description = "infer_app::<true> Val::Const raw TAG_PI fast path must verify argument type against parameter domain"
-anchor = '''                        let dom_e = pi.a();
-                        let dn = self.p.expr(dom_e);
-                        let dom = if dn.tag() == TAG_BVAR && (dn.b() as usize) < peeled {
-                            self.h.args[start_i + peeled - 1 - (dn.b() as usize)]
-                        } else if dn.tag() != TAG_BVAR {
-                            self.eval_loaded_non_bvar_v(dom_e, dn, env)
+anchor = '''                        let dom_e = cur_expr.a();
+                        let dn = self.p.node(dom_e);
+                        let dexpr = dn.expr();
+                        let dom = if dexpr.tag() == TAG_BVAR {
+                            let idx = dexpr.b() as usize;
+                            if idx < peeled {
+                                self.h.args[start_i + peeled - 1 - idx]
+                            } else {
+                                self.slot_v(env, dexpr.b())
+                            }
                         } else {
-                            self.slot_v(env, dn.b())
+                            self.eval_loaded_non_bvar_v(dom_e, dexpr, dn.uses, env)
                         };
                         if dom == 0 {
                             return 0;
@@ -958,14 +962,18 @@ anchor = '''                        let dom_e = pi.a();
                         if !self.check_ok(x, dom) {
                             return 0;
                         }'''
-replacement = '''                        let dom_e = pi.a();
-                        let dn = self.p.expr(dom_e);
-                        let dom = if dn.tag() == TAG_BVAR && (dn.b() as usize) < peeled {
-                            self.h.args[start_i + peeled - 1 - (dn.b() as usize)]
-                        } else if dn.tag() != TAG_BVAR {
-                            self.eval_loaded_non_bvar_v(dom_e, dn, env)
+replacement = '''                        let dom_e = cur_expr.a();
+                        let dn = self.p.node(dom_e);
+                        let dexpr = dn.expr();
+                        let dom = if dexpr.tag() == TAG_BVAR {
+                            let idx = dexpr.b() as usize;
+                            if idx < peeled {
+                                self.h.args[start_i + peeled - 1 - idx]
+                            } else {
+                                self.slot_v(env, dexpr.b())
+                            }
                         } else {
-                            self.slot_v(env, dn.b())
+                            self.eval_loaded_non_bvar_v(dom_e, dexpr, dn.uses, env)
                         };
                         if dom == 0 {
                             return 0;
@@ -1238,8 +1246,8 @@ id = "v2_compute_closed_cache_open_levels_def"
 category = "compute"
 file = "crates/flk-kernel/src/compute/machine.rs"
 description = "dispatch_const must exclude OPEN_LEVELS RHS from self.s.closed so distinct universe instantiations never share a thunk"
-anchor = "                    if (self.p.uses[rhs as usize] & (BVAR_MASK | HIGH_USE | OPEN_LEVELS)) == 0 {"
-replacement = "                    if (self.p.uses[rhs as usize] & (BVAR_MASK | HIGH_USE)) == 0 {"
+anchor = "                    if (self.p.uses(rhs) & (BVAR_MASK | HIGH_USE | OPEN_LEVELS)) == 0 {"
+replacement = "                    if (self.p.uses(rhs) & (BVAR_MASK | HIGH_USE)) == 0 {"
 target = "redteam_compute_levels"
 positive_test = "ind002_positive_same_level_and_monomorphic_k_reduction_accepted"
 negative_test = "ind002_dispatch_const_closed_cache_rejects_distinct_open_levels"
@@ -1249,7 +1257,7 @@ id = "v2_compute_closed_cache_open_levels_thunk"
 category = "compute"
 file = "crates/flk-kernel/src/compute/machine.rs"
 description = "make_thunk must exclude OPEN_LEVELS subexpressions from self.s.closed while keeping env trimming on closed value bindings"
-anchor = "                    if !SYMBOLIC && (self.p.uses[e as usize] & OPEN_LEVELS) == 0 {"
+anchor = "                    if !SYMBOLIC && (self.p.uses(e) & OPEN_LEVELS) == 0 {"
 replacement = "                    if !SYMBOLIC {"
 target = "redteam_compute_levels"
 positive_test = "ind002_positive_same_level_and_monomorphic_k_reduction_accepted"
@@ -1453,9 +1461,9 @@ id = "v2_compute_captured_cache_open_levels"
 category = "compute"
 file = "crates/flk-kernel/src/compute/machine.rs"
 description = "make_thunk single-free-var captured cache must exclude OPEN_LEVELS expressions so distinct universe instantiations never share a thunk"
-anchor = '''                        if (self.p.uses[e as usize] & (HIGH_USE | OPEN_LEVELS)) == 0
+anchor = '''                        if (self.p.uses(e) & (HIGH_USE | OPEN_LEVELS)) == 0
                             && uses.is_power_of_two()'''
-replacement = '''                        if (self.p.uses[e as usize] & HIGH_USE) == 0
+replacement = '''                        if (self.p.uses(e) & HIGH_USE) == 0
                             && uses.is_power_of_two()'''
 target = "redteam_compute_levels"
 positive_test = "ind002_positive_same_level_and_monomorphic_k_reduction_accepted"
