@@ -1020,7 +1020,7 @@ impl<'a> Check<'a> {
     }
 
     #[inline(never)]
-    fn push_pad_miss(&mut self, env: Env) -> Env {
+    pub(crate) fn push_pad_miss(&mut self, env: Env) -> Env {
         let next_id = self.h.env.len() as Env;
         let parent = &self.h.env[env as usize];
         let out8 = self.h.env[parent.out[2] as usize].out[3];

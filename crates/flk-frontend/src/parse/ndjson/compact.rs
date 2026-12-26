@@ -218,29 +218,36 @@ impl<'a> Compact<'a> {
                 return None;
             }
             p += 8;
-            let (mut body, n1) = parse_u32_1to8(load_u64(&w[p..]))?;
-            p += n1;
-            if load_u64(&w[p..]) != SEP_NAME {
-                if n1 == 8 {
-                    let d8 = w[p].wrapping_sub(b'0');
-                    if d8 <= 9 {
-                        body = body * 10 + u32::from(d8);
-                        p += 1;
-                        if load_u64(&w[p..]) != SEP_NAME {
-                            return if w[p].wrapping_sub(b'0') <= 9 {
-                                self.binder_u32_slow()
-                            } else {
-                                None
-                            };
+            let body = if load_u64(&w[p + 8..]) == SEP_NAME {
+                let v = parse_u32_exact8(load_u64(&w[p..]))?;
+                p += 16;
+                v
+            } else {
+                let (mut body, n1) = parse_u32_1to8(load_u64(&w[p..]))?;
+                p += n1;
+                if load_u64(&w[p..]) != SEP_NAME {
+                    if n1 == 8 {
+                        let d8 = w[p].wrapping_sub(b'0');
+                        if d8 <= 9 {
+                            body = body * 10 + u32::from(d8);
+                            p += 1;
+                            if load_u64(&w[p..]) != SEP_NAME {
+                                return if w[p].wrapping_sub(b'0') <= 9 {
+                                    self.binder_u32_slow()
+                                } else {
+                                    None
+                                };
+                            }
+                        } else {
+                            return None;
                         }
                     } else {
                         return None;
                     }
-                } else {
-                    return None;
                 }
-            }
-            p += 8;
+                p += 8;
+                body
+            };
             let (name, n2) = parse_u32_1to8(load_u64(&w[p..]))?;
             p += n2;
             if load_u64(&w[p..]) != SEP_TYPE {
@@ -251,28 +258,43 @@ impl<'a> Compact<'a> {
                 };
             }
             p += 8;
-            let (mut ty, n3) = parse_u32_1to8(load_u64(&w[p..]))?;
-            p += n3;
-            if w[p] != b'}' {
-                if n3 == 8 {
-                    let d8 = w[p].wrapping_sub(b'0');
-                    if d8 <= 9 {
-                        ty = ty * 10 + u32::from(d8);
-                        p += 1;
-                        if w[p] != b'}' {
-                            return if w[p].wrapping_sub(b'0') <= 9 {
-                                self.binder_u32_slow()
-                            } else {
-                                None
-                            };
+            let ty = if w[p + 8] == b'}' && w[p + 7] != b'}' {
+                if let Some(v) = parse_u32_exact8(load_u64(&w[p..])) {
+                    p += 8;
+                    v
+                } else {
+                    let (ty, n3) = parse_u32_1to8(load_u64(&w[p..]))?;
+                    p += n3;
+                    if w[p] != b'}' {
+                        return None;
+                    }
+                    ty
+                }
+            } else {
+                let (mut ty, n3) = parse_u32_1to8(load_u64(&w[p..]))?;
+                p += n3;
+                if w[p] != b'}' {
+                    if n3 == 8 {
+                        let d8 = w[p].wrapping_sub(b'0');
+                        if d8 <= 9 {
+                            ty = ty * 10 + u32::from(d8);
+                            p += 1;
+                            if w[p] != b'}' {
+                                return if w[p].wrapping_sub(b'0') <= 9 {
+                                    self.binder_u32_slow()
+                                } else {
+                                    None
+                                };
+                            }
+                        } else {
+                            return None;
                         }
                     } else {
                         return None;
                     }
-                } else {
-                    return None;
                 }
-            }
+                ty
+            };
             self.0 = &s[p + 1..];
             return Some((info, body, name, ty));
         }
@@ -545,42 +567,67 @@ impl AsciiIe {
 }
 
 impl<S: NdjsonSink> NdjsonParser<S> {
-    /// Outlined fast-path helper for canonical `{"in":N,"str":...}\n` and `{"in":N,"num":...}\n`
-    /// so consecutive name definitions stay inside `fast_expr_run` without bloating the `app` loop.
+    /// Outlined fast-path loop for consecutive canonical `{"in":N,"str":...}\n` and
+    /// `{"in":N,"num":...}\n` name definitions so contiguous name blocks stay out of `fast_expr_run`.
     #[inline(never)]
-    fn fast_name_step<'a>(&mut self, rest: &'a [u8]) -> Option<&'a [u8]> {
-        let cur_name = self.name_map.direct_len()?;
-        let after_pfx = rest.strip_prefix(br#"{"in":"#)?;
-        let mut c = Compact(after_pfx);
-        let id = c.number_u32()?;
-        if id != cur_name {
-            return None;
-        }
-        if c.take(br#","str":{"pre":"#).is_some() {
-            let pre = c.number_u32()?;
-            if pre >= cur_name {
-                return None;
+    fn fast_name_run<'a>(&mut self, mut rest: &'a [u8]) -> (&'a [u8], usize) {
+        let Some(mut cur_name) = self.name_map.direct_len() else {
+            return (rest, 0);
+        };
+        let mut count = 0usize;
+        while let Some(after_pfx) = rest.strip_prefix(br#"{"in":"#) {
+            let mut c = Compact(after_pfx);
+            let Some(id) = c.number_u32() else {
+                break;
+            };
+            if id != cur_name {
+                break;
             }
-            c.take(br#","str":""#)?;
-            let name_str = c.unescaped_str()?;
-            c.take(b"}}\n")?;
-            let interned = self.sink.intern_name_str(NameId(pre), name_str).ok()?;
-            self.name_map.set_direct_unchecked_fresh(id, interned.0);
-            Some(c.0)
-        } else if c.take(br#","num":{"i":"#).is_some() {
-            let num = c.number()?;
-            c.take(br#","pre":"#)?;
-            let pre = c.number_u32()?;
-            if pre >= cur_name {
-                return None;
+            if c.take(br#","str":{"pre":"#).is_some() {
+                let Some(pre) = c.number_u32() else {
+                    break;
+                };
+                if pre >= cur_name || c.take(br#","str":""#).is_none() {
+                    break;
+                }
+                let Some(name_str) = c.unescaped_str() else {
+                    break;
+                };
+                if c.take(b"}}\n").is_none() {
+                    break;
+                }
+                let Ok(interned) = self.sink.intern_name_str(NameId(pre), name_str) else {
+                    break;
+                };
+                self.name_map.set_direct_unchecked_fresh(id, interned.0);
+                cur_name += 1;
+                count += 1;
+                rest = c.0;
+            } else if c.take(br#","num":{"i":"#).is_some() {
+                let Some(num) = c.number() else {
+                    break;
+                };
+                if c.take(br#","pre":"#).is_none() {
+                    break;
+                }
+                let Some(pre) = c.number_u32() else {
+                    break;
+                };
+                if pre >= cur_name || c.take(b"}}\n").is_none() {
+                    break;
+                }
+                let Ok(interned) = self.sink.intern_name_num(NameId(pre), num) else {
+                    break;
+                };
+                self.name_map.set_direct_unchecked_fresh(id, interned.0);
+                cur_name += 1;
+                count += 1;
+                rest = c.0;
+            } else {
+                break;
             }
-            c.take(b"}}\n")?;
-            let interned = self.sink.intern_name_num(NameId(pre), num).ok()?;
-            self.name_map.set_direct_unchecked_fresh(id, interned.0);
-            Some(c.0)
-        } else {
-            None
         }
+        (rest, count)
     }
 
     /// Outlined fast-path helper for canonical `const` with >=3 universe level arguments.
@@ -1254,11 +1301,12 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                         rest = c.0;
                     }
                     Some(&b'n') => {
-                        let Some(after_line) = self.fast_name_step(rest) else {
+                        let (after_run, n) = self.fast_name_run(rest);
+                        if n == 0 {
                             break;
-                        };
-                        count += 1;
-                        rest = after_line;
+                        }
+                        count += n;
+                        rest = after_run;
                     }
                     _ => break,
                 },

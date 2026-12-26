@@ -836,6 +836,25 @@ impl Check<'_> {
     }
 
     #[inline(always)]
+    fn not_unit_like_val(&self, v: V) -> bool {
+        match self.node(v) {
+            Val::Sort(_)
+            | Val::Pi(..)
+            | Val::Small(_)
+            | Val::Big(_)
+            | Val::Str(_)
+            | Val::Bytes(_) => true,
+            Val::Local(_, ty) => matches!(self.node(ty), Val::Sort(_)),
+            Val::Const(n, _) => (self.p.name_flag(n) & NAME_FLAG_IND) != 0,
+            Val::App(f, ..) => matches!(
+                self.node(f),
+                Val::Const(n, _) if (self.p.name_flag(n) & NAME_FLAG_IND) != 0
+            ),
+            Val::Lam(..) | Val::Let(..) | Val::Proj(..) => false,
+        }
+    }
+
+    #[inline(always)]
     fn not_proof_val(&self, v: V) -> bool {
         match self.node(v) {
             Val::Sort(_)
@@ -1829,7 +1848,7 @@ impl Check<'_> {
                 return Some(true);
             }
 
-            if !matches!(self.node(a), Val::Sort(_) | Val::Pi(..)) {
+            if !self.not_unit_like_val(a) {
                 let ty = self.known_type_v(a);
                 if ty == 0 {
                     return None;
@@ -3398,7 +3417,7 @@ impl Check<'_> {
     }
 
     fn iter_unit_struct_pair(&mut self, a: V, b: V) -> R<Option<(V, V)>> {
-        if matches!(self.node(a), Val::Sort(_) | Val::Pi(..)) {
+        if self.not_unit_like_val(a) {
             return Ok(None);
         }
         let ty = self.known_type(a)?;
