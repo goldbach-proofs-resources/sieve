@@ -2166,79 +2166,23 @@ pub(crate) fn intern_name_list(lists: &mut Lists, lvl_buf: &mut Vec<u32>, ns: &[
 }
 
 pub(crate) fn check_decl_all(names: &impl NameAccess, decl_name: NameId, all: &[NameId]) -> R<()> {
-    if all.is_empty() {
-        return Err(V2Error::invalid(
-            "INVALID_DECL_ALL",
-            format!(
-                "declaration group 'all' must not be empty in {}",
-                names.format_name_str(decl_name)
-            ),
-        ));
-    }
+    // Lean 4's kernel does not require `def`/`thm`/`opaque` `.all` metadata to be
+    // non-empty, duplicate-free, or contain `decl_name` itself (for example, Lean 4.38
+    // `Mathlib.Util.CompileInductive` renames auxiliary definitions without rewriting
+    // `.all`, leaving `all = [Option.recOn]` on `Option.recOn._@.Mathlib.Util.CompileInductive...`).
+    // Validate only that every referenced `NameId` is interned and in bounds.
     let name_len = names.name_count();
-    let mut contains_self = false;
-    if all.len() <= 16 {
-        for (i, &member) in all.iter().enumerate() {
-            if (member.0 as usize) >= name_len {
-                return Err(V2Error::invalid(
-                    "INVALID_NAME",
-                    format!(
-                        "group member NameId({}) out of bounds in {}",
-                        member.0,
-                        names.format_name_str(decl_name)
-                    ),
-                ));
-            }
-            if member == decl_name {
-                contains_self = true;
-            }
-            if all[..i].contains(&member) {
-                return Err(V2Error::invalid(
-                    "INVALID_DECL_ALL",
-                    format!(
-                        "duplicate member {} in declaration group 'all' of {}",
-                        names.format_name_str(member),
-                        names.format_name_str(decl_name)
-                    ),
-                ));
-            }
+    for &member in all {
+        if (member.0 as usize) >= name_len {
+            return Err(V2Error::invalid(
+                "INVALID_NAME",
+                format!(
+                    "group member NameId({}) out of bounds in {}",
+                    member.0,
+                    names.format_name_str(decl_name)
+                ),
+            ));
         }
-    } else {
-        let mut seen = FxHashSet::default();
-        for &member in all {
-            if (member.0 as usize) >= name_len {
-                return Err(V2Error::invalid(
-                    "INVALID_NAME",
-                    format!(
-                        "group member NameId({}) out of bounds in {}",
-                        member.0,
-                        names.format_name_str(decl_name)
-                    ),
-                ));
-            }
-            if member == decl_name {
-                contains_self = true;
-            }
-            if !seen.insert(member) {
-                return Err(V2Error::invalid(
-                    "INVALID_DECL_ALL",
-                    format!(
-                        "duplicate member {} in declaration group 'all' of {}",
-                        names.format_name_str(member),
-                        names.format_name_str(decl_name)
-                    ),
-                ));
-            }
-        }
-    }
-    if !contains_self {
-        return Err(V2Error::invalid(
-            "INVALID_DECL_ALL",
-            format!(
-                "declaration group 'all' must contain {} itself",
-                names.format_name_str(decl_name)
-            ),
-        ));
     }
     Ok(())
 }
@@ -6399,15 +6343,20 @@ mod tests {
     }
 
     #[test]
-    fn issue419_unified_decl_all_rejects_missing_self_and_duplicates() {
+    fn issue419_unified_decl_all_validates_member_name_bounds() {
         let mut a = GlobalArena::new();
         let n_a = a.intern_name_str(NameId::ANONYMOUS, "A");
         let n_b = a.intern_name_str(NameId::ANONYMOUS, "B");
         assert!(check_decl_all(&a, n_a, &[n_a]).is_ok());
         assert!(check_decl_all(&a, n_a, &[n_a, n_b]).is_ok());
-        assert!(check_decl_all(&a, n_a, &[]).is_err());
-        assert!(check_decl_all(&a, n_a, &[n_b]).is_err());
-        assert!(check_decl_all(&a, n_a, &[n_a, n_a]).is_err());
+        // Lean 4.38 official kernel & Mathlib.Util.CompileInductive allow non-self/empty/dup `.all`
+        // metadata on `def`/`thm`/`opaque` as long as every `NameId` is interned and in bounds.
+        assert!(check_decl_all(&a, n_a, &[]).is_ok());
+        assert!(check_decl_all(&a, n_a, &[n_b]).is_ok());
+        assert!(check_decl_all(&a, n_a, &[n_a, n_a]).is_ok());
+        let oob = NameId(a.name_count() as u32);
+        assert!(check_decl_all(&a, n_a, &[oob]).is_err());
+        assert!(check_decl_all(&a, n_a, &[n_a, oob]).is_err());
     }
 
     #[test]

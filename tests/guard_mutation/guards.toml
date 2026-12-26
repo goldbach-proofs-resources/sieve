@@ -1573,19 +1573,21 @@ positive_test = "eval_workspace_tests::ancestor_and_single_slot_keys_respect_fre
 negative_test = "source::tests::ind205_const_name_out_of_bounds_28bit_alias_rejected"
 
 [[guards]]
-id = "v2_src_decl_all_contains_self"
+id = "v2_src_decl_all_oob_name_rejected"
 category = "decl"
 file = "crates/flk-kernel/src/source.rs"
-description = "Unified check_decl_all must require declaration group 'all' to contain decl_name itself"
-anchor = '''    if !contains_self {
-        return Err(V2Error::invalid(
-            "INVALID_DECL_ALL",'''
-replacement = '''    if false && !contains_self {
-        return Err(V2Error::invalid(
-            "INVALID_DECL_ALL",'''
+description = "Unified check_decl_all must reject out-of-bounds NameId entries in declaration group 'all'"
+anchor = '''    for &member in all {
+        if (member.0 as usize) >= name_len {
+            return Err(V2Error::invalid(
+                "INVALID_NAME",'''
+replacement = '''    for &member in all {
+        if false && (member.0 as usize) >= name_len {
+            return Err(V2Error::invalid(
+                "INVALID_NAME",'''
 target = "lib"
 positive_test = "direct::tests::direct_builder_inflated_hint_and_partial_prealloc_shrink_all_tables"
-negative_test = "source::tests::issue419_unified_decl_all_rejects_missing_self_and_duplicates"
+negative_test = "source::tests::issue419_unified_decl_all_validates_member_name_bounds"
 
 [[guards]]
 id = "v2_src_subset_cycle_detection"
