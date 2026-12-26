@@ -33,14 +33,14 @@ impl Check<'_> {
             // and a single bit at `tz in 1..=30`; only `tz == 30` (`usage == HIGH_USE`)
             // summarizes multiple possible high BVars and must keep its env chain.
             if (usage & (usage - 1)) == 0 {
-                if tz < 4 {
+                if tz < 8 {
                     self.h.env[env as usize].slots[tz as usize]
                 } else if tz < 30 {
                     let mut cur = env;
                     let mut rem = tz;
-                    while rem >= 4 {
-                        cur = self.h.env[cur as usize].out[3];
-                        rem -= 4;
+                    while rem >= 8 {
+                        cur = self.h.env[cur as usize].out8;
+                        rem -= 8;
                     }
                     self.h.env[cur as usize].slots[rem as usize]
                 } else {
@@ -152,8 +152,8 @@ impl Check<'_> {
     fn extract_reads_4(&self, env: Env, m: u64) -> Option<[V; 4]> {
         let mut out = [0u32; 4];
         let mut k = 0usize;
-        if m < 16 {
-            let slots = self.h.env[env as usize].slots;
+        if m < 256 {
+            let slots = &self.h.env[env as usize].slots;
             let mut rem = m as u32;
             while rem != 0 {
                 let v = slots[rem.trailing_zeros() as usize];
@@ -169,9 +169,9 @@ impl Check<'_> {
         let mut cur = env;
         let mut rem = m;
         loop {
-            let low = (rem as u32) & 0xF;
+            let low = (rem as u32) & 0xFF;
             if low != 0 {
-                let slots = self.h.env[cur as usize].slots;
+                let slots = &self.h.env[cur as usize].slots;
                 let mut b = low;
                 while b != 0 {
                     let v = slots[b.trailing_zeros() as usize];
@@ -183,11 +183,11 @@ impl Check<'_> {
                     b &= b - 1;
                 }
             }
-            rem >>= 4;
+            rem >>= 8;
             if rem == 0 {
                 break;
             }
-            cur = self.h.env[cur as usize].out[3];
+            cur = self.h.env[cur as usize].out8;
         }
         Some(out)
     }
@@ -203,9 +203,9 @@ impl Check<'_> {
         let mut rem = m_e;
         let mut base = 0u32;
         loop {
-            let low = (rem as u32) & 0xF;
+            let low = (rem as u32) & 0xFF;
             if low != 0 {
-                let slots = self.h.env[cur as usize].slots;
+                let slots = &self.h.env[cur as usize].slots;
                 let mut b = low;
                 while b != 0 {
                     let tz = b.trailing_zeros();
@@ -221,12 +221,12 @@ impl Check<'_> {
                     b &= b - 1;
                 }
             }
-            rem >>= 4;
+            rem >>= 8;
             if rem == 0 {
                 break;
             }
-            base += 4;
-            cur = self.h.env[cur as usize].out[3];
+            base += 8;
+            cur = self.h.env[cur as usize].out8;
         }
         let hi_bit = 63 - m_fc.leading_zeros();
         let mut out = self.h.roots[sub as usize];

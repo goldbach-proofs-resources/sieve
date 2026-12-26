@@ -730,7 +730,7 @@ impl Check<'_> {
             return Ok(Scope(e, 0));
         }
         let needs = self.p.uses(e);
-        let top = self.h.env[env as usize];
+        let top = &self.h.env[env as usize];
         let sub = if (needs & OPEN_LEVELS) != 0 {
             top.sub
         } else {
@@ -817,7 +817,7 @@ impl Check<'_> {
         let mut len = 0usize;
         let mut last = 0usize;
         while fields >= 8 && len + 4 <= N {
-            let row = self.h.env[old as usize];
+            let row = &self.h.env[old as usize];
             if row.slots[3] == 0 {
                 return Err(Self::capture_loose_bvar_err());
             }
@@ -896,7 +896,7 @@ impl Check<'_> {
         let mut len = 0usize;
         let mut last = 0usize;
         while fields >= 8 && len + 4 <= N {
-            let row = self.h.env[old as usize];
+            let row = &self.h.env[old as usize];
             if row.slots[3] == 0 {
                 return Err(Self::capture_loose_bvar_err());
             }
@@ -1022,7 +1022,7 @@ impl Check<'_> {
         // position i - 1 in the surrounding environment.
         for i in words.iter().copied().flat_map(Word::slots) {
             while xs.len() < i {
-                let row = self.h.env[old as usize];
+                let row = &self.h.env[old as usize];
                 if row.slots[0] == 0 {
                     return Err(V2Error::invalid("LOOSE_BVAR", "escaping bound variable"));
                 }

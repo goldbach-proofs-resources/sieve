@@ -1258,7 +1258,7 @@ impl Check<'_> {
                 .wrapping_mul(0x9e37_79b9_7f4a_7c15);
             pfx_idx = (h >> (64 - crate::heap::SLOW_PREFIX_BITS)) as usize;
             if let Some(cache) = self.h.slow_prefix_cache.as_deref() {
-                let slot = cache[pfx_idx];
+                let slot = &cache[pfx_idx];
                 if slot.gen == self.h.prefix_gen && slot.f == f && slot.arg0 == pfx_arg0 {
                     let ps = slot.prev_start as usize;
                     if self.h.args[ps + 1] == arg1 {
@@ -1268,7 +1268,9 @@ impl Check<'_> {
                             k += 1;
                         }
                         start_k = k;
-                        local_envs[..k].copy_from_slice(&slot.envs[..k]);
+                        if k < steps_cap && k < 12 {
+                            local_envs[..k].copy_from_slice(&slot.envs[..k]);
+                        }
                         env = slot.envs[k - 1];
                         for _ in 0..k {
                             e = self.p.node(e).expr().b();
@@ -1326,7 +1328,7 @@ impl Check<'_> {
                 local_envs[peeled - 1] = env;
             }
         }
-        if use_prefix && peeled >= 2 && peeled > start_k {
+        if use_prefix && peeled >= 2 && peeled > start_k && start_k < 12 {
             let gen = self.h.prefix_gen;
             let saved = peeled.min(12) as u8;
             let cache = self

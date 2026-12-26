@@ -500,16 +500,16 @@ impl Check<'_> {
 
     #[inline(always)]
     fn slot_non_failing(&self, mut env: Env, mut i: u32) -> Option<V> {
-        if i < 4 {
+        if i < 8 {
             let v = self.h.env[env as usize].slots[i as usize];
             return (v != 0).then_some(v);
         }
         if i >= env {
             return None;
         }
-        while i >= 4 {
-            env = self.h.env[env as usize].out[3];
-            i -= 4;
+        while i >= 8 {
+            env = self.h.env[env as usize].out8;
+            i -= 8;
         }
         let v = self.h.env[env as usize].slots[i as usize];
         (v != 0).then_some(v)

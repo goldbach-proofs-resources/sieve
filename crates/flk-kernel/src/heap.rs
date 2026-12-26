@@ -37,23 +37,25 @@ pub(crate) enum Val {
 
 const _: () = assert!(std::mem::size_of::<Val>() == 16);
 
-/// Compact 44-byte 4-slot lexical environment block with 4-step ancestor skip & `pad` cache:
-/// - `slots[0..4]` cache `BVar(0)..BVar(3)` inline (`0` = past root) for single-load `slot(0..4)`,
-///   4-wide `evp` variable extraction, and 4-wide `same_values` comparison.
-/// - `out[0..4]` cache `outer(self, 1..=4)` (self on root) via a single shift on `push_miss`,
-///   giving O(1) `outer(1..=4)` and 4-step hops with zero ancestor pointer chases on push.
+/// Cache-line-aligned 64-byte (`shl $6`, zero `imul $0x2c`, zero line splits) 8-slot lexical
+/// environment block with 8-step ancestor skip & `pad` cache:
+/// - `slots[0..8]` cache `BVar(0)..BVar(7)` inline (`0` = past root) for zero-hop `slot(0..8)`
+///   and single-load 8-wide `evp` variable extraction (`m < 256`).
+/// - `out[0..4]` cache `outer(self, 1..=4)` and `out8` caches `outer(self, 8)` (self on root),
+///   giving O(1) `outer(1..=4)` and 8-step hops for deep `BVar(8+)` lookups.
 /// - `pad` caches `push(self, 1)` directly without polluting `push_cache` or `Heap::eids`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Binding {
-    pub(crate) slots: [V; 4],
+    pub(crate) slots: [V; 8],
     pub(crate) out: [Env; 4],
+    pub(crate) out8: Env,
     pub(crate) pad: Env,
     pub(crate) sub: u32,
     pub(crate) top: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<Binding>() == 44);
+const _: () = assert!(std::mem::size_of::<Binding>() == 64);
 
 impl Binding {
     #[inline(always)]
@@ -651,8 +653,9 @@ impl Heap {
         // Env 0: empty root environment with empty universe substitution `sub = 0`.
         self.roots.push(0);
         self.env.push(Binding {
-            slots: [0; 4],
+            slots: [0; 8],
             out: [0; 4],
+            out8: 0,
             pad: 0,
             sub: 0,
             top: 0,
