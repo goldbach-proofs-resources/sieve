@@ -577,6 +577,21 @@ impl DirectAppWriter<'_> {
         }
         true
     }
+
+    /// Push a contiguous slice of `(fun, arg)` pairs (each checked against current `len`
+    /// and `MAX_28BIT`), returning the number of pairs pushed before any forward-ref or
+    /// capacity stop.
+    #[inline]
+    pub fn push_pairs_checked(&mut self, pairs: &[(u32, u32)]) -> usize {
+        let mut pushed = 0usize;
+        for &(fun, arg) in pairs {
+            if !self.push_checked(fun, arg) {
+                break;
+            }
+            pushed += 1;
+        }
+        pushed
+    }
 }
 
 /// Streaming builder populated directly by `flk-frontend::parse::ndjson` without
