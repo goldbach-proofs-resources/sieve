@@ -1003,6 +1003,8 @@ impl Check<'_> {
         let mut observed = false;
         let mut sep_tested = false;
         let mut spec_failed = false;
+        let mut spec_skip: u32 = 0;
+        let mut spec_backoff: u32 = 1;
         let mut path0: (V, V) = (0, 0);
         let mut path_rest: Option<[(V, V); 31]> = None;
         let mut path_len = 0usize;
@@ -1026,6 +1028,7 @@ impl Check<'_> {
             {
                 return Some(true);
             }
+            let mut spec_timed_out = false;
             match (self.node(a), self.node(b)) {
                 (Val::Sort(l), Val::Sort(r)) => {
                     let res = self.h.levels.eq(l, r);
@@ -1070,6 +1073,8 @@ impl Check<'_> {
                     observed = false;
                     sep_tested = false;
                     spec_failed = false;
+                    spec_skip = 0;
+                    spec_backoff = 1;
                     path_len = 0;
                     prev_a = 0;
                     prev_b = 0;
@@ -1102,6 +1107,8 @@ impl Check<'_> {
                     observed = false;
                     sep_tested = false;
                     spec_failed = false;
+                    spec_skip = 0;
+                    spec_backoff = 1;
                     path_len = 0;
                     prev_a = 0;
                     prev_b = 0;
@@ -1119,65 +1126,122 @@ impl Check<'_> {
                     return self.eq_args_opt(a, b);
                 }
                 (Val::App(..), Val::App(..))
-                    if self.head(a) == self.head(b)
+                    if spec_skip == 0
+                        && self.head(a) == self.head(b)
                         && !matches!(
                             self.node(self.head(a)),
                             Val::Lam(..) | Val::Let(..) | Val::Local(..)
                         ) =>
                 {
+                    let steps_before = self.steps;
                     let rs = self.speculate(a, b, true);
                     match self.try_opt(rs)? {
                         Some(true) => return Some(true),
-                        None => spec_failed = true,
+                        None => {
+                            spec_failed = true;
+                            if self.steps > steps_before {
+                                spec_timed_out = true;
+                                spec_skip = spec_backoff;
+                                spec_backoff = spec_backoff.saturating_mul(2).min(1024);
+                            }
+                        }
                         Some(false) => {}
                     }
                 }
-                (Val::Proj(n, i, x), Val::Proj(m, j, y)) if n == m && i == j => {
+                (Val::Proj(n, i, x), Val::Proj(m, j, y)) if spec_skip == 0 && n == m && i == j => {
+                    let steps_before = self.steps;
                     let rs = self.speculate(x, y, false);
                     match self.try_opt(rs)? {
                         Some(true) => return Some(true),
-                        None => spec_failed = true,
+                        None => {
+                            spec_failed = true;
+                            if self.steps > steps_before {
+                                spec_timed_out = true;
+                                spec_skip = spec_backoff;
+                                spec_backoff = spec_backoff.saturating_mul(2).min(1024);
+                            }
+                        }
                         Some(false) => {}
                     }
                 }
                 _ => {}
             }
 
-            if !self.in_speculate && path_len > 0 {
+            if spec_timed_out {
+                // Skip PathScan on the iteration that just exhausted a speculation budget.
+            } else if spec_skip > 0 {
+                spec_skip -= 1;
+            } else if !self.in_speculate && path_len > 0 {
                 let check_b = b != prev_b && matches!(self.node(b), Val::App(..));
                 let check_a = a != prev_a && matches!(self.node(a), Val::App(..));
                 if check_b || check_a {
                     let hb_head = if check_b { self.head(b) } else { 0 };
                     let ha_head = if check_a { self.head(a) } else { 0 };
-                    if path_len > 1 {
-                        if let Some(rest) = path_rest.as_ref() {
-                            for &(l, r) in rest[..path_len - 1].iter().rev() {
-                                if check_b && l != a && self.head(l) == hb_head {
-                                    let rs = self.speculate(l, b, true);
-                                    if self.try_opt(rs)? == Some(true) {
-                                        return Some(true);
+                    'path_scan: {
+                        if path_len > 1 {
+                            if let Some(rest) = path_rest.as_ref() {
+                                for &(l, r) in rest[..path_len - 1].iter().rev() {
+                                    if check_b && l != a && self.head(l) == hb_head {
+                                        let steps_before = self.steps;
+                                        let rs = self.speculate(l, b, true);
+                                        match self.try_opt(rs)? {
+                                            Some(true) => return Some(true),
+                                            None if self.steps > steps_before => {
+                                                spec_failed = true;
+                                                spec_skip = spec_backoff;
+                                                spec_backoff =
+                                                    spec_backoff.saturating_mul(2).min(1024);
+                                                break 'path_scan;
+                                            }
+                                            _ => {}
+                                        }
                                     }
-                                }
-                                if check_a && r != b && self.head(r) == ha_head {
-                                    let rs = self.speculate(a, r, true);
-                                    if self.try_opt(rs)? == Some(true) {
-                                        return Some(true);
+                                    if check_a && r != b && self.head(r) == ha_head {
+                                        let steps_before = self.steps;
+                                        let rs = self.speculate(a, r, true);
+                                        match self.try_opt(rs)? {
+                                            Some(true) => return Some(true),
+                                            None if self.steps > steps_before => {
+                                                spec_failed = true;
+                                                spec_skip = spec_backoff;
+                                                spec_backoff =
+                                                    spec_backoff.saturating_mul(2).min(1024);
+                                                break 'path_scan;
+                                            }
+                                            _ => {}
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    let (l, r) = path0;
-                    if check_b && l != a && self.head(l) == hb_head {
-                        let rs = self.speculate(l, b, true);
-                        if self.try_opt(rs)? == Some(true) {
-                            return Some(true);
+                        let (l, r) = path0;
+                        if check_b && l != a && self.head(l) == hb_head {
+                            let steps_before = self.steps;
+                            let rs = self.speculate(l, b, true);
+                            match self.try_opt(rs)? {
+                                Some(true) => return Some(true),
+                                None if self.steps > steps_before => {
+                                    spec_failed = true;
+                                    spec_skip = spec_backoff;
+                                    spec_backoff = spec_backoff.saturating_mul(2).min(1024);
+                                    break 'path_scan;
+                                }
+                                _ => {}
+                            }
                         }
-                    }
-                    if check_a && r != b && self.head(r) == ha_head {
-                        let rs = self.speculate(a, r, true);
-                        if self.try_opt(rs)? == Some(true) {
-                            return Some(true);
+                        if check_a && r != b && self.head(r) == ha_head {
+                            let steps_before = self.steps;
+                            let rs = self.speculate(a, r, true);
+                            match self.try_opt(rs)? {
+                                Some(true) => return Some(true),
+                                None if self.steps > steps_before => {
+                                    spec_failed = true;
+                                    spec_skip = spec_backoff;
+                                    spec_backoff = spec_backoff.saturating_mul(2).min(1024);
+                                    break 'path_scan;
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -1642,6 +1706,8 @@ impl Check<'_> {
                     b = t;
                     proof_tested = false;
                     observed = false;
+                    spec_skip = 0;
+                    spec_backoff = 1;
                     path_len = 0;
                     continue;
                 }
@@ -2018,7 +2084,7 @@ impl Check<'_> {
                 Err(V2Error::BudgetExhausted) => {
                     let mut resumed = None;
                     while let Some(frame) = stack.pop() {
-                        if let EqFrame::SpecResume(spec) = frame {
+                        if let EqFrame::SpecResume(mut spec) = frame {
                             if spec.owns_budget {
                                 self.in_speculate = false;
                                 self.spec_depth = 0;
@@ -2031,6 +2097,9 @@ impl Check<'_> {
                                 if self.steps >= spec.saved_budget {
                                     return Err(V2Error::BudgetExhausted);
                                 }
+                                spec.spec_skip = spec.spec_backoff;
+                                spec.spec_backoff = spec.spec_backoff.saturating_mul(2).min(1024);
+                                spec.stage = SpecStage::AfterPathScan;
                                 resumed = Some(spec);
                                 break;
                             }
@@ -2041,6 +2110,9 @@ impl Check<'_> {
                                 if self.steps >= spec.saved_budget {
                                     continue;
                                 }
+                                spec.spec_skip = spec.spec_backoff;
+                                spec.spec_backoff = spec.spec_backoff.saturating_mul(2).min(1024);
+                                spec.stage = SpecStage::AfterPathScan;
                                 resumed = Some(spec);
                                 break;
                             }
@@ -2124,18 +2196,35 @@ impl Check<'_> {
         mut b: V,
         resumed: Option<Box<SpecResume>>,
     ) -> R<EqDrive> {
-        let (mut proof_tested, mut observed, mut path_buf, mut path_len, mut stage) =
-            if let Some(state) = resumed {
-                (
-                    state.proof_tested,
-                    state.observed,
-                    state.path_buf,
-                    state.path_len,
-                    state.stage,
-                )
-            } else {
-                (false, false, [(0u32, 0u32); 32], 0usize, SpecStage::Start)
-            };
+        let (
+            mut proof_tested,
+            mut observed,
+            mut path_buf,
+            mut path_len,
+            mut stage,
+            mut spec_skip,
+            mut spec_backoff,
+        ) = if let Some(state) = resumed {
+            (
+                state.proof_tested,
+                state.observed,
+                state.path_buf,
+                state.path_len,
+                state.stage,
+                state.spec_skip,
+                state.spec_backoff,
+            )
+        } else {
+            (
+                false,
+                false,
+                [(0u32, 0u32); 32],
+                0usize,
+                SpecStage::Start,
+                0u32,
+                1u32,
+            )
+        };
 
         let use_uf = self.transparency == crate::TransparencyMode::All && !self.verify_bypass_eq();
         loop {
@@ -2197,6 +2286,8 @@ impl Check<'_> {
                         b = self.slice(b)[0];
                         proof_tested = false;
                         observed = false;
+                        spec_skip = 0;
+                        spec_backoff = 1;
                         path_len = 0;
                         stage = SpecStage::Start;
                         continue;
@@ -2226,6 +2317,8 @@ impl Check<'_> {
                         }
                         proof_tested = false;
                         observed = false;
+                        spec_skip = 0;
+                        spec_backoff = 1;
                         path_len = 0;
                         stage = SpecStage::Start;
                         continue;
@@ -2251,7 +2344,8 @@ impl Check<'_> {
                         return Ok(EqDrive::Deliver(true));
                     }
                     (Val::App(..), Val::App(..))
-                        if self.head(a) == self.head(b)
+                        if spec_skip == 0
+                            && self.head(a) == self.head(b)
                             && !matches!(
                                 self.node(self.head(a)),
                                 Val::Lam(..) | Val::Let(..) | Val::Local(..)
@@ -2295,6 +2389,8 @@ impl Check<'_> {
                             path_buf,
                             path_len,
                             stage: SpecStage::AfterDirectApp,
+                            spec_skip,
+                            spec_backoff,
                             owns_budget,
                             nested_budget,
                             saved_steps,
@@ -2311,7 +2407,7 @@ impl Check<'_> {
             }
 
             if matches!(stage, SpecStage::AfterDirectApp) {
-                if !self.in_speculate {
+                if !self.in_speculate && spec_skip == 0 {
                     if let (Val::Proj(n, i, x), Val::Proj(m, j, y)) = (self.node(a), self.node(b)) {
                         if n == m && i == j {
                             let saved_steps = self.steps;
@@ -2325,6 +2421,8 @@ impl Check<'_> {
                                 path_buf,
                                 path_len,
                                 stage: SpecStage::AfterDirectProj,
+                                spec_skip,
+                                spec_backoff,
                                 owns_budget: true,
                                 nested_budget: false,
                                 saved_steps,
@@ -2340,10 +2438,15 @@ impl Check<'_> {
             }
 
             if matches!(stage, SpecStage::AfterDirectProj) {
-                stage = SpecStage::PathScan {
-                    next_idx: path_len,
-                    try_right: false,
-                };
+                if spec_skip > 0 {
+                    spec_skip -= 1;
+                    stage = SpecStage::AfterPathScan;
+                } else {
+                    stage = SpecStage::PathScan {
+                        next_idx: path_len,
+                        try_right: false,
+                    };
+                }
             }
 
             if let SpecStage::PathScan {
@@ -2384,6 +2487,8 @@ impl Check<'_> {
                                         next_idx,
                                         try_right: true,
                                     },
+                                    spec_skip,
+                                    spec_backoff,
                                     owns_budget: true,
                                     nested_budget: false,
                                     saved_steps,
@@ -2422,6 +2527,8 @@ impl Check<'_> {
                                         next_idx: next_idx - 1,
                                         try_right: false,
                                     },
+                                    spec_skip,
+                                    spec_backoff,
                                     owns_budget: true,
                                     nested_budget: false,
                                     saved_steps,
@@ -2513,6 +2620,8 @@ impl Check<'_> {
                     b = ty_b;
                     proof_tested = false;
                     observed = false;
+                    spec_skip = 0;
+                    spec_backoff = 1;
                     path_len = 0;
                     stage = SpecStage::Start;
                     continue;
@@ -2754,7 +2863,7 @@ impl Check<'_> {
                         self.h.equal.put(a, b, result);
                     }
                 }
-                EqFrame::SpecResume(spec) => {
+                EqFrame::SpecResume(mut spec) => {
                     if spec.owns_budget {
                         let expired = self.steps >= spec.spec_budget;
                         self.in_speculate = false;
@@ -2773,6 +2882,9 @@ impl Check<'_> {
                             if self.steps >= spec.saved_budget {
                                 return Err(V2Error::BudgetExhausted);
                             }
+                            spec.spec_skip = spec.spec_backoff;
+                            spec.spec_backoff = spec.spec_backoff.saturating_mul(2).min(1024);
+                            spec.stage = SpecStage::AfterPathScan;
                         }
                         return Ok(EqDrive::Resume(spec));
                     }
@@ -2787,6 +2899,11 @@ impl Check<'_> {
                         if result && !expired {
                             result = true;
                             continue;
+                        }
+                        if expired {
+                            spec.spec_skip = spec.spec_backoff;
+                            spec.spec_backoff = spec.spec_backoff.saturating_mul(2).min(1024);
+                            spec.stage = SpecStage::AfterPathScan;
                         }
                         return Ok(EqDrive::Resume(spec));
                     }
@@ -3181,6 +3298,7 @@ enum SpecStage {
     AfterDirectApp,
     AfterDirectProj,
     PathScan { next_idx: usize, try_right: bool },
+    AfterPathScan,
 }
 
 struct SpecResume {
@@ -3191,6 +3309,8 @@ struct SpecResume {
     path_buf: [(V, V); 32],
     path_len: usize,
     stage: SpecStage,
+    spec_skip: u32,
+    spec_backoff: u32,
     owns_budget: bool,
     nested_budget: bool,
     saved_steps: u64,
@@ -3872,6 +3992,157 @@ mod tests {
             assert!(
                 c.steps < 2500,
                 "nested sub-budget must stop before full 2500-step chain (got {} steps, use_iter={use_iter})",
+                c.steps
+            );
+        }
+    }
+
+    #[test]
+    fn arena_unit_like_eta_fail_spec_timeout_backoff_bounds_steps() {
+        // Regression test for Lean 4.38 Arena `perf/unit-like-eta-fail`:
+        // A deep left-nested chain of a reducible binary definition `combine` whose right
+        // summand `c (p i a)` vs `c (p i b)` ignores its differing argument exhausts the
+        // 3072-step speculation window once depth exceeds ~510. Without geometric backoff and
+        // `PathScan` short-circuiting on budget-exhausted speculation timeouts, each delta step
+        // re-runs up to 65 × 3072 speculative steps (`PathScan` matching every earlier `combine`
+        // entry in `path`), turning O(n) unfolding into ~195s at n=20,000.
+        let mut a = GlobalArena::new();
+        let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_sort(l1);
+        let anon = NameId::ANONYMOUS;
+        let bi = BinderInfo::Default;
+
+        let nt = a.intern_name_str(anon, "T");
+        let et = a.intern_const(nt, &[]);
+        a.push_decl(Decl::Axiom {
+            name: nt,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        });
+        let nc0 = a.intern_name_str(anon, "c0");
+        let ec0 = a.intern_const(nc0, &[]);
+        let nc1 = a.intern_name_str(anon, "c1");
+        for n in [nc0, nc1] {
+            a.push_decl(Decl::Axiom {
+                name: n,
+                level_params: Box::new([]),
+                ty: et,
+                is_unsafe: false,
+            });
+        }
+        // `p : T -> T -> T` (opaque axiom producing distinct unconvertible arguments)
+        let np = a.intern_name_str(anon, "p");
+        let t_to_t = a.intern_forall(anon, et, et, bi);
+        let t_to_t_to_t = a.intern_forall(anon, et, t_to_t, bi);
+        a.push_decl(Decl::Axiom {
+            name: np,
+            level_params: Box::new([]),
+            ty: t_to_t_to_t,
+            is_unsafe: false,
+        });
+        // `c : T -> T := fun _ => c0` (ignores its argument; `c (p k a) == c (p j b)` via delta)
+        let nc = a.intern_name_str(anon, "c");
+        let c_val = a.intern_lam(anon, et, ec0, bi);
+        a.push_decl(Decl::Definition {
+            name: nc,
+            level_params: Box::new([]),
+            ty: t_to_t,
+            val: c_val,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([nc]),
+        });
+        // `combine : T -> T -> T := fun x _ => x` (reducible binary def, left-nested chain)
+        let ncomb = a.intern_name_str(anon, "combine");
+        let b1 = a.intern_bvar(1);
+        let comb_inner = a.intern_lam(anon, et, b1, bi);
+        let comb_val = a.intern_lam(anon, et, comb_inner, bi);
+        a.push_decl(Decl::Definition {
+            name: ncomb,
+            level_params: Box::new([]),
+            ty: t_to_t_to_t,
+            val: comb_val,
+            hints: ReducibilityHints::Regular(2),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([ncomb]),
+        });
+        // Distinct index constants `k_0 .. k_{N-1}` so each summand `p k_i a` is unique.
+        const N: usize = 1_200;
+        let mut keys = Vec::with_capacity(N);
+        for i in 0..N {
+            let nk = a.intern_name_num(anon, i as u64);
+            a.push_decl(Decl::Axiom {
+                name: nk,
+                level_params: Box::new([]),
+                ty: et,
+                is_unsafe: false,
+            });
+            keys.push(nk);
+        }
+        a.finalize_readonly();
+
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+
+        for use_iter in [false, true] {
+            let mut c = Check::new(&view, prim.clone(), &nats);
+            c.limit = view.decls.len() as u32;
+            c.budget = 200_000;
+            let vcomb = c.v(Val::Const(ncomb.0, 0));
+            let vc = c.v(Val::Const(nc.0, 0));
+            let vp = c.v(Val::Const(np.0, 0));
+            let vc0 = c.v(Val::Const(nc0.0, 0));
+            let vc1 = c.v(Val::Const(nc1.0, 0));
+
+            let build_chain = |c: &mut Check<'_>, base: V, side: V| -> V {
+                let mut acc = base;
+                for &nk in &keys {
+                    let vk = c.v(Val::Const(nk.0, 0));
+                    let pks = c.apps(vp, &[vk, side]);
+                    let rhs_arg = c.app(vc, pks);
+                    acc = c.apps(vcomb, &[acc, rhs_arg]);
+                }
+                acc
+            };
+
+            // Positive: same base `c0`, differing opaque args `c0` vs `c1` under `c`.
+            let lhs = build_chain(&mut c, vc0, vc0);
+            let rhs = build_chain(&mut c, vc0, vc1);
+            let res = if use_iter {
+                c.eq_iter(lhs, rhs)
+            } else {
+                c.eq(lhs, rhs)
+            };
+            assert!(
+                res.unwrap(),
+                "deep left-nested def chain must accept under spec backoff (use_iter={use_iter})"
+            );
+            assert!(!c.in_speculate);
+            assert_eq!(c.spec_depth, 0);
+            assert!(
+                c.steps < 50_000,
+                "spec timeout backoff must bound steps (got {}, use_iter={use_iter})",
+                c.steps
+            );
+
+            // Negative: differing base `c0` vs `c1` at the bottom of the 1200-deep chain.
+            c.steps = 0;
+            let rhs_bad = build_chain(&mut c, vc1, vc1);
+            let res_bad = if use_iter {
+                c.eq_iter(lhs, rhs_bad)
+            } else {
+                c.eq(lhs, rhs_bad)
+            };
+            assert!(
+                !res_bad.unwrap(),
+                "deep left-nested def chain with differing base must reject (use_iter={use_iter})"
+            );
+            assert!(
+                c.steps < 50_000,
+                "negative deep chain must also stay bounded (got {}, use_iter={use_iter})",
                 c.steps
             );
         }
