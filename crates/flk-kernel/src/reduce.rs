@@ -3,7 +3,10 @@
 //! All reduction results are memoized directly into the flat `Heap::slots[v].memo`
 //! table (`core`, `wh`, `delta`) with zero hash lookups.
 
-use super::heap::{ProjDefCacheSlot, PROJ_DEF_BF_BIT, PROJ_DEF_EXTRA_BIT, PROJ_DEF_PEELED_MASK};
+use super::heap::{
+    ProjDefCacheSlot, ProjStepSlot, PROJ_DEF_BF_BIT, PROJ_DEF_BF_KNOWN_BIT, PROJ_DEF_EXTRA_BIT,
+    PROJ_DEF_PEELED_MASK, PROJ_STEP_BITS,
+};
 use super::nat::NatStep;
 use super::source::{
     is_def_body_binder_free, DeclEntry, DeclKind, DefFast, List, Name, RecEntry, RecRuleEntry,
@@ -770,8 +773,9 @@ impl Check<'_> {
         }
         let (args_start, args_len) = self.arg_span(base);
         let (_, sname, field_idx) = chain[*chain_len - 1];
-        // Fast O(1) cache lookup for single-hop extraction (`*chain_len == 1` or first hop),
-        // skipping repeated `TAG_LAM` walks, `match_ctor_field_src`, and `is_def_body_binder_free`.
+        // Fast O(1) cache lookup for first-hop extraction (both `*chain_len == 1` and multi-hop
+        // `*chain_len >= 2`), skipping repeated `TAG_LAM` walks, outermost `match_ctor_field_src`,
+        // and `is_def_body_binder_free`.
         let can_cache = field_idx < 65_536 && args_len < 65_536;
         let cache_key = if can_cache {
             (u64::from(n) << 32) | (u64::from(field_idx) << 16) | (args_len as u64)
@@ -780,7 +784,7 @@ impl Check<'_> {
         };
         let cache_idx = ((cache_key ^ u64::from(sname)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
             >> (64 - crate::heap::PROJ_DEF_BITS)) as usize;
-        if can_cache && *chain_len == 1 {
+        if can_cache {
             if let Some(cache) = self.h.proj_def_cache.as_deref() {
                 let slot = cache[cache_idx];
                 if slot.key == cache_key && slot.sname == sname && slot.ctor_name != 0 {
@@ -796,14 +800,35 @@ impl Check<'_> {
                                 self.h.args[args_start + peeled + slot.target as usize],
                             ));
                         }
-                        let is_bf = (slot.peeled_flags & PROJ_DEF_BF_BIT) != 0;
+                        let mut cur_e = slot.target;
+                        let mut peeled_nested = false;
+                        let extra_args = args_len - peeled;
+                        while extra_args == 0 && *chain_len > 0 {
+                            let (_, next_sname, next_fidx) = chain[*chain_len - 1];
+                            let Some(Ok(next_e)) =
+                                self.match_ctor_field_src(cur_e, next_sname, next_fidx, 0)
+                            else {
+                                break;
+                            };
+                            *chain_len -= 1;
+                            self.charge_step()?;
+                            cur_e = next_e;
+                            peeled_nested = true;
+                        }
+                        let known_bf = if !peeled_nested
+                            && (slot.peeled_flags & PROJ_DEF_BF_KNOWN_BIT) != 0
+                        {
+                            Some((slot.peeled_flags & PROJ_DEF_BF_BIT) != 0)
+                        } else {
+                            None
+                        };
                         let val = self.eval_def_field_expr(
-                            slot.target,
+                            cur_e,
                             d.params,
                             us,
                             args_start,
                             peeled,
-                            Some(is_bf),
+                            known_bf,
                         )?;
                         return Ok(Some(val));
                     }
@@ -823,7 +848,7 @@ impl Check<'_> {
         let extra_args = args_len - peeled;
         let Some(first_match) = self.match_ctor_field_src(body_e, sname, field_idx, extra_args)
         else {
-            if can_cache && *chain_len == 1 {
+            if can_cache {
                 let cache = self
                     .h
                     .proj_def_cache
@@ -838,17 +863,12 @@ impl Check<'_> {
             }
             return Ok(None);
         };
-        let single_hop_start = *chain_len == 1;
         let ctor_name = self.p.ind(sname).map(|info| info.ctors[0]).unwrap_or(0);
         *chain_len -= 1;
         self.charge_step()?;
-        let mut cur_e = match first_match {
+        let first_e = match first_match {
             Err(extra_off) => {
-                if can_cache
-                    && single_hop_start
-                    && ctor_name != 0
-                    && peeled <= PROJ_DEF_PEELED_MASK as usize
-                {
+                if can_cache && ctor_name != 0 && peeled <= PROJ_DEF_PEELED_MASK as usize {
                     let cache = self
                         .h
                         .proj_def_cache
@@ -865,6 +885,7 @@ impl Check<'_> {
             }
             Ok(fe) => fe,
         };
+        let mut cur_e = first_e;
         // Follow any immediately nested structure constructors in `SrcExpr` space
         // (e.g. `CommRing.mk (Semiring.mk (Monoid.mk (Mul.mk ...)))`) without allocating
         // intermediate `Val`s or evaluating skipped sibling fields.
@@ -878,25 +899,38 @@ impl Check<'_> {
             self.charge_step()?;
             cur_e = next_e;
         }
-        let known_bf = if can_cache
-            && single_hop_start
-            && ctor_name != 0
-            && peeled <= PROJ_DEF_PEELED_MASK as usize
-        {
-            let mut fuel = 32u8;
-            let is_bf = is_def_body_binder_free(self.p.nodes, cur_e, peeled, 10, &mut fuel);
-            let cache = self
-                .h
-                .proj_def_cache
-                .get_or_insert_with(crate::Heap::alloc_proj_def_cache);
-            cache[cache_idx] = ProjDefCacheSlot {
-                key: cache_key,
-                sname,
-                ctor_name,
-                target: cur_e,
-                peeled_flags: (peeled as u32) | if is_bf { PROJ_DEF_BF_BIT } else { 0 },
-            };
-            Some(is_bf)
+        let known_bf = if can_cache && ctor_name != 0 && peeled <= PROJ_DEF_PEELED_MASK as usize {
+            if cur_e == first_e {
+                let mut fuel = 32u8;
+                let is_bf = is_def_body_binder_free(self.p.nodes, cur_e, peeled, 10, &mut fuel);
+                let cache = self
+                    .h
+                    .proj_def_cache
+                    .get_or_insert_with(crate::Heap::alloc_proj_def_cache);
+                cache[cache_idx] = ProjDefCacheSlot {
+                    key: cache_key,
+                    sname,
+                    ctor_name,
+                    target: first_e,
+                    peeled_flags: (peeled as u32)
+                        | PROJ_DEF_BF_KNOWN_BIT
+                        | if is_bf { PROJ_DEF_BF_BIT } else { 0 },
+                };
+                Some(is_bf)
+            } else {
+                let cache = self
+                    .h
+                    .proj_def_cache
+                    .get_or_insert_with(crate::Heap::alloc_proj_def_cache);
+                cache[cache_idx] = ProjDefCacheSlot {
+                    key: cache_key,
+                    sname,
+                    ctor_name,
+                    target: first_e,
+                    peeled_flags: peeled as u32,
+                };
+                None
+            }
         } else {
             None
         };
@@ -1017,25 +1051,73 @@ impl Check<'_> {
                 }
                 return CoreRes::done(t);
             }
-            match self.try_lazy_proj_def_chain(base, &mut chain, &mut chain_len) {
-                Ok(Some(val)) => {
-                    base = val;
-                    if chain_len == 0 {
-                        return CoreRes::cont(base);
+            let (_, cur_sname, cur_i) = chain[chain_len - 1];
+            if self.h.slots[base as usize].memo.wh_raw() == 0 {
+                let can_step_cache = self.transparency == crate::TransparencyMode::All
+                    && !self.allow_partials
+                    && !self.verify_active()
+                    && cur_i < 65_536;
+                let step_fidx_gen = (u32::from(self.h.prefix_gen) << 16) | (cur_i & 0xFFFF);
+                let step_idx = if can_step_cache {
+                    let h = (u64::from(base) ^ (u64::from(cur_i) << 24))
+                        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                        ^ u64::from(cur_sname).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    (h >> (64 - PROJ_STEP_BITS)) as usize
+                } else {
+                    0
+                };
+                if can_step_cache {
+                    if let Some(cache) = self.h.proj_step_cache.as_deref() {
+                        let slot = cache[step_idx];
+                        if slot.base == base
+                            && slot.sname == cur_sname
+                            && slot.fidx_gen == step_fidx_gen
+                        {
+                            if !self.tick_step_ok() {
+                                return CoreRes::ERR;
+                            }
+                            chain_len -= 1;
+                            base = slot.result;
+                            if chain_len == 0 {
+                                return CoreRes::cont(base);
+                            }
+                            continue;
+                        }
                     }
-                    continue;
                 }
-                Ok(None) => {}
-                Err(err) => {
-                    self.fail_v(err);
-                    return CoreRes::ERR;
+                let prev_base = base;
+                let prev_chain_len = chain_len;
+                match self.try_lazy_proj_def_chain(base, &mut chain, &mut chain_len) {
+                    Ok(Some(val)) => {
+                        if can_step_cache && chain_len + 1 == prev_chain_len {
+                            let cache = self
+                                .h
+                                .proj_step_cache
+                                .get_or_insert_with(crate::Heap::alloc_proj_step_cache);
+                            cache[step_idx] = ProjStepSlot {
+                                base: prev_base,
+                                sname: cur_sname,
+                                fidx_gen: step_fidx_gen,
+                                result: val,
+                            };
+                        }
+                        base = val;
+                        if chain_len == 0 {
+                            return CoreRes::cont(base);
+                        }
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.fail_v(err);
+                        return CoreRes::ERR;
+                    }
                 }
             }
             let a = self.whnf_v(base);
             if a == 0 {
                 return CoreRes::ERR;
             }
-            let (_, cur_sname, cur_i) = chain[chain_len - 1];
             if self.p.v320 {
                 if let Val::Str(si) = self.node(a) {
                     if cur_sname == self.prim.string && cur_i == 0 {

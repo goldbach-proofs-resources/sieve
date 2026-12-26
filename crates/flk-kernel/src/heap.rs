@@ -172,6 +172,26 @@ pub(crate) const SLOW_PREFIX_BITS: u32 = 15;
 #[cfg(target_arch = "wasm32")]
 pub(crate) const SLOW_PREFIX_BITS: u32 = 12;
 pub(crate) const SLOW_PREFIX_LEN: usize = 1 << SLOW_PREFIX_BITS;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const PROJ_STEP_BITS: u32 = 14;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const PROJ_STEP_BITS: u32 = 12;
+pub(crate) const PROJ_STEP_LEN: usize = 1 << PROJ_STEP_BITS;
+
+/// 16-byte direct-mapped value-level projection step cache for `reduce_proj_chain_step`
+/// (`(base, sname, field_idx) -> result` under `TransparencyMode::All && !allow_partials`,
+/// pure `!whnf_used_k`). Generation-tagged via `Heap::prefix_gen` (high 16 bits of `fidx_gen`)
+/// for O(1) invalidation on `Heap::clear()`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ProjStepSlot {
+    pub(crate) base: V,
+    pub(crate) sname: Name,
+    pub(crate) fidx_gen: u32,
+    pub(crate) result: V,
+}
+
+const _: () = assert!(std::mem::size_of::<ProjStepSlot>() == 16);
 
 /// 16-byte direct-mapped checked leading-prefix entry for `infer_app_tele_fast_verify`
 /// (`all_binders_fast == 1`). References immutable `Heap::args[prev_start..+prev_steps]`
@@ -215,10 +235,12 @@ pub(crate) struct ProjDefCacheSlot {
     /// `u32::MAX` denotes a cached negative (non-matching) result; otherwise `field_e`
     /// (when `(peeled_flags & PROJ_DEF_EXTRA_BIT) == 0`) or `extra_off` (when set).
     pub(crate) target: u32,
-    /// Low 24 bits: `peeled`, bit 30: `is_binder_free`, bit 31: `extra_off` mode.
+    /// Low 24 bits: `peeled`, bit 29: `is_binder_free` known, bit 30: `is_binder_free`,
+    /// bit 31: `extra_off` mode.
     pub(crate) peeled_flags: u32,
 }
 
+pub(crate) const PROJ_DEF_BF_KNOWN_BIT: u32 = 1 << 29;
 pub(crate) const PROJ_DEF_BF_BIT: u32 = 1 << 30;
 pub(crate) const PROJ_DEF_EXTRA_BIT: u32 = 1 << 31;
 pub(crate) const PROJ_DEF_PEELED_MASK: u32 = (1 << 24) - 1;
@@ -359,6 +381,8 @@ pub(crate) struct Heap {
     pub(crate) fast_prefix_cache: Option<Box<[FastPrefixSlot; FAST_PREFIX_LEN]>>,
     /// Lazily allocated 512 KiB direct-mapped checked leading-prefix cache for `!all_binders_fast`.
     pub(crate) slow_prefix_cache: Option<Box<[SlowPrefixSlot; SLOW_PREFIX_LEN]>>,
+    /// Lazily allocated 1 MiB direct-mapped value-level projection-step cache (`reduce_proj_chain_step`).
+    pub(crate) proj_step_cache: Option<Box<[ProjStepSlot; PROJ_STEP_LEN]>>,
     pub(crate) prefix_gen: u16,
     pub(crate) eval: ValueCache,
     pub(crate) evp: EvpCache,
@@ -522,6 +546,7 @@ impl Heap {
             proj_def_cache: None,
             fast_prefix_cache: None,
             slow_prefix_cache: None,
+            proj_step_cache: None,
             prefix_gen: 1,
             eval: ValueCache::default(),
             evp: EvpCache::with_bits(evp_target_bits),
@@ -672,13 +697,19 @@ impl Heap {
         if let Some(cache) = self.eigen_cache.as_deref_mut() {
             cache.fill((0, 0));
         }
-        if self.fast_prefix_cache.is_some() || self.slow_prefix_cache.is_some() {
+        if self.fast_prefix_cache.is_some()
+            || self.slow_prefix_cache.is_some()
+            || self.proj_step_cache.is_some()
+        {
             if self.prefix_gen == u16::MAX {
                 if let Some(c) = self.fast_prefix_cache.as_deref_mut() {
                     c.fill(FastPrefixSlot::default());
                 }
                 if let Some(c) = self.slow_prefix_cache.as_deref_mut() {
                     c.fill(SlowPrefixSlot::default());
+                }
+                if let Some(c) = self.proj_step_cache.as_deref_mut() {
+                    c.fill(ProjStepSlot::default());
                 }
                 self.prefix_gen = 1;
             } else {
@@ -785,6 +816,7 @@ impl Heap {
         self.proj_def_cache = None;
         self.fast_prefix_cache = None;
         self.slow_prefix_cache = None;
+        self.proj_step_cache = None;
         self.evp.drop_storage();
         self.copies.drop_storage();
         self.captures.clear_all();
@@ -839,6 +871,7 @@ impl Heap {
         self.proj_def_cache = None;
         self.fast_prefix_cache = None;
         self.slow_prefix_cache = None;
+        self.proj_step_cache = None;
         self.evp.drop_storage();
         self.copies.drop_storage();
         self.captures.clear_all();
@@ -898,6 +931,15 @@ impl Heap {
             .into_boxed_slice()
             .try_into()
             .expect("fixed slow_prefix_cache size")
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_proj_step_cache() -> Box<[ProjStepSlot; PROJ_STEP_LEN]> {
+        vec![ProjStepSlot::default(); PROJ_STEP_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed proj_step_cache size")
     }
 
     #[inline]

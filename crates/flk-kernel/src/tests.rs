@@ -3159,6 +3159,37 @@ fn issue447_lazy_ctor_proj_chain_transparency_and_v320_projection_guards() {
                 0,
                 "lazy ctor chain must bypass full whnf materialization of buildOuter"
             );
+            assert!(
+                c.h.proj_def_cache.is_some(),
+                "multi-hop lazy ctor chain must populate proj_def_cache"
+            );
+            // Second nested projection hits multi-hop `proj_def_cache` and resolves `Inner.0 -> a0`.
+            let p_leaf0 = c.v(Val::Proj(n_in.0, 0, p_mid));
+            assert_eq!(c.whnf(p_leaf0).unwrap(), va);
+            // Single-hop projection `Outer.1 (buildOuter a0 b0)` populates `proj_step_cache`,
+            // while switching to `TransparencyMode::Reducible` must ignore `proj_step_cache`.
+            let vc = c.v(Val::Const(n_c.0, 0));
+            let p_out1 = c.v(Val::Proj(n_out.0, 1, call));
+            assert_eq!(c.whnf(p_out1).unwrap(), vc);
+            assert!(c.h.proj_step_cache.is_some());
+            let call2 = c.app2(v_build, vb, va);
+            let p_out1_all = c.v(Val::Proj(n_out.0, 1, call2));
+            assert_eq!(c.whnf(p_out1_all).unwrap(), vc);
+            c.transparency = TransparencyMode::Reducible;
+            let p_mid2 = c.app(v_get_in, call2);
+            let p_out1_all_wrap = c.v(Val::Proj(n_in.0, 0, p_mid2));
+            assert_eq!(
+                c.whnf(p_out1_all_wrap).unwrap(),
+                p_out1_all_wrap,
+                "Reducible transparency must bypass warm proj_step_cache / proj_def_cache"
+            );
+            c.transparency = TransparencyMode::All;
+            let prev_gen = c.h.prefix_gen;
+            c.h.clear();
+            assert_ne!(
+                c.h.prefix_gen, prev_gen,
+                "Heap::clear must bump prefix_gen to invalidate proj_step_cache in O(1)"
+            );
         }
 
         // 2. TransparencyMode::Reducible must NOT lazily unfold Regular(1) `buildOuter`.
