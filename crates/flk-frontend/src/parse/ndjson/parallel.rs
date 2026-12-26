@@ -22,7 +22,7 @@ use std::sync::{mpsc, Arc};
 
 use memchr::{memchr, memrchr};
 
-use super::compact::{load_u32, load_u64, parse_u32_1to8, AsciiIe, Compact};
+use super::compact::{load_u16, load_u32, load_u64, parse_u32_1to8, AsciiIe, Compact};
 use super::framer::NdjsonStreamSummary;
 use super::schema::NdjsonParser;
 use super::DEFAULT_MAX_NDJSON_LINE_BYTES;
@@ -184,6 +184,105 @@ fn fast_app_run_slab<'a, const TOT: usize, const LIMIT: u32>(
             sep_ie_d0 = SEP_IE | (u64::from(head4 as u8) << 56);
             head_d1 = (head4 >> 8) as u8;
             if c >= LIMIT {
+                break;
+            }
+        }
+    }
+    let count = c - start_c;
+    if count > 0 {
+        recs.push(PackedRec::new(
+            REC_APP_RUN,
+            start_c,
+            pair_start as u32,
+            count,
+            0,
+        ));
+    }
+    *cur_ie = c;
+    ie.val = c;
+    ie.head4 = head4;
+    ie.tail8 = tail8;
+    rest
+}
+
+/// Register-hoisted `TOT = 11` (`100_000_000 <= cur_ie < MAX_PACKED_ID`) slab decoder for
+/// consecutive canonical 9-digit `app` lines into compact 8-byte `(fun, arg)` `REC_APP_RUN`s.
+#[inline(never)]
+fn fast_app_run_slab_9<'a>(
+    mut rest: &'a [u8],
+    cur_ie: &mut u32,
+    ie: &mut AsciiIe,
+    app_pairs: &mut Vec<(u32, u32)>,
+    recs: &mut Vec<PackedRec>,
+) -> &'a [u8] {
+    const PFX_LO: u64 = u64::from_le_bytes(*b"{\"app\":{");
+    const PFX_HI: u64 = u64::from_le_bytes(*b":{\"arg\":");
+    const SEP_FN: u64 = u64::from_le_bytes(*b",\"fn\":\0\0");
+    const MASK_6: u64 = 0x0000_ffff_ffff_ffff;
+    const SEP_IE: u64 = u64::from_le_bytes(*b"},\"ie\":\0");
+
+    let start_c = *cur_ie;
+    let mut c = start_c;
+    if ie.tot != 11 || c < 100_000_000 || c >= MAX_PACKED_ID {
+        return rest;
+    }
+    let pair_start = app_pairs.len();
+    let mut head4 = ie.head4;
+    let mut tail8 = ie.tail8;
+    let mut sep_ie_d0 = SEP_IE | (u64::from(head4 as u8) << 56);
+    let mut head_d12 = (head4 >> 8) as u16;
+
+    while rest.len() >= 64 {
+        let w: &[u8; 64] = rest[..64].try_into().unwrap();
+        if ((load_u64(&w[0..]) ^ PFX_LO) | (load_u64(&w[6..]) ^ PFX_HI)) != 0 {
+            break;
+        }
+        let Some((mut arg, mut n1)) = parse_u32_1to8(load_u64(&w[14..])) else {
+            break;
+        };
+        if n1 == 8 {
+            let d8 = w[22].wrapping_sub(b'0');
+            if d8 <= 9 {
+                arg = arg * 10 + u32::from(d8);
+                n1 = 9;
+            }
+        }
+        let p_sep1 = 14 + n1;
+        if (load_u64(&w[p_sep1..]) & MASK_6) != SEP_FN {
+            break;
+        }
+        let p_fn = p_sep1 + 6;
+        let Some((mut fun, mut n2)) = parse_u32_1to8(load_u64(&w[p_fn..])) else {
+            break;
+        };
+        if n2 == 8 {
+            let d8 = w[p_fn + 8].wrapping_sub(b'0');
+            if d8 <= 9 {
+                fun = fun * 10 + u32::from(d8);
+                n2 = 9;
+            }
+        }
+        let p_sep2 = p_fn + n2;
+        let ie_diff = (load_u64(&w[p_sep2..]) ^ sep_ie_d0)
+            | (load_u64(&w[p_sep2 + 10..]) ^ tail8)
+            | u64::from(load_u16(&w[p_sep2 + 8..]) ^ head_d12);
+        if ie_diff != 0 {
+            break;
+        }
+        app_pairs.push((fun, arg));
+        c += 1;
+        rest = &rest[p_sep2 + 18..];
+        if ((tail8 >> 40) as u8) < b'9' {
+            tail8 += 1u64 << 40;
+        } else if ((tail8 >> 32) as u8) < b'9' {
+            tail8 = tail8 - (9u64 << 40) + (1u64 << 32);
+        } else {
+            ie.set(c);
+            head4 = ie.head4;
+            tail8 = ie.tail8;
+            sep_ie_d0 = SEP_IE | (u64::from(head4 as u8) << 56);
+            head_d12 = (head4 >> 8) as u16;
+            if c >= MAX_PACKED_ID {
                 break;
             }
         }
@@ -423,7 +522,8 @@ fn parse_chunk_to_slab(window: &[u8], start: usize, end: usize, slab: &mut Worke
 
         // Dedicated tight inner loop for consecutive canonical `app` lines (~75-80% of stream).
         if b2 == b'a' {
-            if ie_known && cur_ie < 100_000_000 && rest.len() >= 64 {
+            if ie_known && rest.len() >= 64 {
+                let before_len = rest.len();
                 rest = match ie.tot {
                     10 => fast_app_run_slab::<10, 100_000_000>(
                         rest,
@@ -446,46 +546,45 @@ fn parse_chunk_to_slab(window: &[u8], start: usize, end: usize, slab: &mut Worke
                         app_pairs,
                         recs,
                     ),
+                    11 if cur_ie >= 100_000_000 && cur_ie < MAX_PACKED_ID => {
+                        fast_app_run_slab_9(rest, &mut cur_ie, &mut ie, app_pairs, recs)
+                    }
                     _ => rest,
                 };
-                if rest.is_empty() || rest.get(2) != Some(&b'a') {
+                if rest.len() < before_len {
                     continue;
                 }
             }
-            while let Some(after_pfx) = rest.strip_prefix(br#"{"app":{"arg":"#) {
+            if let Some(after_pfx) = rest.strip_prefix(br#"{"app":{"arg":"#) {
                 let mut c = Compact(after_pfx);
-                let Some(arg) = c.number_u32() else {
-                    break;
-                };
-                if c.take(br#","fn":"#).is_none() {
-                    break;
-                }
-                let Some(fun) = c.number_u32() else {
-                    break;
-                };
-                if c.take(br#"},"ie":"#).is_none() {
-                    break;
-                }
-                if ie_known && cur_ie < MAX_PACKED_ID {
-                    if let Some(after_line) = ie.match_with_end(c.0) {
-                        let id = cur_ie;
-                        cur_ie = id + 1;
-                        ie.inc(cur_ie);
-                        recs.push(PackedRec::new(REC_APP, id, fun, arg, 0));
-                        rest = after_line;
-                        continue;
+                if let Some(arg) = c.number_u32() {
+                    if c.take(br#","fn":"#).is_some() {
+                        if let Some(fun) = c.number_u32() {
+                            if c.take(br#"},"ie":"#).is_some() {
+                                if ie_known && cur_ie < MAX_PACKED_ID {
+                                    if let Some(after_line) = ie.match_with_end(c.0) {
+                                        let id = cur_ie;
+                                        cur_ie = id + 1;
+                                        ie.inc(cur_ie);
+                                        recs.push(PackedRec::new(REC_APP, id, fun, arg, 0));
+                                        rest = after_line;
+                                        continue;
+                                    }
+                                }
+                                if let Some((id, after_line)) = match_or_parse_ie_end(
+                                    &mut c,
+                                    &mut ie,
+                                    &mut ie_known,
+                                    &mut cur_ie,
+                                ) {
+                                    recs.push(PackedRec::new(REC_APP, id, fun, arg, 0));
+                                    rest = after_line;
+                                    continue;
+                                }
+                            }
+                        }
                     }
                 }
-                let Some((id, after_line)) =
-                    match_or_parse_ie_end(&mut c, &mut ie, &mut ie_known, &mut cur_ie)
-                else {
-                    break;
-                };
-                recs.push(PackedRec::new(REC_APP, id, fun, arg, 0));
-                rest = after_line;
-            }
-            if rest.is_empty() || rest.get(2) != Some(&b'a') {
-                continue;
             }
         }
 
@@ -1594,4 +1693,69 @@ pub(super) fn parse_ndjson_reader_direct_parallel<R: Read + Send>(
         policy,
         num_threads,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v9_fast_app_run_slab_9_carry_and_bailout() {
+        let mut ie = AsciiIe::new();
+        let mut cur_ie = 100_099_998u32;
+        ie.sync(cur_ie);
+        assert_eq!(ie.tot, 11);
+        let stream = concat!(
+            "{\"app\":{\"arg\":0,\"fn\":100099997},\"ie\":100099998}\n",
+            "{\"app\":{\"arg\":100099998,\"fn\":12345678},\"ie\":100099999}\n",
+            "{\"app\":{\"arg\":100099999,\"fn\":100099998},\"ie\":100100000}\n",
+            "{\"app\":{\"arg\":100100000,\"fn\":100099999},\"ie\":100100001}\n",
+            "{\"app\":{\"arg\":0,\"fn\":0},\"ie\":100200002}\n",
+            "{\"bvar\":0,\"ie\":100100003}________________________________________________________________________\n"
+        );
+        let mut app_pairs = Vec::new();
+        let mut recs = Vec::new();
+        let rem = fast_app_run_slab_9(
+            stream.as_bytes(),
+            &mut cur_ie,
+            &mut ie,
+            &mut app_pairs,
+            &mut recs,
+        );
+        assert_eq!(cur_ie, 100_100_002);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].tag(), REC_APP_RUN);
+        assert_eq!(recs[0].id(), 100_099_998);
+        assert_eq!(recs[0].a, 0);
+        assert_eq!(recs[0].b, 4);
+        assert_eq!(
+            app_pairs,
+            vec![
+                (100_099_997, 0),
+                (12_345_678, 100_099_998),
+                (100_099_998, 100_099_999),
+                (100_099_999, 100_100_000),
+            ]
+        );
+        assert!(rem.starts_with(b"{\"app\":{\"arg\":0,\"fn\":0},\"ie\":100200002}"));
+
+        // Full `parse_chunk_to_slab` integration across `99_999_999 -> 100_000_002` width jump.
+        let mut slab = WorkerSlab::default();
+        let chunk = concat!(
+            "{\"app\":{\"arg\":1,\"fn\":2},\"ie\":99999998}\n",
+            "{\"app\":{\"arg\":99999998,\"fn\":2},\"ie\":99999999}\n",
+            "{\"app\":{\"arg\":99999999,\"fn\":99999998},\"ie\":100000000}\n",
+            "{\"app\":{\"arg\":100000000,\"fn\":99999999},\"ie\":100000001}\n",
+            "{\"app\":{\"arg\":100000001,\"fn\":100000000},\"ie\":100000002}\n",
+            "{\"bvar\":0,\"ie\":100000003}________________________________________________________________________\n"
+        );
+        parse_chunk_to_slab(chunk.as_bytes(), 0, chunk.len(), &mut slab);
+        let run_9_count: u32 = slab
+            .recs
+            .iter()
+            .filter(|r| r.tag() == REC_APP_RUN && r.id() >= 100_000_000)
+            .map(|r| r.b)
+            .sum();
+        assert_eq!(run_9_count, 3);
+    }
 }
