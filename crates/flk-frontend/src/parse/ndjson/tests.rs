@@ -170,6 +170,9 @@ fn wave0_decl_all_reserved_quot_and_future_format_declined() {
     );
 
     // 3. Declaration group `all` validation across canonical fast-path and fallback paths.
+    // Lean v4.38.0-rc1's official kernel (and real Mathlib `Mathlib.Util.CompileInductive`
+    // definitions) accept `all` values that are empty, lack `name` itself, or contain duplicates,
+    // while rejecting out-of-bounds `NameId` references.
     let hdr = format!(
         "{meta}\
          {{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"D\"}}}}\n\
@@ -178,55 +181,71 @@ fn wave0_decl_all_reserved_quot_and_future_format_declined() {
          {{\"ie\":0,\"sort\":0}}\n\
          {{\"ie\":1,\"sort\":1}}\n"
     );
-    for bad_all in ["[]", "[2]", "[1,1]"] {
+    for ok_all in ["[]", "[2]", "[1,1]", "[1,2]"] {
         // Canonical fast def
         let def_fast = format!(
-            "{hdr}{{\"def\":{{\"all\":{bad_all},\"hints\":\"abbrev\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":1,\"value\":0}}}}\n"
+            "{hdr}{{\"def\":{{\"all\":{ok_all},\"hints\":\"abbrev\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":1,\"value\":0}}}}\n"
         );
         let out = check_ndjson_bytes(def_fast.as_bytes());
         assert!(
-            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "INVALID_DECL_ALL"),
-            "fast def all={bad_all} should reject with INVALID_DECL_ALL, got {out:?}"
+            matches!(out, KernelOutcome::Accepted),
+            "fast def all={ok_all} should accept (matching Lean 4.38 kernel), got {out:?}"
         );
         // General-path def (scrambled keys)
         let def_gen = format!(
-            "{hdr}{{\"def\":{{\"name\":1,\"all\":{bad_all},\"hints\":\"abbrev\",\"levelParams\":[],\"safety\":\"safe\",\"type\":1,\"value\":0}}}}\n"
+            "{hdr}{{\"def\":{{\"name\":1,\"all\":{ok_all},\"hints\":\"abbrev\",\"levelParams\":[],\"safety\":\"safe\",\"type\":1,\"value\":0}}}}\n"
         );
         let out = check_ndjson_bytes(def_gen.as_bytes());
         assert!(
-            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "INVALID_DECL_ALL"),
-            "general def all={bad_all} should reject with INVALID_DECL_ALL, got {out:?}"
+            matches!(out, KernelOutcome::Accepted),
+            "general def all={ok_all} should accept (matching Lean 4.38 kernel), got {out:?}"
         );
         // Canonical fast thm
         let thm_fast = format!(
-            "{hdr}{{\"thm\":{{\"all\":{bad_all},\"levelParams\":[],\"name\":1,\"type\":0,\"value\":0}}}}\n"
+            "{hdr}{{\"thm\":{{\"all\":{ok_all},\"levelParams\":[],\"name\":1,\"type\":0,\"value\":0}}}}\n"
         );
         let out = check_ndjson_bytes(thm_fast.as_bytes());
         assert!(
-            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "INVALID_DECL_ALL"),
-            "fast thm all={bad_all} should reject with INVALID_DECL_ALL, got {out:?}"
+            matches!(out, KernelOutcome::Accepted),
+            "fast thm all={ok_all} should accept (matching Lean 4.38 kernel), got {out:?}"
         );
         // Opaque
         let opq = format!(
-            "{hdr}{{\"opaque\":{{\"all\":{bad_all},\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"type\":1,\"value\":0}}}}\n"
+            "{hdr}{{\"opaque\":{{\"all\":{ok_all},\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"type\":1,\"value\":0}}}}\n"
         );
         let out = check_ndjson_bytes(opq.as_bytes());
         assert!(
-            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "INVALID_DECL_ALL"),
-            "opaque all={bad_all} should reject with INVALID_DECL_ALL, got {out:?}"
+            matches!(out, KernelOutcome::Accepted),
+            "opaque all={ok_all} should accept (matching Lean 4.38 kernel), got {out:?}"
         );
     }
-    // Valid mutual group containing self without duplicates must accept.
-    let def_mut_ok = format!(
-        "{hdr}{{\"def\":{{\"all\":[1,2],\"hints\":\"abbrev\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":1,\"value\":0}}}}\n"
-    );
-    assert!(
-        matches!(
-            check_ndjson_bytes(def_mut_ok.as_bytes()),
-            KernelOutcome::Accepted
-        ),
-        "valid mutual all=[1,2] containing self must accept"
-    );
+    for oob_all in ["[3]", "[1,3]"] {
+        for (label, line) in [
+            (
+                "fast def",
+                format!("{{\"def\":{{\"all\":{oob_all},\"hints\":\"abbrev\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":1,\"value\":0}}}}\n"),
+            ),
+            (
+                "general def",
+                format!("{{\"def\":{{\"name\":1,\"all\":{oob_all},\"hints\":\"abbrev\",\"levelParams\":[],\"safety\":\"safe\",\"type\":1,\"value\":0}}}}\n"),
+            ),
+            (
+                "fast thm",
+                format!("{{\"thm\":{{\"all\":{oob_all},\"levelParams\":[],\"name\":1,\"type\":0,\"value\":0}}}}\n"),
+            ),
+            (
+                "opaque",
+                format!("{{\"opaque\":{{\"all\":{oob_all},\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"type\":1,\"value\":0}}}}\n"),
+            ),
+        ] {
+            let src = format!("{hdr}{line}");
+            let out = check_ndjson_bytes(src.as_bytes());
+            assert!(
+                matches!(out, KernelOutcome::Rejected(_)),
+                "{label} oob all={oob_all} must reject, got {out:?}"
+            );
+        }
+    }
 
     // 4. Reserved quotient names rejected as plain axioms in DirectProgram NDJSON path; siblings allowed.
     let qhdr = format!(
