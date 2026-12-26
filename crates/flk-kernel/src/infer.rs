@@ -1236,12 +1236,15 @@ impl Check<'_> {
         start: usize,
         end: usize,
     ) -> (usize, V) {
+        // `if k < steps_cap && k < 12` relies on `MAX_TELE_ARITY >= 12` so `k == steps_cap < 12`
+        // implies either `i == end` or `cur_expr.tag() != TAG_PI` (never re-entering the loop).
+        const _: () = assert!(crate::telescope::MAX_TELE_ARITY >= 12);
         let n = end - start;
         let steps_cap = n.min(arity as usize);
         let use_prefix = steps_cap >= 3
             && self.transparency == crate::TransparencyMode::All
             && !self.allow_partials
-            && !self.verify_active();
+            && !self.verify_bypass_v9_caches();
         let mut pfx_idx = 0usize;
         let mut pfx_arg0 = 0u32;
         let mut start_k = 0usize;
@@ -1276,6 +1279,11 @@ impl Check<'_> {
                             e = self.p.node(e).expr().b();
                         }
                     }
+                }
+            }
+            if start_k > 0 && self.verify_active() {
+                if let Err(err) = self.verify_slow_prefix_hit(d, us, start, start_k, pfx_idx, env) {
+                    return (start, self.fail_v(err));
                 }
             }
         }
@@ -1356,6 +1364,76 @@ impl Check<'_> {
             self.eval_loaded_non_bvar_v(e, cur_expr, cur_uses, env)
         };
         (i, ty)
+    }
+
+    /// Cold replay helper for `--features verify-caches` auditing of `slow_prefix_cache` hits:
+    /// re-verifies `args[start..start + count]` from scratch and returns all `count` per-step
+    /// `Env`s (`envs[0..count]`).
+    #[cfg(any(test, feature = "verify-caches"))]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn replay_slow_prefix_envs(
+        &mut self,
+        d: DeclEntry,
+        us: List,
+        start: usize,
+        count: usize,
+    ) -> R<[Env; 12]> {
+        if count == 0 || count > 12 {
+            return Err(V2Error::invalid(
+                "CACHE_VERIFY_MISMATCH",
+                format!("slow_prefix_cache hit has invalid prefix length {count}"),
+            ));
+        }
+        let mut envs = [0u32; 12];
+        let mut e = d.ty;
+        let first_node = self.p.node(e);
+        let mut cur_expr = first_node.expr();
+        let mut cur_uses = first_node.uses;
+        let mut env = if (cur_uses & OPEN_LEVELS) != 0 {
+            self.root(d.params, us)
+        } else {
+            0
+        };
+        for peeled in 0..count {
+            if cur_expr.tag() != TAG_PI {
+                return Err(V2Error::invalid(
+                    "CACHE_VERIFY_MISMATCH",
+                    "slow_prefix_cache hit exceeded Pi arity during replay",
+                ));
+            }
+            let x = self.h.args[start + peeled];
+            let dom_e = cur_expr.a();
+            let dn = self.p.node(dom_e);
+            let dexpr = dn.expr();
+            let dom = if dexpr.tag() == TAG_BVAR {
+                let idx = dexpr.b() as usize;
+                if idx < peeled {
+                    self.h.args[start + peeled - 1 - idx]
+                } else {
+                    self.slot_v(env, dexpr.b())
+                }
+            } else {
+                self.eval_loaded_non_bvar_v(dom_e, dexpr, dn.uses, env)
+            };
+            if dom == 0 || !self.check_ok(x, dom) {
+                return Err(self.take_err());
+            }
+            e = cur_expr.b();
+            let en = self.p.node(e);
+            cur_expr = en.expr();
+            cur_uses = en.uses;
+            if (cur_uses & (BVAR_MASK | OPEN_LEVELS)) == 0 {
+                env = 0;
+            } else {
+                if peeled == 0 && (cur_uses & OPEN_LEVELS) == 0 {
+                    env = 0;
+                }
+                env = self.extend_with_uses(env, x, cur_uses);
+            }
+            envs[peeled] = env;
+        }
+        Ok(envs)
     }
 
     /// Walk saturated application spines over compiled `Pi` telescopes, returning `V` (`0` = error).

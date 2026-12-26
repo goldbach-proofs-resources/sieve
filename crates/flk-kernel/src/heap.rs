@@ -379,11 +379,14 @@ pub(crate) struct Heap {
     /// L2-resident 384 KiB direct-mapped `(def_name, field_idx, args_len, sname)` cache for
     /// `try_lazy_proj_def_chain` (immutable per `ProgramView`; cleared on program invalidation).
     pub(crate) proj_def_cache: Option<Box<[ProjDefCacheSlot; PROJ_DEF_LEN]>>,
-    /// Lazily allocated 256 KiB direct-mapped checked leading-prefix cache for `all_binders_fast`.
+    /// Lazily allocated 1 MiB (128 KiB on wasm32) direct-mapped checked leading-prefix cache
+    /// for `all_binders_fast`.
     pub(crate) fast_prefix_cache: Option<Box<[FastPrefixSlot; FAST_PREFIX_LEN]>>,
-    /// Lazily allocated 512 KiB direct-mapped checked leading-prefix cache for `!all_binders_fast`.
+    /// Lazily allocated 2 MiB (256 KiB on wasm32) direct-mapped checked leading-prefix cache
+    /// for `!all_binders_fast`.
     pub(crate) slow_prefix_cache: Option<Box<[SlowPrefixSlot; SLOW_PREFIX_LEN]>>,
-    /// Lazily allocated 1 MiB direct-mapped value-level projection-step cache (`reduce_proj_chain_step`).
+    /// Lazily allocated 256 KiB (64 KiB on wasm32) direct-mapped value-level projection-step
+    /// cache (`reduce_proj_chain_step`).
     pub(crate) proj_step_cache: Option<Box<[ProjStepSlot; PROJ_STEP_LEN]>>,
     pub(crate) prefix_gen: u16,
     pub(crate) eval: ValueCache,
@@ -700,25 +703,7 @@ impl Heap {
         if let Some(cache) = self.eigen_cache.as_deref_mut() {
             cache.fill((0, 0));
         }
-        if self.fast_prefix_cache.is_some()
-            || self.slow_prefix_cache.is_some()
-            || self.proj_step_cache.is_some()
-        {
-            if self.prefix_gen == u16::MAX {
-                if let Some(c) = self.fast_prefix_cache.as_deref_mut() {
-                    c.fill(FastPrefixSlot::default());
-                }
-                if let Some(c) = self.slow_prefix_cache.as_deref_mut() {
-                    c.fill(SlowPrefixSlot::default());
-                }
-                if let Some(c) = self.proj_step_cache.as_deref_mut() {
-                    c.fill(ProjStepSlot::default());
-                }
-                self.prefix_gen = 1;
-            } else {
-                self.prefix_gen += 1;
-            }
-        }
+        self.invalidate_prefix_caches();
         self.eval.clear();
         self.evp.clear();
         self.roots.clear();
@@ -916,6 +901,33 @@ impl Heap {
             .into_boxed_slice()
             .try_into()
             .expect("fixed proj_def_cache size")
+    }
+
+    /// O(1) generation bump invalidating `fast_prefix_cache`, `slow_prefix_cache`, and
+    /// `proj_step_cache` (clearing slots only on `u16::MAX` wraparound). Must be called
+    /// whenever `Check::limit` decreases or a warm heap crosses a transactional boundary
+    /// without a full `Heap::clear()`.
+    #[inline]
+    pub(crate) fn invalidate_prefix_caches(&mut self) {
+        if self.fast_prefix_cache.is_some()
+            || self.slow_prefix_cache.is_some()
+            || self.proj_step_cache.is_some()
+        {
+            if self.prefix_gen == u16::MAX {
+                if let Some(c) = self.fast_prefix_cache.as_deref_mut() {
+                    c.fill(FastPrefixSlot::default());
+                }
+                if let Some(c) = self.slow_prefix_cache.as_deref_mut() {
+                    c.fill(SlowPrefixSlot::default());
+                }
+                if let Some(c) = self.proj_step_cache.as_deref_mut() {
+                    c.fill(ProjStepSlot::default());
+                }
+                self.prefix_gen = 1;
+            } else {
+                self.prefix_gen += 1;
+            }
+        }
     }
 
     #[cold]

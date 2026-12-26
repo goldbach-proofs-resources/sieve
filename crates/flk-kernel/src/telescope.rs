@@ -1010,7 +1010,7 @@ impl Check<'_> {
         let use_prefix = steps >= 3
             && self.transparency == TransparencyMode::All
             && !self.allow_partials
-            && !self.verify_active();
+            && !self.verify_bypass_v9_caches();
         let mut start_k = 0usize;
         let mut pfx_idx = 0usize;
         let mut pfx_arg0 = 0u32;
@@ -1034,6 +1034,11 @@ impl Check<'_> {
                         }
                         start_k = k;
                     }
+                }
+            }
+            if start_k > 0 && self.verify_active() {
+                if let Err(err) = self.verify_fast_prefix_hit(f, hdr, params, us, start, start_k) {
+                    return (start, self.fail_v(err));
                 }
             }
         }

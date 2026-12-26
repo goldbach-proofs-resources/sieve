@@ -1049,7 +1049,7 @@ impl Check<'_> {
             if self.h.slots[base as usize].memo.wh_raw() == 0 {
                 let can_step_cache = self.transparency == crate::TransparencyMode::All
                     && !self.allow_partials
-                    && !self.verify_active()
+                    && !self.verify_bypass_v9_caches()
                     && cur_i < 65_536;
                 let step_fidx_gen = (u32::from(self.h.prefix_gen) << 16) | (cur_i & 0xFFFF);
                 let step_idx = if can_step_cache {
@@ -1067,6 +1067,14 @@ impl Check<'_> {
                             && slot.sname == cur_sname
                             && slot.fidx_gen == step_fidx_gen
                         {
+                            if self.verify_active() {
+                                if let Err(err) =
+                                    self.verify_proj_step_hit(base, cur_sname, cur_i, slot.result)
+                                {
+                                    self.fail_v(err);
+                                    return CoreRes::ERR;
+                                }
+                            }
                             if !self.tick_step_ok() {
                                 return CoreRes::ERR;
                             }

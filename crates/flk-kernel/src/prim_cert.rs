@@ -261,6 +261,7 @@ impl<'a> CertTc<'a> {
             if limit < self.c.limit {
                 self.c.h.eval.clear();
                 self.c.h.evp.clear();
+                self.c.h.invalidate_prefix_caches();
             }
             self.c.limit = limit;
         }
@@ -2714,6 +2715,11 @@ mod tests {
         let nat_v = tc.mk_const(nat.0, &[]);
         tc.c.h.equal.put(zero_v, nat_v, false);
         assert_eq!(tc.c.h.equal.get(zero_v, nat_v), Some(false));
+        let _ =
+            tc.c.h
+                .proj_step_cache
+                .get_or_insert_with(crate::Heap::alloc_proj_step_cache);
+        let gen_before = tc.c.h.prefix_gen;
 
         assert_eq!(
             tc.certified_acc_rec(99),
@@ -2728,6 +2734,13 @@ mod tests {
             tc.c.h.equal.get(zero_v, nat_v),
             None,
             "set_limit must clear EqCache when limit changes"
+        );
+        // Lowering `limit` via `set_limit` must bump `prefix_gen` so higher-limit
+        // `proj_step_cache` / `GroupFact` entries cannot leak across visibility boundaries.
+        tc.set_limit(10);
+        assert_ne!(
+            tc.c.h.prefix_gen, gen_before,
+            "lowering limit in set_limit must invalidate prefix/proj_step caches"
         );
     }
 }

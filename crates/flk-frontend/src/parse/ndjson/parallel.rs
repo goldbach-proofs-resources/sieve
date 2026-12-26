@@ -35,6 +35,10 @@ pub(super) const PARALLEL_MIN_FILE_BYTES: u64 = 2 * 1024 * 1024;
 pub(super) const PARALLEL_WINDOW_BYTES: usize = 8 * 1024 * 1024;
 
 const MAX_PACKED_ID: u32 = 1 << 28;
+/// Largest multiple of 100 strictly below `MAX_PACKED_ID` (`268_435_456`), so the `99 -> 00`
+/// carry branch in `fast_app_run_slab_9` breaks at an exact boundary without overshooting
+/// `MAX_PACKED_ID` (the final 56 IDs fall through to single-line `REC_APP`).
+const SLAB9_LIMIT: u32 = (MAX_PACKED_ID / 100) * 100;
 const ID_MASK: u32 = MAX_PACKED_ID - 1;
 
 const REC_APP: u32 = 0;
@@ -205,7 +209,7 @@ fn fast_app_run_slab<'a, const TOT: usize, const LIMIT: u32>(
     rest
 }
 
-/// Register-hoisted `TOT = 11` (`100_000_000 <= cur_ie < MAX_PACKED_ID`) slab decoder for
+/// Register-hoisted `TOT = 11` (`100_000_000 <= cur_ie < SLAB9_LIMIT`) slab decoder for
 /// consecutive canonical 9-digit `app` lines into compact 8-byte `(fun, arg)` `REC_APP_RUN`s.
 #[inline(never)]
 fn fast_app_run_slab_9<'a>(
@@ -223,7 +227,7 @@ fn fast_app_run_slab_9<'a>(
 
     let start_c = *cur_ie;
     let mut c = start_c;
-    if ie.tot != 11 || !(100_000_000..MAX_PACKED_ID).contains(&c) {
+    if ie.tot != 11 || !(100_000_000..SLAB9_LIMIT).contains(&c) {
         return rest;
     }
     let pair_start = app_pairs.len();
@@ -282,7 +286,7 @@ fn fast_app_run_slab_9<'a>(
             tail8 = ie.tail8;
             sep_ie_d0 = SEP_IE | (u64::from(head4 as u8) << 56);
             head_d12 = (head4 >> 8) as u16;
-            if c >= MAX_PACKED_ID {
+            if c >= SLAB9_LIMIT {
                 break;
             }
         }
@@ -546,7 +550,7 @@ fn parse_chunk_to_slab(window: &[u8], start: usize, end: usize, slab: &mut Worke
                         app_pairs,
                         recs,
                     ),
-                    11 if (100_000_000..MAX_PACKED_ID).contains(&cur_ie) => {
+                    11 if (100_000_000..SLAB9_LIMIT).contains(&cur_ie) => {
                         fast_app_run_slab_9(rest, &mut cur_ie, &mut ie, app_pairs, recs)
                     }
                     _ => rest,
@@ -1757,5 +1761,31 @@ mod tests {
             .map(|r| r.b)
             .sum();
         assert_eq!(run_9_count, 3);
+
+        // `SLAB9_LIMIT` boundary: stops cleanly at `268_435_400` without overshooting `MAX_PACKED_ID`.
+        let mut ie_lim = AsciiIe::new();
+        let mut cur_lim = SLAB9_LIMIT - 2;
+        ie_lim.sync(cur_lim);
+        let lim_stream = concat!(
+            "{\"app\":{\"arg\":0,\"fn\":1},\"ie\":268435398}\n",
+            "{\"app\":{\"arg\":0,\"fn\":2},\"ie\":268435399}\n",
+            "{\"app\":{\"arg\":0,\"fn\":3},\"ie\":268435400}\n",
+            "{\"bvar\":0,\"ie\":268435401}________________________________________________________________________\n"
+        );
+        let mut lim_pairs = Vec::new();
+        let mut lim_recs = Vec::new();
+        let lim_rem = fast_app_run_slab_9(
+            lim_stream.as_bytes(),
+            &mut cur_lim,
+            &mut ie_lim,
+            &mut lim_pairs,
+            &mut lim_recs,
+        );
+        assert_eq!(cur_lim, SLAB9_LIMIT);
+        assert_eq!(lim_pairs, vec![(1, 0), (2, 0)]);
+        assert_eq!(lim_recs.len(), 1);
+        assert_eq!(lim_recs[0].id(), SLAB9_LIMIT - 2);
+        assert_eq!(lim_recs[0].b, 2);
+        assert!(lim_rem.starts_with(b"{\"app\":{\"arg\":0,\"fn\":3},\"ie\":268435400}"));
     }
 }
