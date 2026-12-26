@@ -392,6 +392,9 @@ impl Heap {
             if workers <= 1 {
                 return Self::new_single_thread();
             } else if workers <= 4 && !cfg!(target_arch = "wasm32") {
+                // Unbudgeted Tier-2 (`-j 2..=4`) pairs `2.08M` `val`/`env` retention with lazy
+                // 19-bit `eq`/`evp`/`copy` tables (`eval = 21`); explicit budgeted tiers below
+                // stay tighter (`18`-bit at `per_w >= 320`) to honor strict `--session-budget` caps.
                 return Self::with_tuning(
                     MODERATE_PARALLEL_HEAP_VAL_LIMIT,
                     MODERATE_PARALLEL_HEAP_ENV_LIMIT,

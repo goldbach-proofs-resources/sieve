@@ -2136,7 +2136,7 @@ pub(crate) fn run_locality_worker(
                 run_batch(checker, &mut max_decl, s, e);
             }
         }
-        if !plan.pending_ranges.is_empty() {
+        if plan.next_unclaimed.load(Ordering::Relaxed) < plan.pending_ranges.len() {
             let p_idx = plan.next_unclaimed.fetch_add(1, Ordering::AcqRel);
             if let Some(&(s, e)) = plan.pending_ranges.get(p_idx) {
                 let eb = earliest_err.load(Ordering::Acquire);

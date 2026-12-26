@@ -1,7 +1,7 @@
 //! Weak-head normalization (`core`, `whnf`, `delta`, `iota`, `Quot`) in the `Val` domain.
 //!
-//! All reduction results are memoized directly into the flat parallel `Heap::memo[v]`
-//! array (`core`, `wh`, `delta`) with zero hash lookups.
+//! All reduction results are memoized directly into the flat `Heap::slots[v].memo`
+//! table (`core`, `wh`, `delta`) with zero hash lookups.
 
 use super::heap::{ProjDefCacheSlot, PROJ_DEF_BF_BIT, PROJ_DEF_EXTRA_BIT, PROJ_DEF_PEELED_MASK};
 use super::nat::NatStep;

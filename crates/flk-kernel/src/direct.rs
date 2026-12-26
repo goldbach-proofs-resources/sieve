@@ -277,6 +277,11 @@ fn src_expr_has_loose_bvar_postorder(
             return Some(u64::from(u32::BITS - low.leading_zeros()));
         }
         let hi = uses_hi.get(e);
+        debug_assert_ne!(hi, 0, "HIGH_USE bit set with empty uses_hi");
+        if hi == 0 {
+            let low = u & LOW_USE_MASK;
+            return Some(u64::from(u32::BITS - low.leading_zeros()));
+        }
         if (hi & HIGH_USE_HI_OVERFLOW) == 0 {
             return Some(u64::from(30 + (u32::BITS - hi.leading_zeros())));
         }

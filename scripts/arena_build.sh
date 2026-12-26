@@ -70,13 +70,14 @@ find_leanexport() {
   return 1
 }
 
+PGO_TRAIN_FILES=()
+
 run_pgo_train() {
   local label="$1"
   local out_dir="$2"
   local threads="$3"
   local corpus="$4"
-  local -n out_files_ref="$5"
-  out_files_ref=()
+  PGO_TRAIN_FILES=()
 
   mkdir -p -- "$out_dir"
   local rc=0
@@ -95,7 +96,9 @@ run_pgo_train() {
   local non_empty=()
   local f
   for f in "${candidates[@]}"; do
-    [[ -s "$f" ]] && non_empty+=("$f")
+    if [[ -s "$f" ]]; then
+      non_empty+=("$f")
+    fi
   done
   if [[ ${#non_empty[@]} -eq 0 ]]; then
     echo "[arena_build] PGO train ${label} produced no non-empty profraw files" >&2
@@ -106,7 +109,7 @@ run_pgo_train() {
     echo "[arena_build] PGO train ${label} produced invalid profraw files (${#non_empty[@]})" >&2
     return 1
   fi
-  out_files_ref=("${non_empty[@]}")
+  PGO_TRAIN_FILES=("${non_empty[@]}")
   echo "[arena_build] PGO train ${label} ok (exit=0, files=${#non_empty[@]})" >&2
   return 0
 }
@@ -140,23 +143,31 @@ if [[ "$TRAIN_INIT" == "1" ]]; then
         init4_files=()
         std1_files=()
         std4_files=()
-        if run_pgo_train "init1" "$PROFILE_DIR/init1" 1 "$INIT_NDJSON" init1_files \
-          && run_pgo_train "init4" "$PROFILE_DIR/init4" 4 "$INIT_NDJSON" init4_files; then
-          verified_profraws=("${init1_files[@]}" "${init4_files[@]}")
-          recipe="Init(1+4)"
-          if [[ -s "$STD_NDJSON" ]]; then
-            if run_pgo_train "std1" "$PROFILE_DIR/std1" 1 "$STD_NDJSON" std1_files \
-              && run_pgo_train "std4" "$PROFILE_DIR/std4" 4 "$STD_NDJSON" std4_files; then
-              verified_profraws+=("${std1_files[@]}" "${std4_files[@]}")
-              recipe="Init(1+4)+Std(1+4)"
-            else
-              echo "[arena_build] Std PGO pair incomplete; excluding both std1/std4 and continuing with Init(1+4)" >&2
+        if run_pgo_train "init1" "$PROFILE_DIR/init1" 1 "$INIT_NDJSON"; then
+          init1_files=("${PGO_TRAIN_FILES[@]}")
+          if run_pgo_train "init4" "$PROFILE_DIR/init4" 4 "$INIT_NDJSON"; then
+            init4_files=("${PGO_TRAIN_FILES[@]}")
+            verified_profraws=("${init1_files[@]}" "${init4_files[@]}")
+            recipe="Init(1+4)"
+            if [[ -s "$STD_NDJSON" ]]; then
+              if run_pgo_train "std1" "$PROFILE_DIR/std1" 1 "$STD_NDJSON"; then
+                std1_files=("${PGO_TRAIN_FILES[@]}")
+                if run_pgo_train "std4" "$PROFILE_DIR/std4" 4 "$STD_NDJSON"; then
+                  std4_files=("${PGO_TRAIN_FILES[@]}")
+                  verified_profraws+=("${std1_files[@]}" "${std4_files[@]}")
+                  recipe="Init(1+4)+Std(1+4)"
+                else
+                  echo "[arena_build] Std PGO pair incomplete; excluding both std1/std4 and continuing with Init(1+4)" >&2
+                fi
+              else
+                echo "[arena_build] Std PGO pair incomplete; excluding both std1/std4 and continuing with Init(1+4)" >&2
+              fi
             fi
-          fi
-          echo "[arena_build] merging PGO profile recipe=${recipe} files=${#verified_profraws[@]}" >&2
-          if "$PROFDATA" merge -o "$PROFILE_DIR/merged.profdata" "${verified_profraws[@]}" 2>/dev/null \
-            && RUSTFLAGS="$RUSTFLAGS $PGO_COMMON -Cprofile-use=$PROFILE_DIR/merged.profdata" "${BUILD_CMD[@]}"; then
-            exit 0
+            echo "[arena_build] merging PGO profile recipe=${recipe} files=${#verified_profraws[@]}" >&2
+            if "$PROFDATA" merge -o "$PROFILE_DIR/merged.profdata" "${verified_profraws[@]}" 2>/dev/null \
+              && RUSTFLAGS="$RUSTFLAGS $PGO_COMMON -Cprofile-use=$PROFILE_DIR/merged.profdata" "${BUILD_CMD[@]}"; then
+              exit 0
+            fi
           fi
         fi
       fi
