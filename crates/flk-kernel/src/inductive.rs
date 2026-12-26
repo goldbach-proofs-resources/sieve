@@ -13,7 +13,7 @@ use super::source::{
     DeclEntry, DeclKind, Group, List, Name, E, TAG_APP, TAG_BVAR, TAG_LAM, TAG_LET, TAG_PI,
     TAG_PROJ,
 };
-use super::{Check, Env, SmallArgs, V2Error, Val, ABS, R, V};
+use super::{Check, Env, SmallArgs, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, R, V};
 
 struct Family {
     name: Name,
@@ -361,74 +361,236 @@ impl Check<'_> {
 
     fn mark_nested(
         &mut self,
-        e: E,
-        env: Env,
+        root_e: E,
+        root_env: Env,
         prefix: V,
         marker: V,
         syntax: &mut NestedSyntax,
     ) -> R<V> {
-        if let Some(&v) = syntax.seen.get(&(e, env)) {
-            return Ok(v);
+        enum MarkFrame {
+            CacheKey {
+                e: E,
+                env: Env,
+            },
+            AppArg {
+                e: E,
+                env: Env,
+                arg_e: E,
+            },
+            AppFinish {
+                e: E,
+                env: Env,
+                f: V,
+            },
+            BinderBody {
+                e: E,
+                env: Env,
+                body_e: E,
+                is_pi: bool,
+            },
+            BinderFinish {
+                e: E,
+                env: Env,
+                x: V,
+                is_pi: bool,
+            },
+            LetVal {
+                e: E,
+                env: Env,
+                rhs_e: E,
+                body_e: E,
+            },
+            LetBody {
+                e: E,
+                env: Env,
+                d: V,
+                body_e: E,
+            },
+            LetFinish {
+                e: E,
+                env: Env,
+                x: V,
+                value: V,
+            },
+            ProjFinish {
+                e: E,
+                env: Env,
+                name: Name,
+                idx: u32,
+            },
         }
-        let result = self.with_native_frame(|this| {
-            let term = this.eval(e, env)?;
-            let expr = this.p.expr(e);
-            let (a, b) = (expr.a(), expr.b());
-            if expr.tag() == TAG_BVAR {
-                if let Some(&(raw, scope)) = syntax.params.get(&term) {
-                    this.mark_nested(raw, scope, prefix, marker, syntax)
-                } else {
-                    Ok(term)
-                }
-            } else if this.same_syntax(term, prefix)? {
-                let mut cur = expr;
-                while cur.tag() == TAG_APP {
-                    let arg = cur.b();
-                    if this.p.expr(arg).tag() != TAG_BVAR {
-                        let v = this.eval(arg, env)?;
-                        syntax.params.entry(v).or_insert((arg, env));
-                    }
-                    cur = this.p.expr(cur.a());
-                }
-                Ok(marker)
+
+        let mut stack: Vec<MarkFrame> = Vec::new();
+        let mut cur_e = root_e;
+        let mut cur_env = root_env;
+
+        'dispatch: loop {
+            let mut result = if let Some(&v) = syntax.seen.get(&(cur_e, cur_env)) {
+                v
             } else {
-                match expr.tag() {
-                    TAG_APP => {
-                        let f = this.mark_nested(a, env, prefix, marker, syntax)?;
-                        let x = this.mark_nested(b, env, prefix, marker, syntax)?;
-                        Ok(this.app(f, x))
+                if stack.len() >= MAX_SEMANTIC_DEPTH as usize {
+                    return Err(self.semantic_depth_exceeded());
+                }
+                self.steps += 1;
+                if self.steps >= self.budget {
+                    return Err(V2Error::BudgetExhausted);
+                }
+                self.check_heap_capacity()?;
+                let term = self.eval(cur_e, cur_env)?;
+                let expr = self.p.expr(cur_e);
+                let (a, b) = (expr.a(), expr.b());
+                if expr.tag() == TAG_BVAR {
+                    if let Some(&(raw, scope)) = syntax.params.get(&term) {
+                        stack.push(MarkFrame::CacheKey {
+                            e: cur_e,
+                            env: cur_env,
+                        });
+                        cur_e = raw;
+                        cur_env = scope;
+                        continue 'dispatch;
                     }
-                    TAG_PI | TAG_LAM => {
-                        let d = this.mark_nested(a, env, prefix, marker, syntax)?;
-                        let x = this.local(d);
-                        let next = this.push(env, x);
-                        let body = this.mark_nested(b, next, prefix, marker, syntax)?;
-                        if expr.tag() == TAG_PI {
-                            Ok(this.abstract_pi(x, body))
-                        } else {
-                            Ok(this.abstract_lam(x, body))
+                    syntax.seen.insert((cur_e, cur_env), term);
+                    term
+                } else if self.same_syntax(term, prefix)? {
+                    let mut cur = expr;
+                    while cur.tag() == TAG_APP {
+                        let arg = cur.b();
+                        if self.p.expr(arg).tag() != TAG_BVAR {
+                            let v = self.eval(arg, cur_env)?;
+                            syntax.params.entry(v).or_insert((arg, cur_env));
+                        }
+                        cur = self.p.expr(cur.a());
+                    }
+                    syntax.seen.insert((cur_e, cur_env), marker);
+                    marker
+                } else {
+                    match expr.tag() {
+                        TAG_APP => {
+                            stack.push(MarkFrame::AppArg {
+                                e: cur_e,
+                                env: cur_env,
+                                arg_e: b,
+                            });
+                            cur_e = a;
+                            continue 'dispatch;
+                        }
+                        TAG_PI | TAG_LAM => {
+                            stack.push(MarkFrame::BinderBody {
+                                e: cur_e,
+                                env: cur_env,
+                                body_e: b,
+                                is_pi: expr.tag() == TAG_PI,
+                            });
+                            cur_e = a;
+                            continue 'dispatch;
+                        }
+                        TAG_LET => {
+                            let (ty, rhs) = self.p.lets[a as usize];
+                            stack.push(MarkFrame::LetVal {
+                                e: cur_e,
+                                env: cur_env,
+                                rhs_e: rhs,
+                                body_e: b,
+                            });
+                            cur_e = ty;
+                            continue 'dispatch;
+                        }
+                        TAG_PROJ => {
+                            let (name, idx) = self.p.projs[a as usize];
+                            stack.push(MarkFrame::ProjFinish {
+                                e: cur_e,
+                                env: cur_env,
+                                name,
+                                idx,
+                            });
+                            cur_e = b;
+                            continue 'dispatch;
+                        }
+                        _ => {
+                            syntax.seen.insert((cur_e, cur_env), term);
+                            term
                         }
                     }
-                    TAG_LET => {
-                        let (ty, rhs) = this.p.lets[a as usize];
-                        let d = this.mark_nested(ty, env, prefix, marker, syntax)?;
-                        let value = this.mark_nested(rhs, env, prefix, marker, syntax)?;
-                        let x = this.local(d);
-                        let next = this.push(env, x);
-                        let body = this.mark_nested(b, next, prefix, marker, syntax)?;
-                        this.replace(body, x, value)
+                }
+            };
+
+            while let Some(frame) = stack.pop() {
+                match frame {
+                    MarkFrame::CacheKey { e, env } => {
+                        syntax.seen.insert((e, env), result);
                     }
-                    TAG_PROJ => {
-                        let (n, i) = this.p.projs[a as usize];
-                        let v = this.mark_nested(b, env, prefix, marker, syntax)?;
-                        Ok(this.v(Val::Proj(n, i, v)))
+                    MarkFrame::AppArg { e, env, arg_e } => {
+                        stack.push(MarkFrame::AppFinish { e, env, f: result });
+                        cur_e = arg_e;
+                        cur_env = env;
+                        continue 'dispatch;
                     }
-                    _ => Ok(term),
+                    MarkFrame::AppFinish { e, env, f } => {
+                        result = self.app(f, result);
+                        syntax.seen.insert((e, env), result);
+                    }
+                    MarkFrame::BinderBody {
+                        e,
+                        env,
+                        body_e,
+                        is_pi,
+                    } => {
+                        let x = self.local(result);
+                        let next = self.push(env, x);
+                        stack.push(MarkFrame::BinderFinish { e, env, x, is_pi });
+                        cur_e = body_e;
+                        cur_env = next;
+                        continue 'dispatch;
+                    }
+                    MarkFrame::BinderFinish { e, env, x, is_pi } => {
+                        result = if is_pi {
+                            self.abstract_pi(x, result)
+                        } else {
+                            self.abstract_lam(x, result)
+                        };
+                        syntax.seen.insert((e, env), result);
+                    }
+                    MarkFrame::LetVal {
+                        e,
+                        env,
+                        rhs_e,
+                        body_e,
+                    } => {
+                        stack.push(MarkFrame::LetBody {
+                            e,
+                            env,
+                            d: result,
+                            body_e,
+                        });
+                        cur_e = rhs_e;
+                        cur_env = env;
+                        continue 'dispatch;
+                    }
+                    MarkFrame::LetBody { e, env, d, body_e } => {
+                        let x = self.local(d);
+                        let next = self.push(env, x);
+                        stack.push(MarkFrame::LetFinish {
+                            e,
+                            env,
+                            x,
+                            value: result,
+                        });
+                        cur_e = body_e;
+                        cur_env = next;
+                        continue 'dispatch;
+                    }
+                    MarkFrame::LetFinish { e, env, x, value } => {
+                        result = self.replace(result, x, value)?;
+                        syntax.seen.insert((e, env), result);
+                    }
+                    MarkFrame::ProjFinish { e, env, name, idx } => {
+                        result = self.v(Val::Proj(name, idx, result));
+                        syntax.seen.insert((e, env), result);
+                    }
                 }
             }
-        })?;
-        syntax.seen.insert((e, env), result);
-        Ok(result)
+            return Ok(result);
+        }
     }
 
     fn recursive_field(&mut self, b: &mut Block, t: V, x: V, source: (E, Env)) -> R<Option<Child>> {
@@ -1125,5 +1287,76 @@ impl Check<'_> {
 
         self.limit = g.end;
         self.recursors(b, &ds[count + ctors..], &block_names)
+    }
+}
+
+#[cfg(test)]
+mod mark_nested_tests {
+    use super::*;
+    use crate::arena::intern::GlobalArena;
+    use crate::types::{BinderInfo, Decl, LevelId, NameId};
+    use crate::{CheckPolicy, OwnedProgram, Primitives, SharedNaturals};
+
+    #[test]
+    fn issue508_deep_nested_mark_nested_iterative_exceeds_native_depth() {
+        // Construct a 1,250-deep nested `Pi`/`App` chain wrapping a target `Box T` prefix
+        // (exceeding `NATIVE_DEPTH_LIMIT = 1024`) and run `mark_nested` on a 1 MiB stack.
+        let handle = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                let mut a = GlobalArena::new();
+                let prop = a.intern_sort(LevelId::ZERO);
+                let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+                let n_box = a.intern_name_str(NameId::ANONYMOUS, "Box");
+                let n_t = a.intern_name_str(NameId::ANONYMOUS, "T");
+                let box_ty = a.intern_forall(nx, prop, prop, BinderInfo::Default);
+                a.push_decl(Decl::Axiom {
+                    name: n_box,
+                    level_params: Box::default(),
+                    ty: box_ty,
+                    is_unsafe: false,
+                });
+                a.push_decl(Decl::Axiom {
+                    name: n_t,
+                    level_params: Box::default(),
+                    ty: prop,
+                    is_unsafe: false,
+                });
+                let c_box = a.intern_const(n_box, &[]);
+                let c_t = a.intern_const(n_t, &[]);
+                let target = a.intern_app(c_box, c_t);
+                // Wrap `target` in 1,250 nested `Pi (_ : Prop), ...` binders.
+                let mut deep = target;
+                for _ in 0..1_250 {
+                    deep = a.intern_forall(nx, prop, deep, BinderInfo::Default);
+                }
+
+                let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+                let view = owned.view(&a);
+                let prim = Primitives::new(&view);
+                let nats = SharedNaturals::default();
+                let mut c = Check::new(&view, prim, &nats);
+                c.limit = view.decls.len() as u32;
+
+                let prefix = c.eval(target.0, 0).unwrap();
+                let v_prop = c.v(Val::Sort(0));
+                let marker = c.local(v_prop);
+                let mut syntax = NestedSyntax::default();
+                let marked = c
+                    .mark_nested(deep.0, 0, prefix, marker, &mut syntax)
+                    .expect("iterative mark_nested must handle depth > NATIVE_DEPTH_LIMIT");
+
+                // Peel all 1,250 `Val::Pi` binders and confirm the innermost leaf became `marker`.
+                let mut cur = marked;
+                for _ in 0..1_250 {
+                    let Val::Pi(_, s) = c.node(cur) else {
+                        panic!("expected Val::Pi while peeling deep marked chain");
+                    };
+                    cur = c.inst(s, v_prop).unwrap();
+                }
+                assert_eq!(cur, marker);
+            })
+            .expect("spawn 1 MiB stack test thread");
+        handle.join().expect("1 MiB stack thread panicked");
     }
 }

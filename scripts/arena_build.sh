@@ -70,13 +70,57 @@ find_leanexport() {
   return 1
 }
 
+run_pgo_train() {
+  local label="$1"
+  local out_dir="$2"
+  local threads="$3"
+  local corpus="$4"
+  local -n out_files_ref="$5"
+  out_files_ref=()
+
+  mkdir -p -- "$out_dir"
+  local rc=0
+  if LLVM_PROFILE_FILE="$out_dir/run-%p-%m.profraw" \
+    "$BINARY" --allow-unsafe -j "$threads" -- "$corpus" >/dev/null 2>&1; then
+    rc=0
+  else
+    rc=$?
+  fi
+  if [[ "$rc" -ne 0 ]]; then
+    echo "[arena_build] PGO train ${label} failed (exit=${rc}); discarding its profile data" >&2
+    return 1
+  fi
+
+  local candidates=("$out_dir"/*.profraw)
+  local non_empty=()
+  local f
+  for f in "${candidates[@]}"; do
+    [[ -s "$f" ]] && non_empty+=("$f")
+  done
+  if [[ ${#non_empty[@]} -eq 0 ]]; then
+    echo "[arena_build] PGO train ${label} produced no non-empty profraw files" >&2
+    return 1
+  fi
+  if ! "$PROFDATA" merge -o "$out_dir/verify.profdata" "${non_empty[@]}" >/dev/null 2>&1 \
+    || [[ ! -s "$out_dir/verify.profdata" ]]; then
+    echo "[arena_build] PGO train ${label} produced invalid profraw files (${#non_empty[@]})" >&2
+    return 1
+  fi
+  out_files_ref=("${non_empty[@]}")
+  echo "[arena_build] PGO train ${label} ok (exit=0, files=${#non_empty[@]})" >&2
+  return 0
+}
+
 if [[ "$TRAIN_INIT" == "1" ]]; then
   PROFDATA="$(find_matching_profdata || true)"
   LEANEXPORT="$(find_leanexport || true)"
   if [[ -n "$PROFDATA" && -n "$LEANEXPORT" ]]; then
     PROFILE_DIR="$(mktemp -d)"
     trap 'rm -rf -- "$PROFILE_DIR"' EXIT
-    mkdir -p "$PROFILE_DIR/raw"
+    # Isolate instrumented build artifacts from per-run training directories so build scripts,
+    # proc macros, or aborted runs can never contaminate the final llvm-profdata merge list.
+    BUILD_RAW_DIR="$PROFILE_DIR/build_raw"
+    mkdir -p -- "$BUILD_RAW_DIR"
     INIT_NDJSON="$PROFILE_DIR/init.ndjson"
     STD_NDJSON="$PROFILE_DIR/std.ndjson"
     # Keep -pgo-instr-select=false in both Stage 1 and Stage 3 to avoid LLVM 23
@@ -88,23 +132,29 @@ if [[ "$TRAIN_INIT" == "1" ]]; then
       if ! "$LEANEXPORT" Std > "$STD_NDJSON" 2>/dev/null || [[ ! -s "$STD_NDJSON" ]]; then
         rm -f -- "$STD_NDJSON"
       fi
-      if RUSTFLAGS="$RUSTFLAGS $PGO_COMMON -Cprofile-generate=$PROFILE_DIR/raw" "${BUILD_CMD[@]}"; then
+      if RUSTFLAGS="$RUSTFLAGS $PGO_COMMON -Cprofile-generate=$BUILD_RAW_DIR" "${BUILD_CMD[@]}"; then
         # Lean's full `Init`/`Std` include unsafe/partial/compiler-trust declarations; train
-        # under `--allow-unsafe` across `-j 1` and `-j 4` so both single-thread and parallel
-        # worker tiers receive profile weights, treating any `Init` failure as a safe fallback.
-        if LLVM_PROFILE_FILE="$PROFILE_DIR/raw/init1-%p-%m.profraw" \
-          "$BINARY" --allow-unsafe -j 1 -- "$INIT_NDJSON" >/dev/null 2>&1 \
-          && LLVM_PROFILE_FILE="$PROFILE_DIR/raw/init4-%p-%m.profraw" \
-          "$BINARY" --allow-unsafe -j 4 -- "$INIT_NDJSON" >/dev/null 2>&1; then
+        # under `--allow-unsafe` across `-j 1` and `-j 4` in isolated directories, requiring
+        # a complete verified `Init` pair and either a complete verified `Std` pair or neither.
+        init1_files=()
+        init4_files=()
+        std1_files=()
+        std4_files=()
+        if run_pgo_train "init1" "$PROFILE_DIR/init1" 1 "$INIT_NDJSON" init1_files \
+          && run_pgo_train "init4" "$PROFILE_DIR/init4" 4 "$INIT_NDJSON" init4_files; then
+          verified_profraws=("${init1_files[@]}" "${init4_files[@]}")
+          recipe="Init(1+4)"
           if [[ -s "$STD_NDJSON" ]]; then
-            LLVM_PROFILE_FILE="$PROFILE_DIR/raw/std1-%p-%m.profraw" \
-              "$BINARY" --allow-unsafe -j 1 -- "$STD_NDJSON" >/dev/null 2>&1 || true
-            LLVM_PROFILE_FILE="$PROFILE_DIR/raw/std4-%p-%m.profraw" \
-              "$BINARY" --allow-unsafe -j 4 -- "$STD_NDJSON" >/dev/null 2>&1 || true
+            if run_pgo_train "std1" "$PROFILE_DIR/std1" 1 "$STD_NDJSON" std1_files \
+              && run_pgo_train "std4" "$PROFILE_DIR/std4" 4 "$STD_NDJSON" std4_files; then
+              verified_profraws+=("${std1_files[@]}" "${std4_files[@]}")
+              recipe="Init(1+4)+Std(1+4)"
+            else
+              echo "[arena_build] Std PGO pair incomplete; excluding both std1/std4 and continuing with Init(1+4)" >&2
+            fi
           fi
-          profraws=("$PROFILE_DIR"/raw/*.profraw)
-          if [[ ${#profraws[@]} -gt 0 ]] \
-            && "$PROFDATA" merge -o "$PROFILE_DIR/merged.profdata" "${profraws[@]}" 2>/dev/null \
+          echo "[arena_build] merging PGO profile recipe=${recipe} files=${#verified_profraws[@]}" >&2
+          if "$PROFDATA" merge -o "$PROFILE_DIR/merged.profdata" "${verified_profraws[@]}" 2>/dev/null \
             && RUSTFLAGS="$RUSTFLAGS $PGO_COMMON -Cprofile-use=$PROFILE_DIR/merged.profdata" "${BUILD_CMD[@]}"; then
             exit 0
           fi

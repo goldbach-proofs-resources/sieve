@@ -853,7 +853,14 @@ impl Levels {
                                 scratch.shared_rhs.clear();
                                 let mut need_b = None;
                                 let mut shared_rhs = std::mem::take(&mut scratch.shared_rhs);
-                                self.flatten(root_b, 0, &[], &mut shared_rhs, &mut need_b, &mut scratch)?;
+                                self.flatten(
+                                    root_b,
+                                    0,
+                                    &[],
+                                    &mut shared_rhs,
+                                    &mut need_b,
+                                    &mut scratch,
+                                )?;
                                 scratch.shared_rhs = shared_rhs;
                                 shared_rhs_state = Some(need_b.is_none());
                             }
@@ -1420,5 +1427,55 @@ mod tests {
                 assert_eq!(l.leq(*a, *b).unwrap(), expected);
             }
         }
+    }
+
+    #[test]
+    fn v8_positional_params_succ_of_and_shared_max_rhs_invariants() {
+        let mut l = Levels::new();
+        // #521: `succ(0) == 1` and repeated `succ(u)` match both within and beyond `SUCC_FAST_CAP`.
+        assert_eq!(l.succ(0), 1);
+        let p1 = l.param(1);
+        let s_p1 = l.succ(p1);
+        assert_eq!(l.succ(p1), s_p1);
+        assert!(l.nonzero(s_p1));
+
+        // #500: `positional_params` matches manual `[param(1)..=param(n)]` for 0, 1..=17 and
+        // resets cleanly across `Levels::clear()`.
+        assert_eq!(l.positional_params(0), 0);
+        for n in [1usize, 2, 8, 9, 16, 17] {
+            let cached_a = l.positional_params(n);
+            let cached_b = l.positional_params(n);
+            assert_eq!(cached_a, cached_b);
+            let got = l.lists.get(cached_a).to_vec();
+            let expected: Vec<U> = (1..=n).map(|i| l.param(i as u32)).collect();
+            assert_eq!(got, expected);
+        }
+
+        // #488: wide Max LHS against Max/IMax RHS matches leaf-by-leaf comparison.
+        let u = l.param(10);
+        let v = l.param(11);
+        let w = l.param(12);
+        let su = l.succ(u);
+        let sv = l.succ(v);
+        let sw = l.succ(w);
+        let ssu = l.succ(su);
+        let rhs_vw = l.max(sv, sw);
+        let rhs_max = l.max(su, rhs_vw);
+        let lhs_w1 = l.max(w, 1);
+        let lhs_vw1 = l.max(v, lhs_w1);
+        let lhs_ok = l.max(u, lhs_vw1);
+        let lhs_bad = l.max(lhs_ok, ssu);
+        assert!(l.leq(lhs_ok, rhs_max).unwrap());
+        assert!(!l.leq(lhs_bad, rhs_max).unwrap());
+
+        // Clear invalidates both `succ_of` and `pos_params` without leaking stale IDs.
+        let old_p1 = l.param(99);
+        let _ = l.succ(old_p1);
+        l.clear();
+        assert_eq!(l.succ(0), 1);
+        let after_2 = l.positional_params(2);
+        let got_after = l.lists.get(after_2).to_vec();
+        let exp_after = vec![l.param(1), l.param(2)];
+        assert_eq!(got_after, exp_after);
     }
 }

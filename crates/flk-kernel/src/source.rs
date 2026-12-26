@@ -792,19 +792,192 @@ impl IndEntry {
     }
 }
 
-pub(crate) fn level_is_always_zero(levels: &[LevelNode], l: u32, depth: usize) -> bool {
+const LEVEL_WALK_FAST_LIMIT: u32 = 32;
+// Memo encoding for depth-bounded level DAG predicates:
+// - `0`: proven `false` (independent of depth)
+// - `1`: proven `true` (independent of depth)
+// - `2 + d`: truncated at depth `>= d` (so any visit at `depth >= d` returns `false`)
+const LEVEL_MEMO_FALSE: u8 = 0;
+const LEVEL_MEMO_TRUE: u8 = 1;
+const LEVEL_MEMO_CUT_BASE: u8 = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LevelPredRes {
+    Exact(bool),
+    DepthCut,
+}
+
+fn level_is_always_zero_walk(
+    levels: &[LevelNode],
+    l: u32,
+    depth: usize,
+    steps: &mut u32,
+    memo: &mut Option<rustc_hash::FxHashMap<u32, u8>>,
+) -> LevelPredRes {
     if depth > 64 {
-        return false;
+        return LevelPredRes::DepthCut;
     }
-    match levels.get(l as usize).copied() {
-        Some(LevelNode::Zero) => true,
-        Some(LevelNode::Max(a, b)) => {
-            level_is_always_zero(levels, a.0, depth + 1)
-                && level_is_always_zero(levels, b.0, depth + 1)
+    if let Some(m) = memo.as_ref() {
+        if let Some(&tag) = m.get(&l) {
+            if tag == LEVEL_MEMO_TRUE {
+                return LevelPredRes::Exact(true);
+            }
+            if tag == LEVEL_MEMO_FALSE {
+                return LevelPredRes::Exact(false);
+            }
+            if depth >= (tag - LEVEL_MEMO_CUT_BASE) as usize {
+                return LevelPredRes::DepthCut;
+            }
         }
-        Some(LevelNode::IMax(_, b)) => level_is_always_zero(levels, b.0, depth + 1),
-        Some(LevelNode::Succ(_) | LevelNode::Param(_)) | None => false,
     }
+    *steps = steps.saturating_add(1);
+    if *steps > LEVEL_WALK_FAST_LIMIT && memo.is_none() {
+        *memo = Some(rustc_hash::FxHashMap::default());
+    }
+    let res = match levels.get(l as usize).copied() {
+        Some(LevelNode::Zero) => LevelPredRes::Exact(true),
+        Some(LevelNode::Max(a, b)) => {
+            if a.0 == b.0 {
+                level_is_always_zero_walk(levels, a.0, depth + 1, steps, memo)
+            } else {
+                match level_is_always_zero_walk(levels, a.0, depth + 1, steps, memo) {
+                    LevelPredRes::Exact(true) => {
+                        level_is_always_zero_walk(levels, b.0, depth + 1, steps, memo)
+                    }
+                    LevelPredRes::Exact(false) => LevelPredRes::Exact(false),
+                    LevelPredRes::DepthCut => LevelPredRes::DepthCut,
+                }
+            }
+        }
+        Some(LevelNode::IMax(_, b)) => {
+            level_is_always_zero_walk(levels, b.0, depth + 1, steps, memo)
+        }
+        Some(LevelNode::Succ(_) | LevelNode::Param(_)) | None => LevelPredRes::Exact(false),
+    };
+    if let Some(m) = memo.as_mut() {
+        match res {
+            LevelPredRes::Exact(true) => {
+                m.insert(l, LEVEL_MEMO_TRUE);
+            }
+            LevelPredRes::Exact(false) => {
+                m.insert(l, LEVEL_MEMO_FALSE);
+            }
+            LevelPredRes::DepthCut => {
+                let tag = LEVEL_MEMO_CUT_BASE + (depth as u8);
+                m.entry(l)
+                    .and_modify(|e| {
+                        if *e >= LEVEL_MEMO_CUT_BASE && tag < *e {
+                            *e = tag;
+                        }
+                    })
+                    .or_insert(tag);
+            }
+        }
+    }
+    res
+}
+
+pub(crate) fn level_is_always_zero(levels: &[LevelNode], l: u32, depth: usize) -> bool {
+    let mut steps = 0u32;
+    let mut memo = None;
+    matches!(
+        level_is_always_zero_walk(levels, l, depth, &mut steps, &mut memo),
+        LevelPredRes::Exact(true)
+    )
+}
+
+fn level_inst_is_always_zero_walk(
+    levels: &[LevelNode],
+    l: u32,
+    params: &[u32],
+    args: &[u32],
+    depth: usize,
+    steps: &mut u32,
+    memo: &mut Option<rustc_hash::FxHashMap<u32, u8>>,
+) -> LevelPredRes {
+    if depth > 64 {
+        return LevelPredRes::DepthCut;
+    }
+    if let Some(m) = memo.as_ref() {
+        if let Some(&tag) = m.get(&l) {
+            if tag == LEVEL_MEMO_TRUE {
+                return LevelPredRes::Exact(true);
+            }
+            if tag == LEVEL_MEMO_FALSE {
+                return LevelPredRes::Exact(false);
+            }
+            if depth >= (tag - LEVEL_MEMO_CUT_BASE) as usize {
+                return LevelPredRes::DepthCut;
+            }
+        }
+    }
+    *steps = steps.saturating_add(1);
+    if *steps > LEVEL_WALK_FAST_LIMIT && memo.is_none() {
+        *memo = Some(rustc_hash::FxHashMap::default());
+    }
+    let res = match levels.get(l as usize).copied() {
+        Some(LevelNode::Zero) => LevelPredRes::Exact(true),
+        Some(LevelNode::Max(a, b)) => {
+            if a.0 == b.0 {
+                level_inst_is_always_zero_walk(levels, a.0, params, args, depth + 1, steps, memo)
+            } else {
+                match level_inst_is_always_zero_walk(
+                    levels,
+                    a.0,
+                    params,
+                    args,
+                    depth + 1,
+                    steps,
+                    memo,
+                ) {
+                    LevelPredRes::Exact(true) => level_inst_is_always_zero_walk(
+                        levels,
+                        b.0,
+                        params,
+                        args,
+                        depth + 1,
+                        steps,
+                        memo,
+                    ),
+                    LevelPredRes::Exact(false) => LevelPredRes::Exact(false),
+                    LevelPredRes::DepthCut => LevelPredRes::DepthCut,
+                }
+            }
+        }
+        Some(LevelNode::IMax(_, b)) => {
+            level_inst_is_always_zero_walk(levels, b.0, params, args, depth + 1, steps, memo)
+        }
+        Some(LevelNode::Param(p)) => {
+            let zero = params
+                .iter()
+                .position(|&q| q == p.0)
+                .and_then(|pos| args.get(pos).copied())
+                .is_some_and(|arg_l| level_is_always_zero(levels, arg_l, 0));
+            LevelPredRes::Exact(zero)
+        }
+        Some(LevelNode::Succ(_)) | None => LevelPredRes::Exact(false),
+    };
+    if let Some(m) = memo.as_mut() {
+        match res {
+            LevelPredRes::Exact(true) => {
+                m.insert(l, LEVEL_MEMO_TRUE);
+            }
+            LevelPredRes::Exact(false) => {
+                m.insert(l, LEVEL_MEMO_FALSE);
+            }
+            LevelPredRes::DepthCut => {
+                let tag = LEVEL_MEMO_CUT_BASE + (depth as u8);
+                m.entry(l)
+                    .and_modify(|e| {
+                        if *e >= LEVEL_MEMO_CUT_BASE && tag < *e {
+                            *e = tag;
+                        }
+                    })
+                    .or_insert(tag);
+            }
+        }
+    }
+    res
 }
 
 fn level_inst_is_always_zero(
@@ -814,40 +987,99 @@ fn level_inst_is_always_zero(
     args: &[u32],
     depth: usize,
 ) -> bool {
+    let mut steps = 0u32;
+    let mut memo = None;
+    matches!(
+        level_inst_is_always_zero_walk(levels, l, params, args, depth, &mut steps, &mut memo),
+        LevelPredRes::Exact(true)
+    )
+}
+
+fn level_syntactically_nonzero_walk(
+    levels: &[LevelNode],
+    l: u32,
+    depth: usize,
+    steps: &mut u32,
+    memo: &mut Option<rustc_hash::FxHashMap<u32, u8>>,
+) -> LevelPredRes {
     if depth > 64 {
-        return false;
+        return LevelPredRes::DepthCut;
     }
-    match levels.get(l as usize).copied() {
-        Some(LevelNode::Zero) => true,
+    if let Some(m) = memo.as_ref() {
+        if let Some(&tag) = m.get(&l) {
+            if tag == LEVEL_MEMO_TRUE {
+                return LevelPredRes::Exact(true);
+            }
+            if tag == LEVEL_MEMO_FALSE {
+                return LevelPredRes::Exact(false);
+            }
+            if depth >= (tag - LEVEL_MEMO_CUT_BASE) as usize {
+                return LevelPredRes::DepthCut;
+            }
+        }
+    }
+    *steps = steps.saturating_add(1);
+    if *steps > LEVEL_WALK_FAST_LIMIT && memo.is_none() {
+        *memo = Some(rustc_hash::FxHashMap::default());
+    }
+    let res = match levels.get(l as usize).copied() {
+        Some(LevelNode::Succ(_)) => LevelPredRes::Exact(true),
         Some(LevelNode::Max(a, b)) => {
-            level_inst_is_always_zero(levels, a.0, params, args, depth + 1)
-                && level_inst_is_always_zero(levels, b.0, params, args, depth + 1)
+            if a.0 == b.0 {
+                level_syntactically_nonzero_walk(levels, a.0, depth + 1, steps, memo)
+            } else {
+                match level_syntactically_nonzero_walk(levels, a.0, depth + 1, steps, memo) {
+                    LevelPredRes::Exact(true) => LevelPredRes::Exact(true),
+                    LevelPredRes::Exact(false) => {
+                        level_syntactically_nonzero_walk(levels, b.0, depth + 1, steps, memo)
+                    }
+                    LevelPredRes::DepthCut => {
+                        match level_syntactically_nonzero_walk(levels, b.0, depth + 1, steps, memo)
+                        {
+                            LevelPredRes::Exact(true) => LevelPredRes::Exact(true),
+                            LevelPredRes::Exact(false) | LevelPredRes::DepthCut => {
+                                LevelPredRes::DepthCut
+                            }
+                        }
+                    }
+                }
+            }
         }
         Some(LevelNode::IMax(_, b)) => {
-            level_inst_is_always_zero(levels, b.0, params, args, depth + 1)
+            level_syntactically_nonzero_walk(levels, b.0, depth + 1, steps, memo)
         }
-        Some(LevelNode::Param(p)) => params
-            .iter()
-            .position(|&q| q == p.0)
-            .and_then(|pos| args.get(pos).copied())
-            .is_some_and(|arg_l| level_is_always_zero(levels, arg_l, 0)),
-        Some(LevelNode::Succ(_)) | None => false,
+        Some(LevelNode::Zero | LevelNode::Param(_)) | None => LevelPredRes::Exact(false),
+    };
+    if let Some(m) = memo.as_mut() {
+        match res {
+            LevelPredRes::Exact(true) => {
+                m.insert(l, LEVEL_MEMO_TRUE);
+            }
+            LevelPredRes::Exact(false) => {
+                m.insert(l, LEVEL_MEMO_FALSE);
+            }
+            LevelPredRes::DepthCut => {
+                let tag = LEVEL_MEMO_CUT_BASE + (depth as u8);
+                m.entry(l)
+                    .and_modify(|e| {
+                        if *e >= LEVEL_MEMO_CUT_BASE && tag < *e {
+                            *e = tag;
+                        }
+                    })
+                    .or_insert(tag);
+            }
+        }
     }
+    res
 }
 
 pub(crate) fn level_syntactically_nonzero(levels: &[LevelNode], l: u32, depth: usize) -> bool {
-    if depth > 64 {
-        return false;
-    }
-    match levels.get(l as usize).copied() {
-        Some(LevelNode::Succ(_)) => true,
-        Some(LevelNode::Max(a, b)) => {
-            level_syntactically_nonzero(levels, a.0, depth + 1)
-                || level_syntactically_nonzero(levels, b.0, depth + 1)
-        }
-        Some(LevelNode::IMax(_, b)) => level_syntactically_nonzero(levels, b.0, depth + 1),
-        Some(LevelNode::Zero | LevelNode::Param(_)) | None => false,
-    }
+    let mut steps = 0u32;
+    let mut memo = None;
+    matches!(
+        level_syntactically_nonzero_walk(levels, l, depth, &mut steps, &mut memo),
+        LevelPredRes::Exact(true)
+    )
 }
 
 /// Classify whether an inductive family type `ty` syntactically ends in `Sort(0)` (`returns_prop`)
@@ -6922,5 +7154,64 @@ mod tests {
         let mut decl_upgrade_undo = Vec::new();
         owned.rollback_full(ckpt, &mut by_name_undo, &mut decl_upgrade_undo);
         assert_eq!(owned.name_flags[n_rec.0 as usize], expected_flags);
+    }
+
+    #[test]
+    fn issue487_level_zero_nonzero_dag_memo_diamond_and_lists_len_of() {
+        // 1. Asymmetric 60-deep shared Max diamond (`L_{i+1} = Max(L_i, Max(L_i, base))`)
+        //    would require 2^60 visits without DAG memoization; completes in O(V).
+        let mut levels = vec![LevelNode::Zero];
+        let mut prev = 0u32;
+        for _ in 0..30 {
+            let inner = levels.len() as u32;
+            levels.push(LevelNode::Max(LevelId(prev), LevelId(0)));
+            let next = levels.len() as u32;
+            levels.push(LevelNode::Max(LevelId(prev), LevelId(inner)));
+            prev = next;
+        }
+        assert!(level_is_always_zero(&levels, prev, 0));
+        assert!(!level_syntactically_nonzero(&levels, prev, 0));
+
+        // 2. Nonzero diamond (`base = Succ(Zero)`): `level_syntactically_nonzero == true`
+        //    and `level_is_always_zero == false`, plus depth>64 truncation preserves exactness.
+        let mut nz_levels = vec![LevelNode::Zero, LevelNode::Succ(LevelId(0))];
+        let mut cur = 1u32;
+        for _ in 0..30 {
+            let inner = nz_levels.len() as u32;
+            nz_levels.push(LevelNode::Max(LevelId(0), LevelId(cur)));
+            let next = nz_levels.len() as u32;
+            nz_levels.push(LevelNode::Max(LevelId(inner), LevelId(inner)));
+            cur = next;
+        }
+        assert!(!level_is_always_zero(&nz_levels, cur, 0));
+        assert!(level_syntactically_nonzero(&nz_levels, cur, 0));
+
+        // 3. Parameter instantiation diamond (`Param(1)` instantiated to `Zero` vs `Succ(Zero)`).
+        let mut p_levels = vec![
+            LevelNode::Zero,
+            LevelNode::Succ(LevelId(0)),
+            LevelNode::Param(NameId(1)),
+        ];
+        let mut pcur = 2u32;
+        for _ in 0..30 {
+            let inner = p_levels.len() as u32;
+            p_levels.push(LevelNode::Max(LevelId(pcur), LevelId(0)));
+            let next = p_levels.len() as u32;
+            p_levels.push(LevelNode::Max(LevelId(pcur), LevelId(inner)));
+            pcur = next;
+        }
+        assert!(level_inst_is_always_zero(&p_levels, pcur, &[1], &[0], 0));
+        assert!(!level_inst_is_always_zero(&p_levels, pcur, &[1], &[1], 0));
+
+        // 4. `Lists::len_of` exact parity with `Lists::get().len()` across empty, singleton,
+        //    pair, and multi-element spans (#505).
+        let mut lists = Lists::new();
+        assert_eq!(lists.len_of(0), 0);
+        let s1 = lists.intern_singleton(42);
+        let p2 = lists.intern_pair(1, 2);
+        let m5 = lists.intern(&[10, 20, 30, 40, 50]);
+        for id in [0, s1, p2, m5] {
+            assert_eq!(lists.len_of(id), lists.get(id).len());
+        }
     }
 }

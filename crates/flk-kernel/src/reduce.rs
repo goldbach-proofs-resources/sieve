@@ -2284,7 +2284,9 @@ impl Check<'_> {
                                                 else {
                                                     self.record_core(croot, cur);
                                                     if cur != croot {
-                                                        self.h.slots[cur as usize].memo.set_core(cur);
+                                                        self.h.slots[cur as usize]
+                                                            .memo
+                                                            .set_core(cur);
                                                     }
                                                     break cur;
                                                 };
@@ -2498,7 +2500,9 @@ impl Check<'_> {
                                                 if xs_len <= pos {
                                                     self.record_core(croot, cur);
                                                     if cur != croot {
-                                                        self.h.slots[cur as usize].memo.set_core(cur);
+                                                        self.h.slots[cur as usize]
+                                                            .memo
+                                                            .set_core(cur);
                                                     }
                                                     break cur;
                                                 }

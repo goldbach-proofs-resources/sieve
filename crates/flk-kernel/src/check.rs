@@ -632,9 +632,7 @@ impl<'a> Check<'a> {
     #[inline]
     fn reg_from_span_fixed<const N: usize>(&mut self, f: V, span_start: usize) -> V {
         debug_assert!(N >= 1);
-        let xs: [V; N] = self.h.args[span_start..span_start + N]
-            .try_into()
-            .unwrap();
+        let xs: [V; N] = self.h.args[span_start..span_start + N].try_into().unwrap();
         let mut h = app_hash_init(f, xs[0]);
         let mut i = 1;
         while i + 1 < N {

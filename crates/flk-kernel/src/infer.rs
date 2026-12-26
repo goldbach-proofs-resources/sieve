@@ -634,9 +634,7 @@ impl Check<'_> {
                             let sa = self.p.decl_sort_arity[ix];
                             if sa != SORT_ARITY_NONE && (sa & SORT_ARITY_MASK) == 0 {
                                 let d = self.p.decls[ix];
-                                if self.p.lists.len_of(d.params)
-                                    == self.h.levels.lists.len_of(us)
-                                {
+                                if self.p.lists.len_of(d.params) == self.h.levels.lists.len_of(us) {
                                     return Some((sa & SORT_ARITY_TYPE_BIT) == 0);
                                 }
                             } else if let DeclKind::Ind(iidx) = self.p.decls[ix].kind {
@@ -779,6 +777,9 @@ impl Check<'_> {
 
     #[inline(always)]
     pub(crate) fn get_checked_binder(&self, v: V) -> Option<(V, u32)> {
+        if self.verify_bypass_checked_binders() {
+            return None;
+        }
         let idx = (v.wrapping_mul(0x9e37_79b1) >> (32 - CHECKED_BINDERS_BITS)) as usize;
         if let Some(&(k, t, lim)) = self.h.checked_binders.get(idx) {
             if k == v {
@@ -790,6 +791,9 @@ impl Check<'_> {
 
     #[inline(always)]
     fn put_checked_binder(&mut self, v: V, t: V) {
+        if self.verify_bypass_checked_binders() {
+            return;
+        }
         if self.h.checked_binders.is_empty() {
             self.h.checked_binders = vec![(0, 0, 0); CHECKED_BINDERS_LEN];
         }
@@ -815,6 +819,13 @@ impl Check<'_> {
                 if matches!(self.node(v), Val::Lam(..) | Val::Let(..)) {
                     if let Some((prev, saved_limit)) = self.get_checked_binder(v) {
                         if prev == t {
+                            if self.verify_active() {
+                                if let Err(err) =
+                                    self.verify_checked_binder_hit(v, prev, t, saved_limit)
+                                {
+                                    return self.fail_bool(err);
+                                }
+                            }
                             break;
                         }
                         if saved_limit <= self.limit {
@@ -822,6 +833,13 @@ impl Check<'_> {
                                 return false;
                             };
                             if eq {
+                                if self.verify_active() {
+                                    if let Err(err) =
+                                        self.verify_checked_binder_hit(v, prev, t, saved_limit)
+                                    {
+                                        return self.fail_bool(err);
+                                    }
+                                }
                                 break;
                             }
                         }
@@ -2253,6 +2271,14 @@ impl Check<'_> {
                                     if prev == t
                                         || (saved_limit <= self.limit && self.eq(prev, t)?)
                                     {
+                                        if self.verify_active() {
+                                            self.verify_checked_binder_hit(
+                                                v,
+                                                prev,
+                                                t,
+                                                saved_limit,
+                                            )?;
+                                        }
                                         result = t;
                                         handled = true;
                                     }
@@ -2380,7 +2406,8 @@ impl Check<'_> {
                                                             if f2 != f {
                                                                 break;
                                                             }
-                                                            let cm = self.h.slots[cur as usize].memo.ty;
+                                                            let cm =
+                                                                self.h.slots[cur as usize].memo.ty;
                                                             if cm != 0 && (cm & ABS) == 0 {
                                                                 break;
                                                             }

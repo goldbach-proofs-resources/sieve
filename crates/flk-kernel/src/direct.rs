@@ -251,12 +251,128 @@ impl DirectProgram {
     }
 }
 
+/// Strict O(V + E) iterative post-order fallback computing the minimum number of enclosing
+/// binders required to close each overflow `SrcExpr` subgraph (0 = closed, `u64(i) + 1` for
+/// `BVar(i)`). Invoked only when the fast L2 direct-mapped walk exceeds `FAST_STEP_LIMIT`,
+/// guaranteeing every reachable overflow node is expanded at most once even on binder-diamond
+/// DAGs where top-down `(e, depth)` caching would re-expand at decreasing depths.
+#[cold]
+#[inline(never)]
+fn src_expr_has_loose_bvar_postorder(
+    nodes: &[SrcNode],
+    lets: &[(E, E)],
+    uses_hi: &PagedHighUses,
+    root: E,
+    memo: &mut FxHashMap<E, u64>,
+) -> bool {
+    #[inline(always)]
+    fn quick_needed(nodes: &[SrcNode], uses_hi: &PagedHighUses, e: E) -> Option<u64> {
+        let node = nodes[e as usize];
+        let u = node.uses;
+        if (u & BVAR_MASK) == 0 {
+            return Some(0);
+        }
+        if (u & HIGH_USE) == 0 {
+            let low = u & LOW_USE_MASK;
+            return Some(u64::from(u32::BITS - low.leading_zeros()));
+        }
+        let hi = uses_hi.get(e);
+        if (hi & HIGH_USE_HI_OVERFLOW) == 0 {
+            return Some(u64::from(30 + (u32::BITS - hi.leading_zeros())));
+        }
+        if node.tag() == TAG_BVAR {
+            return Some(u64::from(node.b()) + 1);
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn child_needed(
+        nodes: &[SrcNode],
+        uses_hi: &PagedHighUses,
+        memo: &FxHashMap<E, u64>,
+        e: E,
+    ) -> u64 {
+        if let Some(v) = quick_needed(nodes, uses_hi, e) {
+            v
+        } else {
+            memo.get(&e).copied().unwrap_or(0)
+        }
+    }
+
+    memo.clear();
+    if let Some(v) = quick_needed(nodes, uses_hi, root) {
+        return v > 0;
+    }
+
+    let mut stack: Vec<(E, bool)> = Vec::with_capacity(128);
+    stack.push((root, false));
+    while let Some((e, post)) = stack.pop() {
+        if memo.contains_key(&e) {
+            continue;
+        }
+        let node = nodes[e as usize];
+        if !post {
+            if let Some(v) = quick_needed(nodes, uses_hi, e) {
+                memo.insert(e, v);
+                continue;
+            }
+            stack.push((e, true));
+            let mut push_child = |c: E| {
+                if quick_needed(nodes, uses_hi, c).is_none() && !memo.contains_key(&c) {
+                    stack.push((c, false));
+                }
+            };
+            match node.tag() {
+                TAG_APP | TAG_LAM | TAG_PI => {
+                    push_child(node.b());
+                    push_child(node.a());
+                }
+                TAG_LET => {
+                    let (ty, val) = lets[node.a() as usize];
+                    push_child(node.b());
+                    push_child(val);
+                    push_child(ty);
+                }
+                TAG_PROJ => {
+                    push_child(node.b());
+                }
+                _ => {}
+            }
+        } else {
+            let needed = match node.tag() {
+                TAG_APP => {
+                    let a = child_needed(nodes, uses_hi, memo, node.a());
+                    let b = child_needed(nodes, uses_hi, memo, node.b());
+                    a.max(b)
+                }
+                TAG_LAM | TAG_PI => {
+                    let dom = child_needed(nodes, uses_hi, memo, node.a());
+                    let body = child_needed(nodes, uses_hi, memo, node.b()).saturating_sub(1);
+                    dom.max(body)
+                }
+                TAG_LET => {
+                    let (ty, val) = lets[node.a() as usize];
+                    let ty_n = child_needed(nodes, uses_hi, memo, ty);
+                    let val_n = child_needed(nodes, uses_hi, memo, val);
+                    let body_n = child_needed(nodes, uses_hi, memo, node.b()).saturating_sub(1);
+                    ty_n.max(val_n).max(body_n)
+                }
+                TAG_PROJ => child_needed(nodes, uses_hi, memo, node.b()),
+                _ => 0,
+            };
+            memo.insert(e, needed);
+        }
+    }
+    memo.get(&root).copied().unwrap_or(0) > 0
+}
+
 /// Exact iterative loose-BVar reachability check over `SrcExpr` + `uses` when `HIGH_USE` is set.
 ///
 /// Fast path uses a compact L2-resident direct-mapped cache (`[u64; 16384]` = 128 KiB per worker)
 /// storing `(e << 32) | depth` across proven-closed declaration roots. If a single root exceeds
-/// `FAST_STEP_LIMIT` (e.g., an adversarial diamond DAG with cache collisions), it seamlessly
-/// upgrades to an exact per-root `FxHashMap` ensuring strict O(V) worst-case complexity.
+/// `FAST_STEP_LIMIT` (e.g., an adversarial binder-diamond DAG), it restarts in a cold iterative
+/// post-order `min_binders_needed` pass memoized in `fallback_memo` for strict O(V + E) time.
 #[allow(clippy::too_many_arguments)]
 fn src_expr_has_loose_bvar_exact_with_scratch(
     nodes: &[SrcNode],
@@ -265,7 +381,7 @@ fn src_expr_has_loose_bvar_exact_with_scratch(
     root: E,
     stack: &mut Vec<(E, u32)>,
     dm_cache: &mut [u64; 1 << 14],
-    fallback_memo: &mut FxHashMap<E, u32>,
+    fallback_memo: &mut FxHashMap<E, u64>,
 ) -> bool {
     const DM_MASK: usize = (1 << 14) - 1;
     const FAST_STEP_LIMIT: u32 = 4_096;
@@ -273,7 +389,6 @@ fn src_expr_has_loose_bvar_exact_with_scratch(
     stack.clear();
     stack.push((root, 0));
     let mut steps = 0u32;
-    let mut use_exact_memo = false;
 
     while let Some((mut e, mut depth)) = stack.pop() {
         loop {
@@ -312,20 +427,14 @@ fn src_expr_has_loose_bvar_exact_with_scratch(
             if (entry >> 32) as u32 == e && (entry as u32) <= depth {
                 break;
             }
-            if !use_exact_memo {
-                steps += 1;
-                if steps >= FAST_STEP_LIMIT {
-                    fallback_memo.clear();
-                    use_exact_memo = true;
+            steps += 1;
+            if steps >= FAST_STEP_LIMIT {
+                let loose =
+                    src_expr_has_loose_bvar_postorder(nodes, lets, uses_hi, root, fallback_memo);
+                if loose {
+                    dm_cache.fill(u64::MAX);
                 }
-            }
-            if use_exact_memo {
-                if let Some(&d_prev) = fallback_memo.get(&e) {
-                    if d_prev <= depth {
-                        break;
-                    }
-                }
-                fallback_memo.insert(e, depth);
+                return loose;
             }
             dm_cache[slot_idx] = ((e as u64) << 32) | u64::from(depth);
             match node.tag() {
@@ -422,7 +531,7 @@ fn verify_pending_high_roots(
             .into_boxed_slice()
             .try_into()
             .expect("fixed dm_cache size");
-        let mut fallback_memo: FxHashMap<E, u32> = FxHashMap::default();
+        let mut fallback_memo: FxHashMap<E, u64> = FxHashMap::default();
         for &(seq, decl_name, root) in items {
             if src_expr_has_loose_bvar_exact_with_scratch(
                 nodes,
@@ -2484,5 +2593,90 @@ mod tests {
             assert_eq!(w.len(), 514);
         }
         assert!(aw.owned.nodes.capacity() <= MAX_28BIT);
+    }
+
+    #[test]
+    fn issue486_postorder_loose_bvar_diamond_linear_and_exact() {
+        // Build adversarial binder-diamond DAG where top-down `(e, depth)` caching would
+        // re-expand shared subgraphs at decreasing depths:
+        //   X_0 = BVar(61)
+        //   X_{i+1} = App(Lam(Prop, X_i), X_i)
+        // Wrapped in 62 Pis -> closed (false); wrapped in 61 Pis -> loose (true).
+        for &n in &[64usize, 256usize] {
+            let mut b = DirectProgramBuilder::with_input_len(0, CheckPolicy::StrictArena);
+            let prop = b.push_sort(LevelId::ZERO).unwrap();
+            let mut cur = b.push_bvar(61).unwrap();
+            for _ in 0..n {
+                let lam = b.push_lam(prop, cur).unwrap();
+                cur = b.push_app(lam, cur).unwrap();
+            }
+            let mut closed = cur;
+            for _ in 0..62 {
+                closed = b.push_forall(prop, closed).unwrap();
+            }
+            let mut loose = cur;
+            for _ in 0..61 {
+                loose = b.push_forall(prop, loose).unwrap();
+            }
+            // Also verify `Let` binder semantics (ty/val not shifted, body shifted by 1) and
+            // `BVar(u32::MAX)` (must not overflow `u64::from(i) + 1`).
+            let bmax = b.push_bvar(u32::MAX).unwrap();
+            let let_closed = b.push_let(prop, prop, closed).unwrap();
+            let let_loose_val = b.push_let(prop, loose, prop).unwrap();
+            let let_bmax = b.push_let(prop, prop, bmax).unwrap();
+
+            let prog = b.finish();
+            let mut stack = Vec::new();
+            let mut dm_cache: Box<[u64; 1 << 14]> = vec![u64::MAX; 1 << 14]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap();
+            let mut memo = FxHashMap::default();
+            assert!(!src_expr_has_loose_bvar_exact_with_scratch(
+                &prog.owned.nodes,
+                &prog.owned.lets,
+                &prog.owned.uses_hi,
+                closed.0,
+                &mut stack,
+                &mut dm_cache,
+                &mut memo,
+            ));
+            assert!(src_expr_has_loose_bvar_exact_with_scratch(
+                &prog.owned.nodes,
+                &prog.owned.lets,
+                &prog.owned.uses_hi,
+                loose.0,
+                &mut stack,
+                &mut dm_cache,
+                &mut memo,
+            ));
+            assert!(!src_expr_has_loose_bvar_exact_with_scratch(
+                &prog.owned.nodes,
+                &prog.owned.lets,
+                &prog.owned.uses_hi,
+                let_closed.0,
+                &mut stack,
+                &mut dm_cache,
+                &mut memo,
+            ));
+            assert!(src_expr_has_loose_bvar_exact_with_scratch(
+                &prog.owned.nodes,
+                &prog.owned.lets,
+                &prog.owned.uses_hi,
+                let_loose_val.0,
+                &mut stack,
+                &mut dm_cache,
+                &mut memo,
+            ));
+            assert!(src_expr_has_loose_bvar_postorder(
+                &prog.owned.nodes,
+                &prog.owned.lets,
+                &prog.owned.uses_hi,
+                let_bmax.0,
+                &mut memo,
+            ));
+            // Verify post-order visited each reachable overflow node at most once.
+            assert!(memo.len() <= 2 * n + 100);
+        }
     }
 }

@@ -1160,7 +1160,9 @@ impl Check<'_> {
             Scalar::Bool(b) => self.boolean(b)?,
         };
         if !short_probe && self.h.slots[root as usize].memo.wh_raw() == 0 {
-            self.h.slots[root as usize].memo.set_wh_maybe_impure(root, v);
+            self.h.slots[root as usize]
+                .memo
+                .set_wh_maybe_impure(root, v);
         }
         Ok(Some(v))
     }

@@ -528,9 +528,10 @@ impl Check<'_> {
             let t = self.replace(s.1, y, z)?;
             return Ok(Scope(ABS | z, self.replace(t, x, a)?));
         }
-        let local_id = match self.node(x) {
-            Val::Local(i, _) => Some(i),
-            _ => None,
+        let local_id = if let Val::Local(i, _) = self.node(x) {
+            Some(i)
+        } else {
+            None
         };
         let mut env = s.1;
         let mut args = SmallArgs::new();

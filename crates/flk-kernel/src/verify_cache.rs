@@ -34,6 +34,7 @@ pub(crate) struct CacheVerifyState {
     pub(crate) in_verify: bool,
     pub(crate) bypass_eq_cache: bool,
     pub(crate) bypass_evp: bool,
+    pub(crate) bypass_checked_binders: bool,
     pub(crate) eq_memo: Map<(V, V), bool>,
 }
 
@@ -46,6 +47,7 @@ impl CacheVerifyState {
             in_verify: false,
             bypass_eq_cache: false,
             bypass_evp: false,
+            bypass_checked_binders: false,
             eq_memo: Map::default(),
         }
     }
@@ -175,6 +177,18 @@ impl Check<'_> {
             false
         }
     }
+
+    #[inline(always)]
+    pub(crate) fn verify_bypass_checked_binders(&self) -> bool {
+        #[cfg(any(test, feature = "verify-caches"))]
+        {
+            self.verify_active && self.verify_bypass_checked_binders_cold()
+        }
+        #[cfg(not(any(test, feature = "verify-caches")))]
+        {
+            false
+        }
+    }
 }
 
 #[cfg(any(test, feature = "verify-caches"))]
@@ -183,6 +197,14 @@ impl Check<'_> {
     #[inline(never)]
     fn verify_bypass_eq_cold(&self) -> bool {
         self.verify.as_deref().is_some_and(|st| st.bypass_eq_cache)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn verify_bypass_checked_binders_cold(&self) -> bool {
+        self.verify
+            .as_deref()
+            .is_some_and(|st| st.bypass_checked_binders)
     }
 
     #[cold]
@@ -220,12 +242,22 @@ impl Check<'_> {
     }
 
     fn with_cache_verify<T>(&mut self, bypass_eq: bool, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        self.with_cache_verify_flags(bypass_eq, false, f)
+    }
+
+    fn with_cache_verify_flags<T>(
+        &mut self,
+        bypass_eq: bool,
+        bypass_checked_binders: bool,
+        f: impl FnOnce(&mut Self) -> R<T>,
+    ) -> R<T> {
         let saved_active = self.verify_active;
-        let (saved_in_verify, saved_bypass_eq) = {
+        let (saved_in_verify, saved_bypass_eq, saved_bypass_cb) = {
             let st = self.verify.as_deref_mut().expect("verify state present");
-            let prev = (st.in_verify, st.bypass_eq_cache);
+            let prev = (st.in_verify, st.bypass_eq_cache, st.bypass_checked_binders);
             st.in_verify = true;
             st.bypass_eq_cache = bypass_eq;
+            st.bypass_checked_binders = bypass_checked_binders;
             if bypass_eq {
                 st.eq_memo.clear();
             }
@@ -238,7 +270,7 @@ impl Check<'_> {
         let saved_eq_impure = self.eq_impure;
         let saved_whnf_used_k = self.whnf_used_k;
 
-        self.verify_active = bypass_eq;
+        self.verify_active = bypass_eq || bypass_checked_binders;
         self.steps = 0;
         self.budget = u64::MAX;
         self.in_speculate = false;
@@ -254,6 +286,7 @@ impl Check<'_> {
             }
             st.in_verify = saved_in_verify;
             st.bypass_eq_cache = saved_bypass_eq;
+            st.bypass_checked_binders = saved_bypass_cb;
         }
         self.verify_active = saved_active;
         self.steps = saved_steps;
@@ -455,6 +488,55 @@ impl Check<'_> {
 
     #[cold]
     #[inline(never)]
+    pub(crate) fn verify_checked_binder_hit(
+        &mut self,
+        v: V,
+        prev: V,
+        t: V,
+        saved_limit: u32,
+    ) -> R<()> {
+        if !self.should_verify_cache_hit() {
+            return Ok(());
+        }
+        self.with_cache_verify_flags(false, true, |this| {
+            // Replay `check(v, t)` at the current `self.limit` with `checked_binders`
+            // completely bypassed (both reads and writes).
+            if let Err(err) = this.check(v, t) {
+                return Err(V2Error::invalid(
+                    "CACHE_VERIFY_MISMATCH",
+                    format!(
+                        "cache verification mismatch: checked_binders hit for {} : {} failed replay: {err:?}",
+                        this.describe(v, 4),
+                        this.describe(t, 4)
+                    ),
+                ));
+            }
+            // When the hit bridged `prev != t` under `saved_limit <= self.limit`, also replay
+            // the original cached `check(v, prev)` at `saved_limit` so poisoned `prev` slots
+            // are audited directly.
+            if prev != t {
+                let saved_cur_limit = this.limit;
+                this.limit = saved_limit;
+                let res = this.check(v, prev);
+                this.limit = saved_cur_limit;
+                if let Err(err) = res {
+                    return Err(V2Error::invalid(
+                        "CACHE_VERIFY_MISMATCH",
+                        format!(
+                            "cache verification mismatch: checked_binders cached {} : {} failed replay at limit {}: {err:?}",
+                            this.describe(v, 4),
+                            this.describe(prev, 4),
+                            saved_limit
+                        ),
+                    ));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
     pub(crate) fn verify_whnf_hit(&mut self, t: V, cached_v: V) -> R<()> {
         if !self.should_verify_cache_hit() {
             return Ok(());
@@ -513,6 +595,17 @@ impl Check<'_> {
 
     #[inline(always)]
     pub(crate) fn verify_eq_hit(&mut self, _a: V, _b: V) -> R<()> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn verify_checked_binder_hit(
+        &mut self,
+        _v: V,
+        _prev: V,
+        _t: V,
+        _saved_limit: u32,
+    ) -> R<()> {
         Ok(())
     }
 

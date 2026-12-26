@@ -2717,6 +2717,46 @@ fn issue446_verify_caches_passes_and_catches_poisoned_entries() {
                 "force_iter={force_iter}"
             );
         }
+
+        // 6. Poisoned `checked_binders` cache entry for both `Val::Lam` and `Val::Let` (#498):
+        {
+            let mut c = Check::new(&view, prim.clone(), &nats);
+            c.limit = view.decls.len() as u32;
+            c.depth = if force_iter { NATIVE_DEPTH_LIMIT } else { 0 };
+            let v_p = c.v(Val::Const(np.0, 0));
+            let v_q = c.v(Val::Const(nq.0, 0));
+            let v_prop = c.v(Val::Sort(0));
+            // `fun (x : P) => x` actually has type `P -> P`, NOT `P -> Q`.
+            let x_lam = c.local(v_p);
+            let v_lam = c.abstract_lam(x_lam, x_lam);
+            let x_pi = c.local(v_p);
+            let bogus_lam_ty = c.abstract_pi(x_pi, v_q);
+            // `let x : Prop := P in x` actually has type `Prop`, NOT `P`.
+            let v_let = c.v(Val::Let(v_prop, v_p, v_p));
+            let bogus_let_ty = v_p;
+
+            let idx_lam = (v_lam.wrapping_mul(0x9e37_79b1) >> (32 - 15)) as usize;
+            let idx_let = (v_let.wrapping_mul(0x9e37_79b1) >> (32 - 15)) as usize;
+            c.h.checked_binders = vec![(0, 0, 0); 1 << 15];
+            c.h.checked_binders[idx_lam] = (v_lam, bogus_lam_ty, c.limit);
+            c.h.checked_binders[idx_let] = (v_let, bogus_let_ty, c.limit);
+
+            let err_lam = c
+                .check(v_lam, bogus_lam_ty)
+                .expect_err("poisoned checked_binders entry for Val::Lam must fail closed");
+            assert!(
+                matches!(err_lam.into_outcome(), KernelOutcome::Rejected(ref e) if e.code == "CACHE_VERIFY_MISMATCH"),
+                "force_iter={force_iter}, err={err_lam:?}"
+            );
+
+            let err_let = c
+                .check(v_let, bogus_let_ty)
+                .expect_err("poisoned checked_binders entry for Val::Let must fail closed");
+            assert!(
+                matches!(err_let.into_outcome(), KernelOutcome::Rejected(ref e) if e.code == "CACHE_VERIFY_MISMATCH"),
+                "force_iter={force_iter}, err={err_let:?}"
+            );
+        }
     }
 }
 
