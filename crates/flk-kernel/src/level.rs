@@ -1622,4 +1622,73 @@ mod tests {
         let exp_after = vec![l.param(1), l.param(2)];
         assert_eq!(got_after, exp_after);
     }
+
+    #[test]
+    fn v12_trim_memo_caches_and_param_perm_cache_duplicate_param_safety() {
+        use crate::arena::intern::GlobalArena;
+        use crate::types::{LevelNode, NameId};
+        use crate::{CheckPolicy, OwnedProgram};
+
+        let mut a2 = GlobalArena::new();
+        let nu2 = a2.intern_name_str(NameId::ANONYMOUS, "u");
+        let nv2 = a2.intern_name_str(NameId::ANONYMOUS, "v");
+        let lu2 = a2.intern_level(LevelNode::Param(nu2));
+        let lv2 = a2.intern_level(LevelNode::Param(nv2));
+        let lsu2 = a2.intern_level(LevelNode::Succ(lu2));
+        let prop2 = a2.intern_sort(crate::types::LevelId::ZERO);
+
+        let d_dist = a2.intern_name_str(NameId::ANONYMOUS, "D_dist");
+        a2.push_decl(crate::types::Decl::Axiom {
+            name: d_dist,
+            level_params: Box::new([nu2, nv2]),
+            ty: prop2,
+            is_unsafe: false,
+        });
+        let r_id = a2.intern_const(d_dist, &[lu2, lv2]);
+        let r_swap = a2.intern_const(d_dist, &[lv2, lu2]);
+        let r_dup = a2.intern_const(d_dist, &[lu2, lu2]);
+        let r_succ = a2.intern_const(d_dist, &[lsu2, lv2]);
+
+        let owned2 = OwnedProgram::from_arena(&a2, CheckPolicy::StrictArena, 1).unwrap();
+        let p2 = owned2.view(&a2);
+        let params_dist = p2.get(d_dist.0).unwrap().params;
+        let xs_id = p2.expr(r_id.0).b();
+        let xs_swap = p2.expr(r_swap.0).b();
+        let xs_dup = p2.expr(r_dup.0).b();
+        let xs_succ = p2.expr(r_succ.0).b();
+
+        let mut lvls = Levels::new();
+        let k1 = lvls.param(100);
+        let k2 = lvls.param(200);
+        let us = lvls.lists.intern(&[k1, k2]);
+        let sub_dist = lvls.bind(params_dist, us);
+
+        // 1. Identity fast path `[u, v] -> [k1, k2]`, twice (miss + param_perm_cache hit).
+        assert_eq!(lvls.apply(&p2, xs_id, sub_dist).unwrap(), us);
+        assert_eq!(lvls.apply(&p2, xs_id, sub_dist).unwrap(), us);
+
+        // 2. Permutation `[v, u] -> [k2, k1]` and repeated arg `[u, u] -> [k1, k1]`
+        // (must NOT falsely classify `[u, u]` as `PERM_IDENTITY`!).
+        let us_swap = lvls.lists.intern(&[k2, k1]);
+        let us_k1k1 = lvls.lists.intern(&[k1, k1]);
+        assert_eq!(lvls.apply(&p2, xs_swap, sub_dist).unwrap(), us_swap);
+        assert_eq!(lvls.apply(&p2, xs_swap, sub_dist).unwrap(), us_swap);
+        assert_eq!(lvls.apply(&p2, xs_dup, sub_dist).unwrap(), us_k1k1);
+        assert_eq!(lvls.apply(&p2, xs_dup, sub_dist).unwrap(), us_k1k1);
+
+        // 3. Non-param `[succ u, v]` falls through to general instantiation `[succ k1, k2]`.
+        let sk1 = lvls.succ(k1);
+        let us_succ = lvls.lists.intern(&[sk1, k2]);
+        assert_eq!(lvls.apply(&p2, xs_succ, sub_dist).unwrap(), us_succ);
+
+        // 4. `should_clear_on_heap_reset` is false on normal sizes, and `trim_memo_caches`
+        // preserves existing `nodes`/`subs` without invalidating cached `U`/`List` handles.
+        assert!(!lvls.should_clear_on_heap_reset());
+        let nodes_before = lvls.nodes.len();
+        let subs_before = lvls.subs.len();
+        lvls.trim_memo_caches();
+        assert_eq!(lvls.nodes.len(), nodes_before);
+        assert_eq!(lvls.subs.len(), subs_before);
+        assert_eq!(lvls.apply(&p2, xs_swap, sub_dist).unwrap(), us_swap);
+    }
 }

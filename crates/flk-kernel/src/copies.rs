@@ -409,7 +409,10 @@ impl CopyTables {
 
     #[inline(always)]
     fn intern_key(&mut self, e: E, fa: E, fb: E, ra_kind: u32, rb: u32) -> E {
-        let bucket = &mut self.dedup.get_mut(hash_copy_slot(fa, fb, ra_kind, rb)).slots;
+        let bucket = &mut self
+            .dedup
+            .get_mut(hash_copy_slot(fa, fb, ra_kind, rb))
+            .slots;
         let s0 = bucket[0];
         if s0.rep_plus1 != 0 && s0.fa == fa && s0.fb == fb && s0.ra_kind == ra_kind && s0.rb == rb {
             return s0.rep_plus1 - 1;
@@ -812,5 +815,90 @@ mod tests {
         assert_eq!(cache.resolve(&p, app1.0, 32), Some(app1.0));
         cache.drop_storage();
         assert_eq!(cache.resolve(&p, app2.0, 32), Some(app2.0));
+    }
+
+    #[test]
+    fn v12_copy_bucket3_three_way_retention_and_budget_bail() {
+        use super::{CopyBucket3, CopySlot, CopyTables, DEFAULT_COPY_BUDGET};
+        use crate::arena::intern::GlobalArena;
+        use crate::types::NameId;
+        use crate::{CheckPolicy, OwnedProgram};
+
+        assert_eq!(DEFAULT_COPY_BUDGET, 24);
+        assert_eq!(std::mem::size_of::<CopySlot>(), 20);
+        assert_eq!(std::mem::size_of::<CopyBucket3>(), 64);
+        assert_eq!(std::mem::align_of::<CopyBucket3>(), 64);
+
+        // Verify 3-way retention inside a single bucket (way 0 keep-first, way 1 keep-first,
+        // way 2 MRU overwrite) across 4 colliding keys targeting the same bucket.
+        let mut t = CopyTables {
+            memo: super::CopyMemoStorage::new_bits(13),
+            dedup: super::CopyDedupStorage::new_bits(13),
+            first_bvar: super::COPY_NONE,
+        };
+        let target_b = super::hash_copy_slot(1, 2, 0, 0) >> (32 - 13);
+        let mut keys = vec![(1u32, 2u32, 0u32, 0u32)];
+        let mut cand = 3u32;
+        while keys.len() < 4 {
+            if (super::hash_copy_slot(cand, 2, 0, 0) >> (32 - 13)) == target_b {
+                keys.push((cand, 2, 0, 0));
+            }
+            cand += 1;
+        }
+        assert_eq!(
+            t.intern_key(10, keys[0].0, keys[0].1, keys[0].2, keys[0].3),
+            10
+        );
+        assert_eq!(
+            t.intern_key(20, keys[1].0, keys[1].1, keys[1].2, keys[1].3),
+            20
+        );
+        assert_eq!(
+            t.intern_key(30, keys[2].0, keys[2].1, keys[2].2, keys[2].3),
+            30
+        );
+        // All 3 ways hit cleanly.
+        assert_eq!(
+            t.intern_key(99, keys[0].0, keys[0].1, keys[0].2, keys[0].3),
+            10
+        );
+        assert_eq!(
+            t.intern_key(99, keys[1].0, keys[1].1, keys[1].2, keys[1].3),
+            20
+        );
+        assert_eq!(
+            t.intern_key(99, keys[2].0, keys[2].1, keys[2].2, keys[2].3),
+            30
+        );
+        // 4th colliding key overwrites way 2 while keeping ways 0 & 1 intact.
+        assert_eq!(
+            t.intern_key(40, keys[3].0, keys[3].1, keys[3].2, keys[3].3),
+            40
+        );
+        assert_eq!(
+            t.intern_key(99, keys[0].0, keys[0].1, keys[0].2, keys[0].3),
+            10
+        );
+        assert_eq!(
+            t.intern_key(99, keys[1].0, keys[1].1, keys[1].2, keys[1].3),
+            20
+        );
+        assert_eq!(
+            t.intern_key(99, keys[3].0, keys[3].1, keys[3].2, keys[3].3),
+            40
+        );
+
+        // Verify a chain exceeding DEFAULT_COPY_BUDGET bails cleanly with None.
+        let mut a = GlobalArena::new();
+        let nf = a.intern_name_str(NameId::ANONYMOUS, "f");
+        let f0 = a.intern_const(nf, &[]);
+        let mut e = a.intern_bvar(0);
+        for _ in 0..30 {
+            e = a.intern_app(f0, e);
+        }
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let p = owned.view(&a);
+        let mut cache = CopyCache::default();
+        assert_eq!(cache.resolve(&p, e.0, DEFAULT_COPY_BUDGET), None);
     }
 }

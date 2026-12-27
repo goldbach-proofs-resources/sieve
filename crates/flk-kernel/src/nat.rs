@@ -3697,4 +3697,137 @@ mod tests {
         let ok_val = c.binary_nat(NatOp::Shl, v1, ok_shift).unwrap();
         assert!(matches!(c.node(ok_val), Val::Big(_)));
     }
+
+    #[test]
+    fn v12_issue519_nat_succ_incremental_whnf_linear_time() {
+        use crate::arena::intern::GlobalArena;
+        use crate::compute::SharedNaturals;
+        use crate::source::OwnedProgram;
+        use crate::types::{
+            BinderInfo, ConstructorInfo, InductiveInfo, LevelId, LevelNode, NameId, RecursorInfo,
+            RecursorRule,
+        };
+        use crate::CheckPolicy;
+
+        let mut a = GlobalArena::new();
+        let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_sort(l1);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let nat_n = a.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let zero_n = a.intern_name_str(nat_n, "zero");
+        let succ_n = a.intern_name_str(nat_n, "succ");
+        let rec_n = a.intern_name_str(nat_n, "rec");
+        let nat_c = a.intern_const(nat_n, &[]);
+        let succ_ty = a.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: nat_n,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([nat_n]),
+                ctors: Box::new([zero_n, succ_n]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: zero_n,
+                    level_params: Box::new([]),
+                    ty: nat_c,
+                    indep_ind: nat_n,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: succ_n,
+                    level_params: Box::new([]),
+                    ty: succ_ty,
+                    indep_ind: nat_n,
+                    cidx: 1,
+                    num_params: 0,
+                    num_fields: 1,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: rec_n,
+                level_params: Box::new([]),
+                ty: type0,
+                all: Box::new([nat_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 0,
+                num_minors: 0,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: zero_n,
+                        nfields: 0,
+                        rhs: nat_c,
+                    },
+                    RecursorRule {
+                        ctor: succ_n,
+                        nfields: 1,
+                        rhs: nat_c,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+        a.finalize_readonly();
+
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new_uncertified(&view);
+        assert!(prim.nat_canonical);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        c.limit = view.decls.len() as u32;
+        let succ_v = c.v_const(succ_n.0, 0);
+        let nat_v = c.v_const(nat_n.0, 0);
+
+        // 1. Concrete Peano chain: incremental whnf of `Nat.succ^k 0` for k = 1..=2000
+        // stops at the cached `wh_raw` of `k - 1` in O(1) per prefix.
+        let mut cur = c.v(Val::Small(0));
+        let mut chain = Vec::with_capacity(2_000);
+        for _ in 0..2_000 {
+            cur = c.app(succ_v, cur);
+            chain.push(cur);
+        }
+        let steps_before = c.steps;
+        for (idx, &v) in chain.iter().enumerate() {
+            let w = c.whnf(v).unwrap();
+            assert_eq!(c.node(w), Val::Small((idx + 1) as u64));
+        }
+        let steps_concrete = c.steps - steps_before;
+        assert!(
+            steps_concrete < 20_000,
+            "incremental concrete Nat.succ whnf should be linear, took {steps_concrete} steps"
+        );
+
+        // 2. Stuck Peano chain: `Nat.succ^k x` over a local `x : Nat` also stops at cached
+        // `wh_raw` of `k - 1` and returns itself cleanly.
+        let x = c.local(nat_v);
+        let mut stuck = x;
+        let mut stuck_chain = Vec::with_capacity(2_000);
+        for _ in 0..2_000 {
+            stuck = c.app(succ_v, stuck);
+            stuck_chain.push(stuck);
+        }
+        let steps_before_stuck = c.steps;
+        for &v in &stuck_chain {
+            assert_eq!(c.whnf(v).unwrap(), v);
+        }
+        let steps_stuck = c.steps - steps_before_stuck;
+        assert!(
+            steps_stuck < 20_000,
+            "incremental stuck Nat.succ whnf should be linear, took {steps_stuck} steps"
+        );
+    }
 }

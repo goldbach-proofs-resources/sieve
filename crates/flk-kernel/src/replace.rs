@@ -601,3 +601,88 @@ impl Check<'_> {
         Ok(Scope(s.0, env))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::arena::intern::GlobalArena;
+    use crate::compute::SharedNaturals;
+    use crate::nat::Primitives;
+    use crate::source::OwnedProgram;
+    use crate::types::NameId;
+    use crate::{Check, CheckPolicy, Val};
+
+    #[test]
+    fn v12_replace_cache_heavy_dag_spill_and_reg36_non_aliasing() {
+        let mut a = GlobalArena::new();
+        let nf = a.intern_name_str(NameId::ANONYMOUS, "f");
+        let ng = a.intern_name_str(NameId::ANONYMOUS, "g");
+        a.finalize_readonly();
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+
+        let f = c.v_const(nf.0, 0);
+        let g = c.v_const(ng.0, 0);
+        let a1 = c.v(Val::Small(1));
+        let a2 = c.v(Val::Small(2));
+        let a3 = c.v(Val::Small(3));
+        let a4 = c.v(Val::Small(4));
+        let a5 = c.v(Val::Small(5));
+        let a6 = c.v(Val::Small(6));
+
+        // 1. `Reg36Cache` non-aliasing across arities 3, 4, 5, 6 and clear invalidation.
+        let v3 = c.reg_fixed(f, &[a1, a2, a3]);
+        let v4 = c.reg_fixed(f, &[a1, a2, a3, a4]);
+        let v5 = c.reg_fixed(f, &[a1, a2, a3, a4, a5]);
+        let v6 = c.reg_fixed(f, &[a1, a2, a3, a4, a5, a6]);
+        assert!(c.h.reg36_cache.is_some());
+        assert_eq!(c.reg_fixed(f, &[a1, a2, a3]), v3);
+        assert_eq!(c.reg_fixed(f, &[a1, a2, a3, a4]), v4);
+        assert_eq!(c.reg_fixed(f, &[a1, a2, a3, a4, a5]), v5);
+        assert_eq!(c.reg_fixed(f, &[a1, a2, a3, a4, a5, a6]), v6);
+        assert_ne!(v3, v4);
+        assert_ne!(v4, v5);
+        assert_ne!(v5, v6);
+
+        // 2. `ReplaceCache` fast hit + heavy shared binary DAG (`2^300` leaves, 300 nodes)
+        // spilling to exact `Heap::replaced` without exponential blowup.
+        let x = c.local(1);
+        let mut dag = x;
+        for _ in 0..300 {
+            dag = c.reg2(g, dag, dag);
+        }
+        let steps_before = c.steps;
+        let replaced = c.replace(dag, x, a1).unwrap();
+        let steps_dag = c.steps - steps_before;
+        #[cfg(not(feature = "force-iter"))]
+        assert!(c.h.replace_cache.is_some());
+        assert!(
+            steps_dag < 5_000,
+            "shared binary DAG replace must spill to exact map in linear time (took {steps_dag})"
+        );
+        // Repeated call hits `ReplaceCache` in O(1) without re-walking on native depth.
+        #[cfg(not(feature = "force-iter"))]
+        {
+            let steps_hit_before = c.steps;
+            assert_eq!(c.replace(dag, x, a1).unwrap(), replaced);
+            assert_eq!(c.steps, steps_hit_before);
+        }
+        #[cfg(feature = "force-iter")]
+        assert_eq!(c.replace(dag, x, a1).unwrap(), replaced);
+
+        // 3. `Heap::clear()` and `clear_for_reuse()` cleanly invalidate both caches.
+        c.h.clear();
+        assert!(c.h.reg36_cache.is_some());
+        let f_after = c.v_const(nf.0, 0);
+        let b1 = c.v(Val::Small(10));
+        let b2 = c.v(Val::Small(20));
+        let b3 = c.v(Val::Small(30));
+        let nv3 = c.reg_fixed(f_after, &[b1, b2, b3]);
+        assert_eq!(c.reg_fixed(f_after, &[b1, b2, b3]), nv3);
+        c.h.clear_for_reuse();
+        assert!(c.h.reg36_cache.is_none());
+        assert!(c.h.replace_cache.is_none());
+    }
+}
