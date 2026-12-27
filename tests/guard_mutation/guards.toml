@@ -114,7 +114,7 @@ negative_test = "adversarial_forward_reference_rejected_under_concurrent_race"
 [[guards]]
 id = "source_dup_decl_reject"
 category = "decl"
-file = "crates/flk-kernel/src/source.rs"
+file = "crates/flk-kernel/src/source/lower.rs"
 description = "Declaration environment must reject duplicate constant names"
 anchor = '''    let prev = by_name[ni];
     if prev != u32::MAX {
@@ -131,7 +131,7 @@ negative_test = "adversarial_duplicate_name_and_decline_precedence"
 [[guards]]
 id = "source_dup_level_param_reject"
 category = "decl"
-file = "crates/flk-kernel/src/source.rs"
+file = "crates/flk-kernel/src/source/lower.rs"
 description = "Declaration header must reject duplicate universe level parameter names"
 anchor = '''    if params.len() <= 16 {
         for (i, &lp) in params.iter().enumerate() {
@@ -146,7 +146,7 @@ negative_test = "m4_header_duplicate_level_params_rejected"
 [[guards]]
 id = "source_strict_arena_unsafe_partial_def"
 category = "decl"
-file = "crates/flk-kernel/src/source.rs"
+file = "crates/flk-kernel/src/source/sync.rs"
 description = "StrictArena must reject Unsafe and Partial definitions"
 anchor = '''                        (
                             CheckPolicy::StrictArena,
@@ -171,7 +171,7 @@ negative_test = "adversarial_unsafe_partial_and_trust_axioms_strict_arena"
 [[guards]]
 id = "source_strict_arena_unsafe_axiom"
 category = "decl"
-file = "crates/flk-kernel/src/source.rs"
+file = "crates/flk-kernel/src/source/sync.rs"
 description = "StrictArena must reject unsafe axioms"
 anchor = '''                        match policy {
                             CheckPolicy::StrictArena => {
@@ -189,7 +189,7 @@ negative_test = "adversarial_unsafe_partial_and_trust_axioms_strict_arena"
 [[guards]]
 id = "source_strict_arena_unsafe_inductive"
 category = "decl"
-file = "crates/flk-kernel/src/source.rs"
+file = "crates/flk-kernel/src/source/sync.rs"
 description = "StrictArena must reject unsafe inductive blocks"
 anchor = '''                        match policy {
                             CheckPolicy::StrictArena => {
@@ -212,7 +212,7 @@ negative_test = "adversarial_unsafe_partial_and_trust_axioms_strict_arena"
 [[guards]]
 id = "source_strict_arena_decline_axiom"
 category = "decl"
-file = "crates/flk-kernel/src/source.rs"
+file = "crates/flk-kernel/src/source/sync.rs"
 description = "StrictArena must decline Lean.trustCompiler/ofReduceBool/ofReduceNat compiler axioms"
 anchor = '''                    if well_known.is_decline_axiom(*name) {
                         match policy {
@@ -358,7 +358,7 @@ negative_test = "m4_proj_indexed_mutual_and_recursive_rejected"
 [[guards]]
 id = "source_reserved_quot_name"
 category = "quot"
-file = "crates/flk-kernel/src/source.rs"
+file = "crates/flk-kernel/src/source/lower.rs"
 description = "Reserved quotient names (Quot, Quot.mk, Quot.lift, Quot.ind) cannot be claimed by non-Quot declarations"
 anchor = '''    if !is_quot && is_reserved_quot_name(names, name) {
         return Err(V2Error::invalid(
@@ -1556,7 +1556,7 @@ negative_test = "ind205_reflexive_inductive_behind_abbrev_detected_after_whnf"
 [[guards]]
 id = "v2_src_const_name_bounds_unified"
 category = "source"
-file = "crates/flk-kernel/src/source.rs"
+file = "crates/flk-kernel/src/source/lower.rs"
 description = "Unified lower_expr_hot must validate ExprTag::Const NameId bounds before 28-bit SrcExpr packing across parallel, sync, and subset paths"
 anchor = '''            if (hot.a as usize) >= num_names {
                 return Err(V2Error::invalid(
@@ -1577,7 +1577,7 @@ negative_test = "source::tests::ind205_const_name_out_of_bounds_28bit_alias_reje
 [[guards]]
 id = "v2_src_decl_all_oob_name_rejected"
 category = "decl"
-file = "crates/flk-kernel/src/source.rs"
+file = "crates/flk-kernel/src/source/lower.rs"
 description = "Unified check_decl_all must reject out-of-bounds NameId entries in declaration group 'all'"
 anchor = '''    for &member in all {
         if (member.0 as usize) >= name_len {
@@ -1594,7 +1594,7 @@ negative_test = "source::tests::issue419_unified_decl_all_validates_member_name_
 [[guards]]
 id = "v2_src_subset_cycle_detection"
 category = "source"
-file = "crates/flk-kernel/src/source.rs"
+file = "crates/flk-kernel/src/source/subset.rs"
 description = "from_arena_subset must detect expression graph cycles via active DFS visiting set"
 anchor = '''                        packed_tag::APP | packed_tag::LAM | packed_tag::PI => {
                             if !visiting.insert(id.0) {
