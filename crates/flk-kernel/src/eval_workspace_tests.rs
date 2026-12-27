@@ -4669,4 +4669,29 @@ fn v11_const_reg1_reg2_caches_canonicality_and_clear_invalidation() {
     let r2_new = c.reg2(c_f0_new, x0_new, x1_new);
     assert_eq!(c.head(r2_new), c_f0_new);
     assert_eq!(c.slice(r2_new), &[x0_new, x1_new]);
+
+    // 4. `clear_for_reuse()` and `clear_for_new_program()` must drop the 768 KiB lazy caches
+    //    so idle / wave-reused workers do not pin cache memory or redundantly fill them.
+    assert!(c.h.const_cache.is_some());
+    assert!(c.h.reg1_cache.is_some());
+    assert!(c.h.reg2_cache.is_some());
+
+    c.h.clear_for_reuse();
+    assert!(c.h.const_cache.is_none());
+    assert!(c.h.reg1_cache.is_none());
+    assert!(c.h.reg2_cache.is_none());
+
+    let c_f0_r = c.v_const(nf.0, 0);
+    let x0_r = c.v(Val::Small(7));
+    let x1_r = c.v(Val::Small(9));
+    assert_eq!(c.reg1(c_f0_r, x0_r), c.reg(c_f0_r, &[x0_r]));
+    assert_eq!(c.reg2(c_f0_r, x0_r, x1_r), c.reg(c_f0_r, &[x0_r, x1_r]));
+    assert!(c.h.const_cache.is_some());
+    assert!(c.h.reg1_cache.is_some());
+    assert!(c.h.reg2_cache.is_some());
+
+    c.h.clear_for_new_program();
+    assert!(c.h.const_cache.is_none());
+    assert!(c.h.reg1_cache.is_none());
+    assert!(c.h.reg2_cache.is_none());
 }

@@ -1148,7 +1148,9 @@ pub(crate) const NAME_FLAG_REC_TYPE_FAM: u16 = 1 << 10;
 /// `Ind`, `TYPE_CTOR`, `Quot::Type`, and `Def`/`Axiom`/`Opaque` whose type syntactically ends
 /// (after peeling `Pi`s) in `Sort(_)` or a fully-applied `Ind` with `returns_type`.
 pub(crate) const NAME_FLAG_NOT_PROOF: u16 = 1 << 11;
-/// Set on `DeclKind::Ind` whose inductive family syntactically returns a nonzero `Sort` (`returns_type`).
+/// Set on declarations whose fully-applied or partially-applied type syntactically returns
+/// a nonzero `Sort` (`Sort(>=1)`): `DeclKind::Ind` with `returns_type`, and `Def`/`Axiom`/`Opaque`
+/// whose `decl_sort_arity` carries `SORT_ARITY_TYPE_BIT` (never `Prop`, never universe-polymorphic).
 pub(crate) const NAME_FLAG_TYPE_IND: u16 = 1 << 12;
 
 /// Encoded per-declaration syntactic sort return classification (`OwnedProgram::decl_sort_arity`):

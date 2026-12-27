@@ -854,6 +854,9 @@ impl Heap {
             self.clear_count = next_clear;
             return;
         }
+        self.const_cache = None;
+        self.reg1_cache = None;
+        self.reg2_cache = None;
         self.clear_tables(self.table_cap, self.table_cap, true);
         if self.env.capacity() > 131_072 {
             self.env.shrink_to(65_536);
@@ -894,6 +897,9 @@ impl Heap {
             self.clear_count = next_clear;
             return;
         }
+        self.const_cache = None;
+        self.reg1_cache = None;
+        self.reg2_cache = None;
         self.clear_tables(131_072, 131_072, true);
         if self.slots.capacity() > 65_536 {
             self.slots.shrink_to(16_384);
