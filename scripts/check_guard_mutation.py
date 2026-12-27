@@ -480,6 +480,7 @@ FAIL_CLOSED_DIR_PREFIXES = (
     "crates/flk-builtins-audit/src/",
     "crates/flk-cli/src/",
     "crates/flk-frontend/src/parse/olean/",
+    "crates/flk-ir/src/arena/intern/",
 )
 
 
@@ -1997,6 +1998,11 @@ line2\'\'\'
             _check(fc_file in FAIL_CLOSED_FILES, f"missing fail-closed file: {fc_file}")
 
         for sub_file in (
+            "crates/flk-ir/src/arena/intern/mod.rs",
+            "crates/flk-ir/src/arena/intern/table.rs",
+            "crates/flk-ir/src/arena/intern/hash.rs",
+            "crates/flk-ir/src/arena/intern/bulk.rs",
+            "crates/flk-ir/src/arena/intern/unpack.rs",
             "crates/flk-builtins-audit/src/spec.rs",
             "crates/flk-builtins-audit/src/families.rs",
             "crates/flk-builtins-audit/src/nat_ops.rs",
