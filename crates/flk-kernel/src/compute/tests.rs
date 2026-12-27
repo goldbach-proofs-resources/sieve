@@ -3648,3 +3648,569 @@ fn issue426_force_nat_strict_identity_rec_and_brec_on_fusion() {
         "listSumBrec must compile via generic structural brecOn fusion"
     );
 }
+
+#[test]
+fn issue511_compute_quot_lift_ready_and_deferred_with_trailing_args_and_sentinel() {
+    use crate::types::{
+        BinderInfo, ConstructorInfo, Decl, DefinitionSafety, InductiveInfo, LevelId, LevelNode,
+        NameId, RecursorInfo, RecursorRule, ReducibilityHints,
+    };
+
+    let mut a = GlobalArena::new();
+    let l0 = LevelId::ZERO;
+    let l1 = a.intern_level(LevelNode::Succ(l0));
+    let prop = a.intern_sort(l0);
+    let type0 = a.intern_sort(l1);
+    let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let nv = a.intern_name_str(NameId::ANONYMOUS, "v");
+    let lu = a.intern_level(LevelNode::Param(nu));
+    let lv = a.intern_level(LevelNode::Param(nv));
+    let sort_u = a.intern_sort(lu);
+    let sort_v = a.intern_sort(lv);
+    let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+    let b0 = a.intern_bvar(0);
+    let b1 = a.intern_bvar(1);
+    let b2 = a.intern_bvar(2);
+    let b3 = a.intern_bvar(3);
+    let b4 = a.intern_bvar(4);
+
+    // 1. Canonical Nat + Nat.add
+    let nat_n = a.intern_name_str(NameId::ANONYMOUS, "Nat");
+    let zero_n = a.intern_name_str(nat_n, "zero");
+    let succ_n = a.intern_name_str(nat_n, "succ");
+    let nat_rec_n = a.intern_name_str(nat_n, "rec");
+    let nat_c = a.intern_const(nat_n, &[]);
+    let zero_c = a.intern_const(zero_n, &[]);
+    let succ_c = a.intern_const(succ_n, &[]);
+    let succ_ty = a.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+    let nat_mot_ty = a.intern_forall(nx, nat_c, sort_u, BinderInfo::Default);
+    let nat_min_z = a.intern_app(b0, zero_c);
+    let nat_min_s = {
+        let sb1 = a.intern_app(succ_c, b1);
+        let m_sb1 = a.intern_app(b3, sb1);
+        let m_b0 = a.intern_app(b2, b0);
+        let arr = a.intern_forall(nx, m_b0, m_sb1, BinderInfo::Default);
+        a.intern_forall(nx, nat_c, arr, BinderInfo::Default)
+    };
+    let nat_rec_ty = {
+        let ret = a.intern_app(b3, b0);
+        let t = a.intern_forall(nx, nat_c, ret, BinderInfo::Default);
+        let t = a.intern_forall(nx, nat_min_s, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, nat_min_z, t, BinderInfo::Default);
+        a.intern_forall(nx, nat_mot_ty, t, BinderInfo::Default)
+    };
+    let nat_rhs_z = {
+        let t = a.intern_lam(nx, nat_min_s, b1, BinderInfo::Default);
+        let t = a.intern_lam(nx, nat_min_z, t, BinderInfo::Default);
+        a.intern_lam(nx, nat_mot_ty, t, BinderInfo::Default)
+    };
+    let nat_rhs_s = {
+        let rec_u = a.intern_const(nat_rec_n, &[lu]);
+        let r1 = a.intern_app(rec_u, b3);
+        let r2 = a.intern_app(r1, b2);
+        let r3 = a.intern_app(r2, b1);
+        let ih = a.intern_app(r3, b0);
+        let s1 = a.intern_app(b1, b0);
+        let body = a.intern_app(s1, ih);
+        let t = a.intern_lam(nx, nat_c, body, BinderInfo::Default);
+        let t = a.intern_lam(nx, nat_min_s, t, BinderInfo::Default);
+        let t = a.intern_lam(nx, nat_min_z, t, BinderInfo::Default);
+        a.intern_lam(nx, nat_mot_ty, t, BinderInfo::Default)
+    };
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: nat_n,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([nat_n]),
+            ctors: Box::new([zero_n, succ_n]),
+            num_nested: 0,
+            is_rec: true,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![
+            ConstructorInfo {
+                name: zero_n,
+                level_params: Box::new([]),
+                ty: nat_c,
+                indep_ind: nat_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+            ConstructorInfo {
+                name: succ_n,
+                level_params: Box::new([]),
+                ty: succ_ty,
+                indep_ind: nat_n,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            },
+        ],
+        vec![RecursorInfo {
+            name: nat_rec_n,
+            level_params: Box::new([nu]),
+            ty: nat_rec_ty,
+            all: Box::new([nat_n]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 2,
+            rules: Box::new([
+                RecursorRule {
+                    ctor: zero_n,
+                    nfields: 0,
+                    rhs: nat_rhs_z,
+                },
+                RecursorRule {
+                    ctor: succ_n,
+                    nfields: 1,
+                    rhs: nat_rhs_s,
+                },
+            ]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    let add_n = a.intern_name_str(nat_n, "add");
+    let add_c = a.intern_const(add_n, &[]);
+    let add_ty = {
+        let t = a.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+        a.intern_forall(nx, nat_c, t, BinderInfo::Default)
+    };
+    let add_val = {
+        let rec1 = a.intern_const(nat_rec_n, &[l1]);
+        let mot = a.intern_lam(nx, nat_c, nat_c, BinderInfo::Default);
+        let step = {
+            let s = a.intern_app(succ_c, b0);
+            let t = a.intern_lam(nx, nat_c, s, BinderInfo::Default);
+            a.intern_lam(nx, nat_c, t, BinderInfo::Default)
+        };
+        let r1 = a.intern_app(rec1, mot);
+        let r2 = a.intern_app(r1, b1);
+        let r3 = a.intern_app(r2, step);
+        let r4 = a.intern_app(r3, b0);
+        let t = a.intern_lam(nx, nat_c, r4, BinderInfo::Default);
+        a.intern_lam(nx, nat_c, t, BinderInfo::Default)
+    };
+    a.push_decl(Decl::Definition {
+        name: add_n,
+        level_params: Box::new([]),
+        ty: add_ty,
+        val: add_val,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([add_n]),
+    });
+
+    // 2. Canonical Eq + Quot / Quot.mk / Quot.lift
+    let eq_n = a.intern_name_str(NameId::ANONYMOUS, "Eq");
+    let eq_refl_n = a.intern_name_str(eq_n, "refl");
+    let eq_rec_n = a.intern_name_str(eq_n, "rec");
+    let eq_u = a.intern_const(eq_n, &[lu]);
+    let eq_v = a.intern_const(eq_n, &[lv]);
+    let refl_u = a.intern_const(eq_refl_n, &[lu]);
+    let eq_ty = {
+        let t = a.intern_forall(nx, b1, prop, BinderInfo::Default);
+        let t = a.intern_forall(nx, b0, t, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    let eq_refl_ty = {
+        let r1 = a.intern_app(eq_u, b1);
+        let r2 = a.intern_app(r1, b0);
+        let r3 = a.intern_app(r2, b0);
+        let t = a.intern_forall(nx, b0, r3, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    let eq_mot_ty = {
+        let e1 = a.intern_app(eq_u, b2);
+        let e2 = a.intern_app(e1, b1);
+        let e3 = a.intern_app(e2, b0);
+        let t = a.intern_forall(nx, e3, sort_v, BinderInfo::Default);
+        a.intern_forall(nx, b1, t, BinderInfo::Default)
+    };
+    let eq_minor_ty = {
+        let r1 = a.intern_app(refl_u, b2);
+        let r2 = a.intern_app(r1, b1);
+        let m1 = a.intern_app(b0, b1);
+        a.intern_app(m1, r2)
+    };
+    let eq_rec_ty = {
+        let e1 = a.intern_app(eq_u, b4);
+        let e2 = a.intern_app(e1, b3);
+        let e3 = a.intern_app(e2, b0);
+        let ret1 = a.intern_app(b3, b1);
+        let ret = a.intern_app(ret1, b0);
+        let t = a.intern_forall(nx, e3, ret, BinderInfo::Default);
+        let t = a.intern_forall(nx, b3, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, eq_minor_ty, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, eq_mot_ty, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, b0, t, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    let eq_rhs = {
+        let t = a.intern_lam(nx, eq_minor_ty, b0, BinderInfo::Default);
+        let t = a.intern_lam(nx, eq_mot_ty, t, BinderInfo::Default);
+        let t = a.intern_lam(nx, b0, t, BinderInfo::Default);
+        a.intern_lam(nx, sort_u, t, BinderInfo::Default)
+    };
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: eq_n,
+            level_params: Box::new([nu]),
+            ty: eq_ty,
+            num_params: 2,
+            num_indices: 1,
+            all: Box::new([eq_n]),
+            ctors: Box::new([eq_refl_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: eq_refl_n,
+            level_params: Box::new([nu]),
+            ty: eq_refl_ty,
+            indep_ind: eq_n,
+            cidx: 0,
+            num_params: 2,
+            num_fields: 0,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: eq_rec_n,
+            level_params: Box::new([nv, nu]),
+            ty: eq_rec_ty,
+            all: Box::new([eq_n]),
+            num_params: 2,
+            num_indices: 1,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: eq_refl_n,
+                nfields: 0,
+                rhs: eq_rhs,
+            }]),
+            k: true,
+            is_unsafe: false,
+        }],
+    );
+
+    let quot_n = a.intern_name_str(NameId::ANONYMOUS, "Quot");
+    let quot_mk_n = a.intern_name_str(quot_n, "mk");
+    let quot_lift_n = a.intern_name_str(quot_n, "lift");
+    let rel_ty = {
+        let t = a.intern_forall(nx, b1, prop, BinderInfo::Default);
+        a.intern_forall(nx, b0, t, BinderInfo::Default)
+    };
+    let quot_ty = {
+        let t = a.intern_forall(nx, rel_ty, sort_u, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    let quot_u = a.intern_const(quot_n, &[lu]);
+    let quot_mk_ty = {
+        let q1 = a.intern_app(quot_u, b2);
+        let q2 = a.intern_app(q1, b1);
+        let t = a.intern_forall(nx, b1, q2, BinderInfo::Default);
+        let t = a.intern_forall(nx, rel_ty, t, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    let quot_lift_ty = {
+        let f_ty = a.intern_forall(nx, b2, b1, BinderInfo::Default);
+        let r_xy = {
+            let r1 = a.intern_app(b4, b1);
+            a.intern_app(r1, b0)
+        };
+        let eq_fx_fy = {
+            let fx = a.intern_app(b3, b2);
+            let fy = a.intern_app(b3, b1);
+            let e1 = a.intern_app(eq_v, b4);
+            let e2 = a.intern_app(e1, fx);
+            a.intern_app(e2, fy)
+        };
+        let h_ty = {
+            let t = a.intern_forall(nx, r_xy, eq_fx_fy, BinderInfo::Default);
+            let t = a.intern_forall(nx, b4, t, BinderInfo::Default);
+            a.intern_forall(nx, b3, t, BinderInfo::Default)
+        };
+        let q_ar = {
+            let q1 = a.intern_app(quot_u, b4);
+            a.intern_app(q1, b3)
+        };
+        let t = a.intern_forall(nx, q_ar, b3, BinderInfo::Default);
+        let t = a.intern_forall(nx, h_ty, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, f_ty, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, sort_v, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, rel_ty, t, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    a.push_decl(Decl::Quot {
+        name: quot_n,
+        level_params: Box::new([nu]),
+        ty: quot_ty,
+        kind: QuotKind::Type,
+    });
+    a.push_decl(Decl::Quot {
+        name: quot_mk_n,
+        level_params: Box::new([nu]),
+        ty: quot_mk_ty,
+        kind: QuotKind::Ctor,
+    });
+    a.push_decl(Decl::Quot {
+        name: quot_lift_n,
+        level_params: Box::new([nu, nv]),
+        ty: quot_lift_ty,
+        kind: QuotKind::Lift,
+    });
+
+    // 3. Computable decimal encoder: `mul10 n = 10*n`, `encode3 x y z = 100*x + 10*y + z`,
+    //    `encode1 x = 10*x + 1`, plus a deferred `wrapped_quot := Quot.mk Nat (Eq Nat) 3`.
+    let mk_add = |a: &mut GlobalArena, x, y| {
+        let t = a.intern_app(add_c, x);
+        a.intern_app(t, y)
+    };
+    let mul10_n = a.intern_name_str(NameId::ANONYMOUS, "mul10");
+    let mul10_c = a.intern_const(mul10_n, &[]);
+    let mul10_val = {
+        let n2 = mk_add(&mut a, b0, b0);
+        let n4 = mk_add(&mut a, n2, n2);
+        let n8 = mk_add(&mut a, n4, n4);
+        let n10 = mk_add(&mut a, n8, n2);
+        a.intern_lam(nx, nat_c, n10, BinderInfo::Default)
+    };
+    a.push_decl(Decl::Definition {
+        name: mul10_n,
+        level_params: Box::new([]),
+        ty: succ_ty,
+        val: mul10_val,
+        hints: ReducibilityHints::Regular(2),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([mul10_n]),
+    });
+
+    let enc3_n = a.intern_name_str(NameId::ANONYMOUS, "encode3");
+    let enc3_ty = {
+        let t = a.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+        let t = a.intern_forall(nx, nat_c, t, BinderInfo::Default);
+        a.intern_forall(nx, nat_c, t, BinderInfo::Default)
+    };
+    let enc3_val = {
+        // fun x y z => 100*x + 10*y + z  (x = b2, y = b1, z = b0)
+        let x10 = a.intern_app(mul10_c, b2);
+        let x100 = a.intern_app(mul10_c, x10);
+        let y10 = a.intern_app(mul10_c, b1);
+        let xy = mk_add(&mut a, x100, y10);
+        let xyz = mk_add(&mut a, xy, b0);
+        let t = a.intern_lam(nx, nat_c, xyz, BinderInfo::Default);
+        let t = a.intern_lam(nx, nat_c, t, BinderInfo::Default);
+        a.intern_lam(nx, nat_c, t, BinderInfo::Default)
+    };
+    a.push_decl(Decl::Definition {
+        name: enc3_n,
+        level_params: Box::new([]),
+        ty: enc3_ty,
+        val: enc3_val,
+        hints: ReducibilityHints::Regular(3),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([enc3_n]),
+    });
+
+    let enc1_n = a.intern_name_str(NameId::ANONYMOUS, "encode1");
+    let lit1 = a.intern_nat_u64(1);
+    let enc1_val = {
+        let x10 = a.intern_app(mul10_c, b0);
+        let body = mk_add(&mut a, x10, lit1);
+        a.intern_lam(nx, nat_c, body, BinderInfo::Default)
+    };
+    a.push_decl(Decl::Definition {
+        name: enc1_n,
+        level_params: Box::new([]),
+        ty: succ_ty,
+        val: enc1_val,
+        hints: ReducibilityHints::Regular(3),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([enc1_n]),
+    });
+
+    let rep_val = 3u64;
+    let trail_b = 5u64;
+    let trail_c = 7u64;
+    let expected_357 = 100 * rep_val + 10 * trail_b + trail_c;
+    assert_eq!(expected_357, 357);
+
+    let eq_nat = {
+        let e1 = a.intern_const(eq_n, &[l1]);
+        a.intern_app(e1, nat_c)
+    };
+    let quot_nat = {
+        let q1 = a.intern_const(quot_n, &[l1]);
+        let q2 = a.intern_app(q1, nat_c);
+        a.intern_app(q2, eq_nat)
+    };
+    let lit3 = a.intern_nat_u64(rep_val);
+    let wrapped_quot_rhs = {
+        let mk1 = a.intern_const(quot_mk_n, &[l1]);
+        let m1 = a.intern_app(mk1, nat_c);
+        let m2 = a.intern_app(m1, eq_nat);
+        a.intern_app(m2, lit3)
+    };
+    let wrapped_n = a.intern_name_str(NameId::ANONYMOUS, "wrapped_quot");
+    a.push_decl(Decl::Definition {
+        name: wrapped_n,
+        level_params: Box::new([]),
+        ty: quot_nat,
+        val: wrapped_quot_rhs,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([wrapped_n]),
+    });
+
+    a.finalize_readonly();
+
+    // Verify fixture passes full kernel type-checking!
+    let (outcome, _) = crate::check_arena_v2(&a, crate::decl::CheckConfig::default());
+    assert!(
+        matches!(outcome, crate::types::KernelOutcome::Accepted),
+        "compute Quot.lift fixture must pass full kernel check, got {outcome:?}"
+    );
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    assert!(prim.nat_canonical);
+    let nats = SharedNaturals::default();
+    let limit = view.decls.len() as u32;
+    let sentinel = NUM_TAG | 9_999;
+
+    // Path 1: Ready `Cell::Quot` direct dispatch with 2 trailing args `[b=5, c=7]` and stack sentinel.
+    {
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+        let q_ready = m
+            .alloc(Cell::Quot(quot_mk_n.0, NUM_TAG | (rep_val as u32)))
+            .unwrap();
+        m.s.args.push(sentinel);
+        m.base = 1;
+        // Reverse-order argument stack: bottom `[sentinel, c, b, q, resp, f, B, R, A]` top.
+        m.s.args.extend_from_slice(&[
+            NUM_TAG | (trail_c as u32),
+            NUM_TAG | (trail_b as u32),
+            q_ready,
+            0,
+            SYM_TAG | enc3_n.0,
+            0,
+            0,
+            0,
+        ]);
+        let ctrl = m.dispatch_const::<false>(quot_lift_n.0).unwrap();
+        assert!(
+            m.s.frames.is_empty(),
+            "ready Cell::Quot must dispatch directly without pushing Need::Quot"
+        );
+        assert_eq!(
+            m.s.args,
+            vec![
+                sentinel,
+                NUM_TAG | (trail_c as u32),
+                NUM_TAG | (trail_b as u32),
+                NUM_TAG | (rep_val as u32),
+            ],
+            "direct dispatch must leave [sentinel, trailing_c, trailing_b, rep] in exact reverse order"
+        );
+        assert!(matches!(ctrl, Control::Atom(x) if x == (SYM_TAG | enc3_n.0)));
+        let res = m.drive::<false>(ctrl).unwrap();
+        assert_eq!(m.as_u64(res), Some(expected_357));
+        assert_eq!(m.base, 1);
+        assert_eq!(
+            m.s.args,
+            vec![sentinel],
+            "outer sentinel below base must never be consumed"
+        );
+    }
+
+    // Path 2: Deferred `Cell::Thunk` -> `Need::Quot` continuation with 2 trailing args and sentinel.
+    {
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+        let q_thunk = m.alloc(Cell::Thunk(wrapped_quot_rhs.0, 0)).unwrap();
+        m.s.args.push(sentinel);
+        m.base = 1;
+        m.s.args.extend_from_slice(&[
+            NUM_TAG | (trail_c as u32),
+            NUM_TAG | (trail_b as u32),
+            q_thunk,
+            0,
+            SYM_TAG | enc3_n.0,
+            0,
+            0,
+            0,
+        ]);
+        let ctrl = m.dispatch_const::<false>(quot_lift_n.0).unwrap();
+        assert_eq!(
+            m.s.frames.len(),
+            1,
+            "deferred major premise must push exactly one Need::Quot continuation frame"
+        );
+        assert!(matches!(m.s.frames[0].need, Need::Quot));
+        assert_eq!(m.s.frames[0].base, 1);
+        assert_eq!(m.base, 4);
+        assert_eq!(
+            m.s.args,
+            vec![
+                sentinel,
+                NUM_TAG | (trail_c as u32),
+                NUM_TAG | (trail_b as u32),
+                SYM_TAG | enc3_n.0,
+            ],
+            "before forcing q_thunk, stack must hold [sentinel, c, b, f]"
+        );
+        assert!(matches!(ctrl, Control::Atom(x) if x == q_thunk));
+        let res = m.drive::<false>(ctrl).unwrap();
+        assert_eq!(m.as_u64(res), Some(expected_357));
+        assert!(m.s.frames.is_empty());
+        assert_eq!(m.base, 1);
+        assert_eq!(
+            m.s.args,
+            vec![sentinel],
+            "Need::Quot continuation must restore base and preserve outer sentinel"
+        );
+    }
+
+    // Path 3: 0 trailing args on both direct and deferred paths (`encode1 3 == 31`) +
+    //         under-saturated (`arity <= 5`) cleanly bails with `None`.
+    for deferred in [false, true] {
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+        let q = if deferred {
+            m.alloc(Cell::Thunk(wrapped_quot_rhs.0, 0)).unwrap()
+        } else {
+            m.alloc(Cell::Quot(quot_mk_n.0, NUM_TAG | (rep_val as u32)))
+                .unwrap()
+        };
+        m.s.args.push(sentinel);
+        m.base = 1;
+        m.s.args
+            .extend_from_slice(&[q, 0, SYM_TAG | enc1_n.0, 0, 0, 0]);
+        let ctrl = m.dispatch_const::<false>(quot_lift_n.0).unwrap();
+        assert_eq!(m.s.frames.len(), usize::from(deferred));
+        let res = m.drive::<false>(ctrl).unwrap();
+        assert_eq!(m.as_u64(res), Some(10 * rep_val + 1));
+        assert_eq!(m.s.args, vec![sentinel]);
+    }
+
+    {
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+        m.s.args
+            .extend_from_slice(&[0, SYM_TAG | enc1_n.0, 0, 0, 0]); // only 5 args (missing major)
+        assert!(m.dispatch_const::<false>(quot_lift_n.0).is_none());
+    }
+}

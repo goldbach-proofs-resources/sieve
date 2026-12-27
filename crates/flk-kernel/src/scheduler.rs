@@ -2010,6 +2010,33 @@ impl LocalityChunkPlan {
     }
 }
 
+#[cfg(all(test, feature = "native-io"))]
+#[derive(Clone, Copy, Debug)]
+enum LocalityTestEvent {
+    ClaimFront {
+        s: usize,
+        e: usize,
+    },
+    StealUpperHalf {
+        victim: usize,
+        s: usize,
+        e: usize,
+    },
+    AfterReset {
+        rem_s: usize,
+        rem_e: usize,
+        batch_s: usize,
+        batch_e: usize,
+    },
+    EnterGroup {
+        gi: usize,
+    },
+    FinishGroup {
+        gi: usize,
+        ok: bool,
+    },
+}
+
 /// Worker loop for Name-Tree / Neighboring-Declaration Locality Scheduling:
 /// 1. Extreme compute/giant outliers (ascending `g.first`, zero intra-phase clears).
 /// 2. Own contiguous Name-Tree partition drained in tapered ascending chunks (`claim_front`,
@@ -2025,6 +2052,29 @@ pub(crate) fn run_locality_worker(
     outlier_next: &AtomicUsize,
     earliest_err: &AtomicU32,
 ) -> (usize, Option<(u32, V2Error)>) {
+    run_locality_worker_core(
+        checker,
+        groups,
+        plan,
+        worker_id,
+        outlier_next,
+        earliest_err,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[cfg(feature = "native-io")]
+#[inline(always)]
+fn run_locality_worker_core(
+    checker: &mut Check<'_>,
+    groups: &[source::Group],
+    plan: &LocalityChunkPlan,
+    worker_id: usize,
+    outlier_next: &AtomicUsize,
+    earliest_err: &AtomicU32,
+    #[cfg(test)] hook: Option<&dyn Fn(usize, LocalityTestEvent)>,
+) -> (usize, Option<(u32, V2Error)>) {
     let mut checked = 0usize;
     let mut best_err: Option<(u32, V2Error)> = None;
     let mut max_decl = 0u32;
@@ -2039,7 +2089,8 @@ pub(crate) fn run_locality_worker(
             if pos >= out_len {
                 break;
             }
-            let g = groups[plan.outliers[pos]];
+            let gi = plan.outliers[pos];
+            let g = groups[gi];
             let err_bound = earliest_err.load(Ordering::Acquire);
             if (any_place && err_bound != u32::MAX) || g.first >= err_bound {
                 break;
@@ -2049,9 +2100,23 @@ pub(crate) fn run_locality_worker(
                 max_decl = 0;
             }
             max_decl = max_decl.max(g.first);
+            #[cfg(test)]
+            if let Some(h) = hook {
+                h(worker_id, LocalityTestEvent::EnterGroup { gi });
+            }
             match checker.check_group(g) {
-                Ok(n) => checked += n,
+                Ok(n) => {
+                    checked += n;
+                    #[cfg(test)]
+                    if let Some(h) = hook {
+                        h(worker_id, LocalityTestEvent::FinishGroup { gi, ok: true });
+                    }
+                }
                 Err(e) => {
+                    #[cfg(test)]
+                    if let Some(h) = hook {
+                        h(worker_id, LocalityTestEvent::FinishGroup { gi, ok: false });
+                    }
                     earliest_err.fetch_min(g.first, Ordering::AcqRel);
                     record_earliest_err(&mut best_err, g.first, e);
                     break;
@@ -2108,9 +2173,23 @@ pub(crate) fn run_locality_worker(
                 *max_decl = 0;
             }
             *max_decl = (*max_decl).max(g.first);
+            #[cfg(test)]
+            if let Some(h) = hook {
+                h(worker_id, LocalityTestEvent::EnterGroup { gi });
+            }
             match checker.check_group(g) {
-                Ok(n) => checked += n,
+                Ok(n) => {
+                    checked += n;
+                    #[cfg(test)]
+                    if let Some(h) = hook {
+                        h(worker_id, LocalityTestEvent::FinishGroup { gi, ok: true });
+                    }
+                }
                 Err(e) => {
+                    #[cfg(test)]
+                    if let Some(h) = hook {
+                        h(worker_id, LocalityTestEvent::FinishGroup { gi, ok: false });
+                    }
                     earliest_err.fetch_min(g.first, Ordering::AcqRel);
                     record_earliest_err(&mut best_err, g.first, e);
                     break;
@@ -2126,6 +2205,10 @@ pub(crate) fn run_locality_worker(
     loop {
         if let Some(my_part) = plan.active.get(worker_id) {
             while let Some((s, e)) = my_part.claim_front(max_owner_batch) {
+                #[cfg(test)]
+                if let Some(h) = hook {
+                    h(worker_id, LocalityTestEvent::ClaimFront { s, e });
+                }
                 let eb = earliest_err.load(Ordering::Acquire);
                 if (any_place && eb != u32::MAX)
                     || (!any_place && groups[plan.ordered[s]].first >= eb)
@@ -2148,6 +2231,18 @@ pub(crate) fn run_locality_worker(
                     if s + take < e {
                         if let Some(my_part) = plan.active.get(worker_id) {
                             my_part.reset(s + take, e);
+                            #[cfg(test)]
+                            if let Some(h) = hook {
+                                h(
+                                    worker_id,
+                                    LocalityTestEvent::AfterReset {
+                                        rem_s: s + take,
+                                        rem_e: e,
+                                        batch_s: s,
+                                        batch_e: s + take,
+                                    },
+                                );
+                            }
                         } else {
                             run_batch(checker, &mut max_decl, s, e);
                             continue;
@@ -2208,6 +2303,13 @@ pub(crate) fn run_locality_worker(
             }
         };
         if let Some((s, e)) = plan.active[victim].steal_upper_half() {
+            #[cfg(test)]
+            if let Some(h) = hook {
+                h(
+                    worker_id,
+                    LocalityTestEvent::StealUpperHalf { victim, s, e },
+                );
+            }
             let eb = earliest_err.load(Ordering::Acquire);
             if (!any_place && groups[plan.ordered[s]].first < eb) || (any_place && eb == u32::MAX) {
                 let rem = e - s;
@@ -2215,6 +2317,18 @@ pub(crate) fn run_locality_worker(
                 if s + take < e {
                     if let Some(my_part) = plan.active.get(worker_id) {
                         my_part.reset(s + take, e);
+                        #[cfg(test)]
+                        if let Some(h) = hook {
+                            h(
+                                worker_id,
+                                LocalityTestEvent::AfterReset {
+                                    rem_s: s + take,
+                                    rem_e: e,
+                                    batch_s: s,
+                                    batch_e: s + take,
+                                },
+                            );
+                        }
                     } else {
                         run_batch(checker, &mut max_decl, s, e);
                         continue;
@@ -3286,6 +3400,619 @@ mod locality_scheduler_tests {
                 );
             }
             other => panic!("expected Rejected(bad_early), got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "native-io")]
+    #[test]
+    fn issue502_per_group_exact_once_and_earliest_error_across_steal_handoff_windows() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Condvar, Mutex};
+        use std::time::{Duration, Instant};
+
+        use crate::types::{
+            ConstructorInfo, DefinitionSafety, InductiveInfo, LevelId, LevelNode, RecursorInfo,
+            RecursorRule, ReducibilityHints,
+        };
+
+        struct Gate {
+            mu: Mutex<(bool, bool)>, // (open, aborted)
+            cv: Condvar,
+        }
+        impl Gate {
+            fn new(open: bool) -> Self {
+                Self {
+                    mu: Mutex::new((open, false)),
+                    cv: Condvar::new(),
+                }
+            }
+            fn open(&self) {
+                let mut g = self.mu.lock().unwrap();
+                g.0 = true;
+                self.cv.notify_all();
+            }
+            fn abort_all(&self) {
+                let mut g = self.mu.lock().unwrap();
+                g.1 = true;
+                self.cv.notify_all();
+            }
+            fn wait(&self, timeout: Duration) -> bool {
+                let deadline = Instant::now() + timeout;
+                let mut g = self.mu.lock().unwrap();
+                while !g.0 && !g.1 {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return false;
+                    }
+                    let (ng, _) = self.cv.wait_timeout(g, rem).unwrap();
+                    g = ng;
+                }
+                g.0 && !g.1
+            }
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum PauseMode {
+            None,
+            AfterStealBeforeReset,
+            AfterResetBeforeFirstBatch,
+            DuringFirstBatch,
+        }
+
+        fn verify_exact_once(n_groups: usize, finishes: &[(usize, bool)]) -> Result<(), String> {
+            let mut counts = vec![0usize; n_groups];
+            for &(gi, ok) in finishes {
+                if !ok {
+                    return Err(format!("group {gi} failed unexpectedly"));
+                }
+                counts[gi] += 1;
+            }
+            for (gi, &cnt) in counts.iter().enumerate() {
+                if cnt != 1 {
+                    return Err(format!("group {gi} completed {cnt} times (expected 1)"));
+                }
+            }
+            Ok(())
+        }
+
+        // 1. Negative control: duplicate one group and drop an equal-sized group so total decl
+        //    count matches, verifying per-group exact-once check still catches the bug.
+        {
+            let mut bogus: Vec<(usize, bool)> = (0..10).map(|gi| (gi, true)).collect();
+            bogus[7] = (3, true); // group 3 twice, group 7 missing; total count still 10
+            assert_eq!(bogus.len(), 10);
+            let err = verify_exact_once(10, &bogus).unwrap_err();
+            assert!(
+                err.contains("completed 2 times") || err.contains("completed 0 times"),
+                "unexpected negative-control error: {err}"
+            );
+        }
+
+        // Helper building a mixed arena with single-decl groups, an inductive block, and an
+        // optional outlier group + optional injected errors at specific group indices.
+        let build_mixed_arena = |n_body_groups: usize, bad_positions: &[usize]| {
+            let mut a = GlobalArena::new_uninterned();
+            let prop = a.intern_expr(ExprInput::Sort(LevelId::ZERO));
+            let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+            let type0 = a.intern_expr(ExprInput::Sort(l1));
+            let p_nm = intern_path(&mut a, &["Base", "P"]);
+            let p_c = a.intern_expr(ExprInput::Const {
+                name: p_nm,
+                levels: &[],
+            });
+            let q_nm = intern_path(&mut a, &["Base", "Q"]);
+            let q_c = a.intern_expr(ExprInput::Const {
+                name: q_nm,
+                levels: &[],
+            });
+            let qv_nm = intern_path(&mut a, &["Base", "q_val"]);
+            let qv_c = a.intern_expr(ExprInput::Const {
+                name: qv_nm,
+                levels: &[],
+            });
+            a.push_decl(Decl::Axiom {
+                name: p_nm,
+                level_params: Box::default(),
+                ty: prop,
+                is_unsafe: false,
+            });
+            a.push_decl(Decl::Axiom {
+                name: q_nm,
+                level_params: Box::default(),
+                ty: prop,
+                is_unsafe: false,
+            });
+            a.push_decl(Decl::Axiom {
+                name: qv_nm,
+                level_params: Box::default(),
+                ty: q_c,
+                is_unsafe: false,
+            });
+            let _ = type0;
+            // Mix in a real 1-ctor inductive block group so multi-decl groups are exercised.
+            let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+            let lu = a.intern_level(LevelNode::Param(nu));
+            let sort_u = a.intern_expr(ExprInput::Sort(lu));
+            let ind_n = intern_path(&mut a, &["Mix", "UnitInd"]);
+            let ctor_n = intern_path(&mut a, &["Mix", "UnitInd", "mk"]);
+            let rec_n = intern_path(&mut a, &["Mix", "UnitInd", "rec"]);
+            let ind_c = a.intern_expr(ExprInput::Const {
+                name: ind_n,
+                levels: &[],
+            });
+            let ctor_c = a.intern_expr(ExprInput::Const {
+                name: ctor_n,
+                levels: &[],
+            });
+            let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+            let b0 = a.intern_bvar(0);
+            let b2 = a.intern_bvar(2);
+            let mot_ty = a.intern_forall(nx, ind_c, sort_u, crate::types::BinderInfo::Default);
+            let min_ty = a.intern_app(b0, ctor_c);
+            let rec_ret = a.intern_app(b2, b0);
+            let rec_ty = {
+                let t = a.intern_forall(nx, ind_c, rec_ret, crate::types::BinderInfo::Default);
+                let t = a.intern_forall(nx, min_ty, t, crate::types::BinderInfo::Default);
+                a.intern_forall(nx, mot_ty, t, crate::types::BinderInfo::Default)
+            };
+            let rec_rhs = {
+                let t = a.intern_lam(nx, min_ty, b0, crate::types::BinderInfo::Default);
+                a.intern_lam(nx, mot_ty, t, crate::types::BinderInfo::Default)
+            };
+            a.push_inductive_block(
+                vec![InductiveInfo {
+                    name: ind_n,
+                    level_params: Box::default(),
+                    ty: prop,
+                    num_params: 0,
+                    num_indices: 0,
+                    all: Box::new([ind_n]),
+                    ctors: Box::new([ctor_n]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }],
+                vec![ConstructorInfo {
+                    name: ctor_n,
+                    level_params: Box::default(),
+                    ty: ind_c,
+                    indep_ind: ind_n,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                }],
+                vec![RecursorInfo {
+                    name: rec_n,
+                    level_params: Box::new([nu]),
+                    ty: rec_ty,
+                    all: Box::new([ind_n]),
+                    num_params: 0,
+                    num_indices: 0,
+                    num_motives: 1,
+                    num_minors: 1,
+                    rules: Box::new([RecursorRule {
+                        ctor: ctor_n,
+                        nfields: 0,
+                        rhs: rec_rhs,
+                    }]),
+                    k: true,
+                    is_unsafe: false,
+                }],
+            );
+            for i in 0..n_body_groups {
+                let nm = intern_path(&mut a, &["Body", &format!("g_{i}")]);
+                if bad_positions.contains(&i) {
+                    a.push_decl(Decl::Definition {
+                        name: nm,
+                        level_params: Box::default(),
+                        ty: p_c,
+                        val: qv_c,
+                        hints: ReducibilityHints::Opaque,
+                        safety: DefinitionSafety::Safe,
+                        all: Box::new([nm]),
+                    });
+                } else {
+                    a.push_decl(Decl::Axiom {
+                        name: nm,
+                        level_params: Box::default(),
+                        ty: prop,
+                        is_unsafe: false,
+                    });
+                }
+            }
+            a.finalize_readonly();
+            a
+        };
+
+        // 2. Deterministic 3-worker steal-handoff matrix across tail lengths {1, 2, 3, 65}
+        //    and all pause points (None, AfterStealBeforeReset, AfterResetBeforeFirstBatch,
+        //    DuringFirstBatch), repeated over 30 deterministic rounds.
+        let timeout = Duration::from_secs(5);
+        for round in 0..30usize {
+            let tail_lens = if round == 0 {
+                &[1usize, 2, 3, 65][..]
+            } else {
+                // Rotate across all 4 tail lengths every round so 30 rounds stay fast & complete.
+                &[65usize, 3, 2, 1][round % 4..round % 4 + 1]
+            };
+            let modes = [
+                PauseMode::None,
+                PauseMode::AfterStealBeforeReset,
+                PauseMode::AfterResetBeforeFirstBatch,
+                PauseMode::DuringFirstBatch,
+            ];
+            for &tail_len in tail_lens {
+                let a = build_mixed_arena(tail_len.saturating_sub(1), &[]);
+                let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+                let view = owned.view(&a);
+                let prim = Primitives::new(&view);
+                let nats = SharedNaturals::default();
+                let n_groups = view.groups.len();
+                // Group 0 is priority outlier; remaining `tail_len + 2` groups live in `ordered`
+                // (`Base.Q`, `Base.q_val`, `Mix.UnitInd`, plus `tail_len - 1` Body groups).
+                let outliers = vec![0usize];
+                let ordered: Vec<usize> = (1..n_groups).collect();
+                let m = ordered.len();
+                assert_eq!(m, tail_len + 2);
+
+                for mode in modes {
+                    // Worker 1 owns `[0, tail_len)` directly so victim remaining length is
+                    // EXACTLY `tail_len` (1, 2, 3, or 65), while worker 0 gets `[tail_len, m)`
+                    // (small 2-group partition it drains immediately before stealing from worker 1),
+                    // and worker 2 starts empty `[m, m)` so it contests the handoff window!
+                    let plan = LocalityChunkPlan {
+                        outliers: outliers.clone(),
+                        ordered: ordered.clone(),
+                        active: vec![
+                            PartitionState::new(tail_len, m),
+                            PartitionState::new(0, tail_len),
+                            PartitionState::new(m, m),
+                        ],
+                        pending_ranges: Vec::new(),
+                        next_unclaimed: AtomicUsize::new(0),
+                        any_place_from_decl: u32::MAX,
+                    };
+                    let outlier_next = AtomicUsize::new(0);
+                    let earliest_err = AtomicU32::new(u32::MAX);
+
+                    let w1_start = Gate::new(mode == PauseMode::None);
+                    let w0_paused = Gate::new(false);
+                    let w0_resume = Gate::new(mode == PauseMode::None);
+                    let w2_start = Gate::new(mode == PauseMode::None);
+                    let w0_did_steal = AtomicBool::new(false);
+                    let w0_did_reset = AtomicBool::new(false);
+                    let w0_pause_armed = AtomicBool::new(mode != PauseMode::None);
+
+                    let finishes: Mutex<Vec<(usize, bool)>> =
+                        Mutex::new(Vec::with_capacity(n_groups));
+                    let claim_log: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
+                    let steal_log: Mutex<Vec<(usize, usize, usize, usize)>> =
+                        Mutex::new(Vec::new());
+                    let reset_log: Mutex<Vec<[usize; 5]>> = Mutex::new(Vec::new());
+
+                    let hook = |wid: usize, ev: LocalityTestEvent| match ev {
+                        LocalityTestEvent::StealUpperHalf { victim, s, e } => {
+                            steal_log.lock().unwrap().push((wid, victim, s, e));
+                            if wid == 0 && mode != PauseMode::None {
+                                w0_did_steal.store(true, Ordering::Release);
+                                if mode == PauseMode::AfterStealBeforeReset
+                                    && w0_pause_armed.swap(false, Ordering::AcqRel)
+                                {
+                                    w0_paused.open();
+                                    let _ = w0_resume.wait(timeout);
+                                }
+                            }
+                        }
+                        LocalityTestEvent::AfterReset {
+                            rem_s,
+                            rem_e,
+                            batch_s,
+                            batch_e,
+                        } => {
+                            reset_log
+                                .lock()
+                                .unwrap()
+                                .push([wid, rem_s, rem_e, batch_s, batch_e]);
+                            if wid == 0 {
+                                w0_did_reset.store(true, Ordering::Release);
+                                if mode == PauseMode::AfterResetBeforeFirstBatch
+                                    && w0_pause_armed.swap(false, Ordering::AcqRel)
+                                {
+                                    w0_paused.open();
+                                    let _ = w0_resume.wait(timeout);
+                                }
+                            }
+                        }
+                        LocalityTestEvent::EnterGroup { .. } => {
+                            if wid == 0
+                                && mode == PauseMode::DuringFirstBatch
+                                && w0_did_steal.load(Ordering::Acquire)
+                                && w0_pause_armed.swap(false, Ordering::AcqRel)
+                            {
+                                w0_paused.open();
+                                let _ = w0_resume.wait(timeout);
+                            }
+                        }
+                        LocalityTestEvent::FinishGroup { gi, ok } => {
+                            finishes.lock().unwrap().push((gi, ok));
+                        }
+                        LocalityTestEvent::ClaimFront { s, e } => {
+                            claim_log.lock().unwrap().push((wid, s, e));
+                        }
+                    };
+
+                    // Coordinator guard ensures every gate is aborted/released even on panic.
+                    struct Cleanup<'a>(&'a Gate, &'a Gate, &'a Gate, &'a Gate);
+                    impl Drop for Cleanup<'_> {
+                        fn drop(&mut self) {
+                            self.0.abort_all();
+                            self.1.abort_all();
+                            self.2.abort_all();
+                            self.3.abort_all();
+                        }
+                    }
+                    let _cleanup = Cleanup(&w1_start, &w0_paused, &w0_resume, &w2_start);
+
+                    std::thread::scope(|s| {
+                        let h0 = s.spawn(|| {
+                            let mut c = Check::new(&view, prim.clone(), &nats);
+                            run_locality_worker_core(
+                                &mut c,
+                                &view.groups,
+                                &plan,
+                                0,
+                                &outlier_next,
+                                &earliest_err,
+                                Some(&hook),
+                            )
+                        });
+                        let h1 = s.spawn(|| {
+                            assert!(w1_start.wait(timeout), "w1_start timed out");
+                            let mut c = Check::new(&view, prim.clone(), &nats);
+                            run_locality_worker_core(
+                                &mut c,
+                                &view.groups,
+                                &plan,
+                                1,
+                                &outlier_next,
+                                &earliest_err,
+                                Some(&hook),
+                            )
+                        });
+                        let h2 = s.spawn(|| {
+                            assert!(w2_start.wait(timeout), "w2_start timed out");
+                            let mut c = Check::new(&view, prim.clone(), &nats);
+                            run_locality_worker_core(
+                                &mut c,
+                                &view.groups,
+                                &plan,
+                                2,
+                                &outlier_next,
+                                &earliest_err,
+                                Some(&hook),
+                            )
+                        });
+
+                        if mode != PauseMode::None {
+                            // Wait for worker 0 to hit the targeted handoff pause point.
+                            // Note: when `tail_len == 1`, `s + take == e`, so `AfterReset`
+                            // is unreachable; release workers cleanly once w0 finishes stealing
+                            // or exits.
+                            let expect_reset = tail_len >= 3;
+                            if mode == PauseMode::AfterResetBeforeFirstBatch && !expect_reset {
+                                w1_start.open();
+                                w2_start.open();
+                                w0_resume.open();
+                            } else {
+                                assert!(
+                                    w0_paused.wait(timeout),
+                                    "w0 failed to reach pause {mode:?} at tail_len={tail_len}"
+                                );
+                                // Release worker 1 (original partition owner) and worker 2
+                                // (contending thief) while worker 0 is paused inside the window!
+                                w1_start.open();
+                                w2_start.open();
+                                // Wait briefly via join of worker 1 & 2? No, worker 1 & 2 finish
+                                // all unowned ranges immediately without waiting on worker 0!
+                                let r1 = h1.join().unwrap();
+                                let r2 = h2.join().unwrap();
+                                assert!(
+                                    r1.1.is_none(),
+                                    "r1 err: {:?}",
+                                    r1.1.map(|(d, e)| (d, e.into_kernel_error()))
+                                );
+                                assert!(
+                                    r2.1.is_none(),
+                                    "r2 err: {:?}",
+                                    r2.1.map(|(d, e)| (d, e.into_kernel_error()))
+                                );
+                                // Now release worker 0 to complete its retained batch!
+                                w0_resume.open();
+                                let r0 = h0.join().unwrap();
+                                assert!(
+                                    r0.1.is_none(),
+                                    "r0 err: {:?}",
+                                    r0.1.map(|(d, e)| (d, e.into_kernel_error()))
+                                );
+                                return;
+                            }
+                        }
+                        let r0 = h0.join().unwrap();
+                        let r1 = h1.join().unwrap();
+                        let r2 = h2.join().unwrap();
+                        assert!(
+                            r0.1.is_none(),
+                            "r0 err: {:?}",
+                            r0.1.map(|(d, e)| (d, e.into_kernel_error()))
+                        );
+                        assert!(
+                            r1.1.is_none(),
+                            "r1 err: {:?}",
+                            r1.1.map(|(d, e)| (d, e.into_kernel_error()))
+                        );
+                        assert!(
+                            r2.1.is_none(),
+                            "r2 err: {:?}",
+                            r2.1.map(|(d, e)| (d, e.into_kernel_error()))
+                        );
+                    });
+
+                    let claims = claim_log.lock().unwrap();
+                    let steals = steal_log.lock().unwrap();
+                    assert!(
+                        !claims.is_empty() || !steals.is_empty(),
+                        "expected at least one claim_front or steal_upper_half interval"
+                    );
+                    for &(_, s, e) in claims.iter() {
+                        assert!(s < e && e <= m, "invalid claim_front interval [{s}, {e})");
+                    }
+                    for &(_, _, s, e) in steals.iter() {
+                        assert!(s < e && e <= m, "invalid steal interval [{s}, {e})");
+                    }
+                    drop(claims);
+                    drop(steals);
+
+                    // Verify 65-tail split arithmetic: thief takes upper half 33 ([32, 65)),
+                    // retains first 2 ([32, 34)), and republishes remaining 31 ([34, 65))!
+                    if tail_len == 65 && mode == PauseMode::AfterResetBeforeFirstBatch {
+                        let steals = steal_log.lock().unwrap();
+                        assert!(
+                            steals
+                                .iter()
+                                .any(|&(w, v, s, e)| w == 0 && v == 1 && s == 32 && e == 65),
+                            "tail_len=65 thief must steal upper half [32, 65), got {steals:?}"
+                        );
+                        let resets = reset_log.lock().unwrap();
+                        assert!(
+                            resets.iter().any(|&[w, rs, re, bs, be]| {
+                                w == 0 && bs == 32 && be == 34 && rs == 34 && re == 65
+                            }),
+                            "tail_len=65 thief must retain [32,34) and republish [34,65), got {resets:?}"
+                        );
+                    }
+
+                    let done = finishes.into_inner().unwrap();
+                    verify_exact_once(n_groups, &done).unwrap_or_else(|msg| {
+                        panic!("round={round} tail_len={tail_len} mode={mode:?}: {msg}")
+                    });
+                }
+            }
+        }
+
+        // 3. Multi-error ordering test: release a LATER error (group 40) BEFORE an EARLIER error
+        //    (group 10); verify every group `< 10` succeeded and reported earliest error matches
+        //    serial execution identically.
+        {
+            let a = build_mixed_arena(50, &[6, 36]); // group indices 10 and 40 (offset by Base.P/Q/q_val + Mix.UnitInd)
+            let (serial_out, _) = check_arena_v2(
+                &a,
+                CheckConfig {
+                    num_threads: 1,
+                    ..CheckConfig::default()
+                },
+            );
+            let serial_err = match serial_out {
+                KernelOutcome::Rejected(d) => d,
+                other => panic!("expected serial Rejected, got {other:?}"),
+            };
+            assert!(serial_err.detail.contains("g_6"));
+
+            let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+            let view = owned.view(&a);
+            let prim = Primitives::new(&view);
+            let nats = SharedNaturals::default();
+            let n_groups = view.groups.len();
+            let ordered: Vec<usize> = (0..n_groups).collect();
+
+            let plan = LocalityChunkPlan {
+                outliers: Vec::new(),
+                ordered,
+                active: vec![
+                    PartitionState::new(0, 25),
+                    PartitionState::new(25, n_groups),
+                ],
+                pending_ranges: Vec::new(),
+                next_unclaimed: AtomicUsize::new(0),
+                any_place_from_decl: u32::MAX,
+            };
+            let outlier_next = AtomicUsize::new(0);
+            let earliest_err = AtomicU32::new(u32::MAX);
+            let late_err_published = Gate::new(false);
+            struct SingleCleanup<'a>(&'a Gate);
+            impl Drop for SingleCleanup<'_> {
+                fn drop(&mut self) {
+                    self.0.abort_all();
+                }
+            }
+            let _late_cleanup = SingleCleanup(&late_err_published);
+            let finishes: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
+
+            let hook = |_wid: usize, ev: LocalityTestEvent| match ev {
+                LocalityTestEvent::EnterGroup { gi: 10 } => {
+                    // Hold earlier error (gi == 10) until later error (gi == 40) has finished!
+                    assert!(
+                        late_err_published.wait(timeout),
+                        "late error failed to publish first"
+                    );
+                }
+                LocalityTestEvent::FinishGroup { gi, ok } => {
+                    finishes.lock().unwrap().push((gi, ok));
+                    if gi == 40 && !ok {
+                        late_err_published.open();
+                    }
+                }
+                _ => {}
+            };
+
+            let mut best: Option<(u32, V2Error)> = None;
+            std::thread::scope(|s| {
+                let h0 = s.spawn(|| {
+                    let mut c = Check::new(&view, prim.clone(), &nats);
+                    run_locality_worker_core(
+                        &mut c,
+                        &view.groups,
+                        &plan,
+                        0,
+                        &outlier_next,
+                        &earliest_err,
+                        Some(&hook),
+                    )
+                });
+                let h1 = s.spawn(|| {
+                    let mut c = Check::new(&view, prim.clone(), &nats);
+                    run_locality_worker_core(
+                        &mut c,
+                        &view.groups,
+                        &plan,
+                        1,
+                        &outlier_next,
+                        &earliest_err,
+                        Some(&hook),
+                    )
+                });
+                let (_, e0) = h0.join().unwrap();
+                let (_, e1) = h1.join().unwrap();
+                for err in [e0, e1].into_iter().flatten() {
+                    record_earliest_err(&mut best, err.0, err.1);
+                }
+            });
+
+            let (err_decl, err) = best.expect("must report earliest error");
+            assert_eq!(err_decl, view.groups[10].first);
+            let ke = err.into_kernel_error();
+            assert_eq!(ke.code, serial_err.code);
+            assert_eq!(ke.detail, serial_err.detail);
+
+            // Every group strictly before serial first error (0..10) must have succeeded!
+            let done = finishes.into_inner().unwrap();
+            for gi in 0..10 {
+                assert!(
+                    done.contains(&(gi, true)),
+                    "group {gi} before earliest error must complete with Ok, done={done:?}"
+                );
+            }
         }
     }
 }
