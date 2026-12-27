@@ -256,7 +256,13 @@ impl Check<'_> {
     /// skips `TAG_BVAR`, `SORT_ZERO_RAW`, and `eval_cache_key_uses`'s BVar branches while
     /// sharing the unified `ValueCache` with zero extra cache tables or conflict misses.
     #[inline(always)]
-    fn eval_const_head_v(&mut self, e: E, node: source::SrcExpr, uses: u32, env: Env) -> V {
+    pub(crate) fn eval_const_head_v(
+        &mut self,
+        e: E,
+        node: source::SrcExpr,
+        uses: u32,
+        env: Env,
+    ) -> V {
         debug_assert_eq!(node.tag(), TAG_CONST);
         let key = if uses != 0 && env != 0 {
             self.h.env[env as usize].sub
