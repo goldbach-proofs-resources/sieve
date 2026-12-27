@@ -1470,3 +1470,121 @@ fn issue424_parallel_sliding_window_seams_limits_and_earliest_error_parity() {
     }
     let _ = std::fs::remove_file(&tmp_path);
 }
+
+#[test]
+fn v10_swar_exact7_exact8_binder_u32_and_fast_name_run_edge_cases() {
+    use super::compact::{load_u64, parse_u32_1to8, parse_u32_exact7, parse_u32_exact8, Compact};
+    use crate::types::BinderInfo;
+
+    // 1. `parse_u32_exact8`: valid 8-digit range, leading-zero rejection, non-digit rejection at all 8 lanes.
+    for &(s, expected) in &[
+        (b"10000000", Some(10_000_000)),
+        (b"12345678", Some(12_345_678)),
+        (b"99999999", Some(99_999_999)),
+        (b"01234567", None),
+        (b"00000000", None),
+        (b"1234567}", None),
+        (b"1234567,", None),
+        (b"/2345678", None),
+        (b":2345678", None),
+        (b"1234a678", None),
+    ] {
+        let got = parse_u32_exact8(load_u64(s));
+        assert_eq!(
+            got,
+            expected,
+            "exact8 mismatch for {:?}",
+            std::str::from_utf8(s)
+        );
+        if let Some(v) = expected {
+            assert_eq!(parse_u32_1to8(load_u64(s)), Some((v, 8)));
+        }
+    }
+
+    // 2. `parse_u32_exact7`: valid 7-digit range, ignores high byte, rejects leading zero & non-digits.
+    for &(s, expected) in &[
+        (b"1000000,", Some(1_000_000)),
+        (b"7654321}", Some(7_654_321)),
+        (b"9999999\xff", Some(9_999_999)),
+        (b"0123456,", None),
+        (b"0000000,", None),
+        (b"123456},", None),
+        (b"123:567,", None),
+        (b"/234567,", None),
+    ] {
+        let got = parse_u32_exact7(load_u64(s));
+        assert_eq!(got, expected, "exact7 mismatch for {s:?}");
+        if let Some(v) = expected {
+            assert_eq!(parse_u32_1to8(load_u64(s)), Some((v, 7)));
+        }
+    }
+
+    // 3. `Compact::binder_u32`: 7-digit `ie+lam` (`...1234567}}\n` MUST NOT collide with 8-digit
+    //    `w[p+8] == '}'` lookahead), 8-digit `body`/`ty`, 9-digit `body`/`ty`, all 4 `BinderInfo`s,
+    //    and leading-zero rejection.
+    let pad = "                                                                ";
+    let cases: &[(&str, BinderInfo, u32, u32, u32, &str)] = &[
+        (
+            r#"{"binderInfo":"default","body":1234567,"name":42,"type":7654321}}"#,
+            BinderInfo::Default,
+            1_234_567,
+            42,
+            7_654_321,
+            "}",
+        ),
+        (
+            r#"{"binderInfo":"implicit","body":12345678,"name":9999,"type":87654321}}"#,
+            BinderInfo::Implicit,
+            12_345_678,
+            9_999,
+            87_654_321,
+            "}",
+        ),
+        (
+            r#"{"binderInfo":"instImplicit","body":123456789,"name":7,"type":100000001},"ie":100000002}"#,
+            BinderInfo::InstImplicit,
+            123_456_789,
+            7,
+            100_000_001,
+            r#","ie":100000002}"#,
+        ),
+        (
+            r#"{"binderInfo":"strictImplicit","body":10000000,"name":12345678,"type":0},"ie":10000001}"#,
+            BinderInfo::StrictImplicit,
+            10_000_000,
+            12_345_678,
+            0,
+            r#","ie":10000001}"#,
+        ),
+    ];
+    for &(line, exp_bi, exp_body, exp_name, exp_ty, exp_tail) in cases {
+        let buf = format!("{line}\n{pad}");
+        let mut c = Compact(buf.as_bytes());
+        let got = c.binder_u32().expect("binder_u32 should succeed");
+        assert_eq!(got, (exp_bi, exp_body, exp_name, exp_ty), "line={line}");
+        assert!(
+            c.0.starts_with(exp_tail.as_bytes()),
+            "remaining slice mismatch for {line}: {:?}",
+            std::str::from_utf8(&c.0[..exp_tail.len().min(c.0.len())])
+        );
+    }
+    let bad_lz = format!(
+        r#"{{"binderInfo":"default","body":01234567,"name":1,"type":1}}}}
+{pad}"#
+    );
+    assert!(Compact(bad_lz.as_bytes()).binder_u32().is_none());
+
+    // 4. `fast_name_run`: mixed contiguous `in+str` and `in+num` runs must parse identically
+    //    to `parse_ndjson_direct` and reject forward parent references.
+    let mut ndjson = String::from("{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n");
+    ndjson.push_str("{\"in\":1,\"str\":{\"pre\":0,\"str\":\"A\"}}\n");
+    ndjson.push_str("{\"in\":2,\"num\":{\"i\":7,\"pre\":1}}\n");
+    ndjson.push_str("{\"in\":3,\"str\":{\"pre\":2,\"str\":\"B\"}}\n");
+    ndjson.push_str("{\"in\":4,\"num\":{\"i\":42,\"pre\":3}}\n");
+    ndjson.push_str("{\"ie\":0,\"sort\":0}\n");
+    ndjson.push_str("{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[],\"name\":4,\"type\":0}}\n");
+    let prog = parse_ndjson_direct(ndjson.as_bytes(), CheckPolicy::StrictArena).unwrap();
+    assert_eq!(prog.name_count(), 5);
+    let (out, _) = check_direct_program(&prog, crate::kernel::decl::CheckConfig::default());
+    assert!(matches!(out, KernelOutcome::Accepted));
+}

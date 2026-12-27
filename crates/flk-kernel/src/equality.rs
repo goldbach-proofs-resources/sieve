@@ -7,8 +7,9 @@ use super::locals::merge;
 use super::nat::{NatOp, NatStep};
 use super::source::{
     DeclKind, BVAR_MASK, NAME_FLAG_CTOR, NAME_FLAG_DEF, NAME_FLAG_HAS_PROP_DOM, NAME_FLAG_IND,
-    NAME_FLAG_QUOT_ELIM, NAME_FLAG_REC, NAME_FLAG_REC_TYPE_FAM, NAME_FLAG_STRUCT_CTOR,
-    NAME_FLAG_THM, NAME_FLAG_TYPE_CTOR, OPEN_LEVELS, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM, TAG_PI,
+    NAME_FLAG_NOT_PROOF, NAME_FLAG_QUOT_ELIM, NAME_FLAG_REC, NAME_FLAG_REC_TYPE_FAM,
+    NAME_FLAG_STRUCT_CTOR, NAME_FLAG_THM, NAME_FLAG_TYPE_CTOR, NAME_FLAG_TYPE_IND, OPEN_LEVELS,
+    TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM, TAG_PI,
 };
 use super::{Check, Scope, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V};
 
@@ -670,11 +671,22 @@ impl Check<'_> {
     }
 
     pub(crate) fn speculate(&mut self, a: V, b: V, congr: bool) -> R<Option<bool>> {
+        self.speculate_inner(a, b, congr, 0, false)
+    }
+
+    fn speculate_inner(
+        &mut self,
+        a: V,
+        b: V,
+        congr: bool,
+        start_i: usize,
+        skip_can_check: bool,
+    ) -> R<Option<bool>> {
         debug_assert!(self.last_err.is_none());
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return Ok(None);
         }
-        if congr && !self.can_speculate_app(a, b) {
+        if congr && !skip_can_check && !self.can_speculate_app(a, b) {
             return Ok(None);
         }
         if self.in_speculate {
@@ -691,7 +703,7 @@ impl Check<'_> {
                 self.eq_impure = false;
                 self.budget = sub_budget;
                 self.spec_depth = 2;
-                let opt = self.eq_args_opt(a, b);
+                let opt = self.eq_args_opt_from(a, b, start_i);
                 let res = self.ok_opt(opt);
                 let child_impure = self.eq_impure;
                 let expired = self.steps >= sub_budget;
@@ -727,7 +739,7 @@ impl Check<'_> {
             }
             let saved_impure = self.eq_impure;
             self.eq_impure = false;
-            let opt = self.eq_args_opt(a, b);
+            let opt = self.eq_args_opt_from(a, b, start_i);
             let res = self.ok_opt(opt);
             let child_impure = self.eq_impure;
             return match res {
@@ -751,7 +763,7 @@ impl Check<'_> {
         self.eq_impure = false;
         let (saved_budget, spec_budget) = self.begin_spec_frame();
         let opt = if congr {
-            self.eq_args_opt(a, b)
+            self.eq_args_opt_from(a, b, start_i)
         } else {
             self.eq_opt(a, b)
         };
@@ -794,17 +806,126 @@ impl Check<'_> {
     }
 
     #[inline(always)]
+    fn is_non_prop_type_val(&self, ty: V) -> bool {
+        match self.node(ty) {
+            Val::Sort(_) => true,
+            Val::Const(n, _) => (self.p.name_flag(n) & NAME_FLAG_TYPE_IND) != 0,
+            Val::App(f, ..) => matches!(
+                self.node(f),
+                Val::Const(n, _) if (self.p.name_flag(n) & NAME_FLAG_TYPE_IND) != 0
+            ),
+            Val::Local(..)
+            | Val::Pi(..)
+            | Val::Lam(..)
+            | Val::Let(..)
+            | Val::Proj(..)
+            | Val::Small(_)
+            | Val::Big(_)
+            | Val::Str(_)
+            | Val::Bytes(_) => false,
+        }
+    }
+
+    #[inline(always)]
+    fn is_not_proof_proj(&self, sname: u32, fidx: u32) -> bool {
+        fidx < 64
+            && self
+                .p
+                .ind(sname)
+                .is_some_and(|ind| (ind.not_proof_fields & (1u64 << fidx)) != 0)
+    }
+
+    #[inline(always)]
+    pub(crate) fn not_unit_like_val(&self, v: V) -> bool {
+        match self.node(v) {
+            Val::Sort(_) | Val::Pi(..) | Val::Small(_) | Val::Big(_) => true,
+            Val::Local(_, ty) => matches!(self.node(ty), Val::Sort(_)),
+            Val::Const(n, _) => (self.p.name_flag(n) & NAME_FLAG_IND) != 0,
+            Val::App(f, ..) => matches!(
+                self.node(f),
+                Val::Const(n, _) if (self.p.name_flag(n) & NAME_FLAG_IND) != 0
+            ),
+            Val::Lam(..) | Val::Let(..) | Val::Proj(..) | Val::Str(_) | Val::Bytes(_) => false,
+        }
+    }
+
+    #[inline(always)]
+    fn not_proof_val(&self, v: V) -> bool {
+        match self.node(v) {
+            Val::Sort(_)
+            | Val::Pi(..)
+            | Val::Small(_)
+            | Val::Big(_)
+            | Val::Str(_)
+            | Val::Bytes(_) => true,
+            Val::Local(_, ty) => self.is_non_prop_type_val(ty),
+            Val::Const(n, _) => (self.p.name_flag(n) & NAME_FLAG_NOT_PROOF) != 0,
+            Val::Proj(sname, fidx, _) => self.is_not_proof_proj(sname, fidx),
+            Val::App(f, ..) => match self.node(f) {
+                Val::Const(n, _) => (self.p.name_flag(n) & NAME_FLAG_NOT_PROOF) != 0,
+                Val::Proj(sname, fidx, _) => self.is_not_proof_proj(sname, fidx),
+                Val::Sort(_)
+                | Val::Local(..)
+                | Val::App(..)
+                | Val::Pi(..)
+                | Val::Lam(..)
+                | Val::Let(..)
+                | Val::Small(_)
+                | Val::Big(_)
+                | Val::Str(_)
+                | Val::Bytes(_) => false,
+            },
+            Val::Lam(..) | Val::Let(..) => false,
+        }
+    }
+
+    #[inline(always)]
     fn proof_argument_opt(&mut self, x: V) -> Option<bool> {
-        match self.node(self.head(x)) {
+        match self.node(x) {
+            Val::Local(_, ty) => {
+                if self.is_non_prop_type_val(ty) {
+                    return Some(false);
+                }
+            }
             Val::Const(n, _) => {
                 let fl = self.p.name_flag(n);
                 if (fl & NAME_FLAG_THM) != 0 {
                     return Some(true);
                 }
-                if (fl & NAME_FLAG_IND) != 0 {
+                if (fl & NAME_FLAG_NOT_PROOF) != 0 {
                     return Some(false);
                 }
             }
+            Val::Proj(sname, fidx, _) => {
+                if self.is_not_proof_proj(sname, fidx) {
+                    return Some(false);
+                }
+            }
+            Val::App(f, ..) => match self.node(f) {
+                Val::Const(n, _) => {
+                    let fl = self.p.name_flag(n);
+                    if (fl & NAME_FLAG_THM) != 0 {
+                        return Some(true);
+                    }
+                    if (fl & NAME_FLAG_NOT_PROOF) != 0 {
+                        return Some(false);
+                    }
+                }
+                Val::Proj(sname, fidx, _) => {
+                    if self.is_not_proof_proj(sname, fidx) {
+                        return Some(false);
+                    }
+                }
+                Val::Sort(_)
+                | Val::Small(_)
+                | Val::Big(_)
+                | Val::Str(_)
+                | Val::Bytes(_)
+                | Val::Pi(..) => {
+                    return Some(false);
+                }
+                Val::Local(..) | Val::App(..) | Val::Lam(..) | Val::Let(..) => {}
+            },
             Val::Sort(_)
             | Val::Small(_)
             | Val::Big(_)
@@ -813,7 +934,7 @@ impl Check<'_> {
             | Val::Pi(..) => {
                 return Some(false);
             }
-            Val::Local(..) | Val::App(..) | Val::Lam(..) | Val::Let(..) | Val::Proj(..) => {}
+            Val::Lam(..) | Val::Let(..) => {}
         }
         self.proof_argument_slow_opt(x)
     }
@@ -1159,33 +1280,42 @@ impl Check<'_> {
                         prev_b = 0;
                         continue;
                     }
-                    if f == g
-                        && !self.in_speculate
-                        && matches!(
-                            self.node(f),
-                            Val::Const(k, _)
-                                if (self.p.name_flag(k) & (NAME_FLAG_IND | NAME_FLAG_TYPE_CTOR)) != 0
-                        )
-                    {
-                        return self.eq_args_opt_from(a, b, known_eq_prefix);
-                    }
-                    if spec_skip == 0
-                        && f == g
-                        && !matches!(self.node(f), Val::Lam(..) | Val::Let(..) | Val::Local(..))
-                    {
-                        let steps_before = self.steps;
-                        let rs = self.speculate(a, b, true);
-                        match self.try_opt(rs)? {
-                            Some(true) => return Some(true),
-                            None => {
+                    if f == g {
+                        let fnode = self.node(f);
+                        let fl = if let Val::Const(k, _) = fnode {
+                            self.p.name_flag(k)
+                        } else {
+                            0
+                        };
+                        if !self.in_speculate && (fl & (NAME_FLAG_IND | NAME_FLAG_TYPE_CTOR)) != 0 {
+                            if na != nb {
+                                return Some(false);
+                            }
+                            return self.eq_args_opt_from(a, b, known_eq_prefix);
+                        }
+                        if spec_skip == 0
+                            && !matches!(fnode, Val::Lam(..) | Val::Let(..) | Val::Local(..))
+                        {
+                            if na != nb {
                                 spec_failed = true;
-                                if self.steps > steps_before {
-                                    spec_timed_out = true;
-                                    spec_skip = spec_backoff;
-                                    spec_backoff = spec_backoff.saturating_mul(2).min(1024);
+                            } else {
+                                let skip_can = !self.in_speculate && (fl & NAME_FLAG_REC) == 0;
+                                let steps_before = self.steps;
+                                let rs =
+                                    self.speculate_inner(a, b, true, known_eq_prefix, skip_can);
+                                match self.try_opt(rs)? {
+                                    Some(true) => return Some(true),
+                                    None => {
+                                        spec_failed = true;
+                                        if self.steps > steps_before {
+                                            spec_timed_out = true;
+                                            spec_skip = spec_backoff;
+                                            spec_backoff = spec_backoff.saturating_mul(2).min(1024);
+                                        }
+                                    }
+                                    Some(false) => {}
                                 }
                             }
-                            Some(false) => {}
                         }
                     }
                 }
@@ -1360,26 +1490,7 @@ impl Check<'_> {
                 }
             }
 
-            if !proof_tested
-                && !matches!(
-                    self.node(a),
-                    Val::Sort(_)
-                        | Val::Pi(..)
-                        | Val::Small(_)
-                        | Val::Big(_)
-                        | Val::Str(_)
-                        | Val::Bytes(_)
-                )
-                && !matches!(
-                    self.node(b),
-                    Val::Sort(_)
-                        | Val::Pi(..)
-                        | Val::Small(_)
-                        | Val::Big(_)
-                        | Val::Str(_)
-                        | Val::Bytes(_)
-                )
-            {
+            if !proof_tested && !self.not_proof_val(a) && !self.not_proof_val(b) {
                 proof_tested = true;
                 let t = self.known_type_v(a);
                 if t == 0 {
@@ -1396,15 +1507,19 @@ impl Check<'_> {
             }
 
             if self.in_speculate {
-                let rm = self.matching_projection(a, b);
-                if let Some(v) = self.try_opt(rm)? {
-                    b = v;
-                    continue;
+                if matches!(self.node(a), Val::Proj(..)) {
+                    let rm = self.matching_projection(a, b);
+                    if let Some(v) = self.try_opt(rm)? {
+                        b = v;
+                        continue;
+                    }
                 }
-                let rm = self.matching_projection(b, a);
-                if let Some(v) = self.try_opt(rm)? {
-                    a = v;
-                    continue;
+                if matches!(self.node(b), Val::Proj(..)) {
+                    let rm = self.matching_projection(b, a);
+                    if let Some(v) = self.try_opt(rm)? {
+                        a = v;
+                        continue;
+                    }
                 }
             }
 
@@ -1738,7 +1853,7 @@ impl Check<'_> {
                 return Some(true);
             }
 
-            if !matches!(self.node(a), Val::Sort(_) | Val::Pi(..)) {
+            if !self.not_unit_like_val(a) {
                 let ty = self.known_type_v(a);
                 if ty == 0 {
                     return None;
@@ -2646,26 +2761,7 @@ impl Check<'_> {
                     }
                 }
             }
-            if !proof_tested
-                && !matches!(
-                    self.node(a),
-                    Val::Sort(_)
-                        | Val::Pi(..)
-                        | Val::Small(_)
-                        | Val::Big(_)
-                        | Val::Str(_)
-                        | Val::Bytes(_)
-                )
-                && !matches!(
-                    self.node(b),
-                    Val::Sort(_)
-                        | Val::Pi(..)
-                        | Val::Small(_)
-                        | Val::Big(_)
-                        | Val::Str(_)
-                        | Val::Bytes(_)
-                )
-            {
+            if !proof_tested && !self.not_proof_val(a) && !self.not_proof_val(b) {
                 proof_tested = true;
                 let ty_a = self.known_type(a)?;
                 if self.prop(ty_a)? {
@@ -3326,7 +3422,7 @@ impl Check<'_> {
     }
 
     fn iter_unit_struct_pair(&mut self, a: V, b: V) -> R<Option<(V, V)>> {
-        if matches!(self.node(a), Val::Sort(_) | Val::Pi(..)) {
+        if self.not_unit_like_val(a) {
             return Ok(None);
         }
         let ty = self.known_type(a)?;

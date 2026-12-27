@@ -807,12 +807,13 @@ impl Check<'_> {
             if max_bvar < k {
                 let reg_top = start + k - 1;
                 for bv in (0..=max_bvar).rev() {
-                    let slot = if (need & (1u32 << bv)) != 0 {
-                        self.h.args[reg_top - bv]
+                    if (need & (1u32 << bv)) != 0 {
+                        let slot = self.h.args[reg_top - bv];
+                        env = self.push(env, slot);
                     } else {
-                        1
-                    };
-                    env = self.push(env, slot);
+                        let p = self.h.env[env as usize].pad;
+                        env = if p != 0 { p } else { self.push_pad_miss(env) };
+                    }
                 }
                 return env;
             }

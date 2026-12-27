@@ -25,6 +25,40 @@ pub(super) fn load_u16(s: &[u8]) -> u16 {
     u16::from_le_bytes(bytes)
 }
 
+/// Decode 8 pre-validated little-endian ASCII digits (`'1'..='9'` followed by 7 `'0'..='9'`)
+/// into `u32` with zero `tzcnt` and zero variable shift. Returns `None` on any non-digit or
+/// leading `'0'`.
+#[inline(always)]
+pub(super) fn parse_u32_exact8(x: u64) -> Option<u32> {
+    const SUB_NZ: u64 = 0x3030_3030_3030_3031;
+    const ADD_9: u64 = 0x4646_4646_4646_4646;
+    const MASK: u64 = 0x8080_8080_8080_8080;
+    if ((x.wrapping_sub(SUB_NZ) | x.wrapping_add(ADD_9)) & MASK) != 0 {
+        return None;
+    }
+    let d = x.wrapping_sub(0x3030_3030_3030_3030);
+    let v = (d.wrapping_mul(2561) >> 8) & 0x00ff_00ff_00ff_00ff;
+    let v = (v.wrapping_mul(6_553_601) >> 16) & 0x0000_ffff_0000_ffff;
+    Some((v.wrapping_mul(0x0000_2710_0000_0001) >> 32) as u32)
+}
+
+/// Decode 7 pre-validated little-endian ASCII digits in the low 7 bytes of `x`
+/// (`'1'..='9'` followed by 6 `'0'..='9'`) into `u32` with zero `tzcnt` and constant shift.
+#[inline(always)]
+pub(super) fn parse_u32_exact7(x: u64) -> Option<u32> {
+    const SUB_NZ: u64 = 0x0030_3030_3030_3031;
+    const ADD_9: u64 = 0x0046_4646_4646_4646;
+    const MASK: u64 = 0x0080_8080_8080_8080;
+    let x7 = x & 0x00ff_ffff_ffff_ffff;
+    if ((x7.wrapping_sub(SUB_NZ) | x7.wrapping_add(ADD_9)) & MASK) != 0 {
+        return None;
+    }
+    let d = x7.wrapping_sub(0x0030_3030_3030_3030) << 8;
+    let v = (d.wrapping_mul(2561) >> 8) & 0x00ff_00ff_00ff_00ff;
+    let v = (v.wrapping_mul(6_553_601) >> 16) & 0x0000_ffff_0000_ffff;
+    Some((v.wrapping_mul(0x0000_2710_0000_0001) >> 32) as u32)
+}
+
 /// Pure-safe SWAR 1..=8-digit decimal parser over a pre-loaded 8-byte little-endian word.
 /// Rejects empty runs (`n == 0`) and leading zeros (`"01"`) while accepting `"0"` in a
 /// single branchless multiply path. Caller must verify the byte immediately following the
@@ -184,29 +218,36 @@ impl<'a> Compact<'a> {
                 return None;
             }
             p += 8;
-            let (mut body, n1) = parse_u32_1to8(load_u64(&w[p..]))?;
-            p += n1;
-            if load_u64(&w[p..]) != SEP_NAME {
-                if n1 == 8 {
-                    let d8 = w[p].wrapping_sub(b'0');
-                    if d8 <= 9 {
-                        body = body * 10 + u32::from(d8);
-                        p += 1;
-                        if load_u64(&w[p..]) != SEP_NAME {
-                            return if w[p].wrapping_sub(b'0') <= 9 {
-                                self.binder_u32_slow()
-                            } else {
-                                None
-                            };
+            let body = if load_u64(&w[p + 8..]) == SEP_NAME {
+                let v = parse_u32_exact8(load_u64(&w[p..]))?;
+                p += 16;
+                v
+            } else {
+                let (mut body, n1) = parse_u32_1to8(load_u64(&w[p..]))?;
+                p += n1;
+                if load_u64(&w[p..]) != SEP_NAME {
+                    if n1 == 8 {
+                        let d8 = w[p].wrapping_sub(b'0');
+                        if d8 <= 9 {
+                            body = body * 10 + u32::from(d8);
+                            p += 1;
+                            if load_u64(&w[p..]) != SEP_NAME {
+                                return if w[p].wrapping_sub(b'0') <= 9 {
+                                    self.binder_u32_slow()
+                                } else {
+                                    None
+                                };
+                            }
+                        } else {
+                            return None;
                         }
                     } else {
                         return None;
                     }
-                } else {
-                    return None;
                 }
-            }
-            p += 8;
+                p += 8;
+                body
+            };
             let (name, n2) = parse_u32_1to8(load_u64(&w[p..]))?;
             p += n2;
             if load_u64(&w[p..]) != SEP_TYPE {
@@ -217,28 +258,43 @@ impl<'a> Compact<'a> {
                 };
             }
             p += 8;
-            let (mut ty, n3) = parse_u32_1to8(load_u64(&w[p..]))?;
-            p += n3;
-            if w[p] != b'}' {
-                if n3 == 8 {
-                    let d8 = w[p].wrapping_sub(b'0');
-                    if d8 <= 9 {
-                        ty = ty * 10 + u32::from(d8);
-                        p += 1;
-                        if w[p] != b'}' {
-                            return if w[p].wrapping_sub(b'0') <= 9 {
-                                self.binder_u32_slow()
-                            } else {
-                                None
-                            };
+            let ty = if w[p + 8] == b'}' && w[p + 7] != b'}' {
+                if let Some(v) = parse_u32_exact8(load_u64(&w[p..])) {
+                    p += 8;
+                    v
+                } else {
+                    let (ty, n3) = parse_u32_1to8(load_u64(&w[p..]))?;
+                    p += n3;
+                    if w[p] != b'}' {
+                        return None;
+                    }
+                    ty
+                }
+            } else {
+                let (mut ty, n3) = parse_u32_1to8(load_u64(&w[p..]))?;
+                p += n3;
+                if w[p] != b'}' {
+                    if n3 == 8 {
+                        let d8 = w[p].wrapping_sub(b'0');
+                        if d8 <= 9 {
+                            ty = ty * 10 + u32::from(d8);
+                            p += 1;
+                            if w[p] != b'}' {
+                                return if w[p].wrapping_sub(b'0') <= 9 {
+                                    self.binder_u32_slow()
+                                } else {
+                                    None
+                                };
+                            }
+                        } else {
+                            return None;
                         }
                     } else {
                         return None;
                     }
-                } else {
-                    return None;
                 }
-            }
+                ty
+            };
             self.0 = &s[p + 1..];
             return Some((info, body, name, ty));
         }
@@ -511,42 +567,67 @@ impl AsciiIe {
 }
 
 impl<S: NdjsonSink> NdjsonParser<S> {
-    /// Outlined fast-path helper for canonical `{"in":N,"str":...}\n` and `{"in":N,"num":...}\n`
-    /// so consecutive name definitions stay inside `fast_expr_run` without bloating the `app` loop.
+    /// Outlined fast-path loop for consecutive canonical `{"in":N,"str":...}\n` and
+    /// `{"in":N,"num":...}\n` name definitions so contiguous name blocks stay out of `fast_expr_run`.
     #[inline(never)]
-    fn fast_name_step<'a>(&mut self, rest: &'a [u8]) -> Option<&'a [u8]> {
-        let cur_name = self.name_map.direct_len()?;
-        let after_pfx = rest.strip_prefix(br#"{"in":"#)?;
-        let mut c = Compact(after_pfx);
-        let id = c.number_u32()?;
-        if id != cur_name {
-            return None;
-        }
-        if c.take(br#","str":{"pre":"#).is_some() {
-            let pre = c.number_u32()?;
-            if pre >= cur_name {
-                return None;
+    fn fast_name_run<'a>(&mut self, mut rest: &'a [u8]) -> (&'a [u8], usize) {
+        let Some(mut cur_name) = self.name_map.direct_len() else {
+            return (rest, 0);
+        };
+        let mut count = 0usize;
+        while let Some(after_pfx) = rest.strip_prefix(br#"{"in":"#) {
+            let mut c = Compact(after_pfx);
+            let Some(id) = c.number_u32() else {
+                break;
+            };
+            if id != cur_name {
+                break;
             }
-            c.take(br#","str":""#)?;
-            let name_str = c.unescaped_str()?;
-            c.take(b"}}\n")?;
-            let interned = self.sink.intern_name_str(NameId(pre), name_str).ok()?;
-            self.name_map.set_direct_unchecked_fresh(id, interned.0);
-            Some(c.0)
-        } else if c.take(br#","num":{"i":"#).is_some() {
-            let num = c.number()?;
-            c.take(br#","pre":"#)?;
-            let pre = c.number_u32()?;
-            if pre >= cur_name {
-                return None;
+            if c.take(br#","str":{"pre":"#).is_some() {
+                let Some(pre) = c.number_u32() else {
+                    break;
+                };
+                if pre >= cur_name || c.take(br#","str":""#).is_none() {
+                    break;
+                }
+                let Some(name_str) = c.unescaped_str() else {
+                    break;
+                };
+                if c.take(b"}}\n").is_none() {
+                    break;
+                }
+                let Ok(interned) = self.sink.intern_name_str(NameId(pre), name_str) else {
+                    break;
+                };
+                self.name_map.set_direct_unchecked_fresh(id, interned.0);
+                cur_name += 1;
+                count += 1;
+                rest = c.0;
+            } else if c.take(br#","num":{"i":"#).is_some() {
+                let Some(num) = c.number() else {
+                    break;
+                };
+                if c.take(br#","pre":"#).is_none() {
+                    break;
+                }
+                let Some(pre) = c.number_u32() else {
+                    break;
+                };
+                if pre >= cur_name || c.take(b"}}\n").is_none() {
+                    break;
+                }
+                let Ok(interned) = self.sink.intern_name_num(NameId(pre), num) else {
+                    break;
+                };
+                self.name_map.set_direct_unchecked_fresh(id, interned.0);
+                cur_name += 1;
+                count += 1;
+                rest = c.0;
+            } else {
+                break;
             }
-            c.take(b"}}\n")?;
-            let interned = self.sink.intern_name_num(NameId(pre), num).ok()?;
-            self.name_map.set_direct_unchecked_fresh(id, interned.0);
-            Some(c.0)
-        } else {
-            None
         }
+        (rest, count)
     }
 
     /// Outlined fast-path helper for canonical `const` with >=3 universe level arguments.
@@ -791,34 +872,113 @@ impl<S: NdjsonSink> NdjsonParser<S> {
             if ((load_u64(&w[0..]) ^ PFX_LO) | (load_u64(&w[6..]) ^ PFX_HI)) != 0 {
                 break;
             }
-            let Some((arg, n1)) = parse_u32_1to8(load_u64(&w[14..])) else {
-                break;
-            };
-            let p_sep1 = 14 + n1;
-            if (load_u64(&w[p_sep1..]) & MASK_6) != SEP_FN {
-                break;
-            }
-            let p_fn = p_sep1 + 6;
-            let Some((fun, n2)) = parse_u32_1to8(load_u64(&w[p_fn..])) else {
-                break;
-            };
-            let p_sep2 = p_fn + n2;
-            let ie_diff = match TOT {
-                8 => (load_u64(&w[p_sep2..]) ^ sep_ie_d0) | (load_u64(&w[p_sep2 + 7..]) ^ tail8),
-                9 => (load_u64(&w[p_sep2..]) ^ sep_ie_d0) | (load_u64(&w[p_sep2 + 8..]) ^ tail8),
-                _ => {
-                    (load_u64(&w[p_sep2..]) ^ sep_ie_d0)
+            let (fun, arg, adv) = if TOT == 10 && (load_u64(&w[22..]) & MASK_6) == SEP_FN {
+                if w[36] == b'}' {
+                    let ie_diff = (load_u64(&w[36..]) ^ sep_ie_d0)
+                        | (load_u64(&w[45..]) ^ tail8)
+                        | u64::from(w[44] ^ head_d1);
+                    if ie_diff != 0 {
+                        break;
+                    }
+                    let Some(arg) = parse_u32_exact8(load_u64(&w[14..])) else {
+                        break;
+                    };
+                    let Some(fun) = parse_u32_exact8(load_u64(&w[28..])) else {
+                        break;
+                    };
+                    (fun, arg, 53usize)
+                } else {
+                    let Some(arg) = parse_u32_exact8(load_u64(&w[14..])) else {
+                        break;
+                    };
+                    let Some((fun, n2)) = parse_u32_1to8(load_u64(&w[28..])) else {
+                        break;
+                    };
+                    let p_sep2 = 28 + n2;
+                    let ie_diff = (load_u64(&w[p_sep2..]) ^ sep_ie_d0)
                         | (load_u64(&w[p_sep2 + 9..]) ^ tail8)
-                        | u64::from(w[p_sep2 + 8] ^ head_d1)
+                        | u64::from(w[p_sep2 + 8] ^ head_d1);
+                    if ie_diff != 0 {
+                        break;
+                    }
+                    (fun, arg, p_sep2 + 17)
                 }
+            } else if TOT == 9 && (load_u64(&w[21..]) & MASK_6) == SEP_FN {
+                if w[34] == b'}' {
+                    let ie_diff = (load_u64(&w[34..]) ^ sep_ie_d0) | (load_u64(&w[42..]) ^ tail8);
+                    if ie_diff != 0 {
+                        break;
+                    }
+                    let Some(arg) = parse_u32_exact7(load_u64(&w[14..])) else {
+                        break;
+                    };
+                    let Some(fun) = parse_u32_exact7(load_u64(&w[27..])) else {
+                        break;
+                    };
+                    (fun, arg, 50usize)
+                } else {
+                    let Some(arg) = parse_u32_exact7(load_u64(&w[14..])) else {
+                        break;
+                    };
+                    let Some((fun, n2)) = parse_u32_1to8(load_u64(&w[27..])) else {
+                        break;
+                    };
+                    let p_sep2 = 27 + n2;
+                    let ie_diff =
+                        (load_u64(&w[p_sep2..]) ^ sep_ie_d0) | (load_u64(&w[p_sep2 + 8..]) ^ tail8);
+                    if ie_diff != 0 {
+                        break;
+                    }
+                    (fun, arg, p_sep2 + 16)
+                }
+            } else {
+                let Some((arg, n1)) = parse_u32_1to8(load_u64(&w[14..])) else {
+                    break;
+                };
+                let p_sep1 = 14 + n1;
+                if (load_u64(&w[p_sep1..]) & MASK_6) != SEP_FN {
+                    break;
+                }
+                let p_fn = p_sep1 + 6;
+                let (fun, n2) = if TOT == 10 && w[p_fn + 8] == b'}' {
+                    let Some(fun) = parse_u32_exact8(load_u64(&w[p_fn..])) else {
+                        break;
+                    };
+                    (fun, 8usize)
+                } else if TOT == 9 && w[p_fn + 7] == b'}' {
+                    let Some(fun) = parse_u32_exact7(load_u64(&w[p_fn..])) else {
+                        break;
+                    };
+                    (fun, 7usize)
+                } else {
+                    let Some(parsed) = parse_u32_1to8(load_u64(&w[p_fn..])) else {
+                        break;
+                    };
+                    parsed
+                };
+                let p_sep2 = p_fn + n2;
+                let ie_diff = match TOT {
+                    8 => {
+                        (load_u64(&w[p_sep2..]) ^ sep_ie_d0) | (load_u64(&w[p_sep2 + 7..]) ^ tail8)
+                    }
+                    9 => {
+                        (load_u64(&w[p_sep2..]) ^ sep_ie_d0) | (load_u64(&w[p_sep2 + 8..]) ^ tail8)
+                    }
+                    _ => {
+                        (load_u64(&w[p_sep2..]) ^ sep_ie_d0)
+                            | (load_u64(&w[p_sep2 + 9..]) ^ tail8)
+                            | u64::from(w[p_sep2 + 8] ^ head_d1)
+                    }
+                };
+                if ie_diff != 0 {
+                    break;
+                }
+                (fun, arg, p_sep2 + 7 + TOT)
             };
-            if ie_diff != 0 {
-                break;
-            }
             if !writer.push_checked(fun, arg) {
                 break;
             }
-            rest = &rest[p_sep2 + 7 + TOT..];
+            rest = &rest[adv..];
             if ((tail8 >> 40) as u8) < b'9' {
                 tail8 += 1u64 << 40;
             } else if ((tail8 >> 32) as u8) < b'9' {
@@ -894,42 +1054,68 @@ impl<S: NdjsonSink> NdjsonParser<S> {
             if ((load_u64(&w[0..]) ^ PFX_LO) | (load_u64(&w[6..]) ^ PFX_HI)) != 0 {
                 break;
             }
-            let Some((mut arg, mut n1)) = parse_u32_1to8(load_u64(&w[14..])) else {
-                break;
-            };
-            if n1 == 8 {
-                let d8 = w[22].wrapping_sub(b'0');
-                if d8 <= 9 {
-                    arg = arg * 10 + u32::from(d8);
-                    n1 = 9;
+            let (fun, arg, adv) = if (load_u64(&w[23..]) & MASK_6) == SEP_FN && w[38] == b'}' {
+                let ie_diff = (load_u64(&w[38..]) ^ sep_ie_d0)
+                    | (load_u64(&w[48..]) ^ tail8)
+                    | u64::from(load_u16(&w[46..]) ^ head_d12);
+                if ie_diff != 0 {
+                    break;
                 }
-            }
-            let p_sep1 = 14 + n1;
-            if (load_u64(&w[p_sep1..]) & MASK_6) != SEP_FN {
-                break;
-            }
-            let p_fn = p_sep1 + 6;
-            let Some((mut fun, mut n2)) = parse_u32_1to8(load_u64(&w[p_fn..])) else {
-                break;
-            };
-            if n2 == 8 {
-                let d8 = w[p_fn + 8].wrapping_sub(b'0');
-                if d8 <= 9 {
-                    fun = fun * 10 + u32::from(d8);
-                    n2 = 9;
+                let Some(arg8) = parse_u32_exact8(load_u64(&w[14..])) else {
+                    break;
+                };
+                let d1 = w[22].wrapping_sub(b'0');
+                let Some(fun8) = parse_u32_exact8(load_u64(&w[29..])) else {
+                    break;
+                };
+                let d2 = w[37].wrapping_sub(b'0');
+                if d1 > 9 || d2 > 9 {
+                    break;
                 }
-            }
-            let p_sep2 = p_fn + n2;
-            let ie_diff = (load_u64(&w[p_sep2..]) ^ sep_ie_d0)
-                | (load_u64(&w[p_sep2 + 10..]) ^ tail8)
-                | u64::from(load_u16(&w[p_sep2 + 8..]) ^ head_d12);
-            if ie_diff != 0 {
-                break;
-            }
+                (
+                    fun8 * 10 + u32::from(d2),
+                    arg8 * 10 + u32::from(d1),
+                    56usize,
+                )
+            } else {
+                let Some((mut arg, mut n1)) = parse_u32_1to8(load_u64(&w[14..])) else {
+                    break;
+                };
+                if n1 == 8 {
+                    let d8 = w[22].wrapping_sub(b'0');
+                    if d8 <= 9 {
+                        arg = arg * 10 + u32::from(d8);
+                        n1 = 9;
+                    }
+                }
+                let p_sep1 = 14 + n1;
+                if (load_u64(&w[p_sep1..]) & MASK_6) != SEP_FN {
+                    break;
+                }
+                let p_fn = p_sep1 + 6;
+                let Some((mut fun, mut n2)) = parse_u32_1to8(load_u64(&w[p_fn..])) else {
+                    break;
+                };
+                if n2 == 8 {
+                    let d8 = w[p_fn + 8].wrapping_sub(b'0');
+                    if d8 <= 9 {
+                        fun = fun * 10 + u32::from(d8);
+                        n2 = 9;
+                    }
+                }
+                let p_sep2 = p_fn + n2;
+                let ie_diff = (load_u64(&w[p_sep2..]) ^ sep_ie_d0)
+                    | (load_u64(&w[p_sep2 + 10..]) ^ tail8)
+                    | u64::from(load_u16(&w[p_sep2 + 8..]) ^ head_d12);
+                if ie_diff != 0 {
+                    break;
+                }
+                (fun, arg, p_sep2 + 18)
+            };
             if !writer.push_checked(fun, arg) {
                 break;
             }
-            rest = &rest[p_sep2 + 18..];
+            rest = &rest[adv..];
             if ((tail8 >> 40) as u8) < b'9' {
                 tail8 += 1u64 << 40;
             } else if ((tail8 >> 32) as u8) < b'9' {
@@ -1123,11 +1309,12 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                         rest = c.0;
                     }
                     Some(&b'n') => {
-                        let Some(after_line) = self.fast_name_step(rest) else {
+                        let (after_run, n) = self.fast_name_run(rest);
+                        if n == 0 {
                             break;
-                        };
-                        count += 1;
-                        rest = after_line;
+                        }
+                        count += n;
+                        rest = after_run;
                     }
                     _ => break,
                 },
