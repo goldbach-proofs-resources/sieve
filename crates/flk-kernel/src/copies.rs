@@ -26,7 +26,8 @@ use crate::source::{
 pub(crate) const MAX_COPY_VARS: u32 = 30;
 
 /// Default maximum new AST nodes walked per open binder resolution.
-pub(crate) const DEFAULT_COPY_BUDGET: u32 = 12;
+/// Default maximum new AST nodes walked per open binder resolution.
+pub(crate) const DEFAULT_COPY_BUDGET: u32 = 24;
 
 const KIND_APP: u32 = 0 << 30;
 const KIND_LAM: u32 = 1 << 30;
@@ -449,6 +450,9 @@ impl CopyTables {
         let raw = self.memo_get_raw(e);
         if raw != COPY_MISS {
             return raw;
+        }
+        if *rem == 0 {
+            return COPY_NONE;
         }
         self.resolve_rec_inner(p, e, node, rem)
     }
