@@ -579,7 +579,12 @@ impl Check<'_> {
         }
     }
 
+    #[inline]
     fn can_speculate_app(&self, a: V, b: V) -> bool {
+        self.can_speculate_app_from(a, b, 0)
+    }
+
+    fn can_speculate_app_from(&self, a: V, b: V, start_i: usize) -> bool {
         let sa = self.slice(a);
         let sb = self.slice(b);
         if sa.len() != sb.len() {
@@ -610,7 +615,7 @@ impl Check<'_> {
             return true;
         }
         let mut has_diff_lam = false;
-        for (&x, &y) in sa.iter().zip(sb.iter()) {
+        for (&x, &y) in sa[start_i..].iter().zip(&sb[start_i..]) {
             if x == y {
                 continue;
             }
@@ -690,7 +695,7 @@ impl Check<'_> {
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return Ok(None);
         }
-        if congr && !skip_can_check && !self.can_speculate_app(a, b) {
+        if congr && !skip_can_check && !self.can_speculate_app_from(a, b, start_i) {
             return Ok(None);
         }
         if self.in_speculate {

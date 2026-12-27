@@ -434,8 +434,7 @@ impl<'a> Check<'a> {
         let top = merge(merge(self.top(f), self.top(x0)), self.top(x1));
         assert!(id < ABS as usize, "value ID overlaps abstraction tag");
         let start = self.args_start_u32();
-        self.h.args.push(x0);
-        self.h.args.push(x1);
+        self.h.args.extend_from_slice(&[x0, x1]);
         self.h.slots.push(ValEntry {
             val: Val::App(f, start, 2),
             memo: Memo {
