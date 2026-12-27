@@ -1378,7 +1378,7 @@ impl Check<'_> {
                         } else {
                             0
                         };
-                        if !self.in_speculate && (fl & (NAME_FLAG_IND | NAME_FLAG_TYPE_CTOR)) != 0 {
+                        if (fl & (NAME_FLAG_IND | NAME_FLAG_TYPE_CTOR)) != 0 {
                             if na != nb {
                                 return Some(false);
                             }
@@ -2614,7 +2614,6 @@ impl Check<'_> {
                     }
                     (Val::App(f, ..), Val::App(g, ..))
                         if f == g
-                            && !self.in_speculate
                             && (matches!(self.node(f), Val::Const(k, _) if (self.p.name_flag(k) & NAME_FLAG_IND) != 0)
                                 || self.is_type_ctor_head(f)) =>
                     {
