@@ -172,6 +172,13 @@ const SUBS_FAST_BITS: u32 = 14;
 const SUBS_FAST_LEN: usize = 1 << SUBS_FAST_BITS;
 const LISTS_FAST_BITS: u32 = 16;
 const LISTS_FAST_LEN: usize = 1 << LISTS_FAST_BITS;
+#[cfg(not(target_arch = "wasm32"))]
+const PARAM_PERM_BITS: u32 = 12;
+#[cfg(target_arch = "wasm32")]
+const PARAM_PERM_BITS: u32 = 10;
+const PARAM_PERM_LEN: usize = 1 << PARAM_PERM_BITS;
+const PERM_GENERAL: u32 = u32::MAX;
+const PERM_IDENTITY: u32 = 0x8000_0000;
 
 const SUCC_FAST_CAP: usize = 4_096;
 
@@ -189,6 +196,7 @@ pub struct Levels {
     done: Map<(U, u32), U>,
     lists_done: Map<(List, u32), List>,
     lists_fast: Option<Box<[(u64, List); LISTS_FAST_LEN]>>,
+    param_perm_cache: Option<Box<[(u64, u32); PARAM_PERM_LEN]>>,
     le: LevelLeqCache,
     scratch: DecideScratch,
 }
@@ -215,6 +223,7 @@ impl Levels {
             done: Map::default(),
             lists_done: Map::default(),
             lists_fast: None,
+            param_perm_cache: None,
             le: LevelLeqCache::default(),
             scratch: DecideScratch::default(),
         };
@@ -224,15 +233,24 @@ impl Levels {
         s
     }
 
-    /// True when `Levels` has grown beyond its reusable warm cap and should be reset
-    /// on the next `Heap::clear()`. Below this cap, `Levels` only references immutable
-    /// `ProgramView` level/list tables and can persist safely across `Heap::maybe_clear()`.
+    /// True when `Levels` intern pools (`nodes`/`subs`) have grown beyond their reusable
+    /// warm cap and require a full reset on the next `Heap::clear()`. Oversized memo maps
+    /// (`done`/`lists_done`) are trimmed non-destructively by [`Self::trim_memo_caches`].
     #[inline]
     pub(crate) fn should_clear_on_heap_reset(&self) -> bool {
-        self.nodes.len() > 262_144
-            || self.subs.len() > 131_072
-            || self.done.len() > 524_288
-            || self.lists_done.len() > 524_288
+        self.nodes.len() > 262_144 || self.subs.len() > 131_072
+    }
+
+    /// Non-destructively trim oversized memoization maps (`done`/`lists_done`) on
+    /// `Heap::clear()` without discarding interned `nodes`, `lists`, `subs`, or fast caches.
+    #[inline]
+    pub(crate) fn trim_memo_caches(&mut self) {
+        if self.done.len() > 524_288 {
+            self.done = Map::default();
+        }
+        if self.lists_done.len() > 524_288 {
+            self.lists_done = Map::default();
+        }
     }
 
     #[cfg(test)]
@@ -272,6 +290,9 @@ impl Levels {
             self.lists_done.clear();
         }
         if let Some(cache) = self.lists_fast.as_deref_mut() {
+            cache.fill((u64::MAX, 0));
+        }
+        if let Some(cache) = self.param_perm_cache.as_deref_mut() {
             cache.fill((u64::MAX, 0));
         }
         self.le.clear();
@@ -432,6 +453,67 @@ impl Levels {
             .into_boxed_slice()
             .try_into()
             .expect("fixed lists_fast size")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_param_perm_cache() -> Box<[(u64, u32); PARAM_PERM_LEN]> {
+        vec![(u64::MAX, 0); PARAM_PERM_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed param_perm_cache size")
+    }
+
+    /// Classify a source level list `xs` against a declaration parameter list `params`:
+    /// - `PERM_IDENTITY`: `xs == [Param(p_0), ..., Param(p_{k-1})]` with strictly distinct
+    ///   first-occurrence matches (`apply` returns `vs` in O(1), zero interning/hash-map work).
+    /// - Packed `1..=4` pure-param permutation (`len << 28 | i0 | i1<<7 | i2<<14 | i3<<21`):
+    ///   `apply` reads `vs[i_k]` directly without touching `done`/`lists_done`.
+    /// - `PERM_GENERAL`: non-param, undeclared param, out-of-range index, or `len > 4` non-id.
+    #[inline]
+    fn classify_param_perm(p: &ProgramView<'_>, params: List, xs: List) -> u32 {
+        let slice = p.lists.get(xs);
+        let n = slice.len();
+        if n == 0 {
+            return PERM_GENERAL;
+        }
+        let p_slice = p.lists.get(params);
+        if n > 4 {
+            if n != p_slice.len() {
+                return PERM_GENERAL;
+            }
+            for (i, &l) in slice.iter().enumerate() {
+                let Some(&LevelNode::Param(nm)) = p.levels.get(l as usize) else {
+                    return PERM_GENERAL;
+                };
+                if p_slice.iter().position(|&m| m == nm.0) != Some(i) {
+                    return PERM_GENERAL;
+                }
+            }
+            return PERM_IDENTITY;
+        }
+        let mut packed = (n as u32) << 28;
+        let mut is_id = n == p_slice.len();
+        for (j, &l) in slice.iter().enumerate() {
+            let Some(&LevelNode::Param(nm)) = p.levels.get(l as usize) else {
+                return PERM_GENERAL;
+            };
+            let Some(pos) = p_slice.iter().position(|&m| m == nm.0) else {
+                return PERM_GENERAL;
+            };
+            if pos != j {
+                is_id = false;
+            }
+            if pos >= 128 {
+                return PERM_GENERAL;
+            }
+            packed |= (pos as u32) << (7 * j);
+        }
+        if is_id {
+            PERM_IDENTITY
+        } else {
+            packed
+        }
     }
 
     #[inline]
@@ -617,6 +699,68 @@ impl Levels {
         key: u64,
         idx: usize,
     ) -> R<List> {
+        let (params, vs) = self.subs[s as usize];
+        let perm_key = (u64::from(params) << 32) | u64::from(xs);
+        let perm_idx =
+            (perm_key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - PARAM_PERM_BITS)) as usize;
+        let perm = if let Some(pcache) = self.param_perm_cache.as_deref() {
+            let (pk, pv) = pcache[perm_idx];
+            if pk == perm_key {
+                pv
+            } else {
+                let pv = Self::classify_param_perm(p, params, xs);
+                if let Some(pcache) = self.param_perm_cache.as_deref_mut() {
+                    pcache[perm_idx] = (perm_key, pv);
+                }
+                pv
+            }
+        } else {
+            let pv = Self::classify_param_perm(p, params, xs);
+            let pcache = self
+                .param_perm_cache
+                .get_or_insert_with(Self::alloc_param_perm_cache);
+            pcache[perm_idx] = (perm_key, pv);
+            pv
+        };
+        if perm != PERM_GENERAL {
+            let r = if perm == PERM_IDENTITY {
+                vs
+            } else {
+                let len = perm >> 28;
+                let vs_slice = self.lists.get(vs);
+                match len {
+                    1 => {
+                        let u0 = vs_slice[(perm & 0x7F) as usize];
+                        self.lists.intern_singleton(u0)
+                    }
+                    2 => {
+                        let u0 = vs_slice[(perm & 0x7F) as usize];
+                        let u1 = vs_slice[((perm >> 7) & 0x7F) as usize];
+                        self.lists.intern_pair(u0, u1)
+                    }
+                    3 => {
+                        let buf = [
+                            vs_slice[(perm & 0x7F) as usize],
+                            vs_slice[((perm >> 7) & 0x7F) as usize],
+                            vs_slice[((perm >> 14) & 0x7F) as usize],
+                        ];
+                        self.lists.intern(&buf)
+                    }
+                    _ => {
+                        let buf = [
+                            vs_slice[(perm & 0x7F) as usize],
+                            vs_slice[((perm >> 7) & 0x7F) as usize],
+                            vs_slice[((perm >> 14) & 0x7F) as usize],
+                            vs_slice[((perm >> 21) & 0x7F) as usize],
+                        ];
+                        self.lists.intern(&buf)
+                    }
+                }
+            };
+            let cache = self.lists_fast.get_or_insert_with(Self::alloc_lists_fast);
+            cache[idx] = (key, r);
+            return Ok(r);
+        }
         if let Some(&r) = self.lists_done.get(&(xs, s)) {
             let cache = self.lists_fast.get_or_insert_with(Self::alloc_lists_fast);
             cache[idx] = (key, r);

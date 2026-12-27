@@ -709,7 +709,13 @@ impl Heap {
         });
     }
 
-    fn clear_tables(&mut self, ids_cap: usize, eids_cap: usize, clear_levels: bool) {
+    fn clear_tables(
+        &mut self,
+        ids_cap: usize,
+        eids_cap: usize,
+        clear_levels: bool,
+        clear_telescopes: bool,
+    ) {
         self.env.clear();
         if self.env.capacity() > eids_cap {
             self.env.shrink_to(eids_cap.min(262_144));
@@ -793,6 +799,10 @@ impl Heap {
         }
         if clear_levels {
             self.levels.clear();
+        } else {
+            self.levels.trim_memo_caches();
+        }
+        if clear_telescopes {
             self.telescopes.clear();
         }
         self.eq_path_spill.clear();
@@ -808,8 +818,11 @@ impl Heap {
         let spike_envs = self.table_cap.saturating_mul(2);
         let keep_levels = !self.levels.should_clear_on_heap_reset();
         if self.slots.len() > spike_vals || self.env.len() > spike_envs {
-            let saved_levels = keep_levels.then(|| std::mem::take(&mut self.levels));
-            let saved_telescopes = keep_levels.then(|| std::mem::take(&mut self.telescopes));
+            let saved_levels = keep_levels.then(|| {
+                self.levels.trim_memo_caches();
+                std::mem::take(&mut self.levels)
+            });
+            let saved_telescopes = std::mem::take(&mut self.telescopes);
             *self = Self::with_tuning(
                 self.val_limit,
                 self.env_limit,
@@ -823,13 +836,11 @@ impl Heap {
             if let Some(levels) = saved_levels {
                 self.levels = levels;
             }
-            if let Some(telescopes) = saved_telescopes {
-                self.telescopes = telescopes;
-            }
+            self.telescopes = saved_telescopes;
             self.clear_count = next_clear;
             return;
         }
-        self.clear_tables(self.table_cap, self.table_cap, !keep_levels);
+        self.clear_tables(self.table_cap, self.table_cap, !keep_levels, false);
         self.clear_count = next_clear;
         self.init();
     }
@@ -857,7 +868,7 @@ impl Heap {
         self.const_cache = None;
         self.reg1_cache = None;
         self.reg2_cache = None;
-        self.clear_tables(self.table_cap, self.table_cap, true);
+        self.clear_tables(self.table_cap, self.table_cap, true, true);
         if self.env.capacity() > 131_072 {
             self.env.shrink_to(65_536);
         }
@@ -900,7 +911,7 @@ impl Heap {
         self.const_cache = None;
         self.reg1_cache = None;
         self.reg2_cache = None;
-        self.clear_tables(131_072, 131_072, true);
+        self.clear_tables(131_072, 131_072, true, true);
         if self.slots.capacity() > 65_536 {
             self.slots.shrink_to(16_384);
         }
