@@ -236,19 +236,42 @@ impl<'a> Check<'a> {
         id as V
     }
 
-    /// Monomorphic `Val::Const` interner bypassing `Val::fingerprint` and `Val::eq` jump tables.
+    /// Monomorphic `Val::Const` interner with an L2-resident direct-mapped cache bypassing
+    /// `DenseIndex` probes and `slots` indirection on repeated constant lookups.
     #[inline]
     pub(crate) fn v_const(&mut self, n: Name, l: List) -> V {
+        let key = u64::from(n) | (u64::from(l) << 32);
+        debug_assert!(key != u64::MAX, "Val::Const key collided with cache sentinel");
+        let idx = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - crate::heap::CONST_CACHE_BITS))
+            as usize;
+        if let Some(cache) = self.h.const_cache.as_deref() {
+            let (ck, cv) = cache[idx];
+            if ck == key {
+                return cv;
+            }
+        }
+        self.v_const_miss(n, l, key, idx)
+    }
+
+    #[inline(never)]
+    fn v_const_miss(&mut self, n: Name, l: List, key: u64, idx: usize) -> V {
         let slots = &self.h.slots;
         let id = slots.len();
-        if let Some(existing) = self.h.ids.register(
+        let v = if let Some(existing) = self.h.ids.register(
             id,
             hash2(n ^ 0x615b_e7ab, l),
             |j| matches!(slots[j].val, Val::Const(n2, l2) if n2 == n && l2 == l),
         ) {
-            return existing;
-        }
-        self.v_push_direct(Val::Const(n, l), 0, 0)
+            existing
+        } else {
+            self.v_push_direct(Val::Const(n, l), 0, 0)
+        };
+        let cache = self
+            .h
+            .const_cache
+            .get_or_insert_with(Heap::alloc_const_cache);
+        cache[idx] = (key, v);
+        v
     }
 
     /// Monomorphic `Val::Lam` interner bypassing `Val::fingerprint` and `Val::eq` jump tables.

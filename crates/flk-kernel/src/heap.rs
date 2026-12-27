@@ -162,6 +162,11 @@ pub(crate) const ROOT_CACHE_BITS: u32 = 15;
 pub(crate) const ROOT_CACHE_LEN: usize = 1 << ROOT_CACHE_BITS;
 pub(crate) const EIGEN_CACHE_BITS: u32 = 12;
 pub(crate) const EIGEN_CACHE_LEN: usize = 1 << EIGEN_CACHE_BITS;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const CONST_CACHE_BITS: u32 = 14;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const CONST_CACHE_BITS: u32 = 12;
+pub(crate) const CONST_CACHE_LEN: usize = 1 << CONST_CACHE_BITS;
 pub(crate) const PROJ_DEF_BITS: u32 = 14;
 pub(crate) const PROJ_DEF_LEN: usize = 1 << PROJ_DEF_BITS;
 #[cfg(not(target_arch = "wasm32"))]
@@ -376,6 +381,9 @@ pub(crate) struct Heap {
     /// L1/L2-resident 64 KiB direct-mapped `(local_id << 32 | domain) -> Val::Local` cache
     /// (zero bounds checks) bypassing `DenseIndex` probes on repeated `Check::eigen` allocations.
     pub(crate) eigen_cache: Option<Box<[(u64, V); EIGEN_CACHE_LEN]>>,
+    /// L2-resident 256 KiB (64 KiB on wasm32) direct-mapped `(levels << 32 | name) -> Val::Const`
+    /// cache bypassing large `DenseIndex` probes and `slots` chasing on repeated `Check::v_const`.
+    pub(crate) const_cache: Option<Box<[(u64, V); CONST_CACHE_LEN]>>,
     /// L2-resident 384 KiB direct-mapped `(def_name, field_idx, args_len, sname)` cache for
     /// `try_lazy_proj_def_chain` (immutable per `ProgramView`; cleared on program invalidation).
     pub(crate) proj_def_cache: Option<Box<[ProjDefCacheSlot; PROJ_DEF_LEN]>>,
@@ -551,6 +559,7 @@ impl Heap {
             push_cache: None,
             root_cache: None,
             eigen_cache: None,
+            const_cache: None,
             proj_def_cache: None,
             fast_prefix_cache: None,
             slow_prefix_cache: None,
@@ -706,6 +715,9 @@ impl Heap {
         }
         if let Some(cache) = self.eigen_cache.as_deref_mut() {
             cache.fill((0, 0));
+        }
+        if let Some(cache) = self.const_cache.as_deref_mut() {
+            cache.fill((u64::MAX, 0));
         }
         self.invalidate_prefix_caches();
         self.eval.clear();
@@ -900,6 +912,15 @@ impl Heap {
             .into_boxed_slice()
             .try_into()
             .expect("fixed eigen_cache size")
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_const_cache() -> Box<[(u64, V); CONST_CACHE_LEN]> {
+        vec![(u64::MAX, 0); CONST_CACHE_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed const_cache size")
     }
 
     #[cold]
