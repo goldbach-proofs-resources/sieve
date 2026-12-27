@@ -854,8 +854,7 @@ fn decode_kproof_into_scratch(
     levels_scratch.clear();
     let uninterned = arena.is_uninterned_exprs();
     for i in 0..n_exprs {
-        if !arena.expr_packed.is_empty()
-            && arena.expr_packed.len() == arena.expr_packed.capacity()
+        if !arena.expr_packed.is_empty() && arena.expr_packed.len() == arena.expr_packed.capacity()
         {
             let rem = cursor.capped_prealloc(n_exprs - i, 2).max(1);
             arena.reserve_ephemeral_tail(rem, rem / 4, rem / 16);
