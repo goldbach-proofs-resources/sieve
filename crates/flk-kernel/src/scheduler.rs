@@ -2183,7 +2183,9 @@ pub(crate) fn run_locality_worker(
             if !any_place && head_decl >= err_bound {
                 continue;
             }
-            if !any_place && head_decl >= max_decl && rem > best_fwd_rem {
+            let steal_decl = groups[plan.ordered[h + rem / 2]].first;
+            if !any_place && steal_decl >= max_decl && steal_decl < err_bound && rem > best_fwd_rem
+            {
                 best_fwd_rem = rem;
                 best_fwd_victim = Some(v);
             }

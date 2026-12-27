@@ -242,7 +242,11 @@ impl Check<'_> {
             self.eq_impure = saved_impure;
             return None;
         }
-        let res = self.compare_opt(a, b);
+        let spill_base = self.h.eq_path_spill.len();
+        let res = self.compare_opt(a, b, spill_base);
+        if self.h.eq_path_spill.len() != spill_base {
+            self.h.eq_path_spill.truncate(spill_base);
+        }
         self.depth -= 1;
         let child_impure = self.eq_impure;
         let Some(yes) = res else {
@@ -575,7 +579,12 @@ impl Check<'_> {
         }
     }
 
+    #[inline]
     fn can_speculate_app(&self, a: V, b: V) -> bool {
+        self.can_speculate_app_from(a, b, 0)
+    }
+
+    fn can_speculate_app_from(&self, a: V, b: V, start_i: usize) -> bool {
         let sa = self.slice(a);
         let sb = self.slice(b);
         if sa.len() != sb.len() {
@@ -606,7 +615,7 @@ impl Check<'_> {
             return true;
         }
         let mut has_diff_lam = false;
-        for (&x, &y) in sa.iter().zip(sb.iter()) {
+        for (&x, &y) in sa[start_i..].iter().zip(&sb[start_i..]) {
             if x == y {
                 continue;
             }
@@ -686,7 +695,7 @@ impl Check<'_> {
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return Ok(None);
         }
-        if congr && !skip_can_check && !self.can_speculate_app(a, b) {
+        if congr && !skip_can_check && !self.can_speculate_app_from(a, b, start_i) {
             return Ok(None);
         }
         if self.in_speculate {
@@ -1152,13 +1161,90 @@ impl Check<'_> {
         res
     }
 
+    #[inline(always)]
+    fn is_struct_ctor_head(&self, v: V) -> bool {
+        matches!(
+            self.node(self.head(v)),
+            Val::Const(k, _) if (self.p.name_flag(k) & NAME_FLAG_STRUCT_CTOR) != 0
+        )
+    }
+
+    #[inline(always)]
+    fn is_rec_head(&self, v: V) -> bool {
+        matches!(
+            self.node(self.head(v)),
+            Val::Const(k, _) if (self.p.name_flag(k) & NAME_FLAG_REC) != 0
+        )
+    }
+
     #[cfg(any(test, feature = "verify-caches"))]
     pub(crate) fn compare(&mut self, a: V, b: V) -> R<bool> {
-        let r = self.compare_opt(a, b);
+        let spill_base = self.h.eq_path_spill.len();
+        let r = self.compare_opt(a, b, spill_base);
+        if self.h.eq_path_spill.len() != spill_base {
+            self.h.eq_path_spill.truncate(spill_base);
+        }
         self.ok_opt(r)
     }
 
-    pub(crate) fn compare_opt(&mut self, mut a: V, mut b: V) -> Option<bool> {
+    /// Cold reverse path-scan over spilled `eq_path_spill[spill_base..spill_base + spill_len]`.
+    /// Returns:
+    /// - `None`: fatal error (stored in `self.last_err`)
+    /// - `Some(1)`: proved `a == b` (`return Some(true)`)
+    /// - `Some(2)`: speculation timed out (`break 'path_scan` with backoff updated)
+    /// - `Some(0)`: continue scanning inline `path1`/`path0`
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn compare_path_scan_spill(
+        &mut self,
+        a: V,
+        b: V,
+        spill_base: usize,
+        spill_len: usize,
+        check_b: bool,
+        check_a: bool,
+        hb_head: V,
+        ha_head: V,
+        spec_failed: &mut bool,
+        spec_skip: &mut u32,
+        spec_backoff: &mut u32,
+    ) -> Option<u8> {
+        for idx in (0..spill_len).rev() {
+            let (l, r) = self.h.eq_path_spill[spill_base + idx];
+            if check_b && l != a && self.head(l) == hb_head {
+                let steps_before = self.steps;
+                let rs = self.speculate(l, b, true);
+                match self.try_opt(rs)? {
+                    Some(true) => return Some(1),
+                    None if self.steps > steps_before => {
+                        *spec_failed = true;
+                        *spec_skip = *spec_backoff;
+                        *spec_backoff = spec_backoff.saturating_mul(2).min(1024);
+                        return Some(2);
+                    }
+                    _ => {}
+                }
+            }
+            if check_a && r != b && self.head(r) == ha_head {
+                let steps_before = self.steps;
+                let rs = self.speculate(a, r, true);
+                match self.try_opt(rs)? {
+                    Some(true) => return Some(1),
+                    None if self.steps > steps_before => {
+                        *spec_failed = true;
+                        *spec_skip = *spec_backoff;
+                        *spec_backoff = spec_backoff.saturating_mul(2).min(1024);
+                        return Some(2);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some(0)
+    }
+
+    pub(crate) fn compare_opt(&mut self, mut a: V, mut b: V, spill_base: usize) -> Option<bool> {
         let start_steps = self.steps;
         let mut proof_tested = false;
         let mut observed = false;
@@ -1167,7 +1253,7 @@ impl Check<'_> {
         let mut spec_skip: u32 = 0;
         let mut spec_backoff: u32 = 1;
         let mut path0: (V, V) = (0, 0);
-        let mut path_rest: Option<[(V, V); 31]> = None;
+        let mut path1: (V, V) = (0, 0);
         let mut path_len = 0usize;
         let mut path_heads_l: u64 = 0;
         let mut path_heads_r: u64 = 0;
@@ -1181,13 +1267,12 @@ impl Check<'_> {
                     && ((use_uf && self.h.uf_same(a, b))
                         || path0.0 == b
                         || path0.1 == a
-                        || (path_len > 1
-                            && path_rest.as_ref().is_some_and(|rest| {
-                                rest[..path_len - 1]
-                                    .iter()
-                                    .rev()
-                                    .any(|&(l, r)| l == b || r == a)
-                            }))))
+                        || (path_len > 1 && (path1.0 == b || path1.1 == a))
+                        || (path_len > 2
+                            && self.h.eq_path_spill[spill_base..spill_base + (path_len - 2)]
+                                .iter()
+                                .rev()
+                                .any(|&(l, r)| l == b || r == a))))
             {
                 return Some(true);
             }
@@ -1236,6 +1321,9 @@ impl Check<'_> {
                         spec_failed = false;
                         spec_skip = 0;
                         spec_backoff = 1;
+                        if path_len > 2 {
+                            self.h.eq_path_spill.truncate(spill_base);
+                        }
                         path_len = 0;
                         path_heads_l = 0;
                         path_heads_r = 0;
@@ -1273,6 +1361,9 @@ impl Check<'_> {
                         spec_failed = false;
                         spec_skip = 0;
                         spec_backoff = 1;
+                        if path_len > 2 {
+                            self.h.eq_path_spill.truncate(spill_base);
+                        }
                         path_len = 0;
                         path_heads_l = 0;
                         path_heads_r = 0;
@@ -1362,39 +1453,53 @@ impl Check<'_> {
                 let check_a = ha_head != 0 && (path_heads_r & (1u64 << (ha_head & 63))) != 0;
                 if check_b || check_a {
                     'path_scan: {
+                        if path_len > 2 {
+                            match self.compare_path_scan_spill(
+                                a,
+                                b,
+                                spill_base,
+                                path_len - 2,
+                                check_b,
+                                check_a,
+                                hb_head,
+                                ha_head,
+                                &mut spec_failed,
+                                &mut spec_skip,
+                                &mut spec_backoff,
+                            )? {
+                                1 => return Some(true),
+                                2 => break 'path_scan,
+                                _ => {}
+                            }
+                        }
                         if path_len > 1 {
-                            if let Some(rest) = path_rest.as_ref() {
-                                for &(l, r) in rest[..path_len - 1].iter().rev() {
-                                    if check_b && l != a && self.head(l) == hb_head {
-                                        let steps_before = self.steps;
-                                        let rs = self.speculate(l, b, true);
-                                        match self.try_opt(rs)? {
-                                            Some(true) => return Some(true),
-                                            None if self.steps > steps_before => {
-                                                spec_failed = true;
-                                                spec_skip = spec_backoff;
-                                                spec_backoff =
-                                                    spec_backoff.saturating_mul(2).min(1024);
-                                                break 'path_scan;
-                                            }
-                                            _ => {}
-                                        }
+                            let (l, r) = path1;
+                            if check_b && l != a && self.head(l) == hb_head {
+                                let steps_before = self.steps;
+                                let rs = self.speculate(l, b, true);
+                                match self.try_opt(rs)? {
+                                    Some(true) => return Some(true),
+                                    None if self.steps > steps_before => {
+                                        spec_failed = true;
+                                        spec_skip = spec_backoff;
+                                        spec_backoff = spec_backoff.saturating_mul(2).min(1024);
+                                        break 'path_scan;
                                     }
-                                    if check_a && r != b && self.head(r) == ha_head {
-                                        let steps_before = self.steps;
-                                        let rs = self.speculate(a, r, true);
-                                        match self.try_opt(rs)? {
-                                            Some(true) => return Some(true),
-                                            None if self.steps > steps_before => {
-                                                spec_failed = true;
-                                                spec_skip = spec_backoff;
-                                                spec_backoff =
-                                                    spec_backoff.saturating_mul(2).min(1024);
-                                                break 'path_scan;
-                                            }
-                                            _ => {}
-                                        }
+                                    _ => {}
+                                }
+                            }
+                            if check_a && r != b && self.head(r) == ha_head {
+                                let steps_before = self.steps;
+                                let rs = self.speculate(a, r, true);
+                                match self.try_opt(rs)? {
+                                    Some(true) => return Some(true),
+                                    None if self.steps > steps_before => {
+                                        spec_failed = true;
+                                        spec_skip = spec_backoff;
+                                        spec_backoff = spec_backoff.saturating_mul(2).min(1024);
+                                        break 'path_scan;
                                     }
+                                    _ => {}
                                 }
                             }
                         }
@@ -1437,9 +1542,13 @@ impl Check<'_> {
                 path_len = 1;
                 path_heads_l |= 1u64 << (self.head(a) & 63);
                 path_heads_r |= 1u64 << (self.head(b) & 63);
+            } else if path_len == 1 {
+                path1 = (a, b);
+                path_len = 2;
+                path_heads_l |= 1u64 << (self.head(a) & 63);
+                path_heads_r |= 1u64 << (self.head(b) & 63);
             } else if path_len < 32 {
-                let rest = path_rest.get_or_insert([(0u32, 0u32); 31]);
-                rest[path_len - 1] = (a, b);
+                self.h.eq_path_spill.push((a, b));
                 path_len += 1;
                 path_heads_l |= 1u64 << (self.head(a) & 63);
                 path_heads_r |= 1u64 << (self.head(b) & 63);
@@ -1539,14 +1648,14 @@ impl Check<'_> {
 
             let (mut ha, da) = self.delta_height_decl(a);
             let (mut hb, db) = self.delta_height_decl(b);
-            if ha.is_some() {
+            if ha.is_some() && self.is_struct_ctor_head(b) {
                 let re = self.literal_eta(b, a);
                 if self.try_opt(re)? {
                     self.eq_impure = true;
                     return Some(true);
                 }
             }
-            if hb.is_some() {
+            if hb.is_some() && self.is_struct_ctor_head(a) {
                 let re = self.literal_eta(a, b);
                 if self.try_opt(re)? {
                     self.eq_impure = true;
@@ -1826,34 +1935,42 @@ impl Check<'_> {
             }
 
             if self.p.v320 {
-                let re = self.eta_expand_iota_reduce_recursor(b);
-                if let Some(new_b) = self.try_opt(re)? {
-                    self.eq_impure = true;
-                    if self.eq_opt(a, new_b)? {
-                        return Some(true);
+                if self.is_rec_head(b) {
+                    let re = self.eta_expand_iota_reduce_recursor(b);
+                    if let Some(new_b) = self.try_opt(re)? {
+                        self.eq_impure = true;
+                        if self.eq_opt(a, new_b)? {
+                            return Some(true);
+                        }
                     }
                 }
-                let re = self.eta_expand_iota_reduce_recursor(a);
-                if let Some(new_a) = self.try_opt(re)? {
-                    self.eq_impure = true;
-                    if self.eq_opt(new_a, b)? {
-                        return Some(true);
+                if self.is_rec_head(a) {
+                    let re = self.eta_expand_iota_reduce_recursor(a);
+                    if let Some(new_a) = self.try_opt(re)? {
+                        self.eq_impure = true;
+                        if self.eq_opt(new_a, b)? {
+                            return Some(true);
+                        }
                     }
                 }
             }
 
-            let rs1 = self.struct_eta(a, b);
-            if self.try_opt(rs1)? {
-                self.eq_impure = true;
-                return Some(true);
+            if self.is_struct_ctor_head(a) {
+                let rs1 = self.struct_eta(a, b);
+                if self.try_opt(rs1)? {
+                    self.eq_impure = true;
+                    return Some(true);
+                }
             }
-            let rs2 = self.struct_eta(b, a);
-            if self.try_opt(rs2)? {
-                self.eq_impure = true;
-                return Some(true);
+            if self.is_struct_ctor_head(b) {
+                let rs2 = self.struct_eta(b, a);
+                if self.try_opt(rs2)? {
+                    self.eq_impure = true;
+                    return Some(true);
+                }
             }
 
-            if !self.not_unit_like_val(a) {
+            if !self.not_unit_like_val(a) && !self.not_unit_like_val(b) {
                 let ty = self.known_type_v(a);
                 if ty == 0 {
                     return None;
@@ -1882,6 +1999,9 @@ impl Check<'_> {
                     observed = false;
                     spec_skip = 0;
                     spec_backoff = 1;
+                    if path_len > 2 {
+                        self.h.eq_path_spill.truncate(spill_base);
+                    }
                     path_len = 0;
                     continue;
                 }
@@ -2777,8 +2897,12 @@ impl Check<'_> {
                     continue;
                 }
             }
-            if (self.delta_height(a).is_some() && self.literal_eta(b, a)?)
-                || (self.delta_height(b).is_some() && self.literal_eta(a, b)?)
+            if (self.delta_height(a).is_some()
+                && self.is_struct_ctor_head(b)
+                && self.literal_eta(b, a)?)
+                || (self.delta_height(b).is_some()
+                    && self.is_struct_ctor_head(a)
+                    && self.literal_eta(a, b)?)
             {
                 return Ok(EqDrive::Deliver(true));
             }
@@ -3422,7 +3546,7 @@ impl Check<'_> {
     }
 
     fn iter_unit_struct_pair(&mut self, a: V, b: V) -> R<Option<(V, V)>> {
-        if self.not_unit_like_val(a) {
+        if self.not_unit_like_val(a) || self.not_unit_like_val(b) {
             return Ok(None);
         }
         let ty = self.known_type(a)?;

@@ -162,6 +162,34 @@ pub(crate) const ROOT_CACHE_BITS: u32 = 15;
 pub(crate) const ROOT_CACHE_LEN: usize = 1 << ROOT_CACHE_BITS;
 pub(crate) const EIGEN_CACHE_BITS: u32 = 12;
 pub(crate) const EIGEN_CACHE_LEN: usize = 1 << EIGEN_CACHE_BITS;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const CONST_CACHE_BITS: u32 = 14;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const CONST_CACHE_BITS: u32 = 12;
+pub(crate) const CONST_CACHE_LEN: usize = 1 << CONST_CACHE_BITS;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const REG1_CACHE_BITS: u32 = 14;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const REG1_CACHE_BITS: u32 = 12;
+pub(crate) const REG1_CACHE_LEN: usize = 1 << REG1_CACHE_BITS;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const REG2_CACHE_BITS: u32 = 14;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const REG2_CACHE_BITS: u32 = 12;
+pub(crate) const REG2_CACHE_LEN: usize = 1 << REG2_CACHE_BITS;
+
+/// 16-byte direct-mapped binary application interning slot for `Check::reg2`.
+/// `f == 0` denotes an empty slot (all valid `Val` IDs are `>= 1`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Reg2Slot {
+    pub(crate) f: V,
+    pub(crate) x0: V,
+    pub(crate) x1: V,
+    pub(crate) v: V,
+}
+
+const _: () = assert!(std::mem::size_of::<Reg2Slot>() == 16);
 pub(crate) const PROJ_DEF_BITS: u32 = 14;
 pub(crate) const PROJ_DEF_LEN: usize = 1 << PROJ_DEF_BITS;
 #[cfg(not(target_arch = "wasm32"))]
@@ -376,6 +404,15 @@ pub(crate) struct Heap {
     /// L1/L2-resident 64 KiB direct-mapped `(local_id << 32 | domain) -> Val::Local` cache
     /// (zero bounds checks) bypassing `DenseIndex` probes on repeated `Check::eigen` allocations.
     pub(crate) eigen_cache: Option<Box<[(u64, V); EIGEN_CACHE_LEN]>>,
+    /// L2-resident 256 KiB (64 KiB on wasm32) direct-mapped `(levels << 32 | name) -> Val::Const`
+    /// cache bypassing large `DenseIndex` probes and `slots` chasing on repeated `Check::v_const`.
+    pub(crate) const_cache: Option<Box<[(u64, V); CONST_CACHE_LEN]>>,
+    /// L2-resident 256 KiB (64 KiB on wasm32) direct-mapped `(x0 << 32 | f) -> Val::App(f, [x0])`
+    /// cache bypassing `DenseIndex` + `slots` + `args` triple-indirection on `Check::reg1`.
+    pub(crate) reg1_cache: Option<Box<[(u64, V); REG1_CACHE_LEN]>>,
+    /// L2-resident 256 KiB (64 KiB on wasm32) direct-mapped `(f, x0, x1) -> Val::App(f, [x0, x1])`
+    /// cache bypassing `DenseIndex` + `slots` + `args` triple-indirection on `Check::reg2`.
+    pub(crate) reg2_cache: Option<Box<[Reg2Slot; REG2_CACHE_LEN]>>,
     /// L2-resident 384 KiB direct-mapped `(def_name, field_idx, args_len, sname)` cache for
     /// `try_lazy_proj_def_chain` (immutable per `ProgramView`; cleared on program invalidation).
     pub(crate) proj_def_cache: Option<Box<[ProjDefCacheSlot; PROJ_DEF_LEN]>>,
@@ -428,6 +465,9 @@ pub(crate) struct Heap {
     copy_memo_bits: u32,
     copy_dedup_bits: u32,
     pub(crate) deep_eval: EvalScratch,
+    /// Reusable cold spill buffer for `compare_opt` paths of length `3..32`, keeping the
+    /// hot `eq_miss_opt` stack frame small and free of 256-byte `Option<[(V, V); 31]>` init.
+    pub(crate) eq_path_spill: Vec<(V, V)>,
 }
 
 impl Default for Heap {
@@ -548,6 +588,9 @@ impl Heap {
             push_cache: None,
             root_cache: None,
             eigen_cache: None,
+            const_cache: None,
+            reg1_cache: None,
+            reg2_cache: None,
             proj_def_cache: None,
             fast_prefix_cache: None,
             slow_prefix_cache: None,
@@ -580,6 +623,7 @@ impl Heap {
             copy_memo_bits,
             copy_dedup_bits,
             deep_eval: EvalScratch::default(),
+            eq_path_spill: Vec::new(),
         };
         s.init();
         s
@@ -703,6 +747,15 @@ impl Heap {
         if let Some(cache) = self.eigen_cache.as_deref_mut() {
             cache.fill((0, 0));
         }
+        if let Some(cache) = self.const_cache.as_deref_mut() {
+            cache.fill((u64::MAX, 0));
+        }
+        if let Some(cache) = self.reg1_cache.as_deref_mut() {
+            cache.fill((0, 0));
+        }
+        if let Some(cache) = self.reg2_cache.as_deref_mut() {
+            cache.fill(Reg2Slot::default());
+        }
         self.invalidate_prefix_caches();
         self.eval.clear();
         self.evp.clear();
@@ -741,6 +794,10 @@ impl Heap {
         if clear_levels {
             self.levels.clear();
             self.telescopes.clear();
+        }
+        self.eq_path_spill.clear();
+        if self.eq_path_spill.capacity() > 1_024 {
+            self.eq_path_spill = Vec::new();
         }
         self.unique = 0;
     }
@@ -797,6 +854,9 @@ impl Heap {
             self.clear_count = next_clear;
             return;
         }
+        self.const_cache = None;
+        self.reg1_cache = None;
+        self.reg2_cache = None;
         self.clear_tables(self.table_cap, self.table_cap, true);
         if self.env.capacity() > 131_072 {
             self.env.shrink_to(65_536);
@@ -837,6 +897,9 @@ impl Heap {
             self.clear_count = next_clear;
             return;
         }
+        self.const_cache = None;
+        self.reg1_cache = None;
+        self.reg2_cache = None;
         self.clear_tables(131_072, 131_072, true);
         if self.slots.capacity() > 65_536 {
             self.slots.shrink_to(16_384);
@@ -892,6 +955,33 @@ impl Heap {
             .into_boxed_slice()
             .try_into()
             .expect("fixed eigen_cache size")
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_const_cache() -> Box<[(u64, V); CONST_CACHE_LEN]> {
+        vec![(u64::MAX, 0); CONST_CACHE_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed const_cache size")
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_reg1_cache() -> Box<[(u64, V); REG1_CACHE_LEN]> {
+        vec![(0, 0); REG1_CACHE_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed reg1_cache size")
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_reg2_cache() -> Box<[Reg2Slot; REG2_CACHE_LEN]> {
+        vec![Reg2Slot::default(); REG2_CACHE_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed reg2_cache size")
     }
 
     #[cold]

@@ -236,19 +236,45 @@ impl<'a> Check<'a> {
         id as V
     }
 
-    /// Monomorphic `Val::Const` interner bypassing `Val::fingerprint` and `Val::eq` jump tables.
+    /// Monomorphic `Val::Const` interner with an L2-resident direct-mapped cache bypassing
+    /// `DenseIndex` probes and `slots` indirection on repeated constant lookups.
     #[inline]
     pub(crate) fn v_const(&mut self, n: Name, l: List) -> V {
+        let key = u64::from(n) | (u64::from(l) << 32);
+        debug_assert!(
+            key != u64::MAX,
+            "Val::Const key collided with cache sentinel"
+        );
+        let idx = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - crate::heap::CONST_CACHE_BITS))
+            as usize;
+        if let Some(cache) = self.h.const_cache.as_deref() {
+            let (ck, cv) = cache[idx];
+            if ck == key {
+                return cv;
+            }
+        }
+        self.v_const_miss(n, l, key, idx)
+    }
+
+    #[inline(never)]
+    fn v_const_miss(&mut self, n: Name, l: List, key: u64, idx: usize) -> V {
         let slots = &self.h.slots;
         let id = slots.len();
-        if let Some(existing) = self.h.ids.register(
+        let v = if let Some(existing) = self.h.ids.register(
             id,
             hash2(n ^ 0x615b_e7ab, l),
             |j| matches!(slots[j].val, Val::Const(n2, l2) if n2 == n && l2 == l),
         ) {
-            return existing;
-        }
-        self.v_push_direct(Val::Const(n, l), 0, 0)
+            existing
+        } else {
+            self.v_push_direct(Val::Const(n, l), 0, 0)
+        };
+        let cache = self
+            .h
+            .const_cache
+            .get_or_insert_with(Heap::alloc_const_cache);
+        cache[idx] = (key, v);
+        v
     }
 
     /// Monomorphic `Val::Lam` interner bypassing `Val::fingerprint` and `Val::eq` jump tables.
@@ -389,62 +415,97 @@ impl<'a> Check<'a> {
         n as u32
     }
 
-    /// Zero-slice specialized 1-argument `Val::App` registration.
+    /// Zero-slice specialized 1-argument `Val::App` registration with L2-resident direct-mapped cache.
     #[inline]
     pub(crate) fn reg1(&mut self, f: V, x0: V) -> V {
-        let hash = hash2(f, x0);
+        debug_assert!(f != 0 && x0 != 0);
+        let key = u64::from(f) | (u64::from(x0) << 32);
+        let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let idx = (mixed >> (64 - crate::heap::REG1_CACHE_BITS)) as usize;
+        if let Some(cache) = self.h.reg1_cache.as_deref() {
+            let (ck, cv) = cache[idx];
+            if ck == key {
+                return cv;
+            }
+        }
+        self.reg1_miss(f, x0, key, (mixed >> 32) as u32, idx)
+    }
+
+    #[inline(never)]
+    fn reg1_miss(&mut self, f: V, x0: V, key: u64, hash: u32, idx: usize) -> V {
         let slots = &self.h.slots;
         let args = &self.h.args;
         let id = slots.len();
-        if let Some(existing) = self.h.ids.register(
+        let v = if let Some(existing) = self.h.ids.register(
             id,
             hash,
             |j| matches!(slots[j].val, Val::App(g, start, 1) if f == g && args[start as usize] == x0),
         ) {
-            return existing;
-        }
-        let top = merge(self.top(f), self.top(x0));
-        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
-        let start = self.args_start_u32();
-        self.h.args.push(x0);
-        self.h.slots.push(ValEntry {
-            val: Val::App(f, start, 1),
-            memo: Memo {
-                top,
-                ..Default::default()
-            },
-        });
-        self.h.uf_parent.push(id as V);
-        id as V
+            existing
+        } else {
+            let top = merge(self.top(f), self.top(x0));
+            assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+            let start = self.args_start_u32();
+            self.h.args.push(x0);
+            self.h.slots.push(ValEntry {
+                val: Val::App(f, start, 1),
+                memo: Memo {
+                    top,
+                    ..Default::default()
+                },
+            });
+            self.h.uf_parent.push(id as V);
+            id as V
+        };
+        let cache = self.h.reg1_cache.get_or_insert_with(Heap::alloc_reg1_cache);
+        cache[idx] = (key, v);
+        v
     }
 
-    /// Zero-slice specialized 2-argument `Val::App` registration.
+    /// Zero-slice specialized 2-argument `Val::App` registration with L2-resident direct-mapped cache.
     #[inline]
     pub(crate) fn reg2(&mut self, f: V, x0: V, x1: V) -> V {
-        let hash = hash3(f, x0, x1);
+        debug_assert!(f != 0 && x0 != 0 && x1 != 0);
+        let h0 = (u64::from(f) | (u64::from(x0) << 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mixed = (h0 ^ u64::from(x1)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let idx = (mixed >> (64 - crate::heap::REG2_CACHE_BITS)) as usize;
+        if let Some(cache) = self.h.reg2_cache.as_deref() {
+            let s = cache[idx];
+            if s.f == f && s.x0 == x0 && s.x1 == x1 {
+                return s.v;
+            }
+        }
+        self.reg2_miss(f, x0, x1, (mixed >> 32) as u32, idx)
+    }
+
+    #[inline(never)]
+    fn reg2_miss(&mut self, f: V, x0: V, x1: V, hash: u32, idx: usize) -> V {
         let slots = &self.h.slots;
         let args = &self.h.args;
         let id = slots.len();
-        if let Some(existing) = self.h.ids.register(id, hash, |j| {
+        let v = if let Some(existing) = self.h.ids.register(id, hash, |j| {
             matches!(slots[j].val, Val::App(g, start, 2)
                 if f == g && args[start as usize] == x0 && args[start as usize + 1] == x1)
         }) {
-            return existing;
-        }
-        let top = merge(merge(self.top(f), self.top(x0)), self.top(x1));
-        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
-        let start = self.args_start_u32();
-        self.h.args.push(x0);
-        self.h.args.push(x1);
-        self.h.slots.push(ValEntry {
-            val: Val::App(f, start, 2),
-            memo: Memo {
-                top,
-                ..Default::default()
-            },
-        });
-        self.h.uf_parent.push(id as V);
-        id as V
+            existing
+        } else {
+            let top = merge(merge(self.top(f), self.top(x0)), self.top(x1));
+            assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+            let start = self.args_start_u32();
+            self.h.args.extend_from_slice(&[x0, x1]);
+            self.h.slots.push(ValEntry {
+                val: Val::App(f, start, 2),
+                memo: Memo {
+                    top,
+                    ..Default::default()
+                },
+            });
+            self.h.uf_parent.push(id as V);
+            id as V
+        };
+        let cache = self.h.reg2_cache.get_or_insert_with(Heap::alloc_reg2_cache);
+        cache[idx] = crate::heap::Reg2Slot { f, x0, x1, v };
+        v
     }
 
     #[inline(never)]

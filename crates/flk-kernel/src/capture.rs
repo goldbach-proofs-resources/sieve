@@ -746,12 +746,20 @@ impl Check<'_> {
     #[inline(never)]
     fn capture_slow(&mut self, e: E, env: Env, root: Env, needs: u32) -> R<Scope> {
         if (needs & HIGH_USE) == 0 {
-            return self.capture_mask_u32::<29>(e, env, root, (needs & LOW_USE_MASK) >> 1);
+            let fields = (needs & LOW_USE_MASK) >> 1;
+            if fields < 256 {
+                return self.capture_mask_fast8(e, env, root, fields);
+            }
+            return self.capture_mask_u32::<29>(e, env, root, fields);
         }
         let hi = self.p.uses_hi.get(e);
         if (hi & HIGH_USE_HI_OVERFLOW) == 0 {
             let mask64 = u64::from(needs & LOW_USE_MASK) | (u64::from(hi) << 30);
-            return self.capture_mask_u64::<60>(e, env, root, mask64 >> 1);
+            let fields = mask64 >> 1;
+            if fields < 256 {
+                return self.capture_mask_fast8(e, env, root, fields as u32);
+            }
+            return self.capture_mask_u64::<60>(e, env, root, fields);
         }
         if self.h.captures.free.is_empty() {
             self.h.captures.init_free_table();
@@ -768,6 +776,9 @@ impl Check<'_> {
             let shifted = mask >> 1;
             if shifted == 0 {
                 return Ok(Scope(e, root));
+            }
+            if shifted < 256 {
+                return self.capture_mask_fast8(e, env, root, shifted as u32);
             }
             if shifted <= u128::from(u32::MAX) {
                 return self.capture_mask_u32::<32>(e, env, root, shifted as u32);
@@ -794,7 +805,14 @@ impl Check<'_> {
         if (code & SPARSE) != 0 {
             return self.capture_sparse(e, env, root, code);
         }
-        self.capture_mask_u32::<31>(e, env, root, code >> 1)
+        let fields = code >> 1;
+        if fields == 0 {
+            return Ok(Scope(e, root));
+        }
+        if fields < 256 {
+            return self.capture_mask_fast8(e, env, root, fields);
+        }
+        self.capture_mask_u32::<31>(e, env, root, fields)
     }
 
     #[cold]
@@ -803,7 +821,61 @@ impl Check<'_> {
         V2Error::invalid("LOOSE_BVAR", "escaping bound variable")
     }
 
-    #[inline]
+    /// Zero-array, single-`Binding`-load fast path when all captured slots lie in `0..8`
+    /// (`fields in 1..256`), avoiding stack zero-init (`%zmm0` / `vzeroupper`) and `Env` walks.
+    #[inline(always)]
+    fn capture_mask_fast8(&mut self, e: E, env: Env, root: Env, fields: u32) -> R<Scope> {
+        debug_assert!(fields != 0 && fields < 256);
+        let len = (u32::BITS - fields.leading_zeros()) as usize;
+        let row = self.h.env[env as usize];
+        if row.slots[len - 1] == 0 {
+            return Err(Self::capture_loose_bvar_err());
+        }
+        let old = if len <= 4 {
+            row.out[len - 1]
+        } else if len == 8 {
+            row.out8
+        } else {
+            self.h.env[row.out[3] as usize].out[len - 5]
+        };
+        let (last, mut scope) = if old != root {
+            (len, root)
+        } else {
+            let mut l = 0usize;
+            for j in (0..len - 1).rev() {
+                if (fields & (1u32 << j)) == 0 && row.slots[j] != 1 {
+                    l = j + 1;
+                    break;
+                }
+            }
+            if l == 0 {
+                return Ok(Scope(e, env));
+            }
+            let sc = if l <= 4 {
+                row.out[l - 1]
+            } else {
+                self.h.env[row.out[3] as usize].out[l - 5]
+            };
+            (l, sc)
+        };
+        for j in (0..last).rev() {
+            if (fields & (1u32 << j)) == 0 {
+                let p = self.h.env[scope as usize].pad;
+                scope = if p != 0 { p } else { self.push_pad_miss(scope) };
+            } else {
+                let slot = row.slots[j];
+                if slot == 1 {
+                    let p = self.h.env[scope as usize].pad;
+                    scope = if p != 0 { p } else { self.push_pad_miss(scope) };
+                } else {
+                    scope = self.push(scope, slot);
+                }
+            }
+        }
+        Ok(Scope(e, scope))
+    }
+
+    #[inline(never)]
     fn capture_mask_u32<const N: usize>(
         &mut self,
         e: E,
@@ -816,6 +888,56 @@ impl Check<'_> {
         let mut xs = [0u32; N];
         let mut len = 0usize;
         let mut last = 0usize;
+        while fields >= 128 && len + 8 <= N {
+            let row = &self.h.env[old as usize];
+            if row.slots[7] == 0 {
+                return Err(Self::capture_loose_bvar_err());
+            }
+            let s0 = if (fields & 1) == 0 { 1 } else { row.slots[0] };
+            let s1 = if (fields & 2) == 0 { 1 } else { row.slots[1] };
+            let s2 = if (fields & 4) == 0 { 1 } else { row.slots[2] };
+            let s3 = if (fields & 8) == 0 { 1 } else { row.slots[3] };
+            let s4 = if (fields & 16) == 0 { 1 } else { row.slots[4] };
+            let s5 = if (fields & 32) == 0 { 1 } else { row.slots[5] };
+            let s6 = if (fields & 64) == 0 { 1 } else { row.slots[6] };
+            let s7 = if (fields & 128) == 0 { 1 } else { row.slots[7] };
+            xs[len] = s0;
+            xs[len + 1] = s1;
+            xs[len + 2] = s2;
+            xs[len + 3] = s3;
+            xs[len + 4] = s4;
+            xs[len + 5] = s5;
+            xs[len + 6] = s6;
+            xs[len + 7] = s7;
+            if s7 != row.slots[7] {
+                last = len + 8;
+                scope = row.out8;
+            } else if s6 != row.slots[6] {
+                last = len + 7;
+                scope = self.h.env[row.out[3] as usize].out[2];
+            } else if s5 != row.slots[5] {
+                last = len + 6;
+                scope = self.h.env[row.out[3] as usize].out[1];
+            } else if s4 != row.slots[4] {
+                last = len + 5;
+                scope = self.h.env[row.out[3] as usize].out[0];
+            } else if s3 != row.slots[3] {
+                last = len + 4;
+                scope = row.out[3];
+            } else if s2 != row.slots[2] {
+                last = len + 3;
+                scope = row.out[2];
+            } else if s1 != row.slots[1] {
+                last = len + 2;
+                scope = row.out[1];
+            } else if s0 != row.slots[0] {
+                last = len + 1;
+                scope = row.out[0];
+            }
+            len += 8;
+            old = row.out8;
+            fields >>= 8;
+        }
         while fields >= 8 && len + 4 <= N {
             let row = &self.h.env[old as usize];
             if row.slots[3] == 0 {
@@ -883,6 +1005,7 @@ impl Check<'_> {
         Ok(Scope(e, scope))
     }
 
+    #[inline(never)]
     fn capture_mask_u64<const N: usize>(
         &mut self,
         e: E,
@@ -895,6 +1018,56 @@ impl Check<'_> {
         let mut xs = [0u32; N];
         let mut len = 0usize;
         let mut last = 0usize;
+        while fields >= 128 && len + 8 <= N {
+            let row = &self.h.env[old as usize];
+            if row.slots[7] == 0 {
+                return Err(Self::capture_loose_bvar_err());
+            }
+            let s0 = if (fields & 1) == 0 { 1 } else { row.slots[0] };
+            let s1 = if (fields & 2) == 0 { 1 } else { row.slots[1] };
+            let s2 = if (fields & 4) == 0 { 1 } else { row.slots[2] };
+            let s3 = if (fields & 8) == 0 { 1 } else { row.slots[3] };
+            let s4 = if (fields & 16) == 0 { 1 } else { row.slots[4] };
+            let s5 = if (fields & 32) == 0 { 1 } else { row.slots[5] };
+            let s6 = if (fields & 64) == 0 { 1 } else { row.slots[6] };
+            let s7 = if (fields & 128) == 0 { 1 } else { row.slots[7] };
+            xs[len] = s0;
+            xs[len + 1] = s1;
+            xs[len + 2] = s2;
+            xs[len + 3] = s3;
+            xs[len + 4] = s4;
+            xs[len + 5] = s5;
+            xs[len + 6] = s6;
+            xs[len + 7] = s7;
+            if s7 != row.slots[7] {
+                last = len + 8;
+                scope = row.out8;
+            } else if s6 != row.slots[6] {
+                last = len + 7;
+                scope = self.h.env[row.out[3] as usize].out[2];
+            } else if s5 != row.slots[5] {
+                last = len + 6;
+                scope = self.h.env[row.out[3] as usize].out[1];
+            } else if s4 != row.slots[4] {
+                last = len + 5;
+                scope = self.h.env[row.out[3] as usize].out[0];
+            } else if s3 != row.slots[3] {
+                last = len + 4;
+                scope = row.out[3];
+            } else if s2 != row.slots[2] {
+                last = len + 3;
+                scope = row.out[2];
+            } else if s1 != row.slots[1] {
+                last = len + 2;
+                scope = row.out[1];
+            } else if s0 != row.slots[0] {
+                last = len + 1;
+                scope = row.out[0];
+            }
+            len += 8;
+            old = row.out8;
+            fields >>= 8;
+        }
         while fields >= 8 && len + 4 <= N {
             let row = &self.h.env[old as usize];
             if row.slots[3] == 0 {
@@ -962,6 +1135,7 @@ impl Check<'_> {
         Ok(Scope(e, scope))
     }
 
+    #[inline(never)]
     fn capture_mask_u128<const N: usize>(
         &mut self,
         e: E,
@@ -974,6 +1148,56 @@ impl Check<'_> {
         let mut xs = [0u32; N];
         let mut len = 0usize;
         let mut last = 0usize;
+        while fields >= 128 && len + 8 <= N {
+            let row = &self.h.env[old as usize];
+            if row.slots[7] == 0 {
+                return Err(Self::capture_loose_bvar_err());
+            }
+            let s0 = if (fields & 1) == 0 { 1 } else { row.slots[0] };
+            let s1 = if (fields & 2) == 0 { 1 } else { row.slots[1] };
+            let s2 = if (fields & 4) == 0 { 1 } else { row.slots[2] };
+            let s3 = if (fields & 8) == 0 { 1 } else { row.slots[3] };
+            let s4 = if (fields & 16) == 0 { 1 } else { row.slots[4] };
+            let s5 = if (fields & 32) == 0 { 1 } else { row.slots[5] };
+            let s6 = if (fields & 64) == 0 { 1 } else { row.slots[6] };
+            let s7 = if (fields & 128) == 0 { 1 } else { row.slots[7] };
+            xs[len] = s0;
+            xs[len + 1] = s1;
+            xs[len + 2] = s2;
+            xs[len + 3] = s3;
+            xs[len + 4] = s4;
+            xs[len + 5] = s5;
+            xs[len + 6] = s6;
+            xs[len + 7] = s7;
+            if s7 != row.slots[7] {
+                last = len + 8;
+                scope = row.out8;
+            } else if s6 != row.slots[6] {
+                last = len + 7;
+                scope = self.h.env[row.out[3] as usize].out[2];
+            } else if s5 != row.slots[5] {
+                last = len + 6;
+                scope = self.h.env[row.out[3] as usize].out[1];
+            } else if s4 != row.slots[4] {
+                last = len + 5;
+                scope = self.h.env[row.out[3] as usize].out[0];
+            } else if s3 != row.slots[3] {
+                last = len + 4;
+                scope = row.out[3];
+            } else if s2 != row.slots[2] {
+                last = len + 3;
+                scope = row.out[2];
+            } else if s1 != row.slots[1] {
+                last = len + 2;
+                scope = row.out[1];
+            } else if s0 != row.slots[0] {
+                last = len + 1;
+                scope = row.out[0];
+            }
+            len += 8;
+            old = row.out8;
+            fields >>= 8;
+        }
         while fields != 0 {
             let row = &self.h.env[old as usize];
             let rslot = row.slots[0];
@@ -1021,10 +1245,44 @@ impl Check<'_> {
         // Slot 0 belongs to the binder being built; slot i > 0 maps to
         // position i - 1 in the surrounding environment.
         for i in words.iter().copied().flat_map(Word::slots) {
+            while xs.len() + 8 < i {
+                let row = &self.h.env[old as usize];
+                if row.slots[7] == 0 {
+                    return Err(Self::capture_loose_bvar_err());
+                }
+                xs.extend_from_slice(&[1; 8]);
+                let next_old = row.out8;
+                if row.slots[7] != 1 {
+                    last = xs.len();
+                    scope = next_old;
+                } else if row.slots[6] != 1 {
+                    last = xs.len() - 1;
+                    scope = self.h.env[row.out[3] as usize].out[2];
+                } else if row.slots[5] != 1 {
+                    last = xs.len() - 2;
+                    scope = self.h.env[row.out[3] as usize].out[1];
+                } else if row.slots[4] != 1 {
+                    last = xs.len() - 3;
+                    scope = self.h.env[row.out[3] as usize].out[0];
+                } else if row.slots[3] != 1 {
+                    last = xs.len() - 4;
+                    scope = row.out[3];
+                } else if row.slots[2] != 1 {
+                    last = xs.len() - 5;
+                    scope = row.out[2];
+                } else if row.slots[1] != 1 {
+                    last = xs.len() - 6;
+                    scope = row.out[1];
+                } else if row.slots[0] != 1 {
+                    last = xs.len() - 7;
+                    scope = row.out[0];
+                }
+                old = next_old;
+            }
             while xs.len() < i {
                 let row = &self.h.env[old as usize];
                 if row.slots[0] == 0 {
-                    return Err(V2Error::invalid("LOOSE_BVAR", "escaping bound variable"));
+                    return Err(Self::capture_loose_bvar_err());
                 }
                 let slot = if xs.len() + 1 == i { row.slots[0] } else { 1 };
                 xs.push(slot);
@@ -1044,6 +1302,13 @@ impl Check<'_> {
         self.check_env_room(last)?;
         for i in (0..last).rev() {
             let slot = self.h.captures.slots[i];
+            if slot == 1 {
+                let p = self.h.env[scope as usize].pad;
+                if p != 0 {
+                    scope = p;
+                    continue;
+                }
+            }
             scope = self.push(scope, slot);
         }
         Ok(Scope(e, scope))

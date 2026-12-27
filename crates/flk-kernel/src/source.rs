@@ -1148,7 +1148,9 @@ pub(crate) const NAME_FLAG_REC_TYPE_FAM: u16 = 1 << 10;
 /// `Ind`, `TYPE_CTOR`, `Quot::Type`, and `Def`/`Axiom`/`Opaque` whose type syntactically ends
 /// (after peeling `Pi`s) in `Sort(_)` or a fully-applied `Ind` with `returns_type`.
 pub(crate) const NAME_FLAG_NOT_PROOF: u16 = 1 << 11;
-/// Set on `DeclKind::Ind` whose inductive family syntactically returns a nonzero `Sort` (`returns_type`).
+/// Set on declarations whose fully-applied or partially-applied type syntactically returns
+/// a nonzero `Sort` (`Sort(>=1)`): `DeclKind::Ind` with `returns_type`, and `Def`/`Axiom`/`Opaque`
+/// whose `decl_sort_arity` carries `SORT_ARITY_TYPE_BIT` (never `Prop`, never universe-polymorphic).
 pub(crate) const NAME_FLAG_TYPE_IND: u16 = 1 << 12;
 
 /// Encoded per-declaration syntactic sort return classification (`OwnedProgram::decl_sort_arity`):
@@ -1900,19 +1902,23 @@ pub(crate) struct RecEntry {
     pub(crate) indices: u32,
     pub(crate) motives: u32,
     pub(crate) minors: u32,
+    /// Precomputed `params + motives + minors + indices` (`u64` never overflows four `u32`s),
+    /// eliminating LLVM's 256-bit `vpmovzxdq %ymm0` horizontal sum in `checked_major()` that
+    /// previously emitted 221 `vzeroupper`s across PGO `eq_miss_opt`, while aligning `RecEntry`
+    /// to an exact 64-byte power-of-two stride (`shl $6`, zero `imul $0x38`).
+    pub(crate) major: u64,
     pub(crate) k: bool,
     pub(crate) rules: Box<[RecRuleEntry]>,
     pub(crate) all: Box<[Name]>,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<RecEntry>() == 64);
+
 impl RecEntry {
     #[inline(always)]
     pub(crate) fn checked_major(&self) -> Option<usize> {
-        usize::try_from(self.params)
-            .ok()?
-            .checked_add(usize::try_from(self.motives).ok()?)?
-            .checked_add(usize::try_from(self.minors).ok()?)?
-            .checked_add(usize::try_from(self.indices).ok()?)
+        usize::try_from(self.major).ok()
     }
 }
 
@@ -4819,12 +4825,17 @@ impl OwnedProgram {
             });
         }
         let rec_id = self.recs.len() as u32;
+        let major = u64::from(info.num_params)
+            + u64::from(info.num_motives)
+            + u64::from(info.num_minors)
+            + u64::from(info.num_indices);
         self.recs.push(RecEntry {
             name: info.name.0,
             params: info.num_params,
             indices: info.num_indices,
             motives: info.num_motives,
             minors: info.num_minors,
+            major,
             k: info.k,
             rules: rules.into_boxed_slice(),
             all: info.all.iter().map(|a| a.0).collect(),
@@ -5586,6 +5597,16 @@ impl OwnedProgram {
             } else {
                 0
             };
+            let sa = self
+                .decl_sort_arity
+                .get(idx)
+                .copied()
+                .unwrap_or(SORT_ARITY_NONE);
+            let type_bit = if sa != SORT_ARITY_NONE && (sa & SORT_ARITY_TYPE_BIT) != 0 {
+                NAME_FLAG_TYPE_IND
+            } else {
+                0
+            };
             decl_kind_flag(
                 d.kind,
                 d.ty,
@@ -5597,6 +5618,7 @@ impl OwnedProgram {
                 &self.recs,
                 self.v320,
             ) | prop_bit
+                | type_bit
         }
     }
 
@@ -5650,6 +5672,12 @@ impl OwnedProgram {
             let ni = d.name as usize;
             if ni < self.name_flags.len() {
                 let prop_bit = if mask != 0 { NAME_FLAG_HAS_PROP_DOM } else { 0 };
+                let sa = self.decl_sort_arity[idx];
+                let type_bit = if sa != SORT_ARITY_NONE && (sa & SORT_ARITY_TYPE_BIT) != 0 {
+                    NAME_FLAG_TYPE_IND
+                } else {
+                    0
+                };
                 self.name_flags[ni] = decl_kind_flag(
                     d.kind,
                     d.ty,
@@ -5660,7 +5688,8 @@ impl OwnedProgram {
                     &self.ctors,
                     &self.recs,
                     self.v320,
-                ) | prop_bit;
+                ) | prop_bit
+                    | type_bit;
             }
         }
         for &d in &self.compiler_partials[partials_start..] {
@@ -5689,8 +5718,23 @@ impl OwnedProgram {
         if ni >= self.name_flags.len() {
             self.name_flags.resize(ni + 1, 0);
         }
+        if matches!(kind, DeclKind::Thm(_)) {
+            if let Some(slot) = self.decl_sort_arity.get_mut(v2_idx) {
+                *slot = SORT_ARITY_NONE;
+            }
+        }
         let prop_bit = if self.decl_prop_dom.get(v2_idx).copied().unwrap_or(0) != 0 {
             NAME_FLAG_HAS_PROP_DOM
+        } else {
+            0
+        };
+        let sa = self
+            .decl_sort_arity
+            .get(v2_idx)
+            .copied()
+            .unwrap_or(SORT_ARITY_NONE);
+        let type_bit = if sa != SORT_ARITY_NONE && (sa & SORT_ARITY_TYPE_BIT) != 0 {
+            NAME_FLAG_TYPE_IND
         } else {
             0
         };
@@ -5704,12 +5748,8 @@ impl OwnedProgram {
             &self.ctors,
             &self.recs,
             self.v320,
-        ) | prop_bit;
-        if matches!(kind, DeclKind::Thm(_)) {
-            if let Some(slot) = self.decl_sort_arity.get_mut(v2_idx) {
-                *slot = SORT_ARITY_NONE;
-            }
-        }
+        ) | prop_bit
+            | type_bit;
     }
 
     pub(crate) fn rebuild_name_flags(&mut self, levels: &[LevelNode]) {
@@ -5752,6 +5792,12 @@ impl OwnedProgram {
             let ni = d.name as usize;
             if ni < self.name_flags.len() {
                 let prop_bit = if mask != 0 { NAME_FLAG_HAS_PROP_DOM } else { 0 };
+                let sa = self.decl_sort_arity[idx];
+                let type_bit = if sa != SORT_ARITY_NONE && (sa & SORT_ARITY_TYPE_BIT) != 0 {
+                    NAME_FLAG_TYPE_IND
+                } else {
+                    0
+                };
                 self.name_flags[ni] = decl_kind_flag(
                     d.kind,
                     d.ty,
@@ -5762,7 +5808,8 @@ impl OwnedProgram {
                     &self.ctors,
                     &self.recs,
                     self.v320,
-                ) | prop_bit;
+                ) | prop_bit
+                    | type_bit;
             }
         }
         for &d in &self.compiler_partials {
