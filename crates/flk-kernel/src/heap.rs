@@ -190,6 +190,25 @@ pub(crate) struct Reg2Slot {
 }
 
 const _: () = assert!(std::mem::size_of::<Reg2Slot>() == 16);
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const REG36_CACHE_BITS: u32 = 15;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const REG36_CACHE_BITS: u32 = 12;
+pub(crate) const REG36_CACHE_LEN: usize = 1 << REG36_CACHE_BITS;
+
+/// 32-byte direct-mapped 3..=6-argument application interning slot for `Check::reg_fixed::<3..=6>`.
+/// `f == 0` denotes an empty slot; unused trailing `xs[N..6]` are `0` (all valid `Val` IDs are `>= 1`),
+/// uniquely distinguishing arities 3, 4, 5, and 6 with zero tag/padding bytes.
+#[repr(C, align(32))]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Reg36Slot {
+    pub(crate) f: V,
+    pub(crate) xs: [V; 6],
+    pub(crate) v: V,
+}
+
+const _: () = assert!(std::mem::size_of::<Reg36Slot>() == 32);
 pub(crate) const PROJ_DEF_BITS: u32 = 14;
 pub(crate) const PROJ_DEF_LEN: usize = 1 << PROJ_DEF_BITS;
 #[cfg(not(target_arch = "wasm32"))]
@@ -431,6 +450,7 @@ pub(crate) struct Heap {
     /// L2-resident 256 KiB (64 KiB on wasm32) direct-mapped `(f, x0, x1) -> Val::App(f, [x0, x1])`
     /// cache bypassing `DenseIndex` + `slots` + `args` triple-indirection on `Check::reg2`.
     pub(crate) reg2_cache: Option<Box<[Reg2Slot; REG2_CACHE_LEN]>>,
+    pub(crate) reg36_cache: Option<Box<[Reg36Slot; REG36_CACHE_LEN]>>,
     /// L2-resident 384 KiB direct-mapped `(def_name, field_idx, args_len, sname)` cache for
     /// `try_lazy_proj_def_chain` (immutable per `ProgramView`; cleared on program invalidation).
     pub(crate) proj_def_cache: Option<Box<[ProjDefCacheSlot; PROJ_DEF_LEN]>>,
@@ -613,6 +633,7 @@ impl Heap {
             const_cache: None,
             reg1_cache: None,
             reg2_cache: None,
+            reg36_cache: None,
             proj_def_cache: None,
             fast_prefix_cache: None,
             slow_prefix_cache: None,
@@ -785,6 +806,9 @@ impl Heap {
         if let Some(cache) = self.reg2_cache.as_deref_mut() {
             cache.fill(Reg2Slot::default());
         }
+        if let Some(cache) = self.reg36_cache.as_deref_mut() {
+            cache.fill(Reg36Slot::default());
+        }
         if let Some(cache) = self.replace_cache.as_deref_mut() {
             cache.fill(ReplaceSlot::default());
         }
@@ -894,6 +918,7 @@ impl Heap {
         self.const_cache = None;
         self.reg1_cache = None;
         self.reg2_cache = None;
+        self.reg36_cache = None;
         self.replace_cache = None;
         self.clear_tables(self.table_cap, self.table_cap, true, true);
         if self.env.capacity() > 131_072 {
@@ -938,6 +963,7 @@ impl Heap {
         self.const_cache = None;
         self.reg1_cache = None;
         self.reg2_cache = None;
+        self.reg36_cache = None;
         self.replace_cache = None;
         self.clear_tables(131_072, 131_072, true, true);
         if self.slots.capacity() > 65_536 {
@@ -1021,6 +1047,15 @@ impl Heap {
             .into_boxed_slice()
             .try_into()
             .expect("fixed reg2_cache size")
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_reg36_cache() -> Box<[Reg36Slot; REG36_CACHE_LEN]> {
+        vec![Reg36Slot::default(); REG36_CACHE_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed reg36_cache size")
     }
 
     #[cold]
