@@ -26,7 +26,6 @@ use crate::source::{
 pub(crate) const MAX_COPY_VARS: u32 = 30;
 
 /// Default maximum new AST nodes walked per open binder resolution.
-/// Default maximum new AST nodes walked per open binder resolution.
 pub(crate) const DEFAULT_COPY_BUDGET: u32 = 24;
 
 const KIND_APP: u32 = 0 << 30;
@@ -175,7 +174,7 @@ fn rel_masks_u64(ma: u64, mb: u64) -> (u32, u32) {
     (ra, rb)
 }
 
-/// 20-byte exact-key dedup slot (2 ways = 40 bytes, fits inside a single 64B cache line).
+/// 20-byte exact-key dedup slot; 3 ways + 4-byte pad form one 64B cache-line bucket.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 struct CopySlot {
@@ -187,6 +186,16 @@ struct CopySlot {
 }
 
 const _: () = assert!(std::mem::size_of::<CopySlot>() == 20);
+
+/// Cache-line-aligned 3-way dedup bucket (`64B`, zero cache-line splits, power-of-2 stride).
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, Default)]
+struct CopyBucket3 {
+    slots: [CopySlot; 3],
+    _pad: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<CopyBucket3>() == 64);
 
 /// 8-byte 2-way MRU memo slot:
 /// - `e == u32::MAX`: empty slot
@@ -341,7 +350,7 @@ macro_rules! define_copy_storage {
 }
 
 define_copy_storage!(CopyMemoStorage, [CopyMemo; 2], [CopyMemo::default(); 2]);
-define_copy_storage!(CopyDedupStorage, [CopySlot; 2], [CopySlot::default(); 2]);
+define_copy_storage!(CopyDedupStorage, CopyBucket3, CopyBucket3::default());
 
 impl CopyMemoStorage {
     #[inline(always)]
@@ -400,7 +409,7 @@ impl CopyTables {
 
     #[inline(always)]
     fn intern_key(&mut self, e: E, fa: E, fb: E, ra_kind: u32, rb: u32) -> E {
-        let bucket = self.dedup.get_mut(hash_copy_slot(fa, fb, ra_kind, rb));
+        let bucket = &mut self.dedup.get_mut(hash_copy_slot(fa, fb, ra_kind, rb)).slots;
         let s0 = bucket[0];
         if s0.rep_plus1 != 0 && s0.fa == fa && s0.fb == fb && s0.ra_kind == ra_kind && s0.rb == rb {
             return s0.rep_plus1 - 1;
@@ -408,6 +417,10 @@ impl CopyTables {
         let s1 = bucket[1];
         if s1.rep_plus1 != 0 && s1.fa == fa && s1.fb == fb && s1.ra_kind == ra_kind && s1.rb == rb {
             return s1.rep_plus1 - 1;
+        }
+        let s2 = bucket[2];
+        if s2.rep_plus1 != 0 && s2.fa == fa && s2.fb == fb && s2.ra_kind == ra_kind && s2.rb == rb {
+            return s2.rep_plus1 - 1;
         }
         let new_slot = CopySlot {
             fa,
@@ -418,8 +431,10 @@ impl CopyTables {
         };
         if s0.rep_plus1 == 0 {
             bucket[0] = new_slot;
-        } else {
+        } else if s1.rep_plus1 == 0 {
             bucket[1] = new_slot;
+        } else {
+            bucket[2] = new_slot;
         }
         e
     }
