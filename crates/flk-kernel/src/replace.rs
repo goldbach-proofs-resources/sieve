@@ -63,29 +63,15 @@ impl Check<'_> {
                 return Ok(v);
             }
         }
-        let h0 = (u64::from(v) | (u64::from(local) << 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let idx = (((h0 ^ u64::from(arg)).wrapping_mul(0x9e37_79b9_7f4a_7c15))
-            >> (64 - crate::heap::REPLACE_CACHE_BITS)) as usize;
-        if let Some(cache) = self.h.replace_cache.as_deref() {
-            let s = cache[idx];
-            if s.v == v && s.local == local && s.arg == arg {
-                return Ok(s.res);
-            }
-        }
-        if !self.h.replaced.is_empty() {
-            if let Some(&r) = self.h.replaced.get(&(v, local, arg)) {
-                return Ok(r);
-            }
+        let cached = self.h.replaced.get(v, local, arg);
+        if cached != 0 {
+            return Ok(cached);
         }
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return self.replace_iter(v, local, arg);
         }
         let start_steps = self.steps;
-        let is_root = self.replace_root_steps == 0;
-        if is_root {
-            self.replace_root_steps = start_steps.max(1);
-        }
-        let res = self.with_native_frame(|this| match this.node(v) {
+        let r = self.with_native_frame(|this| match this.node(v) {
             Val::App(f, ..) => {
                 let mut xs = this.args(v);
                 let g = this.replace(f, local, arg)?;
@@ -133,36 +119,13 @@ impl Check<'_> {
             | Val::Big(_)
             | Val::Str(_)
             | Val::Bytes(_) => Ok(v),
-        });
-        if is_root {
-            self.replace_root_steps = 0;
-            if !self.h.replaced.is_empty() {
-                if self.h.replaced.capacity() > 32_768 {
-                    self.h.replaced = rustc_hash::FxHashMap::default();
-                } else {
-                    self.h.replaced.clear();
-                }
-            }
-        }
-        let r = res?;
+        })?;
         if r == v
             && (!self.h.replace_lacks.is_empty() || self.steps.saturating_sub(start_steps) >= 4_096)
         {
             self.record_replace_lacks(v, local);
         }
-        let cache = self
-            .h
-            .replace_cache
-            .get_or_insert_with(crate::Heap::alloc_replace_cache);
-        cache[idx] = crate::heap::ReplaceSlot {
-            v,
-            local,
-            arg,
-            res: r,
-        };
-        if !is_root && self.steps.saturating_sub(self.replace_root_steps) >= 256 {
-            self.h.replaced.insert((v, local, arg), r);
-        }
+        self.h.replaced.insert((v, local, arg), r);
         Ok(r)
     }
 
@@ -252,65 +215,68 @@ impl Check<'_> {
                 || local_id.is_some_and(|i| absent(self.top(cur), i))
             {
                 result = cur;
-            } else if let Some(&cached) = self.h.replaced.get(&(cur, local, arg)) {
-                result = cached;
             } else {
-                match self.node(cur) {
-                    Val::App(f, ..) => {
-                        let slice = self.slice(cur);
-                        let mut pending = Vec::with_capacity(slice.len());
-                        for &x in slice.iter().rev() {
-                            pending.push(x);
+                let cached = self.h.replaced.get(cur, local, arg);
+                if cached != 0 {
+                    result = cached;
+                } else {
+                    match self.node(cur) {
+                        Val::App(f, ..) => {
+                            let slice = self.slice(cur);
+                            let mut pending = Vec::with_capacity(slice.len());
+                            for &x in slice.iter().rev() {
+                                pending.push(x);
+                            }
+                            let cap = slice.len() + 1;
+                            stack.push(Frame::App {
+                                orig: cur,
+                                pending,
+                                done: Vec::with_capacity(cap),
+                            });
+                            cur = f;
+                            continue 'dispatch;
                         }
-                        let cap = slice.len() + 1;
-                        stack.push(Frame::App {
-                            orig: cur,
-                            pending,
-                            done: Vec::with_capacity(cap),
-                        });
-                        cur = f;
-                        continue 'dispatch;
-                    }
-                    Val::Proj(name, idx, x) => {
-                        stack.push(Frame::Proj {
-                            orig: cur,
-                            name,
-                            idx,
-                        });
-                        cur = x;
-                        continue 'dispatch;
-                    }
-                    Val::Let(d, x, b) => {
-                        stack.push(Frame::Let1 { orig: cur, x, b });
-                        cur = d;
-                        continue 'dispatch;
-                    }
-                    Val::Lam(d, scope) => {
-                        stack.push(Frame::BinderDom {
-                            orig: cur,
-                            is_pi: false,
-                            scope,
-                        });
-                        cur = d;
-                        continue 'dispatch;
-                    }
-                    Val::Pi(d, scope) => {
-                        stack.push(Frame::BinderDom {
-                            orig: cur,
-                            is_pi: true,
-                            scope,
-                        });
-                        cur = d;
-                        continue 'dispatch;
-                    }
-                    Val::Sort(_)
-                    | Val::Local(..)
-                    | Val::Const(..)
-                    | Val::Small(_)
-                    | Val::Big(_)
-                    | Val::Str(_)
-                    | Val::Bytes(_) => {
-                        result = cur;
+                        Val::Proj(name, idx, x) => {
+                            stack.push(Frame::Proj {
+                                orig: cur,
+                                name,
+                                idx,
+                            });
+                            cur = x;
+                            continue 'dispatch;
+                        }
+                        Val::Let(d, x, b) => {
+                            stack.push(Frame::Let1 { orig: cur, x, b });
+                            cur = d;
+                            continue 'dispatch;
+                        }
+                        Val::Lam(d, scope) => {
+                            stack.push(Frame::BinderDom {
+                                orig: cur,
+                                is_pi: false,
+                                scope,
+                            });
+                            cur = d;
+                            continue 'dispatch;
+                        }
+                        Val::Pi(d, scope) => {
+                            stack.push(Frame::BinderDom {
+                                orig: cur,
+                                is_pi: true,
+                                scope,
+                            });
+                            cur = d;
+                            continue 'dispatch;
+                        }
+                        Val::Sort(_)
+                        | Val::Local(..)
+                        | Val::Const(..)
+                        | Val::Small(_)
+                        | Val::Big(_)
+                        | Val::Str(_)
+                        | Val::Bytes(_) => {
+                            result = cur;
+                        }
                     }
                 }
             }
@@ -646,8 +612,8 @@ mod tests {
         assert_ne!(v4, v5);
         assert_ne!(v5, v6);
 
-        // 2. `ReplaceCache` fast hit + heavy shared binary DAG (`2^300` leaves, 300 nodes)
-        // spilling to exact `Heap::replaced` without exponential blowup.
+        // 2. `ReplaceTable` exact DAG memoization (`2^300` leaves, 300 nodes): completes in
+        // linear time with zero evictions on both native and `force-iter` paths.
         let x = c.local(1);
         let mut dag = x;
         for _ in 0..300 {
@@ -656,24 +622,19 @@ mod tests {
         let steps_before = c.steps;
         let replaced = c.replace(dag, x, a1).unwrap();
         let steps_dag = c.steps - steps_before;
-        #[cfg(not(feature = "force-iter"))]
-        assert!(c.h.replace_cache.is_some());
+        assert!(c.h.replaced.len() >= 300);
         assert!(
             steps_dag < 5_000,
-            "shared binary DAG replace must spill to exact map in linear time (took {steps_dag})"
+            "shared binary DAG replace must stay linear with exact ReplaceTable (took {steps_dag})"
         );
-        // Repeated call hits `ReplaceCache` in O(1) without re-walking on native depth.
-        #[cfg(not(feature = "force-iter"))]
-        {
-            let steps_hit_before = c.steps;
-            assert_eq!(c.replace(dag, x, a1).unwrap(), replaced);
-            assert_eq!(c.steps, steps_hit_before);
-        }
-        #[cfg(feature = "force-iter")]
+        // Repeated call hits `ReplaceTable` in O(1) without re-walking.
+        let steps_hit_before = c.steps;
         assert_eq!(c.replace(dag, x, a1).unwrap(), replaced);
+        assert_eq!(c.steps, steps_hit_before);
 
-        // 3. `Heap::clear()` and `clear_for_reuse()` cleanly invalidate both caches.
+        // 3. `Heap::clear()` and `clear_for_reuse()` cleanly invalidate both tables.
         c.h.clear();
+        assert_eq!(c.h.replaced.len(), 0);
         assert!(c.h.reg36_cache.is_some());
         let f_after = c.v_const(nf.0, 0);
         let b1 = c.v(Val::Small(10));
@@ -683,6 +644,6 @@ mod tests {
         assert_eq!(c.reg_fixed(f_after, &[b1, b2, b3]), nv3);
         c.h.clear_for_reuse();
         assert!(c.h.reg36_cache.is_none());
-        assert!(c.h.replace_cache.is_none());
+        assert_eq!(c.h.replaced.len(), 0);
     }
 }
