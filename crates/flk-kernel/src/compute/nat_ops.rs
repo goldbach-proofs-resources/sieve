@@ -750,6 +750,73 @@ impl<'a> Machine<'a> {
                     NatOp::Pow | NatOp::Div | NatOp::Mod | NatOp::Gcd | NatOp::Shl | NatOp::Shr => {
                     }
                 }
+            } else if matches!(op, NatOp::Beq | NatOp::Ble) {
+                // High-word-first zero-allocation slice comparison for `(Big|Shifted|MaskedShift)`
+                // pairs without materializing either operand into a temporary `Vec` or `BigUint`.
+                let la = self.s.bigs.limbs(ia);
+                let lb = self.s.bigs.limbs(ib);
+                let bits_a = limbs_bit_len(la);
+                let bits_b = limbs_bit_len(lb);
+                if max_a
+                    .is_some_and(|w| w != 0 && u64::from(off_a) < bits_a && u64::from(w) > MAX_BITS)
+                    || max_b.is_some_and(|w| {
+                        w != 0 && u64::from(off_b) < bits_b && u64::from(w) > MAX_BITS
+                    })
+                {
+                    return None;
+                }
+                let avail_a = bits_a.saturating_sub(u64::from(off_a));
+                let avail_b = bits_b.saturating_sub(u64::from(off_b));
+                let eff_a = match max_a {
+                    Some(w) => avail_a.min(u64::from(w)),
+                    None => avail_a,
+                };
+                let eff_b = match max_b {
+                    Some(w) => avail_b.min(u64::from(w)),
+                    None => avail_b,
+                };
+                let words_a = (eff_a as usize).div_ceil(64);
+                let words_b = (eff_b as usize).div_ceil(64);
+                let n_words = words_a.max(words_b);
+                let mut ord = std::cmp::Ordering::Equal;
+                for w_idx in (0..n_words).rev() {
+                    let bit_pos = (w_idx as u64) * 64;
+                    let wa = if bit_pos >= eff_a {
+                        0
+                    } else {
+                        let rem = eff_a - bit_pos;
+                        let raw = u64::from(off_a)
+                            .checked_add(bit_pos)
+                            .map_or(0, |sh| limbs_shr_to_u64(la, sh));
+                        if rem >= 64 {
+                            raw
+                        } else {
+                            raw & ((1u64 << rem) - 1)
+                        }
+                    };
+                    let wb = if bit_pos >= eff_b {
+                        0
+                    } else {
+                        let rem = eff_b - bit_pos;
+                        let raw = u64::from(off_b)
+                            .checked_add(bit_pos)
+                            .map_or(0, |sh| limbs_shr_to_u64(lb, sh));
+                        if rem >= 64 {
+                            raw
+                        } else {
+                            raw & ((1u64 << rem) - 1)
+                        }
+                    };
+                    if wa != wb {
+                        ord = wa.cmp(&wb);
+                        break;
+                    }
+                }
+                return self.boolean(if matches!(op, NatOp::Beq) {
+                    ord == std::cmp::Ordering::Equal
+                } else {
+                    ord != std::cmp::Ordering::Greater
+                });
             } else if matches!(op, NatOp::And)
                 && ((off_b == 0 && max_b.is_none()) || (off_a == 0 && max_a.is_none()))
             {

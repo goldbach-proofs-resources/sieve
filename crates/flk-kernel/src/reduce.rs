@@ -781,7 +781,7 @@ impl Check<'_> {
     /// eligible for projection, returning either the source `E` of field `idx` or an
     /// index into the over-applied `Val` tail (`0..extra_args`).
     #[inline]
-    fn match_ctor_field_src(
+    pub(crate) fn match_ctor_field_src(
         &self,
         expr_e: E,
         sname: Name,
@@ -800,11 +800,13 @@ impl Check<'_> {
         let want_idx = (ctor.params as usize).checked_add(field_idx as usize)?;
         let ctor_decl = self.decl(ctor_name).ok()?;
         let expected_lvls = self.p.lists.get(ctor_decl.params).len();
+        let sat_total = (ctor.params as usize).checked_add(ctor.fields as usize)?;
+        let pred_src_argc = sat_total.checked_sub(extra_args);
+        let pred_rev_pos = pred_src_argc.and_then(|s| (want_idx < s).then(|| s - 1 - want_idx));
 
         let mut cur = expr_e;
         let mut src_argc = 0usize;
-        let mut inline_rev = [0u32; 32];
-        let mut spill_rev: Vec<E> = Vec::new();
+        let mut pred_cand: Option<E> = None;
         loop {
             let node = self.p.expr(cur);
             if node.tag() != TAG_APP {
@@ -816,10 +818,8 @@ impl Check<'_> {
                 }
                 break;
             }
-            if src_argc < inline_rev.len() {
-                inline_rev[src_argc] = node.b();
-            } else {
-                spill_rev.push(node.b());
+            if pred_rev_pos == Some(src_argc) {
+                pred_cand = Some(node.b());
             }
             src_argc += 1;
             if src_argc > crate::MAX_CALL_ARITY {
@@ -833,13 +833,17 @@ impl Check<'_> {
         if want_idx >= src_argc {
             return Some(Err(want_idx - src_argc));
         }
+        if pred_src_argc == Some(src_argc) {
+            return Some(Ok(pred_cand?));
+        }
+        // Rare over-saturated / under-saturated constructor application: relocate target arg
+        // with a second zero-allocation walk using the exact measured `src_argc`.
         let rev_pos = src_argc - 1 - want_idx;
-        let field_e = if rev_pos < inline_rev.len() {
-            inline_rev[rev_pos]
-        } else {
-            spill_rev[rev_pos - inline_rev.len()]
-        };
-        Some(Ok(field_e))
+        let mut walk = expr_e;
+        for _ in 0..rev_pos {
+            walk = self.p.expr(walk).a();
+        }
+        Some(Ok(self.p.expr(walk).b()))
     }
 
     /// Lazy single-field extraction for `Val::Proj(sname, idx, x)` when `x` is an uncached

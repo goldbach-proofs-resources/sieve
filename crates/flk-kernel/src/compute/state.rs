@@ -106,22 +106,25 @@ impl SharedNaturals {
         self.store.read().ok()?.1.get(&name).cloned()
     }
 
-    pub(super) fn save(&self, name: Name, n: &BigUint) {
+    pub(super) fn save(&self, name: Name, n: BigUint) {
         let bytes = (n.bits() as usize).div_ceil(8);
         if bytes < 256 {
             return;
         }
-        let Ok(mut guard) = self.store.write() else {
-            return;
-        };
-        if guard.0 + bytes > (64 << 20) || guard.1.contains_key(&name) {
-            return;
+        let mut val = Some(Arc::new(n));
+        if let Ok(mut guard) = self.store.write() {
+            if guard.0 + bytes <= (64 << 20) && !guard.1.contains_key(&name) {
+                if let Some(arc) = val.take() {
+                    guard.0 += bytes;
+                    guard.1.insert(name, arc);
+                    let (word, mask) = Self::bloom_slot(name);
+                    self.bloom[word].fetch_or(mask, Ordering::Release);
+                    self.active.store(true, Ordering::Release);
+                }
+            }
         }
-        guard.0 += bytes;
-        guard.1.insert(name, Arc::new(n.clone()));
-        let (word, mask) = Self::bloom_slot(name);
-        self.bloom[word].fetch_or(mask, Ordering::Release);
-        self.active.store(true, Ordering::Release);
+        // Drop any rejected large `BigUint` strictly after releasing the write lock.
+        drop(val);
     }
 
     /// Evict cached entries for ephemeral `NameId`s `>= cutoff` on transactional rollback

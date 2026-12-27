@@ -148,12 +148,95 @@ impl IdMap {
         )
     }
 
-    pub(super) fn init_dense_identity(&mut self, len: usize) {
+    #[inline]
+    pub(super) fn init_suffix_after_prefix(&mut self, prefix_len: usize) {
         debug_assert!(self.dense.is_empty() && self.sparse.is_empty());
         self.direct_len = None;
-        self.dense.reserve(len);
-        self.dense.extend(0..len as u32);
-        self.count = len;
+        self.count = prefix_len;
+    }
+
+    #[inline]
+    pub(super) fn get_with_prefix(
+        &self,
+        ext: u64,
+        prefix: u32,
+        line_no: usize,
+    ) -> Result<u32, KernelError> {
+        let p64 = u64::from(prefix);
+        if ext < p64 {
+            return Ok(ext as u32);
+        }
+        let rel = ext - p64;
+        if rel < self.dense.len() as u64 {
+            let v = self.dense[rel as usize];
+            if v != UNSET_ID {
+                return Ok(v);
+            }
+        }
+        if !self.sparse.is_empty() {
+            if let Some(&v) = self.sparse.get(&ext) {
+                return Ok(v);
+            }
+        }
+        Err(KernelError::new(
+            "PARSE_ERROR",
+            format!("line {line_no}: undefined {} id {ext}", self.kind),
+        ))
+    }
+
+    #[inline]
+    pub(super) fn set_with_prefix(
+        &mut self,
+        ext: u64,
+        internal: u32,
+        prefix: u32,
+        line_no: usize,
+    ) -> Result<(), KernelError> {
+        let p64 = u64::from(prefix);
+        if ext < p64 {
+            return Err(self.duplicate_err(ext, line_no));
+        }
+        if ext < DENSE_ID_LIMIT as u64 {
+            let abs_idx = ext as usize;
+            let rel_idx = (ext - p64) as usize;
+            if rel_idx == self.dense.len() {
+                if !self.sparse.is_empty() && self.sparse.contains_key(&ext) {
+                    return Err(self.duplicate_err(ext, line_no));
+                }
+                self.dense.push(internal);
+                self.count += 1;
+                return Ok(());
+            }
+            if rel_idx < self.dense.len() {
+                if self.dense[rel_idx] != UNSET_ID
+                    || (!self.sparse.is_empty() && self.sparse.contains_key(&ext))
+                {
+                    return Err(self.duplicate_err(ext, line_no));
+                }
+                self.dense[rel_idx] = internal;
+                self.count += 1;
+                return Ok(());
+            }
+            let max_dense_idx = (self.count + 4096).saturating_mul(8);
+            if rel_idx - self.dense.len() <= MAX_DENSE_GAP && abs_idx < max_dense_idx {
+                if !self.sparse.is_empty() && self.sparse.contains_key(&ext) {
+                    return Err(self.duplicate_err(ext, line_no));
+                }
+                self.dense.resize(rel_idx + 1, UNSET_ID);
+                self.dense[rel_idx] = internal;
+                self.count += 1;
+                return Ok(());
+            }
+        }
+        let rel = ext - p64;
+        if (rel < self.dense.len() as u64 && self.dense[rel as usize] != UNSET_ID)
+            || self.sparse.contains_key(&ext)
+        {
+            return Err(self.duplicate_err(ext, line_no));
+        }
+        self.sparse.insert(ext, internal);
+        self.count += 1;
+        Ok(())
     }
 
     #[inline]
@@ -174,51 +257,17 @@ impl IdMap {
             }
             self.materialize_direct(n as usize);
         }
-        if ext < DENSE_ID_LIMIT as u64 {
-            let idx = ext as usize;
-            if idx == self.dense.len() {
-                if !self.sparse.is_empty() && self.sparse.contains_key(&ext) {
-                    return Err(self.duplicate_err(ext, line_no));
-                }
-                self.dense.push(internal);
-                self.count += 1;
-                return Ok(());
-            }
-            if idx < self.dense.len() {
-                if self.dense[idx] != UNSET_ID
-                    || (!self.sparse.is_empty() && self.sparse.contains_key(&ext))
-                {
-                    return Err(self.duplicate_err(ext, line_no));
-                }
-                self.dense[idx] = internal;
-                self.count += 1;
-                return Ok(());
-            }
-            let max_dense_idx = (self.count + 4096).saturating_mul(8);
-            if idx - self.dense.len() <= MAX_DENSE_GAP && idx < max_dense_idx {
-                if !self.sparse.is_empty() && self.sparse.contains_key(&ext) {
-                    return Err(self.duplicate_err(ext, line_no));
-                }
-                self.dense.resize(idx + 1, UNSET_ID);
-                self.dense[idx] = internal;
-                self.count += 1;
-                return Ok(());
-            }
-        }
-        if (ext < self.dense.len() as u64 && self.dense[ext as usize] != UNSET_ID)
-            || self.sparse.insert(ext, internal).is_some()
-        {
-            return Err(self.duplicate_err(ext, line_no));
-        }
-        self.count += 1;
-        Ok(())
+        self.set_with_prefix(ext, internal, 0, line_no)
     }
 }
 
 pub(super) struct ExprIdMap {
     /// When `Some(n)`, external `ie` IDs `0..n` map identically to `ExprId(0..n)` with
-    /// zero backing table allocation. Falls back lazily to `IdMap` on any gap/sparse ID.
+    /// zero backing table allocation. When leaving the contiguous fast path on the first
+    /// gap or non-identity ID, freezes `identity_prefix = n` so `0..n` remains O(1) implicit
+    /// without allocating a `4n`-byte dense table; only IDs `>= identity_prefix` live in `fallback`.
     pub(super) direct_len: Option<u32>,
+    identity_prefix: u32,
     fallback: IdMap,
 }
 
@@ -226,8 +275,14 @@ impl ExprIdMap {
     pub(super) fn new() -> Self {
         Self {
             direct_len: Some(0),
+            identity_prefix: 0,
             fallback: IdMap::new("expr", 0, None),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fallback_dense_len(&self) -> usize {
+        self.fallback.dense.len()
     }
 
     #[inline(always)]
@@ -241,7 +296,8 @@ impl ExprIdMap {
                 format!("line {line_no}: undefined expr id {ext}"),
             ));
         }
-        self.fallback.get(ext, line_no)
+        self.fallback
+            .get_with_prefix(ext, self.identity_prefix, line_no)
     }
 
     #[inline(always)]
@@ -259,10 +315,12 @@ impl ExprIdMap {
             if ext < u64::from(n) {
                 return Err(self.fallback.duplicate_err(ext, line_no));
             }
-            self.fallback.init_dense_identity(n as usize);
+            self.identity_prefix = n;
+            self.fallback.init_suffix_after_prefix(n as usize);
             self.direct_len = None;
         }
-        self.fallback.set(ext, internal, line_no)
+        self.fallback
+            .set_with_prefix(ext, internal, self.identity_prefix, line_no)
     }
 }
 
