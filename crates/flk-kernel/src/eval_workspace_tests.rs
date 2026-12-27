@@ -3920,3 +3920,252 @@ fn v10_multi_lambda_beta_peel_with_captured_env_and_outer_bvar() {
         "2-lambda peel returning outer BVar(2) must resolve directly to captured y"
     );
 }
+
+#[test]
+fn v10_not_unit_like_val_keeps_str_and_bytes_eligible_for_unit_like_eta() {
+    use crate::types::{
+        ind_flags, BinderInfo, ConstructorInfo, Decl, InductiveInfo, LevelId, LevelNode,
+        RecursorInfo, RecursorRule,
+    };
+    use crate::Val;
+
+    // Under Lean 4.38 (`v320`) recursive `is_unit_like`, a custom prelude where `List` is a
+    // 0-field structure (`has_eta = true`) makes `String` (`String.mk : List Char -> String`)
+    // unit-like as well. Comparing `Val::Str("hello")` against `x : String` must NOT be
+    // short-circuited by `not_unit_like_val`.
+    let mut a = GlobalArena::new();
+    a.format_version = Some(Box::from("3.2.0"));
+    let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = a.intern_sort(l1);
+    let n_u = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let lvl_u = a.intern_level(LevelNode::Param(n_u));
+    let lvl_u_succ = a.intern_level(LevelNode::Succ(lvl_u));
+    let sort_u = a.intern_sort(lvl_u);
+    let type_u = a.intern_sort(lvl_u_succ);
+    let b0 = a.intern_bvar(0);
+    let b1 = a.intern_bvar(1);
+    let b2 = a.intern_bvar(2);
+    let b3 = a.intern_bvar(3);
+
+    let n_nat = a.intern_name_str(NameId::ANONYMOUS, "Nat");
+    let n_char = a.intern_name_str(NameId::ANONYMOUS, "Char");
+    let n_list = a.intern_name_str(NameId::ANONYMOUS, "List");
+    let n_list_nil = a.intern_name_str(n_list, "nil");
+    let n_list_rec = a.intern_name_str(n_list, "rec");
+    let n_str = a.intern_name_str(NameId::ANONYMOUS, "String");
+    let n_str_mk = a.intern_name_str(n_str, "mk");
+    let n_str_rec = a.intern_name_str(n_str, "rec");
+    let n_x = a.intern_name_str(NameId::ANONYMOUS, "x");
+
+    a.push_decl(Decl::Axiom {
+        name: n_nat,
+        level_params: Box::default(),
+        ty: type0,
+        is_unsafe: false,
+    });
+    a.push_decl(Decl::Axiom {
+        name: n_char,
+        level_params: Box::default(),
+        ty: type0,
+        is_unsafe: false,
+    });
+
+    // 0-field `structure List.{u} (α : Type u) : Type u | nil` with `HAS_ETA`.
+    let list_ty = a.intern_forall(NameId::ANONYMOUS, type_u, type_u, BinderInfo::Default);
+    let e_list_u = a.intern_const(n_list, &[lvl_u]);
+    let list_b0 = a.intern_app(e_list_u, b0);
+    let nil_ty = a.intern_forall(NameId::ANONYMOUS, type_u, list_b0, BinderInfo::Default);
+    let e_list_nil_u = a.intern_const(n_list_nil, &[lvl_u]);
+    let list_b1 = a.intern_app(e_list_u, b1);
+    let list_b2 = a.intern_app(e_list_u, b2);
+    let list_mot_ty = a.intern_forall(NameId::ANONYMOUS, list_b0, sort_u, BinderInfo::Default);
+    let nil_b1 = a.intern_app(e_list_nil_u, b1);
+    let list_min_ty = a.intern_app(b0, nil_b1);
+    let list_ret = a.intern_app(b2, b0);
+    let lr2 = a.intern_forall(NameId::ANONYMOUS, list_b2, list_ret, BinderInfo::Default);
+    let lr1 = a.intern_forall(NameId::ANONYMOUS, list_min_ty, lr2, BinderInfo::Default);
+    let lr0 = a.intern_forall(NameId::ANONYMOUS, list_mot_ty, lr1, BinderInfo::Implicit);
+    let list_rec_ty = a.intern_forall(NameId::ANONYMOUS, type_u, lr0, BinderInfo::Implicit);
+    let list_rhs2 = a.intern_lam(NameId::ANONYMOUS, list_min_ty, b0, BinderInfo::Default);
+    let list_rhs1 = a.intern_lam(
+        NameId::ANONYMOUS,
+        list_mot_ty,
+        list_rhs2,
+        BinderInfo::Implicit,
+    );
+    let list_rhs = a.intern_lam(NameId::ANONYMOUS, type_u, list_rhs1, BinderInfo::Implicit);
+    let _ = list_b1;
+    a.set_ind_v320_flags(
+        n_list,
+        ind_flags::HAS_EXPLICIT_V320
+            | ind_flags::HAS_PROJECTIONS
+            | ind_flags::HAS_ETA
+            | ind_flags::HAS_LARGE_ELIM,
+    );
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: n_list,
+            level_params: Box::new([n_u]),
+            ty: list_ty,
+            num_params: 1,
+            num_indices: 0,
+            all: Box::new([n_list]),
+            ctors: Box::new([n_list_nil]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: n_list_nil,
+            level_params: Box::new([n_u]),
+            ty: nil_ty,
+            indep_ind: n_list,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 0,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: n_list_rec,
+            level_params: Box::new([n_u]),
+            ty: list_rec_ty,
+            all: Box::new([n_list]),
+            num_params: 1,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: n_list_nil,
+                nfields: 0,
+                rhs: list_rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // 1-field `structure String : Type 0 | mk (data : List Char)` with `HAS_ETA`.
+    let e_char = a.intern_const(n_char, &[]);
+    let e_list_char = {
+        let l0 = a.intern_const(n_list, &[LevelId::ZERO]);
+        a.intern_app(l0, e_char)
+    };
+    let e_str = a.intern_const(n_str, &[]);
+    let e_str_mk = a.intern_const(n_str_mk, &[]);
+    let mk_ty = a.intern_forall(NameId::ANONYMOUS, e_list_char, e_str, BinderInfo::Default);
+    let str_mot_ty = a.intern_forall(NameId::ANONYMOUS, e_str, sort_u, BinderInfo::Default);
+    let mk_b0 = a.intern_app(e_str_mk, b0);
+    let str_min_body = a.intern_app(b1, mk_b0);
+    let str_min_ty = a.intern_forall(
+        NameId::ANONYMOUS,
+        e_list_char,
+        str_min_body,
+        BinderInfo::Default,
+    );
+    let str_ret = a.intern_app(b2, b0);
+    let sr2 = a.intern_forall(NameId::ANONYMOUS, e_str, str_ret, BinderInfo::Default);
+    let sr1 = a.intern_forall(NameId::ANONYMOUS, str_min_ty, sr2, BinderInfo::Default);
+    let str_rec_ty = a.intern_forall(NameId::ANONYMOUS, str_mot_ty, sr1, BinderInfo::Implicit);
+    let str_rhs_body = a.intern_app(b1, b0);
+    let str_rhs1 = a.intern_lam(
+        NameId::ANONYMOUS,
+        e_list_char,
+        str_rhs_body,
+        BinderInfo::Default,
+    );
+    let str_rhs2 = a.intern_lam(NameId::ANONYMOUS, str_min_ty, str_rhs1, BinderInfo::Default);
+    let str_rhs = a.intern_lam(
+        NameId::ANONYMOUS,
+        str_mot_ty,
+        str_rhs2,
+        BinderInfo::Implicit,
+    );
+    let _ = b3;
+    a.set_ind_v320_flags(
+        n_str,
+        ind_flags::HAS_EXPLICIT_V320
+            | ind_flags::HAS_PROJECTIONS
+            | ind_flags::HAS_ETA
+            | ind_flags::HAS_LARGE_ELIM,
+    );
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: n_str,
+            level_params: Box::default(),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([n_str]),
+            ctors: Box::new([n_str_mk]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: n_str_mk,
+            level_params: Box::default(),
+            ty: mk_ty,
+            indep_ind: n_str,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: n_str_rec,
+            level_params: Box::new([n_u]),
+            ty: str_rec_ty,
+            all: Box::new([n_str]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: n_str_mk,
+                nfields: 1,
+                rhs: str_rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    a.push_decl(Decl::Axiom {
+        name: n_x,
+        level_params: Box::default(),
+        ty: e_str,
+        is_unsafe: false,
+    });
+    let lit_hello = a.intern_expr(ExprInput::LitStr("hello"));
+    let e_x = a.intern_const(n_x, &[]);
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let ns_shared = SharedNaturals::default();
+    let mut c = Check::new(&view, Primitives::new(&view), &ns_shared);
+    c.limit = view.decls.len() as u32;
+
+    let v_str = c.eval(lit_hello.0, 0).unwrap();
+    let v_bytes = c.v(Val::Bytes(0));
+    let v_nat = c.v(Val::Small(42));
+    let v_x = c.eval(e_x.0, 0).unwrap();
+    assert!(
+        !c.not_unit_like_val(v_str),
+        "Val::Str must remain eligible for extended unit-like eta"
+    );
+    assert!(
+        !c.not_unit_like_val(v_bytes),
+        "Val::Bytes must remain eligible for extended unit-like eta"
+    );
+    assert!(
+        c.not_unit_like_val(v_nat),
+        "Val::Small (Nat, 2 ctors) is never unit-like"
+    );
+    assert!(
+        c.eq(v_str, v_x).unwrap(),
+        "\"hello\" ≡ x must succeed via recursive unit-like eta when List is 0-field structure"
+    );
+}

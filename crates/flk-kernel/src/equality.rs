@@ -836,21 +836,16 @@ impl Check<'_> {
     }
 
     #[inline(always)]
-    fn not_unit_like_val(&self, v: V) -> bool {
+    pub(crate) fn not_unit_like_val(&self, v: V) -> bool {
         match self.node(v) {
-            Val::Sort(_)
-            | Val::Pi(..)
-            | Val::Small(_)
-            | Val::Big(_)
-            | Val::Str(_)
-            | Val::Bytes(_) => true,
+            Val::Sort(_) | Val::Pi(..) | Val::Small(_) | Val::Big(_) => true,
             Val::Local(_, ty) => matches!(self.node(ty), Val::Sort(_)),
             Val::Const(n, _) => (self.p.name_flag(n) & NAME_FLAG_IND) != 0,
             Val::App(f, ..) => matches!(
                 self.node(f),
                 Val::Const(n, _) if (self.p.name_flag(n) & NAME_FLAG_IND) != 0
             ),
-            Val::Lam(..) | Val::Let(..) | Val::Proj(..) => false,
+            Val::Lam(..) | Val::Let(..) | Val::Proj(..) | Val::Str(_) | Val::Bytes(_) => false,
         }
     }
 
