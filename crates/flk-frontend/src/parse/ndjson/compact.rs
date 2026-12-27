@@ -19,12 +19,6 @@ pub(super) fn load_u32(s: &[u8]) -> u32 {
     u32::from_le_bytes(bytes)
 }
 
-#[inline(always)]
-pub(super) fn load_u16(s: &[u8]) -> u16 {
-    let bytes: [u8; 2] = s[..2].try_into().unwrap();
-    u16::from_le_bytes(bytes)
-}
-
 /// Decode 8 pre-validated little-endian ASCII digits (`'1'..='9'` followed by 7 `'0'..='9'`)
 /// into `u32` with zero `tzcnt` and zero variable shift. Returns `None` on any non-digit or
 /// leading `'0'`.
@@ -571,10 +565,112 @@ impl<S: NdjsonSink> NdjsonParser<S> {
     /// `{"in":N,"num":...}\n` name definitions so contiguous name blocks stay out of `fast_expr_run`.
     #[inline(never)]
     fn fast_name_run<'a>(&mut self, mut rest: &'a [u8]) -> (&'a [u8], usize) {
+        const PFX_IN: u64 = u64::from_le_bytes(*b"{\"in\":\0\0");
+        const STR_PRE_0: u64 = u64::from_le_bytes(*b",\"str\":{");
+        const STR_PRE_1: u64 = u64::from_le_bytes(*b"\"pre\":\0\0");
+        const SEP_STR: u64 = u64::from_le_bytes(*b",\"str\":\"");
+        const MASK_6: u64 = 0x0000_ffff_ffff_ffff;
+        const _: () = assert!(b",\"str\":{\"pre\":".len() == 14);
+        const _: () = assert!(b",\"str\":\"".len() == 8);
+
         let Some(mut cur_name) = self.name_map.direct_len() else {
             return (rest, 0);
         };
         let mut count = 0usize;
+        while rest.len() >= 64 {
+            let w: &[u8; 64] = rest[..64].try_into().unwrap();
+            if (load_u64(&w[0..]) & MASK_6) != PFX_IN {
+                break;
+            }
+            let Some((id, n1)) = parse_u32_1to8(load_u64(&w[6..])) else {
+                break;
+            };
+            if id != cur_name {
+                break;
+            }
+            let p1 = 6 + n1;
+            if ((load_u64(&w[p1..]) ^ STR_PRE_0) | ((load_u64(&w[p1 + 8..]) ^ STR_PRE_1) & MASK_6))
+                == 0
+            {
+                let p_pre = p1 + 14;
+                let Some((pre, n2)) = parse_u32_1to8(load_u64(&w[p_pre..])) else {
+                    break;
+                };
+                if pre >= cur_name {
+                    break;
+                }
+                let p2 = p_pre + n2;
+                if load_u64(&w[p2..]) != SEP_STR {
+                    break;
+                }
+                let s_start = p2 + 8;
+                let mut j = s_start;
+                let mut found = false;
+                while j < 61 {
+                    let b = w[j];
+                    if b == b'"' {
+                        found = true;
+                        break;
+                    }
+                    if b < 0x20 || b == b'\\' || b >= 0x80 {
+                        break;
+                    }
+                    j += 1;
+                }
+                if found && w[j + 1] == b'}' && w[j + 2] == b'}' && w[j + 3] == b'\n' {
+                    let Ok(name_str) = std::str::from_utf8(&rest[s_start..j]) else {
+                        break;
+                    };
+                    let Ok(interned) = self.sink.intern_name_str(NameId(pre), name_str) else {
+                        break;
+                    };
+                    self.name_map.set_direct_unchecked_fresh(id, interned.0);
+                    cur_name += 1;
+                    count += 1;
+                    rest = &rest[j + 4..];
+                    continue;
+                }
+                let mut c = Compact(&rest[s_start..]);
+                let Some(name_str) = c.unescaped_str() else {
+                    break;
+                };
+                if c.take(b"}}\n").is_none() {
+                    break;
+                }
+                let Ok(interned) = self.sink.intern_name_str(NameId(pre), name_str) else {
+                    break;
+                };
+                self.name_map.set_direct_unchecked_fresh(id, interned.0);
+                cur_name += 1;
+                count += 1;
+                rest = c.0;
+                continue;
+            }
+            let mut c = Compact(&rest[p1..]);
+            if c.take(br#","num":{"i":"#).is_some() {
+                let Some(num) = c.number() else {
+                    break;
+                };
+                if c.take(br#","pre":"#).is_none() {
+                    break;
+                }
+                let Some(pre) = c.number_u32() else {
+                    break;
+                };
+                if pre >= cur_name || c.take(b"}}\n").is_none() {
+                    break;
+                }
+                let Ok(interned) = self.sink.intern_name_num(NameId(pre), num) else {
+                    break;
+                };
+                self.name_map.set_direct_unchecked_fresh(id, interned.0);
+                cur_name += 1;
+                count += 1;
+                rest = c.0;
+                continue;
+            }
+            break;
+        }
         while let Some(after_pfx) = rest.strip_prefix(br#"{"in":"#) {
             let mut c = Compact(after_pfx);
             let Some(id) = c.number_u32() else {
@@ -851,6 +947,7 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         const SEP_FN: u64 = u64::from_le_bytes(*b",\"fn\":\0\0");
         const MASK_6: u64 = 0x0000_ffff_ffff_ffff;
         const SEP_IE: u64 = u64::from_le_bytes(*b"},\"ie\":\0");
+        const SEP_IE_6: u64 = u64::from_le_bytes(*b",\"ie\":\0\0");
 
         let start_c = *cur;
         if ie.tot as usize != TOT || start_c >= LIMIT {
@@ -864,8 +961,14 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         }
         let mut head4 = ie.head4;
         let mut tail8 = ie.tail8;
-        let mut sep_ie_d0 = SEP_IE | (u64::from(head4 as u8) << 56);
-        let mut head_d1 = (head4 >> 8) as u8;
+        // For `TOT == 10` (`8`-digit `ie`), `sep_ie_word` holds `,"ie":d0 d1` (`w[37..45]` after
+        // the already-verified `w[36] == b'}'`), verifying the entire 17-byte `ie` tail in 2 `u64`
+        // loads with zero `head_d1` register. For `TOT == 8|9`, `sep_ie_word` holds `},"ie":d0`.
+        let mut sep_ie_word = if TOT == 10 {
+            SEP_IE_6 | (u64::from(head4 as u16) << 48)
+        } else {
+            SEP_IE | (u64::from(head4 as u8) << 56)
+        };
 
         while rest.len() >= 64 {
             let w: &[u8; 64] = rest[..64].try_into().unwrap();
@@ -874,9 +977,8 @@ impl<S: NdjsonSink> NdjsonParser<S> {
             }
             let (fun, arg, adv) = if TOT == 10 && (load_u64(&w[22..]) & MASK_6) == SEP_FN {
                 if w[36] == b'}' {
-                    let ie_diff = (load_u64(&w[36..]) ^ sep_ie_d0)
-                        | (load_u64(&w[45..]) ^ tail8)
-                        | u64::from(w[44] ^ head_d1);
+                    let ie_diff =
+                        (load_u64(&w[37..]) ^ sep_ie_word) | (load_u64(&w[45..]) ^ tail8);
                     if ie_diff != 0 {
                         break;
                     }
@@ -895,9 +997,9 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                         break;
                     };
                     let p_sep2 = 28 + n2;
-                    let ie_diff = (load_u64(&w[p_sep2..]) ^ sep_ie_d0)
+                    let ie_diff = (load_u64(&w[p_sep2 + 1..]) ^ sep_ie_word)
                         | (load_u64(&w[p_sep2 + 9..]) ^ tail8)
-                        | u64::from(w[p_sep2 + 8] ^ head_d1);
+                        | u64::from(w[p_sep2] ^ b'}');
                     if ie_diff != 0 {
                         break;
                     }
@@ -905,7 +1007,8 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                 }
             } else if TOT == 9 && (load_u64(&w[21..]) & MASK_6) == SEP_FN {
                 if w[34] == b'}' {
-                    let ie_diff = (load_u64(&w[34..]) ^ sep_ie_d0) | (load_u64(&w[42..]) ^ tail8);
+                    let ie_diff =
+                        (load_u64(&w[34..]) ^ sep_ie_word) | (load_u64(&w[42..]) ^ tail8);
                     if ie_diff != 0 {
                         break;
                     }
@@ -924,8 +1027,8 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                         break;
                     };
                     let p_sep2 = 27 + n2;
-                    let ie_diff =
-                        (load_u64(&w[p_sep2..]) ^ sep_ie_d0) | (load_u64(&w[p_sep2 + 8..]) ^ tail8);
+                    let ie_diff = (load_u64(&w[p_sep2..]) ^ sep_ie_word)
+                        | (load_u64(&w[p_sep2 + 8..]) ^ tail8);
                     if ie_diff != 0 {
                         break;
                     }
@@ -959,15 +1062,15 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                 let p_sep2 = p_fn + n2;
                 let ie_diff = match TOT {
                     8 => {
-                        (load_u64(&w[p_sep2..]) ^ sep_ie_d0) | (load_u64(&w[p_sep2 + 7..]) ^ tail8)
+                        (load_u64(&w[p_sep2..]) ^ sep_ie_word) | (load_u64(&w[p_sep2 + 7..]) ^ tail8)
                     }
                     9 => {
-                        (load_u64(&w[p_sep2..]) ^ sep_ie_d0) | (load_u64(&w[p_sep2 + 8..]) ^ tail8)
+                        (load_u64(&w[p_sep2..]) ^ sep_ie_word) | (load_u64(&w[p_sep2 + 8..]) ^ tail8)
                     }
                     _ => {
-                        (load_u64(&w[p_sep2..]) ^ sep_ie_d0)
+                        (load_u64(&w[p_sep2 + 1..]) ^ sep_ie_word)
                             | (load_u64(&w[p_sep2 + 9..]) ^ tail8)
-                            | u64::from(w[p_sep2 + 8] ^ head_d1)
+                            | u64::from(w[p_sep2] ^ b'}')
                     }
                 };
                 if ie_diff != 0 {
@@ -988,8 +1091,11 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                 ie.set(c);
                 head4 = ie.head4;
                 tail8 = ie.tail8;
-                sep_ie_d0 = SEP_IE | (u64::from(head4 as u8) << 56);
-                head_d1 = (head4 >> 8) as u8;
+                sep_ie_word = if TOT == 10 {
+                    SEP_IE_6 | (u64::from(head4 as u16) << 48)
+                } else {
+                    SEP_IE | (u64::from(head4 as u8) << 56)
+                };
                 if c >= LIMIT {
                     break;
                 }
@@ -1031,7 +1137,7 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         const PFX_HI: u64 = u64::from_le_bytes(*b":{\"arg\":");
         const SEP_FN: u64 = u64::from_le_bytes(*b",\"fn\":\0\0");
         const MASK_6: u64 = 0x0000_ffff_ffff_ffff;
-        const SEP_IE: u64 = u64::from_le_bytes(*b"},\"ie\":\0");
+        const SEP_IE_6: u64 = u64::from_le_bytes(*b",\"ie\":\0\0");
         const LIMIT: u32 = 1 << 28;
 
         let start_c = *cur;
@@ -1046,67 +1152,127 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         }
         let mut head4 = ie.head4;
         let mut tail8 = ie.tail8;
-        let mut sep_ie_d0 = SEP_IE | (u64::from(head4 as u8) << 56);
-        let mut head_d12 = (head4 >> 8) as u16;
+        let mut sep_ie_d01 = SEP_IE_6 | (u64::from(head4 as u16) << 48);
+        let mut head_d2 = (head4 >> 16) as u8;
 
         while rest.len() >= 64 {
             let w: &[u8; 64] = rest[..64].try_into().unwrap();
             if ((load_u64(&w[0..]) ^ PFX_LO) | (load_u64(&w[6..]) ^ PFX_HI)) != 0 {
                 break;
             }
-            let (fun, arg, adv) = if (load_u64(&w[23..]) & MASK_6) == SEP_FN && w[38] == b'}' {
-                let ie_diff = (load_u64(&w[38..]) ^ sep_ie_d0)
-                    | (load_u64(&w[48..]) ^ tail8)
-                    | u64::from(load_u16(&w[46..]) ^ head_d12);
+            let (fun, arg, adv) = if (load_u64(&w[23..]) & MASK_6) == SEP_FN {
+                if w[38] == b'}' {
+                    let ie_diff = (load_u64(&w[39..]) ^ sep_ie_d01)
+                        | (load_u64(&w[48..]) ^ tail8)
+                        | u64::from(w[47] ^ head_d2);
+                    if ie_diff != 0 {
+                        break;
+                    }
+                    let Some(arg8) = parse_u32_exact8(load_u64(&w[14..])) else {
+                        break;
+                    };
+                    let d1 = w[22].wrapping_sub(b'0');
+                    let Some(fun8) = parse_u32_exact8(load_u64(&w[29..])) else {
+                        break;
+                    };
+                    let d2 = w[37].wrapping_sub(b'0');
+                    if d1 > 9 || d2 > 9 {
+                        break;
+                    }
+                    (
+                        fun8 * 10 + u32::from(d2),
+                        arg8 * 10 + u32::from(d1),
+                        56usize,
+                    )
+                } else if w[37] == b'}' {
+                    let ie_diff = (load_u64(&w[38..]) ^ sep_ie_d01)
+                        | (load_u64(&w[47..]) ^ tail8)
+                        | u64::from(w[46] ^ head_d2);
+                    if ie_diff != 0 {
+                        break;
+                    }
+                    let Some(arg8) = parse_u32_exact8(load_u64(&w[14..])) else {
+                        break;
+                    };
+                    let d1 = w[22].wrapping_sub(b'0');
+                    let Some(fun) = parse_u32_exact8(load_u64(&w[29..])) else {
+                        break;
+                    };
+                    if d1 > 9 {
+                        break;
+                    }
+                    (fun, arg8 * 10 + u32::from(d1), 55usize)
+                } else {
+                    let Some(arg8) = parse_u32_exact8(load_u64(&w[14..])) else {
+                        break;
+                    };
+                    let d1 = w[22].wrapping_sub(b'0');
+                    if d1 > 9 {
+                        break;
+                    }
+                    let Some((fun, n2)) = parse_u32_1to8(load_u64(&w[29..])) else {
+                        break;
+                    };
+                    let p_sep2 = 29 + n2;
+                    let ie_diff = (load_u64(&w[p_sep2 + 1..]) ^ sep_ie_d01)
+                        | (load_u64(&w[p_sep2 + 10..]) ^ tail8)
+                        | u64::from((w[p_sep2] ^ b'}') | (w[p_sep2 + 9] ^ head_d2));
+                    if ie_diff != 0 {
+                        break;
+                    }
+                    (fun, arg8 * 10 + u32::from(d1), p_sep2 + 18)
+                }
+            } else if (load_u64(&w[22..]) & MASK_6) == SEP_FN && w[37] == b'}' {
+                let ie_diff = (load_u64(&w[38..]) ^ sep_ie_d01)
+                    | (load_u64(&w[47..]) ^ tail8)
+                    | u64::from(w[46] ^ head_d2);
                 if ie_diff != 0 {
                     break;
                 }
-                let Some(arg8) = parse_u32_exact8(load_u64(&w[14..])) else {
+                let Some(arg) = parse_u32_exact8(load_u64(&w[14..])) else {
                     break;
                 };
-                let d1 = w[22].wrapping_sub(b'0');
-                let Some(fun8) = parse_u32_exact8(load_u64(&w[29..])) else {
+                let Some(fun8) = parse_u32_exact8(load_u64(&w[28..])) else {
                     break;
                 };
-                let d2 = w[37].wrapping_sub(b'0');
-                if d1 > 9 || d2 > 9 {
+                let d2 = w[36].wrapping_sub(b'0');
+                if d2 > 9 {
                     break;
                 }
-                (
-                    fun8 * 10 + u32::from(d2),
-                    arg8 * 10 + u32::from(d1),
-                    56usize,
-                )
+                (fun8 * 10 + u32::from(d2), arg, 55usize)
             } else {
-                let Some((mut arg, mut n1)) = parse_u32_1to8(load_u64(&w[14..])) else {
+                let Some((arg, n1)) = parse_u32_1to8(load_u64(&w[14..])) else {
                     break;
                 };
-                if n1 == 8 {
-                    let d8 = w[22].wrapping_sub(b'0');
-                    if d8 <= 9 {
-                        arg = arg * 10 + u32::from(d8);
-                        n1 = 9;
-                    }
-                }
                 let p_sep1 = 14 + n1;
                 if (load_u64(&w[p_sep1..]) & MASK_6) != SEP_FN {
                     break;
                 }
                 let p_fn = p_sep1 + 6;
-                let Some((mut fun, mut n2)) = parse_u32_1to8(load_u64(&w[p_fn..])) else {
-                    break;
-                };
-                if n2 == 8 {
+                let (fun, n2) = if w[p_fn + 9] == b'}' {
+                    let Some(fun8) = parse_u32_exact8(load_u64(&w[p_fn..])) else {
+                        break;
+                    };
                     let d8 = w[p_fn + 8].wrapping_sub(b'0');
-                    if d8 <= 9 {
-                        fun = fun * 10 + u32::from(d8);
-                        n2 = 9;
+                    if d8 > 9 {
+                        break;
                     }
-                }
+                    (fun8 * 10 + u32::from(d8), 9usize)
+                } else if w[p_fn + 8] == b'}' {
+                    let Some(fun) = parse_u32_exact8(load_u64(&w[p_fn..])) else {
+                        break;
+                    };
+                    (fun, 8usize)
+                } else {
+                    let Some(parsed) = parse_u32_1to8(load_u64(&w[p_fn..])) else {
+                        break;
+                    };
+                    parsed
+                };
                 let p_sep2 = p_fn + n2;
-                let ie_diff = (load_u64(&w[p_sep2..]) ^ sep_ie_d0)
+                let ie_diff = (load_u64(&w[p_sep2 + 1..]) ^ sep_ie_d01)
                     | (load_u64(&w[p_sep2 + 10..]) ^ tail8)
-                    | u64::from(load_u16(&w[p_sep2 + 8..]) ^ head_d12);
+                    | u64::from((w[p_sep2] ^ b'}') | (w[p_sep2 + 9] ^ head_d2));
                 if ie_diff != 0 {
                     break;
                 }
@@ -1125,8 +1291,8 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                 ie.set(c);
                 head4 = ie.head4;
                 tail8 = ie.tail8;
-                sep_ie_d0 = SEP_IE | (u64::from(head4 as u8) << 56);
-                head_d12 = (head4 >> 8) as u16;
+                sep_ie_d01 = SEP_IE_6 | (u64::from(head4 as u16) << 48);
+                head_d2 = (head4 >> 16) as u8;
                 if c >= LIMIT {
                     break;
                 }
