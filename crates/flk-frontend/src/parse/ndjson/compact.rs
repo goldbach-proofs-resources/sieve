@@ -977,8 +977,7 @@ impl<S: NdjsonSink> NdjsonParser<S> {
             }
             let (fun, arg, adv) = if TOT == 10 && (load_u64(&w[22..]) & MASK_6) == SEP_FN {
                 if w[36] == b'}' {
-                    let ie_diff =
-                        (load_u64(&w[37..]) ^ sep_ie_word) | (load_u64(&w[45..]) ^ tail8);
+                    let ie_diff = (load_u64(&w[37..]) ^ sep_ie_word) | (load_u64(&w[45..]) ^ tail8);
                     if ie_diff != 0 {
                         break;
                     }
@@ -1007,8 +1006,7 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                 }
             } else if TOT == 9 && (load_u64(&w[21..]) & MASK_6) == SEP_FN {
                 if w[34] == b'}' {
-                    let ie_diff =
-                        (load_u64(&w[34..]) ^ sep_ie_word) | (load_u64(&w[42..]) ^ tail8);
+                    let ie_diff = (load_u64(&w[34..]) ^ sep_ie_word) | (load_u64(&w[42..]) ^ tail8);
                     if ie_diff != 0 {
                         break;
                     }
@@ -1062,10 +1060,12 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                 let p_sep2 = p_fn + n2;
                 let ie_diff = match TOT {
                     8 => {
-                        (load_u64(&w[p_sep2..]) ^ sep_ie_word) | (load_u64(&w[p_sep2 + 7..]) ^ tail8)
+                        (load_u64(&w[p_sep2..]) ^ sep_ie_word)
+                            | (load_u64(&w[p_sep2 + 7..]) ^ tail8)
                     }
                     9 => {
-                        (load_u64(&w[p_sep2..]) ^ sep_ie_word) | (load_u64(&w[p_sep2 + 8..]) ^ tail8)
+                        (load_u64(&w[p_sep2..]) ^ sep_ie_word)
+                            | (load_u64(&w[p_sep2 + 8..]) ^ tail8)
                     }
                     _ => {
                         (load_u64(&w[p_sep2 + 1..]) ^ sep_ie_word)
@@ -2826,6 +2826,109 @@ mod tests {
         for &(buf, expected) in cases {
             let word = u64::from_le_bytes(buf.try_into().unwrap());
             assert_eq!(parse_u32_1to8(word), expected, "buf={buf:?}");
+        }
+    }
+
+    #[test]
+    fn v11_fast_name_run_swar_str_num_and_malformed_fallbacks() {
+        use crate::kernel::{CheckPolicy, DirectProgramBuilder};
+
+        let builder = DirectProgramBuilder::with_input_len(4096, CheckPolicy::StrictArena);
+        // Seed initial state (root name 0 is pre-interned as anonymous).
+        let mut p = NdjsonParser::with_sink(builder, false, 0, 0);
+        // Contiguous `in+str` (short, 8B boundary, 16B, 32B) + `in+num`, followed by an
+        // escaped string (`\"`) that MUST bail out cleanly to the slow JSON parser.
+        let stream = concat!(
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"A\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":1,\"str\":\"eightchr\"}}\n",
+            "{\"in\":3,\"str\":{\"pre\":2,\"str\":\"sixteen_chars_16\"}}\n",
+            "{\"in\":4,\"str\":{\"pre\":3,\"str\":\"thirty_two_characters_long_name_\"}}\n",
+            "{\"in\":5,\"num\":{\"i\":42,\"pre\":4}}\n",
+            "{\"in\":6,\"num\":{\"i\":0,\"pre\":5}}\n",
+            "{\"in\":7,\"str\":{\"pre\":0,\"str\":\"esc\\\"quote\"}}\n",
+            "{\"in\":8,\"str\":{\"pre\":0,\"str\":\"pad_line_to_exceed_64_bytes_for_swar_window_test\"}}\n"
+        );
+        let (rem, ran) = p.fast_name_run(stream.as_bytes());
+        assert_eq!(
+            ran, 6,
+            "should fast-decode 4 str + 2 num names and stop before escaped quote"
+        );
+        assert!(rem.starts_with(b"{\"in\":7,\"str\":{\"pre\":0,\"str\":\"esc\\\"quote\"}}\n"));
+
+        // Verify backslash, control char, invalid UTF-8, bad `pre`, and leading-zero `num` all bail cleanly.
+        for bad_line in [
+            b"{\"in\":7,\"str\":{\"pre\":0,\"str\":\"a\\\\b\"}}\n".as_slice(),
+            b"{\"in\":7,\"str\":{\"pre\":0,\"str\":\"a\tb\"}}\n".as_slice(),
+            b"{\"in\":7,\"str\":{\"pre\":0,\"str\":\"\xff\xfe\"}}\n".as_slice(),
+            b"{\"in\":7,\"str\":{\"pre\":99,\"str\":\"ok\"}}\n".as_slice(),
+            b"{\"in\":7,\"num\":{\"i\":01,\"pre\":0}}\n".as_slice(),
+        ] {
+            let mut padded = bad_line.to_vec();
+            padded.extend_from_slice(
+                b"{\"in\":8,\"str\":{\"pre\":0,\"str\":\"padding_bytes_exceeding_64_bytes_window\"}}\n",
+            );
+            let (r, n) = p.fast_name_run(&padded);
+            assert_eq!(n, 0, "must bail on {bad_line:?}");
+            assert_eq!(r, padded.as_slice());
+        }
+
+        // Valid unescaped UTF-8 and empty string are handled via the `unescaped_str()` fallback inside `fast_name_run`.
+        let utf8_and_empty = concat!(
+            "{\"in\":7,\"str\":{\"pre\":0,\"str\":\"αβ\"}}\n",
+            "{\"in\":8,\"str\":{\"pre\":0,\"str\":\"\"}}\n",
+            "{\"in\":99,\"str\":{\"pre\":0,\"str\":\"non_seq_stop_padding_over_64_bytes_window\"}}\n"
+        );
+        let (rem_u, ran_u) = p.fast_name_run(utf8_and_empty.as_bytes());
+        assert_eq!(ran_u, 2);
+        assert!(rem_u.starts_with(b"{\"in\":99,"));
+
+        // Full end-to-end single-thread `GlobalArena` + `DirectProgram` (and parallel when `native-io`)
+        // parity on the same stream, including escaped quote & UTF-8 names after the SWAR run.
+        let full_ndjson = format!(
+            "{{\"meta\":{{\"formatVersion\":\"3.1.0\"}}}}\n{stream}{{\"in\":9,\"str\":{{\"pre\":0,\"str\":\"αβγ\"}}}}\n"
+        );
+        let arena = crate::parse::ndjson::parse_ndjson(full_ndjson.as_bytes()).unwrap();
+        assert_eq!(arena.names.len(), 10);
+        assert_eq!(arena.format_name(NameId(1)), "A");
+        assert_eq!(
+            arena.format_name(NameId(4)),
+            "A.eightchr.sixteen_chars_16.thirty_two_characters_long_name_"
+        );
+        assert_eq!(
+            arena.format_name(NameId(5)),
+            "A.eightchr.sixteen_chars_16.thirty_two_characters_long_name_.42"
+        );
+        assert_eq!(arena.format_name(NameId(7)), "esc\"quote");
+        assert_eq!(arena.format_name(NameId(9)), "αβγ");
+
+        let mut r1 = std::io::Cursor::new(full_ndjson.as_bytes());
+        let (d1, _) = crate::parse::ndjson::parse_ndjson_reader_direct_with_summary(
+            &mut r1,
+            full_ndjson.len(),
+            1 << 20,
+            "v11-test",
+            false,
+            CheckPolicy::StrictArena,
+        )
+        .unwrap();
+        let d1 = d1.unwrap();
+        assert!(format!("{d1:?}").contains("names: 10"));
+
+        #[cfg(feature = "native-io")]
+        {
+            let mut r4 = std::io::Cursor::new(full_ndjson.as_bytes());
+            let (d4, _) = super::super::parallel::parse_ndjson_reader_direct_parallel(
+                &mut r4,
+                full_ndjson.len(),
+                1 << 20,
+                "v11-test",
+                false,
+                CheckPolicy::StrictArena,
+                4,
+            )
+            .unwrap();
+            let d4 = d4.unwrap();
+            assert_eq!(format!("{d1:?}"), format!("{d4:?}"));
         }
     }
 }

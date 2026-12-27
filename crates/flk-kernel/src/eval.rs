@@ -248,7 +248,7 @@ impl Check<'_> {
     /// using `Binding::pad` for zero-hash placeholder slots.
     #[inline]
     fn env_of_small(&mut self, m: u64, vals: &[V; 4], n_vars: usize, sub: u32) -> Env {
-        debug_assert!(n_vars >= 1 && n_vars <= 4 && m.count_ones() as usize == n_vars);
+        debug_assert!((1..=4).contains(&n_vars) && m.count_ones() as usize == n_vars);
         let hi_bit = 63 - m.leading_zeros();
         let mut out = self.h.roots[sub as usize];
         let mut idx = n_vars;

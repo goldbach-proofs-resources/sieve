@@ -710,7 +710,13 @@ fn fast_name_run_slab<'a>(mut rest: &'a [u8], end: usize, recs: &mut Vec<PackedR
                 let Ok(st) = u32::try_from(str_off) else {
                     break;
                 };
-                recs.push(PackedRec::new(REC_NAME_STR, id, pre, st, (j - s_start) as u32));
+                recs.push(PackedRec::new(
+                    REC_NAME_STR,
+                    id,
+                    pre,
+                    st,
+                    (j - s_start) as u32,
+                ));
                 rest = &rest[j + 4..];
                 continue;
             }
@@ -2061,5 +2067,69 @@ mod tests {
         assert_eq!(lim_recs[0].id(), SLAB9_LIMIT - 2);
         assert_eq!(lim_recs[0].b, 2);
         assert!(lim_rem.starts_with(b"{\"app\":{\"arg\":0,\"fn\":3},\"ie\":268435400}"));
+    }
+
+    #[test]
+    fn v11_fast_app_run_slab_9_mixed_widths_and_fast_name_run_slab() {
+        // 1. Exercise all zero-tzcnt mixed width branches in `fast_app_run_slab_9`:
+        //    (9,9), (9,8), (8,9), (8,8), (9,<8), (<8,9), (<8,<8), plus wrong `ie` bailout.
+        let mut ie = AsciiIe::new();
+        let mut cur_ie = 100_000_000u32;
+        ie.sync(cur_ie);
+        let stream = concat!(
+            "{\"app\":{\"arg\":100000001,\"fn\":100000002},\"ie\":100000000}\n", // (9,9)
+            "{\"app\":{\"arg\":100000001,\"fn\":12345678},\"ie\":100000001}\n",  // (9,8)
+            "{\"app\":{\"arg\":12345678,\"fn\":100000002},\"ie\":100000002}\n",  // (8,9)
+            "{\"app\":{\"arg\":12345678,\"fn\":87654321},\"ie\":100000003}\n",   // (8,8)
+            "{\"app\":{\"arg\":100000001,\"fn\":42},\"ie\":100000004}\n",        // (9,<8)
+            "{\"app\":{\"arg\":42,\"fn\":100000002},\"ie\":100000005}\n",        // (<8,9)
+            "{\"app\":{\"arg\":7,\"fn\":9},\"ie\":100000006}\n",                 // (<8,<8)
+            "{\"app\":{\"arg\":100000001,\"fn\":100000002},\"ie\":100000099}\n", // bad ie bailout
+            "{\"bvar\":0,\"ie\":100000008}________________________________________________________________________\n"
+        );
+        let mut app_pairs = Vec::new();
+        let mut recs = Vec::new();
+        let rem = fast_app_run_slab_9(
+            stream.as_bytes(),
+            &mut cur_ie,
+            &mut ie,
+            &mut app_pairs,
+            &mut recs,
+        );
+        assert_eq!(cur_ie, 100_000_007);
+        assert_eq!(
+            app_pairs,
+            vec![
+                (100_000_002, 100_000_001),
+                (12_345_678, 100_000_001),
+                (100_000_002, 12_345_678),
+                (87_654_321, 12_345_678),
+                (42, 100_000_001),
+                (100_000_002, 42),
+                (9, 7),
+            ]
+        );
+        assert!(rem.starts_with(b"{\"app\":{\"arg\":100000001,\"fn\":100000002},\"ie\":100000099}"));
+
+        // 2. Exercise `fast_name_run_slab` SWAR `in+str` and `in+num` + malformed bailout.
+        let mut slab = WorkerSlab::default();
+        let name_stream = concat!(
+            "{\"in\":10,\"str\":{\"pre\":0,\"str\":\"Nat\"}}\n",
+            "{\"in\":11,\"str\":{\"pre\":10,\"str\":\"exact_16_chars__\"}}\n",
+            "{\"in\":12,\"num\":{\"i\":777,\"pre\":11}}\n",
+            "{\"in\":13,\"str\":{\"pre\":0,\"str\":\"has\\\"escape\"}}\n",
+            "{\"in\":14,\"str\":{\"pre\":0,\"str\":\"padding_bytes_to_exceed_64_byte_swar_window\"}}\n"
+        );
+        parse_chunk_to_slab(name_stream.as_bytes(), 0, name_stream.len(), &mut slab);
+        assert_eq!(slab.recs.len(), 5);
+        assert_eq!(slab.recs[0].tag(), REC_NAME_STR);
+        assert_eq!(slab.recs[0].id(), 10);
+        assert_eq!(slab.recs[1].tag(), REC_NAME_STR);
+        assert_eq!(slab.recs[1].id(), 11);
+        assert_eq!(slab.recs[2].tag(), REC_NAME_NUM);
+        assert_eq!(slab.recs[2].id(), 12);
+        assert_eq!(slab.recs[2].b, 777);
+        // Line 13 has an escaped quote -> must fall back cleanly to `REC_RAW`.
+        assert_eq!(slab.recs[3].tag(), REC_RAW);
     }
 }

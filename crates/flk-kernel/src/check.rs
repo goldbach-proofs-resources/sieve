@@ -241,7 +241,10 @@ impl<'a> Check<'a> {
     #[inline]
     pub(crate) fn v_const(&mut self, n: Name, l: List) -> V {
         let key = u64::from(n) | (u64::from(l) << 32);
-        debug_assert!(key != u64::MAX, "Val::Const key collided with cache sentinel");
+        debug_assert!(
+            key != u64::MAX,
+            "Val::Const key collided with cache sentinel"
+        );
         let idx = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - crate::heap::CONST_CACHE_BITS))
             as usize;
         if let Some(cache) = self.h.const_cache.as_deref() {
@@ -454,10 +457,7 @@ impl<'a> Check<'a> {
             self.h.uf_parent.push(id as V);
             id as V
         };
-        let cache = self
-            .h
-            .reg1_cache
-            .get_or_insert_with(Heap::alloc_reg1_cache);
+        let cache = self.h.reg1_cache.get_or_insert_with(Heap::alloc_reg1_cache);
         cache[idx] = (key, v);
         v
     }
@@ -503,10 +503,7 @@ impl<'a> Check<'a> {
             self.h.uf_parent.push(id as V);
             id as V
         };
-        let cache = self
-            .h
-            .reg2_cache
-            .get_or_insert_with(Heap::alloc_reg2_cache);
+        let cache = self.h.reg2_cache.get_or_insert_with(Heap::alloc_reg2_cache);
         cache[idx] = crate::heap::Reg2Slot { f, x0, x1, v };
         v
     }

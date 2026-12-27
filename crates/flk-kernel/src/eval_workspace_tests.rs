@@ -4169,3 +4169,504 @@ fn v10_not_unit_like_val_keeps_str_and_bytes_eligible_for_unit_like_eta() {
         "\"hello\" ≡ x must succeed via recursive unit-like eta when List is 0-field structure"
     );
 }
+
+#[test]
+fn v11_rec_entry_major_and_type_ind_sort_arity_soundness() {
+    use crate::source::{RecEntry, NAME_FLAG_REC, NAME_FLAG_STRUCT_CTOR, NAME_FLAG_TYPE_IND};
+    use crate::types::{BinderInfo, Decl, DefinitionSafety, LevelId, LevelNode, ReducibilityHints};
+
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<RecEntry>(), 64);
+
+    let mut a = GlobalArena::new();
+    let prop = a.intern_sort(LevelId::ZERO);
+    let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = a.intern_sort(l1);
+    let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let lu = a.intern_level(LevelNode::Param(nu));
+    let sort_u = a.intern_sort(lu);
+    let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+    let b0 = a.intern_bvar(0);
+
+    // 1. Multi-param indexed inductive + recursor to verify `RecEntry::major == params+motives+minors+indices`.
+    let n_vec = a.intern_name_str(NameId::ANONYMOUS, "MyVec");
+    let n_nil = a.intern_name_str(n_vec, "nil");
+    let n_rec = a.intern_name_str(n_vec, "rec");
+    let e_vec = a.intern_const(n_vec, &[]);
+    let vec_inner = a.intern_forall(nx, prop, type0, BinderInfo::Default);
+    let vec_ty = a.intern_forall(nx, type0, vec_inner, BinderInfo::Default);
+    let b1 = a.intern_bvar(1);
+    let vec_b1 = a.intern_app(e_vec, b1);
+    let vec_b1_b0 = a.intern_app(vec_b1, b0);
+    let nil_inner = a.intern_forall(nx, prop, vec_b1_b0, BinderInfo::Default);
+    let nil_ty = a.intern_forall(nx, type0, nil_inner, BinderInfo::Default);
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: n_vec,
+            level_params: Box::new([]),
+            ty: vec_ty,
+            num_params: 1,
+            num_indices: 1,
+            all: Box::new([n_vec]),
+            ctors: Box::new([n_nil]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: n_nil,
+            level_params: Box::new([]),
+            ty: nil_ty,
+            indep_ind: n_vec,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: n_rec,
+            level_params: Box::new([]),
+            ty: prop,
+            all: Box::new([n_vec]),
+            num_params: 1,
+            num_indices: 1,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // 1b. Non-indexed 1-ctor structure `MyPair` to verify `NAME_FLAG_STRUCT_CTOR`.
+    let n_pair = a.intern_name_str(NameId::ANONYMOUS, "MyPair");
+    let n_pair_mk = a.intern_name_str(n_pair, "mk");
+    let n_pair_rec = a.intern_name_str(n_pair, "rec");
+    let e_pair = a.intern_const(n_pair, &[]);
+    let pair_mk_ty = a.intern_forall(nx, prop, e_pair, BinderInfo::Default);
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: n_pair,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([n_pair]),
+            ctors: Box::new([n_pair_mk]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: n_pair_mk,
+            level_params: Box::new([]),
+            ty: pair_mk_ty,
+            indep_ind: n_pair,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: n_pair_rec,
+            level_params: Box::new([]),
+            ty: prop,
+            all: Box::new([n_pair]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // 2. Positive: `def MySet (α : Type 0) : Type 0 := α -> Prop` (`Sort(1)` -> `NAME_FLAG_TYPE_IND`).
+    let n_set = a.intern_name_str(NameId::ANONYMOUS, "MySet");
+    let set_ty = a.intern_forall(nx, type0, type0, BinderInfo::Default);
+    let set_body = a.intern_forall(nx, b0, prop, BinderInfo::Default);
+    let set_val = a.intern_lam(nx, type0, set_body, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: n_set,
+        level_params: Box::new([]),
+        ty: set_ty,
+        val: set_val,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: Box::new([n_set]),
+    });
+
+    // 3. Negative (soundness critical!): `def MyPred (α : Type 0) : Prop := True`-like `Prop`-returning Def.
+    let n_true = a.intern_name_str(NameId::ANONYMOUS, "MyTrue");
+    a.push_decl(Decl::Axiom {
+        name: n_true,
+        level_params: Box::new([]),
+        ty: prop,
+        is_unsafe: false,
+    });
+    let e_true = a.intern_const(n_true, &[]);
+    let n_pred = a.intern_name_str(NameId::ANONYMOUS, "MyPred");
+    let pred_ty = a.intern_forall(nx, type0, prop, BinderInfo::Default);
+    let pred_val = a.intern_lam(nx, type0, e_true, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: n_pred,
+        level_params: Box::new([]),
+        ty: pred_ty,
+        val: pred_val,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([n_pred]),
+    });
+
+    // 4. Negative (soundness critical!): universe-polymorphic `def PolySort.{u} (α : Sort u) : Sort u := α`
+    //    can instantiate `u := 0` (`Prop`), so it MUST NOT receive `NAME_FLAG_TYPE_IND`!
+    let n_poly = a.intern_name_str(NameId::ANONYMOUS, "PolySort");
+    let poly_ty = a.intern_forall(nx, sort_u, sort_u, BinderInfo::Default);
+    let poly_val = a.intern_lam(nx, sort_u, b0, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: n_poly,
+        level_params: Box::new([nu]),
+        ty: poly_ty,
+        val: poly_val,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([n_poly]),
+    });
+
+    // 5. Negative: `BVar`-returning `def IdType (T : Type 0) (x : T) : T := x` and `Thm`.
+    let n_id = a.intern_name_str(NameId::ANONYMOUS, "IdType");
+    let id_inner = a.intern_forall(nx, b0, b1, BinderInfo::Default);
+    let id_ty = a.intern_forall(nx, type0, id_inner, BinderInfo::Default);
+    let id_val_inner = a.intern_lam(nx, b0, b0, BinderInfo::Default);
+    let id_val = a.intern_lam(nx, type0, id_val_inner, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: n_id,
+        level_params: Box::new([]),
+        ty: id_ty,
+        val: id_val,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([n_id]),
+    });
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let p = owned.view(&a);
+
+    let rec = owned
+        .recs
+        .iter()
+        .find(|r| r.name == n_rec.0)
+        .expect("MyVec.rec");
+    assert_eq!(rec.major, 4);
+    assert_eq!(rec.checked_major(), Some(4));
+    assert_ne!(p.name_flag(n_rec.0) & NAME_FLAG_REC, 0);
+    assert_eq!(
+        p.name_flag(n_nil.0) & NAME_FLAG_STRUCT_CTOR,
+        0,
+        "indexed inductive constructor must NOT receive NAME_FLAG_STRUCT_CTOR"
+    );
+    assert_ne!(
+        p.name_flag(n_pair_mk.0) & NAME_FLAG_STRUCT_CTOR,
+        0,
+        "0-index 1-ctor structure constructor must receive NAME_FLAG_STRUCT_CTOR"
+    );
+
+    // Broadened `NAME_FLAG_TYPE_IND` positive & soundness-critical negative checks.
+    assert_ne!(
+        p.name_flag(n_set.0) & NAME_FLAG_TYPE_IND,
+        0,
+        "Sort(1)-returning Def (`MySet : Type 0 -> Type 0`) must receive NAME_FLAG_TYPE_IND"
+    );
+    assert_eq!(
+        p.name_flag(n_pred.0) & NAME_FLAG_TYPE_IND,
+        0,
+        "Prop-returning Def (`MyPred : Type 0 -> Prop`) must NOT receive NAME_FLAG_TYPE_IND"
+    );
+    assert_eq!(
+        p.name_flag(n_poly.0) & NAME_FLAG_TYPE_IND,
+        0,
+        "Universe-poly `Sort u`-returning Def must NOT receive NAME_FLAG_TYPE_IND (u may be 0)"
+    );
+    assert_eq!(
+        p.name_flag(n_id.0) & NAME_FLAG_TYPE_IND,
+        0,
+        "BVar-returning Def must NOT receive NAME_FLAG_TYPE_IND"
+    );
+
+    // Verify proof irrelevance still holds for locals of `MyPred Prop` and `PolySort.{0} MyTrue`,
+    // while two distinct locals of `MySet Prop` are NOT equal.
+    let ns = SharedNaturals::default();
+    let mut c = Check::new(&p, Primitives::new(&p), &ns);
+    c.limit = owned.decls.len() as u32;
+    let v_pred = c.v_const(n_pred.0, 0);
+    let ty_pred = c.reg1(v_pred, 1);
+    let p1 = c.v_local(100, ty_pred);
+    let p2 = c.v_local(101, ty_pred);
+    assert!(
+        c.eq(p1, p2).unwrap(),
+        "proof irrelevance must still equate distinct locals of Prop-returning Def `MyPred Prop`"
+    );
+
+    let l0_list = c.h.levels.lists.intern(&[0]);
+    let v_poly0 = c.v_const(n_poly.0, l0_list);
+    let v_true = c.v_const(n_true.0, 0);
+    let ty_poly0 = c.reg1(v_poly0, v_true);
+    let q1 = c.v_local(102, ty_poly0);
+    let q2 = c.v_local(103, ty_poly0);
+    assert!(
+        c.eq(q1, q2).unwrap(),
+        "proof irrelevance must still equate distinct locals of `PolySort.{{0}} MyTrue`"
+    );
+
+    let v_set = c.v_const(n_set.0, 0);
+    let ty_set = c.reg1(v_set, 1);
+    let s1 = c.v_local(104, ty_set);
+    let s2 = c.v_local(105, ty_set);
+    assert!(
+        !c.eq(s1, s2).unwrap(),
+        "distinct locals of `MySet Prop : Type 0` must not be equated"
+    );
+}
+
+#[test]
+fn v11_eq_path_spill_nested_and_unwind_invariants() {
+    use crate::types::{Decl, DefinitionSafety, LevelId, ReducibilityHints};
+
+    let mut a = GlobalArena::new();
+    let prop = a.intern_sort(LevelId::ZERO);
+    let n_base = a.intern_name_str(NameId::ANONYMOUS, "base");
+    let n_other = a.intern_name_str(NameId::ANONYMOUS, "other");
+    a.push_decl(Decl::Axiom {
+        name: n_base,
+        level_params: Box::new([]),
+        ty: prop,
+        is_unsafe: false,
+    });
+    a.push_decl(Decl::Axiom {
+        name: n_other,
+        level_params: Box::new([]),
+        ty: prop,
+        is_unsafe: false,
+    });
+    // Chain 8 transparent definitions `d0 -> d1 -> ... -> d7 -> base` so `compare_opt`
+    // exceeds inline `(path0, path1)` and spills into `Heap::eq_path_spill`.
+    let mut prev = a.intern_const(n_base, &[]);
+    let mut names = Vec::new();
+    for i in 0..8u32 {
+        let nm = a.intern_name_str(NameId::ANONYMOUS, &format!("d{i}"));
+        a.push_decl(Decl::Definition {
+            name: nm,
+            level_params: Box::new([]),
+            ty: prop,
+            val: prev,
+            hints: ReducibilityHints::Regular(i + 1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([nm]),
+        });
+        prev = a.intern_const(nm, &[]);
+        names.push(nm);
+    }
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let p = owned.view(&a);
+    let ns = SharedNaturals::default();
+    let mut c = Check::new(&p, Primitives::new(&p), &ns);
+    c.limit = owned.decls.len() as u32;
+
+    let v_top = c.v_const(names[7].0, 0);
+    let v_base = c.v_const(n_base.0, 0);
+
+    // 1. Equal deep chain -> `Ok(true)` and `eq_path_spill` cleanly unwound.
+    assert!(c.eq(v_top, v_base).unwrap());
+    assert!(c.h.eq_path_spill.is_empty());
+
+    // 2. Unequal deep chain -> `Ok(false)` and `eq_path_spill` cleanly unwound.
+    let mut c2 = Check::new(&p, Primitives::new(&p), &ns);
+    c2.limit = owned.decls.len() as u32;
+    let v_top2 = c2.v_const(names[7].0, 0);
+    let v_other2 = c2.v_const(n_other.0, 0);
+    assert!(!c2.eq(v_top2, v_other2).unwrap());
+    assert!(c2.h.eq_path_spill.is_empty());
+
+    // 3. Budget exhaustion mid-spill -> `Err(...)` and `eq_path_spill` still unwound cleanly.
+    let mut c3 = Check::new(&p, Primitives::new(&p), &ns);
+    c3.limit = owned.decls.len() as u32;
+    let v_top3 = c3.v_const(names[7].0, 0);
+    let v_other3 = c3.v_const(n_other.0, 0);
+    c3.budget = 5;
+    assert!(c3.compare(v_top3, v_other3).is_err());
+    assert!(c3.h.eq_path_spill.is_empty());
+}
+
+#[test]
+fn v11_capture_fast8_8step_masks_sparse_and_env_of_small() {
+    use crate::types::{BinderInfo, LevelId};
+
+    let mut a = GlobalArena::new();
+    let prop = a.intern_sort(LevelId::ZERO);
+    let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+
+    // 1. Binder body using free BVars (1-indexed in body -> 0-indexed env slots) across
+    //    8-step mask boundaries: env slots {0, 4, 7, 8, 15, 16, 23, 28}.
+    let env_slots_29 = [0u32, 4, 7, 8, 15, 16, 23, 28];
+    let mut body_29 = a.intern_bvar(env_slots_29[0] + 1);
+    for &s in &env_slots_29[1..] {
+        let bv = a.intern_bvar(s + 1);
+        body_29 = a.intern_app(body_29, bv);
+    }
+
+    // 2. Sparse binder body (> 60 BVars): references env slots {0, 9, 64} (body BVars 1, 10, 65).
+    let bv1 = a.intern_bvar(1);
+    let bv10 = a.intern_bvar(10);
+    let bv65 = a.intern_bvar(65);
+    let sp_a = a.intern_app(bv65, bv10);
+    let body_sparse = a.intern_app(sp_a, bv1);
+
+    // 3. Open structurally-identical 4-var lambdas to exercise `eval_open_binder_v` + `env_of_small`.
+    let bv2 = a.intern_bvar(2);
+    let bv3 = a.intern_bvar(3);
+    let bv4 = a.intern_bvar(4);
+    let ab1 = a.intern_app(bv4, bv3);
+    let ab2 = a.intern_app(ab1, bv2);
+    let open_body_a = a.intern_app(ab2, bv1);
+    let open_lam_a = a.intern_lam(nx, prop, open_body_a, BinderInfo::Default);
+    let bb1 = a.intern_app(bv4, bv3);
+    let bb2 = a.intern_app(bb1, bv2);
+    let open_body_b = a.intern_app(bb2, bv1);
+    let open_lam_b = a.intern_lam(nx, prop, open_body_b, BinderInfo::Default);
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let p = owned.view(&a);
+    let ns = SharedNaturals::default();
+    let mut c = Check::new(&p, Primitives::new(&p), &ns);
+
+    // Build an env of depth 66 with distinct Small values.
+    let mut envs = vec![0u32];
+    for i in 1..=66u64 {
+        let v = c.v(Val::Small(1000 + i));
+        let next = c.push(*envs.last().unwrap(), v);
+        envs.push(next);
+    }
+
+    // Capture `body_29` under depth 29 (exact) and depth 66 (trim), verifying all captured slots.
+    for depth in [29usize, 66usize] {
+        let scope = c.capture(body_29.0, envs[depth]).unwrap();
+        for &s in &env_slots_29 {
+            let expected = c.slot(envs[depth], s).unwrap();
+            let got = c.slot(scope.1, s).unwrap();
+            assert_eq!(got, expected, "depth={depth} slot={s}");
+        }
+        // Unreferenced slot must be padded with `1`.
+        assert_eq!(c.slot(scope.1, 1).unwrap(), 1);
+        assert_eq!(c.slot(scope.1, 12).unwrap(), 1);
+    }
+    // Escaping BVar check on `capture_mask_u32` (depth 20 < 29 -> LOOSE_BVAR).
+    assert!(c.capture(body_29.0, envs[20]).is_err());
+
+    // Capture `body_sparse` under depth 66 -> exercises 8-step `out8` + `pad` in `capture_sparse`.
+    let sp_scope = c.capture(body_sparse.0, envs[66]).unwrap();
+    for &s in &[0u32, 9, 64] {
+        assert_eq!(
+            c.slot(sp_scope.1, s).unwrap(),
+            c.slot(envs[66], s).unwrap(),
+            "sparse slot={s}"
+        );
+    }
+    assert_eq!(c.slot(sp_scope.1, 5).unwrap(), 1);
+    assert!(c.capture(body_sparse.0, envs[40]).is_err());
+
+    // Exercise `eval_open_binder_v` + `env_of_small` across two identical 4-var open lambdas.
+    let va = c.eval(open_lam_a.0, envs[6]).unwrap();
+    let vb = c.eval(open_lam_b.0, envs[6]).unwrap();
+    assert_eq!(va, vb);
+}
+
+#[test]
+fn v11_const_reg1_reg2_caches_canonicality_and_clear_invalidation() {
+    use crate::types::{Decl, LevelId};
+
+    let mut a = GlobalArena::new();
+    let prop = a.intern_sort(LevelId::ZERO);
+    let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let nf = a.intern_name_str(NameId::ANONYMOUS, "F");
+    let ng = a.intern_name_str(NameId::ANONYMOUS, "G");
+    a.push_decl(Decl::Axiom {
+        name: nf,
+        level_params: Box::new([nu]),
+        ty: prop,
+        is_unsafe: false,
+    });
+    a.push_decl(Decl::Axiom {
+        name: ng,
+        level_params: Box::new([]),
+        ty: prop,
+        is_unsafe: false,
+    });
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let p = owned.view(&a);
+    let ns = SharedNaturals::default();
+    let mut c = Check::new(&p, Primitives::new(&p), &ns);
+    c.limit = owned.decls.len() as u32;
+
+    let l1 = c.h.levels.succ(0);
+    let us1 = c.h.levels.lists.intern(&[l1]);
+
+    // 1. `v_const` cache hit & canonicality parity with `v(Val::Const(..))`.
+    let c_f0_a = c.v_const(nf.0, 0);
+    let c_f0_b = c.v_const(nf.0, 0);
+    let c_f0_v = c.v(Val::Const(nf.0, 0));
+    assert_eq!(c_f0_a, c_f0_b);
+    assert_eq!(c_f0_a, c_f0_v);
+
+    let c_f1_a = c.v_const(nf.0, us1);
+    let c_f1_b = c.v_const(nf.0, us1);
+    assert_eq!(c_f1_a, c_f1_b);
+    assert_ne!(c_f1_a, c_f0_a);
+
+    // 2. `reg1` and `reg2` cache hit & canonicality parity with `apps`/`reg`.
+    let x0 = c.v(Val::Small(7));
+    let x1 = c.v(Val::Small(9));
+    let r1_a = c.reg1(c_f0_a, x0);
+    let r1_b = c.reg1(c_f0_a, x0);
+    let r1_generic = c.reg(c_f0_a, &[x0]);
+    assert_eq!(r1_a, r1_b);
+    assert_eq!(r1_a, r1_generic);
+
+    let r2_a = c.reg2(c_f0_a, x0, x1);
+    let r2_b = c.reg2(c_f0_a, x0, x1);
+    let r2_generic = c.reg(c_f0_a, &[x0, x1]);
+    assert_eq!(r2_a, r2_b);
+    assert_eq!(r2_a, r2_generic);
+
+    // 3. `Heap::clear()` must invalidate `const_cache`, `reg1_cache`, and `reg2_cache`:
+    //    allocating different values first shifts IDs, proving no stale pre-clear IDs leak.
+    c.h.clear();
+    let _pad_a = c.v(Val::Small(111));
+    let _pad_b = c.v(Val::Small(222));
+    let _pad_c = c.v(Val::Small(333));
+    let c_g_new = c.v_const(ng.0, 0);
+    let c_f0_new = c.v_const(nf.0, 0);
+    assert_ne!(
+        c_f0_new, c_f0_a,
+        "const_cache must not return stale pre-clear ID"
+    );
+    assert_eq!(c.node(c_f0_new), Val::Const(nf.0, 0));
+    assert_eq!(c.node(c_g_new), Val::Const(ng.0, 0));
+
+    let x0_new = c.v(Val::Small(7));
+    let x1_new = c.v(Val::Small(9));
+    let r1_new = c.reg1(c_f0_new, x0_new);
+    assert_eq!(c.head(r1_new), c_f0_new);
+    assert_eq!(c.slice(r1_new), &[x0_new]);
+    let r2_new = c.reg2(c_f0_new, x0_new, x1_new);
+    assert_eq!(c.head(r2_new), c_f0_new);
+    assert_eq!(c.slice(r2_new), &[x0_new, x1_new]);
+}
