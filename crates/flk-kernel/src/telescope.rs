@@ -1029,8 +1029,10 @@ impl Check<'_> {
                     let ps = slot.prev_start as usize;
                     if self.h.args[ps + 1] == arg1 {
                         let lim = steps.min(slot.prev_steps as usize);
+                        let cur_args = &self.h.args[start..start + lim];
+                        let prev_args = &self.h.args[ps..ps + lim];
                         let mut k = 2usize;
-                        while k < lim && self.h.args[start + k] == self.h.args[ps + k] {
+                        while k < lim && cur_args[k] == prev_args[k] {
                             k += 1;
                         }
                         start_k = k;

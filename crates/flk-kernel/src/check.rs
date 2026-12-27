@@ -376,16 +376,16 @@ impl<'a> Check<'a> {
 
     #[inline(always)]
     pub(crate) fn app(&mut self, f: V, arg: V) -> V {
-        if matches!(self.node(f), Val::App(..)) {
-            return self.apps(f, &[arg]);
+        if let Val::App(g, f_start, f_len) = self.node(f) {
+            return self.apps_extend(f, g, f_start, f_len, &[arg]);
         }
         self.reg1(f, arg)
     }
 
     #[inline(always)]
     pub(crate) fn app2(&mut self, f: V, x0: V, x1: V) -> V {
-        if matches!(self.node(f), Val::App(..)) {
-            return self.apps(f, &[x0, x1]);
+        if let Val::App(g, f_start, f_len) = self.node(f) {
+            return self.apps_extend(f, g, f_start, f_len, &[x0, x1]);
         }
         self.reg2(f, x0, x1)
     }
@@ -580,10 +580,35 @@ impl<'a> Check<'a> {
         }
     }
 
+    /// Register `f` applied to `xs` when caller statically knows `f` is not `Val::App(..)`
+    /// and `xs.len() >= 5` (used by `eval_call_v`'s `5..=16` loop without inlining dead `1..=4` arms).
+    #[inline]
+    pub(crate) fn apps_non_app_5plus(&mut self, f: V, xs: &[V]) -> V {
+        debug_assert!(!matches!(self.node(f), Val::App(..)));
+        debug_assert!(xs.len() >= 5);
+        match xs.len() {
+            5 => self.reg_fixed::<5>(f, xs.try_into().unwrap()),
+            6 => self.reg_fixed::<6>(f, xs.try_into().unwrap()),
+            7 => self.reg_fixed::<7>(f, xs.try_into().unwrap()),
+            8 => self.reg_fixed::<8>(f, xs.try_into().unwrap()),
+            _ => self.reg(f, xs),
+        }
+    }
+
+    /// Outlined `arity >= 5` non-Const head registration so `eval_call_v` does not inline a
+    /// duplicate copy of `reg_fixed::<5..=8>` for rare non-`Const` heads.
+    #[inline(never)]
+    pub(crate) fn apps_5plus_general(&mut self, f: V, xs: &[V]) -> V {
+        if let Val::App(g, f_start, f_len) = self.node(f) {
+            return self.apps_extend(f, g, f_start, f_len, xs);
+        }
+        self.apps_non_app_5plus(f, xs)
+    }
+
     #[inline(always)]
     pub(crate) fn fixed<const N: usize>(&mut self, f: V, xs: &[V; N]) -> V {
-        if matches!(self.node(f), Val::App(..)) {
-            return self.apps(f, xs);
+        if let Val::App(g, f_start, f_len) = self.node(f) {
+            return self.apps_extend(f, g, f_start, f_len, xs);
         }
         self.reg_fixed(f, xs)
     }

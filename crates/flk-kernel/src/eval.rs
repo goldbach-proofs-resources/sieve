@@ -445,13 +445,13 @@ impl Check<'_> {
                     if head == 0 {
                         return 0;
                     }
-                    return self.apps_non_app(head, &stack[at..]);
+                    return self.apps_non_app_5plus(head, &stack[at..]);
                 }
                 let head = self.eval_non_app_v(next_f, call, nslot.uses, env);
                 if head == 0 {
                     return 0;
                 }
-                return self.apps(head, &stack[at..]);
+                return self.apps_5plus_general(head, &stack[at..]);
             }
         }
         self.eval_call_wide_v(call, &stack, env)

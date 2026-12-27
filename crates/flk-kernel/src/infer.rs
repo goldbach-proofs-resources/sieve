@@ -1266,13 +1266,15 @@ impl Check<'_> {
                     let ps = slot.prev_start as usize;
                     if self.h.args[ps + 1] == arg1 {
                         let lim = steps_cap.min(slot.saved_len as usize);
+                        let cur_args = &self.h.args[start..start + lim];
+                        let prev_args = &self.h.args[ps..ps + lim];
                         let mut k = 2usize;
-                        while k < lim && self.h.args[start + k] == self.h.args[ps + k] {
+                        while k < lim && cur_args[k] == prev_args[k] {
                             k += 1;
                         }
                         start_k = k;
                         if k < steps_cap && k < 12 {
-                            local_envs[..k].copy_from_slice(&slot.envs[..k]);
+                            local_envs = slot.envs;
                         }
                         env = slot.envs[k - 1];
                         for _ in 0..k {
