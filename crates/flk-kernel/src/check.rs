@@ -62,6 +62,9 @@ pub(crate) struct Check<'a> {
     /// Memoized symbolic certification of `Nat.sub va (Nat.succ vb) ≡ Nat.pred (Nat.sub va vb)`
     /// keyed by `(sub_name, pred_name, min_limit)` for aligned `Nat.sub` / `Nat.pred` stepping.
     pub(crate) nat_sub_pred_cache: Option<(Name, Name, u32, bool)>,
+    /// Starting step counter of the enclosing top-level `replace_miss` call (`0` when idle),
+    /// enabling exact `FxHashMap` spill (`Heap::replaced`) only on heavy DAGs (`>= 256` steps).
+    pub(crate) replace_root_steps: u64,
     /// Cold free-variable environment bound ONLY during `V2Transaction` elaborator/LSP queries.
     /// Always `None` during declaration/module checking so `TAG_FVAR` strictly fails with `LOOSE_FVAR`.
     pub(crate) fvar_vals: Option<Map<u32, V>>,
@@ -125,6 +128,7 @@ impl<'a> Check<'a> {
             #[cfg(any(test, feature = "verify-caches"))]
             verify,
             nat_sub_pred_cache: None,
+            replace_root_steps: 0,
             fvar_vals: None,
             heap_cap: usize::MAX,
             last_err: None,

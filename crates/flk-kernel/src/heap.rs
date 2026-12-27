@@ -207,6 +207,24 @@ pub(crate) const PROJ_STEP_BITS: u32 = 14;
 #[cfg(target_arch = "wasm32")]
 pub(crate) const PROJ_STEP_BITS: u32 = 12;
 pub(crate) const PROJ_STEP_LEN: usize = 1 << PROJ_STEP_BITS;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const REPLACE_CACHE_BITS: u32 = 15;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const REPLACE_CACHE_BITS: u32 = 12;
+pub(crate) const REPLACE_CACHE_LEN: usize = 1 << REPLACE_CACHE_BITS;
+
+/// 16-byte direct-mapped substitution slot for `Check::replace_miss` (`(v, local, arg) -> res`).
+/// `v == 0` denotes an empty slot (all valid `Val` IDs are `>= 1`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ReplaceSlot {
+    pub(crate) v: V,
+    pub(crate) local: V,
+    pub(crate) arg: V,
+    pub(crate) res: V,
+}
+
+const _: () = assert!(std::mem::size_of::<ReplaceSlot>() == 16);
 
 /// 16-byte direct-mapped value-level projection step cache for `reduce_proj_chain_step`
 /// (`(base, sname, field_idx) -> result` under `TransparencyMode::All && !allow_partials`,
@@ -429,6 +447,10 @@ pub(crate) struct Heap {
     pub(crate) eval: ValueCache,
     pub(crate) evp: EvpCache,
     pub(crate) copies: CopyCache,
+    /// L2-resident 512 KiB (64 KiB on wasm32) direct-mapped substitution fast cache bypassing
+    /// `FxHashMap` probing/rehashing on ordinary `replace_miss` calls; heavy DAG calls (`>= 256`
+    /// steps) spill to exact `replaced` for guaranteed O(V) worst-case complexity.
+    pub(crate) replace_cache: Option<Box<[ReplaceSlot; REPLACE_CACHE_LEN]>>,
     pub(crate) replaced: Map<(V, V, V), V>,
     /// Cold deep-binder `replace` negative memoization: tracks up to 16 hot local variables
     /// whose substitution exceeded 4,096 steps, marking values proven to lack each local.
@@ -599,6 +621,7 @@ impl Heap {
             eval: ValueCache::default(),
             evp: EvpCache::with_bits(evp_target_bits),
             copies: CopyCache::with_bits(copy_memo_bits, copy_dedup_bits),
+            replace_cache: None,
             replaced: Map::default(),
             replace_lacks_locals: [0; 16],
             replace_lacks_len: 0,
@@ -762,6 +785,9 @@ impl Heap {
         if let Some(cache) = self.reg2_cache.as_deref_mut() {
             cache.fill(Reg2Slot::default());
         }
+        if let Some(cache) = self.replace_cache.as_deref_mut() {
+            cache.fill(ReplaceSlot::default());
+        }
         self.invalidate_prefix_caches();
         self.eval.clear();
         self.evp.clear();
@@ -868,6 +894,7 @@ impl Heap {
         self.const_cache = None;
         self.reg1_cache = None;
         self.reg2_cache = None;
+        self.replace_cache = None;
         self.clear_tables(self.table_cap, self.table_cap, true, true);
         if self.env.capacity() > 131_072 {
             self.env.shrink_to(65_536);
@@ -911,6 +938,7 @@ impl Heap {
         self.const_cache = None;
         self.reg1_cache = None;
         self.reg2_cache = None;
+        self.replace_cache = None;
         self.clear_tables(131_072, 131_072, true, true);
         if self.slots.capacity() > 65_536 {
             self.slots.shrink_to(16_384);
@@ -1056,6 +1084,15 @@ impl Heap {
             .into_boxed_slice()
             .try_into()
             .expect("fixed proj_step_cache size")
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_replace_cache() -> Box<[ReplaceSlot; REPLACE_CACHE_LEN]> {
+        vec![ReplaceSlot::default(); REPLACE_CACHE_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed replace_cache size")
     }
 
     #[inline]

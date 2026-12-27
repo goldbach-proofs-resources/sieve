@@ -63,14 +63,29 @@ impl Check<'_> {
                 return Ok(v);
             }
         }
-        if let Some(&r) = self.h.replaced.get(&(v, local, arg)) {
-            return Ok(r);
+        let h0 = (u64::from(v) | (u64::from(local) << 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let idx = (((h0 ^ u64::from(arg)).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            >> (64 - crate::heap::REPLACE_CACHE_BITS)) as usize;
+        if let Some(cache) = self.h.replace_cache.as_deref() {
+            let s = cache[idx];
+            if s.v == v && s.local == local && s.arg == arg {
+                return Ok(s.res);
+            }
+        }
+        if !self.h.replaced.is_empty() {
+            if let Some(&r) = self.h.replaced.get(&(v, local, arg)) {
+                return Ok(r);
+            }
         }
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return self.replace_iter(v, local, arg);
         }
         let start_steps = self.steps;
-        let r = self.with_native_frame(|this| match this.node(v) {
+        let is_root = self.replace_root_steps == 0;
+        if is_root {
+            self.replace_root_steps = start_steps.max(1);
+        }
+        let res = self.with_native_frame(|this| match this.node(v) {
             Val::App(f, ..) => {
                 let mut xs = this.args(v);
                 let g = this.replace(f, local, arg)?;
@@ -81,23 +96,35 @@ impl Check<'_> {
             }
             Val::Proj(n, i, x) => {
                 let nx = this.replace(x, local, arg)?;
-                Ok(this.v(Val::Proj(n, i, nx)))
+                Ok(if nx == x { v } else { this.v_proj(n, i, nx) })
             }
             Val::Lam(d, s) => {
                 let nd = this.replace(d, local, arg)?;
                 let ns = this.replace_scope(s, local, arg, nd)?;
-                Ok(this.v(Val::Lam(nd, ns)))
+                Ok(if nd == d && ns == s {
+                    v
+                } else {
+                    this.v_lam(nd, ns)
+                })
             }
             Val::Pi(d, s) => {
                 let nd = this.replace(d, local, arg)?;
                 let ns = this.replace_scope(s, local, arg, nd)?;
-                Ok(this.v(Val::Pi(nd, ns)))
+                Ok(if nd == d && ns == s {
+                    v
+                } else {
+                    this.v_pi(nd, ns)
+                })
             }
             Val::Let(d, x, b) => {
                 let nd = this.replace(d, local, arg)?;
                 let nx = this.replace(x, local, arg)?;
                 let nb = this.replace(b, local, arg)?;
-                Ok(this.v(Val::Let(nd, nx, nb)))
+                Ok(if nd == d && nx == x && nb == b {
+                    v
+                } else {
+                    this.v(Val::Let(nd, nx, nb))
+                })
             }
             Val::Sort(_)
             | Val::Local(..)
@@ -106,13 +133,36 @@ impl Check<'_> {
             | Val::Big(_)
             | Val::Str(_)
             | Val::Bytes(_) => Ok(v),
-        })?;
+        });
+        if is_root {
+            self.replace_root_steps = 0;
+            if !self.h.replaced.is_empty() {
+                if self.h.replaced.capacity() > 32_768 {
+                    self.h.replaced = rustc_hash::FxHashMap::default();
+                } else {
+                    self.h.replaced.clear();
+                }
+            }
+        }
+        let r = res?;
         if r == v
             && (!self.h.replace_lacks.is_empty() || self.steps.saturating_sub(start_steps) >= 4_096)
         {
             self.record_replace_lacks(v, local);
         }
-        self.h.replaced.insert((v, local, arg), r);
+        let cache = self
+            .h
+            .replace_cache
+            .get_or_insert_with(crate::Heap::alloc_replace_cache);
+        cache[idx] = crate::heap::ReplaceSlot {
+            v,
+            local,
+            arg,
+            res: r,
+        };
+        if !is_root && self.steps.saturating_sub(self.replace_root_steps) >= 256 {
+            self.h.replaced.insert((v, local, arg), r);
+        }
         Ok(r)
     }
 
