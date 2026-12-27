@@ -428,6 +428,9 @@ pub(crate) struct Heap {
     copy_memo_bits: u32,
     copy_dedup_bits: u32,
     pub(crate) deep_eval: EvalScratch,
+    /// Reusable cold spill buffer for `compare_opt` paths of length `3..32`, keeping the
+    /// hot `eq_miss_opt` stack frame small and free of 256-byte `Option<[(V, V); 31]>` init.
+    pub(crate) eq_path_spill: Vec<(V, V)>,
 }
 
 impl Default for Heap {
@@ -580,6 +583,7 @@ impl Heap {
             copy_memo_bits,
             copy_dedup_bits,
             deep_eval: EvalScratch::default(),
+            eq_path_spill: Vec::new(),
         };
         s.init();
         s
@@ -741,6 +745,10 @@ impl Heap {
         if clear_levels {
             self.levels.clear();
             self.telescopes.clear();
+        }
+        self.eq_path_spill.clear();
+        if self.eq_path_spill.capacity() > 1_024 {
+            self.eq_path_spill = Vec::new();
         }
         self.unique = 0;
     }
