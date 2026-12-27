@@ -156,7 +156,10 @@ const _: () = assert!(std::mem::size_of::<ValEntry>() == 32);
 
 pub(crate) const MAX_CHECKED_BINDERS: usize = 65_536;
 
-pub(crate) const PUSH_CACHE_BITS: u32 = 15;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const PUSH_CACHE_BITS: u32 = 17;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const PUSH_CACHE_BITS: u32 = 13;
 pub(crate) const PUSH_CACHE_LEN: usize = 1 << PUSH_CACHE_BITS;
 pub(crate) const ROOT_CACHE_BITS: u32 = 15;
 pub(crate) const ROOT_CACHE_LEN: usize = 1 << ROOT_CACHE_BITS;
@@ -168,12 +171,12 @@ pub(crate) const CONST_CACHE_BITS: u32 = 14;
 pub(crate) const CONST_CACHE_BITS: u32 = 12;
 pub(crate) const CONST_CACHE_LEN: usize = 1 << CONST_CACHE_BITS;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const REG1_CACHE_BITS: u32 = 14;
+pub(crate) const REG1_CACHE_BITS: u32 = 16;
 #[cfg(target_arch = "wasm32")]
 pub(crate) const REG1_CACHE_BITS: u32 = 12;
 pub(crate) const REG1_CACHE_LEN: usize = 1 << REG1_CACHE_BITS;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const REG2_CACHE_BITS: u32 = 14;
+pub(crate) const REG2_CACHE_BITS: u32 = 16;
 #[cfg(target_arch = "wasm32")]
 pub(crate) const REG2_CACHE_BITS: u32 = 12;
 pub(crate) const REG2_CACHE_LEN: usize = 1 << REG2_CACHE_BITS;
@@ -192,7 +195,7 @@ pub(crate) struct Reg2Slot {
 const _: () = assert!(std::mem::size_of::<Reg2Slot>() == 16);
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const REG36_CACHE_BITS: u32 = 15;
+pub(crate) const REG36_CACHE_BITS: u32 = 16;
 #[cfg(target_arch = "wasm32")]
 pub(crate) const REG36_CACHE_BITS: u32 = 12;
 pub(crate) const REG36_CACHE_LEN: usize = 1 << REG36_CACHE_BITS;

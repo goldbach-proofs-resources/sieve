@@ -2234,7 +2234,10 @@ impl Check<'_> {
                 // Peano numerals reduce in O(1) OS stack frames.
                 let mut count = 1u64;
                 let mut cur = self.slice(v)[0];
-                while let Val::App(sf, _, 1) = self.node(cur) {
+                while self.h.slots[cur as usize].memo.wh_raw() == 0 {
+                    let Val::App(sf, _, 1) = self.node(cur) else {
+                        break;
+                    };
                     if matches!(self.node(sf), Val::Const(sn, 0) if sn == self.prim.succ) {
                         count = count.saturating_add(1);
                         cur = self.slice(cur)[0];
@@ -2621,7 +2624,10 @@ impl Check<'_> {
                         (Val::Const(n, 0), 1) if n == self.prim.succ && n != 0 => {
                             let mut count = 1u64;
                             let mut cur = self.slice(nat_v)[0];
-                            while let Val::App(sf, _, 1) = self.node(cur) {
+                            while self.h.slots[cur as usize].memo.wh_raw() == 0 {
+                                let Val::App(sf, _, 1) = self.node(cur) else {
+                                    break;
+                                };
                                 if matches!(self.node(sf), Val::Const(sn, 0) if sn == self.prim.succ)
                                 {
                                     count = count.saturating_add(1);
