@@ -15,7 +15,7 @@ use flk_frontend::fs_safe::{
 };
 use flk_frontend::parse::kproof::{
     decode_kproof_decls_detached_with_scratch, load_kproof_overlay_daemon_bytes_with_scratch,
-    load_kproof_overlay_daemon_with_demoted_bytes, KProofParseScratch,
+    load_kproof_overlay_daemon_with_demoted_bytes_with_scratch, KProofParseScratch,
     DEFAULT_MAX_KPROOF_FILE_BYTES,
 };
 use flk_frontend::parse::olean_loader::{ModuleClosureSummary, ReexportMergeDelta};
@@ -936,7 +936,7 @@ pub(crate) struct KProofDaemonBackend {
 impl KProofDaemonBackend {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        arena: GlobalArena,
+        mut arena: GlobalArena,
         session: V2Session,
         default_threads: usize,
         default_allowed_axioms: Option<Vec<String>>,
@@ -946,6 +946,15 @@ impl KProofDaemonBackend {
         kproof_roots: Vec<PathBuf>,
         base_lazy_axioms: Option<LazyAxiomTracker>,
     ) -> Self {
+        if !arena.expr_packed.is_empty() {
+            arena.reserve_ephemeral_tail(1, 1, 1);
+        }
+        if arena.levels.len() > 1 {
+            arena.reserve_ephemeral_levels(1);
+        }
+        if !arena.decls.is_empty() {
+            arena.reserve_ephemeral_decls(1);
+        }
         let base_ckpt = arena.checkpoint();
         let base_name_to_decls = build_name_to_decls(&arena);
         let mut base_special_formatted_names: FxHashMap<String, Vec<usize>> = FxHashMap::default();
@@ -1103,11 +1112,12 @@ impl KProofDaemonBackend {
     ) -> CheckResponse {
         let mut kproof_root_names = Vec::new();
         let load_res = if let Some(lazy_tracker) = self.base_lazy_axioms.as_ref() {
-            load_kproof_overlay_daemon_with_demoted_bytes(
+            load_kproof_overlay_daemon_with_demoted_bytes_with_scratch(
                 bytes,
                 &mut self.arena,
                 &mut kproof_root_names,
                 Some(&lazy_tracker.demoted_theorem_slots),
+                &mut self.kproof_scratch,
             )
         } else {
             load_kproof_overlay_daemon_bytes_with_scratch(

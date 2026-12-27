@@ -724,10 +724,14 @@ fn load_kproof_into(
     let (mut stats, has_inductive_decls) =
         decode_kproof_into_scratch(cursor, n_names, total_bytes, arena, scratch, start)?;
     let blocks_before = arena.inductive_blocks.len();
+    if arena.decls.is_empty() {
+        arena.decls.reserve(scratch.decls.len());
+    } else {
+        arena.reserve_ephemeral_decls(scratch.decls.len());
+    }
     if has_inductive_decls {
         append_decls_with_inductive_blocks(arena, &mut scratch.decls)?;
     } else {
-        arena.decls.reserve(scratch.decls.len());
         for decl in scratch.decls.drain(..) {
             arena.push_decl(decl);
         }
@@ -798,8 +802,15 @@ fn decode_kproof_into_scratch(
     if levels.capacity() < levels_pre {
         levels.reserve(levels_pre - levels.capacity());
     }
+    if arena.levels.len() > 1 && levels_pre > 1 {
+        arena.reserve_ephemeral_levels(levels_pre - 1);
+    }
     levels.push(LevelId::ZERO);
-    for _ in 1..n_levels {
+    for i in 1..n_levels {
+        if arena.levels.len() > 1 && arena.levels.len() == arena.levels.capacity() {
+            let rem = cursor.capped_prealloc(n_levels - i, 2).max(1);
+            arena.reserve_ephemeral_levels(rem);
+        }
         let tag = cursor.read_byte()?;
         let node = match tag {
             1 => LevelNode::Succ(cursor.read_level_idx(levels, "level")?),
@@ -836,10 +847,18 @@ fn decode_kproof_into_scratch(
     if exprs.capacity() < exprs_pre {
         exprs.reserve(exprs_pre - exprs.capacity());
     }
+    if !arena.expr_packed.is_empty() && exprs_pre > 0 {
+        arena.reserve_ephemeral_tail(exprs_pre, exprs_pre / 4, exprs_pre / 16);
+    }
     let levels_scratch = &mut scratch.levels_scratch;
     levels_scratch.clear();
     let uninterned = arena.is_uninterned_exprs();
-    for _ in 0..n_exprs {
+    for i in 0..n_exprs {
+        if !arena.expr_packed.is_empty() && arena.expr_packed.len() == arena.expr_packed.capacity()
+        {
+            let rem = cursor.capped_prealloc(n_exprs - i, 2).max(1);
+            arena.reserve_ephemeral_tail(rem, rem / 4, rem / 16);
+        }
         let tag = cursor.read_byte()?;
         let eid = match tag {
             0 => {
@@ -2272,5 +2291,52 @@ mod tests {
                 stats.parse_ms
             );
         }
+    }
+
+    #[test]
+    fn kproof_overlay_avoids_geometric_doubling_on_exact_snapshot_base() {
+        let mut arena = GlobalArena::new_uninterned();
+        let base_exprs = 400_000usize;
+        for i in 0..base_exprs {
+            arena.push_uninterned_bvar((i & 0xff) as u32);
+        }
+        let prop = arena.push_uninterned_sort(LevelId::ZERO);
+        let base_decls = 10_000usize;
+        for i in 0..base_decls {
+            let nm = arena.intern_name_num(NameId::ANONYMOUS, i as u64);
+            arena.push_decl(Decl::Axiom {
+                name: nm,
+                level_params: Box::default(),
+                ty: prop,
+                is_unsafe: false,
+            });
+        }
+        arena.expr_packed.shrink_to_fit();
+        arena.expr_uses.shrink_to_fit();
+        arena.decls.shrink_to_fit();
+
+        let base_expr_len = arena.expr_packed.len();
+        let base_decl_len = arena.decls.len();
+
+        let mut b = KProofBuilder::new();
+        let n_mod = b.name_str(0, "OverlayExact");
+        let n_ax = b.name_str(n_mod, "extra_ax");
+        let e_prop = b.expr_sort(0);
+        b.decl_axiom(n_ax, &[], e_prop, false);
+        let bytes = b.finish(n_mod, &[]);
+
+        let mut roots = Vec::new();
+        let mut scratch = KProofParseScratch::new();
+        let (stats, _delta) = load_kproof_overlay_daemon_bytes_with_scratch(
+            &bytes,
+            &mut arena,
+            &mut roots,
+            &mut scratch,
+        )
+        .expect("overlay on exact-capacity base should succeed");
+        assert_eq!(stats.constants, 1);
+        assert!(arena.expr_packed.capacity() < base_expr_len * 2);
+        assert!(arena.expr_uses.capacity() < base_expr_len * 2);
+        assert!(arena.decls.capacity() < base_decl_len * 2);
     }
 }

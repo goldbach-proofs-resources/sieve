@@ -1486,6 +1486,30 @@ impl GlobalArena {
         }
     }
 
+    /// Reserve bounded exact headroom on `levels` and `level_has_param` before appending an
+    /// ephemeral overlay tail so exact-capacity snapshot bases avoid 2x geometric Vec doubling.
+    pub fn reserve_ephemeral_levels(&mut self, extra_levels: usize) {
+        let need = self.levels.len().saturating_add(extra_levels);
+        if self.levels.capacity() < need {
+            self.levels
+                .reserve_exact(extra_levels.saturating_add(4_096));
+        }
+        let need_hp = self.level_has_param.len().saturating_add(extra_levels);
+        if self.level_has_param.capacity() < need_hp {
+            self.level_has_param
+                .reserve_exact(extra_levels.saturating_add(4_096));
+        }
+    }
+
+    /// Reserve bounded exact headroom on `decls` before appending an ephemeral overlay tail so
+    /// exact-capacity snapshot bases avoid 2x geometric Vec doubling.
+    pub fn reserve_ephemeral_decls(&mut self, extra_decls: usize) {
+        let need = self.decls.len().saturating_add(extra_decls);
+        if self.decls.capacity() < need {
+            self.decls.reserve_exact(extra_decls.saturating_add(4_096));
+        }
+    }
+
     /// Reconstruct a `GlobalArena` directly from validated binary snapshot sections,
     /// verifying all internal table bounds and cached semantic bits (`flags`,
     /// `loose_bvar_range`, `expr_uses`, `decl_meta`) and rebuilding `name_table`,
@@ -5846,5 +5870,55 @@ mod tests {
         assert_eq!(dst.expr_wide.fvar_exprs.len(), before_fvar);
         assert_eq!(dst.expr_wide.overflow.len(), before_overflow);
         assert_eq!(dst.expr_wide.first_mdata_expr, before_first_mdata);
+    }
+
+    #[test]
+    fn reserve_ephemeral_helpers_avoid_geometric_doubling_on_exact_base() {
+        let mut arena = GlobalArena::new_uninterned();
+        let base_exprs = 400_000usize;
+        for i in 0..base_exprs {
+            arena.push_uninterned_bvar((i & 0xff) as u32);
+        }
+        let mut lv = LevelId::ZERO;
+        let base_levels = 10_000usize;
+        for _ in 1..base_levels {
+            lv = arena.intern_level(LevelNode::Succ(lv));
+        }
+        let prop = arena.push_uninterned_sort(LevelId::ZERO);
+        let base_decls = 10_000usize;
+        for i in 0..base_decls {
+            let nm = arena.intern_name_num(NameId::ANONYMOUS, i as u64);
+            arena.push_decl(Decl::Axiom {
+                name: nm,
+                level_params: Box::default(),
+                ty: prop,
+                is_unsafe: false,
+            });
+        }
+        // Simulate exact-capacity snapshot load (`try_reserve_exact`).
+        arena.expr_packed.shrink_to_fit();
+        arena.expr_uses.shrink_to_fit();
+        arena.levels.shrink_to_fit();
+        arena.level_has_param.shrink_to_fit();
+        arena.decls.shrink_to_fit();
+
+        let expr_len = arena.expr_packed.len();
+        let level_len = arena.levels.len();
+        let decl_len = arena.decls.len();
+
+        arena.reserve_ephemeral_tail(1_024, 256, 64);
+        arena.reserve_ephemeral_levels(32);
+        arena.reserve_ephemeral_decls(32);
+
+        assert!(arena.expr_packed.capacity() >= expr_len + 1_024);
+        assert!(arena.expr_packed.capacity() < expr_len * 2);
+        assert!(arena.expr_uses.capacity() >= expr_len + 1_024);
+        assert!(arena.expr_uses.capacity() < expr_len * 2);
+        assert!(arena.levels.capacity() >= level_len + 32);
+        assert!(arena.levels.capacity() < level_len * 2);
+        assert!(arena.level_has_param.capacity() >= level_len + 32);
+        assert!(arena.level_has_param.capacity() < level_len * 2);
+        assert!(arena.decls.capacity() >= decl_len + 32);
+        assert!(arena.decls.capacity() < decl_len * 2);
     }
 }
