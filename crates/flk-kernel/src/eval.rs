@@ -236,32 +236,32 @@ impl Check<'_> {
                 idx -= 1;
                 out = self.push(out, vals[idx]);
             } else {
-                out = self.push(out, 1);
+                let p = self.h.env[out as usize].pad;
+                out = if p != 0 { p } else { self.push_pad_miss(out) };
             }
         }
         debug_assert_eq!(idx, 0);
         Ok(out)
     }
 
-    /// Fast 1-or-2-variable environment builder from already-extracted values `[v0, v1]`.
+    /// Fast 1..=4-variable environment builder from already-extracted values `vals[..n_vars]`
+    /// using `Binding::pad` for zero-hash placeholder slots.
     #[inline]
-    fn env_of_1_or_2(&mut self, m: u64, v0: V, v1: V, sub: u32) -> Env {
-        let mut i = 63 - m.leading_zeros();
-        let low = m.trailing_zeros();
+    fn env_of_small(&mut self, m: u64, vals: &[V; 4], n_vars: usize, sub: u32) -> Env {
+        debug_assert!(n_vars >= 1 && n_vars <= 4 && m.count_ones() as usize == n_vars);
+        let hi_bit = 63 - m.leading_zeros();
         let mut out = self.h.roots[sub as usize];
-        if i != low {
-            out = self.push(out, v1);
-            i -= 1;
-            while i > low {
-                out = self.push(out, 1);
-                i -= 1;
+        let mut idx = n_vars;
+        for pos in (0..=hi_bit).rev() {
+            if (m & (1u64 << pos)) != 0 {
+                idx -= 1;
+                out = self.push(out, vals[idx]);
+            } else {
+                let p = self.h.env[out as usize].pad;
+                out = if p != 0 { p } else { self.push_pad_miss(out) };
             }
         }
-        out = self.push(out, v0);
-        while i > 0 {
-            out = self.push(out, 1);
-            i -= 1;
-        }
+        debug_assert_eq!(idx, 0);
         out
     }
 
@@ -766,15 +766,8 @@ impl Check<'_> {
             } {
                 let by = m_e.trailing_zeros() - m_fc.trailing_zeros();
                 self.outer(env, by)
-            } else if n_vars <= 2 {
-                if let Some((_, vals)) = small_miss {
-                    self.env_of_1_or_2(m_fc, vals[0], vals[1], sub)
-                } else {
-                    match self.remap_env_for_copy(env, m_e, m_fc, sub) {
-                        Ok(env_fc) => env_fc,
-                        Err(err) => return self.fail_v(err),
-                    }
-                }
+            } else if let Some((_, vals)) = small_miss {
+                self.env_of_small(m_fc, &vals, n_vars as usize, sub)
             } else {
                 match self.remap_env_for_copy(env, m_e, m_fc, sub) {
                     Ok(env_fc) => env_fc,
