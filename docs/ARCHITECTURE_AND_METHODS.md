@@ -8,11 +8,11 @@
 
 ## 一、7-Crate 工作区实盘盘点（`ab42f00` + `arena/intern/` 模块化）
 
-全仓共 **214,464 行 Rust**（142 个 `.rs` 文件，**831 条 `#[test]`**）+ **18,036 行脚本**（53 个文件：50 `.py` + 3 `.sh`）：
+全仓共 **214,462 行 Rust**（142 个 `.rs` 文件，**831 条 `#[test]`**）+ **18,040 行脚本**（53 个文件：50 `.py` + 3 `.sh`）：
 
 | Crate / 目录 | 文件数 | 总 LOC | 安全属性 | 职责与当前架构状态 |
 | :--- | ---: | ---: | :--- | :--- |
-| `crates/flk-ir` | 11 | 11,998 | `#![forbid(unsafe_code)]` | 8B `PackedExpr` + `WideStore`、`CompactNames`（12B 扁平名表）、模块化 `arena/intern/{mod,table,hash,bulk,unpack,tests}.rs` 与 `nat_fast.rs` |
+| `crates/flk-ir` | 11 | 11,996 | `#![forbid(unsafe_code)]` | 8B `PackedExpr` + `WideStore`、`CompactNames`（12B 扁平名表）、模块化 `arena/intern/{mod,table,hash,bulk,unpack,tests}.rs` 与 `nat_fast.rs` |
 | `crates/flk-kernel` | 40 | 79,686 | `#![forbid(unsafe_code)]` | **核心内核**：32B `ValEntry` AoS、64B `Binding`、64B `RecEntry::major`（零 `vzeroupper`）、L2 `const`/`reg1`/`reg2` 驻留缓存、编译望远镜 `telescope.rs`、`RelatedOrder` + 实例分组调度、`DirectProgram`、`V2Session`/`V2Transaction`；通过默认开启的 `compute-accel` 特性门将 `compute/` 与极简 CIC TCB 物理隔离 |
 | `crates/flk-builtins-audit` | 7 | 3,902 | `#![forbid(unsafe_code)]` | 非 TCB 声明式原语审计器（`--verify-builtins`，`FamilySpec` + `RecHarness`，支持 `GlobalArena` 与 `DirectProgram`） |
 | `crates/flk-frontend` | 35 | 36,850 | `#![forbid(unsafe_code)]` | 模块化 `parse/ndjson/`（完整支持 Lean `v4.38.0-rc1` / `lean4export 3.2.0` + 窗口并行零 `tzcnt` SWAR）、`parse/olean/`（`.olean`/`.olean.private`/`.olean.server` + `--lazy-proofs`）、`KPRF\x01`、`snapshot/`（`FLKSNAP` v1/v2）、`receipt/`、`axiom_audit`、`fs_safe`、`json`、`sha256`、`equiv` |
@@ -36,7 +36,7 @@
 
 **`Sieve` 相对 `leck-kernel` 的主要增量与已完成的模块化演进**：
 - **工程增量**：① 混合栈 + 堆迭代执行（`force-iter`），默认小栈与 `wasm32` 兼容；② `DirectProgram` 直写降级与单分配路径；③ 脱离 Lean 进程的纯安全 `.olean`/`.olean.private`/`.olean.server` 与 `--lazy-proofs`、`KPRF\x01` daemon、`FLKSNAP` v1/v2、`ReceiptV1`、声明式 `flk-builtins-audit`、Linux 自沙箱（含 `--sandbox-strict`）、`V2Transaction` 与 FFI/WASM 有状态会话；④ 完整 Lean `v4.38.0-rc1` (`lean4export 3.2.0`) 兼容。
-- **已完成的结构收口（`#418`–`#535`）**：已将旧 `lib.rs`（11.4k）拆为 `heap`/`check`/`eval`/`replace`/`scheduler`/`session`/`tx`/`audit_support`；将旧 `compute.rs`（13.0k）拆为 `compute/` 9 文件并纳入默认开启的 `compute-accel` 特性门；将 `flk-cli/lib.rs` 拆为 9 文件；统一 `parse/olean/`、`parse/ndjson/`、`snapshot/`、`receipt/` 与 `flk-builtins-audit`（6.9k → 3.9k）；拆分 `flk-ir/arena/intern/`（去重 `unpack_expr_at`）。
+- **已完成的结构收口（`#418`–`#535`）**：已将旧 `lib.rs`（11.4k）拆为 `heap`/`check`/`eval`/`replace`/`scheduler`/`session`/`tx`/`audit_support`；将旧 `compute.rs`（13.0k）拆为 `compute/` 10 文件并纳入默认开启的 `compute-accel` 特性门；将 `flk-cli/lib.rs` 拆为 9 文件；统一 `parse/olean/`、`parse/ndjson/`、`snapshot/`、`receipt/` 与 `flk-builtins-audit`（6.9k → 3.9k）；拆分 `flk-ir/arena/intern/`（去重 `unpack_expr_at`）。
 - **下一阶段精简目标**：拆分当前最大单体 `crates/flk-kernel/src/source.rs`（~7.4k LOC），并去重 `parse/ndjson/{compact.rs,parallel.rs}` 间的双份 SWAR 解析循环。
 
 ### 2.2 `crates/flk-kernel` 内部模块分工（`ab42f00`）
@@ -44,7 +44,7 @@
 | 模块 / 子目录 | 总 LOC | 职责 |
 | :--- | ---: | :--- |
 | `source.rs` | 7,431 | `GlobalArena` → 8B `SrcExpr` 降级、静态分类器（`DefFast`/`decl_prop_dom`/`decl_sort_arity`/`NOT_PROOF`/`TYPE_IND`）、64B `RecEntry::major`、`OwnedProgram` 与 `ProgramView`（下轮重点拆分目标） |
-| `compute/`（9 文件） | 13,079 | 按需（call-by-need）Cheney GC 抽象机、`SharedNaturals`、结构分离器 `separated()`、递归模板与大数运算加速（受 `compute-accel` 特性门控，含 3,650 LOC 单测） |
+| `compute/`（10 文件） | 16,340 | 按需（call-by-need）Cheney GC 抽象机、`SharedNaturals`、结构分离器 `separated()`、递归模板与大数运算加速（受 `compute-accel` 特性门控，含 3,650 LOC 单测） |
 | `equality.rs` | 4,424 | `same_syntax`、`eq`/`compare`、`eq_iter`、`eq_path_spill`、纯安全 `uf_parent` 同余、eta、proof irrelevance 与 `decl_prop_dom`/`NOT_PROOF` 位图跳过 |
 | `nat.rs` / `prim_cert.rs` | 6,440 | 原生 `Nat` 算子、字面量/字符串校验展开与 O(1) 原语证书过滤 |
 | `reduce.rs` | 3,509 | `core`/`whnf`/`delta`/`iota`/`quot`、多 λ 批量剥离、`reduce_iter` 与多跳 `proj_def_cache`/`proj_step_cache` |
@@ -52,8 +52,8 @@
 | `scheduler.rs` / `decl.rs` | 6,293 | `RelatedOrder` 命名空间树 + 首类型类实例分组调度、中点前向窃取、作用域工作池、拓扑排序、增量 DAG 与跨波环检测 |
 | `direct.rs` / `session.rs` / `tx.rs` | 6,061 | NDJSON 直写零中转 `DirectProgram`、有状态 `V2Session` 与事务回滚 `V2Transaction` |
 | `heap.rs` / `check.rs` / `eval.rs` / `replace.rs` | 4,445 | 32B `ValEntry` AoS、64B `Binding`、L2 `const`/`reg1`/`reg2` 驻留缓存、`Heap` 池与求值/替换主循环 |
-| `index.rs` / `level.rs` / `capture.rs` / `inductive.rs` / `quot.rs` / `locals.rs` | 6,333 | 开放寻址 hash-cons 索引、零分配 `Levels` 与 `IMax` 决策、`capture_mask_fast8`/8-step 稀疏环境裁剪、归纳/正性/递归器重建与 `Quot` 校验 |
-| `readback.rs` / `verify_cache.rs` / `audit_support.rs` / `copies.rs` / `error.rs` / `lib.rs` | 4,033 | 有界迭代 DAG 回读、`--features verify-caches` 差分校验、审计视图、副本共享与错误类型 |
+| `index.rs` / `level.rs` / `capture.rs` / `inductive.rs` / `quot.rs` / `locals.rs` | 6,415 | 开放寻址 hash-cons 索引、零分配 `Levels` 与 `IMax` 决策、`capture_mask_fast8`/8-step 稀疏环境裁剪、归纳/正性/递归器重建与 `Quot` 校验 |
+| `readback.rs` / `verify_cache.rs` / `audit_support.rs` / `copies.rs` / `error.rs` / `lib.rs` | 4,239 | 有界迭代 DAG 回读、`--features verify-caches` 差分校验、审计视图、副本共享与错误类型 |
 | `tests.rs` / `eval_workspace_tests.rs` | 9,038 | 内核单元测试与优化/健全性回归套件 |
 
 ---
@@ -71,7 +71,7 @@
 
 ---
 
-## 四、`scripts/` 工具池分类（53 文件 / 18,036 LOC）
+## 四、`scripts/` 工具池分类（53 文件 / 18,040 LOC）
 
 > **治理原则**：禁止新建冗余脚本；仅允许复用、修复缺陷或在确认零引用后删重。
 

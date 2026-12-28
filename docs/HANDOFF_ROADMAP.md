@@ -10,12 +10,12 @@
 
 | 维度 | 实测数值 | 状态与说明 |
 | :--- | :--- | :--- |
-| **Rust 总代码量** | **214,464 LOC**（142 个 `.rs` 文件） | `crates/` **144,791** + `src/` **23** + `tests/` **66,725** + `benches/` **2,925** |
+| **Rust 总代码量** | **214,462 LOC**（142 个 `.rs` 文件） | `crates/` **144,789** + `src/` **23** + `tests/` **66,725** + `benches/` **2,925** |
 | **核心内核（`flk-kernel`）** | **79,686 LOC**（40 个 `.rs` 文件） | `#![forbid(unsafe_code)]`；通过 `wasm32-unknown-unknown --no-default-features`、`--features force-iter` 与 `--features verify-caches`；`compute/` 受 `compute-accel` 特性门隔离 |
-| **Rust `#[test]` 计数** | **831 条**（`crates/` 368 + `tests/` 453 + `benches/` 10） | 全量 `cargo test --workspace --release --locked` 与 `--features force-iter` (165/165) 全绿 |
+| **Rust `#[test]` 计数** | **831 条**（`crates/` 368 + `tests/` 453 + `benches/` 10） | 全量 `cargo test --workspace --release --locked` 与 `--features force-iter` (166/166) 全绿 |
 | **Guard-Mutation 守卫** | **128 条**（`tests/guard_mutation/guards.toml`） | 全量 **128/128 KILLED**（覆盖 37 个源文件；`flk-ir/src/arena/intern/` 全目录 fail-closed 保护） |
 | **直接/锁定依赖** | `Cargo.lock` **19 个包**（含 8 个 workspace crate） | 核心 `--no-default-features` 仅 `memchr`、`rustc-hash`、`num-bigint`、`num-traits`（无 `serde`/`memmap2`/`libc`） |
-| **`scripts/` 工具池** | **53 个文件**（50 `.py` + 3 `.sh`，18,036 LOC） | 保持冻结新建冗余脚本原则 |
+| **`scripts/` 工具池** | **53 个文件**（50 `.py` + 3 `.sh`，18,040 LOC） | 保持冻结新建冗余脚本原则 |
 | **开源归属（`NOTICE`）** | **已完备** | 根级 [`NOTICE`](../NOTICE) 与 `README.md` / `docs/arena/sieve.yaml` 写明派生自 `Goldbach-Proofs/leck`（Apache-2.0） |
 | **正确性回归基线** | **全绿（0 declines）** | Arena-238 **`98/98 BAD` + `140/140 GOOD`**；Lean `v4.38.0-rc1` Arena-494 + `either-12` **`234/234 BAD` + `260/260 GOOD` + `12/12 EITHER`**；Archived Leck Suite `69/78` exact + `9` 预期策略差异（`0` 失败，`4/4` 伪造原语 `--verify-builtins` 拒收）+ `8/8` 边界 + `6/6 magma-*`；**9/9 大型语料全通** |
 
