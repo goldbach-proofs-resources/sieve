@@ -113,9 +113,9 @@ impl SharedNaturals {
         }
         let mut val = Some(Arc::new(n));
         if let Ok(mut guard) = self.store.write() {
-            if guard.0 + bytes <= (64 << 20) && !guard.1.contains_key(&name) {
+            if guard.0.saturating_add(bytes) <= (64 << 20) && !guard.1.contains_key(&name) {
                 if let Some(arc) = val.take() {
-                    guard.0 += bytes;
+                    guard.0 = guard.0.saturating_add(bytes);
                     guard.1.insert(name, arc);
                     let (word, mask) = Self::bloom_slot(name);
                     self.bloom[word].fetch_or(mask, Ordering::Release);

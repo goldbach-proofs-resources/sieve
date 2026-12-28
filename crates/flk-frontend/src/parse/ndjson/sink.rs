@@ -308,7 +308,7 @@ impl ExprIdMap {
         line_no: usize,
     ) -> Result<(), KernelError> {
         if let Some(n) = self.direct_len {
-            if ext == u64::from(n) && internal == n {
+            if ext == u64::from(n) && internal == n && n < UNSET_ID {
                 self.direct_len = Some(n + 1);
                 return Ok(());
             }

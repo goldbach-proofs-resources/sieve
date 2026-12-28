@@ -4342,7 +4342,6 @@ fn v6_route_a_app_interning_parity_across_all_arities_and_splits() {
 
 #[test]
 fn issue509_match_ctor_field_src_saturated_seam_under_over_saturated_and_guards() {
-    use crate::arena::intern::ExprInput;
     use crate::types::{
         ind_flags, BinderInfo, ConstructorInfo, ExprId, InductiveInfo, LevelId, LevelNode,
         RecursorInfo,
@@ -4353,7 +4352,6 @@ fn issue509_match_ctor_field_src_saturated_seam_under_over_saturated_and_guards(
     let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
     let type0 = a.intern_sort(l1);
     let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
-    let lu = a.intern_level(LevelNode::Param(nu));
 
     let n_t = a.intern_name_str(NameId::ANONYMOUS, "T");
     let n_f0 = a.intern_name_str(NameId::ANONYMOUS, "f0");
@@ -4500,7 +4498,6 @@ fn issue509_match_ctor_field_src_saturated_seam_under_over_saturated_and_guards(
     let over_src = app_all(&mut a, e_quad_mk, &[e_t, e_f0, e_f1, e_f2, e_f3, e_extra]); // 6 src args
     let bad_lvl_src = app_all(&mut a, e_quad_mk_bad_lvl, &[e_t, e_f0, e_f1, e_f2, e_f3]);
     let noproj_src = a.intern_app(e_np_mk, e_f0);
-    let _ = (lu, ExprInput::BVar(0));
 
     a.finalize_readonly();
 
@@ -4556,7 +4553,33 @@ fn issue509_match_ctor_field_src_saturated_seam_under_over_saturated_and_guards(
         );
     }
 
-    // 5. Level arity mismatch & v320 no-projection struct both decline cleanly (`None`).
+    // 5. `extra_args > sat_total` (`pred_src_argc = None`): both pure-tail (`src_argc = 0`)
+    //    and mixed source+tail (`src_argc = 3`) fall back to exact indexing cleanly.
+    for idx in 0..4u32 {
+        assert_eq!(
+            c.match_ctor_field_src(e_quad_mk.0, n_quad.0, idx, 6),
+            Some(Err(1 + idx as usize)),
+            "extra_args > sat_total pure-tail field {idx} mismatch"
+        );
+    }
+    assert_eq!(
+        c.match_ctor_field_src(seam_src.0, n_quad.0, 0, 6),
+        Some(Ok(e_f0.0))
+    );
+    assert_eq!(
+        c.match_ctor_field_src(seam_src.0, n_quad.0, 1, 6),
+        Some(Ok(e_f1.0))
+    );
+    assert_eq!(
+        c.match_ctor_field_src(seam_src.0, n_quad.0, 2, 6),
+        Some(Err(0))
+    );
+    assert_eq!(
+        c.match_ctor_field_src(seam_src.0, n_quad.0, 3, 6),
+        Some(Err(1))
+    );
+
+    // 6. Level arity mismatch & v320 no-projection struct both decline cleanly (`None`).
     assert_eq!(c.match_ctor_field_src(bad_lvl_src.0, n_quad.0, 0, 0), None);
     assert_eq!(c.match_ctor_field_src(noproj_src.0, n_np.0, 0, 0), None);
 }
