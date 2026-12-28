@@ -586,22 +586,22 @@ impl Check<'_> {
     ) -> Option<List> {
         match tapp.lvl_kind {
             LVL_MONO => Some(0),
-            LVL_ZERO1 => Some(self.h.levels.lists.intern_singleton(0)),
-            LVL_ONE1 => Some(self.h.levels.lists.intern_singleton(1)),
+            LVL_ZERO1 => Some(self.h.levels.intern_singleton(0)),
+            LVL_ONE1 => Some(self.h.levels.intern_singleton(1)),
             LVL_PARAM1 => {
                 let u0 = self.h.levels.lists.get(us)[tapp.lvl_p0 as usize];
-                Some(self.h.levels.lists.intern_singleton(u0))
+                Some(self.h.levels.intern_singleton(u0))
             }
             LVL_SUCC_PARAM1 => {
                 let u0 = self.h.levels.lists.get(us)[tapp.lvl_p0 as usize];
                 let su0 = self.h.levels.succ(u0);
-                Some(self.h.levels.lists.intern_singleton(su0))
+                Some(self.h.levels.intern_singleton(su0))
             }
             LVL_PARAM2 => {
                 let us_slice = self.h.levels.lists.get(us);
                 let u0 = us_slice[tapp.lvl_p0 as usize];
                 let u1 = us_slice[tapp.lvl_p1 as usize];
-                Some(self.h.levels.lists.intern_pair(u0, u1))
+                Some(self.h.levels.intern_pair(u0, u1))
             }
             _ => {
                 let s = self.tele_sub(params, us, sub);
@@ -1029,8 +1029,10 @@ impl Check<'_> {
                     let ps = slot.prev_start as usize;
                     if self.h.args[ps + 1] == arg1 {
                         let lim = steps.min(slot.prev_steps as usize);
+                        let cur_args = &self.h.args[start..start + lim];
+                        let prev_args = &self.h.args[ps..ps + lim];
                         let mut k = 2usize;
-                        while k < lim && self.h.args[start + k] == self.h.args[ps + k] {
+                        while k < lim && cur_args[k] == prev_args[k] {
                             k += 1;
                         }
                         start_k = k;

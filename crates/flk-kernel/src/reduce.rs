@@ -67,13 +67,75 @@ enum FastProjPeel {
 }
 
 impl Check<'_> {
-    /// Single-pass zero-`Binding` evaluator for build-time-classified binder-free `Def` RHS bodies.
+    /// Inline `TAG_BVAR` fast path for binder-free arguments, avoiding a recursive frame on
+    /// direct parameter references.
+    #[inline(always)]
     fn eval_binder_free_v(&mut self, e: E, root: Env, start: usize, arity: usize) -> V {
         let node = self.p.node(e);
         let expr = node.expr();
-        let u = node.uses;
+        if expr.tag() == TAG_BVAR {
+            return self.h.args[start + arity - 1 - expr.b() as usize];
+        }
+        self.eval_binder_free_loaded_v(e, expr, node.uses, root, start, arity)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn eval_binder_free_wide_v(
+        &mut self,
+        mut cur_e: E,
+        stack: &[V; 16],
+        root: Env,
+        start: usize,
+        arity: usize,
+    ) -> V {
+        let mut rev_args = SmallArgs::from_slice(stack);
+        rev_args.reverse();
+        let mut cur = self.p.node(cur_e);
+        loop {
+            let arg = self.eval_binder_free_v(cur.b(), root, start, arity);
+            if arg == 0 {
+                return 0;
+            }
+            rev_args.push(arg);
+            cur_e = cur.a();
+            cur = self.p.node(cur_e);
+            if cur.tag() != TAG_APP || (cur.uses & BVAR_MASK) == 0 {
+                break;
+            }
+        }
+        if cur.tag() == TAG_CONST {
+            let head = self.eval_const_head_v(cur_e, cur.expr(), cur.uses, root);
+            if head == 0 {
+                return 0;
+            }
+            rev_args.reverse();
+            return self.apps_non_app(head, &rev_args);
+        }
+        let head = if cur.tag() == TAG_BVAR {
+            self.h.args[start + arity - 1 - cur.b() as usize]
+        } else {
+            self.eval_binder_free_loaded_v(cur_e, cur.expr(), cur.uses, root, start, arity)
+        };
+        if head == 0 {
+            return 0;
+        }
+        rev_args.reverse();
+        self.apps(head, &rev_args)
+    }
+
+    /// Single-pass zero-`Binding` evaluator for build-time-classified binder-free `Def` RHS bodies.
+    #[inline(never)]
+    fn eval_binder_free_loaded_v(
+        &mut self,
+        e: E,
+        expr: super::source::SrcExpr,
+        u: u32,
+        root: Env,
+        start: usize,
+        arity: usize,
+    ) -> V {
         match expr.tag() {
-            TAG_BVAR => self.h.args[start + arity - 1 - expr.b() as usize],
             TAG_PROJ => {
                 let (n, idx) = self.p.projs[expr.a() as usize];
                 let inner = self.eval_binder_free_v(expr.b(), root, start, arity);
@@ -98,7 +160,25 @@ impl Check<'_> {
                 let mut f_e = expr.a();
                 let mut cur = self.p.node(f_e);
                 if cur.tag() != TAG_APP || (cur.uses & BVAR_MASK) == 0 {
-                    let head = self.eval_binder_free_v(f_e, root, start, arity);
+                    if cur.tag() == TAG_CONST {
+                        let head = self.eval_const_head_v(f_e, cur.expr(), cur.uses, root);
+                        if head == 0 {
+                            return 0;
+                        }
+                        return self.reg1(head, last);
+                    }
+                    let head = if cur.tag() == TAG_BVAR {
+                        self.h.args[start + arity - 1 - cur.b() as usize]
+                    } else {
+                        self.eval_binder_free_loaded_v(
+                            f_e,
+                            cur.expr(),
+                            cur.uses,
+                            root,
+                            start,
+                            arity,
+                        )
+                    };
                     if head == 0 {
                         return 0;
                     }
@@ -111,7 +191,25 @@ impl Check<'_> {
                 f_e = cur.a();
                 cur = self.p.node(f_e);
                 if cur.tag() != TAG_APP || (cur.uses & BVAR_MASK) == 0 {
-                    let head = self.eval_binder_free_v(f_e, root, start, arity);
+                    if cur.tag() == TAG_CONST {
+                        let head = self.eval_const_head_v(f_e, cur.expr(), cur.uses, root);
+                        if head == 0 {
+                            return 0;
+                        }
+                        return self.reg2(head, b, last);
+                    }
+                    let head = if cur.tag() == TAG_BVAR {
+                        self.h.args[start + arity - 1 - cur.b() as usize]
+                    } else {
+                        self.eval_binder_free_loaded_v(
+                            f_e,
+                            cur.expr(),
+                            cur.uses,
+                            root,
+                            start,
+                            arity,
+                        )
+                    };
                     if head == 0 {
                         return 0;
                     }
@@ -124,7 +222,25 @@ impl Check<'_> {
                 f_e = cur.a();
                 cur = self.p.node(f_e);
                 if cur.tag() != TAG_APP || (cur.uses & BVAR_MASK) == 0 {
-                    let head = self.eval_binder_free_v(f_e, root, start, arity);
+                    if cur.tag() == TAG_CONST {
+                        let head = self.eval_const_head_v(f_e, cur.expr(), cur.uses, root);
+                        if head == 0 {
+                            return 0;
+                        }
+                        return self.reg_fixed(head, &[c, b, last]);
+                    }
+                    let head = if cur.tag() == TAG_BVAR {
+                        self.h.args[start + arity - 1 - cur.b() as usize]
+                    } else {
+                        self.eval_binder_free_loaded_v(
+                            f_e,
+                            cur.expr(),
+                            cur.uses,
+                            root,
+                            start,
+                            arity,
+                        )
+                    };
                     if head == 0 {
                         return 0;
                     }
@@ -137,35 +253,70 @@ impl Check<'_> {
                 f_e = cur.a();
                 cur = self.p.node(f_e);
                 if cur.tag() != TAG_APP || (cur.uses & BVAR_MASK) == 0 {
-                    let head = self.eval_binder_free_v(f_e, root, start, arity);
+                    if cur.tag() == TAG_CONST {
+                        let head = self.eval_const_head_v(f_e, cur.expr(), cur.uses, root);
+                        if head == 0 {
+                            return 0;
+                        }
+                        return self.reg_fixed(head, &[d, c, b, last]);
+                    }
+                    let head = if cur.tag() == TAG_BVAR {
+                        self.h.args[start + arity - 1 - cur.b() as usize]
+                    } else {
+                        self.eval_binder_free_loaded_v(
+                            f_e,
+                            cur.expr(),
+                            cur.uses,
+                            root,
+                            start,
+                            arity,
+                        )
+                    };
                     if head == 0 {
                         return 0;
                     }
                     return self.fixed(head, &[d, c, b, last]);
                 }
-                let mut rev_args = SmallArgs::new();
-                rev_args.push(last);
-                rev_args.push(b);
-                rev_args.push(c);
-                rev_args.push(d);
-                loop {
+                let mut stack = [0u32; 16];
+                stack[15] = last;
+                stack[14] = b;
+                stack[13] = c;
+                stack[12] = d;
+                for at in (0..12).rev() {
                     let arg = self.eval_binder_free_v(cur.b(), root, start, arity);
                     if arg == 0 {
                         return 0;
                     }
-                    rev_args.push(arg);
+                    stack[at] = arg;
                     f_e = cur.a();
                     cur = self.p.node(f_e);
                     if cur.tag() != TAG_APP || (cur.uses & BVAR_MASK) == 0 {
-                        break;
+                        if cur.tag() == TAG_CONST {
+                            let head = self.eval_const_head_v(f_e, cur.expr(), cur.uses, root);
+                            if head == 0 {
+                                return 0;
+                            }
+                            return self.apps_non_app_5plus(head, &stack[at..]);
+                        }
+                        let head = if cur.tag() == TAG_BVAR {
+                            self.h.args[start + arity - 1 - cur.b() as usize]
+                        } else {
+                            self.eval_binder_free_loaded_v(
+                                f_e,
+                                cur.expr(),
+                                cur.uses,
+                                root,
+                                start,
+                                arity,
+                            )
+                        };
+                        if head == 0 {
+                            return 0;
+                        }
+                        return self.apps_5plus_general(head, &stack[at..]);
                     }
                 }
-                let head = self.eval_binder_free_v(f_e, root, start, arity);
-                if head == 0 {
-                    return 0;
-                }
-                rev_args.reverse();
-                self.apps(head, &rev_args)
+                self.eval_binder_free_wide_v(f_e, &stack, root, start, arity)
             }
             _ => self.eval_loaded_non_bvar_v(
                 e,
@@ -173,6 +324,54 @@ impl Check<'_> {
                 u,
                 if (u & OPEN_LEVELS) != 0 { root } else { 0 },
             ),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn eval_binder_free_with_tail_wide_v(
+        &mut self,
+        e: E,
+        root: Env,
+        start: usize,
+        arity: usize,
+        tail_start: usize,
+        tail_len: usize,
+    ) -> V {
+        let mut rev_args = SmallArgs::new();
+        let mut cur_e;
+        let mut cur = self.p.node(e);
+        loop {
+            let arg = self.eval_binder_free_v(cur.b(), root, start, arity);
+            if arg == 0 {
+                return 0;
+            }
+            rev_args.push(arg);
+            cur_e = cur.a();
+            cur = self.p.node(cur_e);
+            if cur.tag() != TAG_APP || (cur.uses & BVAR_MASK) == 0 {
+                break;
+            }
+        }
+        let is_const = cur.tag() == TAG_CONST;
+        let head = if is_const {
+            self.eval_const_head_v(cur_e, cur.expr(), cur.uses, root)
+        } else if cur.tag() == TAG_BVAR {
+            self.h.args[start + arity - 1 - cur.b() as usize]
+        } else {
+            self.eval_binder_free_loaded_v(cur_e, cur.expr(), cur.uses, root, start, arity)
+        };
+        if head == 0 {
+            return 0;
+        }
+        rev_args.reverse();
+        for j in 0..tail_len {
+            rev_args.push(self.h.args[tail_start + j]);
+        }
+        if is_const {
+            self.apps_non_app(head, &rev_args)
+        } else {
+            self.apps(head, &rev_args)
         }
     }
 
@@ -191,32 +390,62 @@ impl Check<'_> {
         let node = self.p.node(e);
         let expr = node.expr();
         if expr.tag() == TAG_APP && (node.uses & BVAR_MASK) != 0 {
-            let mut rev_args = SmallArgs::new();
-            let mut cur_e;
-            let mut cur = node;
-            loop {
-                let arg = self.eval_binder_free_v(cur.b(), root, start, arity);
-                if arg == 0 {
-                    return 0;
+            if tail_len < 16 {
+                let mut stack = [0u32; 16];
+                let tail_base = 16 - tail_len;
+                stack[tail_base..16]
+                    .copy_from_slice(&self.h.args[tail_start..tail_start + tail_len]);
+                let mut cur_e = e;
+                let mut cur = node;
+                let mut at = tail_base;
+                while at > 0 {
+                    at -= 1;
+                    let arg = self.eval_binder_free_v(cur.b(), root, start, arity);
+                    if arg == 0 {
+                        return 0;
+                    }
+                    stack[at] = arg;
+                    cur_e = cur.a();
+                    cur = self.p.node(cur_e);
+                    if cur.tag() != TAG_APP || (cur.uses & BVAR_MASK) == 0 {
+                        let args = &stack[at..];
+                        if cur.tag() == TAG_CONST {
+                            let head = self.eval_const_head_v(cur_e, cur.expr(), cur.uses, root);
+                            if head == 0 {
+                                return 0;
+                            }
+                            return self.apps_non_app(head, args);
+                        }
+                        let head = if cur.tag() == TAG_BVAR {
+                            self.h.args[start + arity - 1 - cur.b() as usize]
+                        } else {
+                            self.eval_binder_free_loaded_v(
+                                cur_e,
+                                cur.expr(),
+                                cur.uses,
+                                root,
+                                start,
+                                arity,
+                            )
+                        };
+                        if head == 0 {
+                            return 0;
+                        }
+                        return self.apps(head, args);
+                    }
                 }
-                rev_args.push(arg);
-                cur_e = cur.a();
-                cur = self.p.node(cur_e);
-                if cur.tag() != TAG_APP || (cur.uses & BVAR_MASK) == 0 {
-                    break;
-                }
+                // `stack[0..16]` already holds the 16 rightmost arguments (body suffix + tail)
+                // in forward order and `cur_e` is the remaining open `TAG_APP` spine.
+                return self.eval_binder_free_wide_v(cur_e, &stack, root, start, arity);
             }
-            let head = self.eval_binder_free_v(cur_e, root, start, arity);
-            if head == 0 {
-                return 0;
-            }
-            rev_args.reverse();
-            for j in 0..tail_len {
-                rev_args.push(self.h.args[tail_start + j]);
-            }
-            return self.apps(head, &rev_args);
+            return self
+                .eval_binder_free_with_tail_wide_v(e, root, start, arity, tail_start, tail_len);
         }
-        let body = self.eval_binder_free_v(e, root, start, arity);
+        let body = if expr.tag() == TAG_BVAR {
+            self.h.args[start + arity - 1 - expr.b() as usize]
+        } else {
+            self.eval_binder_free_loaded_v(e, expr, node.uses, root, start, arity)
+        };
         if body == 0 {
             return 0;
         }

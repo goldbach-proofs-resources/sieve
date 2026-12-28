@@ -372,16 +372,16 @@ impl<'a> Check<'a> {
 
     #[inline(always)]
     pub(crate) fn app(&mut self, f: V, arg: V) -> V {
-        if matches!(self.node(f), Val::App(..)) {
-            return self.apps(f, &[arg]);
+        if let Val::App(g, f_start, f_len) = self.node(f) {
+            return self.apps_extend(f, g, f_start, f_len, &[arg]);
         }
         self.reg1(f, arg)
     }
 
     #[inline(always)]
     pub(crate) fn app2(&mut self, f: V, x0: V, x1: V) -> V {
-        if matches!(self.node(f), Val::App(..)) {
-            return self.apps(f, &[x0, x1]);
+        if let Val::App(g, f_start, f_len) = self.node(f) {
+            return self.apps_extend(f, g, f_start, f_len, &[x0, x1]);
         }
         self.reg2(f, x0, x1)
     }
@@ -576,18 +576,44 @@ impl<'a> Check<'a> {
         }
     }
 
+    /// Register `f` applied to `xs` when caller statically knows `f` is not `Val::App(..)`
+    /// and `xs.len() >= 5` (used by `eval_call_v`'s `5..=16` loop without inlining dead `1..=4` arms).
+    #[inline]
+    pub(crate) fn apps_non_app_5plus(&mut self, f: V, xs: &[V]) -> V {
+        debug_assert!(!matches!(self.node(f), Val::App(..)));
+        debug_assert!(xs.len() >= 5);
+        match xs.len() {
+            5 => self.reg_fixed::<5>(f, xs.try_into().unwrap()),
+            6 => self.reg_fixed::<6>(f, xs.try_into().unwrap()),
+            7 => self.reg_fixed::<7>(f, xs.try_into().unwrap()),
+            8 => self.reg_fixed::<8>(f, xs.try_into().unwrap()),
+            _ => self.reg(f, xs),
+        }
+    }
+
+    /// Outlined `arity >= 5` non-Const head registration so `eval_call_v` does not inline a
+    /// duplicate copy of `reg_fixed::<5..=8>` for rare non-`Const` heads.
+    #[inline(never)]
+    pub(crate) fn apps_5plus_general(&mut self, f: V, xs: &[V]) -> V {
+        if let Val::App(g, f_start, f_len) = self.node(f) {
+            return self.apps_extend(f, g, f_start, f_len, xs);
+        }
+        self.apps_non_app_5plus(f, xs)
+    }
+
     #[inline(always)]
     pub(crate) fn fixed<const N: usize>(&mut self, f: V, xs: &[V; N]) -> V {
-        if matches!(self.node(f), Val::App(..)) {
-            return self.apps(f, xs);
+        if let Val::App(g, f_start, f_len) = self.node(f) {
+            return self.apps_extend(f, g, f_start, f_len, xs);
         }
         self.reg_fixed(f, xs)
     }
 
-    /// Compile-time fixed-arity `Val::App` registration avoiding `bcmp` PLT calls on 3..=8-arg apps.
+    /// Compile-time fixed-arity `Val::App` registration avoiding `bcmp` PLT calls on 3..=8-arg apps,
+    /// fronted by an L2/L3 direct-mapped 32B cache (`reg36_cache`) for hot arities `3..=6`.
     #[inline]
     pub(crate) fn reg_fixed<const N: usize>(&mut self, f: V, xs: &[V; N]) -> V {
-        debug_assert!(N >= 1);
+        debug_assert!(N >= 1 && f != 0 && xs.iter().all(|&x| x != 0));
         let mut h = app_hash_init(f, xs[0]);
         let mut i = 1;
         while i + 1 < N {
@@ -597,11 +623,40 @@ impl<'a> Check<'a> {
         if i < N {
             h = app_hash_step(h, xs[i]);
         }
+        let hash = app_hash_finish(h);
+        if (3..=6).contains(&N) {
+            let idx = (hash >> (32 - crate::heap::REG36_CACHE_BITS)) as usize;
+            if let Some(cache) = self.h.reg36_cache.as_deref() {
+                let s = cache[idx];
+                if s.f == f && s.xs[..N] == *xs && (N >= 6 || s.xs[N] == 0) {
+                    return s.v;
+                }
+            }
+            return self.reg_fixed36_miss::<N>(f, xs, hash, idx);
+        }
+        self.reg_fixed_uncached::<N>(f, xs, hash)
+    }
+
+    #[inline(never)]
+    fn reg_fixed36_miss<const N: usize>(&mut self, f: V, xs: &[V; N], hash: u32, idx: usize) -> V {
+        let v = self.reg_fixed_uncached::<N>(f, xs, hash);
+        let mut slot = crate::heap::Reg36Slot { f, xs: [0; 6], v };
+        slot.xs[..N].copy_from_slice(xs);
+        let cache = self
+            .h
+            .reg36_cache
+            .get_or_insert_with(Heap::alloc_reg36_cache);
+        cache[idx] = slot;
+        v
+    }
+
+    #[inline(always)]
+    fn reg_fixed_uncached<const N: usize>(&mut self, f: V, xs: &[V; N], hash: u32) -> V {
         let n = N as u32;
         let slots = &self.h.slots;
         let args = &self.h.args;
         let id = slots.len();
-        if let Some(existing) = self.h.ids.register(id, app_hash_finish(h), |j| {
+        if let Some(existing) = self.h.ids.register(id, hash, |j| {
             matches!(slots[j].val, Val::App(g, start, k)
                 if f == g && n == k && args[start as usize..start as usize + N] == *xs)
         }) {

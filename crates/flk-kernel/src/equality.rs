@@ -1378,7 +1378,7 @@ impl Check<'_> {
                         } else {
                             0
                         };
-                        if !self.in_speculate && (fl & (NAME_FLAG_IND | NAME_FLAG_TYPE_CTOR)) != 0 {
+                        if (fl & (NAME_FLAG_IND | NAME_FLAG_TYPE_CTOR)) != 0 {
                             if na != nb {
                                 return Some(false);
                             }
@@ -2614,7 +2614,6 @@ impl Check<'_> {
                     }
                     (Val::App(f, ..), Val::App(g, ..))
                         if f == g
-                            && !self.in_speculate
                             && (matches!(self.node(f), Val::Const(k, _) if (self.p.name_flag(k) & NAME_FLAG_IND) != 0)
                                 || self.is_type_ctor_head(f)) =>
                     {
@@ -4419,6 +4418,228 @@ mod tests {
                 "negative deep chain must also stay bounded (got {}, use_iter={use_iter})",
                 c.steps
             );
+        }
+    }
+
+    #[test]
+    fn v12_rigid_ind_and_type_ctor_during_speculate_and_budget_exhausted() {
+        use crate::types::{
+            BinderInfo, ConstructorInfo, Decl, DefinitionSafety, InductiveInfo, LevelId, LevelNode,
+            NameId, RecursorInfo, ReducibilityHints,
+        };
+
+        let mut a = GlobalArena::new();
+        let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_sort(l1);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let b0 = a.intern_bvar(0);
+
+        let na = a.intern_name_str(NameId::ANONYMOUS, "A");
+        let nb = a.intern_name_str(NameId::ANONYMOUS, "B");
+        let nva = a.intern_name_str(NameId::ANONYMOUS, "va");
+        let nvb = a.intern_name_str(NameId::ANONYMOUS, "vb");
+        let nid = a.intern_name_str(NameId::ANONYMOUS, "idT");
+        let nwrap = a.intern_name_str(NameId::ANONYMOUS, "wrapT");
+        let nwrap_box = a.intern_name_str(NameId::ANONYMOUS, "wrapBox");
+        let nbox = a.intern_name_str(NameId::ANONYMOUS, "BoxInd");
+        let nbox_mk = a.intern_name_str(nbox, "mk");
+        let nbox_rec = a.intern_name_str(nbox, "rec");
+
+        let ea = a.intern_const(na, &[]);
+        let ebox = a.intern_const(nbox, &[]);
+        let ebox_a = a.intern_app(ebox, ea);
+        let ty_to_ty = a.intern_forall(nx, type0, type0, BinderInfo::Default);
+        let box_to_box = a.intern_forall(nx, ebox_a, ebox_a, BinderInfo::Default);
+
+        // Axioms A, B : Type and va, vb : A.
+        for (nm, ty) in [(na, type0), (nb, type0), (nva, ea), (nvb, ea)] {
+            a.push_decl(Decl::Axiom {
+                name: nm,
+                level_params: Box::default(),
+                ty,
+                is_unsafe: false,
+            });
+        }
+
+        // Inductive `BoxInd (α : Type) : Type` (`NAME_FLAG_IND`) with constructor
+        // `BoxInd.mk (α : Type) (x : α) : BoxInd α` (`NAME_FLAG_TYPE_CTOR`).
+        let box_mk_ty = {
+            let ret = a.intern_app(ebox, b0);
+            let t = a.intern_forall(nx, b0, ret, BinderInfo::Default);
+            a.intern_forall(nx, type0, t, BinderInfo::Default)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: nbox,
+                level_params: Box::default(),
+                ty: ty_to_ty,
+                num_params: 1,
+                num_indices: 0,
+                all: Box::new([nbox]),
+                ctors: Box::new([nbox_mk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: nbox_mk,
+                level_params: Box::default(),
+                ty: box_mk_ty,
+                indep_ind: nbox,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 1,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: nbox_rec,
+                level_params: Box::default(),
+                ty: type0,
+                all: Box::new([nbox]),
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::default(),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // Reducible definitions `idT (x : Type) := x`, `wrapT (x : Type) := x`, and
+        // `wrapBox (x : BoxInd A) := x` so `eq(wrapT lhs, wrapT rhs)` / `eq(wrapBox lhs, wrapBox rhs)`
+        // enter speculative argument comparison (`in_speculate = true`) before unfolding.
+        let id_lam = a.intern_lam(nx, type0, b0, BinderInfo::Default);
+        let id_box_lam = a.intern_lam(nx, ebox_a, b0, BinderInfo::Default);
+        for (nm, ty, val, height) in [
+            (nid, ty_to_ty, id_lam, 1u32),
+            (nwrap, ty_to_ty, id_lam, 2u32),
+            (nwrap_box, box_to_box, id_box_lam, 2u32),
+        ] {
+            a.push_decl(Decl::Definition {
+                name: nm,
+                level_params: Box::default(),
+                ty,
+                val,
+                hints: ReducibilityHints::Regular(height),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([nm]),
+            });
+        }
+        // Deep reducible chains `deepA_ind` / `deepA_ctor := idT^40 A` (distinct constants so
+        // `IND` restoration cannot warm-cache `TYPE_CTOR`'s fresh `BudgetExhausted` check).
+        let eid = a.intern_const(nid, &[]);
+        let mut deep_chain_a = ea;
+        for _ in 0..40 {
+            deep_chain_a = a.intern_app(eid, deep_chain_a);
+        }
+        let ndeep_ind = a.intern_name_str(NameId::ANONYMOUS, "deepA_ind");
+        let ndeep_ctor = a.intern_name_str(NameId::ANONYMOUS, "deepA_ctor");
+        for ndeep in [ndeep_ind, ndeep_ctor] {
+            a.push_decl(Decl::Definition {
+                name: ndeep,
+                level_params: Box::default(),
+                ty: type0,
+                val: deep_chain_a,
+                hints: ReducibilityHints::Regular(3),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([ndeep]),
+            });
+        }
+        a.finalize_readonly();
+
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        assert_ne!(view.name_flag(nbox.0) & NAME_FLAG_IND, 0);
+        assert_ne!(view.name_flag(nbox_mk.0) & NAME_FLAG_TYPE_CTOR, 0);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+
+        for use_iter in [false, true] {
+            let mut c = Check::new(&view, prim.clone(), &nats);
+            c.limit = view.decls.len() as u32;
+            let va = c.v(Val::Const(na.0, 0));
+            let vb = c.v(Val::Const(nb.0, 0));
+            let vva = c.v(Val::Const(nva.0, 0));
+            let vvb = c.v(Val::Const(nvb.0, 0));
+            let vid = c.v(Val::Const(nid.0, 0));
+            let vwrap = c.v(Val::Const(nwrap.0, 0));
+            let vwrap_box = c.v(Val::Const(nwrap_box.0, 0));
+            let vbox = c.v(Val::Const(nbox.0, 0));
+            let vbox_mk = c.v(Val::Const(nbox_mk.0, 0));
+            let vdeep_ind = c.v(Val::Const(ndeep_ind.0, 0));
+            let vdeep_ctor = c.v(Val::Const(ndeep_ctor.0, 0));
+
+            let run_eq = |c: &mut Check<'_>, x: V, y: V| {
+                if use_iter {
+                    c.eq_iter(x, y)
+                } else {
+                    c.eq(x, y)
+                }
+            };
+
+            // 1. Positive under `in_speculate`: rigid `NAME_FLAG_IND` (`BoxInd`) and
+            //    rigid `NAME_FLAG_TYPE_CTOR` (`BoxInd.mk`).
+            let id_a = c.app(vid, va);
+            let box_a = c.app(vbox, va);
+            let box_ida = c.app(vbox, id_a);
+            let box_b = c.app(vbox, vb);
+            let w_box_a = c.app(vwrap, box_a);
+            let w_box_ida = c.app(vwrap, box_ida);
+            let w_box_b = c.app(vwrap, box_b);
+            assert!(run_eq(&mut c, w_box_a, w_box_ida).unwrap());
+            assert!(!c.in_speculate && c.spec_depth == 0);
+
+            let mk_aa = c.apps(vbox_mk, &[va, vva]);
+            let mk_ida_a = c.apps(vbox_mk, &[id_a, vva]);
+            let mk_ab = c.apps(vbox_mk, &[va, vvb]);
+            let mk_a1 = c.app(vbox_mk, va);
+            let w_mk_aa = c.app(vwrap_box, mk_aa);
+            let w_mk_ida_a = c.app(vwrap_box, mk_ida_a);
+            let w_mk_ab = c.app(vwrap_box, mk_ab);
+            let w_mk_a1 = c.app(vwrap_box, mk_a1);
+            assert!(run_eq(&mut c, w_mk_aa, w_mk_ida_a).unwrap());
+            assert!(!c.in_speculate && c.spec_depth == 0);
+
+            // 2. Negative rigid `IND` and `TYPE_CTOR` + arity mismatch under `in_speculate`.
+            assert!(!run_eq(&mut c, w_box_a, w_box_b).unwrap());
+            assert!(!c.in_speculate && c.spec_depth == 0);
+            assert!(!run_eq(&mut c, w_mk_aa, w_mk_ab).unwrap());
+            assert!(!c.in_speculate && c.spec_depth == 0);
+            assert!(!run_eq(&mut c, w_mk_aa, w_mk_a1).unwrap());
+            assert!(!c.in_speculate && c.spec_depth == 0);
+
+            // 3. `BudgetExhausted` during `in_speculate == true` hitting rigid `IND` / `TYPE_CTOR`
+            //    must roll back `in_speculate`/`spec_depth` cleanly and leave caches unpoisoned.
+            let box_deep = c.app(vbox, vdeep_ind);
+            let w_box_deep = c.app(vwrap, box_deep);
+            let mk_deep = c.apps(vbox_mk, &[vdeep_ctor, vva]);
+            let w_mk_deep = c.app(vwrap_box, mk_deep);
+            for (lhs, rhs, label) in [
+                (w_box_a, w_box_deep, "IND"),
+                (w_mk_aa, w_mk_deep, "TYPE_CTOR"),
+            ] {
+                let saved_budget = c.budget;
+                c.steps = 0;
+                c.budget = 6;
+                let res = run_eq(&mut c, lhs, rhs);
+                assert!(
+                    matches!(res, Err(V2Error::BudgetExhausted)),
+                    "tiny budget under speculate ({label}, use_iter={use_iter}) must return BudgetExhausted, got {res:?}"
+                );
+                assert!(
+                    !c.in_speculate && c.spec_depth == 0,
+                    "BudgetExhausted must restore speculate state ({label}, use_iter={use_iter})"
+                );
+                // Restoring budget must cleanly succeed (no poisoned negative cache).
+                c.steps = 0;
+                c.budget = saved_budget;
+                assert!(
+                    run_eq(&mut c, lhs, rhs).unwrap(),
+                    "subsequent eq after BudgetExhausted rollback must succeed ({label}, use_iter={use_iter})"
+                );
+            }
         }
     }
 }

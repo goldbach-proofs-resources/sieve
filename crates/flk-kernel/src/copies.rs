@@ -8,9 +8,9 @@
 //! Design properties:
 //! - **Zero startup cost & zero `OwnedProgram` footprint**: no eager scan during `freeze()`.
 //! - **Fixed L3-resident memory**: 2-way MRU direct-mapped `memo` (`e -> Some(fc) | None`,
-//!   16 bytes per bucket) + 2-way inline-key `dedup` (`keep-first` way 0 + `keep-recent`
-//!   way 1, 40 bytes per bucket). Total footprint `<= 28 MiB` on `-j 1`, `<= 7 MiB/worker`
-//!   on `-j 4`, and lazily allocated only when open binders are evaluated.
+//!   16 bytes per bucket) + 3-way cache-line-aligned inline-key `dedup` (`CopyBucket3`,
+//!   `keep-first` way 0 + two rolling ways, 64 bytes per bucket). Lazily allocated only when
+//!   open binders with `<= 4` free vars are evaluated.
 //! - **100% exact structural matching**: every dedup hit checks the full inline key
 //!   `(kind, fa, fb, ra, rb)` verbatim — never hash-only.
 //! - **O(1) OS stack**: recursion depth is strictly bounded by the small node budget (`<= 64`).
@@ -26,7 +26,7 @@ use crate::source::{
 pub(crate) const MAX_COPY_VARS: u32 = 30;
 
 /// Default maximum new AST nodes walked per open binder resolution.
-pub(crate) const DEFAULT_COPY_BUDGET: u32 = 12;
+pub(crate) const DEFAULT_COPY_BUDGET: u32 = 24;
 
 const KIND_APP: u32 = 0 << 30;
 const KIND_LAM: u32 = 1 << 30;
@@ -174,7 +174,7 @@ fn rel_masks_u64(ma: u64, mb: u64) -> (u32, u32) {
     (ra, rb)
 }
 
-/// 20-byte exact-key dedup slot (2 ways = 40 bytes, fits inside a single 64B cache line).
+/// 20-byte exact-key dedup slot; 3 ways + 4-byte pad form one 64B cache-line bucket.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 struct CopySlot {
@@ -186,6 +186,16 @@ struct CopySlot {
 }
 
 const _: () = assert!(std::mem::size_of::<CopySlot>() == 20);
+
+/// Cache-line-aligned 3-way dedup bucket (`64B`, zero cache-line splits, power-of-2 stride).
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, Default)]
+struct CopyBucket3 {
+    slots: [CopySlot; 3],
+    _pad: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<CopyBucket3>() == 64);
 
 /// 8-byte 2-way MRU memo slot:
 /// - `e == u32::MAX`: empty slot
@@ -340,7 +350,7 @@ macro_rules! define_copy_storage {
 }
 
 define_copy_storage!(CopyMemoStorage, [CopyMemo; 2], [CopyMemo::default(); 2]);
-define_copy_storage!(CopyDedupStorage, [CopySlot; 2], [CopySlot::default(); 2]);
+define_copy_storage!(CopyDedupStorage, CopyBucket3, CopyBucket3::default());
 
 impl CopyMemoStorage {
     #[inline(always)]
@@ -399,7 +409,10 @@ impl CopyTables {
 
     #[inline(always)]
     fn intern_key(&mut self, e: E, fa: E, fb: E, ra_kind: u32, rb: u32) -> E {
-        let bucket = self.dedup.get_mut(hash_copy_slot(fa, fb, ra_kind, rb));
+        let bucket = &mut self
+            .dedup
+            .get_mut(hash_copy_slot(fa, fb, ra_kind, rb))
+            .slots;
         let s0 = bucket[0];
         if s0.rep_plus1 != 0 && s0.fa == fa && s0.fb == fb && s0.ra_kind == ra_kind && s0.rb == rb {
             return s0.rep_plus1 - 1;
@@ -407,6 +420,10 @@ impl CopyTables {
         let s1 = bucket[1];
         if s1.rep_plus1 != 0 && s1.fa == fa && s1.fb == fb && s1.ra_kind == ra_kind && s1.rb == rb {
             return s1.rep_plus1 - 1;
+        }
+        let s2 = bucket[2];
+        if s2.rep_plus1 != 0 && s2.fa == fa && s2.fb == fb && s2.ra_kind == ra_kind && s2.rb == rb {
+            return s2.rep_plus1 - 1;
         }
         let new_slot = CopySlot {
             fa,
@@ -417,8 +434,10 @@ impl CopyTables {
         };
         if s0.rep_plus1 == 0 {
             bucket[0] = new_slot;
-        } else {
+        } else if s1.rep_plus1 == 0 {
             bucket[1] = new_slot;
+        } else {
+            bucket[2] = new_slot;
         }
         e
     }
@@ -449,6 +468,9 @@ impl CopyTables {
         let raw = self.memo_get_raw(e);
         if raw != COPY_MISS {
             return raw;
+        }
+        if *rem == 0 {
+            return COPY_NONE;
         }
         self.resolve_rec_inner(p, e, node, rem)
     }
@@ -793,5 +815,90 @@ mod tests {
         assert_eq!(cache.resolve(&p, app1.0, 32), Some(app1.0));
         cache.drop_storage();
         assert_eq!(cache.resolve(&p, app2.0, 32), Some(app2.0));
+    }
+
+    #[test]
+    fn v12_copy_bucket3_three_way_retention_and_budget_bail() {
+        use super::{CopyBucket3, CopySlot, CopyTables, DEFAULT_COPY_BUDGET};
+        use crate::arena::intern::GlobalArena;
+        use crate::types::NameId;
+        use crate::{CheckPolicy, OwnedProgram};
+
+        assert_eq!(DEFAULT_COPY_BUDGET, 24);
+        assert_eq!(std::mem::size_of::<CopySlot>(), 20);
+        assert_eq!(std::mem::size_of::<CopyBucket3>(), 64);
+        assert_eq!(std::mem::align_of::<CopyBucket3>(), 64);
+
+        // Verify 3-way retention inside a single bucket (way 0 keep-first, way 1 keep-first,
+        // way 2 MRU overwrite) across 4 colliding keys targeting the same bucket.
+        let mut t = CopyTables {
+            memo: super::CopyMemoStorage::new_bits(13),
+            dedup: super::CopyDedupStorage::new_bits(13),
+            first_bvar: super::COPY_NONE,
+        };
+        let target_b = super::hash_copy_slot(1, 2, 0, 0) >> (32 - 13);
+        let mut keys = vec![(1u32, 2u32, 0u32, 0u32)];
+        let mut cand = 3u32;
+        while keys.len() < 4 {
+            if (super::hash_copy_slot(cand, 2, 0, 0) >> (32 - 13)) == target_b {
+                keys.push((cand, 2, 0, 0));
+            }
+            cand += 1;
+        }
+        assert_eq!(
+            t.intern_key(10, keys[0].0, keys[0].1, keys[0].2, keys[0].3),
+            10
+        );
+        assert_eq!(
+            t.intern_key(20, keys[1].0, keys[1].1, keys[1].2, keys[1].3),
+            20
+        );
+        assert_eq!(
+            t.intern_key(30, keys[2].0, keys[2].1, keys[2].2, keys[2].3),
+            30
+        );
+        // All 3 ways hit cleanly.
+        assert_eq!(
+            t.intern_key(99, keys[0].0, keys[0].1, keys[0].2, keys[0].3),
+            10
+        );
+        assert_eq!(
+            t.intern_key(99, keys[1].0, keys[1].1, keys[1].2, keys[1].3),
+            20
+        );
+        assert_eq!(
+            t.intern_key(99, keys[2].0, keys[2].1, keys[2].2, keys[2].3),
+            30
+        );
+        // 4th colliding key overwrites way 2 while keeping ways 0 & 1 intact.
+        assert_eq!(
+            t.intern_key(40, keys[3].0, keys[3].1, keys[3].2, keys[3].3),
+            40
+        );
+        assert_eq!(
+            t.intern_key(99, keys[0].0, keys[0].1, keys[0].2, keys[0].3),
+            10
+        );
+        assert_eq!(
+            t.intern_key(99, keys[1].0, keys[1].1, keys[1].2, keys[1].3),
+            20
+        );
+        assert_eq!(
+            t.intern_key(99, keys[3].0, keys[3].1, keys[3].2, keys[3].3),
+            40
+        );
+
+        // Verify a chain exceeding DEFAULT_COPY_BUDGET bails cleanly with None.
+        let mut a = GlobalArena::new();
+        let nf = a.intern_name_str(NameId::ANONYMOUS, "f");
+        let f0 = a.intern_const(nf, &[]);
+        let mut e = a.intern_bvar(0);
+        for _ in 0..30 {
+            e = a.intern_app(f0, e);
+        }
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let p = owned.view(&a);
+        let mut cache = CopyCache::default();
+        assert_eq!(cache.resolve(&p, e.0, DEFAULT_COPY_BUDGET), None);
     }
 }

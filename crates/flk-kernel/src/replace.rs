@@ -63,8 +63,9 @@ impl Check<'_> {
                 return Ok(v);
             }
         }
-        if let Some(&r) = self.h.replaced.get(&(v, local, arg)) {
-            return Ok(r);
+        let cached = self.h.replaced.get(v, local, arg);
+        if cached != 0 {
+            return Ok(cached);
         }
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return self.replace_iter(v, local, arg);
@@ -81,23 +82,35 @@ impl Check<'_> {
             }
             Val::Proj(n, i, x) => {
                 let nx = this.replace(x, local, arg)?;
-                Ok(this.v(Val::Proj(n, i, nx)))
+                Ok(if nx == x { v } else { this.v_proj(n, i, nx) })
             }
             Val::Lam(d, s) => {
                 let nd = this.replace(d, local, arg)?;
                 let ns = this.replace_scope(s, local, arg, nd)?;
-                Ok(this.v(Val::Lam(nd, ns)))
+                Ok(if nd == d && ns == s {
+                    v
+                } else {
+                    this.v_lam(nd, ns)
+                })
             }
             Val::Pi(d, s) => {
                 let nd = this.replace(d, local, arg)?;
                 let ns = this.replace_scope(s, local, arg, nd)?;
-                Ok(this.v(Val::Pi(nd, ns)))
+                Ok(if nd == d && ns == s {
+                    v
+                } else {
+                    this.v_pi(nd, ns)
+                })
             }
             Val::Let(d, x, b) => {
                 let nd = this.replace(d, local, arg)?;
                 let nx = this.replace(x, local, arg)?;
                 let nb = this.replace(b, local, arg)?;
-                Ok(this.v(Val::Let(nd, nx, nb)))
+                Ok(if nd == d && nx == x && nb == b {
+                    v
+                } else {
+                    this.v(Val::Let(nd, nx, nb))
+                })
             }
             Val::Sort(_)
             | Val::Local(..)
@@ -202,65 +215,68 @@ impl Check<'_> {
                 || local_id.is_some_and(|i| absent(self.top(cur), i))
             {
                 result = cur;
-            } else if let Some(&cached) = self.h.replaced.get(&(cur, local, arg)) {
-                result = cached;
             } else {
-                match self.node(cur) {
-                    Val::App(f, ..) => {
-                        let slice = self.slice(cur);
-                        let mut pending = Vec::with_capacity(slice.len());
-                        for &x in slice.iter().rev() {
-                            pending.push(x);
+                let cached = self.h.replaced.get(cur, local, arg);
+                if cached != 0 {
+                    result = cached;
+                } else {
+                    match self.node(cur) {
+                        Val::App(f, ..) => {
+                            let slice = self.slice(cur);
+                            let mut pending = Vec::with_capacity(slice.len());
+                            for &x in slice.iter().rev() {
+                                pending.push(x);
+                            }
+                            let cap = slice.len() + 1;
+                            stack.push(Frame::App {
+                                orig: cur,
+                                pending,
+                                done: Vec::with_capacity(cap),
+                            });
+                            cur = f;
+                            continue 'dispatch;
                         }
-                        let cap = slice.len() + 1;
-                        stack.push(Frame::App {
-                            orig: cur,
-                            pending,
-                            done: Vec::with_capacity(cap),
-                        });
-                        cur = f;
-                        continue 'dispatch;
-                    }
-                    Val::Proj(name, idx, x) => {
-                        stack.push(Frame::Proj {
-                            orig: cur,
-                            name,
-                            idx,
-                        });
-                        cur = x;
-                        continue 'dispatch;
-                    }
-                    Val::Let(d, x, b) => {
-                        stack.push(Frame::Let1 { orig: cur, x, b });
-                        cur = d;
-                        continue 'dispatch;
-                    }
-                    Val::Lam(d, scope) => {
-                        stack.push(Frame::BinderDom {
-                            orig: cur,
-                            is_pi: false,
-                            scope,
-                        });
-                        cur = d;
-                        continue 'dispatch;
-                    }
-                    Val::Pi(d, scope) => {
-                        stack.push(Frame::BinderDom {
-                            orig: cur,
-                            is_pi: true,
-                            scope,
-                        });
-                        cur = d;
-                        continue 'dispatch;
-                    }
-                    Val::Sort(_)
-                    | Val::Local(..)
-                    | Val::Const(..)
-                    | Val::Small(_)
-                    | Val::Big(_)
-                    | Val::Str(_)
-                    | Val::Bytes(_) => {
-                        result = cur;
+                        Val::Proj(name, idx, x) => {
+                            stack.push(Frame::Proj {
+                                orig: cur,
+                                name,
+                                idx,
+                            });
+                            cur = x;
+                            continue 'dispatch;
+                        }
+                        Val::Let(d, x, b) => {
+                            stack.push(Frame::Let1 { orig: cur, x, b });
+                            cur = d;
+                            continue 'dispatch;
+                        }
+                        Val::Lam(d, scope) => {
+                            stack.push(Frame::BinderDom {
+                                orig: cur,
+                                is_pi: false,
+                                scope,
+                            });
+                            cur = d;
+                            continue 'dispatch;
+                        }
+                        Val::Pi(d, scope) => {
+                            stack.push(Frame::BinderDom {
+                                orig: cur,
+                                is_pi: true,
+                                scope,
+                            });
+                            cur = d;
+                            continue 'dispatch;
+                        }
+                        Val::Sort(_)
+                        | Val::Local(..)
+                        | Val::Const(..)
+                        | Val::Small(_)
+                        | Val::Big(_)
+                        | Val::Str(_)
+                        | Val::Bytes(_) => {
+                            result = cur;
+                        }
                     }
                 }
             }
@@ -549,5 +565,130 @@ impl Check<'_> {
             env = self.push(env, k);
         }
         Ok(Scope(s.0, env))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::arena::intern::GlobalArena;
+    use crate::compute::SharedNaturals;
+    use crate::nat::Primitives;
+    use crate::source::OwnedProgram;
+    use crate::types::NameId;
+    use crate::{Check, CheckPolicy, Val};
+
+    #[test]
+    fn v12_replace_table_rehash_overwrite_threshold_and_reg36_non_aliasing() {
+        let mut a = GlobalArena::new();
+        let nf = a.intern_name_str(NameId::ANONYMOUS, "f");
+        let ng = a.intern_name_str(NameId::ANONYMOUS, "g");
+        a.finalize_readonly();
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+
+        let f = c.v_const(nf.0, 0);
+        let g = c.v_const(ng.0, 0);
+        let a1 = c.v(Val::Small(1));
+        let a2 = c.v(Val::Small(2));
+        let a3 = c.v(Val::Small(3));
+        let a4 = c.v(Val::Small(4));
+        let a5 = c.v(Val::Small(5));
+        let a6 = c.v(Val::Small(6));
+
+        // 1. `Reg36Cache` non-aliasing across arities 3, 4, 5, 6 and clear invalidation.
+        let v3 = c.reg_fixed(f, &[a1, a2, a3]);
+        let v4 = c.reg_fixed(f, &[a1, a2, a3, a4]);
+        let v5 = c.reg_fixed(f, &[a1, a2, a3, a4, a5]);
+        let v6 = c.reg_fixed(f, &[a1, a2, a3, a4, a5, a6]);
+        assert!(c.h.reg36_cache.is_some());
+        assert_eq!(c.reg_fixed(f, &[a1, a2, a3]), v3);
+        assert_eq!(c.reg_fixed(f, &[a1, a2, a3, a4]), v4);
+        assert_eq!(c.reg_fixed(f, &[a1, a2, a3, a4, a5]), v5);
+        assert_eq!(c.reg_fixed(f, &[a1, a2, a3, a4, a5, a6]), v6);
+        assert_ne!(v3, v4);
+        assert_ne!(v4, v5);
+        assert_ne!(v5, v6);
+
+        // 2. `ReplaceTable` exact DAG memoization (`2^300` leaves, 300 nodes): completes in
+        // linear time with zero evictions on both native and `force-iter` paths.
+        let x = c.local(1);
+        let mut dag = x;
+        for _ in 0..300 {
+            dag = c.reg2(g, dag, dag);
+        }
+        let steps_before = c.steps;
+        let replaced = c.replace(dag, x, a1).unwrap();
+        let steps_dag = c.steps - steps_before;
+        assert!(c.h.replaced.len() >= 300);
+        assert!(
+            steps_dag < 5_000,
+            "shared binary DAG replace must stay linear with exact ReplaceTable (took {steps_dag})"
+        );
+        // Repeated call hits `ReplaceTable` in O(1) without re-walking.
+        let steps_hit_before = c.steps;
+        assert_eq!(c.replace(dag, x, a1).unwrap(), replaced);
+        assert_eq!(c.steps, steps_hit_before);
+
+        // 3. `Heap::clear()` and `clear_for_reuse()` cleanly invalidate both tables.
+        c.h.clear();
+        assert_eq!(c.h.replaced.len(), 0);
+        assert!(c.h.reg36_cache.is_some());
+        let f_after = c.v_const(nf.0, 0);
+        let b1 = c.v(Val::Small(10));
+        let b2 = c.v(Val::Small(20));
+        let b3 = c.v(Val::Small(30));
+        let nv3 = c.reg_fixed(f_after, &[b1, b2, b3]);
+        assert_eq!(c.reg_fixed(f_after, &[b1, b2, b3]), nv3);
+        c.h.clear_for_reuse();
+        assert!(c.h.push_cache.is_none());
+        assert!(c.h.reg36_cache.is_none());
+        assert_eq!(c.h.replaced.len(), 0);
+
+        // 4. Direct `ReplaceTable` stress: live `rehash` growth past `MIN_CAP / 2 = 2048`,
+        //    same-key overwrite without duplicating `len`, and `cap >= 65_536` 75% load switch.
+        let mut tbl = crate::heap::ReplaceTable::default();
+        assert_eq!(tbl.len(), 0);
+        assert_eq!(tbl.get(1, 2, 3), 0);
+
+        // Grow from empty -> 4,096 -> 8,192 (crossing 2,048).
+        for i in 1u32..=2_500 {
+            tbl.insert((i, 1, 2), i + 10_000);
+        }
+        assert_eq!(tbl.capacity(), 8_192);
+        assert_eq!(tbl.len(), 2_500);
+        for i in 1u32..=2_500 {
+            assert_eq!(tbl.get(i, 1, 2), i + 10_000);
+        }
+
+        // Same-key overwrite updates value in place without growing `len`.
+        tbl.insert((42, 1, 2), 999_999);
+        assert_eq!(tbl.len(), 2_500);
+        assert_eq!(tbl.get(42, 1, 2), 999_999);
+
+        // Grow to `65_536` (at 32,768 -> 65,536 threshold is 50%: triggers at 16,385 -> 65,536?
+        // Wait: cap=32,768 has threshold 16,384, so 16,385 triggers cap=65,536 where threshold
+        // switches to 75% = 49,152!).
+        for i in 2_501u32..=49_152 {
+            tbl.insert((i, 1, 2), i + 10_000);
+        }
+        assert_eq!(
+            tbl.capacity(),
+            65_536,
+            "at cap=65_536, 75% load factor must hold 49,152 entries without rehashing"
+        );
+        assert_eq!(tbl.len(), 49_152);
+        assert_eq!(tbl.get(42, 1, 2), 999_999);
+        assert_eq!(tbl.get(49_152, 1, 2), 59_152);
+
+        // Inserting the 49,153rd entry crosses 75% and rehashes cleanly to 131,072.
+        tbl.insert((49_153, 1, 2), 59_153);
+        assert_eq!(tbl.capacity(), 131_072);
+        assert_eq!(tbl.len(), 49_153);
+        assert_eq!(tbl.get(42, 1, 2), 999_999);
+        assert_eq!(tbl.get(1, 1, 2), 10_001);
+        assert_eq!(tbl.get(49_153, 1, 2), 59_153);
     }
 }
