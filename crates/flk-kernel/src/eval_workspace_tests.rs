@@ -4695,3 +4695,527 @@ fn v11_const_reg1_reg2_caches_canonicality_and_clear_invalidation() {
     assert!(c.h.reg1_cache.is_none());
     assert!(c.h.reg2_cache.is_none());
 }
+
+#[test]
+fn issue511_quot_lift_and_ind_distinguishable_trailing_args_core() {
+    use crate::types::{
+        BinderInfo, ConstructorInfo, DefinitionSafety, InductiveInfo, LevelId, LevelNode, QuotKind,
+        RecursorInfo, RecursorRule, ReducibilityHints,
+    };
+
+    let mut a = GlobalArena::new();
+    let l0 = LevelId::ZERO;
+    let l1 = a.intern_level(LevelNode::Succ(l0));
+    let prop = a.intern_sort(l0);
+    let type0 = a.intern_sort(l1);
+    let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let nv = a.intern_name_str(NameId::ANONYMOUS, "v");
+    let lu = a.intern_level(LevelNode::Param(nu));
+    let lv = a.intern_level(LevelNode::Param(nv));
+    let sort_u = a.intern_sort(lu);
+    let sort_v = a.intern_sort(lv);
+    let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+    let b0 = a.intern_bvar(0);
+    let b1 = a.intern_bvar(1);
+    let b2 = a.intern_bvar(2);
+    let b3 = a.intern_bvar(3);
+    let b4 = a.intern_bvar(4);
+
+    // 1. Canonical Eq (required by Quot)
+    let eq_n = a.intern_name_str(NameId::ANONYMOUS, "Eq");
+    let eq_refl_n = a.intern_name_str(eq_n, "refl");
+    let eq_rec_n = a.intern_name_str(eq_n, "rec");
+    let eq_u = a.intern_const(eq_n, &[lu]);
+    let refl_u = a.intern_const(eq_refl_n, &[lu]);
+    let eq_ty = {
+        let t = a.intern_forall(nx, b1, prop, BinderInfo::Default);
+        let t = a.intern_forall(nx, b0, t, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    let eq_refl_ty = {
+        let r1 = a.intern_app(eq_u, b1);
+        let r2 = a.intern_app(r1, b0);
+        let r3 = a.intern_app(r2, b0);
+        let t = a.intern_forall(nx, b0, r3, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    let eq_mot_ty = {
+        let e1 = a.intern_app(eq_u, b2);
+        let e2 = a.intern_app(e1, b1);
+        let e3 = a.intern_app(e2, b0);
+        let t = a.intern_forall(nx, e3, sort_v, BinderInfo::Default);
+        a.intern_forall(nx, b1, t, BinderInfo::Default)
+    };
+    let eq_minor_ty = {
+        let r1 = a.intern_app(refl_u, b2);
+        let r2 = a.intern_app(r1, b1);
+        let m1 = a.intern_app(b0, b1);
+        a.intern_app(m1, r2)
+    };
+    let eq_rec_ty = {
+        let e1 = a.intern_app(eq_u, b4);
+        let e2 = a.intern_app(e1, b3);
+        let e3 = a.intern_app(e2, b0);
+        let ret1 = a.intern_app(b3, b1);
+        let ret = a.intern_app(ret1, b0);
+        let t = a.intern_forall(nx, e3, ret, BinderInfo::Default);
+        let t = a.intern_forall(nx, b3, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, eq_minor_ty, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, eq_mot_ty, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, b0, t, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    let eq_rhs = {
+        let t = a.intern_lam(nx, eq_minor_ty, b0, BinderInfo::Default);
+        let t = a.intern_lam(nx, eq_mot_ty, t, BinderInfo::Default);
+        let t = a.intern_lam(nx, b0, t, BinderInfo::Default);
+        a.intern_lam(nx, sort_u, t, BinderInfo::Default)
+    };
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: eq_n,
+            level_params: Box::new([nu]),
+            ty: eq_ty,
+            num_params: 2,
+            num_indices: 1,
+            all: Box::new([eq_n]),
+            ctors: Box::new([eq_refl_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: eq_refl_n,
+            level_params: Box::new([nu]),
+            ty: eq_refl_ty,
+            indep_ind: eq_n,
+            cidx: 0,
+            num_params: 2,
+            num_fields: 0,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: eq_rec_n,
+            level_params: Box::new([nv, nu]),
+            ty: eq_rec_ty,
+            all: Box::new([eq_n]),
+            num_params: 2,
+            num_indices: 1,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: eq_refl_n,
+                nfields: 0,
+                rhs: eq_rhs,
+            }]),
+            k: true,
+            is_unsafe: false,
+        }],
+    );
+
+    // 2. Checked Quot, Quot.mk, Quot.lift, Quot.ind
+    let quot_n = a.intern_name_str(NameId::ANONYMOUS, "Quot");
+    let quot_mk_n = a.intern_name_str(quot_n, "mk");
+    let quot_lift_n = a.intern_name_str(quot_n, "lift");
+    let quot_ind_n = a.intern_name_str(quot_n, "ind");
+    let rel_ty = {
+        let t = a.intern_forall(nx, b1, prop, BinderInfo::Default);
+        a.intern_forall(nx, b0, t, BinderInfo::Default)
+    };
+    let quot_ty = {
+        let t = a.intern_forall(nx, rel_ty, sort_u, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    let quot_u = a.intern_const(quot_n, &[lu]);
+    let quot_mk_u = a.intern_const(quot_mk_n, &[lu]);
+    let eq_v = a.intern_const(eq_n, &[lv]);
+    let quot_mk_ty = {
+        let q1 = a.intern_app(quot_u, b2);
+        let q2 = a.intern_app(q1, b1);
+        let t = a.intern_forall(nx, b1, q2, BinderInfo::Default);
+        let t = a.intern_forall(nx, rel_ty, t, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    let quot_lift_ty = {
+        // forall (a : Sort u) (r : a -> a -> Prop) (b : Sort v) (f : a -> b)
+        //   (h : forall (x y : a), r x y -> Eq.{v} b (f x) (f y)) (q : Quot.{u} a r), b
+        let f_ty = a.intern_forall(nx, b2, b1, BinderInfo::Default);
+        let r_xy = {
+            let r1 = a.intern_app(b4, b1);
+            a.intern_app(r1, b0)
+        };
+        let eq_fx_fy = {
+            let fx = a.intern_app(b3, b2);
+            let fy = a.intern_app(b3, b1);
+            let e1 = a.intern_app(eq_v, b4);
+            let e2 = a.intern_app(e1, fx);
+            a.intern_app(e2, fy)
+        };
+        let h_ty = {
+            let t = a.intern_forall(nx, r_xy, eq_fx_fy, BinderInfo::Default);
+            let t = a.intern_forall(nx, b4, t, BinderInfo::Default);
+            a.intern_forall(nx, b3, t, BinderInfo::Default)
+        };
+        let q_ar = {
+            let q1 = a.intern_app(quot_u, b4);
+            a.intern_app(q1, b3)
+        };
+        let t = a.intern_forall(nx, q_ar, b3, BinderInfo::Default);
+        let t = a.intern_forall(nx, h_ty, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, f_ty, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, sort_v, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, rel_ty, t, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    let quot_ind_ty = {
+        // forall (a : Sort u) (r : a -> a -> Prop) (B : Quot.{u} a r -> Prop)
+        //   (h : forall (x : a), B (Quot.mk.{u} a r x)) (q : Quot.{u} a r), B q
+        let q_ar_2 = {
+            let q1 = a.intern_app(quot_u, b1);
+            a.intern_app(q1, b0)
+        };
+        let pred_ty = a.intern_forall(nx, q_ar_2, prop, BinderInfo::Default);
+        let h_ty = {
+            let mk1 = a.intern_app(quot_mk_u, b3);
+            let mk2 = a.intern_app(mk1, b2);
+            let mk3 = a.intern_app(mk2, b0);
+            let app_b = a.intern_app(b1, mk3);
+            a.intern_forall(nx, b2, app_b, BinderInfo::Default)
+        };
+        let q_ar_4 = {
+            let q1 = a.intern_app(quot_u, b3);
+            a.intern_app(q1, b2)
+        };
+        let ret = a.intern_app(b2, b0);
+        let t = a.intern_forall(nx, q_ar_4, ret, BinderInfo::Default);
+        let t = a.intern_forall(nx, h_ty, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, pred_ty, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, rel_ty, t, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    a.push_decl(Decl::Quot {
+        name: quot_n,
+        level_params: Box::new([nu]),
+        ty: quot_ty,
+        kind: QuotKind::Type,
+    });
+    a.push_decl(Decl::Quot {
+        name: quot_mk_n,
+        level_params: Box::new([nu]),
+        ty: quot_mk_ty,
+        kind: QuotKind::Ctor,
+    });
+    a.push_decl(Decl::Quot {
+        name: quot_lift_n,
+        level_params: Box::new([nu, nv]),
+        ty: quot_lift_ty,
+        kind: QuotKind::Lift,
+    });
+    a.push_decl(Decl::Quot {
+        name: quot_ind_n,
+        level_params: Box::new([nu]),
+        ty: quot_ind_ty,
+        kind: QuotKind::Ind,
+    });
+
+    // 3. Axioms and transparent wrapper for testing Quot.ind and Quot.lift
+    let n_a = a.intern_name_str(NameId::ANONYMOUS, "A");
+    let n_p = a.intern_name_str(NameId::ANONYMOUS, "P");
+    let n_rep = a.intern_name_str(NameId::ANONYMOUS, "a_rep");
+    let n_a1 = a.intern_name_str(NameId::ANONYMOUS, "a1");
+    let n_a2 = a.intern_name_str(NameId::ANONYMOUS, "a2");
+    let n_p1 = a.intern_name_str(NameId::ANONYMOUS, "p_pf");
+    let n_p2 = a.intern_name_str(NameId::ANONYMOUS, "q_pf");
+    let n_hind = a.intern_name_str(NameId::ANONYMOUS, "h_ind");
+    let n_hlift = a.intern_name_str(NameId::ANONYMOUS, "h_lift");
+    let n_qneut = a.intern_name_str(NameId::ANONYMOUS, "q_neutral");
+    let n_wrap = a.intern_name_str(NameId::ANONYMOUS, "wrap_mk");
+
+    let c_a = a.intern_const(n_a, &[]);
+    let c_p = a.intern_const(n_p, &[]);
+    let c_rep = a.intern_const(n_rep, &[]);
+    let c_a1 = a.intern_const(n_a1, &[]);
+    let c_a2 = a.intern_const(n_a2, &[]);
+    let c_p1 = a.intern_const(n_p1, &[]);
+    let c_p2 = a.intern_const(n_p2, &[]);
+    let c_hind = a.intern_const(n_hind, &[]);
+    let c_hlift = a.intern_const(n_hlift, &[]);
+    let c_qneut = a.intern_const(n_qneut, &[]);
+    let c_wrap = a.intern_const(n_wrap, &[]);
+
+    let p_to_p = a.intern_forall(nx, c_p, c_p, BinderInfo::Default);
+    let p_to_p_to_p = a.intern_forall(nx, c_p, p_to_p, BinderInfo::Default);
+    let hind_ty = a.intern_forall(nx, c_a, p_to_p_to_p, BinderInfo::Default);
+
+    let a_to_a = a.intern_forall(nx, c_a, c_a, BinderInfo::Default);
+    let a_to_a_to_a = a.intern_forall(nx, c_a, a_to_a, BinderInfo::Default);
+    let hlift_ty = a.intern_forall(nx, c_a, a_to_a_to_a, BinderInfo::Default);
+
+    let eq_a = {
+        let e = a.intern_const(eq_n, &[l1]);
+        a.intern_app(e, c_a)
+    };
+    let quot_a_eq = {
+        let q = a.intern_const(quot_n, &[l1]);
+        let q1 = a.intern_app(q, c_a);
+        a.intern_app(q1, eq_a)
+    };
+    let mk_rep = {
+        let mk = a.intern_const(quot_mk_n, &[l1]);
+        let m1 = a.intern_app(mk, c_a);
+        let m2 = a.intern_app(m1, eq_a);
+        a.intern_app(m2, c_rep)
+    };
+
+    for (name, ty) in [
+        (n_a, type0),
+        (n_p, prop),
+        (n_rep, c_a),
+        (n_a1, c_a),
+        (n_a2, c_a),
+        (n_p1, c_p),
+        (n_p2, c_p),
+        (n_hind, hind_ty),
+        (n_hlift, hlift_ty),
+        (n_qneut, quot_a_eq),
+    ] {
+        a.push_decl(Decl::Axiom {
+            name,
+            level_params: Box::default(),
+            ty,
+            is_unsafe: false,
+        });
+    }
+    a.push_decl(Decl::Definition {
+        name: n_wrap,
+        level_params: Box::default(),
+        ty: quot_a_eq,
+        val: mk_rep,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([n_wrap]),
+    });
+
+    // Respect proof for `Quot.lift`:
+    // `resp := fun (x y : A) (h : Eq A x y) =>
+    //    Eq.rec.{0, 1} A x (fun z _ => Eq.{1} (A -> A -> A) (h_lift x) (h_lift z))
+    //      (Eq.refl.{1} (A -> A -> A) (h_lift x)) y h`
+    let resp_expr = {
+        let eq_rec_01 = a.intern_const(eq_rec_n, &[l0, l1]);
+        let eq_1 = a.intern_const(eq_n, &[l1]);
+        let refl_1 = a.intern_const(eq_refl_n, &[l1]);
+        // Inside `fun (x y : A) (h : Eq A x y) => ...`: x=b2, y=b1, h=b0
+        let eq_a_x_y = {
+            let e1 = a.intern_app(eq_a, b1);
+            a.intern_app(e1, b0)
+        };
+        // Motive: `fun (z : A) (_ : Eq A x z) => Eq (A->A->A) (h_lift x) (h_lift z)`
+        // Inside motive: x=b4, z=b1, _=b0
+        let eq_a_x_z = {
+            let e1 = a.intern_app(eq_a, b3);
+            a.intern_app(e1, b0)
+        };
+        let mot_body = {
+            let fx = a.intern_app(c_hlift, b4);
+            let fz = a.intern_app(c_hlift, b1);
+            let e1 = a.intern_app(eq_1, a_to_a_to_a);
+            let e2 = a.intern_app(e1, fx);
+            a.intern_app(e2, fz)
+        };
+        let mot = {
+            let t = a.intern_lam(nx, eq_a_x_z, mot_body, BinderInfo::Default);
+            a.intern_lam(nx, c_a, t, BinderInfo::Default)
+        };
+        let minor = {
+            let fx = a.intern_app(c_hlift, b2);
+            let r1 = a.intern_app(refl_1, a_to_a_to_a);
+            a.intern_app(r1, fx)
+        };
+        let r1 = a.intern_app(eq_rec_01, c_a);
+        let r2 = a.intern_app(r1, b2);
+        let r3 = a.intern_app(r2, mot);
+        let r4 = a.intern_app(r3, minor);
+        let r5 = a.intern_app(r4, b1);
+        let r6 = a.intern_app(r5, b0);
+        let t = a.intern_lam(nx, eq_a_x_y, r6, BinderInfo::Default);
+        let t = a.intern_lam(nx, c_a, t, BinderInfo::Default);
+        a.intern_lam(nx, c_a, t, BinderInfo::Default)
+    };
+
+    let ind_motive = a.intern_lam(nx, quot_a_eq, p_to_p_to_p, BinderInfo::Default);
+    let ind_const = a.intern_const(quot_ind_n, &[l1]);
+    let lift_const = a.intern_const(quot_lift_n, &[l1, l1]);
+
+    // Build all Quot.ind test expressions (0 trailing, 2 trailing, direct/wrapped/neutral/missing)
+    let mk_ind = |a: &mut GlobalArena,
+                  major: Option<crate::types::ExprId>,
+                  extra: &[crate::types::ExprId]| {
+        let mut e = a.intern_app(ind_const, c_a);
+        e = a.intern_app(e, eq_a);
+        e = a.intern_app(e, ind_motive);
+        e = a.intern_app(e, c_hind);
+        if let Some(m) = major {
+            e = a.intern_app(e, m);
+        }
+        for &arg in extra {
+            e = a.intern_app(e, arg);
+        }
+        e
+    };
+    let ind_mk_0 = mk_ind(&mut a, Some(mk_rep), &[]);
+    let ind_mk_2 = mk_ind(&mut a, Some(mk_rep), &[c_p1, c_p2]);
+    let ind_wrap_2 = mk_ind(&mut a, Some(c_wrap), &[c_p1, c_p2]);
+    let ind_neut_2 = mk_ind(&mut a, Some(c_qneut), &[c_p1, c_p2]);
+    let ind_missing = mk_ind(&mut a, None, &[]);
+
+    let exp_ind_0 = a.intern_app(c_hind, c_rep);
+    let exp_ind_pq = {
+        let t = a.intern_app(exp_ind_0, c_p1);
+        a.intern_app(t, c_p2)
+    };
+    let exp_ind_qp = {
+        let t = a.intern_app(exp_ind_0, c_p2);
+        a.intern_app(t, c_p1)
+    };
+
+    // Build all Quot.lift test expressions (0 trailing, 2 trailing, direct/wrapped/neutral/missing)
+    let mk_lift = |a: &mut GlobalArena,
+                   major: Option<crate::types::ExprId>,
+                   extra: &[crate::types::ExprId]| {
+        let mut e = a.intern_app(lift_const, c_a);
+        e = a.intern_app(e, eq_a);
+        e = a.intern_app(e, a_to_a_to_a);
+        e = a.intern_app(e, c_hlift);
+        e = a.intern_app(e, resp_expr);
+        if let Some(m) = major {
+            e = a.intern_app(e, m);
+        }
+        for &arg in extra {
+            e = a.intern_app(e, arg);
+        }
+        e
+    };
+    let lift_mk_0 = mk_lift(&mut a, Some(mk_rep), &[]);
+    let lift_mk_2 = mk_lift(&mut a, Some(mk_rep), &[c_a1, c_a2]);
+    let lift_wrap_2 = mk_lift(&mut a, Some(c_wrap), &[c_a1, c_a2]);
+    let lift_neut_2 = mk_lift(&mut a, Some(c_qneut), &[c_a1, c_a2]);
+    let lift_missing = mk_lift(&mut a, None, &[]);
+
+    let exp_lift_0 = a.intern_app(c_hlift, c_rep);
+    let exp_lift_12 = {
+        let t = a.intern_app(exp_lift_0, c_a1);
+        a.intern_app(t, c_a2)
+    };
+    let exp_lift_21 = {
+        let t = a.intern_app(exp_lift_0, c_a2);
+        a.intern_app(t, c_a1)
+    };
+    let exp_lift_wrong_rep = {
+        let t = a.intern_app(c_hlift, c_a1);
+        let t = a.intern_app(t, c_rep);
+        a.intern_app(t, c_a2)
+    };
+
+    a.finalize_readonly();
+
+    // First verify the entire signature environment passes full kernel verification!
+    let (outcome, _) = crate::check_arena_v2(&a, crate::decl::CheckConfig::default());
+    assert!(
+        matches!(outcome, crate::types::KernelOutcome::Accepted),
+        "Quot.lift/Quot.ind fixture arena must pass full kernel check, got {outcome:?}"
+    );
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let nats = SharedNaturals::default();
+    let mut c = Check::new(&view, Primitives::new(&view), &nats);
+    c.limit = view.decls.len() as u32;
+
+    let ty_p = c.eval(c_p.0, 0).unwrap();
+    let ty_a = c.eval(c_a.0, 0).unwrap();
+    let ty_ppp = c.eval(p_to_p_to_p.0, 0).unwrap();
+    let ty_aaa = c.eval(a_to_a_to_a.0, 0).unwrap();
+
+    // Check types of every term before testing `Check::core` + `same_syntax`.
+    for (expr, expected_ty, label) in [
+        (ind_mk_0, ty_ppp, "ind_mk_0"),
+        (ind_mk_2, ty_p, "ind_mk_2"),
+        (ind_wrap_2, ty_p, "ind_wrap_2"),
+        (ind_neut_2, ty_p, "ind_neut_2"),
+        (lift_mk_0, ty_aaa, "lift_mk_0"),
+        (lift_mk_2, ty_a, "lift_mk_2"),
+        (lift_wrap_2, ty_a, "lift_wrap_2"),
+        (lift_neut_2, ty_a, "lift_neut_2"),
+    ] {
+        let val = c.eval(expr.0, 0).unwrap();
+        let inferred = c
+            .infer(val)
+            .unwrap_or_else(|e| panic!("infer failed for {label}: {e:?}"));
+        assert!(
+            c.eq(inferred, expected_ty).unwrap(),
+            "inferred type mismatch for {label}"
+        );
+    }
+
+    let v_exp_ind_0 = c.eval(exp_ind_0.0, 0).unwrap();
+    let v_exp_ind_pq = c.eval(exp_ind_pq.0, 0).unwrap();
+    let v_exp_ind_qp = c.eval(exp_ind_qp.0, 0).unwrap();
+
+    // Quot.ind (0 trailing, 2 trailing direct & wrapped, neutral & missing stay unreduced)
+    let v_ind_0 = c.eval(ind_mk_0.0, 0).unwrap();
+    let r_ind_0 = c.core(v_ind_0).unwrap();
+    assert!(c.same_syntax(r_ind_0, v_exp_ind_0).unwrap());
+
+    for (expr, label) in [(ind_mk_2, "ind_mk_2"), (ind_wrap_2, "ind_wrap_2")] {
+        let v = c.eval(expr.0, 0).unwrap();
+        let r = c.core(v).unwrap();
+        assert!(
+            c.same_syntax(r, v_exp_ind_pq).unwrap(),
+            "{label}: core reduction must produce `h_ind a_rep p_pf q_pf`"
+        );
+        assert!(
+            !c.same_syntax(r, v_exp_ind_qp).unwrap(),
+            "{label}: same_syntax must distinguish `(p_pf, q_pf)` from `(q_pf, p_pf)` despite Prop irrelevance"
+        );
+    }
+    let v_ind_neut = c.eval(ind_neut_2.0, 0).unwrap();
+    let r_ind_neut = c.core(v_ind_neut).unwrap();
+    assert!(c.same_syntax(r_ind_neut, v_ind_neut).unwrap());
+    let v_ind_miss = c.eval(ind_missing.0, 0).unwrap();
+    let r_ind_miss = c.core(v_ind_miss).unwrap();
+    assert!(c.same_syntax(r_ind_miss, v_ind_miss).unwrap());
+
+    let v_exp_lift_0 = c.eval(exp_lift_0.0, 0).unwrap();
+    let v_exp_lift_12 = c.eval(exp_lift_12.0, 0).unwrap();
+    let v_exp_lift_21 = c.eval(exp_lift_21.0, 0).unwrap();
+    let v_exp_lift_wrong = c.eval(exp_lift_wrong_rep.0, 0).unwrap();
+
+    // Quot.lift (0 trailing, 2 trailing direct & wrapped, neutral & missing stay unreduced)
+    let v_lift_0 = c.eval(lift_mk_0.0, 0).unwrap();
+    let r_lift_0 = c.core(v_lift_0).unwrap();
+    assert!(c.same_syntax(r_lift_0, v_exp_lift_0).unwrap());
+
+    for (expr, label) in [(lift_mk_2, "lift_mk_2"), (lift_wrap_2, "lift_wrap_2")] {
+        let v = c.eval(expr.0, 0).unwrap();
+        let r = c.core(v).unwrap();
+        assert!(
+            c.same_syntax(r, v_exp_lift_12).unwrap(),
+            "{label}: core reduction must produce `h_lift a_rep a1 a2`"
+        );
+        assert!(
+            !c.same_syntax(r, v_exp_lift_21).unwrap(),
+            "{label}: trailing arguments must preserve exact order `(a1, a2)`"
+        );
+        assert!(
+            !c.same_syntax(r, v_exp_lift_wrong).unwrap(),
+            "{label}: representative must precede trailing arguments"
+        );
+    }
+    let v_lift_neut = c.eval(lift_neut_2.0, 0).unwrap();
+    let r_lift_neut = c.core(v_lift_neut).unwrap();
+    assert!(c.same_syntax(r_lift_neut, v_lift_neut).unwrap());
+    let v_lift_miss = c.eval(lift_missing.0, 0).unwrap();
+    let r_lift_miss = c.core(v_lift_miss).unwrap();
+    assert!(c.same_syntax(r_lift_miss, v_lift_miss).unwrap());
+}

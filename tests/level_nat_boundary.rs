@@ -779,3 +779,442 @@ fn level_decide_imax_branch_and_depth_budget_on_1mib_stack() {
         .join()
         .expect("IMax budget test should not overflow stack");
 }
+
+// ============================================================================
+// #507 Complete Finite-Assignment Oracle for Mixed IMax + Large Succ Offsets
+// ============================================================================
+
+#[derive(Clone, Copy, Debug)]
+enum RawLevel {
+    Zero,
+    Param(u32),
+    Succ(usize),
+    Max(usize, usize),
+    IMax(usize, usize),
+}
+
+#[derive(Debug)]
+struct LevelCounterexample {
+    pos_mask: u32,
+    assignment: Vec<(u32, u32)>,
+    lhs_val: u32,
+    rhs_val: u32,
+}
+
+fn raw_max_succ_depth(nodes: &[RawLevel], root: usize, memo: &mut [Option<u32>]) -> u32 {
+    if let Some(d) = memo[root] {
+        return d;
+    }
+    let d = match nodes[root] {
+        RawLevel::Zero | RawLevel::Param(_) => 0,
+        RawLevel::Succ(x) => raw_max_succ_depth(nodes, x, memo) + 1,
+        RawLevel::Max(x, y) | RawLevel::IMax(x, y) => {
+            raw_max_succ_depth(nodes, x, memo).max(raw_max_succ_depth(nodes, y, memo))
+        }
+    };
+    memo[root] = Some(d);
+    d
+}
+
+/// Independent concrete evaluator over a raw level DAG (never invokes production
+/// `flatten`, `positive`, `at`, or `HIGH_VALUE`).
+fn eval_raw_level(
+    nodes: &[RawLevel],
+    root: usize,
+    params: &[u32],
+    vals: &[u32],
+    memo: &mut [Option<u32>],
+) -> u32 {
+    if let Some(v) = memo[root] {
+        return v;
+    }
+    let v = match nodes[root] {
+        RawLevel::Zero => 0,
+        RawLevel::Param(p) => {
+            let idx = params
+                .iter()
+                .position(|&x| x == p)
+                .expect("raw param present in params");
+            vals[idx]
+        }
+        RawLevel::Succ(x) => eval_raw_level(nodes, x, params, vals, memo) + 1,
+        RawLevel::Max(x, y) => eval_raw_level(nodes, x, params, vals, memo)
+            .max(eval_raw_level(nodes, y, params, vals, memo)),
+        RawLevel::IMax(x, y) => {
+            let r = eval_raw_level(nodes, y, params, vals, memo);
+            if r == 0 {
+                0
+            } else {
+                r.max(eval_raw_level(nodes, x, params, vals, memo))
+            }
+        }
+    };
+    memo[root] = Some(v);
+    v
+}
+
+/// Complete finite-assignment oracle for `lhs <= rhs` over all `N^k`:
+/// Let `D` be the max `Succ` count along any root-to-leaf path in `lhs` and `rhs`.
+/// For every positive-parameter subset `S ⊆ params`, test the base point
+/// (`p ∈ S => 1, else 0`) and each single-lift point (`q ∈ S => D + 2`, others in `S => 1`).
+/// Returns `Ok(())` iff `lhs <= rhs` universally, or `Err(counterexample)` with a concrete
+/// witnessing assignment where `lhs_val > rhs_val`.
+fn oracle_raw_leq_with_high(
+    nodes: &[RawLevel],
+    lhs: usize,
+    rhs: usize,
+    params: &[u32],
+    high: u32,
+) -> Result<(), LevelCounterexample> {
+    assert!(
+        params.len() <= 6,
+        "finite oracle expects <= 6 parameters (<= 256 assignments)"
+    );
+    let mut vals = vec![0u32; params.len()];
+    let mut eval_memo = vec![None; nodes.len()];
+
+    let mut check_point = |mask: u32, vals: &[u32]| -> Result<(), LevelCounterexample> {
+        eval_memo.fill(None);
+        let lv = eval_raw_level(nodes, lhs, params, vals, &mut eval_memo);
+        let rv = eval_raw_level(nodes, rhs, params, vals, &mut eval_memo);
+        if lv > rv {
+            return Err(LevelCounterexample {
+                pos_mask: mask,
+                assignment: params.iter().copied().zip(vals.iter().copied()).collect(),
+                lhs_val: lv,
+                rhs_val: rv,
+            });
+        }
+        Ok(())
+    };
+
+    for mask in 0u32..(1u32 << params.len()) {
+        for (i, slot) in vals.iter_mut().enumerate() {
+            *slot = u32::from(((mask >> i) & 1) != 0);
+        }
+        check_point(mask, &vals)?;
+        for i in 0..params.len() {
+            if ((mask >> i) & 1) != 0 {
+                vals[i] = high;
+                check_point(mask, &vals)?;
+                vals[i] = 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn oracle_raw_leq(
+    nodes: &[RawLevel],
+    lhs: usize,
+    rhs: usize,
+    params: &[u32],
+) -> Result<(), LevelCounterexample> {
+    let mut depth_memo = vec![None; nodes.len()];
+    let max_d = raw_max_succ_depth(nodes, lhs, &mut depth_memo).max(raw_max_succ_depth(
+        nodes,
+        rhs,
+        &mut depth_memo,
+    ));
+    oracle_raw_leq_with_high(nodes, lhs, rhs, params, max_d + 2)
+}
+
+fn lower_raw_dag(p: &mut Levels, nodes: &[RawLevel]) -> Vec<LId> {
+    let mut out = Vec::with_capacity(nodes.len());
+    for &node in nodes {
+        let id = match node {
+            RawLevel::Zero => 0,
+            RawLevel::Param(pid) => p.param(pid),
+            RawLevel::Succ(x) => p.succ(out[x]),
+            RawLevel::Max(x, y) => p.max(out[x], out[y]),
+            RawLevel::IMax(x, y) => p.imax(out[x], out[y]),
+        };
+        out.push(id);
+    }
+    out
+}
+
+fn raw_add_succ(nodes: &mut Vec<RawLevel>, mut base: usize, k: u32) -> usize {
+    for _ in 0..k {
+        let id = nodes.len();
+        nodes.push(RawLevel::Succ(base));
+        base = id;
+    }
+    base
+}
+
+fn verify_raw_pair_against_oracle(
+    label: &str,
+    nodes: &[RawLevel],
+    lhs: usize,
+    rhs: usize,
+    params: &[u32],
+    warm_pool: &mut Levels,
+) {
+    let exp_lr = oracle_raw_leq(nodes, lhs, rhs, params);
+    let exp_rl = oracle_raw_leq(nodes, rhs, lhs, params);
+    let exp_eq = exp_lr.is_ok() && exp_rl.is_ok();
+
+    // 1. Fresh pool (cold cache miss)
+    let mut fresh = Levels::new();
+    let f_ids = lower_raw_dag(&mut fresh, nodes);
+    let got_lr_fresh = fresh.is_leq(f_ids[lhs], f_ids[rhs]).unwrap();
+    let got_rl_fresh = fresh.is_leq(f_ids[rhs], f_ids[lhs]).unwrap();
+    let got_eq_fresh = fresh.is_eq(f_ids[lhs], f_ids[rhs]).unwrap();
+    assert_eq!(
+        got_lr_fresh,
+        exp_lr.is_ok(),
+        "[{label}] fresh is_leq(lhs, rhs) mismatch: prod={got_lr_fresh}, oracle={exp_lr:?}, nodes={nodes:?}"
+    );
+    assert_eq!(
+        got_rl_fresh,
+        exp_rl.is_ok(),
+        "[{label}] fresh is_leq(rhs, lhs) mismatch: prod={got_rl_fresh}, oracle={exp_rl:?}, nodes={nodes:?}"
+    );
+    assert_eq!(
+        got_eq_fresh, exp_eq,
+        "[{label}] fresh is_eq(lhs, rhs) mismatch: prod={got_eq_fresh}, oracle_lr={exp_lr:?}, oracle_rl={exp_rl:?}"
+    );
+
+    // 2. Warm pool (replayed twice to verify cache-miss and cache-hit parity)
+    let w_ids = lower_raw_dag(warm_pool, nodes);
+    for replay in 0..2 {
+        let got_lr = warm_pool.is_leq(w_ids[lhs], w_ids[rhs]).unwrap();
+        let got_rl = warm_pool.is_leq(w_ids[rhs], w_ids[lhs]).unwrap();
+        let got_eq = warm_pool.is_eq(w_ids[lhs], w_ids[rhs]).unwrap();
+        assert_eq!(
+            got_lr,
+            exp_lr.is_ok(),
+            "[{label}] warm(replay={replay}) is_leq(lhs, rhs) mismatch: prod={got_lr}, oracle={exp_lr:?}"
+        );
+        assert_eq!(
+            got_rl,
+            exp_rl.is_ok(),
+            "[{label}] warm(replay={replay}) is_leq(rhs, lhs) mismatch: prod={got_rl}, oracle={exp_rl:?}"
+        );
+        assert_eq!(
+            got_eq, exp_eq,
+            "[{label}] warm(replay={replay}) is_eq(lhs, rhs) mismatch"
+        );
+    }
+}
+
+#[test]
+fn issue507_complete_finite_assignment_oracle_mixed_imax_and_large_succ() {
+    let mut warm = Levels::new();
+
+    // 1. Targeted 63/64/65 Succ-offset boundary regressions that fool fixed grids up to 64,
+    //    such as `u <= max(65, imax(u, v))` (counterexample `u = 67, v = 0`).
+    for offset in [63u32, 64, 65] {
+        let mut nodes = vec![RawLevel::Zero, RawLevel::Param(1), RawLevel::Param(2)];
+        let c_off = raw_add_succ(&mut nodes, 0, offset);
+        let im_uv = nodes.len();
+        nodes.push(RawLevel::IMax(1, 2));
+        let rhs = nodes.len();
+        nodes.push(RawLevel::Max(c_off, im_uv));
+
+        let ce = oracle_raw_leq(&nodes, 1, rhs, &[1, 2])
+            .expect_err("u <= max(k, imax(u, v)) must be falsified when v = 0 and u > k");
+        assert_eq!(ce.pos_mask, 1);
+        assert!(ce.lhs_val > ce.rhs_val);
+        assert_eq!(ce.assignment[1], (2, 0));
+        assert!(ce.assignment[0].1 > offset);
+        verify_raw_pair_against_oracle(
+            &format!("u_vs_max_{offset}_imax_uv"),
+            &nodes,
+            1,
+            rhs,
+            &[1, 2],
+            &mut warm,
+        );
+
+        // `u + offset <= max(offset, imax(u + offset, v))` must also be false when v = 0,
+        // while `imax(u + offset, v) <= max(offset, imax(u + offset, v))` is true.
+        let u_off = raw_add_succ(&mut nodes, 1, offset);
+        let im_uoff_v = nodes.len();
+        nodes.push(RawLevel::IMax(u_off, 2));
+        let rhs2 = nodes.len();
+        nodes.push(RawLevel::Max(c_off, im_uoff_v));
+        assert!(oracle_raw_leq(&nodes, u_off, rhs2, &[1, 2]).is_err());
+        assert!(oracle_raw_leq(&nodes, im_uoff_v, rhs2, &[1, 2]).is_ok());
+        verify_raw_pair_against_oracle(
+            &format!("uoff_vs_max_{offset}_imax"),
+            &nodes,
+            u_off,
+            rhs2,
+            &[1, 2],
+            &mut warm,
+        );
+        verify_raw_pair_against_oracle(
+            &format!("imax_uoff_vs_max_{offset}"),
+            &nodes,
+            im_uoff_v,
+            rhs2,
+            &[1, 2],
+            &mut warm,
+        );
+    }
+
+    // 2. Nested IMax guards, parameter-order permutations, shared DAG subgraphs, 6 params.
+    {
+        let params = [11u32, 22, 33, 44, 55, 66];
+        let mut nodes = vec![RawLevel::Zero];
+        let p_idx: Vec<usize> = params
+            .iter()
+            .map(|&pid| {
+                let id = nodes.len();
+                nodes.push(RawLevel::Param(pid));
+                id
+            })
+            .collect();
+        let u63 = raw_add_succ(&mut nodes, p_idx[0], 63);
+        let v64 = raw_add_succ(&mut nodes, p_idx[1], 64);
+        let w65 = raw_add_succ(&mut nodes, p_idx[2], 65);
+        // Shared DAG diamond + nested IMax across all 6 params
+        let sh = nodes.len();
+        nodes.push(RawLevel::IMax(u63, p_idx[3]));
+        let g2 = nodes.len();
+        nodes.push(RawLevel::IMax(v64, p_idx[4]));
+        let lhs = nodes.len();
+        nodes.push(RawLevel::IMax(sh, g2));
+        let mx_sh_w = nodes.len();
+        nodes.push(RawLevel::Max(sh, w65));
+        let rhs_true = nodes.len();
+        nodes.push(RawLevel::Max(mx_sh_w, g2));
+        let rhs_swap = nodes.len();
+        nodes.push(RawLevel::IMax(g2, sh));
+        let nested6 = nodes.len();
+        nodes.push(RawLevel::IMax(rhs_true, p_idx[5]));
+
+        assert!(oracle_raw_leq(&nodes, lhs, rhs_true, &params).is_ok());
+        assert!(oracle_raw_leq(&nodes, lhs, rhs_swap, &params).is_err());
+        assert!(oracle_raw_leq(&nodes, nested6, rhs_true, &params).is_err());
+        verify_raw_pair_against_oracle("nested6_true", &nodes, lhs, rhs_true, &params, &mut warm);
+        verify_raw_pair_against_oracle("nested6_swap", &nodes, lhs, rhs_swap, &params, &mut warm);
+        verify_raw_pair_against_oracle(
+            "nested6_param6",
+            &nodes,
+            nested6,
+            rhs_true,
+            &params,
+            &mut warm,
+        );
+    }
+
+    // 3. Oracle sensitivity check on the 3 named mutations (shrinking high value, swapping
+    //    IMax operands, dropping a Succ offset) using concrete counterexamples.
+    {
+        // Tightness of `high = D + 2`: `imax(u, v) <= max(succ^65(v), imax(u, w))` has `D = 65`.
+        // At `v = 1, w = 0`, `rhs = 66 = D + 1`, so shrinking `high` to `D + 1 = 66` falsely
+        // accepts across all base+single-lift points, while `high = D + 2 = 67` catches it
+        // (`u = 67, v = 1, w = 0 => lhs = 67 > 66 = rhs`).
+        let mut tnodes = vec![
+            RawLevel::Zero,
+            RawLevel::Param(1),
+            RawLevel::Param(2),
+            RawLevel::Param(3),
+        ];
+        let lhs_tight = tnodes.len();
+        tnodes.push(RawLevel::IMax(1, 2));
+        let v65 = raw_add_succ(&mut tnodes, 2, 65);
+        let im_uw = tnodes.len();
+        tnodes.push(RawLevel::IMax(1, 3));
+        let rhs_tight = tnodes.len();
+        tnodes.push(RawLevel::Max(v65, im_uw));
+        assert!(
+            oracle_raw_leq_with_high(&tnodes, lhs_tight, rhs_tight, &[1, 2, 3], 66).is_ok(),
+            "shrinking high from D+2 (67) to D+1 (66) must miss the tight counterexample"
+        );
+        let ce_high = oracle_raw_leq(&tnodes, lhs_tight, rhs_tight, &[1, 2, 3])
+            .expect_err("exact high = D+2 (67) must catch imax(u,v) <= max(succ^65(v), imax(u,w))");
+        assert_eq!(ce_high.lhs_val, 67);
+        assert_eq!(ce_high.rhs_val, 66);
+        verify_raw_pair_against_oracle(
+            "tight_high_d_plus_2",
+            &tnodes,
+            lhs_tight,
+            rhs_tight,
+            &[1, 2, 3],
+            &mut warm,
+        );
+
+        let mut nodes = vec![RawLevel::Zero, RawLevel::Param(1), RawLevel::Param(2)];
+        let im_uv = nodes.len();
+        nodes.push(RawLevel::IMax(1, 2));
+        let im_vu = nodes.len();
+        nodes.push(RawLevel::IMax(2, 1));
+        let su = nodes.len();
+        nodes.push(RawLevel::Succ(1));
+        let ce_swap = oracle_raw_leq(&nodes, im_uv, im_vu, &[1, 2])
+            .expect_err("swapped IMax operands must produce counterexample");
+        assert!(ce_swap.lhs_val > ce_swap.rhs_val);
+        let ce_succ = oracle_raw_leq(&nodes, su, 1, &[1, 2])
+            .expect_err("dropped Succ offset must produce counterexample");
+        assert!(ce_succ.lhs_val > ce_succ.rhs_val);
+    }
+
+    // 4. Deterministic 256-pair mixed-IMax + large-Succ corpus over up to 6 parameters
+    //    with shared DAG subgraphs and permuted parameter IDs.
+    let mut seed: u64 = 0x507d_cafe_1234_5678;
+    let mut next_u64 = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        seed
+    };
+    let param_orders: [&[u32]; 4] = [
+        &[1, 2, 3, 4],
+        &[4, 2, 1, 3],
+        &[10, 20, 30, 40, 50],
+        &[6, 5, 4, 3, 2, 1],
+    ];
+    for case_idx in 0..256usize {
+        let params = param_orders[case_idx % param_orders.len()];
+        let mut nodes = vec![RawLevel::Zero];
+        for &pid in params {
+            nodes.push(RawLevel::Param(pid));
+        }
+        // Build shared DAG nodes including large Succ jumps (63/64/65) and nested IMax/Max.
+        let n_build = 10 + (next_u64() as usize % 8);
+        for _ in 0..n_build {
+            let cur_len = nodes.len();
+            let op = (next_u64() >> 16) % 10;
+            if op < 2 {
+                let x = (next_u64() as usize) % cur_len;
+                let k = match (next_u64() >> 24) % 6 {
+                    0 => 1,
+                    1 => 2,
+                    2 => 63,
+                    3 => 64,
+                    4 => 65,
+                    _ => 3,
+                };
+                // Cap total succ depth <= 140 so DAG stays compact and fast.
+                let mut dm = vec![None; nodes.len()];
+                if raw_max_succ_depth(&nodes, x, &mut dm) + k <= 140 {
+                    let _ = raw_add_succ(&mut nodes, x, k);
+                } else {
+                    nodes.push(RawLevel::Succ(x));
+                }
+            } else if op < 6 {
+                let x = (next_u64() as usize) % cur_len;
+                let y = (next_u64() as usize) % cur_len;
+                nodes.push(RawLevel::Max(x, y));
+            } else {
+                let x = (next_u64() as usize) % cur_len;
+                let y = (next_u64() as usize) % cur_len;
+                nodes.push(RawLevel::IMax(x, y));
+            }
+        }
+        let lhs = nodes.len() - 1;
+        let rhs = (next_u64() as usize) % nodes.len();
+        verify_raw_pair_against_oracle(
+            &format!("mixed_imax_pair_{case_idx}"),
+            &nodes,
+            lhs,
+            rhs,
+            params,
+            &mut warm,
+        );
+    }
+}
