@@ -70,16 +70,6 @@ impl Check<'_> {
     /// Inline `TAG_BVAR` fast path for binder-free arguments, avoiding a recursive frame on
     /// direct parameter references.
     #[inline(always)]
-    fn eval_bf_arg_v(&mut self, e: E, root: Env, start: usize, arity: usize) -> V {
-        let node = self.p.node(e);
-        let expr = node.expr();
-        if expr.tag() == TAG_BVAR {
-            return self.h.args[start + arity - 1 - expr.b() as usize];
-        }
-        self.eval_binder_free_loaded_v(e, expr, node.uses, root, start, arity)
-    }
-
-    #[inline(always)]
     fn eval_binder_free_v(&mut self, e: E, root: Env, start: usize, arity: usize) -> V {
         let node = self.p.node(e);
         let expr = node.expr();
@@ -103,7 +93,7 @@ impl Check<'_> {
         rev_args.reverse();
         let mut cur = self.p.node(cur_e);
         loop {
-            let arg = self.eval_bf_arg_v(cur.b(), root, start, arity);
+            let arg = self.eval_binder_free_v(cur.b(), root, start, arity);
             if arg == 0 {
                 return 0;
             }
@@ -148,7 +138,7 @@ impl Check<'_> {
         match expr.tag() {
             TAG_PROJ => {
                 let (n, idx) = self.p.projs[expr.a() as usize];
-                let inner = self.eval_bf_arg_v(expr.b(), root, start, arity);
+                let inner = self.eval_binder_free_v(expr.b(), root, start, arity);
                 if inner == 0 {
                     return 0;
                 }
@@ -163,7 +153,7 @@ impl Check<'_> {
                         if (u & OPEN_LEVELS) != 0 { root } else { 0 },
                     );
                 }
-                let last = self.eval_bf_arg_v(expr.b(), root, start, arity);
+                let last = self.eval_binder_free_v(expr.b(), root, start, arity);
                 if last == 0 {
                     return 0;
                 }
@@ -194,7 +184,7 @@ impl Check<'_> {
                     }
                     return self.app(head, last);
                 }
-                let b = self.eval_bf_arg_v(cur.b(), root, start, arity);
+                let b = self.eval_binder_free_v(cur.b(), root, start, arity);
                 if b == 0 {
                     return 0;
                 }
@@ -225,7 +215,7 @@ impl Check<'_> {
                     }
                     return self.app2(head, b, last);
                 }
-                let c = self.eval_bf_arg_v(cur.b(), root, start, arity);
+                let c = self.eval_binder_free_v(cur.b(), root, start, arity);
                 if c == 0 {
                     return 0;
                 }
@@ -256,7 +246,7 @@ impl Check<'_> {
                     }
                     return self.fixed(head, &[c, b, last]);
                 }
-                let d = self.eval_bf_arg_v(cur.b(), root, start, arity);
+                let d = self.eval_binder_free_v(cur.b(), root, start, arity);
                 if d == 0 {
                     return 0;
                 }
@@ -293,7 +283,7 @@ impl Check<'_> {
                 stack[13] = c;
                 stack[12] = d;
                 for at in (0..12).rev() {
-                    let arg = self.eval_bf_arg_v(cur.b(), root, start, arity);
+                    let arg = self.eval_binder_free_v(cur.b(), root, start, arity);
                     if arg == 0 {
                         return 0;
                     }
@@ -352,7 +342,7 @@ impl Check<'_> {
         let mut cur_e;
         let mut cur = self.p.node(e);
         loop {
-            let arg = self.eval_bf_arg_v(cur.b(), root, start, arity);
+            let arg = self.eval_binder_free_v(cur.b(), root, start, arity);
             if arg == 0 {
                 return 0;
             }
@@ -405,12 +395,12 @@ impl Check<'_> {
                 let tail_base = 16 - tail_len;
                 stack[tail_base..16]
                     .copy_from_slice(&self.h.args[tail_start..tail_start + tail_len]);
-                let mut cur_e;
+                let mut cur_e = e;
                 let mut cur = node;
                 let mut at = tail_base;
                 while at > 0 {
                     at -= 1;
-                    let arg = self.eval_bf_arg_v(cur.b(), root, start, arity);
+                    let arg = self.eval_binder_free_v(cur.b(), root, start, arity);
                     if arg == 0 {
                         return 0;
                     }
@@ -444,6 +434,9 @@ impl Check<'_> {
                         return self.apps(head, args);
                     }
                 }
+                // `stack[0..16]` already holds the 16 rightmost arguments (body suffix + tail)
+                // in forward order and `cur_e` is the remaining open `TAG_APP` spine.
+                return self.eval_binder_free_wide_v(cur_e, &stack, root, start, arity);
             }
             return self
                 .eval_binder_free_with_tail_wide_v(e, root, start, arity, tail_start, tail_len);

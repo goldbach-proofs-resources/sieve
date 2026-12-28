@@ -501,8 +501,7 @@ impl Check<'_> {
         }
         if matches!(node.tag(), TAG_LAM | TAG_PI) && env != 0 && !self.verify_bypass_evp() {
             let u = uses;
-            if (u & BVAR_MASK) != 0 && ((u & HIGH_USE) != 0 || (u & LOW_USE_MASK).count_ones() <= 4)
-            {
+            if (u & BVAR_MASK) != 0 && (u & LOW_USE_MASK).count_ones() <= 4 {
                 let v = self.eval_open_binder_v(e, env, cache_key, slot_idx, node, u);
                 if v != u32::MAX {
                     return v;
@@ -674,7 +673,7 @@ impl Check<'_> {
             return u32::MAX;
         }
         let n_vars = m_e.count_ones();
-        if m_e >= 16 && n_vars > 4 {
+        if n_vars > 4 {
             return u32::MAX;
         }
         let Some(fc) = self

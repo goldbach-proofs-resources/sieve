@@ -285,7 +285,7 @@ impl<'a> CertTc<'a> {
         let us = if lvls.is_empty() {
             0
         } else {
-            self.c.h.levels.lists.intern(lvls)
+            self.c.h.levels.intern_list(lvls)
         };
         self.c.v(Val::Const(n, us))
     }

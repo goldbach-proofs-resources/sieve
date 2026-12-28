@@ -578,7 +578,7 @@ mod tests {
     use crate::{Check, CheckPolicy, Val};
 
     #[test]
-    fn v12_replace_cache_heavy_dag_spill_and_reg36_non_aliasing() {
+    fn v12_replace_table_rehash_overwrite_threshold_and_reg36_non_aliasing() {
         let mut a = GlobalArena::new();
         let nf = a.intern_name_str(NameId::ANONYMOUS, "f");
         let ng = a.intern_name_str(NameId::ANONYMOUS, "g");
@@ -643,7 +643,52 @@ mod tests {
         let nv3 = c.reg_fixed(f_after, &[b1, b2, b3]);
         assert_eq!(c.reg_fixed(f_after, &[b1, b2, b3]), nv3);
         c.h.clear_for_reuse();
+        assert!(c.h.push_cache.is_none());
         assert!(c.h.reg36_cache.is_none());
         assert_eq!(c.h.replaced.len(), 0);
+
+        // 4. Direct `ReplaceTable` stress: live `rehash` growth past `MIN_CAP / 2 = 2048`,
+        //    same-key overwrite without duplicating `len`, and `cap >= 65_536` 75% load switch.
+        let mut tbl = crate::heap::ReplaceTable::default();
+        assert_eq!(tbl.len(), 0);
+        assert_eq!(tbl.get(1, 2, 3), 0);
+
+        // Grow from empty -> 4,096 -> 8,192 (crossing 2,048).
+        for i in 1u32..=2_500 {
+            tbl.insert((i, 1, 2), i + 10_000);
+        }
+        assert_eq!(tbl.capacity(), 8_192);
+        assert_eq!(tbl.len(), 2_500);
+        for i in 1u32..=2_500 {
+            assert_eq!(tbl.get(i, 1, 2), i + 10_000);
+        }
+
+        // Same-key overwrite updates value in place without growing `len`.
+        tbl.insert((42, 1, 2), 999_999);
+        assert_eq!(tbl.len(), 2_500);
+        assert_eq!(tbl.get(42, 1, 2), 999_999);
+
+        // Grow to `65_536` (at 32,768 -> 65,536 threshold is 50%: triggers at 16,385 -> 65,536?
+        // Wait: cap=32,768 has threshold 16,384, so 16,385 triggers cap=65,536 where threshold
+        // switches to 75% = 49,152!).
+        for i in 2_501u32..=49_152 {
+            tbl.insert((i, 1, 2), i + 10_000);
+        }
+        assert_eq!(
+            tbl.capacity(),
+            65_536,
+            "at cap=65_536, 75% load factor must hold 49,152 entries without rehashing"
+        );
+        assert_eq!(tbl.len(), 49_152);
+        assert_eq!(tbl.get(42, 1, 2), 999_999);
+        assert_eq!(tbl.get(49_152, 1, 2), 59_152);
+
+        // Inserting the 49,153rd entry crosses 75% and rehashes cleanly to 131,072.
+        tbl.insert((49_153, 1, 2), 59_153);
+        assert_eq!(tbl.capacity(), 131_072);
+        assert_eq!(tbl.len(), 49_153);
+        assert_eq!(tbl.get(42, 1, 2), 999_999);
+        assert_eq!(tbl.get(1, 1, 2), 10_001);
+        assert_eq!(tbl.get(49_153, 1, 2), 59_153);
     }
 }

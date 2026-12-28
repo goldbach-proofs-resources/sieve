@@ -189,6 +189,9 @@ pub struct Levels {
     succ_of: Vec<U>,
     ids: Map<KLevel, U>,
     pub(crate) lists: Lists,
+    /// Highest non-singleton span ID observed in `self.lists` (exact `spans.len() - 1`),
+    /// bounding `self.lists` growth across repeated `Heap::clear()` resets.
+    lists_high_water: u32,
     pos_params: [List; 16],
     subs: Vec<(List, List)>,
     subs_map: Map<(List, List), u32>,
@@ -216,6 +219,7 @@ impl Levels {
             succ_of: Vec::with_capacity(64),
             ids: Map::default(),
             lists: Lists::new(),
+            lists_high_water: 0,
             pos_params: [0; 16],
             subs: Vec::with_capacity(16),
             subs_map: Map::default(),
@@ -233,12 +237,38 @@ impl Levels {
         s
     }
 
-    /// True when `Levels` intern pools (`nodes`/`subs`) have grown beyond their reusable
+    /// True when `Levels` intern pools (`nodes`/`subs`/`lists`) have grown beyond their reusable
     /// warm cap and require a full reset on the next `Heap::clear()`. Oversized memo maps
     /// (`done`/`lists_done`) are trimmed non-destructively by [`Self::trim_memo_caches`].
     #[inline]
     pub(crate) fn should_clear_on_heap_reset(&self) -> bool {
-        self.nodes.len() > 262_144 || self.subs.len() > 131_072
+        self.nodes.len() > 262_144 || self.subs.len() > 131_072 || self.lists_high_water > 262_144
+    }
+
+    #[inline(always)]
+    fn record_list_id(&mut self, id: List) -> List {
+        if (id & crate::types::packed_tag::CONST_SINGLETON_BIT) == 0 && id > self.lists_high_water {
+            self.lists_high_water = id;
+        }
+        id
+    }
+
+    #[inline(always)]
+    pub(crate) fn intern_list(&mut self, slice: &[u32]) -> List {
+        let id = self.lists.intern(slice);
+        self.record_list_id(id)
+    }
+
+    #[inline(always)]
+    pub(crate) fn intern_singleton(&mut self, l0: u32) -> List {
+        let id = self.lists.intern_singleton(l0);
+        self.record_list_id(id)
+    }
+
+    #[inline(always)]
+    pub(crate) fn intern_pair(&mut self, l0: u32, l1: u32) -> List {
+        let id = self.lists.intern_pair(l0, l1);
+        self.record_list_id(id)
     }
 
     /// Non-destructively trim oversized memoization maps (`done`/`lists_done`) on
@@ -270,6 +300,7 @@ impl Levels {
             self.ids.clear();
         }
         self.lists.clear();
+        self.lists_high_water = 0;
         self.subs.clear();
         if self.subs_map.capacity() > 65_536 {
             self.subs_map = Map::default();
@@ -403,7 +434,7 @@ impl Levels {
         for i in 1..=n {
             xs.push(self.param(i as u32));
         }
-        self.lists.intern(&xs)
+        self.intern_list(&xs)
     }
 
     pub fn max(&mut self, a: U, b: U) -> U {
@@ -555,7 +586,7 @@ impl Levels {
         for &n in p.lists.get(params) {
             args.push(self.param(n));
         }
-        self.lists.intern(&args)
+        self.intern_list(&args)
     }
 
     pub(crate) fn instantiate(&mut self, p: &ProgramView<'_>, l: U, s: u32) -> R<U> {
@@ -731,12 +762,12 @@ impl Levels {
                 match len {
                     1 => {
                         let u0 = vs_slice[(perm & 0x7F) as usize];
-                        self.lists.intern_singleton(u0)
+                        self.intern_singleton(u0)
                     }
                     2 => {
                         let u0 = vs_slice[(perm & 0x7F) as usize];
                         let u1 = vs_slice[((perm >> 7) & 0x7F) as usize];
-                        self.lists.intern_pair(u0, u1)
+                        self.intern_pair(u0, u1)
                     }
                     3 => {
                         let buf = [
@@ -744,7 +775,7 @@ impl Levels {
                             vs_slice[((perm >> 7) & 0x7F) as usize],
                             vs_slice[((perm >> 14) & 0x7F) as usize],
                         ];
-                        self.lists.intern(&buf)
+                        self.intern_list(&buf)
                     }
                     _ => {
                         let buf = [
@@ -753,7 +784,7 @@ impl Levels {
                             vs_slice[((perm >> 14) & 0x7F) as usize],
                             vs_slice[((perm >> 21) & 0x7F) as usize],
                         ];
-                        self.lists.intern(&buf)
+                        self.intern_list(&buf)
                     }
                 }
             };
@@ -771,26 +802,26 @@ impl Levels {
             [] => 0,
             &[l0] => {
                 let u0 = self.instantiate(p, l0, s)?;
-                self.lists.intern_singleton(u0)
+                self.intern_singleton(u0)
             }
             &[l0, l1] => {
                 let u0 = self.instantiate(p, l0, s)?;
                 let u1 = self.instantiate(p, l1, s)?;
-                self.lists.intern_pair(u0, u1)
+                self.intern_pair(u0, u1)
             }
             _ if slice.len() <= 8 => {
                 let mut out = [0u32; 8];
                 for (i, &l) in slice.iter().enumerate() {
                     out[i] = self.instantiate(p, l, s)?;
                 }
-                self.lists.intern(&out[..slice.len()])
+                self.intern_list(&out[..slice.len()])
             }
             _ => {
                 let mut vec = Vec::with_capacity(slice.len());
                 for &l in slice {
                     vec.push(self.instantiate(p, l, s)?);
                 }
-                self.lists.intern(&vec)
+                self.intern_list(&vec)
             }
         };
         self.lists_done.insert((xs, s), r);
@@ -1632,63 +1663,171 @@ mod tests {
         let mut a2 = GlobalArena::new();
         let nu2 = a2.intern_name_str(NameId::ANONYMOUS, "u");
         let nv2 = a2.intern_name_str(NameId::ANONYMOUS, "v");
+        let nw2 = a2.intern_name_str(NameId::ANONYMOUS, "w");
+        let nz2 = a2.intern_name_str(NameId::ANONYMOUS, "z");
+        let nt2 = a2.intern_name_str(NameId::ANONYMOUS, "t");
         let lu2 = a2.intern_level(LevelNode::Param(nu2));
         let lv2 = a2.intern_level(LevelNode::Param(nv2));
+        let lw2 = a2.intern_level(LevelNode::Param(nw2));
+        let lz2 = a2.intern_level(LevelNode::Param(nz2));
+        let lt2 = a2.intern_level(LevelNode::Param(nt2));
         let lsu2 = a2.intern_level(LevelNode::Succ(lu2));
         let prop2 = a2.intern_sort(crate::types::LevelId::ZERO);
 
+        let d1 = a2.intern_name_str(NameId::ANONYMOUS, "D1");
         let d_dist = a2.intern_name_str(NameId::ANONYMOUS, "D_dist");
-        a2.push_decl(crate::types::Decl::Axiom {
-            name: d_dist,
-            level_params: Box::new([nu2, nv2]),
-            ty: prop2,
-            is_unsafe: false,
-        });
+        let d3 = a2.intern_name_str(NameId::ANONYMOUS, "D3");
+        let d4 = a2.intern_name_str(NameId::ANONYMOUS, "D4");
+        let d5 = a2.intern_name_str(NameId::ANONYMOUS, "D5");
+        for (nm, ps) in [
+            (d1, &[nu2][..]),
+            (d_dist, &[nu2, nv2][..]),
+            (d3, &[nu2, nv2, nw2][..]),
+            (d4, &[nu2, nv2, nw2, nz2][..]),
+            (d5, &[nu2, nv2, nw2, nz2, nt2][..]),
+        ] {
+            a2.push_decl(crate::types::Decl::Axiom {
+                name: nm,
+                level_params: ps.to_vec().into_boxed_slice(),
+                ty: prop2,
+                is_unsafe: false,
+            });
+        }
+        let r1_u = a2.intern_const(d1, &[lu2]);
+        let r1_v = a2.intern_const(d1, &[lv2]);
+        let r1_w = a2.intern_const(d1, &[lw2]);
         let r_id = a2.intern_const(d_dist, &[lu2, lv2]);
         let r_swap = a2.intern_const(d_dist, &[lv2, lu2]);
         let r_dup = a2.intern_const(d_dist, &[lu2, lu2]);
         let r_succ = a2.intern_const(d_dist, &[lsu2, lv2]);
+        let r3_id = a2.intern_const(d3, &[lu2, lv2, lw2]);
+        let r3_perm = a2.intern_const(d3, &[lw2, lu2, lv2]);
+        let r4_id = a2.intern_const(d4, &[lu2, lv2, lw2, lz2]);
+        let r4_perm = a2.intern_const(d4, &[lz2, lw2, lv2, lu2]);
+        let r5_id = a2.intern_const(d5, &[lu2, lv2, lw2, lz2, lt2]);
+        let r5_perm = a2.intern_const(d5, &[lt2, lu2, lv2, lw2, lz2]);
 
-        let owned2 = OwnedProgram::from_arena(&a2, CheckPolicy::StrictArena, 1).unwrap();
+        let mut owned2 = OwnedProgram::from_arena(&a2, CheckPolicy::StrictArena, 1).unwrap();
+        // Synthesize duplicate declared parameter list `[u, u]` directly in `owned2.lists`
+        // (normally rejected by `from_arena`) to verify `classify_param_perm` soundness guard.
+        let params_dup = owned2.lists.intern(&[nu2.0, nu2.0]);
         let p2 = owned2.view(&a2);
+        let params1 = p2.get(d1.0).unwrap().params;
         let params_dist = p2.get(d_dist.0).unwrap().params;
+        let params3 = p2.get(d3.0).unwrap().params;
+        let params4 = p2.get(d4.0).unwrap().params;
+        let params5 = p2.get(d5.0).unwrap().params;
+
+        let xs1_u = p2.expr(r1_u.0).b();
+        let xs1_v = p2.expr(r1_v.0).b();
+        let xs1_w = p2.expr(r1_w.0).b();
         let xs_id = p2.expr(r_id.0).b();
         let xs_swap = p2.expr(r_swap.0).b();
         let xs_dup = p2.expr(r_dup.0).b();
         let xs_succ = p2.expr(r_succ.0).b();
+        let xs3_id = p2.expr(r3_id.0).b();
+        let xs3_perm = p2.expr(r3_perm.0).b();
+        let xs4_id = p2.expr(r4_id.0).b();
+        let xs4_perm = p2.expr(r4_perm.0).b();
+        let xs5_id = p2.expr(r5_id.0).b();
+        let xs5_perm = p2.expr(r5_perm.0).b();
 
         let mut lvls = Levels::new();
         let k1 = lvls.param(100);
         let k2 = lvls.param(200);
-        let us = lvls.lists.intern(&[k1, k2]);
-        let sub_dist = lvls.bind(params_dist, us);
+        let k3 = lvls.param(300);
+        let k4 = lvls.param(400);
+        let k5 = lvls.param(500);
+        let us1 = lvls.intern_singleton(k1);
+        let us2 = lvls.intern_pair(k1, k2);
+        let us3 = lvls.intern_list(&[k1, k2, k3]);
+        let us4 = lvls.intern_list(&[k1, k2, k3, k4]);
+        let us5 = lvls.intern_list(&[k1, k2, k3, k4, k5]);
+        let sub1 = lvls.bind(params1, us1);
+        let sub_dist = lvls.bind(params_dist, us2);
+        let sub_dup = lvls.bind(params_dup, us2);
+        let sub3 = lvls.bind(params3, us3);
+        let sub4 = lvls.bind(params4, us4);
+        let sub5 = lvls.bind(params5, us5);
 
-        // 1. Identity fast path `[u, v] -> [k1, k2]`, twice (miss + param_perm_cache hit).
-        assert_eq!(lvls.apply(&p2, xs_id, sub_dist).unwrap(), us);
-        assert_eq!(lvls.apply(&p2, xs_id, sub_dist).unwrap(), us);
+        // 1. Arity 1: identity `[u] -> [k1]` and projection from 2-param `[u, v] -> [v] = [k2]`.
+        assert_eq!(lvls.apply(&p2, xs1_u, sub1).unwrap(), us1);
+        assert_eq!(lvls.apply(&p2, xs1_u, sub1).unwrap(), us1);
+        let us_k2 = lvls.intern_singleton(k2);
+        assert_eq!(lvls.apply(&p2, xs1_v, sub_dist).unwrap(), us_k2);
+        assert_eq!(lvls.apply(&p2, xs1_v, sub_dist).unwrap(), us_k2);
 
-        // 2. Permutation `[v, u] -> [k2, k1]` and repeated arg `[u, u] -> [k1, k1]`
-        // (must NOT falsely classify `[u, u]` as `PERM_IDENTITY`!).
-        let us_swap = lvls.lists.intern(&[k2, k1]);
-        let us_k1k1 = lvls.lists.intern(&[k1, k1]);
+        // 2. Arity 2: identity `[u, v]`, swap `[v, u]`, repeated arg `[u, u]`, and
+        //    duplicate declared params `params = [u, u]` (must NOT classify `[u, u]` as identity!).
+        assert_eq!(lvls.apply(&p2, xs_id, sub_dist).unwrap(), us2);
+        assert_eq!(lvls.apply(&p2, xs_id, sub_dist).unwrap(), us2);
+        let us_swap = lvls.intern_pair(k2, k1);
+        let us_k1k1 = lvls.intern_pair(k1, k1);
         assert_eq!(lvls.apply(&p2, xs_swap, sub_dist).unwrap(), us_swap);
         assert_eq!(lvls.apply(&p2, xs_swap, sub_dist).unwrap(), us_swap);
         assert_eq!(lvls.apply(&p2, xs_dup, sub_dist).unwrap(), us_k1k1);
         assert_eq!(lvls.apply(&p2, xs_dup, sub_dist).unwrap(), us_k1k1);
+        assert_ne!(
+            Levels::classify_param_perm(&p2, params_dup, xs_dup),
+            PERM_IDENTITY,
+            "duplicate declared params [u, u] must never classify [u, u] as PERM_IDENTITY"
+        );
+        assert_eq!(lvls.apply(&p2, xs_dup, sub_dup).unwrap(), us_k1k1);
+        assert_eq!(lvls.apply(&p2, xs_dup, sub_dup).unwrap(), us_k1k1);
 
-        // 3. Non-param `[succ u, v]` falls through to general instantiation `[succ k1, k2]`.
+        // 3. Arities 3, 4, and 5+: identity + permutation paths (miss + cache hit).
+        let us3_perm = lvls.intern_list(&[k3, k1, k2]);
+        assert_eq!(lvls.apply(&p2, xs3_id, sub3).unwrap(), us3);
+        assert_eq!(lvls.apply(&p2, xs3_perm, sub3).unwrap(), us3_perm);
+        assert_eq!(lvls.apply(&p2, xs3_perm, sub3).unwrap(), us3_perm);
+
+        let us4_perm = lvls.intern_list(&[k4, k3, k2, k1]);
+        assert_eq!(lvls.apply(&p2, xs4_id, sub4).unwrap(), us4);
+        assert_eq!(lvls.apply(&p2, xs4_perm, sub4).unwrap(), us4_perm);
+        assert_eq!(lvls.apply(&p2, xs4_perm, sub4).unwrap(), us4_perm);
+
+        let us5_perm = lvls.intern_list(&[k5, k1, k2, k3, k4]);
+        assert_eq!(
+            Levels::classify_param_perm(&p2, params5, xs5_id),
+            PERM_IDENTITY
+        );
+        assert_eq!(
+            Levels::classify_param_perm(&p2, params5, xs5_perm),
+            PERM_GENERAL
+        );
+        assert_eq!(lvls.apply(&p2, xs5_id, sub5).unwrap(), us5);
+        assert_eq!(lvls.apply(&p2, xs5_perm, sub5).unwrap(), us5_perm);
+        assert_eq!(lvls.apply(&p2, xs5_perm, sub5).unwrap(), us5_perm);
+
+        // 4. Non-param `[succ u, v]` and undeclared level param `[w]` under `[u, v]`.
         let sk1 = lvls.succ(k1);
-        let us_succ = lvls.lists.intern(&[sk1, k2]);
+        let us_succ = lvls.intern_pair(sk1, k2);
         assert_eq!(lvls.apply(&p2, xs_succ, sub_dist).unwrap(), us_succ);
+        let err = lvls
+            .apply(&p2, xs1_w, sub_dist)
+            .expect_err("undeclared level param must fail with UNDECLARED_LEVEL_PARAM");
+        assert_eq!(err.into_kernel_error().code, "UNDECLARED_LEVEL_PARAM");
 
-        // 4. `should_clear_on_heap_reset` is false on normal sizes, and `trim_memo_caches`
-        // preserves existing `nodes`/`subs` without invalidating cached `U`/`List` handles.
+        // 5. `should_clear_on_heap_reset` stays false on normal sizes, trips when `lists`
+        //    grows beyond 262,144 spans, and resets cleanly on `clear()`; `trim_memo_caches`
+        //    preserves existing `nodes`/`subs`/`lists`.
         assert!(!lvls.should_clear_on_heap_reset());
         let nodes_before = lvls.nodes.len();
         let subs_before = lvls.subs.len();
+        let hw_before = lvls.lists_high_water;
+        assert!(hw_before > 0);
         lvls.trim_memo_caches();
         assert_eq!(lvls.nodes.len(), nodes_before);
         assert_eq!(lvls.subs.len(), subs_before);
+        assert_eq!(lvls.lists_high_water, hw_before);
         assert_eq!(lvls.apply(&p2, xs_swap, sub_dist).unwrap(), us_swap);
+
+        lvls.lists_high_water = 262_144;
+        assert!(!lvls.should_clear_on_heap_reset());
+        lvls.lists_high_water = 262_145;
+        assert!(lvls.should_clear_on_heap_reset());
+        lvls.clear();
+        assert_eq!(lvls.lists_high_water, 0);
+        assert!(!lvls.should_clear_on_heap_reset());
     }
 }

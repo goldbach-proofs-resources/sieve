@@ -561,8 +561,9 @@ pub(crate) struct Heap {
     pub(crate) roots: Vec<Env>,
     pub(crate) captures: Captures,
     pub(crate) eids: SparseIndex,
-    /// L2-resident direct-mapped `(env << 32 | slot) -> child_env` fast-hit cache
-    /// (32,768 entries, zero bounds checks) avoiding 64 MiB `eids` probes on `Check::push`.
+    /// L3-resident direct-mapped `(env << 32 | slot) -> child_env` fast-hit cache
+    /// (2 MiB / 131,072 entries on native; 128 KiB / 8,192 on wasm32, zero bounds checks)
+    /// avoiding 64 MiB `eids` probes on `Check::push`.
     pub(crate) push_cache: Option<Box<[(u64, Env); PUSH_CACHE_LEN]>>,
     /// Direct-mapped `(params << 32 | us) -> root_env` cache bypassing `Levels::bind` and
     /// `Heap::roots[sub]` indirection on `Check::root`.
@@ -573,12 +574,14 @@ pub(crate) struct Heap {
     /// L2-resident 256 KiB (64 KiB on wasm32) direct-mapped `(levels << 32 | name) -> Val::Const`
     /// cache bypassing large `DenseIndex` probes and `slots` chasing on repeated `Check::v_const`.
     pub(crate) const_cache: Option<Box<[(u64, V); CONST_CACHE_LEN]>>,
-    /// L2-resident 256 KiB (64 KiB on wasm32) direct-mapped `(x0 << 32 | f) -> Val::App(f, [x0])`
+    /// L2/L3-resident 1 MiB (64 KiB on wasm32) direct-mapped `(x0 << 32 | f) -> Val::App(f, [x0])`
     /// cache bypassing `DenseIndex` + `slots` + `args` triple-indirection on `Check::reg1`.
     pub(crate) reg1_cache: Option<Box<[(u64, V); REG1_CACHE_LEN]>>,
-    /// L2-resident 256 KiB (64 KiB on wasm32) direct-mapped `(f, x0, x1) -> Val::App(f, [x0, x1])`
+    /// L2/L3-resident 1 MiB (64 KiB on wasm32) direct-mapped `(f, x0, x1) -> Val::App(f, [x0, x1])`
     /// cache bypassing `DenseIndex` + `slots` + `args` triple-indirection on `Check::reg2`.
     pub(crate) reg2_cache: Option<Box<[Reg2Slot; REG2_CACHE_LEN]>>,
+    /// L3-resident 2 MiB (128 KiB on wasm32) direct-mapped 3..=6-argument application cache
+    /// for `Check::reg_fixed::<3..=6>`.
     pub(crate) reg36_cache: Option<Box<[Reg36Slot; REG36_CACHE_LEN]>>,
     /// L2-resident 384 KiB direct-mapped `(def_name, field_idx, args_len, sname)` cache for
     /// `try_lazy_proj_def_chain` (immutable per `ProgramView`; cleared on program invalidation).
@@ -1036,6 +1039,7 @@ impl Heap {
             self.clear_count = next_clear;
             return;
         }
+        self.push_cache = None;
         self.const_cache = None;
         self.reg1_cache = None;
         self.reg2_cache = None;
@@ -1080,6 +1084,7 @@ impl Heap {
             self.clear_count = next_clear;
             return;
         }
+        self.push_cache = None;
         self.const_cache = None;
         self.reg1_cache = None;
         self.reg2_cache = None;

@@ -586,22 +586,22 @@ impl Check<'_> {
     ) -> Option<List> {
         match tapp.lvl_kind {
             LVL_MONO => Some(0),
-            LVL_ZERO1 => Some(self.h.levels.lists.intern_singleton(0)),
-            LVL_ONE1 => Some(self.h.levels.lists.intern_singleton(1)),
+            LVL_ZERO1 => Some(self.h.levels.intern_singleton(0)),
+            LVL_ONE1 => Some(self.h.levels.intern_singleton(1)),
             LVL_PARAM1 => {
                 let u0 = self.h.levels.lists.get(us)[tapp.lvl_p0 as usize];
-                Some(self.h.levels.lists.intern_singleton(u0))
+                Some(self.h.levels.intern_singleton(u0))
             }
             LVL_SUCC_PARAM1 => {
                 let u0 = self.h.levels.lists.get(us)[tapp.lvl_p0 as usize];
                 let su0 = self.h.levels.succ(u0);
-                Some(self.h.levels.lists.intern_singleton(su0))
+                Some(self.h.levels.intern_singleton(su0))
             }
             LVL_PARAM2 => {
                 let us_slice = self.h.levels.lists.get(us);
                 let u0 = us_slice[tapp.lvl_p0 as usize];
                 let u1 = us_slice[tapp.lvl_p1 as usize];
-                Some(self.h.levels.lists.intern_pair(u0, u1))
+                Some(self.h.levels.intern_pair(u0, u1))
             }
             _ => {
                 let s = self.tele_sub(params, us, sub);

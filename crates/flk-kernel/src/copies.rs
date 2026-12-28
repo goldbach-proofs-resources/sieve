@@ -8,9 +8,9 @@
 //! Design properties:
 //! - **Zero startup cost & zero `OwnedProgram` footprint**: no eager scan during `freeze()`.
 //! - **Fixed L3-resident memory**: 2-way MRU direct-mapped `memo` (`e -> Some(fc) | None`,
-//!   16 bytes per bucket) + 2-way inline-key `dedup` (`keep-first` way 0 + `keep-recent`
-//!   way 1, 40 bytes per bucket). Total footprint `<= 28 MiB` on `-j 1`, `<= 7 MiB/worker`
-//!   on `-j 4`, and lazily allocated only when open binders are evaluated.
+//!   16 bytes per bucket) + 3-way cache-line-aligned inline-key `dedup` (`CopyBucket3`,
+//!   `keep-first` way 0 + two rolling ways, 64 bytes per bucket). Lazily allocated only when
+//!   open binders with `<= 4` free vars are evaluated.
 //! - **100% exact structural matching**: every dedup hit checks the full inline key
 //!   `(kind, fa, fb, ra, rb)` verbatim — never hash-only.
 //! - **O(1) OS stack**: recursion depth is strictly bounded by the small node budget (`<= 64`).

@@ -388,7 +388,7 @@ impl AuditEval<'_> {
         let us = if levels.is_empty() {
             0
         } else {
-            self.c.h.levels.lists.intern(levels)
+            self.c.h.levels.intern_list(levels)
         };
         AuditVal(self.c.v(Val::Const(name.0, us)))
     }

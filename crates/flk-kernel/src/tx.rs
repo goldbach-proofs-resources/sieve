@@ -203,7 +203,7 @@ impl Check<'_> {
         for i in 1..=n {
             xs.push(self.h.levels.param(i as u32));
         }
-        let args = self.h.levels.lists.intern(&xs);
+        let args = self.h.levels.intern_list(&xs);
         self.root(params, args)
     }
 
