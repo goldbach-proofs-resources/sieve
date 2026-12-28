@@ -590,7 +590,7 @@ pub(super) fn decode_name_64(rest: &[u8]) -> Option<SwarNameRec> {
     const _: () = assert!(b",\"str\":{\"pre\":".len() == 14);
     const _: () = assert!(b",\"str\":\"".len() == 8);
 
-    let w: &[u8; 64] = rest[..64].try_into().unwrap();
+    let w: &[u8; 64] = rest.get(..64)?.try_into().ok()?;
     if (load_u64(&w[0..]) & MASK_6) != PFX_IN {
         return None;
     }
