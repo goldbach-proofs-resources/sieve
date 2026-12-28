@@ -445,9 +445,8 @@ impl Check<'_> {
                     }
                 }
             }
-            return self.eval_binder_free_with_tail_wide_v(
-                e, root, start, arity, tail_start, tail_len,
-            );
+            return self
+                .eval_binder_free_with_tail_wide_v(e, root, start, arity, tail_start, tail_len);
         }
         let body = if expr.tag() == TAG_BVAR {
             self.h.args[start + arity - 1 - expr.b() as usize]
