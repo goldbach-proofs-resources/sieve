@@ -456,7 +456,6 @@ FAIL_CLOSED_FILES = {
     "crates/flk-ir/Cargo.toml",
     "crates/flk-ir/src/lib.rs",
     "crates/flk-ir/src/types.rs",
-    "crates/flk-ir/src/arena/intern.rs",
     "crates/flk-ir/src/nat_fast.rs",
     "crates/flk-kernel/Cargo.toml",
     "crates/flk-kernel/src/lib.rs",
@@ -477,6 +476,7 @@ FAIL_CLOSED_FILES = {
 }
 
 FAIL_CLOSED_DIR_PREFIXES = (
+    "crates/flk-ir/src/arena/intern/",
     "crates/flk-builtins-audit/src/",
     "crates/flk-cli/src/",
     "crates/flk-frontend/src/parse/olean/",
@@ -1988,7 +1988,6 @@ line2\'\'\'
 
         # 14. Newly added unguarded core workspace kernel files & fail-closed crate prefixes
         for fc_file in (
-            "crates/flk-ir/src/arena/intern.rs",
             "crates/flk-builtins-audit/src/lib.rs",
             "crates/flk-kernel/src/compute.rs",
             "crates/flk-kernel/src/decl.rs",
@@ -1997,6 +1996,11 @@ line2\'\'\'
             _check(fc_file in FAIL_CLOSED_FILES, f"missing fail-closed file: {fc_file}")
 
         for sub_file in (
+            "crates/flk-ir/src/arena/intern/mod.rs",
+            "crates/flk-ir/src/arena/intern/table.rs",
+            "crates/flk-ir/src/arena/intern/hash.rs",
+            "crates/flk-ir/src/arena/intern/bulk.rs",
+            "crates/flk-ir/src/arena/intern/unpack.rs",
             "crates/flk-builtins-audit/src/spec.rs",
             "crates/flk-builtins-audit/src/families.rs",
             "crates/flk-builtins-audit/src/nat_ops.rs",
