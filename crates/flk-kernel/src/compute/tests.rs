@@ -3964,11 +3964,43 @@ fn issue511_compute_quot_lift_ready_and_deferred_with_trailing_args_and_sentinel
         ty: quot_mk_ty,
         kind: QuotKind::Ctor,
     });
+    let quot_ind_n = a.intern_name_str(quot_n, "ind");
+    let quot_mk_u = a.intern_const(quot_mk_n, &[lu]);
+    let quot_ind_ty = {
+        let q_ar_2 = {
+            let q1 = a.intern_app(quot_u, b1);
+            a.intern_app(q1, b0)
+        };
+        let beta_ty = a.intern_forall(nx, q_ar_2, prop, BinderInfo::Default);
+        let mk_a = {
+            let m1 = a.intern_app(quot_mk_u, b3);
+            let m2 = a.intern_app(m1, b2);
+            a.intern_app(m2, b0)
+        };
+        let beta_mk_a = a.intern_app(b1, mk_a);
+        let h_ty = a.intern_forall(nx, b2, beta_mk_a, BinderInfo::Default);
+        let q_ar_4 = {
+            let q1 = a.intern_app(quot_u, b3);
+            a.intern_app(q1, b2)
+        };
+        let ret = a.intern_app(b2, b0);
+        let t = a.intern_forall(nx, q_ar_4, ret, BinderInfo::Default);
+        let t = a.intern_forall(nx, h_ty, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, beta_ty, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, rel_ty, t, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
     a.push_decl(Decl::Quot {
         name: quot_lift_n,
         level_params: Box::new([nu, nv]),
         ty: quot_lift_ty,
         kind: QuotKind::Lift,
+    });
+    a.push_decl(Decl::Quot {
+        name: quot_ind_n,
+        level_params: Box::new([nu]),
+        ty: quot_ind_ty,
+        kind: QuotKind::Ind,
     });
 
     // 3. Computable decimal encoder: `mul10 n = 10*n`, `encode3 x y z = 100*x + 10*y + z`,
@@ -4212,5 +4244,60 @@ fn issue511_compute_quot_lift_ready_and_deferred_with_trailing_args_and_sentinel
         m.s.args
             .extend_from_slice(&[0, SYM_TAG | enc1_n.0, 0, 0, 0]); // only 5 args (missing major)
         assert!(m.dispatch_const::<false>(quot_lift_n.0).is_none());
+    }
+
+    // Path 4: `QuotKind::Ind` (`pos = 4`, 5 args `[q, f, B, R, A]` + 2 trailing args `[b, c]`)
+    //         on both ready `Cell::Quot` and deferred `Cell::Thunk -> Need::Quot`, plus arity <= 4 bailout.
+    for deferred in [false, true] {
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+        let q = if deferred {
+            m.alloc(Cell::Thunk(wrapped_quot_rhs.0, 0)).unwrap()
+        } else {
+            m.alloc(Cell::Quot(quot_mk_n.0, NUM_TAG | (rep_val as u32)))
+                .unwrap()
+        };
+        m.s.args.push(sentinel);
+        m.base = 1;
+        // Reverse-order stack for `Quot.ind`: `[sentinel, c, b, q, f, B, R, A]`.
+        m.s.args.extend_from_slice(&[
+            NUM_TAG | (trail_c as u32),
+            NUM_TAG | (trail_b as u32),
+            q,
+            SYM_TAG | enc3_n.0,
+            0,
+            0,
+            0,
+        ]);
+        let ctrl = m.dispatch_const::<false>(quot_ind_n.0).unwrap();
+        assert_eq!(m.s.frames.len(), usize::from(deferred));
+        let res = m.drive::<false>(ctrl).unwrap();
+        assert_eq!(m.as_u64(res), Some(expected_357));
+        assert_eq!(m.base, 1);
+        assert_eq!(m.s.args, vec![sentinel]);
+    }
+    {
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+        m.s.args.extend_from_slice(&[SYM_TAG | enc1_n.0, 0, 0, 0]); // only 4 args (missing major)
+        assert!(m.dispatch_const::<false>(quot_ind_n.0).is_none());
+    }
+
+    // Path 5: `Need::Quot` non-Quot bailout when deferred major evaluates to a non-`Cell::Quot` value.
+    {
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+        let non_quot_thunk = m.alloc(Cell::Thunk(lit3.0, 0)).unwrap();
+        m.s.args.push(sentinel);
+        m.base = 1;
+        m.s.args
+            .extend_from_slice(&[non_quot_thunk, 0, SYM_TAG | enc1_n.0, 0, 0, 0]);
+        let ctrl = m.dispatch_const::<false>(quot_lift_n.0).unwrap();
+        assert_eq!(m.s.frames.len(), 1);
+        assert!(matches!(m.s.frames[0].need, Need::Quot));
+        assert!(
+            m.drive::<false>(ctrl).is_none(),
+            "Need::Quot must cleanly bail out with None on non-Quot major"
+        );
     }
 }

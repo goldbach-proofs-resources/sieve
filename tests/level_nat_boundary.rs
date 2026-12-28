@@ -859,23 +859,17 @@ fn eval_raw_level(
 /// (`p ∈ S => 1, else 0`) and each single-lift point (`q ∈ S => D + 2`, others in `S => 1`).
 /// Returns `Ok(())` iff `lhs <= rhs` universally, or `Err(counterexample)` with a concrete
 /// witnessing assignment where `lhs_val > rhs_val`.
-fn oracle_raw_leq(
+fn oracle_raw_leq_with_high(
     nodes: &[RawLevel],
     lhs: usize,
     rhs: usize,
     params: &[u32],
+    high: u32,
 ) -> Result<(), LevelCounterexample> {
     assert!(
         params.len() <= 6,
         "finite oracle expects <= 6 parameters (<= 256 assignments)"
     );
-    let mut depth_memo = vec![None; nodes.len()];
-    let max_d = raw_max_succ_depth(nodes, lhs, &mut depth_memo).max(raw_max_succ_depth(
-        nodes,
-        rhs,
-        &mut depth_memo,
-    ));
-    let high = max_d + 2;
     let mut vals = vec![0u32; params.len()];
     let mut eval_memo = vec![None; nodes.len()];
 
@@ -908,6 +902,21 @@ fn oracle_raw_leq(
         }
     }
     Ok(())
+}
+
+fn oracle_raw_leq(
+    nodes: &[RawLevel],
+    lhs: usize,
+    rhs: usize,
+    params: &[u32],
+) -> Result<(), LevelCounterexample> {
+    let mut depth_memo = vec![None; nodes.len()];
+    let max_d = raw_max_succ_depth(nodes, lhs, &mut depth_memo).max(raw_max_succ_depth(
+        nodes,
+        rhs,
+        &mut depth_memo,
+    ));
+    oracle_raw_leq_with_high(nodes, lhs, rhs, params, max_d + 2)
 }
 
 fn lower_raw_dag(p: &mut Levels, nodes: &[RawLevel]) -> Vec<LId> {
@@ -1095,6 +1104,40 @@ fn issue507_complete_finite_assignment_oracle_mixed_imax_and_large_succ() {
     // 3. Oracle sensitivity check on the 3 named mutations (shrinking high value, swapping
     //    IMax operands, dropping a Succ offset) using concrete counterexamples.
     {
+        // Tightness of `high = D + 2`: `imax(u, v) <= max(succ^65(v), imax(u, w))` has `D = 65`.
+        // At `v = 1, w = 0`, `rhs = 66 = D + 1`, so shrinking `high` to `D + 1 = 66` falsely
+        // accepts across all base+single-lift points, while `high = D + 2 = 67` catches it
+        // (`u = 67, v = 1, w = 0 => lhs = 67 > 66 = rhs`).
+        let mut tnodes = vec![
+            RawLevel::Zero,
+            RawLevel::Param(1),
+            RawLevel::Param(2),
+            RawLevel::Param(3),
+        ];
+        let lhs_tight = tnodes.len();
+        tnodes.push(RawLevel::IMax(1, 2));
+        let v65 = raw_add_succ(&mut tnodes, 2, 65);
+        let im_uw = tnodes.len();
+        tnodes.push(RawLevel::IMax(1, 3));
+        let rhs_tight = tnodes.len();
+        tnodes.push(RawLevel::Max(v65, im_uw));
+        assert!(
+            oracle_raw_leq_with_high(&tnodes, lhs_tight, rhs_tight, &[1, 2, 3], 66).is_ok(),
+            "shrinking high from D+2 (67) to D+1 (66) must miss the tight counterexample"
+        );
+        let ce_high = oracle_raw_leq(&tnodes, lhs_tight, rhs_tight, &[1, 2, 3])
+            .expect_err("exact high = D+2 (67) must catch imax(u,v) <= max(succ^65(v), imax(u,w))");
+        assert_eq!(ce_high.lhs_val, 67);
+        assert_eq!(ce_high.rhs_val, 66);
+        verify_raw_pair_against_oracle(
+            "tight_high_d_plus_2",
+            &tnodes,
+            lhs_tight,
+            rhs_tight,
+            &[1, 2, 3],
+            &mut warm,
+        );
+
         let mut nodes = vec![RawLevel::Zero, RawLevel::Param(1), RawLevel::Param(2)];
         let im_uv = nodes.len();
         nodes.push(RawLevel::IMax(1, 2));

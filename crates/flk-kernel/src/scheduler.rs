@@ -2113,12 +2113,12 @@ fn run_locality_worker_core(
                     }
                 }
                 Err(e) => {
+                    earliest_err.fetch_min(g.first, Ordering::AcqRel);
+                    record_earliest_err(&mut best_err, g.first, e);
                     #[cfg(test)]
                     if let Some(h) = hook {
                         h(worker_id, LocalityTestEvent::FinishGroup { gi, ok: false });
                     }
-                    earliest_err.fetch_min(g.first, Ordering::AcqRel);
-                    record_earliest_err(&mut best_err, g.first, e);
                     break;
                 }
             }
@@ -2186,12 +2186,12 @@ fn run_locality_worker_core(
                     }
                 }
                 Err(e) => {
+                    earliest_err.fetch_min(g.first, Ordering::AcqRel);
+                    record_earliest_err(&mut best_err, g.first, e);
                     #[cfg(test)]
                     if let Some(h) = hook {
                         h(worker_id, LocalityTestEvent::FinishGroup { gi, ok: false });
                     }
-                    earliest_err.fetch_min(g.first, Ordering::AcqRel);
-                    record_earliest_err(&mut best_err, g.first, e);
                     break;
                 }
             }
@@ -3403,7 +3403,6 @@ mod locality_scheduler_tests {
         }
     }
 
-    #[cfg(feature = "native-io")]
     #[test]
     fn issue502_per_group_exact_once_and_earliest_error_across_steal_handoff_windows() {
         use std::sync::atomic::AtomicBool;
@@ -3435,6 +3434,13 @@ mod locality_scheduler_tests {
                 let mut g = self.mu.lock().unwrap();
                 g.1 = true;
                 self.cv.notify_all();
+            }
+            fn abort_if_closed(&self) {
+                let mut g = self.mu.lock().unwrap();
+                if !g.0 {
+                    g.1 = true;
+                    self.cv.notify_all();
+                }
             }
             fn wait(&self, timeout: Duration) -> bool {
                 let deadline = Instant::now() + timeout;
@@ -3493,8 +3499,6 @@ mod locality_scheduler_tests {
         let build_mixed_arena = |n_body_groups: usize, bad_positions: &[usize]| {
             let mut a = GlobalArena::new_uninterned();
             let prop = a.intern_expr(ExprInput::Sort(LevelId::ZERO));
-            let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
-            let type0 = a.intern_expr(ExprInput::Sort(l1));
             let p_nm = intern_path(&mut a, &["Base", "P"]);
             let p_c = a.intern_expr(ExprInput::Const {
                 name: p_nm,
@@ -3528,7 +3532,6 @@ mod locality_scheduler_tests {
                 ty: q_c,
                 is_unsafe: false,
             });
-            let _ = type0;
             // Mix in a real 1-ctor inductive block group so multi-decl groups are exercised.
             let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
             let lu = a.intern_level(LevelNode::Param(nu));
@@ -3682,7 +3685,6 @@ mod locality_scheduler_tests {
                     let w0_resume = Gate::new(mode == PauseMode::None);
                     let w2_start = Gate::new(mode == PauseMode::None);
                     let w0_did_steal = AtomicBool::new(false);
-                    let w0_did_reset = AtomicBool::new(false);
                     let w0_pause_armed = AtomicBool::new(mode != PauseMode::None);
 
                     let finishes: Mutex<Vec<(usize, bool)>> =
@@ -3715,14 +3717,12 @@ mod locality_scheduler_tests {
                                 .lock()
                                 .unwrap()
                                 .push([wid, rem_s, rem_e, batch_s, batch_e]);
-                            if wid == 0 {
-                                w0_did_reset.store(true, Ordering::Release);
-                                if mode == PauseMode::AfterResetBeforeFirstBatch
-                                    && w0_pause_armed.swap(false, Ordering::AcqRel)
-                                {
-                                    w0_paused.open();
-                                    let _ = w0_resume.wait(timeout);
-                                }
+                            if wid == 0
+                                && mode == PauseMode::AfterResetBeforeFirstBatch
+                                && w0_pause_armed.swap(false, Ordering::AcqRel)
+                            {
+                                w0_paused.open();
+                                let _ = w0_resume.wait(timeout);
                             }
                         }
                         LocalityTestEvent::EnterGroup { .. } => {
@@ -3743,7 +3743,8 @@ mod locality_scheduler_tests {
                         }
                     };
 
-                    // Coordinator guard ensures every gate is aborted/released even on panic.
+                    // Coordinator guard inside `std::thread::scope` drops before `scope` joins
+                    // worker threads on panic, immediately unblocking waiting workers.
                     struct Cleanup<'a>(&'a Gate, &'a Gate, &'a Gate, &'a Gate);
                     impl Drop for Cleanup<'_> {
                         fn drop(&mut self) {
@@ -3753,9 +3754,9 @@ mod locality_scheduler_tests {
                             self.3.abort_all();
                         }
                     }
-                    let _cleanup = Cleanup(&w1_start, &w0_paused, &w0_resume, &w2_start);
 
                     std::thread::scope(|s| {
+                        let _cleanup = Cleanup(&w1_start, &w0_paused, &w0_resume, &w2_start);
                         let h0 = s.spawn(|| {
                             let mut c = Check::new(&view, prim.clone(), &nats);
                             run_locality_worker_core(
@@ -3797,9 +3798,8 @@ mod locality_scheduler_tests {
 
                         if mode != PauseMode::None {
                             // Wait for worker 0 to hit the targeted handoff pause point.
-                            // Note: when `tail_len == 1`, `s + take == e`, so `AfterReset`
-                            // is unreachable; release workers cleanly once w0 finishes stealing
-                            // or exits.
+                            // Note: when `tail_len < 3` (`1` or `2`), `s + take == e`, so
+                            // `AfterReset` is unreachable; release workers cleanly.
                             let expect_reset = tail_len >= 3;
                             if mode == PauseMode::AfterResetBeforeFirstBatch && !expect_reset {
                                 w1_start.open();
@@ -3946,20 +3946,37 @@ mod locality_scheduler_tests {
                     self.0.abort_all();
                 }
             }
-            let _late_cleanup = SingleCleanup(&late_err_published);
+            struct AbortIfClosed<'a>(&'a Gate);
+            impl Drop for AbortIfClosed<'_> {
+                fn drop(&mut self) {
+                    self.0.abort_if_closed();
+                }
+            }
             let finishes: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
+            let entered_early_err = AtomicBool::new(false);
 
             let hook = |_wid: usize, ev: LocalityTestEvent| match ev {
-                LocalityTestEvent::EnterGroup { gi: 10 } => {
-                    // Hold earlier error (gi == 10) until later error (gi == 40) has finished!
-                    assert!(
-                        late_err_published.wait(timeout),
-                        "late error failed to publish first"
-                    );
+                LocalityTestEvent::EnterGroup { gi } => {
+                    if gi == 10 {
+                        entered_early_err.store(true, Ordering::Release);
+                    }
                 }
                 LocalityTestEvent::FinishGroup { gi, ok } => {
                     finishes.lock().unwrap().push((gi, ok));
-                    if gi == 40 && !ok {
+                    if gi == 9 && ok {
+                        // Hold worker 0 strictly BEFORE entering group 10 (before `run_batch`
+                        // checks `g.first >= earliest_err`) until worker 1 has published
+                        // group 40's later error into `earliest_err`.
+                        assert!(
+                            late_err_published.wait(timeout),
+                            "late error failed to publish first"
+                        );
+                        assert_eq!(
+                            earliest_err.load(Ordering::Acquire),
+                            view.groups[40].first,
+                            "earliest_err must already reflect group 40 before worker 0 proceeds to group 10"
+                        );
+                    } else if gi == 40 && !ok {
                         late_err_published.open();
                     }
                 }
@@ -3968,6 +3985,7 @@ mod locality_scheduler_tests {
 
             let mut best: Option<(u32, V2Error)> = None;
             std::thread::scope(|s| {
+                let _late_cleanup = SingleCleanup(&late_err_published);
                 let h0 = s.spawn(|| {
                     let mut c = Check::new(&view, prim.clone(), &nats);
                     run_locality_worker_core(
@@ -3981,6 +3999,7 @@ mod locality_scheduler_tests {
                     )
                 });
                 let h1 = s.spawn(|| {
+                    let _h1_abort = AbortIfClosed(&late_err_published);
                     let mut c = Check::new(&view, prim.clone(), &nats);
                     run_locality_worker_core(
                         &mut c,
@@ -3999,6 +4018,10 @@ mod locality_scheduler_tests {
                 }
             });
 
+            assert!(
+                entered_early_err.load(Ordering::Acquire),
+                "worker 0 must still enter earlier group 10 after later group 40 published earliest_err"
+            );
             let (err_decl, err) = best.expect("must report earliest error");
             assert_eq!(err_decl, view.groups[10].first);
             let ke = err.into_kernel_error();
