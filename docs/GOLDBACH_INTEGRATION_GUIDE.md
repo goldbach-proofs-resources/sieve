@@ -100,7 +100,7 @@ flowchart LR
 | `MAX_STR_BYTES` | `4 * 1024 * 1024`（`4,194,304` B） | `maxStrBytes := 4194304` | `kproof_limit` | 单条 `Name::Str` 或 `Expr::LitStr` 的 UTF-8 字节上限 |
 | `MAX_BIGNAT_BYTES` | `65_536`（64 KiB） | `readBigNat` → `readVarNatBounded bs maxBigNatBytes`（Goldbach 当前为 `2_097_152`） | `kproof_overflow` | `Expr::LitNat` 超大自然数 LEB128 编码字节上限（Sieve 侧收紧至 64 KiB，见[第 2.3 节](#23-强制拒收规则与重导出对齐细节)） |
 | `MAX_PREALLOC_ELEMS` | `65_536`（PR `#264`） | — | — | `capped_prealloc` 按剩余字节与 65,536 双重封顶初始 `Vec` 预分配，防畸形截断头触发 OOM 尖刺 |
-| `MAX_GLOBAL_EXPR_SPACE` / v2 28-bit 上限 | 解码上限 `0x8000_0000`（`2^31`）；v2 lowering 拒收表达式/名字数 `>= 2^28` | — | `kproof_limit`（exit `1`）/ `DECLINED`（exit `2`） | 解码期保护 `arena.num_exprs() + n_exprs < 2^31`；v2 `crates/flk-kernel/src/source.rs` 额外对表达式或名字总数 `>= 2^28` 返回 `DECLINED`（exit `2`） |
+| `MAX_GLOBAL_EXPR_SPACE` / v2 28-bit 上限 | 解码上限 `0x8000_0000`（`2^31`）；v2 lowering 拒收表达式/名字数 `>= 2^28` | — | `kproof_limit`（exit `1`）/ `DECLINED`（exit `2`） | 解码期保护 `arena.num_exprs() + n_exprs < 2^31`；v2 `crates/flk-kernel/src/source/` 额外对表达式或名字总数 `>= 2^28` 返回 `DECLINED`（exit `2`） |
 | LEB128 `u64` / `u32` | 最多 10 字节（第 10 字节 `low <= 1`） | `readVarNatBounded bs 10` | `kproof_overflow` | 所有计数、索引、`Name::Num`、`BVar`、`Proj::idx`、`Regular(height)` 及 Inductive/Constructor/Recursor 的 `u32` 计数字段 |
 | `MAX_REQUEST_LINE_BYTES` | `1024 * 1024`（1 MiB，`crates/flk-frontend/src/daemon.rs`） | — | `outcome: "error"` (`exit_code: 2`) | `--serve-kproof` 单行 JSONL 请求上限（不含 `\n`，可选 `\r` 计入上限）；超过 1 MiB 但未超 8 MiB 丢弃上限时排空并恢复 |
 | `MAX_OVERSIZED_LINE_DISCARD_BYTES` | `8 * 1024 * 1024`（8 MiB，`crates/flk-frontend/src/daemon.rs`） | — | `io::ErrorKind::InvalidData`（进程 exit `2`） | 超长无换行字节流最大丢弃字节数；超过 8 MiB 仍未见 `\n` 立即中止读取退出，防止无限无换行流造成 CPU DoS |

@@ -480,6 +480,7 @@ FAIL_CLOSED_DIR_PREFIXES = (
     "crates/flk-builtins-audit/src/",
     "crates/flk-cli/src/",
     "crates/flk-frontend/src/parse/olean/",
+    "crates/flk-kernel/src/source/",
 )
 
 
@@ -2020,6 +2021,10 @@ line2\'\'\'
             "crates/flk-frontend/src/parse/olean/remap.rs",
             "crates/flk-frontend/src/parse/olean/private.rs",
             "crates/flk-frontend/src/parse/olean/lazy.rs",
+            "crates/flk-kernel/src/source/mod.rs",
+            "crates/flk-kernel/src/source/expr.rs",
+            "crates/flk-kernel/src/source/classify.rs",
+            "crates/flk-kernel/src/source/program.rs",
         ):
             _check(
                 is_fail_closed_path(sub_file, FAIL_CLOSED_FILES),
@@ -2041,6 +2046,18 @@ line2\'\'\'
         _check(
             len(sel_sub) == 2 and "fail-closed-all" in mode_sub and "spec.rs" in mode_sub,
             f"expected fail-closed-all for flk-builtins-audit submodule: {mode_sub}",
+        )
+        # Modifying an unanchored submodule under crates/flk-kernel/src/source/ also fails closed.
+        audit_sub.unlink()
+        source_sub = root / "crates" / "flk-kernel" / "src" / "source" / "classify.rs"
+        source_sub.parent.mkdir(parents=True, exist_ok=True)
+        source_sub.write_text("pub fn classify() {}\n", encoding="utf-8")
+        sel_src, mode_src = select_guards_for_diff(
+            root, load_guards(g_ok), "HEAD", "tests/guard_mutation/ok.toml"
+        )
+        _check(
+            len(sel_src) == 2 and "fail-closed-all" in mode_src and "classify.rs" in mode_src,
+            f"expected fail-closed-all for flk-kernel/src/source submodule: {mode_src}",
         )
 
     print("Self-test passed")
