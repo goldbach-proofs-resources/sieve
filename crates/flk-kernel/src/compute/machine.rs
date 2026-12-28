@@ -1211,8 +1211,8 @@ impl<'a> Machine<'a> {
             Need::Observe(name) => {
                 if (val & KIND) == 0 && val != 0 {
                     if let Cell::Big(i) = self.s.cells[val as usize] {
-                        if self.s.bigs.limbs(i).len() >= 32 {
-                            self.naturals.save(name, &self.s.bigs.to_biguint(i));
+                        if self.s.bigs.limbs(i).len() >= 32 && self.s.bigs.bit_len(i) >= 2041 {
+                            self.naturals.save(name, self.s.bigs.to_biguint(i));
                         }
                     }
                 }

@@ -4339,3 +4339,247 @@ fn v6_route_a_app_interning_parity_across_all_arities_and_splits() {
         }
     }
 }
+
+#[test]
+fn issue509_match_ctor_field_src_saturated_seam_under_over_saturated_and_guards() {
+    use crate::types::{
+        ind_flags, BinderInfo, ConstructorInfo, ExprId, InductiveInfo, LevelId, LevelNode,
+        RecursorInfo,
+    };
+
+    let mut a = GlobalArena::new();
+    a.format_version = Some(Box::from("3.2.0"));
+    let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = a.intern_sort(l1);
+    let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+
+    let n_t = a.intern_name_str(NameId::ANONYMOUS, "T");
+    let n_f0 = a.intern_name_str(NameId::ANONYMOUS, "f0");
+    let n_f1 = a.intern_name_str(NameId::ANONYMOUS, "f1");
+    let n_f2 = a.intern_name_str(NameId::ANONYMOUS, "f2");
+    let n_f3 = a.intern_name_str(NameId::ANONYMOUS, "f3");
+    let n_extra = a.intern_name_str(NameId::ANONYMOUS, "extra");
+    let n_quad = a.intern_name_str(NameId::ANONYMOUS, "Quad");
+    let n_quad_mk = a.intern_name_str(n_quad, "mk");
+    let n_quad_rec = a.intern_name_str(n_quad, "rec");
+    let n_np = a.intern_name_str(NameId::ANONYMOUS, "NoProjRec");
+    let n_np_mk = a.intern_name_str(n_np, "mk");
+    let n_np_rec = a.intern_name_str(n_np, "rec");
+
+    let e_t = a.intern_const(n_t, &[]);
+    let e_f0 = a.intern_const(n_f0, &[]);
+    let e_f1 = a.intern_const(n_f1, &[]);
+    let e_f2 = a.intern_const(n_f2, &[]);
+    let e_f3 = a.intern_const(n_f3, &[]);
+    let e_extra = a.intern_const(n_extra, &[]);
+    let e_quad = a.intern_const(n_quad, &[l1]);
+    let e_quad_mk = a.intern_const(n_quad_mk, &[l1]);
+    let e_quad_mk_bad_lvl = a.intern_const(n_quad_mk, &[]);
+    let e_np = a.intern_const(n_np, &[]);
+    let e_np_mk = a.intern_const(n_np_mk, &[]);
+
+    a.set_ind_v320_flags(
+        n_quad,
+        ind_flags::HAS_EXPLICIT_V320 | ind_flags::HAS_PROJECTIONS,
+    );
+    a.set_ind_v320_flags(n_np, ind_flags::HAS_EXPLICIT_V320);
+
+    a.push_decl(Decl::Axiom {
+        name: n_t,
+        level_params: Box::default(),
+        ty: type0,
+        is_unsafe: false,
+    });
+    for nc in [n_f0, n_f1, n_f2, n_f3, n_extra] {
+        a.push_decl(Decl::Axiom {
+            name: nc,
+            level_params: Box::default(),
+            ty: e_t,
+            is_unsafe: false,
+        });
+    }
+
+    // `Quad.{u} (α : Type) : Type`, `Quad.mk (α : Type) (x0 x1 x2 x3 : T) : Quad α`
+    // (1 param + 4 same-type distinct fields so any off-by-one shift is immediately caught).
+    let quad_ty = a.intern_forall(n_t, type0, type0, BinderInfo::Default);
+    let mut mk_ty = e_quad;
+    for nf in [n_f3, n_f2, n_f1, n_f0] {
+        mk_ty = a.intern_forall(nf, e_t, mk_ty, BinderInfo::Default);
+    }
+    mk_ty = a.intern_forall(n_t, type0, mk_ty, BinderInfo::Default);
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: n_quad,
+            level_params: Box::new([nu]),
+            ty: quad_ty,
+            num_params: 1,
+            num_indices: 0,
+            all: Box::new([n_quad]),
+            ctors: Box::new([n_quad_mk]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: n_quad_mk,
+            level_params: Box::new([nu]),
+            ty: mk_ty,
+            indep_ind: n_quad,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 4,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: n_quad_rec,
+            level_params: Box::new([nu]),
+            ty: type0,
+            all: Box::new([n_quad]),
+            num_params: 1,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::default(),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    let np_mk_ty = a.intern_forall(n_f0, e_t, e_np, BinderInfo::Default);
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: n_np,
+            level_params: Box::default(),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([n_np]),
+            ctors: Box::new([n_np_mk]),
+            num_nested: 0,
+            is_rec: true,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: n_np_mk,
+            level_params: Box::default(),
+            ty: np_mk_ty,
+            indep_ind: n_np,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: n_np_rec,
+            level_params: Box::default(),
+            ty: type0,
+            all: Box::new([n_np]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::default(),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    let app_all = |a: &mut GlobalArena, mut head: ExprId, args: &[ExprId]| {
+        for &arg in args {
+            head = a.intern_app(head, arg);
+        }
+        head
+    };
+    let sat_expr = app_all(&mut a, e_quad_mk, &[e_t, e_f0, e_f1, e_f2, e_f3]);
+    let seam_src = app_all(&mut a, e_quad_mk, &[e_t, e_f0, e_f1]); // 3 src args + 2 extra_args
+    let under_src = app_all(&mut a, e_quad_mk, &[e_t, e_f0]); // only 2 src args, 0 extra
+    let over_src = app_all(&mut a, e_quad_mk, &[e_t, e_f0, e_f1, e_f2, e_f3, e_extra]); // 6 src args
+    let bad_lvl_src = app_all(&mut a, e_quad_mk_bad_lvl, &[e_t, e_f0, e_f1, e_f2, e_f3]);
+    let noproj_src = a.intern_app(e_np_mk, e_f0);
+
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let p = owned.view(&a);
+    let ns = SharedNaturals::default();
+    let mut c = Check::new(&p, Primitives::new(&p), &ns);
+    c.limit = owned.decls.len() as u32;
+
+    // 1. Saturated constructor: first, middle, and last fields return exact distinct ExprIds.
+    let expected = [e_f0.0, e_f1.0, e_f2.0, e_f3.0];
+    for (idx, &exp) in expected.iter().enumerate() {
+        assert_eq!(
+            c.match_ctor_field_src(sat_expr.0, n_quad.0, idx as u32, 0),
+            Some(Ok(exp)),
+            "saturated field {idx} mismatch"
+        );
+    }
+    assert_eq!(c.match_ctor_field_src(sat_expr.0, n_quad.0, 4, 0), None);
+
+    // 2. Seam between last source arg (field 1 -> `e_f1`) and first extra arg (field 2 -> Err(0),
+    //    field 3 -> Err(1)) when `extra_args == 2`.
+    assert_eq!(
+        c.match_ctor_field_src(seam_src.0, n_quad.0, 0, 2),
+        Some(Ok(e_f0.0))
+    );
+    assert_eq!(
+        c.match_ctor_field_src(seam_src.0, n_quad.0, 1, 2),
+        Some(Ok(e_f1.0))
+    );
+    assert_eq!(
+        c.match_ctor_field_src(seam_src.0, n_quad.0, 2, 2),
+        Some(Err(0))
+    );
+    assert_eq!(
+        c.match_ctor_field_src(seam_src.0, n_quad.0, 3, 2),
+        Some(Err(1))
+    );
+
+    // 3. Under-saturated returns `Some(Ok)` only for present fields and `None` beyond `src_argc`.
+    assert_eq!(
+        c.match_ctor_field_src(under_src.0, n_quad.0, 0, 0),
+        Some(Ok(e_f0.0))
+    );
+    assert_eq!(c.match_ctor_field_src(under_src.0, n_quad.0, 1, 0), None);
+
+    // 4. Over-saturated (`src_argc = 6 != pred_src_argc = 5`) falls back to exact second walk.
+    for (idx, &exp) in expected.iter().enumerate() {
+        assert_eq!(
+            c.match_ctor_field_src(over_src.0, n_quad.0, idx as u32, 0),
+            Some(Ok(exp)),
+            "over-saturated field {idx} mismatch"
+        );
+    }
+
+    // 5. `extra_args > sat_total` (`pred_src_argc = None`): both pure-tail (`src_argc = 0`)
+    //    and mixed source+tail (`src_argc = 3`) fall back to exact indexing cleanly.
+    for idx in 0..4u32 {
+        assert_eq!(
+            c.match_ctor_field_src(e_quad_mk.0, n_quad.0, idx, 6),
+            Some(Err(1 + idx as usize)),
+            "extra_args > sat_total pure-tail field {idx} mismatch"
+        );
+    }
+    assert_eq!(
+        c.match_ctor_field_src(seam_src.0, n_quad.0, 0, 6),
+        Some(Ok(e_f0.0))
+    );
+    assert_eq!(
+        c.match_ctor_field_src(seam_src.0, n_quad.0, 1, 6),
+        Some(Ok(e_f1.0))
+    );
+    assert_eq!(
+        c.match_ctor_field_src(seam_src.0, n_quad.0, 2, 6),
+        Some(Err(0))
+    );
+    assert_eq!(
+        c.match_ctor_field_src(seam_src.0, n_quad.0, 3, 6),
+        Some(Err(1))
+    );
+
+    // 6. Level arity mismatch & v320 no-projection struct both decline cleanly (`None`).
+    assert_eq!(c.match_ctor_field_src(bad_lvl_src.0, n_quad.0, 0, 0), None);
+    assert_eq!(c.match_ctor_field_src(noproj_src.0, n_np.0, 0, 0), None);
+}

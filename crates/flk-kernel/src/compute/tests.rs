@@ -12,7 +12,7 @@ use crate::{Check, CheckPolicy, Val};
 fn shared_naturals_retains_base_entries() {
     let sn = SharedNaturals::default();
     let big = BigUint::from(1u32) << 2100usize;
-    sn.save(10, &big);
+    sn.save(10, big.clone());
     sn.retain_names_below(15);
     assert_eq!(sn.get(10).as_deref(), Some(&big));
 }
@@ -22,14 +22,186 @@ fn shared_naturals_retain_names_below_evicts_ephemeral() {
     let sn = SharedNaturals::default();
     let big_base = BigUint::from(1u32) << 2100usize;
     let big_ephem = BigUint::from(3u32) << 2100usize;
-    sn.save(10, &big_base);
-    sn.save(20, &big_ephem);
+    sn.save(10, big_base.clone());
+    sn.save(20, big_ephem);
     sn.retain_names_below(15);
     assert_eq!(sn.get(10).as_deref(), Some(&big_base));
     assert!(
         sn.get(20).is_none(),
         "retain_names_below must evict ephemeral NameIds >= cutoff"
     );
+}
+
+#[test]
+fn issue503_shared_naturals_owned_move_bit_threshold_cap_and_rollback() {
+    // 1. Exact bit/byte threshold: 31 limbs (1984 bits) and 32 limbs @ 2040 bits (255 bytes)
+    //    must NOT be stored; 32 limbs @ 2041 bits (256 bytes) and 33 limbs MUST be stored.
+    let sn = SharedNaturals::default();
+    let bits_1984 = (BigUint::one() << 1983usize) | BigUint::one(); // 31 limbs, 248 bytes
+    let bits_2040 = (BigUint::one() << 2039usize) | BigUint::one(); // 32 limbs, 255 bytes
+    let bits_2041 = (BigUint::one() << 2040usize) | BigUint::one(); // 32 limbs, 256 bytes
+    let bits_2112 = (BigUint::one() << 2111usize) | BigUint::one(); // 33 limbs, 264 bytes
+
+    assert_eq!(bits_1984.bits(), 1984);
+    assert_eq!(bits_2040.bits(), 2040);
+    assert_eq!(bits_2041.bits(), 2041);
+    assert_eq!(bits_2112.bits(), 2112);
+
+    sn.save(1, bits_1984);
+    sn.save(2, bits_2040);
+    sn.save(3, bits_2041.clone());
+    sn.save(4, bits_2112.clone());
+    assert!(sn.get(1).is_none());
+    assert!(sn.get(2).is_none());
+    assert_eq!(sn.get(3).as_deref(), Some(&bits_2041));
+    assert_eq!(sn.get(4).as_deref(), Some(&bits_2112));
+
+    // 2. Concurrent duplicate publishes for the same NameId must charge budget only once and
+    //    preserve the first published value.
+    let shared = SharedNaturals::default();
+    let big_a = (BigUint::one() << 4096usize) + 7u32;
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            let v = big_a.clone();
+            s.spawn(|| shared.save(42, v));
+        }
+    });
+    assert_eq!(shared.get(42).as_deref(), Some(&big_a));
+    {
+        let guard = shared.store.read().unwrap();
+        assert_eq!(guard.1.len(), 1);
+        assert_eq!(guard.0, (big_a.bits() as usize).div_ceil(8));
+    }
+
+    // 3. Exact 64 MiB capacity boundary: fitting exactly succeeds, +1 byte rejected cleanly.
+    let cap_sn = SharedNaturals::default();
+    let chunk_bytes: usize = 16 << 20; // 16 MiB
+    let chunk = BigUint::one() << (chunk_bytes * 8 - 1);
+    assert_eq!((chunk.bits() as usize).div_ceil(8), chunk_bytes);
+    for id in 0..4u32 {
+        cap_sn.save(100 + id, chunk.clone());
+        assert!(cap_sn.get(100 + id).is_some());
+    }
+    // Now at exact 64 MiB: even a minimal 256-byte entry must be rejected cleanly.
+    cap_sn.save(104, bits_2041.clone());
+    assert!(cap_sn.get(104).is_none());
+    assert_eq!(cap_sn.store.read().unwrap().0, 64 << 20);
+
+    // 4. Transactional rollback (`retain_names_below`) evicts ephemeral entries, keeps base
+    //    untouched, frees budget, and lets reused ephemeral NameIds publish new values.
+    let base_val = (BigUint::one() << 2200usize) + 11u32;
+    let ephem_v1 = (BigUint::one() << 2200usize) + 22u32;
+    let ephem_v2 = (BigUint::one() << 2200usize) + 33u32;
+    let rb = SharedNaturals::default();
+    rb.save(10, base_val.clone());
+    rb.save(20, ephem_v1);
+    rb.retain_names_below(15);
+    assert_eq!(rb.get(10).as_deref(), Some(&base_val));
+    assert!(rb.get(20).is_none());
+    rb.save(20, ephem_v2.clone());
+    assert_eq!(rb.get(10).as_deref(), Some(&base_val));
+    assert_eq!(rb.get(20).as_deref(), Some(&ephem_v2));
+}
+
+#[test]
+fn issue518_high_word_first_slice_beq_ble_matches_materialized() {
+    let KComputeFixture { arena: a, .. } = build_k_compute_arena();
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    let limit = view.decls.len() as u32;
+    let mut scratch = ComputeScratch::default();
+    let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+
+    // Build rich 512-bit base integers with distinct bit patterns across word boundaries.
+    let mut base_a = BigUint::from(0u32);
+    for w in 0..8usize {
+        base_a |= BigUint::from(0x0123_4567_89ab_cdef_u64.rotate_left((w * 7) as u32)) << (w * 64);
+    }
+    let base_b = &base_a ^ BigUint::one(); // differs only at LSB bit 0
+    let base_hi_diff = &base_a ^ (BigUint::one() << 200usize); // differs outside narrow masks
+    let base_sparse_one = (BigUint::one() << 320usize) | (BigUint::one() << 65usize);
+
+    let ta = m.bigint_ref(&base_a).unwrap();
+    let tb = m.bigint_ref(&base_b).unwrap();
+    let th = m.bigint_ref(&base_hi_diff).unwrap();
+    let ts = m.bigint_ref(&base_sparse_one).unwrap();
+
+    // Construct a diverse pool of `Big`, `Shifted`, `MaskedShift`, and nested `MaskedShift(Shifted)`
+    // covering offsets 0, 1, 63, 64, 65, 127, 128, 129, unequal widths with equal values (e.g.
+    // 129-bit slice equal to 1 vs 64-bit slice equal to 1), masked-out high-bit differences,
+    // and all-zero slices.
+    let mut pool: Vec<T> = vec![ta, tb, th, ts];
+    for &(base, off) in &[
+        (ta, 1u32),
+        (ta, 63),
+        (ta, 64),
+        (ta, 65),
+        (tb, 63),
+        (tb, 64),
+        (tb, 65),
+        (ts, 65),
+        (ta, 600), // past bit_len -> zero
+    ] {
+        pool.push(m.alloc(Cell::Shifted(base, off)).unwrap());
+    }
+    for &(base, off, width) in &[
+        (ta, 0u32, 65u32),
+        (tb, 0, 65),
+        (ta, 0, 129),
+        (th, 0, 129), // equal inside low 129 bits, differs at bit 200 outside mask!
+        (ta, 63, 128),
+        (ta, 64, 128),
+        (ta, 65, 129),
+        (tb, 65, 129),
+        (ts, 65, 129), // 129-bit window whose value is just `1`!
+        (ts, 65, 65),  // 65-bit window whose value is also `1`!
+        (ts, 65, 200), // 200-bit window whose value is also `1`!
+        (ta, 0, 0),    // zero width
+        (ta, 500, 128),
+    ] {
+        pool.push(m.alloc(Cell::MaskedShift(base, off, width)).unwrap());
+    }
+    // Nested `MaskedShift(Shifted(base, 30), 35, 129)` == offset 65, width 129!
+    let sh30 = m.alloc(Cell::Shifted(ts, 30)).unwrap();
+    let nested_one = m.alloc(Cell::MaskedShift(sh30, 35, 129)).unwrap();
+    pool.push(nested_one);
+    let sh31 = m.alloc(Cell::Shifted(ta, 31)).unwrap();
+    let nested_a65 = m.alloc(Cell::MaskedShift(sh31, 34, 129)).unwrap();
+    pool.push(nested_a65);
+
+    let materialized: Vec<BigUint> = pool
+        .iter()
+        .map(|&t| m.materialize_bits(t).expect("valid pool item"))
+        .collect();
+
+    for (i, &x) in pool.iter().enumerate() {
+        for (j, &y) in pool.iter().enumerate() {
+            let exp_eq = materialized[i] == materialized[j];
+            let exp_le = materialized[i] <= materialized[j];
+            let got_eq = m.eval_nat_op(NatOp::Beq, x, y).unwrap();
+            let got_le = m.eval_nat_op(NatOp::Ble, x, y).unwrap();
+            assert_eq!(
+                got_eq == m.bool_true_t,
+                exp_eq,
+                "Beq mismatch for pool[{i}] vs pool[{j}]"
+            );
+            assert_eq!(
+                got_le == m.bool_true_t,
+                exp_le,
+                "Ble mismatch for pool[{i}] vs pool[{j}]"
+            );
+        }
+    }
+
+    // Width > MAX_BITS on a non-exhausted slice must still bail out cleanly (`None`),
+    // matching `materialize_bits`.
+    let huge_w = (crate::nat::MAX_BITS as u32) + 1;
+    let over_mask = m.alloc(Cell::MaskedShift(ta, 0, huge_w)).unwrap();
+    assert!(m.materialize_bits(over_mask).is_none());
+    assert!(m.eval_nat_op(NatOp::Beq, over_mask, ta).is_none());
+    assert!(m.eval_nat_op(NatOp::Ble, ta, over_mask).is_none());
 }
 
 #[test]

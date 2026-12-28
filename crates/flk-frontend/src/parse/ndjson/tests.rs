@@ -343,6 +343,138 @@ fn rejects_duplicate_ids_across_sparse_dense_boundary() {
 }
 
 #[test]
+fn issue491_expr_id_map_frozen_identity_prefix_o1_memory_and_boundary_parity() {
+    use super::sink::ExprIdMap;
+
+    // 1. O(1) memory proof: 1,000,000-element contiguous prefix followed by one late jump
+    //    must freeze `identity_prefix = 1_000_000` with O(1) suffix allocation (never 4 MiB!).
+    let mut big = ExprIdMap::new();
+    big.direct_len = Some(1_000_000);
+    big.set(1_000_005, 1_000_000, 1_000_001).unwrap();
+    assert!(big.direct_len.is_none());
+    assert!(
+        big.fallback_dense_len() <= 16,
+        "late jump must allocate only suffix slots, got dense len {}",
+        big.fallback_dense_len()
+    );
+    assert_eq!(big.get(0, 1).unwrap(), 0);
+    assert_eq!(big.get(999_999, 1).unwrap(), 999_999);
+    assert_eq!(big.get(1_000_005, 1).unwrap(), 1_000_000);
+    // Hole in suffix [1_000_000..1_000_005) must stay undefined until explicitly filled.
+    assert_eq!(big.get(1_000_002, 2).unwrap_err().code, "PARSE_ERROR");
+    // Prefix tail redefinition must be rejected as duplicate.
+    let dup = big.set(999_999, 1_000_001, 3).unwrap_err();
+    assert!(dup.detail.contains("duplicate expr id 999999"));
+    // Filling a suffix hole works and subsequent duplicate is rejected.
+    big.set(1_000_002, 1_000_001, 4).unwrap();
+    assert_eq!(big.get(1_000_002, 5).unwrap(), 1_000_001);
+    assert!(big
+        .set(1_000_002, 1_000_002, 6)
+        .unwrap_err()
+        .detail
+        .contains("duplicate expr id 1000002"));
+    // `u64::MAX` sparse ID works and rejects duplicate.
+    big.set(u64::MAX, 1_000_002, 7).unwrap();
+    assert_eq!(big.get(u64::MAX, 8).unwrap(), 1_000_002);
+    assert!(big
+        .set(u64::MAX, 1_000_003, 9)
+        .unwrap_err()
+        .detail
+        .contains("duplicate expr id 18446744073709551615"));
+
+    // 2. Sparse-to-dense suffix boundary collision after non-zero frozen prefix:
+    //    prefix = 1000, `far_id = 45_000` starts in sparse (`max_dense_idx = 40_768`), then
+    //    insert 1000 suffix items (`1000..2000`) so `max_dense_idx = 48_776 > 45_000` and
+    //    `45_000 - (1000 + 1000) <= MAX_DENSE_GAP`; duplicating `45_000` enters the dense
+    //    suffix branch and MUST still detect the earlier sparse entry without overwriting it!
+    let mut map = ExprIdMap::new();
+    for i in 0..1_000u64 {
+        map.set(i, i as u32, (i + 1) as usize).unwrap();
+    }
+    let far_id = 45_000u64;
+    map.set(far_id, 5_000, 1_001).unwrap();
+    assert_eq!(map.fallback_dense_len(), 0);
+    for i in 1_000..2_000u64 {
+        map.set(i, (6_000 + i) as u32, (i + 2) as usize).unwrap();
+    }
+    let dup_far = map.set(far_id, 9_999, 2_003).unwrap_err();
+    assert!(dup_far.detail.contains("duplicate expr id 45000"));
+    assert_eq!(map.get(far_id, 2_004).unwrap(), 5_000);
+
+    // 3. End-to-end sequential, parallel, GlobalArena, and DirectProgram parity on a late-jump
+    //    NDJSON stream (contiguous prefix, then high shifted ie + backfilled hole + u64::MAX).
+    let mut ndjson = String::from(
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"P\"}}\n\
+         {\"in\":2,\"str\":{\"pre\":0,\"str\":\"x\"}}\n\
+         {\"ie\":0,\"sort\":0}\n",
+    );
+    for i in 1..64u64 {
+        use std::fmt::Write;
+        let _ = writeln!(ndjson, "{{\"ie\":{i},\"bvar\":0}}");
+    }
+    // Jump from 64 to 120, then fill hole 80, then use 18446744073709551615 (`u64::MAX`), then decl.
+    ndjson.push_str(
+        "{\"ie\":120,\"const\":{\"name\":1,\"us\":[]}}\n\
+         {\"ie\":80,\"app\":{\"fn\":120,\"arg\":0}}\n\
+         {\"ie\":18446744073709551615,\"forallE\":{\"name\":2,\"type\":0,\"body\":0,\"binderInfo\":\"default\"}}\n\
+         {\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}\n",
+    );
+    let arena_seq = parse_ndjson(ndjson.as_bytes()).unwrap();
+    let dp_seq = parse_ndjson_direct(ndjson.as_bytes(), CheckPolicy::StrictArena).unwrap();
+    assert_eq!(arena_seq.decls.len(), dp_seq.total_decls());
+
+    // First-error parity across sequential GlobalArena, DirectProgram, and parallel DirectProgram
+    // on duplicate prefix tail.
+    let mut bad = ndjson.clone();
+    bad.push_str("{\"ie\":63,\"sort\":0}\n");
+    let e_seq = parse_ndjson(bad.as_bytes()).unwrap_err();
+    let e_dp = parse_ndjson_direct(bad.as_bytes(), CheckPolicy::StrictArena).unwrap_err();
+    assert_eq!(e_seq.code, "PARSE_ERROR");
+    assert_eq!(e_seq.detail, e_dp.detail);
+    assert!(e_seq.detail.contains("duplicate expr id 63"));
+
+    #[cfg(feature = "native-io")]
+    {
+        use super::parallel::parse_ndjson_reader_direct_parallel_with_window;
+        let raw = ndjson.as_bytes();
+        let mut cursor = std::io::Cursor::new(raw);
+        let (res_par, _) = parse_ndjson_reader_direct_parallel_with_window(
+            &mut cursor,
+            raw.len(),
+            raw.len() as u64,
+            DEFAULT_MAX_NDJSON_LINE_BYTES,
+            512,
+            "<par>",
+            false,
+            CheckPolicy::StrictArena,
+            4,
+        )
+        .unwrap();
+        let dp_par = res_par.unwrap();
+        assert_eq!(dp_par.expr_count(), dp_seq.expr_count());
+        assert_eq!(dp_par.total_decls(), dp_seq.total_decls());
+
+        let bad_raw = bad.as_bytes();
+        let mut bad_cursor = std::io::Cursor::new(bad_raw);
+        let (bad_res_par, _) = parse_ndjson_reader_direct_parallel_with_window(
+            &mut bad_cursor,
+            bad_raw.len(),
+            bad_raw.len() as u64,
+            DEFAULT_MAX_NDJSON_LINE_BYTES,
+            512,
+            "<par-bad>",
+            false,
+            CheckPolicy::StrictArena,
+            4,
+        )
+        .unwrap();
+        let e_par = bad_res_par.unwrap_err();
+        assert_eq!(e_par.code, "PARSE_ERROR");
+        assert_eq!(e_par.detail, e_seq.detail);
+    }
+}
+
+#[test]
 fn parse_all_real_corpus_files_if_present() {
     use std::path::{Path, PathBuf};
 
