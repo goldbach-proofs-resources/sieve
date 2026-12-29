@@ -153,7 +153,6 @@ pub(crate) struct TelescopeTable {
     pub(crate) apps: Vec<TeleApp>,
     pub(crate) pats: Vec<TelePatNode>,
     pub(crate) slow_hits: Vec<u8>,
-    pub(crate) used_masks: Vec<u32>,
     pub(crate) decl_ixs: Vec<u32>,
 }
 
@@ -181,7 +180,6 @@ impl TelescopeTable {
             apps: Vec::new(),
             pats: Vec::new(),
             slow_hits: vec![0],
-            used_masks: vec![0],
             decl_ixs: vec![u32::MAX],
         }
     }
@@ -207,10 +205,6 @@ impl TelescopeTable {
         self.slow_hits.truncate(1);
         if self.slow_hits.capacity() > 4_096 {
             self.slow_hits.shrink_to(256);
-        }
-        self.used_masks.truncate(1);
-        if self.used_masks.capacity() > 4_096 {
-            self.used_masks.shrink_to(256);
         }
         self.decl_ixs.truncate(1);
         if self.decl_ixs.capacity() > 4_096 {
@@ -478,28 +472,12 @@ impl Check<'_> {
         let mut cur = root_pi;
         let mut arity = 0usize;
         let mut all_fast = true;
-        let mut used_mask = 0u32;
         while arity < MAX_TELE_ARITY {
             let node = self.p.node(cur).expr();
             if node.tag() != TAG_PI {
                 break;
             }
             let dom_e = node.a();
-            let du = self.p.uses(dom_e);
-            if arity > 0 && (du & BVAR_MASK) != 0 {
-                if (du & HIGH_USE) != 0 {
-                    used_mask |= ((1u64 << arity) - 1) as u32;
-                } else {
-                    let mut b = du & crate::source::LOW_USE_MASK;
-                    while b != 0 {
-                        let bv = b.trailing_zeros() as usize;
-                        if bv < arity {
-                            used_mask |= 1u32 << (arity - 1 - bv);
-                        }
-                        b &= b - 1;
-                    }
-                }
-            }
             if all_fast {
                 let operand = compile_binder_operand(
                     &mut self.h.telescopes.apps,
@@ -527,24 +505,6 @@ impl Check<'_> {
         let ret_slot = self.p.node(cur);
         let ret_node = ret_slot.expr();
         let ret_uses = ret_slot.uses;
-        if arity > 0 && (ret_uses & BVAR_MASK) != 0 {
-            if (ret_uses & HIGH_USE) != 0 {
-                used_mask |= if arity >= 32 {
-                    u32::MAX
-                } else {
-                    (1u32 << arity) - 1
-                };
-            } else {
-                let mut b = ret_uses & crate::source::LOW_USE_MASK;
-                while b != 0 {
-                    let bv = b.trailing_zeros() as usize;
-                    if bv < arity {
-                        used_mask |= 1u32 << (arity - 1 - bv);
-                    }
-                    b &= b - 1;
-                }
-            }
-        }
         let (mut ret_kind, ret_a, ret_b) = match ret_node.tag() {
             TAG_BVAR if (ret_node.b() as usize) < arity => (RET_BVAR, ret_node.b(), 0),
             TAG_SORT => {
@@ -601,14 +561,13 @@ impl Check<'_> {
         };
         self.h.telescopes.headers.push(hdr);
         self.h.telescopes.slow_hits.push(0);
-        self.h.telescopes.used_masks.push(used_mask);
         self.h.telescopes.decl_ixs.push(decl_ix as u32);
         debug_assert_eq!(
             self.h.telescopes.headers.len(),
             self.h.telescopes.slow_hits.len()
         );
         self.h.telescopes.by_decl[decl_ix] = id;
-        self.publish_shared_telescope(decl_ix, hdr, used_mask, binder_start, apps_start);
+        self.publish_shared_telescope(decl_ix, hdr, binder_start, apps_start);
         id
     }
 
@@ -779,7 +738,7 @@ impl Check<'_> {
                         };
                         if lvl_ok {
                             let act_base = act_s as usize;
-                            let reg_top = start + k - 1;
+                            let reg_top = (start + k).wrapping_sub(1);
                             let mut ops = tapp.bvars;
                             let pure_uf = self.transparency == TransparencyMode::All;
                             let mut first_diff = tapp.arity as usize;
@@ -856,7 +815,7 @@ impl Check<'_> {
             return 0;
         };
         let head = self.v_const(tapp.head_name, exp_us);
-        let reg_top = start + k - 1;
+        let reg_top = (start + k).wrapping_sub(1);
         let ops = tapp.bvars;
         match tapp.arity {
             1 => {
@@ -919,7 +878,7 @@ impl Check<'_> {
             let need = uses & BVAR_MASK;
             let max_bvar = (u32::BITS - 1 - need.leading_zeros()) as usize;
             if max_bvar < k {
-                let reg_top = start + k - 1;
+                let reg_top = (start + k).wrapping_sub(1);
                 for bv in (0..=max_bvar).rev() {
                     if (need & (1u32 << bv)) != 0 {
                         let slot = self.h.args[reg_top - bv];
@@ -1365,7 +1324,15 @@ impl Check<'_> {
         if let Ok(opt_hdr) =
             self.try_import_or_bump_shared_tele_promo(tele_id, decl_ix, hdr, HOT_PROMOTE_CALLS)
         {
-            return opt_hdr.unwrap_or(hdr);
+            return match opt_hdr {
+                Some(new_hdr) => new_hdr,
+                None => {
+                    // Reset local counter so contested workers re-poll L2 every
+                    // `HOT_PROMOTE_CALLS` calls instead of saturating to `u8::MAX`.
+                    self.h.telescopes.slow_hits[tid] = 0;
+                    hdr
+                }
+            };
         }
         let arity = hdr.arity as usize;
         let param_slice = self.p.decl_lists.get(params);
@@ -1515,7 +1482,7 @@ impl Check<'_> {
         us: List,
         sub: &mut u32,
     ) -> bool {
-        let reg_top = start + k - 1;
+        let reg_top = (start + k).wrapping_sub(1);
         let pure_uf = self.transparency == TransparencyMode::All;
         let mut waiting = [(0u32, 0u32); 32];
         let mut wlen = 0usize;
@@ -1780,17 +1747,16 @@ impl Check<'_> {
         us: List,
         sub: &mut u32,
     ) -> bool {
-        if self.match_tele_pat_exactly(pat_root, actual, start, k, params, us, sub) {
-            #[cfg(debug_assertions)]
-            {
-                let slot = self.p.node(binder.dom_e);
-                let env = self.build_sparse_ret_env(slot.uses, start, k, params, us);
-                let dom = self.eval_loaded_non_bvar_v(binder.dom_e, slot.expr(), slot.uses, env);
-                debug_assert!(
-                    dom != 0 && (actual == dom || self.eq_opt(actual, dom) == Some(true)),
-                    "TelePatNode unsound match on dom_e={}",
-                    binder.dom_e
-                );
+        if !self.verify_bypass_v9_caches()
+            && self.match_tele_pat_exactly(pat_root, actual, start, k, params, us, sub)
+        {
+            if self.verify_active() {
+                if let Err(err) =
+                    self.verify_tele_pat_hit(binder.dom_e, actual, start, k, params, us)
+                {
+                    self.fail_v(err);
+                    return false;
+                }
             }
             return true;
         }
@@ -1917,7 +1883,6 @@ pub(crate) fn relocate_imported_tele(
     t: &mut TelescopeTable,
     decl_ix: usize,
     mut hdr: TeleHeader,
-    used_mask: u32,
     binders: &[TeleBinder],
     apps: &[TeleApp],
     promo: Option<&crate::accel_vm::code_store::SharedTelePromo>,
@@ -1941,7 +1906,6 @@ pub(crate) fn relocate_imported_tele(
     let id = t.headers.len() as u32;
     t.headers.push(hdr);
     t.slow_hits.push(0);
-    t.used_masks.push(used_mask);
     t.decl_ixs.push(decl_ix as u32);
     t.by_decl[decl_ix] = id;
     if hdr.all_binders_fast == 0 {

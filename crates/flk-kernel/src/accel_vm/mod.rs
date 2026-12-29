@@ -1118,21 +1118,49 @@ mod tests {
         let unfold_goal_inner = a.intern_forall(x_nm, nqx, nqx_s, bi);
         let unfold_goal = a.intern_forall(x_nm, c_a1, unfold_goal_inner, bi);
 
+        // Use distinct `PredQ_i : TyA.{1} -> Prop` per theorem so `memo.wh` does NOT deduplicate
+        // `PairNot.{1} TyA.{1} PredQ_i` and `PairNot` genuinely hits `HOT_DEF_UNFOLDS` (8),
+        // compiling & executing `DEF_PLAN` with `PLAN_PI_OPEN_BODY`!
+        let _ = (c_q1, mk_call, target_pnot, unfold_goal);
         for i in 0..n {
+            let n_qi = a.intern_name_num(n_q, u64::from(i));
+            a.push_decl(Decl::Axiom {
+                name: n_qi,
+                level_params: Box::new([u_nm]),
+                ty: q_ty,
+                is_unsafe: false,
+            });
+            let c_qi = a.intern_const(n_qi, &[l1]);
+            let qx_i = a.intern_app(c_qi, bv[0]);
+            let nqx_i = a.intern_app(c_not, qx_i);
+            let id_h_i = a.intern_lam(x_nm, nqx_i, bv[0], bi);
+            let good_h_i = a.intern_lam(x_nm, c_a1, id_h_i, bi);
+
+            let tp1 = a.intern_app(c_pnot1, c_a1);
+            let tp_i = a.intern_app(tp1, c_qi);
+            let mc1 = a.intern_app(c_mk1, c_a1);
+            let mc2 = a.intern_app(mc1, c_qi);
+            let mc_i = a.intern_app(mc2, good_h_i);
+
+            let qx_si = a.intern_app(c_qi, bv[1]);
+            let nqx_si = a.intern_app(c_not, qx_si);
+            let ugi = a.intern_forall(x_nm, nqx_i, nqx_si, bi);
+            let ug_i = a.intern_forall(x_nm, c_a1, ugi, bi);
+
             let nm = a.intern_name_num(n_pnot, u64::from(i));
             let is_last_bad = bad && i + 1 == n;
             let ty = if is_last_bad {
                 c_f
             } else if (i & 1) == 0 {
-                unfold_goal
+                ug_i
             } else {
-                target_pnot
+                tp_i
             };
             a.push_decl(Decl::Theorem {
                 name: nm,
                 level_params: Box::new([]),
                 ty,
-                val: mk_call,
+                val: mc_i,
                 all: Box::new([nm]),
             });
         }
@@ -1318,14 +1346,35 @@ mod tests {
 
     #[test]
     fn issue544_presize_for_program_and_tx_rollback_clears_code_store() {
-        // 1. Small program stays at default initial capacity; large program pre-sizes DenseIndex.
-        let h_small = Heap::for_program_workers_with_budget(1_000, 1, 0);
-        let h_large = Heap::for_program_workers_with_budget(1_000_000, 1, 0);
+        // 1. Small program and dead-AST (1 decl, 10M nodes) stay at default initial capacity;
+        //    real large library pre-sizes DenseIndex in a single init().
+        let h_small = Heap::for_program_workers_with_budget(1_000, 100, 1, 0);
+        let h_dead_ast = Heap::for_program_workers_with_budget(10_000_000, 1, 1, 0);
+        let h_large = Heap::for_program_workers_with_budget(1_000_000, 10_000, 1, 0);
         assert_eq!(h_small.ids.capacity(), 2048);
+        assert_eq!(h_dead_ast.ids.capacity(), 2048);
         assert!(h_large.ids.capacity() > h_small.ids.capacity());
         assert_eq!(h_large.val_limit, h_small.val_limit);
 
-        // 2. V2Transaction rollback resets SharedCodeStore & WorkerAccelCache cleanly.
+        // 2. SharedCodeStore allocates lazily and preserves `sharing_enabled` across `reset_all`.
+        let mut store = super::SharedCodeStore::new();
+        assert!(!store.is_allocated());
+        assert!(!store.is_sharing_enabled());
+        store.enable_sharing();
+        assert!(store.is_sharing_enabled());
+        assert!(!store.is_allocated());
+        store.reset_all();
+        assert!(store.is_sharing_enabled());
+        assert!(!store.is_allocated());
+        let _ = store.publish_def_plan(0, None);
+        assert!(store.is_allocated());
+        assert!(store.get_def_plan(0).is_some());
+        store.reset_all();
+        assert!(store.is_sharing_enabled());
+        assert!(!store.is_allocated());
+        assert!(store.get_def_plan(0).is_none());
+
+        // 3. V2Transaction rollback resets SharedCodeStore & WorkerAccelCache cleanly.
         let mut arena = GlobalArena::new_uninterned();
         let mut session = V2Session::new(CheckConfig {
             num_threads: 1,
@@ -1369,5 +1418,1032 @@ mod tests {
             .expect("redefined IdProp after rollback must not hit stale code_store");
             tx2.commit();
         }
+    }
+
+    #[test]
+    fn pr552_p0_ephemeral_rollback_and_plan_vm_no_cross_request_poisoning() {
+        // Reproduces the exact 2-request V2Session (num_threads = 2) PlanVm + CopyCache +
+        // rollback_ephemeral exploit:
+        // Base has `def D (n : Nat) : Prop := ∀ (x : MyNat n), (∀ (y : Nat), EqNat n y)`?
+        // Specifically `outer_mask == 0` and `(bu & BVAR_MASK) == 1`:
+        // `def D (n : Nat) : Prop := ∀ (x : MyNat n), (∀ (y : Nat), Rel x y)` where `Rel` takes
+        // `x` (`BVar(1)` inside inner Pi => `BVar(0)` of outer Pi) and `y` (`BVar(0)`).
+        let mut a = GlobalArena::new_uninterned();
+        let bi = BinderInfo::Default;
+        let l0 = LevelId::ZERO;
+        let l1 = a.intern_level(LevelNode::Succ(l0));
+        let prop = a.push_uninterned_sort(l0);
+        let type0 = a.push_uninterned_sort(l1);
+        let x_nm = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let y_nm = a.intern_name_str(NameId::ANONYMOUS, "y");
+        let bv0 = a.push_uninterned_bvar(0);
+        let bv1 = a.push_uninterned_bvar(1);
+
+        let n_nat = a.intern_name_str(NameId::ANONYMOUS, "MyNat");
+        let n_zero = a.intern_name_str(NameId::ANONYMOUS, "MyZero");
+        let n_false = a.intern_name_str(NameId::ANONYMOUS, "MyFalse");
+        let n_true = a.intern_name_str(NameId::ANONYMOUS, "MyTrue");
+        let n_true_intro = a.intern_name_str(NameId::ANONYMOUS, "MyTrueIntro");
+        let n_fam = a.intern_name_str(NameId::ANONYMOUS, "Fam");
+        let n_rel = a.intern_name_str(NameId::ANONYMOUS, "Rel");
+        let n_d = a.intern_name_str(NameId::ANONYMOUS, "D");
+        let n_boom = a.intern_name_str(NameId::ANONYMOUS, "boom");
+
+        a.push_decl(Decl::Axiom {
+            name: n_nat,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        });
+        let c_nat = a.push_uninterned_const(n_nat, &[]);
+        a.push_decl(Decl::Axiom {
+            name: n_zero,
+            level_params: Box::new([]),
+            ty: c_nat,
+            is_unsafe: false,
+        });
+        let c_zero = a.push_uninterned_const(n_zero, &[]);
+        a.push_decl(Decl::Axiom {
+            name: n_false,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let c_false = a.push_uninterned_const(n_false, &[]);
+        a.push_decl(Decl::Axiom {
+            name: n_true,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let c_true = a.push_uninterned_const(n_true, &[]);
+        a.push_decl(Decl::Axiom {
+            name: n_true_intro,
+            level_params: Box::new([]),
+            ty: c_true,
+            is_unsafe: false,
+        });
+        let c_true_intro = a.push_uninterned_const(n_true_intro, &[]);
+
+        // `Fam : MyNat -> Type`
+        let fam_ty = a.push_uninterned_forall(x_nm, c_nat, type0, bi);
+        a.push_decl(Decl::Axiom {
+            name: n_fam,
+            level_params: Box::new([]),
+            ty: fam_ty,
+            is_unsafe: false,
+        });
+        let c_fam = a.push_uninterned_const(n_fam, &[]);
+
+        // `Rel : MyNat -> MyNat -> Prop`
+        let rel_ty1 = a.push_uninterned_forall(y_nm, c_nat, prop, bi);
+        let rel_ty = a.push_uninterned_forall(x_nm, c_nat, rel_ty1, bi);
+        a.push_decl(Decl::Axiom {
+            name: n_rel,
+            level_params: Box::new([]),
+            ty: rel_ty,
+            is_unsafe: false,
+        });
+        let c_rel = a.push_uninterned_const(n_rel, &[]);
+
+        // `def D (n : MyNat) : Prop := ∀ (x : MyNat), (∀ (y : MyNat), Rel x y)`
+        // Wait: wrap `Fam n` in outer domain so `n` is used and `D` compiles to `PLAN_PI_CLOSED_BODY`:
+        // `def D (n : MyNat) : Prop := ∀ (f : Fam n), (∀ (x : MyNat), Rel x x)`?
+        // Actually `(bu & BVAR_MASK) == 1` requires inner `Pi` body to reference outer `x` (`BVar(0)`):
+        // `def D (n : MyNat) : Prop := (∀ (x : MyNat), (∀ (y : MyNat), Rel x y))` ignoring `n` (still arity 1!).
+        let rel_x_y = a.push_uninterned_app(c_rel, bv1);
+        let rel_x_y = a.push_uninterned_app(rel_x_y, bv0);
+        let inner_pi = a.push_uninterned_forall(y_nm, c_nat, rel_x_y, bi);
+        let outer_pi = a.push_uninterned_forall(x_nm, c_nat, inner_pi, bi);
+        let d_ty = a.push_uninterned_forall(x_nm, c_nat, prop, bi);
+        let d_val = a.push_uninterned_lam(x_nm, c_nat, outer_pi, bi);
+        a.push_decl(Decl::Definition {
+            name: n_d,
+            level_params: Box::new([]),
+            ty: d_ty,
+            val: d_val,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_d]),
+        });
+        let c_d = a.push_uninterned_const(n_d, &[]);
+        let d_zero = a.push_uninterned_app(c_d, c_zero);
+
+        // `boom : D MyZero -> MyFalse`
+        let boom_ty = a.push_uninterned_forall(x_nm, d_zero, c_false, bi);
+        a.push_decl(Decl::Axiom {
+            name: n_boom,
+            level_params: Box::new([]),
+            ty: boom_ty,
+            is_unsafe: false,
+        });
+        let c_boom = a.push_uninterned_const(n_boom, &[]);
+
+        // Establish durable session with `num_threads = 2` (enables L2 SharedCodeStore).
+        let (sess_res, _) = V2Session::from_arena(
+            &a,
+            CheckConfig {
+                num_threads: 2,
+                policy: CheckPolicy::StrictArena,
+                ..CheckConfig::default()
+            },
+        );
+        let mut session = sess_res.expect("base session valid");
+        let base_ckpt = a.checkpoint();
+        let base_expr_len = a.exprs.nodes.len();
+
+        // Request 1: allocate alpha-equiv ephemeral `inner_pi` & `outer_pi` at `>= base_expr_len`,
+        // evaluate them first (warming CopyCache), then unfold `D MyZero` 12 times to compile &
+        // publish `D`'s `SharedPlan`, then roll back ephemeral arena mutations.
+        let mut req1_thms = Vec::new();
+        let y_ephem = a.intern_name_str(NameId::ANONYMOUS, "y_ephem");
+        let ephem_rel_x = a.push_uninterned_app(c_rel, bv1);
+        let ephem_rel_xy = a.push_uninterned_app(ephem_rel_x, bv0);
+        let ephem_inner = a.push_uninterned_forall(y_ephem, c_nat, ephem_rel_xy, bi);
+        let ephem_outer = a.push_uninterned_forall(x_nm, c_nat, ephem_inner, bi);
+        let ephem_slot = ephem_inner.0 as usize;
+        assert!(ephem_slot >= base_expr_len);
+
+        // First theorem forces CopyCache on `ephem_outer` / `ephem_inner`.
+        let n_warm = a.intern_name_str(NameId::ANONYMOUS, "Req1Warm");
+        let warm_ty = a.push_uninterned_forall(x_nm, ephem_outer, ephem_outer, bi);
+        let warm_pf = a.push_uninterned_lam(x_nm, ephem_outer, bv0, bi);
+        req1_thms.push(Decl::Theorem {
+            name: n_warm,
+            level_params: Box::new([]),
+            ty: warm_ty,
+            val: warm_pf,
+            all: Box::new([n_warm]),
+        });
+        // 12 theorems unfolding `D n` under a fresh `(n : MyNat)` binder (distinct Val::Local per
+        // theorem so `memo.wh` doesn't deduplicate) past `HOT_DEF_UNFOLDS` (8), compiling &
+        // publishing `D`'s L2 `SharedPlan`.
+        for i in 0..12u32 {
+            let nm = a.intern_name_str(NameId::ANONYMOUS, &format!("Req1Unfold{i}"));
+            let d_bv = a.push_uninterned_app(c_d, bv1);
+            let inner_ty = a.push_uninterned_forall(x_nm, ephem_outer, d_bv, bi);
+            let full_ty = a.push_uninterned_forall(x_nm, c_nat, inner_ty, bi);
+            let inner_pf = a.push_uninterned_lam(x_nm, ephem_outer, bv0, bi);
+            let full_pf = a.push_uninterned_lam(x_nm, c_nat, inner_pf, bi);
+            req1_thms.push(Decl::Theorem {
+                name: nm,
+                level_params: Box::new([]),
+                ty: full_ty,
+                val: full_pf,
+                all: Box::new([nm]),
+            });
+        }
+        let out1 = session.check_batch_theorems_parallel(&a, &req1_thms, 2);
+        assert!(
+            out1.iter().all(|o| matches!(o, KernelOutcome::Accepted)),
+            "req1={out1:?}"
+        );
+        a.rollback(base_ckpt);
+
+        // Request 2a: arena shrunk below `ephem_slot`; unfolding `D MyZero` MUST NOT panic OOB.
+        assert!(a.exprs.nodes.len() <= ephem_slot);
+        let mut req2a = Vec::new();
+        for i in 0..4u32 {
+            let nm = a.intern_name_str(NameId::ANONYMOUS, &format!("Req2aOk{i}"));
+            let ty = a.push_uninterned_forall(x_nm, d_zero, outer_pi, bi);
+            let pf = a.push_uninterned_lam(x_nm, d_zero, bv0, bi);
+            req2a.push(Decl::Theorem {
+                name: nm,
+                level_params: Box::new([]),
+                ty,
+                val: pf,
+                all: Box::new([nm]),
+            });
+        }
+        let out2a = session.check_batch_theorems_parallel(&a, &req2a, 2);
+        assert!(
+            out2a.iter().all(|o| matches!(o, KernelOutcome::Accepted)),
+            "req2a={out2a:?}"
+        );
+
+        // Request 2b: overwrite `ephem_slot` with `MyTrue`, then submit `boom (fun _ => MyTrueIntro) : MyFalse`.
+        while a.exprs.nodes.len() <= ephem_slot {
+            let _ = a.push_uninterned_const(n_true, &[]);
+        }
+        let fake_d_pf = a.push_uninterned_lam(x_nm, c_nat, c_true_intro, bi);
+        let unsound_pf = a.push_uninterned_app(c_boom, fake_d_pf);
+        let n_unsound = a.intern_name_str(NameId::ANONYMOUS, "UnsoundFalse");
+        let req2b = vec![Decl::Theorem {
+            name: n_unsound,
+            level_params: Box::new([]),
+            ty: c_false,
+            val: unsound_pf,
+            all: Box::new([n_unsound]),
+        }];
+        let out2b = session.check_batch_theorems_parallel(&a, &req2b, 2);
+        assert!(
+            out2b.len() == 1 && matches!(out2b[0], KernelOutcome::Rejected(_)),
+            "poisoned cross-request proof of MyFalse MUST be rejected, got {out2b:?}"
+        );
+        let _ = c_fam;
+    }
+
+    #[test]
+    fn pr552_p1_cases_vm_preserves_1step_delta_for_height_sync_prop_irrel() {
+        // Reproduces the exact height-synchronized proof-irrelevance conversion bug:
+        // - `MyTrue : Prop | intro : MyTrue`
+        // - `MyPropInd : Prop | mk (p : MyTrue) : MyPropInd` (1-field Prop inductive, non-K, large elim!)
+        // - `myWrap (h : MyPropInd) (x : MyNat) : MyNat := MyPropInd.casesOn (fun _ => MyNat) h (fun _ => x)`
+        //   (height 2 > height 1 of `MyPropInd.casesOn`).
+        // Warm `CasesVm` on `myWrap (MyPropInd.mk MyTrue.intro) x`, then check definitional equality
+        // between `a = myWrap (MyPropInd.mk MyTrue.intro) x` (after whnf!) and
+        // `b = MyPropInd.casesOn (fun _ => MyNat) h_local (fun _ => x)` where `h_local : MyPropInd`.
+        let mut a = GlobalArena::new_uninterned();
+        let bi = BinderInfo::Default;
+        let l0 = LevelId::ZERO;
+        let l1 = a.intern_level(LevelNode::Succ(l0));
+        let u_nm = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = a.intern_level(LevelNode::Param(u_nm));
+        let prop = a.push_uninterned_sort(l0);
+        let type0 = a.push_uninterned_sort(l1);
+        let sort_u = a.push_uninterned_sort(lu);
+        let x_nm = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let bv: Vec<ExprId> = (0..6).map(|i| a.push_uninterned_bvar(i)).collect();
+
+        // MyNat : Type, EqNat : MyNat -> MyNat -> Prop, EqNat.refl : ∀ n, EqNat n n
+        let n_nat = a.intern_name_str(NameId::ANONYMOUS, "MyNat");
+        let n_eq = a.intern_name_str(NameId::ANONYMOUS, "EqNat");
+        let n_refl = a.intern_name_str(NameId::ANONYMOUS, "EqNatRefl");
+        a.push_decl(Decl::Axiom {
+            name: n_nat,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        });
+        let c_nat = a.push_uninterned_const(n_nat, &[]);
+        let eq_ty1 = a.push_uninterned_forall(x_nm, c_nat, prop, bi);
+        let eq_ty = a.push_uninterned_forall(x_nm, c_nat, eq_ty1, bi);
+        a.push_decl(Decl::Axiom {
+            name: n_eq,
+            level_params: Box::new([]),
+            ty: eq_ty,
+            is_unsafe: false,
+        });
+        let c_eq = a.push_uninterned_const(n_eq, &[]);
+        let eq_b0_b0 = {
+            let t = a.push_uninterned_app(c_eq, bv[0]);
+            a.push_uninterned_app(t, bv[0])
+        };
+        let refl_ty = a.push_uninterned_forall(x_nm, c_nat, eq_b0_b0, bi);
+        a.push_decl(Decl::Axiom {
+            name: n_refl,
+            level_params: Box::new([]),
+            ty: refl_ty,
+            is_unsafe: false,
+        });
+        let c_refl = a.push_uninterned_const(n_refl, &[]);
+
+        // `inductive MyTrue : Prop | intro : MyTrue`
+        let n_mt = a.intern_name_str(NameId::ANONYMOUS, "MyTrue");
+        let n_mt_intro = a.intern_name_str(n_mt, "intro");
+        let n_mt_rec = a.intern_name_str(n_mt, "rec");
+        let c_mt = a.push_uninterned_const(n_mt, &[]);
+        let c_mt_intro_e = a.push_uninterned_const(n_mt_intro, &[]);
+        let mt_rec_ty = {
+            let motive_ty = a.push_uninterned_forall(x_nm, c_mt, sort_u, bi);
+            let m_t = a.push_uninterned_app(bv[0], c_mt_intro_e);
+            let ret = a.push_uninterned_app(bv[2], bv[0]);
+            let t1 = a.push_uninterned_forall(x_nm, c_mt, ret, bi);
+            let t2 = a.push_uninterned_forall(x_nm, m_t, t1, bi);
+            a.push_uninterned_forall(x_nm, motive_ty, t2, bi)
+        };
+        let mt_rule_rhs = {
+            let motive_ty = a.push_uninterned_forall(x_nm, c_mt, sort_u, bi);
+            let m_t = a.push_uninterned_app(bv[0], c_mt_intro_e);
+            let l1_e = a.push_uninterned_lam(x_nm, m_t, bv[0], bi);
+            a.push_uninterned_lam(x_nm, motive_ty, l1_e, bi)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: n_mt,
+                level_params: Box::new([]),
+                ty: prop,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_mt]),
+                ctors: Box::new([n_mt_intro]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: n_mt_intro,
+                level_params: Box::new([]),
+                ty: c_mt,
+                indep_ind: n_mt,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: n_mt_rec,
+                level_params: Box::new([u_nm]),
+                ty: mt_rec_ty,
+                all: Box::new([n_mt]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: n_mt_intro,
+                    nfields: 0,
+                    rhs: mt_rule_rhs,
+                }]),
+                k: true,
+                is_unsafe: false,
+            }],
+        );
+        let c_mt_intro = a.push_uninterned_const(n_mt_intro, &[]);
+
+        // `inductive MyPropInd : Prop | mk (p : MyTrue) : MyPropInd` (non-K, large elim!)
+        let n_pi = a.intern_name_str(NameId::ANONYMOUS, "MyPropInd");
+        let n_pi_mk = a.intern_name_str(n_pi, "mk");
+        let n_pi_rec = a.intern_name_str(n_pi, "rec");
+        let c_pi = a.push_uninterned_const(n_pi, &[]);
+        let c_pi_mk = a.push_uninterned_const(n_pi_mk, &[]);
+        let pi_mk_ty = a.push_uninterned_forall(x_nm, c_mt, c_pi, bi);
+        let pi_rec_ty = {
+            let motive_ty = a.push_uninterned_forall(x_nm, c_pi, sort_u, bi);
+            let mk_p = a.push_uninterned_app(c_pi_mk, bv[0]);
+            let m_mk_p = a.push_uninterned_app(bv[1], mk_p);
+            let minor_ty = a.push_uninterned_forall(x_nm, c_mt, m_mk_p, bi);
+            let ret = a.push_uninterned_app(bv[2], bv[0]);
+            let t1 = a.push_uninterned_forall(x_nm, c_pi, ret, bi);
+            let t2 = a.push_uninterned_forall(x_nm, minor_ty, t1, bi);
+            a.push_uninterned_forall(x_nm, motive_ty, t2, bi)
+        };
+        let pi_rule_rhs = {
+            let motive_ty = a.push_uninterned_forall(x_nm, c_pi, sort_u, bi);
+            let mk_p = a.push_uninterned_app(c_pi_mk, bv[0]);
+            let m_mk_p = a.push_uninterned_app(bv[1], mk_p);
+            let minor_ty = a.push_uninterned_forall(x_nm, c_mt, m_mk_p, bi);
+            let body = a.push_uninterned_app(bv[1], bv[0]);
+            let l_p = a.push_uninterned_lam(x_nm, c_mt, body, bi);
+            let l_minor = a.push_uninterned_lam(x_nm, minor_ty, l_p, bi);
+            a.push_uninterned_lam(x_nm, motive_ty, l_minor, bi)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: n_pi,
+                level_params: Box::new([]),
+                ty: prop,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_pi]),
+                ctors: Box::new([n_pi_mk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: n_pi_mk,
+                level_params: Box::new([]),
+                ty: pi_mk_ty,
+                indep_ind: n_pi,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: n_pi_rec,
+                level_params: Box::new([u_nm]),
+                ty: pi_rec_ty,
+                all: Box::new([n_pi]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: n_pi_mk,
+                    nfields: 1,
+                    rhs: pi_rule_rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // `def MyPropInd.casesOn.{u} (motive : MyPropInd -> Sort u) (t : MyPropInd) (mk : ∀ p : MyTrue, motive (mk p)) : motive t := MyPropInd.rec.{u} motive mk t`
+        let n_cases = a.intern_name_str(n_pi, "casesOn");
+        let c_pi_rec_u = a.push_uninterned_const(n_pi_rec, &[lu]);
+        let cases_ty = {
+            let motive_ty = a.push_uninterned_forall(x_nm, c_pi, sort_u, bi);
+            let mk_p = a.push_uninterned_app(c_pi_mk, bv[0]);
+            let m_mk_p = a.push_uninterned_app(bv[2], mk_p);
+            let minor_ty = a.push_uninterned_forall(x_nm, c_mt, m_mk_p, bi);
+            let ret = a.push_uninterned_app(bv[2], bv[1]);
+            let t_minor = a.push_uninterned_forall(x_nm, minor_ty, ret, bi);
+            let t_t = a.push_uninterned_forall(x_nm, c_pi, t_minor, bi);
+            a.push_uninterned_forall(x_nm, motive_ty, t_t, bi)
+        };
+        let cases_val = {
+            let motive_ty = a.push_uninterned_forall(x_nm, c_pi, sort_u, bi);
+            let mk_p = a.push_uninterned_app(c_pi_mk, bv[0]);
+            let m_mk_p = a.push_uninterned_app(bv[2], mk_p);
+            let minor_ty = a.push_uninterned_forall(x_nm, c_mt, m_mk_p, bi);
+            let app1 = a.push_uninterned_app(c_pi_rec_u, bv[2]);
+            let app2 = a.push_uninterned_app(app1, bv[0]);
+            let body = a.push_uninterned_app(app2, bv[1]);
+            let l_minor = a.push_uninterned_lam(x_nm, minor_ty, body, bi);
+            let l_t = a.push_uninterned_lam(x_nm, c_pi, l_minor, bi);
+            a.push_uninterned_lam(x_nm, motive_ty, l_t, bi)
+        };
+        a.push_decl(Decl::Definition {
+            name: n_cases,
+            level_params: Box::new([u_nm]),
+            ty: cases_ty,
+            val: cases_val,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_cases]),
+        });
+        let c_cases_1 = a.push_uninterned_const(n_cases, &[l1]);
+
+        // `def myWrap (h : MyPropInd) (x : MyNat) : MyNat := MyPropInd.casesOn.{1} (fun _ => MyNat) h (fun _ => x)` (height = 2!)
+        let n_wrap = a.intern_name_str(NameId::ANONYMOUS, "myWrap");
+        let wrap_ty = {
+            let t1 = a.push_uninterned_forall(x_nm, c_nat, c_nat, bi);
+            a.push_uninterned_forall(x_nm, c_pi, t1, bi)
+        };
+        let wrap_val = {
+            let mot = a.push_uninterned_lam(x_nm, c_pi, c_nat, bi);
+            let minor = a.push_uninterned_lam(x_nm, c_mt, bv[1], bi);
+            let e1 = a.push_uninterned_app(c_cases_1, mot);
+            let e2 = a.push_uninterned_app(e1, bv[1]);
+            let body = a.push_uninterned_app(e2, minor);
+            let l_x = a.push_uninterned_lam(x_nm, c_nat, body, bi);
+            a.push_uninterned_lam(x_nm, c_pi, l_x, bi)
+        };
+        a.push_decl(Decl::Definition {
+            name: n_wrap,
+            level_params: Box::new([]),
+            ty: wrap_ty,
+            val: wrap_val,
+            hints: ReducibilityHints::Regular(2),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_wrap]),
+        });
+        let c_wrap = a.push_uninterned_const(n_wrap, &[]);
+        let mk_intro = a.push_uninterned_app(c_pi_mk, c_mt_intro);
+
+        // 16 theorems warming `CasesVm` on `myWrap` (height 2), each ALSO forcing `whnf(a)` first
+        // (`EqNat a x`) and then checking `EqNat a b` where `b = MyPropInd.casesOn (fun _ => MyNat) h_local (fun _ => x)`.
+        for i in 0..16u32 {
+            let nm = a.intern_name_str(NameId::ANONYMOUS, &format!("PropIrrelHeightSync{i}"));
+            // Under `(h_local : MyPropInd) (x : MyNat)`:
+            // `a = myWrap (MyPropInd.mk MyTrue.intro) x` (x = BVar(0), h_local = BVar(1))
+            let a_expr = {
+                let e1 = a.push_uninterned_app(c_wrap, mk_intro);
+                a.push_uninterned_app(e1, bv[0])
+            };
+            let b_expr = {
+                let mot = a.push_uninterned_lam(x_nm, c_pi, c_nat, bi);
+                let minor = a.push_uninterned_lam(x_nm, c_mt, bv[1], bi);
+                let e1 = a.push_uninterned_app(c_cases_1, mot);
+                let e2 = a.push_uninterned_app(e1, bv[1]);
+                a.push_uninterned_app(e2, minor)
+            };
+            // `let _w : EqNat a x := EqNatRefl x; (EqNatRefl b : EqNat a b)`
+            // Note `EqNat a x` forces `whnf(a)` through `CasesVm`; THEN `EqNat a b` compares
+            // `a` (height 2) with `b` (height 1) which MUST unfold `a` by 1 step to `casesOn`!
+            let eq_a_x = {
+                let t = a.push_uninterned_app(c_eq, a_expr);
+                a.push_uninterned_app(t, bv[0])
+            };
+            let eq_a_b = {
+                let t = a.push_uninterned_app(c_eq, a_expr);
+                a.push_uninterned_app(t, b_expr)
+            };
+            let refl_x = a.push_uninterned_app(c_refl, bv[0]);
+            // Shift `b_expr` under 1 `let` binder (`x = BVar(1)`, `h_local = BVar(2)`):
+            let b_shifted = {
+                let mot = a.push_uninterned_lam(x_nm, c_pi, c_nat, bi);
+                let minor = a.push_uninterned_lam(x_nm, c_mt, bv[2], bi);
+                let e1 = a.push_uninterned_app(c_cases_1, mot);
+                let e2 = a.push_uninterned_app(e1, bv[2]);
+                a.push_uninterned_app(e2, minor)
+            };
+            let refl_b = a.push_uninterned_app(c_refl, b_shifted);
+            let let_pf = a.push_uninterned_let(x_nm, eq_a_x, refl_x, refl_b, false);
+            let pf_x = a.push_uninterned_lam(x_nm, c_nat, let_pf, bi);
+            let pf = a.push_uninterned_lam(x_nm, c_pi, pf_x, bi);
+            let ty_x = a.push_uninterned_forall(x_nm, c_nat, eq_a_b, bi);
+            let ty = a.push_uninterned_forall(x_nm, c_pi, ty_x, bi);
+            a.push_decl(Decl::Theorem {
+                name: nm,
+                level_params: Box::new([]),
+                ty,
+                val: pf,
+                all: Box::new([nm]),
+            });
+        }
+        a.finalize_readonly();
+
+        for threads in [1usize, 4] {
+            for verify_cache_rate in [0u32, 1] {
+                let cfg = CheckConfig {
+                    num_threads: threads,
+                    policy: CheckPolicy::StrictArena,
+                    verify_cache_rate,
+                    ..CheckConfig::default()
+                };
+                let (out, _) = check_arena_v2(&a, cfg);
+                assert!(
+                    matches!(out, KernelOutcome::Accepted),
+                    "height-sync prop-irrel CasesVm must accept (threads={threads}, verify={verify_cache_rate}): {out:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pr552_quick_ind_huge_ctor_fields_and_univ_violation_rejected() {
+        let bi = BinderInfo::Default;
+        // 1. Forged `c_info.fields = u32::MAX` must NOT wrap/panic (32-bit wasm32 or 64-bit)
+        //    and must fall back cleanly to Ring 0 rejection.
+        {
+            let mut a = GlobalArena::new_uninterned();
+            let l0 = LevelId::ZERO;
+            let l1 = a.intern_level(LevelNode::Succ(l0));
+            let type0 = a.push_uninterned_sort(l1);
+            let n_ind = a.intern_name_str(NameId::ANONYMOUS, "HugeFieldsInd");
+            let n_mk = a.intern_name_str(n_ind, "mk");
+            let n_rec = a.intern_name_str(n_ind, "rec");
+            let c_ind = a.push_uninterned_const(n_ind, &[]);
+            a.push_inductive_block(
+                vec![InductiveInfo {
+                    name: n_ind,
+                    level_params: Box::new([]),
+                    ty: type0,
+                    num_params: 0,
+                    num_indices: 0,
+                    all: Box::new([n_ind]),
+                    ctors: Box::new([n_mk]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }],
+                vec![ConstructorInfo {
+                    name: n_mk,
+                    level_params: Box::new([]),
+                    ty: c_ind,
+                    indep_ind: n_ind,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: u32::MAX,
+                    is_unsafe: false,
+                }],
+                vec![RecursorInfo {
+                    name: n_rec,
+                    level_params: Box::new([]),
+                    ty: type0,
+                    all: Box::new([n_ind]),
+                    num_params: 0,
+                    num_indices: 0,
+                    num_motives: 1,
+                    num_minors: 1,
+                    rules: Box::new([]),
+                    k: false,
+                    is_unsafe: false,
+                }],
+            );
+            a.finalize_readonly();
+            let (out, _) = check_arena_v2(&a, CheckConfig::default());
+            assert!(
+                matches!(out, KernelOutcome::Rejected(_)),
+                "forged u32::MAX ctor fields must reject cleanly without panic: {out:?}"
+            );
+        }
+
+        // 2. Field universe > inductive universe (`Type 0` inductive storing a `Type 1` field)
+        //    must be rejected by quick_ind -> Ring 0 (also kills quick_ind `univ_ok` mutation!).
+        {
+            let mut a = GlobalArena::new_uninterned();
+            let l0 = LevelId::ZERO;
+            let l1 = a.intern_level(LevelNode::Succ(l0));
+            let l2 = a.intern_level(LevelNode::Succ(l1));
+            let u_nm = a.intern_name_str(NameId::ANONYMOUS, "u");
+            let lu = a.intern_level(LevelNode::Param(u_nm));
+            let x_nm = a.intern_name_str(NameId::ANONYMOUS, "x");
+            let type0 = a.push_uninterned_sort(l1);
+            let type1 = a.push_uninterned_sort(l2);
+            let sort_u = a.push_uninterned_sort(lu);
+            let bv0 = a.push_uninterned_bvar(0);
+            let bv1 = a.push_uninterned_bvar(1);
+            let bv2 = a.push_uninterned_bvar(2);
+
+            let n_ind = a.intern_name_str(NameId::ANONYMOUS, "BadUnivInd");
+            let n_mk = a.intern_name_str(n_ind, "mk");
+            let n_rec = a.intern_name_str(n_ind, "rec");
+            let c_ind = a.push_uninterned_const(n_ind, &[]);
+            let c_mk = a.push_uninterned_const(n_mk, &[]);
+            // `mk : Type 0 -> BadUnivInd` (field domain `Type 0 : Type 1`, level 2 > ind_level 1!)
+            let mk_ty = a.push_uninterned_forall(x_nm, type0, c_ind, bi);
+            let rec_ty = {
+                let mot_ty = a.push_uninterned_forall(x_nm, c_ind, sort_u, bi);
+                let mk_x = a.push_uninterned_app(c_mk, bv0);
+                let m_mk_x = a.push_uninterned_app(bv1, mk_x);
+                let minor_ty = a.push_uninterned_forall(x_nm, type0, m_mk_x, bi);
+                let ret = a.push_uninterned_app(bv2, bv0);
+                let t1 = a.push_uninterned_forall(x_nm, c_ind, ret, bi);
+                let t2 = a.push_uninterned_forall(x_nm, minor_ty, t1, bi);
+                a.push_uninterned_forall(x_nm, mot_ty, t2, bi)
+            };
+            let rule_rhs = {
+                let mot_ty = a.push_uninterned_forall(x_nm, c_ind, sort_u, bi);
+                let mk_x = a.push_uninterned_app(c_mk, bv0);
+                let m_mk_x = a.push_uninterned_app(bv1, mk_x);
+                let minor_ty = a.push_uninterned_forall(x_nm, type0, m_mk_x, bi);
+                let body = a.push_uninterned_app(bv1, bv0);
+                let l_x = a.push_uninterned_lam(x_nm, type0, body, bi);
+                let l_min = a.push_uninterned_lam(x_nm, minor_ty, l_x, bi);
+                a.push_uninterned_lam(x_nm, mot_ty, l_min, bi)
+            };
+            a.push_inductive_block(
+                vec![InductiveInfo {
+                    name: n_ind,
+                    level_params: Box::new([]),
+                    ty: type0,
+                    num_params: 0,
+                    num_indices: 0,
+                    all: Box::new([n_ind]),
+                    ctors: Box::new([n_mk]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }],
+                vec![ConstructorInfo {
+                    name: n_mk,
+                    level_params: Box::new([]),
+                    ty: mk_ty,
+                    indep_ind: n_ind,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 1,
+                    is_unsafe: false,
+                }],
+                vec![RecursorInfo {
+                    name: n_rec,
+                    level_params: Box::new([u_nm]),
+                    ty: rec_ty,
+                    all: Box::new([n_ind]),
+                    num_params: 0,
+                    num_indices: 0,
+                    num_motives: 1,
+                    num_minors: 1,
+                    rules: Box::new([RecursorRule {
+                        ctor: n_mk,
+                        nfields: 1,
+                        rhs: rule_rhs,
+                    }]),
+                    k: false,
+                    is_unsafe: false,
+                }],
+            );
+            let _ = type1;
+            a.finalize_readonly();
+            let (out, _) = check_arena_v2(&a, CheckConfig::default());
+            assert!(
+                matches!(out, KernelOutcome::Rejected(_)),
+                "Type 0 inductive with Type 0 field (Sort 2 > Sort 1) must be rejected: {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pr552_tele_pat_binder_k0_start0_no_debug_underflow() {
+        // Exercises promoted `TelePatNode` matching binder `k == 0` when `start == 0` (the very
+        // first `Val::App` allocated after `Heap::clear()`), verifying zero debug underflow on
+        // `reg_top = (start + k).wrapping_sub(1)`.
+        let mut a = GlobalArena::new_uninterned();
+        let bi = BinderInfo::Default;
+        let l0 = LevelId::ZERO;
+        let l1 = a.intern_level(LevelNode::Succ(l0));
+        let prop = a.push_uninterned_sort(l0);
+        let type0 = a.push_uninterned_sort(l1);
+        let x_nm = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let bv0 = a.push_uninterned_bvar(0);
+
+        let n_nat = a.intern_name_str(NameId::ANONYMOUS, "N");
+        let n_id = a.intern_name_str(NameId::ANONYMOUS, "n_id");
+        let n_f = a.intern_name_str(NameId::ANONYMOUS, "TakeArrow");
+        let n_p = a.intern_name_str(NameId::ANONYMOUS, "P");
+        a.push_decl(Decl::Axiom {
+            name: n_nat,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        });
+        let c_nat = a.push_uninterned_const(n_nat, &[]);
+        let arr_nn = a.push_uninterned_forall(x_nm, c_nat, c_nat, bi);
+        a.push_decl(Decl::Axiom {
+            name: n_id,
+            level_params: Box::new([]),
+            ty: arr_nn,
+            is_unsafe: false,
+        });
+        let c_id = a.push_uninterned_const(n_id, &[]);
+        a.push_decl(Decl::Axiom {
+            name: n_p,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let c_p = a.push_uninterned_const(n_p, &[]);
+        // `TakeArrow : (N -> N) -> P` — binder `k == 0` has non-atomic domain `N -> N`
+        // (`OP_FALLBACK` initially, promoted to `PAT_ARROW` after `HOT_PROMOTE_CALLS` calls!).
+        let f_ty = a.push_uninterned_forall(x_nm, arr_nn, c_p, bi);
+        a.push_decl(Decl::Axiom {
+            name: n_f,
+            level_params: Box::new([]),
+            ty: f_ty,
+            is_unsafe: false,
+        });
+        let c_f = a.push_uninterned_const(n_f, &[]);
+        // 12 distinct `n_id_i : N -> N` axioms so `memo.ty` doesn't deduplicate `TakeArrow n_id_i`,
+        // genuinely driving `TakeArrow` past `HOT_PROMOTE_CALLS` (8) into `PAT_ARROW`!
+        let mut warm_calls = Vec::new();
+        for i in 0..12u32 {
+            let ni = a.intern_name_str(NameId::ANONYMOUS, &format!("n_id_{i}"));
+            a.push_decl(Decl::Axiom {
+                name: ni,
+                level_params: Box::new([]),
+                ty: arr_nn,
+                is_unsafe: false,
+            });
+            let ci = a.push_uninterned_const(ni, &[]);
+            warm_calls.push(a.push_uninterned_app(c_f, ci));
+        }
+        let call_f = a.push_uninterned_app(c_f, c_id);
+        let _ = bv0;
+
+        let owned =
+            crate::source::OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = crate::nat::Primitives::new_with_verify_rate(&view, 1);
+        let naturals = crate::compute::SharedNaturals::default();
+        let mut c = crate::Check::new(&view, prim, &naturals);
+        c.limit = view.decls.len() as u32;
+
+        // Warm past `HOT_PROMOTE_CALLS` (8) so `TakeArrow` genuinely promotes to `PAT_ARROW` on binder `k == 0`.
+        for call in warm_calls {
+            let v = c.eval(call.0, 0).unwrap();
+            let ty = c.infer(v).unwrap();
+            let exp_p = c.eval(c_p.0, 0).unwrap();
+            assert!(c.eq(ty, exp_p).unwrap());
+        }
+        #[cfg(not(feature = "force-iter"))]
+        {
+            let f_ix = view.by_name[n_f.0 as usize] as usize;
+            let tid = c.h.telescopes.by_decl[f_ix] as usize;
+            assert!(
+                tid != 0 && c.h.telescopes.headers[tid].all_binders_fast == 1,
+                "TakeArrow must be promoted to TelePatNode fast binders"
+            );
+        }
+        // Clear Heap (keeping `telescopes` with promoted `PAT_ARROW` intact!) so the very next
+        // `Val::App` allocates at `start == 0` with `k == 0`!
+        c.h.clear();
+        assert_eq!(c.h.args.len(), 0);
+        let v0 = c.eval(call_f.0, 0).unwrap();
+        let crate::Val::App(_, start0, _) = c.node(v0) else {
+            panic!("expected Val::App");
+        };
+        assert_eq!(
+            start0, 0,
+            "first Val::App after Heap::clear() must start at 0"
+        );
+        let ty0 = c.infer(v0).unwrap();
+        let exp_p0 = c.eval(c_p.0, 0).unwrap();
+        assert!(c.eq(ty0, exp_p0).unwrap());
+    }
+
+    #[test]
+    fn pr552_plan_vm_rejects_mismatched_univ_arity_on_hot_def() {
+        // Warms polymorphic `PolyWrap.{u} (α : Sort u) : Sort u := α` (or compound body with
+        // `LVL_PARAM1` / `PLAN_SORT`) past `HOT_DEF_UNFOLDS`, then invokes it with `0` universe
+        // arguments (`us = []`) to verify `len_of(params) != len_of(us)` prevents unchecked `us[0]` panic.
+        let mut a = GlobalArena::new_uninterned();
+        let bi = BinderInfo::Default;
+        let u_nm = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let x_nm = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let l0 = LevelId::ZERO;
+        let l1 = a.intern_level(LevelNode::Succ(l0));
+        let lu = a.intern_level(LevelNode::Param(u_nm));
+        let lsu = a.intern_level(LevelNode::Succ(lu));
+        let prop = a.push_uninterned_sort(l0);
+        let type0 = a.push_uninterned_sort(l1);
+        let sort_u = a.push_uninterned_sort(lu);
+        let sort_su = a.push_uninterned_sort(lsu);
+        let bv0 = a.push_uninterned_bvar(0);
+
+        let n_box = a.intern_name_str(NameId::ANONYMOUS, "PolyBox");
+        let box_ty = a.push_uninterned_forall(x_nm, sort_u, sort_u, bi);
+        a.push_decl(Decl::Axiom {
+            name: n_box,
+            level_params: Box::new([u_nm]),
+            ty: box_ty,
+            is_unsafe: false,
+        });
+        let c_box_u = a.push_uninterned_const(n_box, &[lu]);
+        let c_box_1 = a.push_uninterned_const(n_box, &[l1]);
+
+        // `def PolyWrap.{u} (α : Sort u) : Sort u := PolyBox.{u} (PolyBox.{u} α)`
+        // (compiles to `DEF_PLAN` with `PLAN_APP_CONST1` + `LVL_PARAM1` reading `us[0]`).
+        let n_wrap = a.intern_name_str(NameId::ANONYMOUS, "PolyWrap");
+        let wrap_ty = a.push_uninterned_forall(x_nm, sort_u, sort_u, bi);
+        let b_inner = a.push_uninterned_app(c_box_u, bv0);
+        let b_outer = a.push_uninterned_app(c_box_u, b_inner);
+        let wrap_val = a.push_uninterned_lam(x_nm, sort_u, b_outer, bi);
+        a.push_decl(Decl::Definition {
+            name: n_wrap,
+            level_params: Box::new([u_nm]),
+            ty: wrap_ty,
+            val: wrap_val,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_wrap]),
+        });
+        let _ = sort_su;
+
+        let c_wrap_1 = a.push_uninterned_const(n_wrap, &[l1]);
+
+        // Warm `PolyWrap` past `HOT_DEF_UNFOLDS` (8) via 12 distinct `ArgTy{i} : Type 0`
+        // so `memo.wh` doesn't deduplicate and `PolyWrap` genuinely compiles into a `DEF_PLAN`.
+        for i in 0..12u32 {
+            let n_arg = a.intern_name_str(NameId::ANONYMOUS, &format!("ArgTy{i}"));
+            a.push_decl(Decl::Axiom {
+                name: n_arg,
+                level_params: Box::new([]),
+                ty: type0,
+                is_unsafe: false,
+            });
+            let c_arg = a.push_uninterned_const(n_arg, &[]);
+            let call_w = a.push_uninterned_app(c_wrap_1, c_arg);
+            let exp_in = a.push_uninterned_app(c_box_1, c_arg);
+            let exp_out = a.push_uninterned_app(c_box_1, exp_in);
+            let nm = a.intern_name_str(NameId::ANONYMOUS, &format!("WarmPoly{i}"));
+            let ty = a.push_uninterned_forall(x_nm, call_w, exp_out, bi);
+            let pf = a.push_uninterned_lam(x_nm, call_w, bv0, bi);
+            a.push_decl(Decl::Definition {
+                name: nm,
+                level_params: Box::new([]),
+                ty,
+                val: pf,
+                hints: ReducibilityHints::Opaque,
+                safety: DefinitionSafety::Safe,
+                all: Box::new([nm]),
+            });
+        }
+        let owned =
+            crate::source::OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = crate::nat::Primitives::new(&view);
+        let naturals = crate::compute::SharedNaturals::default();
+        let mut c = crate::Check::new(&view, prim, &naturals);
+        for &g in &view.groups {
+            c.check_group(g).expect("warm groups valid");
+        }
+        #[cfg(not(feature = "force-iter"))]
+        {
+            let wrap_ix = view.by_name[n_wrap.0 as usize] as usize;
+            let pid = c.h.accel_l1.lookup_def(wrap_ix);
+            assert!(
+                pid != 0 && pid != super::plan_vm::PLAN_CANNOT,
+                "PolyWrap must be compiled into L1 DEF_PLAN (got pid={pid})"
+            );
+        }
+        c.limit = view.decls.len() as u32;
+        // Directly construct a malformed `Val::App(Val::Const(PolyWrap, []), [Prop])`
+        // (bypassing `eval`'s arity check) to test `try_delta_def_plan_v`'s defense-in-depth
+        // `len_of(params) != len_of(us)` guard: must NOT panic OOB on `us[0]`.
+        let bad_h = c.v_const(n_wrap.0, 0);
+        let bad_v = c.app(bad_h, 1); // Val 1 is Sort(0)
+        let _ = c.whnf(bad_v);
+        let _ = prop;
+    }
+
+    #[test]
+    fn pr552_tele_pat_rejects_wrong_mono_const_in_arrow_domain() {
+        // Warms `TakeDepArrow : (α : Type) -> (N -> α) -> P` so binder `k = 1` has open domain
+        // `N -> BVar(0)` (compiling to `PAT_ARROW(PAT_MONO_CONST(N), PAT_BVAR(0))`, NOT `PAT_CLOSED`!),
+        // then checks `TakeDepArrow N m_to_n : P` where `m_to_n : M -> N` (wrong mono constant!).
+        let mut a = GlobalArena::new_uninterned();
+        let bi = BinderInfo::Default;
+        let l0 = LevelId::ZERO;
+        let l1 = a.intern_level(LevelNode::Succ(l0));
+        let prop = a.push_uninterned_sort(l0);
+        let type0 = a.push_uninterned_sort(l1);
+        let x_nm = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let bv0 = a.push_uninterned_bvar(0);
+        let bv1 = a.push_uninterned_bvar(1);
+
+        let n_n = a.intern_name_str(NameId::ANONYMOUS, "N");
+        let n_m = a.intern_name_str(NameId::ANONYMOUS, "M");
+        let n_m_to_n = a.intern_name_str(NameId::ANONYMOUS, "m_to_n");
+        let n_p = a.intern_name_str(NameId::ANONYMOUS, "P");
+        let n_f = a.intern_name_str(NameId::ANONYMOUS, "TakeDepArrow");
+        for n in [n_n, n_m] {
+            a.push_decl(Decl::Axiom {
+                name: n,
+                level_params: Box::new([]),
+                ty: type0,
+                is_unsafe: false,
+            });
+        }
+        let c_n = a.push_uninterned_const(n_n, &[]);
+        let c_m = a.push_uninterned_const(n_m, &[]);
+        let arr_nn = a.push_uninterned_forall(x_nm, c_n, c_n, bi);
+        let arr_mn = a.push_uninterned_forall(x_nm, c_m, c_n, bi);
+        a.push_decl(Decl::Axiom {
+            name: n_m_to_n,
+            level_params: Box::new([]),
+            ty: arr_mn,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: n_p,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let c_m_to_n = a.push_uninterned_const(n_m_to_n, &[]);
+        let c_p = a.push_uninterned_const(n_p, &[]);
+        // `TakeDepArrow : ∀ (α : Type 0), (N -> α) -> P` (under `α = BVar(0)` -> under `_ : N`, `α = BVar(1)`)
+        let dom_n_to_a = a.push_uninterned_forall(x_nm, c_n, bv1, bi);
+        let f_ty_inner = a.push_uninterned_forall(x_nm, dom_n_to_a, c_p, bi);
+        let f_ty = a.push_uninterned_forall(x_nm, type0, f_ty_inner, bi);
+        a.push_decl(Decl::Axiom {
+            name: n_f,
+            level_params: Box::new([]),
+            ty: f_ty,
+            is_unsafe: false,
+        });
+        let c_f = a.push_uninterned_const(n_f, &[]);
+        let c_f_n = a.push_uninterned_app(c_f, c_n);
+        let bad_call = a.push_uninterned_app(c_f_n, c_m_to_n);
+        let _ = bv0;
+
+        for i in 0..12u32 {
+            let ni = a.intern_name_str(NameId::ANONYMOUS, &format!("n_id_{i}"));
+            a.push_decl(Decl::Axiom {
+                name: ni,
+                level_params: Box::new([]),
+                ty: arr_nn,
+                is_unsafe: false,
+            });
+            let ci = a.push_uninterned_const(ni, &[]);
+            let good_call = a.push_uninterned_app(c_f_n, ci);
+            let nm = a.intern_name_str(NameId::ANONYMOUS, &format!("GoodArrow{i}"));
+            a.push_decl(Decl::Theorem {
+                name: nm,
+                level_params: Box::new([]),
+                ty: c_p,
+                val: good_call,
+                all: Box::new([nm]),
+            });
+        }
+        let n_bad = a.intern_name_str(NameId::ANONYMOUS, "BadArrow");
+        a.push_decl(Decl::Theorem {
+            name: n_bad,
+            level_params: Box::new([]),
+            ty: c_p,
+            val: bad_call,
+            all: Box::new([n_bad]),
+        });
+        let owned =
+            crate::source::OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = crate::nat::Primitives::new(&view);
+        let naturals = crate::compute::SharedNaturals::default();
+        let mut c = crate::Check::new(&view, prim, &naturals);
+        for &g in &view.groups[..view.groups.len() - 1] {
+            c.check_group(g).expect("warm GoodArrow groups valid");
+        }
+        #[cfg(not(feature = "force-iter"))]
+        {
+            let f_ix = view.by_name[n_f.0 as usize] as usize;
+            let tid = c.h.telescopes.by_decl[f_ix] as usize;
+            assert!(
+                tid != 0 && c.h.telescopes.headers[tid].all_binders_fast == 1,
+                "TakeDepArrow must be promoted to TelePatNode fast binders before BadArrow"
+            );
+        }
+        let res = c.check_group(*view.groups.last().unwrap());
+        assert!(
+            res.is_err(),
+            "TelePatNode PAT_MONO_CONST must reject M -> N when N -> N expected: {res:?}"
+        );
     }
 }

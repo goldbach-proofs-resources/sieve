@@ -8,7 +8,6 @@
 //!   over `&self.h.args` directly over `&self.h.args`).
 
 use super::code_store::{SharedPlan, SharedTeleData};
-use crate::copies::{CopyCache, DEFAULT_COPY_BUDGET};
 use crate::source::{
     DeclKind, List, ProgramView, SrcNodeExt as _, BVAR_MASK, E, HIGH_USE, LOW_USE_MASK,
     NAT_INLINE_U32, OPEN_LEVELS, PARTIAL_BIT, TAG_APP, TAG_BVAR, TAG_CONST, TAG_FVAR, TAG_INVALID,
@@ -127,7 +126,6 @@ pub(crate) fn shared_tele_enabled() -> bool {
 }
 
 struct LocalPlanBuilder<'a> {
-    copies: &'a mut CopyCache,
     p: &'a ProgramView<'a>,
     bound_limit: usize,
     params: &'a [u32],
@@ -326,37 +324,14 @@ impl<'a> LocalPlanBuilder<'a> {
                 let dom_slot = self.compile_node(dom_e)?;
                 let open_lvls = u8::from((bu & OPEN_LEVELS) != 0);
                 if outer_mask == 0 {
-                    let mut canonical_body = body_e;
-                    if (uses & HIGH_USE) == 0 && (uses & LOW_USE_MASK).count_ones() <= 4 {
-                        if let Some(fc) = self.copies.resolve(self.p, expr_e, DEFAULT_COPY_BUDGET) {
-                            let fc_expr = self.p.node(fc).expr();
-                            if fc_expr.tag() == expr.tag() {
-                                let fc_bu = self.p.uses(fc_expr.b());
-                                if (fc_bu & HIGH_USE) == 0
-                                    && (fc_bu & BVAR_MASK) == (bu & BVAR_MASK)
-                                    && (fc_bu & OPEN_LEVELS) == (bu & OPEN_LEVELS)
-                                {
-                                    canonical_body = fc_expr.b();
-                                }
-                            }
-                        }
-                    }
-                    if (self.p.uses(canonical_body) & BVAR_MASK) == 1
-                        && matches!(self.p.node(canonical_body).tag(), TAG_LAM | TAG_PI)
-                    {
-                        if let Some(fc_b) =
-                            self.copies
-                                .resolve(self.p, canonical_body, DEFAULT_COPY_BUDGET)
-                        {
-                            if (self.p.uses(fc_b) & BVAR_MASK) == 1 {
-                                canonical_body = fc_b;
-                            }
-                        }
-                    }
+                    // Never rewrite `body_e` via worker-local `CopyCache` in L2-shared bytecode:
+                    // `body_e` is strictly part of the declaration's own AST (zero ephemeral
+                    // `ExprId` leakage across `V2Session` rollbacks, 100% deterministic across
+                    // threads).
                     self.emit(
                         expr_e,
                         PlanOp {
-                            a: canonical_body,
+                            a: body_e,
                             b: expr_e,
                             p0: u16::from(open_lvls),
                             kind: if is_pi {
@@ -536,7 +511,6 @@ impl<'a> LocalPlanBuilder<'a> {
 }
 
 fn build_shared_plan(
-    copies: &mut CopyCache,
     p: &ProgramView<'_>,
     bound_limit: usize,
     root_e: E,
@@ -548,7 +522,6 @@ fn build_shared_plan(
         return None;
     }
     let mut builder = LocalPlanBuilder {
-        copies,
         p,
         bound_limit,
         params,
@@ -935,7 +908,6 @@ impl Check<'_> {
                 None
             } else {
                 build_shared_plan(
-                    &mut self.h.copies,
                     self.p,
                     decl_ix,
                     body_e,
@@ -981,6 +953,7 @@ impl Check<'_> {
             || self.depth >= NATIVE_DEPTH_LIMIT
             || self.verify_bypass_v9_caches()
             || !def_plan_enabled()
+            || self.p.decl_lists.len_of(params) != self.h.levels.lists.len_of(us)
         {
             return None;
         }
@@ -1061,7 +1034,6 @@ impl Check<'_> {
             }
         }
         let built = build_shared_plan(
-            &mut self.h.copies,
             self.p,
             decl_ix,
             ret_e,
@@ -1103,6 +1075,7 @@ impl Check<'_> {
             || self.depth >= NATIVE_DEPTH_LIMIT
             || self.verify_bypass_v9_caches()
             || !ret_plan_enabled()
+            || self.p.decl_lists.len_of(params) != self.h.levels.lists.len_of(us)
         {
             return None;
         }
@@ -1157,7 +1130,6 @@ impl Check<'_> {
                     &mut self.h.telescopes,
                     decl_ix,
                     data.hdr,
-                    data.used_mask,
                     &data.binders,
                     &data.apps,
                     promo,
@@ -1181,7 +1153,6 @@ impl Check<'_> {
         &self,
         decl_ix: usize,
         hdr: TeleHeader,
-        used_mask: u32,
         binder_start: usize,
         apps_start: usize,
     ) {
@@ -1194,7 +1165,6 @@ impl Check<'_> {
             decl_ix,
             Some(SharedTeleData {
                 hdr: rel_hdr,
-                used_mask,
                 binders,
                 apps,
             }),

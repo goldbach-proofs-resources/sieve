@@ -668,7 +668,12 @@ pub(crate) fn run_program_phases(
             program,
             prim.clone(),
             naturals,
-            Heap::for_program_workers_with_budget(program.nodes.len(), 1, session_budget_mib),
+            Heap::for_program_workers_with_budget(
+                program.nodes.len(),
+                program.decls.len(),
+                1,
+                session_budget_mib,
+            ),
             None,
         );
         let mut checked = 0usize;
@@ -2639,6 +2644,7 @@ fn run_parallel_program_phases_with_plan(
                 naturals,
                 Heap::for_program_workers_with_budget(
                     program.nodes.len(),
+                    program.decls.len(),
                     workers,
                     session_budget_mib,
                 ),

@@ -256,10 +256,10 @@ fn build_shared_cases(
     }
 
     let mut rec_args = [0u32; 32];
-    let (rec_idx, rec_argc) = match head_d.kind {
+    let (rec_idx, rec_argc, rec_group) = match head_d.kind {
         DeclKind::Rec(ri) => {
             rec_args[..call_argc].copy_from_slice(&call_args[..call_argc]);
-            (ri as usize, call_argc)
+            (ri as usize, call_argc, head_d.group)
         }
         DeclKind::Def { rhs: mid_rhs, .. } => {
             let mut mid_body = mid_rhs;
@@ -309,7 +309,7 @@ fn build_shared_cases(
                     return None;
                 }
             }
-            (ri as usize, mid_argc)
+            (ri as usize, mid_argc, rec_d.group)
         }
         DeclKind::Axiom
         | DeclKind::Thm(_)
@@ -334,7 +334,11 @@ fn build_shared_cases(
     let first_ctor_info = p.ctor(r.rules[0].ctor)?;
     let ind_name = first_ctor_info.induct;
     let &ind_ix = p.by_name.get(ind_name as usize)?;
-    if ind_ix >= PARTIAL_BIT || (ind_ix as usize) >= decl_ix || first_ctor_info.params > 64 {
+    if ind_ix >= PARTIAL_BIT
+        || (ind_ix as usize) >= decl_ix
+        || p.decls[ind_ix as usize].group != rec_group
+        || first_ctor_info.params > 64
+    {
         return None;
     }
     let n_prefix = (r.params as usize)
@@ -344,7 +348,10 @@ fn build_shared_cases(
     let mut rules_buf = [CasesRule::default(); MAX_CASES_RULES];
     for (ri_idx, rule) in r.rules.iter().enumerate() {
         let cinfo = p.ctor(rule.ctor)?;
-        if cinfo.induct != ind_name || cinfo.params != first_ctor_info.params {
+        if cinfo.induct != ind_name
+            || cinfo.params != first_ctor_info.params
+            || cinfo.fields != rule.fields
+        {
             return None;
         }
         let &c_decl_ix = p.by_name.get(rule.ctor as usize)?;
@@ -579,123 +586,155 @@ impl Check<'_> {
         let args_start = args_start_u32 as usize;
         let item = self.h.args[args_start + hdr.major_arg as usize];
 
-        let skip_major_whnf = if self.p.v320 && !self.is_rigid_non_proof_val(item) {
-            let ty = self.known_type_v(item);
-            if ty == 0 {
-                return Some(0);
-            }
-            let Some(is_p) = self.prop_opt(ty) else {
-                return Some(0);
-            };
-            is_p
-        } else {
-            false
-        };
-
-        let major_whnf = if skip_major_whnf {
-            item
-        } else {
-            let m = self.whnf_v(item);
-            if m == 0 {
-                return Some(0);
-            }
-            m
-        };
-
         let mut fields_buf = [0u32; 16];
-        let (ctor_name, n_fields): (Name, usize) = match self.node(major_whnf) {
-            Val::Small(num)
-                if !skip_major_whnf
-                    && hdr.ind_name == self.prim.nat
-                    && self.prim.nat != 0
-                    && self.limit > self.nat_valid_after =>
+        let (rule, n_fields): (CasesRule, usize) = if hdr.rule_count == 1
+            && !matches!(
+                self.node(self.head(item)),
+                Val::Const(k, _) if k == self.h.accel_l1.cases_rules[hdr.rule_start as usize].ctor
+            )
+            && self.structure(hdr.ind_name).is_some()
+            && (self.p.v320
+                || self
+                    .p
+                    .get(hdr.ind_name)
+                    .is_some_and(|fam| self.p.returns_type(fam.ty)))
+        {
+            // Exact mirror of Ring 0 `iota_step` fast structure-eta shortcut: avoids
+            // normalizing `major` on `Decidable`/`Prod`/`PSigma`/`Fin` and matches Ring 0
+            // syntactically (`same_syntax`) without projecting fields eagerly.
+            let r0 = self.h.accel_l1.cases_rules[hdr.rule_start as usize];
+            let nf = r0.fields as usize;
+            if nf > 16
+                || self.h.slots.len().saturating_add(nf) >= self.heap_cap
+                || self.h.args.len().saturating_add(nf) >= self.heap_cap
             {
-                if num == 0 {
-                    (self.prim.zero, 0)
-                } else {
-                    fields_buf[0] = self.v(Val::Small(num - 1));
-                    (self.prim.succ, 1)
-                }
+                return None;
             }
-            Val::Big(_) | Val::Str(_) if !skip_major_whnf => {
-                let expanded = match self.expand_literal(major_whnf) {
-                    Ok(ev) => ev,
-                    Err(err) => return Some(self.fail_v(err)),
+            self.eq_impure = true;
+            self.whnf_used_k = true;
+            for (fi, slot) in fields_buf[..nf].iter_mut().enumerate() {
+                *slot = self.v_proj(hdr.ind_name, fi as u32, item);
+            }
+            (r0, nf)
+        } else {
+            let skip_major_whnf = if self.p.v320 && !self.is_rigid_non_proof_val(item) {
+                let ty = self.known_type_v(item);
+                if ty == 0 {
+                    return Some(0);
+                }
+                let Some(is_p) = self.prop_opt(ty) else {
+                    return Some(0);
                 };
-                match self.node(expanded) {
-                    Val::Const(cn, _) if hdr.ind_params == 0 => (cn, 0),
-                    Val::App(ch, fs, fl) => {
-                        let Val::Const(cn, _) = self.node(ch) else {
-                            return None;
-                        };
-                        let ip = hdr.ind_params as usize;
-                        let flen = fl as usize;
-                        if flen < ip || flen - ip > 16 {
-                            return None;
-                        }
-                        let nf = flen - ip;
-                        fields_buf[..nf]
-                            .copy_from_slice(&self.h.args[fs as usize + ip..fs as usize + flen]);
-                        (cn, nf)
-                    }
-                    Val::Sort(_)
-                    | Val::Local(..)
-                    | Val::Const(..)
-                    | Val::Pi(..)
-                    | Val::Lam(..)
-                    | Val::Let(..)
-                    | Val::Proj(..)
-                    | Val::Small(_)
-                    | Val::Big(_)
-                    | Val::Str(_)
-                    | Val::Bytes(_) => return None,
-                }
-            }
-            Val::Const(cn, _) => {
-                if hdr.ind_params != 0 {
-                    return None;
-                }
-                (cn, 0)
-            }
-            Val::App(ch, fs, fl) => {
-                let Val::Const(cn, _) = self.node(ch) else {
-                    return None;
-                };
-                let ip = hdr.ind_params as usize;
-                let flen = fl as usize;
-                if flen < ip || flen - ip > 16 {
-                    return None;
-                }
-                let nf = flen - ip;
-                fields_buf[..nf]
-                    .copy_from_slice(&self.h.args[fs as usize + ip..fs as usize + flen]);
-                (cn, nf)
-            }
-            Val::Sort(_)
-            | Val::Local(..)
-            | Val::Pi(..)
-            | Val::Lam(..)
-            | Val::Let(..)
-            | Val::Proj(..)
-            | Val::Small(_)
-            | Val::Big(_)
-            | Val::Str(_)
-            | Val::Bytes(_) => return None,
-        };
+                is_p
+            } else {
+                false
+            };
 
-        let rbase = hdr.rule_start as usize;
-        let rules = &self.h.accel_l1.cases_rules[rbase..rbase + hdr.rule_count as usize];
-        let mut matched: Option<CasesRule> = None;
-        for &r in rules {
-            if r.ctor == ctor_name {
-                if r.fields as usize != n_fields {
-                    return None;
+            let major_whnf = if skip_major_whnf {
+                item
+            } else {
+                let m = self.whnf_v(item);
+                if m == 0 {
+                    return Some(0);
                 }
-                matched = Some(r);
-                break;
+                m
+            };
+
+            let (ctor_name, n_fields): (Name, usize) = match self.node(major_whnf) {
+                Val::Small(num)
+                    if !skip_major_whnf
+                        && hdr.ind_name == self.prim.nat
+                        && self.prim.nat != 0
+                        && self.limit > self.nat_valid_after =>
+                {
+                    if num == 0 {
+                        (self.prim.zero, 0)
+                    } else {
+                        fields_buf[0] = self.v(Val::Small(num - 1));
+                        (self.prim.succ, 1)
+                    }
+                }
+                Val::Big(_) | Val::Str(_) if !skip_major_whnf => {
+                    let expanded = match self.expand_literal(major_whnf) {
+                        Ok(ev) => ev,
+                        Err(err) => return Some(self.fail_v(err)),
+                    };
+                    match self.node(expanded) {
+                        Val::Const(cn, _) if hdr.ind_params == 0 => (cn, 0),
+                        Val::App(ch, fs, fl) => {
+                            let Val::Const(cn, _) = self.node(ch) else {
+                                return None;
+                            };
+                            let ip = hdr.ind_params as usize;
+                            let flen = fl as usize;
+                            if flen < ip || flen - ip > 16 {
+                                return None;
+                            }
+                            let nf = flen - ip;
+                            fields_buf[..nf].copy_from_slice(
+                                &self.h.args[fs as usize + ip..fs as usize + flen],
+                            );
+                            (cn, nf)
+                        }
+                        Val::Sort(_)
+                        | Val::Local(..)
+                        | Val::Const(..)
+                        | Val::Pi(..)
+                        | Val::Lam(..)
+                        | Val::Let(..)
+                        | Val::Proj(..)
+                        | Val::Small(_)
+                        | Val::Big(_)
+                        | Val::Str(_)
+                        | Val::Bytes(_) => return None,
+                    }
+                }
+                Val::Const(cn, _) => {
+                    if hdr.ind_params != 0 {
+                        return None;
+                    }
+                    (cn, 0)
+                }
+                Val::App(ch, fs, fl) => {
+                    let Val::Const(cn, _) = self.node(ch) else {
+                        return None;
+                    };
+                    let ip = hdr.ind_params as usize;
+                    let flen = fl as usize;
+                    if flen < ip || flen - ip > 16 {
+                        return None;
+                    }
+                    let nf = flen - ip;
+                    fields_buf[..nf]
+                        .copy_from_slice(&self.h.args[fs as usize + ip..fs as usize + flen]);
+                    (cn, nf)
+                }
+                Val::Sort(_)
+                | Val::Local(..)
+                | Val::Pi(..)
+                | Val::Lam(..)
+                | Val::Let(..)
+                | Val::Proj(..)
+                | Val::Small(_)
+                | Val::Big(_)
+                | Val::Str(_)
+                | Val::Bytes(_) => return None,
+            };
+
+            let rbase = hdr.rule_start as usize;
+            let rules = &self.h.accel_l1.cases_rules[rbase..rbase + hdr.rule_count as usize];
+            let mut matched: Option<CasesRule> = None;
+            for &r in rules {
+                if r.ctor == ctor_name {
+                    if r.fields as usize != n_fields {
+                        return None;
+                    }
+                    matched = Some(r);
+                    break;
+                }
             }
-        }
-        let rule = matched?;
+            (matched?, n_fields)
+        };
 
         let tail_start = args_start + arity;
         let tail_len = args_len - arity;

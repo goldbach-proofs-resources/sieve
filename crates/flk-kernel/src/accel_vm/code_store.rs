@@ -40,7 +40,6 @@ pub(crate) struct SharedCases {
 #[derive(Debug)]
 pub(crate) struct SharedTeleData {
     pub(crate) hdr: TeleHeader,
-    pub(crate) used_mask: u32,
     pub(crate) binders: Box<[TeleBinder]>,
     pub(crate) apps: Box<[TeleApp]>,
 }
@@ -82,8 +81,7 @@ fn alloc_outer_dir<T>() -> Box<[OnceLock<T>; MAX_DECL_PAGES]> {
         .unwrap_or_else(|_| panic!("fixed outer OnceLock dir size"))
 }
 
-pub(crate) struct SharedCodeStore {
-    sharing_enabled: AtomicBool,
+struct SharedCodeTables {
     def_hits: Box<[OnceLock<HitsPage>; MAX_DECL_PAGES]>,
     def_plans: Box<[OnceLock<LockPage<SharedPlan>>; MAX_DECL_PAGES]>,
 
@@ -98,6 +96,29 @@ pub(crate) struct SharedCodeStore {
     tele_promo: Box<[OnceLock<LockPage<SharedTelePromo>>; MAX_DECL_PAGES]>,
 }
 
+impl SharedCodeTables {
+    #[cold]
+    #[inline(never)]
+    fn new_boxed() -> Box<Self> {
+        Box::new(Self {
+            def_hits: alloc_outer_dir(),
+            def_plans: alloc_outer_dir(),
+            ret_hits: alloc_outer_dir(),
+            ret_plans: alloc_outer_dir(),
+            cases_hits: alloc_outer_dir(),
+            cases_plans: alloc_outer_dir(),
+            tele_base: alloc_outer_dir(),
+            tele_promo_hits: alloc_outer_dir(),
+            tele_promo: alloc_outer_dir(),
+        })
+    }
+}
+
+pub(crate) struct SharedCodeStore {
+    sharing_enabled: AtomicBool,
+    tables: OnceLock<Box<SharedCodeTables>>,
+}
+
 impl Default for SharedCodeStore {
     fn default() -> Self {
         Self::new()
@@ -108,16 +129,14 @@ impl SharedCodeStore {
     pub(crate) fn new() -> Self {
         Self {
             sharing_enabled: AtomicBool::new(false),
-            def_hits: alloc_outer_dir(),
-            def_plans: alloc_outer_dir(),
-            ret_hits: alloc_outer_dir(),
-            ret_plans: alloc_outer_dir(),
-            cases_hits: alloc_outer_dir(),
-            cases_plans: alloc_outer_dir(),
-            tele_base: alloc_outer_dir(),
-            tele_promo_hits: alloc_outer_dir(),
-            tele_promo: alloc_outer_dir(),
+            tables: OnceLock::new(),
         }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_allocated(&self) -> bool {
+        self.tables.get().is_some()
     }
 
     #[inline(always)]
@@ -132,7 +151,17 @@ impl SharedCodeStore {
 
     #[inline]
     pub(crate) fn reset_all(&mut self) {
-        *self = Self::new();
+        // Short-circuit when no L2 tables were ever allocated (0 B churn on unshared /
+        // incremental single-threaded sessions) and preserve `sharing_enabled` across
+        // rollbacks and per-theorem `set_decl_kind` upgrades.
+        if self.tables.get().is_some() {
+            self.tables = OnceLock::new();
+        }
+    }
+
+    #[inline]
+    fn tables_or_init(&self) -> &SharedCodeTables {
+        self.tables.get_or_init(SharedCodeTables::new_boxed)
     }
 
     #[inline]
@@ -194,12 +223,12 @@ impl SharedCodeStore {
 
     #[inline]
     pub(crate) fn get_def_plan(&self, decl_ix: usize) -> Option<&Option<Box<SharedPlan>>> {
-        Self::get_locked(&self.def_plans, decl_ix)
+        Self::get_locked(&self.tables.get()?.def_plans, decl_ix)
     }
 
     #[inline]
     pub(crate) fn bump_or_claim_def(&self, decl_ix: usize, thresh: u8) -> bool {
-        Self::bump_and_claim(&self.def_hits, decl_ix, thresh)
+        Self::bump_and_claim(&self.tables_or_init().def_hits, decl_ix, thresh)
     }
 
     #[inline]
@@ -208,17 +237,17 @@ impl SharedCodeStore {
         decl_ix: usize,
         plan: Option<SharedPlan>,
     ) -> Option<&Option<Box<SharedPlan>>> {
-        Self::set_locked(&self.def_plans, decl_ix, plan)
+        Self::set_locked(&self.tables_or_init().def_plans, decl_ix, plan)
     }
 
     #[inline]
     pub(crate) fn get_ret_plan(&self, decl_ix: usize) -> Option<&Option<Box<SharedPlan>>> {
-        Self::get_locked(&self.ret_plans, decl_ix)
+        Self::get_locked(&self.tables.get()?.ret_plans, decl_ix)
     }
 
     #[inline]
     pub(crate) fn bump_or_claim_ret(&self, decl_ix: usize, thresh: u8) -> bool {
-        Self::bump_and_claim(&self.ret_hits, decl_ix, thresh)
+        Self::bump_and_claim(&self.tables_or_init().ret_hits, decl_ix, thresh)
     }
 
     #[inline]
@@ -227,17 +256,17 @@ impl SharedCodeStore {
         decl_ix: usize,
         plan: Option<SharedPlan>,
     ) -> Option<&Option<Box<SharedPlan>>> {
-        Self::set_locked(&self.ret_plans, decl_ix, plan)
+        Self::set_locked(&self.tables_or_init().ret_plans, decl_ix, plan)
     }
 
     #[inline]
     pub(crate) fn get_cases_plan(&self, decl_ix: usize) -> Option<&Option<Box<SharedCases>>> {
-        Self::get_locked(&self.cases_plans, decl_ix)
+        Self::get_locked(&self.tables.get()?.cases_plans, decl_ix)
     }
 
     #[inline]
     pub(crate) fn bump_or_claim_cases(&self, decl_ix: usize, thresh: u8) -> bool {
-        Self::bump_and_claim(&self.cases_hits, decl_ix, thresh)
+        Self::bump_and_claim(&self.tables_or_init().cases_hits, decl_ix, thresh)
     }
 
     #[inline]
@@ -246,32 +275,32 @@ impl SharedCodeStore {
         decl_ix: usize,
         plan: Option<SharedCases>,
     ) -> Option<&Option<Box<SharedCases>>> {
-        Self::set_locked(&self.cases_plans, decl_ix, plan)
+        Self::set_locked(&self.tables_or_init().cases_plans, decl_ix, plan)
     }
 
     #[inline]
     pub(crate) fn get_tele(&self, decl_ix: usize) -> Option<&Option<Box<SharedTeleData>>> {
-        Self::get_locked(&self.tele_base, decl_ix)
+        Self::get_locked(&self.tables.get()?.tele_base, decl_ix)
     }
 
     #[inline]
     pub(crate) fn publish_tele(&self, decl_ix: usize, tele: Option<SharedTeleData>) {
-        let _ = Self::set_locked(&self.tele_base, decl_ix, tele);
+        let _ = Self::set_locked(&self.tables_or_init().tele_base, decl_ix, tele);
     }
 
     #[inline]
     pub(crate) fn get_tele_promo(&self, decl_ix: usize) -> Option<&Option<Box<SharedTelePromo>>> {
-        Self::get_locked(&self.tele_promo, decl_ix)
+        Self::get_locked(&self.tables.get()?.tele_promo, decl_ix)
     }
 
     #[inline]
     pub(crate) fn bump_or_claim_tele_promo(&self, decl_ix: usize, thresh: u8) -> bool {
-        Self::bump_and_claim(&self.tele_promo_hits, decl_ix, thresh)
+        Self::bump_and_claim(&self.tables_or_init().tele_promo_hits, decl_ix, thresh)
     }
 
     #[inline]
     pub(crate) fn publish_tele_promo(&self, decl_ix: usize, promo: Option<SharedTelePromo>) {
-        let _ = Self::set_locked(&self.tele_promo, decl_ix, promo);
+        let _ = Self::set_locked(&self.tables_or_init().tele_promo, decl_ix, promo);
     }
 }
 

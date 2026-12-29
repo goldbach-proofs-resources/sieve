@@ -2561,16 +2561,19 @@ impl Check<'_> {
         }
     }
 
-    /// Recompute `whnf(t)` bypassing `self.h.slots[t].memo.wh` without adding a second call site
-    /// to `whnf_inner_v` (preserving single-caller LLVM inlining).
+    /// Recompute `whnf(t)` bypassing both `self.h.slots[t].memo.wh` and `memo.step` without
+    /// adding a second call site to `whnf_inner_v` (preserving single-caller LLVM inlining).
     #[cfg(any(test, feature = "verify-caches"))]
     #[cold]
     #[inline(never)]
     pub(crate) fn whnf_uncached(&mut self, t: V) -> R<V> {
         let saved_wh = self.h.slots[t as usize].memo.wh;
+        let saved_step = self.h.slots[t as usize].memo.step;
         self.h.slots[t as usize].memo.wh = 0;
+        self.h.slots[t as usize].memo.step = 0;
         let res = self.whnf(t);
         self.h.slots[t as usize].memo.wh = saved_wh;
+        self.h.slots[t as usize].memo.step = saved_step;
         res
     }
 
@@ -2636,9 +2639,9 @@ impl Check<'_> {
                                     self.whnf_used_k |= saved_k;
                                     return 0;
                                 }
-                                if !self.whnf_used_k {
-                                    self.h.slots[v as usize].memo.set_delta(cnext);
-                                }
+                                // Do NOT write multi-step `CasesVm` results into 1-step
+                                // `memo.delta`: height-synchronized lazy conversion relies on
+                                // `memo.delta` returning an exact 1-step syntactic delta.
                                 cases_next = cnext;
                             }
                         }

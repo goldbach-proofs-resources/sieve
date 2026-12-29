@@ -143,6 +143,8 @@ impl OwnedProgram {
         self.cached_well_known = ckpt.cached_well_known;
         self.cached_type_anns = ckpt.cached_type_anns;
         self.cached_wk_names_len = ckpt.cached_wk_names_len;
+        #[cfg(feature = "accel-vm")]
+        self.code_store.reset_all();
     }
 
     pub(crate) fn full_checkpoint(&self) -> OwnedFullCheckpoint {

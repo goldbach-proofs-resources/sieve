@@ -538,7 +538,10 @@ impl Check<'_> {
         let Ok(ind_level) = self.h.levels.instantiate(self.p, ind_lvl_src, sub) else {
             return Ok(false);
         };
-        if self.p.v320 && ind.is_impredicative() && !self.h.levels.leq(ind_level, 0)? {
+        if self.p.v320
+            && ind.is_impredicative()
+            && !matches!(self.h.levels.leq(ind_level, 0), Ok(true))
+        {
             return Ok(false);
         }
 
@@ -620,8 +623,8 @@ impl Check<'_> {
             if c_info.induct != ind_d.name
                 || c_info.params as usize != nparams
                 || c_info.idx as usize != ci
-                || total_fields + nfields > MAX_QUICK_TOTAL_FIELDS
-                || total_ret_indices + nindices > MAX_QUICK_TOTAL_RET_INDICES
+                || nfields > MAX_QUICK_TOTAL_FIELDS - total_fields
+                || nindices > MAX_QUICK_TOTAL_RET_INDICES - total_ret_indices
                 || nparams + nfields > MAX_QUICK_APP_SPINE
             {
                 return Ok(false);
@@ -669,9 +672,9 @@ impl Check<'_> {
                     return Ok(false);
                 }
                 let univ_ok = if self.p.v320 {
-                    ind.is_impredicative() || self.h.levels.leq(fl, ind_level)?
+                    ind.is_impredicative() || matches!(self.h.levels.leq(fl, ind_level), Ok(true))
                 } else {
-                    ind_level == 0 || self.h.levels.leq(fl, ind_level)?
+                    ind_level == 0 || matches!(self.h.levels.leq(fl, ind_level), Ok(true))
                 };
                 if !univ_ok {
                     return Ok(false);
@@ -852,8 +855,9 @@ impl Check<'_> {
                 return Ok(false);
             }
             if ind.is_k() {
-                let k_valid =
-                    self.h.levels.leq(ind_level, 0)? && nctors == 1 && ctors[0].n_fields == 0;
+                let k_valid = matches!(self.h.levels.leq(ind_level, 0), Ok(true))
+                    && nctors == 1
+                    && ctors[0].n_fields == 0;
                 if !k_valid {
                     return Ok(false);
                 }

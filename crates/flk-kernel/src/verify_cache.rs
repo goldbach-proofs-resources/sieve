@@ -12,11 +12,11 @@ use rustc_hash::FxHashMap as Map;
 
 use crate::arena::intern::GlobalArena;
 use crate::decl::{CheckConfig, CheckStats};
+#[cfg(all(feature = "accel-vm", any(test, feature = "verify-caches")))]
+use crate::source::OPEN_LEVELS;
 #[cfg(feature = "accel-vm")]
 use crate::source::{DeclEntry, Group, List};
 use crate::source::{Name, E};
-#[cfg(all(feature = "accel-vm", any(test, feature = "verify-caches")))]
-use crate::source::{SrcNodeExt as _, OPEN_LEVELS, TAG_BVAR};
 #[cfg(feature = "accel-vm")]
 use crate::telescope::TeleHeader;
 use crate::types::KernelOutcome;
@@ -279,16 +279,18 @@ impl Check<'_> {
         f: impl FnOnce(&mut Self) -> R<T>,
     ) -> R<T> {
         let saved_active = self.verify_active;
-        let (saved_in_verify, saved_bypass_eq, saved_bypass_cb, saved_bypass_v9) = {
+        let (saved_in_verify, saved_bypass_eq, saved_bypass_evp, saved_bypass_cb, saved_bypass_v9) = {
             let st = self.verify.as_deref_mut().expect("verify state present");
             let prev = (
                 st.in_verify,
                 st.bypass_eq_cache,
+                st.bypass_evp,
                 st.bypass_checked_binders,
                 st.bypass_v9_caches,
             );
             st.in_verify = true;
             st.bypass_eq_cache = bypass_eq;
+            st.bypass_evp = bypass_v9_caches;
             st.bypass_checked_binders = bypass_checked_binders;
             st.bypass_v9_caches = bypass_v9_caches;
             if bypass_eq {
@@ -320,6 +322,7 @@ impl Check<'_> {
             }
             st.in_verify = saved_in_verify;
             st.bypass_eq_cache = saved_bypass_eq;
+            st.bypass_evp = saved_bypass_evp;
             st.bypass_checked_binders = saved_bypass_cb;
             st.bypass_v9_caches = saved_bypass_v9;
         }
@@ -752,7 +755,7 @@ impl Check<'_> {
         if !self.should_verify_cache_hit() {
             return Ok(());
         }
-        self.with_cache_verify_flags(false, false, true, |this| {
+        self.with_cache_verify_flags(true, true, true, |this| {
             let root = if (this.p.uses(rhs) & OPEN_LEVELS) != 0 {
                 this.root(params, us)
             } else {
@@ -766,7 +769,7 @@ impl Check<'_> {
                     format!("cache verification mismatch: DEF_PLAN replay failed: {err:?}"),
                 ));
             }
-            if expected != plan_v && !this.eq(expected, plan_v)? {
+            if expected != plan_v && !this.same_syntax(expected, plan_v)? {
                 return Err(V2Error::invalid(
                     "CACHE_VERIFY_MISMATCH",
                     format!(
@@ -796,27 +799,23 @@ impl Check<'_> {
         if !self.should_verify_cache_hit() {
             return Ok(());
         }
-        self.with_cache_verify_flags(false, false, true, |this| {
+        self.with_cache_verify_flags(true, true, true, |this| {
             let ret_u = this.p.uses(ret_e);
             let env = this.build_sparse_ret_env(ret_u, args_start, arity, params, us);
-            let node = this.p.node(ret_e).expr();
-            let expected = if node.tag() == TAG_BVAR {
-                this.slot_v(env, node.b())
-            } else {
-                this.eval_loaded_non_bvar_v(ret_e, node, ret_u, env)
+            let expected = match this.eval_uncached(ret_e, env) {
+                Ok(v) => v,
+                Err(err) => {
+                    return Err(V2Error::invalid(
+                        "CACHE_VERIFY_MISMATCH",
+                        format!("cache verification mismatch: RET_PLAN replay failed: {err:?}"),
+                    ));
+                }
             };
-            if expected == 0 {
-                let err = this.take_err();
-                return Err(V2Error::invalid(
-                    "CACHE_VERIFY_MISMATCH",
-                    format!("cache verification mismatch: RET_PLAN replay failed: {err:?}"),
-                ));
-            }
-            if expected != plan_v && !this.eq(expected, plan_v)? {
+            if expected != plan_v && !this.same_syntax(expected, plan_v)? {
                 return Err(V2Error::invalid(
                     "CACHE_VERIFY_MISMATCH",
                     format!(
-                        "cache verification mismatch: RET_PLAN {} != eval_tele_return {}",
+                        "cache verification mismatch: RET_PLAN {} != eval_uncached {}",
                         this.describe(plan_v, 4),
                         this.describe(expected, 4),
                     ),
@@ -833,17 +832,75 @@ impl Check<'_> {
         if !self.should_verify_cache_hit() {
             return Ok(());
         }
-        self.with_cache_verify_flags(false, false, true, |this| {
-            let expected = this.whnf_uncached(v)?;
-            let got = this.whnf_uncached(cases_v)?;
-            if expected != got && !this.eq(expected, got)? {
-                return Err(V2Error::invalid(
+        self.with_cache_verify_flags(true, true, true, |this| {
+            let saved_v_wh = this.h.slots[v as usize].memo.wh;
+            let saved_v_step = this.h.slots[v as usize].memo.step;
+            let saved_c_wh = this.h.slots[cases_v as usize].memo.wh;
+            let saved_c_step = this.h.slots[cases_v as usize].memo.step;
+            this.h.slots[v as usize].memo.wh = 0;
+            this.h.slots[v as usize].memo.step = 0;
+            this.h.slots[cases_v as usize].memo.wh = 0;
+            this.h.slots[cases_v as usize].memo.step = 0;
+            let res: R<(V, V, bool)> = (|| {
+                let expected = this.whnf_uncached(v)?;
+                let got = this.whnf_uncached(cases_v)?;
+                let ok = expected == got || this.same_syntax(expected, got)?;
+                Ok((expected, got, ok))
+            })();
+            this.h.slots[v as usize].memo.wh = saved_v_wh;
+            this.h.slots[v as usize].memo.step = saved_v_step;
+            this.h.slots[cases_v as usize].memo.wh = saved_c_wh;
+            this.h.slots[cases_v as usize].memo.step = saved_c_step;
+            match res? {
+                (_, _, true) => Ok(()),
+                (expected, got, false) => Err(V2Error::invalid(
                     "CACHE_VERIFY_MISMATCH",
                     format!(
                         "cache verification mismatch: CasesVm {} (whnf {}) != whnf({}) = {}",
                         this.describe(cases_v, 4),
                         this.describe(got, 4),
                         this.describe(v, 4),
+                        this.describe(expected, 4),
+                    ),
+                )),
+            }
+        })
+    }
+
+    #[cfg(feature = "accel-vm")]
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_tele_pat_hit(
+        &mut self,
+        dom_e: E,
+        actual: V,
+        start: usize,
+        k: usize,
+        params: List,
+        us: List,
+    ) -> R<()> {
+        if !self.should_verify_cache_hit() {
+            return Ok(());
+        }
+        self.with_cache_verify_flags(true, true, true, |this| {
+            let slot = this.p.node(dom_e);
+            let env = this.build_sparse_ret_env(slot.uses, start, k, params, us);
+            let expected = match this.eval_uncached(dom_e, env) {
+                Ok(v) => v,
+                Err(err) => {
+                    return Err(V2Error::invalid(
+                        "CACHE_VERIFY_MISMATCH",
+                        format!("cache verification mismatch: TelePatNode replay failed: {err:?}"),
+                    ));
+                }
+            };
+            if actual != expected && !this.eq(actual, expected)? {
+                return Err(V2Error::invalid(
+                    "CACHE_VERIFY_MISMATCH",
+                    format!(
+                        "cache verification mismatch: TelePatNode matched {} != expected {}",
+                        this.describe(actual, 4),
                         this.describe(expected, 4),
                     ),
                 ));
@@ -861,7 +918,7 @@ impl Check<'_> {
         }
         let saved_limit = self.limit;
         self.limit = g.first;
-        let res = self.with_cache_verify_flags(false, false, true, |this| this.inductive(g));
+        let res = self.with_cache_verify_flags(true, true, true, |this| this.inductive(g));
         self.limit = saved_limit;
         res.map_err(|err| {
             V2Error::invalid(
@@ -1000,6 +1057,21 @@ impl Check<'_> {
     #[cfg(feature = "accel-vm")]
     #[inline(always)]
     pub(crate) fn verify_cases_vm_hit(&mut self, _v: V, _cases_v: V) -> R<()> {
+        Ok(())
+    }
+
+    #[cfg(feature = "accel-vm")]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_tele_pat_hit(
+        &mut self,
+        _dom_e: E,
+        _actual: V,
+        _start: usize,
+        _k: usize,
+        _params: List,
+        _us: List,
+    ) -> R<()> {
         Ok(())
     }
 
