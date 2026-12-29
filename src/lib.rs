@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
 
+#[cfg(feature = "builtins-audit")]
 pub use flk_builtins_audit as builtins_pin;
 #[cfg(feature = "native-io")]
 pub use flk_frontend::daemon;

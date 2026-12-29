@@ -14,7 +14,7 @@ use crate::source::{
 };
 use crate::{Check, V2Error, Val, ABS, MAX_NATIVE_OS_DEPTH, NATIVE_DEPTH_LIMIT, R, V};
 
-/// Unified native `Nat` bit-width cap shared with `flk_ir::nat_fast::MAX_NAT_RESULT_BITS`
+/// Unified native `Nat` bit-width cap shared with `crate::nat_fast::MAX_NAT_RESULT_BITS`
 /// (`16,777,216` bits = `2 MiB`), preventing OOM-abort DoS on adversarial huge shifts/powers/products.
 pub(crate) const MAX_BITS: u64 = nat_fast::MAX_NAT_RESULT_BITS;
 

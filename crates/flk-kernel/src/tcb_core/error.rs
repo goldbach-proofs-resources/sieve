@@ -104,7 +104,7 @@ pub(crate) enum V2ErrorKind {
     Declined(String),
 }
 
-const ERR_SLAB_BITS: u32 = 12;
+const ERR_SLAB_BITS: u32 = 14;
 const ERR_SLAB_CAP: usize = 1usize << ERR_SLAB_BITS;
 const ERR_IDX_MASK: u32 = (ERR_SLAB_CAP as u32) - 1;
 const ERR_DECLINED_BIT: u32 = 1u32 << 31;
@@ -119,7 +119,7 @@ struct ErrSlot {
 struct ErrSlab {
     slots: Vec<Option<ErrSlot>>,
     next: usize,
-    /// Monotonic 19-bit nonzero generation counter (`1..=ERR_GEN_MAX`), preventing stale
+    /// Monotonic 17-bit nonzero generation counter (`1..=ERR_GEN_MAX`), preventing stale
     /// tokens from ever reading another thread's overwritten diagnostic on ring wraparound.
     generation: u32,
 }
@@ -197,7 +197,7 @@ impl ErrSlab {
 static ERR_SLAB: Mutex<ErrSlab> = Mutex::new(ErrSlab::new());
 
 /// Zero-`Drop`, 4-byte `Copy` cold error token (`0` = `BudgetExhausted`, nonzero `u32` =
-/// `[31: is_declined | 30..12: 19-bit nonzero generation | 11..0: 12-bit ring slot]`). Keeps
+/// `[31: is_declined | 30..14: 17-bit nonzero generation | 13..0: 14-bit ring slot]`). Keeps
 /// `R<V>`, `R<()>`, and `R<bool>` strictly `<= 8` bytes so every hot kernel call returns
 /// in registers with zero `sret` stack pointer traffic and zero drop landing pads on the
 /// happy path, while pinning `Rejected` vs `Declined` immutably in the token itself.
@@ -338,7 +338,7 @@ mod tests {
         assert!(!orig_rej.is_declined());
         assert!(orig_dec.is_declined());
 
-        // Overwrite the entire 4096-slot ring with opposite verdicts.
+        // Overwrite the entire 16,384-slot ring with opposite verdicts.
         for i in 0..(ERR_SLAB_CAP + 8) {
             let _ = slab.alloc(V2ErrorKind::Declined(format!("overwrite decline {i}")));
             let _ = slab.alloc(V2ErrorKind::Invalid(V2Diagnostic {

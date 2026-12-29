@@ -23,6 +23,14 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
 
+#[cfg(all(
+    feature = "minimal-tcb",
+    any(feature = "accel-vm", feature = "compute-accel", feature = "prim-cert")
+))]
+compile_error!(
+    "`minimal-tcb` cannot be combined with `accel-vm`, `compute-accel`, or `prim-cert`; pass `--no-default-features --features minimal-tcb`"
+);
+
 pub(crate) use flk_ir::arena;
 pub(crate) use flk_ir::types;
 
