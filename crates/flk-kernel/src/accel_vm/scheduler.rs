@@ -4154,6 +4154,7 @@ mod locality_scheduler_tests {
             let outlier_next = AtomicUsize::new(0);
             let earliest_err = AtomicU32::new(u32::MAX);
             let late_err_published = Gate::new(false);
+            let worker0_checked_late_err = Gate::new(false);
             struct SingleCleanup<'a>(&'a Gate);
             impl Drop for SingleCleanup<'_> {
                 fn drop(&mut self) {
@@ -4190,8 +4191,15 @@ mod locality_scheduler_tests {
                             view.groups[40].first,
                             "earliest_err must already reflect group 40 before worker 0 proceeds to group 10"
                         );
+                        worker0_checked_late_err.open();
                     } else if gi == 40 && !ok {
                         late_err_published.open();
+                        // Hold worker 1 from stealing `[10..25)` and overwriting `earliest_err`
+                        // with group 10 before worker 0 observes group 40's `earliest_err`.
+                        assert!(
+                            worker0_checked_late_err.wait(timeout),
+                            "worker 0 failed to observe group 40 earliest_err"
+                        );
                     }
                 }
                 _ => {}
@@ -4200,7 +4208,9 @@ mod locality_scheduler_tests {
             let mut best: Option<(u32, V2Error)> = None;
             std::thread::scope(|s| {
                 let _late_cleanup = SingleCleanup(&late_err_published);
+                let _checked_cleanup = SingleCleanup(&worker0_checked_late_err);
                 let h0 = s.spawn(|| {
+                    let _h0_abort = AbortIfClosed(&worker0_checked_late_err);
                     let mut c = Check::new(&view, prim.clone(), &nats);
                     run_locality_worker_core(
                         &mut c,
