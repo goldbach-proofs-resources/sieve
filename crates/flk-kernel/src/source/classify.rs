@@ -612,6 +612,9 @@ pub(crate) const NAME_FLAG_NOT_PROOF: u16 = 1 << 11;
 /// a nonzero `Sort` (`Sort(>=1)`): `DeclKind::Ind` with `returns_type`, and `Def`/`Axiom`/`Opaque`
 /// whose `decl_sort_arity` carries `SORT_ARITY_TYPE_BIT` (never `Prop`, never universe-polymorphic).
 pub(crate) const NAME_FLAG_TYPE_IND: u16 = 1 << 12;
+/// Set on `DeclKind::Def` whose body peels `1..=32` `Lam`s to an `App` spine headed by a
+/// `DeclKind::Rec` (directly or via 1-hop `casesOn` wrapper), gating `CasesVm` in O(1).
+pub(crate) const NAME_FLAG_CASES_CANDIDATE: u16 = 1 << 13;
 
 /// Encoded per-declaration syntactic sort return classification (`OwnedProgram::decl_sort_arity`):
 /// - `SORT_ARITY_NONE` (`0xFF`): unknown / universe-polymorphic / `>= 127` binders / `Thm` / `Ctor` / `Rec`
@@ -927,29 +930,31 @@ pub(super) fn expr_is_always_prop(
     }
 }
 
-/// True iff `rhs` (after peeling leading `TAG_LAM`s and walking a `TAG_APP` spine)
-/// heads a `DeclKind::Ctor` constant, gating `reduce.rs::try_lazy_proj_def_chain`.
-pub(super) fn def_rhs_heads_ctor(
+/// Single-pass RHS head classifier for `DeclKind::Def`, computing both:
+/// - `NAME_FLAG_CTOR_DEF` (body heads a `DeclKind::Ctor`, gating `try_lazy_proj_def_chain`), and
+/// - `NAME_FLAG_CASES_CANDIDATE` (body peels `1..=32` `Lam`s to an `App` spine of `1..=32` args
+///   headed by a `DeclKind::Rec` directly or via 1-hop `Def` wrapper, gating `CasesVm`).
+pub(super) fn classify_def_rhs_flags(
     nodes: &[SrcNode],
     decls: &[DeclEntry],
     by_name: &[u32],
     mut e: E,
-) -> bool {
-    let mut hops = 0usize;
-    while hops < 128 {
+) -> u16 {
+    let mut lams = 0usize;
+    while lams < 128 {
         let Some(&node) = nodes.get(e as usize) else {
-            return false;
+            return 0;
         };
         if node.tag() != TAG_LAM {
             break;
         }
         e = node.b();
-        hops += 1;
+        lams += 1;
     }
     let mut app_hops = 0usize;
     while app_hops < 128 {
         let Some(&node) = nodes.get(e as usize) else {
-            return false;
+            return 0;
         };
         if node.tag() == TAG_APP {
             e = node.a();
@@ -957,14 +962,71 @@ pub(super) fn def_rhs_heads_ctor(
             continue;
         }
         if node.tag() != TAG_CONST {
-            return false;
+            return 0;
         }
         let Some(&idx) = by_name.get(node.a() as usize) else {
-            return false;
+            return 0;
         };
-        return idx < PARTIAL_BIT && matches!(decls[idx as usize].kind, DeclKind::Ctor(_));
+        if idx >= PARTIAL_BIT || (idx as usize) >= decls.len() {
+            return 0;
+        }
+        return match decls[idx as usize].kind {
+            DeclKind::Ctor(_) => NAME_FLAG_CTOR_DEF,
+            DeclKind::Rec(_) if (1..=32).contains(&lams) && (1..=32).contains(&app_hops) => {
+                NAME_FLAG_CASES_CANDIDATE
+            }
+            DeclKind::Def { rhs: mid_rhs, .. }
+                if (1..=32).contains(&lams) && (1..=32).contains(&app_hops) =>
+            {
+                let mut me = mid_rhs;
+                let mut mlams = 0usize;
+                while mlams < 33 {
+                    let Some(&mn) = nodes.get(me as usize) else {
+                        return 0;
+                    };
+                    if mn.tag() != TAG_LAM {
+                        break;
+                    }
+                    me = mn.b();
+                    mlams += 1;
+                }
+                if !(1..=32).contains(&mlams) {
+                    return 0;
+                }
+                let mut mapps = 0usize;
+                while mapps < 33 {
+                    let Some(&mn) = nodes.get(me as usize) else {
+                        return 0;
+                    };
+                    if mn.tag() == TAG_APP {
+                        me = mn.a();
+                        mapps += 1;
+                        continue;
+                    }
+                    if mn.tag() == TAG_CONST && mapps > 0 {
+                        if let Some(&rix) = by_name.get(mn.a() as usize) {
+                            if rix < PARTIAL_BIT
+                                && (rix as usize) < decls.len()
+                                && matches!(decls[rix as usize].kind, DeclKind::Rec(_))
+                            {
+                                return NAME_FLAG_CASES_CANDIDATE;
+                            }
+                        }
+                    }
+                    break;
+                }
+                0
+            }
+            DeclKind::Axiom
+            | DeclKind::Def { .. }
+            | DeclKind::Thm(_)
+            | DeclKind::Opaque(_)
+            | DeclKind::Quot(_)
+            | DeclKind::Ind(_)
+            | DeclKind::Rec(_) => 0,
+        };
     }
-    false
+    0
 }
 
 /// Precompute the 64-bit universe-invariant `Prop` parameter bitmask for declaration type `ty`.
@@ -1139,11 +1201,7 @@ pub(crate) fn decl_kind_flag(
 ) -> u16 {
     match kind {
         DeclKind::Def { rhs, .. } => {
-            let mut flags = if def_rhs_heads_ctor(nodes, decls, by_name, rhs) {
-                NAME_FLAG_DEF | NAME_FLAG_CTOR_DEF
-            } else {
-                NAME_FLAG_DEF
-            };
+            let mut flags = NAME_FLAG_DEF | classify_def_rhs_flags(nodes, decls, by_name, rhs);
             if ty_syntactically_not_proof(ty, nodes, decls, by_name, inds) {
                 flags |= NAME_FLAG_NOT_PROOF;
             }

@@ -660,12 +660,15 @@ pub(crate) fn run_program_phases(
         return Ok(0);
     }
     let eff = workers.min(max_work);
+    if eff > 1 {
+        program.code_store.enable_sharing();
+    }
     if eff <= 1 {
         let mut checker = Check::with_heap(
             program,
             prim.clone(),
             naturals,
-            Heap::for_workers_with_budget(1, session_budget_mib),
+            Heap::for_program_workers_with_budget(program.nodes.len(), 1, session_budget_mib),
             None,
         );
         let mut checked = 0usize;
@@ -2634,7 +2637,11 @@ fn run_parallel_program_phases_with_plan(
                 program,
                 prim.clone(),
                 naturals,
-                Heap::for_workers_with_budget(workers, session_budget_mib),
+                Heap::for_program_workers_with_budget(
+                    program.nodes.len(),
+                    workers,
+                    session_budget_mib,
+                ),
                 None,
             );
 

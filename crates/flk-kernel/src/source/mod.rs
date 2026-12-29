@@ -110,6 +110,8 @@ pub(crate) struct OwnedProgram {
     pub(crate) decl_sort_arity: Vec<u8>,
     /// Per-declaration 64-bit universe-invariant `Prop` parameter mask (`decls[i]`).
     pub(crate) decl_prop_dom: Vec<u64>,
+    /// Ring 1 cross-worker lock-free compiled bytecode store (`PlanVm` + `CasesVm` + `SharedTele`).
+    pub(crate) code_store: crate::accel_vm::SharedCodeStore,
     pub(crate) extra_theorems: Vec<DeclEntry>,
     pub(crate) first_decline: Option<NameId>,
     pub(crate) unsafe_skipped: usize,
@@ -146,6 +148,8 @@ pub(crate) struct ProgramView<'a> {
     pub(crate) name_flags: &'a [u16],
     pub(crate) decl_sort_arity: &'a [u8],
     pub(crate) decl_prop_dom: &'a [u64],
+    #[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
+    pub(crate) code_store: &'a crate::accel_vm::SharedCodeStore,
     pub(crate) uses_hi: &'a PagedHighUses,
     /// Universe argument lists referenced by `TAG_CONST` (`node.b()`).
     pub(crate) lists: &'a Lists,

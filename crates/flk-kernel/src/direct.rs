@@ -202,6 +202,7 @@ impl DirectProgram {
             name_flags: &self.owned.name_flags,
             decl_sort_arity: &self.owned.decl_sort_arity,
             decl_prop_dom: &self.owned.decl_prop_dom,
+            code_store: &self.owned.code_store,
             big: &self.cold.bignats,
             strings: &self.cold.strings,
             byte_arrays: &self.cold.byte_arrays,

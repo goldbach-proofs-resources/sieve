@@ -617,6 +617,7 @@ pub(crate) struct Heap {
     pub(crate) unit_like: Map<V, bool>,
     pub(crate) levels: Levels,
     pub(crate) telescopes: TelescopeTable,
+    pub(crate) accel_l1: crate::accel_vm::WorkerAccelCache,
     pub(crate) unique: u32,
     /// Cold lazy binder source map (`Val` -> enclosing `Lam`/`Pi` `ExprId`, `u32::MAX` if absent),
     /// kept out of hot `Memo` cache lines and only grown on `Lam`/`Pi` evaluation.
@@ -671,18 +672,27 @@ impl Heap {
     #[cfg(any(test, feature = "native-io"))]
     #[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
     pub(crate) fn for_workers(workers: usize) -> Self {
-        Self::for_workers_with_budget(workers, 0)
+        Self::for_program_workers_with_budget(0, workers, 0)
     }
 
+    #[cfg_attr(all(not(test), feature = "accel-vm"), allow(dead_code))]
     pub(crate) fn for_workers_with_budget(workers: usize, session_budget_mib: usize) -> Self {
+        Self::for_program_workers_with_budget(0, workers, session_budget_mib)
+    }
+
+    pub(crate) fn for_program_workers_with_budget(
+        program_nodes: usize,
+        workers: usize,
+        session_budget_mib: usize,
+    ) -> Self {
         if session_budget_mib == 0 || cfg!(target_arch = "wasm32") {
-            if workers <= 1 {
-                return Self::new_single_thread();
+            let mut h = if workers <= 1 {
+                Self::new_single_thread()
             } else if workers <= 4 && !cfg!(target_arch = "wasm32") {
                 // Unbudgeted Tier-2 (`-j 2..=4`) pairs `2.08M` `val`/`env` retention with lazy
                 // 19-bit `eq`/`evp`/`copy` tables (`eval = 21`); explicit budgeted tiers below
                 // stay tighter (`18`-bit at `per_w >= 320`) to honor strict `--session-budget` caps.
-                return Self::with_tuning(
+                Self::with_tuning(
                     MODERATE_PARALLEL_HEAP_VAL_LIMIT,
                     MODERATE_PARALLEL_HEAP_ENV_LIMIT,
                     MODERATE_PARALLEL_HEAP_TABLE_CAP,
@@ -691,10 +701,12 @@ impl Heap {
                     19,
                     19,
                     19,
-                );
+                )
             } else {
-                return Self::new();
-            }
+                Self::new()
+            };
+            h.presize_for_program(program_nodes, workers);
+            return h;
         }
         // Budgeted high-throughput session tiers calibrated to power-of-two Vec boundaries
         // (`< 2^k` avoids 2x Vec doubling; `table_cap = 2^(k+1)` keeps `ids` load <= 50%
@@ -718,9 +730,51 @@ impl Heap {
             } else {
                 (520_000, 750_000, 1_048_576, 17, 19, 16, 16, 16)
             };
-        Self::with_tuning(
+        let mut h = Self::with_tuning(
             val_limit, env_limit, table_cap, eq_bits, eval_bits, evp_bits, cm_bits, cd_bits,
-        )
+        );
+        h.presize_for_program(program_nodes, workers);
+        h
+    }
+
+    /// Pre-size first-session `DenseIndex` / `SparseIndex` and hot `Vec` backing arrays when
+    /// `program_nodes >= 262_144`, eliminating 10–13 mid-session hash-table rehashes per worker
+    /// while leaving small files, unit tests, and `wasm32` at minimal initial allocations.
+    fn presize_for_program(&mut self, program_nodes: usize, workers: usize) {
+        if cfg!(target_arch = "wasm32") || program_nodes < 262_144 || !presize_enabled() {
+            return;
+        }
+        let per_w_nodes = program_nodes / workers.max(1);
+        let est_vals = (per_w_nodes / 3).min(self.val_limit);
+        let est_eids = (per_w_nodes / 6).min(self.env_limit / 2);
+        let ids_slots = est_vals
+            .saturating_mul(2)
+            .checked_next_power_of_two()
+            .unwrap_or(self.table_cap)
+            .min(self.table_cap);
+        let eids_slots = est_eids
+            .saturating_mul(2)
+            .checked_next_power_of_two()
+            .unwrap_or(self.table_cap)
+            .min(self.table_cap);
+        let ids_bits = ids_slots.trailing_zeros().clamp(11, 25);
+        let eids_bits = eids_slots.trailing_zeros().clamp(14, 25);
+        if ids_bits > 11 || eids_bits > 14 {
+            self.slots.clear();
+            self.uf_parent.clear();
+            self.args.clear();
+            self.env.clear();
+            self.roots.clear();
+            let vec_vals = est_vals.clamp(4_096, 1_048_576);
+            let vec_envs = est_eids.clamp(2_048, 524_288);
+            self.slots.reserve(vec_vals);
+            self.uf_parent.reserve(vec_vals);
+            self.args.reserve(vec_vals.saturating_mul(2));
+            self.env.reserve(vec_envs);
+            self.ids = DenseIndex::with_initial_bits_and_limit(ids_bits, self.table_cap);
+            self.eids = SparseIndex::with_initial_bits_and_limit(eids_bits, self.table_cap);
+            self.init();
+        }
     }
 
     fn with_limits(val_limit: usize, env_limit: usize, table_cap: usize) -> Self {
@@ -782,6 +836,7 @@ impl Heap {
             unit_like: Map::default(),
             levels: Levels::new(),
             telescopes: TelescopeTable::new(),
+            accel_l1: crate::accel_vm::WorkerAccelCache::new(),
             unique: 0,
             memo_src: Vec::new(),
             k_impure_core: Set::default(),
@@ -979,6 +1034,7 @@ impl Heap {
         }
         if clear_telescopes {
             self.telescopes.clear();
+            self.accel_l1.clear();
         }
         self.eq_path_spill.clear();
         if self.eq_path_spill.capacity() > 1_024 {
@@ -998,6 +1054,7 @@ impl Heap {
                 std::mem::take(&mut self.levels)
             });
             let saved_telescopes = std::mem::take(&mut self.telescopes);
+            let saved_accel_l1 = std::mem::take(&mut self.accel_l1);
             *self = Self::with_tuning(
                 self.val_limit,
                 self.env_limit,
@@ -1012,6 +1069,7 @@ impl Heap {
                 self.levels = levels;
             }
             self.telescopes = saved_telescopes;
+            self.accel_l1 = saved_accel_l1;
             self.clear_count = next_clear;
             return;
         }
@@ -1259,6 +1317,20 @@ impl Heap {
         {
             self.clear();
         }
+    }
+}
+
+#[inline]
+fn presize_enabled() -> bool {
+    #[cfg(feature = "native-io")]
+    {
+        use std::sync::OnceLock;
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FLK_NO_PRESIZE").is_none())
+    }
+    #[cfg(not(feature = "native-io"))]
+    {
+        false
     }
 }
 

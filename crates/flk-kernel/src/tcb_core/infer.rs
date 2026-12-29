@@ -1463,8 +1463,16 @@ impl Check<'_> {
                 {
                     let tele_id = self.get_or_compile_telescope(decl_ix as usize, d.ty, d.params);
                     if tele_id != 0 {
-                        let hdr = self.h.telescopes.headers[tele_id as usize];
+                        let mut hdr = self.h.telescopes.headers[tele_id as usize];
                         if VERIFY {
+                            if hdr.all_binders_fast == 0 {
+                                hdr = self.maybe_promote_slow_telescope(
+                                    tele_id,
+                                    decl_ix as usize,
+                                    hdr,
+                                    d.params,
+                                );
+                            }
                             if hdr.all_binders_fast != 0 {
                                 let (next_i, ret_ty) = self.infer_app_tele_fast_verify(
                                     f, hdr, d.params, us, i, n as usize,

@@ -13,8 +13,10 @@ use rustc_hash::FxHashMap as Map;
 use crate::arena::intern::GlobalArena;
 use crate::decl::{CheckConfig, CheckStats};
 #[cfg(feature = "accel-vm")]
-use crate::source::{DeclEntry, List};
+use crate::source::{DeclEntry, Group, List};
 use crate::source::{Name, E};
+#[cfg(all(feature = "accel-vm", any(test, feature = "verify-caches")))]
+use crate::source::{SrcNodeExt as _, OPEN_LEVELS, TAG_BVAR};
 #[cfg(feature = "accel-vm")]
 use crate::telescope::TeleHeader;
 use crate::types::KernelOutcome;
@@ -733,6 +735,141 @@ impl Check<'_> {
             }
         })
     }
+
+    #[cfg(feature = "accel-vm")]
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_def_plan_hit(
+        &mut self,
+        rhs: E,
+        params: List,
+        us: List,
+        args_start: usize,
+        args_len: usize,
+        plan_v: V,
+    ) -> R<()> {
+        if !self.should_verify_cache_hit() {
+            return Ok(());
+        }
+        self.with_cache_verify_flags(false, false, true, |this| {
+            let root = if (this.p.uses(rhs) & OPEN_LEVELS) != 0 {
+                this.root(params, us)
+            } else {
+                0
+            };
+            let expected = this.apply_source_span_v(rhs, root, args_start, args_len);
+            if expected == 0 {
+                let err = this.take_err();
+                return Err(V2Error::invalid(
+                    "CACHE_VERIFY_MISMATCH",
+                    format!("cache verification mismatch: DEF_PLAN replay failed: {err:?}"),
+                ));
+            }
+            if expected != plan_v && !this.eq(expected, plan_v)? {
+                return Err(V2Error::invalid(
+                    "CACHE_VERIFY_MISMATCH",
+                    format!(
+                        "cache verification mismatch: DEF_PLAN {} != apply_source_span {}",
+                        this.describe(plan_v, 4),
+                        this.describe(expected, 4),
+                    ),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "accel-vm")]
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_ret_plan_hit(
+        &mut self,
+        ret_e: E,
+        arity: usize,
+        args_start: usize,
+        params: List,
+        us: List,
+        plan_v: V,
+    ) -> R<()> {
+        if !self.should_verify_cache_hit() {
+            return Ok(());
+        }
+        self.with_cache_verify_flags(false, false, true, |this| {
+            let ret_u = this.p.uses(ret_e);
+            let env = this.build_sparse_ret_env(ret_u, args_start, arity, params, us);
+            let node = this.p.node(ret_e).expr();
+            let expected = if node.tag() == TAG_BVAR {
+                this.slot_v(env, node.b())
+            } else {
+                this.eval_loaded_non_bvar_v(ret_e, node, ret_u, env)
+            };
+            if expected == 0 {
+                let err = this.take_err();
+                return Err(V2Error::invalid(
+                    "CACHE_VERIFY_MISMATCH",
+                    format!("cache verification mismatch: RET_PLAN replay failed: {err:?}"),
+                ));
+            }
+            if expected != plan_v && !this.eq(expected, plan_v)? {
+                return Err(V2Error::invalid(
+                    "CACHE_VERIFY_MISMATCH",
+                    format!(
+                        "cache verification mismatch: RET_PLAN {} != eval_tele_return {}",
+                        this.describe(plan_v, 4),
+                        this.describe(expected, 4),
+                    ),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "accel-vm")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn verify_cases_vm_hit(&mut self, v: V, cases_v: V) -> R<()> {
+        if !self.should_verify_cache_hit() {
+            return Ok(());
+        }
+        self.with_cache_verify_flags(false, false, true, |this| {
+            let expected = this.whnf_uncached(v)?;
+            let got = this.whnf_uncached(cases_v)?;
+            if expected != got && !this.eq(expected, got)? {
+                return Err(V2Error::invalid(
+                    "CACHE_VERIFY_MISMATCH",
+                    format!(
+                        "cache verification mismatch: CasesVm {} (whnf {}) != whnf({}) = {}",
+                        this.describe(cases_v, 4),
+                        this.describe(got, 4),
+                        this.describe(v, 4),
+                        this.describe(expected, 4),
+                    ),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "accel-vm")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn verify_quick_ind_accept(&mut self, g: Group) -> R<()> {
+        if !self.should_verify_cache_hit() {
+            return Ok(());
+        }
+        let saved_limit = self.limit;
+        self.limit = g.first;
+        let res = self.with_cache_verify_flags(false, false, true, |this| this.inductive(g));
+        self.limit = saved_limit;
+        res.map_err(|err| {
+            V2Error::invalid(
+                "CACHE_VERIFY_MISMATCH",
+                format!("cache verification mismatch: quick_ind accepted block rejected by Ring 0 inductive(): {err:?}"),
+            )
+        })
+    }
 }
 
 #[cfg(not(any(test, feature = "verify-caches")))]
@@ -827,6 +964,48 @@ impl Check<'_> {
         _field_idx: u32,
         _cached: V,
     ) -> R<()> {
+        Ok(())
+    }
+
+    #[cfg(feature = "accel-vm")]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_def_plan_hit(
+        &mut self,
+        _rhs: E,
+        _params: List,
+        _us: List,
+        _args_start: usize,
+        _args_len: usize,
+        _plan_v: V,
+    ) -> R<()> {
+        Ok(())
+    }
+
+    #[cfg(feature = "accel-vm")]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_ret_plan_hit(
+        &mut self,
+        _ret_e: E,
+        _arity: usize,
+        _args_start: usize,
+        _params: List,
+        _us: List,
+        _plan_v: V,
+    ) -> R<()> {
+        Ok(())
+    }
+
+    #[cfg(feature = "accel-vm")]
+    #[inline(always)]
+    pub(crate) fn verify_cases_vm_hit(&mut self, _v: V, _cases_v: V) -> R<()> {
+        Ok(())
+    }
+
+    #[cfg(feature = "accel-vm")]
+    #[inline(always)]
+    pub(crate) fn verify_quick_ind_accept(&mut self, _g: Group) -> R<()> {
         Ok(())
     }
 }

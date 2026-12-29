@@ -14,18 +14,20 @@
 
 use crate::level::{LevelView, U};
 use crate::source::{
-    List, Name, ProgramView, SrcNodeExt as _, BVAR_MASK, E, HIGH_USE, OPEN_LEVELS, PARTIAL_BIT,
-    TAG_APP, TAG_BVAR, TAG_CONST, TAG_PI, TAG_SORT,
+    is_def_body_binder_free, DeclKind, DefFast, List, Name, ProgramView, SrcNodeExt as _,
+    BVAR_MASK, E, HIGH_USE, OPEN_LEVELS, PARTIAL_BIT, TAG_APP, TAG_BVAR, TAG_CONST, TAG_FVAR,
+    TAG_PI, TAG_PROJ, TAG_SORT,
 };
 use crate::types::LevelNode;
-use crate::{Check, Env, TransparencyMode, V2Error, Val, ABS, V};
+use crate::{Check, Env, TransparencyMode, V2Error, Val, ABS, NATIVE_DEPTH_LIMIT, V};
 
 /// Maximum leading `TAG_PI` binders compiled per constant telescope.
 pub(crate) const MAX_TELE_ARITY: usize = 32;
 
 // Operand tag layout in `TeleBinder::operand`:
 //   0 .. APP_BASE                : `BVar(operand)` referencing `args[start + k - 1 - operand]`
-//   APP_BASE .. ARROW_BVAR_BASE  : `TeleApp` index (`operand - APP_BASE`)
+//   APP_BASE .. OP_PAT_BASE      : `TeleApp` index (`operand - APP_BASE`)
+//   OP_PAT_BASE .. OP_FALLBACK   : `TelePatNode` root index (`operand - OP_PAT_BASE`)
 //   OP_FALLBACK                  : compound domain (marks telescope `!all_binders_fast`)
 //   ARROW_BVAR_BASE .. +1024     : `BVar(a) -> BVar(b)` (`a in 0..32`, outer `b in 0..32`)
 //   ARROW_PROP_BASE .. +32       : `BVar(a) -> Prop` (`a in 0..32`)
@@ -36,6 +38,7 @@ pub(crate) const MAX_TELE_ARITY: usize = 32;
 //   SORT_GENERAL_BASE .. MONO    : `Sort(src_lvl)` (`src_lvl = operand - SORT_GENERAL_BASE`)
 //   MONO_BASE .. u32::MAX        : `Const(name, [])` (`name = operand - MONO_BASE`)
 const APP_BASE: u32 = 1 << 27;
+const OP_PAT_BASE: u32 = 0x3000_0000;
 const OP_FALLBACK: u32 = 0x5FFF_FFFF;
 const ARROW_BVAR_BASE: u32 = 0x6000_0000;
 const ARROW_PROP_BASE: u32 = ARROW_BVAR_BASE + 1024;
@@ -48,14 +51,29 @@ const MONO_BASE: u32 = 0x8000_0000;
 const MAX_SORT_GENERAL_ID: u32 = MONO_BASE - SORT_GENERAL_BASE;
 const MAX_MONO_NAME: u32 = u32::MAX - MONO_BASE;
 
-// Specialized level-list encodings for `TeleApp`:
-const LVL_MONO: u8 = 0;
-const LVL_ZERO1: u8 = 1;
-const LVL_ONE1: u8 = 2;
-const LVL_PARAM1: u8 = 3;
-const LVL_SUCC_PARAM1: u8 = 4;
-const LVL_PARAM2: u8 = 5;
-const LVL_GENERAL: u8 = 6;
+const HOT_PROMOTE_CALLS: u8 = 8;
+const MAX_PAT_NODES: u8 = 24;
+
+// `TelePatNode::kind` opcodes:
+const PAT_BVAR: u8 = 0;
+const PAT_MONO_CONST: u8 = 1;
+const PAT_POLY_CONST: u8 = 2;
+const PAT_SORT: u8 = 3;
+const PAT_CLOSED: u8 = 4;
+const PAT_FLAT_APP: u8 = 5;
+const PAT_APP_CONST: u8 = 6;
+const PAT_APP_BVAR: u8 = 7;
+const PAT_PROJ: u8 = 8;
+const PAT_ARROW: u8 = 9;
+
+// Specialized level-list encodings for `TeleApp` and `PlanVm`:
+pub(crate) const LVL_MONO: u8 = 0;
+pub(crate) const LVL_ZERO1: u8 = 1;
+pub(crate) const LVL_ONE1: u8 = 2;
+pub(crate) const LVL_PARAM1: u8 = 3;
+pub(crate) const LVL_SUCC_PARAM1: u8 = 4;
+pub(crate) const LVL_PARAM2: u8 = 5;
+pub(crate) const LVL_GENERAL: u8 = 6;
 
 // Return type classifications in `TeleHeader::ret_kind`:
 const RET_BVAR: u8 = 0;
@@ -67,6 +85,7 @@ const RET_SORT_GENERAL: u8 = 5;
 const RET_MONO_CONST: u8 = 6;
 const RET_APP_CONST: u8 = 7;
 const RET_EXPR: u8 = 8;
+const RET_BINDER_FREE: u8 = 9;
 
 /// 8-byte compiled telescope binder (8 binders per 64B cache line; only allocated for
 /// `all_binders_fast` telescopes).
@@ -110,14 +129,32 @@ pub(crate) struct TeleHeader {
 
 const _: () = assert!(std::mem::size_of::<TeleHeader>() == 24);
 
-const TELE_NOT_PI: u32 = u32::MAX;
+/// 16-byte compiled nested domain pattern node (4 nodes per 64B cache line; lazily compiled
+/// on hot `>= HOT_PROMOTE_CALLS` slow telescopes).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TelePatNode {
+    pub(crate) a: u32,
+    pub(crate) b: u32,
+    pub(crate) c: u32,
+    pub(crate) p0: u16,
+    pub(crate) kind: u8,
+    pub(crate) aux: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<TelePatNode>() == 16);
+
+pub(crate) const TELE_NOT_PI: u32 = u32::MAX;
 
 /// Worker-local compiled telescope cache (persists across `Heap::clear()`).
 pub(crate) struct TelescopeTable {
-    by_decl: Vec<u32>,
+    pub(crate) by_decl: Vec<u32>,
     pub(crate) headers: Vec<TeleHeader>,
     pub(crate) binders: Vec<TeleBinder>,
     pub(crate) apps: Vec<TeleApp>,
+    pub(crate) pats: Vec<TelePatNode>,
+    pub(crate) slow_hits: Vec<u8>,
+    pub(crate) used_masks: Vec<u32>,
+    pub(crate) decl_ixs: Vec<u32>,
 }
 
 impl Default for TelescopeTable {
@@ -142,6 +179,10 @@ impl TelescopeTable {
             }],
             binders: Vec::new(),
             apps: Vec::new(),
+            pats: Vec::new(),
+            slow_hits: vec![0],
+            used_masks: vec![0],
+            decl_ixs: vec![u32::MAX],
         }
     }
 
@@ -158,6 +199,22 @@ impl TelescopeTable {
         self.apps.clear();
         if self.apps.capacity() > 8_192 {
             self.apps.shrink_to(512);
+        }
+        self.pats.clear();
+        if self.pats.capacity() > 16_384 {
+            self.pats.shrink_to(512);
+        }
+        self.slow_hits.truncate(1);
+        if self.slow_hits.capacity() > 4_096 {
+            self.slow_hits.shrink_to(256);
+        }
+        self.used_masks.truncate(1);
+        if self.used_masks.capacity() > 4_096 {
+            self.used_masks.shrink_to(256);
+        }
+        self.decl_ixs.truncate(1);
+        if self.decl_ixs.capacity() > 4_096 {
+            self.decl_ixs.shrink_to(256);
         }
     }
 
@@ -176,7 +233,7 @@ fn param_index_of(params: &[u32], name: u32) -> Option<u16> {
 }
 
 #[inline]
-fn classify_level_node(levels: &[LevelNode], lvl_id: u32, params: &[u32]) -> (u8, u16) {
+pub(crate) fn classify_level_node(levels: &[LevelNode], lvl_id: u32, params: &[u32]) -> (u8, u16) {
     if lvl_id == 0 {
         return (LVL_ZERO1, 0);
     }
@@ -204,7 +261,11 @@ fn classify_level_node(levels: &[LevelNode], lvl_id: u32, params: &[u32]) -> (u8
 }
 
 #[inline]
-fn classify_level_list(p: &ProgramView<'_>, src_list: List, params: &[u32]) -> (u8, u16, u16) {
+pub(crate) fn classify_level_list(
+    p: &ProgramView<'_>,
+    src_list: List,
+    params: &[u32],
+) -> (u8, u16, u16) {
     if src_list == 0 {
         return (LVL_MONO, 0, 0);
     }
@@ -234,7 +295,7 @@ fn classify_level_list(p: &ProgramView<'_>, src_list: List, params: &[u32]) -> (
 /// `RET_EXPR`) so the canonical `eval` path surfaces the exact error even under out-of-order
 /// `AnyPlace` or parallel execution.
 #[inline]
-fn valid_const_in_decl_type(
+pub(crate) fn valid_const_in_decl_type(
     p: &ProgramView<'_>,
     decl_ix: usize,
     name: Name,
@@ -351,7 +412,7 @@ fn compile_binder_operand(
             }
         }
         TAG_APP => {
-            if (apps.len() as u32) < (OP_FALLBACK - APP_BASE) {
+            if (apps.len() as u32) < (OP_PAT_BASE - APP_BASE) {
                 if let Some(tapp) = try_compile_flat_app(p, decl_ix, dom_e, params, depth, 8) {
                     let idx = apps.len() as u32;
                     apps.push(tapp);
@@ -398,6 +459,9 @@ impl Check<'_> {
 
     #[inline(never)]
     fn compile_telescope_slow(&mut self, decl_ix: usize, root_pi: E, params: List) -> u32 {
+        if let Some(imported_id) = self.try_import_shared_telescope(decl_ix) {
+            return imported_id;
+        }
         let first = self.p.node(root_pi).expr();
         if decl_ix >= self.h.telescopes.by_decl.len() {
             let need = (decl_ix + 1).max(self.p.decls.len().min(decl_ix + 4096));
@@ -405,6 +469,7 @@ impl Check<'_> {
         }
         if first.tag() != TAG_PI {
             self.h.telescopes.by_decl[decl_ix] = TELE_NOT_PI;
+            self.publish_shared_telescope_not_pi(decl_ix);
             return 0;
         }
         let param_slice = self.p.decl_lists.get(params);
@@ -413,13 +478,29 @@ impl Check<'_> {
         let mut cur = root_pi;
         let mut arity = 0usize;
         let mut all_fast = true;
+        let mut used_mask = 0u32;
         while arity < MAX_TELE_ARITY {
             let node = self.p.node(cur).expr();
             if node.tag() != TAG_PI {
                 break;
             }
+            let dom_e = node.a();
+            let du = self.p.uses(dom_e);
+            if arity > 0 && (du & BVAR_MASK) != 0 {
+                if (du & HIGH_USE) != 0 {
+                    used_mask |= ((1u64 << arity) - 1) as u32;
+                } else {
+                    let mut b = du & crate::source::LOW_USE_MASK;
+                    while b != 0 {
+                        let bv = b.trailing_zeros() as usize;
+                        if bv < arity {
+                            used_mask |= 1u32 << (arity - 1 - bv);
+                        }
+                        b &= b - 1;
+                    }
+                }
+            }
             if all_fast {
-                let dom_e = node.a();
                 let operand = compile_binder_operand(
                     &mut self.h.telescopes.apps,
                     self.p,
@@ -446,7 +527,25 @@ impl Check<'_> {
         let ret_slot = self.p.node(cur);
         let ret_node = ret_slot.expr();
         let ret_uses = ret_slot.uses;
-        let (ret_kind, ret_a, ret_b) = match ret_node.tag() {
+        if arity > 0 && (ret_uses & BVAR_MASK) != 0 {
+            if (ret_uses & HIGH_USE) != 0 {
+                used_mask |= if arity >= 32 {
+                    u32::MAX
+                } else {
+                    (1u32 << arity) - 1
+                };
+            } else {
+                let mut b = ret_uses & crate::source::LOW_USE_MASK;
+                while b != 0 {
+                    let bv = b.trailing_zeros() as usize;
+                    if bv < arity {
+                        used_mask |= 1u32 << (arity - 1 - bv);
+                    }
+                    b &= b - 1;
+                }
+            }
+        }
+        let (mut ret_kind, ret_a, ret_b) = match ret_node.tag() {
             TAG_BVAR if (ret_node.b() as usize) < arity => (RET_BVAR, ret_node.b(), 0),
             TAG_SORT => {
                 let lvl = ret_node.b();
@@ -467,7 +566,7 @@ impl Check<'_> {
             }
             TAG_APP => {
                 if let Some(tapp) =
-                    try_compile_flat_app(self.p, decl_ix, cur, param_slice, arity, 4)
+                    try_compile_flat_app(self.p, decl_ix, cur, param_slice, arity, 8)
                 {
                     if tapp.lvl_kind != LVL_GENERAL {
                         let app_idx = self.h.telescopes.apps.len() as u32;
@@ -482,9 +581,15 @@ impl Check<'_> {
             }
             _ => (RET_EXPR, cur, ret_uses),
         };
+        if ret_kind == RET_EXPR && (ret_uses & BVAR_MASK) != 0 && bf_ret_enabled() {
+            let mut fuel = 32u8;
+            if is_def_body_binder_free(self.p.nodes, cur, arity, 16, &mut fuel) {
+                ret_kind = RET_BINDER_FREE;
+            }
+        }
 
         let id = self.h.telescopes.headers.len() as u32;
-        self.h.telescopes.headers.push(TeleHeader {
+        let hdr = TeleHeader {
             binder_start: binder_start as u32,
             ret_a,
             ret_b,
@@ -493,8 +598,17 @@ impl Check<'_> {
             arity: arity as u16,
             ret_kind,
             all_binders_fast: u8::from(all_fast),
-        });
+        };
+        self.h.telescopes.headers.push(hdr);
+        self.h.telescopes.slow_hits.push(0);
+        self.h.telescopes.used_masks.push(used_mask);
+        self.h.telescopes.decl_ixs.push(decl_ix as u32);
+        debug_assert_eq!(
+            self.h.telescopes.headers.len(),
+            self.h.telescopes.slow_hits.len()
+        );
         self.h.telescopes.by_decl[decl_ix] = id;
+        self.publish_shared_telescope(decl_ix, hdr, used_mask, binder_start, apps_start);
         id
     }
 
@@ -784,7 +898,7 @@ impl Check<'_> {
     }
 
     #[inline]
-    fn build_sparse_ret_env(
+    pub(crate) fn build_sparse_ret_env(
         &mut self,
         uses: u32,
         start: usize,
@@ -916,7 +1030,7 @@ impl Check<'_> {
         let op = binder.operand;
         let dom = if op < APP_BASE {
             self.h.args[start + k - 1 - op as usize]
-        } else if op < OP_FALLBACK {
+        } else if op < OP_PAT_BASE {
             let tapp = self.h.telescopes.apps[(op - APP_BASE) as usize];
             self.gather_tele_app(tapp, start, k, params, us, sub)
         } else if op >= MONO_BASE {
@@ -933,8 +1047,10 @@ impl Check<'_> {
     }
 
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     fn eval_tele_return(
         &mut self,
+        decl_ix: usize,
         hdr: TeleHeader,
         steps: usize,
         start: usize,
@@ -968,7 +1084,26 @@ impl Check<'_> {
                     let tapp = self.h.telescopes.apps[hdr.ret_a as usize];
                     self.gather_tele_app(tapp, start, steps, params, us, sub)
                 }
+                RET_BINDER_FREE if self.depth < NATIVE_DEPTH_LIMIT => {
+                    if let Some(v) = self
+                        .try_eval_ret_plan_args_v(decl_ix, hdr.ret_e, steps, start, params, us, sub)
+                    {
+                        return v;
+                    }
+                    let root = if (hdr.ret_b & OPEN_LEVELS) != 0 {
+                        self.root(params, us)
+                    } else {
+                        0
+                    };
+                    let expr = self.p.node(hdr.ret_e).expr();
+                    self.eval_binder_free_loaded_v(hdr.ret_e, expr, hdr.ret_b, root, start, steps)
+                }
                 _ => {
+                    if let Some(v) = self
+                        .try_eval_ret_plan_args_v(decl_ix, hdr.ret_e, steps, start, params, us, sub)
+                    {
+                        return v;
+                    }
                     let env = self.build_sparse_ret_env(hdr.ret_b, start, steps, params, us);
                     let node = self.p.node(hdr.ret_e).expr();
                     if node.tag() == TAG_BVAR {
@@ -1076,9 +1211,23 @@ impl Check<'_> {
                 if actual != expected && !self.verify_eq_or_mismatch(x, actual, expected) {
                     return (start + k, 0);
                 }
-            } else if op < OP_FALLBACK {
+            } else if op < OP_PAT_BASE {
                 let tapp = self.h.telescopes.apps[(op - APP_BASE) as usize];
                 if !self.check_tele_app(tapp, x, actual, start, k, params, us, &mut sub) {
+                    return (start + k, 0);
+                }
+            } else if op < OP_FALLBACK {
+                if !self.check_tele_pat(
+                    op - OP_PAT_BASE,
+                    binder,
+                    x,
+                    actual,
+                    start,
+                    k,
+                    params,
+                    us,
+                    &mut sub,
+                ) {
                     return (start + k, 0);
                 }
             } else if op >= MONO_BASE {
@@ -1145,7 +1294,16 @@ impl Check<'_> {
             };
         }
 
-        let ty = self.eval_tele_return(hdr, steps, start, params, us, &mut sub);
+        let decl_ix = if hdr.ret_kind >= RET_EXPR {
+            if let Val::Const(cn, _) = self.node(f) {
+                self.p.by_name[cn as usize] as usize
+            } else {
+                usize::MAX
+            }
+        } else {
+            usize::MAX
+        };
+        let ty = self.eval_tele_return(decl_ix, hdr, steps, start, params, us, &mut sub);
         (start + steps, ty)
     }
 
@@ -1160,10 +1318,1050 @@ impl Check<'_> {
         n: usize,
     ) -> (usize, V) {
         let hdr = self.h.telescopes.headers[tele_id as usize];
+        let decl_ix = self.h.telescopes.decl_ixs[tele_id as usize] as usize;
         let steps = n.min(hdr.arity as usize);
         let mut sub = u32::MAX;
-        let ty = self.eval_tele_return(hdr, steps, start, params, us, &mut sub);
+        let ty = self.eval_tele_return(decl_ix, hdr, steps, start, params, us, &mut sub);
         (start + steps, ty)
+    }
+
+    #[inline(always)]
+    pub(crate) fn maybe_promote_slow_telescope(
+        &mut self,
+        tele_id: u32,
+        decl_ix: usize,
+        hdr: TeleHeader,
+        params: List,
+    ) -> TeleHeader {
+        let tid = tele_id as usize;
+        let hits = self.h.telescopes.slow_hits[tid];
+        if hits == u8::MAX {
+            return hdr;
+        }
+        let next = hits + 1;
+        self.h.telescopes.slow_hits[tid] = next;
+        if next < HOT_PROMOTE_CALLS {
+            return hdr;
+        }
+        self.promote_slow_telescope_cold(tele_id, decl_ix, params)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn promote_slow_telescope_cold(
+        &mut self,
+        tele_id: u32,
+        decl_ix: usize,
+        params: List,
+    ) -> TeleHeader {
+        let tid = tele_id as usize;
+        if !pat_enabled()
+            || (!promote_ret_expr_enabled() && self.h.telescopes.headers[tid].ret_kind == RET_EXPR)
+        {
+            self.h.telescopes.slow_hits[tid] = u8::MAX;
+            return self.h.telescopes.headers[tid];
+        }
+        let hdr = self.h.telescopes.headers[tid];
+        if let Ok(opt_hdr) =
+            self.try_import_or_bump_shared_tele_promo(tele_id, decl_ix, hdr, HOT_PROMOTE_CALLS)
+        {
+            return opt_hdr.unwrap_or(hdr);
+        }
+        let arity = hdr.arity as usize;
+        let param_slice = self.p.decl_lists.get(params);
+        let binder_mark = self.h.telescopes.binders.len();
+        let apps_mark = self.h.telescopes.apps.len();
+        let pats_mark = self.h.telescopes.pats.len();
+
+        let mut cur = hdr.root_pi;
+        let mut ok = true;
+        for depth in 0..arity {
+            let node = self.p.node(cur).expr();
+            if node.tag() != TAG_PI {
+                ok = false;
+                break;
+            }
+            let dom_e = node.a();
+            let mut operand = compile_binder_operand(
+                &mut self.h.telescopes.apps,
+                self.p,
+                decl_ix,
+                dom_e,
+                param_slice,
+                depth,
+            );
+            if operand == OP_FALLBACK
+                && (self.h.telescopes.pats.len() as u32) < (OP_FALLBACK - OP_PAT_BASE - 64)
+            {
+                let pat_root = self.h.telescopes.pats.len();
+                self.h.telescopes.pats.push(TelePatNode::default());
+                let mut fuel = MAX_PAT_NODES;
+                if compile_pat_into_slot(
+                    &mut self.h.telescopes.pats,
+                    &mut self.h.telescopes.apps,
+                    self.p,
+                    decl_ix,
+                    dom_e,
+                    param_slice,
+                    depth,
+                    0,
+                    &mut fuel,
+                    pat_root,
+                ) {
+                    operand = OP_PAT_BASE + pat_root as u32;
+                } else {
+                    self.h.telescopes.pats.truncate(pat_root);
+                }
+            }
+            if operand == OP_FALLBACK {
+                ok = false;
+                break;
+            }
+            self.h
+                .telescopes
+                .binders
+                .push(TeleBinder { operand, dom_e });
+            cur = node.b();
+        }
+
+        if !ok {
+            self.h.telescopes.binders.truncate(binder_mark);
+            self.h.telescopes.apps.truncate(apps_mark);
+            self.h.telescopes.pats.truncate(pats_mark);
+            self.h.telescopes.slow_hits[tid] = u8::MAX;
+            self.publish_shared_tele_promo(decl_ix, None);
+            return hdr;
+        }
+
+        let mut promoted = hdr;
+        promoted.binder_start = binder_mark as u32;
+        promoted.all_binders_fast = 1;
+        self.h.telescopes.headers[tid] = promoted;
+        self.h.telescopes.slow_hits[tid] = u8::MAX;
+        self.publish_shared_tele_promo(
+            decl_ix,
+            Some((promoted, binder_mark, apps_mark, pats_mark)),
+        );
+        promoted
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn match_pat_levels(
+        &mut self,
+        act_us: List,
+        lvl_kind: u8,
+        packed_p: u16,
+        src_lvl_list: List,
+        params: List,
+        us: List,
+        sub: &mut u32,
+    ) -> Option<bool> {
+        match lvl_kind {
+            LVL_MONO => Some(act_us == 0),
+            LVL_ZERO1 => {
+                let s = self.h.levels.lists.get(act_us);
+                Some(s.len() == 1 && s[0] == 0)
+            }
+            LVL_ONE1 => {
+                let s = self.h.levels.lists.get(act_us);
+                Some(s.len() == 1 && s[0] == 1)
+            }
+            LVL_PARAM1 => {
+                let u0 = self.h.levels.lists.get(us)[packed_p as usize];
+                let s = self.h.levels.lists.get(act_us);
+                Some(s.len() == 1 && s[0] == u0)
+            }
+            LVL_SUCC_PARAM1 => {
+                let u0 = self.h.levels.lists.get(us)[packed_p as usize];
+                let s = self.h.levels.lists.get(act_us);
+                if s.len() != 1 {
+                    return Some(false);
+                }
+                Some(matches!(self.h.levels.view_node(s[0]), LevelView::Succ(x) if x == u0))
+            }
+            LVL_PARAM2 => {
+                let us_slice = self.h.levels.lists.get(us);
+                let u0 = us_slice[(packed_p & 0xFF) as usize];
+                let u1 = us_slice[(packed_p >> 8) as usize];
+                let s = self.h.levels.lists.get(act_us);
+                Some(s.len() == 2 && s[0] == u0 && s[1] == u1)
+            }
+            _ => {
+                let s = self.tele_sub(params, us, sub);
+                match self.h.levels.apply(self.p, src_lvl_list, s) {
+                    Ok(exp) => Some(act_us == exp),
+                    Err(err) => {
+                        self.fail_v(err);
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    /// Frameless iterative `TelePatNode` matcher against `actual` (`Val`).
+    /// Never rejects: returns `true` only when `actual` is guaranteed definitionally equal to
+    /// `eval(binder.dom_e)`, and `false` on any mismatch or error (`self.last_err`).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn match_tele_pat_exactly(
+        &mut self,
+        pat_root: u32,
+        mut cur_val: V,
+        start: usize,
+        k: usize,
+        params: List,
+        us: List,
+        sub: &mut u32,
+    ) -> bool {
+        let reg_top = start + k - 1;
+        let pure_uf = self.transparency == TransparencyMode::All;
+        let mut waiting = [(0u32, 0u32); 32];
+        let mut wlen = 0usize;
+        let mut cur_pat = pat_root;
+
+        loop {
+            let pat = self.h.telescopes.pats[cur_pat as usize];
+            let matched = match pat.kind {
+                PAT_BVAR => {
+                    let exp = self.h.args[reg_top - pat.a as usize];
+                    cur_val == exp || (pure_uf && self.h.uf_same(cur_val, exp))
+                }
+                PAT_MONO_CONST => {
+                    matches!(self.node(cur_val), Val::Const(an, 0) if an == pat.a)
+                }
+                PAT_POLY_CONST => {
+                    if let Val::Const(an, a_us) = self.node(cur_val) {
+                        if an == pat.a {
+                            let Some(ok) = self
+                                .match_pat_levels(a_us, pat.aux, pat.p0, pat.b, params, us, sub)
+                            else {
+                                return false;
+                            };
+                            ok
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                PAT_SORT => match pat.aux {
+                    LVL_ZERO1 => cur_val == 1,
+                    LVL_ONE1 => matches!(self.node(cur_val), Val::Sort(1)),
+                    LVL_PARAM1 => {
+                        let u0 = self.h.levels.lists.get(us)[pat.p0 as usize];
+                        matches!(self.node(cur_val), Val::Sort(au) if au == u0)
+                    }
+                    LVL_SUCC_PARAM1 => {
+                        if let Val::Sort(au) = self.node(cur_val) {
+                            let u0 = self.h.levels.lists.get(us)[pat.p0 as usize];
+                            matches!(self.h.levels.view_node(au), LevelView::Succ(x) if x == u0)
+                        } else {
+                            false
+                        }
+                    }
+                    _ => {
+                        let s = self.tele_sub(params, us, sub);
+                        let Ok(exp_u) = self.h.levels.instantiate(self.p, pat.a, s) else {
+                            return false;
+                        };
+                        matches!(self.node(cur_val), Val::Sort(au) if au == exp_u)
+                    }
+                },
+                PAT_CLOSED => {
+                    let env0 = if (pat.b & OPEN_LEVELS) != 0 {
+                        self.root(params, us)
+                    } else {
+                        0
+                    };
+                    let cexpr = self.p.node(pat.a).expr();
+                    let exp = self.eval_loaded_non_bvar_v(pat.a, cexpr, pat.b, env0);
+                    if exp == 0 {
+                        return false;
+                    }
+                    cur_val == exp || (pure_uf && self.h.uf_same(cur_val, exp))
+                }
+                PAT_FLAT_APP => {
+                    let tapp = self.h.telescopes.apps[pat.a as usize];
+                    if let Val::App(act_h, act_s, act_len) = self.node(cur_val) {
+                        if act_len == u32::from(tapp.arity) {
+                            if let Val::Const(an, a_us) = self.node(act_h) {
+                                if an == tapp.head_name {
+                                    let Some(lvl_ok) =
+                                        self.match_tele_level_list(a_us, &tapp, params, us, sub)
+                                    else {
+                                        return false;
+                                    };
+                                    if lvl_ok {
+                                        let act_base = act_s as usize;
+                                        let mut ops = tapp.bvars;
+                                        let mut all_eq = true;
+                                        for j in 0..tapp.arity as usize {
+                                            let bv = (ops & 0xFF) as usize;
+                                            ops >>= 8;
+                                            let a = self.h.args[act_base + j];
+                                            let b = self.h.args[reg_top - bv];
+                                            if a != b && !(pure_uf && self.h.uf_same(a, b)) {
+                                                all_eq = false;
+                                                break;
+                                            }
+                                        }
+                                        all_eq
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                PAT_APP_CONST => {
+                    let arity = (pat.aux >> 3) as usize;
+                    let lk = pat.aux & 0x7;
+                    if let Val::App(act_h, act_s, act_len) = self.node(cur_val) {
+                        if act_len as usize == arity {
+                            if let Val::Const(an, a_us) = self.node(act_h) {
+                                if an == pat.a {
+                                    let Some(lvl_ok) = self
+                                        .match_pat_levels(a_us, lk, pat.p0, pat.b, params, us, sub)
+                                    else {
+                                        return false;
+                                    };
+                                    if lvl_ok {
+                                        if wlen + (arity - 1) > waiting.len() {
+                                            return false;
+                                        }
+                                        let act_base = act_s as usize;
+                                        for j in (1..arity).rev() {
+                                            waiting[wlen] =
+                                                (self.h.args[act_base + j], pat.c + j as u32);
+                                            wlen += 1;
+                                        }
+                                        cur_val = self.h.args[act_base];
+                                        cur_pat = pat.c;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    false
+                }
+                PAT_APP_BVAR => {
+                    let arity = pat.aux as usize;
+                    let head_v = self.h.args[reg_top - pat.a as usize];
+                    if let Val::App(act_h, act_s, act_len) = self.node(cur_val) {
+                        let act_base = act_s as usize;
+                        match self.node(head_v) {
+                            Val::App(hg, hs, hlen) => {
+                                let hl = hlen as usize;
+                                if act_len as usize == hl + arity
+                                    && (act_h == hg || (pure_uf && self.h.uf_same(act_h, hg)))
+                                    && wlen + (arity - 1) <= waiting.len()
+                                {
+                                    let h_base = hs as usize;
+                                    let mut pfx_ok = true;
+                                    for j in 0..hl {
+                                        let a = self.h.args[act_base + j];
+                                        let b = self.h.args[h_base + j];
+                                        if a != b && !(pure_uf && self.h.uf_same(a, b)) {
+                                            pfx_ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if pfx_ok {
+                                        for j in (1..arity).rev() {
+                                            waiting[wlen] =
+                                                (self.h.args[act_base + hl + j], pat.c + j as u32);
+                                            wlen += 1;
+                                        }
+                                        cur_val = self.h.args[act_base + hl];
+                                        cur_pat = pat.c;
+                                        continue;
+                                    }
+                                }
+                            }
+                            Val::Sort(_)
+                            | Val::Local(..)
+                            | Val::Const(..)
+                            | Val::Pi(..)
+                            | Val::Lam(..)
+                            | Val::Let(..)
+                            | Val::Proj(..)
+                            | Val::Small(_)
+                            | Val::Big(_)
+                            | Val::Str(_)
+                            | Val::Bytes(_) => {
+                                if act_len as usize == arity
+                                    && (act_h == head_v
+                                        || (pure_uf && self.h.uf_same(act_h, head_v)))
+                                    && wlen + (arity - 1) <= waiting.len()
+                                {
+                                    for j in (1..arity).rev() {
+                                        waiting[wlen] =
+                                            (self.h.args[act_base + j], pat.c + j as u32);
+                                        wlen += 1;
+                                    }
+                                    cur_val = self.h.args[act_base];
+                                    cur_pat = pat.c;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    false
+                }
+                PAT_PROJ => {
+                    if let Val::Proj(sn, fi, inner_v) = self.node(cur_val) {
+                        if sn == pat.a && fi == pat.b {
+                            cur_val = inner_v;
+                            cur_pat = pat.c;
+                            continue;
+                        }
+                    }
+                    false
+                }
+                PAT_ARROW => {
+                    if let Val::Pi(act_d, act_s) = self.node(cur_val) {
+                        if (act_s.0 & ABS) == 0 && wlen < waiting.len() {
+                            let bslot = self.p.node(act_s.0);
+                            if (bslot.uses & 1) == 0 {
+                                let act_cod = self.inst_v(act_s, 1);
+                                if act_cod != 0 {
+                                    waiting[wlen] = (act_cod, pat.b);
+                                    wlen += 1;
+                                    cur_val = act_d;
+                                    cur_pat = pat.a;
+                                    continue;
+                                } else if self.last_err.is_some() {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    false
+                }
+                _ => false,
+            };
+            if !matched {
+                return false;
+            }
+            if wlen == 0 {
+                return true;
+            }
+            wlen -= 1;
+            let next_pair = waiting[wlen];
+            cur_val = next_pair.0;
+            cur_pat = next_pair.1;
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn check_tele_pat(
+        &mut self,
+        pat_root: u32,
+        binder: TeleBinder,
+        x: V,
+        actual: V,
+        start: usize,
+        k: usize,
+        params: List,
+        us: List,
+        sub: &mut u32,
+    ) -> bool {
+        if self.match_tele_pat_exactly(pat_root, actual, start, k, params, us, sub) {
+            #[cfg(debug_assertions)]
+            {
+                let slot = self.p.node(binder.dom_e);
+                let env = self.build_sparse_ret_env(slot.uses, start, k, params, us);
+                let dom = self.eval_loaded_non_bvar_v(binder.dom_e, slot.expr(), slot.uses, env);
+                debug_assert!(
+                    dom != 0 && (actual == dom || self.eq_opt(actual, dom) == Some(true)),
+                    "TelePatNode unsound match on dom_e={}",
+                    binder.dom_e
+                );
+            }
+            return true;
+        }
+        if self.last_err.is_some() {
+            return false;
+        }
+        self.check_binder_leaf_miss(binder, x, actual, start, k, params, us, sub)
+    }
+}
+
+#[cfg(feature = "accel-vm")]
+pub(crate) fn unbase_tele_for_share(
+    t: &TelescopeTable,
+    mut hdr: TeleHeader,
+    binder_start: usize,
+    apps_start: usize,
+) -> (TeleHeader, Box<[TeleBinder]>, Box<[TeleApp]>) {
+    let apps: Box<[TeleApp]> = t.apps[apps_start..].into();
+    let app_base_off = apps_start as u32;
+    let mut binders: Vec<TeleBinder> = Vec::new();
+    if hdr.all_binders_fast != 0 {
+        binders.extend_from_slice(&t.binders[binder_start..binder_start + hdr.arity as usize]);
+        for b in &mut binders {
+            if (APP_BASE..OP_PAT_BASE).contains(&b.operand) {
+                b.operand -= app_base_off;
+            }
+        }
+    }
+    hdr.binder_start = 0;
+    if hdr.ret_kind == RET_APP_CONST {
+        hdr.ret_a -= app_base_off;
+    }
+    (hdr, binders.into_boxed_slice(), apps)
+}
+
+#[cfg(feature = "accel-vm")]
+pub(crate) fn unbase_tele_promo_for_share(
+    t: &TelescopeTable,
+    hdr: TeleHeader,
+    binder_start: usize,
+    apps_start: usize,
+    pats_start: usize,
+) -> crate::accel_vm::code_store::SharedTelePromo {
+    let app_base_off = apps_start as u32;
+    let pat_base_off = pats_start as u32;
+    let apps: Box<[TeleApp]> = t.apps[apps_start..].into();
+    let mut pats: Vec<TelePatNode> = t.pats[pats_start..].to_vec();
+    for p in &mut pats {
+        match p.kind {
+            PAT_FLAT_APP => p.a -= app_base_off,
+            PAT_PROJ => p.c -= pat_base_off,
+            PAT_ARROW => {
+                p.a -= pat_base_off;
+                p.b -= pat_base_off;
+            }
+            PAT_APP_CONST | PAT_APP_BVAR => p.c -= pat_base_off,
+            _ => {}
+        }
+    }
+    let mut binders: Vec<TeleBinder> =
+        t.binders[binder_start..binder_start + hdr.arity as usize].to_vec();
+    for b in &mut binders {
+        if (APP_BASE..OP_PAT_BASE).contains(&b.operand) {
+            b.operand -= app_base_off;
+        } else if (OP_PAT_BASE..OP_FALLBACK).contains(&b.operand) {
+            b.operand -= pat_base_off;
+        }
+    }
+    crate::accel_vm::code_store::SharedTelePromo {
+        binders: binders.into_boxed_slice(),
+        apps,
+        pats: pats.into_boxed_slice(),
+    }
+}
+
+#[cfg(feature = "accel-vm")]
+pub(crate) fn relocate_imported_tele_promo(
+    t: &mut TelescopeTable,
+    tele_id: u32,
+    mut hdr: TeleHeader,
+    promo: &crate::accel_vm::code_store::SharedTelePromo,
+) -> TeleHeader {
+    let app_off = t.apps.len() as u32;
+    let pat_off = t.pats.len() as u32;
+    let binder_off = t.binders.len() as u32;
+    if (pat_off as usize).saturating_add(promo.pats.len()) >= (OP_FALLBACK - OP_PAT_BASE) as usize
+        || (app_off as usize).saturating_add(promo.apps.len()) >= (OP_PAT_BASE - APP_BASE) as usize
+    {
+        return hdr;
+    }
+    t.apps.extend_from_slice(&promo.apps);
+    for &p in &promo.pats {
+        let mut lp = p;
+        match lp.kind {
+            PAT_FLAT_APP => lp.a += app_off,
+            PAT_PROJ => lp.c += pat_off,
+            PAT_ARROW => {
+                lp.a += pat_off;
+                lp.b += pat_off;
+            }
+            PAT_APP_CONST | PAT_APP_BVAR => lp.c += pat_off,
+            _ => {}
+        }
+        t.pats.push(lp);
+    }
+    for &b in &promo.binders {
+        let mut lb = b;
+        if (APP_BASE..OP_PAT_BASE).contains(&lb.operand) {
+            lb.operand += app_off;
+        } else if (OP_PAT_BASE..OP_FALLBACK).contains(&lb.operand) {
+            lb.operand += pat_off;
+        }
+        t.binders.push(lb);
+    }
+    hdr.binder_start = binder_off;
+    hdr.all_binders_fast = 1;
+    t.headers[tele_id as usize] = hdr;
+    t.slow_hits[tele_id as usize] = u8::MAX;
+    hdr
+}
+
+#[cfg(feature = "accel-vm")]
+pub(crate) fn relocate_imported_tele(
+    t: &mut TelescopeTable,
+    decl_ix: usize,
+    mut hdr: TeleHeader,
+    used_mask: u32,
+    binders: &[TeleBinder],
+    apps: &[TeleApp],
+    promo: Option<&crate::accel_vm::code_store::SharedTelePromo>,
+) -> u32 {
+    let app_off = t.apps.len() as u32;
+    let binder_off = t.binders.len() as u32;
+    t.apps.extend_from_slice(apps);
+    if hdr.all_binders_fast != 0 {
+        for &b in binders {
+            let mut lb = b;
+            if (APP_BASE..OP_PAT_BASE).contains(&lb.operand) {
+                lb.operand += app_off;
+            }
+            t.binders.push(lb);
+        }
+        hdr.binder_start = binder_off;
+    }
+    if hdr.ret_kind == RET_APP_CONST {
+        hdr.ret_a += app_off;
+    }
+    let id = t.headers.len() as u32;
+    t.headers.push(hdr);
+    t.slow_hits.push(0);
+    t.used_masks.push(used_mask);
+    t.decl_ixs.push(decl_ix as u32);
+    t.by_decl[decl_ix] = id;
+    if hdr.all_binders_fast == 0 {
+        if let Some(pr) = promo {
+            let _ = relocate_imported_tele_promo(t, id, hdr, pr);
+        }
+    }
+    id
+}
+
+#[inline]
+fn pat_enabled() -> bool {
+    #[cfg(feature = "native-io")]
+    {
+        use std::sync::OnceLock;
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FLK_NO_PAT").is_none())
+    }
+    #[cfg(not(feature = "native-io"))]
+    {
+        true
+    }
+}
+
+#[inline]
+fn bf_ret_enabled() -> bool {
+    #[cfg(feature = "native-io")]
+    {
+        use std::sync::OnceLock;
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FLK_NO_BF_RET").is_none())
+    }
+    #[cfg(not(feature = "native-io"))]
+    {
+        true
+    }
+}
+
+#[inline]
+fn promote_ret_expr_enabled() -> bool {
+    #[cfg(feature = "native-io")]
+    {
+        use std::sync::OnceLock;
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FLK_NO_PROMOTE_RET_EXPR").is_none())
+    }
+    #[cfg(not(feature = "native-io"))]
+    {
+        true
+    }
+}
+
+pub(crate) fn level_node_declared_in(
+    levels: &[LevelNode],
+    lvl_id: u32,
+    params: &[u32],
+    fuel: &mut u8,
+) -> bool {
+    if lvl_id == 0 {
+        return true;
+    }
+    if *fuel == 0 {
+        return false;
+    }
+    *fuel -= 1;
+    let Some(&node) = levels.get(lvl_id as usize) else {
+        return false;
+    };
+    match node {
+        LevelNode::Zero => true,
+        LevelNode::Param(n) => params.contains(&n.0),
+        LevelNode::Succ(inner) => level_node_declared_in(levels, inner.0, params, fuel),
+        LevelNode::Max(a, b) | LevelNode::IMax(a, b) => {
+            level_node_declared_in(levels, a.0, params, fuel)
+                && level_node_declared_in(levels, b.0, params, fuel)
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn level_list_declared_in(p: &ProgramView<'_>, src_list: List, params: &[u32]) -> bool {
+    if src_list == 0 {
+        return true;
+    }
+    let mut fuel = 32u8;
+    for &lvl in p.lists.get(src_list) {
+        if !level_node_declared_in(p.levels, lvl, params, &mut fuel) {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_pat_into_slot(
+    pats: &mut Vec<TelePatNode>,
+    apps: &mut Vec<TeleApp>,
+    p: &ProgramView<'_>,
+    decl_ix: usize,
+    mut expr_e: E,
+    params: &[u32],
+    depth: usize,
+    pi_shift: usize,
+    fuel: &mut u8,
+    dst_slot: usize,
+) -> bool {
+    // Unwrap certified 1-arg (`outParam`/`semiOutParam`) and 2-arg (`optParam`/`autoParam`)
+    // reducible identity wrappers.
+    for _ in 0..2 {
+        let n = p.node(expr_e).expr();
+        if n.tag() != TAG_APP {
+            break;
+        }
+        let fn_n = p.node(n.a()).expr();
+        if fn_n.tag() == TAG_CONST && valid_const_in_decl_type(p, decl_ix, fn_n.a(), fn_n.b()) {
+            let target_ix = p.by_name[fn_n.a() as usize] as usize;
+            if let DeclKind::Def {
+                height: u32::MAX,
+                fast,
+                ..
+            } = p.decls[target_ix].kind
+            {
+                if fast.kind() == DefFast::KIND_RET_ARG
+                    && fast.arity() == 1
+                    && fast.arg_idx() == 0
+                    && level_list_declared_in(p, fn_n.b(), params)
+                {
+                    expr_e = n.b();
+                    continue;
+                }
+            }
+            break;
+        }
+        if fn_n.tag() == TAG_APP {
+            let head_n = p.node(fn_n.a()).expr();
+            if head_n.tag() == TAG_CONST
+                && valid_const_in_decl_type(p, decl_ix, head_n.a(), head_n.b())
+            {
+                let target_ix = p.by_name[head_n.a() as usize] as usize;
+                if let DeclKind::Def {
+                    height: u32::MAX,
+                    fast,
+                    ..
+                } = p.decls[target_ix].kind
+                {
+                    if fast.kind() == DefFast::KIND_RET_ARG
+                        && fast.arity() == 2
+                        && fast.arg_idx() == 0
+                        && level_list_declared_in(p, head_n.b(), params)
+                    {
+                        expr_e = fn_n.b();
+                        continue;
+                    }
+                }
+            }
+        }
+        break;
+    }
+
+    if *fuel == 0 {
+        return false;
+    }
+    *fuel -= 1;
+
+    let slot = p.node(expr_e);
+    let expr = slot.expr();
+    let uses = slot.uses;
+    match expr.tag() {
+        TAG_FVAR => false,
+        TAG_BVAR => {
+            let bv = expr.b() as usize;
+            if bv < pi_shift || (bv - pi_shift) >= depth {
+                return false;
+            }
+            pats[dst_slot] = TelePatNode {
+                a: (bv - pi_shift) as u32,
+                kind: PAT_BVAR,
+                ..Default::default()
+            };
+            true
+        }
+        TAG_SORT => {
+            let lvl = expr.b();
+            let (k, pidx) = classify_level_node(p.levels, lvl, params);
+            if k == LVL_GENERAL && !level_node_declared_in(p.levels, lvl, params, &mut 32u8) {
+                return false;
+            }
+            pats[dst_slot] = TelePatNode {
+                a: lvl,
+                p0: pidx,
+                kind: PAT_SORT,
+                aux: k,
+                ..Default::default()
+            };
+            true
+        }
+        TAG_CONST => {
+            if !valid_const_in_decl_type(p, decl_ix, expr.a(), expr.b()) {
+                return false;
+            }
+            if expr.b() == 0 {
+                pats[dst_slot] = TelePatNode {
+                    a: expr.a(),
+                    kind: PAT_MONO_CONST,
+                    ..Default::default()
+                };
+                return true;
+            }
+            let (lk, lp0, lp1) = classify_level_list(p, expr.b(), params);
+            let (aux, packed_p) = if lk == LVL_PARAM2 {
+                if lp0 < 256 && lp1 < 256 {
+                    (lk, lp0 | (lp1 << 8))
+                } else {
+                    (LVL_GENERAL, 0)
+                }
+            } else {
+                (lk, lp0)
+            };
+            pats[dst_slot] = TelePatNode {
+                a: expr.a(),
+                b: expr.b(),
+                c: 0,
+                p0: packed_p,
+                kind: PAT_POLY_CONST,
+                aux,
+            };
+            true
+        }
+        _ if (uses & BVAR_MASK) == 0 => {
+            if expr.tag() >= crate::source::TAG_INVALID {
+                return false;
+            }
+            pats[dst_slot] = TelePatNode {
+                a: expr_e,
+                b: uses,
+                kind: PAT_CLOSED,
+                ..Default::default()
+            };
+            true
+        }
+        TAG_PROJ => {
+            let Some(&(sname, fidx)) = p.projs.get(expr.a() as usize) else {
+                return false;
+            };
+            let child = pats.len();
+            pats.push(TelePatNode::default());
+            if !compile_pat_into_slot(
+                pats,
+                apps,
+                p,
+                decl_ix,
+                expr.b(),
+                params,
+                depth,
+                pi_shift,
+                fuel,
+                child,
+            ) {
+                return false;
+            }
+            pats[dst_slot] = TelePatNode {
+                a: sname,
+                b: fidx,
+                c: child as u32,
+                kind: PAT_PROJ,
+                ..Default::default()
+            };
+            true
+        }
+        TAG_PI => {
+            if (p.uses(expr.b()) & 1) != 0 || pi_shift >= 30 {
+                return false;
+            }
+            let c_start = pats.len();
+            pats.push(TelePatNode::default());
+            pats.push(TelePatNode::default());
+            if !compile_pat_into_slot(
+                pats,
+                apps,
+                p,
+                decl_ix,
+                expr.a(),
+                params,
+                depth,
+                pi_shift,
+                fuel,
+                c_start,
+            ) {
+                return false;
+            }
+            if !compile_pat_into_slot(
+                pats,
+                apps,
+                p,
+                decl_ix,
+                expr.b(),
+                params,
+                depth,
+                pi_shift + 1,
+                fuel,
+                c_start + 1,
+            ) {
+                return false;
+            }
+            pats[dst_slot] = TelePatNode {
+                a: c_start as u32,
+                b: (c_start + 1) as u32,
+                kind: PAT_ARROW,
+                ..Default::default()
+            };
+            true
+        }
+        TAG_APP => {
+            if pi_shift == 0 && (apps.len() as u32) < (OP_PAT_BASE - APP_BASE) {
+                if let Some(tapp) = try_compile_flat_app(p, decl_ix, expr_e, params, depth, 8) {
+                    let aidx = apps.len() as u32;
+                    apps.push(tapp);
+                    pats[dst_slot] = TelePatNode {
+                        a: aidx,
+                        kind: PAT_FLAT_APP,
+                        ..Default::default()
+                    };
+                    return true;
+                }
+            }
+            let mut rev_args = [0u32; 16];
+            let mut arity = 0usize;
+            let mut cur = expr_e;
+            loop {
+                let cn = p.node(cur).expr();
+                if cn.tag() != TAG_APP {
+                    if arity == 0 {
+                        return false;
+                    }
+                    if cn.tag() == TAG_CONST {
+                        if !valid_const_in_decl_type(p, decl_ix, cn.a(), cn.b()) {
+                            return false;
+                        }
+                        let (lk, lp0, lp1) = classify_level_list(p, cn.b(), params);
+                        let (lk_eff, packed_p) = if lk == LVL_PARAM2 {
+                            if lp0 < 256 && lp1 < 256 {
+                                (lk, lp0 | (lp1 << 8))
+                            } else {
+                                (LVL_GENERAL, 0)
+                            }
+                        } else {
+                            (lk, lp0)
+                        };
+                        let c_start = pats.len();
+                        pats.resize(c_start + arity, TelePatNode::default());
+                        for j in 0..arity {
+                            let arg_e = rev_args[arity - 1 - j];
+                            if !compile_pat_into_slot(
+                                pats,
+                                apps,
+                                p,
+                                decl_ix,
+                                arg_e,
+                                params,
+                                depth,
+                                pi_shift,
+                                fuel,
+                                c_start + j,
+                            ) {
+                                return false;
+                            }
+                        }
+                        pats[dst_slot] = TelePatNode {
+                            a: cn.a(),
+                            b: cn.b(),
+                            c: c_start as u32,
+                            p0: packed_p,
+                            kind: PAT_APP_CONST,
+                            aux: ((arity as u8) << 3) | lk_eff,
+                        };
+                        return true;
+                    } else if cn.tag() == TAG_BVAR {
+                        let hbv = cn.b() as usize;
+                        if hbv < pi_shift || (hbv - pi_shift) >= depth {
+                            return false;
+                        }
+                        let c_start = pats.len();
+                        pats.resize(c_start + arity, TelePatNode::default());
+                        for j in 0..arity {
+                            let arg_e = rev_args[arity - 1 - j];
+                            if !compile_pat_into_slot(
+                                pats,
+                                apps,
+                                p,
+                                decl_ix,
+                                arg_e,
+                                params,
+                                depth,
+                                pi_shift,
+                                fuel,
+                                c_start + j,
+                            ) {
+                                return false;
+                            }
+                        }
+                        pats[dst_slot] = TelePatNode {
+                            a: (hbv - pi_shift) as u32,
+                            c: c_start as u32,
+                            kind: PAT_APP_BVAR,
+                            aux: arity as u8,
+                            ..Default::default()
+                        };
+                        return true;
+                    }
+                    return false;
+                }
+                if arity >= 16 {
+                    return false;
+                }
+                rev_args[arity] = cn.b();
+                arity += 1;
+                cur = cn.a();
+            }
+        }
+        _ => false,
     }
 }
 

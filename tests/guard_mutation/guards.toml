@@ -2211,10 +2211,18 @@ negative_test = "eval_workspace_tests::issue448_free_mask_rec_app_spine_parity_a
 id = "v2_heap_default_session_budget_zero_gate"
 category = "heap"
 file = "crates/flk-kernel/src/tcb_core/heap.rs"
-description = "Heap::for_workers_with_budget must keep session_budget_mib == 0 on compact default tiers"
-anchor = '''    pub(crate) fn for_workers_with_budget(workers: usize, session_budget_mib: usize) -> Self {
+description = "Heap::for_program_workers_with_budget must keep session_budget_mib == 0 on compact default tiers"
+anchor = '''    pub(crate) fn for_program_workers_with_budget(
+        program_nodes: usize,
+        workers: usize,
+        session_budget_mib: usize,
+    ) -> Self {
         if session_budget_mib == 0 || cfg!(target_arch = "wasm32") {'''
-replacement = '''    pub(crate) fn for_workers_with_budget(workers: usize, session_budget_mib: usize) -> Self {
+replacement = '''    pub(crate) fn for_program_workers_with_budget(
+        program_nodes: usize,
+        workers: usize,
+        session_budget_mib: usize,
+    ) -> Self {
         if false && (session_budget_mib == 0 || cfg!(target_arch = "wasm32")) {'''
 target = "lib"
 positive_test = "eval_workspace_tests::heap_lazy_captures_maybe_clear_env_bound_and_spike_shrink"
@@ -2271,12 +2279,12 @@ id = "v7_tele_app_verify_arg_type"
 category = "infer"
 file = "crates/flk-kernel/src/accel_vm/telescope.rs"
 description = "infer_app_tele_fast_verify TeleApp binder fast path must verify argument type against compiled application domain"
-anchor = '''            } else if op < OP_FALLBACK {
+anchor = '''            } else if op < OP_PAT_BASE {
                 let tapp = self.h.telescopes.apps[(op - APP_BASE) as usize];
                 if !self.check_tele_app(tapp, x, actual, start, k, params, us, &mut sub) {
                     return (start + k, 0);
                 }'''
-replacement = '''            } else if op < OP_FALLBACK {
+replacement = '''            } else if op < OP_PAT_BASE {
                 let _tapp = self.h.telescopes.apps[(op - APP_BASE) as usize];'''
 target = "lib"
 positive_test = "accel_vm::telescope::tests::v7_compiled_telescope_operands_congruence_and_partial_over_app"
