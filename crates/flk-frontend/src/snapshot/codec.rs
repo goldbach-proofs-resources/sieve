@@ -1,7 +1,10 @@
 //! Section encoders, decoders, and zero-drift `CountingSink` measurement.
 use super::stream::*;
 use super::*;
-use crate::types::{packed_tag, PackedExpr};
+use flk_ir::src_ir::{
+    SINGLETON_BIT, TAG_APP, TAG_BVAR, TAG_BYTES, TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT,
+    TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
+};
 
 pub(super) struct Writer<S: SnapSink> {
     pub(super) sink: S,
@@ -881,37 +884,119 @@ fn write_sec_levels<S: SnapSink>(
     Ok((SEC_LEVELS, start, payload.pos() - start))
 }
 
+fn compute_v1_node_uses(
+    arena: &GlobalArena,
+    idx: u32,
+    node: flk_ir::src_ir::SrcNode,
+    out: &[u16],
+) -> u16 {
+    use crate::arena::intern::expr_uses;
+    match node.tag() {
+        TAG_BVAR | TAG_SORT | TAG_CONST | TAG_FVAR | TAG_NAT | TAG_STR | TAG_BYTES => {
+            arena.exprs.legacy_uses_u16(idx)
+        }
+        TAG_APP => {
+            out.get(node.a() as usize).copied().unwrap_or(0)
+                | out.get(node.b() as usize).copied().unwrap_or(0)
+        }
+        TAG_LAM | TAG_PI => {
+            out.get(node.a() as usize).copied().unwrap_or(0)
+                | expr_uses::under_binder(out.get(node.b() as usize).copied().unwrap_or(0))
+        }
+        TAG_LET => {
+            let (ty, val) = arena.exprs.lets[node.a() as usize];
+            out.get(ty as usize).copied().unwrap_or(0)
+                | out.get(val as usize).copied().unwrap_or(0)
+                | expr_uses::under_binder(out.get(node.b() as usize).copied().unwrap_or(0))
+        }
+        TAG_PROJ => out.get(node.b() as usize).copied().unwrap_or(0),
+        _ => arena.exprs.legacy_uses_u16(idx),
+    }
+}
+
+fn compute_v1_expr_uses(arena: &GlobalArena) -> Vec<u16> {
+    let total = arena.exprs.nodes.len();
+    let mut out: Vec<u16> = Vec::with_capacity(total);
+    let has_mdata = !arena.expr_wide.mdata_aliases.is_empty();
+    for i in 0..total {
+        let idx = i as u32;
+        let node = arena.exprs.nodes[i];
+        let u = if has_mdata {
+            if let Some(&(raw_in, _)) = arena.expr_wide.mdata_aliases.get(&idx) {
+                out.get(raw_in as usize)
+                    .copied()
+                    .unwrap_or_else(|| arena.exprs.legacy_uses_u16(idx))
+            } else {
+                compute_v1_node_uses(arena, idx, node, &out)
+            }
+        } else {
+            compute_v1_node_uses(arena, idx, node, &out)
+        };
+        out.push(u);
+    }
+    out
+}
+
+#[inline]
+fn is_inline_const_singleton(arena: &GlobalArena, idx: usize) -> Option<u32> {
+    let id = idx as u32;
+    if !arena.expr_wide.mdata_aliases.is_empty() && arena.expr_wide.mdata_aliases.contains_key(&id)
+    {
+        return None;
+    }
+    if !arena.expr_wide.tampered.is_empty() && arena.expr_wide.tampered.contains_key(&id) {
+        return None;
+    }
+    let node = arena.exprs.nodes[idx];
+    if node.tag() == TAG_CONST && (node.b() & SINGLETON_BIT) != 0 {
+        Some(node.b() & !SINGLETON_BIT)
+    } else {
+        None
+    }
+}
+
 fn write_sec_exprs_v1<S: SnapSink>(
     payload: &mut Writer<S>,
     arena: &GlobalArena,
 ) -> Result<(u32, u64, u64), KernelError> {
     let start = payload.pos();
-    let total = arena.expr_packed.len();
+    let total = arena.exprs.nodes.len();
     let n = u32::try_from(total).map_err(|_| corrupt("exprs exceed u32"))?;
     payload.push_u32(n)?;
     let mut batch = [0u8; 4096];
     let mut binder_cursor = 0u32;
-    let mut inline_level_cursor =
-        u32::try_from(arena.cold_levels.len()).map_err(|_| corrupt("cold_levels exceed u32"))?;
+    let mut inline_level_cursor = u32::try_from(arena.exprs.lists.items.len())
+        .map_err(|_| corrupt("cold_levels exceed u32"))?;
     let mut base = 0usize;
     while base < total {
         let count = (total - base).min(256);
         for i in 0..count {
             let idx = base + i;
             let mut e = arena.get_expr(ExprId(idx as u32));
-            let p = PackedExpr::from_raw(arena.expr_packed[idx]);
             if matches!(e.tag, ExprTag::Lam | ExprTag::ForallE) {
                 e.c = binder_cursor;
                 binder_cursor = binder_cursor
                     .checked_add(1)
                     .ok_or_else(|| corrupt("cold_binders exceed u32"))?;
-            } else if p.tag() == packed_tag::CONST && (p.b() & packed_tag::CONST_SINGLETON_BIT) != 0
+            } else if e.tag == ExprTag::Const
+                && (arena.expr_wide.tampered.is_empty()
+                    || !arena.expr_wide.tampered.contains_key(&(idx as u32)))
             {
-                e.b = inline_level_cursor;
-                e.c = 1;
-                inline_level_cursor = inline_level_cursor
-                    .checked_add(1)
-                    .ok_or_else(|| corrupt("cold_levels exceed u32"))?;
+                let b = arena.exprs.nodes[idx].b();
+                if b == 0 {
+                    e.b = 0;
+                    e.c = 0;
+                } else if (b & SINGLETON_BIT) != 0 {
+                    e.b = inline_level_cursor;
+                    e.c = 1;
+                    inline_level_cursor = inline_level_cursor
+                        .checked_add(1)
+                        .ok_or_else(|| corrupt("cold_levels exceed u32"))?;
+                } else {
+                    let (st, len) = arena.exprs.lists.spans[b as usize];
+                    e.b = st;
+                    e.c = len;
+                }
             }
             let off = i * 16;
             batch[off] = tag_to_u8(e.tag);
@@ -924,7 +1009,8 @@ fn write_sec_exprs_v1<S: SnapSink>(
         payload.sink.write_bytes(&batch[..count * 16])?;
         base += count;
     }
-    for chunk in arena.expr_uses.chunks(2048) {
+    let v1_uses = compute_v1_expr_uses(arena);
+    for chunk in v1_uses.chunks(2048) {
         for (i, &u) in chunk.iter().enumerate() {
             batch[i * 2..i * 2 + 2].copy_from_slice(&u.to_le_bytes());
         }
@@ -938,32 +1024,44 @@ fn write_sec_exprs_v2<S: SnapSink>(
     arena: &GlobalArena,
 ) -> Result<(u32, u64, u64), KernelError> {
     let start = payload.pos();
-    let total = arena.expr_packed.len();
+    let total = arena.exprs.nodes.len();
     let n = u32::try_from(total).map_err(|_| corrupt("exprs exceed u32"))?;
     payload.push_u32(n)?;
     let mut batch = [0u8; 4096];
     let mut used = 0usize;
     let mut binder_cursor = 0u32;
-    let mut inline_level_cursor =
-        u32::try_from(arena.cold_levels.len()).map_err(|_| corrupt("cold_levels exceed u32"))?;
+    let mut inline_level_cursor = u32::try_from(arena.exprs.lists.items.len())
+        .map_err(|_| corrupt("cold_levels exceed u32"))?;
     for idx in 0..total {
         if used + 13 > batch.len() {
             payload.sink.write_bytes(&batch[..used])?;
             used = 0;
         }
         let mut e = arena.get_expr(ExprId(idx as u32));
-        let p = PackedExpr::from_raw(arena.expr_packed[idx]);
         if matches!(e.tag, ExprTag::Lam | ExprTag::ForallE) {
             e.c = binder_cursor;
             binder_cursor = binder_cursor
                 .checked_add(1)
                 .ok_or_else(|| corrupt("cold_binders exceed u32"))?;
-        } else if p.tag() == packed_tag::CONST && (p.b() & packed_tag::CONST_SINGLETON_BIT) != 0 {
-            e.b = inline_level_cursor;
-            e.c = 1;
-            inline_level_cursor = inline_level_cursor
-                .checked_add(1)
-                .ok_or_else(|| corrupt("cold_levels exceed u32"))?;
+        } else if e.tag == ExprTag::Const
+            && (arena.expr_wide.tampered.is_empty()
+                || !arena.expr_wide.tampered.contains_key(&(idx as u32)))
+        {
+            let b = arena.exprs.nodes[idx].b();
+            if b == 0 {
+                e.b = 0;
+                e.c = 0;
+            } else if (b & SINGLETON_BIT) != 0 {
+                e.b = inline_level_cursor;
+                e.c = 1;
+                inline_level_cursor = inline_level_cursor
+                    .checked_add(1)
+                    .ok_or_else(|| corrupt("cold_levels exceed u32"))?;
+            } else {
+                let (st, len) = arena.exprs.lists.spans[b as usize];
+                e.b = st;
+                e.c = len;
+            }
         }
         match e.tag {
             ExprTag::BVar => {
@@ -1090,7 +1188,7 @@ fn write_sec_cold<S: SnapSink>(
     }
     let start = payload.pos();
     let mut b_batch = [0u8; 512 * 5];
-    if arena.expr_wide.overflow.is_empty() {
+    if arena.expr_wide.tampered.is_empty() {
         let nb_usize = arena.expr_wide.binder_entries.len();
         let nb = u32::try_from(nb_usize).map_err(|_| corrupt("cold_binders exceed u32"))?;
         payload.push_u32(nb)?;
@@ -1110,34 +1208,22 @@ fn write_sec_cold<S: SnapSink>(
         }
     } else {
         let mut nb_usize = 0usize;
-        for idx in 0..arena.expr_packed.len() {
-            let p = PackedExpr::from_raw(arena.expr_packed[idx]);
-            let is_binder = match p.tag() {
-                packed_tag::LAM | packed_tag::PI => true,
-                packed_tag::WIDE => matches!(
-                    arena.expr_wide.overflow[p.b() as usize].tag,
-                    ExprTag::Lam | ExprTag::ForallE
-                ),
-                _ => false,
-            };
-            if is_binder {
+        for idx in 0..arena.exprs.nodes.len() {
+            if matches!(
+                arena.get_expr(ExprId(idx as u32)).tag,
+                ExprTag::Lam | ExprTag::ForallE
+            ) {
                 nb_usize += 1;
             }
         }
         let nb = u32::try_from(nb_usize).map_err(|_| corrupt("cold_binders exceed u32"))?;
         payload.push_u32(nb)?;
         let mut b_used = 0usize;
-        for idx in 0..arena.expr_packed.len() {
-            let p = PackedExpr::from_raw(arena.expr_packed[idx]);
-            let is_binder = match p.tag() {
-                packed_tag::LAM | packed_tag::PI => true,
-                packed_tag::WIDE => matches!(
-                    arena.expr_wide.overflow[p.b() as usize].tag,
-                    ExprTag::Lam | ExprTag::ForallE
-                ),
-                _ => false,
-            };
-            if !is_binder {
+        for idx in 0..arena.exprs.nodes.len() {
+            if !matches!(
+                arena.get_expr(ExprId(idx as u32)).tag,
+                ExprTag::Lam | ExprTag::ForallE
+            ) {
                 continue;
             }
             let b = arena
@@ -1160,17 +1246,14 @@ fn write_sec_cold<S: SnapSink>(
         }
     }
 
-    let n_inline_levels = arena
-        .expr_packed
-        .iter()
-        .filter(|&&raw| {
-            let p = PackedExpr::from_raw(raw);
-            p.tag() == packed_tag::CONST && (p.b() & packed_tag::CONST_SINGLETON_BIT) != 0
-        })
+    let n_inline_levels = (0..arena.exprs.nodes.len())
+        .filter(|&idx| is_inline_const_singleton(arena, idx).is_some())
         .count();
     let nl = u32::try_from(
         arena
-            .cold_levels
+            .exprs
+            .lists
+            .items
             .len()
             .checked_add(n_inline_levels)
             .ok_or_else(|| corrupt("cold_levels exceed u32"))?,
@@ -1178,18 +1261,16 @@ fn write_sec_cold<S: SnapSink>(
     .map_err(|_| corrupt("cold_levels exceed u32"))?;
     payload.push_u32(nl)?;
     let mut l_batch = [0u8; 4096];
-    for chunk in arena.cold_levels.chunks(1024) {
+    for chunk in arena.exprs.lists.items.chunks(1024) {
         for (i, &lv) in chunk.iter().enumerate() {
-            l_batch[i * 4..i * 4 + 4].copy_from_slice(&lv.0.to_le_bytes());
+            l_batch[i * 4..i * 4 + 4].copy_from_slice(&lv.to_le_bytes());
         }
         payload.sink.write_bytes(&l_batch[..chunk.len() * 4])?;
     }
     if n_inline_levels > 0 {
         let mut l_used = 0usize;
-        for &raw in &arena.expr_packed {
-            let p = PackedExpr::from_raw(raw);
-            if p.tag() == packed_tag::CONST && (p.b() & packed_tag::CONST_SINGLETON_BIT) != 0 {
-                let lid = p.b() & !packed_tag::CONST_SINGLETON_BIT;
+        for idx in 0..arena.exprs.nodes.len() {
+            if let Some(lid) = is_inline_const_singleton(arena, idx) {
                 l_batch[l_used * 4..l_used * 4 + 4].copy_from_slice(&lid.to_le_bytes());
                 l_used += 1;
                 if l_used == 1024 {

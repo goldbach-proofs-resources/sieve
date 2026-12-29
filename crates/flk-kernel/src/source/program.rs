@@ -1,4 +1,5 @@
-//! `OwnedProgram` lifecycle (checkpoints, rollbacks, name-flag sync, view creation) and `ProgramView` queries.
+//! `OwnedProgram` lifecycle (checkpoints, rollbacks, name-flag sync, zero-copy view creation)
+//! and `ProgramView` queries.
 
 use super::classify::{
     classify_decl_sort_arity, compute_decl_prop_dom, compute_ind_not_proof_fields, decl_kind_flag,
@@ -6,24 +7,32 @@ use super::classify::{
     NAME_FLAG_TYPE_IND, SORT_ARITY_NONE, SORT_ARITY_TYPE_BIT,
 };
 use super::expr::{
-    Lists, Name, PagedHighUses, SrcExpr, SrcNode, E, PARTIAL_BIT, SKIPPED_PARTIAL, SKIPPED_UNSAFE,
-    TAG_PI, TAG_SORT,
+    ExprStore, Lists, Name, SrcExpr, SrcNode, SrcNodeExt as _, E, PARTIAL_BIT, TAG_PI, TAG_SORT,
 };
-use super::{ColdNames, OwnedCheckpoint, OwnedFullCheckpoint, OwnedProgram, ProgramView};
+#[cfg(test)]
+use super::expr::{SKIPPED_PARTIAL, SKIPPED_UNSAFE};
+use super::{
+    ColdNames, OwnedCheckpoint, OwnedFullCheckpoint, OwnedProgram, ProgramExprs, ProgramView,
+};
 use crate::arena::intern::{GlobalArena, WellKnownNames};
 use crate::readback::{cold_binder_prefix, format_name};
 use crate::types::{BinderInfo, ExprId, LevelNode, NameId};
-use rustc_hash::FxHashMap;
 
 impl OwnedProgram {
+    /// Create an arena-borrowing `OwnedProgram` (zero-copy over `GlobalArena::exprs`).
     pub(crate) fn new() -> Self {
+        Self::with_exprs(ProgramExprs::BorrowedArena)
+    }
+
+    /// Create an owned-expression `OwnedProgram` (for `DirectProgram` and `from_arena_subset`).
+    pub(crate) fn new_owned() -> Self {
+        Self::with_exprs(ProgramExprs::Owned(ExprStore::new()))
+    }
+
+    fn with_exprs(exprs: ProgramExprs) -> Self {
         Self {
-            nodes: Vec::new(),
-            uses_hi: PagedHighUses::default(),
-            lets: Vec::new(),
-            projs: Vec::new(),
-            nat64s: Vec::new(),
-            lists: Lists::new(),
+            exprs,
+            decl_lists: Lists::new(),
             decls: Vec::new(),
             compiler_partials: Vec::new(),
             inds: Vec::new(),
@@ -42,14 +51,39 @@ impl OwnedProgram {
             synced_exprs: 0,
             synced_decls: 0,
             synced_blocks: 0,
-            has_any_mdata: false,
-            mdata_bits: Vec::new(),
-            mdata_target: FxHashMap::default(),
             cached_well_known: WellKnownNames::default(),
             cached_type_anns: [None; 4],
             cached_wk_names_len: 0,
             v320: false,
             no_forward_refs: None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn owned_exprs(&self) -> &ExprStore {
+        match &self.exprs {
+            ProgramExprs::Owned(store) => store,
+            ProgramExprs::BorrowedArena => {
+                panic!("owned_exprs() called on BorrowedArena OwnedProgram")
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn owned_exprs_mut(&mut self) -> &mut ExprStore {
+        match &mut self.exprs {
+            ProgramExprs::Owned(store) => store,
+            ProgramExprs::BorrowedArena => {
+                panic!("owned_exprs_mut() called on BorrowedArena OwnedProgram")
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn decl_lists_mut(&mut self) -> &mut Lists {
+        match &mut self.exprs {
+            ProgramExprs::Owned(store) => &mut store.lists,
+            ProgramExprs::BorrowedArena => &mut self.decl_lists,
         }
     }
 
@@ -86,12 +120,13 @@ impl OwnedProgram {
     }
 
     pub(crate) fn checkpoint(&self) -> OwnedCheckpoint {
+        let decl_lists = match &self.exprs {
+            ProgramExprs::Owned(store) => store.lists.checkpoint(),
+            ProgramExprs::BorrowedArena => self.decl_lists.checkpoint(),
+        };
         OwnedCheckpoint {
-            exprs_len: self.nodes.len(),
-            lets_len: self.lets.len(),
-            projs_len: self.projs.len(),
-            nat64s_len: self.nat64s.len(),
-            lists: self.lists.checkpoint(),
+            exprs_len: self.synced_exprs,
+            decl_lists,
             cached_well_known: self.cached_well_known,
             cached_type_anns: self.cached_type_anns,
             cached_wk_names_len: self.cached_wk_names_len,
@@ -99,51 +134,10 @@ impl OwnedProgram {
     }
 
     pub(crate) fn rollback_ephemeral(&mut self, ckpt: OwnedCheckpoint) {
-        #[inline]
-        fn shrink_tail<T>(v: &mut Vec<T>, max_slack: usize, target_slack: usize) {
-            let len = v.len();
-            if v.capacity() > len.saturating_add(len / 2).saturating_add(max_slack) {
-                v.shrink_to(len.saturating_add(len / 4).saturating_add(target_slack));
-            }
+        match &mut self.exprs {
+            ProgramExprs::Owned(store) => store.lists.rollback(ckpt.decl_lists),
+            ProgramExprs::BorrowedArena => self.decl_lists.rollback(ckpt.decl_lists),
         }
-
-        self.nodes.truncate(ckpt.exprs_len);
-        shrink_tail(&mut self.nodes, 262_144, 65_536);
-        self.uses_hi.truncate(ckpt.exprs_len);
-        self.lets.truncate(ckpt.lets_len);
-        shrink_tail(&mut self.lets, 16_384, 4_096);
-        self.projs.truncate(ckpt.projs_len);
-        shrink_tail(&mut self.projs, 16_384, 4_096);
-        self.nat64s.truncate(ckpt.nat64s_len);
-        shrink_tail(&mut self.nat64s, 4_096, 1_024);
-        if !self.mdata_bits.is_empty() {
-            let words = ckpt.exprs_len.div_ceil(64);
-            self.mdata_bits.truncate(words);
-            let rem = ckpt.exprs_len & 63;
-            if rem != 0 {
-                if let Some(last) = self.mdata_bits.last_mut() {
-                    *last &= (1u64 << rem) - 1;
-                }
-            }
-            shrink_tail(&mut self.mdata_bits, 8_192, 4_096);
-        }
-        if !self.mdata_target.is_empty() {
-            self.mdata_target
-                .retain(|&k, _| (k as usize) < ckpt.exprs_len);
-            let len = self.mdata_target.len();
-            if len == 0 {
-                if self.mdata_target.capacity() > 4_096 {
-                    self.mdata_target = FxHashMap::default();
-                }
-            } else if self.mdata_target.capacity()
-                > len.saturating_add(len / 2).saturating_add(4_096)
-            {
-                self.mdata_target
-                    .shrink_to(len.saturating_add(len / 4).saturating_add(1_024));
-            }
-        }
-        self.has_any_mdata = !self.mdata_target.is_empty();
-        self.lists.rollback(ckpt.lists);
         self.synced_exprs = ckpt.exprs_len;
         self.cached_well_known = ckpt.cached_well_known;
         self.cached_type_anns = ckpt.cached_type_anns;
@@ -174,23 +168,27 @@ impl OwnedProgram {
         &mut self,
         ckpt: OwnedFullCheckpoint,
         by_name_undo: &mut Vec<(u32, u32)>,
-        decl_upgrade_undo: &mut Vec<(usize, DeclEntry)>,
+        decl_upgrade_undo: &mut Vec<(usize, DeclEntry, u16, u8)>,
     ) {
-        for (v2_idx, old_entry) in decl_upgrade_undo.drain(..).rev() {
+        for (v2_idx, old_entry, old_flag, old_sa) in decl_upgrade_undo.drain(..).rev() {
             if v2_idx < self.decls.len() {
                 self.decls[v2_idx] = old_entry;
+                if v2_idx < self.decl_sort_arity.len() {
+                    self.decl_sort_arity[v2_idx] = old_sa;
+                }
                 let ni = old_entry.name as usize;
                 if ni < self.name_flags.len() {
-                    self.name_flags[ni] = self.flag_for_encoded(v2_idx as u32);
+                    self.name_flags[ni] = old_flag;
                 }
             }
         }
         for (name_idx, prev) in by_name_undo.drain(..).rev() {
+            debug_assert_eq!(prev, u32::MAX, "register_name only records u32::MAX slots");
             let ni = name_idx as usize;
             if ni < self.by_name.len() {
                 self.by_name[ni] = prev;
                 if ni < self.name_flags.len() {
-                    self.name_flags[ni] = self.flag_for_encoded(prev);
+                    self.name_flags[ni] = 0;
                 }
             }
         }
@@ -252,8 +250,9 @@ impl OwnedProgram {
         self.rollback_ephemeral(ckpt.expr);
     }
 
+    #[cfg(test)]
     #[inline]
-    pub(super) fn flag_for_encoded(&self, encoded: u32) -> u16 {
+    pub(super) fn flag_for_encoded(&self, nodes: &[SrcNode], encoded: u32) -> u16 {
         if encoded == u32::MAX || encoded == SKIPPED_UNSAFE || encoded == SKIPPED_PARTIAL {
             return 0;
         }
@@ -262,7 +261,7 @@ impl OwnedProgram {
             decl_kind_flag(
                 d.kind,
                 d.ty,
-                &self.nodes,
+                nodes,
                 &self.decls,
                 &self.by_name,
                 &self.inds,
@@ -291,7 +290,7 @@ impl OwnedProgram {
             decl_kind_flag(
                 d.kind,
                 d.ty,
-                &self.nodes,
+                nodes,
                 &self.decls,
                 &self.by_name,
                 &self.inds,
@@ -305,10 +304,16 @@ impl OwnedProgram {
 
     pub(crate) fn sync_name_flags_delta(
         &mut self,
+        nodes: &[SrcNode],
+        lists: &Lists,
         decls_start: usize,
         partials_start: usize,
         levels: &[LevelNode],
     ) {
+        let decl_lists = match &self.exprs {
+            ProgramExprs::Owned(store) => &store.lists,
+            ProgramExprs::BorrowedArena => &self.decl_lists,
+        };
         if self.name_flags.len() < self.by_name.len() {
             self.name_flags.resize(self.by_name.len(), 0);
         }
@@ -321,11 +326,11 @@ impl OwnedProgram {
         }
         for (offset, &d) in self.decls[decls_start..].iter().enumerate() {
             let idx = decls_start + offset;
-            self.decl_sort_arity[idx] = classify_decl_sort_arity(&self.nodes, levels, d.ty, d.kind);
+            self.decl_sort_arity[idx] = classify_decl_sort_arity(nodes, levels, d.ty, d.kind);
             if let DeclKind::Ind(ii) = d.kind {
                 let mask = compute_ind_not_proof_fields(
                     &self.inds[ii as usize],
-                    &self.nodes,
+                    nodes,
                     &self.decls,
                     &self.by_name,
                     &self.inds,
@@ -339,9 +344,10 @@ impl OwnedProgram {
                 0
             } else {
                 compute_decl_prop_dom(
-                    &self.nodes,
+                    nodes,
                     levels,
-                    &self.lists,
+                    lists,
+                    decl_lists,
                     &self.decls,
                     &self.by_name,
                     &self.decl_sort_arity,
@@ -362,7 +368,7 @@ impl OwnedProgram {
                 self.name_flags[ni] = decl_kind_flag(
                     d.kind,
                     d.ty,
-                    &self.nodes,
+                    nodes,
                     &self.decls,
                     &self.by_name,
                     &self.inds,
@@ -379,7 +385,7 @@ impl OwnedProgram {
                 self.name_flags[ni] = decl_kind_flag(
                     d.kind,
                     d.ty,
-                    &self.nodes,
+                    nodes,
                     &self.decls,
                     &self.by_name,
                     &self.inds,
@@ -392,7 +398,7 @@ impl OwnedProgram {
     }
 
     #[inline]
-    pub(crate) fn set_decl_kind(&mut self, v2_idx: usize, kind: DeclKind) {
+    pub(crate) fn set_decl_kind(&mut self, nodes: &[SrcNode], v2_idx: usize, kind: DeclKind) {
         self.decls[v2_idx].kind = kind;
         let ty = self.decls[v2_idx].ty;
         let ni = self.decls[v2_idx].name as usize;
@@ -422,7 +428,7 @@ impl OwnedProgram {
         self.name_flags[ni] = decl_kind_flag(
             kind,
             ty,
-            &self.nodes,
+            nodes,
             &self.decls,
             &self.by_name,
             &self.inds,
@@ -434,6 +440,11 @@ impl OwnedProgram {
     }
 
     pub(crate) fn rebuild_name_flags(&mut self, levels: &[LevelNode]) {
+        let ProgramExprs::Owned(ref store) = self.exprs else {
+            panic!("rebuild_name_flags() requires Owned ExprStore");
+        };
+        let nodes = &store.nodes;
+        let lists = &store.lists;
         self.name_flags.clear();
         self.name_flags.resize(self.by_name.len(), 0);
         self.decl_sort_arity.clear();
@@ -442,11 +453,11 @@ impl OwnedProgram {
         self.decl_prop_dom.clear();
         self.decl_prop_dom.resize(self.decls.len(), 0);
         for (idx, &d) in self.decls.iter().enumerate() {
-            self.decl_sort_arity[idx] = classify_decl_sort_arity(&self.nodes, levels, d.ty, d.kind);
+            self.decl_sort_arity[idx] = classify_decl_sort_arity(nodes, levels, d.ty, d.kind);
             if let DeclKind::Ind(ii) = d.kind {
                 let mask = compute_ind_not_proof_fields(
                     &self.inds[ii as usize],
-                    &self.nodes,
+                    nodes,
                     &self.decls,
                     &self.by_name,
                     &self.inds,
@@ -459,9 +470,10 @@ impl OwnedProgram {
                 0
             } else {
                 compute_decl_prop_dom(
-                    &self.nodes,
+                    nodes,
                     levels,
-                    &self.lists,
+                    lists,
+                    lists,
                     &self.decls,
                     &self.by_name,
                     &self.decl_sort_arity,
@@ -482,7 +494,7 @@ impl OwnedProgram {
                 self.name_flags[ni] = decl_kind_flag(
                     d.kind,
                     d.ty,
-                    &self.nodes,
+                    nodes,
                     &self.decls,
                     &self.by_name,
                     &self.inds,
@@ -499,7 +511,7 @@ impl OwnedProgram {
                 self.name_flags[ni] = decl_kind_flag(
                     d.kind,
                     d.ty,
-                    &self.nodes,
+                    nodes,
                     &self.decls,
                     &self.by_name,
                     &self.inds,
@@ -512,14 +524,11 @@ impl OwnedProgram {
     }
 
     pub(crate) fn freeze(&mut self) {
-        self.lists.freeze();
-        self.uses_hi.shrink_to_fit();
-        self.lets.shrink_to_fit();
-        self.projs.shrink_to_fit();
-        self.nat64s.shrink_to_fit();
+        match &mut self.exprs {
+            ProgramExprs::Owned(store) => store.freeze(),
+            ProgramExprs::BorrowedArena => self.decl_lists.freeze(),
+        }
         self.groups.shrink_to_fit();
-        self.mdata_bits = Vec::new();
-        self.mdata_target = FxHashMap::default();
     }
 
     pub(crate) fn view<'a>(&'a self, arena: &'a GlobalArena) -> ProgramView<'a> {
@@ -552,16 +561,44 @@ impl OwnedProgram {
             ];
             (wk, ta)
         };
+        let (nodes, uses_hi, lets, projs, nat64s, lists, decl_lists) = match &self.exprs {
+            ProgramExprs::Owned(store) => (
+                store.nodes.as_slice(),
+                &store.uses_hi,
+                store.lets.as_slice(),
+                store.projs.as_slice(),
+                store.nat64s.as_slice(),
+                &store.lists,
+                &store.lists,
+            ),
+            ProgramExprs::BorrowedArena => {
+                let limit = self.synced_exprs.min(arena.exprs.nodes.len());
+                (
+                    &arena.exprs.nodes[..limit],
+                    &arena.exprs.uses_hi,
+                    arena.exprs.lets.as_slice(),
+                    arena.exprs.projs.as_slice(),
+                    arena.exprs.nat64s.as_slice(),
+                    &arena.exprs.lists,
+                    &self.decl_lists,
+                )
+            }
+        };
         ProgramView {
             owned: self,
             cold: ColdNames::Arena(arena),
-            nodes: &self.nodes,
+            nodes,
+            uses_hi,
+            lets,
+            projs,
+            nat64s,
+            lists,
+            decl_lists,
             decls: &self.decls,
             by_name: &self.by_name,
             name_flags: &self.name_flags,
             decl_sort_arity: &self.decl_sort_arity,
             decl_prop_dom: &self.decl_prop_dom,
-            uses_hi: &self.uses_hi,
             big: &arena.cold_bignats,
             strings: &arena.cold_strings,
             byte_arrays: &arena.cold_bytes,

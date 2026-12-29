@@ -30,7 +30,7 @@ impl Check<'_> {
         let Some(ind) = self.p.ind(eq) else {
             return Err(V2Error::invalid("BAD_EQ", "Eq is not inductive"));
         };
-        if self.p.lists.get(d.params).len() != 1 || ind.ctors.len() != 1 {
+        if self.p.decl_lists.get(d.params).len() != 1 || ind.ctors.len() != 1 {
             return Err(V2Error::invalid("BAD_EQ", "wrong Eq shape"));
         }
         let (us, env) = self.fresh(d);
@@ -67,7 +67,7 @@ impl Check<'_> {
                 format!("unexpected quotient primitive for {label}"),
             ));
         }
-        let ps = self.p.lists.get(d.params);
+        let ps = self.p.decl_lists.get(d.params);
         let expected_params = if kind == QuotKind::Lift { 2 } else { 1 };
         if ps.len() != expected_params {
             return Err(V2Error::invalid(

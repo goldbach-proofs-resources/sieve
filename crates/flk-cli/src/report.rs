@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 use crate::builtins_audit::verify_builtins;
 use flk_frontend::axiom_audit::{
-    arena_mentions_sorry_ax, collect_all_arena_axioms, collect_sorry_declarations_with_lazy,
-    collect_transitive_axioms_with_lazy, LazyAxiomTracker,
+    arena_mentions_sorry_ax, collect_all_arena_axioms, collect_sorry_declarations_view,
+    collect_sorry_declarations_with_lazy, collect_transitive_axioms_view,
+    collect_transitive_axioms_with_lazy, view_mentions_sorry_ax, LazyAxiomTracker,
 };
 use flk_frontend::fs_safe::write_atomic;
 use flk_frontend::json::json_escape;
@@ -30,7 +31,7 @@ use rustc_hash::FxHashMap;
 
 use crate::args::{CliArgs, RunMode};
 use crate::base_env::loader_error_outcome;
-use crate::daemon::name_needs_formatted_fallback;
+use crate::daemon::{name_needs_formatted_fallback, names_need_formatted_fallback};
 use crate::exit_for_outcome;
 use crate::sandbox_linux;
 
@@ -1019,6 +1020,189 @@ pub(crate) fn collect_receipt_data(
     }
 }
 
+fn resolve_explicit_roots_view(
+    view: &flk_kernel::audit_support::AuditProgramView<'_>,
+    targets: &[String],
+) -> (Vec<usize>, Vec<String>) {
+    let mut roots = Vec::new();
+    let mut missing = Vec::new();
+    if targets.is_empty() {
+        return (roots, missing);
+    }
+
+    // `DirectProgram::finish()` prunes `CompactNames`'s lookup index to `SPECIAL_PATHS`, so
+    // resolve every explicit target in one pass over declarations without relying on full
+    // name-table hash indices: fast zero-alloc `matches_str_path` for normal names and
+    // `format_name` fallback for numeric/empty/dotted segments.
+    let target_parts: Vec<Option<Vec<&str>>> = targets
+        .iter()
+        .map(|t| {
+            if !t.is_empty() && t != "[anonymous]" {
+                Some(t.split('.').collect())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut matched_by_target: Vec<Vec<usize>> = vec![Vec::new(); targets.len()];
+    let names = view.names();
+    for idx in 0..view.decl_count() {
+        let Some(decl) = view.decl_at(idx) else {
+            continue;
+        };
+        if names_need_formatted_fallback(names, decl.name) {
+            let formatted = view.format_name(decl.name);
+            for (ti, target) in targets.iter().enumerate() {
+                if *target == formatted {
+                    matched_by_target[ti].push(idx);
+                }
+            }
+        } else {
+            for (ti, parts_opt) in target_parts.iter().enumerate() {
+                if let Some(parts) = parts_opt.as_deref() {
+                    if view.name_matches_str_path(decl.name, parts) {
+                        matched_by_target[ti].push(idx);
+                    }
+                }
+            }
+        }
+    }
+
+    for (ti, target) in targets.iter().enumerate() {
+        if matched_by_target[ti].is_empty() {
+            missing.push(target.clone());
+        } else {
+            roots.extend_from_slice(&matched_by_target[ti]);
+        }
+    }
+
+    roots.sort_unstable();
+    roots.dedup();
+    (roots, missing)
+}
+
+/// Zero-copy `DirectProgram` axiom audit matching `audit_axioms` semantics without `GlobalArena`.
+pub(crate) fn audit_axioms_direct(
+    program: &flk_kernel::DirectProgram,
+    allowed: Option<&[String]>,
+    check_axioms_of: &[String],
+    outcome: &mut KernelOutcome,
+) -> Option<AxiomAuditReport> {
+    if allowed.is_none() && check_axioms_of.is_empty() {
+        return None;
+    }
+
+    let (used_axioms, checked_axiom_roots, missing_roots) = if check_axioms_of.is_empty() {
+        (program.collect_axioms(), program.total_decls(), Vec::new())
+    } else {
+        program.with_raw_audit_view(|view| {
+            let (roots, missing) = resolve_explicit_roots_view(view, check_axioms_of);
+            let checked = roots.len();
+            let used =
+                collect_transitive_axioms_view(view, &roots, program.skipped_unsafe_axioms());
+            (used, checked, missing)
+        })
+    };
+
+    Some(finalize_axiom_audit_report(
+        used_axioms,
+        checked_axiom_roots,
+        missing_roots,
+        allowed,
+        outcome,
+    ))
+}
+
+/// Zero-copy `DirectProgram` receipt data collection matching `collect_receipt_data` without `GlobalArena`.
+pub(crate) fn collect_receipt_data_direct(
+    program: &flk_kernel::DirectProgram,
+    check_axioms_of: &[String],
+    audit: Option<&AxiomAuditReport>,
+    opts: ReceiptCollectOpts,
+) -> ReceiptData {
+    if program.total_decls() == 0 {
+        return ReceiptData::default();
+    }
+
+    program.with_raw_audit_view(|view| {
+        if !opts.include_targets && check_axioms_of.is_empty() {
+            let axioms = if let Some(a) = audit {
+                a.used_axioms.clone()
+            } else {
+                program.collect_axioms()
+            };
+            let sorry_declarations = if opts.skip_sorry_scan || !view_mentions_sorry_ax(view) {
+                Vec::new()
+            } else {
+                let scope_roots: Vec<usize> = (0..view.decl_count()).collect();
+                collect_sorry_declarations_view(view, &scope_roots)
+            };
+            return ReceiptData {
+                targets: Vec::new(),
+                axioms,
+                sorry_declarations,
+            };
+        }
+
+        let axiom_roots: Vec<usize> = if !check_axioms_of.is_empty() {
+            resolve_explicit_roots_view(view, check_axioms_of).0
+        } else {
+            (0..view.decl_count()).collect()
+        };
+
+        let axioms = if let Some(a) = audit.filter(|a| {
+            if check_axioms_of.is_empty() {
+                a.checked_axiom_roots == program.total_decls()
+            } else {
+                a.checked_axiom_roots == axiom_roots.len()
+            }
+        }) {
+            a.used_axioms.clone()
+        } else if check_axioms_of.is_empty() {
+            program.collect_axioms()
+        } else {
+            collect_transitive_axioms_view(view, &axiom_roots, program.skipped_unsafe_axioms())
+        };
+
+        let sorry_declarations = if opts.skip_sorry_scan {
+            Vec::new()
+        } else {
+            collect_sorry_declarations_view(view, &axiom_roots)
+        };
+
+        let targets = if opts.include_targets {
+            let level_has_param = view.compute_level_has_param();
+            let mut hasher = CanonicalExprHasher::new();
+            let mut out = Vec::with_capacity(axiom_roots.len());
+            for &idx in &axiom_roots {
+                if let Some(decl) = view.decl_at(idx) {
+                    let raw_name = view.format_name(decl.name);
+                    let name = if raw_name.is_empty() {
+                        "[empty]".to_string()
+                    } else {
+                        raw_name
+                    };
+                    out.push(ReceiptTarget {
+                        name,
+                        type_sha256: hasher.decl_type_sha256_view(view, &level_has_param, &decl),
+                    });
+                }
+            }
+            out.sort();
+            out.dedup();
+            out
+        } else {
+            Vec::new()
+        };
+
+        ReceiptData {
+            targets,
+            axioms,
+            sorry_declarations,
+        }
+    })
+}
+
 pub(crate) fn format_receipt_target_name(arena: &GlobalArena, id: NameId) -> String {
     let name = arena.format_name(id);
     if name.is_empty() {
@@ -1225,6 +1409,39 @@ pub(crate) fn enforce_builtins_pin(arena: &GlobalArena, verify: bool, outcome: &
     }
 }
 
+fn finalize_axiom_audit_report(
+    used_axioms: Vec<String>,
+    checked_axiom_roots: usize,
+    missing_roots: Vec<String>,
+    allowed: Option<&[String]>,
+    outcome: &mut KernelOutcome,
+) -> AxiomAuditReport {
+    let disallowed_axioms = allowed.map(|allowed_list| {
+        let allowed_set: HashSet<&str> = allowed_list.iter().map(String::as_str).collect();
+        used_axioms
+            .iter()
+            .filter(|ax| !allowed_set.contains(ax.as_str()))
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+
+    if matches!(outcome, KernelOutcome::Accepted) {
+        if !missing_roots.is_empty() {
+            *outcome = unknown_decl_roots_error(&missing_roots);
+        } else if let Some(disallowed) = disallowed_axioms.as_deref() {
+            if !disallowed.is_empty() {
+                *outcome = disallowed_axioms_error(disallowed);
+            }
+        }
+    }
+
+    AxiomAuditReport {
+        used_axioms,
+        disallowed_axioms,
+        checked_axiom_roots,
+    }
+}
+
 pub(crate) fn disallowed_axioms_error(disallowed: &[String]) -> KernelOutcome {
     KernelOutcome::Rejected(KernelError::new(
         "DISALLOWED_AXIOM",
@@ -1324,30 +1541,13 @@ pub(crate) fn audit_axioms_with_lazy(
         );
         (used_axioms, checked_axiom_roots, missing_roots)
     };
-    let disallowed_axioms = allowed.map(|allowed_list| {
-        let allowed_set: HashSet<&str> = allowed_list.iter().map(String::as_str).collect();
-        used_axioms
-            .iter()
-            .filter(|ax| !allowed_set.contains(ax.as_str()))
-            .cloned()
-            .collect::<Vec<_>>()
-    });
-
-    if matches!(outcome, KernelOutcome::Accepted) {
-        if !missing_roots.is_empty() {
-            *outcome = unknown_decl_roots_error(&missing_roots);
-        } else if let Some(disallowed) = disallowed_axioms.as_deref() {
-            if !disallowed.is_empty() {
-                *outcome = disallowed_axioms_error(disallowed);
-            }
-        }
-    }
-
-    Some(AxiomAuditReport {
+    Some(finalize_axiom_audit_report(
         used_axioms,
-        disallowed_axioms,
         checked_axiom_roots,
-    })
+        missing_roots,
+        allowed,
+        outcome,
+    ))
 }
 
 pub(crate) fn empty_audit_report(

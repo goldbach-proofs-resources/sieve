@@ -1,8 +1,8 @@
-//! Compact hot/cold `ProgramView` adapter over `GlobalArena`.
+//! Zero-copy hot/cold `ProgramView` adapter over unified [`ExprStore`].
 //!
-//! - **Hot view**: 8-byte `SrcExpr(u32, u32)` nodes (8 per 64B cache line),
-//!   transparent `MData` dereferencing, zero-copy `&[u16]` `uses` bitmask,
-//!   deduplicated flat `Lists`, and dense `by_name: Vec<u32>` table.
+//! - **Hot view**: 12-byte fused `SrcNode`s (borrowed zero-copy from `GlobalArena::exprs`
+//!   for `.olean`/`.kproof`/`.flksnap`/`V2Session`/`V2Transaction`, or owned inline by
+//!   `DirectProgram` for NDJSON), deduplicated flat `Lists`, and dense `by_name: Vec<u32>`.
 //! - **Cold view**: Retains `&'a GlobalArena` untouched so binder names,
 //!   `BinderInfo`, `MData`, and hierarchical `NameNode`s remain available for
 //!   diagnostics, LSP, and future elaborator integration.
@@ -23,7 +23,6 @@ pub(crate) use lower::*;
 use std::ops::Deref;
 
 use num_bigint::BigUint;
-use rustc_hash::FxHashMap;
 
 use super::direct::DirectCold;
 use crate::arena::intern::{GlobalArena, WellKnownNames};
@@ -38,10 +37,7 @@ pub(crate) struct Group {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OwnedCheckpoint {
     pub(crate) exprs_len: usize,
-    lets_len: usize,
-    projs_len: usize,
-    nat64s_len: usize,
-    lists: ListsCheckpoint,
+    decl_lists: ListsCheckpoint,
     cached_well_known: WellKnownNames,
     cached_type_anns: [Option<Name>; 4],
     cached_wk_names_len: usize,
@@ -75,15 +71,25 @@ pub(crate) struct SyncWaveDelta {
     pub(crate) inductive_blocks: usize,
 }
 
-/// Owned, incrementally extendable hot source tables for `kernel_v2`.
-/// Shared by both one-shot `check_arena_v2` and multi-wave `StreamingV2Session`.
+/// Expression storage backing an [`OwnedProgram`]:
+/// - [`ProgramExprs::Owned`]: owned [`ExprStore`] populated directly by `DirectProgram` (NDJSON)
+///   and `from_arena_subset` (`flk-builtins-audit`).
+/// - [`ProgramExprs::BorrowedArena`]: zero-copy borrow of `GlobalArena::exprs` used by
+///   `check_arena_v2`, `V2Session`, and `V2Transaction` (zero expression duplication).
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum ProgramExprs {
+    Owned(ExprStore),
+    BorrowedArena,
+}
+
+/// Owned declaration & metadata index for `kernel_v2`, paired with either a zero-copy
+/// borrow of `GlobalArena::exprs` or an inline owned [`ExprStore`].
 pub(crate) struct OwnedProgram {
-    pub(crate) nodes: Vec<SrcNode>,
-    pub(crate) uses_hi: PagedHighUses,
-    pub(crate) lets: Vec<(E, E)>,
-    pub(crate) projs: Vec<(Name, u32)>,
-    pub(crate) nat64s: Vec<u64>,
-    pub(crate) lists: Lists,
+    pub(crate) exprs: ProgramExprs,
+    /// Declaration universe-parameter lists (`DeclEntry::params`) when `exprs` is
+    /// `BorrowedArena` (unused in `Owned` mode, where `store.lists` holds both `Const`
+    /// level args and `DeclEntry::params`).
+    pub(crate) decl_lists: Lists,
     pub(crate) decls: Vec<DeclEntry>,
     pub(crate) compiler_partials: Vec<DeclEntry>,
     pub(crate) inds: Vec<IndEntry>,
@@ -111,12 +117,6 @@ pub(crate) struct OwnedProgram {
     pub(crate) synced_exprs: usize,
     pub(crate) synced_decls: usize,
     pub(crate) synced_blocks: usize,
-    pub(crate) has_any_mdata: bool,
-    /// Compact 1-bit-per-expr bitset of all synced `ExprTag::MData` nodes (`0..synced_exprs`),
-    /// eliminating random DRAM reads into `arena.expr_hot` across incremental waves.
-    pub(crate) mdata_bits: Vec<u64>,
-    /// Resolved non-`MData` inner target for each synced `ExprTag::MData` node.
-    pub(crate) mdata_target: FxHashMap<u32, u32>,
     pub(crate) cached_well_known: WellKnownNames,
     pub(crate) cached_type_anns: [Option<Name>; 4],
     pub(crate) cached_wk_names_len: usize,
@@ -138,9 +138,7 @@ pub(crate) enum ColdNames<'a> {
 }
 
 pub(crate) struct ProgramView<'a> {
-    pub(crate) owned: &'a OwnedProgram,
-    pub(crate) cold: ColdNames<'a>,
-    /// Direct slice caches eliminating double indirection through `owned` on the hottest reads.
+    /// Hottest read slices packed first into Cache Lines 0–2 (`disp8` x86_64 addressing).
     pub(crate) nodes: &'a [SrcNode],
     pub(crate) decls: &'a [DeclEntry],
     pub(crate) by_name: &'a [u32],
@@ -148,10 +146,19 @@ pub(crate) struct ProgramView<'a> {
     pub(crate) decl_sort_arity: &'a [u8],
     pub(crate) decl_prop_dom: &'a [u64],
     pub(crate) uses_hi: &'a PagedHighUses,
+    /// Universe argument lists referenced by `TAG_CONST` (`node.b()`).
+    pub(crate) lists: &'a Lists,
+    /// Universe parameter lists referenced by `DeclEntry::params` and query `level_params`.
+    pub(crate) decl_lists: &'a Lists,
+    pub(crate) levels: &'a [LevelNode],
+    pub(crate) owned: &'a OwnedProgram,
+    pub(crate) cold: ColdNames<'a>,
+    pub(crate) lets: &'a [(E, E)],
+    pub(crate) projs: &'a [(Name, u32)],
+    pub(crate) nat64s: &'a [u64],
     pub(crate) big: &'a [BigUint],
     pub(crate) strings: &'a [Box<str>],
     pub(crate) byte_arrays: &'a [Box<[u8]>],
-    pub(crate) levels: &'a [LevelNode],
     pub(crate) well_known: WellKnownNames,
     pub(crate) type_anns: [Option<Name>; 4],
 }

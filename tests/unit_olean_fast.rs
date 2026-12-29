@@ -31,13 +31,13 @@ fn equivalent(
     assert_eq!(left.decl_by_name, right.decl_by_name);
     assert_eq!(left.names, right.names);
     assert_eq!(left.levels, right.levels);
-    assert_eq!(left.expr_packed.len(), right.expr_packed.len());
-    for (i, (l, r)) in left.expr_packed.iter().zip(&right.expr_packed).enumerate() {
+    assert_eq!(left.exprs.nodes.len(), right.exprs.nodes.len());
+    for (i, (l, r)) in left.exprs.nodes.iter().zip(&right.exprs.nodes).enumerate() {
         assert_eq!(l, r, "expression {i}")
     }
+    assert_eq!(left.exprs, right.exprs);
     assert_eq!(left.expr_wide, right.expr_wide);
     assert_eq!(left.level_has_param, right.level_has_param);
-    assert_eq!(left.cold_levels, right.cold_levels);
     assert_eq!(left.cold_binders, right.cold_binders);
     assert_eq!(left.cold_bignats, right.cold_bignats);
     assert_eq!(left.cold_strings, right.cold_strings);

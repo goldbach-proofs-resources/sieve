@@ -698,7 +698,7 @@ fn streaming_session_rollback_expr_id_reuse_isolates_session_cache() {
 
         // Ephemeral closed expression `idP P` allocated strictly at `ExprId(proof_ckpt.exprs_len)`.
         let e_ephem_id_p = arena.intern_app(e_id, e_p);
-        assert_eq!(e_ephem_id_p.0 as usize, proof_ckpt.exprs_len);
+        assert_eq!(e_ephem_id_p.0 as usize, proof_ckpt.exprs_len());
         // Proof: `fun (x : P) => (fun (y : idP P) => y) x`.
         // Checking this triggers `whnf(e_ephem_id_p) = P` and `defeq(P, e_ephem_id_p) = true`,
         // inserting `e_ephem_id_p` into `MonotonicSessionCache`!
@@ -1134,7 +1134,7 @@ fn two_phase_streaming_preserves_durable_session_cache_across_waves() {
     // Phase B & C (Wave 0 leaf theorem): allocates ephemeral proof exprs above `proof_ckpt`,
     // verifies `t0`, then calls `retain_below(durable_end)` and rolls back `proof_ckpt`.
     let e_ephem_nested = arena.intern_app(e_id, e_durable_id_p);
-    assert!(e_ephem_nested.0 as usize >= proof_ckpt.exprs_len);
+    assert!(e_ephem_nested.0 as usize >= proof_ckpt.exprs_len());
     let inner_lam = arena.intern_lam(n_y, e_ephem_nested, b0, BinderInfo::Default);
     let inner_app = arena.intern_app(inner_lam, b0);
     let proof_t0 = arena.intern_lam(n_x, e_p, inner_app, BinderInfo::Default);
@@ -1279,7 +1279,7 @@ fn two_phase_streaming_rollback_expr_id_reuse_isolates_session_cache() {
 
         // Ephemeral closed term `idP P` allocated strictly at `ExprId(proof_ckpt.exprs_len)`.
         let e_ephem_id_p = arena.intern_app(e_id, e_p);
-        assert_eq!(e_ephem_id_p.0 as usize, proof_ckpt.exprs_len);
+        assert_eq!(e_ephem_id_p.0 as usize, proof_ckpt.exprs_len());
         let inner_lam = arena.intern_lam(n_y, e_ephem_id_p, b0, BinderInfo::Default);
         let inner_app = arena.intern_app(inner_lam, b0);
         let proof_t0 = arena.intern_lam(n_x, e_p, inner_app, BinderInfo::Default);
@@ -1299,7 +1299,7 @@ fn two_phase_streaming_rollback_expr_id_reuse_isolates_session_cache() {
         // Phase D: demote `t0` and roll back `proof_ckpt`.
         arena.decls[t0_slot] = stub_t0;
         arena.rollback(proof_ckpt);
-        assert_eq!(arena.num_exprs(), proof_ckpt.exprs_len);
+        assert_eq!(arena.num_exprs(), proof_ckpt.exprs_len());
 
         (arena, session, e_ephem_id_p, e_p, e_q, e_id, b0, n_x)
     };

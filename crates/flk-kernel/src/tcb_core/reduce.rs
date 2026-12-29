@@ -10,9 +10,9 @@ use crate::heap::{
 use crate::nat::NatStep;
 use crate::source::{
     is_def_body_binder_free, DeclEntry, DeclKind, DefFast, List, Name, RecEntry, RecRuleEntry,
-    BVAR_MASK, E, HIGH_USE, NAME_FLAG_CTOR, NAME_FLAG_CTOR_DEF, NAME_FLAG_DEF, NAME_FLAG_IND,
-    NAME_FLAG_QUOT_ELIM, NAME_FLAG_REC, NAME_FLAG_THM, OPEN_LEVELS, TAG_APP, TAG_BVAR, TAG_CONST,
-    TAG_LAM, TAG_PROJ,
+    SrcNodeExt as _, BVAR_MASK, E, HIGH_USE, NAME_FLAG_CTOR, NAME_FLAG_CTOR_DEF, NAME_FLAG_DEF,
+    NAME_FLAG_IND, NAME_FLAG_QUOT_ELIM, NAME_FLAG_REC, NAME_FLAG_THM, OPEN_LEVELS, TAG_APP,
+    TAG_BVAR, TAG_CONST, TAG_LAM, TAG_PROJ,
 };
 use crate::types::QuotKind;
 use crate::{
@@ -1028,7 +1028,7 @@ impl Check<'_> {
         }
         let want_idx = (ctor.params as usize).checked_add(field_idx as usize)?;
         let ctor_decl = self.decl(ctor_name).ok()?;
-        let expected_lvls = self.p.lists.get(ctor_decl.params).len();
+        let expected_lvls = self.p.decl_lists.get(ctor_decl.params).len();
         let sat_total = (ctor.params as usize).checked_add(ctor.fields as usize)?;
         let pred_src_argc = sat_total.checked_sub(extra_args);
         let pred_rev_pos = pred_src_argc.and_then(|s| (want_idx < s).then(|| s - 1 - want_idx));
@@ -1103,7 +1103,7 @@ impl Check<'_> {
         if !self.can_unfold_kind(d.kind) {
             return Ok(None);
         }
-        if self.p.lists.get(d.params).len() != self.h.levels.lists.get(us).len() {
+        if self.p.decl_lists.get(d.params).len() != self.h.levels.lists.get(us).len() {
             return Ok(None);
         }
         let (args_start, args_len) = self.arg_span(base);
@@ -1294,7 +1294,7 @@ impl Check<'_> {
         if !self.can_unfold_kind(d.kind) {
             return Ok(None);
         }
-        if self.p.lists.get(d.params).len() != self.h.levels.lists.get(us).len() {
+        if self.p.decl_lists.get(d.params).len() != self.h.levels.lists.get(us).len() {
             return Ok(None);
         }
         let (args_start, args_len) = self.arg_span(base);
@@ -1551,7 +1551,7 @@ impl Check<'_> {
         if !self.can_unfold_kind(d.kind) {
             return Ok(None);
         }
-        if self.p.lists.get(d.params).len() != self.h.levels.lists.get(us).len() {
+        if self.p.decl_lists.get(d.params).len() != self.h.levels.lists.get(us).len() {
             return Ok(None);
         }
         let (args_start, args_len) = self.arg_span(base);

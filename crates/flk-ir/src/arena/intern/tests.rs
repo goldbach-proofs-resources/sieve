@@ -104,7 +104,7 @@ fn implicit_pairs_rollback_masks_reused_and_unregistered_positions() {
         let mark = arena.checkpoint();
         for extra in [1, 2 * n] {
             let gone = arena.intern_app(tail, first);
-            let raw = arena.get_packed(gone).raw();
+            let raw = arena.exprs.nodes[gone.0 as usize];
             let _ = arena.intern_app(first, tail);
             for i in 0..extra {
                 let _ = arena.intern_nat_u64(i as u64);
@@ -116,19 +116,19 @@ fn implicit_pairs_rollback_masks_reused_and_unregistered_positions() {
             assert_eq!(arena.checkpoint(), mark);
             assert_eq!(arena.expr_table.len, 2);
             // A public vector append must not inherit a discarded adjacent_pairs bit.
-            arena.expr_packed.push(raw);
+            arena.exprs.nodes.push(raw);
             assert!(arena
-                .adjacent_pair(gone.0 as usize, ExprTag::App, tail, first)
+                .adjacent_pair(gone.0 as usize, TAG_APP, tail.0, first.0)
                 .is_none());
-            arena.expr_packed.pop();
+            arena.exprs.nodes.pop();
             let new = arena.intern_forall(NameId::ANONYMOUS, tail, first, BinderInfo::Default);
             assert_eq!(new, gone);
             assert_eq!(
-                arena.adjacent_pair(gone.0 as usize, ExprTag::App, tail, first),
+                arena.adjacent_pair(gone.0 as usize, TAG_APP, tail.0, first.0),
                 None
             );
             assert_eq!(
-                arena.adjacent_pair(gone.0 as usize, ExprTag::ForallE, tail, first),
+                arena.adjacent_pair(gone.0 as usize, TAG_PI, tail.0, first.0),
                 Some(new)
             );
             arena.rollback(mark);
@@ -224,7 +224,8 @@ fn packed_table_widens_without_truncation_and_recompacts_after_rollback() {
 #[test]
 fn expr_hot_is_strictly_16_bytes() {
     assert_eq!(std::mem::size_of::<ExprHot>(), 16);
-    assert_eq!(std::mem::size_of::<PackedExpr>(), 8);
+    assert_eq!(std::mem::size_of::<SrcNode>(), 12);
+    assert_eq!(std::mem::size_of::<crate::src_ir::SrcExpr>(), 8);
 }
 
 #[test]
@@ -463,7 +464,7 @@ fn checkpoint_and_rollback_five_rounds_zero_leak_and_id_reproducibility() {
     let base_decl_by_name_len = arena.decl_by_name.len();
     assert_eq!(arena.names.index_len(), ckpt.names_len - 1);
     assert_eq!(arena.level_table.len, ckpt.levels_len - 1);
-    assert_eq!(arena.expr_table.len + 1, ckpt.exprs_len); // app_base is implicit
+    assert_eq!(arena.expr_table.len + 1, ckpt.exprs_len()); // app_base is implicit
     assert_eq!(base_wk.nat, Some(n_nat));
     assert_eq!(base_wk.nat_add, Some(n_add));
     assert_eq!(base_wk.lean_trust_compiler, None);
@@ -559,16 +560,16 @@ fn checkpoint_and_rollback_five_rounds_zero_leak_and_id_reproducibility() {
         assert_eq!(arena.names.len(), ckpt.names_len);
         assert_eq!(arena.levels.len(), ckpt.levels_len);
         assert_eq!(arena.level_has_param.len(), ckpt.levels_len);
-        assert_eq!(arena.expr_packed.len(), ckpt.exprs_len);
+        assert_eq!(arena.exprs.nodes.len(), ckpt.exprs_len());
         assert_eq!(arena.cold_binders.len(), ckpt.cold_binders_len);
-        assert_eq!(arena.cold_levels.len(), ckpt.cold_levels_len);
+        assert_eq!(arena.exprs.lists.items.len(), ckpt.exprs.lists.items_len);
         assert_eq!(arena.cold_bignats.len(), ckpt.cold_bignats_len);
         assert_eq!(arena.cold_strings.len(), ckpt.cold_strings_len);
         assert_eq!(arena.decls.len(), ckpt.decls_len);
         assert_eq!(arena.inductive_blocks.len(), ckpt.inductive_blocks_len);
         assert_eq!(arena.names.index_len(), ckpt.names_len - 1);
         assert_eq!(arena.level_table.len, ckpt.levels_len - 1);
-        assert_eq!(arena.expr_table.len + 1, ckpt.exprs_len); // app_base is implicit
+        assert_eq!(arena.expr_table.len + 1, ckpt.exprs_len()); // app_base is implicit
         assert_eq!(arena.decl_by_name.len(), base_decl_by_name_len);
 
         // Rolled-back names/exprs/decls must be invisible (no dangling slots).
@@ -672,7 +673,7 @@ fn checkpoint_rollback_empty_bulk_shrink_and_probe_chain_integrity() {
 
 #[test]
 fn issue425_packed_expr_8b_inline_const_wide_store_and_rollback() {
-    assert_eq!(std::mem::size_of::<PackedExpr>(), 8);
+    assert_eq!(std::mem::size_of::<SrcNode>(), 12);
     let mut a = GlobalArena::new();
     let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
     let nv = a.intern_name_str(NameId::ANONYMOUS, "v");
@@ -682,17 +683,15 @@ fn issue425_packed_expr_8b_inline_const_wide_store_and_rollback() {
 
     let c0 = a.intern_const(nc, &[]);
     let c1 = a.intern_const(nc, &[lu]);
-    // 0- and 1-level Consts stay inline in `PackedExpr`, consuming zero `cold_levels` slots.
-    assert!(a.cold_levels.is_empty());
-    assert!(a.expr_wide.const_spans.is_empty());
-    assert_eq!(a.get_const_levels(c0).as_slice(), &[]);
-    assert_eq!(a.get_const_levels(c1).as_slice(), &[lu]);
+    // 0- and 1-level Consts stay inline via `Lists` singleton encoding, consuming zero `items`.
+    assert!(a.exprs.lists.items.is_empty());
+    assert_eq!(a.get_const_levels(c0), &[]);
+    assert_eq!(a.get_const_levels(c1), &[lu]);
 
     let ckpt = a.checkpoint();
     let c2 = a.intern_const(nc, &[lu, lv]);
-    assert_eq!(a.cold_levels.len(), 2);
-    assert_eq!(a.expr_wide.const_spans.len(), 1);
-    assert_eq!(a.get_const_levels(c2).as_slice(), &[lu, lv]);
+    assert_eq!(a.exprs.lists.items.len(), 2);
+    assert_eq!(a.get_const_levels(c2), &[lu, lv]);
 
     let prop = a.intern_sort(LevelId::ZERO);
     let b70 = a.intern_bvar(70);
@@ -720,15 +719,13 @@ fn issue425_packed_expr_8b_inline_const_wide_store_and_rollback() {
 
     a.rollback(ckpt);
     assert_eq!(a.checkpoint(), ckpt);
-    assert!(a.cold_levels.is_empty());
-    assert!(a.expr_wide.const_spans.is_empty());
+    assert!(a.exprs.lists.items.is_empty());
     assert!(a.expr_wide.binder_entries.is_empty());
-    assert!(a.expr_wide.lets.is_empty());
-    assert!(a.expr_wide.projs.is_empty());
-    assert!(a.expr_wide.nat64s.is_empty());
-    assert!(a.expr_wide.high_loose.is_empty());
+    assert!(a.exprs.lets.is_empty());
+    assert!(a.exprs.projs.is_empty());
+    assert!(a.exprs.nat64s.is_empty());
     assert!(a.expr_wide.fvar_exprs.is_empty());
-    assert_eq!(a.get_const_levels(c1).as_slice(), &[lu]);
+    assert_eq!(a.get_const_levels(c1), &[lu]);
 }
 
 #[test]
@@ -742,7 +739,7 @@ fn pr459_p0_snapshot_aliased_cold_levels_zero_copy_no_quadratic_oom() {
     cold_levels.push(LevelId(0));
 
     // 4096 Const nodes all aliasing the same 2048-level slice (would copy 8.4M LevelIds
-    // under the old copying loop), plus 1 singleton Const pointing at the trailing slot.
+    // under an un-deduplicated loop), plus 1 singleton Const pointing at the trailing slot.
     let mut expr_hot = Vec::with_capacity(4097);
     for _ in 0..4096 {
         expr_hot.push(ExprHot {
@@ -777,16 +774,13 @@ fn pr459_p0_snapshot_aliased_cold_levels_zero_copy_no_quadratic_oom() {
         extra_theorems: Vec::new(),
         uninterned_exprs: true,
     })
-    .expect("aliased snapshot cold_levels must load in O(1) cold_levels memory");
+    .expect("aliased snapshot cold_levels must load in O(1) lists memory");
 
-    // Zero copying: cold_levels keeps only the 2048 referenced entries, trailing singleton stripped.
-    assert_eq!(arena.cold_levels.len(), 2048);
-    assert_eq!(arena.get_const_levels(ExprId(0)).as_slice().len(), 2048);
-    assert_eq!(arena.get_const_levels(ExprId(4095)).as_slice().len(), 2048);
-    assert_eq!(
-        arena.get_const_levels(ExprId(4096)).as_slice(),
-        &[LevelId(0)]
-    );
+    // Deduplicated `Lists`: 4096 Consts share one 2048-item span; singleton uses inline bit.
+    assert_eq!(arena.exprs.lists.items.len(), 2048);
+    assert_eq!(arena.get_const_levels(ExprId(0)).len(), 2048);
+    assert_eq!(arena.get_const_levels(ExprId(4095)).len(), 2048);
+    assert_eq!(arena.get_const_levels(ExprId(4096)), &[LevelId(0)]);
 }
 
 #[test]
@@ -801,40 +795,33 @@ fn pr459_p2_append_uninterned_split_bulk_atomic_on_error() {
     let _ = dst.intern_nat_u64(1u64 << 40);
     let _ = dst.intern_proj(n0, 0, prop);
 
-    let before_packed_len = dst.expr_packed.len();
-    let before_uses_len = dst.expr_uses.len();
+    let before_nodes_len = dst.exprs.nodes.len();
+    let before_lists_items = dst.exprs.lists.items.len();
     let before_cold_binders = dst.cold_binders.len();
-    let before_cold_levels = dst.cold_levels.len();
     let before_cold_bignats = dst.cold_bignats.len();
     let before_cold_strings = dst.cold_strings.len();
-    let before_const_spans = dst.expr_wide.const_spans.len();
-    let before_lets = dst.expr_wide.lets.len();
+    let before_lets = dst.exprs.lets.len();
     let before_let_nd = dst.expr_wide.let_non_dep_bits.clone();
-    let before_projs = dst.expr_wide.projs.len();
-    let before_nat64s = dst.expr_wide.nat64s.len();
-    let before_high_loose = dst.expr_wide.high_loose.len();
+    let before_projs = dst.exprs.projs.len();
+    let before_nat64s = dst.exprs.nat64s.len();
     let before_fvar = dst.expr_wide.fvar_exprs.len();
-    let before_overflow = dst.expr_wide.overflow.len();
     let before_first_mdata = dst.expr_wide.first_mdata_expr;
 
-    let mut src_packed = vec![
-        PackedExpr::new(packed_tag::SORT, 0, 0).raw(),
-        PackedExpr::new(packed_tag::BYTES, 0, 0).raw(), // triggers Err
-    ];
-    let mut src_uses = vec![0u16, 0u16];
+    let mut src_exprs = ExprStore::new();
+    src_exprs.nodes.push(SrcNode::new(TAG_SORT, 0, 0, 0));
+    src_exprs.nodes.push(SrcNode::new(TAG_BYTES, 0, 0, 0)); // triggers Err
+    src_exprs.lists.intern(&[0, 1]);
+    src_exprs.lets.push((0, 0));
+    src_exprs.projs.push((0, 1));
+    src_exprs.nat64s.push(12345);
     let mut src_wide = WideStore::new();
-    src_wide.const_spans.push((0, 1));
-    src_wide.push_let(0, 0, true);
-    src_wide.projs.push((0, 1));
-    src_wide.nat64s.push(12345);
-    src_wide.high_loose.push((0, 100));
+    src_wide.mark_let_non_dep(0, true);
     src_wide.fvar_exprs.push(0);
     src_wide.record_mdata(0);
     let mut src_binders = vec![ColdBinder {
         name: NameId::ANONYMOUS,
         info: BinderInfo::Default,
     }];
-    let mut src_levels = vec![LevelId::ZERO];
     let mut src_bignats = vec![BigUint::from(99u32)];
     let mut src_strings: Vec<Box<str>> = vec!["tmp".into()];
 
@@ -842,11 +829,9 @@ fn pr459_p2_append_uninterned_split_bulk_atomic_on_error() {
     let level_map = vec![LevelId::ZERO, l0];
     let err = dst
         .append_uninterned_exprs_split_bulk(
-            &mut src_packed,
-            &mut src_uses,
+            &mut src_exprs,
             &mut src_wide,
             &mut src_binders,
-            &mut src_levels,
             &mut src_bignats,
             &mut src_strings,
             0,
@@ -858,20 +843,16 @@ fn pr459_p2_append_uninterned_split_bulk_atomic_on_error() {
     assert_eq!(err.code, "olean_format");
 
     // Destination arena must be 100% untouched on error.
-    assert_eq!(dst.expr_packed.len(), before_packed_len);
-    assert_eq!(dst.expr_uses.len(), before_uses_len);
+    assert_eq!(dst.exprs.nodes.len(), before_nodes_len);
+    assert_eq!(dst.exprs.lists.items.len(), before_lists_items);
     assert_eq!(dst.cold_binders.len(), before_cold_binders);
-    assert_eq!(dst.cold_levels.len(), before_cold_levels);
     assert_eq!(dst.cold_bignats.len(), before_cold_bignats);
     assert_eq!(dst.cold_strings.len(), before_cold_strings);
-    assert_eq!(dst.expr_wide.const_spans.len(), before_const_spans);
-    assert_eq!(dst.expr_wide.lets.len(), before_lets);
+    assert_eq!(dst.exprs.lets.len(), before_lets);
     assert_eq!(dst.expr_wide.let_non_dep_bits, before_let_nd);
-    assert_eq!(dst.expr_wide.projs.len(), before_projs);
-    assert_eq!(dst.expr_wide.nat64s.len(), before_nat64s);
-    assert_eq!(dst.expr_wide.high_loose.len(), before_high_loose);
+    assert_eq!(dst.exprs.projs.len(), before_projs);
+    assert_eq!(dst.exprs.nat64s.len(), before_nat64s);
     assert_eq!(dst.expr_wide.fvar_exprs.len(), before_fvar);
-    assert_eq!(dst.expr_wide.overflow.len(), before_overflow);
     assert_eq!(dst.expr_wide.first_mdata_expr, before_first_mdata);
 }
 
@@ -899,13 +880,12 @@ fn reserve_ephemeral_helpers_avoid_geometric_doubling_on_exact_base() {
         });
     }
     // Simulate exact-capacity snapshot load (`try_reserve_exact`).
-    arena.expr_packed.shrink_to_fit();
-    arena.expr_uses.shrink_to_fit();
+    arena.exprs.nodes.shrink_to_fit();
     arena.levels.shrink_to_fit();
     arena.level_has_param.shrink_to_fit();
     arena.decls.shrink_to_fit();
 
-    let expr_len = arena.expr_packed.len();
+    let expr_len = arena.exprs.nodes.len();
     let level_len = arena.levels.len();
     let decl_len = arena.decls.len();
 
@@ -913,10 +893,8 @@ fn reserve_ephemeral_helpers_avoid_geometric_doubling_on_exact_base() {
     arena.reserve_ephemeral_levels(32);
     arena.reserve_ephemeral_decls(32);
 
-    assert!(arena.expr_packed.capacity() >= expr_len + 1_024);
-    assert!(arena.expr_packed.capacity() < expr_len * 2);
-    assert!(arena.expr_uses.capacity() >= expr_len + 1_024);
-    assert!(arena.expr_uses.capacity() < expr_len * 2);
+    assert!(arena.exprs.nodes.capacity() >= expr_len + 1_024);
+    assert!(arena.exprs.nodes.capacity() < expr_len * 2);
     assert!(arena.levels.capacity() >= level_len + 32);
     assert!(arena.levels.capacity() < level_len * 2);
     assert!(arena.level_has_param.capacity() >= level_len + 32);

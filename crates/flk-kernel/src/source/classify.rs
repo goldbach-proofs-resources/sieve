@@ -673,6 +673,7 @@ pub(super) fn pi_sort0_arity(
     nodes: &[SrcNode],
     levels: &[LevelNode],
     lists: &Lists,
+    decl_lists: &Lists,
     decls: &[DeclEntry],
     by_name: &[u32],
     mut e: E,
@@ -730,7 +731,7 @@ pub(super) fn pi_sort0_arity(
                     return SORT_ARITY_NONE;
                 }
                 let d = decls[idx as usize];
-                if lists.len_of(head.b()) != lists.len_of(d.params) {
+                if lists.len_of(head.b()) != decl_lists.len_of(d.params) {
                     return SORT_ARITY_NONE;
                 }
                 if let DeclKind::Def {
@@ -748,6 +749,7 @@ pub(super) fn pi_sort0_arity(
                                 nodes,
                                 levels,
                                 lists,
+                                decl_lists,
                                 decls,
                                 by_name,
                                 inner_e,
@@ -777,6 +779,7 @@ pub(super) fn expr_is_always_prop(
     nodes: &[SrcNode],
     levels: &[LevelNode],
     lists: &Lists,
+    decl_lists: &Lists,
     decls: &[DeclEntry],
     by_name: &[u32],
     decl_sort_arity: &[u8],
@@ -829,7 +832,7 @@ pub(super) fn expr_is_always_prop(
             let ix = idx as usize;
             let d = decls[ix];
             let head_lvls = lists.get(head.b());
-            let decl_params = lists.get(d.params);
+            let decl_params = decl_lists.get(d.params);
             if head_lvls.len() != decl_params.len() {
                 return false;
             }
@@ -892,6 +895,7 @@ pub(super) fn expr_is_always_prop(
                             nodes,
                             levels,
                             lists,
+                            decl_lists,
                             decls,
                             by_name,
                             decl_sort_arity,
@@ -970,6 +974,7 @@ pub(crate) fn compute_decl_prop_dom(
     nodes: &[SrcNode],
     levels: &[LevelNode],
     lists: &Lists,
+    decl_lists: &Lists,
     decls: &[DeclEntry],
     by_name: &[u32],
     decl_sort_arity: &[u8],
@@ -990,6 +995,7 @@ pub(crate) fn compute_decl_prop_dom(
             nodes,
             levels,
             lists,
+            decl_lists,
             decls,
             by_name,
             decl_sort_arity,
@@ -1001,7 +1007,8 @@ pub(crate) fn compute_decl_prop_dom(
         ) {
             mask |= 1u64 << i;
         }
-        bvar_prop_arity[i] = pi_sort0_arity(nodes, levels, lists, decls, by_name, dom, 0);
+        bvar_prop_arity[i] =
+            pi_sort0_arity(nodes, levels, lists, decl_lists, decls, by_name, dom, 0);
         ty = node.b();
     }
     mask

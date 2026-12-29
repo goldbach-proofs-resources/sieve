@@ -247,7 +247,7 @@ impl Levels {
 
     #[inline(always)]
     fn record_list_id(&mut self, id: List) -> List {
-        if (id & crate::types::packed_tag::CONST_SINGLETON_BIT) == 0 && id > self.lists_high_water {
+        if (id & flk_ir::src_ir::SINGLETON_BIT) == 0 && id > self.lists_high_water {
             self.lists_high_water = id;
         }
         id
@@ -508,7 +508,7 @@ impl Levels {
         if n == 0 {
             return PERM_GENERAL;
         }
-        let p_slice = p.lists.get(params);
+        let p_slice = p.decl_lists.get(params);
         if n > 4 {
             if n != p_slice.len() {
                 return PERM_GENERAL;
@@ -582,8 +582,8 @@ impl Levels {
         if params == 0 {
             return 0;
         }
-        let mut args = Vec::with_capacity(p.lists.get(params).len());
-        for &n in p.lists.get(params) {
+        let mut args = Vec::with_capacity(p.decl_lists.get(params).len());
+        for &n in p.decl_lists.get(params) {
             args.push(self.param(n));
         }
         self.intern_list(&args)
@@ -616,7 +616,7 @@ impl Levels {
             LevelNode::Zero => 0,
             LevelNode::Param(name) => {
                 let (xs, vs) = self.subs[s as usize];
-                let Some(i) = p.lists.get(xs).iter().position(|&m| m == name.0) else {
+                let Some(i) = p.decl_lists.get(xs).iter().position(|&m| m == name.0) else {
                     return Err(V2Error::invalid(
                         "UNDECLARED_LEVEL_PARAM",
                         format!("undeclared universe {}", p.display_name(name.0)),
@@ -676,7 +676,7 @@ impl Levels {
                     LevelNode::Zero => 0,
                     LevelNode::Param(name) => {
                         let (xs, vs) = self.subs[s as usize];
-                        let Some(i) = p.lists.get(xs).iter().position(|&m| m == name.0) else {
+                        let Some(i) = p.decl_lists.get(xs).iter().position(|&m| m == name.0) else {
                             return Err(V2Error::invalid(
                                 "UNDECLARED_LEVEL_PARAM",
                                 format!("undeclared universe {}", p.display_name(name.0)),
@@ -1710,7 +1710,7 @@ mod tests {
         let mut owned2 = OwnedProgram::from_arena(&a2, CheckPolicy::StrictArena, 1).unwrap();
         // Synthesize duplicate declared parameter list `[u, u]` directly in `owned2.lists`
         // (normally rejected by `from_arena`) to verify `classify_param_perm` soundness guard.
-        let params_dup = owned2.lists.intern(&[nu2.0, nu2.0]);
+        let params_dup = owned2.decl_lists_mut().intern(&[nu2.0, nu2.0]);
         let p2 = owned2.view(&a2);
         let params1 = p2.get(d1.0).unwrap().params;
         let params_dist = p2.get(d_dist.0).unwrap().params;

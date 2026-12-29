@@ -109,10 +109,8 @@ fn snapshot_roundtrip_all_tables_and_v2_session_restore() {
         assert_eq!(loaded.meta, save_meta);
         assert_eq!(loaded.arena.names, arena.names);
         assert_eq!(loaded.arena.levels, arena.levels);
-        assert_eq!(loaded.arena.expr_packed, arena.expr_packed);
-        assert_eq!(loaded.arena.expr_uses, arena.expr_uses);
+        assert_eq!(loaded.arena.exprs, arena.exprs);
         assert_eq!(loaded.arena.cold_binders, arena.cold_binders);
-        assert_eq!(loaded.arena.cold_levels, arena.cold_levels);
         assert_eq!(loaded.arena.cold_bignats, arena.cold_bignats);
         assert_eq!(loaded.arena.cold_strings, arena.cold_strings);
         assert_eq!(loaded.arena.decl_by_name, arena.decl_by_name);
@@ -317,12 +315,12 @@ fn issue320_snapshot_rejects_resigned_semantic_cache_forgeries_duplicate_decls_a
     // 1. Tampered `expr_uses` (clear free-bvar bit on BVar(0)) re-hashed with valid integrity root.
     {
         let mut arena = sample_rich_arena(true);
-        let b0_idx = (0..arena.expr_packed.len())
+        let b0_idx = (0..arena.num_exprs())
             .find(|&i| arena.get_expr(ExprId(i as u32)).tag == ExprTag::BVar)
             .unwrap();
-        // Freeze valid `ExprHot` fields (`loose_bvar_range = 1`) before tampering `expr_uses` alone.
+        // Freeze valid `ExprHot` fields (`loose_bvar_range = 1`) before tampering `uses` alone.
         arena.tamper_expr_for_test(ExprId(b0_idx as u32), |_| {});
-        arena.expr_uses[b0_idx] = 0;
+        arena.exprs.nodes[b0_idx].uses = 0;
         let (bytes, _) = encode_snapshot_bytes(&arena, &opts).unwrap();
         let err = decode_snapshot_bytes(&bytes, 1).unwrap_err();
         assert_eq!(err.code, "SNAPSHOT_CORRUPT");
@@ -332,7 +330,7 @@ fn issue320_snapshot_rejects_resigned_semantic_cache_forgeries_duplicate_decls_a
     // 2. Tampered `loose_bvar_range` (forge open term as closed) re-hashed with valid integrity root.
     {
         let mut arena = sample_rich_arena(true);
-        let b0_idx = (0..arena.expr_packed.len())
+        let b0_idx = (0..arena.num_exprs())
             .find(|&i| arena.get_expr(ExprId(i as u32)).tag == ExprTag::BVar)
             .unwrap();
         arena.tamper_expr_for_test(ExprId(b0_idx as u32), |hot| {
@@ -347,7 +345,7 @@ fn issue320_snapshot_rejects_resigned_semantic_cache_forgeries_duplicate_decls_a
     // 3. Tampered `ExprHot::flags` (strip HAS_LEVEL_PARAM or HAS_FVAR) re-hashed with valid integrity root.
     {
         let mut arena = sample_rich_arena(true);
-        let sort_param_idx = (0..arena.expr_packed.len())
+        let sort_param_idx = (0..arena.num_exprs())
             .find(|&i| {
                 let e = arena.get_expr(ExprId(i as u32));
                 e.tag == ExprTag::Sort && e.flags != 0
@@ -475,8 +473,7 @@ fn streaming_save_load_bit_for_bit_parity_and_tamper_rejection() {
         assert_eq!(file_bytes, disk_bytes.len() as u64);
         assert_eq!(file_sha, sha256_hex(&disk_bytes));
         assert_eq!(loaded.arena.decls.len(), arena.decls.len());
-        assert_eq!(loaded.arena.expr_packed.len(), arena.expr_packed.len());
-        assert_eq!(loaded.arena.expr_uses, arena.expr_uses);
+        assert_eq!(loaded.arena.exprs, arena.exprs);
     }
 
     // Flip 1 bit in the payload and ensure single-pass streaming load rejects with SHA-256 error.
@@ -663,10 +660,8 @@ fn issue388_flksnap_v2_roundtrip_compact_size_and_lazy_meta_parity() {
     assert!(decoded_v2.lazy_meta.is_none());
     assert_eq!(decoded_v2.arena.names, arena.names);
     assert_eq!(decoded_v2.arena.levels, arena.levels);
-    assert_eq!(decoded_v2.arena.expr_packed, arena.expr_packed);
-    assert_eq!(decoded_v2.arena.expr_uses, arena.expr_uses);
+    assert_eq!(decoded_v2.arena.exprs, arena.exprs);
     assert_eq!(decoded_v2.arena.cold_binders, arena.cold_binders);
-    assert_eq!(decoded_v2.arena.cold_levels, arena.cold_levels);
     assert_eq!(decoded_v2.arena.cold_bignats, arena.cold_bignats);
     assert_eq!(decoded_v2.arena.cold_strings, arena.cold_strings);
     assert_eq!(decoded_v2.arena.decl_by_name, arena.decl_by_name);
@@ -846,8 +841,7 @@ fn issue388_flksnap_v2_roundtrip_compact_size_and_lazy_meta_parity() {
             assert_eq!(loaded.lazy_meta.as_ref(), Some(&lazy_meta));
             assert_eq!(fbytes, disk.len() as u64);
             assert_eq!(fsha, sha256_hex(&disk));
-            assert_eq!(loaded.arena.expr_packed, arena.expr_packed);
-            assert_eq!(loaded.arena.expr_uses, arena.expr_uses);
+            assert_eq!(loaded.arena.exprs, lazy_arena.exprs);
         }
 
         // Flip 1 bit in middle stripe & last stripe -> MUST reject with SHA-256 error on both 1t and 4t.

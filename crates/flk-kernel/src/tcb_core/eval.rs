@@ -2,9 +2,9 @@
 
 use crate::heap::{EvalFrame, EvalScratch};
 use crate::source::{
-    self, BVAR_MASK, E, HIGH_USE, LOW_USE_MASK, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64,
-    OPEN_LEVELS, TAG_APP, TAG_BVAR, TAG_BYTES, TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT,
-    TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
+    self, SrcNodeExt as _, BVAR_MASK, E, HIGH_USE, LOW_USE_MASK, NAT_COLD_BIG, NAT_INLINE_U32,
+    NAT_TABLE_U64, OPEN_LEVELS, TAG_APP, TAG_BVAR, TAG_BYTES, TAG_CONST, TAG_FVAR, TAG_LAM,
+    TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
 };
 use crate::{
     Check, Env, SmallArgs, V2Error, Val, ABS, MAX_CALL_ARITY, MAX_SEMANTIC_DEPTH,
@@ -516,7 +516,7 @@ impl Check<'_> {
             TAG_CONST => match self.decl(a) {
                 Err(err) => self.fail_v(err),
                 Ok(d) => {
-                    if self.p.lists.len_of(d.params) != self.p.lists.len_of(b) {
+                    if self.p.decl_lists.len_of(d.params) != self.p.lists.len_of(b) {
                         self.fail_v(V2Error::invalid(
                             "LEVEL_ARITY",
                             format!("incorrect universe arity for {}", self.p.display_name(a)),
@@ -944,7 +944,7 @@ impl Check<'_> {
                         }
                         TAG_CONST => {
                             let d = self.decl(node.a())?;
-                            if self.p.lists.len_of(d.params) != self.p.lists.len_of(node.b()) {
+                            if self.p.decl_lists.len_of(d.params) != self.p.lists.len_of(node.b()) {
                                 return Err(V2Error::invalid(
                                     "LEVEL_ARITY",
                                     format!(

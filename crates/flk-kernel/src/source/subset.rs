@@ -1,89 +1,72 @@
-//! Minimal self-contained subset lowering (`OwnedProgram::from_arena_subset`) for non-TCB audit.
+//! Minimal self-contained subset extraction (`OwnedProgram::from_arena_subset`) for non-TCB audit.
 
 use super::classify::{DeclEntry, DeclKind};
-use super::expr::{List, Lists, SrcExpr, SrcNode, E, MAX_28BIT, SKIPPED_PARTIAL, SKIPPED_UNSAFE};
-use super::lower::{
-    compute_level_open, compute_node_uses, intern_name_list, lower_packed_expr,
-    validate_const_level_slice, ExprLowerSink,
+use super::expr::{
+    Lists, SrcNode, E, HIGH_USE, MAX_28BIT, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64,
+    SKIPPED_PARTIAL, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_BYTES, TAG_CONST, TAG_FVAR, TAG_LAM,
+    TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
 };
+use super::lower::{intern_name_list, validate_tampered_expr_hot};
 use super::OwnedProgram;
 use crate::arena::intern::GlobalArena;
-use crate::types::{
-    packed_tag, Decl, DeclId, DefinitionSafety, ExprId, ExprTag, LevelId, PackedExpr,
-};
+use crate::types::{Decl, DeclId, DefinitionSafety, ExprId, ExprTag};
 use crate::{V2Error, R};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 impl OwnedProgram {
-    /// Translate only the declaration subset `ordered_decls` and their reachable expression
+    /// Extract only the declaration subset `ordered_decls` and their reachable expression
     /// sub-DAG into a compact self-contained `OwnedProgram` (used by non-TCB `flk-builtins-audit`).
     pub(crate) fn from_arena_subset(arena: &GlobalArena, ordered_decls: &[DeclId]) -> R<Self> {
-        if arena.names.len() >= MAX_28BIT {
+        let num_names = arena.names.len();
+        let num_levels = arena.levels.len();
+        let total_exprs = arena.exprs.nodes.len();
+        if num_names >= MAX_28BIT {
             return Err(V2Error::declined(format!(
-                "name count {} exceeds 28-bit index limit",
-                arena.names.len()
+                "name count {num_names} exceeds 28-bit index limit"
             )));
         }
-        let mut owned = Self::new();
+        let mut owned = Self::new_owned();
         owned.v320 = arena.format_version.as_deref() == Some("3.2.0");
-        owned.lists = Lists::with_singletons(arena.levels.len());
-        owned.by_name.resize(arena.names.len().max(1), u32::MAX);
-        let level_open = compute_level_open(&arena.levels);
+        owned.owned_exprs_mut().lists = Lists::with_singletons(num_levels);
+        owned.by_name.resize(num_names.max(1), u32::MAX);
         let mut expr_map: FxHashMap<u32, E> = FxHashMap::default();
         let mut lvl_buf: Vec<u32> = Vec::with_capacity(8);
-
-        let strip_mdata_local = |mut cur: ExprId| -> ExprId {
-            let mut hops = 0usize;
-            while hops < 1024 {
-                let Some(&raw) = arena.expr_packed.get(cur.0 as usize) else {
-                    break;
-                };
-                let p = PackedExpr::from_raw(raw);
-                if p.tag() == packed_tag::MDATA {
-                    cur = ExprId(p.b());
-                    hops += 1;
-                } else if p.tag() == packed_tag::WIDE {
-                    if let Some(hot) = arena.expr_wide.overflow.get(p.b() as usize) {
-                        if hot.tag == ExprTag::MData {
-                            cur = ExprId(hot.a);
-                            hops += 1;
-                            continue;
-                        }
-                    }
-                    break;
-                } else {
-                    break;
-                }
-            }
-            cur
-        };
+        let limit_u32 = total_exprs as u32;
 
         let translate_expr = |root: ExprId,
                               owned: &mut OwnedProgram,
                               expr_map: &mut FxHashMap<u32, E>,
-                              lvl_buf: &mut Vec<u32>|
+                              _lvl_buf: &mut Vec<u32>|
          -> R<E> {
-            let root = strip_mdata_local(root);
+            let root = ExprId(arena.expr_wide.resolve_mdata(root.0));
             if let Some(&e) = expr_map.get(&root.0) {
                 return Ok(e);
             }
             let mut work: Vec<(ExprId, bool)> = vec![(root, false)];
             let mut visiting: FxHashSet<u32> = FxHashSet::default();
             while let Some((raw, done)) = work.pop() {
-                let id = strip_mdata_local(raw);
+                let id = ExprId(arena.expr_wide.resolve_mdata(raw.0));
                 if expr_map.contains_key(&id.0) {
                     continue;
                 }
-                let Some(&packed_raw) = arena.expr_packed.get(id.0 as usize) else {
+                if !arena.expr_wide.tampered.is_empty() {
+                    if let Some(&hot) = arena.expr_wide.tampered.get(&id.0) {
+                        validate_tampered_expr_hot(arena, hot, id.0 as usize, limit_u32)?;
+                        if hot.tag == ExprTag::MData {
+                            work.push((ExprId(hot.a), false));
+                            continue;
+                        }
+                    }
+                }
+                let Some(&node) = arena.exprs.nodes.get(id.0 as usize) else {
                     return Err(V2Error::invalid(
                         "INVALID_EXPR",
                         format!("expression id {} out of bounds", id.0),
                     ));
                 };
-                let p = PackedExpr::from_raw(packed_raw);
                 if !done {
-                    match p.tag() {
-                        packed_tag::APP | packed_tag::LAM | packed_tag::PI => {
+                    match node.tag() {
+                        TAG_APP | TAG_LAM | TAG_PI => {
                             if !visiting.insert(id.0) {
                                 return Err(V2Error::invalid(
                                     "CYCLIC_EXPR",
@@ -91,30 +74,30 @@ impl OwnedProgram {
                                 ));
                             }
                             work.push((id, true));
-                            work.push((ExprId(p.b()), false));
-                            work.push((ExprId(p.a()), false));
+                            work.push((ExprId(node.b()), false));
+                            work.push((ExprId(node.a()), false));
                             continue;
                         }
-                        packed_tag::LET => {
+                        TAG_LET => {
                             if !visiting.insert(id.0) {
                                 return Err(V2Error::invalid(
                                     "CYCLIC_EXPR",
                                     format!("cyclic expression graph at ExprId({})", id.0),
                                 ));
                             }
-                            let Some(&(ty, val)) = arena.expr_wide.lets.get(p.a() as usize) else {
+                            let Some(&(ty, val)) = arena.exprs.lets.get(node.a() as usize) else {
                                 return Err(V2Error::invalid(
                                     "INVALID_EXPR",
-                                    format!("LetE wide index {} out of bounds", p.a()),
+                                    format!("LetE wide index {} out of bounds", node.a()),
                                 ));
                             };
                             work.push((id, true));
-                            work.push((ExprId(p.b()), false));
+                            work.push((ExprId(node.b()), false));
                             work.push((ExprId(val), false));
                             work.push((ExprId(ty), false));
                             continue;
                         }
-                        packed_tag::PROJ => {
+                        TAG_PROJ => {
                             if !visiting.insert(id.0) {
                                 return Err(V2Error::invalid(
                                     "CYCLIC_EXPR",
@@ -122,197 +105,165 @@ impl OwnedProgram {
                                 ));
                             }
                             work.push((id, true));
-                            work.push((ExprId(p.b()), false));
+                            work.push((ExprId(node.b()), false));
                             continue;
-                        }
-                        packed_tag::MDATA => {
-                            return Err(V2Error::invalid(
-                                "INVALID_MDATA",
-                                "cyclic or over-deep MData wrapper",
-                            ));
-                        }
-                        packed_tag::WIDE => {
-                            let Some(&hot) = arena.expr_wide.overflow.get(p.b() as usize) else {
-                                return Err(V2Error::invalid(
-                                    "INVALID_EXPR",
-                                    format!("Wide overflow index {} out of bounds", p.b()),
-                                ));
-                            };
-                            match hot.tag {
-                                ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                                    if !visiting.insert(id.0) {
-                                        return Err(V2Error::invalid(
-                                            "CYCLIC_EXPR",
-                                            format!("cyclic expression graph at ExprId({})", id.0),
-                                        ));
-                                    }
-                                    work.push((id, true));
-                                    work.push((ExprId(hot.b), false));
-                                    work.push((ExprId(hot.a), false));
-                                    continue;
-                                }
-                                ExprTag::LetE => {
-                                    if !visiting.insert(id.0) {
-                                        return Err(V2Error::invalid(
-                                            "CYCLIC_EXPR",
-                                            format!("cyclic expression graph at ExprId({})", id.0),
-                                        ));
-                                    }
-                                    work.push((id, true));
-                                    work.push((ExprId(hot.c), false));
-                                    work.push((ExprId(hot.b), false));
-                                    work.push((ExprId(hot.a), false));
-                                    continue;
-                                }
-                                ExprTag::Proj => {
-                                    if !visiting.insert(id.0) {
-                                        return Err(V2Error::invalid(
-                                            "CYCLIC_EXPR",
-                                            format!("cyclic expression graph at ExprId({})", id.0),
-                                        ));
-                                    }
-                                    work.push((id, true));
-                                    work.push((ExprId(hot.c), false));
-                                    continue;
-                                }
-                                ExprTag::MData => {
-                                    return Err(V2Error::invalid(
-                                        "INVALID_MDATA",
-                                        "cyclic or over-deep MData wrapper",
-                                    ));
-                                }
-                                ExprTag::BVar
-                                | ExprTag::Sort
-                                | ExprTag::Const
-                                | ExprTag::FVar
-                                | ExprTag::LitNat
-                                | ExprTag::LitStr
-                                | ExprTag::LitBytes => {}
-                            }
                         }
                         _ => {}
                     }
                 } else {
                     visiting.remove(&id.0);
                 }
-                struct SubsetSink<'a> {
-                    arena: &'a GlobalArena,
-                    owned: &'a mut OwnedProgram,
-                    expr_map: &'a FxHashMap<u32, E>,
-                    lvl_buf: &'a mut Vec<u32>,
-                }
 
-                impl ExprLowerSink for SubsetSink<'_> {
-                    #[inline]
-                    fn intern_single_level(&mut self, lid: u32) -> R<List> {
-                        Ok(self.owned.lists.intern(&[lid]))
-                    }
-
-                    #[inline]
-                    fn intern_const_levels(
-                        &mut self,
-                        cold_levels: &[LevelId],
-                        num_levels: usize,
-                        start: usize,
-                        count: usize,
-                        idx: usize,
-                    ) -> R<List> {
-                        validate_const_level_slice(
-                            cold_levels,
-                            num_levels,
-                            start,
-                            count,
-                            idx,
-                            self.lvl_buf,
-                        )?;
-                        Ok(self.owned.lists.intern(self.lvl_buf))
-                    }
-
-                    #[inline]
-                    fn map_child(&self, child: u32, _idx: usize, _kind: &'static str) -> R<E> {
-                        let mut cur = ExprId(child);
-                        let mut hops = 0usize;
-                        while hops < 1024 {
-                            let Some(&r) = self.arena.expr_packed.get(cur.0 as usize) else {
-                                break;
-                            };
-                            let cp = PackedExpr::from_raw(r);
-                            if cp.tag() == packed_tag::MDATA {
-                                cur = ExprId(cp.b());
-                                hops += 1;
-                            } else if cp.tag() == packed_tag::WIDE {
-                                if let Some(h) = self.arena.expr_wide.overflow.get(cp.b() as usize)
-                                {
-                                    if h.tag == ExprTag::MData {
-                                        cur = ExprId(h.a);
-                                        hops += 1;
-                                        continue;
-                                    }
-                                }
-                                break;
-                            } else {
-                                break;
-                            }
+                let map_child = |c: u32| -> E {
+                    let canon = arena.expr_wide.resolve_mdata(c);
+                    expr_map[&canon]
+                };
+                let store = owned.owned_exprs_mut();
+                let new_node = match node.tag() {
+                    TAG_BVAR | TAG_FVAR => node,
+                    TAG_SORT => {
+                        if (node.b() as usize) >= num_levels {
+                            return Err(V2Error::invalid(
+                                "INVALID_LEVEL",
+                                format!("LevelId({}) out of bounds in expr {}", node.b(), id.0),
+                            ));
                         }
-                        Ok(self.expr_map[&cur.0])
+                        node
                     }
-
-                    #[inline]
-                    fn push_let(&mut self, ty: E, val: E, _idx: usize) -> R<u32> {
-                        let let_idx = self.owned.lets.len();
+                    TAG_CONST => {
+                        if (node.a() as usize) >= num_names {
+                            return Err(V2Error::invalid(
+                                "INVALID_NAME",
+                                format!(
+                                    "NameId({}) out of bounds in Const expr {}",
+                                    node.a(),
+                                    id.0
+                                ),
+                            ));
+                        }
+                        let new_list = if node.b() == 0 {
+                            0
+                        } else {
+                            let Some(lvls) = arena.exprs.lists.try_get(node.b()) else {
+                                return Err(V2Error::invalid(
+                                    "INVALID_LEVEL_SLICE",
+                                    format!("Const level list {} out of bounds", node.b()),
+                                ));
+                            };
+                            for &lid in lvls {
+                                if (lid as usize) >= num_levels {
+                                    return Err(V2Error::invalid(
+                                        "INVALID_LEVEL",
+                                        format!("LevelId({lid}) out of bounds in Const expr"),
+                                    ));
+                                }
+                            }
+                            store.lists.intern(lvls)
+                        };
+                        SrcNode::new(TAG_CONST, node.a(), new_list, node.uses)
+                    }
+                    TAG_APP | TAG_LAM | TAG_PI => SrcNode::new(
+                        node.tag(),
+                        map_child(node.a()),
+                        map_child(node.b()),
+                        node.uses,
+                    ),
+                    TAG_LET => {
+                        let &(raw_ty, raw_val) =
+                            arena.exprs.lets.get(node.a() as usize).ok_or_else(|| {
+                                V2Error::invalid(
+                                    "INVALID_EXPR",
+                                    format!("LetE wide index {} out of bounds", node.a()),
+                                )
+                            })?;
+                        let let_idx = store.lets.len();
                         if let_idx >= MAX_28BIT {
                             return Err(V2Error::declined("Let node count exceeds 28-bit limit"));
                         }
-                        self.owned.lets.push((ty, val));
-                        Ok(let_idx as u32)
+                        store.lets.push((map_child(raw_ty), map_child(raw_val)));
+                        SrcNode::new(TAG_LET, let_idx as u32, map_child(node.b()), node.uses)
                     }
-
-                    #[inline]
-                    fn push_proj(&mut self, sname: u32, fidx: u32, _idx: usize) -> R<u32> {
-                        let proj_idx = self.owned.projs.len();
+                    TAG_NAT => match node.a() {
+                        NAT_INLINE_U32 => node,
+                        NAT_TABLE_U64 => {
+                            let &v =
+                                arena.exprs.nat64s.get(node.b() as usize).ok_or_else(|| {
+                                    V2Error::invalid(
+                                        "INVALID_EXPR",
+                                        format!("LitNat u64 index {} out of bounds", node.b()),
+                                    )
+                                })?;
+                            let idx64 = u32::try_from(store.nat64s.len())
+                                .map_err(|_| V2Error::declined("nat64 literal table overflow"))?;
+                            store.nat64s.push(v);
+                            SrcNode::new(TAG_NAT, NAT_TABLE_U64, idx64, 0)
+                        }
+                        NAT_COLD_BIG => {
+                            if (node.b() as usize) >= arena.cold_bignats.len() {
+                                return Err(V2Error::invalid(
+                                    "INVALID_BIGNAT",
+                                    format!("cold_bignats index {} out of bounds", node.b()),
+                                ));
+                            }
+                            node
+                        }
+                        _ => {
+                            return Err(V2Error::invalid(
+                                "INVALID_EXPR",
+                                format!("invalid LitNat sub-kind {}", node.a()),
+                            ));
+                        }
+                    },
+                    TAG_STR => {
+                        if (node.b() as usize) >= arena.cold_strings.len() {
+                            return Err(V2Error::invalid(
+                                "INVALID_STRING",
+                                format!("cold_strings index {} out of bounds", node.b()),
+                            ));
+                        }
+                        node
+                    }
+                    TAG_BYTES => {
+                        if (node.b() as usize) >= arena.cold_bytes.len() {
+                            return Err(V2Error::invalid(
+                                "INVALID_BYTES",
+                                format!("cold_bytes index {} out of bounds", node.b()),
+                            ));
+                        }
+                        node
+                    }
+                    TAG_PROJ => {
+                        let &(sname, fidx) =
+                            arena.exprs.projs.get(node.a() as usize).ok_or_else(|| {
+                                V2Error::invalid(
+                                    "INVALID_EXPR",
+                                    format!("Proj wide index {} out of bounds", node.a()),
+                                )
+                            })?;
+                        let proj_idx = store.projs.len();
                         if proj_idx >= MAX_28BIT {
                             return Err(V2Error::declined("Proj node count exceeds 28-bit limit"));
                         }
-                        self.owned.projs.push((sname, fidx));
-                        Ok(proj_idx as u32)
+                        store.projs.push((sname, fidx));
+                        SrcNode::new(TAG_PROJ, proj_idx as u32, map_child(node.b()), node.uses)
                     }
-
-                    #[inline]
-                    fn push_nat64(&mut self, v: u64, _idx: usize) -> R<u32> {
-                        let idx64 = u32::try_from(self.owned.nat64s.len())
-                            .map_err(|_| V2Error::declined("nat64 literal table overflow"))?;
-                        self.owned.nat64s.push(v);
-                        Ok(idx64)
+                    _ => {
+                        return Err(V2Error::invalid(
+                            "INVALID_EXPR",
+                            format!("invalid SrcNode tag {}", node.tag()),
+                        ));
                     }
-
-                    #[inline]
-                    fn push_mdata(&mut self, _idx: usize) -> R<SrcExpr> {
-                        unreachable!()
-                    }
-                }
-
-                let mut sink = SubsetSink {
-                    arena,
-                    owned,
-                    expr_map,
-                    lvl_buf,
                 };
-                let src = lower_packed_expr(arena, p, id.0 as usize, &mut sink)?;
-                if owned.nodes.len() >= MAX_28BIT {
+                if store.nodes.len() >= MAX_28BIT {
                     return Err(V2Error::declined("subset expr count exceeds 28-bit limit"));
                 }
-                let e = owned.nodes.len() as E;
-                let (lo, hi) = compute_node_uses(
-                    src,
-                    &owned.lets,
-                    &owned.lists,
-                    &level_open,
-                    &owned.nodes,
-                    &owned.uses_hi,
-                );
-                owned.nodes.push(SrcNode::from_expr(src, lo));
-                if hi != 0 {
-                    owned.uses_hi.set(e, hi);
+                let e = store.nodes.len() as E;
+                store.nodes.push(new_node);
+                if (new_node.uses & HIGH_USE) != 0 {
+                    let hi = arena.exprs.uses_hi.get(id.0);
+                    if hi != 0 {
+                        store.uses_hi.set(e, hi);
+                    }
                 }
                 expr_map.insert(id.0, e);
             }
@@ -341,7 +292,8 @@ impl OwnedProgram {
                         continue;
                     }
                     let ty_e = translate_expr(*ty, &mut owned, &mut expr_map, &mut lvl_buf)?;
-                    let params = intern_name_list(&mut owned.lists, &mut lvl_buf, level_params);
+                    let params =
+                        intern_name_list(owned.decl_lists_mut(), &mut lvl_buf, level_params);
                     DeclEntry {
                         name: name.0,
                         params,
@@ -368,8 +320,10 @@ impl OwnedProgram {
                     }
                     let ty_e = translate_expr(*ty, &mut owned, &mut expr_map, &mut lvl_buf)?;
                     let val_e = translate_expr(*val, &mut owned, &mut expr_map, &mut lvl_buf)?;
-                    let params = intern_name_list(&mut owned.lists, &mut lvl_buf, level_params);
-                    let kind = owned.build_def_kind(val_e, *hints, *safety);
+                    let params =
+                        intern_name_list(owned.decl_lists_mut(), &mut lvl_buf, level_params);
+                    let kind =
+                        Self::build_def_kind(&owned.owned_exprs().nodes, val_e, *hints, *safety);
                     DeclEntry {
                         name: name.0,
                         params,
@@ -386,7 +340,8 @@ impl OwnedProgram {
                 } => {
                     let ty_e = translate_expr(*ty, &mut owned, &mut expr_map, &mut lvl_buf)?;
                     let val_e = translate_expr(*val, &mut owned, &mut expr_map, &mut lvl_buf)?;
-                    let params = intern_name_list(&mut owned.lists, &mut lvl_buf, level_params);
+                    let params =
+                        intern_name_list(owned.decl_lists_mut(), &mut lvl_buf, level_params);
                     DeclEntry {
                         name: name.0,
                         params,
@@ -408,7 +363,8 @@ impl OwnedProgram {
                     }
                     let ty_e = translate_expr(*ty, &mut owned, &mut expr_map, &mut lvl_buf)?;
                     let val_e = translate_expr(*val, &mut owned, &mut expr_map, &mut lvl_buf)?;
-                    let params = intern_name_list(&mut owned.lists, &mut lvl_buf, level_params);
+                    let params =
+                        intern_name_list(owned.decl_lists_mut(), &mut lvl_buf, level_params);
                     DeclEntry {
                         name: name.0,
                         params,
@@ -424,7 +380,8 @@ impl OwnedProgram {
                     ..
                 } => {
                     let ty_e = translate_expr(*ty, &mut owned, &mut expr_map, &mut lvl_buf)?;
-                    let params = intern_name_list(&mut owned.lists, &mut lvl_buf, level_params);
+                    let params =
+                        intern_name_list(owned.decl_lists_mut(), &mut lvl_buf, level_params);
                     DeclEntry {
                         name: name.0,
                         params,
@@ -440,15 +397,39 @@ impl OwnedProgram {
                     }
                     let ty_e = translate_expr(info.ty, &mut owned, &mut expr_map, &mut lvl_buf)?;
                     let params =
-                        intern_name_list(&mut owned.lists, &mut lvl_buf, &info.level_params);
-                    owned.build_ind_entry(
-                        &arena.levels,
-                        info,
-                        ty_e,
+                        intern_name_list(owned.decl_lists_mut(), &mut lvl_buf, &info.level_params);
+                    let ind_id = owned.inds.len() as u32;
+                    let (returns_prop, returns_type) = info
+                        .num_params
+                        .checked_add(info.num_indices)
+                        .map_or((false, false), |n| {
+                            super::classify::classify_ind_sort(
+                                &owned.owned_exprs().nodes,
+                                &arena.levels,
+                                ty_e,
+                                n,
+                            )
+                        });
+                    owned.inds.push(super::classify::IndEntry {
+                        params: info.num_params,
+                        indices: info.num_indices,
+                        nested: info.num_nested,
+                        rec: info.is_rec,
+                        reflexive: info.is_reflexive,
+                        v320_flags: arena.ind_v320_flags(info.name),
+                        returns_prop,
+                        returns_type,
+                        not_proof_fields: 0,
+                        ctors: info.ctors.iter().map(|c| c.0).collect(),
+                        all: info.all.iter().map(|a| a.0).collect(),
+                    });
+                    DeclEntry {
+                        name: info.name.0,
                         params,
-                        new_id,
-                        arena.ind_v320_flags(info.name),
-                    )
+                        ty: ty_e,
+                        kind: DeclKind::Ind(ind_id),
+                        group: new_id,
+                    }
                 }
                 Decl::Constructor(info) => {
                     if info.is_unsafe {
@@ -457,7 +438,7 @@ impl OwnedProgram {
                     }
                     let ty_e = translate_expr(info.ty, &mut owned, &mut expr_map, &mut lvl_buf)?;
                     let params =
-                        intern_name_list(&mut owned.lists, &mut lvl_buf, &info.level_params);
+                        intern_name_list(owned.decl_lists_mut(), &mut lvl_buf, &info.level_params);
                     owned.build_ctor_entry(info, ty_e, params, new_id)
                 }
                 Decl::Recursor(info) => {
@@ -467,7 +448,7 @@ impl OwnedProgram {
                     }
                     let ty_e = translate_expr(info.ty, &mut owned, &mut expr_map, &mut lvl_buf)?;
                     let params =
-                        intern_name_list(&mut owned.lists, &mut lvl_buf, &info.level_params);
+                        intern_name_list(owned.decl_lists_mut(), &mut lvl_buf, &info.level_params);
                     let mut rule_rhss = Vec::with_capacity(info.rules.len());
                     for r in &info.rules {
                         rule_rhss.push(translate_expr(
@@ -477,13 +458,64 @@ impl OwnedProgram {
                             &mut lvl_buf,
                         )?);
                     }
-                    owned.build_rec_entry(&arena.levels, info, ty_e, params, &rule_rhss, new_id)
+                    let n_prefix = info
+                        .num_params
+                        .saturating_add(info.num_motives)
+                        .saturating_add(info.num_minors);
+                    let mut rules = Vec::with_capacity(info.rules.len());
+                    {
+                        let store = owned.owned_exprs();
+                        for (rule, &rhs) in info.rules.iter().zip(rule_rhss.iter()) {
+                            let (simple_minor, rec_field) = super::classify::detect_rec_rule_shape(
+                                &store.nodes,
+                                &store.lists,
+                                &arena.levels,
+                                info.name.0,
+                                &info.level_params,
+                                info.num_indices,
+                                rhs,
+                                n_prefix,
+                                rule.nfields,
+                            );
+                            rules.push(super::classify::RecRuleEntry {
+                                ctor: rule.ctor.0,
+                                fields: rule.nfields,
+                                rhs,
+                                simple_minor,
+                                rec_field,
+                            });
+                        }
+                    }
+                    let rec_id = owned.recs.len() as u32;
+                    let major = u64::from(info.num_params)
+                        + u64::from(info.num_motives)
+                        + u64::from(info.num_minors)
+                        + u64::from(info.num_indices);
+                    owned.recs.push(super::classify::RecEntry {
+                        name: info.name.0,
+                        params: info.num_params,
+                        indices: info.num_indices,
+                        motives: info.num_motives,
+                        minors: info.num_minors,
+                        major,
+                        k: info.k,
+                        rules: rules.into_boxed_slice(),
+                        all: info.all.iter().map(|a| a.0).collect(),
+                    });
+                    DeclEntry {
+                        name: info.name.0,
+                        params,
+                        ty: ty_e,
+                        kind: DeclKind::Rec(rec_id),
+                        group: new_id,
+                    }
                 }
             };
             owned.by_name[ni] = new_id;
             owned.decls.push(entry);
         }
 
+        owned.synced_exprs = owned.owned_exprs().nodes.len();
         owned.rebuild_name_flags(&arena.levels);
         Ok(owned)
     }

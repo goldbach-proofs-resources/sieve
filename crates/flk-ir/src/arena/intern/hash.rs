@@ -41,6 +41,25 @@ pub(super) fn hash_expr_u32_3(tag: ExprTag, a: u32, b: u32, c: u32) -> u64 {
 }
 
 #[inline]
+pub(super) fn hash_expr_const_u32(name: NameId, levels: &[u32]) -> u64 {
+    match levels {
+        [] => hash_expr_u32_1(ExprTag::Const, name.0),
+        &[l0] => hash_expr_u32_2(ExprTag::Const, name.0, l0),
+        &[l0, l1] => hash_expr_u32_3(ExprTag::Const, name.0, l0, l1),
+        _ => {
+            let mut h = FxHasher::default();
+            (ExprTag::Const as u8).hash(&mut h);
+            name.0.hash(&mut h);
+            levels.len().hash(&mut h);
+            for &l in levels {
+                l.hash(&mut h);
+            }
+            mix64(h.finish())
+        }
+    }
+}
+
+#[inline]
 pub(super) fn hash_expr_const(name: NameId, levels: &[LevelId]) -> u64 {
     match levels {
         [] => hash_expr_u32_1(ExprTag::Const, name.0),

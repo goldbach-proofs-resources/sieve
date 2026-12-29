@@ -3531,7 +3531,7 @@ fn redteam_cat6_partial_interning_failure_leaves_arena_checkpoint_intact() {
     let _ = arena.intern_name_str(n_manual, "sym_0");
     let _ = arena.intern_str("payload_str_0");
     assert!(
-        arena.num_names() > ckpt.names_len && arena.num_exprs() > ckpt.exprs_len,
+        arena.num_names() > ckpt.names_len && arena.num_exprs() > ckpt.exprs_len(),
         "manual partial interning must advance watermarks before rollback"
     );
 
@@ -4800,10 +4800,10 @@ fn redteam_issue232_verify_identity_annotation_must_not_poison_session_cache() {
     // 1a. Intern `P -> Prop` FIRST in the delta expr region (`>= base_ckpt.exprs_len`).
     let delta_p_to_prop = arena.intern_forall(n_x, e_p, e_prop, BinderInfo::Default);
     assert!(
-        (delta_p_to_prop.0 as usize) >= base_ckpt.exprs_len,
+        (delta_p_to_prop.0 as usize) >= base_ckpt.exprs_len(),
         "`P -> Prop` must land in delta expr region (got {}, base_ckpt={})",
         delta_p_to_prop.0,
-        base_ckpt.exprs_len
+        base_ckpt.exprs_len()
     );
 
     // 1b. Submit a valid delta inductive whose constructor field has head `outParam` (`outParam.{0} hP`),
@@ -5344,7 +5344,7 @@ fn redteam_issue241_global_arena_rollback_shrinks_peak_capacity() {
         }
     }
 
-    let peak_expr_cap = arena.expr_packed.capacity();
+    let peak_expr_cap = arena.exprs.nodes.capacity();
     let peak_name_cap = arena.names.capacity();
     let peak_decl_cap = arena.decls.capacity();
     let peak_map_cap = arena.decl_by_name.capacity();
@@ -5355,12 +5355,12 @@ fn redteam_issue241_global_arena_rollback_shrinks_peak_capacity() {
     arena.rollback(ckpt);
 
     assert_eq!(arena.num_decls(), ckpt.decls_len);
-    assert_eq!(arena.num_exprs(), ckpt.exprs_len);
+    assert_eq!(arena.num_exprs(), ckpt.exprs_len());
     assert_eq!(arena.num_names(), ckpt.names_len);
     assert!(
-        arena.expr_packed.capacity() < peak_expr_cap,
-        "GlobalArena::rollback leaked expr_packed capacity: {} (peak {peak_expr_cap})",
-        arena.expr_packed.capacity()
+        arena.exprs.nodes.capacity() < peak_expr_cap,
+        "GlobalArena::rollback leaked exprs.nodes capacity: {} (peak {peak_expr_cap})",
+        arena.exprs.nodes.capacity()
     );
     assert!(
         arena.names.capacity() < peak_name_cap,

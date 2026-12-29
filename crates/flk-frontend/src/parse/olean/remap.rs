@@ -169,8 +169,8 @@ impl RemapBuf {
     fn remap_exprs_interned(&mut self, src: &GlobalArena, dst: &mut GlobalArena) {
         self.expr_offset = None;
         self.exprs.clear();
-        self.exprs.reserve(src.expr_packed.len());
-        for i in 0..src.expr_packed.len() {
+        self.exprs.reserve(src.num_exprs());
+        for i in 0..src.num_exprs() {
             let id = ExprId(i as u32);
             let e = src.get_expr(id);
             let out = match e.tag {
@@ -179,14 +179,14 @@ impl RemapBuf {
                 ExprTag::Const => {
                     let name = self.name(NameId(e.a));
                     let lvls = src.get_const_levels(id);
-                    match lvls.as_slice() {
+                    match lvls.as_u32_slice() {
                         [] => dst.intern_const(name, &[]),
-                        [u] => dst.intern_const(name, &[self.level(*u)]),
+                        [u] => dst.intern_const(name, &[self.level(LevelId(*u))]),
                         slice => {
                             let levels = &self.levels;
                             self.const_levels.clear();
                             self.const_levels
-                                .extend(slice.iter().map(|&u| levels[u.0 as usize]));
+                                .extend(slice.iter().map(|&u| levels[u as usize]));
                             dst.intern_const(name, &self.const_levels)
                         }
                     }
@@ -258,8 +258,8 @@ impl RemapBuf {
         if dst.is_uninterned_exprs() {
             self.expr_offset = None;
             self.exprs.clear();
-            self.exprs.reserve(src.expr_packed.len());
-            for i in 0..src.expr_packed.len() {
+            self.exprs.reserve(src.num_exprs());
+            for i in 0..src.num_exprs() {
                 let id = ExprId(i as u32);
                 let e = src.get_expr(id);
                 let out = match e.tag {
@@ -272,7 +272,7 @@ impl RemapBuf {
                         self.const_levels.extend(
                             src.get_const_levels(id)
                                 .iter()
-                                .map(|&u| levels[u.0 as usize]),
+                                .map(|u| levels[u.0 as usize]),
                         );
                         dst.push_uninterned_const(name, &self.const_levels)
                     }
@@ -360,15 +360,13 @@ impl RemapBuf {
 
         if dst.is_uninterned_exprs() {
             self.exprs.clear();
-            reserve_tight(&mut dst.expr_packed, src.expr_packed.len(), 2 * 1024 * 1024);
-            reserve_tight(&mut dst.expr_uses, src.expr_uses.len(), 2 * 1024 * 1024);
+            reserve_tight(&mut dst.exprs.nodes, src.exprs.nodes.len(), 2 * 1024 * 1024);
             reserve_tight(
                 &mut dst.expr_wide.binder_entries,
                 src.expr_wide.binder_entries.len(),
                 512 * 1024,
             );
             reserve_tight(&mut dst.cold_binders, src.cold_binders.len(), 512 * 1024);
-            reserve_tight(&mut dst.cold_levels, src.cold_levels.len(), 512 * 1024);
             let base = dst.append_uninterned_exprs_bulk(&mut src, &self.names, &self.levels)?;
             self.expr_offset = Some(base);
         } else {

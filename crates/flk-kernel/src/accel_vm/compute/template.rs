@@ -683,7 +683,7 @@ impl<'a> Machine<'a> {
         let memoizable = (1..=4).contains(&arity)
             && self
                 .p
-                .lists
+                .decl_lists
                 .get(self.p.decls[decl_ix as usize].params)
                 .is_empty()
             && (self.p.uses(rhs) & OPEN_LEVELS) == 0;

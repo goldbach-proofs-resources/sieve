@@ -104,12 +104,15 @@ where
     })
 }
 
-pub(crate) fn name_needs_formatted_fallback(arena: &GlobalArena, mut nid: NameId) -> bool {
+pub(crate) fn names_need_formatted_fallback(
+    names: &flk_ir::arena::names::CompactNames,
+    mut nid: NameId,
+) -> bool {
     if nid == NameId::ANONYMOUS {
         return true;
     }
     loop {
-        match arena.names.get(nid) {
+        match names.get(nid) {
             Some(NameRef::Anonymous) => return false,
             Some(NameRef::Num { .. }) | None => return true,
             Some(NameRef::Str { parent, s }) => {
@@ -120,6 +123,10 @@ pub(crate) fn name_needs_formatted_fallback(arena: &GlobalArena, mut nid: NameId
             }
         }
     }
+}
+
+pub(crate) fn name_needs_formatted_fallback(arena: &GlobalArena, nid: NameId) -> bool {
+    names_need_formatted_fallback(&arena.names, nid)
 }
 
 const SANITIZED_KPROOF_IO_ERROR: &str = "kproof_io: failed to access kproof file";
@@ -316,7 +323,7 @@ fn decls_have_internal_const_ref(arena: &GlobalArena, decls: &[Decl]) -> bool {
         }
     };
 
-    let expr_len = arena.expr_packed.len();
+    let expr_len = arena.num_exprs();
     let mut stack: Vec<ExprId> = Vec::with_capacity(decls.len() * 2);
     let mut seen: FxHashSet<ExprId> = FxHashSet::default();
     for decl in decls {
@@ -946,7 +953,7 @@ impl KProofDaemonBackend {
         kproof_roots: Vec<PathBuf>,
         base_lazy_axioms: Option<LazyAxiomTracker>,
     ) -> Self {
-        if !arena.expr_packed.is_empty() {
+        if !arena.exprs.nodes.is_empty() {
             arena.reserve_ephemeral_tail(1, 1, 1);
         }
         if arena.levels.len() > 1 {
@@ -1447,9 +1454,9 @@ impl DaemonBackend for KProofDaemonBackend {
                     continue;
                 }
 
-                let total_exprs = self.arena.expr_packed.len();
+                let total_exprs = self.arena.num_exprs();
                 let total_names = self.arena.names.len();
-                let staged_exprs = total_exprs - self.base_ckpt.exprs_len;
+                let staged_exprs = total_exprs - self.base_ckpt.exprs_len();
                 let exceeds_28bit = total_exprs >= MAX_28BIT_SAFE_EXPR_LIMIT
                     || total_names >= MAX_28BIT_SAFE_EXPR_LIMIT;
                 let pushes_over_chunk = !staged_items.is_empty()

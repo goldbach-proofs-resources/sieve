@@ -174,7 +174,7 @@ pub(crate) fn compute_durable_expr_hi(
     wave_materialized_set: &Set<usize>,
     floor: usize,
 ) -> usize {
-    let total = arena.expr_packed.len();
+    let total = arena.exprs.nodes.len();
     let mut hi = floor.min(total);
     let mut stack: Vec<ExprId> = Vec::new();
     let mut seen: Set<ExprId> = Set::default();
@@ -248,7 +248,7 @@ pub struct V2Checkpoint {
 pub(crate) struct PendingDeltaUndo {
     pub(crate) ckpt: V2Checkpoint,
     pub(crate) by_name_undo: Vec<(u32, u32)>,
-    pub(crate) decl_upgrade_undo: Vec<(usize, DeclEntry)>,
+    pub(crate) decl_upgrade_undo: Vec<(usize, DeclEntry, u16, u8)>,
 }
 
 /// Incremental, transactional multi-wave `kernel_v2` verification session backing:
@@ -551,9 +551,9 @@ impl V2Session {
         &mut self,
         ckpt: V2Checkpoint,
         by_name_undo: &mut Vec<(u32, u32)>,
-        decl_upgrade_undo: &mut Vec<(usize, DeclEntry)>,
+        decl_upgrade_undo: &mut Vec<(usize, DeclEntry, u16, u8)>,
     ) {
-        for &(_, old_entry) in decl_upgrade_undo.iter() {
+        for &(_, old_entry, _, _) in decl_upgrade_undo.iter() {
             self.naturals.remove_name(old_entry.name);
         }
         for &(name_idx, _) in by_name_undo.iter() {
@@ -800,7 +800,7 @@ impl V2Session {
             cache.invalidate();
         }
         let mut by_name_undo: Vec<(u32, u32)> = Vec::new();
-        let mut decl_upgrade_undo: Vec<(usize, DeclEntry)> = Vec::new();
+        let mut decl_upgrade_undo: Vec<(usize, DeclEntry, u16, u8)> = Vec::new();
 
         let (outcome, delta_stats) = self.verify_delta_inner(
             arena,
@@ -1632,7 +1632,7 @@ impl V2Session {
         extra_theorems: &[Decl],
         wave_policy: CheckPolicy,
         by_name_undo: Option<&mut Vec<(u32, u32)>>,
-        mut decl_upgrade_undo: Option<&mut Vec<(usize, DeclEntry)>>,
+        mut decl_upgrade_undo: Option<&mut Vec<(usize, DeclEntry, u16, u8)>>,
         poison_on_error: bool,
         record_elided_deps: bool,
     ) -> (KernelOutcome, CheckStats) {
@@ -2077,10 +2077,23 @@ impl V2Session {
                         let old_entry = self.owned.decls[v2_idx];
                         if !reclaim_ephemeral {
                             if let Some(undo) = decl_upgrade_undo.as_deref_mut() {
-                                undo.push((v2_idx, old_entry));
+                                let old_flag = self
+                                    .owned
+                                    .name_flags
+                                    .get(old_entry.name as usize)
+                                    .copied()
+                                    .unwrap_or(0);
+                                let old_sa = self
+                                    .owned
+                                    .decl_sort_arity
+                                    .get(v2_idx)
+                                    .copied()
+                                    .unwrap_or(crate::source::SORT_ARITY_NONE);
+                                undo.push((v2_idx, old_entry, old_flag, old_sa));
                             }
                         }
-                        self.owned.set_decl_kind(v2_idx, entry.kind);
+                        self.owned
+                            .set_decl_kind(&arena.exprs.nodes, v2_idx, entry.kind);
                         if reclaim_ephemeral {
                             swapped.push((v2_idx, old_entry.kind));
                         }
@@ -2117,7 +2130,8 @@ impl V2Session {
 
         if let Some(ckpt) = ephem_ckpt {
             for (v2_idx, old_kind) in swapped.into_iter().rev() {
-                self.owned.set_decl_kind(v2_idx, old_kind);
+                self.owned
+                    .set_decl_kind(&arena.exprs.nodes, v2_idx, old_kind);
             }
             self.owned.rollback_ephemeral(ckpt);
             self.mark_worker_slots_dirty();

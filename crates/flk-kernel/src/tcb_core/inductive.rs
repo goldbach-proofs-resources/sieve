@@ -916,7 +916,7 @@ impl Check<'_> {
         if ds.len() != b.families.len() {
             return Err(V2Error::invalid("REC_COUNT", "missing or extra recursor"));
         }
-        let params = self.p.lists.get(self.p.decls[b.first as usize].params);
+        let params = self.p.decl_lists.get(self.p.decls[b.first as usize].params);
         let large = if self.p.v320 {
             b.has_large_elim
         } else {
@@ -930,7 +930,7 @@ impl Check<'_> {
                 && b.families[0].constructors.len() == 1
                 && b.families[0].constructors[0].fields.is_empty()
         };
-        let rec_params = self.p.lists.get(ds[0].params);
+        let rec_params = self.p.decl_lists.get(ds[0].params);
         if rec_params.get(usize::from(large)..) != Some(params) {
             return Err(V2Error::invalid(
                 "REC_LEVEL_PARAMS",

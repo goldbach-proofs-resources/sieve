@@ -11,8 +11,8 @@ use crate::index::{
 use crate::locals::{self, mark, merge};
 use crate::nat::Primitives;
 use crate::source::{
-    self, DeclEntry, DeclKind, List, Name, ProgramView, BVAR_MASK, E, PARTIAL_BIT, SKIPPED_PARTIAL,
-    SKIPPED_UNSAFE, TAG_BVAR,
+    self, DeclEntry, DeclKind, List, Name, ProgramView, SrcNodeExt as _, BVAR_MASK, E, PARTIAL_BIT,
+    SKIPPED_PARTIAL, SKIPPED_UNSAFE, TAG_BVAR,
 };
 #[cfg(any(test, feature = "verify-caches"))]
 use crate::verify_cache::CacheVerifyState;

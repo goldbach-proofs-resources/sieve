@@ -190,23 +190,6 @@ impl Index {
         };
     }
 
-    #[cold]
-    fn grow(&mut self) {
-        self.grow_with_min(16_384);
-    }
-
-    pub(crate) fn clear_and_shrink(&mut self, max_len: usize) {
-        self.len = 0;
-        if self.entries.len() > max_len {
-            self.entries = Vec::new();
-            self.shift = 0;
-            self.mask = 0;
-            self.grow_at = 0;
-        } else {
-            self.entries.fill(0);
-        }
-    }
-
     #[inline]
     pub(crate) fn is_empty_storage(&self) -> bool {
         self.entries.is_empty()
@@ -239,32 +222,6 @@ impl Index {
         }
     }
 
-    #[inline]
-    pub(crate) fn register(
-        &mut self,
-        next_id: usize,
-        hash: u32,
-        same: impl Fn(usize) -> bool,
-    ) -> Option<u32> {
-        if self.len + 1 >= self.grow_at {
-            self.grow();
-        }
-        let mask = self.mask;
-        let mut pos = (hash >> self.shift) as usize;
-        loop {
-            let slot = self.entries[pos];
-            if slot == 0 {
-                self.entries[pos] = u64::from(hash) | ((next_id as u64) << 32);
-                self.len += 1;
-                return None;
-            }
-            if (slot as u32) == hash && same((slot >> 32) as usize) {
-                return Some((slot >> 32) as u32);
-            }
-            pos = (pos + 1) & mask;
-        }
-    }
-
     #[inline(always)]
     pub(crate) fn register_small(
         &mut self,
@@ -288,44 +245,6 @@ impl Index {
                 return Some((slot >> 32) as u32);
             }
             pos = (pos + 1) & mask;
-        }
-    }
-
-    /// O(probe) backward-shift deletion for `(id, hash)` without rebuilding the table.
-    pub(crate) fn remove(&mut self, id: usize, hash: u32) {
-        if self.entries.is_empty() {
-            return;
-        }
-        let target = u64::from(hash) | ((id as u64) << 32);
-        let mask = self.entries.len() - 1;
-        let mut pos = (hash >> self.shift) as usize;
-        loop {
-            let slot = self.entries[pos];
-            if slot == 0 {
-                return;
-            }
-            if slot == target {
-                break;
-            }
-            pos = (pos + 1) & mask;
-        }
-        self.len = self.len.saturating_sub(1);
-        let mut hole = pos;
-        let mut cur = (hole + 1) & mask;
-        loop {
-            let slot = self.entries[cur];
-            if slot == 0 {
-                self.entries[hole] = 0;
-                return;
-            }
-            let home = ((slot as u32) >> self.shift) as usize;
-            let dist_cur = cur.wrapping_sub(home) & mask;
-            let dist_hole = hole.wrapping_sub(home) & mask;
-            if dist_hole < dist_cur {
-                self.entries[hole] = slot;
-                hole = cur;
-            }
-            cur = (cur + 1) & mask;
         }
     }
 }
@@ -1468,23 +1387,19 @@ mod tests {
     #[test]
     fn index_sparse_next_id_does_not_bloat_table_and_tracks_len() {
         let mut idx = Index::default();
-        // Simulate `Heap::eids` where `env.len()` jumps due to skipped root/pad bindings.
+        // Simulate sparse IDs where next_id jumps; must not trigger spurious grow() rehashes.
         for k in 0..32usize {
             let sparse_id = (k + 1) * 100_000;
             let hash = fold(sparse_id as u32, 7);
-            assert_eq!(idx.register(sparse_id, hash, |_| false), None);
+            assert_eq!(idx.register_small(sparse_id, hash, |_| false), None);
         }
         assert_eq!(idx.len, 32);
         assert_eq!(
             idx.entries.len(),
-            16_384,
+            64,
             "sparse next_id must not trigger spurious grow() rehashes (got {})",
             idx.entries.len()
         );
-        // Removing an entry keeps `len` accurate.
-        let id0 = 100_000usize;
-        idx.remove(id0, fold(id0 as u32, 7));
-        assert_eq!(idx.len, 31);
     }
 
     #[test]
@@ -1671,13 +1586,13 @@ mod tests {
         let mut keys = vec![0u32];
         for i in 1u32..=8_192 {
             let h = mix(i, 29);
-            assert_eq!(idx.register(i as usize, h, |j| keys[j] == i), None);
+            assert_eq!(idx.register_small(i as usize, h, |j| keys[j] == i), None);
             keys.push(i);
         }
         assert_eq!(idx.entries.len(), 32_768);
         for i in 8_193u32..=20_000 {
             let h = mix(i, 29);
-            assert_eq!(idx.register(i as usize, h, |j| keys[j] == i), None);
+            assert_eq!(idx.register_small(i as usize, h, |j| keys[j] == i), None);
             keys.push(i);
         }
         assert_eq!(
