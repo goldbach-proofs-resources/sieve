@@ -810,22 +810,19 @@ impl Drop for BarrierAbortGuard<'_> {
     }
 }
 
-/// Additional kernel-inspected builtin/special paths not covered by `Primitives::tracks_name`.
+/// Additional kernel-synthesized / implicitly-inspected builtin paths not covered by
+/// `Primitives::tracks_synthesized_pin_name`.
+///
+/// Paths that can only be invoked when explicitly named in an expression (`Nat.div.go`,
+/// `Nat.modCore`, `Nat.bitwise`, `Acc`, `PSigma`, `ByteArray.getAsNat!`, `List.getLast`, etc.)
+/// are excluded because `verify_no_forward_refs` guarantees no earlier group can reach them
+/// and all `ComputeScratch` / `nat_sub_pred_cache` caches enforce `min_limit`.
 const EXTRA_PINNED_PATHS: &[&[&str]] = &[
     &["Eq"],
     &["Bool", "rec"],
-    &["PSigma"],
-    &["PSigma", "mk"],
-    &["Acc"],
-    &["Acc", "intro"],
-    &["Acc", "rec"],
     &["BitVec"],
     &["BitVec", "ofFin"],
     &["UInt8", "ofBitVec"],
-    &["Nat", "div", "go"],
-    &["Nat", "modCore"],
-    &["Nat", "modCore", "go"],
-    &["Nat", "bitwise"],
     &["ByteArray", "mk"],
     &["ByteArray", "data"],
     &["outParam"],
@@ -834,9 +831,9 @@ const EXTRA_PINNED_PATHS: &[&[&str]] = &[
     &["autoParam"],
 ];
 
-/// Compute the smallest group index `pin_end <= groups.len()` strictly after every builtin,
-/// primitive, quotient, or special kernel-tracked constant so every group `g >= pin_end`
-/// observes identical builtin visibility.
+/// Compute the smallest group index `pin_end <= groups.len()` strictly after every
+/// kernel-synthesized literal/quotient/type-annotation builtin so every group `g >= pin_end`
+/// observes identical implicit builtin visibility under `AnyPlace` scheduling.
 fn compute_pin_end(
     program: &ProgramView<'_>,
     groups: &[source::Group],
@@ -857,12 +854,8 @@ fn compute_pin_end(
     for (gi, &g) in groups.iter().enumerate() {
         for ix in g.first..g.end {
             let d = program.decls[ix as usize];
-            // `String.mk` is only a kernel string-literal constructor in pre-4.28 Lean
-            // (`DeclKind::Ctor`); in Lean >= 4.28 (`String.ofByteArray`), `String.mk` is an
-            // ordinary deprecated `Def` in `Init.Data.String.Legacy` never inspected by `nat.rs`.
-            let is_legacy_string_mk_def =
-                d.name == prim.string_mk && !matches!(d.kind, DeclKind::Ctor(_));
-            let tracked = prim.tracks_name(d.name) && !is_legacy_string_mk_def;
+            let tracked =
+                prim.tracks_synthesized_pin_name(d.name, matches!(d.kind, DeclKind::Ctor(_)));
             if matches!(d.kind, DeclKind::Quot(_)) || tracked || extra.contains(&d.name) {
                 pin_end = gi + 1;
                 break;
@@ -3400,6 +3393,211 @@ mod locality_scheduler_tests {
                 );
             }
             other => panic!("expected Rejected(bad_early), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn issue548_smart_pin_end_excludes_late_stdlib_ops_and_preserves_soundness() {
+        use crate::types::LevelNode;
+
+        let mut a = GlobalArena::new_uninterned();
+        let prop = a.intern_expr(ExprInput::Sort(LevelId::ZERO));
+        let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_expr(ExprInput::Sort(l1));
+        let x_nm = a.intern_name_str(NameId::ANONYMOUS, "x");
+
+        // Synthesized core prefix (groups 0..=2): `Nat`, `ByteArray`, `semiOutParam`.
+        let n_nat = intern_path(&mut a, &["Nat"]);
+        let c_nat = a.intern_expr(ExprInput::Const {
+            name: n_nat,
+            levels: &[],
+        });
+        a.push_decl(Decl::Axiom {
+            name: n_nat,
+            level_params: Box::default(),
+            ty: type0,
+            is_unsafe: false,
+        });
+        let n_ba = intern_path(&mut a, &["ByteArray"]);
+        let c_ba = a.intern_expr(ExprInput::Const {
+            name: n_ba,
+            levels: &[],
+        });
+        a.push_decl(Decl::Axiom {
+            name: n_ba,
+            level_params: Box::default(),
+            ty: type0,
+            is_unsafe: false,
+        });
+        let n_semi = intern_path(&mut a, &["semiOutParam"]);
+        a.push_decl(Decl::Axiom {
+            name: n_semi,
+            level_params: Box::default(),
+            ty: type0,
+            is_unsafe: false,
+        });
+
+        // 700 ordinary groups before late stdlib/arithmetic operations.
+        for i in 0..700usize {
+            let nm = intern_path(
+                &mut a,
+                &["Mid", &format!("Mod{}", i % 11), &format!("d_{i}")],
+            );
+            a.push_decl(Decl::Axiom {
+                name: nm,
+                level_params: Box::default(),
+                ty: prop,
+                is_unsafe: false,
+            });
+        }
+
+        // Late non-synthesized ops (matching Mathlib/Std/Init layout where these sit past 50%):
+        // `ByteArray.getAsNat!`, `ByteArray.size`, `List.getLast`, `Nat.xor`, `Nat.div.go`.
+        let ba_to_nat = a.intern_expr(ExprInput::ForallE {
+            binder_name: x_nm,
+            domain_ty: c_ba,
+            body: c_nat,
+            binder_info: crate::types::BinderInfo::Default,
+        });
+        let nat_to_nat = a.intern_expr(ExprInput::ForallE {
+            binder_name: x_nm,
+            domain_ty: c_nat,
+            body: c_nat,
+            binder_info: crate::types::BinderInfo::Default,
+        });
+        let ba_nat_to_nat = a.intern_expr(ExprInput::ForallE {
+            binder_name: x_nm,
+            domain_ty: c_ba,
+            body: nat_to_nat,
+            binder_info: crate::types::BinderInfo::Default,
+        });
+        let nat_bin = a.intern_expr(ExprInput::ForallE {
+            binder_name: x_nm,
+            domain_ty: c_nat,
+            body: nat_to_nat,
+            binder_info: crate::types::BinderInfo::Default,
+        });
+        for (path, ty) in [
+            (&["ByteArray", "getAsNat!"][..], ba_nat_to_nat),
+            (&["ByteArray", "size"][..], ba_to_nat),
+            (&["List", "getLast"][..], prop),
+            (&["Nat", "xor"][..], nat_bin),
+            (&["Nat", "div", "go"][..], nat_bin),
+        ] {
+            let nm = intern_path(&mut a, path);
+            a.push_decl(Decl::Axiom {
+                name: nm,
+                level_params: Box::default(),
+                ty,
+                is_unsafe: false,
+            });
+        }
+
+        // 400 tail groups (total > 1024 so `RelatedOrder` + `build_with_related` activates).
+        for i in 0..400usize {
+            let nm = intern_path(
+                &mut a,
+                &["Tail", &format!("Mod{}", i % 9), &format!("t_{i}")],
+            );
+            a.push_decl(Decl::Axiom {
+                name: nm,
+                level_params: Box::default(),
+                ty: prop,
+                is_unsafe: false,
+            });
+        }
+        a.finalize_readonly();
+
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let (ord, pin_end) = try_related_order(&view, &view.groups, &prim)
+            .expect("RelatedOrder must activate on >1024-decl arena");
+        assert_eq!(
+            pin_end, 3,
+            "late ByteArray.getAsNat!/ByteArray.size/List.getLast/Nat.xor/Nat.div.go must not advance pin_end"
+        );
+        assert_eq!(ord.len(), view.groups.len());
+
+        let plan = LocalityChunkPlan::build_with_related(&view, &view.groups, &prim, 4);
+        assert_eq!(
+            plan.any_place_from_decl, view.groups[3].first,
+            "multi-core AnyPlace must activate right after synthesized prefix (decl 3)"
+        );
+
+        for workers in [1usize, 4] {
+            let (outcome, stats) = check_arena_v2(
+                &a,
+                CheckConfig {
+                    num_threads: workers,
+                    ..CheckConfig::default()
+                },
+            );
+            assert!(matches!(outcome, KernelOutcome::Accepted));
+            assert_eq!(stats.safe_checked, view.groups.len());
+        }
+
+        // Soundness check: an ill-typed late `ByteArray.getAsNat!` under multi-core `AnyPlace`
+        // must still be cleanly rejected with deterministic error reporting.
+        let mut bad = GlobalArena::new_uninterned();
+        let prop_b = bad.intern_expr(ExprInput::Sort(LevelId::ZERO));
+        let l1_b = bad.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0_b = bad.intern_expr(ExprInput::Sort(l1_b));
+        let n_nat_b = intern_path(&mut bad, &["Nat"]);
+        bad.push_decl(Decl::Axiom {
+            name: n_nat_b,
+            level_params: Box::default(),
+            ty: type0_b,
+            is_unsafe: false,
+        });
+        for i in 0..700usize {
+            let nm = intern_path(&mut bad, &["A", &format!("d_{i}")]);
+            bad.push_decl(Decl::Axiom {
+                name: nm,
+                level_params: Box::default(),
+                ty: prop_b,
+                is_unsafe: false,
+            });
+        }
+        let n_bad_ba = intern_path(&mut bad, &["ByteArray", "getAsNat!"]);
+        bad.push_decl(Decl::Definition {
+            name: n_bad_ba,
+            level_params: Box::default(),
+            ty: prop_b,
+            val: type0_b,
+            hints: ReducibilityHints::Opaque,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_bad_ba]),
+        });
+        for i in 0..400usize {
+            let nm = intern_path(&mut bad, &["B", &format!("t_{i}")]);
+            bad.push_decl(Decl::Axiom {
+                name: nm,
+                level_params: Box::default(),
+                ty: prop_b,
+                is_unsafe: false,
+            });
+        }
+        bad.finalize_readonly();
+        for workers in [1usize, 4] {
+            let (outcome, _) = check_arena_v2(
+                &bad,
+                CheckConfig {
+                    num_threads: workers,
+                    ..CheckConfig::default()
+                },
+            );
+            match outcome {
+                KernelOutcome::Rejected(d) => {
+                    assert_eq!(d.code, "TYPE_MISMATCH");
+                    assert!(
+                        d.detail.contains("ByteArray.getAsNat!"),
+                        "expected ByteArray.getAsNat! rejection, got: {}",
+                        d.detail
+                    );
+                }
+                other => panic!("expected Rejected, got {other:?}"),
+            }
         }
     }
 

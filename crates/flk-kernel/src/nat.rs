@@ -222,6 +222,51 @@ impl Primitives {
             || self.stdlib_candidate(n).is_some()
     }
 
+    /// True iff `n` is a kernel-synthesized literal/equality/boolean builtin whose visibility
+    /// can affect expressions that do not syntactically mention `n` (used by
+    /// `scheduler::compute_pin_end` to establish the `AnyPlace` prefix boundary).
+    ///
+    /// Non-synthesized stdlib/arithmetic operations (`ByteArray.getAsNat!`, `ByteArray.size`,
+    /// `List.getLast`, `Nat.xor`, `Nat.div`, etc.) are intentionally excluded: under
+    /// `verify_no_forward_refs`, no earlier group can ever reference them directly or
+    /// transitively, and all `ComputeScratch` / `nat_sub_pred_cache` / `validate_*` caches
+    /// are strictly guarded by `min_limit` / `*_valid_after`.
+    #[inline]
+    pub(crate) fn tracks_synthesized_pin_name(&self, n: Name, is_ctor: bool) -> bool {
+        if n == 0 {
+            return false;
+        }
+        n == self.nat
+            || n == self.zero
+            || n == self.succ
+            || n == self.nat_rec
+            || n == self.nat_pred
+            || n == self.string
+            || n == self.char_ty
+            || n == self.char_of_nat
+            || n == self.list
+            || n == self.list_nil
+            || n == self.list_cons
+            // `String.mk` is only a kernel string-literal constructor in pre-4.28 Lean
+            // (`DeclKind::Ctor`); in Lean >= 4.28 (`String.ofByteArray`), `String.mk` is an
+            // ordinary deprecated `Def` in `Init.Data.String.Legacy`.
+            || (n == self.string_mk && is_ctor)
+            || n == self.string_of_list
+            || n == self.string_of_byte_array
+            || n == self.byte_array
+            || n == self.array
+            || n == self.array_mk
+            || n == self.uint8
+            || n == self.uint8_of_nat
+            || n == self.is_valid_utf8
+            || n == self.fin
+            || n == self.fin_mk
+            || n == self.bool_ty
+            || n == self.yes
+            || n == self.no
+            || n == self.eq_refl
+    }
+
     #[inline(always)]
     pub(crate) fn stdlib_candidate(&self, n: Name) -> Option<StdlibCandidate> {
         if self.stdlib_len == 0 || n == 0 {
