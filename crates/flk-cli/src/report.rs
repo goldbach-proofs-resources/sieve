@@ -1131,12 +1131,14 @@ pub(crate) fn collect_receipt_data_direct(
             } else {
                 program.collect_axioms()
             };
-            let sorry_declarations = if opts.skip_sorry_scan || !view_mentions_sorry_ax(view) {
-                Vec::new()
-            } else {
-                let scope_roots: Vec<usize> = (0..view.decl_count()).collect();
-                collect_sorry_declarations_view(view, &scope_roots)
-            };
+            let skipped = program.skipped_unsafe_axioms();
+            let sorry_declarations =
+                if opts.skip_sorry_scan || !view_mentions_sorry_ax(view, skipped) {
+                    Vec::new()
+                } else {
+                    let scope_roots: Vec<usize> = (0..view.decl_count()).collect();
+                    collect_sorry_declarations_view(view, &scope_roots, skipped)
+                };
             return ReceiptData {
                 targets: Vec::new(),
                 axioms,
@@ -1167,7 +1169,7 @@ pub(crate) fn collect_receipt_data_direct(
         let sorry_declarations = if opts.skip_sorry_scan {
             Vec::new()
         } else {
-            collect_sorry_declarations_view(view, &axiom_roots)
+            collect_sorry_declarations_view(view, &axiom_roots, program.skipped_unsafe_axioms())
         };
 
         let targets = if opts.include_targets {

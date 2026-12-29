@@ -78,7 +78,8 @@ pub mod expr_uses {
     }
 }
 
-const MAX_GLOBAL_EXPR_ID: usize = MAX_28BIT;
+/// Maximum valid `GlobalArena` expression ID (strictly below `2^28`, matching `SrcNode` 28-bit IDs).
+pub const MAX_GLOBAL_EXPR_ID: usize = MAX_28BIT;
 const PROP_FLAGS: u8 = expr_flags::HAS_FVAR | expr_flags::HAS_LEVEL_PARAM;
 
 /// Exact slice bounds in `GlobalArena::decls` corresponding to one atomic NDJSON `inductive` block.
@@ -1056,6 +1057,9 @@ impl GlobalArena {
         self.exprs.nodes.push(node);
         if hi != 0 {
             self.exprs.uses_hi.set(next_id, hi);
+            if (hi & crate::src_ir::HIGH_USE_HI_OVERFLOW) != 0 {
+                Self::record_overflow_loose(&self.exprs, &mut self.expr_wide, next_id);
+            }
         }
         if has_fvar {
             self.expr_wide.fvar_exprs.push(next_id);

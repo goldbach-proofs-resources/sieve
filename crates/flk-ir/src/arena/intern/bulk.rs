@@ -805,7 +805,12 @@ impl GlobalArena {
             .try_reserve_exact(n_exprs)
             .map_err(|_| bad("snapshot exprs.nodes allocation failed"))?;
         exprs.lists.ensure_singletons(n_levels);
-        let max_list_items = parts.cold_levels.len().saturating_mul(8).max(1_048_576);
+        let max_list_items = parts
+            .cold_levels
+            .len()
+            .saturating_mul(8)
+            .max(1_048_576)
+            .min(u32::MAX as usize);
         let mut expr_wide = WideStore::new();
         let mut new_cold_binders: Vec<ColdBinder> = Vec::new();
         let mut lvl_buf: Vec<u32> = Vec::with_capacity(8);
@@ -834,19 +839,29 @@ impl GlobalArena {
                     let lvls = &parts.cold_levels[start..end];
                     let list_id = match lvls {
                         [] => 0,
-                        [l0] => exprs.lists.intern_singleton(l0.0),
-                        [l0, l1] => exprs.lists.intern_pair(l0.0, l1.0),
+                        [l0] => exprs
+                            .lists
+                            .try_intern_singleton_bounded(l0.0, max_list_items)
+                            .map_err(|_| {
+                                bad("snapshot Const level list amplification exceeded limit")
+                            })?,
+                        [l0, l1] => exprs
+                            .lists
+                            .try_intern_pair_bounded(l0.0, l1.0, max_list_items)
+                            .map_err(|_| {
+                                bad("snapshot Const level list amplification exceeded limit")
+                            })?,
                         _ => {
                             lvl_buf.clear();
                             lvl_buf.extend(lvls.iter().map(|l| l.0));
-                            exprs.lists.intern(&lvl_buf)
+                            exprs
+                                .lists
+                                .try_intern_bounded(&lvl_buf, max_list_items)
+                                .map_err(|_| {
+                                    bad("snapshot Const level list amplification exceeded limit")
+                                })?
                         }
                     };
-                    if exprs.lists.items.len() > max_list_items {
-                        return Err(bad(
-                            "snapshot Const level list amplification exceeded limit",
-                        ));
-                    }
                     let lo = if (e.flags & expr_flags::HAS_LEVEL_PARAM) != 0 {
                         OPEN_LEVELS
                     } else {

@@ -277,11 +277,13 @@ impl Check<'_> {
         let res: R<()> = (|| {
             for &decl in tail {
                 validate_tx_expr(arena, decl.ty)?;
-                let ty_v = self.eval(decl.ty.0, root_env)?;
+                let ty_e = arena.expr_wide.resolve_mdata(decl.ty.0);
+                let ty_v = self.eval(ty_e, root_env)?;
                 let _ = self.sort(ty_v)?;
                 if let Some(val_e) = decl.let_val {
                     validate_tx_expr(arena, val_e)?;
-                    let val_v = self.eval(val_e.0, root_env)?;
+                    let val_resolved = arena.expr_wide.resolve_mdata(val_e.0);
+                    let val_v = self.eval(val_resolved, root_env)?;
                     self.check(val_v, ty_v)?;
                     self.fvar_vals
                         .as_mut()
@@ -534,6 +536,7 @@ impl<'a> V2Transaction<'a> {
             && a.exprs.lists.spans.len() >= c.exprs.lists.spans_len
             && a.expr_wide.binder_entries.len() >= c.wide.binder_entries_len
             && a.expr_wide.fvar_exprs.len() >= c.wide.fvar_exprs_len
+            && a.expr_wide.overflow_loose.len() >= c.wide.overflow_loose_len
             && a.cold_binders.len() >= c.cold_binders_len
             && a.cold_bignats.len() >= c.cold_bignats_len
             && a.cold_strings.len() >= c.cold_strings_len
@@ -669,11 +672,12 @@ impl<'a> V2Transaction<'a> {
         level_params: &[NameId],
     ) -> Result<ExprId, KernelError> {
         validate_tx_expr(self.arena, expr).map_err(V2Error::into_kernel_error)?;
+        let expr_resolved = self.arena.expr_wide.resolve_mdata(expr.0);
         let readback = self.run_tx_query(
             ctx,
             level_params,
             |checker, root_env, local_to_fvar, rb_scratch| {
-                let v = checker.eval(expr.0, root_env)?;
+                let v = checker.eval(expr_resolved, root_env)?;
                 if checker.verify_active() {
                     checker.verify_infer_cache_if_hit(v)?;
                 }
@@ -695,10 +699,12 @@ impl<'a> V2Transaction<'a> {
     ) -> Result<(), KernelError> {
         validate_tx_expr(self.arena, expected_ty).map_err(V2Error::into_kernel_error)?;
         validate_tx_expr(self.arena, expr).map_err(V2Error::into_kernel_error)?;
+        let exp_resolved = self.arena.expr_wide.resolve_mdata(expected_ty.0);
+        let expr_resolved = self.arena.expr_wide.resolve_mdata(expr.0);
         self.run_tx_query(ctx, level_params, |checker, root_env, _, _| {
-            let exp_v = checker.eval(expected_ty.0, root_env)?;
+            let exp_v = checker.eval(exp_resolved, root_env)?;
             let _ = checker.sort(exp_v)?;
-            let v = checker.eval(expr.0, root_env)?;
+            let v = checker.eval(expr_resolved, root_env)?;
             checker.check(v, exp_v)
         })
     }
@@ -713,9 +719,11 @@ impl<'a> V2Transaction<'a> {
     ) -> Result<bool, KernelError> {
         validate_tx_expr(self.arena, lhs).map_err(V2Error::into_kernel_error)?;
         validate_tx_expr(self.arena, rhs).map_err(V2Error::into_kernel_error)?;
+        let lhs_resolved = self.arena.expr_wide.resolve_mdata(lhs.0);
+        let rhs_resolved = self.arena.expr_wide.resolve_mdata(rhs.0);
         self.run_tx_query(ctx, level_params, |checker, root_env, _, _| {
-            let lv = checker.eval(lhs.0, root_env)?;
-            let rv = checker.eval(rhs.0, root_env)?;
+            let lv = checker.eval(lhs_resolved, root_env)?;
+            let rv = checker.eval(rhs_resolved, root_env)?;
             checker.eq(lv, rv)
         })
     }
@@ -729,11 +737,12 @@ impl<'a> V2Transaction<'a> {
         level_params: &[NameId],
     ) -> Result<ExprId, KernelError> {
         validate_tx_expr(self.arena, expr).map_err(V2Error::into_kernel_error)?;
+        let expr_resolved = self.arena.expr_wide.resolve_mdata(expr.0);
         let readback = self.run_tx_query(
             ctx,
             level_params,
             |checker, root_env, local_to_fvar, rb_scratch| {
-                let v = checker.eval(expr.0, root_env)?;
+                let v = checker.eval(expr_resolved, root_env)?;
                 let w = checker.whnf(v)?;
                 checker.readback_val_with_scratch(w, level_params, local_to_fvar, rb_scratch)
             },

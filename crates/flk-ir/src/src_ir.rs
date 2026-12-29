@@ -312,6 +312,25 @@ impl SliceIndex {
     }
 
     #[inline]
+    fn lookup(&self, hash: u32, same: impl Fn(usize) -> bool) -> Option<u32> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let mask = self.mask;
+        let mut pos = (hash >> self.shift) as usize;
+        loop {
+            let slot = self.entries[pos];
+            if slot == 0 {
+                return None;
+            }
+            if (slot as u32) == hash && same((slot >> 32) as usize) {
+                return Some((slot >> 32) as u32);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[inline]
     fn register(&mut self, next_id: usize, hash: u32, same: impl Fn(usize) -> bool) -> Option<u32> {
         if self.len + 1 >= self.grow_at {
             self.grow();
@@ -576,6 +595,115 @@ impl Lists {
         self.items.extend_from_slice(slice);
         self.spans.push((start, len));
         next_id as List
+    }
+
+    /// Fallible bounded variant of [`Self::intern_singleton`] for untrusted deserializers.
+    #[inline]
+    pub fn try_intern_singleton_bounded(
+        &mut self,
+        l0: u32,
+        max_items: usize,
+    ) -> Result<List, &'static str> {
+        let x = l0 as usize;
+        if x < SINGLETON_CAP {
+            if x >= self.singletons.len() {
+                self.ensure_singletons(x + 1);
+            }
+            return Ok(SINGLETON_BIT | l0);
+        }
+        self.try_intern_bounded(&[l0], max_items)
+    }
+
+    /// Fallible bounded variant of [`Self::intern_pair`] for untrusted deserializers.
+    #[inline]
+    pub fn try_intern_pair_bounded(
+        &mut self,
+        l0: u32,
+        l1: u32,
+        max_items: usize,
+    ) -> Result<List, &'static str> {
+        let key = (u64::from(l0) << 32) | u64::from(l1);
+        let idx = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - PAIR_CACHE_BITS)) as usize;
+        if let Some(cache) = self.pair_cache.as_deref() {
+            let bkt = &cache[idx];
+            if bkt.v0 != 0 && bkt.k0 == key {
+                return Ok(bkt.v0);
+            }
+            if bkt.v1 != 0 && bkt.k1 == key {
+                return Ok(bkt.v1);
+            }
+        }
+        let id = self.try_intern_bounded(&[l0, l1], max_items)?;
+        let cache = self.pair_cache.get_or_insert_with(Self::alloc_pair_cache);
+        let bkt = &mut cache[idx];
+        if bkt.v0 != 0 {
+            bkt.k1 = bkt.k0;
+            bkt.v1 = bkt.v0;
+        }
+        bkt.k0 = key;
+        bkt.v0 = id;
+        Ok(id)
+    }
+
+    /// Fallible bounded variant of [`Self::intern`] for untrusted deserializers (e.g. `.flksnap`).
+    /// Validates `max_items`, `u32::MAX` item offset/length, and `SINGLETON_BIT` span capacity
+    /// BEFORE mutating `items`, `spans`, or `index`.
+    #[inline]
+    pub fn try_intern_bounded(
+        &mut self,
+        slice: &[u32],
+        max_items: usize,
+    ) -> Result<List, &'static str> {
+        if slice.is_empty() {
+            return Ok(0);
+        }
+        if slice.len() == 1 && (slice[0] as usize) < SINGLETON_CAP {
+            let x = slice[0] as usize;
+            if x >= self.singletons.len() {
+                self.ensure_singletons(x + 1);
+            }
+            return Ok(SINGLETON_BIT | slice[0]);
+        }
+        let hash = Self::hash_slice(slice);
+        let items = &self.items;
+        let spans = &self.spans;
+        if let Some(existing) = self.index.lookup(hash, |id| {
+            let (st, ln) = spans[id];
+            &items[st as usize..][..ln as usize] == slice
+        }) {
+            return Ok(existing);
+        }
+        let next_id = self.spans.len();
+        if next_id >= (SINGLETON_BIT as usize) {
+            return Err("Lists span ID space exhausted (>= 2^31)");
+        }
+        let new_items_len = self
+            .items
+            .len()
+            .checked_add(slice.len())
+            .ok_or("Lists item overflow")?;
+        if new_items_len > max_items {
+            return Err("Lists item limit exceeded");
+        }
+        let start = u32::try_from(self.items.len()).map_err(|_| "Lists item overflow")?;
+        let len = u32::try_from(slice.len()).map_err(|_| "Lists slice overflow")?;
+        self.items
+            .try_reserve(slice.len())
+            .map_err(|_| "Lists items allocation failed")?;
+        self.spans
+            .try_reserve(1)
+            .map_err(|_| "Lists spans allocation failed")?;
+        let items = &self.items;
+        let spans = &self.spans;
+        if let Some(existing) = self.index.register(next_id, hash, |id| {
+            let (st, ln) = spans[id];
+            &items[st as usize..][..ln as usize] == slice
+        }) {
+            return Ok(existing);
+        }
+        self.items.extend_from_slice(slice);
+        self.spans.push((start, len));
+        Ok(next_id as List)
     }
 
     #[inline]

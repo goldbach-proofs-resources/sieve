@@ -1029,31 +1029,31 @@ pub fn collect_transitive_axioms_view(
             AuditDeclKind::Quot(_) => {}
             AuditDeclKind::Ind(ind) => {
                 for &sib in ind.all {
-                    if let Some(idx) = view.decl_index_by_name(NameId(sib)) {
+                    view.for_each_decl_index_by_name(NameId(sib), |idx| {
                         push_decl(idx, &mut visited_decls, &mut decl_stack);
-                    }
+                    });
                 }
                 for &ctor in ind.ctors {
-                    if let Some(idx) = view.decl_index_by_name(NameId(ctor)) {
+                    view.for_each_decl_index_by_name(NameId(ctor), |idx| {
                         push_decl(idx, &mut visited_decls, &mut decl_stack);
-                    }
+                    });
                 }
             }
             AuditDeclKind::Ctor(c) => {
-                if let Some(idx) = view.decl_index_by_name(c.induct) {
+                view.for_each_decl_index_by_name(c.induct, |idx| {
                     push_decl(idx, &mut visited_decls, &mut decl_stack);
-                }
+                });
             }
             AuditDeclKind::Rec(r) => {
                 for &ind_n in r.all {
-                    if let Some(idx) = view.decl_index_by_name(NameId(ind_n)) {
+                    view.for_each_decl_index_by_name(NameId(ind_n), |idx| {
                         push_decl(idx, &mut visited_decls, &mut decl_stack);
-                    }
+                    });
                 }
                 for rule in r.rules_iter() {
-                    if let Some(idx) = view.decl_index_by_name(rule.ctor) {
+                    view.for_each_decl_index_by_name(rule.ctor, |idx| {
                         push_decl(idx, &mut visited_decls, &mut decl_stack);
-                    }
+                    });
                     push_expr(rule.rhs, &mut visited_exprs, &mut expr_stack);
                 }
             }
@@ -1066,9 +1066,12 @@ pub fn collect_transitive_axioms_view(
             &mut implicit_seen,
             |e| e.index() < expr_len && visited_exprs.insert(e.index()),
             |name| {
-                if let Some(idx) = view.decl_index_by_name(name) {
+                let mut found = false;
+                view.for_each_decl_index_by_name(name, |idx| {
+                    found = true;
                     push_decl(idx, &mut visited_decls, &mut decl_stack);
-                } else if skipped_set.contains(&name.0) {
+                });
+                if !found && skipped_set.contains(&name.0) {
                     let formatted = view.format_name(name);
                     if seen_axiom_names.insert(formatted.clone()) {
                         used_axioms.push(formatted);
@@ -1082,8 +1085,9 @@ pub fn collect_transitive_axioms_view(
     used_axioms
 }
 
-/// Fast O(N_expr) pre-check on `AuditProgramView`: true iff any expression mentions `sorryAx`.
-pub fn view_mentions_sorry_ax(view: &AuditProgramView<'_>) -> bool {
+/// Fast O(N_expr) pre-check on `AuditProgramView`: true iff any expression mentions `sorryAx`
+/// (including `unsafe axiom sorryAx` entries recorded in `skipped_unsafe_axioms`).
+pub fn view_mentions_sorry_ax(view: &AuditProgramView<'_>, skipped_unsafe_axioms: &[u32]) -> bool {
     let mut sorry_name_ids: Vec<u32> = Vec::new();
     for idx in 0..view.decl_count() {
         if let Some(decl) = view.decl_at(idx) {
@@ -1095,6 +1099,11 @@ pub fn view_mentions_sorry_ax(view: &AuditProgramView<'_>) -> bool {
             }
         }
     }
+    for &nid in skipped_unsafe_axioms {
+        if view.format_name(NameId(nid)) == "sorryAx" && !sorry_name_ids.contains(&nid) {
+            sorry_name_ids.push(nid);
+        }
+    }
     if sorry_name_ids.is_empty() {
         return false;
     }
@@ -1102,13 +1111,18 @@ pub fn view_mentions_sorry_ax(view: &AuditProgramView<'_>) -> bool {
 }
 
 /// Collect sorted, deduplicated display names of all declarations in `scope_roots` that
-/// transitively depend on `sorryAx` directly over `AuditProgramView<'_>`.
+/// transitively depend on `sorryAx` directly over `AuditProgramView<'_>` (including
+/// `unsafe axiom sorryAx` recorded in `skipped_unsafe_axioms`).
 pub fn collect_sorry_declarations_view(
     view: &AuditProgramView<'_>,
     scope_roots: &[usize],
+    skipped_unsafe_axioms: &[u32],
 ) -> Vec<String> {
     let decl_count = view.decl_count();
-    if decl_count == 0 || scope_roots.is_empty() || !view_mentions_sorry_ax(view) {
+    if decl_count == 0
+        || scope_roots.is_empty()
+        || !view_mentions_sorry_ax(view, skipped_unsafe_axioms)
+    {
         return Vec::new();
     }
 
@@ -1123,7 +1137,13 @@ pub fn collect_sorry_declarations_view(
             }
         }
     }
-    if sorry_ax_indices.is_empty() {
+    let mut skipped_sorry_names: Vec<u32> = Vec::new();
+    for &nid in skipped_unsafe_axioms {
+        if view.format_name(NameId(nid)) == "sorryAx" && !skipped_sorry_names.contains(&nid) {
+            skipped_sorry_names.push(nid);
+        }
+    }
+    if sorry_ax_indices.is_empty() && skipped_sorry_names.is_empty() {
         return Vec::new();
     }
 
@@ -1132,13 +1152,15 @@ pub fn collect_sorry_declarations_view(
     let mut expr_stamp = vec![0u32; view.expr_count()];
     let mut dep_stamp = vec![0u32; decl_count];
     let mut expr_stack: Vec<AuditExpr> = Vec::new();
+    let mut direct_sorry_roots: Vec<usize> = Vec::new();
 
-    for idx in 0..decl_count {
+    for (idx, &is_sorry) in is_sorry_ax.iter().enumerate() {
         let Some(decl) = view.decl_at(idx) else {
             continue;
         };
         let stamp = (idx as u32).saturating_add(1);
         expr_stack.clear();
+        let mut touches_skipped_sorry = false;
 
         let push_expr = |e: AuditExpr, stamps: &mut [u32], stack: &mut Vec<AuditExpr>| {
             if let Some(slot) = stamps.get_mut(e.index()) {
@@ -1148,13 +1170,16 @@ pub fn collect_sorry_declarations_view(
                 }
             }
         };
-        let add_name_dep = |target: NameId, rev: &mut [Vec<usize>], dstamp: &mut [u32]| {
-            if let Some(dep_idx) = view.decl_index_by_name(target) {
+        let mut add_name_dep = |target: NameId, rev: &mut [Vec<usize>], dstamp: &mut [u32]| {
+            if !skipped_sorry_names.is_empty() && skipped_sorry_names.contains(&target.0) {
+                touches_skipped_sorry = true;
+            }
+            view.for_each_decl_index_by_name(target, |dep_idx| {
                 if dep_idx != idx && dep_idx < rev.len() && dstamp[dep_idx] != stamp {
                     dstamp[dep_idx] = stamp;
                     rev[dep_idx].push(idx);
                 }
-            }
+            });
         };
 
         push_expr(decl.ty, &mut expr_stamp, &mut expr_stack);
@@ -1204,6 +1229,9 @@ pub fn collect_sorry_declarations_view(
                 add_name_dep(target_name, &mut rev_adj, &mut dep_stamp);
             },
         );
+        if touches_skipped_sorry && !is_sorry {
+            direct_sorry_roots.push(idx);
+        }
     }
 
     let mut reaches_sorry = vec![false; decl_count];
@@ -1211,6 +1239,12 @@ pub fn collect_sorry_declarations_view(
     for &s_idx in &sorry_ax_indices {
         reaches_sorry[s_idx] = true;
         queue.push(s_idx);
+    }
+    for &d_idx in &direct_sorry_roots {
+        if !reaches_sorry[d_idx] {
+            reaches_sorry[d_idx] = true;
+            queue.push(d_idx);
+        }
     }
     while let Some(cur) = queue.pop() {
         for &parent in &rev_adj[cur] {

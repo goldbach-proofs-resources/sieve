@@ -3,6 +3,7 @@
 //! `ProgramView<'a>` without copying into temporary `GlobalArena`s or exposing kernel internals.
 
 use num_bigint::BigUint;
+use rustc_hash::FxHashMap;
 
 use crate::arena::intern::{GlobalArena, WellKnownNames};
 use crate::arena::names::CompactNames;
@@ -176,15 +177,71 @@ pub enum AuditSlot<'a> {
     Decl(AuditDecl<'a>),
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct AuditExtraInd {
+    pub(crate) params: u32,
+    pub(crate) indices: u32,
+    pub(crate) nested: u32,
+    pub(crate) rec: bool,
+    pub(crate) reflexive: bool,
+    pub(crate) ctors: Box<[u32]>,
+    pub(crate) all: Box<[u32]>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AuditExtraCtor {
+    pub(crate) induct: u32,
+    pub(crate) idx: u32,
+    pub(crate) params: u32,
+    pub(crate) fields: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AuditExtraRec {
+    pub(crate) params: u32,
+    pub(crate) indices: u32,
+    pub(crate) motives: u32,
+    pub(crate) minors: u32,
+    pub(crate) k: bool,
+    pub(crate) all: Box<[u32]>,
+    pub(crate) rules: Box<[RecRuleEntry]>,
+}
+
+/// Cold audit-only side table for `DirectProgram` declarations not admitted into
+/// `OwnedProgram::decls` (`--allow-unsafe` skipped unsafe decls, compiler decline
+/// axioms, and declarations parsed after the first deferred validation/decline error).
+#[derive(Default)]
+pub(crate) struct AuditExtraDecls {
+    pub(crate) decls: Vec<DeclEntry>,
+    pub(crate) inds: Vec<AuditExtraInd>,
+    pub(crate) ctors: Vec<AuditExtraCtor>,
+    pub(crate) recs: Vec<AuditExtraRec>,
+    pub(crate) by_name: FxHashMap<u32, Vec<usize>>,
+}
+
 /// Zero-copy read-only audit handle over a live `ProgramView<'a>` (backed by either
 /// `OwnedProgram + GlobalArena` or `DirectProgram`).
 pub struct AuditProgramView<'a> {
     program: &'a ProgramView<'a>,
+    audit_extra: Option<&'a AuditExtraDecls>,
 }
 
 impl<'a> AuditProgramView<'a> {
     pub(crate) fn new(program: &'a ProgramView<'a>) -> Self {
-        Self { program }
+        Self {
+            program,
+            audit_extra: None,
+        }
+    }
+
+    pub(crate) fn new_with_extra(
+        program: &'a ProgramView<'a>,
+        audit_extra: Option<&'a AuditExtraDecls>,
+    ) -> Self {
+        Self {
+            program,
+            audit_extra,
+        }
     }
 
     pub fn format_name(&self, name: NameId) -> String {
@@ -245,29 +302,37 @@ impl<'a> AuditProgramView<'a> {
         self.program.nodes.len()
     }
 
-    /// Total registered declarations across both primary `decls` and `compiler_partials`.
+    /// Total registered declarations across primary `decls`, `compiler_partials`, and
+    /// any cold `audit_extra` declarations (skipped unsafe / post-error NDJSON decls).
     #[inline]
     pub fn decl_count(&self) -> usize {
-        self.program.decls.len() + self.program.owned.compiler_partials.len()
+        self.program.decls.len()
+            + self.program.owned.compiler_partials.len()
+            + self.audit_extra.map_or(0, |e| e.decls.len())
     }
 
-    /// Look up declaration `idx` across `0..decls.len()` (primary) and
-    /// `decls.len()..decls.len()+compiler_partials.len()` (compiler partials).
+    /// Look up declaration `idx` across `0..decls.len()` (primary),
+    /// `decls.len()..decls.len()+compiler_partials.len()` (compiler partials), and
+    /// cold `audit_extra` declarations (if attached by `with_raw_audit_view`).
     #[inline]
     pub fn decl_at(&self, idx: usize) -> Option<AuditDecl<'a>> {
         let primary_len = self.program.decls.len();
         if idx < primary_len {
-            Some(self.build_decl(self.program.decls[idx]))
-        } else {
-            self.program
-                .owned
-                .compiler_partials
-                .get(idx - primary_len)
-                .map(|&entry| self.build_decl(entry))
+            return Some(self.build_decl(self.program.decls[idx]));
         }
+        let partial_idx = idx - primary_len;
+        let partials_len = self.program.owned.compiler_partials.len();
+        if partial_idx < partials_len {
+            return Some(self.build_decl(self.program.owned.compiler_partials[partial_idx]));
+        }
+        let extra = self.audit_extra?;
+        extra
+            .decls
+            .get(partial_idx - partials_len)
+            .map(|&entry| self.build_extra_decl(entry, extra))
     }
 
-    /// Resolve a `NameId` to its unified index in `0..self.decl_count()`.
+    /// Resolve a `NameId` to its primary unified index in `0..decls.len() + compiler_partials.len()`.
     #[inline]
     pub fn decl_index_by_name(&self, name: NameId) -> Option<usize> {
         let &slot = self.program.by_name.get(name.0 as usize)?;
@@ -288,6 +353,24 @@ impl<'a> AuditProgramView<'a> {
         }
     }
 
+    /// Visit every unified declaration index matching `name` across primary `decls`,
+    /// `compiler_partials`, and cold `audit_extra` declarations (including duplicates
+    /// or skipped unsafe declarations).
+    #[inline]
+    pub fn for_each_decl_index_by_name(&self, name: NameId, mut f: impl FnMut(usize)) {
+        if let Some(idx) = self.decl_index_by_name(name) {
+            f(idx);
+        }
+        if let Some(extra) = self.audit_extra {
+            if let Some(indices) = extra.by_name.get(&name.0) {
+                let base = self.program.decls.len() + self.program.owned.compiler_partials.len();
+                for &eidx in indices {
+                    f(base + eidx);
+                }
+            }
+        }
+    }
+
     #[inline]
     pub fn extra_theorems_len(&self) -> usize {
         self.program.owned.extra_theorems.len()
@@ -300,11 +383,6 @@ impl<'a> AuditProgramView<'a> {
             .extra_theorems
             .get(idx)
             .map(|&entry| self.build_decl(entry))
-    }
-
-    #[inline]
-    pub fn lookup_name_path(&self, path: &[&str]) -> Option<NameId> {
-        self.names().lookup_path(path)
     }
 
     #[inline]
@@ -451,6 +529,61 @@ impl<'a> AuditProgramView<'a> {
             }
             DeclKind::Rec(rec_idx) => {
                 let r = &self.program.owned.recs[rec_idx as usize];
+                AuditDeclKind::Rec(AuditRec {
+                    num_params: r.params,
+                    num_indices: r.indices,
+                    num_motives: r.motives,
+                    num_minors: r.minors,
+                    k: r.k,
+                    all: &r.all,
+                    rules: &r.rules,
+                })
+            }
+        };
+        AuditDecl {
+            name: NameId(entry.name),
+            level_params: self.program.decl_lists.get(entry.params),
+            ty: AuditExpr(entry.ty),
+            kind,
+        }
+    }
+
+    fn build_extra_decl(&self, entry: DeclEntry, extra: &'a AuditExtraDecls) -> AuditDecl<'a> {
+        let kind = match entry.kind {
+            DeclKind::Axiom => AuditDeclKind::Axiom,
+            DeclKind::Def { rhs, .. } => AuditDeclKind::Def {
+                rhs: AuditExpr(rhs),
+            },
+            DeclKind::Thm(rhs) => AuditDeclKind::Thm {
+                rhs: AuditExpr(rhs),
+            },
+            DeclKind::Opaque(rhs) => AuditDeclKind::Opaque {
+                rhs: AuditExpr(rhs),
+            },
+            DeclKind::Quot(q) => AuditDeclKind::Quot(q),
+            DeclKind::Ind(ind_idx) => {
+                let ind = &extra.inds[ind_idx as usize];
+                AuditDeclKind::Ind(AuditInd {
+                    num_params: ind.params,
+                    num_indices: ind.indices,
+                    num_nested: ind.nested,
+                    is_rec: ind.rec,
+                    is_reflexive: ind.reflexive,
+                    ctors: &ind.ctors,
+                    all: &ind.all,
+                })
+            }
+            DeclKind::Ctor(ctor_idx) => {
+                let c = extra.ctors[ctor_idx as usize];
+                AuditDeclKind::Ctor(AuditCtor {
+                    induct: NameId(c.induct),
+                    cidx: c.idx,
+                    num_params: c.params,
+                    num_fields: c.fields,
+                })
+            }
+            DeclKind::Rec(rec_idx) => {
+                let r = &extra.recs[rec_idx as usize];
                 AuditDeclKind::Rec(AuditRec {
                     num_params: r.params,
                     num_indices: r.indices,

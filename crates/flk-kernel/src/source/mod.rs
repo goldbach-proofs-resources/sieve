@@ -60,6 +60,7 @@ pub(crate) struct OwnedFullCheckpoint {
     inductive_block_count: usize,
     synced_decls: usize,
     synced_blocks: usize,
+    v320: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]

@@ -3230,3 +3230,163 @@ fn e2e_issue388_flksnap_v2_lazy_to_serve_kproof_and_kproof_soundness() {
     }
     let _ = NameId::ANONYMOUS;
 }
+
+#[test]
+fn pr551_ndjson_audit_receipt_parity_unsafe_sorry_and_post_error_decls() {
+    let dir = TempDir::new("pr551_ndjson_audit");
+
+    // 1. `--allow-unsafe` NDJSON with `unsafe axiom sorryAx`, `unsafe def MyUnsafeDef := sorryAx`,
+    //    and `theorem UsesSorry : Prop := sorryAx`:
+    //    - `--json` / `--receipt-out` MUST report `sorryAx` in `axioms` AND `UsesSorry` +
+    //      `MyUnsafeDef` in `sorry_declarations`.
+    //    - `--check-axioms-of MyUnsafeDef` MUST NOT return UNKNOWN_DECL and MUST report `sorryAx`.
+    let unsafe_sorry_ndjson = concat!(
+        "{\"meta\":{\"formatVersion\":\"3.1.2\"}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"sorryAx\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"MyUnsafeDef\"}}\n",
+        "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"UsesSorry\"}}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"ie\":1,\"const\":{\"name\":1,\"us\":[]}}\n",
+        "{\"ie\":2,\"const\":{\"name\":2,\"us\":[]}}\n",
+        "{\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":true}}\n",
+        "{\"def\":{\"name\":2,\"levelParams\":[],\"type\":0,\"value\":1,\"hints\":\"opaque\",\"safety\":\"unsafe\",\"all\":[2]}}\n",
+        "{\"thm\":{\"name\":3,\"levelParams\":[],\"type\":0,\"value\":2,\"all\":[3]}}\n",
+    );
+    let unsafe_path = dir.write_file("unsafe_sorry.ndjson", unsafe_sorry_ndjson.as_bytes());
+    let receipt_path = dir.path().join("unsafe_sorry.receipt.json");
+    let out1 = run_bin(
+        &[
+            "--allow-unsafe",
+            "--json",
+            "--receipt-out",
+            receipt_path.to_str().unwrap(),
+            unsafe_path.to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(
+        out1.status.code(),
+        Some(1),
+        "UsesSorry references skipped unsafe def so kernel rejects, stderr={}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let j1 = JsonParser::parse(std::str::from_utf8(&out1.stdout).unwrap()).unwrap();
+    let r1 = j1.get("receipt").unwrap();
+    let axioms1: Vec<&str> = r1
+        .get("axioms")
+        .and_then(JsonVal::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert!(axioms1.contains(&"sorryAx"), "axioms1={axioms1:?}");
+    let sorry1: Vec<&str> = r1
+        .get("sorry_declarations")
+        .and_then(JsonVal::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert!(
+        sorry1.contains(&"MyUnsafeDef") && sorry1.contains(&"UsesSorry"),
+        "unsafe axiom sorryAx must taint both MyUnsafeDef and UsesSorry: {sorry1:?}"
+    );
+
+    // `--check-axioms-of MyUnsafeDef` under `--allow-unsafe` must find the skipped unsafe def.
+    let unsafe_only_ndjson = concat!(
+        "{\"meta\":{\"formatVersion\":\"3.1.2\"}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"sorryAx\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"MyUnsafeDef\"}}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"ie\":1,\"const\":{\"name\":1,\"us\":[]}}\n",
+        "{\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":true}}\n",
+        "{\"def\":{\"name\":2,\"levelParams\":[],\"type\":0,\"value\":1,\"hints\":\"opaque\",\"safety\":\"unsafe\",\"all\":[2]}}\n",
+    );
+    let unsafe_only_path = dir.write_file("unsafe_only.ndjson", unsafe_only_ndjson.as_bytes());
+    let out2 = run_bin(
+        &[
+            "--allow-unsafe",
+            "--check-axioms-of",
+            "MyUnsafeDef",
+            "--json",
+            unsafe_only_path.to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(
+        out2.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let j2 = JsonParser::parse(std::str::from_utf8(&out2.stdout).unwrap()).unwrap();
+    let run2 = &j2.get("runs").and_then(JsonVal::as_array).unwrap()[0];
+    let used2: Vec<&str> = run2
+        .get("used_axioms")
+        .and_then(JsonVal::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert_eq!(used2, vec!["sorryAx"]);
+
+    // 2. Post-decline declarations under `--strict-arena` must remain visible in NDJSON
+    //    `--json` / `--receipt-out` (`axioms` and `targets`), matching `GlobalArena`.
+    let post_decline_ndjson = concat!(
+        "{\"meta\":{\"formatVersion\":\"3.1.2\"}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Lean\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":1,\"str\":\"trustCompiler\"}}\n",
+        "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"LaterAx\"}}\n",
+        "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"LaterThm\"}}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"ie\":1,\"const\":{\"name\":3,\"us\":[]}}\n",
+        "{\"axiom\":{\"name\":2,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}\n",
+        "{\"axiom\":{\"name\":3,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}\n",
+        "{\"thm\":{\"name\":4,\"levelParams\":[],\"type\":0,\"value\":1,\"all\":[4]}}\n",
+    );
+    let pd_path = dir.write_file("post_decline.ndjson", post_decline_ndjson.as_bytes());
+    let pd_receipt = dir.path().join("post_decline.receipt.json");
+    let out3 = run_bin(
+        &[
+            "--strict-arena",
+            "--json",
+            "--receipt-out",
+            pd_receipt.to_str().unwrap(),
+            pd_path.to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(
+        out3.status.code(),
+        Some(2),
+        "Lean.trustCompiler must decline under --strict-arena, stderr={}",
+        String::from_utf8_lossy(&out3.stderr)
+    );
+    let j3 = JsonParser::parse(std::str::from_utf8(&out3.stdout).unwrap()).unwrap();
+    let r3 = j3.get("receipt").unwrap();
+    let axioms3: Vec<&str> = r3
+        .get("axioms")
+        .and_then(JsonVal::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(JsonVal::as_str)
+        .collect();
+    assert!(
+        axioms3.contains(&"Lean.trustCompiler") && axioms3.contains(&"LaterAx"),
+        "post-decline LaterAx must appear in axioms: {axioms3:?}"
+    );
+    let targets3: Vec<&str> = r3
+        .get("targets")
+        .and_then(JsonVal::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|t| t.get("name").and_then(JsonVal::as_str))
+        .collect();
+    assert!(
+        targets3.contains(&"LaterAx") && targets3.contains(&"LaterThm"),
+        "post-decline targets must appear in receipt: {targets3:?}"
+    );
+}

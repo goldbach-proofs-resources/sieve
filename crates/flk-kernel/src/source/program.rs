@@ -161,6 +161,7 @@ impl OwnedProgram {
             inductive_block_count: self.inductive_block_count,
             synced_decls: self.synced_decls,
             synced_blocks: self.synced_blocks,
+            v320: self.v320,
         }
     }
 
@@ -247,6 +248,7 @@ impl OwnedProgram {
         self.inductive_block_count = ckpt.inductive_block_count;
         self.synced_decls = ckpt.synced_decls;
         self.synced_blocks = ckpt.synced_blocks;
+        self.v320 = ckpt.v320;
         self.rollback_ephemeral(ckpt.expr);
     }
 

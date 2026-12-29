@@ -936,3 +936,21 @@ fn issue388_flksnap_v2_rejects_bad_version_missing_lazy_meta_and_oob_lazy_indice
         "SNAPSHOT_CORRUPT"
     );
 }
+
+#[test]
+fn flksnap_v1_and_v2_reject_28bit_expr_count_before_allocating() {
+    use super::codec::{decode_sec_exprs, decode_sec_exprs_v2, Reader};
+
+    let n = flk_ir::arena::intern::MAX_GLOBAL_EXPR_ID as u32;
+    let payload = n.to_le_bytes();
+
+    let mut r_v1 = Reader::new(&payload);
+    let err_v1 = decode_sec_exprs(&mut r_v1)
+        .expect_err("v1 decode_sec_exprs must reject n == MAX_GLOBAL_EXPR_ID before alloc_vec");
+    assert_eq!(err_v1.code, "SNAPSHOT_CORRUPT");
+
+    let mut r_v2 = Reader::new(&payload);
+    let err_v2 = decode_sec_exprs_v2(&mut r_v2)
+        .expect_err("v2 decode_sec_exprs_v2 must reject n == MAX_GLOBAL_EXPR_ID before alloc_vec");
+    assert_eq!(err_v2.code, "SNAPSHOT_CORRUPT");
+}

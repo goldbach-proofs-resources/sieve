@@ -1620,6 +1620,11 @@ pub(super) fn decode_sec_exprs<S: SnapSource>(
     r: &mut Reader<S>,
 ) -> Result<(Vec<ExprHot>, Vec<u16>), KernelError> {
     let n = r.read_u32()? as usize;
+    if n >= MAX_GLOBAL_EXPR_ID {
+        return Err(corrupt(
+            "snapshot expr_hot count exceeds MAX_GLOBAL_EXPR_ID",
+        ));
+    }
     let mut hot = r.alloc_vec(n, 18)?;
     let mut uses = r.alloc_vec(n, 18)?;
     while hot.len() < n {
@@ -1675,7 +1680,7 @@ fn u32_at(slice: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]])
 }
 
-const MAX_GLOBAL_EXPR_ID: usize = 0x8000_0000;
+use crate::arena::intern::MAX_GLOBAL_EXPR_ID;
 
 const V2_EXPR_LEN: [u8; 17] = [2, 5, 5, 5, 13, 9, 13, 13, 13, 13, 5, 13, 5, 13, 5, 5, 5];
 

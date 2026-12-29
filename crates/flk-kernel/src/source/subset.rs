@@ -240,6 +240,12 @@ impl OwnedProgram {
                                     format!("Proj wide index {} out of bounds", node.a()),
                                 )
                             })?;
+                        if (sname as usize) >= num_names {
+                            return Err(V2Error::invalid(
+                                "INVALID_NAME",
+                                format!("Proj struct NameId({sname}) out of bounds"),
+                            ));
+                        }
                         let proj_idx = store.projs.len();
                         if proj_idx >= MAX_28BIT {
                             return Err(V2Error::declined("Proj node count exceeds 28-bit limit"));

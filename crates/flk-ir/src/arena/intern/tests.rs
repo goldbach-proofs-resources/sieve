@@ -902,3 +902,53 @@ fn reserve_ephemeral_helpers_avoid_geometric_doubling_on_exact_base() {
     assert!(arena.decls.capacity() >= decl_len + 32);
     assert!(arena.decls.capacity() < decl_len * 2);
 }
+
+#[test]
+fn intern_pair_fast_path_records_overflow_loose_and_stays_linear() {
+    use crate::src_ir::Lists;
+
+    // 1. 65_534-deep chain over BVar(65_533) hits `GlobalArena::intern_pair` adjacent-pair
+    //    fast path on every node with `HIGH_USE_HI_OVERFLOW` set; `overflow_loose` MUST be
+    //    populated so `get_expr` stays O(N) and produces exact non-saturated `loose_bvar_range`.
+    let mut arena = GlobalArena::new();
+    let prop = arena.intern_sort(LevelId::ZERO);
+    let x_name = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let deep_bv = arena.intern_bvar(65_533);
+    assert_eq!(arena.get_expr(deep_bv).loose_bvar_range, 65_534);
+
+    let mut cur = deep_bv;
+    let mut ids = Vec::with_capacity(65_534);
+    for _ in 0..65_534 {
+        cur = arena.intern_lam(x_name, prop, cur, BinderInfo::Default);
+        ids.push(cur);
+    }
+    let app = arena.intern_app(cur, deep_bv);
+    assert!(
+        arena.expr_wide.overflow_loose.len() >= 65_534,
+        "intern_pair adjacent fast path must record overflow_loose entries, got {}",
+        arena.expr_wide.overflow_loose.len()
+    );
+    // Spot-check and full-scan loose_bvar_range (would be O(N^2) if overflow_loose missed).
+    assert_eq!(arena.get_expr(app).loose_bvar_range, 65_534);
+    // Final lambda bound all 65_534 levels over BVar(65_533) => closed (loose_bvar_range == 0).
+    assert_eq!(arena.get_expr(*ids.last().unwrap()).loose_bvar_range, 0);
+    for (i, &id) in ids.iter().enumerate() {
+        let expected = (65_533usize - i) as u16;
+        assert_eq!(arena.get_expr(id).loose_bvar_range, expected);
+    }
+
+    // 2. Bounded fallible Lists interning rejects overshoot BEFORE mutating items/spans.
+    let mut lists = Lists::new();
+    let p1 = lists.try_intern_pair_bounded(10, 20, 4).unwrap();
+    assert_eq!(lists.items.len(), 2);
+    // Deduplicating an already-interned pair succeeds even at the exact limit.
+    assert_eq!(lists.try_intern_pair_bounded(10, 20, 2).unwrap(), p1);
+    let spans_before = lists.spans.len();
+    let items_before = lists.items.len();
+    assert!(lists.try_intern_bounded(&[1, 2, 3], 4).is_err());
+    assert_eq!(lists.spans.len(), spans_before);
+    assert_eq!(lists.items.len(), items_before);
+    assert!(lists.try_intern_pair_bounded(30, 40, 3).is_err());
+    assert_eq!(lists.spans.len(), spans_before);
+    assert_eq!(lists.items.len(), items_before);
+}
