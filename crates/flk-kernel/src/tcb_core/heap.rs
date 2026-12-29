@@ -617,6 +617,7 @@ pub(crate) struct Heap {
     pub(crate) unit_like: Map<V, bool>,
     pub(crate) levels: Levels,
     pub(crate) telescopes: TelescopeTable,
+    pub(crate) accel_l1: crate::accel_vm::WorkerAccelCache,
     pub(crate) unique: u32,
     /// Cold lazy binder source map (`Val` -> enclosing `Lam`/`Pi` `ExprId`, `u32::MAX` if absent),
     /// kept out of hot `Memo` cache lines and only grown on `Lam`/`Pi` evaluation.
@@ -655,71 +656,136 @@ impl Heap {
         )
     }
 
-    pub(crate) fn new_single_thread() -> Self {
-        Self::with_tuning(
-            SINGLE_THREAD_HEAP_VAL_LIMIT,
-            SINGLE_THREAD_HEAP_ENV_LIMIT,
-            SINGLE_THREAD_HEAP_TABLE_CAP,
-            EqCache::DEFAULT_BITS,
-            if cfg!(target_arch = "wasm32") { 18 } else { 22 },
-            if cfg!(target_arch = "wasm32") { 14 } else { 20 },
-            if cfg!(target_arch = "wasm32") { 14 } else { 20 },
-            if cfg!(target_arch = "wasm32") { 14 } else { 20 },
-        )
-    }
-
     #[cfg(any(test, feature = "native-io"))]
     #[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
     pub(crate) fn for_workers(workers: usize) -> Self {
-        Self::for_workers_with_budget(workers, 0)
+        Self::for_program_workers_with_budget(0, 0, workers, 0)
     }
 
+    #[cfg_attr(all(not(test), feature = "accel-vm"), allow(dead_code))]
     pub(crate) fn for_workers_with_budget(workers: usize, session_budget_mib: usize) -> Self {
-        if session_budget_mib == 0 || cfg!(target_arch = "wasm32") {
-            if workers <= 1 {
-                return Self::new_single_thread();
-            } else if workers <= 4 && !cfg!(target_arch = "wasm32") {
-                // Unbudgeted Tier-2 (`-j 2..=4`) pairs `2.08M` `val`/`env` retention with lazy
-                // 19-bit `eq`/`evp`/`copy` tables (`eval = 21`); explicit budgeted tiers below
-                // stay tighter (`18`-bit at `per_w >= 320`) to honor strict `--session-budget` caps.
-                return Self::with_tuning(
-                    MODERATE_PARALLEL_HEAP_VAL_LIMIT,
-                    MODERATE_PARALLEL_HEAP_ENV_LIMIT,
-                    MODERATE_PARALLEL_HEAP_TABLE_CAP,
-                    19,
-                    21,
-                    19,
-                    19,
-                    19,
-                );
-            } else {
-                return Self::new();
-            }
+        Self::for_program_workers_with_budget(0, 0, workers, session_budget_mib)
+    }
+
+    /// Compute first-session `(vec_vals, vec_envs, ids_bits, eids_bits)` pre-sizing once at
+    /// construction time (single `init()` call, zero double-allocation). Caps `program_nodes`
+    /// by `program_decls * 256` so dead-AST adversarial inputs with few declarations cannot
+    /// amplify upfront worker allocations.
+    fn compute_presize(
+        program_nodes: usize,
+        program_decls: usize,
+        workers: usize,
+        val_limit: usize,
+        env_limit: usize,
+        table_cap: usize,
+    ) -> Option<(usize, usize, u32, u32)> {
+        let eff_nodes = program_nodes.min(program_decls.saturating_mul(256));
+        if cfg!(target_arch = "wasm32") || eff_nodes < 262_144 || !presize_enabled() {
+            return None;
         }
-        // Budgeted high-throughput session tiers calibrated to power-of-two Vec boundaries
-        // (`< 2^k` avoids 2x Vec doubling; `table_cap = 2^(k+1)` keeps `ids` load <= 50%
-        // for minimal linear-probe chains):
-        let per_w = session_budget_mib / workers.max(1);
+        let per_w_nodes = eff_nodes / workers.max(1);
+        let est_vals = (per_w_nodes / 3).min(val_limit);
+        let est_eids = (per_w_nodes / 6).min(env_limit / 2);
+        let ids_slots = est_vals
+            .saturating_mul(2)
+            .checked_next_power_of_two()
+            .unwrap_or(table_cap)
+            .min(table_cap);
+        let eids_slots = est_eids
+            .saturating_mul(2)
+            .checked_next_power_of_two()
+            .unwrap_or(table_cap)
+            .min(table_cap);
+        let ids_bits = ids_slots.trailing_zeros().clamp(11, 25);
+        let eids_bits = eids_slots.trailing_zeros().clamp(14, 25);
+        if ids_bits > 11 || eids_bits > 14 {
+            let vec_vals = est_vals.clamp(4_096, 1_048_576);
+            let vec_envs = est_eids.clamp(2_048, 524_288);
+            Some((vec_vals, vec_envs, ids_bits, eids_bits))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn for_program_workers_with_budget(
+        program_nodes: usize,
+        program_decls: usize,
+        workers: usize,
+        session_budget_mib: usize,
+    ) -> Self {
         let (val_limit, env_limit, table_cap, eq_bits, eval_bits, evp_bits, cm_bits, cd_bits) =
-            if per_w >= 7_800 {
-                (47_000_000, 47_000_000, 67_108_864, 21, 25, 21, 21, 21)
-            } else if per_w >= 4_800 {
-                (33_000_000, 33_000_000, 67_108_864, 21, 25, 21, 21, 21)
-            } else if per_w >= 2_500 {
-                (16_500_000, 16_500_000, 33_554_432, 20, 23, 20, 20, 20)
-            } else if per_w >= 1_300 {
-                (8_300_000, 8_300_000, 16_777_216, 19, 22, 20, 20, 20)
-            } else if per_w >= 650 {
-                (4_160_000, 4_160_000, 8_388_608, 19, 22, 19, 19, 19)
-            } else if per_w >= 320 {
-                (2_080_000, 2_080_000, 4_194_304, 18, 21, 18, 18, 18)
-            } else if per_w >= 160 {
-                (1_040_000, 1_040_000, 2_097_152, 18, 20, 17, 17, 17)
+            if session_budget_mib == 0 || cfg!(target_arch = "wasm32") {
+                if workers <= 1 {
+                    (
+                        SINGLE_THREAD_HEAP_VAL_LIMIT,
+                        SINGLE_THREAD_HEAP_ENV_LIMIT,
+                        SINGLE_THREAD_HEAP_TABLE_CAP,
+                        EqCache::DEFAULT_BITS,
+                        if cfg!(target_arch = "wasm32") { 18 } else { 22 },
+                        if cfg!(target_arch = "wasm32") { 14 } else { 20 },
+                        if cfg!(target_arch = "wasm32") { 14 } else { 20 },
+                        if cfg!(target_arch = "wasm32") { 14 } else { 20 },
+                    )
+                } else if workers <= 4 && !cfg!(target_arch = "wasm32") {
+                    // Unbudgeted Tier-2 (`-j 2..=4`) pairs `2.08M` `val`/`env` retention with lazy
+                    // 19-bit `eq`/`evp`/`copy` tables (`eval = 21`); explicit budgeted tiers below
+                    // stay tighter (`18`-bit at `per_w >= 320`) to honor strict `--session-budget` caps.
+                    (
+                        MODERATE_PARALLEL_HEAP_VAL_LIMIT,
+                        MODERATE_PARALLEL_HEAP_ENV_LIMIT,
+                        MODERATE_PARALLEL_HEAP_TABLE_CAP,
+                        19,
+                        21,
+                        19,
+                        19,
+                        19,
+                    )
+                } else {
+                    (
+                        DEFAULT_HEAP_VAL_LIMIT,
+                        DEFAULT_HEAP_ENV_LIMIT,
+                        DEFAULT_HEAP_TABLE_CAP,
+                        EqCache::DEFAULT_BITS,
+                        ValueCache::DEFAULT_BITS,
+                        EvpCache::DEFAULT_BITS,
+                        CopyCache::DEFAULT_MEMO_BITS,
+                        CopyCache::DEFAULT_DEDUP_BITS,
+                    )
+                }
             } else {
-                (520_000, 750_000, 1_048_576, 17, 19, 16, 16, 16)
+                // Budgeted high-throughput session tiers calibrated to power-of-two Vec boundaries
+                // (`< 2^k` avoids 2x Vec doubling; `table_cap = 2^(k+1)` keeps `ids` load <= 50%
+                // for minimal linear-probe chains):
+                let per_w = session_budget_mib / workers.max(1);
+                if per_w >= 7_800 {
+                    (47_000_000, 47_000_000, 67_108_864, 21, 25, 21, 21, 21)
+                } else if per_w >= 4_800 {
+                    (33_000_000, 33_000_000, 67_108_864, 21, 25, 21, 21, 21)
+                } else if per_w >= 2_500 {
+                    (16_500_000, 16_500_000, 33_554_432, 20, 23, 20, 20, 20)
+                } else if per_w >= 1_300 {
+                    (8_300_000, 8_300_000, 16_777_216, 19, 22, 20, 20, 20)
+                } else if per_w >= 650 {
+                    (4_160_000, 4_160_000, 8_388_608, 19, 22, 19, 19, 19)
+                } else if per_w >= 320 {
+                    (2_080_000, 2_080_000, 4_194_304, 18, 21, 18, 18, 18)
+                } else if per_w >= 160 {
+                    (1_040_000, 1_040_000, 2_097_152, 18, 20, 17, 17, 17)
+                } else {
+                    (520_000, 750_000, 1_048_576, 17, 19, 16, 16, 16)
+                }
             };
-        Self::with_tuning(
+        let presize = Self::compute_presize(
+            program_nodes,
+            program_decls,
+            workers,
+            val_limit,
+            env_limit,
+            table_cap,
+        );
+        Self::with_tuning_and_presize(
             val_limit, env_limit, table_cap, eq_bits, eval_bits, evp_bits, cm_bits, cd_bits,
+            presize,
         )
     }
 
@@ -747,15 +813,54 @@ impl Heap {
         copy_memo_bits: u32,
         copy_dedup_bits: u32,
     ) -> Self {
+        Self::with_tuning_and_presize(
+            val_limit,
+            env_limit,
+            table_cap,
+            eq_bits,
+            eval_target_bits,
+            evp_target_bits,
+            copy_memo_bits,
+            copy_dedup_bits,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_tuning_and_presize(
+        val_limit: usize,
+        env_limit: usize,
+        table_cap: usize,
+        eq_bits: u32,
+        eval_target_bits: u32,
+        evp_target_bits: u32,
+        copy_memo_bits: u32,
+        copy_dedup_bits: u32,
+        presize: Option<(usize, usize, u32, u32)>,
+    ) -> Self {
+        let (vec_vals, vec_envs, ids, eids) = match presize {
+            Some((vv, ve, ids_bits, eids_bits)) => (
+                vv,
+                ve,
+                DenseIndex::with_initial_bits_and_limit(ids_bits, table_cap),
+                SparseIndex::with_initial_bits_and_limit(eids_bits, table_cap),
+            ),
+            None => (
+                4096,
+                2048,
+                DenseIndex::with_half_cap_limit(table_cap),
+                SparseIndex::with_half_cap_limit(table_cap),
+            ),
+        };
         let mut s = Self {
-            slots: Vec::with_capacity(4096),
-            args: Vec::with_capacity(8192),
-            uf_parent: Vec::with_capacity(4096),
-            ids: DenseIndex::with_half_cap_limit(table_cap),
-            env: Vec::with_capacity(2048),
+            slots: Vec::with_capacity(vec_vals),
+            args: Vec::with_capacity(vec_vals.saturating_mul(2)),
+            uf_parent: Vec::with_capacity(vec_vals),
+            ids,
+            env: Vec::with_capacity(vec_envs),
             roots: Vec::with_capacity(64),
             captures: Captures::default(),
-            eids: SparseIndex::with_half_cap_limit(table_cap),
+            eids,
             push_cache: None,
             root_cache: None,
             eigen_cache: None,
@@ -782,6 +887,7 @@ impl Heap {
             unit_like: Map::default(),
             levels: Levels::new(),
             telescopes: TelescopeTable::new(),
+            accel_l1: crate::accel_vm::WorkerAccelCache::new(),
             unique: 0,
             memo_src: Vec::new(),
             k_impure_core: Set::default(),
@@ -979,6 +1085,7 @@ impl Heap {
         }
         if clear_telescopes {
             self.telescopes.clear();
+            self.accel_l1.clear();
         }
         self.eq_path_spill.clear();
         if self.eq_path_spill.capacity() > 1_024 {
@@ -998,6 +1105,7 @@ impl Heap {
                 std::mem::take(&mut self.levels)
             });
             let saved_telescopes = std::mem::take(&mut self.telescopes);
+            let saved_accel_l1 = std::mem::take(&mut self.accel_l1);
             *self = Self::with_tuning(
                 self.val_limit,
                 self.env_limit,
@@ -1012,6 +1120,7 @@ impl Heap {
                 self.levels = levels;
             }
             self.telescopes = saved_telescopes;
+            self.accel_l1 = saved_accel_l1;
             self.clear_count = next_clear;
             return;
         }
@@ -1259,6 +1368,20 @@ impl Heap {
         {
             self.clear();
         }
+    }
+}
+
+#[inline]
+fn presize_enabled() -> bool {
+    #[cfg(feature = "native-io")]
+    {
+        use std::sync::OnceLock;
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FLK_NO_PRESIZE").is_none())
+    }
+    #[cfg(not(feature = "native-io"))]
+    {
+        false
     }
 }
 

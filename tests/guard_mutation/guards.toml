@@ -2211,11 +2211,23 @@ negative_test = "eval_workspace_tests::issue448_free_mask_rec_app_spine_parity_a
 id = "v2_heap_default_session_budget_zero_gate"
 category = "heap"
 file = "crates/flk-kernel/src/tcb_core/heap.rs"
-description = "Heap::for_workers_with_budget must keep session_budget_mib == 0 on compact default tiers"
-anchor = '''    pub(crate) fn for_workers_with_budget(workers: usize, session_budget_mib: usize) -> Self {
-        if session_budget_mib == 0 || cfg!(target_arch = "wasm32") {'''
-replacement = '''    pub(crate) fn for_workers_with_budget(workers: usize, session_budget_mib: usize) -> Self {
-        if false && (session_budget_mib == 0 || cfg!(target_arch = "wasm32")) {'''
+description = "Heap::for_program_workers_with_budget must keep session_budget_mib == 0 on compact default tiers"
+anchor = '''    pub(crate) fn for_program_workers_with_budget(
+        program_nodes: usize,
+        program_decls: usize,
+        workers: usize,
+        session_budget_mib: usize,
+    ) -> Self {
+        let (val_limit, env_limit, table_cap, eq_bits, eval_bits, evp_bits, cm_bits, cd_bits) =
+            if session_budget_mib == 0 || cfg!(target_arch = "wasm32") {'''
+replacement = '''    pub(crate) fn for_program_workers_with_budget(
+        program_nodes: usize,
+        program_decls: usize,
+        workers: usize,
+        session_budget_mib: usize,
+    ) -> Self {
+        let (val_limit, env_limit, table_cap, eq_bits, eval_bits, evp_bits, cm_bits, cd_bits) =
+            if false && (session_budget_mib == 0 || cfg!(target_arch = "wasm32")) {'''
 target = "lib"
 positive_test = "eval_workspace_tests::heap_lazy_captures_maybe_clear_env_bound_and_spike_shrink"
 negative_test = "eval_workspace_tests::issue448_session_budget_tiers_eq_cache_and_spike_reset_invariants"
@@ -2271,13 +2283,98 @@ id = "v7_tele_app_verify_arg_type"
 category = "infer"
 file = "crates/flk-kernel/src/accel_vm/telescope.rs"
 description = "infer_app_tele_fast_verify TeleApp binder fast path must verify argument type against compiled application domain"
-anchor = '''            } else if op < OP_FALLBACK {
+anchor = '''            } else if op < OP_PAT_BASE {
                 let tapp = self.h.telescopes.apps[(op - APP_BASE) as usize];
                 if !self.check_tele_app(tapp, x, actual, start, k, params, us, &mut sub) {
                     return (start + k, 0);
                 }'''
-replacement = '''            } else if op < OP_FALLBACK {
+replacement = '''            } else if op < OP_PAT_BASE {
                 let _tapp = self.h.telescopes.apps[(op - APP_BASE) as usize];'''
 target = "lib"
 positive_test = "accel_vm::telescope::tests::v7_compiled_telescope_operands_congruence_and_partial_over_app"
 negative_test = "accel_vm::telescope::tests::v7_compiled_telescope_rejects_type_mismatch_and_malformed_const_decl"
+
+[[guards]]
+id = "v3_quick_ind_field_universe_bound"
+category = "inductive"
+file = "crates/flk-kernel/src/accel_vm/quick_ind.rs"
+description = "quick_ind must enforce constructor field universe <= inductive universe (accept-only soundness)"
+anchor = '''                let univ_ok = if self.p.v320 {
+                    ind.is_impredicative() || matches!(self.h.levels.leq(fl, ind_level), Ok(true))
+                } else {
+                    ind_level == 0 || matches!(self.h.levels.leq(fl, ind_level), Ok(true))
+                };
+                if !univ_ok {
+                    return Ok(false);
+                }'''
+replacement = '''                let _univ_ok = if self.p.v320 {
+                    ind.is_impredicative() || matches!(self.h.levels.leq(fl, ind_level), Ok(true))
+                } else {
+                    ind_level == 0 || matches!(self.h.levels.leq(fl, ind_level), Ok(true))
+                };'''
+target = "lib"
+positive_test = "accel_vm::tests::issue544_quick_ind_accepts_recursive_ind_and_rejects_forged_iota_rule"
+negative_test = "accel_vm::tests::pr552_quick_ind_huge_ctor_fields_and_univ_violation_rejected"
+
+[[guards]]
+id = "v3_plan_vm_open_body_outer_mask_guard"
+category = "reduce"
+file = "crates/flk-kernel/src/accel_vm/plan_vm.rs"
+description = "PlanVm must emit PLAN_PI_OPEN_BODY/PLAN_LAM_OPEN_BODY whenever outer_mask != 0 so outer binder args are captured"
+anchor = '''                let open_lvls = u8::from((bu & OPEN_LEVELS) != 0);
+                if outer_mask == 0 {
+                    // Never rewrite `body_e` via worker-local `CopyCache` in L2-shared bytecode:'''
+replacement = '''                let open_lvls = u8::from((bu & OPEN_LEVELS) != 0);
+                if true || outer_mask == 0 {
+                    // Never rewrite `body_e` via worker-local `CopyCache` in L2-shared bytecode:'''
+target = "lib"
+positive_test = "accel_vm::tests::pr552_p0_ephemeral_rollback_and_plan_vm_no_cross_request_poisoning"
+negative_test = "accel_vm::tests::issue544_plan_vm_def_plan_and_ret_plan_cse_binders_and_verify_caches"
+
+[[guards]]
+id = "v3_cases_vm_ctor_rule_dispatch_match"
+category = "reduce"
+file = "crates/flk-kernel/src/accel_vm/cases_vm.rs"
+description = "CasesVm must only dispatch when major WHNF constructor matches the rule ctor"
+anchor = '''            let rbase = hdr.rule_start as usize;
+            let rules = &self.h.accel_l1.cases_rules[rbase..rbase + hdr.rule_count as usize];
+            let mut matched: Option<CasesRule> = None;
+            for &r in rules {
+                if r.ctor == ctor_name {
+                    if r.fields as usize != n_fields {
+                        return None;
+                    }
+                    matched = Some(r);
+                    break;
+                }
+            }'''
+replacement = '''            let rbase = hdr.rule_start as usize;
+            let rules = &self.h.accel_l1.cases_rules[rbase..rbase + hdr.rule_count as usize];
+            let mut matched: Option<CasesRule> = None;
+            for &r in rules {
+                if true {
+                    if r.fields as usize != n_fields {
+                        return None;
+                    }
+                    matched = Some(r);
+                    break;
+                }
+            }'''
+target = "lib"
+positive_test = "accel_vm::tests::pr552_p1_cases_vm_preserves_1step_delta_for_height_sync_prop_irrel"
+negative_test = "accel_vm::tests::two_ring_cases_vm_shared_code_store_sound_across_threads_and_verify_caches"
+
+[[guards]]
+id = "v3_tele_pat_mono_const_name_check"
+category = "infer"
+file = "crates/flk-kernel/src/accel_vm/telescope.rs"
+description = "TelePatNode PAT_MONO_CONST matcher must verify exact constant name equality"
+anchor = '''                PAT_MONO_CONST => {
+                    matches!(self.node(cur_val), Val::Const(an, 0) if an == pat.a)
+                }'''
+replacement = '''                PAT_MONO_CONST => {
+                    matches!(self.node(cur_val), Val::Const(_, 0))
+                }'''
+target = "lib"
+positive_test = "accel_vm::tests::pr552_tele_pat_binder_k0_start0_no_debug_underflow"
+negative_test = "accel_vm::tests::pr552_tele_pat_rejects_wrong_mono_const_in_arrow_domain"

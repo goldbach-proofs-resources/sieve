@@ -124,9 +124,10 @@ impl Check<'_> {
         self.apps(head, &rev_args)
     }
 
-    /// Single-pass zero-`Binding` evaluator for build-time-classified binder-free `Def` RHS bodies.
+    /// Single-pass zero-`Binding` evaluator for build-time-classified binder-free `Def` RHS bodies
+    /// and compiled telescope return types (`RET_BINDER_FREE`).
     #[inline(never)]
-    fn eval_binder_free_loaded_v(
+    pub(crate) fn eval_binder_free_loaded_v(
         &mut self,
         e: E,
         expr: crate::source::SrcExpr,
@@ -137,6 +138,14 @@ impl Check<'_> {
     ) -> V {
         match expr.tag() {
             TAG_PROJ => {
+                if (u & BVAR_MASK) == 0 {
+                    return self.eval_loaded_non_bvar_v(
+                        e,
+                        expr,
+                        u,
+                        if (u & OPEN_LEVELS) != 0 { root } else { 0 },
+                    );
+                }
                 let (n, idx) = self.p.projs[expr.a() as usize];
                 let inner = self.eval_binder_free_v(expr.b(), root, start, arity);
                 if inner == 0 {
@@ -654,6 +663,185 @@ impl Check<'_> {
         self.apps_from_span(body, start + peeled, len - peeled)
     }
 
+    /// Apply `fn_v` to `self.h.args[start..start+len]`, directly beta-reducing unabstracted
+    /// `Val::Lam` scopes without allocating an intermediate `Val::App(Val::Lam, ...)` node.
+    #[inline(always)]
+    pub(crate) fn apply_val_to_span_v(&mut self, fn_v: V, start: usize, len: usize) -> V {
+        if len == 0 {
+            return fn_v;
+        }
+        if let Val::Lam(_, crate::Scope(s0, s1)) = self.node(fn_v) {
+            if (s0 & ABS) == 0 {
+                return self.apply_lam_scope_span_v(s0, s1, start, len);
+            }
+        }
+        self.apps_from_span(fn_v, start, len)
+    }
+
+    /// Apply `fn_v` to `fields[..]` followed by `self.h.args[tail_start..tail_start+tail_len]`.
+    /// Directly beta-reduces unabstracted `Val::Lam` scopes with zero `Val::App(Val::Lam, ...)`
+    /// hash-consing, and merges `fields + tail` into a single `Val::App` for non-lambda heads.
+    #[inline(always)]
+    pub(crate) fn apply_val_to_slice_and_span_v(
+        &mut self,
+        fn_v: V,
+        fields: &[V],
+        tail_start: usize,
+        tail_len: usize,
+    ) -> V {
+        if fields.is_empty() {
+            return self.apply_val_to_span_v(fn_v, tail_start, tail_len);
+        }
+        if let Val::Lam(_, crate::Scope(s0, s1)) = self.node(fn_v) {
+            if (s0 & ABS) == 0 {
+                return self.apply_lam_scope_slice_and_span_v(s0, s1, fields, tail_start, tail_len);
+            }
+        }
+        self.apply_non_lam_slice_and_span_v(fn_v, fields, tail_start, tail_len)
+    }
+
+    #[inline(always)]
+    fn apply_non_lam_slice_and_span_v(
+        &mut self,
+        fn_v: V,
+        fields: &[V],
+        tail_start: usize,
+        tail_len: usize,
+    ) -> V {
+        if tail_len == 0 {
+            return self.apps(fn_v, fields);
+        }
+        let nf = fields.len();
+        let total = nf + tail_len;
+        if total <= 32 {
+            let mut combined = [0u32; 32];
+            combined[..nf].copy_from_slice(fields);
+            combined[nf..total].copy_from_slice(&self.h.args[tail_start..tail_start + tail_len]);
+            self.apps(fn_v, &combined[..total])
+        } else {
+            let with_fields = self.apps(fn_v, fields);
+            self.apps_from_span(with_fields, tail_start, tail_len)
+        }
+    }
+
+    #[inline(never)]
+    fn apply_lam_scope_slice_and_span_v(
+        &mut self,
+        s0: E,
+        s1: Env,
+        fields: &[V],
+        tail_start: usize,
+        tail_len: usize,
+    ) -> V {
+        let nf = fields.len();
+        let total = nf + tail_len;
+        let mut body_e = s0;
+        let mut peeled = 1usize;
+        let mut body_slot = self.p.node(body_e);
+        let mut body_node = body_slot.expr();
+        while peeled < total && body_node.tag() == TAG_LAM {
+            body_e = body_node.b();
+            peeled += 1;
+            body_slot = self.p.node(body_e);
+            body_node = body_slot.expr();
+        }
+        let finish_apply = |this: &mut Self, res: V| -> V {
+            if res == 0 || peeled == total {
+                return res;
+            }
+            if peeled >= nf {
+                let drop_tail = peeled - nf;
+                this.apps_from_span(res, tail_start + drop_tail, tail_len - drop_tail)
+            } else {
+                this.apply_non_lam_slice_and_span_v(res, &fields[peeled..], tail_start, tail_len)
+            }
+        };
+        let body_u = body_slot.uses;
+        if body_node.tag() == TAG_BVAR {
+            let idx = body_node.b() as usize;
+            let arg = if idx < peeled {
+                let pos = peeled - 1 - idx;
+                if pos < nf {
+                    fields[pos]
+                } else {
+                    self.h.args[tail_start + (pos - nf)]
+                }
+            } else {
+                let v = self.slot_v(s1, (idx - peeled) as u32);
+                if v == 0 {
+                    return 0;
+                }
+                v
+            };
+            return finish_apply(self, arg);
+        } else if body_node.tag() == TAG_PROJ {
+            let inner = self.p.expr(body_node.b());
+            if inner.tag() == TAG_BVAR {
+                let idx = inner.b() as usize;
+                if idx < peeled {
+                    let (n, field) = self.p.projs[body_node.a() as usize];
+                    let pos = peeled - 1 - idx;
+                    let arg = if pos < nf {
+                        fields[pos]
+                    } else {
+                        self.h.args[tail_start + (pos - nf)]
+                    };
+                    let pv = self.v_proj(n, field, arg);
+                    return finish_apply(self, pv);
+                }
+            }
+        }
+        if (body_u & BVAR_MASK) == 0 {
+            let root_sub = if (body_u & OPEN_LEVELS) != 0 {
+                self.h.roots[self.h.env[s1 as usize].sub as usize]
+            } else {
+                0
+            };
+            let body = self.eval_loaded_non_bvar_v(body_e, body_node, body_u, root_sub);
+            return finish_apply(self, body);
+        }
+        if (body_u & HIGH_USE) == 0 {
+            let need = body_u & BVAR_MASK;
+            let max_bvar = (u32::BITS - 1 - need.leading_zeros()) as usize;
+            if max_bvar < peeled {
+                let mut cur_env = if (body_u & OPEN_LEVELS) != 0 {
+                    self.h.roots[self.h.env[s1 as usize].sub as usize]
+                } else {
+                    0
+                };
+                for bvar in (0..=max_bvar).rev() {
+                    let slot = if (need & (1u32 << bvar)) != 0 {
+                        let pos = peeled - 1 - bvar;
+                        if pos < nf {
+                            fields[pos]
+                        } else {
+                            self.h.args[tail_start + (pos - nf)]
+                        }
+                    } else {
+                        1
+                    };
+                    cur_env = self.push(cur_env, slot);
+                }
+                let body = self.eval_loaded_non_bvar_v(body_e, body_node, body_u, cur_env);
+                return finish_apply(self, body);
+            }
+        }
+        let mut env = self.extend(s1, fields[0], s0);
+        let mut cur_e = s0;
+        for j in 1..peeled {
+            let next_e = self.p.expr(cur_e).b();
+            let arg = if j < nf {
+                fields[j]
+            } else {
+                self.h.args[tail_start + (j - nf)]
+            };
+            env = self.extend(env, arg, next_e);
+            cur_e = next_e;
+        }
+        let body = self.eval_loaded_non_bvar_v(body_e, body_node, body_u, env);
+        finish_apply(self, body)
+    }
+
     #[inline(always)]
     pub(crate) fn apply_source_span(&mut self, e: E, env: Env, start: usize, len: usize) -> R<V> {
         let v = self.apply_source_span_v(e, env, start, len);
@@ -674,9 +862,13 @@ impl Check<'_> {
         if rule.simple_minor != u32::MAX && (rule.simple_minor as usize) < prefix_len {
             let minor = self.h.args[prefix_start + rule.simple_minor as usize];
             if rule.rec_field == u8::MAX {
-                let with_fields = self.apps(minor, fields);
-                let result = self.apps_from_span(with_fields, tail_start, tail_len);
-                return CoreRes::cont(result);
+                let result =
+                    self.apply_val_to_slice_and_span_v(minor, fields, tail_start, tail_len);
+                return if result == 0 {
+                    CoreRes::ERR
+                } else {
+                    CoreRes::cont(result)
+                };
             }
             let rf = rule.rec_field as usize;
             if rf < fields.len() {
@@ -2177,7 +2369,7 @@ impl Check<'_> {
             return t;
         };
         let d = self.p.decls[decl_ix as usize];
-        self.delta_miss_resolved_v(t, d, us)
+        self.delta_miss_resolved_v(t, decl_ix, d, us)
     }
 
     #[inline(never)]
@@ -2189,11 +2381,17 @@ impl Check<'_> {
             Ok(d) => d,
             Err(err) => return self.fail_v(err),
         };
-        self.delta_miss_resolved_v(t, d, us)
+        let raw_ix = self.p.by_name.get(n as usize).copied().unwrap_or(u32::MAX);
+        let decl_ix = if raw_ix < crate::source::PARTIAL_BIT {
+            raw_ix
+        } else {
+            u32::MAX
+        };
+        self.delta_miss_resolved_v(t, decl_ix, d, us)
     }
 
     #[inline(always)]
-    fn delta_miss_resolved_v(&mut self, t: V, d: DeclEntry, us: List) -> V {
+    fn delta_miss_resolved_v(&mut self, t: V, decl_ix: u32, d: DeclEntry, us: List) -> V {
         match d.kind {
             DeclKind::Def { rhs, fast, .. } => {
                 // Only Def/Thm-headed values have `core(t) == t` identically, so only
@@ -2204,50 +2402,67 @@ impl Check<'_> {
                 }
                 let (args_start, args_len) = self.arg_span(t);
                 let fk = fast.kind();
-                let r = if fk != DefFast::KIND_NONE && args_len >= fast.arity() {
+                if (fk == DefFast::KIND_PROJ1 || fk == DefFast::KIND_RET_ARG)
+                    && args_len >= fast.arity()
+                {
                     let arity = fast.arity();
-                    match fk {
-                        DefFast::KIND_PROJ1 => {
-                            let (pn, pf) = self.p.projs[fast.payload() as usize];
-                            let arg = self.h.args[args_start + fast.arg_idx()];
-                            let pv = self.v_proj(pn, pf, arg);
-                            self.apps_from_span(pv, args_start + arity, args_len - arity)
+                    let r = if fk == DefFast::KIND_PROJ1 {
+                        let (pn, pf) = self.p.projs[fast.payload() as usize];
+                        let arg = self.h.args[args_start + fast.arg_idx()];
+                        let pv = self.v_proj(pn, pf, arg);
+                        self.apps_from_span(pv, args_start + arity, args_len - arity)
+                    } else {
+                        let arg = self.h.args[args_start + fast.arg_idx()];
+                        self.apps_from_span(arg, args_start + arity, args_len - arity)
+                    };
+                    if r == 0 {
+                        return 0;
+                    }
+                    self.h.slots[t as usize].memo.set_delta(r);
+                    return r;
+                }
+                if decl_ix != u32::MAX {
+                    if let Some(r) = self.try_delta_def_plan_v(
+                        decl_ix as usize,
+                        rhs,
+                        d.params,
+                        us,
+                        args_start,
+                        args_len,
+                        fk != DefFast::KIND_NONE,
+                    ) {
+                        if r == 0 {
+                            return 0;
                         }
-                        DefFast::KIND_RET_ARG => {
-                            let arg = self.h.args[args_start + fast.arg_idx()];
-                            self.apps_from_span(arg, args_start + arity, args_len - arity)
-                        }
-                        _ if self.depth < NATIVE_DEPTH_LIMIT => {
-                            if !self.tick_step_ok() {
-                                return 0;
-                            }
-                            let root = if fast.open_levels() {
-                                self.root(d.params, us)
-                            } else {
-                                0
-                            };
-                            let tail_len = args_len - arity;
-                            if tail_len > 0 {
-                                self.eval_binder_free_with_tail_v(
-                                    fast.payload(),
-                                    root,
-                                    args_start,
-                                    arity,
-                                    args_start + arity,
-                                    tail_len,
-                                )
-                            } else {
-                                self.eval_binder_free_v(fast.payload(), root, args_start, arity)
-                            }
-                        }
-                        _ => {
-                            let root = if (self.p.uses(rhs) & OPEN_LEVELS) != 0 {
-                                self.root(d.params, us)
-                            } else {
-                                0
-                            };
-                            self.apply_source_span_v(rhs, root, args_start, args_len)
-                        }
+                        self.h.slots[t as usize].memo.set_delta(r);
+                        return r;
+                    }
+                }
+                let r = if fk == DefFast::KIND_BINDER_FREE
+                    && args_len >= fast.arity()
+                    && self.depth < NATIVE_DEPTH_LIMIT
+                {
+                    let arity = fast.arity();
+                    if !self.tick_step_ok() {
+                        return 0;
+                    }
+                    let root = if fast.open_levels() {
+                        self.root(d.params, us)
+                    } else {
+                        0
+                    };
+                    let tail_len = args_len - arity;
+                    if tail_len > 0 {
+                        self.eval_binder_free_with_tail_v(
+                            fast.payload(),
+                            root,
+                            args_start,
+                            arity,
+                            args_start + arity,
+                            tail_len,
+                        )
+                    } else {
+                        self.eval_binder_free_v(fast.payload(), root, args_start, arity)
                     }
                 } else {
                     let root = if (self.p.uses(rhs) & OPEN_LEVELS) != 0 {
@@ -2346,16 +2561,19 @@ impl Check<'_> {
         }
     }
 
-    /// Recompute `whnf(t)` bypassing `self.h.slots[t].memo.wh` without adding a second call site
-    /// to `whnf_inner_v` (preserving single-caller LLVM inlining).
+    /// Recompute `whnf(t)` bypassing both `self.h.slots[t].memo.wh` and `memo.step` without
+    /// adding a second call site to `whnf_inner_v` (preserving single-caller LLVM inlining).
     #[cfg(any(test, feature = "verify-caches"))]
     #[cold]
     #[inline(never)]
     pub(crate) fn whnf_uncached(&mut self, t: V) -> R<V> {
         let saved_wh = self.h.slots[t as usize].memo.wh;
+        let saved_step = self.h.slots[t as usize].memo.step;
         self.h.slots[t as usize].memo.wh = 0;
+        self.h.slots[t as usize].memo.step = 0;
         let res = self.whnf(t);
         self.h.slots[t as usize].memo.wh = saved_wh;
+        self.h.slots[t as usize].memo.step = saved_step;
         res
     }
 
@@ -2408,7 +2626,33 @@ impl Check<'_> {
                     return self.fail_v(err);
                 }
             }
-            let next = self.delta_v(v);
+            let cached_delta = self.h.slots[v as usize].memo.delta();
+            let next = if cached_delta != 0 {
+                cached_delta
+            } else {
+                let mut cases_next = 0;
+                if let Val::App(vh, _, _) = self.node(v) {
+                    if let Val::Const(vn, _) = self.node(vh) {
+                        if (self.p.name_flag(vn) & crate::source::NAME_FLAG_CASES_CANDIDATE) != 0 {
+                            if let Some(cnext) = self.try_cases_vm_step(v, vn) {
+                                if cnext == 0 {
+                                    self.whnf_used_k |= saved_k;
+                                    return 0;
+                                }
+                                // Do NOT write multi-step `CasesVm` results into 1-step
+                                // `memo.delta`: height-synchronized lazy conversion relies on
+                                // `memo.delta` returning an exact 1-step syntactic delta.
+                                cases_next = cnext;
+                            }
+                        }
+                    }
+                }
+                if cases_next != 0 {
+                    cases_next
+                } else {
+                    self.delta_miss_v(v)
+                }
+            };
             if next == 0 {
                 self.whnf_used_k |= saved_k;
                 return 0;

@@ -470,7 +470,7 @@ impl<'a> Check<'a> {
         let mixed = (h0 ^ u64::from(x1)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let idx = (mixed >> (64 - crate::heap::REG2_CACHE_BITS)) as usize;
         if let Some(cache) = self.h.reg2_cache.as_deref() {
-            let s = cache[idx];
+            let s = &cache[idx];
             if s.f == f && s.x0 == x0 && s.x1 == x1 {
                 return s.v;
             }
@@ -627,7 +627,7 @@ impl<'a> Check<'a> {
         if (3..=6).contains(&N) {
             let idx = (hash >> (32 - crate::heap::REG36_CACHE_BITS)) as usize;
             if let Some(cache) = self.h.reg36_cache.as_deref() {
-                let s = cache[idx];
+                let s = &cache[idx];
                 if s.f == f && s.xs[..N] == *xs && (N >= 6 || s.xs[N] == 0) {
                     return s.v;
                 }
@@ -1578,7 +1578,15 @@ impl<'a> Check<'a> {
         self.limit = g.first;
         self.allow_partials = false;
         let res = match first_decl.kind {
-            DeclKind::Ind(_) => self.inductive(g),
+            DeclKind::Ind(_) => match self.try_quick_inductive(g) {
+                Ok(true) => Ok(()),
+                Ok(false) => {
+                    self.limit = g.first;
+                    self.last_err = None;
+                    self.inductive(g)
+                }
+                Err(err) => Err(err),
+            },
             DeclKind::Axiom
             | DeclKind::Def { .. }
             | DeclKind::Thm(_)

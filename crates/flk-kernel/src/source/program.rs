@@ -43,6 +43,7 @@ impl OwnedProgram {
             name_flags: vec![0],
             decl_sort_arity: Vec::new(),
             decl_prop_dom: Vec::new(),
+            code_store: crate::accel_vm::SharedCodeStore::new(),
             extra_theorems: Vec::new(),
             first_decline: None,
             unsafe_skipped: 0,
@@ -142,6 +143,8 @@ impl OwnedProgram {
         self.cached_well_known = ckpt.cached_well_known;
         self.cached_type_anns = ckpt.cached_type_anns;
         self.cached_wk_names_len = ckpt.cached_wk_names_len;
+        #[cfg(feature = "accel-vm")]
+        self.code_store.reset_all();
     }
 
     pub(crate) fn full_checkpoint(&self) -> OwnedFullCheckpoint {
@@ -222,6 +225,7 @@ impl OwnedProgram {
             self.decl_sort_arity
                 .shrink_to(self.decl_sort_arity.len() + 4_096);
         }
+        self.code_store.reset_all();
         self.decl_prop_dom.truncate(ckpt.decls_len);
         if self.decl_prop_dom.capacity()
             > self
@@ -402,6 +406,7 @@ impl OwnedProgram {
     #[inline]
     pub(crate) fn set_decl_kind(&mut self, nodes: &[SrcNode], v2_idx: usize, kind: DeclKind) {
         self.decls[v2_idx].kind = kind;
+        self.code_store.reset_all();
         let ty = self.decls[v2_idx].ty;
         let ni = self.decls[v2_idx].name as usize;
         if ni >= self.name_flags.len() {
@@ -601,6 +606,7 @@ impl OwnedProgram {
             name_flags: &self.name_flags,
             decl_sort_arity: &self.decl_sort_arity,
             decl_prop_dom: &self.decl_prop_dom,
+            code_store: &self.code_store,
             big: &arena.cold_bignats,
             strings: &arena.cold_strings,
             byte_arrays: &arena.cold_bytes,

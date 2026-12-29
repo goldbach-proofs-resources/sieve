@@ -1,5 +1,7 @@
 //! Re-exports of unified hot expression IR (`flk_ir::src_ir`) plus kernel `by_name` sentinels.
 
+#[cfg(feature = "accel-vm")]
+pub(crate) use flk_ir::src_ir::TAG_INVALID;
 pub(crate) use flk_ir::src_ir::{
     uses_bvar, uses_under_binder, ExprStore, List, Lists, ListsCheckpoint, Name, PagedHighUses,
     SrcNode, BVAR_MASK, E, HIGH_USE, HIGH_USE_HI_OVERFLOW, LOW_USE_MASK, MAX_28BIT, NAT_COLD_BIG,

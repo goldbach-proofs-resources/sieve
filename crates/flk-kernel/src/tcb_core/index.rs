@@ -541,9 +541,14 @@ impl SparseIndex {
     }
 
     pub(crate) fn with_half_cap_limit(half_cap_limit: usize) -> Self {
-        let cap = 1usize << Self::MIN_BITS;
+        Self::with_initial_bits_and_limit(Self::MIN_BITS, half_cap_limit)
+    }
+
+    pub(crate) fn with_initial_bits_and_limit(init_bits: u32, half_cap_limit: usize) -> Self {
+        let bits = init_bits.clamp(Self::MIN_BITS, DenseStorage::MAX_BITS);
+        let cap = 1usize << bits;
         Self {
-            storage: DenseStorage::new_bits(Self::MIN_BITS),
+            storage: DenseStorage::new_bits(bits),
             len: 0,
             grow_at: Self::threshold(cap, half_cap_limit),
             half_cap_limit,
@@ -658,9 +663,14 @@ impl DenseIndex {
     }
 
     pub(crate) fn with_half_cap_limit(half_cap_limit: usize) -> Self {
-        let cap = 1usize << Self::MIN_BITS;
+        Self::with_initial_bits_and_limit(Self::MIN_BITS, half_cap_limit)
+    }
+
+    pub(crate) fn with_initial_bits_and_limit(init_bits: u32, half_cap_limit: usize) -> Self {
+        let bits = init_bits.clamp(Self::MIN_BITS, DenseStorage::MAX_BITS);
+        let cap = 1usize << bits;
         Self {
-            storage: DenseStorage::new_bits(Self::MIN_BITS),
+            storage: DenseStorage::new_bits(bits),
             grow_at: Self::threshold(cap, half_cap_limit),
             half_cap_limit,
         }
