@@ -63,6 +63,9 @@ pub(super) fn refined_mask(p: &ProgramView<'_>, cache: &mut Map<E, u32>, e: E, d
     r
 }
 
+const SHORT_PROBE_FUEL: u64 = 131_072;
+const FULL_COMPUTE_FUEL: u64 = 2_000_000_000;
+
 impl<'a> Machine<'a> {
     #[inline]
     pub(super) fn compute_scope_flags(
@@ -207,7 +210,15 @@ impl<'a> Machine<'a> {
             s.prepare(limit);
             (0, INITIAL_CELL_THRESHOLD)
         };
-        let fuel = if short_probe { 4096 } else { 2_000_000_000 };
+        // Open terms carrying erased proof locals (e.g., `Fin.mk` / `Nat.brecOn` proofs in
+        // `Init.Data.Char`) genuinely fail in ~30 fuel when stuck on a live `Val::Local`, whereas
+        // deep proof-carrying `Nat.rec` chains (~2K steps) need ~42K fuel to finish in a single
+        // probe instead of falling back to slow per-step NbE unfolding.
+        let fuel = if short_probe {
+            SHORT_PROBE_FUEL
+        } else {
+            FULL_COMPUTE_FUEL
+        };
         Self {
             p,
             prim,
@@ -277,7 +288,11 @@ impl<'a> Machine<'a> {
             prev_live_packed: 1_024,
             base: 0,
             update: 0,
-            fuel: if short_probe { 4096 } else { 2_000_000_000 },
+            fuel: if short_probe {
+                SHORT_PROBE_FUEL
+            } else {
+                FULL_COMPUTE_FUEL
+            },
             short_probe,
             string_canonical: false,
             can_nat,

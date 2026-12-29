@@ -1587,6 +1587,28 @@ impl Check<'_> {
         out_b: &mut V,
     ) -> Option<u8> {
         match (self.node(a), self.node(b)) {
+            (Val::Small(k), Val::App(f, sb, 1))
+                if k > 0
+                    && self.prim.nat_canonical
+                    && self.prim.succ != 0
+                    && matches!(self.node(f), Val::Const(c, 0) if c == self.prim.succ)
+                    && self.decl(self.prim.succ).is_ok() =>
+            {
+                *out_a = self.v(Val::Small(k - 1));
+                *out_b = self.h.args[sb as usize];
+                return Some(3);
+            }
+            (Val::App(f, sa, 1), Val::Small(k))
+                if k > 0
+                    && self.prim.nat_canonical
+                    && self.prim.succ != 0
+                    && matches!(self.node(f), Val::Const(c, 0) if c == self.prim.succ)
+                    && self.decl(self.prim.succ).is_ok() =>
+            {
+                *out_a = self.h.args[sa as usize];
+                *out_b = self.v(Val::Small(k - 1));
+                return Some(3);
+            }
             (Val::Small(_) | Val::Big(_), _) => {
                 let rx = self.expand_literal(a);
                 let x = self.try_opt(rx)?;
@@ -1766,7 +1788,6 @@ impl Check<'_> {
                             return Some(true);
                         }
                         proof_tested = false;
-                        observed = false;
                         sep_tested = false;
                         spec_failed = false;
                         spec_skip = 0;
@@ -1806,7 +1827,6 @@ impl Check<'_> {
                             return Some(true);
                         }
                         proof_tested = false;
-                        observed = false;
                         sep_tested = false;
                         spec_failed = false;
                         spec_skip = 0;
@@ -2121,6 +2141,30 @@ impl Check<'_> {
                         self.h.eq_path_spill.truncate(spill_base);
                     }
                     path_len = 0;
+                    continue;
+                }
+                3 => {
+                    a = next_a;
+                    b = next_b;
+                    if a == b || (use_uf && self.h.uf_same(a, b)) {
+                        return Some(true);
+                    }
+                    if !self.tick_step_ok() {
+                        return None;
+                    }
+                    proof_tested = false;
+                    sep_tested = false;
+                    spec_failed = false;
+                    spec_skip = 0;
+                    spec_backoff = 1;
+                    if path_len > 2 {
+                        self.h.eq_path_spill.truncate(spill_base);
+                    }
+                    path_len = 0;
+                    path_heads_l = 0;
+                    path_heads_r = 0;
+                    prev_a = 0;
+                    prev_b = 0;
                     continue;
                 }
                 _ => return Some(false),
@@ -2701,7 +2745,8 @@ impl Check<'_> {
                         a = self.slice(a)[0];
                         b = self.slice(b)[0];
                         proof_tested = false;
-                        observed = false;
+                        // Keep `observed` sticky across `Nat.succ` peeling (matching `compare_opt`)
+                        // so open `Nat.succ^N` terms do not re-trigger `short_probe` at every layer.
                         spec_skip = 0;
                         spec_backoff = 1;
                         path_len = 0;
@@ -3241,6 +3286,51 @@ impl Check<'_> {
                     return Ok(EqDrive::Pair(px, py));
                 }
                 return Ok(EqDrive::Deliver(true));
+            }
+            // Iterative `Val::Small(k)` vs `Nat.succ y` peel in-place (parity with `compare_opt`):
+            // avoids pushing 2 frames per layer on `stack` and keeps `observed` sticky.
+            match (self.node(a), self.node(b)) {
+                (Val::Small(k), Val::App(f, sb, 1))
+                    if k > 0
+                        && self.prim.nat_canonical
+                        && self.prim.succ != 0
+                        && matches!(self.node(f), Val::Const(c, 0) if c == self.prim.succ)
+                        && self.decl(self.prim.succ).is_ok() =>
+                {
+                    a = self.v(Val::Small(k - 1));
+                    b = self.h.args[sb as usize];
+                    if a == b || (use_uf && self.h.uf_find(a) == self.h.uf_find(b)) {
+                        return Ok(EqDrive::Deliver(true));
+                    }
+                    self.tick_step()?;
+                    proof_tested = false;
+                    spec_skip = 0;
+                    spec_backoff = 1;
+                    path_len = 0;
+                    stage = SpecStage::Start;
+                    continue;
+                }
+                (Val::App(f, sa, 1), Val::Small(k))
+                    if k > 0
+                        && self.prim.nat_canonical
+                        && self.prim.succ != 0
+                        && matches!(self.node(f), Val::Const(c, 0) if c == self.prim.succ)
+                        && self.decl(self.prim.succ).is_ok() =>
+                {
+                    a = self.h.args[sa as usize];
+                    b = self.v(Val::Small(k - 1));
+                    if a == b || (use_uf && self.h.uf_find(a) == self.h.uf_find(b)) {
+                        return Ok(EqDrive::Deliver(true));
+                    }
+                    self.tick_step()?;
+                    proof_tested = false;
+                    spec_skip = 0;
+                    spec_backoff = 1;
+                    path_len = 0;
+                    stage = SpecStage::Start;
+                    continue;
+                }
+                _ => {}
             }
             // Fall straight through to literal expansion / struct_eta / unit check.
             if let Some((na, nb)) = self.iter_post_args_fallback(a, b, stack)? {
