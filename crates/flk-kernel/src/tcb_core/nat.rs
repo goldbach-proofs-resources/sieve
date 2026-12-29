@@ -8,11 +8,11 @@
 use num_bigint::BigUint;
 use num_traits::ToPrimitive;
 
-use super::source::{
+use crate::nat_fast::{self, NatVal};
+use crate::source::{
     DeclKind, List, Name, ProgramView, SrcExpr, E, TAG_APP, TAG_BVAR, TAG_CONST, TAG_PI, TAG_SORT,
 };
-use super::{Check, V2Error, Val, ABS, MAX_NATIVE_OS_DEPTH, NATIVE_DEPTH_LIMIT, R, V};
-use crate::nat_fast::{self, NatVal};
+use crate::{Check, V2Error, Val, ABS, MAX_NATIVE_OS_DEPTH, NATIVE_DEPTH_LIMIT, R, V};
 
 /// Unified native `Nat` bit-width cap shared with `flk_ir::nat_fast::MAX_NAT_RESULT_BITS`
 /// (`16,777,216` bits = `2 MiB`), preventing OOM-abort DoS on adversarial huge shifts/powers/products.
@@ -232,6 +232,7 @@ impl Primitives {
     /// transitively, and all `ComputeScratch` / `nat_sub_pred_cache` / `validate_*` caches
     /// are strictly guarded by `min_limit` / `*_valid_after`.
     #[inline]
+    #[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
     pub(crate) fn tracks_synthesized_pin_name(&self, n: Name, is_ctor: bool) -> bool {
         if n == 0 {
             return false;
@@ -377,12 +378,15 @@ impl Primitives {
 
     pub(crate) fn new(p: &ProgramView<'_>) -> Self {
         let mut prim = Self::new_uncertified(p);
+        #[cfg(feature = "prim-cert")]
         crate::prim_cert::certify_primitives(
             p,
             &mut prim,
             crate::prim_cert::DEFAULT_CERT_STEP_BUDGET,
             crate::prim_cert::DEFAULT_CERT_HEAP_CAP,
         );
+        #[cfg(not(feature = "prim-cert"))]
+        prim.clear_ops();
         prim
     }
 
@@ -798,7 +802,7 @@ impl Check<'_> {
             }
             _ => {}
         }
-        let mut scratch = super::level::Levels::new();
+        let mut scratch = crate::level::Levels::new();
         let us = scratch.fresh(self.p, params);
         let u = scratch.lists.get(us)[0];
         let sub = scratch.bind(params, us);
@@ -833,7 +837,7 @@ impl Check<'_> {
     }
 
     /// True iff `list_d` has canonical signature `List.{u} : Type u -> Type u`.
-    fn src_is_canonical_list_ty(&self, list_d: super::source::DeclEntry) -> bool {
+    fn src_is_canonical_list_ty(&self, list_d: crate::source::DeclEntry) -> bool {
         let ty = self.p.expr(list_d.ty);
         ty.tag() == TAG_PI
             && self.src_is_type_param(ty.a(), list_d.params)
@@ -841,7 +845,7 @@ impl Check<'_> {
     }
 
     /// True iff `nil_d` has canonical signature `List.nil.{u} : (α : Type u) -> List.{u} α`.
-    fn src_is_canonical_list_nil_ty(&self, list_n: Name, nil_d: super::source::DeclEntry) -> bool {
+    fn src_is_canonical_list_nil_ty(&self, list_n: Name, nil_d: crate::source::DeclEntry) -> bool {
         let ty = self.p.expr(nil_d.ty);
         ty.tag() == TAG_PI
             && self.src_is_type_param(ty.a(), nil_d.params)
@@ -853,7 +857,7 @@ impl Check<'_> {
     fn src_is_canonical_list_cons_ty(
         &self,
         list_n: Name,
-        cons_d: super::source::DeclEntry,
+        cons_d: crate::source::DeclEntry,
     ) -> bool {
         let ty = self.p.expr(cons_d.ty);
         if ty.tag() != TAG_PI || !self.src_is_type_param(ty.a(), cons_d.params) {
@@ -870,7 +874,7 @@ impl Check<'_> {
     }
 
     /// True iff `array_d` has canonical signature `Array.{u} : Type u -> Type u`.
-    fn src_is_canonical_array_ty(&self, array_d: super::source::DeclEntry) -> bool {
+    fn src_is_canonical_array_ty(&self, array_d: crate::source::DeclEntry) -> bool {
         let ty = self.p.expr(array_d.ty);
         ty.tag() == TAG_PI
             && self.src_is_type_param(ty.a(), array_d.params)
@@ -883,7 +887,7 @@ impl Check<'_> {
         &self,
         array_n: Name,
         list_n: Name,
-        mk_d: super::source::DeclEntry,
+        mk_d: crate::source::DeclEntry,
     ) -> bool {
         let ty = self.p.expr(mk_d.ty);
         if ty.tag() != TAG_PI || !self.src_is_type_param(ty.a(), mk_d.params) {
@@ -3127,7 +3131,7 @@ impl Check<'_> {
     pub(crate) fn is_pure_nat_val(&self, root: V) -> bool {
         enum Work {
             Val(V),
-            Src(super::source::E),
+            Src(crate::source::E),
         }
 
         let mut cur = root;
@@ -3202,14 +3206,14 @@ impl Check<'_> {
                                 return false;
                             };
                             match d.kind {
-                                super::source::DeclKind::Rec(_) => return false,
-                                super::source::DeclKind::Thm(_)
-                                | super::source::DeclKind::Ctor(_)
-                                | super::source::DeclKind::Ind(_)
-                                | super::source::DeclKind::Axiom
-                                | super::source::DeclKind::Opaque(_)
-                                | super::source::DeclKind::Quot(_) => {}
-                                super::source::DeclKind::Def { rhs, .. } => {
+                                crate::source::DeclKind::Rec(_) => return false,
+                                crate::source::DeclKind::Thm(_)
+                                | crate::source::DeclKind::Ctor(_)
+                                | crate::source::DeclKind::Ind(_)
+                                | crate::source::DeclKind::Axiom
+                                | crate::source::DeclKind::Opaque(_)
+                                | crate::source::DeclKind::Quot(_) => {}
+                                crate::source::DeclKind::Def { rhs, .. } => {
                                     if visited_defs[..visited_defs_len].contains(&n) {
                                         continue;
                                     }
@@ -3231,7 +3235,7 @@ impl Check<'_> {
                             if let Val::Const(n, _) = self.node(f) {
                                 if matches!(
                                     self.p.get(n).map(|d| d.kind),
-                                    Some(super::source::DeclKind::Thm(_))
+                                    Some(crate::source::DeclKind::Thm(_))
                                 ) {
                                     continue;
                                 }
@@ -3253,28 +3257,28 @@ impl Check<'_> {
                 Work::Src(e) => {
                     let node = self.p.expr(e);
                     match node.tag() {
-                        super::source::TAG_BVAR
-                        | super::source::TAG_SORT
-                        | super::source::TAG_NAT => {}
-                        super::source::TAG_STR
-                        | super::source::TAG_BYTES
-                        | super::source::TAG_FVAR => return false,
-                        super::source::TAG_PI => {}
-                        super::source::TAG_LAM => {
+                        crate::source::TAG_BVAR
+                        | crate::source::TAG_SORT
+                        | crate::source::TAG_NAT => {}
+                        crate::source::TAG_STR
+                        | crate::source::TAG_BYTES
+                        | crate::source::TAG_FVAR => return false,
+                        crate::source::TAG_PI => {}
+                        crate::source::TAG_LAM => {
                             if sp >= stack.len() {
                                 return false;
                             }
                             stack[sp] = Work::Src(node.b());
                             sp += 1;
                         }
-                        super::source::TAG_PROJ => {
+                        crate::source::TAG_PROJ => {
                             if sp >= stack.len() {
                                 return false;
                             }
                             stack[sp] = Work::Src(node.b());
                             sp += 1;
                         }
-                        super::source::TAG_APP => {
+                        crate::source::TAG_APP => {
                             if sp + 2 > stack.len() {
                                 return false;
                             }
@@ -3282,7 +3286,7 @@ impl Check<'_> {
                             stack[sp + 1] = Work::Src(node.b());
                             sp += 2;
                         }
-                        super::source::TAG_LET => {
+                        crate::source::TAG_LET => {
                             let (_, val_e) = self.p.lets[node.a() as usize];
                             if sp + 2 > stack.len() {
                                 return false;
@@ -3291,7 +3295,7 @@ impl Check<'_> {
                             stack[sp + 1] = Work::Src(node.b());
                             sp += 2;
                         }
-                        super::source::TAG_CONST => {
+                        crate::source::TAG_CONST => {
                             let n = node.a();
                             if n == self.prim.zero
                                 || n == self.prim.succ
@@ -3303,14 +3307,14 @@ impl Check<'_> {
                                 return false;
                             };
                             match d.kind {
-                                super::source::DeclKind::Rec(_) => return false,
-                                super::source::DeclKind::Thm(_)
-                                | super::source::DeclKind::Ctor(_)
-                                | super::source::DeclKind::Ind(_)
-                                | super::source::DeclKind::Axiom
-                                | super::source::DeclKind::Opaque(_)
-                                | super::source::DeclKind::Quot(_) => {}
-                                super::source::DeclKind::Def { rhs, .. } => {
+                                crate::source::DeclKind::Rec(_) => return false,
+                                crate::source::DeclKind::Thm(_)
+                                | crate::source::DeclKind::Ctor(_)
+                                | crate::source::DeclKind::Ind(_)
+                                | crate::source::DeclKind::Axiom
+                                | crate::source::DeclKind::Opaque(_)
+                                | crate::source::DeclKind::Quot(_) => {}
+                                crate::source::DeclKind::Def { rhs, .. } => {
                                     if visited_defs[..visited_defs_len].contains(&n) {
                                         continue;
                                     }

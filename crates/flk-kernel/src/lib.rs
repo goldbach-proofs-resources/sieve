@@ -1,6 +1,14 @@
-//! `kernel_v2`: Single-Value-Domain Lean 4 Type Checker.
+//! `kernel_v2`: Physical Two-Ring Single-Value-Domain Lean 4 Type Checker.
 //!
 //! Architecture highlights:
+//! - **Physical Two-Ring Isolation (`tcb_core/` vs `accel_vm/`)**:
+//!   - **Ring 0 (`tcb_core/`)**: Minimal authoritative CIC type checker, DefEq,
+//!     reduction, universe levels, inductive/quotient rules, and unified `Val`-domain
+//!     heap (`--no-default-features --features minimal-tcb` compiles and verifies
+//!     independently with zero Ring 1 accelerators).
+//!   - **Ring 1 (`accel_vm/`)**: Strictly optional accelerators (`compute/`, `nat_fast`,
+//!     `prim_cert`, `telescope`, `copies`, `scheduler` locality/parallel work-stealing)
+//!     gated behind Cargo features (`accel-vm`, `compute-accel`, `prim-cert`).
 //! - **Hot/Cold separation**: Compact 8-byte hot `SrcExpr` over untouched
 //!   `GlobalArena` cold tables (`cold_binders`, `BinderInfo`, `names`).
 //! - **Unified persistent `Val` domain**: Zero `ExprPool <-> NbeArena` readback
@@ -11,43 +19,35 @@
 //! - **Hybrid stack execution**: Inline telescope/chain peeling (`Let`/`Lam`/`Pi`/`App`)
 //!   plus native recursion for shallow depths and heap-backed iterative
 //!   fallback for deep trees, keeping stack usage safe on Windows and WASM32.
-//! - **Parallel inductive & declaration verification**: Lock-free group chunk
-//!   scheduler over immutable `ProgramView<'a>` with zero serial Stage 1 bottleneck.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
 
 pub(crate) use flk_ir::arena;
-pub use flk_ir::nat_fast;
 pub(crate) use flk_ir::types;
+
+/// Ring 1 optional performance accelerators (stubbed out under `--no-default-features --features minimal-tcb`).
+pub(crate) mod accel_vm;
+/// Ring 0 authoritative CIC Trusted Computing Base.
+pub(crate) mod tcb_core;
+
+pub use self::accel_vm::nat_fast;
+pub use self::tcb_core::{decl, level};
+
+#[allow(unused_imports)]
+pub(crate) use self::accel_vm::{compute, copies, prim_cert, scheduler, telescope};
+#[allow(unused_imports)]
+pub(crate) use self::tcb_core::{
+    capture, check, equality, error, eval, heap, index, inductive, infer, locals, nat, quot,
+    reduce, replace,
+};
 
 #[doc(hidden)]
 pub mod audit_support;
-mod capture;
-mod check;
-mod compute;
-mod copies;
-pub mod decl;
 mod direct;
-mod equality;
-mod error;
-mod eval;
-mod heap;
-mod index;
-mod inductive;
-mod infer;
-pub mod level;
-mod locals;
-mod nat;
-mod prim_cert;
-mod quot;
 mod readback;
-mod reduce;
-mod replace;
-mod scheduler;
 mod session;
 mod source;
-mod telescope;
 mod tx;
 mod verify_cache;
 

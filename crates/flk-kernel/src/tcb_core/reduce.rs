@@ -3,21 +3,21 @@
 //! All reduction results are memoized directly into the flat `Heap::slots[v].memo`
 //! table (`core`, `wh`, `delta`) with zero hash lookups.
 
-use super::heap::{
+use crate::heap::{
     ProjDefCacheSlot, ProjStepSlot, PROJ_DEF_BF_BIT, PROJ_DEF_BF_KNOWN_BIT, PROJ_DEF_EXTRA_BIT,
     PROJ_DEF_PEELED_MASK, PROJ_STEP_BITS,
 };
-use super::nat::NatStep;
-use super::source::{
+use crate::nat::NatStep;
+use crate::source::{
     is_def_body_binder_free, DeclEntry, DeclKind, DefFast, List, Name, RecEntry, RecRuleEntry,
     BVAR_MASK, E, HIGH_USE, NAME_FLAG_CTOR, NAME_FLAG_CTOR_DEF, NAME_FLAG_DEF, NAME_FLAG_IND,
     NAME_FLAG_QUOT_ELIM, NAME_FLAG_REC, NAME_FLAG_THM, OPEN_LEVELS, TAG_APP, TAG_BVAR, TAG_CONST,
     TAG_LAM, TAG_PROJ,
 };
-use super::{
+use crate::types::QuotKind;
+use crate::{
     Check, Env, SmallArgs, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V,
 };
-use crate::types::QuotKind;
 
 /// Single-register 4-byte result for `core` reduction steps:
 /// - `0`: cold error stored in `Check::last_err`
@@ -129,7 +129,7 @@ impl Check<'_> {
     fn eval_binder_free_loaded_v(
         &mut self,
         e: E,
-        expr: super::source::SrcExpr,
+        expr: crate::source::SrcExpr,
         u: u32,
         root: Env,
         start: usize,
@@ -2113,7 +2113,7 @@ impl Check<'_> {
         let Some(&ix) = self.p.by_name.get(n as usize) else {
             return (None, u32::MAX);
         };
-        if ix >= super::source::PARTIAL_BIT {
+        if ix >= crate::source::PARTIAL_BIT {
             return (self.delta_height(t), u32::MAX);
         }
         let Some(&d) = self.p.decls.get(ix as usize) else {

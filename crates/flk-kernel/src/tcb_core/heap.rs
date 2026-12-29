@@ -669,6 +669,7 @@ impl Heap {
     }
 
     #[cfg(any(test, feature = "native-io"))]
+    #[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
     pub(crate) fn for_workers(workers: usize) -> Self {
         Self::for_workers_with_budget(workers, 0)
     }
@@ -1218,6 +1219,7 @@ impl Heap {
         }
     }
 
+    #[cfg(feature = "accel-vm")]
     #[cold]
     #[inline(never)]
     pub(crate) fn alloc_fast_prefix_cache() -> Box<[FastPrefixSlot; FAST_PREFIX_LEN]> {
@@ -1227,6 +1229,7 @@ impl Heap {
             .expect("fixed fast_prefix_cache size")
     }
 
+    #[cfg(feature = "accel-vm")]
     #[cold]
     #[inline(never)]
     pub(crate) fn alloc_slow_prefix_cache() -> Box<[SlowPrefixSlot; SLOW_PREFIX_LEN]> {
@@ -1259,7 +1262,7 @@ impl Heap {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "accel-vm"))]
 mod v7_tests {
     use super::*;
 

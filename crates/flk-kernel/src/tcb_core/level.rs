@@ -7,9 +7,9 @@
 
 use rustc_hash::FxHashMap as Map;
 
-use super::source::{List, Lists, Name, ProgramView};
-use super::{V2Error, NATIVE_DEPTH_LIMIT, R};
+use crate::source::{List, Lists, Name, ProgramView};
 use crate::types::{KernelError, LevelNode};
+use crate::{V2Error, NATIVE_DEPTH_LIMIT, R};
 
 pub type U = u32;
 
@@ -283,7 +283,7 @@ impl Levels {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "accel-vm"))]
     pub(crate) fn nodes_len(&self) -> usize {
         self.nodes.len()
     }

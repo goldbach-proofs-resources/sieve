@@ -7,9 +7,12 @@ license.workspace = true
 description = "Unified single-domain Lean 4 type checker kernel (zero-I/O, WASM32 clean)"
 
 [features]
-default = ["native-io", "compute-accel"]
+default = ["native-io", "accel-vm"]
 native-io = []
+accel-vm = ["compute-accel", "prim-cert"]
 compute-accel = []
+prim-cert = []
+minimal-tcb = []
 force-iter = []
 verify-caches = []
 

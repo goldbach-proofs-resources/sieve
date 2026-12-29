@@ -8,5 +8,5 @@ description = "Non-TCB canonical Lean 4 built-in primitive symbolic auditor (--v
 
 [dependencies]
 flk-ir = { workspace = true }
-flk-kernel = { workspace = true }
+flk-kernel = { workspace = true, features = ["prim-cert"] }
 rustc-hash = { workspace = true }

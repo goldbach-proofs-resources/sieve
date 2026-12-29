@@ -64,11 +64,16 @@ jobs:
       - name: Pure-core zero-I/O gate (wasm32-unknown-unknown, --no-default-features)
         run: |
           RUSTFLAGS="-D warnings" cargo check -p flk-ir --target wasm32-unknown-unknown --locked
-          RUSTFLAGS="-D warnings" cargo check -p flk-kernel --no-default-features --target wasm32-unknown-unknown --locked
+          RUSTFLAGS="-D warnings" cargo check -p flk-kernel --no-default-features --features minimal-tcb --target wasm32-unknown-unknown --locked
           RUSTFLAGS="-D warnings" cargo check -p flk-builtins-audit --target wasm32-unknown-unknown --locked
           RUSTFLAGS="-D warnings" cargo check -p flk-wasm --target wasm32-unknown-unknown --locked
           RUSTFLAGS="-D warnings" cargo check --lib --no-default-features --target wasm32-unknown-unknown --locked
           cargo clippy --lib --no-default-features --target wasm32-unknown-unknown --locked -- -D warnings
+
+      - name: Ring 0 minimal-tcb physical isolation gate (zero accel-vm / compute-accel / prim-cert)
+        run: |
+          RUSTFLAGS="-D warnings" cargo test --no-default-features --features minimal-tcb -p flk-kernel --lib --release --locked
+          RUSTFLAGS="-D warnings" cargo check --no-default-features --features native-io,minimal-tcb --bin fast-lean-kernel --locked
 
       - name: Cargo clippy (workspace all targets, warnings denied)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

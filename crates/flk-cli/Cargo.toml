@@ -7,8 +7,10 @@ license.workspace = true
 description = "CLI entrypoint and Linux seccomp/landlock sandbox for fast-lean-kernel"
 
 [features]
-default = ["compute-accel"]
+default = ["accel-vm"]
+accel-vm = ["flk-kernel/accel-vm"]
 compute-accel = ["flk-kernel/compute-accel"]
+minimal-tcb = ["flk-kernel/minimal-tcb"]
 verify-caches = ["flk-kernel/verify-caches"]
 
 [dependencies]

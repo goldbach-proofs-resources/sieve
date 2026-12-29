@@ -10,7 +10,7 @@
 [[guards]]
 id = "level_nonzero_param_false"
 category = "level"
-file = "crates/flk-kernel/src/level.rs"
+file = "crates/flk-kernel/src/tcb_core/level.rs"
 description = "Universe level parameter u must NOT be marked nonzero (could instantiate to 0)"
 anchor = '''    pub fn param(&mut self, n: u32) -> U {
         self.intern(KLevel::Param(n), false)
@@ -25,7 +25,7 @@ negative_test = "level_imax_zero_and_succ_identities"
 [[guards]]
 id = "level_imax_split"
 category = "level"
-file = "crates/flk-kernel/src/level.rs"
+file = "crates/flk-kernel/src/tcb_core/level.rs"
 description = "Levels::decide must perform case-splitting on undecided IMax guard variables"
 anchor = '''        self.flatten(a, 0, &known, &mut left, &mut need, scratch)?;
         if let Some(var) = need {'''
@@ -39,7 +39,7 @@ negative_test = "level_is_leq_with_imax_parameter_case_splitting"
 [[guards]]
 id = "level_leq_b_zero_rejects_nonzero"
 category = "level"
-file = "crates/flk-kernel/src/level.rs"
+file = "crates/flk-kernel/src/tcb_core/level.rs"
 description = "Levels::leq must reject a <= 0 when a != 0"
 anchor = '''            if a == b || a == 0 {
                 return Ok(true);
@@ -60,7 +60,7 @@ negative_test = "level_zero_nonzero_and_succ_monotonicity"
 [[guards]]
 id = "level_eq_antisymmetry"
 category = "level"
-file = "crates/flk-kernel/src/level.rs"
+file = "crates/flk-kernel/src/tcb_core/level.rs"
 description = "Level equivalence requires mutual <= (not one-sided <=)"
 anchor = "        Ok(self.leq(a, b)? && self.leq(b, a)?)"
 replacement = "        Ok(self.leq(a, b)? || self.leq(b, a)?)"
@@ -71,26 +71,26 @@ negative_test = "level_is_leq_with_imax_parameter_case_splitting"
 [[guards]]
 id = "nat_div_by_zero_total"
 category = "nat_fast"
-file = "crates/flk-ir/src/nat_fast.rs"
+file = "crates/flk-kernel/src/accel_vm/nat_fast.rs"
 description = "Lean total semantics: Nat.div n 0 must evaluate to 0"
 anchor = "            (Self::Small(_), Self::Small(0)) | (Self::Big(_), Self::Small(0)) => Self::ZERO,"
 replacement = "            (Self::Small(_), Self::Small(0)) | (Self::Big(_), Self::Small(0)) => Self::ONE,"
 target = "lib"
-positive_test = "nat_fast::tests::test_08_div_and_mod_euclidean_identity"
-negative_test = "nat_fast::tests::test_06_div_by_zero_returns_zero"
+positive_test = "accel_vm::nat_fast::tests::test_08_div_and_mod_euclidean_identity"
+negative_test = "accel_vm::nat_fast::tests::test_06_div_by_zero_returns_zero"
 
 [[guards]]
 id = "nat_mod_by_zero_total"
 category = "nat_fast"
-file = "crates/flk-ir/src/nat_fast.rs"
+file = "crates/flk-kernel/src/accel_vm/nat_fast.rs"
 description = "Lean total semantics: Nat.mod n 0 must return n"
 anchor = '''            (Self::Small(a), Self::Small(0)) => Self::Small(*a),
             (Self::Big(a), Self::Small(0)) => Self::Big(a.clone()),'''
 replacement = '''            (Self::Small(_), Self::Small(0)) => Self::ZERO,
             (Self::Big(_), Self::Small(0)) => Self::ZERO,'''
 target = "lib"
-positive_test = "nat_fast::tests::test_10_gcd_small_mixed_and_big"
-negative_test = "nat_fast::tests::test_07_mod_by_zero_returns_dividend"
+positive_test = "accel_vm::nat_fast::tests::test_10_gcd_small_mixed_and_big"
+negative_test = "accel_vm::nat_fast::tests::test_07_mod_by_zero_returns_dividend"
 
 # ============================================================================
 # 2. Prefix Visibility, Declaration Policies & Headers (mod.rs, source.rs)
@@ -99,7 +99,7 @@ negative_test = "nat_fast::tests::test_07_mod_by_zero_returns_dividend"
 [[guards]]
 id = "mod_decl_prefix_cutoff"
 category = "decl"
-file = "crates/flk-kernel/src/check.rs"
+file = "crates/flk-kernel/src/tcb_core/check.rs"
 description = "Check::decl prefix visibility must reject declarations at or after self.limit"
 anchor = '''        if ix >= self.limit {
             return Err(V2Error::invalid(
@@ -234,7 +234,7 @@ negative_test = "adversarial_unsafe_partial_and_trust_axioms_strict_arena"
 [[guards]]
 id = "infer_theorem_require_prop"
 category = "infer"
-file = "crates/flk-kernel/src/infer.rs"
+file = "crates/flk-kernel/src/tcb_core/infer.rs"
 description = "Theorem type must live in Prop (Sort 0), forbidding non-Prop theorems"
 anchor = '''            DeclKind::Thm(e) => {
                 if level != 0 {
@@ -251,7 +251,7 @@ negative_test = "adversarial_ill_typed_and_non_prop_theorems_rejected_parallel"
 [[guards]]
 id = "infer_sort_reject_non_sort"
 category = "infer"
-file = "crates/flk-kernel/src/infer.rs"
+file = "crates/flk-kernel/src/tcb_core/infer.rs"
 description = "Check::sort must reject stuck or non-Sort types instead of forging Prop"
 anchor = '''            | Val::Str(_)
             | Val::Bytes(_) => {
@@ -274,7 +274,7 @@ negative_test = "m4_is_prop_and_ensure_sort_reject_stuck_sort_14807"
 [[guards]]
 id = "infer_function_expected"
 category = "infer"
-file = "crates/flk-kernel/src/infer.rs"
+file = "crates/flk-kernel/src/tcb_core/infer.rs"
 description = "Applying an argument to a non-Pi head must fail with FUNCTION_EXPECTED"
 anchor = '''            | Val::Str(_)
             | Val::Bytes(_) => {
@@ -293,7 +293,7 @@ negative_test = "lam_dom_mismatch_fn_expected_and_quot_lift_reduction"
 [[guards]]
 id = "infer_check_type_mismatch"
 category = "infer"
-file = "crates/flk-kernel/src/infer.rs"
+file = "crates/flk-kernel/src/tcb_core/infer.rs"
 description = "Bidirectional check must reject terms whose inferred type is not defeq to expected type"
 anchor = '''        let Some(eq) = self.eq_opt(ty, t) else {
             return false;
@@ -314,7 +314,7 @@ negative_test = "adversarial_ill_typed_and_non_prop_theorems_rejected_parallel"
 [[guards]]
 id = "infer_lam_dom_mismatch"
 category = "infer"
-file = "crates/flk-kernel/src/infer.rs"
+file = "crates/flk-kernel/src/tcb_core/infer.rs"
 description = "Lambda domain type must be definitionally equal to expected Pi domain"
 anchor = '''                        if d != e {
                             if self.sort_u(d) == u32::MAX {
@@ -343,7 +343,7 @@ negative_test = "lam_dom_mismatch_fn_expected_and_quot_lift_reduction"
 [[guards]]
 id = "infer_proj_field_oob"
 category = "infer"
-file = "crates/flk-kernel/src/infer.rs"
+file = "crates/flk-kernel/src/tcb_core/infer.rs"
 description = "Projection field index must be strictly less than constructor field count"
 anchor = '''        if idx >= c.fields {
             return Err(V2Error::invalid(
@@ -373,7 +373,7 @@ negative_test = "m4_quot_reserved_names_rejected"
 [[guards]]
 id = "infer_proj_single_ctor"
 category = "infer"
-file = "crates/flk-kernel/src/infer.rs"
+file = "crates/flk-kernel/src/tcb_core/infer.rs"
 description = "Projection requires an inductive type with exactly one constructor"
 anchor = '''        } else if info.ctors.len() != 1 {
             return Err(V2Error::invalid(
@@ -388,7 +388,7 @@ negative_test = "m4_proj_non_single_ctor_and_multi_ctor_rejected"
 [[guards]]
 id = "infer_proj_prop_target_field"
 category = "infer"
-file = "crates/flk-kernel/src/infer.rs"
+file = "crates/flk-kernel/src/tcb_core/infer.rs"
 description = "Projection from a Prop structure must have a Prop-typed target field"
 anchor = '''            if j == idx {
                 if proof && !self.prop(field)? {
@@ -405,7 +405,7 @@ negative_test = "m4_proj_matrix_090_092_093_094_invalid_prop_projs_rejected"
 [[guards]]
 id = "infer_proj_prop_dep_prior_field"
 category = "infer"
-file = "crates/flk-kernel/src/infer.rs"
+file = "crates/flk-kernel/src/tcb_core/infer.rs"
 description = "Prop-structure projection must reject dependence on any prior non-Prop field"
 anchor = '''            let body = self.inst(s, p)?;
             if proof && !self.prop(field)? {
@@ -424,7 +424,7 @@ negative_test = "m4_proj_matrix_090_092_093_094_invalid_prop_projs_rejected"
 [[guards]]
 id = "equality_sort_levels_equiv"
 category = "equality"
-file = "crates/flk-kernel/src/equality.rs"
+file = "crates/flk-kernel/src/tcb_core/equality.rs"
 description = "Definitional equality on Sort l =?= Sort r must require level equivalence"
 anchor = '''                (Val::Sort(l), Val::Sort(r)) => {
                     let res = self.h.levels.eq(l, r);
@@ -442,7 +442,7 @@ negative_test = "m4_defeq_closure_level_subst_distinction"
 [[guards]]
 id = "equality_proof_irrel_prop_check"
 category = "equality"
-file = "crates/flk-kernel/src/equality.rs"
+file = "crates/flk-kernel/src/tcb_core/equality.rs"
 description = "Proof irrelevance must ONLY collapse equal-typed terms when their type is Prop (Sort 0)"
 anchor = '''                proof_tested = true;
                 let t = self.known_type_v(a);
@@ -463,7 +463,7 @@ negative_test = "m4_defeq_proof_irrelevance_prop_accepted_type0_rejected"
 [[guards]]
 id = "equality_same_syntax_sort_levels"
 category = "equality"
-file = "crates/flk-kernel/src/equality.rs"
+file = "crates/flk-kernel/src/tcb_core/equality.rs"
 description = "Structural alpha equality on Sort l vs Sort r must require level equivalence"
 anchor = '''                            (Val::Sort(l), Val::Sort(r)) => {
                                 if !self.h.levels.eq(l, r)? {
@@ -488,7 +488,7 @@ negative_test = "quot_signatures_and_environment_gates"
 [[guards]]
 id = "reduce_k_like_index_defeq"
 category = "reduce"
-file = "crates/flk-kernel/src/reduce.rs"
+file = "crates/flk-kernel/src/tcb_core/reduce.rs"
 description = "K-like reduction must verify major premise type is defeq to constructor type (indices match)"
 anchor = '''                        if r.k {
                             let ct = self.known_type_v(c);
@@ -519,7 +519,7 @@ negative_test = "m4_k_like_index_strictness_and_non_k_guards"
 [[guards]]
 id = "reduce_quot_ctor_gate"
 category = "reduce"
-file = "crates/flk-kernel/src/reduce.rs"
+file = "crates/flk-kernel/src/tcb_core/reduce.rs"
 description = "Quot.lift / Quot.ind reduction must reduce on registered Quot.mk constructor head"
 anchor = "                            if matches!(qd.kind, DeclKind::Quot(QuotKind::Ctor)) {"
 replacement = "                            if false && matches!(qd.kind, DeclKind::Quot(QuotKind::Ctor)) {"
@@ -530,7 +530,7 @@ negative_test = "lam_dom_mismatch_fn_expected_and_quot_lift_reduction"
 [[guards]]
 id = "nat_validate_nat_inductive_gate"
 category = "nat"
-file = "crates/flk-kernel/src/nat.rs"
+file = "crates/flk-kernel/src/tcb_core/nat.rs"
 description = "LitNat validation must reject forged non-inductive Nat declarations"
 anchor = '''        let Some(info) = self.p.ind(d.name) else {
             return Err(V2Error::invalid(
@@ -548,7 +548,7 @@ negative_test = "m4_issue266_lit_nat_zero_axiom_false_and_forged_nat_rejected"
 [[guards]]
 id = "nat_validate_string_inductive_gate"
 category = "nat"
-file = "crates/flk-kernel/src/nat.rs"
+file = "crates/flk-kernel/src/tcb_core/nat.rs"
 description = "LitStr validation must reject forged non-canonical String declarations"
 anchor = '''        let Some(info) = self.p.ind(d.name) else {
             return Err(V2Error::invalid("INVALID_STRING", "bad String type"));
@@ -567,7 +567,7 @@ negative_test = "m4_issue266_lit_str_zero_axiom_false_forged_and_canonical_strin
 [[guards]]
 id = "inductive_block_all_bijection"
 category = "inductive"
-file = "crates/flk-kernel/src/inductive.rs"
+file = "crates/flk-kernel/src/tcb_core/inductive.rs"
 description = "Inductive block must reject forged or split `all` lists"
 anchor = '''            if ind.all.as_ref() != block_names.as_slice() {
                 return Err(V2Error::invalid(
@@ -582,7 +582,7 @@ negative_test = "m4_inductive_orphan_ctor_rec_and_forged_split_all"
 [[guards]]
 id = "inductive_positivity_dom_occ_check"
 category = "inductive"
-file = "crates/flk-kernel/src/inductive.rs"
+file = "crates/flk-kernel/src/tcb_core/inductive.rs"
 description = "Strict positivity must reject negative occurrences inside arrow domains"
 anchor = '''        for &y in binders.iter() {
             if self.occurs(b, self.local_type(y), false)? {
@@ -599,7 +599,7 @@ negative_test = "m4_positivity_negative_occurrence_hidden_behind_reducible_def"
 [[guards]]
 id = "inductive_field_universe_constraint"
 category = "inductive"
-file = "crates/flk-kernel/src/inductive.rs"
+file = "crates/flk-kernel/src/tcb_core/inductive.rs"
 description = "Non-Prop inductive constructor fields must fit within the inductive result universe"
 anchor = '''                let universe_ok = if self.p.v320 {
                     b.is_impredicative || self.h.levels.leq(l, b.level)?
@@ -624,7 +624,7 @@ negative_test = "inductive_block_positivity_and_mdata_boundaries"
 [[guards]]
 id = "inductive_can_elim_to_type_ctor_check"
 category = "inductive"
-file = "crates/flk-kernel/src/inductive.rs"
+file = "crates/flk-kernel/src/tcb_core/inductive.rs"
 description = "Singleton elimination out of Prop must forbid data-field constructors"
 anchor = '''        for &x in c.fields.iter() {
             if !c.result.contains(&x) && !self.prop(self.local_type(x))? {
@@ -643,7 +643,7 @@ negative_test = "inductive_block_positivity_and_mdata_boundaries"
 [[guards]]
 id = "inductive_can_elim_to_type_multi_ctor"
 category = "inductive"
-file = "crates/flk-kernel/src/inductive.rs"
+file = "crates/flk-kernel/src/tcb_core/inductive.rs"
 description = "Singleton elimination out of Prop must forbid multi-constructor inductives"
 anchor = '''        if ctors.len() != 1 {
             return Ok(false);
@@ -658,7 +658,7 @@ negative_test = "m4_inductive_forged_large_elim_rejected"
 [[guards]]
 id = "inductive_compute_is_k_zero_level"
 category = "inductive"
-file = "crates/flk-kernel/src/inductive.rs"
+file = "crates/flk-kernel/src/tcb_core/inductive.rs"
 description = "Only Sort 0 (Prop) single-ctor 0-field inductives may set is_k = true"
 anchor = '''        let k = if self.p.v320 {
             b.is_k
@@ -677,7 +677,7 @@ negative_test = "m4_inductive_forged_is_k_rejected"
 [[guards]]
 id = "inductive_validate_rec_k_flag"
 category = "inductive"
-file = "crates/flk-kernel/src/inductive.rs"
+file = "crates/flk-kernel/src/tcb_core/inductive.rs"
 description = "Recursor r.k flag must match computed k"
 anchor = '''            if d.params != ds[0].params
                 || r.k != k'''
@@ -690,7 +690,7 @@ negative_test = "m4_inductive_forged_is_k_rejected"
 [[guards]]
 id = "inductive_validate_rec_rule_nfields"
 category = "inductive"
-file = "crates/flk-kernel/src/inductive.rs"
+file = "crates/flk-kernel/src/tcb_core/inductive.rs"
 description = "Recursor rule.fields must match constructor field count"
 anchor = '''                    if rule.ctor != c.name || rule.fields as usize != c.fields.len() {
                         return Err(V2Error::invalid(
@@ -705,7 +705,7 @@ negative_test = "m4_inductive_forged_nfields_ctor_fields_and_rule_proof_irrel_re
 [[guards]]
 id = "inductive_strict_alpha_eq_rule_rhs"
 category = "inductive"
-file = "crates/flk-kernel/src/inductive.rs"
+file = "crates/flk-kernel/src/tcb_core/inductive.rs"
 description = "Recursor rule RHS must pass strict syntactic alpha-eq (no proof-irrel poisoning)"
 anchor = '''                    let rhs = self.eval(rule.rhs, env)?;
                     if !self.same_syntax(expected, rhs)? {
@@ -722,7 +722,7 @@ negative_test = "m4_inductive_forged_nfields_ctor_fields_and_rule_proof_irrel_re
 [[guards]]
 id = "inductive_type_ann_identity_check"
 category = "inductive"
-file = "crates/flk-kernel/src/inductive.rs"
+file = "crates/flk-kernel/src/tcb_core/inductive.rs"
 description = "Type annotations (outParam/optParam/autoParam) must only strip when defeq to inner type"
 anchor = '''            if !self.eq(ty, inner)? {
                 break;
@@ -743,7 +743,7 @@ negative_test = "m4_poisoned_out_param_rejected"
 [[guards]]
 id = "quot_require_eq_prereq"
 category = "quot"
-file = "crates/flk-kernel/src/quot.rs"
+file = "crates/flk-kernel/src/tcb_core/quot.rs"
 description = "Quot type declaration requires Eq to already be registered"
 anchor = '''            QuotKind::Type => {
                 self.quotient_eq()?;
@@ -773,7 +773,7 @@ negative_test = "adversarial_quot_before_eq_rejected_even_when_eq_follows_later"
 [[guards]]
 id = "quot_validate_eq_ctor_shape"
 category = "quot"
-file = "crates/flk-kernel/src/quot.rs"
+file = "crates/flk-kernel/src/tcb_core/quot.rs"
 description = "Eq prerequisite for Quot must validate canonical Eq.refl constructor shape"
 anchor = '''        if !self.same_syntax(expected_refl, refl)? {
             return Err(V2Error::invalid("BAD_EQ", "wrong Eq constructor"));
@@ -788,7 +788,7 @@ negative_test = "m4_issue266_forged_eq_bad_ctor_rejected_before_quot"
 [[guards]]
 id = "quot_validate_type_syntax"
 category = "quot"
-file = "crates/flk-kernel/src/quot.rs"
+file = "crates/flk-kernel/src/tcb_core/quot.rs"
 description = "Quot primitive signatures must match canonical structural syntax"
 anchor = '''        if !self.same_syntax(expected, ty)? {
             return Err(V2Error::invalid(
@@ -899,7 +899,7 @@ negative_test = "parse::kproof::tests::rejects_quot_info_fvar_mvar_trailing_byte
 [[guards]]
 id = "v2_level_instantiate_undeclared_param"
 category = "level"
-file = "crates/flk-kernel/src/level.rs"
+file = "crates/flk-kernel/src/tcb_core/level.rs"
 description = "Levels::instantiate_inner must reject undeclared universe parameters in polymorphic declarations"
 anchor = '''                let Some(i) = p.lists.get(xs).iter().position(|&m| m == name.0) else {
                     return Err(V2Error::invalid(
@@ -917,7 +917,7 @@ negative_test = "v2_guard_level_app_and_quot_arity"
 [[guards]]
 id = "v2_infer_app_verify_arg_type"
 category = "infer"
-file = "crates/flk-kernel/src/infer.rs"
+file = "crates/flk-kernel/src/tcb_core/infer.rs"
 description = "infer_app::<true> must verify argument type against parameter domain"
 anchor = '''            let (domain, scope) = self.pi_v(ty);
             if domain == 0 {
@@ -940,7 +940,7 @@ negative_test = "v2_guard_level_app_and_quot_arity"
 [[guards]]
 id = "v2_infer_app_const_raw_pi_verify_arg_type"
 category = "infer"
-file = "crates/flk-kernel/src/telescope.rs"
+file = "crates/flk-kernel/src/accel_vm/telescope.rs"
 description = "infer_app_tele_fast_verify mono-const binder fast path must verify argument type against parameter domain"
 anchor = '''            } else if op >= MONO_BASE {
                 if !matches!(self.node(actual), Val::Const(an, 0) if an == op - MONO_BASE)
@@ -958,7 +958,7 @@ negative_test = "v2_guard_level_app_and_quot_arity"
 [[guards]]
 id = "v2_infer_known_type_abs_tag"
 category = "infer"
-file = "crates/flk-kernel/src/infer.rs"
+file = "crates/flk-kernel/src/tcb_core/infer.rs"
 description = "infer() must never treat ABS-tagged conversion-only known_type memo entries as verified"
 anchor = '''    pub(crate) fn infer_v(&mut self, root: V) -> V {
         let m = self.h.slots[root as usize].memo.ty;
@@ -971,13 +971,13 @@ replacement = '''    pub(crate) fn infer_v(&mut self, root: V) -> V {
             return m & !ABS;
         }'''
 target = "lib"
-positive_test = "infer::tests::valid_app_infers_and_caches"
-negative_test = "infer::tests::known_type_abs_tag_cannot_bypass_infer"
+positive_test = "tcb_core::infer::tests::valid_app_infers_and_caches"
+negative_test = "tcb_core::infer::tests::known_type_abs_tag_cannot_bypass_infer"
 
 [[guards]]
 id = "v2_eq_same_syntax_const_levels"
 category = "equality"
-file = "crates/flk-kernel/src/equality.rs"
+file = "crates/flk-kernel/src/tcb_core/equality.rs"
 description = "Structural alpha equality on Val::Const must compare universe level argument lists"
 anchor = '''                            (Val::Const(l, u), Val::Const(r, v)) => {
                                 if l != r || !self.h.levels.same_args(u, v)? {
@@ -993,13 +993,13 @@ replacement = '''                            (Val::Const(l, u), Val::Const(r, v)
                                 break;
                             }'''
 target = "lib"
-positive_test = "equality::tests::same_syntax_accepts_equal_const_levels"
-negative_test = "equality::tests::same_syntax_rejects_mismatched_const_levels"
+positive_test = "tcb_core::equality::tests::same_syntax_accepts_equal_const_levels"
+negative_test = "tcb_core::equality::tests::same_syntax_rejects_mismatched_const_levels"
 
 [[guards]]
 id = "v2_eq_struct_eta_type_check"
 category = "equality"
-file = "crates/flk-kernel/src/equality.rs"
+file = "crates/flk-kernel/src/tcb_core/equality.rs"
 description = "Structure eta expansion must require both terms to have definitionally equal types"
 anchor = '''        let mut t = self.known_type(v)?;
         let s = self.known_type(x)?;
@@ -1012,13 +1012,13 @@ replacement = '''        let mut t = self.known_type(v)?;
             return Ok(false);
         }'''
 target = "lib"
-positive_test = "equality::tests::struct_eta_accepts_same_type"
-negative_test = "equality::tests::struct_eta_rejects_mismatched_types"
+positive_test = "tcb_core::equality::tests::struct_eta_accepts_same_type"
+negative_test = "tcb_core::equality::tests::struct_eta_rejects_mismatched_types"
 
 [[guards]]
 id = "v2_reduce_structure_eta_gates"
 category = "reduce"
-file = "crates/flk-kernel/src/reduce.rs"
+file = "crates/flk-kernel/src/tcb_core/reduce.rs"
 description = "structure() eligibility must forbid recursive and indexed inductive families"
 anchor = '''        } else if info.all.len() != 1
             || info.nested != 0
@@ -1035,7 +1035,7 @@ negative_test = "v2_guard_struct_eta_and_nested_reduction"
 [[guards]]
 id = "v2_reduce_iota_struct_eta_non_prop"
 category = "reduce"
-file = "crates/flk-kernel/src/reduce.rs"
+file = "crates/flk-kernel/src/tcb_core/reduce.rs"
 description = "iota() structure-eta major expansion must reject Prop structures (Sort 0)"
 anchor = '''                            let ok_eta = if self.p.v320 {
                                 true
@@ -1062,7 +1062,7 @@ negative_test = "v2_guard_struct_eta_and_nested_reduction"
 [[guards]]
 id = "v2_nat_eq_refl_shape_gate"
 category = "nat"
-file = "crates/flk-kernel/src/nat.rs"
+file = "crates/flk-kernel/src/tcb_core/nat.rs"
 description = "Primitives::new must verify canonical Eq.refl constructor shape before enabling shortcut"
 anchor = '''            if ctor.induct != eq || ctor.params != 2 || ctor.fields != 0 {
                 return None;
@@ -1071,24 +1071,24 @@ replacement = '''            if false && (ctor.induct != eq || ctor.params != 2 
                 return None;
             }'''
 target = "lib"
-positive_test = "nat::tests::eq_refl_accepts_canonical_shape"
-negative_test = "nat::tests::eq_refl_rejects_forged_shape"
+positive_test = "tcb_core::nat::tests::eq_refl_accepts_canonical_shape"
+negative_test = "tcb_core::nat::tests::eq_refl_rejects_forged_shape"
 
 [[guards]]
 id = "v2_compute_nat_div_by_zero_total"
 category = "compute"
-file = "crates/flk-kernel/src/compute/nat_ops.rs"
+file = "crates/flk-kernel/src/accel_vm/compute/nat_ops.rs"
 description = "Scalar compute machine must enforce total Nat.div n 0 = 0 semantics"
 anchor = "                NatOp::Div => Some(x.checked_div(y).unwrap_or(0)),"
 replacement = "                NatOp::Div => Some(x.checked_div(y).unwrap_or(1)),"
 target = "lib"
-positive_test = "compute::tests::eval_nat_div_nonzero"
-negative_test = "compute::tests::eval_nat_div_by_zero_is_zero"
+positive_test = "accel_vm::compute::tests::eval_nat_div_nonzero"
+negative_test = "accel_vm::compute::tests::eval_nat_div_by_zero_is_zero"
 
 [[guards]]
 id = "v2_ind_nested_by_reduction"
 category = "inductive"
-file = "crates/flk-kernel/src/inductive.rs"
+file = "crates/flk-kernel/src/tcb_core/inductive.rs"
 description = "Inductive validation must reject nested inductive occurrences introduced only via delta reduction"
 anchor = '''            if self.head(reduced) != marker {
                 return Err(V2Error::invalid(
@@ -1109,7 +1109,7 @@ negative_test = "v2_guard_struct_eta_and_nested_reduction"
 [[guards]]
 id = "v2_quot_level_param_arity"
 category = "quot"
-file = "crates/flk-kernel/src/quot.rs"
+file = "crates/flk-kernel/src/tcb_core/quot.rs"
 description = "Quotient primitive validation must enforce exact universe parameter arity"
 anchor = '''        let expected_params = if kind == QuotKind::Lift { 2 } else { 1 };
         if ps.len() != expected_params {'''
@@ -1122,7 +1122,7 @@ negative_test = "v2_guard_level_app_and_quot_arity"
 [[guards]]
 id = "v2_mod_replace_capture_avoidance"
 category = "mod"
-file = "crates/flk-kernel/src/replace.rs"
+file = "crates/flk-kernel/src/tcb_core/replace.rs"
 description = "Check::replace_scope must alpha-rename binders to prevent variable capture"
 anchor = '''            if !self.captures(a, y) {
                 return Ok(Scope(s.0, self.replace(s.1, x, a)?));
@@ -1137,7 +1137,7 @@ negative_test = "tests::replace_scope_avoids_variable_capture"
 [[guards]]
 id = "v2_compute_shared_naturals_rollback"
 category = "compute"
-file = "crates/flk-kernel/src/compute/state.rs"
+file = "crates/flk-kernel/src/accel_vm/compute/state.rs"
 description = "SharedNaturals::retain_names_below must evict ephemeral NameIds >= cutoff on rollback"
 anchor = '''        guard.1.retain(|&name, val| {
             if name < cutoff {
@@ -1152,13 +1152,13 @@ replacement = '''        guard.1.retain(|&name, val| {
             true
         });'''
 target = "lib"
-positive_test = "compute::tests::shared_naturals_retains_base_entries"
-negative_test = "compute::tests::shared_naturals_retain_names_below_evicts_ephemeral"
+positive_test = "accel_vm::compute::tests::shared_naturals_retains_base_entries"
+negative_test = "accel_vm::compute::tests::shared_naturals_retain_names_below_evicts_ephemeral"
 
 [[guards]]
 id = "v2_compute_same_endpoint_zero_sentinel"
 category = "compute"
-file = "crates/flk-kernel/src/compute/nat_ops.rs"
+file = "crates/flk-kernel/src/accel_vm/compute/nat_ops.rs"
 description = "Machine::same_endpoint must never equate erased proof / empty sentinel 0 with 0"
 anchor = '''        // Soundness guard: erased proof / empty sentinel `0` MUST NEVER equate with `0`.
         if a == 0 || b == 0 {
@@ -1169,8 +1169,8 @@ replacement = '''        // Soundness guard: erased proof / empty sentinel `0` M
             return false;
         }'''
 target = "lib"
-positive_test = "compute::tests::same_endpoint_accepts_equal_small"
-negative_test = "compute::tests::same_endpoint_rejects_zero_sentinel"
+positive_test = "accel_vm::compute::tests::same_endpoint_accepts_equal_small"
+negative_test = "accel_vm::compute::tests::same_endpoint_rejects_zero_sentinel"
 
 [[guards]]
 id = "v2_builtins_pin_def_eq_gate"
@@ -1216,7 +1216,7 @@ negative_test = "tests::issue423_declarative_spec_rejects_swapped_bool_ctors_and
 [[guards]]
 id = "v2_compute_closed_cache_open_levels_def"
 category = "compute"
-file = "crates/flk-kernel/src/compute/machine.rs"
+file = "crates/flk-kernel/src/accel_vm/compute/machine.rs"
 description = "dispatch_const must exclude OPEN_LEVELS RHS from self.s.closed so distinct universe instantiations never share a thunk"
 anchor = "                    if (self.p.uses(rhs) & (BVAR_MASK | HIGH_USE | OPEN_LEVELS)) == 0 {"
 replacement = "                    if (self.p.uses(rhs) & (BVAR_MASK | HIGH_USE)) == 0 {"
@@ -1227,7 +1227,7 @@ negative_test = "ind002_dispatch_const_closed_cache_rejects_distinct_open_levels
 [[guards]]
 id = "v2_compute_closed_cache_open_levels_thunk"
 category = "compute"
-file = "crates/flk-kernel/src/compute/machine.rs"
+file = "crates/flk-kernel/src/accel_vm/compute/machine.rs"
 description = "make_thunk must exclude OPEN_LEVELS subexpressions from self.s.closed while keeping env trimming on closed value bindings"
 anchor = "                    if !SYMBOLIC && (self.p.uses(e) & OPEN_LEVELS) == 0 {"
 replacement = "                    if !SYMBOLIC {"
@@ -1238,7 +1238,7 @@ negative_test = "ind002_make_thunk_closed_cache_rejects_distinct_open_levels"
 [[guards]]
 id = "v2_nat_validate_string_no_premature_cache"
 category = "nat"
-file = "crates/flk-kernel/src/nat.rs"
+file = "crates/flk-kernel/src/tcb_core/nat.rs"
 description = "validate_string must not cache string_valid_after before Char.ofNat is declared in scope"
 anchor = "                        if self.prim.char_of_nat == 0 || char_of_nat_in_scope {"
 replacement = "                        if true || self.prim.char_of_nat == 0 || char_of_nat_in_scope {"
@@ -1249,7 +1249,7 @@ negative_test = "delayed_ill_typed_char_of_nat_cannot_bypass_cached_validate_str
 [[guards]]
 id = "v2_nat_expand_string_of_list_type_gate"
 category = "nat"
-file = "crates/flk-kernel/src/nat.rs"
+file = "crates/flk-kernel/src/tcb_core/nat.rs"
 description = "validate_string_expansion must verify String.ofList has signature List.{0} Char -> String before splicing"
 anchor = '''        if !of_list_ok {
             return Err(V2Error::invalid(
@@ -1270,7 +1270,7 @@ negative_test = "forged_ill_typed_string_of_list_under_of_byte_array_rejected"
 [[guards]]
 id = "v2_eq_nat_succ_canonical_gate"
 category = "equality"
-file = "crates/flk-kernel/src/equality.rs"
+file = "crates/flk-kernel/src/tcb_core/equality.rs"
 description = "equality::compare must require nat_canonical before stripping Nat.succ wrappers"
 anchor = '''                    if f == g
                         && na == 1
@@ -1288,7 +1288,7 @@ negative_test = "non_canonical_nat_succ_stripping_must_require_nat_canonical"
 [[guards]]
 id = "v2_nat_canonical_primitives_gate"
 category = "nat"
-file = "crates/flk-kernel/src/nat.rs"
+file = "crates/flk-kernel/src/tcb_core/nat.rs"
 description = "Primitives::new must enforce canonical Nat inductive shape before enabling Nat.zero/Nat.succ/NatOp shortcuts"
 anchor = '''            eq_refl,
             nat_canonical,
@@ -1335,7 +1335,7 @@ negative_test = "ind202_lazy_same_size_atomic_replace_between_waves_rejected_by_
 [[guards]]
 id = "v2_nat_list_cons_signature_gate"
 category = "nat"
-file = "crates/flk-kernel/src/nat.rs"
+file = "crates/flk-kernel/src/tcb_core/nat.rs"
 description = "validate_string_expansion must validate canonical List.cons.{u} : (α : Type u) -> α -> List.{u} α -> List.{u} α signature"
 anchor = '''        let list_sigs_ok = self.src_is_canonical_list_ty(list_d)
             && self.src_is_canonical_list_nil_ty(list_n, nil_d)
@@ -1350,7 +1350,7 @@ negative_test = "issue366_forged_list_cons_fields_cannot_prove_false_with_zero_a
 [[guards]]
 id = "v2_compute_disjoint_bool_canonical_gate"
 category = "compute"
-file = "crates/flk-kernel/src/compute/disjoint.rs"
+file = "crates/flk-kernel/src/accel_vm/compute/disjoint.rs"
 description = "Machine::disjoint must gate its Bool constructor shortcut on has_canonical_bool()"
 anchor = '''            // 2. Concrete `Bool` comparison (only when `Bool : Type 0` is canonical).
             if self.has_canonical_bool() {'''
@@ -1363,7 +1363,7 @@ negative_test = "issue366_prop_bool_inside_type_wrapper_not_falsely_separated"
 [[guards]]
 id = "v2_bool_canonical_primitives_gate"
 category = "nat"
-file = "crates/flk-kernel/src/nat.rs"
+file = "crates/flk-kernel/src/tcb_core/nat.rs"
 description = "Primitives::new must enforce canonical Bool : Type 0 shape before enabling Nat.beq/Nat.ble/Bool shortcuts"
 anchor = '''            eq_refl,
             nat_canonical,
@@ -1378,7 +1378,7 @@ negative_test = "issue366_prop_bool_inside_type_wrapper_not_falsely_separated"
 [[guards]]
 id = "v2_eq_iter_nat_succ_canonical_gate"
 category = "equality"
-file = "crates/flk-kernel/src/equality.rs"
+file = "crates/flk-kernel/src/tcb_core/equality.rs"
 description = "equality::eq_iter_compare must require nat_canonical before stripping Nat.succ wrappers"
 anchor = '''                    (Val::App(f, ..), Val::App(g, ..))
                         if f == g
@@ -1398,24 +1398,24 @@ negative_test = "issue366_iter_non_canonical_nat_succ_stripping_requires_nat_can
 [[guards]]
 id = "v2_eq_same_syntax_no_var_capture"
 category = "equality"
-file = "crates/flk-kernel/src/equality.rs"
+file = "crates/flk-kernel/src/tcb_core/equality.rs"
 description = "Check::same_syntax must open binders with fresh eigen avoiding both scopes so ABS binders never capture free locals"
 anchor = "                                let x = self.eigen(d, merge(self.scope_top(s), self.scope_top(t)));"
-replacement = '''                                let x = if (s.0 & super::ABS) != 0 {
-                                    s.0 & !super::ABS
-                                } else if (t.0 & super::ABS) != 0 {
-                                    t.0 & !super::ABS
+replacement = '''                                let x = if (s.0 & crate::ABS) != 0 {
+                                    s.0 & !crate::ABS
+                                } else if (t.0 & crate::ABS) != 0 {
+                                    t.0 & !crate::ABS
                                 } else {
                                     self.local(d)
                                 };'''
 target = "lib"
-positive_test = "equality::tests::same_syntax_accepts_equal_const_levels"
-negative_test = "equality::tests::same_syntax_does_not_capture_abs_binder"
+positive_test = "tcb_core::equality::tests::same_syntax_accepts_equal_const_levels"
+negative_test = "tcb_core::equality::tests::same_syntax_does_not_capture_abs_binder"
 
 [[guards]]
 id = "v2_mod_replace_scope_capture_uses_authoritative_domain"
 category = "mod"
-file = "crates/flk-kernel/src/replace.rs"
+file = "crates/flk-kernel/src/tcb_core/replace.rs"
 description = "Check::replace_scope capture-avoidance must mint renamed binder from authoritative substituted domain nd, not stale y.ty"
 anchor = '''            let z = self.local(nd);
             let t = self.replace(s.1, y, z)?;'''
@@ -1433,7 +1433,7 @@ negative_test = "tests::replace_scope_chained_capture_uses_authoritative_domain_
 [[guards]]
 id = "v2_compute_captured_cache_open_levels"
 category = "compute"
-file = "crates/flk-kernel/src/compute/machine.rs"
+file = "crates/flk-kernel/src/accel_vm/compute/machine.rs"
 description = "make_thunk single-free-var captured cache must exclude OPEN_LEVELS expressions so distinct universe instantiations never share a thunk"
 anchor = '''                        if (self.p.uses(e) & (HIGH_USE | OPEN_LEVELS)) == 0
                             && uses.is_power_of_two()'''
@@ -1522,7 +1522,7 @@ negative_test = "issue367_lazy_sidecar_same_size_atomic_replace_rejected_by_file
 [[guards]]
 id = "v2_nat_overflow_returns_declined"
 category = "nat"
-file = "crates/flk-kernel/src/nat.rs"
+file = "crates/flk-kernel/src/tcb_core/nat.rs"
 description = "Check::nat_limit_error must return Declined (exit 2) at top level instead of false Rejected (exit 1)"
 anchor = '''    fn nat_limit_error(&self, msg: &'static str) -> V2Error {
         if self.in_speculate {
@@ -1539,13 +1539,13 @@ replacement = '''    fn nat_limit_error(&self, msg: &'static str) -> V2Error {
         }
     }'''
 target = "lib"
-positive_test = "nat::tests::oversized_stuck_nat_sub_defers_delta_and_deep_nat_iter_works"
-negative_test = "nat::tests::ind205_unified_max_bits_and_declined_overflow"
+positive_test = "tcb_core::nat::tests::oversized_stuck_nat_sub_defers_delta_and_deep_nat_iter_works"
+negative_test = "tcb_core::nat::tests::ind205_unified_max_bits_and_declined_overflow"
 
 [[guards]]
 id = "v2_ind_reflexive_after_whnf"
 category = "inductive"
-file = "crates/flk-kernel/src/inductive.rs"
+file = "crates/flk-kernel/src/tcb_core/inductive.rs"
 description = "recursive_field must detect reflexivity after telescope(whnf) so abbrev-wrapped Pi fields are not missed"
 anchor = "        b.reflexive |= !binders.is_empty();"
 replacement = "        b.reflexive |= matches!(self.node(t), Val::Pi(..));"
@@ -1713,7 +1713,7 @@ negative_test = "direct::tests::direct_high_root_worker_panic_propagates_via_res
 [[guards]]
 id = "v2_index_sparse_register_uses_len"
 category = "mod"
-file = "crates/flk-kernel/src/index.rs"
+file = "crates/flk-kernel/src/tcb_core/index.rs"
 description = "Index::register must use live self.len (not sparse next_id) for load-factor growth so Heap::eids does not bloat on pad bindings"
 anchor = '''        if self.len + 1 >= self.grow_at {
             self.grow();
@@ -1722,13 +1722,13 @@ replacement = '''        if next_id >= self.grow_at {
             self.grow();
         }'''
 target = "lib"
-positive_test = "index::tests::value_cache_o1_clear_and_generation_wraparound"
-negative_test = "index::tests::index_sparse_next_id_does_not_bloat_table_and_tracks_len"
+positive_test = "tcb_core::index::tests::value_cache_o1_clear_and_generation_wraparound"
+negative_test = "tcb_core::index::tests::index_sparse_next_id_does_not_bloat_table_and_tracks_len"
 
 [[guards]]
 id = "v2_heap_maybe_clear_bounds_env"
 category = "mod"
-file = "crates/flk-kernel/src/heap.rs"
+file = "crates/flk-kernel/src/tcb_core/heap.rs"
 description = "Heap::maybe_clear must bound cross-declaration env growth when val.len() stays below val_limit"
 anchor = '''        if self.slots.len() > self.val_limit
             || self.env.len() > self.env_limit
@@ -1742,7 +1742,7 @@ negative_test = "eval_workspace_tests::heap_lazy_captures_maybe_clear_env_bound_
 [[guards]]
 id = "v2_start_checks_heap_capacity"
 category = "mod"
-file = "crates/flk-kernel/src/check.rs"
+file = "crates/flk-kernel/src/tcb_core/check.rs"
 description = "Check::start must enforce check_heap_capacity() so recursive eval/infer/replace decline cleanly on heap cap"
 anchor = '''        self.check_heap_capacity()?;
         if self.depth >= MAX_NATIVE_OS_DEPTH {'''
@@ -1754,7 +1754,7 @@ negative_test = "eval_workspace_tests::start_eval_app_and_evaluate_enforce_heap_
 [[guards]]
 id = "v2_eval_app_checks_heap_capacity"
 category = "mod"
-file = "crates/flk-kernel/src/eval.rs"
+file = "crates/flk-kernel/src/tcb_core/eval.rs"
 description = "Check::eval_app_v must call tick_step_ok() (including check_heap_capacity) so native shallow App trees cannot bypass heap soft limits"
 anchor = '''    pub(crate) fn eval_app_v(
         &mut self,
@@ -1790,32 +1790,32 @@ negative_test = "eval_workspace_tests::start_eval_app_and_evaluate_enforce_heap_
 [[guards]]
 id = "v2_capture_sparse_env_room_gate"
 category = "mod"
-file = "crates/flk-kernel/src/capture.rs"
+file = "crates/flk-kernel/src/tcb_core/capture.rs"
 description = "capture_sparse must check check_env_room(last) before pushing pad bindings so extreme sparse captures decline cleanly instead of crossing MAX_HEAP_ENVS"
 anchor = '''        self.check_env_room(last)?;
         for i in (0..last).rev() {'''
 replacement = '''        for i in (0..last).rev() {'''
 target = "lib"
-positive_test = "capture::tests::projected_scopes_match_explicit_slots_across_word_boundaries"
-negative_test = "capture::tests::capture_sparse_declines_cleanly_when_env_room_exceeded"
+positive_test = "tcb_core::capture::tests::projected_scopes_match_explicit_slots_across_word_boundaries"
+negative_test = "tcb_core::capture::tests::capture_sparse_declines_cleanly_when_env_room_exceeded"
 
 [[guards]]
 id = "v2_value_cache_dirty_clear_gate"
 category = "mod"
-file = "crates/flk-kernel/src/index.rs"
+file = "crates/flk-kernel/src/tcb_core/index.rs"
 description = "ValueCache::put must set dirty = true so ValueCache::clear() invalidates prior entries"
 anchor = '''        self.dirty = true;
         let key = self.gen_tag | ((a as u64) << 31) | (b as u64);'''
 replacement = '''        self.dirty = false;
         let key = self.gen_tag | ((a as u64) << 31) | (b as u64);'''
 target = "lib"
-positive_test = "index::tests::index_sparse_next_id_does_not_bloat_table_and_tracks_len"
-negative_test = "index::tests::value_cache_o1_clear_and_generation_wraparound"
+positive_test = "tcb_core::index::tests::index_sparse_next_id_does_not_bloat_table_and_tracks_len"
+negative_test = "tcb_core::index::tests::value_cache_o1_clear_and_generation_wraparound"
 
 [[guards]]
 id = "v2_eq_cache_clear_bumps_gen"
 category = "mod"
-file = "crates/flk-kernel/src/index.rs"
+file = "crates/flk-kernel/src/tcb_core/index.rs"
 description = "EqCache::clear must invalidate prior entries by advancing gen_tag when dirty"
 anchor = '''        self.dirty = false;
         self.gen_tag = self.gen_tag.wrapping_add(Self::GEN_STEP);
@@ -1825,13 +1825,13 @@ replacement = '''        self.dirty = false;
         if self.gen_tag == 0 {
             self.slots.fill(0);'''
 target = "lib"
-positive_test = "index::tests::index_sparse_next_id_does_not_bloat_table_and_tracks_len"
-negative_test = "index::tests::eq_cache_lazy_4way_eviction_gen_clear_wraparound_and_val_bound"
+positive_test = "tcb_core::index::tests::index_sparse_next_id_does_not_bloat_table_and_tracks_len"
+negative_test = "tcb_core::index::tests::eq_cache_lazy_4way_eviction_gen_clear_wraparound_and_val_bound"
 
 [[guards]]
 id = "v2_memo_delta_only_on_def_thm"
 category = "reduce"
-file = "crates/flk-kernel/src/reduce.rs"
+file = "crates/flk-kernel/src/tcb_core/reduce.rs"
 description = "Check::delta must only write ABS-tagged Memo::step on Def/Thm so Rec/Quot core reduction is never clobbered"
 anchor = '''            DeclKind::Axiom
             | DeclKind::Opaque(_)
@@ -1849,13 +1849,13 @@ replacement = '''            DeclKind::Axiom
                 t
             }'''
 target = "lib"
-positive_test = "reduce::tests::reduce_app_abs_lambda_charges_step_budget"
-negative_test = "reduce::tests::memo_16b_core_and_delta_do_not_clobber_rec_or_def"
+positive_test = "tcb_core::reduce::tests::reduce_app_abs_lambda_charges_step_budget"
+negative_test = "tcb_core::reduce::tests::memo_16b_core_and_delta_do_not_clobber_rec_or_def"
 
 [[guards]]
 id = "v2_q2_backward_steal_monotonicity"
 category = "mod"
-file = "crates/flk-kernel/src/scheduler.rs"
+file = "crates/flk-kernel/src/accel_vm/scheduler.rs"
 description = "Contiguous Queue 2 tail work-stealing must clear checker.h whenever stealing backward below q2_max_decl"
 anchor = '''        if first_decl < q2_max_decl {
             checker.h.clear();
@@ -1876,7 +1876,7 @@ negative_test = "eval_workspace_tests::contiguous_q2_backward_steal_monotonicity
 [[guards]]
 id = "v320_impredicative_requires_prop"
 category = "inductive"
-file = "crates/flk-kernel/src/inductive.rs"
+file = "crates/flk-kernel/src/tcb_core/inductive.rs"
 description = "Format 3.2.0 impredicative inductives must live in Prop (Sort 0)"
 anchor = '''                if self.p.v320 && b.is_impredicative && !self.h.levels.leq(b.level, 0)? {
                     return Err(V2Error::invalid(
@@ -1891,7 +1891,7 @@ negative_test = "v320_inductive_forged_flags_rejected"
 [[guards]]
 id = "v320_has_eta_requires_nonrec_and_proj"
 category = "inductive"
-file = "crates/flk-kernel/src/inductive.rs"
+file = "crates/flk-kernel/src/tcb_core/inductive.rs"
 description = "Format 3.2.0 recursive inductives cannot claim hasEta"
 anchor = '''                    if ind.has_eta() && b.rec {
                         return Err(V2Error::invalid(
@@ -1906,7 +1906,7 @@ negative_test = "v320_inductive_forged_flags_rejected"
 [[guards]]
 id = "v320_large_elim_rejects_impredicative"
 category = "inductive"
-file = "crates/flk-kernel/src/inductive.rs"
+file = "crates/flk-kernel/src/tcb_core/inductive.rs"
 description = "Format 3.2.0 impredicative inductives cannot claim hasLargeElim"
 anchor = '''                if b.is_impredicative {
                     return Err(V2Error::invalid(
@@ -1921,7 +1921,7 @@ negative_test = "v320_inductive_forged_flags_rejected"
 [[guards]]
 id = "v320_small_elim_requires_empty_rules"
 category = "inductive"
-file = "crates/flk-kernel/src/inductive.rs"
+file = "crates/flk-kernel/src/tcb_core/inductive.rs"
 description = "Format 3.2.0 small-eliminating recursors (!hasLargeElim) must have 0 iota rules"
 anchor = '''            let expected_rules_len = if self.p.v320 && !large {
                 0
@@ -1940,7 +1940,7 @@ negative_test = "v320_inductive_forged_flags_rejected"
 [[guards]]
 id = "v320_quot_sort_max_1_u"
 category = "quot"
-file = "crates/flk-kernel/src/quot.rs"
+file = "crates/flk-kernel/src/tcb_core/quot.rs"
 description = "Format 3.2.0 Quot type must live in Sort (max 1 u), not Sort u"
 anchor = '''                let ret_sort = if self.p.v320 {
                     let one = self.h.levels.succ(0);
@@ -1963,7 +1963,7 @@ negative_test = "v320_quot_max_1_u_and_no_prop_irrel"
 [[guards]]
 id = "v320_proj_requires_has_projections"
 category = "infer"
-file = "crates/flk-kernel/src/infer.rs"
+file = "crates/flk-kernel/src/tcb_core/infer.rs"
 description = "Format 3.2.0 projection must reject inductives with hasProjections = false"
 anchor = '''            if !info.has_projections() {
                 return Err(V2Error::invalid(
@@ -2002,7 +2002,7 @@ negative_test = "v320_byte_array_literals_and_string_utf8"
 [[guards]]
 id = "v320_validate_string_rejects_legacy_string_mk"
 category = "nat"
-file = "crates/flk-kernel/src/nat.rs"
+file = "crates/flk-kernel/src/tcb_core/nat.rs"
 description = "Format 3.2.0 validate_string must reject legacy String.mk / String.ofList constructors"
 anchor = '''        } else if !self.p.v320
             && (ctor_name == self.prim.string_mk || ctor_name == self.prim.string_of_list)'''
@@ -2014,7 +2014,7 @@ negative_test = "v320_forged_string_mk_and_byte_array_proj_rejected"
 [[guards]]
 id = "v320_validate_byte_array_checks_ctor_signature"
 category = "nat"
-file = "crates/flk-kernel/src/nat.rs"
+file = "crates/flk-kernel/src/tcb_core/nat.rs"
 description = "validate_byte_array must verify ByteArray constructor signature Array.{0} UInt8 -> ByteArray"
 anchor = '''                    if ctor_ok && arr_ok && u8_ok {
                         max_ix = max_ix'''
@@ -2078,16 +2078,19 @@ negative_test = "v320_verify_builtins_pins_byte_array_size_and_get_as_nat"
 [[guards]]
 id = "v2_prim_cert_enabled_gate"
 category = "nat"
-file = "crates/flk-kernel/src/nat.rs"
+file = "crates/flk-kernel/src/tcb_core/nat.rs"
 description = "Primitives::new must run certify_primitives before enabling native Nat/ByteArray shortcuts"
 anchor = '''    pub(crate) fn new(p: &ProgramView<'_>) -> Self {
         let mut prim = Self::new_uncertified(p);
+        #[cfg(feature = "prim-cert")]
         crate::prim_cert::certify_primitives(
             p,
             &mut prim,
             crate::prim_cert::DEFAULT_CERT_STEP_BUDGET,
             crate::prim_cert::DEFAULT_CERT_HEAP_CAP,
         );
+        #[cfg(not(feature = "prim-cert"))]
+        prim.clear_ops();
         prim
     }'''
 replacement = '''    pub(crate) fn new(p: &ProgramView<'_>) -> Self {
@@ -2100,7 +2103,7 @@ negative_test = "m4_issue249_forged_nat_add_proves_false_and_requires_verify_bui
 [[guards]]
 id = "v2_prim_cert_eq_ok_gate"
 category = "nat"
-file = "crates/flk-kernel/src/prim_cert.rs"
+file = "crates/flk-kernel/src/accel_vm/prim_cert.rs"
 description = "CertTc::eq_ok must perform real non-native definitional equality checks to reject forged primitives"
 anchor = '''    fn eq_ok(&mut self, a: V, b: V) -> bool {
         self.reset_step();
@@ -2118,7 +2121,7 @@ negative_test = "m4_issue249_forged_nat_add_proves_false_and_requires_verify_bui
 [[guards]]
 id = "v2_prim_cert_uint8_of_nat_gate"
 category = "nat"
-file = "crates/flk-kernel/src/prim_cert.rs"
+file = "crates/flk-kernel/src/accel_vm/prim_cert.rs"
 description = "certify_byte_array_ops must certify UInt8.ofNat mod-256 before enabling ByteArray.getAsNat! shortcut"
 anchor = '''                if !u8_ok {
                     return Some(false);
@@ -2133,7 +2136,7 @@ negative_test = "v320_issue423_forged_byte_array_and_uint8_of_nat_disabled_in_de
 [[guards]]
 id = "v2_bool_canonical_ctor_order_gate"
 category = "nat"
-file = "crates/flk-kernel/src/nat.rs"
+file = "crates/flk-kernel/src/tcb_core/nat.rs"
 description = "bool_canonical must require exact constructor order [Bool.false, Bool.true] and cidx 0/1"
 anchor = '''                || info.ctors.as_ref() != [no, yes]
                 || !is_type0_sort(d.ty)
@@ -2161,13 +2164,13 @@ replacement = '''                || info.ctors.len() != 2
                     || c.params != 0
                     || c.fields != 0'''
 target = "lib"
-positive_test = "nat::tests::eq_refl_accepts_canonical_shape"
-negative_test = "prim_cert::tests::issue423_certifier_bounds_omega_dos_and_distinguishes_forged_vs_canonical_nat_add"
+positive_test = "tcb_core::nat::tests::eq_refl_accepts_canonical_shape"
+negative_test = "accel_vm::prim_cert::tests::issue423_certifier_bounds_omega_dos_and_distinguishes_forged_vs_canonical_nat_add"
 
 [[guards]]
 id = "v2_ind_nested_index_type_occ"
 category = "inductive"
-file = "crates/flk-kernel/src/inductive.rs"
+file = "crates/flk-kernel/src/tcb_core/inductive.rs"
 description = "Nested inductive container index types cannot mention the outer inductive family being defined"
 anchor = '''        if let Some(b) = nested_block {
             if self.occurs(b, t, false)? {
@@ -2184,7 +2187,7 @@ negative_test = "tests::issue446_nested_inductive_index_mentioning_outer_rejecte
 [[guards]]
 id = "v2_capture_free_mask_app_spine_budget_gate"
 category = "capture"
-file = "crates/flk-kernel/src/capture.rs"
+file = "crates/flk-kernel/src/tcb_core/capture.rs"
 description = "free_mask_rec iterative TAG_APP spine walk must enforce FREE_BUDGET_LIMIT"
 anchor = '''                    if anode.tag() == TAG_APP {
                         if *budget == 0 {
@@ -2211,7 +2214,7 @@ negative_test = "eval_workspace_tests::issue448_free_mask_rec_app_spine_parity_a
 [[guards]]
 id = "v2_heap_default_session_budget_zero_gate"
 category = "heap"
-file = "crates/flk-kernel/src/heap.rs"
+file = "crates/flk-kernel/src/tcb_core/heap.rs"
 description = "Heap::for_workers_with_budget must keep session_budget_mib == 0 on compact default tiers"
 anchor = '''    pub(crate) fn for_workers_with_budget(workers: usize, session_budget_mib: usize) -> Self {
         if session_budget_mib == 0 || cfg!(target_arch = "wasm32") {'''
@@ -2224,7 +2227,7 @@ negative_test = "eval_workspace_tests::issue448_session_budget_tiers_eq_cache_an
 [[guards]]
 id = "v2_value_cache_upgrade_resets_dirty"
 category = "index"
-file = "crates/flk-kernel/src/index.rs"
+file = "crates/flk-kernel/src/tcb_core/index.rs"
 description = "ValueCache::upgrade must reset dirty flag and clear pre-upgrade entries when replacing storage"
 anchor = '''        if bits > self.storage.bits() {
             self.storage = ValueStorage::new_bits(bits);
@@ -2237,13 +2240,13 @@ replacement = '''        if bits > self.storage.bits() {
             self.dirty = true;
         }'''
 target = "lib"
-positive_test = "index::tests::value_cache_o1_clear_and_generation_wraparound"
-negative_test = "index::tests::value_cache_tiered_upgrade_clears_entries_and_is_monotonic"
+positive_test = "tcb_core::index::tests::value_cache_o1_clear_and_generation_wraparound"
+negative_test = "tcb_core::index::tests::value_cache_tiered_upgrade_clears_entries_and_is_monotonic"
 
 [[guards]]
 id = "v2_check_root_nonempty_bounds_guard"
 category = "check"
-file = "crates/flk-kernel/src/check.rs"
+file = "crates/flk-kernel/src/tcb_core/check.rs"
 description = "Check::root_miss must allocate a root binding when roots[ridx] == 0 after an out-of-order levels.bind()"
 anchor = '''        let env = if ridx >= self.h.roots.len() || self.h.roots[ridx] == 0 {'''
 replacement = '''        let env = if ridx >= self.h.roots.len() {'''
@@ -2254,7 +2257,7 @@ negative_test = "eval_workspace_tests::issue449_root_nonempty_reg_fixed_and_infe
 [[guards]]
 id = "v2_infer_app_bvar_domain_check_gate"
 category = "infer"
-file = "crates/flk-kernel/src/telescope.rs"
+file = "crates/flk-kernel/src/accel_vm/telescope.rs"
 description = "infer_app_tele_fast_verify BVar binder fast path must still check argument x against the resolved domain"
 anchor = '''            if op < APP_BASE {
                 let expected = self.h.args[start + k - 1 - op as usize];
@@ -2270,7 +2273,7 @@ negative_test = "eval_workspace_tests::issue449_root_nonempty_reg_fixed_and_infe
 [[guards]]
 id = "v7_tele_app_verify_arg_type"
 category = "infer"
-file = "crates/flk-kernel/src/telescope.rs"
+file = "crates/flk-kernel/src/accel_vm/telescope.rs"
 description = "infer_app_tele_fast_verify TeleApp binder fast path must verify argument type against compiled application domain"
 anchor = '''            } else if op < OP_FALLBACK {
                 let tapp = self.h.telescopes.apps[(op - APP_BASE) as usize];
@@ -2280,5 +2283,5 @@ anchor = '''            } else if op < OP_FALLBACK {
 replacement = '''            } else if op < OP_FALLBACK {
                 let _tapp = self.h.telescopes.apps[(op - APP_BASE) as usize];'''
 target = "lib"
-positive_test = "telescope::tests::v7_compiled_telescope_operands_congruence_and_partial_over_app"
-negative_test = "telescope::tests::v7_compiled_telescope_rejects_type_mismatch_and_malformed_const_decl"
+positive_test = "accel_vm::telescope::tests::v7_compiled_telescope_operands_congruence_and_partial_over_app"
+negative_test = "accel_vm::telescope::tests::v7_compiled_telescope_rejects_type_mismatch_and_malformed_const_decl"

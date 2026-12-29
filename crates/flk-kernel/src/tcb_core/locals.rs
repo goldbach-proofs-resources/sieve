@@ -11,7 +11,7 @@
 //!   capture-avoiding alpha-renaming) hash into bits `0..16`, which is strictly
 //!   conservative (never causes a false `absent` result).
 
-use super::ABS;
+use crate::ABS;
 
 #[inline(always)]
 pub(crate) fn merge(a: u32, b: u32) -> u32 {
