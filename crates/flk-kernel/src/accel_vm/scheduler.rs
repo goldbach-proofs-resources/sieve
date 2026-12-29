@@ -2100,7 +2100,9 @@ fn run_locality_worker_core(
                 break;
             }
             if g.first < max_decl && g.first < any_place_from {
-                checker.h.clear();
+                if !checker.h.is_empty_for_visibility_reset() {
+                    checker.h.clear();
+                }
                 max_decl = 0;
             }
             max_decl = max_decl.max(g.first);
@@ -2162,7 +2164,9 @@ fn run_locality_worker_core(
                 return;
             }
             if first_decl < *max_decl {
-                checker.h.clear();
+                if !checker.h.is_empty_for_visibility_reset() {
+                    checker.h.clear();
+                }
                 *max_decl = 0;
             }
         }
@@ -2173,7 +2177,9 @@ fn run_locality_worker_core(
                 break;
             }
             if any_place && g.first < *max_decl && g.first < any_place_from {
-                checker.h.clear();
+                if !checker.h.is_empty_for_visibility_reset() {
+                    checker.h.clear();
+                }
                 *max_decl = 0;
             }
             *max_decl = (*max_decl).max(g.first);

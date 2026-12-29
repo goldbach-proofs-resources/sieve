@@ -431,8 +431,10 @@ impl Check<'_> {
     }
 
     /// Evaluate a pre-loaded non-`TAG_APP` expression node without re-fetching `self.p.nodes[e]`
-    /// or testing `TAG_APP`.
-    #[inline(always)]
+    /// or testing `TAG_APP`. Outlined as cold so `eval_call_v` does not inline 5 extra copies of
+    /// `eval_cache_key_uses` and `ValueCache::probe_slot` into the hot `TAG_CONST`-head path.
+    #[cold]
+    #[inline(never)]
     fn eval_non_app_v(&mut self, e: E, node: source::SrcExpr, uses: u32, env: Env) -> V {
         const SORT_ZERO_RAW: u64 = source::SrcExpr::new(TAG_SORT, 0, 0).raw();
         debug_assert_ne!(node.tag(), TAG_APP);

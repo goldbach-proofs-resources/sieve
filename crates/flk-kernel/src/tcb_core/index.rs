@@ -1127,6 +1127,12 @@ impl ValueCache {
         }
     }
 
+    #[cfg(all(feature = "accel-vm", any(feature = "native-io", test)))]
+    #[inline(always)]
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
     #[inline]
     pub(crate) fn clear(&mut self) {
         if !self.dirty {
@@ -1245,6 +1251,12 @@ impl EqCache {
         if len != 0 {
             slots[idx & (len - 1)] = entry;
         }
+    }
+
+    #[cfg(all(feature = "accel-vm", any(feature = "native-io", test)))]
+    #[inline(always)]
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty
     }
 
     #[inline]

@@ -1119,6 +1119,25 @@ impl Heap {
         self.unique = 0;
     }
 
+    #[cfg(all(feature = "accel-vm", any(feature = "native-io", test)))]
+    #[inline(always)]
+    pub(crate) fn is_empty_for_visibility_reset(&self) -> bool {
+        self.slots.len() <= 2
+            && self.slots.get(1).is_none_or(|e| e.memo.ty == 0)
+            && self.env.len() <= 1
+            && self.roots.len() <= 1
+            && self.args.is_empty()
+            && self.memo_src.is_empty()
+            && self.k_impure_core.is_empty()
+            && self.big.is_empty()
+            && self.unit_like.is_empty()
+            && self.unique == 0
+            && !self.equal.is_dirty()
+            && !self.eval.is_dirty()
+            && self.eq_path_spill.is_empty()
+            && self.levels.is_empty_for_reset()
+    }
+
     pub(crate) fn clear(&mut self) {
         let next_clear = self.clear_count.wrapping_add(1);
         let spike_vals = self.table_cap.saturating_mul(2);
@@ -1470,5 +1489,41 @@ mod v7_tests {
         });
         h.clear_for_reuse();
         assert_eq!(h.telescopes.headers.len(), 1);
+    }
+
+    #[test]
+    fn is_empty_for_visibility_reset_tracks_mutable_state() {
+        let mut h = Heap::new();
+        assert!(h.is_empty_for_visibility_reset());
+
+        // Dirtying `equal` makes the heap non-empty until cleared.
+        h.equal.put(1, 1, true);
+        assert!(!h.is_empty_for_visibility_reset());
+        h.clear();
+        assert!(h.is_empty_for_visibility_reset());
+
+        // Dirtying `eval` (`ValueCache`) makes the heap non-empty until cleared.
+        h.eval.put(3, 0, 1);
+        assert!(!h.is_empty_for_visibility_reset());
+        h.clear();
+        assert!(h.is_empty_for_visibility_reset());
+
+        // Dirtying `slots[1].memo.ty` or `unit_like` or `unique` makes it non-empty.
+        h.slots[1].memo.ty = 2;
+        assert!(!h.is_empty_for_visibility_reset());
+        h.clear();
+        assert!(h.is_empty_for_visibility_reset());
+
+        h.unit_like.insert(1, false);
+        assert!(!h.is_empty_for_visibility_reset());
+        h.clear();
+        assert!(h.is_empty_for_visibility_reset());
+
+        // Interning a level node makes it non-empty; note ordinary `Heap::clear()` retains
+        // warm `Levels` under cap, so it stays non-empty until `clear_for_new_program()`.
+        let _ = h.levels.param(42);
+        assert!(!h.is_empty_for_visibility_reset());
+        h.clear_for_new_program();
+        assert!(h.is_empty_for_visibility_reset());
     }
 }

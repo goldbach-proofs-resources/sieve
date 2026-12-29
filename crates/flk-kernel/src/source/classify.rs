@@ -615,6 +615,11 @@ pub(crate) const NAME_FLAG_TYPE_IND: u16 = 1 << 12;
 /// Set on `DeclKind::Def` whose body peels `1..=32` `Lam`s to an `App` spine headed by a
 /// `DeclKind::Rec` (directly or via 1-hop `casesOn` wrapper), gating `CasesVm` in O(1).
 pub(crate) const NAME_FLAG_CASES_CANDIDATE: u16 = 1 << 13;
+/// Set on `DeclKind::Def` with `>= 1` leading `Lam`s whose peeled body either ignores all
+/// parameters (`uses & BVAR_MASK == 0`, constant function) or returns a single parameter
+/// directly (`TAG_BVAR`, e.g. `id`/`outParam`/`Function.const`), so `can_speculate_app_from`
+/// unfolds in O(1) instead of speculating on unread arguments.
+pub(crate) const NAME_FLAG_DEF_TRIVIAL: u16 = 1 << 14;
 
 /// Encoded per-declaration syntactic sort return classification (`OwnedProgram::decl_sort_arity`):
 /// - `SORT_ARITY_NONE` (`0xFF`): unknown / universe-polymorphic / `>= 127` binders / `Thm` / `Ctor` / `Rec`
@@ -955,10 +960,25 @@ pub(super) fn classify_def_rhs_flags(
         e = node.b();
         lams += 1;
     }
+    let trivial_flag = if lams > 0 {
+        if let Some(&bnode) = nodes.get(e as usize) {
+            if (bnode.uses & BVAR_MASK) == 0
+                || (bnode.tag() == TAG_BVAR && (bnode.b() as usize) < lams)
+            {
+                NAME_FLAG_DEF_TRIVIAL
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    } else {
+        0
+    };
     let mut app_hops = 0usize;
     while app_hops < 128 {
         let Some(&node) = nodes.get(e as usize) else {
-            return 0;
+            return trivial_flag;
         };
         if node.tag() == TAG_APP {
             e = node.a();
@@ -966,15 +986,15 @@ pub(super) fn classify_def_rhs_flags(
             continue;
         }
         if node.tag() != TAG_CONST {
-            return 0;
+            return trivial_flag;
         }
         let Some(&idx) = by_name.get(node.a() as usize) else {
-            return 0;
+            return trivial_flag;
         };
         if idx >= PARTIAL_BIT || (idx as usize) >= decls.len() {
-            return 0;
+            return trivial_flag;
         }
-        return match decls[idx as usize].kind {
+        let extra = match decls[idx as usize].kind {
             DeclKind::Ctor(_) => NAME_FLAG_CTOR_DEF,
             DeclKind::Rec(_) if (1..=32).contains(&lams) && (1..=32).contains(&app_hops) => {
                 NAME_FLAG_CASES_CANDIDATE
@@ -986,7 +1006,7 @@ pub(super) fn classify_def_rhs_flags(
                 let mut mlams = 0usize;
                 while mlams < 33 {
                     let Some(&mn) = nodes.get(me as usize) else {
-                        return 0;
+                        return trivial_flag;
                     };
                     if mn.tag() != TAG_LAM {
                         break;
@@ -995,12 +1015,12 @@ pub(super) fn classify_def_rhs_flags(
                     mlams += 1;
                 }
                 if !(1..=32).contains(&mlams) {
-                    return 0;
+                    return trivial_flag;
                 }
                 let mut mapps = 0usize;
                 while mapps < 33 {
                     let Some(&mn) = nodes.get(me as usize) else {
-                        return 0;
+                        return trivial_flag;
                     };
                     if mn.tag() == TAG_APP {
                         me = mn.a();
@@ -1013,7 +1033,7 @@ pub(super) fn classify_def_rhs_flags(
                                 && (rix as usize) < decls.len()
                                 && matches!(decls[rix as usize].kind, DeclKind::Rec(_))
                             {
-                                return NAME_FLAG_CASES_CANDIDATE;
+                                return trivial_flag | NAME_FLAG_CASES_CANDIDATE;
                             }
                         }
                     }
@@ -1029,8 +1049,9 @@ pub(super) fn classify_def_rhs_flags(
             | DeclKind::Ind(_)
             | DeclKind::Rec(_) => 0,
         };
+        return trivial_flag | extra;
     }
-    0
+    trivial_flag
 }
 
 /// Precompute the 64-bit universe-invariant `Prop` parameter bitmask for declaration type `ty`.

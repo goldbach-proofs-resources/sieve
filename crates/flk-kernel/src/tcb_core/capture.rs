@@ -114,7 +114,6 @@ const FREE_TABLE_BITS: u32 = 16;
 const FREE_TABLE_BITS: u32 = 15;
 const FREE_TABLE_LEN: usize = 1 << FREE_TABLE_BITS;
 const FREE_DEPTH_LIMIT: u16 = 192;
-#[cfg(not(feature = "force-iter"))]
 pub(crate) const FREE_NATIVE_DEPTH: u16 = if cfg!(debug_assertions) {
     24
 } else if cfg!(target_arch = "wasm32") {
@@ -479,6 +478,11 @@ impl Check<'_> {
                     Ok(m) => {
                         frame.acc |= if bind { shift_under_binder(m) } else { m };
                         if (frame.acc & MASK_RETAIN_ENV) != 0 {
+                            for f in stack.iter() {
+                                if f.depth >= (FREE_DEPTH_LIMIT - FREE_NATIVE_DEPTH) {
+                                    free[free_bucket(f.e)].set(f.e, MASK_RETAIN_ENV);
+                                }
+                            }
                             stack.clear();
                             return MASK_RETAIN_ENV;
                         }
@@ -1423,5 +1427,40 @@ mod tests {
             ),
             "expected Declined(heap capacity)"
         );
+    }
+
+    #[test]
+    fn deep_spine_free_mask_memoizes_retain_env_along_deep_frames() {
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_expr(ExprInput::Sort(LevelId::ZERO));
+        // Use `BVar(100)` (`>= 93` so `HIGH_USE_HI_OVERFLOW` is set and `exact_known_mask`
+        // returns `None`, yet `< 126` so shallow nodes resolve to exact `1u128 << 100`).
+        let b100 = arena.intern_expr(ExprInput::BVar(100));
+        let mut spine = Vec::with_capacity(usize::from(FREE_DEPTH_LIMIT) + 40);
+        let mut cur = b100;
+        spine.push(cur.0);
+        for _ in 0..(usize::from(FREE_DEPTH_LIMIT) + 32) {
+            cur = arena.intern_expr(ExprInput::App {
+                fn_id: prop,
+                arg_id: cur,
+            });
+            spine.push(cur.0);
+        }
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let p = owned.view(&arena);
+        let ns = SharedNaturals::default();
+        let mut c = Check::new(&p, Primitives::new(&p), &ns);
+        let root = *spine.last().unwrap();
+        assert_eq!(c.free_mask_iter_for_test(root), MASK_RETAIN_ENV);
+
+        // Top frames (`k <= FREE_NATIVE_DEPTH` steps from `root`, so
+        // `f.depth >= FREE_DEPTH_LIMIT - FREE_NATIVE_DEPTH`) are memoized with `MASK_RETAIN_ENV`.
+        let deep_mid = spine[spine.len() - 1 - 4];
+        let slot = c.h.captures.free[free_bucket(deep_mid)];
+        assert_eq!(slot.get(deep_mid), Some(MASK_RETAIN_ENV));
+
+        // Shallow sub-expression (`depth == 2` from leaf) still resolves to exact bit 100.
+        let shallow = spine[2];
+        assert_eq!(c.free_mask_iter_for_test(shallow), 1u128 << 100);
     }
 }
