@@ -108,6 +108,21 @@ impl<'a> Machine<'a> {
                 }
             }
 
+            // 2b. Concrete `ByteArray` literal comparison (`v320`).
+            if self.p.v320 && self.byte_array_valid && (vx & KIND) == 0 && (vy & KIND) == 0 {
+                if let (Cell::Bytes(i), Cell::Bytes(j)) =
+                    (self.s.cells[vx as usize], self.s.cells[vy as usize])
+                {
+                    if let (Some(bi), Some(bj)) = (self.p_bytes_opt(i), self.p_bytes_opt(j)) {
+                        if bi != bj {
+                            self.s.extra_roots.clear();
+                            return DisjointStatus::Disjoint;
+                        }
+                        continue;
+                    }
+                }
+            }
+
             // 3. Constructor comparison on syntactically non-`Prop` inductives (`returns_type`).
             if let (Some((n1, f1)), Some((n2, f2))) = (self.ctor_head(vx), self.ctor_head(vy)) {
                 if let (Some(c1), Some(c2)) = (self.p.ctor(n1), self.p.ctor(n2)) {

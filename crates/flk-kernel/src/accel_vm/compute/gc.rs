@@ -58,6 +58,7 @@ impl GcState<'_> {
             | Cell::Slot(..)
             | Cell::Evacuated(..)
             | Cell::Wide(_)
+            | Cell::Bytes(_)
             | Cell::Shifted(..)
             | Cell::MaskedShift(..)
             | Cell::Power(_)
@@ -104,6 +105,7 @@ impl GcState<'_> {
                 | Cell::TypeConst(_)
                 | Cell::Wide(_)
                 | Cell::Big(_)
+                | Cell::Bytes(_)
                 | Cell::Shifted(..)
                 | Cell::MaskedShift(..)
                 | Cell::Power(_)
@@ -221,6 +223,7 @@ impl GcState<'_> {
                 | Cell::Evacuated(..)
                 | Cell::Wide(_)
                 | Cell::Big(_)
+                | Cell::Bytes(_)
                 | Cell::Power(_)
                 | Cell::Ones(_)
                 | Cell::Alias(_)
@@ -327,7 +330,10 @@ impl<'a> Machine<'a> {
                 | Need::StdlibListGetFin
                 | Need::StdlibListGetIdx
                 | Need::StdlibListGetWalk(_)
-                | Need::StdlibNatLog2 => {}
+                | Need::StdlibNatLog2
+                | Need::ByteArraySize(_)
+                | Need::ByteArrayGetArr(_)
+                | Need::ByteArrayGetIdx(_) => {}
             }
         }
         for key in &mut self.s.pending_answers {
@@ -431,7 +437,7 @@ impl<'a> Machine<'a> {
                 }
                 matches!(
                     old_cells[v as usize],
-                    Cell::Moved(_) | Cell::Wide(_) | Cell::Big(_)
+                    Cell::Moved(_) | Cell::Wide(_) | Cell::Big(_) | Cell::Bytes(_)
                 )
             };
             let mut next_share = std::mem::take(&mut self.s.alt_share);

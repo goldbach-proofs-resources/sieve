@@ -212,6 +212,9 @@ pub(super) enum Cell {
     Evacuated(T, T, T),
     Wide(u64),
     Big(u32),
+    /// Lean 4.38 (`v320`) `ByteArray` literal handle (`(bi & ABS) != 0` indexes `p.strings` UTF-8 bytes;
+    /// otherwise indexes `p.byte_arrays`).
+    Bytes(u32),
     /// Symbolic bit-vector `base >> offset` (where `base` is `Cell::Big`).
     Shifted(T, u32),
     /// Fused symbolic bit-slice `(base >> offset) & ((1 << width) - 1)` (`width > 64`).
@@ -280,6 +283,14 @@ pub(super) enum Need {
     StdlibListLast(T),
     /// Verified `Nat.log2` waiting on `n : Nat`.
     StdlibNatLog2,
+    /// Certified Lean 4.38 (`v320`) `ByteArray.size` waiting on its `ByteArray` argument
+    /// (payload stores `rhs` for fallback when argument reduces to a non-literal `ByteArray.mk`).
+    ByteArraySize(E),
+    /// Certified Lean 4.38 (`v320`) `ByteArray.getAsNat!` waiting on its `ByteArray` argument
+    /// (index stays on `self.s.args`; payload stores `rhs` for fallback on non-literal `ByteArray`).
+    ByteArrayGetArr(E),
+    /// Certified Lean 4.38 (`v320`) `ByteArray.getAsNat!` with literal `Bytes(bi)` waiting on `idx : Nat`.
+    ByteArrayGetIdx(u32),
 }
 
 const _: () = assert!(std::mem::size_of::<Need>() == 8);
@@ -568,6 +579,7 @@ pub(super) struct CompiledDef {
     pub(super) need_can_nat: bool,
     pub(super) need_can_bool: bool,
     pub(super) need_string_canonical: bool,
+    pub(super) need_byte_array_valid: bool,
     pub(super) memoizable: bool,
 }
 
@@ -753,6 +765,8 @@ pub(crate) struct ComputeScratch {
     pub(super) session_limit: u32,
     pub(super) session_heap_clear: u64,
     pub(super) session_string_canonical: bool,
+    pub(super) session_byte_array_valid: bool,
+    pub(super) session_byte_array_expand_ok: bool,
     pub(super) session_can_nat: bool,
     pub(super) session_can_bool: bool,
     pub(super) session_fin_canonical: bool,
@@ -797,6 +811,8 @@ impl ComputeScratch {
             session_limit: u32::MAX,
             session_heap_clear: 0,
             session_string_canonical: false,
+            session_byte_array_valid: false,
+            session_byte_array_expand_ok: false,
             session_can_nat: false,
             session_can_bool: false,
             session_fin_canonical: false,
@@ -843,6 +859,8 @@ impl Default for ComputeScratch {
             session_limit: u32::MAX,
             session_heap_clear: 0,
             session_string_canonical: false,
+            session_byte_array_valid: false,
+            session_byte_array_expand_ok: false,
             session_can_nat: false,
             session_can_bool: false,
             session_fin_canonical: false,
@@ -1067,6 +1085,8 @@ pub(super) struct Machine<'a> {
     pub(super) fuel: u64,
     pub(super) short_probe: bool,
     pub(super) string_canonical: bool,
+    pub(super) byte_array_valid: bool,
+    pub(super) byte_array_expand_ok: bool,
     pub(super) can_nat: bool,
     pub(super) can_bool: bool,
     pub(super) fin_canonical: bool,
@@ -1109,6 +1129,29 @@ pub(super) fn is_registered(p: &ProgramView<'_>, limit: u32, name: Name) -> Opti
 impl Check<'_> {
     #[inline]
     fn has_canonical_string_for_compute(&mut self) -> bool {
+        if self.p.v320 {
+            let s = self.prim.string;
+            let of_ba = self.prim.string_of_byte_array;
+            if s == 0 || of_ba == 0 || of_ba > ID_MASK {
+                return false;
+            }
+            if !self
+                .p
+                .by_name
+                .get(of_ba as usize)
+                .is_some_and(|&ix| ix < self.limit)
+            {
+                return false;
+            }
+            if !self
+                .p
+                .ind(s)
+                .is_some_and(|info| info.has_eta() && info.has_projections())
+            {
+                return false;
+            }
+            return self.limit > self.string_valid_after || self.validate_string().is_ok();
+        }
         if self.limit > self.string_expand_valid_after {
             return true;
         }
@@ -1129,6 +1172,48 @@ impl Check<'_> {
         self.validate_string_expansion().is_ok()
     }
 
+    #[inline]
+    fn has_canonical_byte_array_for_compute(&mut self) -> (bool, bool) {
+        if !self.p.v320 {
+            return (false, false);
+        }
+        let ba_valid = if self.limit > self.byte_array_valid_after {
+            true
+        } else {
+            self.prim.byte_array != 0
+                && self
+                    .p
+                    .by_name
+                    .get(self.prim.byte_array as usize)
+                    .is_some_and(|&ix| ix < self.limit)
+                && self.validate_byte_array().is_ok()
+        };
+        if !ba_valid {
+            return (false, false);
+        }
+        let ba_expand = if self.limit > self.byte_array_expand_valid_after {
+            true
+        } else {
+            let in_scope = |n: Name| {
+                n != 0
+                    && self
+                        .p
+                        .by_name
+                        .get(n as usize)
+                        .is_some_and(|&ix| ix < self.limit)
+            };
+            in_scope(self.prim.uint8)
+                && in_scope(self.prim.uint8_of_nat)
+                && in_scope(self.prim.array)
+                && in_scope(self.prim.array_mk)
+                && in_scope(self.prim.list)
+                && in_scope(self.prim.list_nil)
+                && in_scope(self.prim.list_cons)
+                && self.validate_byte_array_expansion().is_ok()
+        };
+        (true, ba_expand)
+    }
+
     /// Attempt to evaluate a closed (or short-probed numeric) `Val` to a concrete
     /// scalar (`Nat` literal or `Bool` constructor). Returns `Ok(None)` if stuck or unsupported.
     pub(crate) fn compute(&mut self, root: V) -> R<Option<V>> {
@@ -1137,6 +1222,7 @@ impl Check<'_> {
         }
         let short_probe = self.top(root) != 0;
         let string_canonical = self.has_canonical_string_for_compute();
+        let (byte_array_valid, byte_array_expand_ok) = self.has_canonical_byte_array_for_compute();
         let heap_clear = self.h.clear_count;
         let mut scratch = self.compute.take().unwrap_or_default();
         let (
@@ -1154,6 +1240,8 @@ impl Check<'_> {
                 self.limit,
                 heap_clear,
                 string_canonical,
+                byte_array_valid,
+                byte_array_expand_ok,
                 &mut scratch,
                 short_probe,
             );
@@ -1189,6 +1277,8 @@ impl Check<'_> {
             scratch.session_limit = self.limit;
             scratch.session_heap_clear = heap_clear;
             scratch.session_string_canonical = string_canonical;
+            scratch.session_byte_array_valid = byte_array_valid;
+            scratch.session_byte_array_expand_ok = byte_array_expand_ok;
             scratch.session_can_nat = end_can_nat;
             scratch.session_can_bool = end_can_bool;
             scratch.session_fin_canonical = end_fin_canonical;
@@ -1317,6 +1407,7 @@ impl Check<'_> {
         }
         let is_closed = self.top(a) == 0 && self.top(b) == 0;
         let string_canonical = self.has_canonical_string_for_compute();
+        let (byte_array_valid, byte_array_expand_ok) = self.has_canonical_byte_array_for_compute();
         let mut scratch = self.compute.take().unwrap_or_default();
         let separated = if is_closed {
             let mut m = Machine::new(
@@ -1328,6 +1419,8 @@ impl Check<'_> {
                 false,
             );
             m.string_canonical = string_canonical;
+            m.byte_array_valid = byte_array_valid;
+            m.byte_array_expand_ok = byte_array_expand_ok;
             m.set_fuel(12_000_000);
             if let (Some(ta), Some(tb)) = (
                 m.translate_val(self, a, None),
@@ -1352,6 +1445,8 @@ impl Check<'_> {
                         false,
                     );
                     m.string_canonical = string_canonical;
+                    m.byte_array_valid = byte_array_valid;
+                    m.byte_array_expand_ok = byte_array_expand_ok;
                     m.set_fuel(30_000_000);
                     let mut subst: Vec<(V, T)> = Vec::with_capacity(locals.len());
                     let mut nat_idx = 0u64;
@@ -1404,6 +1499,8 @@ impl Check<'_> {
                         false,
                     );
                     m.string_canonical = string_canonical;
+                    m.byte_array_valid = byte_array_valid;
+                    m.byte_array_expand_ok = byte_array_expand_ok;
                     m.set_fuel(30_000_000);
                     let mut subst: Vec<(V, T)> = Vec::with_capacity(locals.len());
                     let mut nat_idx = 0u32;

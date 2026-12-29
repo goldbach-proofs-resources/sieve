@@ -3451,8 +3451,18 @@ fn issue426_two_obj_answers_weak_gc_and_monotonic_session_reuse() {
     //    and bumps `erased_gen` on `limit` change; invalidates when `limit` shrinks.
     let mut scratch2 = ComputeScratch::default();
     let (end_big, end_thresh, can_nat, can_bool, fin_can) = {
-        let mut m1 =
-            Machine::new_for_compute(&view, &prim, &nats, limit1, 0, false, &mut scratch2, false);
+        let mut m1 = Machine::new_for_compute(
+            &view,
+            &prim,
+            &nats,
+            limit1,
+            0,
+            false,
+            false,
+            false,
+            &mut scratch2,
+            false,
+        );
         let t = m1.alloc(Cell::Data1(nbox_mk.0, NUM_TAG | 7)).unwrap();
         m1.s.closed.insert(n99.0, t);
         (
@@ -3475,8 +3485,18 @@ fn issue426_two_obj_answers_weak_gc_and_monotonic_session_reuse() {
     let gen_before = scratch2.erased_gen;
 
     {
-        let m2 =
-            Machine::new_for_compute(&view, &prim, &nats, limit2, 0, false, &mut scratch2, false);
+        let m2 = Machine::new_for_compute(
+            &view,
+            &prim,
+            &nats,
+            limit2,
+            0,
+            false,
+            false,
+            false,
+            &mut scratch2,
+            false,
+        );
         assert!(
             m2.s.closed.contains_key(&n99.0),
             "monotonic limit2 >= limit1 must preserve session closed cache"
@@ -3493,8 +3513,18 @@ fn issue426_two_obj_answers_weak_gc_and_monotonic_session_reuse() {
     scratch2.session_valid = true;
     scratch2.session_limit = limit2;
     {
-        let m3 =
-            Machine::new_for_compute(&view, &prim, &nats, limit1, 0, false, &mut scratch2, false);
+        let m3 = Machine::new_for_compute(
+            &view,
+            &prim,
+            &nats,
+            limit1,
+            0,
+            false,
+            false,
+            false,
+            &mut scratch2,
+            false,
+        );
         assert!(
             m3.s.closed.is_empty(),
             "non-monotonic limit1 < session_limit must reset scratch"
@@ -4472,4 +4502,606 @@ fn issue511_compute_quot_lift_ready_and_deferred_with_trailing_args_and_sentinel
             "Need::Quot must cleanly bail out with None on non-Quot major"
         );
     }
+}
+
+#[test]
+fn v320_string_bytearray_compute_gc_disjoint_and_kright_wrapper() {
+    use crate::types::{
+        ind_flags, BinderInfo, ConstructorInfo, Decl, DefinitionSafety, InductiveInfo, LevelId,
+        LevelNode, NameId, RecursorInfo, RecursorRule, ReducibilityHints,
+    };
+
+    let fx = build_k_compute_arena();
+    let mut a = fx.arena;
+    a.format_version = Some("3.2.0".into());
+
+    let l0 = LevelId::ZERO;
+    let l1 = a.intern_level(LevelNode::Succ(l0));
+    let u = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let lu = a.intern_level(LevelNode::Param(u));
+    let su = a.intern_sort(lu);
+    let prop = a.intern_sort(l0);
+    let type0 = a.intern_sort(l1);
+    let nat_c = a.intern_const(fx.nat, &[]);
+    let b0 = a.intern_bvar(0);
+    let b1 = a.intern_bvar(1);
+    let b2 = a.intern_bvar(2);
+    let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+
+    // Minimal `List`, `Array`, `UInt8`, `UInt8.ofNat`, `ByteArray`, `ByteArray.{mk,rec,size,getAsNat!}`,
+    // `ByteArray.IsValidUTF8`, `String`, `String.ofByteArray`, plus `Pair2` (2 data fields) and `IdxWrap` (indexed).
+    let list_n = a.intern_name_str(NameId::ANONYMOUS, "List");
+    let nil_n = a.intern_name_str(list_n, "nil");
+    let cons_n = a.intern_name_str(list_n, "cons");
+    let list_rec_n = a.intern_name_str(list_n, "rec");
+    let list_u = a.intern_const(list_n, &[lu]);
+    let list_u_b0 = a.intern_app(list_u, b0);
+    let list_ty = a.intern_forall(nx, su, su, BinderInfo::Default);
+    let nil_ty = a.intern_forall(nx, su, list_u_b0, BinderInfo::Implicit);
+    let cons_ty = {
+        let l1_b1 = a.intern_app(list_u, b1);
+        let l2 = a.intern_app(list_u, b2);
+        let t1 = a.intern_forall(nx, l1_b1, l2, BinderInfo::Default);
+        let t2 = a.intern_forall(nx, b0, t1, BinderInfo::Default);
+        a.intern_forall(nx, su, t2, BinderInfo::Implicit)
+    };
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: list_n,
+            level_params: Box::new([u]),
+            ty: list_ty,
+            num_params: 1,
+            num_indices: 0,
+            all: Box::new([list_n]),
+            ctors: Box::new([nil_n, cons_n]),
+            num_nested: 0,
+            is_rec: true,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![
+            ConstructorInfo {
+                name: nil_n,
+                level_params: Box::new([u]),
+                ty: nil_ty,
+                indep_ind: list_n,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+            ConstructorInfo {
+                name: cons_n,
+                level_params: Box::new([u]),
+                ty: cons_ty,
+                indep_ind: list_n,
+                cidx: 1,
+                num_params: 1,
+                num_fields: 2,
+                is_unsafe: false,
+            },
+        ],
+        vec![RecursorInfo {
+            name: list_rec_n,
+            level_params: Box::new([u]),
+            ty: type0,
+            all: Box::new([list_n]),
+            num_params: 1,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 2,
+            rules: Box::default(),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    let array_n = a.intern_name_str(NameId::ANONYMOUS, "Array");
+    let array_mk_n = a.intern_name_str(array_n, "mk");
+    let array_rec_n = a.intern_name_str(array_n, "rec");
+    let array_u = a.intern_const(array_n, &[lu]);
+    let array_mk_ty = {
+        let ret = a.intern_app(array_u, b1);
+        let t = a.intern_forall(nx, list_u_b0, ret, BinderInfo::Default);
+        a.intern_forall(nx, su, t, BinderInfo::Implicit)
+    };
+    a.set_ind_v320_flags(
+        array_n,
+        ind_flags::HAS_PROJECTIONS | ind_flags::HAS_ETA | ind_flags::HAS_LARGE_ELIM,
+    );
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: array_n,
+            level_params: Box::new([u]),
+            ty: list_ty,
+            num_params: 1,
+            num_indices: 0,
+            all: Box::new([array_n]),
+            ctors: Box::new([array_mk_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: array_mk_n,
+            level_params: Box::new([u]),
+            ty: array_mk_ty,
+            indep_ind: array_n,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: array_rec_n,
+            level_params: Box::new([u]),
+            ty: type0,
+            all: Box::new([array_n]),
+            num_params: 1,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::default(),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    let uint8_n = a.intern_name_str(NameId::ANONYMOUS, "UInt8");
+    let uint8_of_nat_n = a.intern_name_str(uint8_n, "ofNat");
+    let uint8_c = a.intern_const(uint8_n, &[]);
+    a.push_decl(Decl::Axiom {
+        name: uint8_n,
+        level_params: Box::default(),
+        ty: type0,
+        is_unsafe: false,
+    });
+    let uint8_of_nat_ty = a.intern_forall(nx, nat_c, uint8_c, BinderInfo::Default);
+    a.push_decl(Decl::Axiom {
+        name: uint8_of_nat_n,
+        level_params: Box::default(),
+        ty: uint8_of_nat_ty,
+        is_unsafe: false,
+    });
+
+    let ba_n = a.intern_name_str(NameId::ANONYMOUS, "ByteArray");
+    let ba_mk_n = a.intern_name_str(ba_n, "mk");
+    let ba_rec_n = a.intern_name_str(ba_n, "rec");
+    let ba_size_n = a.intern_name_str(ba_n, "size");
+    let ba_get_n = a.intern_name_str(ba_n, "getAsNat!");
+    let ba_is_utf8_n = a.intern_name_str(ba_n, "IsValidUTF8");
+    let ba_c = a.intern_const(ba_n, &[]);
+    let array_0 = a.intern_const(array_n, &[l0]);
+    let array_u8 = a.intern_app(array_0, uint8_c);
+    let ba_mk_ty = a.intern_forall(nx, array_u8, ba_c, BinderInfo::Default);
+    let ba_rec_rhs = {
+        let body = a.intern_app(b1, b0);
+        let l_f = a.intern_lam(nx, array_u8, body, BinderInfo::Default);
+        let l_min = a.intern_lam(nx, type0, l_f, BinderInfo::Default);
+        a.intern_lam(nx, type0, l_min, BinderInfo::Default)
+    };
+    a.set_ind_v320_flags(
+        ba_n,
+        ind_flags::HAS_PROJECTIONS | ind_flags::HAS_ETA | ind_flags::HAS_LARGE_ELIM,
+    );
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: ba_n,
+            level_params: Box::default(),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([ba_n]),
+            ctors: Box::new([ba_mk_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: ba_mk_n,
+            level_params: Box::default(),
+            ty: ba_mk_ty,
+            indep_ind: ba_n,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: ba_rec_n,
+            level_params: Box::new([u]),
+            ty: type0,
+            all: Box::new([ba_n]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: ba_mk_n,
+                nfields: 1,
+                rhs: ba_rec_rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // Fallback `ByteArray.size` returns `777` and `ByteArray.getAsNat!` returns `888` when
+    // applied to a non-literal `ByteArray.mk` so we can verify BOTH literal fast path and fallback!
+    let n777 = a.intern_nat_u64(777);
+    let n888 = a.intern_nat_u64(888);
+    let ba_size_ty = a.intern_forall(nx, ba_c, nat_c, BinderInfo::Default);
+    let ba_size_val = a.intern_lam(nx, ba_c, n777, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: ba_size_n,
+        level_params: Box::default(),
+        ty: ba_size_ty,
+        val: ba_size_val,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: Box::new([ba_size_n]),
+    });
+    let ba_get_ty = {
+        let t = a.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+        a.intern_forall(nx, ba_c, t, BinderInfo::Default)
+    };
+    let ba_get_val = {
+        let inner = a.intern_lam(nx, nat_c, n888, BinderInfo::Default);
+        a.intern_lam(nx, ba_c, inner, BinderInfo::Default)
+    };
+    a.push_decl(Decl::Definition {
+        name: ba_get_n,
+        level_params: Box::default(),
+        ty: ba_get_ty,
+        val: ba_get_val,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: Box::new([ba_get_n]),
+    });
+
+    let ba_is_utf8_ty = a.intern_forall(nx, ba_c, prop, BinderInfo::Default);
+    a.push_decl(Decl::Axiom {
+        name: ba_is_utf8_n,
+        level_params: Box::default(),
+        ty: ba_is_utf8_ty,
+        is_unsafe: false,
+    });
+
+    let str_n = a.intern_name_str(NameId::ANONYMOUS, "String");
+    let str_of_ba_n = a.intern_name_str(str_n, "ofByteArray");
+    let str_rec_n = a.intern_name_str(str_n, "rec");
+    let str_c = a.intern_const(str_n, &[]);
+    let ba_is_utf8_c = a.intern_const(ba_is_utf8_n, &[]);
+    let utf8_b0 = a.intern_app(ba_is_utf8_c, b0);
+    let str_of_ba_ty = {
+        let t = a.intern_forall(nx, utf8_b0, str_c, BinderInfo::Default);
+        a.intern_forall(nx, ba_c, t, BinderInfo::Default)
+    };
+    a.set_ind_v320_flags(
+        str_n,
+        ind_flags::HAS_PROJECTIONS | ind_flags::HAS_ETA | ind_flags::HAS_LARGE_ELIM,
+    );
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: str_n,
+            level_params: Box::default(),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([str_n]),
+            ctors: Box::new([str_of_ba_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: str_of_ba_n,
+            level_params: Box::default(),
+            ty: str_of_ba_ty,
+            indep_ind: str_n,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 2,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: str_rec_n,
+            level_params: Box::new([u]),
+            ty: type0,
+            all: Box::new([str_n]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::default(),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // 2-data-field struct `Pair2 (a b : Nat)` and indexed inductive `IdxWrap : Nat -> Type`
+    // to verify generalized `nat_wrapper_fields` rejects multi-data-field and indexed ctors.
+    let pair2_n = a.intern_name_str(NameId::ANONYMOUS, "Pair2");
+    let pair2_mk_n = a.intern_name_str(pair2_n, "mk");
+    let pair2_rec_n = a.intern_name_str(pair2_n, "rec");
+    let pair2_c = a.intern_const(pair2_n, &[]);
+    let pair2_mk_ty = {
+        let t = a.intern_forall(nx, nat_c, pair2_c, BinderInfo::Default);
+        a.intern_forall(nx, nat_c, t, BinderInfo::Default)
+    };
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: pair2_n,
+            level_params: Box::default(),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([pair2_n]),
+            ctors: Box::new([pair2_mk_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: pair2_mk_n,
+            level_params: Box::default(),
+            ty: pair2_mk_ty,
+            indep_ind: pair2_n,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 2,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: pair2_rec_n,
+            level_params: Box::new([u]),
+            ty: type0,
+            all: Box::new([pair2_n]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::default(),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    let idx_n = a.intern_name_str(NameId::ANONYMOUS, "IdxWrap");
+    let idx_mk_n = a.intern_name_str(idx_n, "mk");
+    let idx_rec_n = a.intern_name_str(idx_n, "rec");
+    let idx_ty = a.intern_forall(nx, nat_c, type0, BinderInfo::Default);
+    let idx_c = a.intern_const(idx_n, &[]);
+    let idx_b0 = a.intern_app(idx_c, b0);
+    let idx_mk_ty = a.intern_forall(nx, nat_c, idx_b0, BinderInfo::Default);
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: idx_n,
+            level_params: Box::default(),
+            ty: idx_ty,
+            num_params: 0,
+            num_indices: 1,
+            all: Box::new([idx_n]),
+            ctors: Box::new([idx_mk_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: idx_mk_n,
+            level_params: Box::default(),
+            ty: idx_mk_ty,
+            indep_ind: idx_n,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: idx_rec_n,
+            level_params: Box::new([u]),
+            ty: type0,
+            all: Box::new([idx_n]),
+            num_params: 0,
+            num_indices: 1,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::default(),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    let e_str_hello = a.intern_str("hello");
+    let e_str_world = a.intern_str("world");
+    let e_ba_hello = a.intern_bytes(b"hello");
+    let e_ba_other = a.intern_bytes(b"hell!");
+    let _ = b2;
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    // Default `Primitives::new` certifies `ByteArray.{size,getAsNat!}` symbolically and MUST
+    // reject our synthetic sentinel bodies (`777`/`888`).
+    let prim_certified = Primitives::new(&view);
+    assert_eq!(prim_certified.byte_array_size, 0);
+    assert_eq!(prim_certified.byte_array_get_as_nat, 0);
+    // Use `new_uncertified` below so we can distinguish the literal `Cell::Bytes` fast path
+    // (`5` / byte values) from the `ByteArray.mk` non-literal delta fallback (`777` / `888`).
+    let prim = Primitives::new_uncertified(&view);
+    assert_eq!(prim.byte_array_size, ba_size_n.0);
+    assert_eq!(prim.byte_array_get_as_nat, ba_get_n.0);
+    let nats = SharedNaturals::default();
+    let limit = view.decls.len() as u32;
+    let mut scratch = ComputeScratch::default();
+    let mut m = Machine::new_for_compute(
+        &view,
+        &prim,
+        &nats,
+        limit,
+        0,
+        true,
+        true,
+        true,
+        &mut scratch,
+        false,
+    );
+
+    // 1. Lower `TAG_STR` & `TAG_BYTES` literals into `Data2(String.ofByteArray, Bytes, 0)` and `Bytes`.
+    let str_hello = m
+        .drive::<false>(Control::Code(e_str_hello.0, 0))
+        .expect("v320 String literal lowers");
+    let str_world = m
+        .drive::<false>(Control::Code(e_str_world.0, 0))
+        .expect("v320 String literal lowers");
+    let ba_hello = m
+        .drive::<false>(Control::Code(e_ba_hello.0, 0))
+        .expect("v320 ByteArray literal lowers");
+    let ba_other = m
+        .drive::<false>(Control::Code(e_ba_other.0, 0))
+        .expect("v320 ByteArray literal lowers");
+
+    // `proj% String 0 "hello"` extracts `Cell::Bytes(si | ABS)` whose bytes equal `b"hello"`.
+    let proj_hello = m
+        .project_data_field_mut(str_hello, 0)
+        .expect("proj% String 0");
+    assert!(
+        m.same_endpoint(proj_hello, ba_hello),
+        "String UTF-8 bytes and identical raw ByteArray must match in same_endpoint"
+    );
+    assert!(!m.same_endpoint(proj_hello, ba_other));
+    assert_eq!(m.disjoint(proj_hello, ba_hello, 64), DisjointStatus::Equal);
+    assert_eq!(
+        m.disjoint(proj_hello, ba_other, 64),
+        DisjointStatus::Disjoint
+    );
+    assert_eq!(
+        m.disjoint(str_hello, str_world, 64),
+        DisjointStatus::Disjoint
+    );
+
+    // 2. `ByteArray.size`: literal ready, deferred thunk (`Need::ByteArraySize`), and `ByteArray.mk` fallback.
+    m.s.args.push(proj_hello);
+    let ctrl = m.dispatch_const::<false>(ba_size_n.0).unwrap();
+    let sz = m.drive::<false>(ctrl).unwrap();
+    assert_eq!(m.as_u64(sz), Some(5));
+
+    let ba_thunk = m.alloc(Cell::Thunk(e_ba_hello.0, 0)).unwrap();
+    m.s.args.push(ba_thunk);
+    let ctrl = m.dispatch_const::<false>(ba_size_n.0).unwrap();
+    assert_eq!(m.s.frames.len(), 1);
+    assert!(matches!(m.s.frames[0].need, Need::ByteArraySize(_)));
+    let sz_def = m.drive::<false>(ctrl).unwrap();
+    assert_eq!(m.as_u64(sz_def), Some(5));
+
+    let non_lit_ba = m.alloc(Cell::Data1(ba_mk_n.0, 0)).unwrap();
+    m.s.args.push(non_lit_ba);
+    let ctrl = m.dispatch_const::<false>(ba_size_n.0).unwrap();
+    let sz_fb = m.drive::<false>(ctrl).unwrap();
+    assert_eq!(m.as_u64(sz_fb), Some(777));
+
+    // 3. `ByteArray.getAsNat!`: in-bounds, OOB, symbolic `Cell::Shifted` small index, deferred, & fallback.
+    m.s.args.extend_from_slice(&[NUM_TAG | 4, ba_hello]);
+    let ctrl = m.dispatch_const::<false>(ba_get_n.0).unwrap();
+    let res_o = m.drive::<false>(ctrl).unwrap();
+    assert_eq!(m.as_u64(res_o), Some(u64::from(b'o')));
+
+    m.s.args.extend_from_slice(&[NUM_TAG | 99, ba_hello]);
+    let ctrl = m.dispatch_const::<false>(ba_get_n.0).unwrap();
+    let res_oob = m.drive::<false>(ctrl).unwrap();
+    assert_eq!(m.as_u64(res_oob), Some(0));
+
+    // Symbolic `Cell::Shifted(Big(1 << 100), 100) == 1`: must return `b'e'` (101), NOT OOB 0!
+    let big_pow100 = m.bigint_ref(&(BigUint::one() << 100usize)).unwrap();
+    let shifted_one = m.alloc(Cell::Shifted(big_pow100, 100)).unwrap();
+    m.s.args.extend_from_slice(&[shifted_one, ba_hello]);
+    let ctrl = m.dispatch_const::<false>(ba_get_n.0).unwrap();
+    let res_shifted = m.drive::<false>(ctrl).unwrap();
+    assert_eq!(m.as_u64(res_shifted), Some(u64::from(b'e')));
+
+    // Deferred array thunk (`Need::ByteArrayGetArr`) + non-literal fallback (`888`).
+    let ba_thunk2 = m.alloc(Cell::Thunk(e_ba_hello.0, 0)).unwrap();
+    m.s.args.extend_from_slice(&[NUM_TAG, ba_thunk2]);
+    let ctrl = m.dispatch_const::<false>(ba_get_n.0).unwrap();
+    assert!(matches!(m.s.frames[0].need, Need::ByteArrayGetArr(_)));
+    let res_def = m.drive::<false>(ctrl).unwrap();
+    assert_eq!(m.as_u64(res_def), Some(u64::from(b'h')));
+
+    m.s.args.extend_from_slice(&[NUM_TAG, non_lit_ba]);
+    let ctrl = m.dispatch_const::<false>(ba_get_n.0).unwrap();
+    let res_fb = m.drive::<false>(ctrl).unwrap();
+    assert_eq!(m.as_u64(res_fb), Some(888));
+
+    // 4. Lazy `proj% ByteArray 0` and `ByteArray.rec` decomposition into `Array.mk [UInt8.ofNat ..]`.
+    let arr = m
+        .project_data_field_mut(ba_hello, 0)
+        .expect("proj% ByteArray 0 expands lazily");
+    let Cell::Data1(c_arr, list_hd) = m.s.cells[arr as usize] else {
+        panic!("expected Data1(Array.mk, list)");
+    };
+    assert_eq!(c_arr, array_mk_n.0);
+    let Cell::Data2(c_cons, first_u8, _) = m.s.cells[list_hd as usize] else {
+        panic!("expected non-empty byte list");
+    };
+    assert_eq!(c_cons, cons_n.0);
+    let Cell::App(f_u8, arg_h) = m.s.cells[first_u8 as usize] else {
+        panic!("expected UInt8.ofNat 104");
+    };
+    assert_eq!(f_u8, SYM_TAG | uint8_of_nat_n.0);
+    assert_eq!(m.as_u64(arg_h), Some(u64::from(b'h')));
+
+    let (rec_ctor, rec_fields) = m
+        .decompose_rec_major(ba_hello)
+        .expect("ByteArray.rec decomposes Cell::Bytes");
+    assert_eq!(rec_ctor, ba_mk_n.0);
+    assert_eq!(rec_fields.len(), 1);
+
+    // 5. GC survival of `Cell::Bytes` and `Data2(String.ofByteArray, Bytes, 0)`.
+    let Control::Atom(str_after_gc) = m.gc(Control::Atom(str_hello)).unwrap() else {
+        panic!("expected Atom after GC");
+    };
+    let ba_after_gc = m.project_data_field_mut(str_after_gc, 0).unwrap();
+    m.s.args.push(ba_after_gc);
+    let ctrl = m.dispatch_const::<false>(ba_size_n.0).unwrap();
+    let sz_gc = m.drive::<false>(ctrl).unwrap();
+    assert_eq!(m.as_u64(sz_gc), Some(5));
+
+    // 6. Generalized `nat_wrapper_fields` (`Need::KRight`):
+    //    - Accepts `String.ofByteArray(b1, 0)` vs `String.ofByteArray(b2, 0)` (single non-Prop field).
+    //    - Rejects 2-data-field `Pair2.mk` and indexed `IdxWrap.mk`.
+    let b1 = m.build_bytes_literal(0).unwrap();
+    let b2 = m.build_bytes_literal(1).unwrap();
+    let sw1 = m.alloc(Cell::Data2(str_of_ba_n.0, b1, 0)).unwrap();
+    let sw2 = m.alloc(Cell::Data2(str_of_ba_n.0, b2, 0)).unwrap();
+    assert_eq!(m.nat_wrapper_fields(sw1, sw2), Some((b1, b2)));
+
+    let p1 = m
+        .alloc(Cell::Data2(pair2_mk_n.0, NUM_TAG | 1, NUM_TAG | 2))
+        .unwrap();
+    let p2 = m
+        .alloc(Cell::Data2(pair2_mk_n.0, NUM_TAG | 1, NUM_TAG | 3))
+        .unwrap();
+    assert_eq!(
+        m.nat_wrapper_fields(p1, p2),
+        None,
+        "2-data-field struct MUST NOT match single-data-field KRight wrapper"
+    );
+
+    let iw1 = m.alloc(Cell::Data1(idx_mk_n.0, NUM_TAG | 1)).unwrap();
+    let iw2 = m.alloc(Cell::Data1(idx_mk_n.0, NUM_TAG | 2)).unwrap();
+    assert_eq!(
+        m.nat_wrapper_fields(iw1, iw2),
+        None,
+        "indexed inductive MUST NOT match KRight wrapper"
+    );
+
+    // 7. When `byte_array_expand_ok == false`, `expand_bytes_to_array` & `decompose_rec_major` fail closed.
+    m.byte_array_expand_ok = false;
+    assert!(m.project_data_field_mut(ba_after_gc, 0).is_none());
+    assert!(m.decompose_rec_major(ba_after_gc).is_none());
 }

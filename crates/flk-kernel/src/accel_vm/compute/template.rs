@@ -2,8 +2,8 @@ use super::state::*;
 use crate::nat::NatOp;
 use crate::source::{
     DeclKind, Name, BVAR_MASK, E, HIGH_USE, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64,
-    OPEN_LEVELS, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ,
-    TAG_SORT, TAG_STR,
+    OPEN_LEVELS, TAG_APP, TAG_BVAR, TAG_BYTES, TAG_CONST, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI,
+    TAG_PROJ, TAG_SORT, TAG_STR,
 };
 
 impl<'a> Machine<'a> {
@@ -57,6 +57,7 @@ impl<'a> Machine<'a> {
             || (cdef.need_can_nat && !self.can_nat)
             || (cdef.need_can_bool && !self.can_bool)
             || (cdef.need_string_canonical && !self.string_canonical)
+            || (cdef.need_byte_array_valid && !self.byte_array_valid)
         {
             return CompiledCall::Fallback;
         }
@@ -285,6 +286,7 @@ impl<'a> Machine<'a> {
                     | Cell::Quot(..)
                     | Cell::Family(..)
                     | Cell::TypeConst(_)
+                    | Cell::Bytes(_)
                     | Cell::Slot(..)
                     | Cell::Evacuated(..)
                     | Cell::Alias(_)
@@ -768,10 +770,10 @@ impl<'a> Machine<'a> {
                         && v != 0
                         && matches!(
                             self.s.cells[v as usize],
-                            Cell::Data1(..) | Cell::Data2(..) | Cell::Data(..)
+                            Cell::Data1(..) | Cell::Data2(..) | Cell::Data(..) | Cell::Bytes(_)
                         )
                     {
-                        let Some(fv) = self.project_data_field(v, idx) else {
+                        let Some(fv) = self.project_data_field_mut(v, idx) else {
                             return TemplateExit::Abort;
                         };
                         match finish_val(self, templates, fv, regs) {
@@ -1003,6 +1005,7 @@ impl<'a> Machine<'a> {
                             && (!callee.need_can_nat || self.can_nat)
                             && (!callee.need_can_bool || self.can_bool)
                             && (!callee.need_string_canonical || self.string_canonical)
+                            && (!callee.need_byte_array_valid || self.byte_array_valid)
                         {
                             // Yield to `drive()` for GC before jumping if approaching thresholds.
                             if self.s.cells.len() + 256 >= self.threshold
@@ -1082,6 +1085,7 @@ impl<'a> Machine<'a> {
                                 && (!callee.need_can_nat || self.can_nat)
                                 && (!callee.need_can_bool || self.can_bool)
                                 && (!callee.need_string_canonical || self.string_canonical)
+                                && (!callee.need_byte_array_valid || self.byte_array_valid)
                             {
                                 if need_gc {
                                     for &r in arg_regs.iter().rev() {
@@ -1162,6 +1166,7 @@ impl<'a> Machine<'a> {
             need_nat,
             need_bool,
             need_str,
+            need_ba,
             blocks,
             ops,
             switches,
@@ -1239,6 +1244,7 @@ impl<'a> Machine<'a> {
             need_can_nat: need_nat,
             need_can_bool: need_bool,
             need_string_canonical: need_str,
+            need_byte_array_valid: need_ba,
             memoizable,
         })
     }
@@ -1314,6 +1320,7 @@ pub(super) type StagedTemplate = (
     bool,
     bool,
     bool,
+    bool,
     Vec<TemplateBlock>,
     Vec<TemplateOp>,
     Vec<TemplateSwitch>,
@@ -1374,6 +1381,7 @@ pub(super) struct TemplateCompiler<'m, 'a> {
     need_can_nat: bool,
     need_can_bool: bool,
     need_string_canonical: bool,
+    need_byte_array_valid: bool,
     saw_out_of_scope: bool,
     brec_ctx: Option<BrecRootCtx>,
     brec_nodes: Vec<BrecNode>,
@@ -1395,6 +1403,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
             need_can_nat: false,
             need_can_bool: false,
             need_string_canonical: false,
+            need_byte_array_valid: false,
             saw_out_of_scope: false,
             brec_ctx: None,
             brec_nodes: Vec::new(),
@@ -1492,6 +1501,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
             self.need_can_nat,
             self.need_can_bool,
             self.need_string_canonical,
+            self.need_byte_array_valid,
             self.blocks,
             self.ops,
             self.switches,
@@ -2241,7 +2251,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                     stack.push((val_e, depth));
                     stack.push((n.b(), depth + 1));
                 }
-                TAG_SORT | TAG_PI | TAG_CONST | TAG_NAT | TAG_STR => {}
+                TAG_SORT | TAG_PI | TAG_CONST | TAG_NAT | TAG_STR | TAG_BYTES => {}
                 _ => return None,
             }
         }
@@ -2464,10 +2474,14 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                 _ => None,
             },
             TAG_STR => {
-                if self.m.p.v320 {
+                self.need_string_canonical = true;
+                self.emit_op(block_ops, base_reg, TemplateOp::Closed(e))
+            }
+            TAG_BYTES => {
+                if !self.m.p.v320 {
                     return None;
                 }
-                self.need_string_canonical = true;
+                self.need_byte_array_valid = true;
                 self.emit_op(block_ops, base_reg, TemplateOp::Closed(e))
             }
             TAG_CONST => {
@@ -4687,7 +4701,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
             }
             let n = self.m.p.expr(e);
             match n.tag() {
-                TAG_SORT | TAG_PI | TAG_NAT | TAG_STR | TAG_CONST => {}
+                TAG_SORT | TAG_PI | TAG_NAT | TAG_STR | TAG_BYTES | TAG_CONST => {}
                 TAG_BVAR => {
                     let b = n.b();
                     if b >= depth {
@@ -4745,6 +4759,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         let saved_need_nat = self.need_can_nat;
         let saved_need_bool = self.need_can_bool;
         let saved_need_str = self.need_string_canonical;
+        let saved_need_ba = self.need_byte_array_valid;
 
         let compiled = (|| -> Option<u32> {
             // 1. Verify `T.brecOn = λ p_0..p_{np-1} motive major F => Proj(PProd, 0, go p.. motive major F)`.
@@ -5157,6 +5172,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
             self.need_can_nat = saved_need_nat;
             self.need_can_bool = saved_need_bool;
             self.need_string_canonical = saved_need_str;
+            self.need_byte_array_valid = saved_need_ba;
         }
         compiled
     }

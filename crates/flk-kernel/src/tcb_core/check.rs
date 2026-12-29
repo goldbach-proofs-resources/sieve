@@ -53,6 +53,7 @@ pub(crate) struct Check<'a> {
     // Hot worker heap immediately following scalars.
     pub(crate) h: Heap,
     // Cold fields (only touched on compute, LSP queries, or bounded prim certification).
+    pub(crate) byte_array_expand_valid_after: u32,
     pub(crate) naturals: &'a SharedNaturals,
     pub(crate) compute: Option<ComputeScratch>,
     pub(crate) prim: Primitives,
@@ -119,6 +120,7 @@ impl<'a> Check<'a> {
             string_expand_valid_after: u32::MAX,
             byte_array_valid_after: u32::MAX,
             h,
+            byte_array_expand_valid_after: u32::MAX,
             naturals,
             compute,
             prim,

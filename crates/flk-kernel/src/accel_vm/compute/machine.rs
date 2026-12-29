@@ -13,8 +13,8 @@ use crate::nat::{NatOp, Primitives, MAX_BITS};
 use crate::nat_fast::{self, NatVal};
 use crate::source::{
     DeclKind, Name, ProgramView, BVAR_MASK, E, HIGH_USE, NAT_COLD_BIG, NAT_INLINE_U32,
-    NAT_TABLE_U64, OPEN_LEVELS, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI,
-    TAG_PROJ, TAG_SORT, TAG_STR,
+    NAT_TABLE_U64, OPEN_LEVELS, TAG_APP, TAG_BVAR, TAG_BYTES, TAG_CONST, TAG_LAM, TAG_LET, TAG_NAT,
+    TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
 };
 use crate::types::QuotKind;
 use crate::{Check, Val, ABS, V};
@@ -186,6 +186,8 @@ impl<'a> Machine<'a> {
         limit: u32,
         heap_clear: u64,
         string_canonical: bool,
+        byte_array_valid: bool,
+        byte_array_expand_ok: bool,
         s: &'a mut ComputeScratch,
         short_probe: bool,
     ) -> Self {
@@ -196,6 +198,8 @@ impl<'a> Machine<'a> {
             && limit >= s.session_limit
             && s.session_heap_clear == heap_clear
             && s.session_string_canonical == string_canonical
+            && s.session_byte_array_valid == byte_array_valid
+            && s.session_byte_array_expand_ok == byte_array_expand_ok
             && s.session_can_nat == can_nat
             && s.session_can_bool == can_bool
             && s.session_fin_canonical == fin_canonical
@@ -235,6 +239,8 @@ impl<'a> Machine<'a> {
             fuel,
             short_probe,
             string_canonical,
+            byte_array_valid,
+            byte_array_expand_ok,
             can_nat,
             can_bool,
             fin_canonical,
@@ -295,6 +301,8 @@ impl<'a> Machine<'a> {
             },
             short_probe,
             string_canonical: false,
+            byte_array_valid: false,
+            byte_array_expand_ok: false,
             can_nat,
             can_bool,
             fin_canonical,
@@ -362,6 +370,8 @@ impl<'a> Machine<'a> {
             fuel,
             short_probe: true,
             string_canonical: false,
+            byte_array_valid: false,
+            byte_array_expand_ok: false,
             can_nat,
             can_bool,
             fin_canonical,
@@ -507,12 +517,44 @@ impl<'a> Machine<'a> {
         node.tag() == TAG_CONST && node.a() == nat && node.b() == 0
     }
 
-    /// Lower a canonical Lean 4 string literal (`Val::Str(idx)` / `TAG_STR(idx)`) to
-    /// `String.ofList (List.cons (Char.ofNat c_0) ... List.nil)` strictly under
-    /// verified canonical `String` / `List` / `Char` declarations.
+    #[inline(always)]
+    pub(super) fn p_bytes_opt(&self, i: u32) -> Option<&'a [u8]> {
+        if (i & ABS) != 0 {
+            self.p
+                .strings
+                .get((i & !ABS) as usize)
+                .map(|s| s.as_bytes())
+        } else {
+            self.p.byte_arrays.get(i as usize).map(|b| b.as_ref())
+        }
+    }
+
+    /// Lower a canonical Lean 4 string literal (`Val::Str(idx)` / `TAG_STR(idx)`):
+    /// - Under Lean 4.38 (`v320`): `String.ofByteArray (Cell::Bytes(idx | ABS)) 0` strictly under
+    ///   verified canonical `String` (`has_eta && has_projections`) and `ByteArray`.
+    /// - Pre-`v320`: `String.ofList (List.cons (Char.ofNat c_0) ... List.nil)` strictly under
+    ///   verified canonical `String` / `List` / `Char` declarations.
     pub(super) fn build_string_literal(&mut self, str_idx: u32) -> Option<T> {
-        if self.p.v320 || !self.string_canonical {
+        if !self.string_canonical {
             return None;
+        }
+        if self.p.v320 {
+            if !self.byte_array_valid || (str_idx & ABS) != 0 {
+                return None;
+            }
+            if (str_idx as usize) >= self.p.strings.len() {
+                return None;
+            }
+            let of_ba = self.prim.string_of_byte_array;
+            if of_ba == 0 || of_ba > ID_MASK {
+                return None;
+            }
+            let ix = *self.p.by_name.get(of_ba as usize)?;
+            if ix >= self.limit {
+                return None;
+            }
+            let bytes = self.alloc(Cell::Bytes(str_idx | ABS))?;
+            return self.alloc(Cell::Data2(of_ba, bytes, 0));
         }
         let of_list = self.prim.string_of_list;
         let char_of_nat = self.prim.char_of_nat;
@@ -570,6 +612,68 @@ impl<'a> Machine<'a> {
             self.s.closed.insert(e, t);
         }
         Some(t)
+    }
+
+    /// Lower a canonical Lean 4.38 (`v320`) `ByteArray` literal handle (`Val::Bytes(bi)` / `TAG_BYTES(bi)`).
+    #[inline]
+    pub(super) fn build_bytes_literal(&mut self, bi: u32) -> Option<T> {
+        if !self.p.v320 || !self.byte_array_valid {
+            return None;
+        }
+        self.p_bytes_opt(bi)?;
+        self.alloc(Cell::Bytes(bi))
+    }
+
+    #[inline]
+    pub(super) fn build_bytes_literal_cached(&mut self, e: E, bi: u32) -> Option<T> {
+        if let Some(&cached) = self.s.closed.get(&e) {
+            return Some(cached);
+        }
+        let t = self.build_bytes_literal(bi)?;
+        if self.s.closed.len() < MAX_CLOSED_CACHE {
+            self.s.closed.insert(e, t);
+        }
+        Some(t)
+    }
+
+    /// Lazily expand `proj% ByteArray 0 (Cell::Bytes(bi))` to
+    /// `Array.mk.{0} UInt8 [UInt8.ofNat b_0, ...]` matching `tcb_core::nat::byte_array_lit_data`.
+    pub(super) fn expand_bytes_to_array(&mut self, bi: u32) -> Option<T> {
+        if !self.p.v320 || !self.byte_array_expand_ok || !self.has_canonical_nat() {
+            return None;
+        }
+        let array_mk = self.prim.array_mk;
+        let list_nil = self.prim.list_nil;
+        let list_cons = self.prim.list_cons;
+        let uint8_of_nat = self.prim.uint8_of_nat;
+        if array_mk == 0
+            || list_nil == 0
+            || list_cons == 0
+            || uint8_of_nat == 0
+            || array_mk > ID_MASK
+            || list_nil > ID_MASK
+            || list_cons > ID_MASK
+            || uint8_of_nat > ID_MASK
+        {
+            return None;
+        }
+        for name in [array_mk, list_nil, list_cons, uint8_of_nat] {
+            let ix = *self.p.by_name.get(name as usize)?;
+            if ix >= self.limit {
+                return None;
+            }
+        }
+        let bytes = self.p_bytes_opt(bi)?;
+        if bytes.len() > 65_536 {
+            return None;
+        }
+        let mut list = DATA0_TAG | list_nil;
+        for &b in bytes.iter().rev() {
+            let n = NUM_TAG | u32::from(b);
+            let val = self.alloc(Cell::App(SYM_TAG | uint8_of_nat, n))?;
+            list = self.alloc(Cell::Data2(list_cons, val, list))?;
+        }
+        self.alloc(Cell::Data1(array_mk, list))
     }
 
     /// Classify a source `TAG_APP` expression into 2 cached bits inside `erased_cache`:
@@ -677,6 +781,7 @@ impl<'a> Machine<'a> {
             | Cell::Evacuated(..)
             | Cell::Wide(_)
             | Cell::Big(_)
+            | Cell::Bytes(_)
             | Cell::Shifted(..)
             | Cell::MaskedShift(..)
             | Cell::Power(_)
@@ -719,6 +824,7 @@ impl<'a> Machine<'a> {
             | Cell::Slot(..)
             | Cell::Evacuated(..)
             | Cell::Big(_)
+            | Cell::Bytes(_)
             | Cell::Shifted(..)
             | Cell::MaskedShift(..)
             | Cell::Power(_)
@@ -762,6 +868,7 @@ impl<'a> Machine<'a> {
             | Cell::Slot(..)
             | Cell::Evacuated(..)
             | Cell::Wide(_)
+            | Cell::Bytes(_)
             | Cell::Power(_)
             | Cell::Ones(_)
             | Cell::Inverted(..)
@@ -795,6 +902,7 @@ impl<'a> Machine<'a> {
             | Cell::Slot(..)
             | Cell::Evacuated(..)
             | Cell::Wide(_)
+            | Cell::Bytes(_)
             | Cell::Shifted(..)
             | Cell::MaskedShift(..)
             | Cell::Power(_)
@@ -869,6 +977,7 @@ impl<'a> Machine<'a> {
             | Cell::Slot(..)
             | Cell::Evacuated(..)
             | Cell::Wide(_)
+            | Cell::Bytes(_)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -937,6 +1046,7 @@ impl<'a> Machine<'a> {
             | Cell::Slot(..)
             | Cell::Evacuated(..)
             | Cell::Wide(_)
+            | Cell::Bytes(_)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -992,6 +1102,7 @@ impl<'a> Machine<'a> {
             Cell::Data1(..)
                 | Cell::Data2(..)
                 | Cell::Data(..)
+                | Cell::Bytes(_)
                 | Cell::Wide(_)
                 | Cell::Big(_)
                 | Cell::Shifted(..)
@@ -1000,6 +1111,17 @@ impl<'a> Machine<'a> {
                 | Cell::Ones(_)
                 | Cell::Inverted(..)
         )
+    }
+
+    #[inline(always)]
+    pub(super) fn project_data_field_mut(&mut self, v: T, idx: u32) -> Option<T> {
+        if (v & KIND) != 0 || v == 0 {
+            return None;
+        }
+        if let Cell::Bytes(bi) = self.s.cells[v as usize] {
+            return (idx == 0).then(|| self.expand_bytes_to_array(bi)).flatten();
+        }
+        self.project_data_field(v, idx)
     }
 
     #[inline(always)]
@@ -1030,6 +1152,7 @@ impl<'a> Machine<'a> {
             | Cell::Evacuated(..)
             | Cell::Wide(_)
             | Cell::Big(_)
+            | Cell::Bytes(_)
             | Cell::Shifted(..)
             | Cell::MaskedShift(..)
             | Cell::Power(_)
@@ -1098,7 +1221,7 @@ impl<'a> Machine<'a> {
                         }
                     }
                     Val::Str(i) => self.build_string_literal(i)?,
-                    Val::Bytes(_) => return None,
+                    Val::Bytes(i) => self.build_bytes_literal(i)?,
                     Val::Const(n, _) => {
                         let ix = *self.p.by_name.get(n as usize)?;
                         if ix >= self.limit || n > ID_MASK {
@@ -1297,7 +1420,7 @@ impl<'a> Machine<'a> {
             }
             Need::Project(idx) => {
                 let v = self.deref(val);
-                let field_val = self.project_data_field(v, idx)?;
+                let field_val = self.project_data_field_mut(v, idx)?;
                 Some(Control::Atom(field_val))
             }
             Need::Rec(rec_idx) => self.reduce_rec(rec_idx, val),
@@ -1346,7 +1469,10 @@ impl<'a> Machine<'a> {
             | Need::StdlibListGetIdx
             | Need::StdlibListGetWalk(_)
             | Need::StdlibListLast(_)
-            | Need::StdlibNatLog2) => self.finish_value_cold(need, val),
+            | Need::StdlibNatLog2
+            | Need::ByteArraySize(_)
+            | Need::ByteArrayGetArr(_)
+            | Need::ByteArrayGetIdx(_)) => self.finish_value_cold(need, val),
         }
     }
 
@@ -1522,6 +1648,42 @@ impl<'a> Machine<'a> {
                 let res = self.num(bits.saturating_sub(1))?;
                 Some(Control::Atom(res))
             }
+            Need::ByteArraySize(rhs) => {
+                let v = self.deref(val);
+                if (v & KIND) == 0 && v != 0 {
+                    if let Cell::Bytes(bi) = self.s.cells[v as usize] {
+                        let sz = self.p_bytes_opt(bi)?.len() as u64;
+                        return Some(Control::Atom(self.num(sz)?));
+                    }
+                }
+                self.s.args.push(v);
+                Some(Control::Code(rhs, 0))
+            }
+            Need::ByteArrayGetArr(rhs) => {
+                let v = self.deref(val);
+                if (v & KIND) == 0 && v != 0 {
+                    if let Cell::Bytes(bi) = self.s.cells[v as usize] {
+                        let raw_idx = self.s.args.pop()?;
+                        let idx = self.deref(raw_idx);
+                        if self.is_nat_whnf(idx) {
+                            let out = self.byte_array_get_nat(bi, idx)?;
+                            return Some(Control::Atom(self.num(u64::from(out))?));
+                        }
+                        self.push_frame(Need::ByteArrayGetIdx(bi));
+                        return Some(Control::Atom(idx));
+                    }
+                }
+                self.s.args.push(v);
+                Some(Control::Code(rhs, 0))
+            }
+            Need::ByteArrayGetIdx(bi) => {
+                let idx = self.deref(val);
+                if !self.is_nat_whnf(idx) {
+                    return None;
+                }
+                let out = self.byte_array_get_nat(bi, idx)?;
+                Some(Control::Atom(self.num(u64::from(out))?))
+            }
             Need::Update
             | Need::Observe(_)
             | Need::Succ
@@ -1559,6 +1721,16 @@ impl<'a> Machine<'a> {
             Cell::Data1(name, f0) => Some((name, RecFields::One(f0))),
             Cell::Data2(name, f0, f1) => Some((name, RecFields::Two(f0, f1))),
             Cell::Data(name, fields) => Some((name, RecFields::Packed(fields))),
+            Cell::Bytes(bi) if self.p.v320 && self.byte_array_expand_ok => {
+                let ba_info = self.p.ind(self.prim.byte_array)?;
+                if !ba_info.has_eta() {
+                    return None;
+                }
+                let ba_ctor = *ba_info.ctors.first()?;
+                let arr = self.expand_bytes_to_array(bi)?;
+                Some((ba_ctor, RecFields::One(arr)))
+            }
+            Cell::Bytes(_) => None,
             Cell::Wide(k) => Some((self.prim.succ, RecFields::One(self.num(k - 1)?))),
             Cell::Big(i) => {
                 let pred_limbs = limbs_sub_small(self.s.bigs.limbs(i), 1);
@@ -1941,24 +2113,22 @@ impl<'a> Machine<'a> {
         end.tag() == TAG_SORT && end.b() == 0
     }
 
-    /// Extracts the single `Nat` data field pair from two equal-head `Nat`-wrapper constructors
-    /// (e.g. `Fin.mk val isLt`, where all other fields are syntactically in `Prop`) or two
-    /// equal-head monomorphic `Nat -> Sort _` inductive families (e.g. `Fin n`).
+    /// Extracts the single non-`Prop` data field pair from two equal-head wrapper constructors
+    /// (e.g. `Fin.mk val isLt`, `String.ofByteArray bytes valid`, `Char.mk val valid`,
+    /// `BitVec.ofFin fin`, `Subtype.mk val prop`, where the inductive has `indices == 0` and
+    /// all other fields are syntactically in `Prop`) or two equal-head monomorphic
+    /// `Nat -> Sort _` inductive families (e.g. `Fin n`).
     pub(super) fn nat_wrapper_fields(&mut self, x: T, y: T) -> Option<(T, T)> {
         let x = self.deref(x);
         let y = self.deref(y);
         if x == 0 || y == 0 || (x & KIND) != 0 || (y & KIND) != 0 {
             return None;
         }
-        if !self.has_canonical_nat() {
-            return None;
-        }
         if let (Cell::Family(n, a), Cell::Family(m, b)) =
             (self.s.cells[x as usize], self.s.cells[y as usize])
         {
-            return (n == m).then_some((a, b));
+            return (n == m && self.has_canonical_nat()).then_some((a, b));
         }
-        let nat_n = self.prim.nat;
         let (n, fa_fields) = match self.s.cells[x as usize] {
             Cell::Data1(n, f0) => (n, RecFields::One(f0)),
             Cell::Data2(n, f0, f1) => (n, RecFields::Two(f0, f1)),
@@ -1974,6 +2144,7 @@ impl<'a> Machine<'a> {
             | Cell::Evacuated(..)
             | Cell::Wide(_)
             | Cell::Big(_)
+            | Cell::Bytes(_)
             | Cell::Shifted(..)
             | Cell::MaskedShift(..)
             | Cell::Power(_)
@@ -1999,6 +2170,7 @@ impl<'a> Machine<'a> {
             | Cell::Evacuated(..)
             | Cell::Wide(_)
             | Cell::Big(_)
+            | Cell::Bytes(_)
             | Cell::Shifted(..)
             | Cell::MaskedShift(..)
             | Cell::Power(_)
@@ -2027,10 +2199,14 @@ impl<'a> Machine<'a> {
                 return None;
             }
             let ctor = self.p.ctor(n)?;
+            let ind = self.p.ind(ctor.induct)?;
             let mut t = self.p.decls[ix as usize].ty;
             let mut found: Option<usize> = None;
-            let mut ok = true;
+            let mut ok = ind.indices == 0;
             for _ in 0..ctor.params {
+                if !ok {
+                    break;
+                }
                 let h = self.p.expr(t);
                 if h.tag() != TAG_PI {
                     ok = false;
@@ -2046,15 +2222,12 @@ impl<'a> Machine<'a> {
                         break;
                     }
                     let dom = h.a();
-                    let dh = self.p.expr(dom);
-                    if found.is_none()
-                        && dh.tag() == TAG_CONST
-                        && dh.a() == nat_n
-                        && self.p.lists.get(dh.b()).is_empty()
-                    {
-                        // Store logical 0-based field index.
+                    if self.is_syntactic_prop_type(dom) {
+                        // Proof-irrelevant field; skipped when comparing equal-type values in K-red.
+                    } else if found.is_none() {
+                        // Store logical 0-based index of the unique non-`Prop` data field.
                         found = Some(i as usize);
-                    } else if !self.is_syntactic_prop_type(dom) {
+                    } else {
                         ok = false;
                         break;
                     }
@@ -2130,6 +2303,7 @@ impl<'a> Machine<'a> {
                     match self.s.cells[t as usize] {
                         Cell::Wide(_)
                         | Cell::Big(_)
+                        | Cell::Bytes(_)
                         | Cell::Shifted(..)
                         | Cell::MaskedShift(..)
                         | Cell::Power(_)
@@ -2165,10 +2339,13 @@ impl<'a> Machine<'a> {
                                 && xd != 0
                                 && matches!(
                                     self.s.cells[xd as usize],
-                                    Cell::Data1(..) | Cell::Data2(..) | Cell::Data(..)
+                                    Cell::Data1(..)
+                                        | Cell::Data2(..)
+                                        | Cell::Data(..)
+                                        | Cell::Bytes(_)
                                 )
                             {
-                                let fv = self.project_data_field(xd, idx)?;
+                                let fv = self.project_data_field_mut(xd, idx)?;
                                 ctrl = Control::Atom(fv);
                                 continue 'run;
                             }
@@ -2381,10 +2558,13 @@ impl<'a> Machine<'a> {
                                     && xd != 0
                                     && matches!(
                                         self.s.cells[xd as usize],
-                                        Cell::Data1(..) | Cell::Data2(..) | Cell::Data(..)
+                                        Cell::Data1(..)
+                                            | Cell::Data2(..)
+                                            | Cell::Data(..)
+                                            | Cell::Bytes(_)
                                     )
                                 {
-                                    let fv = self.project_data_field(xd, idx)?;
+                                    let fv = self.project_data_field_mut(xd, idx)?;
                                     ctrl = Control::Atom(fv);
                                     continue 'run;
                                 }
@@ -2408,6 +2588,10 @@ impl<'a> Machine<'a> {
                         }
                         TAG_STR if !SYMBOLIC => {
                             let v = self.build_string_literal_cached(e, node.b())?;
+                            ctrl = Control::Atom(v);
+                        }
+                        TAG_BYTES if !SYMBOLIC => {
+                            let v = self.build_bytes_literal_cached(e, node.b())?;
                             ctrl = Control::Atom(v);
                         }
                         TAG_SORT | TAG_PI => {
@@ -2434,6 +2618,80 @@ impl<'a> Machine<'a> {
         }
     }
 
+    #[inline]
+    fn byte_array_get_nat(&self, bi: u32, idx: T) -> Option<u8> {
+        let bytes = self.p_bytes_opt(bi)?;
+        if let Some(k) = self.as_u64(idx) {
+            return Some(
+                usize::try_from(k)
+                    .ok()
+                    .and_then(|i| bytes.get(i).copied())
+                    .unwrap_or(0),
+            );
+        }
+        // Slow path for symbolic/big `Nat` cells (`Big`, `Power`, `Ones`, `Shifted`,
+        // `MaskedShift`, `Inverted`) so shifted small indices never misread as OOB `0`.
+        let nv = self.as_nat_val(idx)?;
+        let out = nv
+            .to_u64()
+            .and_then(|k| usize::try_from(k).ok())
+            .and_then(|i| bytes.get(i).copied())
+            .unwrap_or(0);
+        Some(out)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn dispatch_byte_array_op(&mut self, name: Name, rhs: E, arity: usize) -> Option<Control> {
+        if name == self.prim.byte_array_size && arity >= 1 {
+            let raw_a = self.s.args.pop()?;
+            let a = self.deref(raw_a);
+            if (a & KIND) == 0 && a != 0 {
+                if let Cell::Bytes(bi) = self.s.cells[a as usize] {
+                    let sz = self.p_bytes_opt(bi)?.len() as u64;
+                    return Some(Control::Atom(self.num(sz)?));
+                }
+                if matches!(
+                    self.s.cells[a as usize],
+                    Cell::Data1(..) | Cell::Data2(..) | Cell::Data(..)
+                ) {
+                    self.s.args.push(a);
+                    return Some(Control::Code(rhs, 0));
+                }
+            }
+            self.push_frame(Need::ByteArraySize(rhs));
+            return Some(Control::Atom(a));
+        }
+        if name == self.prim.byte_array_get_as_nat && arity >= 2 {
+            let raw_a = self.s.args.pop()?;
+            let raw_b = self.s.args.pop()?;
+            let a = self.deref(raw_a);
+            let b = self.deref(raw_b);
+            if (a & KIND) == 0 && a != 0 {
+                if let Cell::Bytes(bi) = self.s.cells[a as usize] {
+                    if self.is_nat_whnf(b) {
+                        let out = self.byte_array_get_nat(bi, b)?;
+                        return Some(Control::Atom(self.num(u64::from(out))?));
+                    }
+                    self.push_frame(Need::ByteArrayGetIdx(bi));
+                    return Some(Control::Atom(b));
+                }
+                if matches!(
+                    self.s.cells[a as usize],
+                    Cell::Data1(..) | Cell::Data2(..) | Cell::Data(..)
+                ) {
+                    self.s.args.push(b);
+                    self.s.args.push(a);
+                    return Some(Control::Code(rhs, 0));
+                }
+            }
+            self.s.args.push(b);
+            self.push_frame(Need::ByteArrayGetArr(rhs));
+            return Some(Control::Atom(a));
+        }
+        Some(Control::Code(rhs, 0))
+    }
+
     pub(super) fn dispatch_const<const SYMBOLIC: bool>(&mut self, name: Name) -> Option<Control> {
         let ix = *self.p.by_name.get(name as usize)?;
         if ix >= self.limit {
@@ -2455,6 +2713,16 @@ impl<'a> Machine<'a> {
                             }
                         }
                     }
+                }
+                if !SYMBOLIC
+                    && self.p.v320
+                    && self.byte_array_valid
+                    && name != 0
+                    && (name == self.prim.byte_array_size
+                        || name == self.prim.byte_array_get_as_nat)
+                    && self.has_canonical_nat()
+                {
+                    return self.dispatch_byte_array_op(name, rhs, arity);
                 }
                 if arity >= 2 {
                     if let Some(op) = self.prim.nat_op(name) {
@@ -2752,6 +3020,7 @@ impl<'a> Machine<'a> {
                 _ => None,
             },
             TAG_STR if !SYMBOLIC => self.build_string_literal_cached(e, node.b()),
+            TAG_BYTES if !SYMBOLIC => self.build_bytes_literal_cached(e, node.b()),
             TAG_BVAR => {
                 let mut idx = node.b();
                 let mut cur = env;
@@ -2857,6 +3126,7 @@ impl<'a> Machine<'a> {
                 | Cell::Lam(..)
                 | Cell::Big(..)
                 | Cell::Wide(..)
+                | Cell::Bytes(_)
                 | Cell::Shifted(..)
                 | Cell::MaskedShift(..)
                 | Cell::Power(..)
@@ -2934,7 +3204,7 @@ impl<'a> Machine<'a> {
         let node = self.p.expr(e);
         if matches!(
             node.tag(),
-            TAG_NAT | TAG_STR | TAG_BVAR | TAG_SORT | TAG_PI | TAG_CONST
+            TAG_NAT | TAG_STR | TAG_BYTES | TAG_BVAR | TAG_SORT | TAG_PI | TAG_CONST
         ) {
             return self.make_thunk::<false>(e, env);
         }
@@ -3191,6 +3461,7 @@ impl<'a> Machine<'a> {
                             | Cell::Data(..)
                             | Cell::Big(..)
                             | Cell::Wide(..)
+                            | Cell::Bytes(_)
                     )
                 {
                     objs[n_objs] = ((k as u32) << 30) | arg;
@@ -3334,6 +3605,7 @@ impl<'a> Machine<'a> {
                     | Cell::Lam(..)
                     | Cell::Big(..)
                     | Cell::Wide(..)
+                    | Cell::Bytes(_)
             )
         {
             self.finish_cap_probe();

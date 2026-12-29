@@ -69,6 +69,9 @@ impl<'a> Machine<'a> {
         if (a & KIND) == 0 && (b & KIND) == 0 {
             return match (self.s.cells[a as usize], self.s.cells[b as usize]) {
                 (Cell::TypeConst(na), Cell::TypeConst(nb)) => na == nb,
+                (Cell::Bytes(i), Cell::Bytes(j)) => self
+                    .p_bytes_opt(i)
+                    .is_some_and(|ba| self.p_bytes_opt(j) == Some(ba)),
                 (Cell::Quot(na, lx), Cell::Quot(nb, ly)) if na == nb => {
                     *visited += 1;
                     if *visited > MAX_PAIRS {
