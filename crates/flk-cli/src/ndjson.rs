@@ -1,31 +1,33 @@
 //! NDJSON / Lean4Lean export verification mode (file, `$IN`, and stdin streaming).
+//!
+//! All NDJSON modes — plain, `--allowed-axioms`, `--check-axioms-of`, `--json`,
+//! `--receipt-out`, `--verify-builtins`, and `--sandbox-strict` — stream directly into
+//! `DirectProgram` (eliminating `GlobalArena` dual residency and `NdjsonParser<GlobalArena>`
+//! binary monomorphization).
 
 use std::env;
 use std::io::{self, Read};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::builtins_audit::{verify_builtins_direct, verify_builtins_view};
+use crate::builtins_audit::verify_builtins_direct;
 use flk_frontend::axiom_audit::ndjson_error_to_outcome;
 use flk_frontend::io::check_file_v2;
 use flk_frontend::parse::ndjson::{
-    parse_ndjson_file_bounded, parse_ndjson_file_direct_bounded,
-    parse_ndjson_reader_direct_with_summary, parse_ndjson_reader_with_summary, NdjsonStreamSummary,
+    parse_ndjson_file_direct_bounded_with_threads, parse_ndjson_reader_direct_with_summary,
+    NdjsonStreamSummary,
 };
 use flk_frontend::parse::olean_loader::DEFAULT_MAX_NDJSON_FILE_BYTES;
 use flk_frontend::receipt::ReceiptInput;
-use flk_ir::arena::intern::GlobalArena;
 use flk_ir::types::{KernelError, KernelOutcome};
 use flk_kernel::decl::{CheckConfig, CheckStats};
-use flk_kernel::{
-    check_arena_v2_consuming_with_post_check, check_direct_program, CheckPolicy, DirectProgram,
-};
+use flk_kernel::{check_direct_program, CheckPolicy, DirectProgram};
 
 use crate::args::{effective_thread_count, CliArgs, RunMode};
 use crate::report::{
-    audit_axioms, build_verifier_flags, canonical_input_file_path, collect_receipt_data,
-    empty_audit_report, finish_run, peak_rss_mib, AxiomAuditReport, ReceiptCollectOpts,
-    ReceiptData, RunReport,
+    audit_axioms_direct, build_verifier_flags, canonical_input_file_path,
+    collect_receipt_data_direct, empty_audit_report, finish_run, peak_rss_mib, AxiomAuditReport,
+    ReceiptCollectOpts, ReceiptData, RunReport,
 };
 use crate::sandbox_linux;
 
@@ -70,8 +72,8 @@ pub(crate) fn read_bounded_stdin<R: Read>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn check_ndjson_parse_result_for_audit(
-    parse_result: Result<GlobalArena, KernelError>,
+pub(crate) fn check_ndjson_direct_for_audit(
+    parse_result: Result<DirectProgram, KernelError>,
     summary: &NdjsonStreamSummary,
     empty_file_msg: &'static str,
     config: CheckConfig,
@@ -104,9 +106,7 @@ pub(crate) fn check_ndjson_parse_result_for_audit(
                 wall_start.map_or(Duration::ZERO, |t| t.elapsed()),
             )
         }
-        Ok(mut arena) => {
-            arena.finalize_readonly();
-            arena.drop_expr_intern_tables();
+        Ok(program) => {
             if sandbox_strict {
                 if let Err(msg) = sandbox_linux::apply_strict_sandbox() {
                     return (
@@ -119,38 +119,19 @@ pub(crate) fn check_ndjson_parse_result_for_audit(
                 }
             }
             let mut pre_audit_outcome = KernelOutcome::Accepted;
-            let audit = audit_axioms(
-                &arena,
-                RunMode::Ndjson,
-                &[],
-                allowed,
-                check_axioms_of,
-                &mut pre_audit_outcome,
-            );
+            let audit =
+                audit_axioms_direct(&program, allowed, check_axioms_of, &mut pre_audit_outcome);
             let receipt_data = if receipt_summary_needed {
-                collect_receipt_data(
-                    &arena,
-                    RunMode::Ndjson,
-                    &[],
-                    None,
-                    &[],
-                    check_axioms_of,
-                    None,
-                    &[],
-                    audit.as_ref(),
-                    receipt_opts,
-                )
+                collect_receipt_data_direct(&program, check_axioms_of, audit.as_ref(), receipt_opts)
             } else {
                 ReceiptData::default()
             };
-            let (mut outcome, stats) =
-                check_arena_v2_consuming_with_post_check(&mut arena, config, |view| {
-                    if verify_builtins_flag {
-                        verify_builtins_view(view).map(|_| ())
-                    } else {
-                        Ok(())
-                    }
-                });
+            let (mut outcome, stats) = check_direct_program(&program, config);
+            if verify_builtins_flag && matches!(outcome, KernelOutcome::Accepted) {
+                if let Err(err) = verify_builtins_direct(&program) {
+                    outcome = KernelOutcome::Rejected(err);
+                }
+            }
             if matches!(outcome, KernelOutcome::Accepted) {
                 outcome = pre_audit_outcome;
             }
@@ -164,47 +145,6 @@ pub(crate) fn check_ndjson_parse_result_for_audit(
             ReceiptData::default(),
             wall_start.map_or(Duration::ZERO, |t| t.elapsed()),
         ),
-    }
-}
-
-pub(crate) fn check_ndjson_direct_parse_result(
-    parse_result: Result<DirectProgram, KernelError>,
-    summary: &NdjsonStreamSummary,
-    empty_file_msg: &'static str,
-    config: CheckConfig,
-    verify_builtins_flag: bool,
-    sandbox_strict: bool,
-) -> (KernelOutcome, CheckStats) {
-    match parse_result {
-        Ok(_) if !summary.has_records => {
-            let msg = if summary.bytes_read == 0 {
-                empty_file_msg
-            } else {
-                "empty ndjson input"
-            };
-            (
-                KernelOutcome::Rejected(KernelError::new("EMPTY_INPUT", msg)),
-                CheckStats::default(),
-            )
-        }
-        Ok(program) => {
-            if sandbox_strict {
-                if let Err(msg) = sandbox_linux::apply_strict_sandbox() {
-                    return (
-                        KernelOutcome::Declined(format!("sandbox error: {msg}")),
-                        CheckStats::default(),
-                    );
-                }
-            }
-            let (mut outcome, stats) = check_direct_program(&program, config);
-            if verify_builtins_flag && matches!(outcome, KernelOutcome::Accepted) {
-                if let Err(err) = verify_builtins_direct(&program) {
-                    outcome = KernelOutcome::Rejected(err);
-                }
-            }
-            (outcome, stats)
-        }
-        Err(e) => (ndjson_error_to_outcome(e), CheckStats::default()),
     }
 }
 
@@ -241,47 +181,12 @@ pub(crate) fn check_ndjson_file_for_audit(
         }
     };
 
-    if allowed.is_none() && check_axioms_of.is_empty() && !receipt_summary_needed {
-        let (parse_result, summary) = match parse_ndjson_file_direct_bounded(
-            Path::new(path),
-            DEFAULT_MAX_NDJSON_FILE_BYTES,
-            include_inputs,
-            config.policy,
-        ) {
-            Ok(res) => res,
-            Err(e) => {
-                return (
-                    stream_error_outcome(e),
-                    CheckStats::default(),
-                    None,
-                    Vec::new(),
-                    ReceiptData::default(),
-                    wall_start.elapsed(),
-                );
-            }
-        };
-        let (outcome, stats) = check_ndjson_direct_parse_result(
-            parse_result,
-            &summary,
-            "empty file",
-            config,
-            verify_builtins_flag,
-            sandbox_strict,
-        );
-        return (
-            outcome,
-            stats,
-            None,
-            make_inputs(&summary),
-            ReceiptData::default(),
-            wall_start.elapsed(),
-        );
-    }
-
-    let (parse_result, summary) = match parse_ndjson_file_bounded(
+    let (parse_result, summary) = match parse_ndjson_file_direct_bounded_with_threads(
         Path::new(path),
         DEFAULT_MAX_NDJSON_FILE_BYTES,
         include_inputs,
+        config.policy,
+        config.num_threads,
     ) {
         Ok(res) => res,
         Err(e) => {
@@ -295,7 +200,7 @@ pub(crate) fn check_ndjson_file_for_audit(
             );
         }
     };
-    let (outcome, stats, audit, receipt_data, total_wall) = check_ndjson_parse_result_for_audit(
+    let (outcome, stats, audit, receipt_data, total_wall) = check_ndjson_direct_for_audit(
         parse_result,
         &summary,
         "empty file",
@@ -386,62 +291,13 @@ pub(crate) fn read_ndjson_from_reader_for_receipt_inner<R: Read>(
     receipt_opts: ReceiptCollectOpts,
     wall_start: Instant,
 ) -> NdjsonReadOutcome {
-    if !audit_needed && !receipt_summary_needed {
-        let (parse_result, summary) = match parse_ndjson_reader_direct_with_summary(
-            reader,
-            0,
-            DEFAULT_MAX_NDJSON_FILE_BYTES,
-            "<stdin>",
-            include_inputs,
-            config.policy,
-        ) {
-            Ok(res) => res,
-            Err(e) => {
-                return NdjsonReadOutcome {
-                    outcome: stream_error_outcome(e),
-                    stats: CheckStats::default(),
-                    audit: None,
-                    inputs: Vec::new(),
-                    receipt_data: ReceiptData::default(),
-                    total_wall: wall_start.elapsed(),
-                };
-            }
-        };
-        let (outcome, stats) = check_ndjson_direct_parse_result(
-            parse_result,
-            &summary,
-            "empty ndjson input",
-            config,
-            verify_builtins_flag,
-            sandbox_strict,
-        );
-        let total_wall = wall_start.elapsed();
-        let inputs = if include_inputs {
-            vec![ReceiptInput {
-                kind: "ndjson".to_string(),
-                path: "<stdin>".to_string(),
-                bytes: summary.bytes_read,
-                sha256: summary.sha256.unwrap_or_default(),
-            }]
-        } else {
-            Vec::new()
-        };
-        return NdjsonReadOutcome {
-            outcome,
-            stats,
-            audit: None,
-            inputs,
-            receipt_data: ReceiptData::default(),
-            total_wall,
-        };
-    }
-
-    let (parse_result, summary) = match parse_ndjson_reader_with_summary(
+    let (parse_result, summary) = match parse_ndjson_reader_direct_with_summary(
         reader,
         0,
         DEFAULT_MAX_NDJSON_FILE_BYTES,
         "<stdin>",
         include_inputs,
+        config.policy,
     ) {
         Ok(res) => res,
         Err(e) => {
@@ -455,7 +311,7 @@ pub(crate) fn read_ndjson_from_reader_for_receipt_inner<R: Read>(
             };
         }
     };
-    let (outcome, stats, audit, receipt_data, total_wall) = check_ndjson_parse_result_for_audit(
+    let (outcome, stats, audit, receipt_data, total_wall) = check_ndjson_direct_for_audit(
         parse_result,
         &summary,
         "empty ndjson input",
@@ -470,8 +326,13 @@ pub(crate) fn read_ndjson_from_reader_for_receipt_inner<R: Read>(
     );
     let mut inputs = Vec::new();
     if include_inputs {
+        let kind = if audit_needed || receipt_summary_needed {
+            "ndjson_stdin"
+        } else {
+            "ndjson"
+        };
         inputs.push(ReceiptInput {
-            kind: "ndjson_stdin".to_string(),
+            kind: kind.to_string(),
             path: "<stdin>".to_string(),
             bytes: summary.bytes_read,
             sha256: summary.sha256.unwrap_or_default(),

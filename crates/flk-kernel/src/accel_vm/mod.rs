@@ -584,38 +584,41 @@ pub(crate) mod scheduler {
                 return (err.into_outcome(), stats);
             }
         };
-        let program = owned.view(arena);
-        stats.unsafe_skipped = program.unsafe_skipped;
-        stats.trust_axioms = program.trust_axioms;
-        stats.inductive_blocks = program.inductive_block_count;
-        stats.dag_time = setup_start.elapsed();
+        let outcome = {
+            let program = owned.view(arena);
+            stats.unsafe_skipped = program.unsafe_skipped;
+            stats.trust_axioms = program.trust_axioms;
+            stats.inductive_blocks = program.inductive_block_count;
+            stats.dag_time = setup_start.elapsed();
 
-        let check_start = Timer::now();
-        let prim = Primitives::new(&program);
-        let naturals = SharedNaturals::default();
-        let checked_res =
-            run_program_phases(&program, &prim, &naturals, 1, config.session_budget_mib);
-        stats.check_time = check_start.elapsed();
-        match checked_res {
-            Ok(checked) => {
-                stats.safe_checked = checked;
-                if let Some(decline_name) = program.first_decline {
-                    return (
+            let check_start = Timer::now();
+            let prim = Primitives::new(&program);
+            let naturals = SharedNaturals::default();
+            let checked_res =
+                run_program_phases(&program, &prim, &naturals, 1, config.session_budget_mib);
+            stats.check_time = check_start.elapsed();
+            match checked_res {
+                Ok(checked) => {
+                    stats.safe_checked = checked;
+                    if let Some(decline_name) = program.first_decline {
                         KernelOutcome::Declined(format!(
                             "unsupported compiler axiom: {}",
                             format_name(arena, decline_name)
-                        )),
-                        stats,
-                    );
+                        ))
+                    } else {
+                        let audit_view = crate::audit_support::AuditProgramView::new(&program);
+                        if let Err(err) = post_check(&audit_view) {
+                            KernelOutcome::Rejected(err)
+                        } else {
+                            KernelOutcome::Accepted
+                        }
+                    }
                 }
-                let audit_view = crate::audit_support::AuditProgramView::new(&program);
-                if let Err(err) = post_check(&audit_view) {
-                    return (KernelOutcome::Rejected(err), stats);
-                }
-                (KernelOutcome::Accepted, stats)
+                Err(e) => e.into_outcome(),
             }
-            Err(e) => (e.into_outcome(), stats),
-        }
+        };
+        arena.release_expr_hot_and_tables();
+        (outcome, stats)
     }
 
     pub fn check_arena_v2(arena: &GlobalArena, config: CheckConfig) -> (KernelOutcome, CheckStats) {

@@ -183,8 +183,8 @@ impl<'a> PrettyPrinter<'a> {
 
     fn expr_is_dep_body(&self, body: ExprId) -> bool {
         let idx = body.0 as usize;
-        if let Some(&uses) = self.arena.expr_uses.get(idx) {
-            return (uses & 1) != 0;
+        if let Some(node) = self.arena.exprs.nodes.get(idx) {
+            return (node.uses & 1) != 0;
         }
         self.arena
             .try_get_expr(body)
@@ -300,7 +300,7 @@ impl<'a> PrettyPrinter<'a> {
                 let levels = self.arena.get_const_levels(id);
                 if !levels.is_empty() {
                     out.push_str(".{");
-                    for (i, &lv) in levels.iter().enumerate() {
+                    for (i, lv) in levels.iter().enumerate() {
                         if i > 0 {
                             out.push_str(", ");
                         }

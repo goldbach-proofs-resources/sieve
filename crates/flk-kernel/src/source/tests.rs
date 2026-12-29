@@ -1,14 +1,12 @@
 use super::classify::*;
 use super::lower::*;
 use super::*;
-use crate::arena::intern::{expr_uses, GlobalArena};
+use crate::arena::intern::GlobalArena;
 use crate::types::{
-    packed_tag, BinderInfo, Decl, DefinitionSafety, ExprId, ExprTag, LevelNode, NameId, PackedExpr,
-    ReducibilityHints,
+    BinderInfo, Decl, DefinitionSafety, ExprHot, ExprId, ExprTag, KernelOutcome, LevelId,
+    LevelNode, NameId, ReducibilityHints,
 };
 use crate::CheckPolicy;
-
-use crate::types::{ExprHot, KernelOutcome, LevelId};
 
 #[test]
 fn ind205_const_name_out_of_bounds_28bit_alias_rejected() {
@@ -55,16 +53,16 @@ fn ind205_const_name_out_of_bounds_28bit_alias_rejected() {
         is_unsafe: false,
     });
 
-    // 1. Parallel translation path (`translate_exprs_parallel` directly, plus `from_arena`).
+    // 1. Parallel validation path (`sync_exprs_parallel` directly, plus `from_arena`).
     #[cfg(feature = "native-io")]
     {
         let mut par = OwnedProgram::new();
         let err_par_direct = par
-            .translate_exprs_parallel(&a, 2)
-            .expect_err("forged 28-bit aliasing Const must fail translate_exprs_parallel");
+            .sync_exprs_parallel(&a, 2)
+            .expect_err("forged 28-bit aliasing Const must fail sync_exprs_parallel");
         assert!(
             matches!(err_par_direct.into_outcome(), KernelOutcome::Rejected(ref e) if e.code == "INVALID_NAME"),
-            "expected INVALID_NAME from translate_exprs_parallel"
+            "expected INVALID_NAME from sync_exprs_parallel"
         );
     }
     let err_par = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 2)
@@ -113,16 +111,16 @@ fn ind205_from_arena_subset_rejects_cycles_and_accepts_diamonds() {
         let owned = OwnedProgram::from_arena_subset(&a, &[did])
             .expect("valid shared DAG diamond must succeed");
         assert_eq!(owned.decls.len(), 1);
-        assert!((owned.decls[0].ty as usize) < owned.nodes.len());
+        assert!((owned.decls[0].ty as usize) < owned.owned_exprs().nodes.len());
     }
 
-    // 2. Direct self-cycle: `e = App(e, e)` (in normal `PackedExpr` storage).
+    // 2. Direct self-cycle: `e = App(e, e)` (in normal `SrcNode` storage).
     {
         let mut a = GlobalArena::new();
-        let cyc_id = ExprId(a.expr_packed.len() as u32);
-        a.expr_packed
-            .push(PackedExpr::new(packed_tag::APP, cyc_id.0, cyc_id.0).raw());
-        a.expr_uses.push(0);
+        let cyc_id = ExprId(a.exprs.nodes.len() as u32);
+        a.exprs
+            .nodes
+            .push(SrcNode::new(TAG_APP, cyc_id.0, cyc_id.0, 0));
         let n = a.intern_name_str(NameId::ANONYMOUS, "SelfCycle");
         let did = a.push_decl(Decl::Axiom {
             name: n,
@@ -143,7 +141,7 @@ fn ind205_from_arena_subset_rejects_cycles_and_accepts_diamonds() {
     {
         let mut a = GlobalArena::new();
         let prop = a.intern_sort(LevelId::ZERO);
-        let e0 = ExprId(a.expr_packed.len() as u32);
+        let e0 = ExprId(a.exprs.nodes.len() as u32);
         let e1 = ExprId(e0.0 + 1);
         a.push_forged_expr_hot(
             ExprHot {
@@ -194,22 +192,10 @@ fn issue389_p1_mdata_error_rolls_back_mdata_tables_cleanly() {
         for _ in 0..prefix_extra {
             cur = a.intern_app(cur, prop);
         }
-        let prefix_len = a.expr_packed.len();
+        let prefix_len = a.exprs.nodes.len();
         // Add a valid MData followed by an out-of-bounds MData in the new tail.
-        let valid_mdata_id = a
-            .push_forged_expr_hot(
-                ExprHot {
-                    tag: ExprTag::MData,
-                    flags: 0,
-                    loose_bvar_range: 0,
-                    a: prop.0,
-                    b: 0,
-                    c: 0,
-                },
-                0,
-            )
-            .0;
-        let bad_mdata_id = a.expr_packed.len() as u32;
+        let valid_mdata_id = a.intern_mdata(prop).0;
+        let bad_mdata_id = a.exprs.nodes.len() as u32;
         a.push_forged_expr_hot(
             ExprHot {
                 tag: ExprTag::MData,
@@ -221,7 +207,7 @@ fn issue389_p1_mdata_error_rolls_back_mdata_tables_cleanly() {
             },
             0,
         );
-        // Also include a LetE in the failing tail to verify auxiliary tables roll back too.
+        // Also include a LetE in the failing tail.
         a.push_forged_expr_hot(
             ExprHot {
                 tag: ExprTag::LetE,
@@ -236,8 +222,7 @@ fn issue389_p1_mdata_error_rolls_back_mdata_tables_cleanly() {
         (a, prefix_len)
     };
 
-    // 1. Sequential `sync_exprs_up_to` failure must roll back `mdata_bits`, `mdata_target`,
-    // `has_any_mdata`, `exprs`, and `lets` cleanly.
+    // 1. Sequential `sync_exprs_up_to` failure must leave `synced_exprs` untouched.
     {
         let (a, prefix_len) = build_bad_mdata_arena(4);
         let mut owned = OwnedProgram::new();
@@ -245,21 +230,16 @@ fn issue389_p1_mdata_error_rolls_back_mdata_tables_cleanly() {
             .sync_exprs_up_to(&a, prefix_len)
             .expect("clean prefix");
         let err = owned
-            .sync_exprs_up_to(&a, a.expr_packed.len())
+            .sync_exprs_up_to(&a, a.exprs.nodes.len())
             .expect_err("malformed MData must fail sync_exprs_up_to");
         assert!(matches!(
             err.into_outcome(),
             KernelOutcome::Rejected(ref e) if e.code == "INVALID_EXPR"
         ));
         assert_eq!(owned.synced_exprs, prefix_len);
-        assert_eq!(owned.nodes.len(), prefix_len);
-        assert!(owned.lets.is_empty());
-        assert!(!owned.has_any_mdata);
-        assert!(owned.mdata_target.is_empty());
-        assert!(owned.mdata_bits.iter().all(|&w| w == 0));
     }
 
-    // 2. Parallel `translate_exprs_range_parallel` failure must likewise leave zero stale state.
+    // 2. Parallel `sync_exprs_up_to_parallel` failure must likewise leave `synced_exprs` untouched.
     #[cfg(feature = "native-io")]
     {
         let (a, prefix_len) = build_bad_mdata_arena(4);
@@ -268,18 +248,13 @@ fn issue389_p1_mdata_error_rolls_back_mdata_tables_cleanly() {
             .sync_exprs_up_to(&a, prefix_len)
             .expect("clean prefix");
         let err = owned
-            .translate_exprs_range_parallel(&a, a.expr_packed.len(), 2)
-            .expect_err("malformed MData must fail translate_exprs_range_parallel");
+            .sync_exprs_up_to_parallel(&a, a.exprs.nodes.len(), 2)
+            .expect_err("malformed MData must fail sync_exprs_up_to_parallel");
         assert!(matches!(
             err.into_outcome(),
             KernelOutcome::Rejected(ref e) if e.code == "INVALID_EXPR"
         ));
         assert_eq!(owned.synced_exprs, prefix_len);
-        assert_eq!(owned.nodes.len(), prefix_len);
-        assert!(owned.lets.is_empty());
-        assert!(!owned.has_any_mdata);
-        assert!(owned.mdata_target.is_empty());
-        assert!(owned.mdata_bits.iter().all(|&w| w == 0));
     }
 }
 
@@ -337,8 +312,14 @@ fn pr436_subset_partial_sentinel_preserves_by_name_and_check_invariants() {
     assert_eq!(owned.by_name[n_unsf.0 as usize], SKIPPED_UNSAFE);
 
     // `flag_for_encoded` and `rebuild_name_flags` must not index empty `compiler_partials`.
-    assert_eq!(owned.flag_for_encoded(SKIPPED_PARTIAL), 0);
-    assert_eq!(owned.flag_for_encoded(SKIPPED_UNSAFE), 0);
+    assert_eq!(
+        owned.flag_for_encoded(&owned.owned_exprs().nodes, SKIPPED_PARTIAL),
+        0
+    );
+    assert_eq!(
+        owned.flag_for_encoded(&owned.owned_exprs().nodes, SKIPPED_UNSAFE),
+        0
+    );
     owned.rebuild_name_flags(&a.levels);
     assert_eq!(owned.name_flags[n_part.0 as usize], 0);
     assert_eq!(owned.name_flags[n_unsf.0 as usize], 0);
@@ -423,12 +404,14 @@ fn issue425_from_arena_consuming_zero_copy_parity_and_oob_rejection() {
         let con_owned =
             OwnedProgram::from_arena_consuming(&mut consumed, CheckPolicy::StrictArena, workers)
                 .unwrap();
-        assert!(consumed.expr_packed.is_empty());
-        assert!(consumed.decls.is_empty());
-        assert_eq!(con_owned.nodes, ref_owned.nodes);
-        assert_eq!(con_owned.lets, ref_owned.lets);
-        assert_eq!(con_owned.projs, ref_owned.projs);
-        assert_eq!(con_owned.nat64s, ref_owned.nat64s);
+        assert!(consumed.cold_binders.is_empty());
+        assert!(consumed.expr_wide.binder_entries.is_empty());
+        let ref_view = ref_owned.view(&base);
+        let con_view = con_owned.view(&consumed);
+        assert_eq!(con_view.nodes, ref_view.nodes);
+        assert_eq!(con_view.lets, ref_view.lets);
+        assert_eq!(con_view.projs, ref_view.projs);
+        assert_eq!(con_view.nat64s, ref_view.nat64s);
         assert_eq!(con_owned.decls.len(), ref_owned.decls.len());
         for (c, r) in con_owned.decls.iter().zip(ref_owned.decls.iter()) {
             assert_eq!(c.name, r.name);
@@ -438,9 +421,7 @@ fn issue425_from_arena_consuming_zero_copy_parity_and_oob_rejection() {
 
     // OOB Sort level rejected cleanly by `from_arena_consuming`.
     let mut bad = GlobalArena::new_uninterned();
-    bad.expr_packed
-        .push(PackedExpr::new(packed_tag::SORT, 0, 999).raw());
-    bad.expr_uses.push(0);
+    bad.exprs.nodes.push(SrcNode::new(TAG_SORT, 0, 999, 0));
     let err = OwnedProgram::from_arena_consuming(&mut bad, CheckPolicy::StrictArena, 1)
         .err()
         .expect("OOB Sort level must fail from_arena_consuming");
@@ -451,9 +432,17 @@ fn issue425_from_arena_consuming_zero_copy_parity_and_oob_rejection() {
 
     // Cyclic MData rejected cleanly by `from_arena_consuming`.
     let mut cyc = GlobalArena::new_uninterned();
-    cyc.expr_packed
-        .push(PackedExpr::new(packed_tag::MDATA, 0, 0).raw());
-    cyc.expr_uses.push(0);
+    cyc.push_forged_expr_hot(
+        ExprHot {
+            tag: ExprTag::MData,
+            flags: 0,
+            loose_bvar_range: 0,
+            a: 0,
+            b: 0,
+            c: 0,
+        },
+        0,
+    );
     let err = OwnedProgram::from_arena_consuming(&mut cyc, CheckPolicy::StrictArena, 1)
         .err()
         .expect("cyclic MData must fail from_arena_consuming");
@@ -469,34 +458,24 @@ fn pr459_p0_consuming_parallel_singleton_in_const_spans_no_panic() {
     let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
     let nc = a.intern_name_str(NameId::ANONYMOUS, "C");
     let lu = a.intern_level(LevelNode::Param(nu));
-    // Push >= 65_536 expressions so `from_arena_consuming` runs the parallel path.
+    // Push >= 65_536 expressions so `from_arena_consuming` runs the parallel validation path.
     for _ in 0..65_540 {
-        a.expr_packed
-            .push(PackedExpr::new(packed_tag::SORT, 0, LevelId::ZERO.0).raw());
-        a.expr_uses.push(0);
+        a.exprs
+            .nodes
+            .push(SrcNode::new(TAG_SORT, 0, LevelId::ZERO.0, 0));
     }
-    // Explicitly store a `count == 1` span with `lid < SINGLETON_CAP` AND a `count == 0` span
-    // inside `const_spans` (previously panicked OOB on `remap[SINGLETON_BIT | lid]` in parallel path).
-    a.cold_levels.push(lu);
-    a.expr_wide.const_spans.push((0, 1)); // span_id = 1
-    a.expr_wide.const_spans.push((0, 0)); // span_id = 2
-    let c1_idx = a.expr_packed.len();
-    a.expr_packed
-        .push(PackedExpr::new(packed_tag::CONST, nc.0, 1).raw());
-    a.expr_uses.push(expr_uses::OPEN_LEVELS);
-    let c0_idx = a.expr_packed.len();
-    a.expr_packed
-        .push(PackedExpr::new(packed_tag::CONST, nc.0, 2).raw());
-    a.expr_uses.push(0);
+    let c1_id = a.push_uninterned_const(nc, &[lu]);
+    let c0_id = a.push_uninterned_const(nc, &[]);
 
     let owned = OwnedProgram::from_arena_consuming(&mut a, CheckPolicy::StrictArena, 4)
-        .expect("parallel consuming lowering must handle singleton/empty const_spans");
-    let c1 = owned.nodes[c1_idx];
-    let c0 = owned.nodes[c0_idx];
+        .expect("parallel consuming validation must handle singleton/empty Const lists");
+    let view = owned.view(&a);
+    let c1 = view.nodes[c1_id.0 as usize];
+    let c0 = view.nodes[c0_id.0 as usize];
     assert_eq!(c1.tag(), TAG_CONST);
-    assert_eq!(owned.lists.get(c1.b()), &[lu.0]);
+    assert_eq!(view.lists.get(c1.b()), &[lu.0]);
     assert_eq!(c0.tag(), TAG_CONST);
-    assert!(owned.lists.get(c0.b()).is_empty());
+    assert!(view.lists.get(c0.b()).is_empty());
 }
 
 #[test]
@@ -504,14 +483,13 @@ fn pr459_p1_consuming_unvalidated_arena_with_extra_theorems_rejects_cleanly() {
     use crate::arena::intern::InductiveBlockSpan;
     use crate::decl::CheckConfig;
 
-    // 1. Invalid packed tag (14) + non-empty `extra_theorems` -> clean Reject, zero panic.
+    // 1. Invalid SrcNode tag (14) + non-empty `extra_theorems` -> clean Reject, zero panic.
     {
         let mut a = GlobalArena::new_uninterned();
         let nt = a.intern_name_str(NameId::ANONYMOUS, "T");
         let prop = a.intern_sort(LevelId::ZERO);
-        let bad_expr = ExprId(a.expr_packed.len() as u32);
-        a.expr_packed.push(PackedExpr::new(14, 0, 0).raw());
-        a.expr_uses.push(0);
+        let bad_expr = ExprId(a.exprs.nodes.len() as u32);
+        a.exprs.nodes.push(SrcNode::new(14, 0, 0, 0));
         let td = Decl::Theorem {
             name: nt,
             level_params: Box::new([]),
@@ -528,19 +506,17 @@ fn pr459_p1_consuming_unvalidated_arena_with_extra_theorems_rejects_cleanly() {
         );
     }
 
-    // 2. OOB `WIDE` overflow index + non-empty `extra_theorems` -> clean Reject, zero panic.
+    // 2. Forged OOB LetE index + non-empty `extra_theorems` -> clean Reject, zero panic.
     {
         let mut a = GlobalArena::new_uninterned();
         let nt = a.intern_name_str(NameId::ANONYMOUS, "TWide");
         let prop = a.intern_sort(LevelId::ZERO);
-        let bad_wide = ExprId(a.expr_packed.len() as u32);
-        a.expr_packed
-            .push(PackedExpr::new(packed_tag::WIDE, 0, 999).raw());
-        a.expr_uses.push(0);
+        let bad_let = ExprId(a.exprs.nodes.len() as u32);
+        a.exprs.nodes.push(SrcNode::new(TAG_LET, 999, prop.0, 0));
         let td = Decl::Theorem {
             name: nt,
             level_params: Box::new([]),
-            ty: bad_wide,
+            ty: bad_let,
             val: prop,
             all: Box::new([nt]),
         };
@@ -638,42 +614,21 @@ fn pr459_p1_consuming_unvalidated_arena_with_extra_theorems_rejects_cleanly() {
 
 #[test]
 fn pr459_p1_consuming_expr_uses_len_mismatch_and_unreferenced_oob_lets_mdata() {
-    // 1. Truncated `expr_uses` must fail closed (`INVALID_EXPR`), never defaulting to 0.
-    {
-        let mut a = GlobalArena::new_uninterned();
-        let bv0 = a.intern_bvar(0);
-        let nt = a.intern_name_str(NameId::ANONYMOUS, "Loose");
-        a.push_decl(Decl::Axiom {
-            name: nt,
-            level_params: Box::new([]),
-            ty: bv0,
-            is_unsafe: false,
-        });
-        a.expr_uses.clear();
-        let err = OwnedProgram::from_arena_consuming(&mut a, CheckPolicy::StrictArena, 1)
-            .err()
-            .expect("expr_uses len mismatch must fail closed");
-        assert!(matches!(
-            err.into_outcome(),
-            KernelOutcome::Rejected(ref e) if e.code == "INVALID_EXPR"
-        ));
-    }
-
-    // 2. Unreferenced OOB `expr_wide.lets` entry with `MData` must not panic in sequential or parallel paths.
+    // Unreferenced OOB `exprs.lets` entry with `MData` must not panic in sequential or parallel paths.
     for (extra_nodes, workers) in [(0usize, 1usize), (65_540usize, 4usize)] {
         let mut a = GlobalArena::new_uninterned();
         let prop = a.intern_sort(LevelId::ZERO);
         for _ in 0..extra_nodes {
-            a.expr_packed
-                .push(PackedExpr::new(packed_tag::SORT, 0, LevelId::ZERO.0).raw());
-            a.expr_uses.push(0);
+            a.exprs
+                .nodes
+                .push(SrcNode::new(TAG_SORT, 0, LevelId::ZERO.0, 0));
         }
         let _md = a.intern_mdata(prop);
-        // Push an unreferenced out-of-bounds entry into `expr_wide.lets`.
-        a.expr_wide.lets.push((999_999, 999_999));
+        // Push an unreferenced out-of-bounds entry into `exprs.lets`.
+        a.exprs.lets.push((999_999, 999_999));
         let owned = OwnedProgram::from_arena_consuming(&mut a, CheckPolicy::StrictArena, workers)
-            .expect("unreferenced OOB lets entry must not panic MData rewrite");
-        assert_eq!(owned.lets.last(), Some(&(999_999, 999_999)));
+            .expect("unreferenced OOB lets entry must not panic validation");
+        assert_eq!(owned.view(&a).lets.last(), Some(&(999_999, 999_999)));
     }
 }
 
@@ -710,7 +665,7 @@ fn pr460_p1_paged_high_uses_rollback_reclaims_data_and_bounds_capacity() {
         hi.page_idx.capacity()
     );
 
-    // 2. End-to-end `OwnedProgram::rollback_ephemeral` with `BVar >= 30` above a non-empty base.
+    // 2. End-to-end `GlobalArena::rollback` + `OwnedProgram::rollback_ephemeral` with `BVar >= 30`.
     let mut a = GlobalArena::new();
     let prop = a.intern_sort(LevelId::ZERO);
     let base_bv = a.intern_bvar(35);
@@ -718,10 +673,10 @@ fn pr460_p1_paged_high_uses_rollback_reclaims_data_and_bounds_capacity() {
         let _ = a.intern_app(prop, prop);
     }
     let mut owned = OwnedProgram::from_arena_unfrozen(&a, CheckPolicy::StrictArena, 1)
-        .expect("base arena lowers cleanly");
-    let base_data_len = owned.uses_hi.data.len();
+        .expect("base arena validates cleanly");
+    let base_data_len = a.exprs.uses_hi.data.len();
     assert!(base_data_len > 0);
-    assert_ne!(owned.uses_hi.get(base_bv.0), 0);
+    assert_ne!(a.exprs.uses_hi.get(base_bv.0), 0);
 
     let arena_ckpt = a.checkpoint();
     let owned_ckpt = owned.checkpoint();
@@ -734,13 +689,13 @@ fn pr460_p1_paged_high_uses_rollback_reclaims_data_and_bounds_capacity() {
             }
         }
         owned
-            .sync_exprs_up_to(&a, a.expr_packed.len())
-            .expect("ephemeral high-bvar wave syncs");
-        assert!(owned.uses_hi.data.len() > base_data_len);
+            .sync_exprs_up_to(&a, a.exprs.nodes.len())
+            .expect("ephemeral high-bvar wave validates");
+        assert!(a.exprs.uses_hi.data.len() > base_data_len);
         owned.rollback_ephemeral(owned_ckpt);
         a.rollback(arena_ckpt);
-        assert_eq!(owned.uses_hi.data.len(), base_data_len);
-        assert_ne!(owned.uses_hi.get(base_bv.0), 0);
+        assert_eq!(a.exprs.uses_hi.data.len(), base_data_len);
+        assert_ne!(a.exprs.uses_hi.get(base_bv.0), 0);
     }
 }
 
@@ -834,15 +789,17 @@ fn pr461_p2_rec_type_fam_name_flag_survives_rollback_and_set_decl_kind() {
     );
 
     // 1. `set_decl_kind` must preserve `NAME_FLAG_REC_TYPE_FAM`.
+    let rec_entry = owned.decls[rec_idx];
+    let rec_sa = owned.decl_sort_arity[rec_idx];
     owned.name_flags[n_rec.0 as usize] = 0;
-    owned.set_decl_kind(rec_idx, rec_kind);
+    owned.set_decl_kind(&a.exprs.nodes, rec_idx, rec_kind);
     assert_eq!(owned.name_flags[n_rec.0 as usize], expected_flags);
 
-    // 2. `rollback_full` replaying `by_name_undo` must preserve `NAME_FLAG_REC_TYPE_FAM`.
+    // 2. `rollback_full` replaying `decl_upgrade_undo` must preserve `NAME_FLAG_REC_TYPE_FAM`.
     let ckpt = owned.full_checkpoint();
     owned.name_flags[n_rec.0 as usize] = 0;
-    let mut by_name_undo = vec![(n_rec.0, rec_encoded)];
-    let mut decl_upgrade_undo = Vec::new();
+    let mut by_name_undo = Vec::new();
+    let mut decl_upgrade_undo = vec![(rec_idx, rec_entry, expected_flags, rec_sa)];
     owned.rollback_full(ckpt, &mut by_name_undo, &mut decl_upgrade_undo);
     assert_eq!(owned.name_flags[n_rec.0 as usize], expected_flags);
 }

@@ -9,18 +9,21 @@ use num_bigint::BigUint;
 use num_traits::ToPrimitive;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::audit_support::AuditProgramView;
+use super::audit_support::{
+    AuditExtraCtor, AuditExtraDecls, AuditExtraInd, AuditExtraRec, AuditProgramView,
+};
 use super::compute::SharedNaturals;
 use super::decl::{CheckConfig, CheckStats};
 use super::index::{fold, mix, Index};
 use super::nat::Primitives;
 use super::source::{
     check_decl_all, check_dup_level_params, intern_name_list, register_name, uses_bvar,
-    uses_under_binder, ColdNames, DeclEntry, DeclKind, Group, List, Lists, Name, NameAccess,
-    OwnedProgram, PagedHighUses, ProgramView, SrcExpr, SrcNode, BVAR_MASK, E, HIGH_USE,
-    HIGH_USE_HI_OVERFLOW, LOW_USE_MASK, MAX_28BIT, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64,
-    OPEN_LEVELS, PARTIAL_BIT, SKIPPED_PARTIAL, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_BYTES,
-    TAG_CONST, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
+    uses_under_binder, ColdNames, DeclEntry, DeclKind, DefFast, ExprStore, Group, List, Lists,
+    Name, NameAccess, OwnedProgram, PagedHighUses, ProgramExprs, ProgramView, RecRuleEntry,
+    SrcExpr, SrcNode, SrcNodeExt as _, BVAR_MASK, E, HIGH_USE, HIGH_USE_HI_OVERFLOW, LOW_USE_MASK,
+    MAX_28BIT, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64, OPEN_LEVELS, PARTIAL_BIT,
+    SKIPPED_PARTIAL, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_BYTES, TAG_CONST, TAG_LAM, TAG_LET,
+    TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
 };
 use super::{resolve_threads, run_program_phases, CheckPolicy, Timer, V2Error, R};
 use crate::arena::intern::WellKnownNames;
@@ -146,6 +149,7 @@ pub struct DirectProgram {
     pub(crate) first_validation_err: Option<(usize, V2Error)>,
     pub(crate) pending_high_roots: Vec<(usize, NameId, E)>,
     pub(crate) skipped_unsafe_axioms: Vec<Name>,
+    pub(crate) audit_extra: Option<Box<AuditExtraDecls>>,
     pub(crate) format_version: Option<Box<str>>,
 }
 
@@ -153,7 +157,7 @@ impl std::fmt::Debug for DirectProgram {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DirectProgram")
             .field("total_decls", &self.total_decls)
-            .field("exprs", &self.owned.nodes.len())
+            .field("exprs", &self.owned.owned_exprs().nodes.len())
             .field("names", &self.cold.names.len())
             .field("policy", &self.policy)
             .finish()
@@ -168,7 +172,7 @@ impl DirectProgram {
 
     #[inline]
     pub fn expr_count(&self) -> usize {
-        self.owned.nodes.len()
+        self.owned.owned_exprs().nodes.len()
     }
 
     #[inline]
@@ -182,16 +186,22 @@ impl DirectProgram {
     }
 
     pub(crate) fn view(&self) -> ProgramView<'_> {
+        let store = self.owned.owned_exprs();
         ProgramView {
             owned: &self.owned,
             cold: ColdNames::Direct(&self.cold),
-            nodes: &self.owned.nodes,
+            nodes: &store.nodes,
+            uses_hi: &store.uses_hi,
+            lets: &store.lets,
+            projs: &store.projs,
+            nat64s: &store.nat64s,
+            lists: &store.lists,
+            decl_lists: &store.lists,
             decls: &self.owned.decls,
             by_name: &self.owned.by_name,
             name_flags: &self.owned.name_flags,
             decl_sort_arity: &self.owned.decl_sort_arity,
             decl_prop_dom: &self.owned.decl_prop_dom,
-            uses_hi: &self.owned.uses_hi,
             big: &self.cold.bignats,
             strings: &self.cold.strings,
             byte_arrays: &self.cold.byte_arrays,
@@ -230,19 +240,47 @@ impl DirectProgram {
         f(&audit_view)
     }
 
+    /// Run a zero-copy read-only callback over this `DirectProgram`'s `AuditProgramView<'_>`
+    /// regardless of deferred validation errors (used for axiom/sorry/receipt reporting on both
+    /// accepted and rejected NDJSON inputs without instantiating `GlobalArena`).
+    pub fn with_raw_audit_view<R>(&self, f: impl FnOnce(&AuditProgramView<'_>) -> R) -> R {
+        let view = self.view();
+        let audit_view = AuditProgramView::new_with_extra(&view, self.audit_extra.as_deref());
+        f(&audit_view)
+    }
+
+    /// Name IDs of `unsafe axiom` declarations skipped under `CheckPolicy::OleanLibrary`.
+    #[inline]
+    pub fn skipped_unsafe_axioms(&self) -> &[u32] {
+        &self.skipped_unsafe_axioms
+    }
+
     /// Return sorted, deduplicated display names of all `DeclKind::Axiom` declarations
-    /// (including `unsafe axiom`s skipped under `OleanLibrary`) registered in this `DirectProgram`.
+    /// (including `unsafe axiom`s skipped under `OleanLibrary`, any compiler-trust decline
+    /// axiom under `StrictArena`, and axioms parsed after a deferred validation/decline error)
+    /// registered in this `DirectProgram`.
     pub fn collect_axioms(&self) -> Vec<String> {
+        let extra_decls: &[DeclEntry] = self
+            .audit_extra
+            .as_deref()
+            .map_or(&[], |e| e.decls.as_slice());
         let mut axioms: Vec<String> = self
             .owned
             .decls
             .iter()
+            .chain(extra_decls.iter())
             .filter(|d| matches!(d.kind, DeclKind::Axiom))
             .map(|d| self.cold.names.format_name(NameId(d.name)))
             .chain(
                 self.skipped_unsafe_axioms
                     .iter()
                     .map(|&n| self.cold.names.format_name(NameId(n))),
+            )
+            .chain(
+                self.owned
+                    .first_decline
+                    .iter()
+                    .map(|&n| self.cold.names.format_name(n)),
             )
             .collect();
         axioms.sort_unstable();
@@ -526,9 +564,10 @@ fn verify_pending_high_roots(
         return None;
     }
 
-    let nodes = &program.owned.nodes;
-    let lets = &program.owned.lets;
-    let uses_hi = &program.owned.uses_hi;
+    let store = program.owned.owned_exprs();
+    let nodes = &store.nodes;
+    let lets = &store.lets;
+    let uses_hi = &store.uses_hi;
 
     let check_slice = |items: &[(usize, NameId, E)]| -> Option<(usize, NameId)> {
         let mut stack: Vec<(E, u32)> = Vec::with_capacity(128);
@@ -711,6 +750,7 @@ impl DirectAppWriter<'_> {
 /// Streaming builder populated directly by `flk-frontend::parse::ndjson` without
 /// materializing `GlobalArena`.
 pub struct DirectProgramBuilder {
+    exprs: ExprStore,
     owned: OwnedProgram,
     names: CompactNames,
     levels: Vec<LevelNode>,
@@ -729,6 +769,7 @@ pub struct DirectProgramBuilder {
     first_validation_err: Option<(usize, V2Error)>,
     pending_high_roots: Vec<(usize, NameId, E)>,
     skipped_unsafe_axioms: Vec<Name>,
+    audit_extra: Option<Box<AuditExtraDecls>>,
     prealloc_failed: bool,
     format_version: Option<Box<str>>,
 }
@@ -763,8 +804,9 @@ impl DirectProgramBuilder {
         let est_levels = (est_exprs / 64).clamp(16, 1 << 16);
         let est_decls = (est_exprs / 140).clamp(16, 1 << 20);
 
-        let mut owned = OwnedProgram::new();
-        owned.lists = Lists::with_singletons(est_levels.min(4_096));
+        let mut owned = OwnedProgram::new_owned();
+        let mut exprs = ExprStore::new();
+        exprs.lists = Lists::with_singletons(est_levels.min(4_096));
         let mut levels = Vec::new();
         let mut level_has_param = Vec::new();
         let mut first_name_expr = Vec::new();
@@ -778,7 +820,7 @@ impl DirectProgramBuilder {
                 true
             }
         };
-        let _ = try_res(owned.nodes.try_reserve(est_exprs))
+        let _ = try_res(exprs.nodes.try_reserve(est_exprs))
             && try_res(owned.decls.try_reserve(est_decls))
             && try_res(owned.groups.try_reserve(est_decls))
             && try_res(owned.by_name.try_reserve(est_names))
@@ -812,6 +854,7 @@ impl DirectProgramBuilder {
 
         Self {
             owned,
+            exprs,
             names,
             levels,
             level_has_param,
@@ -829,6 +872,7 @@ impl DirectProgramBuilder {
             first_validation_err: None,
             pending_high_roots: Vec::new(),
             skipped_unsafe_axioms: Vec::new(),
+            audit_extra: None,
             prealloc_failed,
             format_version: None,
         }
@@ -934,16 +978,18 @@ impl DirectProgramBuilder {
         uses: u32,
         uses_hi: u32,
     ) -> Result<ExprId, KernelError> {
-        let id = self.owned.nodes.len();
+        let id = self.exprs.nodes.len();
         if id >= MAX_28BIT {
             return Err(KernelError::new(
                 "DECLINED_LIMIT",
                 format!("expression count {id} exceeds 28-bit index limit"),
             ));
         }
-        self.owned.nodes.push(SrcNode::from_expr(src, uses));
+        self.exprs
+            .nodes
+            .push(SrcNode::from_expr(flk_ir::src_ir::SrcExpr(src.raw()), uses));
         if uses_hi != 0 {
-            self.owned.uses_hi.set(id as E, uses_hi);
+            self.exprs.uses_hi.set(id as E, uses_hi);
         }
         Ok(ExprId(id as u32))
     }
@@ -987,15 +1033,15 @@ impl DirectProgramBuilder {
         let list_id = if levels.is_empty() {
             0
         } else if levels.len() == 1 {
-            self.owned.lists.intern_singleton(levels[0].0)
+            self.exprs.lists.intern_singleton(levels[0].0)
         } else if levels.len() == 2 {
-            self.owned.lists.intern_pair(levels[0].0, levels[1].0)
+            self.exprs.lists.intern_pair(levels[0].0, levels[1].0)
         } else {
             self.lvl_buf.clear();
             for &l in levels {
                 self.lvl_buf.push(l.0);
             }
-            self.owned.lists.intern(&self.lvl_buf)
+            self.exprs.lists.intern(&self.lvl_buf)
         };
         let uses = if has_param { OPEN_LEVELS } else { 0 };
         let id = self.push_expr_raw(SrcExpr::new(TAG_CONST, name.0, list_id), uses, 0)?;
@@ -1024,7 +1070,7 @@ impl DirectProgramBuilder {
         if n_decls == 0 || self.owned.groups.is_empty() {
             return true;
         }
-        let n_nodes = self.owned.nodes.len() as u32;
+        let n_nodes = self.exprs.nodes.len() as u32;
         let mut reach = vec![0u32; n_decls + 1];
         let mut total_looked = 0u32;
         for &g in &self.owned.groups {
@@ -1157,18 +1203,18 @@ impl DirectProgramBuilder {
 
     #[inline(always)]
     pub fn push_const_0_fast(&mut self, name: u32) -> Option<u32> {
-        let id = self.owned.nodes.len();
+        let id = self.exprs.nodes.len();
         if id >= MAX_28BIT || (name as usize) >= self.names.len() {
             return None;
         }
         self.record_name_expr(name, id as u32);
-        self.owned.nodes.push(SrcNode::new(TAG_CONST, name, 0, 0));
+        self.exprs.nodes.push(SrcNode::new(TAG_CONST, name, 0, 0));
         Some(id as u32)
     }
 
     #[inline(always)]
     pub fn push_const_1_fast(&mut self, name: u32, l0: u32) -> Option<u32> {
-        let id = self.owned.nodes.len();
+        let id = self.exprs.nodes.len();
         if id >= MAX_28BIT
             || (name as usize) >= self.names.len()
             || (l0 as usize) >= self.level_has_param.len()
@@ -1176,10 +1222,10 @@ impl DirectProgramBuilder {
             return None;
         }
         let has_param = self.level_has_param[l0 as usize];
-        let list_id = self.owned.lists.intern_singleton(l0);
+        let list_id = self.exprs.lists.intern_singleton(l0);
         let uses = if has_param { OPEN_LEVELS } else { 0 };
         self.record_name_expr(name, id as u32);
-        self.owned
+        self.exprs
             .nodes
             .push(SrcNode::new(TAG_CONST, name, list_id, uses));
         Some(id as u32)
@@ -1187,7 +1233,7 @@ impl DirectProgramBuilder {
 
     #[inline(always)]
     pub fn push_const_2_fast(&mut self, name: u32, l0: u32, l1: u32) -> Option<u32> {
-        let id = self.owned.nodes.len();
+        let id = self.exprs.nodes.len();
         if id >= MAX_28BIT
             || (name as usize) >= self.names.len()
             || (l0 as usize) >= self.level_has_param.len()
@@ -1196,10 +1242,10 @@ impl DirectProgramBuilder {
             return None;
         }
         let has_param = self.level_has_param[l0 as usize] || self.level_has_param[l1 as usize];
-        let list_id = self.owned.lists.intern_pair(l0, l1);
+        let list_id = self.exprs.lists.intern_pair(l0, l1);
         let uses = if has_param { OPEN_LEVELS } else { 0 };
         self.record_name_expr(name, id as u32);
-        self.owned
+        self.exprs
             .nodes
             .push(SrcNode::new(TAG_CONST, name, list_id, uses));
         Some(id as u32)
@@ -1207,12 +1253,12 @@ impl DirectProgramBuilder {
 
     #[inline(always)]
     pub fn app_writer(&mut self) -> Option<DirectAppWriter<'_>> {
-        if self.has_mdata || self.owned.nodes.capacity() > MAX_28BIT {
+        if self.has_mdata || self.exprs.nodes.capacity() > MAX_28BIT {
             return None;
         }
         Some(DirectAppWriter {
-            nodes: &mut self.owned.nodes,
-            uses_hi: &mut self.owned.uses_hi,
+            nodes: &mut self.exprs.nodes,
+            uses_hi: &mut self.exprs.uses_hi,
         })
     }
 
@@ -1241,18 +1287,18 @@ impl DirectProgramBuilder {
 
     #[inline(always)]
     pub fn push_app_fast(&mut self, fn_id: u32, arg_id: u32) -> Option<u32> {
-        let id = self.owned.nodes.len();
+        let id = self.exprs.nodes.len();
         if self.has_mdata || id >= MAX_28BIT || (fn_id.max(arg_id) as usize) >= id {
             return None;
         }
-        let uf = self.owned.nodes[fn_id as usize].uses;
-        let ua = self.owned.nodes[arg_id as usize].uses;
+        let uf = self.exprs.nodes[fn_id as usize].uses;
+        let ua = self.exprs.nodes[arg_id as usize].uses;
         let uses = uf | ua;
-        self.owned
+        self.exprs
             .nodes
             .push(SrcNode::new(TAG_APP, fn_id, arg_id, uses));
         if (uses & HIGH_USE) != 0 {
-            Self::propagate_high_use_app(&mut self.owned.uses_hi, id as E, fn_id, arg_id, uf, ua);
+            Self::propagate_high_use_app(&mut self.exprs.uses_hi, id as E, fn_id, arg_id, uf, ua);
         }
         Some(id as u32)
     }
@@ -1269,39 +1315,39 @@ impl DirectProgramBuilder {
         ub: u32,
     ) -> u32 {
         let hb = if (ub & HIGH_USE) != 0 {
-            self.owned.uses_hi.get(body)
+            self.exprs.uses_hi.get(body)
         } else {
             0
         };
         let (blo, bhi) = uses_under_binder(ub, hb);
         let uses = ud | blo;
-        self.owned
+        self.exprs
             .nodes
             .push(SrcNode::new(tag, domain_ty, body, uses));
         if (uses & HIGH_USE) != 0 {
             let hd = if (ud & HIGH_USE) != 0 {
-                self.owned.uses_hi.get(domain_ty)
+                self.exprs.uses_hi.get(domain_ty)
             } else {
                 0
             };
-            self.owned.uses_hi.set(id as E, hd | bhi);
+            self.exprs.uses_hi.set(id as E, hd | bhi);
         }
         id as u32
     }
 
     #[inline(always)]
     pub fn push_lam_fast(&mut self, domain_ty: u32, body: u32) -> Option<u32> {
-        let id = self.owned.nodes.len();
+        let id = self.exprs.nodes.len();
         if self.has_mdata || id >= MAX_28BIT || (domain_ty.max(body) as usize) >= id {
             return None;
         }
-        let ud = self.owned.nodes[domain_ty as usize].uses;
-        let ub = self.owned.nodes[body as usize].uses;
+        let ud = self.exprs.nodes[domain_ty as usize].uses;
+        let ub = self.exprs.nodes[body as usize].uses;
         if ((ud | ub) & HIGH_USE) != 0 {
             return Some(self.push_binder_high_use_fast(TAG_LAM, id, domain_ty, body, ud, ub));
         }
         let uses = ud | ((ub & LOW_USE_MASK) >> 1) | (ub & OPEN_LEVELS);
-        self.owned
+        self.exprs
             .nodes
             .push(SrcNode::new(TAG_LAM, domain_ty, body, uses));
         Some(id as u32)
@@ -1309,17 +1355,17 @@ impl DirectProgramBuilder {
 
     #[inline(always)]
     pub fn push_forall_fast(&mut self, domain_ty: u32, body: u32) -> Option<u32> {
-        let id = self.owned.nodes.len();
+        let id = self.exprs.nodes.len();
         if self.has_mdata || id >= MAX_28BIT || (domain_ty.max(body) as usize) >= id {
             return None;
         }
-        let ud = self.owned.nodes[domain_ty as usize].uses;
-        let ub = self.owned.nodes[body as usize].uses;
+        let ud = self.exprs.nodes[domain_ty as usize].uses;
+        let ub = self.exprs.nodes[body as usize].uses;
         if ((ud | ub) & HIGH_USE) != 0 {
             return Some(self.push_binder_high_use_fast(TAG_PI, id, domain_ty, body, ud, ub));
         }
         let uses = ud | ((ub & LOW_USE_MASK) >> 1) | (ub & OPEN_LEVELS);
-        self.owned
+        self.exprs
             .nodes
             .push(SrcNode::new(TAG_PI, domain_ty, body, uses));
         Some(id as u32)
@@ -1329,7 +1375,7 @@ impl DirectProgramBuilder {
     pub fn push_app(&mut self, fn_id: ExprId, arg_id: ExprId) -> Result<ExprId, KernelError> {
         let f = self.resolve_mdata(fn_id.0);
         let a = self.resolve_mdata(arg_id.0);
-        let n = self.owned.nodes.len();
+        let n = self.exprs.nodes.len();
         if (f as usize) >= n || (a as usize) >= n {
             return Err(KernelError::new(
                 "INVALID_EXPR",
@@ -1339,17 +1385,17 @@ impl DirectProgramBuilder {
                 ),
             ));
         }
-        let uf = self.owned.nodes[f as usize].uses;
-        let ua = self.owned.nodes[a as usize].uses;
+        let uf = self.exprs.nodes[f as usize].uses;
+        let ua = self.exprs.nodes[a as usize].uses;
         let uses = uf | ua;
         let hi = if (uses & HIGH_USE) != 0 {
             let hf = if (uf & HIGH_USE) != 0 {
-                self.owned.uses_hi.get(f)
+                self.exprs.uses_hi.get(f)
             } else {
                 0
             };
             let ha = if (ua & HIGH_USE) != 0 {
-                self.owned.uses_hi.get(a)
+                self.exprs.uses_hi.get(a)
             } else {
                 0
             };
@@ -1364,7 +1410,7 @@ impl DirectProgramBuilder {
     pub fn push_lam(&mut self, domain_ty: ExprId, body: ExprId) -> Result<ExprId, KernelError> {
         let d = self.resolve_mdata(domain_ty.0);
         let b = self.resolve_mdata(body.0);
-        let n = self.owned.nodes.len();
+        let n = self.exprs.nodes.len();
         if (d as usize) >= n || (b as usize) >= n {
             return Err(KernelError::new(
                 "INVALID_EXPR",
@@ -1374,10 +1420,10 @@ impl DirectProgramBuilder {
                 ),
             ));
         }
-        let ud = self.owned.nodes[d as usize].uses;
-        let ub = self.owned.nodes[b as usize].uses;
+        let ud = self.exprs.nodes[d as usize].uses;
+        let ub = self.exprs.nodes[b as usize].uses;
         let hb = if (ub & HIGH_USE) != 0 {
-            self.owned.uses_hi.get(b)
+            self.exprs.uses_hi.get(b)
         } else {
             0
         };
@@ -1385,7 +1431,7 @@ impl DirectProgramBuilder {
         let uses = ud | blo;
         let hi = if (uses & HIGH_USE) != 0 {
             let hd = if (ud & HIGH_USE) != 0 {
-                self.owned.uses_hi.get(d)
+                self.exprs.uses_hi.get(d)
             } else {
                 0
             };
@@ -1400,7 +1446,7 @@ impl DirectProgramBuilder {
     pub fn push_forall(&mut self, domain_ty: ExprId, body: ExprId) -> Result<ExprId, KernelError> {
         let d = self.resolve_mdata(domain_ty.0);
         let b = self.resolve_mdata(body.0);
-        let n = self.owned.nodes.len();
+        let n = self.exprs.nodes.len();
         if (d as usize) >= n || (b as usize) >= n {
             return Err(KernelError::new(
                 "INVALID_EXPR",
@@ -1410,10 +1456,10 @@ impl DirectProgramBuilder {
                 ),
             ));
         }
-        let ud = self.owned.nodes[d as usize].uses;
-        let ub = self.owned.nodes[b as usize].uses;
+        let ud = self.exprs.nodes[d as usize].uses;
+        let ub = self.exprs.nodes[b as usize].uses;
         let hb = if (ub & HIGH_USE) != 0 {
-            self.owned.uses_hi.get(b)
+            self.exprs.uses_hi.get(b)
         } else {
             0
         };
@@ -1421,7 +1467,7 @@ impl DirectProgramBuilder {
         let uses = ud | blo;
         let hi = if (uses & HIGH_USE) != 0 {
             let hd = if (ud & HIGH_USE) != 0 {
-                self.owned.uses_hi.get(d)
+                self.exprs.uses_hi.get(d)
             } else {
                 0
             };
@@ -1442,7 +1488,7 @@ impl DirectProgramBuilder {
         let t = self.resolve_mdata(ty.0);
         let v = self.resolve_mdata(val.0);
         let b = self.resolve_mdata(body.0);
-        let n = self.owned.nodes.len();
+        let n = self.exprs.nodes.len();
         if (t as usize) >= n || (v as usize) >= n || (b as usize) >= n {
             return Err(KernelError::new(
                 "INVALID_EXPR",
@@ -1452,18 +1498,18 @@ impl DirectProgramBuilder {
                 ),
             ));
         }
-        let let_idx = self.owned.lets.len();
+        let let_idx = self.exprs.lets.len();
         if let_idx >= MAX_28BIT {
             return Err(KernelError::new(
                 "DECLINED_LIMIT",
                 "Let node count exceeds 28-bit limit",
             ));
         }
-        let ut = self.owned.nodes[t as usize].uses;
-        let uv = self.owned.nodes[v as usize].uses;
-        let ub = self.owned.nodes[b as usize].uses;
+        let ut = self.exprs.nodes[t as usize].uses;
+        let uv = self.exprs.nodes[v as usize].uses;
+        let ub = self.exprs.nodes[b as usize].uses;
         let hb = if (ub & HIGH_USE) != 0 {
-            self.owned.uses_hi.get(b)
+            self.exprs.uses_hi.get(b)
         } else {
             0
         };
@@ -1471,12 +1517,12 @@ impl DirectProgramBuilder {
         let uses = ut | uv | blo;
         let hi = if (uses & HIGH_USE) != 0 {
             let ht = if (ut & HIGH_USE) != 0 {
-                self.owned.uses_hi.get(t)
+                self.exprs.uses_hi.get(t)
             } else {
                 0
             };
             let hv = if (uv & HIGH_USE) != 0 {
-                self.owned.uses_hi.get(v)
+                self.exprs.uses_hi.get(v)
             } else {
                 0
             };
@@ -1485,7 +1531,7 @@ impl DirectProgramBuilder {
             0
         };
         let id = self.push_expr_raw(SrcExpr::new(TAG_LET, let_idx as u32, b), uses, hi)?;
-        self.owned.lets.push((t, v));
+        self.exprs.lets.push((t, v));
         Ok(id)
     }
 
@@ -1494,10 +1540,10 @@ impl DirectProgramBuilder {
         if v <= u64::from(u32::MAX) {
             self.push_expr_raw(SrcExpr::new(TAG_NAT, NAT_INLINE_U32, v as u32), 0, 0)
         } else {
-            let idx64 = u32::try_from(self.owned.nat64s.len())
+            let idx64 = u32::try_from(self.exprs.nat64s.len())
                 .map_err(|_| KernelError::new("DECLINED_LIMIT", "nat64 literal table overflow"))?;
             let id = self.push_expr_raw(SrcExpr::new(TAG_NAT, NAT_TABLE_U64, idx64), 0, 0)?;
-            self.owned.nat64s.push(v);
+            self.exprs.nat64s.push(v);
             Ok(id)
         }
     }
@@ -1546,50 +1592,49 @@ impl DirectProgramBuilder {
             ));
         }
         let se = self.resolve_mdata(struct_expr.0);
-        if (se as usize) >= self.owned.nodes.len() {
+        if (se as usize) >= self.exprs.nodes.len() {
             return Err(KernelError::new(
                 "INVALID_EXPR",
                 format!("ExprId({}) out of bounds in Proj expr", struct_expr.0),
             ));
         }
-        let proj_idx = self.owned.projs.len();
+        let proj_idx = self.exprs.projs.len();
         if proj_idx >= MAX_28BIT {
             return Err(KernelError::new(
                 "DECLINED_LIMIT",
                 "Proj node count exceeds 28-bit limit",
             ));
         }
-        let uses = self.owned.nodes[se as usize].uses;
+        let uses = self.exprs.nodes[se as usize].uses;
         let hi = if (uses & HIGH_USE) != 0 {
-            self.owned.uses_hi.get(se)
+            self.exprs.uses_hi.get(se)
         } else {
             0
         };
         let id = self.push_expr_raw(SrcExpr::new(TAG_PROJ, proj_idx as u32, se), uses, hi)?;
         self.record_name_expr(struct_name.0, id.0);
-        self.owned.projs.push((struct_name.0, field_idx));
+        self.exprs.projs.push((struct_name.0, field_idx));
         Ok(id)
     }
 
     #[inline]
     pub fn push_mdata(&mut self, inner: ExprId) -> Result<ExprId, KernelError> {
         let canon = self.resolve_mdata(inner.0);
-        if (canon as usize) >= self.owned.nodes.len() {
+        if (canon as usize) >= self.exprs.nodes.len() {
             return Err(KernelError::new(
                 "INVALID_EXPR",
                 format!("ExprId({}) out of bounds in MData expr", inner.0),
             ));
         }
-        let node = self.owned.nodes[canon as usize];
+        let node = self.exprs.nodes[canon as usize];
         let hi = if (node.uses & HIGH_USE) != 0 {
-            self.owned.uses_hi.get(canon)
+            self.exprs.uses_hi.get(canon)
         } else {
             0
         };
         let id = self.push_expr_raw(node.expr(), node.uses, hi)?;
         self.mdata_alias.insert(id.0, canon);
         self.has_mdata = true;
-        self.owned.has_any_mdata = true;
         Ok(id)
     }
 
@@ -1635,7 +1680,7 @@ impl DirectProgramBuilder {
         expr: ExprId,
     ) -> R<E> {
         let e = self.resolve_mdata(expr.0);
-        let Some(node) = self.owned.nodes.get(e as usize) else {
+        let Some(node) = self.exprs.nodes.get(e as usize) else {
             return Err(V2Error::invalid(
                 "INVALID_EXPR",
                 format!(
@@ -1647,7 +1692,7 @@ impl DirectProgramBuilder {
         };
         let u = node.uses;
         if (u & BVAR_MASK) != 0 {
-            if (u & HIGH_USE) == 0 || (self.owned.uses_hi.get(e) & HIGH_USE_HI_OVERFLOW) == 0 {
+            if (u & HIGH_USE) == 0 || (self.exprs.uses_hi.get(e) & HIGH_USE_HI_OVERFLOW) == 0 {
                 return Err(V2Error::invalid(
                     "LOOSE_BVAR",
                     format!(
@@ -1675,20 +1720,184 @@ impl DirectProgramBuilder {
 
     #[inline]
     fn intern_name_list(&mut self, ns: &[NameId]) -> List {
-        intern_name_list(&mut self.owned.lists, &mut self.lvl_buf, ns)
+        intern_name_list(&mut self.exprs.lists, &mut self.lvl_buf, ns)
     }
 
     #[inline]
-    fn run_decl_push(&mut self, f: impl FnOnce(&mut Self) -> R<()>) {
+    fn audit_resolve_expr(&self, expr: ExprId) -> E {
+        let e = self.resolve_mdata(expr.0);
+        if (e as usize) < self.exprs.nodes.len() {
+            e
+        } else {
+            u32::MAX
+        }
+    }
+
+    #[cold]
+    fn record_audit_extra_decl(
+        &mut self,
+        name: NameId,
+        level_params: &[NameId],
+        ty: ExprId,
+        kind: DeclKind,
+    ) {
+        if (name.0 as usize) >= self.names.len() {
+            return;
+        }
+        let ty_src = self.audit_resolve_expr(ty);
+        let params = self.intern_name_list(level_params);
+        let extra = self
+            .audit_extra
+            .get_or_insert_with(|| Box::new(AuditExtraDecls::default()));
+        let idx = extra.decls.len();
+        extra.decls.push(DeclEntry {
+            name: name.0,
+            params,
+            ty: ty_src,
+            kind,
+            group: u32::MAX,
+        });
+        extra.by_name.entry(name.0).or_default().push(idx);
+    }
+
+    #[cold]
+    fn record_audit_extra_inductive_block(
+        &mut self,
+        types: &[InductiveInfo],
+        ctors: &[ConstructorInfo],
+        recs: &[RecursorInfo],
+        skip_first: usize,
+    ) {
+        let mut seen = 0usize;
+        for info in types {
+            if seen < skip_first {
+                seen += 1;
+                continue;
+            }
+            seen += 1;
+            if (info.name.0 as usize) >= self.names.len() {
+                continue;
+            }
+            let ty_src = self.audit_resolve_expr(info.ty);
+            let params = self.intern_name_list(&info.level_params);
+            let extra = self
+                .audit_extra
+                .get_or_insert_with(|| Box::new(AuditExtraDecls::default()));
+            let ind_idx = extra.inds.len() as u32;
+            extra.inds.push(AuditExtraInd {
+                params: info.num_params,
+                indices: info.num_indices,
+                nested: info.num_nested,
+                rec: info.is_rec,
+                reflexive: info.is_reflexive,
+                ctors: info.ctors.iter().map(|n| n.0).collect(),
+                all: info.all.iter().map(|n| n.0).collect(),
+            });
+            let idx = extra.decls.len();
+            extra.decls.push(DeclEntry {
+                name: info.name.0,
+                params,
+                ty: ty_src,
+                kind: DeclKind::Ind(ind_idx),
+                group: u32::MAX,
+            });
+            extra.by_name.entry(info.name.0).or_default().push(idx);
+        }
+        for info in ctors {
+            if seen < skip_first {
+                seen += 1;
+                continue;
+            }
+            seen += 1;
+            if (info.name.0 as usize) >= self.names.len() {
+                continue;
+            }
+            let ty_src = self.audit_resolve_expr(info.ty);
+            let params = self.intern_name_list(&info.level_params);
+            let extra = self
+                .audit_extra
+                .get_or_insert_with(|| Box::new(AuditExtraDecls::default()));
+            let ctor_idx = extra.ctors.len() as u32;
+            extra.ctors.push(AuditExtraCtor {
+                induct: info.indep_ind.0,
+                idx: info.cidx,
+                params: info.num_params,
+                fields: info.num_fields,
+            });
+            let idx = extra.decls.len();
+            extra.decls.push(DeclEntry {
+                name: info.name.0,
+                params,
+                ty: ty_src,
+                kind: DeclKind::Ctor(ctor_idx),
+                group: u32::MAX,
+            });
+            extra.by_name.entry(info.name.0).or_default().push(idx);
+        }
+        for info in recs {
+            if seen < skip_first {
+                seen += 1;
+                continue;
+            }
+            seen += 1;
+            if (info.name.0 as usize) >= self.names.len() {
+                continue;
+            }
+            let ty_src = self.audit_resolve_expr(info.ty);
+            let params = self.intern_name_list(&info.level_params);
+            let rules: Box<[RecRuleEntry]> = info
+                .rules
+                .iter()
+                .map(|r| RecRuleEntry {
+                    ctor: r.ctor.0,
+                    fields: r.nfields,
+                    rhs: self.audit_resolve_expr(r.rhs),
+                    simple_minor: u32::MAX,
+                    rec_field: u8::MAX,
+                })
+                .collect();
+            let extra = self
+                .audit_extra
+                .get_or_insert_with(|| Box::new(AuditExtraDecls::default()));
+            let rec_idx = extra.recs.len() as u32;
+            extra.recs.push(AuditExtraRec {
+                params: info.num_params,
+                indices: info.num_indices,
+                motives: info.num_motives,
+                minors: info.num_minors,
+                k: info.k,
+                all: info.all.iter().map(|n| n.0).collect(),
+                rules,
+            });
+            let idx = extra.decls.len();
+            extra.decls.push(DeclEntry {
+                name: info.name.0,
+                params,
+                ty: ty_src,
+                kind: DeclKind::Rec(rec_idx),
+                group: u32::MAX,
+            });
+            extra.by_name.entry(info.name.0).or_default().push(idx);
+        }
+    }
+
+    #[inline]
+    fn run_decl_push(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> R<()>,
+        on_unadmitted: impl FnOnce(&mut Self),
+    ) {
         self.total_decls += 1;
-        if self.first_validation_err.is_some()
-            || self.owned.first_decline.is_some()
-            || !self.check_decl_capacity()
-        {
+        if !self.check_decl_capacity() {
+            return;
+        }
+        if self.first_validation_err.is_some() || self.owned.first_decline.is_some() {
+            on_unadmitted(self);
             return;
         }
         if let Err(err) = f(self) {
             self.record_validation_err(err);
+            on_unadmitted(self);
         }
     }
 
@@ -1699,41 +1908,49 @@ impl DirectProgramBuilder {
         ty: ExprId,
         is_unsafe: bool,
     ) {
-        self.run_decl_push(|s| {
-            if s.names.is_decline_axiom(name) {
-                match s.policy {
-                    CheckPolicy::StrictArena => {
-                        s.owned.first_decline = Some(name);
-                        return Ok(());
-                    }
-                    CheckPolicy::OleanLibrary => {
-                        s.owned.trust_axioms += 1;
+        self.run_decl_push(
+            |s| {
+                if s.names.is_decline_axiom(name) {
+                    match s.policy {
+                        CheckPolicy::StrictArena => {
+                            s.owned.first_decline = Some(name);
+                            s.record_audit_extra_decl(name, level_params, ty, DeclKind::Axiom);
+                            return Ok(());
+                        }
+                        CheckPolicy::OleanLibrary => {
+                            s.owned.trust_axioms += 1;
+                        }
                     }
                 }
-            }
-            if is_unsafe {
-                return match s.policy {
-                    CheckPolicy::StrictArena => Err(V2Error::invalid(
-                        "UNSAFE_AXIOM",
-                        format!("unsafe axiom: {}", s.names.format_name(name)),
-                    )),
-                    CheckPolicy::OleanLibrary => {
-                        s.register_name(name, SKIPPED_UNSAFE, false)?;
-                        s.owned.unsafe_skipped += 1;
-                        s.skipped_unsafe_axioms.push(name.0);
-                        Ok(())
-                    }
-                };
-            }
-            let new_id = s.owned.decls.len() as u32;
-            s.register_name(name, new_id, false)?;
-            check_dup_level_params(&s.names, name, level_params)?;
-            let ty_src = s.check_decl_root_expr(name, level_params, ty)?;
-            let params = s.intern_name_list(level_params);
-            s.owned
-                .push_single_decl(name, params, ty_src, DeclKind::Axiom);
-            Ok(())
-        });
+                if is_unsafe {
+                    return match s.policy {
+                        CheckPolicy::StrictArena => {
+                            s.skipped_unsafe_axioms.push(name.0);
+                            Err(V2Error::invalid(
+                                "UNSAFE_AXIOM",
+                                format!("unsafe axiom: {}", s.names.format_name(name)),
+                            ))
+                        }
+                        CheckPolicy::OleanLibrary => {
+                            s.register_name(name, SKIPPED_UNSAFE, false)?;
+                            s.owned.unsafe_skipped += 1;
+                            s.skipped_unsafe_axioms.push(name.0);
+                            s.record_audit_extra_decl(name, level_params, ty, DeclKind::Axiom);
+                            Ok(())
+                        }
+                    };
+                }
+                let new_id = s.owned.decls.len() as u32;
+                s.register_name(name, new_id, false)?;
+                check_dup_level_params(&s.names, name, level_params)?;
+                let ty_src = s.check_decl_root_expr(name, level_params, ty)?;
+                let params = s.intern_name_list(level_params);
+                s.owned
+                    .push_single_decl(name, params, ty_src, DeclKind::Axiom);
+                Ok(())
+            },
+            |s| s.record_audit_extra_decl(name, level_params, ty, DeclKind::Axiom),
+        );
     }
 
     pub fn push_def(
@@ -1759,72 +1976,98 @@ impl DirectProgramBuilder {
         safety: DefinitionSafety,
         all: &[NameId],
     ) {
-        self.run_decl_push(|s| {
-            match (s.policy, safety) {
-                (CheckPolicy::StrictArena, DefinitionSafety::Safe)
-                | (CheckPolicy::OleanLibrary, DefinitionSafety::Safe) => {}
-                (
-                    CheckPolicy::StrictArena,
-                    DefinitionSafety::Unsafe | DefinitionSafety::Partial,
-                ) => {
-                    return Err(V2Error::invalid(
-                        "UNSAFE_DEF",
-                        format!(
-                            "non-safe definition {} ({safety:?})",
-                            s.names.format_name(name)
-                        ),
-                    ));
-                }
-                (CheckPolicy::OleanLibrary, DefinitionSafety::Unsafe) => {
-                    s.register_name(name, SKIPPED_UNSAFE, false)?;
-                    s.owned.unsafe_skipped += 1;
-                    return Ok(());
-                }
-                (CheckPolicy::OleanLibrary, DefinitionSafety::Partial) => {
-                    let val_resolved = s.resolve_mdata(val.0);
-                    let is_compiler = s.names.is_last_seg_str(name, "_unsafe_rec")
-                        || src_expr_mentions_const(
-                            &s.owned.nodes,
-                            &s.owned.lets,
-                            val_resolved,
-                            name.0,
+        self.run_decl_push(
+            |s| {
+                match (s.policy, safety) {
+                    (CheckPolicy::StrictArena, DefinitionSafety::Safe)
+                    | (CheckPolicy::OleanLibrary, DefinitionSafety::Safe) => {}
+                    (
+                        CheckPolicy::StrictArena,
+                        DefinitionSafety::Unsafe | DefinitionSafety::Partial,
+                    ) => {
+                        return Err(V2Error::invalid(
+                            "UNSAFE_DEF",
+                            format!(
+                                "non-safe definition {} ({safety:?})",
+                                s.names.format_name(name)
+                            ),
+                        ));
+                    }
+                    (CheckPolicy::OleanLibrary, DefinitionSafety::Unsafe) => {
+                        s.register_name(name, SKIPPED_UNSAFE, false)?;
+                        s.owned.unsafe_skipped += 1;
+                        let val_src = s.audit_resolve_expr(val);
+                        s.record_audit_extra_decl(
+                            name,
+                            level_params,
+                            ty,
+                            DeclKind::Def {
+                                rhs: val_src,
+                                height: 0,
+                                fast: DefFast::NONE,
+                            },
                         );
-                    if is_compiler {
-                        let pidx = s.owned.compiler_partials.len() as u32;
-                        if pidx >= (SKIPPED_PARTIAL & !PARTIAL_BIT) {
-                            return Err(V2Error::invalid(
-                                "TOO_MANY_DECLS",
-                                "compiler partial count exceeds 31-bit capacity",
-                            ));
-                        }
-                        s.register_name(name, PARTIAL_BIT | pidx, false)?;
-                        check_dup_level_params(&s.names, name, level_params)?;
-                        let ty_src = s.check_decl_root_expr(name, level_params, ty)?;
-                        let val_src = s.check_decl_root_expr(name, level_params, val)?;
-                        let params = s.intern_name_list(level_params);
-                        s.owned.compiler_partials.push(DeclEntry {
-                            name: name.0,
-                            params,
-                            ty: ty_src,
-                            kind: DeclKind::Opaque(val_src),
-                            group: u32::MAX,
-                        });
                         return Ok(());
                     }
+                    (CheckPolicy::OleanLibrary, DefinitionSafety::Partial) => {
+                        let val_resolved = s.resolve_mdata(val.0);
+                        let is_compiler = s.names.is_last_seg_str(name, "_unsafe_rec")
+                            || src_expr_mentions_const(
+                                &s.exprs.nodes,
+                                &s.exprs.lets,
+                                val_resolved,
+                                name.0,
+                            );
+                        if is_compiler {
+                            let pidx = s.owned.compiler_partials.len() as u32;
+                            if pidx >= (SKIPPED_PARTIAL & !PARTIAL_BIT) {
+                                return Err(V2Error::invalid(
+                                    "TOO_MANY_DECLS",
+                                    "compiler partial count exceeds 31-bit capacity",
+                                ));
+                            }
+                            s.register_name(name, PARTIAL_BIT | pidx, false)?;
+                            check_dup_level_params(&s.names, name, level_params)?;
+                            let ty_src = s.check_decl_root_expr(name, level_params, ty)?;
+                            let val_src = s.check_decl_root_expr(name, level_params, val)?;
+                            let params = s.intern_name_list(level_params);
+                            s.owned.compiler_partials.push(DeclEntry {
+                                name: name.0,
+                                params,
+                                ty: ty_src,
+                                kind: DeclKind::Opaque(val_src),
+                                group: u32::MAX,
+                            });
+                            return Ok(());
+                        }
+                    }
                 }
-            }
 
-            let new_id = s.owned.decls.len() as u32;
-            s.register_name(name, new_id, false)?;
-            check_dup_level_params(&s.names, name, level_params)?;
-            check_decl_all(&s.names, name, all)?;
-            let ty_src = s.check_decl_root_expr(name, level_params, ty)?;
-            let val_src = s.check_decl_root_expr(name, level_params, val)?;
-            let params = s.intern_name_list(level_params);
-            let kind = s.owned.build_def_kind(val_src, hints, safety);
-            s.owned.push_single_decl(name, params, ty_src, kind);
-            Ok(())
-        });
+                let new_id = s.owned.decls.len() as u32;
+                s.register_name(name, new_id, false)?;
+                check_dup_level_params(&s.names, name, level_params)?;
+                check_decl_all(&s.names, name, all)?;
+                let ty_src = s.check_decl_root_expr(name, level_params, ty)?;
+                let val_src = s.check_decl_root_expr(name, level_params, val)?;
+                let params = s.intern_name_list(level_params);
+                let kind = OwnedProgram::build_def_kind(&s.exprs.nodes, val_src, hints, safety);
+                s.owned.push_single_decl(name, params, ty_src, kind);
+                Ok(())
+            },
+            |s| {
+                let val_src = s.audit_resolve_expr(val);
+                s.record_audit_extra_decl(
+                    name,
+                    level_params,
+                    ty,
+                    DeclKind::Def {
+                        rhs: val_src,
+                        height: 0,
+                        fast: DefFast::NONE,
+                    },
+                );
+            },
+        );
     }
 
     pub fn push_thm(&mut self, name: NameId, level_params: &[NameId], ty: ExprId, val: ExprId) {
@@ -1839,18 +2082,24 @@ impl DirectProgramBuilder {
         val: ExprId,
         all: &[NameId],
     ) {
-        self.run_decl_push(|s| {
-            let new_id = s.owned.decls.len() as u32;
-            s.register_name(name, new_id, false)?;
-            check_dup_level_params(&s.names, name, level_params)?;
-            check_decl_all(&s.names, name, all)?;
-            let ty_src = s.check_decl_root_expr(name, level_params, ty)?;
-            let val_src = s.check_decl_root_expr(name, level_params, val)?;
-            let params = s.intern_name_list(level_params);
-            s.owned
-                .push_single_decl(name, params, ty_src, DeclKind::Thm(val_src));
-            Ok(())
-        });
+        self.run_decl_push(
+            |s| {
+                let new_id = s.owned.decls.len() as u32;
+                s.register_name(name, new_id, false)?;
+                check_dup_level_params(&s.names, name, level_params)?;
+                check_decl_all(&s.names, name, all)?;
+                let ty_src = s.check_decl_root_expr(name, level_params, ty)?;
+                let val_src = s.check_decl_root_expr(name, level_params, val)?;
+                let params = s.intern_name_list(level_params);
+                s.owned
+                    .push_single_decl(name, params, ty_src, DeclKind::Thm(val_src));
+                Ok(())
+            },
+            |s| {
+                let val_src = s.audit_resolve_expr(val);
+                s.record_audit_extra_decl(name, level_params, ty, DeclKind::Thm(val_src));
+            },
+        );
     }
 
     pub fn push_opaque(
@@ -1873,44 +2122,60 @@ impl DirectProgramBuilder {
         is_unsafe: bool,
         all: &[NameId],
     ) {
-        self.run_decl_push(|s| {
-            if is_unsafe {
-                return match s.policy {
-                    CheckPolicy::StrictArena => Err(V2Error::invalid(
-                        "UNSAFE_OPAQUE",
-                        format!("unsafe opaque: {}", s.names.format_name(name)),
-                    )),
-                    CheckPolicy::OleanLibrary => {
-                        s.register_name(name, SKIPPED_UNSAFE, false)?;
-                        s.owned.unsafe_skipped += 1;
-                        Ok(())
-                    }
-                };
-            }
-            let new_id = s.owned.decls.len() as u32;
-            s.register_name(name, new_id, false)?;
-            check_dup_level_params(&s.names, name, level_params)?;
-            check_decl_all(&s.names, name, all)?;
-            let ty_src = s.check_decl_root_expr(name, level_params, ty)?;
-            let val_src = s.check_decl_root_expr(name, level_params, val)?;
-            let params = s.intern_name_list(level_params);
-            s.owned
-                .push_single_decl(name, params, ty_src, DeclKind::Opaque(val_src));
-            Ok(())
-        });
+        self.run_decl_push(
+            |s| {
+                if is_unsafe {
+                    return match s.policy {
+                        CheckPolicy::StrictArena => Err(V2Error::invalid(
+                            "UNSAFE_OPAQUE",
+                            format!("unsafe opaque: {}", s.names.format_name(name)),
+                        )),
+                        CheckPolicy::OleanLibrary => {
+                            s.register_name(name, SKIPPED_UNSAFE, false)?;
+                            s.owned.unsafe_skipped += 1;
+                            let val_src = s.audit_resolve_expr(val);
+                            s.record_audit_extra_decl(
+                                name,
+                                level_params,
+                                ty,
+                                DeclKind::Opaque(val_src),
+                            );
+                            Ok(())
+                        }
+                    };
+                }
+                let new_id = s.owned.decls.len() as u32;
+                s.register_name(name, new_id, false)?;
+                check_dup_level_params(&s.names, name, level_params)?;
+                check_decl_all(&s.names, name, all)?;
+                let ty_src = s.check_decl_root_expr(name, level_params, ty)?;
+                let val_src = s.check_decl_root_expr(name, level_params, val)?;
+                let params = s.intern_name_list(level_params);
+                s.owned
+                    .push_single_decl(name, params, ty_src, DeclKind::Opaque(val_src));
+                Ok(())
+            },
+            |s| {
+                let val_src = s.audit_resolve_expr(val);
+                s.record_audit_extra_decl(name, level_params, ty, DeclKind::Opaque(val_src));
+            },
+        );
     }
 
     pub fn push_quot(&mut self, name: NameId, level_params: &[NameId], ty: ExprId, kind: QuotKind) {
-        self.run_decl_push(|s| {
-            let new_id = s.owned.decls.len() as u32;
-            s.register_name(name, new_id, true)?;
-            check_dup_level_params(&s.names, name, level_params)?;
-            let ty_src = s.check_decl_root_expr(name, level_params, ty)?;
-            let params = s.intern_name_list(level_params);
-            s.owned
-                .push_single_decl(name, params, ty_src, DeclKind::Quot(kind));
-            Ok(())
-        });
+        self.run_decl_push(
+            |s| {
+                let new_id = s.owned.decls.len() as u32;
+                s.register_name(name, new_id, true)?;
+                check_dup_level_params(&s.names, name, level_params)?;
+                let ty_src = s.check_decl_root_expr(name, level_params, ty)?;
+                let params = s.intern_name_list(level_params);
+                s.owned
+                    .push_single_decl(name, params, ty_src, DeclKind::Quot(kind));
+                Ok(())
+            },
+            |s| s.record_audit_extra_decl(name, level_params, ty, DeclKind::Quot(kind)),
+        );
     }
 
     pub fn push_inductive_block(
@@ -1940,23 +2205,29 @@ impl DirectProgramBuilder {
             }
             return;
         }
-        if self.first_validation_err.is_some()
-            || self.owned.first_decline.is_some()
-            || !self.check_decl_capacity()
-        {
+        if !self.check_decl_capacity() {
             return;
         }
-        if let Err(err) = self.try_push_inductive_block(types, type_flags, ctors, recs, block_len) {
+        if self.first_validation_err.is_some() || self.owned.first_decline.is_some() {
+            self.record_audit_extra_inductive_block(&types, &ctors, &recs, 0);
+            return;
+        }
+        let decls_before = self.owned.decls.len();
+        if let Err(err) =
+            self.try_push_inductive_block(&types, type_flags, &ctors, &recs, block_len)
+        {
             self.record_validation_err(err);
+            let pushed = self.owned.decls.len() - decls_before;
+            self.record_audit_extra_inductive_block(&types, &ctors, &recs, pushed);
         }
     }
 
     fn try_push_inductive_block(
         &mut self,
-        types: Vec<InductiveInfo>,
+        types: &[InductiveInfo],
         type_flags: &[u8],
-        ctors: Vec<ConstructorInfo>,
-        recs: Vec<RecursorInfo>,
+        ctors: &[ConstructorInfo],
+        recs: &[RecursorInfo],
         block_len: usize,
     ) -> R<()> {
         let first_unsafe = types
@@ -1984,6 +2255,7 @@ impl DirectProgramBuilder {
                         self.register_name(name, SKIPPED_UNSAFE, false)?;
                     }
                     self.owned.unsafe_skipped += block_len;
+                    self.record_audit_extra_inductive_block(types, ctors, recs, 0);
                     Ok(())
                 }
             };
@@ -1999,12 +2271,18 @@ impl DirectProgramBuilder {
             let ty = self.check_decl_root_expr(info.name, &info.level_params, info.ty)?;
             let params = self.intern_name_list(&info.level_params);
             let flags = type_flags.get(ti).copied().unwrap_or(0);
-            let entry = self
-                .owned
-                .build_ind_entry(&self.levels, info, ty, params, group_id, flags);
+            let entry = self.owned.build_ind_entry(
+                &self.exprs.nodes,
+                &self.levels,
+                info,
+                ty,
+                params,
+                group_id,
+                flags,
+            );
             self.owned.decls.push(entry);
         }
-        for info in &ctors {
+        for info in ctors {
             let new_id = self.owned.decls.len() as u32;
             self.register_name(info.name, new_id, false)?;
             check_dup_level_params(&self.names, info.name, &info.level_params)?;
@@ -2013,7 +2291,7 @@ impl DirectProgramBuilder {
             let entry = self.owned.build_ctor_entry(info, ty, params, group_id);
             self.owned.decls.push(entry);
         }
-        for info in &recs {
+        for info in recs {
             let new_id = self.owned.decls.len() as u32;
             self.register_name(info.name, new_id, false)?;
             check_dup_level_params(&self.names, info.name, &info.level_params)?;
@@ -2027,9 +2305,16 @@ impl DirectProgramBuilder {
                     rule.rhs,
                 )?);
             }
-            let entry =
-                self.owned
-                    .build_rec_entry(&self.levels, info, ty, params, &rule_rhss, group_id);
+            let entry = self.owned.build_rec_entry(
+                &self.exprs.nodes,
+                &self.exprs.lists,
+                &self.levels,
+                info,
+                ty,
+                params,
+                &rule_rhss,
+                group_id,
+            );
             self.owned.decls.push(entry);
         }
 
@@ -2055,7 +2340,7 @@ impl DirectProgramBuilder {
         // copies on close-fit large corpora while still reclaiming every over-reserved table
         // (including `groups`, `uses`, `names`, `decls`, `by_name`, and `levels`).
         let shrink_nodes = self.prealloc_failed
-            || self.owned.nodes.capacity() > self.owned.nodes.len().saturating_mul(4).max(4_096);
+            || self.exprs.nodes.capacity() > self.exprs.nodes.len().saturating_mul(4).max(4_096);
         let shrink_names = self.prealloc_failed || self.names.has_excess_capacity();
         let shrink_decls = self.prealloc_failed
             || self.owned.decls.capacity() > self.owned.decls.len().saturating_mul(4).max(4_096);
@@ -2105,12 +2390,13 @@ impl DirectProgramBuilder {
         }
         self.owned.no_forward_refs = Some(self.compute_no_forward_refs());
         self.first_name_expr = Vec::new();
+        self.owned.synced_exprs = self.exprs.nodes.len();
+        self.owned.exprs = ProgramExprs::Owned(self.exprs);
         self.owned.rebuild_name_flags(&self.levels);
         let shrink_by_name = self.prealloc_failed
             || self.owned.by_name.capacity()
                 > self.owned.by_name.len().saturating_mul(4).max(4_096);
 
-        self.owned.synced_exprs = self.owned.nodes.len();
         self.owned.synced_decls = self.total_decls;
         self.owned.synced_blocks = self.owned.inductive_block_count;
         self.owned.cached_well_known = well_known;
@@ -2119,7 +2405,7 @@ impl DirectProgramBuilder {
         self.owned.freeze();
 
         if shrink_nodes {
-            self.owned.nodes.shrink_to_fit();
+            self.owned.owned_exprs_mut().nodes.shrink_to_fit();
         }
         if shrink_decls {
             self.owned.decls.shrink_to_fit();
@@ -2154,6 +2440,7 @@ impl DirectProgramBuilder {
             first_validation_err: self.first_validation_err,
             pending_high_roots: self.pending_high_roots,
             skipped_unsafe_axioms: self.skipped_unsafe_axioms,
+            audit_extra: self.audit_extra,
             format_version: self.format_version,
         }
     }
@@ -2269,9 +2556,9 @@ mod tests {
         b.push_axiom(n, &[], prop, false);
         let prog = b.finish();
         assert!(
-            prog.owned.nodes.capacity() <= 1024,
+            prog.owned.owned_exprs().nodes.capacity() <= 1024,
             "nodes capacity not shrunk: {}",
-            prog.owned.nodes.capacity()
+            prog.owned.owned_exprs().nodes.capacity()
         );
         assert!(
             prog.cold.names.capacity() <= 1024,
@@ -2308,7 +2595,7 @@ mod tests {
         // were over-reserved (simulating partial preallocation failure), `finish()` must
         // still shrink every over-reserved table.
         let mut b2 = DirectProgramBuilder::with_input_len(0, CheckPolicy::StrictArena);
-        b2.owned.nodes.reserve(16_384);
+        b2.exprs.nodes.reserve(16_384);
         b2.owned.groups.reserve(16_384);
         b2.owned.decls.reserve(16_384);
         b2.owned.by_name.reserve(16_384);
@@ -2317,7 +2604,7 @@ mod tests {
         let prop2 = b2.push_sort(LevelId::ZERO).unwrap();
         b2.push_axiom(n2, &[], prop2, false);
         let prog2 = b2.finish();
-        assert!(prog2.owned.nodes.capacity() <= 1024);
+        assert!(prog2.owned.owned_exprs().nodes.capacity() <= 1024);
         assert!(prog2.owned.groups.capacity() <= 1024);
         assert!(prog2.owned.decls.capacity() <= 1024);
         assert!(prog2.owned.by_name.capacity() <= 1024);
@@ -2474,8 +2761,8 @@ mod tests {
         assert_eq!(fast.push_lam_fast(999, 0), None);
         assert_eq!(fast.push_forall_fast(0, 999), None);
 
-        assert_eq!(fast.owned.nodes, slow.owned.nodes);
-        assert_eq!(fast.owned.uses_hi, slow.owned.uses_hi);
+        assert_eq!(fast.exprs.nodes, slow.exprs.nodes);
+        assert_eq!(fast.exprs.uses_hi, slow.exprs.uses_hi);
     }
 
     #[test]
@@ -2597,7 +2884,7 @@ mod tests {
             }
             assert_eq!(w.len(), 514);
         }
-        assert!(aw.owned.nodes.capacity() <= MAX_28BIT);
+        assert!(aw.exprs.nodes.capacity() <= MAX_28BIT);
     }
 
     #[test]
@@ -2631,6 +2918,7 @@ mod tests {
             let let_bmax = b.push_let(prop, prop, bmax).unwrap();
 
             let prog = b.finish();
+            let store = prog.owned.owned_exprs();
             let mut stack = Vec::new();
             let mut dm_cache: Box<[u64; 1 << 14]> = vec![u64::MAX; 1 << 14]
                 .into_boxed_slice()
@@ -2638,45 +2926,45 @@ mod tests {
                 .unwrap();
             let mut memo = FxHashMap::default();
             assert!(!src_expr_has_loose_bvar_exact_with_scratch(
-                &prog.owned.nodes,
-                &prog.owned.lets,
-                &prog.owned.uses_hi,
+                &store.nodes,
+                &store.lets,
+                &store.uses_hi,
                 closed.0,
                 &mut stack,
                 &mut dm_cache,
                 &mut memo,
             ));
             assert!(src_expr_has_loose_bvar_exact_with_scratch(
-                &prog.owned.nodes,
-                &prog.owned.lets,
-                &prog.owned.uses_hi,
+                &store.nodes,
+                &store.lets,
+                &store.uses_hi,
                 loose.0,
                 &mut stack,
                 &mut dm_cache,
                 &mut memo,
             ));
             assert!(!src_expr_has_loose_bvar_exact_with_scratch(
-                &prog.owned.nodes,
-                &prog.owned.lets,
-                &prog.owned.uses_hi,
+                &store.nodes,
+                &store.lets,
+                &store.uses_hi,
                 let_closed.0,
                 &mut stack,
                 &mut dm_cache,
                 &mut memo,
             ));
             assert!(src_expr_has_loose_bvar_exact_with_scratch(
-                &prog.owned.nodes,
-                &prog.owned.lets,
-                &prog.owned.uses_hi,
+                &store.nodes,
+                &store.lets,
+                &store.uses_hi,
                 let_loose_val.0,
                 &mut stack,
                 &mut dm_cache,
                 &mut memo,
             ));
             assert!(src_expr_has_loose_bvar_postorder(
-                &prog.owned.nodes,
-                &prog.owned.lets,
-                &prog.owned.uses_hi,
+                &store.nodes,
+                &store.lets,
+                &store.uses_hi,
                 let_bmax.0,
                 &mut memo,
             ));

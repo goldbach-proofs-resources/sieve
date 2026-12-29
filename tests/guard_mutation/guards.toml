@@ -901,13 +901,13 @@ id = "v2_level_instantiate_undeclared_param"
 category = "level"
 file = "crates/flk-kernel/src/tcb_core/level.rs"
 description = "Levels::instantiate_inner must reject undeclared universe parameters in polymorphic declarations"
-anchor = '''                let Some(i) = p.lists.get(xs).iter().position(|&m| m == name.0) else {
+anchor = '''                let Some(i) = p.decl_lists.get(xs).iter().position(|&m| m == name.0) else {
                     return Err(V2Error::invalid(
                         "UNDECLARED_LEVEL_PARAM",
                         format!("undeclared universe {}", p.display_name(name.0)),
                     ));
                 };'''
-replacement = '''                let Some(i) = p.lists.get(xs).iter().position(|&m| m == name.0) else {
+replacement = '''                let Some(i) = p.decl_lists.get(xs).iter().position(|&m| m == name.0) else {
                     return Ok(0);
                 };'''
 target = "unit_kernel_v2"
@@ -1485,23 +1485,19 @@ negative_test = "issue387_verify_builtins_consuming_mode_preserves_error_precede
 id = "main_ndjson_consuming_verify_builtins_pin_gate"
 category = "cli"
 file = "crates/flk-cli/src/ndjson.rs"
-description = "Consuming-mode NDJSON audit verification must enforce zero-copy verify_builtins_view inside check_arena_v2_consuming_with_post_check after kernel checking returns Accepted"
-anchor = '''            let (mut outcome, stats) =
-                check_arena_v2_consuming_with_post_check(&mut arena, config, |view| {
-                    if verify_builtins_flag {
-                        verify_builtins_view(view).map(|_| ())
-                    } else {
-                        Ok(())
-                    }
-                });'''
-replacement = '''            let (mut outcome, stats) =
-                check_arena_v2_consuming_with_post_check(&mut arena, config, |_view| {
-                    if false && verify_builtins_flag {
-                        Ok(())
-                    } else {
-                        Ok(())
-                    }
-                });'''
+description = "Direct-mode NDJSON audit verification must enforce zero-copy verify_builtins_direct after check_direct_program returns Accepted"
+anchor = '''            let (mut outcome, stats) = check_direct_program(&program, config);
+            if verify_builtins_flag && matches!(outcome, KernelOutcome::Accepted) {
+                if let Err(err) = verify_builtins_direct(&program) {
+                    outcome = KernelOutcome::Rejected(err);
+                }
+            }'''
+replacement = '''            let (mut outcome, stats) = check_direct_program(&program, config);
+            if false && verify_builtins_flag && matches!(outcome, KernelOutcome::Accepted) {
+                if let Err(err) = verify_builtins_direct(&program) {
+                    outcome = KernelOutcome::Rejected(err);
+                }
+            }'''
 target = "unit_kproof_cli"
 positive_test = "valid_kproof_with_propext_and_id_thm_passes_and_emits_json"
 negative_test = "issue387_verify_builtins_consuming_mode_preserves_error_precedence"
@@ -1596,14 +1592,14 @@ id = "v2_src_subset_cycle_detection"
 category = "source"
 file = "crates/flk-kernel/src/source/subset.rs"
 description = "from_arena_subset must detect expression graph cycles via active DFS visiting set"
-anchor = '''                        packed_tag::APP | packed_tag::LAM | packed_tag::PI => {
+anchor = '''                        TAG_APP | TAG_LAM | TAG_PI => {
                             if !visiting.insert(id.0) {
                                 return Err(V2Error::invalid(
                                     "CYCLIC_EXPR",
                                     format!("cyclic expression graph at ExprId({})", id.0),
                                 ));
                             }'''
-replacement = '''                        packed_tag::APP | packed_tag::LAM | packed_tag::PI => {
+replacement = '''                        TAG_APP | TAG_LAM | TAG_PI => {
                             if !visiting.insert(id.0) {
                                 return Ok(0);
                             }'''
@@ -1714,12 +1710,12 @@ negative_test = "direct::tests::direct_high_root_worker_panic_propagates_via_res
 id = "v2_index_sparse_register_uses_len"
 category = "mod"
 file = "crates/flk-kernel/src/tcb_core/index.rs"
-description = "Index::register must use live self.len (not sparse next_id) for load-factor growth so Heap::eids does not bloat on pad bindings"
+description = "Index::register_small must use live self.len (not sparse next_id) for load-factor growth"
 anchor = '''        if self.len + 1 >= self.grow_at {
-            self.grow();
+            self.grow_with_min(64);
         }'''
 replacement = '''        if next_id >= self.grow_at {
-            self.grow();
+            self.grow_with_min(64);
         }'''
 target = "lib"
 positive_test = "tcb_core::index::tests::value_cache_o1_clear_and_generation_wraparound"

@@ -597,7 +597,7 @@ impl<'a> CertTc<'a> {
             let r = &p.recs[ri as usize];
             let (nat, zero, succ) = (self.c.prim.nat, self.c.prim.zero, self.c.prim.succ);
             if r.k
-                || p.lists.get(d.params).len() != 1
+                || p.decl_lists.get(d.params).len() != 1
                 || r.params != 0
                 || r.indices != 0
                 || r.motives != 1
@@ -662,7 +662,7 @@ impl<'a> CertTc<'a> {
             let r = &p.recs[ri as usize];
             let (bt, bf, btrue) = (self.c.prim.bool_ty, self.c.prim.no, self.c.prim.yes);
             if r.k
-                || p.lists.get(d.params).len() != 1
+                || p.decl_lists.get(d.params).len() != 1
                 || r.params != 0
                 || r.indices != 0
                 || r.motives != 1
@@ -754,7 +754,7 @@ impl<'a> CertTc<'a> {
             };
             let r = &p.recs[ri as usize];
             if r.k
-                || p.lists.get(rd.params).len() != 1
+                || p.decl_lists.get(rd.params).len() != 1
                 || r.params != 1
                 || r.indices != 0
                 || r.motives != 1
@@ -818,7 +818,7 @@ impl<'a> CertTc<'a> {
             let p = self.c.p;
             let d = p.get(ps)?;
             let ind = p.ind(ps)?;
-            if p.lists.get(d.params).len() != 2
+            if p.decl_lists.get(d.params).len() != 2
                 || ind.params != 2
                 || ind.indices != 0
                 || ind.nested != 0
@@ -831,7 +831,7 @@ impl<'a> CertTc<'a> {
             }
             let dm = p.get(mk)?;
             let c = p.ctor(mk)?;
-            if p.lists.get(dm.params).len() != 2
+            if p.decl_lists.get(dm.params).len() != 2
                 || c.induct != ps
                 || c.params != 2
                 || c.fields != 2
@@ -864,7 +864,7 @@ impl<'a> CertTc<'a> {
             let p = self.c.p;
             let ad = p.decls[acc_ix as usize];
             let ind = p.ind(acc)?;
-            if p.lists.get(ad.params).len() != 1
+            if p.decl_lists.get(ad.params).len() != 1
                 || ind.params != 2
                 || ind.indices != 1
                 || ind.nested != 0
@@ -876,7 +876,7 @@ impl<'a> CertTc<'a> {
             }
             let id = p.decls[intro_ix as usize];
             let ic = p.ctor(intro)?;
-            if p.lists.get(id.params).len() != 1
+            if p.decl_lists.get(id.params).len() != 1
                 || ic.induct != acc
                 || ic.params != 2
                 || ic.fields != 2
@@ -890,7 +890,7 @@ impl<'a> CertTc<'a> {
             };
             let r = &p.recs[ri as usize];
             if r.k
-                || p.lists.get(rd.params).len() != 2
+                || p.decl_lists.get(rd.params).len() != 2
                 || r.params != 2
                 || r.indices != 1
                 || r.motives != 1

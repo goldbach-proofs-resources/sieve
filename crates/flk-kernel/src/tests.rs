@@ -953,7 +953,7 @@ fn issue344_internal_owned_rollback_pending_delta_guard_and_compute_cache() {
     {
         let (mut arena, mut session, prop, type0) = make_base();
         let base_by_name_len = session.owned.by_name.len();
-        let base_exprs_len = session.owned.nodes.len();
+        let base_exprs_len = session.owned.synced_exprs;
         let n_good = arena.intern_name_str(NameId::ANONYMOUS, "GoodBeforeBad");
         let n_bad = arena.intern_name_str(NameId::ANONYMOUS, "BadDef");
         arena.push_decl(Decl::Axiom {
@@ -977,7 +977,7 @@ fn issue344_internal_owned_rollback_pending_delta_guard_and_compute_cache() {
         assert_eq!(session.owned.decls.len(), 1);
         assert_eq!(session.owned.synced_decls, 1);
         assert_eq!(session.owned.by_name.len(), base_by_name_len);
-        assert_eq!(session.owned.nodes.len(), base_exprs_len);
+        assert_eq!(session.owned.synced_exprs, base_exprs_len);
         assert_eq!(session.owned.synced_exprs, base_exprs_len);
         assert!(session.owned.first_decline.is_none());
         assert_eq!(session.stats.total_decls, 1);
@@ -1020,7 +1020,7 @@ fn issue344_internal_owned_rollback_pending_delta_guard_and_compute_cache() {
     // 3. `sync_exprs` failure mid-wave rolls back partially synced `exprs`.
     {
         let (mut arena, mut session, _prop, _type0) = make_base();
-        let base_exprs_len = session.owned.nodes.len();
+        let base_exprs_len = session.owned.synced_exprs;
         let _valid = arena.intern_bvar(0);
         arena.push_forged_expr_hot(
             ExprHot {
@@ -1036,7 +1036,7 @@ fn issue344_internal_owned_rollback_pending_delta_guard_and_compute_cache() {
         let out = session.verify_wave_durable(&arena, 1);
         assert!(matches!(out, KernelOutcome::Rejected(_)), "{out:?}");
         assert!(session.failed);
-        assert_eq!(session.owned.nodes.len(), base_exprs_len);
+        assert_eq!(session.owned.synced_exprs, base_exprs_len);
         assert_eq!(session.owned.synced_exprs, base_exprs_len);
         assert_eq!(session.owned.decls.len(), 1);
     }

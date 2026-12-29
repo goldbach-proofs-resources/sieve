@@ -59,9 +59,8 @@ fn parse_ndjson_reader_inner<R: std::io::Read>(
             // triggers a duplicate `realloc` copy that spikes peak RSS right before
             // `OwnedProgram::from_arena`.
             if prealloc_failed
-                || arena.expr_packed.capacity()
-                    > arena.expr_packed.len().saturating_mul(4).max(4096)
-                || arena.expr_uses.capacity() > arena.expr_uses.len().saturating_mul(4).max(4096)
+                || arena.exprs.nodes.capacity()
+                    > arena.exprs.nodes.len().saturating_mul(4).max(4096)
                 || arena.names.has_excess_capacity()
             {
                 arena.shrink_excess_capacity();

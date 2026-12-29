@@ -56,7 +56,7 @@ impl<'a> Machine<'a> {
                     ix < self.limit
                         && self
                             .p
-                            .lists
+                            .decl_lists
                             .get(self.p.decls[ix as usize].params)
                             .is_empty()
                 });

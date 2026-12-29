@@ -7,8 +7,8 @@
 use crate::level::U;
 use crate::locals::merge;
 use crate::source::{
-    DeclEntry, DeclKind, List, Name, BVAR_MASK, E, OPEN_LEVELS, SORT_ARITY_MASK, SORT_ARITY_NONE,
-    SORT_ARITY_TYPE_BIT, TAG_BVAR, TAG_LAM, TAG_PI,
+    DeclEntry, DeclKind, List, Name, SrcNodeExt as _, BVAR_MASK, E, OPEN_LEVELS, SORT_ARITY_MASK,
+    SORT_ARITY_NONE, SORT_ARITY_TYPE_BIT, TAG_BVAR, TAG_LAM, TAG_PI,
 };
 use crate::{
     Check, Env, Scope, SmallArgs, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V,
@@ -28,7 +28,7 @@ impl Check<'_> {
         } else if d.params == 0 {
             0
         } else {
-            let n = self.p.lists.len_of(d.params);
+            let n = self.p.decl_lists.len_of(d.params);
             let args = self.h.levels.positional_params(n);
             self.root(d.params, args)
         }
@@ -634,7 +634,9 @@ impl Check<'_> {
                             let sa = self.p.decl_sort_arity[ix];
                             if sa != SORT_ARITY_NONE && (sa & SORT_ARITY_MASK) == 0 {
                                 let d = self.p.decls[ix];
-                                if self.p.lists.len_of(d.params) == self.h.levels.lists.len_of(us) {
+                                if self.p.decl_lists.len_of(d.params)
+                                    == self.h.levels.lists.len_of(us)
+                                {
                                     return Some((sa & SORT_ARITY_TYPE_BIT) == 0);
                                 }
                             } else if let DeclKind::Ind(iidx) = self.p.decls[ix].kind {
@@ -642,7 +644,7 @@ impl Check<'_> {
                                 let ind = &self.p.inds[iidx as usize];
                                 if ind.params == 0
                                     && ind.indices == 0
-                                    && self.p.lists.len_of(d.params)
+                                    && self.p.decl_lists.len_of(d.params)
                                         == self.h.levels.lists.len_of(us)
                                 {
                                     if ind.returns_prop {
@@ -665,7 +667,7 @@ impl Check<'_> {
                                 if sa != SORT_ARITY_NONE && u32::from(sa & SORT_ARITY_MASK) == arity
                                 {
                                     let d = self.p.decls[ix];
-                                    if self.p.lists.len_of(d.params)
+                                    if self.p.decl_lists.len_of(d.params)
                                         == self.h.levels.lists.len_of(us)
                                     {
                                         return Some((sa & SORT_ARITY_TYPE_BIT) == 0);
@@ -674,7 +676,7 @@ impl Check<'_> {
                                     let d = self.p.decls[ix];
                                     let ind = &self.p.inds[iidx as usize];
                                     if ind.params.checked_add(ind.indices) == Some(arity)
-                                        && self.p.lists.len_of(d.params)
+                                        && self.p.decl_lists.len_of(d.params)
                                             == self.h.levels.lists.len_of(us)
                                     {
                                         if ind.returns_prop {
@@ -1121,7 +1123,7 @@ impl Check<'_> {
             Ok(d) => d,
             Err(err) => return self.fail_v(err),
         };
-        if self.p.lists.len_of(d.params) != self.h.levels.lists.len_of(us) {
+        if self.p.decl_lists.len_of(d.params) != self.h.levels.lists.len_of(us) {
             return self.fail_v(V2Error::invalid(
                 "LEVEL_ARITY",
                 format!("wrong number of universes for {}", self.p.display_name(n)),
@@ -1154,7 +1156,7 @@ impl Check<'_> {
             Ok(d) => d,
             Err(err) => return (start, self.fail_v(err)),
         };
-        if self.p.lists.len_of(d.params) != self.h.levels.lists.len_of(us) {
+        if self.p.decl_lists.len_of(d.params) != self.h.levels.lists.len_of(us) {
             return (
                 start,
                 self.fail_v(V2Error::invalid(
@@ -1451,7 +1453,7 @@ impl Check<'_> {
             let decl_ix = self.p.by_name.get(cn as usize).copied().unwrap_or(u32::MAX);
             if decl_ix < self.limit && decl_ix < crate::source::PARTIAL_BIT {
                 let d = self.p.decls[decl_ix as usize];
-                if self.p.lists.len_of(d.params) != self.h.levels.lists.len_of(us) {
+                if self.p.decl_lists.len_of(d.params) != self.h.levels.lists.len_of(us) {
                     return self.fail_v(V2Error::invalid(
                         "LEVEL_ARITY",
                         format!("wrong number of universes for {}", self.p.display_name(cn)),
@@ -1927,7 +1929,7 @@ impl Check<'_> {
         }
         let proof = if self.p.v320 { false } else { self.prop(ty)? };
         let ctor_decl = self.decl(ctor)?;
-        if self.p.lists.len_of(ctor_decl.params) != self.h.levels.lists.len_of(levels) {
+        if self.p.decl_lists.len_of(ctor_decl.params) != self.h.levels.lists.len_of(levels) {
             return Err(V2Error::invalid(
                 "LEVEL_ARITY",
                 format!(

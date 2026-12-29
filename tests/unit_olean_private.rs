@@ -4,7 +4,6 @@ use fast_lean_kernel::parse::{
     olean_loader::{LoadOptions, OleanSearchPath},
     olean_private::load_module_closure_with_private,
 };
-use fast_lean_kernel::types::{expr_flags, ExprTag};
 use std::{fs, path::PathBuf};
 fn search() -> OleanSearchPath {
     OleanSearchPath::new([PathBuf::from(
@@ -38,11 +37,6 @@ fn installed_prelude() {
     // The default exporter explicitly clears nonDep in every let. Reproduce just
     // that projection in this final read-only comparison, after the strict audit.
     a.expr_wide.let_non_dep_bits.fill(0);
-    for e in &mut a.expr_wide.overflow {
-        if e.tag == ExprTag::LetE {
-            e.flags &= !expr_flags::NON_DEP_LET
-        }
-    }
     assert_eq!(
         compare_common_decls(&a, &nd).unwrap().matched_decls,
         nd.num_decls()
@@ -674,10 +668,9 @@ fn parallel_range_merge_is_deterministic_and_preserves_reexport_semantics() {
         );
         assert_eq!(arena.names, base_arena.names);
         assert_eq!(arena.levels, base_arena.levels);
-        assert_eq!(arena.expr_packed, base_arena.expr_packed);
+        assert_eq!(arena.exprs, base_arena.exprs);
         assert_eq!(arena.expr_wide, base_arena.expr_wide);
         assert_eq!(arena.cold_binders, base_arena.cold_binders);
-        assert_eq!(arena.cold_levels, base_arena.cold_levels);
         assert_eq!(arena.decl_by_name, base_arena.decl_by_name);
         assert_eq!(arena.inductive_blocks, base_arena.inductive_blocks);
         let report = compare_common_decls(&base_arena, &arena).unwrap();
@@ -699,7 +692,7 @@ fn parallel_range_merge_is_deterministic_and_preserves_reexport_semantics() {
         assert_eq!(pub_p_sum.load_order, pub_s_sum.load_order);
         assert_eq!(pub_par.names, pub_serial.names);
         assert_eq!(pub_par.levels, pub_serial.levels);
-        assert_eq!(pub_par.expr_packed, pub_serial.expr_packed);
+        assert_eq!(pub_par.exprs, pub_serial.exprs);
         assert_eq!(pub_par.expr_wide, pub_serial.expr_wide);
         assert_eq!(pub_par.decl_by_name, pub_serial.decl_by_name);
     }

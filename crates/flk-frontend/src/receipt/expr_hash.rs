@@ -1,6 +1,7 @@
 //! Canonical MData/binder-invariant expression and declaration type hashing.
 use crate::arena::intern::GlobalArena;
-use crate::arena::names::NameRef;
+use crate::arena::names::{CompactNames, NameRef};
+use crate::kernel::audit_support::{AuditDecl, AuditExpr, AuditFullExprKind, AuditProgramView};
 use crate::sha256::{bytes_to_hex, sha256_bytes, Sha256};
 use crate::types::{Decl, ExprId, ExprTag, LevelId, LevelNode, NameId};
 use rustc_hash::FxHashMap;
@@ -65,9 +66,25 @@ impl CanonicalExprHasher {
         bytes_to_hex(&h.finalize())
     }
 
-    fn hash_name(&mut self, arena: &GlobalArena, nid: NameId) -> [u8; 32] {
-        if self.name_cache.len() < arena.names.len() {
-            self.name_cache.resize(arena.names.len(), None);
+    pub fn decl_type_sha256_view(
+        &mut self,
+        view: &AuditProgramView<'_>,
+        level_has_param: &[bool],
+        decl: &AuditDecl<'_>,
+    ) -> String {
+        self.local_level_cache.clear();
+        self.local_expr_cache.clear();
+        let ty_digest = self.hash_expr_view(view, level_has_param, decl.ty, decl.level_params);
+        let mut h = Sha256::new();
+        h.update(b"FLK_DECL_TYPE_V1");
+        h.update(&(decl.level_params.len() as u64).to_le_bytes());
+        h.update(&ty_digest);
+        bytes_to_hex(&h.finalize())
+    }
+
+    fn hash_name_table(&mut self, names: &CompactNames, nid: NameId) -> [u8; 32] {
+        if self.name_cache.len() < names.len() {
+            self.name_cache.resize(names.len(), None);
         }
         if let Some(Some(hit)) = self.name_cache.get(nid.0 as usize) {
             return *hit;
@@ -77,7 +94,7 @@ impl CanonicalExprHasher {
             Finish(NameId),
         }
         let mut stack = vec![NameFrame::Visit(nid)];
-        let max_steps = arena.names.len().saturating_mul(4).saturating_add(16);
+        let max_steps = names.len().saturating_mul(4).saturating_add(16);
         let mut steps = 0usize;
         while let Some(frame) = stack.pop() {
             steps += 1;
@@ -87,13 +104,13 @@ impl CanonicalExprHasher {
             match frame {
                 NameFrame::Visit(cur) => {
                     let idx = cur.0 as usize;
-                    if idx >= arena.names.len() {
+                    if idx >= names.len() {
                         continue;
                     }
                     if self.name_cache[idx].is_some() {
                         continue;
                     }
-                    match arena.names.get(cur) {
+                    match names.get(cur) {
                         Some(NameRef::Anonymous) | None => {
                             self.name_cache[idx] = Some(sha256_bytes(b"FLK_NAME_ANON"));
                         }
@@ -105,10 +122,10 @@ impl CanonicalExprHasher {
                 }
                 NameFrame::Finish(cur) => {
                     let idx = cur.0 as usize;
-                    if idx >= arena.names.len() || self.name_cache[idx].is_some() {
+                    if idx >= names.len() || self.name_cache[idx].is_some() {
                         continue;
                     }
-                    let digest = match arena.names.get(cur) {
+                    let digest = match names.get(cur) {
                         Some(NameRef::Anonymous) | None => sha256_bytes(b"FLK_NAME_ANON"),
                         Some(NameRef::Str { parent, s }) => {
                             let p_dig = self
@@ -146,36 +163,55 @@ impl CanonicalExprHasher {
             .unwrap_or_else(|| sha256_bytes(b"FLK_NAME_INVALID"))
     }
 
-    fn level_lookup(&self, arena: &GlobalArena, lid: LevelId) -> Option<[u8; 32]> {
+    fn hash_name(&mut self, arena: &GlobalArena, nid: NameId) -> [u8; 32] {
+        self.hash_name_table(&arena.names, nid)
+    }
+
+    fn level_lookup_slice(
+        &self,
+        levels_len: usize,
+        level_has_param: &[bool],
+        lid: LevelId,
+    ) -> Option<[u8; 32]> {
         let idx = lid.0 as usize;
-        if idx >= arena.levels.len() {
+        if idx >= levels_len {
             return Some(sha256_bytes(b"FLK_LVL_INVALID"));
         }
-        if arena.level_has_param(lid) {
+        if level_has_param.get(idx).copied().unwrap_or(true) {
             self.local_level_cache.get(&lid).copied()
         } else {
             self.global_level_cache.get(&lid).copied()
         }
     }
 
-    fn level_store(&mut self, arena: &GlobalArena, lid: LevelId, digest: [u8; 32]) {
-        if (lid.0 as usize) >= arena.levels.len() {
+    fn level_store_slice(
+        &mut self,
+        levels_len: usize,
+        level_has_param: &[bool],
+        lid: LevelId,
+        digest: [u8; 32],
+    ) {
+        let idx = lid.0 as usize;
+        if idx >= levels_len {
             return;
         }
-        if arena.level_has_param(lid) {
+        if level_has_param.get(idx).copied().unwrap_or(true) {
             self.local_level_cache.insert(lid, digest);
         } else {
             self.global_level_cache.insert(lid, digest);
         }
     }
 
-    fn hash_level(
+    fn hash_level_slices(
         &mut self,
-        arena: &GlobalArena,
+        names: &CompactNames,
+        levels: &[LevelNode],
+        level_has_param: &[bool],
         lid: LevelId,
-        level_params: &[NameId],
+        level_params: &[u32],
     ) -> [u8; 32] {
-        if let Some(hit) = self.level_lookup(arena, lid) {
+        let n = levels.len();
+        if let Some(hit) = self.level_lookup_slice(n, level_has_param, lid) {
             return hit;
         }
         enum LvlFrame {
@@ -183,7 +219,7 @@ impl CanonicalExprHasher {
             Finish(LevelId),
         }
         let mut stack = vec![LvlFrame::Visit(lid)];
-        let max_steps = arena.levels.len().saturating_mul(4).saturating_add(16);
+        let max_steps = n.saturating_mul(4).saturating_add(16);
         let mut steps = 0usize;
         while let Some(frame) = stack.pop() {
             steps += 1;
@@ -192,24 +228,29 @@ impl CanonicalExprHasher {
             }
             match frame {
                 LvlFrame::Visit(cur) => {
-                    if self.level_lookup(arena, cur).is_some() {
+                    if self.level_lookup_slice(n, level_has_param, cur).is_some() {
                         continue;
                     }
-                    match arena.get_level(cur) {
+                    match levels[cur.0 as usize] {
                         LevelNode::Zero => {
-                            self.level_store(arena, cur, sha256_bytes(b"FLK_LVL_ZERO"));
+                            self.level_store_slice(
+                                n,
+                                level_has_param,
+                                cur,
+                                sha256_bytes(b"FLK_LVL_ZERO"),
+                            );
                         }
                         LevelNode::Param(p) => {
                             let mut h = Sha256::new();
-                            if let Some(pos) = level_params.iter().position(|&lp| lp == p) {
+                            if let Some(pos) = level_params.iter().position(|&lp| lp == p.0) {
                                 h.update(b"FLK_LVL_PARAM_IDX");
                                 h.update(&(pos as u64).to_le_bytes());
                             } else {
-                                let p_dig = self.hash_name(arena, p);
+                                let p_dig = self.hash_name_table(names, p);
                                 h.update(b"FLK_LVL_PARAM_NAME");
                                 h.update(&p_dig);
                             }
-                            self.level_store(arena, cur, h.finalize());
+                            self.level_store_slice(n, level_has_param, cur, h.finalize());
                         }
                         LevelNode::Succ(inner) => {
                             stack.push(LvlFrame::Finish(cur));
@@ -223,13 +264,13 @@ impl CanonicalExprHasher {
                     }
                 }
                 LvlFrame::Finish(cur) => {
-                    if self.level_lookup(arena, cur).is_some() {
+                    if self.level_lookup_slice(n, level_has_param, cur).is_some() {
                         continue;
                     }
-                    let digest = match arena.get_level(cur) {
+                    let digest = match levels[cur.0 as usize] {
                         LevelNode::Succ(inner) => {
                             let d = self
-                                .level_lookup(arena, inner)
+                                .level_lookup_slice(n, level_has_param, inner)
                                 .unwrap_or_else(|| sha256_bytes(b"FLK_LVL_INVALID"));
                             let mut h = Sha256::new();
                             h.update(b"FLK_LVL_SUCC");
@@ -238,10 +279,10 @@ impl CanonicalExprHasher {
                         }
                         LevelNode::Max(a, b) => {
                             let da = self
-                                .level_lookup(arena, a)
+                                .level_lookup_slice(n, level_has_param, a)
                                 .unwrap_or_else(|| sha256_bytes(b"FLK_LVL_INVALID"));
                             let db = self
-                                .level_lookup(arena, b)
+                                .level_lookup_slice(n, level_has_param, b)
                                 .unwrap_or_else(|| sha256_bytes(b"FLK_LVL_INVALID"));
                             let mut h = Sha256::new();
                             h.update(b"FLK_LVL_MAX");
@@ -251,10 +292,10 @@ impl CanonicalExprHasher {
                         }
                         LevelNode::IMax(a, b) => {
                             let da = self
-                                .level_lookup(arena, a)
+                                .level_lookup_slice(n, level_has_param, a)
                                 .unwrap_or_else(|| sha256_bytes(b"FLK_LVL_INVALID"));
                             let db = self
-                                .level_lookup(arena, b)
+                                .level_lookup_slice(n, level_has_param, b)
                                 .unwrap_or_else(|| sha256_bytes(b"FLK_LVL_INVALID"));
                             let mut h = Sha256::new();
                             h.update(b"FLK_LVL_IMAX");
@@ -264,19 +305,276 @@ impl CanonicalExprHasher {
                         }
                         LevelNode::Zero | LevelNode::Param(_) => unreachable!(),
                     };
-                    self.level_store(arena, cur, digest);
+                    self.level_store_slice(n, level_has_param, cur, digest);
                 }
             }
         }
-        self.level_lookup(arena, lid)
+        self.level_lookup_slice(n, level_has_param, lid)
             .unwrap_or_else(|| sha256_bytes(b"FLK_LVL_INVALID"))
     }
 
+    fn hash_level(
+        &mut self,
+        arena: &GlobalArena,
+        lid: LevelId,
+        level_params: &[NameId],
+    ) -> [u8; 32] {
+        // `NameId` is `#[repr(transparent)]` around `u32`, but collect to stack/small slice safely.
+        let mut lp_buf = [0u32; 16];
+        let lp_vec;
+        let lp_u32: &[u32] = if level_params.len() <= lp_buf.len() {
+            for (dst, &src) in lp_buf.iter_mut().zip(level_params.iter()) {
+                *dst = src.0;
+            }
+            &lp_buf[..level_params.len()]
+        } else {
+            lp_vec = level_params.iter().map(|n| n.0).collect::<Vec<u32>>();
+            &lp_vec
+        };
+        self.hash_level_slices(
+            &arena.names,
+            &arena.levels,
+            &arena.level_has_param,
+            lid,
+            lp_u32,
+        )
+    }
+
+    fn expr_lookup_view(&self, view: &AuditProgramView<'_>, e: AuditExpr) -> Option<[u8; 32]> {
+        if e.index() >= view.expr_count() {
+            return Some(sha256_bytes(b"FLK_EXPR_INVALID"));
+        }
+        let eid = ExprId(e.raw());
+        if view.expr_has_open_levels(e) {
+            self.local_expr_cache.get(&eid).copied()
+        } else {
+            self.global_expr_cache.get(&eid).copied()
+        }
+    }
+
+    fn expr_store_view(&mut self, view: &AuditProgramView<'_>, e: AuditExpr, digest: [u8; 32]) {
+        if e.index() >= view.expr_count() {
+            return;
+        }
+        let eid = ExprId(e.raw());
+        if view.expr_has_open_levels(e) {
+            self.local_expr_cache.insert(eid, digest);
+        } else {
+            self.global_expr_cache.insert(eid, digest);
+        }
+    }
+
+    fn hash_expr_view(
+        &mut self,
+        view: &AuditProgramView<'_>,
+        level_has_param: &[bool],
+        root: AuditExpr,
+        level_params: &[u32],
+    ) -> [u8; 32] {
+        if root.index() >= view.expr_count() {
+            return sha256_bytes(b"FLK_EXPR_INVALID");
+        }
+        if let Some(hit) = self.expr_lookup_view(view, root) {
+            return hit;
+        }
+        enum ExprFrame {
+            Visit(AuditExpr),
+            Finish(AuditExpr),
+        }
+        let names = view.names();
+        let levels = view.levels();
+        let mut stack = vec![ExprFrame::Visit(root)];
+        let max_steps = view.expr_count().saturating_mul(6).saturating_add(64);
+        let mut steps = 0usize;
+        while let Some(frame) = stack.pop() {
+            steps += 1;
+            if steps > max_steps {
+                break;
+            }
+            match frame {
+                ExprFrame::Visit(cur) => {
+                    if self.expr_lookup_view(view, cur).is_some() {
+                        continue;
+                    }
+                    let Some(kind) = view.expr_full_kind(cur) else {
+                        self.expr_store_view(view, cur, sha256_bytes(b"FLK_EXPR_INVALID"));
+                        continue;
+                    };
+                    match kind {
+                        AuditFullExprKind::BVar(idx) => {
+                            let mut h = Sha256::new();
+                            h.update(b"FLK_EXPR_BVAR");
+                            h.update(&idx.to_le_bytes());
+                            self.expr_store_view(view, cur, h.finalize());
+                        }
+                        AuditFullExprKind::Sort(lvl) => {
+                            let ldig = self.hash_level_slices(
+                                names,
+                                levels,
+                                level_has_param,
+                                lvl,
+                                level_params,
+                            );
+                            let mut h = Sha256::new();
+                            h.update(b"FLK_EXPR_SORT");
+                            h.update(&ldig);
+                            self.expr_store_view(view, cur, h.finalize());
+                        }
+                        AuditFullExprKind::Const {
+                            name,
+                            levels: clvls,
+                        } => {
+                            let ndig = self.hash_name_table(names, name);
+                            let mut h = Sha256::new();
+                            h.update(b"FLK_EXPR_CONST");
+                            h.update(&ndig);
+                            h.update(&(clvls.len() as u64).to_le_bytes());
+                            for &lvl in clvls {
+                                let ldig = self.hash_level_slices(
+                                    names,
+                                    levels,
+                                    level_has_param,
+                                    LevelId(lvl),
+                                    level_params,
+                                );
+                                h.update(&ldig);
+                            }
+                            self.expr_store_view(view, cur, h.finalize());
+                        }
+                        AuditFullExprKind::LitNatU64(u) => {
+                            let mut h = Sha256::new();
+                            h.update(b"FLK_EXPR_LIT_NAT");
+                            h.update(&[0u8]);
+                            h.update(&u.to_le_bytes());
+                            self.expr_store_view(view, cur, h.finalize());
+                        }
+                        AuditFullExprKind::LitNatBig(big) => {
+                            let le = big.to_bytes_le();
+                            let mut h = Sha256::new();
+                            h.update(b"FLK_EXPR_LIT_NAT");
+                            h.update(&[1u8]);
+                            h.update(&(le.len() as u64).to_le_bytes());
+                            h.update(&le);
+                            self.expr_store_view(view, cur, h.finalize());
+                        }
+                        AuditFullExprKind::LitStr(s) => {
+                            let mut h = Sha256::new();
+                            h.update(b"FLK_EXPR_LIT_STR");
+                            h.update(&(s.len() as u64).to_le_bytes());
+                            h.update(s.as_bytes());
+                            self.expr_store_view(view, cur, h.finalize());
+                        }
+                        AuditFullExprKind::LitBytes(b) => {
+                            let mut h = Sha256::new();
+                            h.update(b"FLK_EXPR_LIT_BYTES");
+                            h.update(&(b.len() as u64).to_le_bytes());
+                            h.update(b);
+                            self.expr_store_view(view, cur, h.finalize());
+                        }
+                        AuditFullExprKind::FVar(fv) => {
+                            let mut h = Sha256::new();
+                            h.update(b"FLK_EXPR_FVAR");
+                            h.update(&fv.to_le_bytes());
+                            self.expr_store_view(view, cur, h.finalize());
+                        }
+                        AuditFullExprKind::App(a, b)
+                        | AuditFullExprKind::Lam(a, b)
+                        | AuditFullExprKind::Pi(a, b) => {
+                            stack.push(ExprFrame::Finish(cur));
+                            stack.push(ExprFrame::Visit(b));
+                            stack.push(ExprFrame::Visit(a));
+                        }
+                        AuditFullExprKind::Let { ty, val, body } => {
+                            stack.push(ExprFrame::Finish(cur));
+                            stack.push(ExprFrame::Visit(body));
+                            stack.push(ExprFrame::Visit(val));
+                            stack.push(ExprFrame::Visit(ty));
+                        }
+                        AuditFullExprKind::Proj { struct_expr, .. } => {
+                            stack.push(ExprFrame::Finish(cur));
+                            stack.push(ExprFrame::Visit(struct_expr));
+                        }
+                        AuditFullExprKind::Invalid => {
+                            self.expr_store_view(view, cur, sha256_bytes(b"FLK_EXPR_INVALID"));
+                        }
+                    }
+                }
+                ExprFrame::Finish(cur) => {
+                    if self.expr_lookup_view(view, cur).is_some() {
+                        continue;
+                    }
+                    let lookup_child = |this: &Self, child: AuditExpr| -> [u8; 32] {
+                        this.expr_lookup_view(view, child)
+                            .unwrap_or_else(|| sha256_bytes(b"FLK_EXPR_INVALID"))
+                    };
+                    let digest = match view.expr_full_kind(cur) {
+                        Some(AuditFullExprKind::App(a, b)) => {
+                            let df = lookup_child(self, a);
+                            let da = lookup_child(self, b);
+                            let mut h = Sha256::new();
+                            h.update(b"FLK_EXPR_APP");
+                            h.update(&df);
+                            h.update(&da);
+                            h.finalize()
+                        }
+                        Some(AuditFullExprKind::Lam(a, b)) => {
+                            let dd = lookup_child(self, a);
+                            let db = lookup_child(self, b);
+                            let mut h = Sha256::new();
+                            h.update(b"FLK_EXPR_LAM");
+                            h.update(&dd);
+                            h.update(&db);
+                            h.finalize()
+                        }
+                        Some(AuditFullExprKind::Pi(a, b)) => {
+                            let dd = lookup_child(self, a);
+                            let db = lookup_child(self, b);
+                            let mut h = Sha256::new();
+                            h.update(b"FLK_EXPR_FORALL");
+                            h.update(&dd);
+                            h.update(&db);
+                            h.finalize()
+                        }
+                        Some(AuditFullExprKind::Let { ty, val, body }) => {
+                            let dt = lookup_child(self, ty);
+                            let dv = lookup_child(self, val);
+                            let db = lookup_child(self, body);
+                            let mut h = Sha256::new();
+                            h.update(b"FLK_EXPR_LET");
+                            h.update(&dt);
+                            h.update(&dv);
+                            h.update(&db);
+                            h.finalize()
+                        }
+                        Some(AuditFullExprKind::Proj {
+                            struct_name,
+                            field_idx,
+                            struct_expr,
+                        }) => {
+                            let ndig = self.hash_name_table(names, struct_name);
+                            let ds = lookup_child(self, struct_expr);
+                            let mut h = Sha256::new();
+                            h.update(b"FLK_EXPR_PROJ");
+                            h.update(&ndig);
+                            h.update(&field_idx.to_le_bytes());
+                            h.update(&ds);
+                            h.finalize()
+                        }
+                        _ => sha256_bytes(b"FLK_EXPR_INVALID"),
+                    };
+                    self.expr_store_view(view, cur, digest);
+                }
+            }
+        }
+        self.expr_lookup_view(view, root)
+            .unwrap_or_else(|| sha256_bytes(b"FLK_EXPR_INVALID"))
+    }
+
     fn strip_mdata_bounded(arena: &GlobalArena, mut eid: ExprId) -> Option<ExprId> {
-        let limit = arena.expr_packed.len().min(4096) + 1;
+        let limit = arena.num_exprs().min(4096) + 1;
         for _ in 0..limit {
             let idx = eid.0 as usize;
-            if idx >= arena.expr_packed.len() {
+            if idx >= arena.num_exprs() {
                 return None;
             }
             let hot = arena.get_expr(eid);
@@ -290,7 +588,7 @@ impl CanonicalExprHasher {
     }
 
     fn expr_lookup(&self, arena: &GlobalArena, eid: ExprId) -> Option<[u8; 32]> {
-        if (eid.0 as usize) >= arena.expr_packed.len() {
+        if (eid.0 as usize) >= arena.num_exprs() {
             return Some(sha256_bytes(b"FLK_EXPR_INVALID"));
         }
         if arena.expr_has_level_param(eid) {
@@ -301,7 +599,7 @@ impl CanonicalExprHasher {
     }
 
     fn expr_store(&mut self, arena: &GlobalArena, eid: ExprId, digest: [u8; 32]) {
-        if (eid.0 as usize) >= arena.expr_packed.len() {
+        if (eid.0 as usize) >= arena.num_exprs() {
             return;
         }
         if arena.expr_has_level_param(eid) {
@@ -323,7 +621,7 @@ impl CanonicalExprHasher {
             Finish(ExprId),
         }
         let mut stack = vec![ExprFrame::Visit(root)];
-        let max_steps = arena.expr_packed.len().saturating_mul(6).saturating_add(64);
+        let max_steps = arena.num_exprs().saturating_mul(6).saturating_add(64);
         let mut steps = 0usize;
         while let Some(frame) = stack.pop() {
             steps += 1;
@@ -360,7 +658,7 @@ impl CanonicalExprHasher {
                             h.update(b"FLK_EXPR_CONST");
                             h.update(&ndig);
                             h.update(&(levels.len() as u64).to_le_bytes());
-                            for &lvl in levels.iter() {
+                            for lvl in levels.iter() {
                                 let ldig = self.hash_level(arena, lvl, level_params);
                                 h.update(&ldig);
                             }

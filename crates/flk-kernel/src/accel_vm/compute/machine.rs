@@ -2484,7 +2484,10 @@ impl<'a> Machine<'a> {
                         if self.s.closed.len() < MAX_CLOSED_CACHE {
                             self.s.closed.insert(rhs, t);
                         }
-                        if nat_ret && !self.short_probe && self.p.lists.get(d.params).is_empty() {
+                        if nat_ret
+                            && !self.short_probe
+                            && self.p.decl_lists.get(d.params).is_empty()
+                        {
                             self.push_frame(Need::Observe(name));
                         }
                         return Some(Control::Atom(t));
@@ -2499,7 +2502,7 @@ impl<'a> Machine<'a> {
                 if !SYMBOLIC
                     && self.fuel <= self.memo_warmup_fuel
                     && (1..=4).contains(&arity)
-                    && self.p.lists.get(d.params).is_empty()
+                    && self.p.decl_lists.get(d.params).is_empty()
                     && (self.p.uses(rhs) & OPEN_LEVELS) == 0
                     && self.p.expr(rhs).tag() == TAG_LAM
                 {
@@ -2658,7 +2661,7 @@ impl<'a> Machine<'a> {
                 if SYMBOLIC {
                     return None;
                 }
-                if arity == 1 && self.p.lists.get(d.params).is_empty() {
+                if arity == 1 && self.p.decl_lists.get(d.params).is_empty() {
                     let th = self.p.expr(d.ty);
                     if th.tag() == TAG_PI {
                         let dh = self.p.expr(th.a());
@@ -2675,7 +2678,7 @@ impl<'a> Machine<'a> {
                         }
                     }
                 }
-                if arity == 0 && self.p.lists.get(d.params).is_empty() {
+                if arity == 0 && self.p.decl_lists.get(d.params).is_empty() {
                     let tc = self.alloc(Cell::TypeConst(name))?;
                     return Some(Control::Atom(tc));
                 }

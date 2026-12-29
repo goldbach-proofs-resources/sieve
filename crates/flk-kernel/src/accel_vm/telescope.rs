@@ -14,8 +14,8 @@
 
 use crate::level::{LevelView, U};
 use crate::source::{
-    List, Name, ProgramView, BVAR_MASK, E, HIGH_USE, OPEN_LEVELS, PARTIAL_BIT, TAG_APP, TAG_BVAR,
-    TAG_CONST, TAG_PI, TAG_SORT,
+    List, Name, ProgramView, SrcNodeExt as _, BVAR_MASK, E, HIGH_USE, OPEN_LEVELS, PARTIAL_BIT,
+    TAG_APP, TAG_BVAR, TAG_CONST, TAG_PI, TAG_SORT,
 };
 use crate::types::LevelNode;
 use crate::{Check, Env, TransparencyMode, V2Error, Val, ABS, V};
@@ -249,7 +249,7 @@ fn valid_const_in_decl_type(
     if (target_ix as usize) >= decl_ix {
         return false;
     }
-    let expected_arity = p.lists.get(p.decls[target_ix as usize].params).len();
+    let expected_arity = p.decl_lists.get(p.decls[target_ix as usize].params).len();
     let actual_arity = p.lists.get(src_lvl_list).len();
     expected_arity == actual_arity
 }
@@ -407,7 +407,7 @@ impl Check<'_> {
             self.h.telescopes.by_decl[decl_ix] = TELE_NOT_PI;
             return 0;
         }
-        let param_slice = self.p.lists.get(params);
+        let param_slice = self.p.decl_lists.get(params);
         let binder_start = self.h.telescopes.binders.len();
         let apps_start = self.h.telescopes.apps.len();
         let mut cur = root_pi;

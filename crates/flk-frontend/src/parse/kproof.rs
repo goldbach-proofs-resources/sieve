@@ -847,14 +847,14 @@ fn decode_kproof_into_scratch(
     if exprs.capacity() < exprs_pre {
         exprs.reserve(exprs_pre - exprs.capacity());
     }
-    if !arena.expr_packed.is_empty() && exprs_pre > 0 {
+    if !arena.exprs.nodes.is_empty() && exprs_pre > 0 {
         arena.reserve_ephemeral_tail(exprs_pre, exprs_pre / 4, exprs_pre / 16);
     }
     let levels_scratch = &mut scratch.levels_scratch;
     levels_scratch.clear();
     let uninterned = arena.is_uninterned_exprs();
     for i in 0..n_exprs {
-        if !arena.expr_packed.is_empty() && arena.expr_packed.len() == arena.expr_packed.capacity()
+        if !arena.exprs.nodes.is_empty() && arena.exprs.nodes.len() == arena.exprs.nodes.capacity()
         {
             let rem = cursor.capped_prealloc(n_exprs - i, 2).max(1);
             arena.reserve_ephemeral_tail(rem, rem / 4, rem / 16);
@@ -1820,11 +1820,11 @@ mod tests {
         // Verify alpha-equivalent lambdas (e_lam0 & e_lam1) collapsed in GlobalArena.
         assert_eq!(arena.num_exprs(), 15);
         assert_eq!(arena.cold_bignats, vec![big]);
-        assert!((0..arena.expr_packed.len()).any(|i| {
+        assert!((0..arena.num_exprs()).any(|i| {
             let e = arena.get_expr(ExprId(i as u32));
             e.tag == ExprTag::LetE && (e.flags & crate::types::expr_flags::NON_DEP_LET) == 0
         }));
-        assert!((0..arena.expr_packed.len()).any(|i| {
+        assert!((0..arena.num_exprs()).any(|i| {
             let e = arena.get_expr(ExprId(i as u32));
             e.tag == ExprTag::LetE && (e.flags & crate::types::expr_flags::NON_DEP_LET) != 0
         }));
@@ -2311,11 +2311,10 @@ mod tests {
                 is_unsafe: false,
             });
         }
-        arena.expr_packed.shrink_to_fit();
-        arena.expr_uses.shrink_to_fit();
+        arena.exprs.nodes.shrink_to_fit();
         arena.decls.shrink_to_fit();
 
-        let base_expr_len = arena.expr_packed.len();
+        let base_expr_len = arena.exprs.nodes.len();
         let base_decl_len = arena.decls.len();
 
         let mut b = KProofBuilder::new();
@@ -2335,8 +2334,7 @@ mod tests {
         )
         .expect("overlay on exact-capacity base should succeed");
         assert_eq!(stats.constants, 1);
-        assert!(arena.expr_packed.capacity() < base_expr_len * 2);
-        assert!(arena.expr_uses.capacity() < base_expr_len * 2);
+        assert!(arena.exprs.nodes.capacity() < base_expr_len * 2);
         assert!(arena.decls.capacity() < base_decl_len * 2);
     }
 }

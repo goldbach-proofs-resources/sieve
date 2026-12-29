@@ -764,10 +764,11 @@ fn p1_expr_uses_bitmask_and_swar_number_edges() {
     assert_eq!(arena.get_expr_uses(ExprId(5)), (1 << 0) | (1 << 3));
     // Under one binder: BVar(0) is bound, BVar(3) becomes BVar(2).
     assert_eq!(arena.get_expr_uses(ExprId(6)), 1 << 2);
-    // Under one binder: HIGH shifts down to set bit 13 AND stays sticky; domain sets OPEN_LEVELS.
+    // Under one binder: exact 0..=61 uses shift BVar(14) down to BVar(13) without sticky HIGH;
+    // domain sets OPEN_LEVELS.
     assert_eq!(
         arena.get_expr_uses(ExprId(7)),
-        (1 << 13) | expr_uses::HIGH | expr_uses::OPEN_LEVELS
+        (1 << 13) | expr_uses::OPEN_LEVELS
     );
 
     // SWAR number parser boundary cases (0..=19 digits, leading zeros, <8 bytes).

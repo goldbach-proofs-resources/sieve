@@ -785,7 +785,7 @@ impl Check<'_> {
     /// True iff source level `lv_id` equals `Param(params[0]) + offset` without mutating
     /// `self.h.levels` (whose `subs` indices must stay in lockstep with `self.h.roots`).
     fn src_level_is_param_plus(&self, lv_id: u32, params: List, offset: u32) -> bool {
-        let ps = self.p.lists.get(params);
+        let ps = self.p.decl_lists.get(params);
         if ps.len() != 1 {
             return false;
         }
@@ -1124,7 +1124,7 @@ impl Check<'_> {
                             let li = &self.p.inds[idx as usize];
                             let nil_n = self.prim.list_nil;
                             let cons_n = self.prim.list_cons;
-                            let shape_ok = self.p.lists.get(ld.params).len() == 1
+                            let shape_ok = self.p.decl_lists.get(ld.params).len() == 1
                                 && li.params == 1
                                 && li.indices == 0
                                 && li.nested == 0
@@ -1294,7 +1294,7 @@ impl Check<'_> {
                         && self.decl(arr_n).ok().is_some_and(|ad| match ad.kind {
                             DeclKind::Ind(aidx) => {
                                 let ai = &self.p.inds[aidx as usize];
-                                self.p.lists.get(ad.params).len() == 1
+                                self.p.decl_lists.get(ad.params).len() == 1
                                     && ai.params == 1
                                     && ai.indices == 0
                                     && ai.nested == 0
