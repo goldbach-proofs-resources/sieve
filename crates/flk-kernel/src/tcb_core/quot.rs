@@ -1,9 +1,9 @@
 //! Quotient primitive validation (`Quot`, `Quot.mk`, `Quot.lift`, `Quot.ind`)
 //! directly in the unified `Val` domain.
 
-use super::source::{DeclEntry, DeclKind, Name};
-use super::{Check, V2Error, Val, R, V};
+use crate::source::{DeclEntry, DeclKind, Name};
 use crate::types::QuotKind;
+use crate::{Check, V2Error, Val, R, V};
 
 impl Check<'_> {
     fn quotient_name(&self, path: &[&str], label: &str, expected_kind: QuotKind) -> R<Name> {

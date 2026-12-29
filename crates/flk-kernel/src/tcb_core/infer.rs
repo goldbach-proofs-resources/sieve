@@ -4,13 +4,13 @@
 //! Includes iterative chain peeling for `Let`, `Lam`, and `Pi` telescopes so
 //! deeply nested terms never exhaust native stack frames.
 
-use super::level::U;
-use super::locals::merge;
-use super::source::{
+use crate::level::U;
+use crate::locals::merge;
+use crate::source::{
     DeclEntry, DeclKind, List, Name, BVAR_MASK, E, OPEN_LEVELS, SORT_ARITY_MASK, SORT_ARITY_NONE,
     SORT_ARITY_TYPE_BIT, TAG_BVAR, TAG_LAM, TAG_PI,
 };
-use super::{
+use crate::{
     Check, Env, Scope, SmallArgs, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V,
 };
 
@@ -629,7 +629,7 @@ impl Check<'_> {
                 }
                 Val::Const(n, us) => {
                     if let Some(&idx) = self.p.by_name.get(n as usize) {
-                        if idx < self.limit && idx < super::source::PARTIAL_BIT {
+                        if idx < self.limit && idx < crate::source::PARTIAL_BIT {
                             let ix = idx as usize;
                             let sa = self.p.decl_sort_arity[ix];
                             if sa != SORT_ARITY_NONE && (sa & SORT_ARITY_MASK) == 0 {
@@ -659,7 +659,7 @@ impl Check<'_> {
                 Val::App(f, _, arity) => {
                     if let Val::Const(n, us) = self.node(f) {
                         if let Some(&idx) = self.p.by_name.get(n as usize) {
-                            if idx < self.limit && idx < super::source::PARTIAL_BIT {
+                            if idx < self.limit && idx < crate::source::PARTIAL_BIT {
                                 let ix = idx as usize;
                                 let sa = self.p.decl_sort_arity[ix];
                                 if sa != SORT_ARITY_NONE && u32::from(sa & SORT_ARITY_MASK) == arity
@@ -1227,6 +1227,7 @@ impl Check<'_> {
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
+    #[cfg(feature = "accel-vm")]
     fn infer_app_slow_verify(
         &mut self,
         f: V,
@@ -1371,7 +1372,7 @@ impl Check<'_> {
     /// Cold replay helper for `--features verify-caches` auditing of `slow_prefix_cache` hits:
     /// re-verifies `args[start..start + count]` from scratch and returns all `count` per-step
     /// `Env`s (`envs[0..count]`).
-    #[cfg(any(test, feature = "verify-caches"))]
+    #[cfg(all(feature = "accel-vm", any(test, feature = "verify-caches")))]
     #[cold]
     #[inline(never)]
     pub(crate) fn replay_slow_prefix_envs(
@@ -1448,7 +1449,7 @@ impl Check<'_> {
         let mut ty: V = 0;
         if let Val::Const(cn, us) = self.node(f) {
             let decl_ix = self.p.by_name.get(cn as usize).copied().unwrap_or(u32::MAX);
-            if decl_ix < self.limit && decl_ix < super::source::PARTIAL_BIT {
+            if decl_ix < self.limit && decl_ix < crate::source::PARTIAL_BIT {
                 let d = self.p.decls[decl_ix as usize];
                 if self.p.lists.len_of(d.params) != self.h.levels.lists.len_of(us) {
                     return self.fail_v(V2Error::invalid(
@@ -1456,35 +1457,39 @@ impl Check<'_> {
                         format!("wrong number of universes for {}", self.p.display_name(cn)),
                     ));
                 }
-                let tele_id = self.get_or_compile_telescope(decl_ix as usize, d.ty, d.params);
-                if tele_id != 0 {
-                    let hdr = self.h.telescopes.headers[tele_id as usize];
-                    if VERIFY {
-                        if hdr.all_binders_fast != 0 {
-                            let (next_i, ret_ty) = self
-                                .infer_app_tele_fast_verify(f, hdr, d.params, us, i, n as usize);
-                            if ret_ty == 0 {
-                                return 0;
+                #[cfg(feature = "accel-vm")]
+                {
+                    let tele_id = self.get_or_compile_telescope(decl_ix as usize, d.ty, d.params);
+                    if tele_id != 0 {
+                        let hdr = self.h.telescopes.headers[tele_id as usize];
+                        if VERIFY {
+                            if hdr.all_binders_fast != 0 {
+                                let (next_i, ret_ty) = self.infer_app_tele_fast_verify(
+                                    f, hdr, d.params, us, i, n as usize,
+                                );
+                                if ret_ty == 0 {
+                                    return 0;
+                                }
+                                i = next_i;
+                                ty = ret_ty;
+                            } else {
+                                let (next_i, ret_ty) =
+                                    self.infer_app_slow_verify(f, d, us, hdr.arity, i, end);
+                                if ret_ty == 0 {
+                                    return 0;
+                                }
+                                i = next_i;
+                                ty = ret_ty;
                             }
-                            i = next_i;
-                            ty = ret_ty;
                         } else {
                             let (next_i, ret_ty) =
-                                self.infer_app_slow_verify(f, d, us, hdr.arity, i, end);
+                                self.infer_app_tele_known(tele_id, d.params, us, i, n as usize);
                             if ret_ty == 0 {
                                 return 0;
                             }
                             i = next_i;
                             ty = ret_ty;
                         }
-                    } else {
-                        let (next_i, ret_ty) =
-                            self.infer_app_tele_known(tele_id, d.params, us, i, n as usize);
-                        if ret_ty == 0 {
-                            return 0;
-                        }
-                        i = next_i;
-                        ty = ret_ty;
                     }
                 }
             } else {

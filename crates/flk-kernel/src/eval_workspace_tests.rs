@@ -8,6 +8,7 @@ use crate::heap::{
     SINGLE_THREAD_HEAP_VAL_LIMIT,
 };
 use crate::nat::Primitives;
+#[allow(unused_imports)]
 use crate::scheduler::*;
 use crate::session::*;
 use crate::source::OwnedProgram;
@@ -3366,6 +3367,7 @@ fn issue458_lists_pair_cache_uf_same_sort0_and_sparse_apply_source_span() {
     assert_eq!(c.whnf(app_g_full).unwrap(), vc);
 }
 
+#[cfg(feature = "accel-vm")]
 #[test]
 fn issue463_v5_1_copy_cache_evp_binder_canonicalization_and_soundness() {
     use crate::types::{BinderInfo, LevelId, LevelNode};

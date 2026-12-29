@@ -3,15 +3,15 @@
 
 use rustc_hash::FxHashSet as Set;
 
-use super::locals::merge;
-use super::nat::{NatOp, NatStep};
-use super::source::{
+use crate::locals::merge;
+use crate::nat::{NatOp, NatStep};
+use crate::source::{
     DeclKind, BVAR_MASK, NAME_FLAG_CTOR, NAME_FLAG_DEF, NAME_FLAG_HAS_PROP_DOM, NAME_FLAG_IND,
     NAME_FLAG_NOT_PROOF, NAME_FLAG_QUOT_ELIM, NAME_FLAG_REC, NAME_FLAG_REC_TYPE_FAM,
     NAME_FLAG_STRUCT_CTOR, NAME_FLAG_THM, NAME_FLAG_TYPE_CTOR, NAME_FLAG_TYPE_IND, OPEN_LEVELS,
     TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM, TAG_PI,
 };
-use super::{Check, Scope, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V};
+use crate::{Check, Scope, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V};
 
 impl Check<'_> {
     /// Strict alpha comparison without unfolding or proof irrelevance.
@@ -3628,7 +3628,7 @@ enum EqFrame {
         v: V,
     },
     StructEtaFields {
-        owner: super::source::Name,
+        owner: crate::source::Name,
         params: u32,
         nfields: u32,
         next_i: u32,

@@ -1868,6 +1868,7 @@ fn issue446_nested_inductive_index_mentioning_outer_rejected() {
     );
 }
 
+#[cfg(feature = "prim-cert")]
 #[test]
 fn issue446_nat_sub_open_and_nat_pow_monotone_disproof_symmetric() {
     use crate::types::{
@@ -2761,6 +2762,7 @@ fn issue446_verify_caches_passes_and_catches_poisoned_entries() {
 }
 
 #[cfg(not(feature = "force-iter"))]
+#[cfg(feature = "accel-vm")]
 #[test]
 fn v9_verify_caches_catches_poisoned_prefix_and_proj_step_slots() {
     use crate::heap::{

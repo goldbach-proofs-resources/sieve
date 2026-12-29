@@ -7,7 +7,7 @@ use std::path::{Component, Path};
 use std::process;
 use std::time::{Duration, Instant};
 
-use flk_builtins_audit::verify_builtins;
+use crate::builtins_audit::verify_builtins;
 use flk_frontend::axiom_audit::{
     arena_mentions_sorry_ax, collect_all_arena_axioms, collect_sorry_declarations_with_lazy,
     collect_transitive_axioms_with_lazy, LazyAxiomTracker,

@@ -12,7 +12,10 @@ use rustc_hash::FxHashMap as Map;
 
 use crate::arena::intern::GlobalArena;
 use crate::decl::{CheckConfig, CheckStats};
-use crate::source::{DeclEntry, List, Name, E};
+#[cfg(feature = "accel-vm")]
+use crate::source::{DeclEntry, List};
+use crate::source::{Name, E};
+#[cfg(feature = "accel-vm")]
 use crate::telescope::TeleHeader;
 use crate::types::KernelOutcome;
 use crate::{Check, Env, R, V};
@@ -588,6 +591,7 @@ impl Check<'_> {
         })
     }
 
+    #[cfg(feature = "accel-vm")]
     #[cold]
     #[inline(never)]
     pub(crate) fn verify_fast_prefix_hit(
@@ -619,6 +623,7 @@ impl Check<'_> {
         })
     }
 
+    #[cfg(feature = "accel-vm")]
     #[cold]
     #[inline(never)]
     pub(crate) fn verify_slow_prefix_hit(
@@ -786,6 +791,7 @@ impl Check<'_> {
         Ok(())
     }
 
+    #[cfg(feature = "accel-vm")]
     #[inline(always)]
     pub(crate) fn verify_fast_prefix_hit(
         &mut self,
@@ -799,6 +805,7 @@ impl Check<'_> {
         Ok(())
     }
 
+    #[cfg(feature = "accel-vm")]
     #[inline(always)]
     pub(crate) fn verify_slow_prefix_hit(
         &mut self,

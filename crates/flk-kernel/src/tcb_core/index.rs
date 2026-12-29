@@ -2,8 +2,8 @@
 //!
 //! All hash fingerprints are lookup hints only; every hit checks full key equality.
 
-use super::source::E;
-use super::{Val, V};
+use crate::source::E;
+use crate::{Val, V};
 
 pub(crate) trait Fingerprint: Eq {
     fn fingerprint(self) -> u32;

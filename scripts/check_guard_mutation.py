@@ -456,17 +456,9 @@ FAIL_CLOSED_FILES = {
     "crates/flk-ir/Cargo.toml",
     "crates/flk-ir/src/lib.rs",
     "crates/flk-ir/src/types.rs",
-    "crates/flk-ir/src/nat_fast.rs",
     "crates/flk-kernel/Cargo.toml",
     "crates/flk-kernel/src/lib.rs",
     "crates/flk-kernel/src/audit_support.rs",
-    "crates/flk-kernel/src/capture.rs",
-    "crates/flk-kernel/src/compute.rs",
-    "crates/flk-kernel/src/decl.rs",
-    "crates/flk-kernel/src/error.rs",
-    "crates/flk-kernel/src/index.rs",
-    "crates/flk-kernel/src/locals.rs",
-    "crates/flk-kernel/src/nat.rs",
     "crates/flk-kernel/src/readback.rs",
     "crates/flk-kernel/src/session.rs",
     "crates/flk-builtins-audit/Cargo.toml",
@@ -481,6 +473,8 @@ FAIL_CLOSED_DIR_PREFIXES = (
     "crates/flk-cli/src/",
     "crates/flk-frontend/src/parse/olean/",
     "crates/flk-kernel/src/source/",
+    "crates/flk-kernel/src/tcb_core/",
+    "crates/flk-kernel/src/accel_vm/",
 )
 
 
@@ -1990,9 +1984,8 @@ line2\'\'\'
         # 14. Newly added unguarded core workspace kernel files & fail-closed crate prefixes
         for fc_file in (
             "crates/flk-builtins-audit/src/lib.rs",
-            "crates/flk-kernel/src/compute.rs",
-            "crates/flk-kernel/src/decl.rs",
-            "crates/flk-kernel/src/nat.rs",
+            "crates/flk-kernel/src/lib.rs",
+            "crates/flk-kernel/src/session.rs",
         ):
             _check(fc_file in FAIL_CLOSED_FILES, f"missing fail-closed file: {fc_file}")
 
@@ -2000,6 +1993,10 @@ line2\'\'\'
             "crates/flk-ir/src/arena/intern/mod.rs",
             "crates/flk-ir/src/arena/intern/table.rs",
             "crates/flk-ir/src/arena/intern/hash.rs",
+            "crates/flk-kernel/src/tcb_core/decl.rs",
+            "crates/flk-kernel/src/tcb_core/nat.rs",
+            "crates/flk-kernel/src/accel_vm/compute/mod.rs",
+            "crates/flk-kernel/src/accel_vm/nat_fast.rs",
             "crates/flk-ir/src/arena/intern/bulk.rs",
             "crates/flk-ir/src/arena/intern/unpack.rs",
             "crates/flk-builtins-audit/src/spec.rs",

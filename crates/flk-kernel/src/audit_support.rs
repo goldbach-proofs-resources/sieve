@@ -279,13 +279,20 @@ impl<'a> AuditProgramView<'a> {
 
     /// Run pure non-native symbolic certification over all present `Nat.*` binary operators.
     pub fn certify_nat_ops(&self) -> CertifiedNatOps {
-        let mut prim = Primitives::new_uncertified(self.program);
-        crate::prim_cert::certify_primitives(
-            self.program,
-            &mut prim,
-            2_000_000,
-            crate::MAX_HEAP_VALS,
-        )
+        #[cfg(feature = "prim-cert")]
+        {
+            let mut prim = Primitives::new_uncertified(self.program);
+            crate::prim_cert::certify_primitives(
+                self.program,
+                &mut prim,
+                2_000_000,
+                crate::MAX_HEAP_VALS,
+            )
+        }
+        #[cfg(not(feature = "prim-cert"))]
+        {
+            CertifiedNatOps
+        }
     }
 
     pub fn with_eval<R>(&self, f: impl FnOnce(AuditEval<'_>) -> R) -> R {

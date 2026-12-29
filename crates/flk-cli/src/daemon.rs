@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process;
 use std::time::Instant;
 
-use flk_builtins_audit::{verify_builtins, BuiltinsPinWatchlist};
+use crate::builtins_audit::{verify_builtins, BuiltinsPinWatchlist};
 use flk_frontend::axiom_audit::{collect_transitive_axioms_core, LazyAxiomTracker, PagedBitset};
 use flk_frontend::daemon::{serve_stdio, CheckOutcome, CheckRequest, CheckResponse, DaemonBackend};
 use flk_frontend::fs_safe::{

@@ -9,11 +9,11 @@
 
 use rustc_hash::FxHashMap as Map;
 
-use super::source::{
+use crate::source::{
     ProgramView, BVAR_MASK, E, HIGH_USE, HIGH_USE_HI_OVERFLOW, LOW_USE_MASK, OPEN_LEVELS, TAG_APP,
     TAG_BVAR, TAG_LAM, TAG_LET, TAG_PI, TAG_PROJ,
 };
-use super::{Check, Env, Scope, V2Error, R, V};
+use crate::{Check, Env, Scope, V2Error, R, V};
 
 #[derive(Clone, Copy)]
 struct Word {
@@ -316,7 +316,7 @@ impl Captures {
     fn resolve_sparse(
         &mut self,
         p: &ProgramView<'_>,
-        node: super::source::SrcExpr,
+        node: crate::source::SrcExpr,
         children: &[(E, bool)],
     ) -> u32 {
         let mut mask = WordMask::new();

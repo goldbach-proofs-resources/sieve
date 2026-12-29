@@ -12,8 +12,8 @@
 
 | Crate / 目录 | 文件数 | 总 LOC | 安全属性 | 职责与当前架构状态 |
 | :--- | ---: | ---: | :--- | :--- |
-| `crates/flk-ir` | 11 | 11,996 | `#![forbid(unsafe_code)]` | 8B `PackedExpr` + `WideStore`、`CompactNames`（12B 扁平名表）、模块化 `arena/intern/{mod,table,hash,bulk,unpack,tests}.rs` 与 `nat_fast.rs` |
-| `crates/flk-kernel` | 40 | 79,686 | `#![forbid(unsafe_code)]` | **核心内核**：32B `ValEntry` AoS、64B `Binding`、64B `RecEntry::major`（零 `vzeroupper`）、L2 `const`/`reg1`/`reg2` 驻留缓存、编译望远镜 `telescope.rs`、`RelatedOrder` + 实例分组调度、`DirectProgram`、`V2Session`/`V2Transaction`；通过默认开启的 `compute-accel` 特性门将 `compute/` 与极简 CIC TCB 物理隔离 |
+| `crates/flk-ir` | 10 | 7,777 | `#![forbid(unsafe_code)]` | 纯不可变 IR：8B `PackedExpr` + `WideStore`、`CompactNames`（12B 扁平名表）、模块化 `arena/intern/{mod,table,hash,bulk,unpack,tests}.rs`（`nat_fast.rs` 已迁入 `flk-kernel/src/accel_vm/`） |
+| `crates/flk-kernel` | 48 | 88,200 | `#![forbid(unsafe_code)]` | **物理双环内核**：**Ring 0 `tcb_core/`**（17 文件，19.2k prod LOC 权威 CIC 内核，可独立通过 `--no-default-features --features minimal-tcb` 编测与 WASM32 校验）与 **Ring 1 `accel_vm/`**（16 文件，25.3k prod LOC：`compute/`、`nat_fast.rs`、`prim_cert.rs`、`telescope.rs`、`copies.rs`、`scheduler.rs`，受 `accel-vm`/`compute-accel`/`prim-cert` 特性门物理隔离）+ `source/`/`direct`/`session`/`tx`/`readback`/`verify_cache` |
 | `crates/flk-builtins-audit` | 7 | 3,902 | `#![forbid(unsafe_code)]` | 非 TCB 声明式原语审计器（`--verify-builtins`，`FamilySpec` + `RecHarness`，支持 `GlobalArena` 与 `DirectProgram`） |
 | `crates/flk-frontend` | 35 | 36,850 | `#![forbid(unsafe_code)]` | 模块化 `parse/ndjson/`（完整支持 Lean `v4.38.0-rc1` / `lean4export 3.2.0` + 窗口并行零 `tzcnt` SWAR）、`parse/olean/`（`.olean`/`.olean.private`/`.olean.server` + `--lazy-proofs`）、`KPRF\x01`、`snapshot/`（`FLKSNAP` v1/v2）、`receipt/`、`axiom_audit`、`fs_safe`、`json`、`sha256`、`equiv` |
 | `crates/flk-cli` | 9 | 9,112 | `#![deny(unsafe_code)]` | 模块化 CLI 编排（`args`/`base_env`/`daemon`/`ndjson`/`report`/`runner`）与 Linux Landlock v1–v6 / `seccomp(TSYNC)` 自沙箱（含 `--sandbox-strict` 零 `open/openat` 门禁） |

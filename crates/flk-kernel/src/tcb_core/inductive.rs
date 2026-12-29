@@ -8,12 +8,12 @@
 
 use rustc_hash::{FxHashMap as Map, FxHashSet as Set};
 
-use super::level::U;
-use super::source::{
+use crate::level::U;
+use crate::source::{
     DeclEntry, DeclKind, Group, List, Name, E, TAG_APP, TAG_BVAR, TAG_LAM, TAG_LET, TAG_PI,
     TAG_PROJ,
 };
-use super::{Check, Env, SmallArgs, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, R, V};
+use crate::{Check, Env, SmallArgs, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, R, V};
 
 struct Family {
     name: Name,

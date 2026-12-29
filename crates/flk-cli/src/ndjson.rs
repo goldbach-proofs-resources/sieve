@@ -5,7 +5,7 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use flk_builtins_audit::{verify_builtins_direct, verify_builtins_view};
+use crate::builtins_audit::{verify_builtins_direct, verify_builtins_view};
 use flk_frontend::axiom_audit::ndjson_error_to_outcome;
 use flk_frontend::io::check_file_v2;
 use flk_frontend::parse::ndjson::{
