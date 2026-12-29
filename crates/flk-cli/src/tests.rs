@@ -4,6 +4,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "builtins-audit")]
 use flk_builtins_audit::verify_builtins;
 use flk_frontend::axiom_audit::{
     collect_sorry_declarations_with_lazy, collect_transitive_axioms_with_lazy, LazyAxiomTracker,
@@ -1058,6 +1059,7 @@ fn daemon_roots_audit_and_compiler_gate_stay_incremental_without_base_scan() {
     );
 }
 
+#[cfg(feature = "builtins-audit")]
 #[test]
 fn daemon_builtins_watchlist_skips_unrelated_delta_and_catches_forged_builtin_or_helper() {
     use flk_ir::types::{BinderInfo, LevelId};

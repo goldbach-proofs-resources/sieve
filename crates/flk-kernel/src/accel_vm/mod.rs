@@ -369,7 +369,7 @@ pub(crate) mod scheduler {
         }
 
         pub(crate) fn take_clean(&mut self) -> (Heap, Option<ComputeScratch>) {
-            let mut heap = self.heap.take().unwrap_or_else(Heap::new);
+            let mut heap = self.heap.take().unwrap_or_default();
             let mut compute = self.compute.take();
             if self.dirty {
                 heap.clear_for_new_program();
