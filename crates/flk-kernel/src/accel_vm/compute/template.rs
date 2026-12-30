@@ -539,6 +539,10 @@ impl<'a> Machine<'a> {
                     return Err(TemplateExit::Control(Control::Atom(val)));
                 }
                 loop {
+                    if this.fuel == 0 {
+                        return Err(TemplateExit::Abort);
+                    }
+                    this.fuel -= 1;
                     if this.update != 0 {
                         let u = this.update;
                         this.update = 0;
@@ -578,7 +582,8 @@ impl<'a> Machine<'a> {
                             if !this.is_nat_whnf(val) {
                                 return Err(TemplateExit::Control(Control::Atom(val)));
                             }
-                            if (val & KIND) != NUM_TAG
+                            let may_alloc = (val & KIND) != NUM_TAG || (val & ID_MASK) == ID_MASK;
+                            if may_alloc
                                 && (this.s.cells.len() + 256 >= this.threshold
                                     || this.big_bytes >= this.byte_target)
                             {
@@ -603,9 +608,8 @@ impl<'a> Machine<'a> {
                             if !this.is_nat_whnf(val) {
                                 return Err(TemplateExit::Control(Control::Atom(val)));
                             }
-                            if ((val & KIND) != NUM_TAG || (lhs & KIND) != NUM_TAG)
-                                && (this.s.cells.len() + 256 >= this.threshold
-                                    || this.big_bytes >= this.byte_target)
+                            if this.s.cells.len() + 256 >= this.threshold
+                                || this.big_bytes >= this.byte_target
                             {
                                 return Err(TemplateExit::Control(Control::Atom(val)));
                             }
@@ -631,9 +635,8 @@ impl<'a> Machine<'a> {
                             if !this.is_nat_whnf(rhs) {
                                 return Err(TemplateExit::Control(Control::Atom(val)));
                             }
-                            if ((val & KIND) != NUM_TAG || (rhs & KIND) != NUM_TAG)
-                                && (this.s.cells.len() + 256 >= this.threshold
-                                    || this.big_bytes >= this.byte_target)
+                            if this.s.cells.len() + 256 >= this.threshold
+                                || this.big_bytes >= this.byte_target
                             {
                                 return Err(TemplateExit::Control(Control::Atom(val)));
                             }
@@ -1803,7 +1806,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         };
         let (expected_ctor, s_indices) = {
             let s_ind = &self.m.p.inds[s_ii as usize];
-            if s_ind.ctors.len() != 1 {
+            if s_ind.ctors.len() != 1 || (self.m.p.v320 && !s_ind.has_projections()) {
                 return None;
             }
             (s_ind.ctors[0], s_ind.indices)
@@ -1823,6 +1826,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         let field_pos = (ctor.params + idx) as usize;
 
         let (mut cur, mut cur_env) = self.chase_deferred(e, env_id)?;
+        let mut from_closed_def = false;
         for _ in 0..4 {
             let n = self.m.p.expr(cur);
             if n.tag() == TAG_CONST {
@@ -1839,6 +1843,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                 }
                 cur = rhs;
                 cur_env = 0;
+                from_closed_def = true;
                 continue;
             }
             break;
@@ -1846,128 +1851,133 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         let (mut head, mut args) = self.peel_app_spine(cur)?;
         let saved_ops = block_ops.len();
         let saved_reg_args = self.reg_args.len();
-        for _hop in 0..4 {
-            let hn = self.m.p.expr(head);
-            if hn.tag() != TAG_CONST {
-                break;
-            }
-            let hname = self.chase_const_alias(hn.a())?;
-            if hname == expected_ctor {
-                if args.len() != need_args {
+        let res = (|| -> Option<(E, u16)> {
+            for _hop in 0..4 {
+                let hn = self.m.p.expr(head);
+                if hn.tag() != TAG_CONST {
                     break;
                 }
-                let field_e = args[field_pos];
-                if cur_env == 0 && (self.m.p.uses(field_e) & (BVAR_MASK | HIGH_USE)) != 0 {
-                    break;
-                }
-                return Some((field_e, cur_env));
-            }
-            if hname == self.root_name || args.is_empty() || args.len() > 16 {
-                break;
-            }
-            let h_ix = self.lookup_decl_ix(hname)?;
-            let DeclKind::Def { rhs, .. } = self.m.p.decls[h_ix as usize].kind else {
-                break;
-            };
-            let mut rcur = rhs;
-            let mut k = 0usize;
-            while k < args.len() && k < 8 {
-                let ln = self.m.p.expr(rcur);
-                if ln.tag() != TAG_LAM {
-                    break;
-                }
-                rcur = ln.b();
-                k += 1;
-            }
-            if k == 0 || self.m.p.expr(rcur).tag() == TAG_LAM {
-                break;
-            }
-            let rn = self.m.p.expr(rcur);
-            // Chase tiny projection-wrapper heads (`Magma.op _ countermodel.inst x y` -> `countermodel.op x y`)!
-            if rn.tag() == TAG_PROJ {
-                let (pstruct, pidx) = self.m.p.projs[rn.a() as usize];
-                let inner = self.m.p.expr(rn.b());
-                if inner.tag() == TAG_BVAR && (inner.b() as usize) < k {
-                    let s_arg = args[k - 1 - (inner.b() as usize)];
-                    if let Some((fe, fenv)) = self.try_static_proj_struct(
-                        pstruct,
-                        s_arg,
-                        cur_env,
-                        pidx,
-                        block_ops,
-                        base_reg,
-                        depth - 1,
-                    ) {
-                        let rem = &args[k..];
-                        if rem.is_empty() {
-                            return self.try_static_proj_struct(
-                                struct_name,
-                                fe,
-                                fenv,
-                                idx,
-                                block_ops,
-                                base_reg,
-                                depth - 1,
-                            );
-                        }
-                        let (ch, _) = self.chase_deferred(fe, fenv)?;
-                        if self.m.p.expr(ch).tag() == TAG_CONST {
-                            head = ch;
-                            args = rem.to_vec();
-                            continue;
-                        }
+                let hname = self.chase_const_alias(hn.a())?;
+                if hname == expected_ctor {
+                    if args.len() != need_args {
+                        break;
                     }
+                    let field_e = args[field_pos];
+                    if from_closed_def && (self.m.p.uses(field_e) & (BVAR_MASK | HIGH_USE)) != 0 {
+                        break;
+                    }
+                    return Some((field_e, cur_env));
                 }
-                break;
-            }
-            if k != args.len() || k > 8 {
-                break;
-            }
-            let (bh, bargs) = self.peel_app_spine(rcur)?;
-            let bhn = self.m.p.expr(bh);
-            if bhn.tag() != TAG_CONST || bhn.a() != expected_ctor || bargs.len() != need_args {
-                break;
-            }
-            let field_e = bargs[field_pos];
-            let Some(counts) = self.count_wrapper_param_uses(field_e, k) else {
-                break;
-            };
-            let mut bindings = Vec::with_capacity(k);
-            let mut ok = true;
-            for j in 0..k {
-                let b = match counts[j] {
-                    0 => CompileBinding::Unused,
-                    1 => CompileBinding::Deferred {
-                        expr: args[j],
-                        env_id: cur_env,
-                    },
-                    _ => {
-                        let Some(cb) = self.compile_binding_arg(
-                            args[j],
+                if hname == self.root_name || args.is_empty() || args.len() > 16 {
+                    break;
+                }
+                let h_ix = self.lookup_decl_ix(hname)?;
+                let DeclKind::Def { rhs, .. } = self.m.p.decls[h_ix as usize].kind else {
+                    break;
+                };
+                let mut rcur = rhs;
+                let mut k = 0usize;
+                while k < args.len() && k < 8 {
+                    let ln = self.m.p.expr(rcur);
+                    if ln.tag() != TAG_LAM {
+                        break;
+                    }
+                    rcur = ln.b();
+                    k += 1;
+                }
+                if k == 0 || self.m.p.expr(rcur).tag() == TAG_LAM {
+                    break;
+                }
+                let rn = self.m.p.expr(rcur);
+                // Chase tiny projection-wrapper heads (`Magma.op _ countermodel.inst x y` -> `countermodel.op x y`)!
+                if rn.tag() == TAG_PROJ {
+                    let (pstruct, pidx) = self.m.p.projs[rn.a() as usize];
+                    let inner = self.m.p.expr(rn.b());
+                    if inner.tag() == TAG_BVAR && (inner.b() as usize) < k {
+                        let s_arg = args[k - 1 - (inner.b() as usize)];
+                        if let Some((fe, fenv)) = self.try_static_proj_struct(
+                            pstruct,
+                            s_arg,
                             cur_env,
+                            pidx,
                             block_ops,
                             base_reg,
                             depth - 1,
-                        ) else {
-                            ok = false;
-                            break;
-                        };
-                        cb
+                        ) {
+                            let rem = &args[k..];
+                            if rem.is_empty() {
+                                return self.try_static_proj_struct(
+                                    struct_name,
+                                    fe,
+                                    fenv,
+                                    idx,
+                                    block_ops,
+                                    base_reg,
+                                    depth - 1,
+                                );
+                            }
+                            let (ch, _) = self.chase_deferred(fe, fenv)?;
+                            if self.m.p.expr(ch).tag() == TAG_CONST {
+                                head = ch;
+                                args = rem.to_vec();
+                                continue;
+                            }
+                        }
                     }
+                    break;
+                }
+                if k != args.len() || k > 8 {
+                    break;
+                }
+                let (bh, bargs) = self.peel_app_spine(rcur)?;
+                let bhn = self.m.p.expr(bh);
+                if bhn.tag() != TAG_CONST || bhn.a() != expected_ctor || bargs.len() != need_args {
+                    break;
+                }
+                let field_e = bargs[field_pos];
+                let Some(counts) = self.count_wrapper_param_uses(field_e, k) else {
+                    break;
                 };
-                bindings.push(b);
-            }
-            if !ok {
+                let mut bindings = Vec::with_capacity(k);
+                let mut ok = true;
+                for j in 0..k {
+                    let b = match counts[j] {
+                        0 => CompileBinding::Unused,
+                        1 => CompileBinding::Deferred {
+                            expr: args[j],
+                            env_id: cur_env,
+                        },
+                        _ => {
+                            let Some(cb) = self.compile_binding_arg(
+                                args[j],
+                                cur_env,
+                                block_ops,
+                                base_reg,
+                                depth - 1,
+                            ) else {
+                                ok = false;
+                                break;
+                            };
+                            cb
+                        }
+                    };
+                    bindings.push(b);
+                }
+                if !ok {
+                    break;
+                }
+                if let Some(fenv) = self.push_fresh_env(bindings) {
+                    return Some((field_e, fenv));
+                }
                 break;
             }
-            if let Some(fenv) = self.push_fresh_env(bindings) {
-                return Some((field_e, fenv));
-            }
-            break;
+            None
+        })();
+        if res.is_none() {
+            block_ops.truncate(saved_ops);
+            self.reg_args.truncate(saved_reg_args);
         }
-        block_ops.truncate(saved_ops);
-        self.reg_args.truncate(saved_reg_args);
-        None
+        res
     }
 
     /// Recognize a tiny 2-lambda `Def` wrapping a single canonical `NatOp` whose arguments are
@@ -2686,6 +2696,8 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                                         let an = self.m.p.expr(a);
                                         an.tag() == TAG_BVAR && (an.b() as usize) < k
                                     });
+                                    let saved_mapped_ops = block_ops.len();
+                                    let saved_mapped_reg_args = self.reg_args.len();
                                     let mapped_head = if !all_bvar_args {
                                         None
                                     } else if whn.tag() == TAG_BVAR && (whn.b() as usize) < k {
@@ -2827,6 +2839,8 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                                                 return Some(acc);
                                             }
                                         }
+                                        block_ops.truncate(saved_mapped_ops);
+                                        self.reg_args.truncate(saved_mapped_reg_args);
                                     }
                                 }
                             }
