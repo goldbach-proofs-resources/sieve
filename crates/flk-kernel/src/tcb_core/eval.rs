@@ -13,10 +13,7 @@ use crate::{
 
 impl Check<'_> {
     #[inline(always)]
-    pub(crate) fn eval_cache_key_uses(&self, usage: u32, env: Env) -> Env {
-        if env == 0 {
-            return 0;
-        }
+    fn eval_cache_key_uses_nz(&self, usage: u32, env: Env) -> Env {
         if usage == 0 {
             0
         } else if (usage & 1) != 0 {
@@ -51,6 +48,14 @@ impl Check<'_> {
         } else {
             self.h.env[env as usize].sub
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn eval_cache_key_uses(&self, usage: u32, env: Env) -> Env {
+        if env == 0 {
+            return 0;
+        }
+        self.eval_cache_key_uses_nz(usage, env)
     }
 
     #[inline(always)]
@@ -97,10 +102,15 @@ impl Check<'_> {
             }
             return cached;
         }
+        let child_env = if uses == 0 { 0 } else { env };
         if node.tag() == TAG_APP {
-            self.eval_app_v(env, cache_key, slot_idx, node)
+            if child_env == 0 {
+                self.eval_app_closed_v(cache_key, slot_idx, node)
+            } else {
+                self.eval_app_v(child_env, cache_key, slot_idx, node)
+            }
         } else {
-            self.evaluate_v(e, env, cache_key, slot_idx, node, uses)
+            self.evaluate_v(e, child_env, cache_key, slot_idx, node, uses)
         }
     }
 
@@ -120,7 +130,7 @@ impl Check<'_> {
         let key = if env == 0 {
             0
         } else {
-            self.eval_cache_key_uses(slot.uses, env)
+            self.eval_cache_key_uses_nz(slot.uses, env)
         };
         let (cache_key, slot_idx, cached) = self.h.eval.probe_slot(e, key);
         if let Some(cached) = cached {
@@ -131,10 +141,61 @@ impl Check<'_> {
             }
             return cached;
         }
+        let child_env = if slot.uses == 0 { 0 } else { env };
         if node.tag() == TAG_APP {
-            self.eval_app_v(env, cache_key, slot_idx, node)
+            if child_env == 0 {
+                self.eval_app_closed_v(cache_key, slot_idx, node)
+            } else {
+                self.eval_app_v(child_env, cache_key, slot_idx, node)
+            }
         } else {
-            self.evaluate_v(e, env, cache_key, slot_idx, node, slot.uses)
+            self.evaluate_v(e, child_env, cache_key, slot_idx, node, slot.uses)
+        }
+    }
+
+    #[inline(always)]
+    fn eval_child_v<const CLOSED: bool>(&mut self, e: E, env: Env) -> V {
+        const SORT_ZERO_RAW: u64 = source::SrcExpr::new(TAG_SORT, 0, 0).raw();
+        let slot = &self.p.nodes[e as usize];
+        let node = slot.expr();
+        if node.tag() == TAG_BVAR {
+            return self.slot_v(if CLOSED { 0 } else { env }, node.b());
+        }
+        if node.raw() == SORT_ZERO_RAW {
+            return 1;
+        }
+        if CLOSED {
+            let (cache_key, slot_idx, cached) = self.h.eval.probe_slot(e, 0);
+            if let Some(cached) = cached {
+                if self.verify_active() {
+                    if let Err(err) = self.verify_eval_hit(e, 0, cached) {
+                        return self.fail_v(err);
+                    }
+                }
+                return cached;
+            }
+            if node.tag() == TAG_APP {
+                self.eval_app_closed_v(cache_key, slot_idx, node)
+            } else {
+                self.evaluate_v(e, 0, cache_key, slot_idx, node, slot.uses)
+            }
+        } else {
+            let uses = slot.uses;
+            let key = self.eval_cache_key_uses_nz(uses, env);
+            let (cache_key, slot_idx, cached) = self.h.eval.probe_slot(e, key);
+            if let Some(cached) = cached {
+                if self.verify_active() {
+                    if let Err(err) = self.verify_eval_hit(e, env, cached) {
+                        return self.fail_v(err);
+                    }
+                }
+                return cached;
+            }
+            if node.tag() == TAG_APP {
+                self.eval_app_v(env, cache_key, slot_idx, node)
+            } else {
+                self.evaluate_v(e, env, cache_key, slot_idx, node, uses)
+            }
         }
     }
 
@@ -243,7 +304,30 @@ impl Check<'_> {
             return 0;
         }
         self.depth += 1;
-        let v = self.eval_call_v(node, env);
+        let v = self.eval_call_v::<false>(node, env);
+        self.depth -= 1;
+        if v == 0 {
+            return 0;
+        }
+        self.h.eval.put_slot(slot_idx, cache_key, v);
+        v
+    }
+
+    #[inline(never)]
+    pub(crate) fn eval_app_closed_v(
+        &mut self,
+        cache_key: u64,
+        slot_idx: u32,
+        node: source::SrcExpr,
+    ) -> V {
+        if self.depth >= NATIVE_DEPTH_LIMIT {
+            return self.eval_iter_v(crate::index::ValueCache::expr_from_key(cache_key), 0);
+        }
+        if !self.tick_step_ok() {
+            return 0;
+        }
+        self.depth += 1;
+        let v = self.eval_call_v::<true>(node, 0);
         self.depth -= 1;
         if v == 0 {
             return 0;
@@ -279,6 +363,33 @@ impl Check<'_> {
             return cached;
         }
         self.evaluate_v(e, env, cache_key, slot_idx, node, uses)
+    }
+
+    #[inline(always)]
+    fn eval_const_head_mode_v<const CLOSED: bool>(
+        &mut self,
+        e: E,
+        node: source::SrcExpr,
+        uses: u32,
+        env: Env,
+    ) -> V {
+        debug_assert_eq!(node.tag(), TAG_CONST);
+        let key = if CLOSED || uses == 0 {
+            0
+        } else {
+            self.h.env[env as usize].sub
+        };
+        let (cache_key, slot_idx, cached) = self.h.eval.probe_slot(e, key);
+        if let Some(cached) = cached {
+            if self.verify_active() {
+                if let Err(err) = self.verify_eval_hit(e, if CLOSED { 0 } else { env }, cached) {
+                    return self.fail_v(err);
+                }
+            }
+            return cached;
+        }
+        let child_env = if CLOSED || uses == 0 { 0 } else { env };
+        self.evaluate_v(e, child_env, cache_key, slot_idx, node, uses)
     }
 
     /// Outlined `arity > 16` tail for `eval_call_v`, keeping `SmallArgs` / AVX-512 reverse
@@ -348,7 +459,7 @@ impl Check<'_> {
     /// (`vmovdqu %ymm0` + `vzeroupper`) completely out of `eval_app_v` and `eval_call_5plus_v`.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn eval_call_7plus_v(
+    fn eval_call_7plus_v<const CLOSED: bool>(
         &mut self,
         mut call: source::SrcExpr,
         a0: V,
@@ -367,7 +478,7 @@ impl Check<'_> {
         stack[11] = a1;
         stack[10] = a0;
         for at in (0..10).rev() {
-            let v = self.eval_v(call.b(), env);
+            let v = self.eval_child_v::<CLOSED>(call.b(), env);
             if v == 0 {
                 return 0;
             }
@@ -377,26 +488,27 @@ impl Check<'_> {
             call = nslot.expr();
             if call.tag() != TAG_APP {
                 if call.tag() == TAG_CONST {
-                    let head = self.eval_const_head_v(next_f, call, nslot.uses, env);
+                    let head = self.eval_const_head_mode_v::<CLOSED>(next_f, call, nslot.uses, env);
                     if head == 0 {
                         return 0;
                     }
                     return self.apps_non_app_5plus(head, &stack[at..]);
                 }
-                let head = self.eval_non_app_v(next_f, call, nslot.uses, env);
+                let head =
+                    self.eval_non_app_v(next_f, call, nslot.uses, if CLOSED { 0 } else { env });
                 if head == 0 {
                     return 0;
                 }
                 return self.apps_5plus_general(head, &stack[at..]);
             }
         }
-        self.eval_call_wide_v(call, &stack, env)
+        self.eval_call_wide_v(call, &stack, if CLOSED { 0 } else { env })
     }
 
     /// Inline `arity 5..=6` fast path for `eval_call_v` (direct `reg_fixed::<5/6>` with zero
     /// `[0u32; 16]` / `ymm` / `vzeroupper`), delegating `arity >= 7` to `eval_call_7plus_v`.
     #[inline(always)]
-    fn eval_call_5plus_v(
+    fn eval_call_5plus_v<const CLOSED: bool>(
         &mut self,
         call: source::SrcExpr,
         d: V,
@@ -405,7 +517,7 @@ impl Check<'_> {
         last: V,
         env: Env,
     ) -> V {
-        let e = self.eval_v(call.b(), env);
+        let e = self.eval_child_v::<CLOSED>(call.b(), env);
         if e == 0 {
             return 0;
         }
@@ -414,19 +526,19 @@ impl Check<'_> {
         let mut p = pslot.expr();
         if p.tag() != TAG_APP {
             if p.tag() == TAG_CONST {
-                let head = self.eval_const_head_v(f, p, pslot.uses, env);
+                let head = self.eval_const_head_mode_v::<CLOSED>(f, p, pslot.uses, env);
                 if head == 0 {
                     return 0;
                 }
                 return self.reg_fixed(head, &[e, d, c, b, last]);
             }
-            let head = self.eval_non_app_v(f, p, pslot.uses, env);
+            let head = self.eval_non_app_v(f, p, pslot.uses, if CLOSED { 0 } else { env });
             if head == 0 {
                 return 0;
             }
             return self.fixed(head, &[e, d, c, b, last]);
         }
-        let g = self.eval_v(p.b(), env);
+        let g = self.eval_child_v::<CLOSED>(p.b(), env);
         if g == 0 {
             return 0;
         }
@@ -435,24 +547,24 @@ impl Check<'_> {
         p = pslot.expr();
         if p.tag() != TAG_APP {
             if p.tag() == TAG_CONST {
-                let head = self.eval_const_head_v(f, p, pslot.uses, env);
+                let head = self.eval_const_head_mode_v::<CLOSED>(f, p, pslot.uses, env);
                 if head == 0 {
                     return 0;
                 }
                 return self.reg_fixed(head, &[g, e, d, c, b, last]);
             }
-            let head = self.eval_non_app_v(f, p, pslot.uses, env);
+            let head = self.eval_non_app_v(f, p, pslot.uses, if CLOSED { 0 } else { env });
             if head == 0 {
                 return 0;
             }
             return self.fixed(head, &[g, e, d, c, b, last]);
         }
-        self.eval_call_7plus_v(p, g, e, d, c, b, last, env)
+        self.eval_call_7plus_v::<CLOSED>(p, g, e, d, c, b, last, env)
     }
 
     #[inline(always)]
-    fn eval_call_v(&mut self, call: source::SrcExpr, env: Env) -> V {
-        let last = self.eval_v(call.b(), env);
+    fn eval_call_v<const CLOSED: bool>(&mut self, call: source::SrcExpr, env: Env) -> V {
+        let last = self.eval_child_v::<CLOSED>(call.b(), env);
         if last == 0 {
             return 0;
         }
@@ -461,19 +573,19 @@ impl Check<'_> {
         let mut p = pslot.expr();
         if p.tag() != TAG_APP {
             if p.tag() == TAG_CONST {
-                let head = self.eval_const_head_v(f, p, pslot.uses, env);
+                let head = self.eval_const_head_mode_v::<CLOSED>(f, p, pslot.uses, env);
                 if head == 0 {
                     return 0;
                 }
                 return self.reg1(head, last);
             }
-            let head = self.eval_non_app_v(f, p, pslot.uses, env);
+            let head = self.eval_non_app_v(f, p, pslot.uses, if CLOSED { 0 } else { env });
             if head == 0 {
                 return 0;
             }
             return self.app(head, last);
         }
-        let b = self.eval_v(p.b(), env);
+        let b = self.eval_child_v::<CLOSED>(p.b(), env);
         if b == 0 {
             return 0;
         }
@@ -482,19 +594,19 @@ impl Check<'_> {
         p = pslot.expr();
         if p.tag() != TAG_APP {
             if p.tag() == TAG_CONST {
-                let head = self.eval_const_head_v(f, p, pslot.uses, env);
+                let head = self.eval_const_head_mode_v::<CLOSED>(f, p, pslot.uses, env);
                 if head == 0 {
                     return 0;
                 }
                 return self.reg2(head, b, last);
             }
-            let head = self.eval_non_app_v(f, p, pslot.uses, env);
+            let head = self.eval_non_app_v(f, p, pslot.uses, if CLOSED { 0 } else { env });
             if head == 0 {
                 return 0;
             }
             return self.app2(head, b, last);
         }
-        let c = self.eval_v(p.b(), env);
+        let c = self.eval_child_v::<CLOSED>(p.b(), env);
         if c == 0 {
             return 0;
         }
@@ -503,19 +615,19 @@ impl Check<'_> {
         p = pslot.expr();
         if p.tag() != TAG_APP {
             if p.tag() == TAG_CONST {
-                let head = self.eval_const_head_v(f, p, pslot.uses, env);
+                let head = self.eval_const_head_mode_v::<CLOSED>(f, p, pslot.uses, env);
                 if head == 0 {
                     return 0;
                 }
                 return self.reg_fixed(head, &[c, b, last]);
             }
-            let head = self.eval_non_app_v(f, p, pslot.uses, env);
+            let head = self.eval_non_app_v(f, p, pslot.uses, if CLOSED { 0 } else { env });
             if head == 0 {
                 return 0;
             }
             return self.fixed(head, &[c, b, last]);
         }
-        let d = self.eval_v(p.b(), env);
+        let d = self.eval_child_v::<CLOSED>(p.b(), env);
         if d == 0 {
             return 0;
         }
@@ -524,19 +636,19 @@ impl Check<'_> {
         p = pslot.expr();
         if p.tag() != TAG_APP {
             if p.tag() == TAG_CONST {
-                let head = self.eval_const_head_v(f, p, pslot.uses, env);
+                let head = self.eval_const_head_mode_v::<CLOSED>(f, p, pslot.uses, env);
                 if head == 0 {
                     return 0;
                 }
                 return self.reg_fixed(head, &[d, c, b, last]);
             }
-            let head = self.eval_non_app_v(f, p, pslot.uses, env);
+            let head = self.eval_non_app_v(f, p, pslot.uses, if CLOSED { 0 } else { env });
             if head == 0 {
                 return 0;
             }
             return self.fixed(head, &[d, c, b, last]);
         }
-        self.eval_call_5plus_v(p, d, c, b, last, env)
+        self.eval_call_5plus_v::<CLOSED>(p, d, c, b, last, env)
     }
 
     #[cfg(test)]
