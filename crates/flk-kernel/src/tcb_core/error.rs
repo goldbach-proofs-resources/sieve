@@ -47,18 +47,26 @@ impl SmallArgs {
 
     #[inline(always)]
     pub(crate) fn push(&mut self, v: V) {
+        if let Self::Inline { buf, len } = self {
+            let l = *len as usize;
+            if l < 8 {
+                buf[l] = v;
+                *len = (l + 1) as u8;
+                return;
+            }
+        }
+        self.push_slow(v);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_slow(&mut self, v: V) {
         match self {
-            Self::Inline { buf, len } => {
-                let l = *len as usize;
-                if l < 8 {
-                    buf[l] = v;
-                    *len = (l + 1) as u8;
-                } else {
-                    let mut vec = Vec::with_capacity(16);
-                    vec.extend_from_slice(buf);
-                    vec.push(v);
-                    *self = Self::Heap(vec);
-                }
+            Self::Inline { buf, .. } => {
+                let mut vec = Vec::with_capacity(16);
+                vec.extend_from_slice(buf);
+                vec.push(v);
+                *self = Self::Heap(vec);
             }
             Self::Heap(vec) => vec.push(v),
         }
@@ -373,6 +381,22 @@ mod tests {
                 assert_eq!(e.detail, "live detail");
             }
             other => panic!("unexpected live reject outcome: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn small_args_inline_to_heap_push_slow_preserves_order() {
+        let mut args = SmallArgs::new();
+        for i in 1..=32u32 {
+            args.push(i);
+            assert_eq!(args.len(), i as usize);
+            let expected: Vec<u32> = (1..=i).collect();
+            assert_eq!(&*args, expected.as_slice());
+            if i <= 8 {
+                assert!(matches!(args, SmallArgs::Inline { .. }));
+            } else {
+                assert!(matches!(args, SmallArgs::Heap(_)));
+            }
         }
     }
 }

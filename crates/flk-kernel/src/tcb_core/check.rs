@@ -1552,15 +1552,15 @@ impl<'a> Check<'a> {
 
     #[cold]
     #[inline(never)]
-    fn decl_special(&self, n: Name, ix: u32) -> R<DeclEntry> {
+    fn decl_special(&self, n: Name, ix: u32) -> R<&'a DeclEntry> {
         if ix == u32::MAX || ix == SKIPPED_UNSAFE || ix == SKIPPED_PARTIAL || !self.allow_partials {
             return Err(self.unknown_const_err(n));
         }
-        Ok(self.p.compiler_partials[(ix & !PARTIAL_BIT) as usize])
+        Ok(&self.p.compiler_partials[(ix & !PARTIAL_BIT) as usize])
     }
 
     #[inline(always)]
-    pub(crate) fn decl(&self, n: Name) -> R<DeclEntry> {
+    pub(crate) fn decl(&self, n: Name) -> R<&'a DeclEntry> {
         let Some(&ix) = self.p.by_name.get(n as usize) else {
             return Err(self.unknown_const_err(n));
         };
@@ -1573,7 +1573,7 @@ impl<'a> Check<'a> {
                 format!("unknown constant {}", self.p.display_name(n)),
             ));
         }
-        Ok(self.p.decls[ix as usize])
+        Ok(&self.p.decls[ix as usize])
     }
 
     #[inline(always)]

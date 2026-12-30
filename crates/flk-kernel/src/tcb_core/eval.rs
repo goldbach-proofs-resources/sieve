@@ -344,8 +344,114 @@ impl Check<'_> {
         self.evaluate_v(e, env, cache_key, slot_idx, node, uses)
     }
 
+    /// Outlined `arity >= 7` tail for `eval_call_v`, keeping `[0u32; 16]` zero-init
+    /// (`vmovdqu %ymm0` + `vzeroupper`) completely out of `eval_app_v` and `eval_call_5plus_v`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_call_7plus_v(
+        &mut self,
+        mut call: source::SrcExpr,
+        a0: V,
+        a1: V,
+        a2: V,
+        a3: V,
+        a4: V,
+        a5: V,
+        env: Env,
+    ) -> V {
+        let mut stack = [0u32; 16];
+        stack[15] = a5;
+        stack[14] = a4;
+        stack[13] = a3;
+        stack[12] = a2;
+        stack[11] = a1;
+        stack[10] = a0;
+        for at in (0..10).rev() {
+            let v = self.eval_v(call.b(), env);
+            if v == 0 {
+                return 0;
+            }
+            stack[at] = v;
+            let next_f = call.a();
+            let nslot = &self.p.nodes[next_f as usize];
+            call = nslot.expr();
+            if call.tag() != TAG_APP {
+                if call.tag() == TAG_CONST {
+                    let head = self.eval_const_head_v(next_f, call, nslot.uses, env);
+                    if head == 0 {
+                        return 0;
+                    }
+                    return self.apps_non_app_5plus(head, &stack[at..]);
+                }
+                let head = self.eval_non_app_v(next_f, call, nslot.uses, env);
+                if head == 0 {
+                    return 0;
+                }
+                return self.apps_5plus_general(head, &stack[at..]);
+            }
+        }
+        self.eval_call_wide_v(call, &stack, env)
+    }
+
+    /// Inline `arity 5..=6` fast path for `eval_call_v` (direct `reg_fixed::<5/6>` with zero
+    /// `[0u32; 16]` / `ymm` / `vzeroupper`), delegating `arity >= 7` to `eval_call_7plus_v`.
     #[inline(always)]
-    fn eval_call_v(&mut self, mut call: source::SrcExpr, env: Env) -> V {
+    fn eval_call_5plus_v(
+        &mut self,
+        call: source::SrcExpr,
+        d: V,
+        c: V,
+        b: V,
+        last: V,
+        env: Env,
+    ) -> V {
+        let e = self.eval_v(call.b(), env);
+        if e == 0 {
+            return 0;
+        }
+        let mut f = call.a();
+        let mut pslot = &self.p.nodes[f as usize];
+        let mut p = pslot.expr();
+        if p.tag() != TAG_APP {
+            if p.tag() == TAG_CONST {
+                let head = self.eval_const_head_v(f, p, pslot.uses, env);
+                if head == 0 {
+                    return 0;
+                }
+                return self.reg_fixed(head, &[e, d, c, b, last]);
+            }
+            let head = self.eval_non_app_v(f, p, pslot.uses, env);
+            if head == 0 {
+                return 0;
+            }
+            return self.fixed(head, &[e, d, c, b, last]);
+        }
+        let g = self.eval_v(p.b(), env);
+        if g == 0 {
+            return 0;
+        }
+        f = p.a();
+        pslot = &self.p.nodes[f as usize];
+        p = pslot.expr();
+        if p.tag() != TAG_APP {
+            if p.tag() == TAG_CONST {
+                let head = self.eval_const_head_v(f, p, pslot.uses, env);
+                if head == 0 {
+                    return 0;
+                }
+                return self.reg_fixed(head, &[g, e, d, c, b, last]);
+            }
+            let head = self.eval_non_app_v(f, p, pslot.uses, env);
+            if head == 0 {
+                return 0;
+            }
+            return self.fixed(head, &[g, e, d, c, b, last]);
+        }
+        self.eval_call_7plus_v(p, g, e, d, c, b, last, env)
+    }
+
+    #[inline(always)]
+    fn eval_call_v(&mut self, call: source::SrcExpr, env: Env) -> V {
         let last = self.eval_v(call.b(), env);
         if last == 0 {
             return 0;
@@ -430,37 +536,7 @@ impl Check<'_> {
             }
             return self.fixed(head, &[d, c, b, last]);
         }
-        let mut stack = [0u32; 16];
-        stack[15] = last;
-        stack[14] = b;
-        stack[13] = c;
-        stack[12] = d;
-        call = p;
-        for at in (0..12).rev() {
-            let v = self.eval_v(call.b(), env);
-            if v == 0 {
-                return 0;
-            }
-            stack[at] = v;
-            let next_f = call.a();
-            let nslot = &self.p.nodes[next_f as usize];
-            call = nslot.expr();
-            if call.tag() != TAG_APP {
-                if call.tag() == TAG_CONST {
-                    let head = self.eval_const_head_v(next_f, call, nslot.uses, env);
-                    if head == 0 {
-                        return 0;
-                    }
-                    return self.apps_non_app_5plus(head, &stack[at..]);
-                }
-                let head = self.eval_non_app_v(next_f, call, nslot.uses, env);
-                if head == 0 {
-                    return 0;
-                }
-                return self.apps_5plus_general(head, &stack[at..]);
-            }
-        }
-        self.eval_call_wide_v(call, &stack, env)
+        self.eval_call_5plus_v(p, d, c, b, last, env)
     }
 
     #[cfg(test)]

@@ -569,6 +569,60 @@ impl Check<'_> {
         }
     }
 
+    #[inline(never)]
+    fn prop_opt_pi_step(&mut self, t: V, d: V, s: Scope, pi_peeled: &mut u32) -> Option<V> {
+        *pi_peeled += 1;
+        if (s.0 & ABS) == 0 {
+            let mut e = s.0;
+            let mut slot = self.p.node(e);
+            let mut cur = slot.expr();
+            let mut cur_u = slot.uses;
+            let x0 = if (cur_u & 1) == 0 {
+                1
+            } else {
+                self.eigen(d, self.top(t))
+            };
+            let mut env = self.extend_with_uses(s.1, x0, cur_u);
+            while *pi_peeled < 64 && cur.tag() == TAG_PI {
+                *pi_peeled += 1;
+                let dom_e = cur.a();
+                let next_e = cur.b();
+                slot = self.p.node(next_e);
+                cur = slot.expr();
+                cur_u = slot.uses;
+                let xk = if (cur_u & 1) == 0 {
+                    1
+                } else {
+                    let dom = self.eval_v(dom_e, env);
+                    if dom == 0 {
+                        return None;
+                    }
+                    self.eigen(dom, self.h.env[env as usize].top)
+                };
+                e = next_e;
+                env = self.extend_with_uses(env, xk, cur_u);
+            }
+            let next = if cur.tag() == TAG_BVAR {
+                self.slot_v(env, cur.b())
+            } else {
+                self.eval_loaded_non_bvar_v(e, cur, cur_u, env)
+            };
+            if next == 0 {
+                None
+            } else {
+                Some(next)
+            }
+        } else {
+            let x = self.eigen(d, self.top(t));
+            let next = self.inst_v(s, x);
+            if next == 0 {
+                None
+            } else {
+                Some(next)
+            }
+        }
+    }
+
     #[inline]
     pub(crate) fn prop_opt(&mut self, mut t: V) -> Option<bool> {
         let mut pi_peeled = 0u32;
@@ -579,52 +633,7 @@ impl Check<'_> {
                     // For any well-typed `∀ x : d, body`, `Sort(imax(u, w)) == Prop` iff `w == 0`.
                     // Peeling raw `TAG_PI` telescopes avoids intermediate `Val::Pi` / `capture()`
                     // allocations and skips evaluating unused non-dependent domains altogether.
-                    pi_peeled += 1;
-                    if (s.0 & ABS) == 0 {
-                        let mut e = s.0;
-                        let mut slot = self.p.node(e);
-                        let mut cur = slot.expr();
-                        let mut cur_u = slot.uses;
-                        let x0 = if (cur_u & 1) == 0 {
-                            1
-                        } else {
-                            self.eigen(d, self.top(t))
-                        };
-                        let mut env = self.extend_with_uses(s.1, x0, cur_u);
-                        while pi_peeled < 64 && cur.tag() == TAG_PI {
-                            pi_peeled += 1;
-                            let dom_e = cur.a();
-                            let next_e = cur.b();
-                            slot = self.p.node(next_e);
-                            cur = slot.expr();
-                            cur_u = slot.uses;
-                            let xk = if (cur_u & 1) == 0 {
-                                1
-                            } else {
-                                let dom = self.eval_v(dom_e, env);
-                                if dom == 0 {
-                                    return None;
-                                }
-                                self.eigen(dom, self.h.env[env as usize].top)
-                            };
-                            e = next_e;
-                            env = self.extend_with_uses(env, xk, cur_u);
-                        }
-                        t = if cur.tag() == TAG_BVAR {
-                            self.slot_v(env, cur.b())
-                        } else {
-                            self.eval_loaded_non_bvar_v(e, cur, cur_u, env)
-                        };
-                        if t == 0 {
-                            return None;
-                        }
-                    } else {
-                        let x = self.eigen(d, self.top(t));
-                        t = self.inst_v(s, x);
-                        if t == 0 {
-                            return None;
-                        }
-                    }
+                    t = self.prop_opt_pi_step(t, d, s, &mut pi_peeled)?;
                     continue;
                 }
                 Val::Const(n, us) => {
@@ -633,14 +642,14 @@ impl Check<'_> {
                             let ix = idx as usize;
                             let sa = self.p.decl_sort_arity[ix];
                             if sa != SORT_ARITY_NONE && (sa & SORT_ARITY_MASK) == 0 {
-                                let d = self.p.decls[ix];
+                                let d = &self.p.decls[ix];
                                 if self.p.decl_lists.len_of(d.params)
                                     == self.h.levels.lists.len_of(us)
                                 {
                                     return Some((sa & SORT_ARITY_TYPE_BIT) == 0);
                                 }
                             } else if let DeclKind::Ind(iidx) = self.p.decls[ix].kind {
-                                let d = self.p.decls[ix];
+                                let d = &self.p.decls[ix];
                                 let ind = &self.p.inds[iidx as usize];
                                 if ind.params == 0
                                     && ind.indices == 0
@@ -666,14 +675,14 @@ impl Check<'_> {
                                 let sa = self.p.decl_sort_arity[ix];
                                 if sa != SORT_ARITY_NONE && u32::from(sa & SORT_ARITY_MASK) == arity
                                 {
-                                    let d = self.p.decls[ix];
+                                    let d = &self.p.decls[ix];
                                     if self.p.decl_lists.len_of(d.params)
                                         == self.h.levels.lists.len_of(us)
                                     {
                                         return Some((sa & SORT_ARITY_TYPE_BIT) == 0);
                                     }
                                 } else if let DeclKind::Ind(iidx) = self.p.decls[ix].kind {
-                                    let d = self.p.decls[ix];
+                                    let d = &self.p.decls[ix];
                                     let ind = &self.p.inds[iidx as usize];
                                     if ind.params.checked_add(ind.indices) == Some(arity)
                                         && self.p.decl_lists.len_of(d.params)
@@ -1233,7 +1242,7 @@ impl Check<'_> {
     fn infer_app_slow_verify(
         &mut self,
         f: V,
-        d: DeclEntry,
+        d: &DeclEntry,
         us: List,
         arity: u16,
         start: usize,
@@ -1379,7 +1388,7 @@ impl Check<'_> {
     #[inline(never)]
     pub(crate) fn replay_slow_prefix_envs(
         &mut self,
-        d: DeclEntry,
+        d: &DeclEntry,
         us: List,
         start: usize,
         count: usize,
@@ -1452,7 +1461,7 @@ impl Check<'_> {
         if let Val::Const(cn, us) = self.node(f) {
             let decl_ix = self.p.by_name.get(cn as usize).copied().unwrap_or(u32::MAX);
             if decl_ix < self.limit && decl_ix < crate::source::PARTIAL_BIT {
-                let d = self.p.decls[decl_ix as usize];
+                let d = &self.p.decls[decl_ix as usize];
                 if self.p.decl_lists.len_of(d.params) != self.h.levels.lists.len_of(us) {
                     return self.fail_v(V2Error::invalid(
                         "LEVEL_ARITY",

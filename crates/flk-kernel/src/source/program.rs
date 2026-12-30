@@ -656,12 +656,12 @@ impl<'a> ProgramView<'a> {
     }
 
     #[inline(always)]
-    pub(crate) fn get(&self, n: Name) -> Option<DeclEntry> {
+    pub(crate) fn get(&self, n: Name) -> Option<&'a DeclEntry> {
         let idx = *self.by_name.get(n as usize)?;
         if idx >= PARTIAL_BIT {
             None
         } else {
-            Some(self.decls[idx as usize])
+            Some(&self.decls[idx as usize])
         }
     }
 

@@ -633,7 +633,7 @@ impl Check<'_> {
     #[inline(never)]
     pub(crate) fn verify_slow_prefix_hit(
         &mut self,
-        d: DeclEntry,
+        d: &DeclEntry,
         us: List,
         start: usize,
         start_k: usize,
@@ -1003,7 +1003,7 @@ impl Check<'_> {
     #[inline(always)]
     pub(crate) fn verify_slow_prefix_hit(
         &mut self,
-        _d: DeclEntry,
+        _d: &DeclEntry,
         _us: List,
         _start: usize,
         _start_k: usize,
