@@ -229,6 +229,11 @@ pub(crate) const PROJ_STEP_BITS: u32 = 14;
 #[cfg(target_arch = "wasm32")]
 pub(crate) const PROJ_STEP_BITS: u32 = 12;
 pub(crate) const PROJ_STEP_LEN: usize = 1 << PROJ_STEP_BITS;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const HEAD_RET_BITS: u32 = 13;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const HEAD_RET_BITS: u32 = 11;
+pub(crate) const HEAD_RET_LEN: usize = 1 << HEAD_RET_BITS;
 /// 16-byte exact open-addressing substitution memo slot `(v, local, arg) -> res`.
 /// `v == 0` denotes an empty slot (all valid `Val` IDs are `>= 1`).
 #[repr(C)]
@@ -595,6 +600,9 @@ pub(crate) struct Heap {
     /// Lazily allocated 256 KiB (64 KiB on wasm32) direct-mapped value-level projection-step
     /// cache (`reduce_proj_chain_step`).
     pub(crate) proj_step_cache: Option<Box<[ProjStepSlot; PROJ_STEP_LEN]>>,
+    /// Lazily allocated 64 KiB (16 KiB on wasm32) direct-mapped `f -> ret_ty` cache for
+    /// argument-independent telescope return types (`Sort(u)` / polymorphic `Const`).
+    pub(crate) head_ret_cache: Option<Box<[(V, V); HEAD_RET_LEN]>>,
     pub(crate) prefix_gen: u16,
     pub(crate) eval: ValueCache,
     pub(crate) evp: EvpCache,
@@ -872,6 +880,7 @@ impl Heap {
             fast_prefix_cache: None,
             slow_prefix_cache: None,
             proj_step_cache: None,
+            head_ret_cache: None,
             prefix_gen: 1,
             eval: ValueCache::default(),
             evp: EvpCache::with_bits(evp_target_bits),
@@ -964,17 +973,30 @@ impl Heap {
         });
         self.uf_parent.push(0);
         // ID 1: canonical `Sort(0)` (`Prop`), also used as the closed unused-slot pad.
+        // Its type is always `Sort(1)` (`ID 2`), pre-populated to avoid `infer_miss_v(1)`.
         let _ = self.ids.insert_val(&self.slots, Val::Sort(0));
         self.slots.push(ValEntry {
             val: Val::Sort(0),
             memo: Memo {
-                ty: 0,
+                ty: 2,
                 step: 1,
                 wh: 1,
                 top: 0,
             },
         });
         self.uf_parent.push(1);
+        // ID 2: canonical `Sort(1)` (`Type 0`), matching `Levels::new()` pre-interned `U = 1`.
+        let _ = self.ids.insert_val(&self.slots, Val::Sort(1));
+        self.slots.push(ValEntry {
+            val: Val::Sort(1),
+            memo: Memo {
+                ty: 0,
+                step: 2,
+                wh: 2,
+                top: 0,
+            },
+        });
+        self.uf_parent.push(2);
         // Env 0: empty root environment with empty universe substitution `sub = 0`.
         self.roots.push(0);
         self.env.push(Binding {
@@ -1042,6 +1064,9 @@ impl Heap {
         }
         if let Some(cache) = self.reg36_cache.as_deref_mut() {
             cache.fill(Reg36Slot::default());
+        }
+        if let Some(cache) = self.head_ret_cache.as_deref_mut() {
+            cache.fill((0, 0));
         }
         self.invalidate_prefix_caches();
         self.eval.clear();
@@ -1162,6 +1187,7 @@ impl Heap {
         self.fast_prefix_cache = None;
         self.slow_prefix_cache = None;
         self.proj_step_cache = None;
+        self.head_ret_cache = None;
         self.evp.drop_storage();
         self.copies.drop_storage();
         self.captures.clear_all();
@@ -1222,6 +1248,7 @@ impl Heap {
         self.fast_prefix_cache = None;
         self.slow_prefix_cache = None;
         self.proj_step_cache = None;
+        self.head_ret_cache = None;
         self.evp.drop_storage();
         self.copies.drop_storage();
         self.captures.clear_all();
@@ -1346,6 +1373,16 @@ impl Heap {
             .into_boxed_slice()
             .try_into()
             .expect("fixed slow_prefix_cache size")
+    }
+
+    #[cfg(feature = "accel-vm")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_head_ret_cache() -> Box<[(V, V); HEAD_RET_LEN]> {
+        vec![(0, 0); HEAD_RET_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed head_ret_cache size")
     }
 
     #[cold]

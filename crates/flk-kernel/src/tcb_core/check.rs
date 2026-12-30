@@ -211,8 +211,10 @@ impl<'a> Check<'a> {
 
     #[inline]
     pub(crate) fn v(&mut self, t: Val) -> V {
-        if let Val::Sort(0) = t {
-            return 1;
+        if let Val::Sort(u) = t {
+            if u <= 1 {
+                return u + 1;
+            }
         }
         if let Some(existing) = self.h.ids.insert_val(&self.h.slots, t) {
             return existing;

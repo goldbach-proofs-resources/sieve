@@ -3089,6 +3089,132 @@ fn v9_verify_caches_catches_poisoned_prefix_and_proj_step_slots() {
             matches!(err.into_outcome(), KernelOutcome::Rejected(ref e) if e.code == "CACHE_VERIFY_MISMATCH")
         );
     }
+
+    // 4. `head_ret_cache` (`RET_SORT_SUCC_PARAM` + `RET_POLY_CONST`): legitimate hit passes;
+    //    poisoned return type fails closed; `Heap::clear()` clears `head_ret_cache`.
+    {
+        let mut a = GlobalArena::new();
+        let n_u = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let n_v = a.intern_name_str(NameId::ANONYMOUS, "v");
+        let n_x = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let n_box = a.intern_name_str(NameId::ANONYMOUS, "Box");
+        let n_f = a.intern_name_str(NameId::ANONYMOUS, "PolyBox");
+        let n_g = a.intern_name_str(NameId::ANONYMOUS, "PolySort");
+        let n_arg = a.intern_name_str(NameId::ANONYMOUS, "arg");
+        let lu = a.intern_level(LevelNode::Param(n_u));
+        let lsu = a.intern_level(LevelNode::Succ(lu));
+        let s_u = a.intern_sort(lu);
+        let s_su = a.intern_sort(lsu);
+        let box_u = a.intern_const(n_box, &[lu]);
+        // axiom Box.{u} : Sort (u + 1)
+        a.decls.push(Decl::Axiom {
+            name: n_box,
+            level_params: vec![n_u].into_boxed_slice(),
+            ty: s_su,
+            is_unsafe: false,
+        });
+        // axiom PolyBox.{u} : Sort u -> Box.{u}
+        let f_ty = a.intern_forall(n_x, s_u, box_u, BinderInfo::Default);
+        a.decls.push(Decl::Axiom {
+            name: n_f,
+            level_params: vec![n_u].into_boxed_slice(),
+            ty: f_ty,
+            is_unsafe: false,
+        });
+        // axiom PolySort.{u} : Sort u -> Sort (u + 1)
+        let g_ty = a.intern_forall(n_x, s_u, s_su, BinderInfo::Default);
+        a.decls.push(Decl::Axiom {
+            name: n_g,
+            level_params: vec![n_u].into_boxed_slice(),
+            ty: g_ty,
+            is_unsafe: false,
+        });
+        // axiom arg.{v} : Sort v
+        let lv = a.intern_level(LevelNode::Param(n_v));
+        let s_v = a.intern_sort(lv);
+        a.decls.push(Decl::Axiom {
+            name: n_arg,
+            level_params: vec![n_v].into_boxed_slice(),
+            ty: s_v,
+            is_unsafe: false,
+        });
+        let prog =
+            OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).expect("build program");
+        let view = prog.view(&a);
+        let mut prim = Primitives::new(&view);
+        prim.verify_cache_rate = 1;
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        c.limit = view.decls.len() as u32;
+
+        let us_v = c.h.levels.positional_params(1);
+        let u_v = c.h.levels.lists.get(us_v)[0];
+        assert!(
+            u_v > 1,
+            "positional param must exceed pre-interned Sort(0..=1)"
+        );
+        let us_0 = c.h.levels.intern_list(&[0]);
+        let v_f_v = c.v_const(n_f.0, us_v);
+        let v_g_v = c.v_const(n_g.0, us_v);
+        let v_g_0 = c.v_const(n_g.0, us_0);
+        let v_arg = c.v_const(n_arg.0, us_v);
+        let v_arg0 = c.v_const(n_arg.0, us_0);
+
+        // `PolySort.{0} arg.{0}` (`arg.{0} : Sort 0`) hits the `u0 == 0 => ID 2` fast path (`Sort(1)`).
+        let app_g0 = c.app(v_g_0, v_arg0);
+        assert_eq!(c.infer(app_g0).expect("PolySort.{0} arg.{0}"), 2);
+
+        // `PolyBox.{v} arg` and `PolySort.{v} arg` populate and hit `head_ret_cache`.
+        let app_fv = c.app(v_f_v, v_arg);
+        let expected_box = c.v_const(n_box.0, us_v);
+        assert_eq!(
+            c.infer(app_fv).expect("first PolyBox.{v} arg"),
+            expected_box
+        );
+        assert!(
+            c.h.head_ret_cache.is_some(),
+            "head_ret_cache should be populated by RET_POLY_CONST"
+        );
+        // Clear `app_fv`'s inferred memo so the second `infer` hits `head_ret_cache` legitimately.
+        c.h.slots[app_fv as usize].memo.ty = 0;
+        assert_eq!(
+            c.infer(app_fv)
+                .expect("legitimate head_ret_cache hit passes verify-caches"),
+            expected_box
+        );
+
+        let app_gv = c.app(v_g_v, v_arg);
+        let sv = c.h.levels.succ(u_v);
+        let expected_sort = c.v(Val::Sort(sv));
+        assert_eq!(
+            c.infer(app_gv).expect("first PolySort.{v} arg"),
+            expected_sort
+        );
+        c.h.slots[app_gv as usize].memo.ty = 0;
+        assert_eq!(
+            c.infer(app_gv)
+                .expect("legitimate RET_SORT_SUCC_PARAM hit passes verify-caches"),
+            expected_sort
+        );
+
+        // Poison `v_f_v`'s `head_ret_cache` entry to claim return type `Prop` (`1`) instead of `Box.{v}`.
+        let slot_idx =
+            (v_f_v.wrapping_mul(0x9e37_79b9) >> (32 - crate::heap::HEAD_RET_BITS)) as usize;
+        c.h.head_ret_cache.as_deref_mut().unwrap()[slot_idx] = (v_f_v, 1);
+        c.h.slots[app_fv as usize].memo.ty = 0;
+        let err = c
+            .infer(app_fv)
+            .expect_err("poisoned head_ret_cache entry must fail closed");
+        assert!(
+            matches!(err.into_outcome(), KernelOutcome::Rejected(ref e) if e.code == "CACHE_VERIFY_MISMATCH")
+        );
+
+        // `Heap::clear()` must reset `head_ret_cache` and preserve pre-interned `Sort(0)` / `Sort(1)`.
+        c.h.clear();
+        assert_eq!(c.h.slots.len(), 3);
+        assert_eq!(c.h.slots[1].memo.ty, 2);
+        assert_eq!(c.h.head_ret_cache.as_deref().unwrap()[slot_idx], (0, 0));
+    }
 }
 
 #[test]

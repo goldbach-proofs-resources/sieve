@@ -1454,16 +1454,22 @@ fn issue389_p1_heap_clear_for_wave_reuse_preserves_canonical_sort0() {
     }
     heap.clear_for_wave_reuse();
     let mut checker = Check::with_heap(&program, prim, &naturals, heap, None);
-    assert_eq!(checker.h.slots.len(), 2);
+    assert_eq!(checker.h.slots.len(), 3);
     assert_eq!(
         checker.v(Val::Sort(0)),
         1,
         "canonical Val::Sort(0) must map to V=1 after clear_for_wave_reuse"
     );
     assert_eq!(
-        checker.h.slots.len(),
+        checker.v(Val::Sort(1)),
         2,
-        "v(Val::Sort(0)) must hit existing ids entry instead of allocating duplicate V=2"
+        "canonical Val::Sort(1) must map to V=2 after clear_for_wave_reuse"
+    );
+    assert_eq!(checker.h.slots[1].memo.ty, 2);
+    assert_eq!(
+        checker.h.slots.len(),
+        3,
+        "v(Val::Sort(0..=1)) must hit pre-interned ids instead of allocating duplicates"
     );
 }
 
@@ -2075,13 +2081,19 @@ fn issue390_p1_heap_clear_for_reuse_preserves_canonical_sort0() {
     heap.clear_for_reuse();
     assert_eq!(heap.clear_count, prev_clears + 1);
     let mut checker = Check::with_heap(&program, prim, &naturals, heap, None);
-    assert_eq!(checker.h.slots.len(), 2);
+    assert_eq!(checker.h.slots.len(), 3);
     assert_eq!(
         checker.v(Val::Sort(0)),
         1,
         "canonical Val::Sort(0) must remain V=1 after clear_for_reuse"
     );
-    assert_eq!(checker.h.slots.len(), 2);
+    assert_eq!(
+        checker.v(Val::Sort(1)),
+        2,
+        "canonical Val::Sort(1) must remain V=2 after clear_for_reuse"
+    );
+    assert_eq!(checker.h.slots[1].memo.ty, 2);
+    assert_eq!(checker.h.slots.len(), 3);
 }
 
 #[test]

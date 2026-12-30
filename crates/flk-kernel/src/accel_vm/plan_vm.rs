@@ -83,46 +83,19 @@ impl PlanOp {
     }
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn def_plan_enabled() -> bool {
-    #[cfg(feature = "native-io")]
-    {
-        use std::sync::OnceLock;
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLK_NO_DEF_PLAN").is_none())
-    }
-    #[cfg(not(feature = "native-io"))]
-    {
-        true
-    }
+    true
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn ret_plan_enabled() -> bool {
-    #[cfg(feature = "native-io")]
-    {
-        use std::sync::OnceLock;
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLK_NO_RET_PLAN").is_none())
-    }
-    #[cfg(not(feature = "native-io"))]
-    {
-        true
-    }
+    true
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn shared_tele_enabled() -> bool {
-    #[cfg(feature = "native-io")]
-    {
-        use std::sync::OnceLock;
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLK_NO_SHARED_TELE").is_none())
-    }
-    #[cfg(not(feature = "native-io"))]
-    {
-        true
-    }
+    true
 }
 
 struct LocalPlanBuilder<'a> {
@@ -682,7 +655,7 @@ impl Check<'_> {
                 }
                 PLAN_SORT => match op.aux {
                     LVL_ZERO1 => 1,
-                    LVL_ONE1 => self.v(Val::Sort(1)),
+                    LVL_ONE1 => 2,
                     LVL_PARAM1 => {
                         let u0 = self.h.levels.lists.get(us)[op.p0 as usize];
                         self.v(Val::Sort(u0))
