@@ -17,9 +17,9 @@ use super::decl::{CheckConfig, CheckStats};
 use super::index::{fold, mix, Index};
 use super::nat::Primitives;
 use super::source::{
-    check_decl_all, check_dup_level_params, intern_name_list, register_name, uses_bvar,
-    uses_under_binder, ColdNames, DeclEntry, DeclKind, DefFast, ExprStore, Group, List, Lists,
-    Name, NameAccess, OwnedProgram, PagedHighUses, ProgramExprs, ProgramView, RecRuleEntry,
+    check_decl_all, check_dup_level_params, check_name_available, intern_name_list, register_name,
+    uses_bvar, uses_under_binder, ColdNames, DeclEntry, DeclKind, DefFast, ExprStore, Group, List,
+    Lists, Name, NameAccess, OwnedProgram, PagedHighUses, ProgramExprs, ProgramView, RecRuleEntry,
     SrcExpr, SrcNode, SrcNodeExt as _, BVAR_MASK, E, HIGH_USE, HIGH_USE_HI_OVERFLOW, LOW_USE_MASK,
     MAX_28BIT, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64, OPEN_LEVELS, PARTIAL_BIT,
     SKIPPED_PARTIAL, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_BYTES, TAG_CONST, TAG_LAM, TAG_LET,
@@ -1662,6 +1662,11 @@ impl DirectProgramBuilder {
     }
 
     #[inline]
+    fn check_name_available(&mut self, name: NameId, is_quot: bool) -> R<()> {
+        check_name_available(&self.names, &mut self.owned.by_name, name, is_quot)
+    }
+
+    #[inline]
     fn register_name(&mut self, name: NameId, encoded_id: u32, is_quot: bool) -> R<()> {
         register_name(
             &self.names,
@@ -1670,6 +1675,24 @@ impl DirectProgramBuilder {
             encoded_id,
             is_quot,
             &mut None,
+        )
+    }
+
+    #[inline]
+    fn register_name_with_undo(
+        &mut self,
+        name: NameId,
+        encoded_id: u32,
+        is_quot: bool,
+        undo: &mut Vec<(u32, u32)>,
+    ) -> R<()> {
+        register_name(
+            &self.names,
+            &mut self.owned.by_name,
+            name,
+            encoded_id,
+            is_quot,
+            &mut Some(undo),
         )
     }
 
@@ -1941,11 +1964,12 @@ impl DirectProgramBuilder {
                         }
                     };
                 }
-                let new_id = s.owned.decls.len() as u32;
-                s.register_name(name, new_id, false)?;
+                s.check_name_available(name, false)?;
                 check_dup_level_params(&s.names, name, level_params)?;
                 let ty_src = s.check_decl_root_expr(name, level_params, ty)?;
                 let params = s.intern_name_list(level_params);
+                let new_id = s.owned.decls.len() as u32;
+                s.register_name(name, new_id, false)?;
                 s.owned
                     .push_single_decl(name, params, ty_src, DeclKind::Axiom);
                 Ok(())
@@ -2027,11 +2051,12 @@ impl DirectProgramBuilder {
                                     "compiler partial count exceeds 31-bit capacity",
                                 ));
                             }
-                            s.register_name(name, PARTIAL_BIT | pidx, false)?;
+                            s.check_name_available(name, false)?;
                             check_dup_level_params(&s.names, name, level_params)?;
                             let ty_src = s.check_decl_root_expr(name, level_params, ty)?;
                             let val_src = s.check_decl_root_expr(name, level_params, val)?;
                             let params = s.intern_name_list(level_params);
+                            s.register_name(name, PARTIAL_BIT | pidx, false)?;
                             s.owned.compiler_partials.push(DeclEntry {
                                 name: name.0,
                                 params,
@@ -2044,14 +2069,15 @@ impl DirectProgramBuilder {
                     }
                 }
 
-                let new_id = s.owned.decls.len() as u32;
-                s.register_name(name, new_id, false)?;
+                s.check_name_available(name, false)?;
                 check_dup_level_params(&s.names, name, level_params)?;
                 check_decl_all(&s.names, name, all)?;
                 let ty_src = s.check_decl_root_expr(name, level_params, ty)?;
                 let val_src = s.check_decl_root_expr(name, level_params, val)?;
                 let params = s.intern_name_list(level_params);
                 let kind = OwnedProgram::build_def_kind(&s.exprs.nodes, val_src, hints, safety);
+                let new_id = s.owned.decls.len() as u32;
+                s.register_name(name, new_id, false)?;
                 s.owned.push_single_decl(name, params, ty_src, kind);
                 Ok(())
             },
@@ -2085,13 +2111,14 @@ impl DirectProgramBuilder {
     ) {
         self.run_decl_push(
             |s| {
-                let new_id = s.owned.decls.len() as u32;
-                s.register_name(name, new_id, false)?;
+                s.check_name_available(name, false)?;
                 check_dup_level_params(&s.names, name, level_params)?;
                 check_decl_all(&s.names, name, all)?;
                 let ty_src = s.check_decl_root_expr(name, level_params, ty)?;
                 let val_src = s.check_decl_root_expr(name, level_params, val)?;
                 let params = s.intern_name_list(level_params);
+                let new_id = s.owned.decls.len() as u32;
+                s.register_name(name, new_id, false)?;
                 s.owned
                     .push_single_decl(name, params, ty_src, DeclKind::Thm(val_src));
                 Ok(())
@@ -2145,13 +2172,14 @@ impl DirectProgramBuilder {
                         }
                     };
                 }
-                let new_id = s.owned.decls.len() as u32;
-                s.register_name(name, new_id, false)?;
+                s.check_name_available(name, false)?;
                 check_dup_level_params(&s.names, name, level_params)?;
                 check_decl_all(&s.names, name, all)?;
                 let ty_src = s.check_decl_root_expr(name, level_params, ty)?;
                 let val_src = s.check_decl_root_expr(name, level_params, val)?;
                 let params = s.intern_name_list(level_params);
+                let new_id = s.owned.decls.len() as u32;
+                s.register_name(name, new_id, false)?;
                 s.owned
                     .push_single_decl(name, params, ty_src, DeclKind::Opaque(val_src));
                 Ok(())
@@ -2166,11 +2194,12 @@ impl DirectProgramBuilder {
     pub fn push_quot(&mut self, name: NameId, level_params: &[NameId], ty: ExprId, kind: QuotKind) {
         self.run_decl_push(
             |s| {
-                let new_id = s.owned.decls.len() as u32;
-                s.register_name(name, new_id, true)?;
+                s.check_name_available(name, true)?;
                 check_dup_level_params(&s.names, name, level_params)?;
                 let ty_src = s.check_decl_root_expr(name, level_params, ty)?;
                 let params = s.intern_name_list(level_params);
+                let new_id = s.owned.decls.len() as u32;
+                s.register_name(name, new_id, true)?;
                 s.owned
                     .push_single_decl(name, params, ty_src, DeclKind::Quot(kind));
                 Ok(())
@@ -2214,12 +2243,29 @@ impl DirectProgramBuilder {
             return;
         }
         let decls_before = self.owned.decls.len();
-        if let Err(err) =
-            self.try_push_inductive_block(&types, type_flags, &ctors, &recs, block_len)
-        {
+        let inds_before = self.owned.inds.len();
+        let ctors_before = self.owned.ctors.len();
+        let recs_before = self.owned.recs.len();
+        let groups_before = self.owned.groups.len();
+        let mut by_name_undo: Vec<(u32, u32)> = Vec::with_capacity(block_len);
+        if let Err(err) = self.try_push_inductive_block(
+            &types,
+            type_flags,
+            &ctors,
+            &recs,
+            block_len,
+            &mut by_name_undo,
+        ) {
+            for (name_id, prev) in by_name_undo.into_iter().rev() {
+                self.owned.by_name[name_id as usize] = prev;
+            }
+            self.owned.decls.truncate(decls_before);
+            self.owned.inds.truncate(inds_before);
+            self.owned.ctors.truncate(ctors_before);
+            self.owned.recs.truncate(recs_before);
+            self.owned.groups.truncate(groups_before);
             self.record_validation_err(err);
-            let pushed = self.owned.decls.len() - decls_before;
-            self.record_audit_extra_inductive_block(&types, &ctors, &recs, pushed);
+            self.record_audit_extra_inductive_block(&types, &ctors, &recs, 0);
         }
     }
 
@@ -2230,6 +2276,7 @@ impl DirectProgramBuilder {
         ctors: &[ConstructorInfo],
         recs: &[RecursorInfo],
         block_len: usize,
+        by_name_undo: &mut Vec<(u32, u32)>,
     ) -> R<()> {
         let first_unsafe = types
             .iter()
@@ -2253,7 +2300,7 @@ impl DirectProgramBuilder {
                         .chain(ctors.iter().map(|c| c.name))
                         .chain(recs.iter().map(|r| r.name))
                     {
-                        self.register_name(name, SKIPPED_UNSAFE, false)?;
+                        self.register_name_with_undo(name, SKIPPED_UNSAFE, false, by_name_undo)?;
                     }
                     self.owned.unsafe_skipped += block_len;
                     self.record_audit_extra_inductive_block(types, ctors, recs, 0);
@@ -2267,7 +2314,7 @@ impl DirectProgramBuilder {
 
         for (ti, info) in types.iter().enumerate() {
             let new_id = self.owned.decls.len() as u32;
-            self.register_name(info.name, new_id, false)?;
+            self.register_name_with_undo(info.name, new_id, false, by_name_undo)?;
             check_dup_level_params(&self.names, info.name, &info.level_params)?;
             let ty = self.check_decl_root_expr(info.name, &info.level_params, info.ty)?;
             let params = self.intern_name_list(&info.level_params);
@@ -2285,7 +2332,7 @@ impl DirectProgramBuilder {
         }
         for info in ctors {
             let new_id = self.owned.decls.len() as u32;
-            self.register_name(info.name, new_id, false)?;
+            self.register_name_with_undo(info.name, new_id, false, by_name_undo)?;
             check_dup_level_params(&self.names, info.name, &info.level_params)?;
             let ty = self.check_decl_root_expr(info.name, &info.level_params, info.ty)?;
             let params = self.intern_name_list(&info.level_params);
@@ -2294,7 +2341,7 @@ impl DirectProgramBuilder {
         }
         for info in recs {
             let new_id = self.owned.decls.len() as u32;
-            self.register_name(info.name, new_id, false)?;
+            self.register_name_with_undo(info.name, new_id, false, by_name_undo)?;
             check_dup_level_params(&self.names, info.name, &info.level_params)?;
             let ty = self.check_decl_root_expr(info.name, &info.level_params, info.ty)?;
             let params = self.intern_name_list(&info.level_params);
@@ -2971,6 +3018,183 @@ mod tests {
             ));
             // Verify post-order visited each reachable overflow node at most once.
             assert!(memo.len() <= 2 * n + 100);
+        }
+    }
+
+    #[test]
+    fn failed_decl_and_inductive_validation_never_leaves_dangling_by_name() {
+        let assert_by_name_consistent = |prog: &DirectProgram| {
+            let n_decls = prog.owned.decls.len() as u32;
+            let n_partials = prog.owned.compiler_partials.len() as u32;
+            for (name_id, &enc) in prog.owned.by_name.iter().enumerate() {
+                if enc == u32::MAX || enc == SKIPPED_UNSAFE || enc == SKIPPED_PARTIAL {
+                    continue;
+                }
+                if (enc & PARTIAL_BIT) != 0 {
+                    let pidx = enc & !PARTIAL_BIT;
+                    assert!(
+                        pidx < n_partials,
+                        "dangling partial index {pidx} >= {n_partials} for name {name_id}"
+                    );
+                } else {
+                    assert!(
+                        enc < n_decls,
+                        "dangling decl index {enc} >= {n_decls} for name {name_id}"
+                    );
+                }
+            }
+        };
+
+        // 1. Inductive block whose constructor fails validation (issue #563):
+        //    must roll back all block registrations/entries and never panic in `finish()`.
+        {
+            let mut b = DirectProgramBuilder::with_input_len(0, CheckPolicy::StrictArena);
+            let n_u = b.intern_name_str(NameId::ANONYMOUS, "u").unwrap();
+            let n_ind = b.intern_name_str(NameId::ANONYMOUS, "BadInd").unwrap();
+            let n_mk = b.intern_name_str(n_ind, "mk").unwrap();
+            let n_rec = b.intern_name_str(n_ind, "rec").unwrap();
+            let l_u = b.intern_level(LevelNode::Param(n_u)).unwrap();
+            let e_prop = b.push_sort(LevelId::ZERO).unwrap();
+            let e_sort_u = b.push_sort(l_u).unwrap();
+            let e_ind = b.push_const(n_ind, &[]).unwrap();
+            let e_ctor_ty = b.push_forall(e_sort_u, e_ind).unwrap();
+
+            b.push_inductive_block(
+                vec![InductiveInfo {
+                    name: n_ind,
+                    level_params: Box::new([]),
+                    ty: e_prop,
+                    num_params: 0,
+                    num_indices: 0,
+                    all: Box::new([n_ind]),
+                    ctors: Box::new([n_mk]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }],
+                vec![ConstructorInfo {
+                    name: n_mk,
+                    level_params: Box::new([]),
+                    ty: e_ctor_ty,
+                    indep_ind: n_ind,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 1,
+                    is_unsafe: false,
+                }],
+                vec![RecursorInfo {
+                    name: n_rec,
+                    level_params: Box::new([]),
+                    ty: e_prop,
+                    all: Box::new([n_ind]),
+                    num_params: 0,
+                    num_indices: 0,
+                    num_motives: 1,
+                    num_minors: 1,
+                    rules: Box::new([]),
+                    k: false,
+                    is_unsafe: false,
+                }],
+            );
+            let prog = b.finish();
+            assert_by_name_consistent(&prog);
+            assert!(prog.owned.decls.is_empty());
+            assert!(prog.owned.inds.is_empty());
+            assert!(prog.owned.ctors.is_empty());
+            assert!(prog.owned.recs.is_empty());
+            assert!(prog.owned.groups.is_empty());
+            let (out, _) = super::check_direct_program(&prog, CheckConfig::default());
+            match out {
+                KernelOutcome::Rejected(err) => assert_eq!(err.code, "UNDECLARED_LEVEL_PARAM"),
+                other => panic!("expected UNDECLARED_LEVEL_PARAM rejection, got {other:?}"),
+            }
+        }
+
+        // 2. Single-decl validation failures (Axiom, Def, compiler-partial Def, Thm,
+        //    Opaque, Quot) must leave zero dangling `by_name` entries and preserve `DUP_DECL`
+        //    precedence over `UNDECLARED_LEVEL_PARAM`.
+        let kinds = ["axiom", "def", "partial_def", "thm", "opaque", "quot"];
+        for kind in kinds {
+            let policy = if kind == "partial_def" {
+                CheckPolicy::OleanLibrary
+            } else {
+                CheckPolicy::StrictArena
+            };
+            let mut b = DirectProgramBuilder::with_input_len(0, policy);
+            let n_u = b.intern_name_str(NameId::ANONYMOUS, "u").unwrap();
+            let n_good = b.intern_name_str(NameId::ANONYMOUS, "Good").unwrap();
+            let n_bad = if kind == "partial_def" {
+                b.intern_name_str(NameId::ANONYMOUS, "_unsafe_rec").unwrap()
+            } else {
+                b.intern_name_str(NameId::ANONYMOUS, "Bad").unwrap()
+            };
+            let l_u = b.intern_level(LevelNode::Param(n_u)).unwrap();
+            let e_prop = b.push_sort(LevelId::ZERO).unwrap();
+            let e_bad = b.push_sort(l_u).unwrap();
+            b.push_axiom(n_good, &[], e_prop, false);
+            match kind {
+                "axiom" => b.push_axiom(n_bad, &[], e_bad, false),
+                "def" => b.push_def(
+                    n_bad,
+                    &[],
+                    e_bad,
+                    e_prop,
+                    ReducibilityHints::Opaque,
+                    DefinitionSafety::Safe,
+                ),
+                "partial_def" => b.push_def(
+                    n_bad,
+                    &[],
+                    e_bad,
+                    e_prop,
+                    ReducibilityHints::Opaque,
+                    DefinitionSafety::Partial,
+                ),
+                "thm" => b.push_thm(n_bad, &[], e_bad, e_prop),
+                "opaque" => b.push_opaque(n_bad, &[], e_bad, e_prop, false),
+                "quot" => b.push_quot(n_bad, &[], e_bad, QuotKind::Type),
+                _ => unreachable!(),
+            }
+            let prog = b.finish();
+            assert_by_name_consistent(&prog);
+            assert_eq!(
+                prog.owned.by_name[n_bad.0 as usize],
+                u32::MAX,
+                "kind={kind}"
+            );
+            let (out, _) = super::check_direct_program(
+                &prog,
+                CheckConfig {
+                    policy,
+                    ..CheckConfig::default()
+                },
+            );
+            match out {
+                KernelOutcome::Rejected(err) => {
+                    assert_eq!(err.code, "UNDECLARED_LEVEL_PARAM", "kind={kind}");
+                }
+                other => panic!("kind={kind}: expected UNDECLARED_LEVEL_PARAM, got {other:?}"),
+            }
+        }
+
+        // 3. Error precedence: duplicate name with unbound level param still reports DUP_DECL.
+        {
+            let mut b = DirectProgramBuilder::with_input_len(0, CheckPolicy::StrictArena);
+            let n_u = b.intern_name_str(NameId::ANONYMOUS, "u").unwrap();
+            let n_dup = b.intern_name_str(NameId::ANONYMOUS, "Dup").unwrap();
+            let l_u = b.intern_level(LevelNode::Param(n_u)).unwrap();
+            let e_prop = b.push_sort(LevelId::ZERO).unwrap();
+            let e_bad = b.push_sort(l_u).unwrap();
+            b.push_axiom(n_dup, &[], e_prop, false);
+            b.push_axiom(n_dup, &[], e_bad, false);
+            let prog = b.finish();
+            assert_by_name_consistent(&prog);
+            let (out, _) = super::check_direct_program(&prog, CheckConfig::default());
+            match out {
+                KernelOutcome::Rejected(err) => assert_eq!(err.code, "DUP_DECL"),
+                other => panic!("expected DUP_DECL, got {other:?}"),
+            }
         }
     }
 }
