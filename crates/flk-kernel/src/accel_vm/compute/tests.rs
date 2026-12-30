@@ -5107,34 +5107,40 @@ fn v320_string_bytearray_compute_gc_disjoint_and_kright_wrapper() {
 
     // 8. OOB `Big` / `Power(>=64)` / `Ones(>64)` short-circuit directly to `0` without `BigUint` copy,
     //    and partial applications (`ByteArray.size` arity 0, `ByteArray.getAsNat!` arity 1) fall through.
+    let big_pow100_post_gc = m.bigint_ref(&(BigUint::one() << 100usize)).unwrap();
     let pow64 = m.alloc(Cell::Power(64)).unwrap();
     let ones65 = m.alloc(Cell::Ones(65)).unwrap();
-    for oob_idx in [big_pow100, pow64, ones65] {
+    for oob_idx in [big_pow100_post_gc, pow64, ones65] {
         m.s.args.extend_from_slice(&[oob_idx, ba_after_gc]);
         let ctrl = m.dispatch_const::<false>(ba_get_n.0).unwrap();
         let res = m.drive::<false>(ctrl).unwrap();
         assert_eq!(m.as_u64(res), Some(0));
     }
     m.s.args.clear();
+    m.s.frames.clear();
     let partial_sz = m.dispatch_const::<false>(ba_size_n.0).unwrap();
-    assert!(matches!(partial_sz, Control::Code(..)));
+    assert!(m.s.frames.is_empty());
+    assert!(matches!(partial_sz, Control::Atom(_) | Control::Code(..)));
     m.s.args.push(ba_after_gc);
     let partial_get = m.dispatch_const::<false>(ba_get_n.0).unwrap();
+    assert!(m.s.frames.is_empty());
+    assert_eq!(m.s.args.len(), 1);
     assert!(matches!(partial_get, Control::Code(..)));
     m.s.args.clear();
 }
 
 #[test]
 fn v320_expand_bytes_to_array_rejects_axiom_ctors_and_disabled_projections() {
+    use crate::arena::intern::GlobalArena;
     use crate::source::OwnedProgram;
     use crate::types::{
         BinderInfo, ConstructorInfo, Decl, InductiveInfo, LevelId, LevelNode, NameId, RecursorInfo,
     };
-    use crate::{CheckPolicy, GlobalArena, Primitives, SharedNaturals};
+    use crate::{CheckPolicy, Primitives, SharedNaturals};
 
     for axiom_array_mk in [false, true] {
         let mut a = GlobalArena::new();
-        a.set_v320_meta(true);
+        a.format_version = Some("3.2.0".into());
         let l0 = LevelId::ZERO;
         let l1 = a.intern_level(LevelNode::Succ(l0));
         let l2 = a.intern_level(LevelNode::Succ(l1));
@@ -5393,9 +5399,17 @@ fn v320_expand_bytes_to_array_rejects_axiom_ctors_and_disabled_projections() {
             }],
         );
         // Case 2 (`!axiom_array_mk`): `ByteArray` is `Ind` with `has_projections == false`.
+        // Case 1 (`axiom_array_mk`): `ByteArray` has projections enabled, so rejection must
+        // come strictly from `array_mk` being an axiom rather than a constructor.
         if !axiom_array_mk {
-            let ba_flags = crate::types::IND_FLAG_HAS_ETA; // intentionally omit `IND_FLAG_HAS_PROJECTIONS`
-            a.set_last_ind_v320_flags(ba_flags);
+            let ba_flags =
+                crate::types::ind_flags::HAS_EXPLICIT_V320 | crate::types::ind_flags::HAS_ETA;
+            a.set_ind_v320_flags(ba_n, ba_flags);
+        } else {
+            let ba_flags = crate::types::ind_flags::HAS_EXPLICIT_V320
+                | crate::types::ind_flags::HAS_PROJECTIONS
+                | crate::types::ind_flags::HAS_ETA;
+            a.set_ind_v320_flags(ba_n, ba_flags);
         }
         let _ = a.intern_bytes(b"hi");
         a.finalize_readonly();

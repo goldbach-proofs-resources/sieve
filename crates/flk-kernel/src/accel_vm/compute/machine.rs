@@ -2654,7 +2654,29 @@ impl<'a> Machine<'a> {
                 Cell::Big(_) => return Some(0),
                 Cell::Power(k) if k >= 64 => return Some(0),
                 Cell::Ones(k) if k > 64 => return Some(0),
-                _ => {}
+                Cell::Power(_)
+                | Cell::Ones(_)
+                | Cell::Thunk(..)
+                | Cell::Lam(..)
+                | Cell::App(..)
+                | Cell::Proj(..)
+                | Cell::Data1(..)
+                | Cell::Data2(..)
+                | Cell::Data(..)
+                | Cell::Quot(..)
+                | Cell::Family(..)
+                | Cell::TypeConst(_)
+                | Cell::Slot(..)
+                | Cell::Evacuated(..)
+                | Cell::Wide(_)
+                | Cell::Bytes(_)
+                | Cell::Shifted(..)
+                | Cell::MaskedShift(..)
+                | Cell::Inverted(..)
+                | Cell::Alias(_)
+                | Cell::Moved(_)
+                | Cell::Busy
+                | Cell::Empty => {}
             }
         }
         // Slow path for symbolic/shifted `Nat` cells (`Shifted`, `MaskedShift`, `Inverted`)

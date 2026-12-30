@@ -162,6 +162,7 @@ impl<'a> Machine<'a> {
             || (cdef.need_can_nat && !self.can_nat)
             || (cdef.need_can_bool && !self.can_bool)
             || (cdef.need_string_canonical && !self.string_canonical)
+            || (cdef.need_byte_array_valid && !self.byte_array_valid)
         {
             return CompiledCall::Fallback;
         }
@@ -747,7 +748,10 @@ impl<'a> Machine<'a> {
                         | Need::StdlibListGetIdx
                         | Need::StdlibListGetWalk(_)
                         | Need::StdlibListLast(_)
-                        | Need::StdlibNatLog2 => {
+                        | Need::StdlibNatLog2
+                        | Need::ByteArraySize(_)
+                        | Need::ByteArrayGetArr(_)
+                        | Need::ByteArrayGetIdx(_) => {
                             return Err(TemplateExit::Control(Control::Atom(val)));
                         }
                     }
@@ -846,6 +850,8 @@ impl<'a> Machine<'a> {
                                             && (!callee.need_can_bool || self.can_bool)
                                             && (!callee.need_string_canonical
                                                 || self.string_canonical)
+                                            && (!callee.need_byte_array_valid
+                                                || self.byte_array_valid)
                                         {
                                             self.push_frame(Need::Right(op, a));
                                             self.begin_value_update(b);
@@ -951,6 +957,7 @@ impl<'a> Machine<'a> {
                                         && (!callee.need_can_nat || self.can_nat)
                                         && (!callee.need_can_bool || self.can_bool)
                                         && (!callee.need_string_canonical || self.string_canonical)
+                                        && (!callee.need_byte_array_valid || self.byte_array_valid)
                                     {
                                         self.begin_value_update(major);
                                         if callee.memoizable && self.fuel <= self.memo_warmup_fuel {
@@ -1125,6 +1132,7 @@ impl<'a> Machine<'a> {
                                         && (!callee.need_can_nat || self.can_nat)
                                         && (!callee.need_can_bool || self.can_bool)
                                         && (!callee.need_string_canonical || self.string_canonical)
+                                        && (!callee.need_byte_array_valid || self.byte_array_valid)
                                     {
                                         let mut next_args = [0u32; 24];
                                         for k in 0..ar {
@@ -1456,6 +1464,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
             self.need_can_nat,
             self.need_can_bool,
             self.need_string_canonical,
+            self.need_byte_array_valid,
             self.blocks,
             self.ops,
             self.switches,
@@ -5206,6 +5215,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         let saved_need_nat = self.need_can_nat;
         let saved_need_bool = self.need_can_bool;
         let saved_need_str = self.need_string_canonical;
+        let saved_need_ba = self.need_byte_array_valid;
 
         let compiled = (|| -> Option<u32> {
             let (keep, major_pos, rule_specs) = {
@@ -5423,6 +5433,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
             self.need_can_nat = saved_need_nat;
             self.need_can_bool = saved_need_bool;
             self.need_string_canonical = saved_need_str;
+            self.need_byte_array_valid = saved_need_ba;
         }
         compiled
     }
@@ -5466,6 +5477,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         let saved_need_nat = self.need_can_nat;
         let saved_need_bool = self.need_can_bool;
         let saved_need_str = self.need_string_canonical;
+        let saved_need_ba = self.need_byte_array_valid;
 
         let compiled = (|| -> Option<u32> {
             let (keep, major_pos, rule_specs) = {
@@ -5587,6 +5599,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
             self.need_can_nat = saved_need_nat;
             self.need_can_bool = saved_need_bool;
             self.need_string_canonical = saved_need_str;
+            self.need_byte_array_valid = saved_need_ba;
         }
         compiled
     }
