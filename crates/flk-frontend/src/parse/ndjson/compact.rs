@@ -614,7 +614,15 @@ impl AsciiIe {
 }
 
 /// Decoded canonical `{"in":N,"str":...}` / `{"in":N,"num":...}` record from a 64-byte window.
-pub(super) enum SwarNameRec {
+pub(super) enum SwarNameRec<'a> {
+    AsciiStr {
+        id: u32,
+        pre: u32,
+        #[cfg(feature = "native-io")]
+        str_off: usize,
+        s: crate::arena::names::AsciiNameBytes<'a>,
+        adv: usize,
+    },
     Str {
         id: u32,
         pre: u32,
@@ -634,7 +642,7 @@ pub(super) enum SwarNameRec {
 /// `{"in":N,"num":{"i":V,"pre":P}}` name lines (used by both serial `fast_name_run` and
 /// parallel `fast_name_run_slab`).
 #[inline(always)]
-pub(super) fn decode_name_64(rest: &[u8]) -> Option<SwarNameRec> {
+pub(super) fn decode_name_64(rest: &[u8]) -> Option<SwarNameRec<'_>> {
     const PFX_IN: u64 = u64::from_le_bytes(*b"{\"in\":\0\0");
     const STR_PRE_0: u64 = u64::from_le_bytes(*b",\"str\":{");
     const STR_PRE_1: u64 = u64::from_le_bytes(*b"\"pre\":\0\0");
@@ -656,53 +664,17 @@ pub(super) fn decode_name_64(rest: &[u8]) -> Option<SwarNameRec> {
         if load_u64(&w[p2..]) != SEP_STR {
             return None;
         }
-        const HI: u64 = 0x8080_8080_8080_8080;
-        const LO_SPACE: u64 = 0x2020_2020_2020_2020;
-        const QUOTES: u64 = 0x2222_2222_2222_2222;
-        const BSLASH: u64 = 0x5c5c_5c5c_5c5c_5c5c;
-        const ONES: u64 = 0x0101_0101_0101_0101;
-        const END_STR: u32 = u32::from_le_bytes(*b"\"}}\n");
         let s_start = p2 + 8;
-        let mut j = s_start;
-        let mut found = false;
-        let mut done = false;
-        while j <= 53 {
-            let x = load_u64(&w[j..]);
-            let q = x ^ QUOTES;
-            let s = x ^ BSLASH;
-            let bad = (x & HI)
-                | (x.wrapping_sub(LO_SPACE) & HI)
-                | (q.wrapping_sub(ONES) & !q & HI)
-                | (s.wrapping_sub(ONES) & !s & HI);
-            if bad == 0 {
-                j += 8;
-                continue;
-            }
-            j += (bad.trailing_zeros() >> 3) as usize;
-            found = load_u32(&w[j..]) == END_STR;
-            done = true;
-            break;
-        }
-        if !done {
-            while j < 61 {
-                let b = w[j];
-                if b == b'"' {
-                    found = load_u32(&w[j..]) == END_STR;
-                    break;
-                }
-                if b < 0x20 || b == b'\\' || b >= 0x80 {
-                    break;
-                }
-                j += 1;
-            }
-        }
-        if found {
-            return Some(SwarNameRec::Str {
+        if let Some((ascii_s, q_off)) =
+            crate::arena::names::AsciiNameBytes::scan_json_str_64(w, s_start)
+        {
+            return Some(SwarNameRec::AsciiStr {
                 id,
                 pre,
+                #[cfg(feature = "native-io")]
                 str_off: s_start,
-                str_len: j - s_start,
-                adv: j + 4,
+                s: ascii_s,
+                adv: q_off + 4,
             });
         }
         let mut c = Compact(&rest[s_start..]);
@@ -937,6 +909,20 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                 break;
             };
             match rec {
+                SwarNameRec::AsciiStr {
+                    id, pre, s, adv, ..
+                } => {
+                    if id != cur_name || pre >= cur_name {
+                        break;
+                    }
+                    let Ok(interned) = self.sink.intern_name_ascii(NameId(pre), s) else {
+                        break;
+                    };
+                    self.name_map.set_direct_unchecked_fresh(id, interned.0);
+                    cur_name += 1;
+                    count += 1;
+                    rest = &rest[adv..];
+                }
                 SwarNameRec::Str {
                     id,
                     pre,
@@ -3126,5 +3112,74 @@ mod tests {
         let s99_bad = b"{\"app\":{\"arg\":10000000x,\"fn\":123456788},\"ie\":123456789}\n012345678";
         let w99_bad: &[u8; 64] = s99_bad[..64].try_into().unwrap();
         assert_eq!(decode_app_9_64(w99_bad, sep_ie_d01, b'3', ie9.tail8), None);
+    }
+
+    #[test]
+    fn ascii_name_fast_path_handles_ascii_unicode_escaped_and_rejects_bad_utf8() {
+        use flk_kernel::CheckPolicy;
+        let mut ndjson = String::from("{\"meta\":{\"formatVersion\":\"3.2.0\"}}\n");
+        ndjson.push_str("{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Alpha\"}}\n");
+        ndjson.push_str("{\"in\":2,\"str\":{\"pre\":1,\"str\":\"β_unicode\"}}\n");
+        ndjson.push_str("{\"in\":3,\"str\":{\"pre\":1,\"str\":\"escaped\\\"quote\"}}\n");
+        ndjson.push_str("{\"in\":4,\"str\":{\"pre\":1,\"str\":\"TrailingAscii\"}}\n");
+        ndjson.push_str("{\"in\":5,\"num\":{\"i\":7,\"pre\":4}}\n");
+
+        let mut r1 = std::io::Cursor::new(ndjson.as_bytes());
+        let (d1, _) = crate::parse::ndjson::parse_ndjson_reader_direct_with_summary(
+            &mut r1,
+            ndjson.len(),
+            1 << 20,
+            "ascii-name-test",
+            false,
+            CheckPolicy::StrictArena,
+        )
+        .unwrap();
+        let d1 = d1.unwrap();
+
+        #[cfg(feature = "native-io")]
+        {
+            let mut r4 = std::io::Cursor::new(ndjson.as_bytes());
+            let (d4, _) = super::super::parallel::parse_ndjson_reader_direct_parallel(
+                &mut r4,
+                ndjson.len(),
+                1 << 20,
+                "ascii-name-test",
+                false,
+                CheckPolicy::StrictArena,
+                4,
+            )
+            .unwrap();
+            let d4 = d4.unwrap();
+            assert_eq!(format!("{d1:?}"), format!("{d4:?}"));
+        }
+
+        // Invalid UTF-8 bytes inside a name string must be cleanly rejected in both serial & parallel parsers.
+        let mut bad = Vec::from(b"{\"meta\":{\"formatVersion\":\"3.2.0\"}}\n".as_slice());
+        bad.extend_from_slice(b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"bad\xff\xfe\"}}\n");
+        let mut rb1 = std::io::Cursor::new(bad.as_slice());
+        let res1 = crate::parse::ndjson::parse_ndjson_reader_direct_with_summary(
+            &mut rb1,
+            bad.len(),
+            1 << 20,
+            "bad-utf8",
+            false,
+            CheckPolicy::StrictArena,
+        );
+        assert!(res1.is_err() || res1.unwrap().0.is_err());
+
+        #[cfg(feature = "native-io")]
+        {
+            let mut rb4 = std::io::Cursor::new(bad.as_slice());
+            let res4 = super::super::parallel::parse_ndjson_reader_direct_parallel(
+                &mut rb4,
+                bad.len(),
+                1 << 20,
+                "bad-utf8",
+                false,
+                CheckPolicy::StrictArena,
+                4,
+            );
+            assert!(res4.is_err() || res4.unwrap().0.is_err());
+        }
     }
 }

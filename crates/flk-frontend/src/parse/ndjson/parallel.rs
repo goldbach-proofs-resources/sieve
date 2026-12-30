@@ -446,6 +446,24 @@ fn fast_name_run_slab<'a>(mut rest: &'a [u8], end: usize, recs: &mut Vec<PackedR
             break;
         };
         match rec {
+            SwarNameRec::AsciiStr {
+                id,
+                pre,
+                str_off,
+                s,
+                adv,
+            } => {
+                if id >= MAX_PACKED_ID {
+                    break;
+                }
+                let abs_off = end - rest.len() + str_off;
+                let (Ok(st), Ok(ln)) = (u32::try_from(abs_off), u32::try_from(s.as_bytes().len()))
+                else {
+                    break;
+                };
+                recs.push(PackedRec::new(REC_NAME_STR, id, pre, st, ln));
+                rest = &rest[adv..];
+            }
             SwarNameRec::Str {
                 id,
                 pre,
@@ -1086,7 +1104,21 @@ fn commit_slab(
                     let pre = rec.a;
                     let str_off = rec.b as usize;
                     let str_len = rec.c as usize;
-                    let s = match std::str::from_utf8(&window[str_off..str_off + str_len]) {
+                    let raw = &window[str_off..str_off + str_len];
+                    if let Some(ascii) = crate::arena::names::AsciiNameBytes::try_from_ascii(raw) {
+                        if let Some(cur_name) = parser.name_map.direct_len() {
+                            if id == cur_name && pre < cur_name {
+                                let interned = parser.sink.intern_name_ascii(NameId(pre), ascii)?;
+                                parser.name_map.set_direct_unchecked_fresh(id, interned.0);
+                                continue;
+                            }
+                        }
+                        let parent = parser.get_name(u64::from(pre), lno)?;
+                        let interned = parser.sink.intern_name_ascii(parent, ascii)?;
+                        parser.name_map.set(u64::from(id), interned.0, lno)?;
+                        continue;
+                    }
+                    let s = match std::str::from_utf8(raw) {
                         Ok(s) => s,
                         Err(_) => {
                             let line_start =

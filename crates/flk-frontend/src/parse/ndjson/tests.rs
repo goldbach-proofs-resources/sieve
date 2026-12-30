@@ -1994,17 +1994,13 @@ fn compact_ascii_ie_24b_swar_name_64_and_const_many_edge_cases() {
                 );
             } else if byte < 0x80 {
                 match got {
-                    Some(SwarNameRec::Str {
-                        id,
-                        pre,
-                        str_off,
-                        str_len,
-                        adv,
+                    Some(SwarNameRec::AsciiStr {
+                        id, pre, s, adv, ..
                     }) => {
                         assert_eq!((id, pre), (12, 1));
                         assert_eq!(adv, expected_len);
-                        assert_eq!(str_len, lane + 2);
-                        assert_eq!(rec[str_off + lane], byte);
+                        assert_eq!(s.as_bytes().len(), lane + 2);
+                        assert_eq!(s.as_bytes()[lane], byte);
                     }
                     _ => panic!("unexpected decode for ASCII 0x{byte:02x} lane {lane}"),
                 }
@@ -2017,6 +2013,12 @@ fn compact_ascii_ie_24b_swar_name_64_and_const_many_edge_cases() {
         let line = format!("{{\"in\":7,\"str\":{{\"pre\":0,\"str\":\"{name_s}\"}}}}\n");
         let buf = format!("{line}{pad}");
         match decode_name_64(buf.as_bytes()) {
+            Some(SwarNameRec::AsciiStr {
+                id, pre, s, adv, ..
+            }) => {
+                assert_eq!((id, pre, adv), (7, 0, line.len()));
+                assert_eq!(s.as_bytes(), name_s.as_bytes());
+            }
             Some(SwarNameRec::Str {
                 id,
                 pre,
