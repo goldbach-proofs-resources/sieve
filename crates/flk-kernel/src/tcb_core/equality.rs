@@ -595,6 +595,18 @@ impl Check<'_> {
         if let Val::Const(n, _) = self.node(self.head(a)) {
             let fl = self.p.name_flag(n);
             head_flags = fl;
+            if (fl & crate::source::NAME_FLAG_DEF_TRIVIAL) != 0 {
+                if let Ok(d) = self.decl(n) {
+                    if let DeclKind::Def { fast, .. } = d.kind {
+                        if self.can_unfold_kind(d.kind)
+                            && fast.kind() != crate::source::DefFast::KIND_NONE
+                            && sa.len() >= fast.arity()
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
             if (fl & NAME_FLAG_REC) != 0 {
                 if let Some(DeclKind::Rec(i)) = self.p.get(n).map(|d| d.kind) {
                     let rec = &self.p.recs[i as usize];
@@ -1860,18 +1872,23 @@ impl Check<'_> {
                             if na != nb {
                                 spec_failed = true;
                             } else {
-                                let skip_can = !self.in_speculate && (fl & NAME_FLAG_REC) == 0;
+                                let skip_can = !self.in_speculate
+                                    && (fl
+                                        & (NAME_FLAG_REC | crate::source::NAME_FLAG_DEF_TRIVIAL))
+                                        == 0;
                                 let steps_before = self.steps;
                                 let rs =
                                     self.speculate_inner(a, b, true, known_eq_prefix, skip_can);
                                 match self.try_opt(rs)? {
                                     Some(true) => return Some(true),
                                     None => {
-                                        spec_failed = true;
                                         if self.steps > steps_before {
+                                            spec_failed = true;
                                             spec_timed_out = true;
                                             spec_skip = spec_backoff;
                                             spec_backoff = spec_backoff.saturating_mul(2).min(1024);
+                                        } else if (fl & crate::source::NAME_FLAG_DEF_TRIVIAL) == 0 {
+                                            spec_failed = true;
                                         }
                                     }
                                     Some(false) => {}
@@ -4135,11 +4152,18 @@ mod tests {
         let nt = a.intern_name_str(NameId::ANONYMOUS, "T");
         let nc0 = a.intern_name_str(NameId::ANONYMOUS, "c0");
         let nc1 = a.intern_name_str(NameId::ANONYMOUS, "c1");
+        let nconst_inner = a.intern_name_str(NameId::ANONYMOUS, "const_c0_inner");
         let nconst = a.intern_name_str(NameId::ANONYMOUS, "const_c0");
         let et = a.intern_const(nt, &[]);
         let ec0 = a.intern_const(nc0, &[]);
+        let econst_inner = a.intern_const(nconst_inner, &[]);
+        let b0 = a.intern_bvar(0);
         let t_to_t = a.intern_forall(nx, et, et, BinderInfo::Default);
-        let const_body = a.intern_lam(nx, et, ec0, BinderInfo::Default);
+        let const_inner_body = a.intern_lam(nx, et, ec0, BinderInfo::Default);
+        // Non-trivial 1-hop wrapper `fun x => const_c0_inner x` so `can_speculate_app` still
+        // enters speculation on `const_c0` (unlike `NAME_FLAG_DEF_TRIVIAL` direct constants).
+        let wrap_app = a.intern_app(econst_inner, b0);
+        let const_body = a.intern_lam(nx, et, wrap_app, BinderInfo::Default);
         a.push_decl(Decl::Axiom {
             name: nt,
             level_params: Box::new([]),
@@ -4159,11 +4183,20 @@ mod tests {
             is_unsafe: false,
         });
         a.push_decl(Decl::Definition {
+            name: nconst_inner,
+            level_params: Box::new([]),
+            ty: t_to_t,
+            val: const_inner_body,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([nconst_inner]),
+        });
+        a.push_decl(Decl::Definition {
             name: nconst,
             level_params: Box::new([]),
             ty: t_to_t,
             val: const_body,
-            hints: ReducibilityHints::Regular(1),
+            hints: ReducibilityHints::Regular(2),
             safety: DefinitionSafety::Safe,
             all: Box::new([nconst]),
         });
@@ -4858,5 +4891,125 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn trivial_def_flag_skips_speculation_and_preserves_soundness() {
+        use crate::source::{OwnedProgram, NAME_FLAG_DEF_TRIVIAL};
+        use crate::types::{
+            BinderInfo, Decl, DefinitionSafety, LevelId, LevelNode, NameId, ReducibilityHints,
+        };
+        use crate::{CheckPolicy, Primitives, SharedNaturals};
+
+        let mut arena = GlobalArena::new();
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = arena.intern_sort(l1);
+        let nx = arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let b0 = arena.intern_bvar(0);
+        let b1 = arena.intern_bvar(1);
+
+        let na = arena.intern_name_str(NameId::ANONYMOUS, "A");
+        let nb = arena.intern_name_str(NameId::ANONYMOUS, "B");
+        let nc = arena.intern_name_str(NameId::ANONYMOUS, "C");
+        let nf = arena.intern_name_str(NameId::ANONYMOUS, "f");
+        let n_const = arena.intern_name_str(NameId::ANONYMOUS, "constA");
+        let n_fst = arena.intern_name_str(NameId::ANONYMOUS, "fst2");
+        let n_snd = arena.intern_name_str(NameId::ANONYMOUS, "snd2");
+        let n_nontriv = arena.intern_name_str(NameId::ANONYMOUS, "applyF");
+
+        let ea = arena.intern_const(na, &[]);
+        let ef = arena.intern_const(nf, &[]);
+
+        let ty_t_t = arena.intern_forall(nx, type0, type0, BinderInfo::Default);
+        let ty_t_t_t = arena.intern_forall(nx, type0, ty_t_t, BinderInfo::Default);
+
+        let lam_const = arena.intern_lam(nx, type0, ea, BinderInfo::Default);
+        let lam_fst_inner = arena.intern_lam(nx, type0, b1, BinderInfo::Default);
+        let lam_fst = arena.intern_lam(nx, type0, lam_fst_inner, BinderInfo::Default);
+        let lam_snd_inner = arena.intern_lam(nx, type0, b0, BinderInfo::Default);
+        let lam_snd = arena.intern_lam(nx, type0, lam_snd_inner, BinderInfo::Default);
+        let f_b0 = arena.intern_app(ef, b0);
+        let lam_nontriv = arena.intern_lam(nx, type0, f_b0, BinderInfo::Default);
+
+        for n in [na, nb, nc] {
+            arena.push_decl(Decl::Axiom {
+                name: n,
+                level_params: Box::default(),
+                ty: type0,
+                is_unsafe: false,
+            });
+        }
+        arena.push_decl(Decl::Axiom {
+            name: nf,
+            level_params: Box::default(),
+            ty: ty_t_t,
+            is_unsafe: false,
+        });
+        for (n, ty, val) in [
+            (n_const, ty_t_t, lam_const),
+            (n_fst, ty_t_t_t, lam_fst),
+            (n_snd, ty_t_t_t, lam_snd),
+            (n_nontriv, ty_t_t, lam_nontriv),
+        ] {
+            arena.push_decl(Decl::Definition {
+                name: n,
+                level_params: Box::default(),
+                ty,
+                val,
+                hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n]),
+            });
+        }
+
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&arena);
+        assert_ne!(view.name_flag(n_const.0) & NAME_FLAG_DEF_TRIVIAL, 0);
+        assert_ne!(view.name_flag(n_fst.0) & NAME_FLAG_DEF_TRIVIAL, 0);
+        assert_ne!(view.name_flag(n_snd.0) & NAME_FLAG_DEF_TRIVIAL, 0);
+        assert_eq!(view.name_flag(n_nontriv.0) & NAME_FLAG_DEF_TRIVIAL, 0);
+
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        c.limit = view.decls.len() as u32;
+
+        let va = c.v(Val::Const(na.0, 0));
+        let vb = c.v(Val::Const(nb.0, 0));
+        let vc = c.v(Val::Const(nc.0, 0));
+        let v_const = c.v(Val::Const(n_const.0, 0));
+        let v_fst = c.v(Val::Const(n_fst.0, 0));
+        let v_snd = c.v(Val::Const(n_snd.0, 0));
+        let v_nontriv = c.v(Val::Const(n_nontriv.0, 0));
+
+        // Full-arity trivial defs return `false` from `can_speculate_app_from` so unread
+        // arguments are not speculatively compared; partial-arity & non-trivial defs allow it.
+        let const_b = c.app(v_const, vb);
+        let const_c = c.app(v_const, vc);
+        assert!(!c.can_speculate_app_from(const_b, const_c, 0));
+        assert!(c.eq(const_b, const_c).unwrap());
+        assert!(c.eq_iter(const_b, const_c).unwrap());
+
+        let fst_ab = c.apps(v_fst, &[va, vb]);
+        let fst_ac = c.apps(v_fst, &[va, vc]);
+        let fst_bc = c.apps(v_fst, &[vb, vc]);
+        let fst_partial_a = c.app(v_fst, va);
+        let fst_partial_b = c.app(v_fst, vb);
+        assert!(!c.can_speculate_app_from(fst_ab, fst_ac, 0));
+        assert!(c.can_speculate_app_from(fst_partial_a, fst_partial_b, 0));
+        assert!(c.eq(fst_ab, fst_ac).unwrap());
+        assert!(!c.eq(fst_ab, fst_bc).unwrap());
+
+        let snd_ab = c.apps(v_snd, &[va, vb]);
+        let snd_cb = c.apps(v_snd, &[vc, vb]);
+        let snd_ac = c.apps(v_snd, &[va, vc]);
+        assert!(!c.can_speculate_app_from(snd_ab, snd_cb, 0));
+        assert!(c.eq(snd_ab, snd_cb).unwrap());
+        assert!(!c.eq(snd_ab, snd_ac).unwrap());
+
+        let nt_a = c.app(v_nontriv, va);
+        let nt_b = c.app(v_nontriv, vb);
+        assert!(c.can_speculate_app_from(nt_a, nt_b, 0));
+        assert!(!c.eq(nt_a, nt_b).unwrap());
     }
 }

@@ -78,6 +78,8 @@ struct DecideScratch {
     pos_stack: Vec<(U, bool)>,
     pos_chain: Vec<U>,
     max_stack: Vec<(U, U, bool)>,
+    rhs_max_atoms: Map<U, u64>,
+    rhs_max_stack: Vec<(U, u64)>,
     branches: usize,
 }
 
@@ -361,6 +363,8 @@ impl Levels {
             || self.scratch.known.capacity() > 256
             || self.scratch.left.args.capacity() > 256
             || self.scratch.right.args.capacity() > 256
+            || self.scratch.rhs_max_atoms.capacity() > 1_024
+            || self.scratch.rhs_max_stack.capacity() > 256
         {
             self.scratch = DecideScratch::default();
         } else {
@@ -368,12 +372,20 @@ impl Levels {
             self.scratch.left.clear();
             self.scratch.right.clear();
             self.scratch.seen.clear();
+            self.scratch.rhs_max_atoms.clear();
+            self.scratch.rhs_max_stack.clear();
             self.scratch.branches = 0;
         }
         self.intern(KLevel::Zero, false); // 0 = Zero
         self.succ(0); // 1 = Succ(Zero)
         self.lists.ensure_singletons(2);
         self.bind(0, 0); // sub 0 = empty substitution
+    }
+
+    #[cfg(all(feature = "accel-vm", any(feature = "native-io", test)))]
+    #[inline(always)]
+    pub(crate) fn is_empty_for_reset(&self) -> bool {
+        self.nodes.len() <= 2 && self.subs.len() <= 1
     }
 
     #[inline]
@@ -489,14 +501,24 @@ impl Levels {
         self.intern(KLevel::Max(a.min(b), a.max(b)), nz)
     }
 
-    pub fn imax(&mut self, a: U, b: U) -> U {
-        if a == 0 || b == 0 || a == b {
-            return b;
+    pub fn imax(&mut self, mut a: U, mut b: U) -> U {
+        // Iteratively flatten right-nested `IMax(a, IMax(bx, by))` into `IMax(max(a, bx), by)`:
+        // both equal `0` when `by = 0` and `max(a, bx, by)` when `by > 0`. Prevents exponential
+        // case-split blowup on long right-nested `imax` chains.
+        loop {
+            if a == 0 || b == 0 || a == b {
+                return b;
+            }
+            if self.nonzero(b) {
+                return self.max(a, b);
+            }
+            if let KLevel::IMax(bx, by) = self.nodes[b as usize] {
+                a = self.max(a, bx);
+                b = by;
+                continue;
+            }
+            return self.intern(KLevel::IMax(a, b), false);
         }
-        if self.nonzero(b) {
-            return self.max(a, b);
-        }
-        self.intern(KLevel::IMax(a, b), false)
     }
 
     #[cold]
@@ -995,6 +1017,103 @@ impl Levels {
                 .all(|(x, k)| right.args.iter().any(|(y, j)| x == y && j >= k))
     }
 
+    /// Peel top-level `Max` / `Succ` structure of `root` into `out[base] = max_add`,
+    /// establishing the tautological lower bound `base + max_add <= root` for every entry.
+    /// Uses DAG `(node, add)` deduplication (`prev >= add` skip) and a step cap so shared
+    /// `Max` DAGs never blow up exponentially.
+    fn collect_max_atoms(
+        &self,
+        root: U,
+        out: &mut Map<U, u64>,
+        stack: &mut Vec<(U, u64)>,
+        seen: &mut Map<U, u32>,
+    ) {
+        const MAX_ATOM_STEPS: usize = 4_096;
+        out.clear();
+        stack.clear();
+        stack.push((root, 0));
+        let mut inline_seen = [(0u32, 0u32); 16];
+        let mut inline_len = 0usize;
+        let mut using_map = false;
+        let mut steps = 0usize;
+        while let Some((mut cur, mut add)) = stack.pop() {
+            loop {
+                steps += 1;
+                if steps > MAX_ATOM_STEPS {
+                    stack.clear();
+                    return;
+                }
+                match self.nodes[cur as usize] {
+                    KLevel::Succ(x) => {
+                        cur = x;
+                        add += 1;
+                    }
+                    KLevel::Max(x, y) => {
+                        let add32 = add.min(u32::MAX as u64) as u32;
+                        if using_map {
+                            if seen.get(&cur).is_some_and(|&prev| prev >= add32) {
+                                break;
+                            }
+                            seen.insert(cur, add32);
+                        } else {
+                            let mut found = false;
+                            let mut skip = false;
+                            for entry in &mut inline_seen[..inline_len] {
+                                if entry.0 == cur {
+                                    found = true;
+                                    if entry.1 >= add32 {
+                                        skip = true;
+                                    } else {
+                                        entry.1 = add32;
+                                    }
+                                    break;
+                                }
+                            }
+                            if skip {
+                                break;
+                            }
+                            if !found {
+                                if inline_len < 16 {
+                                    inline_seen[inline_len] = (cur, add32);
+                                    inline_len += 1;
+                                } else {
+                                    seen.clear();
+                                    for &(k, v) in &inline_seen {
+                                        seen.insert(k, v);
+                                    }
+                                    seen.insert(cur, add32);
+                                    using_map = true;
+                                }
+                            }
+                        }
+                        stack.push((y, add));
+                        cur = x;
+                    }
+                    KLevel::Zero | KLevel::IMax(..) | KLevel::Param(_) => {
+                        out.entry(cur)
+                            .and_modify(|prev| {
+                                if add > *prev {
+                                    *prev = add;
+                                }
+                            })
+                            .or_insert(add);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn rhs_atoms_dominate(&self, mut a: U, atoms: &Map<U, u64>) -> bool {
+        let mut add = 0u64;
+        while let KLevel::Succ(x) = self.nodes[a as usize] {
+            a = x;
+            add += 1;
+        }
+        atoms.get(&a).is_some_and(|&rhs_add| add <= rhs_add)
+    }
+
     fn leq_max_iter(&mut self, root_a: U, x: U, y: U, root_b: U) -> R<bool> {
         let mut scratch = std::mem::take(&mut self.scratch);
         scratch.branches = 0;
@@ -1006,6 +1125,8 @@ impl Levels {
         // Lazily flattened `root_b` form under `known = []` (`None` = uncomputed,
         // `Some(true)` = `shared_rhs` valid & IMax-free, `Some(false)` = has undecided IMax).
         let mut shared_rhs_state: Option<bool> = None;
+        let mut rhs_atoms_ready = false;
+        let rhs_is_max = matches!(self.nodes[root_b as usize], KLevel::Max(..));
         let res = (|| {
             while let Some((mut a, mut b, post)) = stack.pop() {
                 if post {
@@ -1055,38 +1176,61 @@ impl Levels {
                         (_, KLevel::Max(mx, my)) if a == mx || a == my => true,
                         (_, KLevel::IMax(_, my)) if a == my => true,
                         _ => {
-                            if shared_rhs_state.is_none() {
-                                scratch.shared_rhs.clear();
-                                let mut need_b = None;
-                                let mut shared_rhs = std::mem::take(&mut scratch.shared_rhs);
-                                self.flatten(
-                                    root_b,
-                                    0,
-                                    &[],
-                                    &mut shared_rhs,
-                                    &mut need_b,
-                                    &mut scratch,
-                                )?;
-                                scratch.shared_rhs = shared_rhs;
-                                shared_rhs_state = Some(need_b.is_none());
-                            }
-                            if shared_rhs_state == Some(true) {
-                                scratch.left.clear();
-                                let mut need_a = None;
-                                let mut left = std::mem::take(&mut scratch.left);
-                                self.flatten(a, 0, &[], &mut left, &mut need_a, &mut scratch)?;
-                                let res_opt = if need_a.is_none() {
-                                    Some(Self::form_leq(&left, &scratch.shared_rhs))
-                                } else {
-                                    None
-                                };
-                                scratch.left = left;
-                                match res_opt {
-                                    Some(ans) => ans,
-                                    None => self.decide(a, b, &mut scratch)?,
+                            let mut hit_atom = false;
+                            if rhs_is_max {
+                                if !rhs_atoms_ready {
+                                    let mut atoms = std::mem::take(&mut scratch.rhs_max_atoms);
+                                    let mut astack = std::mem::take(&mut scratch.rhs_max_stack);
+                                    let mut aseen = std::mem::take(&mut scratch.seen);
+                                    self.collect_max_atoms(
+                                        root_b,
+                                        &mut atoms,
+                                        &mut astack,
+                                        &mut aseen,
+                                    );
+                                    scratch.rhs_max_atoms = atoms;
+                                    scratch.rhs_max_stack = astack;
+                                    scratch.seen = aseen;
+                                    rhs_atoms_ready = true;
                                 }
+                                hit_atom = self.rhs_atoms_dominate(a, &scratch.rhs_max_atoms);
+                            }
+                            if hit_atom {
+                                true
                             } else {
-                                self.decide(a, b, &mut scratch)?
+                                if shared_rhs_state.is_none() {
+                                    scratch.shared_rhs.clear();
+                                    let mut need_b = None;
+                                    let mut shared_rhs = std::mem::take(&mut scratch.shared_rhs);
+                                    self.flatten(
+                                        root_b,
+                                        0,
+                                        &[],
+                                        &mut shared_rhs,
+                                        &mut need_b,
+                                        &mut scratch,
+                                    )?;
+                                    scratch.shared_rhs = shared_rhs;
+                                    shared_rhs_state = Some(need_b.is_none());
+                                }
+                                if shared_rhs_state == Some(true) {
+                                    scratch.left.clear();
+                                    let mut need_a = None;
+                                    let mut left = std::mem::take(&mut scratch.left);
+                                    self.flatten(a, 0, &[], &mut left, &mut need_a, &mut scratch)?;
+                                    let res_opt = if need_a.is_none() {
+                                        Some(Self::form_leq(&left, &scratch.shared_rhs))
+                                    } else {
+                                        None
+                                    };
+                                    scratch.left = left;
+                                    match res_opt {
+                                        Some(ans) => ans,
+                                        None => self.decide(a, b, &mut scratch)?,
+                                    }
+                                } else {
+                                    self.decide(a, b, &mut scratch)?
+                                }
                             }
                         }
                     }
@@ -1890,5 +2034,113 @@ mod tests {
 
             lvls.clear();
         }
+    }
+
+    #[test]
+    fn imax_right_nested_flatten_and_rhs_max_atoms_soundness() {
+        let mut lvls = Levels::new();
+        let ps: Vec<U> = (1..=48u32).map(|i| lvls.param(i)).collect();
+
+        // 1. Deep right-nested `imax(u0, imax(u1, ... imax(u46, u47)))` flattens canonically
+        //    to `imax(max(u0, ..., u46), u47)` without exponential case splitting.
+        let mut right_chain = *ps.last().unwrap();
+        for &u in ps[..ps.len() - 1].iter().rev() {
+            right_chain = lvls.imax(u, right_chain);
+        }
+        let mut max_prefix = ps[ps.len() - 2];
+        for &u in ps[..ps.len() - 2].iter().rev() {
+            max_prefix = lvls.max(u, max_prefix);
+        }
+        let expected_flat = lvls.imax(max_prefix, *ps.last().unwrap());
+        assert_eq!(right_chain, expected_flat);
+        assert!(lvls.leq(right_chain, expected_flat).unwrap());
+        assert!(lvls.leq(expected_flat, right_chain).unwrap());
+
+        // Soundness: dropping the trailing `u47` guard makes it NOT <= `right_chain`
+        // (when `u47 = 0`, `right_chain = 0` while `max_prefix` can be nonzero).
+        assert!(!lvls.leq(max_prefix, right_chain).unwrap());
+        // Adding a fresh parameter `w` on LHS must be rejected.
+        let w = lvls.param(999);
+        let stronger = lvls.imax(w, right_chain);
+        assert!(!lvls.leq(stronger, right_chain).unwrap());
+        assert!(lvls.leq(right_chain, stronger).unwrap());
+
+        // 2. Large `Max` tree with mixed `Succ` offsets exercises `rhs_max_atoms` fast path.
+        let mut rhs = lvls.succ(ps[0]);
+        for (idx, &u) in ps.iter().enumerate().skip(1) {
+            let mut term = u;
+            for _ in 0..(idx % 4) {
+                term = lvls.succ(term);
+            }
+            rhs = lvls.max(rhs, term);
+        }
+        let mut lhs_ok = ps[0];
+        for (idx, &u) in ps.iter().enumerate().rev() {
+            let mut term = u;
+            for _ in 0..(idx % 4) {
+                term = lvls.succ(term);
+            }
+            lhs_ok = lvls.max(lhs_ok, term);
+        }
+        assert!(lvls.leq(lhs_ok, rhs).unwrap());
+
+        // Exceeding RHS `Succ` offset by +1 on one atom must be rejected.
+        let mut too_high = ps[3];
+        for _ in 0..4 {
+            too_high = lvls.succ(too_high);
+        }
+        let lhs_bad = lvls.max(lhs_ok, too_high);
+        assert!(!lvls.leq(lhs_bad, rhs).unwrap());
+
+        // 3. `Levels::clear()` resets oversized `rhs_max_atoms` / `rhs_max_stack`.
+        lvls.scratch.rhs_max_atoms.reserve(2_048);
+        lvls.scratch.rhs_max_stack.reserve(512);
+        lvls.clear();
+        assert_eq!(lvls.scratch.rhs_max_atoms.capacity(), 0);
+        assert_eq!(lvls.scratch.rhs_max_stack.capacity(), 0);
+    }
+
+    #[test]
+    fn collect_max_atoms_deduplicates_shared_40_deep_max_dags() {
+        // Repro 1: `d_{i+1} = max(max(d_i, w_i), max(d_i, z_i))` for 40 layers (2^40 paths).
+        let mut lvls = Levels::new();
+        let u = lvls.param(1);
+        let v = lvls.param(2);
+        let x = lvls.param(3);
+        let mut d = lvls.max(u, v);
+        for i in 0..40u32 {
+            let w = lvls.param(100 + 2 * i);
+            let z = lvls.param(101 + 2 * i);
+            let l = lvls.max(d, w);
+            let r = lvls.max(d, z);
+            d = lvls.max(l, r);
+        }
+        let lhs_false = lvls.max(u, x);
+        let lhs_true = lvls.max(u, v);
+        assert!(!lvls.leq(lhs_false, d).unwrap());
+        assert!(lvls.leq(lhs_true, d).unwrap());
+
+        // Repro 2: 2-param `d_{i+1} = max(d_i, succ(succ(d_i)))` for 40 layers (increasing offsets).
+        let mut lvls2 = Levels::new();
+        let u2 = lvls2.param(1);
+        let v2 = lvls2.param(2);
+        let x2 = lvls2.param(3);
+        let mut d2 = lvls2.max(u2, v2);
+        for _ in 0..40 {
+            let s1 = lvls2.succ(d2);
+            let s2 = lvls2.succ(s1);
+            d2 = lvls2.max(d2, s2);
+        }
+        let lhs2_false = lvls2.max(u2, x2);
+        assert!(!lvls2.leq(lhs2_false, d2).unwrap());
+        let mut u2_plus_80 = u2;
+        for _ in 0..80 {
+            u2_plus_80 = lvls2.succ(u2_plus_80);
+        }
+        let lhs2_true = lvls2.max(u2_plus_80, v2);
+        assert!(lvls2.leq(lhs2_true, d2).unwrap());
+        let u2_plus_81 = lvls2.succ(u2_plus_80);
+        let lhs2_too_high = lvls2.max(u2_plus_81, v2);
+        assert!(!lvls2.leq(lhs2_too_high, d2).unwrap());
     }
 }
