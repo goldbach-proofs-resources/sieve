@@ -233,8 +233,38 @@ impl Levels {
         };
         s.intern(KLevel::Zero, false); // 0 = Zero
         s.succ(0); // 1 = Succ(Zero)
+        s.lists.ensure_singletons(2);
         s.bind(0, 0); // sub 0 = empty substitution
         s
+    }
+
+    #[cfg(any(test, feature = "accel-vm"))]
+    pub(crate) const LIST_ZERO1: List = flk_ir::src_ir::SINGLETON_BIT;
+    #[cfg(any(test, feature = "accel-vm"))]
+    pub(crate) const LIST_ONE1: List = flk_ir::src_ir::SINGLETON_BIT | 1;
+
+    /// Zero-load fast path for extracting `us[idx]` when `us` is a `SINGLETON_BIT` list.
+    #[cfg(any(test, feature = "accel-vm"))]
+    #[inline(always)]
+    pub(crate) fn list_elem(&self, us: List, idx: usize) -> u32 {
+        if (us & flk_ir::src_ir::SINGLETON_BIT) != 0 {
+            debug_assert_eq!(idx, 0);
+            us & !flk_ir::src_ir::SINGLETON_BIT
+        } else {
+            self.lists.get(us)[idx]
+        }
+    }
+
+    /// Zero-load fast path for checking whether `act_us` is the singleton `[u0]`.
+    #[cfg(any(test, feature = "accel-vm"))]
+    #[inline(always)]
+    pub(crate) fn is_singleton_list(&self, act_us: List, u0: u32) -> bool {
+        if (u0 as usize) < flk_ir::src_ir::SINGLETON_CAP {
+            act_us == (flk_ir::src_ir::SINGLETON_BIT | u0)
+        } else {
+            let s = self.lists.get(act_us);
+            s.len() == 1 && s[0] == u0
+        }
     }
 
     /// True when `Levels` intern pools (`nodes`/`subs`/`lists`) have grown beyond their reusable
@@ -342,6 +372,7 @@ impl Levels {
         }
         self.intern(KLevel::Zero, false); // 0 = Zero
         self.succ(0); // 1 = Succ(Zero)
+        self.lists.ensure_singletons(2);
         self.bind(0, 0); // sub 0 = empty substitution
     }
 
@@ -1829,5 +1860,35 @@ mod tests {
         lvls.clear();
         assert_eq!(lvls.lists_high_water, 0);
         assert!(!lvls.should_clear_on_heap_reset());
+    }
+
+    #[test]
+    fn singleton_list_constants_and_fast_accessors_survive_new_and_clear() {
+        let mut lvls = Levels::new();
+        for _ in 0..2 {
+            // `LIST_ZERO1` and `LIST_ONE1` are pre-initialized and canonical without extra interning.
+            assert_eq!(lvls.lists.get(Levels::LIST_ZERO1), &[0]);
+            assert_eq!(lvls.lists.get(Levels::LIST_ONE1), &[1]);
+            assert_eq!(lvls.intern_singleton(0), Levels::LIST_ZERO1);
+            assert_eq!(lvls.intern_singleton(1), Levels::LIST_ONE1);
+            assert_eq!(lvls.list_elem(Levels::LIST_ZERO1, 0), 0);
+            assert_eq!(lvls.list_elem(Levels::LIST_ONE1, 0), 1);
+            assert!(lvls.is_singleton_list(Levels::LIST_ZERO1, 0));
+            assert!(!lvls.is_singleton_list(Levels::LIST_ZERO1, 1));
+            assert!(lvls.is_singleton_list(Levels::LIST_ONE1, 1));
+            assert!(!lvls.is_singleton_list(0, 0));
+
+            let u2 = lvls.succ(1);
+            let s2 = lvls.intern_singleton(u2);
+            let p12 = lvls.intern_pair(1, u2);
+            assert_eq!(lvls.list_elem(s2, 0), u2);
+            assert_eq!(lvls.list_elem(p12, 0), 1);
+            assert_eq!(lvls.list_elem(p12, 1), u2);
+            assert!(lvls.is_singleton_list(s2, u2));
+            assert!(!lvls.is_singleton_list(p12, 1));
+            assert!(!lvls.is_singleton_list(p12, u2));
+
+            lvls.clear();
+        }
     }
 }

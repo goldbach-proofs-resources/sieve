@@ -524,6 +524,27 @@ fn build_shared_plan(
 }
 
 impl Check<'_> {
+    #[cold]
+    #[inline(never)]
+    fn eval_plan_levels_general(
+        &mut self,
+        src_lvl_list: List,
+        params: List,
+        us: List,
+        sub: &mut u32,
+    ) -> Option<List> {
+        if *sub == u32::MAX {
+            *sub = self.h.levels.bind(params, us);
+        }
+        match self.h.levels.apply(self.p, src_lvl_list, *sub) {
+            Ok(l) => Some(l),
+            Err(err) => {
+                self.fail_v(err);
+                None
+            }
+        }
+    }
+
     #[inline(always)]
     fn eval_plan_levels(
         &mut self,
@@ -536,35 +557,37 @@ impl Check<'_> {
     ) -> Option<List> {
         match lvl_kind {
             LVL_MONO => Some(0),
-            LVL_ZERO1 => Some(self.h.levels.intern_singleton(0)),
-            LVL_ONE1 => Some(self.h.levels.intern_singleton(1)),
+            LVL_ZERO1 => Some(crate::level::Levels::LIST_ZERO1),
+            LVL_ONE1 => Some(crate::level::Levels::LIST_ONE1),
             LVL_PARAM1 => {
-                let u0 = self.h.levels.lists.get(us)[packed_p as usize];
-                Some(self.h.levels.intern_singleton(u0))
+                if (us & flk_ir::src_ir::SINGLETON_BIT) != 0 {
+                    Some(us)
+                } else {
+                    let us_slice = self.h.levels.lists.get(us);
+                    if us_slice.len() == 1 {
+                        Some(us)
+                    } else {
+                        let u0 = us_slice[packed_p as usize];
+                        Some(self.h.levels.intern_singleton(u0))
+                    }
+                }
             }
             LVL_SUCC_PARAM1 => {
-                let u0 = self.h.levels.lists.get(us)[packed_p as usize];
+                let u0 = self.h.levels.list_elem(us, packed_p as usize);
                 let su0 = self.h.levels.succ(u0);
                 Some(self.h.levels.intern_singleton(su0))
             }
             LVL_PARAM2 => {
                 let us_slice = self.h.levels.lists.get(us);
-                let u0 = us_slice[(packed_p & 0xFF) as usize];
-                let u1 = us_slice[(packed_p >> 8) as usize];
-                Some(self.h.levels.intern_pair(u0, u1))
-            }
-            _ => {
-                if *sub == u32::MAX {
-                    *sub = self.h.levels.bind(params, us);
-                }
-                match self.h.levels.apply(self.p, src_lvl_list, *sub) {
-                    Ok(l) => Some(l),
-                    Err(err) => {
-                        self.fail_v(err);
-                        None
-                    }
+                if us_slice.len() == 2 && packed_p == 0x0100 {
+                    Some(us)
+                } else {
+                    let u0 = us_slice[(packed_p & 0xFF) as usize];
+                    let u1 = us_slice[(packed_p >> 8) as usize];
+                    Some(self.h.levels.intern_pair(u0, u1))
                 }
             }
+            _ => self.eval_plan_levels_general(src_lvl_list, params, us, sub),
         }
     }
 
@@ -657,11 +680,11 @@ impl Check<'_> {
                     LVL_ZERO1 => 1,
                     LVL_ONE1 => 2,
                     LVL_PARAM1 => {
-                        let u0 = self.h.levels.lists.get(us)[op.p0 as usize];
+                        let u0 = self.h.levels.list_elem(us, op.p0 as usize);
                         self.v(Val::Sort(u0))
                     }
                     LVL_SUCC_PARAM1 => {
-                        let u0 = self.h.levels.lists.get(us)[op.p0 as usize];
+                        let u0 = self.h.levels.list_elem(us, op.p0 as usize);
                         let su0 = self.h.levels.succ(u0);
                         self.v(Val::Sort(su0))
                     }
