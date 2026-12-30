@@ -859,6 +859,7 @@ impl<'a> V2Transaction<'a> {
                     heap.invalidate_prefix_caches();
                 }
                 heap.evp.clear();
+                heap.clear_const_eval_cache();
                 heap.copies.clear();
                 let mut checker = Check::with_heap(
                     &program,

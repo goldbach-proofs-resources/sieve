@@ -2446,4 +2446,218 @@ mod tests {
             "TelePatNode PAT_MONO_CONST must reject M -> N when N -> N expected: {res:?}"
         );
     }
+
+    #[test]
+    fn wave3_plan_vm_unified_regs_constn_valn_and_tele_pat_succ_param1() {
+        let mut a = GlobalArena::new_uninterned();
+        let bi = BinderInfo::Default;
+        let x_nm = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let u_nm = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let v_nm = a.intern_name_str(NameId::ANONYMOUS, "v");
+        let lv_u = a.intern_level(LevelNode::Param(u_nm));
+        let lv_v = a.intern_level(LevelNode::Param(v_nm));
+        let lv_sv = a.intern_level(LevelNode::Succ(lv_v));
+        let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let l2 = a.intern_level(LevelNode::Succ(l1));
+        let type0 = a.intern_sort(l1);
+        let sort_sv = a.intern_sort(lv_sv);
+        let bv: Vec<ExprId> = (0..8).map(|i| a.intern_bvar(i)).collect();
+
+        // Axiom T : Type 0, and 5-arg constant F5 : T -> T -> T -> T -> T -> T (exercises PLAN_APP_CONSTN).
+        let n_t = a.intern_name_str(NameId::ANONYMOUS, "T");
+        a.push_decl(Decl::Axiom {
+            name: n_t,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        });
+        let c_t = a.intern_const(n_t, &[]);
+        let mut f5_ty = c_t;
+        for _ in 0..5 {
+            f5_ty = a.intern_forall(x_nm, c_t, f5_ty, bi);
+        }
+        let n_f5 = a.intern_name_str(NameId::ANONYMOUS, "F5");
+        a.push_decl(Decl::Axiom {
+            name: n_f5,
+            level_params: Box::new([]),
+            ty: f5_ty,
+            is_unsafe: false,
+        });
+        let c_f5 = a.intern_const(n_f5, &[]);
+
+        // `def d_wide (g : T -> T -> T -> T) (x0 x1 x2 x3 x4 : T) : T := F5 (g x0 x1 x2) x1 x2 x3 x4`
+        // Exercises both `PLAN_APP_VALN` (`g x0 x1 x2`, arity 3) and `PLAN_APP_CONSTN` (`F5 ...`, arity 5)
+        // over unified `plan_regs`.
+        let g_ty1 = a.intern_forall(x_nm, c_t, c_t, bi);
+        let g_ty2 = a.intern_forall(x_nm, c_t, g_ty1, bi);
+        let g_ty = a.intern_forall(x_nm, c_t, g_ty2, bi);
+        let mut dw_ty = c_t;
+        for _ in 0..5 {
+            dw_ty = a.intern_forall(x_nm, c_t, dw_ty, bi);
+        }
+        dw_ty = a.intern_forall(x_nm, g_ty, dw_ty, bi);
+        let g1 = a.intern_app(bv[5], bv[4]);
+        let g2 = a.intern_app(g1, bv[3]);
+        let g_call = a.intern_app(g2, bv[2]);
+        let f1 = a.intern_app(c_f5, g_call);
+        let f2 = a.intern_app(f1, bv[3]);
+        let f3 = a.intern_app(f2, bv[2]);
+        let f4 = a.intern_app(f3, bv[1]);
+        let f5_call = a.intern_app(f4, bv[0]);
+        let mut dw_rhs = f5_call;
+        for _ in 0..5 {
+            dw_rhs = a.intern_lam(x_nm, c_t, dw_rhs, bi);
+        }
+        dw_rhs = a.intern_lam(x_nm, g_ty, dw_rhs, bi);
+        let n_dw = a.intern_name_str(NameId::ANONYMOUS, "d_wide");
+        a.push_decl(Decl::Definition {
+            name: n_dw,
+            level_params: Box::new([]),
+            ty: dw_ty,
+            val: dw_rhs,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_dw]),
+        });
+        let c_dw = a.intern_const(n_dw, &[]);
+
+        // `axiom PolyBox.{u, v} : Sort (v + 1) -> Type 0`
+        // `axiom UsePoly.{u, v} (A : Sort (v + 1)) (h : PolyBox.{u, v} A) : T`
+        // Exercises `TelePatNode` `pat_waiting` + `LVL_SUCC_PARAM1` referencing param index 1 (`v`).
+        let n_pbox = a.intern_name_str(NameId::ANONYMOUS, "PolyBox");
+        let pbox_ty = a.intern_forall(x_nm, sort_sv, type0, bi);
+        a.push_decl(Decl::Axiom {
+            name: n_pbox,
+            level_params: Box::new([u_nm, v_nm]),
+            ty: pbox_ty,
+            is_unsafe: false,
+        });
+        let c_pbox_uv = a.intern_const(n_pbox, &[lv_u, lv_v]);
+        let pbox_a = a.intern_app(c_pbox_uv, bv[0]);
+        let use_poly_inner = a.intern_forall(x_nm, pbox_a, c_t, bi);
+        let use_poly_ty = a.intern_forall(x_nm, sort_sv, use_poly_inner, bi);
+        let n_use_poly = a.intern_name_str(NameId::ANONYMOUS, "UsePoly");
+        a.push_decl(Decl::Axiom {
+            name: n_use_poly,
+            level_params: Box::new([u_nm, v_nm]),
+            ty: use_poly_ty,
+            is_unsafe: false,
+        });
+
+        let n_g = a.intern_name_str(NameId::ANONYMOUS, "g0");
+        a.push_decl(Decl::Axiom {
+            name: n_g,
+            level_params: Box::new([]),
+            ty: g_ty,
+            is_unsafe: false,
+        });
+        let c_g = a.intern_const(n_g, &[]);
+        let n_v0 = a.intern_name_str(NameId::ANONYMOUS, "v0");
+        a.push_decl(Decl::Axiom {
+            name: n_v0,
+            level_params: Box::new([]),
+            ty: c_t,
+            is_unsafe: false,
+        });
+        let c_v0 = a.intern_const(n_v0, &[]);
+
+        // `def EqT (a b : T) : Prop := ∀ (P : T -> Prop), P a -> P b`
+        let prop = a.intern_sort(LevelId::ZERO);
+        let p_pred_ty = a.intern_forall(x_nm, c_t, prop, bi);
+        let pa = a.intern_app(bv[0], bv[2]);
+        let pb = a.intern_app(bv[1], bv[2]);
+        let eqt_inner = a.intern_forall(x_nm, pa, pb, bi);
+        let eqt_body = a.intern_forall(x_nm, p_pred_ty, eqt_inner, bi);
+        let eqt_ty1 = a.intern_forall(x_nm, c_t, prop, bi);
+        let eqt_ty = a.intern_forall(x_nm, c_t, eqt_ty1, bi);
+        let eqt_rhs1 = a.intern_lam(x_nm, c_t, eqt_body, bi);
+        let eqt_rhs = a.intern_lam(x_nm, c_t, eqt_rhs1, bi);
+        let n_eqt = a.intern_name_str(NameId::ANONYMOUS, "EqT");
+        a.push_decl(Decl::Definition {
+            name: n_eqt,
+            level_params: Box::new([]),
+            ty: eqt_ty,
+            val: eqt_rhs,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_eqt]),
+        });
+        let c_eqt = a.intern_const(n_eqt, &[]);
+
+        // Build 16 theorems unfolding `d_wide` (triggers `PlanVm` `DEF_PLAN` compilation & execution
+        // with `PLAN_APP_VALN` + `PLAN_APP_CONSTN`) and 16 calls to `UsePoly.{0, 1}` (triggers
+        // `TelePatNode` promotion with `LVL_SUCC_PARAM1` at param index 1).
+        let mut dw_app = a.intern_app(c_dw, c_g);
+        for _ in 0..5 {
+            dw_app = a.intern_app(dw_app, c_v0);
+        }
+        let ge1 = a.intern_app(c_g, c_v0);
+        let ge2 = a.intern_app(ge1, c_v0);
+        let g_exp = a.intern_app(ge2, c_v0);
+        let mut f5_exp = a.intern_app(c_f5, g_exp);
+        for _ in 0..4 {
+            f5_exp = a.intern_app(f5_exp, c_v0);
+        }
+        let eq1 = a.intern_app(c_eqt, dw_app);
+        let eq_goal = a.intern_app(eq1, f5_exp);
+        let p_f5 = a.intern_app(bv[0], f5_exp);
+        let refl_inner = a.intern_lam(x_nm, p_f5, bv[0], bi);
+        let refl_val = a.intern_lam(x_nm, p_pred_ty, refl_inner, bi);
+
+        let c_pbox_01 = a.intern_const(n_pbox, &[LevelId::ZERO, l1]);
+        let hb_ty = a.intern_app(c_pbox_01, type0);
+        let n_hb = a.intern_name_str(NameId::ANONYMOUS, "hb");
+        a.push_decl(Decl::Axiom {
+            name: n_hb,
+            level_params: Box::new([]),
+            ty: hb_ty,
+            is_unsafe: false,
+        });
+        let c_hb = a.intern_const(n_hb, &[]);
+        let c_use_poly_01 = a.intern_const(n_use_poly, &[LevelId::ZERO, l1]);
+        let use1 = a.intern_app(c_use_poly_01, type0);
+        let use_call = a.intern_app(use1, c_hb);
+        let _ = l2;
+
+        for i in 0..16u64 {
+            let nm_d = a.intern_name_num(n_dw, i);
+            a.push_decl(Decl::Theorem {
+                name: nm_d,
+                level_params: Box::new([]),
+                ty: eq_goal,
+                val: refl_val,
+                all: Box::new([nm_d]),
+            });
+            let nm_p = a.intern_name_num(n_use_poly, i);
+            a.push_decl(Decl::Definition {
+                name: nm_p,
+                level_params: Box::new([]),
+                ty: c_t,
+                val: use_call,
+                hints: ReducibilityHints::Opaque,
+                safety: DefinitionSafety::Safe,
+                all: Box::new([nm_p]),
+            });
+        }
+        a.finalize_readonly();
+
+        for threads in [1usize, 4] {
+            for verify_cache_rate in [0u32, 1] {
+                let (out, stats) = check_arena_v2(
+                    &a,
+                    CheckConfig {
+                        num_threads: threads,
+                        policy: CheckPolicy::StrictArena,
+                        verify_cache_rate,
+                        ..CheckConfig::default()
+                    },
+                );
+                assert!(
+                    matches!(out, KernelOutcome::Accepted),
+                    "wave3 plan_vm/tele_pat test failed (threads={threads}, verify={verify_cache_rate}): {out:?}"
+                );
+                assert!(stats.safe_checked >= 32);
+            }
+        }
+    }
 }

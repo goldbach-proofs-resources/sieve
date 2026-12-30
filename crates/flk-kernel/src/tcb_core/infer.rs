@@ -627,6 +627,15 @@ impl Check<'_> {
     pub(crate) fn prop_opt(&mut self, mut t: V) -> Option<bool> {
         let mut pi_peeled = 0u32;
         loop {
+            if !self.verify_active() {
+                let ts = self.h.slots[t as usize].memo.ty & !ABS;
+                if ts == 1 {
+                    return Some(true);
+                }
+                if ts == 2 {
+                    return Some(false);
+                }
+            }
             match self.node(t) {
                 Val::Sort(_) => return Some(false),
                 Val::Pi(d, s) if pi_peeled < 64 => {

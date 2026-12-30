@@ -1791,6 +1791,9 @@ impl<'a> Check<'a> {
             DeclKind::Ind(_) => match self.try_quick_inductive(g) {
                 Ok(true) => Ok(()),
                 Ok(false) => {
+                    if self.limit > g.first {
+                        self.h.clear_const_eval_cache();
+                    }
                     self.limit = g.first;
                     self.last_err = None;
                     self.inductive(g)
@@ -1988,5 +1991,150 @@ mod span_cache_and_irred_memo_tests {
         assert_eq!(c.delta(v_def).unwrap(), v_prop);
         assert_eq!(c.whnf(v_def).unwrap(), v_prop);
         assert_eq!(c.core(v_def).unwrap(), v_def);
+    }
+
+    #[test]
+    #[cfg(not(feature = "force-iter"))]
+    fn const_eval_cache_visibility_reset_partials_and_verify_caches_audit() {
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let l1 = arena.intern_level(crate::types::LevelNode::Succ(LevelId::ZERO));
+        let type0 = arena.intern_sort(l1);
+        let n_a = arena.intern_name_str(NameId::ANONYMOUS, "A");
+        let n_b = arena.intern_name_str(NameId::ANONYMOUS, "B");
+        let e_a = arena.intern_const(n_a, &[]);
+        let e_b = arena.intern_const(n_b, &[]);
+        arena.push_decl(Decl::Axiom {
+            name: n_a,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Axiom {
+            name: n_b,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        arena.finalize_readonly();
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&arena);
+        let mut prim = Primitives::new(&view);
+        prim.verify_cache_rate = 1;
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        c.limit = 2;
+
+        // 1. Evaluate `e_a` and `e_b` to populate `const_eval_cache`.
+        let va = c.eval(e_a.0, 0).unwrap();
+        let vb = c.eval(e_b.0, 0).unwrap();
+        assert_ne!(va, vb);
+        assert!(c.h.const_eval_cache.is_some());
+
+        // 2. Visibility reset: after `clear_const_eval_cache()` and lowering `limit = 1`,
+        //    `e_b` (decl_ix = 1 >= limit) MUST be rejected cleanly as unknown constant.
+        c.h.eval.clear();
+        c.h.clear_const_eval_cache();
+        c.limit = 1;
+        assert!(c.eval(e_b.0, 0).is_err());
+
+        // 3. `allow_partials == true` must NEVER populate `const_eval_cache`.
+        c.h.clear();
+        c.limit = 2;
+        c.allow_partials = true;
+        let _ = c.eval(e_b.0, 0).unwrap();
+        assert!(
+            c.h.const_eval_cache
+                .as_deref()
+                .is_none_or(|slots| slots.iter().all(|s| s.sub == u32::MAX)),
+            "allow_partials must not populate const_eval_cache"
+        );
+        c.allow_partials = false;
+
+        // 4. Live `--verify-caches` replay (`eval_uncached` bypassing `const_eval_cache`):
+        //    corrupting the cached value for `e_a` must trigger `CACHE_VERIFY_MISMATCH`.
+        let va2 = c.eval(e_a.0, 0).unwrap();
+        let vb2 = c.eval(e_b.0, 0).unwrap();
+        c.h.eval.clear();
+        let node_a = view.node(e_a.0).expr();
+        let key0 = node_a.raw();
+        let idx = (key0.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - crate::heap::CONST_EVAL_BITS))
+            as usize;
+        c.h.const_eval_cache.as_deref_mut().unwrap()[idx].val = vb2;
+        let err = c
+            .eval(e_a.0, 0)
+            .expect_err("corrupted const_eval_cache entry must be caught by verify_eval_hit");
+        assert_eq!(err.into_kernel_error().code, "CACHE_VERIFY_MISMATCH");
+        // Restore and confirm normal hit succeeds.
+        c.h.const_eval_cache.as_deref_mut().unwrap()[idx].val = va2;
+        c.h.eval.clear();
+        assert_eq!(c.eval(e_a.0, 0).unwrap(), va2);
+    }
+
+    #[test]
+    fn prop_opt_and_proof_argument_memo_ty_shortcut_matches_full_check() {
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let l1 = arena.intern_level(crate::types::LevelNode::Succ(LevelId::ZERO));
+        let type0 = arena.intern_sort(l1);
+        let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+        let n_hp = arena.intern_name_str(NameId::ANONYMOUS, "hp");
+        let n_t = arena.intern_name_str(NameId::ANONYMOUS, "T");
+        let n_xt = arena.intern_name_str(NameId::ANONYMOUS, "xt");
+        let e_p = arena.intern_const(n_p, &[]);
+        let e_t = arena.intern_const(n_t, &[]);
+        arena.push_decl(Decl::Axiom {
+            name: n_p,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Axiom {
+            name: n_hp,
+            level_params: Box::new([]),
+            ty: e_p,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Axiom {
+            name: n_t,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Axiom {
+            name: n_xt,
+            level_params: Box::new([]),
+            ty: e_t,
+            is_unsafe: false,
+        });
+        arena.finalize_readonly();
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&arena);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        c.limit = view.decls.len() as u32;
+
+        let vp = c.v_const(n_p.0, 0);
+        let vhp = c.v_const(n_hp.0, 0);
+        let vt = c.v_const(n_t.0, 0);
+        let vxt = c.v_const(n_xt.0, 0);
+        let loc_p = c.v_local(1, vp);
+        let loc_t = c.v_local(2, vt);
+
+        // Prime `memo.ty` via `infer`: `vp : Prop (1)`, `vt : Type 0 (2)`, `vhp : vp`, `vxt : vt`.
+        assert_eq!(c.infer(vp).unwrap(), 1);
+        assert_eq!(c.infer(vt).unwrap(), 2);
+        assert_eq!(c.infer(vhp).unwrap(), vp);
+        assert_eq!(c.infer(vxt).unwrap(), vt);
+
+        // Verify `prop_opt` and `proof_argument` agree on memoized `Prop`/`Type 0` terms & locals.
+        assert!(c.prop(vp).unwrap());
+        assert!(!c.prop(vt).unwrap());
+        assert!(!c.prop(1).unwrap()); // `Prop : Type 0`
+        assert!(c.proof_argument(vhp).unwrap());
+        assert!(!c.proof_argument(vxt).unwrap());
+        assert!(c.proof_argument(loc_p).unwrap());
+        assert!(!c.proof_argument(loc_t).unwrap());
     }
 }

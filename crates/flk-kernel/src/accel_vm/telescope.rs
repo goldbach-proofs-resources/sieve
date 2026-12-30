@@ -155,6 +155,9 @@ pub(crate) struct TelescopeTable {
     pub(crate) pats: Vec<TelePatNode>,
     pub(crate) slow_hits: Vec<u8>,
     pub(crate) decl_ixs: Vec<u32>,
+    /// Reusable worklist for non-reentrant `match_tele_pat_exactly`, eliminating 256B
+    /// AVX-512 `%zmm0` stack zero-init and `vzeroupper` on every call.
+    pub(crate) pat_waiting: [(V, u32); 32],
 }
 
 impl Default for TelescopeTable {
@@ -182,6 +185,7 @@ impl TelescopeTable {
             pats: Vec::new(),
             slow_hits: vec![0],
             decl_ixs: vec![u32::MAX],
+            pat_waiting: [(0, 0); 32],
         }
     }
 
@@ -1615,7 +1619,6 @@ impl Check<'_> {
     ) -> bool {
         let reg_top = (start + k).wrapping_sub(1);
         let pure_uf = self.transparency == TransparencyMode::All;
-        let mut waiting = [(0u32, 0u32); 32];
         let mut wlen = 0usize;
         let mut cur_pat = pat_root;
 
@@ -1654,7 +1657,7 @@ impl Check<'_> {
                     }
                     LVL_SUCC_PARAM1 => {
                         if let Val::Sort(au) = self.node(cur_val) {
-                            let u0 = self.h.levels.lists.get(us)[pat.p0 as usize];
+                            let u0 = self.h.levels.list_elem(us, pat.p0 as usize);
                             matches!(self.h.levels.view_node(au), LevelView::Succ(x) if x == u0)
                         } else {
                             false
@@ -1736,16 +1739,19 @@ impl Check<'_> {
                                         return false;
                                     };
                                     if lvl_ok {
-                                        if wlen + (arity - 1) > waiting.len() {
+                                        if wlen + (arity - 1) > self.h.telescopes.pat_waiting.len()
+                                        {
                                             return false;
                                         }
                                         let act_base = act_s as usize;
-                                        for j in (1..arity).rev() {
-                                            waiting[wlen] =
-                                                (self.h.args[act_base + j], pat.c + j as u32);
-                                            wlen += 1;
+                                        let args = &self.h.args[act_base..act_base + arity];
+                                        let dst = &mut self.h.telescopes.pat_waiting
+                                            [wlen..wlen + (arity - 1)];
+                                        for (slot, j) in dst.iter_mut().zip((1..arity).rev()) {
+                                            *slot = (args[j], pat.c + j as u32);
                                         }
-                                        cur_val = self.h.args[act_base];
+                                        wlen += arity - 1;
+                                        cur_val = args[0];
                                         cur_pat = pat.c;
                                         continue;
                                     }
@@ -1765,7 +1771,7 @@ impl Check<'_> {
                                 let hl = hlen as usize;
                                 if act_len as usize == hl + arity
                                     && (act_h == hg || (pure_uf && self.h.uf_same(act_h, hg)))
-                                    && wlen + (arity - 1) <= waiting.len()
+                                    && wlen + (arity - 1) <= self.h.telescopes.pat_waiting.len()
                                 {
                                     let h_base = hs as usize;
                                     let mut pfx_ok = true;
@@ -1778,12 +1784,15 @@ impl Check<'_> {
                                         }
                                     }
                                     if pfx_ok {
-                                        for j in (1..arity).rev() {
-                                            waiting[wlen] =
-                                                (self.h.args[act_base + hl + j], pat.c + j as u32);
-                                            wlen += 1;
+                                        let args =
+                                            &self.h.args[act_base + hl..act_base + hl + arity];
+                                        let dst = &mut self.h.telescopes.pat_waiting
+                                            [wlen..wlen + (arity - 1)];
+                                        for (slot, j) in dst.iter_mut().zip((1..arity).rev()) {
+                                            *slot = (args[j], pat.c + j as u32);
                                         }
-                                        cur_val = self.h.args[act_base + hl];
+                                        wlen += arity - 1;
+                                        cur_val = args[0];
                                         cur_pat = pat.c;
                                         continue;
                                     }
@@ -1803,14 +1812,16 @@ impl Check<'_> {
                                 if act_len as usize == arity
                                     && (act_h == head_v
                                         || (pure_uf && self.h.uf_same(act_h, head_v)))
-                                    && wlen + (arity - 1) <= waiting.len()
+                                    && wlen + (arity - 1) <= self.h.telescopes.pat_waiting.len()
                                 {
-                                    for j in (1..arity).rev() {
-                                        waiting[wlen] =
-                                            (self.h.args[act_base + j], pat.c + j as u32);
-                                        wlen += 1;
+                                    let args = &self.h.args[act_base..act_base + arity];
+                                    let dst = &mut self.h.telescopes.pat_waiting
+                                        [wlen..wlen + (arity - 1)];
+                                    for (slot, j) in dst.iter_mut().zip((1..arity).rev()) {
+                                        *slot = (args[j], pat.c + j as u32);
                                     }
-                                    cur_val = self.h.args[act_base];
+                                    wlen += arity - 1;
+                                    cur_val = args[0];
                                     cur_pat = pat.c;
                                     continue;
                                 }
@@ -1831,12 +1842,12 @@ impl Check<'_> {
                 }
                 PAT_ARROW => {
                     if let Val::Pi(act_d, act_s) = self.node(cur_val) {
-                        if (act_s.0 & ABS) == 0 && wlen < waiting.len() {
+                        if (act_s.0 & ABS) == 0 && wlen < self.h.telescopes.pat_waiting.len() {
                             let bslot = self.p.node(act_s.0);
                             if (bslot.uses & 1) == 0 {
                                 let act_cod = self.inst_v(act_s, 1);
                                 if act_cod != 0 {
-                                    waiting[wlen] = (act_cod, pat.b);
+                                    self.h.telescopes.pat_waiting[wlen] = (act_cod, pat.b);
                                     wlen += 1;
                                     cur_val = act_d;
                                     cur_pat = pat.a;
@@ -1858,7 +1869,7 @@ impl Check<'_> {
                 return true;
             }
             wlen -= 1;
-            let next_pair = waiting[wlen];
+            let next_pair = self.h.telescopes.pat_waiting[wlen];
             cur_val = next_pair.0;
             cur_pat = next_pair.1;
         }

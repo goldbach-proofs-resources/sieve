@@ -51,18 +51,9 @@ pub(crate) struct CasesRule {
 
 const _: () = assert!(std::mem::size_of::<CasesRule>() == 12);
 
-#[inline]
+#[inline(always)]
 pub(crate) fn cases_vm_enabled() -> bool {
-    #[cfg(feature = "native-io")]
-    {
-        use std::sync::OnceLock;
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLK_NO_CASES_VM").is_none())
-    }
-    #[cfg(not(feature = "native-io"))]
-    {
-        true
-    }
+    true
 }
 
 fn peel_const_call(

@@ -403,7 +403,7 @@ impl Check<'_> {
         if !self.should_verify_cache_hit() {
             return Ok(());
         }
-        self.with_cache_verify(false, |this| {
+        self.with_cache_verify_flags(false, false, true, |this| {
             let recomputed = match this.eval_uncached(e, env) {
                 Ok(v) => v,
                 Err(err) => {

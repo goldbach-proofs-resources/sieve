@@ -314,6 +314,11 @@ pub(crate) struct WorkerAccelCache {
     pub(crate) plan_hdrs: Vec<PlanHeader>,
     pub(crate) plan_ops: Vec<PlanOp>,
     pub(crate) plan_operands: Vec<u8>,
+    /// Reusable unified register file for non-reentrant `exec_plan_args`:
+    /// `plan_regs[0..arity]` holds call arguments and `plan_regs[arity..arity + op_count]`
+    /// holds op outputs (power-of-two length `128 >= MAX_PLAN_ARITY + MAX_PLAN_OPS` enables
+    /// branchless `& 127` zero-bounds-check reads with zero stack zero-init / `vzeroupper`).
+    pub(crate) plan_regs: [crate::V; 128],
 
     pub(crate) by_cases: Vec<u16>,
     pub(crate) cases_hits_local: Vec<u8>,
@@ -337,6 +342,7 @@ impl WorkerAccelCache {
             plan_hdrs: vec![PlanHeader::default()],
             plan_ops: Vec::new(),
             plan_operands: Vec::new(),
+            plan_regs: [0; 128],
             by_cases: Vec::new(),
             cases_hits_local: Vec::new(),
             cases_hdrs: vec![CasesHeader::default()],

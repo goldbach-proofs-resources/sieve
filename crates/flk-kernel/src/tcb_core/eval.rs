@@ -336,9 +336,48 @@ impl Check<'_> {
         v
     }
 
-    /// Fast `ValueCache` lookup for a pre-loaded `TAG_CONST` application head:
-    /// skips `TAG_BVAR`, `SORT_ZERO_RAW`, and `eval_cache_key_uses`'s BVar branches while
-    /// sharing the unified `ValueCache` with zero extra cache tables or conflict misses.
+    #[inline(never)]
+    fn eval_const_miss_v(&mut self, node: source::SrcExpr, sub: u32, idx: usize) -> V {
+        if !self.tick_step_ok() {
+            return 0;
+        }
+        let a = node.a();
+        let b = node.b();
+        let d = match self.decl(a) {
+            Ok(d) => d,
+            Err(err) => return self.fail_v(err),
+        };
+        if self.p.decl_lists.len_of(d.params) != self.p.lists.len_of(b) {
+            return self.fail_v(V2Error::invalid(
+                "LEVEL_ARITY",
+                format!("incorrect universe arity for {}", self.p.display_name(a)),
+            ));
+        }
+        let v = if b == 0 {
+            self.v_const(a, 0)
+        } else {
+            match self.h.levels.apply(self.p, b, sub) {
+                Ok(us) => self.v_const(a, us),
+                Err(err) => return self.fail_v(err),
+            }
+        };
+        if !self.allow_partials && !self.verify_bypass_v9_caches() {
+            let cache = self
+                .h
+                .const_eval_cache
+                .get_or_insert_with(crate::Heap::alloc_const_eval_cache);
+            cache[idx] = crate::heap::ConstEvalSlot {
+                key0: node.raw(),
+                sub,
+                val: v,
+            };
+        }
+        v
+    }
+
+    /// Canonical L2-resident `(SrcExpr::raw, sub) -> Val::Const` evaluation fast path:
+    /// deduplicates across all uninterned `SrcExpr` IDs for the same `(name, src_list)` and
+    /// eliminates `TAG_CONST` DRAM misses and eviction pollution in the 64 MiB `ValueCache`.
     #[inline(always)]
     pub(crate) fn eval_const_head_v(
         &mut self,
@@ -347,22 +386,7 @@ impl Check<'_> {
         uses: u32,
         env: Env,
     ) -> V {
-        debug_assert_eq!(node.tag(), TAG_CONST);
-        let key = if uses != 0 && env != 0 {
-            self.h.env[env as usize].sub
-        } else {
-            0
-        };
-        let (cache_key, slot_idx, cached) = self.h.eval.probe_slot(e, key);
-        if let Some(cached) = cached {
-            if self.verify_active() {
-                if let Err(err) = self.verify_eval_hit(e, env, cached) {
-                    return self.fail_v(err);
-                }
-            }
-            return cached;
-        }
-        self.evaluate_v(e, env, cache_key, slot_idx, node, uses)
+        self.eval_const_head_mode_v::<false>(e, node, uses, env)
     }
 
     #[inline(always)]
@@ -374,22 +398,30 @@ impl Check<'_> {
         env: Env,
     ) -> V {
         debug_assert_eq!(node.tag(), TAG_CONST);
-        let key = if CLOSED || uses == 0 {
+        let key0 = node.raw();
+        let sub = if CLOSED || uses == 0 || env == 0 {
             0
         } else {
             self.h.env[env as usize].sub
         };
-        let (cache_key, slot_idx, cached) = self.h.eval.probe_slot(e, key);
-        if let Some(cached) = cached {
-            if self.verify_active() {
-                if let Err(err) = self.verify_eval_hit(e, if CLOSED { 0 } else { env }, cached) {
-                    return self.fail_v(err);
+        let idx = ((key0 ^ (u64::from(sub) << 17)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            >> (64 - crate::heap::CONST_EVAL_BITS)) as usize;
+        if !self.verify_bypass_v9_caches() {
+            if let Some(cache) = self.h.const_eval_cache.as_deref() {
+                let slot = cache[idx];
+                if slot.key0 == key0 && slot.sub == sub {
+                    if self.verify_active() {
+                        if let Err(err) =
+                            self.verify_eval_hit(e, if CLOSED { 0 } else { env }, slot.val)
+                        {
+                            return self.fail_v(err);
+                        }
+                    }
+                    return slot.val;
                 }
             }
-            return cached;
         }
-        let child_env = if CLOSED || uses == 0 { 0 } else { env };
-        self.evaluate_v(e, child_env, cache_key, slot_idx, node, uses)
+        self.eval_const_miss_v(node, sub, idx)
     }
 
     /// Outlined `arity > 16` tail for `eval_call_v`, keeping `SmallArgs` / AVX-512 reverse
@@ -703,29 +735,7 @@ impl Check<'_> {
         }
         self.depth += 1;
         let v: V = match node.tag() {
-            TAG_CONST => match self.decl(a) {
-                Err(err) => self.fail_v(err),
-                Ok(d) => {
-                    if self.p.decl_lists.len_of(d.params) != self.p.lists.len_of(b) {
-                        self.fail_v(V2Error::invalid(
-                            "LEVEL_ARITY",
-                            format!("incorrect universe arity for {}", self.p.display_name(a)),
-                        ))
-                    } else if b == 0 {
-                        self.v_const(a, 0)
-                    } else {
-                        let sub = if (uses & OPEN_LEVELS) != 0 {
-                            self.h.env[env as usize].sub
-                        } else {
-                            0
-                        };
-                        match self.h.levels.apply(self.p, b, sub) {
-                            Ok(us) => self.v_const(a, us),
-                            Err(err) => self.fail_v(err),
-                        }
-                    }
-                }
-            },
+            TAG_CONST => self.eval_const_head_mode_v::<false>(e, node, uses, env),
             TAG_SORT => {
                 let sub = if (uses & OPEN_LEVELS) != 0 {
                     self.h.env[env as usize].sub
@@ -952,15 +962,17 @@ impl Check<'_> {
         let key = self.eval_cache_key(e, env);
         let (idx, prev) = self.h.eval.take_slot(e, key);
         let prev_bypass = if let Some(st) = self.verify.as_deref_mut() {
-            let p = st.bypass_evp;
+            let p = (st.bypass_evp, st.bypass_v9_caches);
             st.bypass_evp = true;
+            st.bypass_v9_caches = true;
             Some(p)
         } else {
             None
         };
         let res = self.eval(e, env);
-        if let (Some(p), Some(st)) = (prev_bypass, self.verify.as_deref_mut()) {
-            st.bypass_evp = p;
+        if let (Some((p_evp, p_v9)), Some(st)) = (prev_bypass, self.verify.as_deref_mut()) {
+            st.bypass_evp = p_evp;
+            st.bypass_v9_caches = p_v9;
         }
         self.h.eval.restore_slot(idx, prev);
         res

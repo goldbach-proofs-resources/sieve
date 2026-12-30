@@ -261,6 +261,7 @@ impl<'a> CertTc<'a> {
             if limit < self.c.limit {
                 self.c.h.eval.clear();
                 self.c.h.evp.clear();
+                self.c.h.clear_const_eval_cache();
                 self.c.h.invalidate_prefix_caches();
             }
             self.c.limit = limit;
