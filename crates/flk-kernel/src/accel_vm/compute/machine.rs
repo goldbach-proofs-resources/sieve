@@ -642,6 +642,10 @@ impl<'a> Machine<'a> {
         if !self.p.v320 || !self.byte_array_expand_ok || !self.has_canonical_nat() {
             return None;
         }
+        let ba_info = self.p.ind(self.prim.byte_array)?;
+        if !ba_info.has_projections() {
+            return None;
+        }
         let array_mk = self.prim.array_mk;
         let list_nil = self.prim.list_nil;
         let list_cons = self.prim.list_cons;
@@ -662,6 +666,18 @@ impl<'a> Machine<'a> {
             if ix >= self.limit {
                 return None;
             }
+        }
+        let array_mk_ctor = self.p.ctor(array_mk)?;
+        let nil_ctor = self.p.ctor(list_nil)?;
+        let cons_ctor = self.p.ctor(list_cons)?;
+        if array_mk_ctor.induct != self.prim.array
+            || array_mk_ctor.fields != 1
+            || nil_ctor.induct != self.prim.list
+            || nil_ctor.fields != 0
+            || cons_ctor.induct != self.prim.list
+            || cons_ctor.fields != 2
+        {
+            return None;
         }
         let bytes = self.p_bytes_opt(bi)?;
         if bytes.len() > 65_536 {
@@ -2629,8 +2645,20 @@ impl<'a> Machine<'a> {
                     .unwrap_or(0),
             );
         }
-        // Slow path for symbolic/big `Nat` cells (`Big`, `Power`, `Ones`, `Shifted`,
-        // `MaskedShift`, `Inverted`) so shifted small indices never misread as OOB `0`.
+        let d = self.deref(idx);
+        if (d & KIND) == 0 && d != 0 {
+            match self.s.cells[d as usize] {
+                // `Big` always has `bit_len > 64` (strictly > u64::MAX), and `Power(k>=64)` /
+                // `Ones(k>64)` are strictly > u64::MAX >= bytes.len(), so avoid allocating a
+                // transient `BigUint` just to return OOB `0`.
+                Cell::Big(_) => return Some(0),
+                Cell::Power(k) if k >= 64 => return Some(0),
+                Cell::Ones(k) if k > 64 => return Some(0),
+                _ => {}
+            }
+        }
+        // Slow path for symbolic/shifted `Nat` cells (`Shifted`, `MaskedShift`, `Inverted`)
+        // so shifted small indices never misread as OOB `0`.
         let nv = self.as_nat_val(idx)?;
         let out = nv
             .to_u64()
@@ -2718,8 +2746,8 @@ impl<'a> Machine<'a> {
                     && self.p.v320
                     && self.byte_array_valid
                     && name != 0
-                    && (name == self.prim.byte_array_size
-                        || name == self.prim.byte_array_get_as_nat)
+                    && ((name == self.prim.byte_array_size && arity >= 1)
+                        || (name == self.prim.byte_array_get_as_nat && arity >= 2))
                     && self.has_canonical_nat()
                 {
                     return self.dispatch_byte_array_op(name, rhs, arity);

@@ -5104,4 +5104,324 @@ fn v320_string_bytearray_compute_gc_disjoint_and_kright_wrapper() {
     m.byte_array_expand_ok = false;
     assert!(m.project_data_field_mut(ba_after_gc, 0).is_none());
     assert!(m.decompose_rec_major(ba_after_gc).is_none());
+
+    // 8. OOB `Big` / `Power(>=64)` / `Ones(>64)` short-circuit directly to `0` without `BigUint` copy,
+    //    and partial applications (`ByteArray.size` arity 0, `ByteArray.getAsNat!` arity 1) fall through.
+    let pow64 = m.alloc(Cell::Power(64)).unwrap();
+    let ones65 = m.alloc(Cell::Ones(65)).unwrap();
+    for oob_idx in [big_pow100, pow64, ones65] {
+        m.s.args.extend_from_slice(&[oob_idx, ba_after_gc]);
+        let ctrl = m.dispatch_const::<false>(ba_get_n.0).unwrap();
+        let res = m.drive::<false>(ctrl).unwrap();
+        assert_eq!(m.as_u64(res), Some(0));
+    }
+    m.s.args.clear();
+    let partial_sz = m.dispatch_const::<false>(ba_size_n.0).unwrap();
+    assert!(matches!(partial_sz, Control::Code(..)));
+    m.s.args.push(ba_after_gc);
+    let partial_get = m.dispatch_const::<false>(ba_get_n.0).unwrap();
+    assert!(matches!(partial_get, Control::Code(..)));
+    m.s.args.clear();
+}
+
+#[test]
+fn v320_expand_bytes_to_array_rejects_axiom_ctors_and_disabled_projections() {
+    use crate::source::OwnedProgram;
+    use crate::types::{
+        BinderInfo, ConstructorInfo, Decl, InductiveInfo, LevelId, LevelNode, NameId, RecursorInfo,
+    };
+    use crate::{CheckPolicy, GlobalArena, Primitives, SharedNaturals};
+
+    for axiom_array_mk in [false, true] {
+        let mut a = GlobalArena::new();
+        a.set_v320_meta(true);
+        let l0 = LevelId::ZERO;
+        let l1 = a.intern_level(LevelNode::Succ(l0));
+        let l2 = a.intern_level(LevelNode::Succ(l1));
+        let type0 = a.intern_sort(l1);
+        let type1 = a.intern_sort(l2);
+        let u = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = a.intern_level(LevelNode::Param(u));
+        let sort_u = a.intern_sort(lu);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+
+        let nat_n = a.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let zero_n = a.intern_name_str(nat_n, "zero");
+        let succ_n = a.intern_name_str(nat_n, "succ");
+        let nat_rec_n = a.intern_name_str(nat_n, "rec");
+        let nat_c = a.intern_const(nat_n, &[]);
+        let nat_to_nat = a.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: nat_n,
+                level_params: Box::default(),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([nat_n]),
+                ctors: Box::new([zero_n, succ_n]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: zero_n,
+                    level_params: Box::default(),
+                    ty: nat_c,
+                    indep_ind: nat_n,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: succ_n,
+                    level_params: Box::default(),
+                    ty: nat_to_nat,
+                    indep_ind: nat_n,
+                    cidx: 1,
+                    num_params: 0,
+                    num_fields: 1,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: nat_rec_n,
+                level_params: Box::new([u]),
+                ty: type0,
+                all: Box::new([nat_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::default(),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let uint8_n = a.intern_name_str(NameId::ANONYMOUS, "UInt8");
+        let uint8_of_nat_n = a.intern_name_str(uint8_n, "ofNat");
+        let uint8_c = a.intern_const(uint8_n, &[]);
+        let nat_to_u8 = a.intern_forall(nx, nat_c, uint8_c, BinderInfo::Default);
+        a.push_decl(Decl::Axiom {
+            name: uint8_n,
+            level_params: Box::default(),
+            ty: type0,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: uint8_of_nat_n,
+            level_params: Box::default(),
+            ty: nat_to_u8,
+            is_unsafe: false,
+        });
+
+        let list_n = a.intern_name_str(NameId::ANONYMOUS, "List");
+        let nil_n = a.intern_name_str(list_n, "nil");
+        let cons_n = a.intern_name_str(list_n, "cons");
+        let list_rec_n = a.intern_name_str(list_n, "rec");
+        let list_ty = a.intern_forall(nx, type0, type0, BinderInfo::Default);
+        let list_c = a.intern_const(list_n, &[]);
+        let list_b0 = a.intern_app(list_c, b0);
+        let list_b1 = a.intern_app(list_c, b1);
+        let nil_ty = a.intern_forall(nx, type0, list_b0, BinderInfo::Default);
+        let cons_tail = a.intern_forall(nx, list_b1, list_b1, BinderInfo::Default);
+        let cons_head = a.intern_forall(nx, b0, cons_tail, BinderInfo::Default);
+        let cons_ty = a.intern_forall(nx, type0, cons_head, BinderInfo::Default);
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: list_n,
+                level_params: Box::new([u]),
+                ty: list_ty,
+                num_params: 1,
+                num_indices: 0,
+                all: Box::new([list_n]),
+                ctors: Box::new([nil_n, cons_n]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: nil_n,
+                    level_params: Box::new([u]),
+                    ty: nil_ty,
+                    indep_ind: list_n,
+                    cidx: 0,
+                    num_params: 1,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: cons_n,
+                    level_params: Box::new([u]),
+                    ty: cons_ty,
+                    indep_ind: list_n,
+                    cidx: 1,
+                    num_params: 1,
+                    num_fields: 2,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: list_rec_n,
+                level_params: Box::new([u]),
+                ty: sort_u,
+                all: Box::new([list_n]),
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::default(),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let array_n = a.intern_name_str(NameId::ANONYMOUS, "Array");
+        let array_mk_n = a.intern_name_str(array_n, "mk");
+        let array_rec_n = a.intern_name_str(array_n, "rec");
+        let arr_c = a.intern_const(array_n, &[]);
+        let arr_ty = a.intern_forall(nx, type0, type0, BinderInfo::Default);
+        let arr_b1 = a.intern_app(arr_c, b1);
+        let arr_mk_inner = a.intern_forall(nx, list_b0, arr_b1, BinderInfo::Default);
+        let arr_mk_ty = a.intern_forall(nx, type0, arr_mk_inner, BinderInfo::Default);
+        if axiom_array_mk {
+            // Case 1: `Array` & `Array.mk` are `Axiom` (valid under `validate_byte_array_expansion`,
+            // but `expand_bytes_to_array` MUST refuse to fabricate `Cell::Data1(array_mk, ..)`).
+            a.push_decl(Decl::Axiom {
+                name: array_n,
+                level_params: Box::new([u]),
+                ty: arr_ty,
+                is_unsafe: false,
+            });
+            a.push_decl(Decl::Axiom {
+                name: array_mk_n,
+                level_params: Box::new([u]),
+                ty: arr_mk_ty,
+                is_unsafe: false,
+            });
+        } else {
+            a.push_inductive_block(
+                vec![InductiveInfo {
+                    name: array_n,
+                    level_params: Box::new([u]),
+                    ty: arr_ty,
+                    num_params: 1,
+                    num_indices: 0,
+                    all: Box::new([array_n]),
+                    ctors: Box::new([array_mk_n]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }],
+                vec![ConstructorInfo {
+                    name: array_mk_n,
+                    level_params: Box::new([u]),
+                    ty: arr_mk_ty,
+                    indep_ind: array_n,
+                    cidx: 0,
+                    num_params: 1,
+                    num_fields: 1,
+                    is_unsafe: false,
+                }],
+                vec![RecursorInfo {
+                    name: array_rec_n,
+                    level_params: Box::new([u]),
+                    ty: type1,
+                    all: Box::new([array_n]),
+                    num_params: 1,
+                    num_indices: 0,
+                    num_motives: 1,
+                    num_minors: 1,
+                    rules: Box::default(),
+                    k: false,
+                    is_unsafe: false,
+                }],
+            );
+        }
+
+        let ba_n = a.intern_name_str(NameId::ANONYMOUS, "ByteArray");
+        let ba_mk_n = a.intern_name_str(ba_n, "mk");
+        let ba_rec_n = a.intern_name_str(ba_n, "rec");
+        let ba_c = a.intern_const(ba_n, &[]);
+        let arr_u8 = a.intern_app(arr_c, uint8_c);
+        let ba_mk_ty = a.intern_forall(nx, arr_u8, ba_c, BinderInfo::Default);
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: ba_n,
+                level_params: Box::default(),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([ba_n]),
+                ctors: Box::new([ba_mk_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: ba_mk_n,
+                level_params: Box::default(),
+                ty: ba_mk_ty,
+                indep_ind: ba_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: ba_rec_n,
+                level_params: Box::new([u]),
+                ty: type0,
+                all: Box::new([ba_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::default(),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+        // Case 2 (`!axiom_array_mk`): `ByteArray` is `Ind` with `has_projections == false`.
+        if !axiom_array_mk {
+            let ba_flags = crate::types::IND_FLAG_HAS_ETA; // intentionally omit `IND_FLAG_HAS_PROJECTIONS`
+            a.set_last_ind_v320_flags(ba_flags);
+        }
+        let _ = a.intern_bytes(b"hi");
+        a.finalize_readonly();
+
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new_uncertified(&view);
+        let nats = SharedNaturals::default();
+        let limit = view.decls.len() as u32;
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new_for_compute(
+            &view,
+            &prim,
+            &nats,
+            limit,
+            0,
+            true,
+            true,
+            true,
+            &mut scratch,
+            false,
+        );
+        let cell = m.build_bytes_literal(0).unwrap();
+        assert!(
+            m.project_data_field_mut(cell, 0).is_none(),
+            "expand_bytes_to_array must fail closed (axiom_array_mk={axiom_array_mk})"
+        );
+    }
 }
