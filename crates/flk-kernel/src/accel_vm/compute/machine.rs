@@ -557,29 +557,51 @@ impl<'a> Machine<'a> {
         Some(t)
     }
 
+    /// Classify a source `TAG_APP` expression into 2 cached bits inside `erased_cache`:
+    /// - `1`: non-erased, NOT a small constructor candidate (skip `try_eager_ready_ctor`)
+    /// - `2`: erased (proof/type -> `0`)
+    /// - `3`: non-erased AND spine head is a non-`Nat.succ` constructor with `<= 6` args
     #[inline(always)]
-    pub(super) fn is_erased_src_expr(&mut self, e: E) -> bool {
+    pub(super) fn classify_src_app_tag(&mut self, e: E) -> u8 {
         let slot = (e.wrapping_mul(0x9e37_79b1) >> 21) as usize;
         let gen_prefix = self.s.erased_gen << 2;
         let (k, tag) = self.s.erased_cache[slot];
         if k == e && (tag & !3) == gen_prefix {
-            return (tag & 3) == 2;
+            return (tag & 3) as u8;
         }
         let mut cur = e;
-        let mut erased = false;
+        let mut n_args = 0u32;
+        let mut state = 1u32;
         for _ in 0..16 {
             let node = self.p.expr(cur);
             match node.tag() {
-                TAG_APP => cur = node.a(),
+                TAG_APP => {
+                    cur = node.a();
+                    n_args += 1;
+                }
                 TAG_CONST => {
-                    erased = self.is_erased_const(node.a());
+                    let cn = node.a();
+                    if self.is_erased_const(cn) {
+                        state = 2;
+                    } else if n_args <= 6
+                        && cn <= ID_MASK
+                        && cn != self.prim.succ
+                        && (self.p.name_flag(cn) & crate::source::NAME_FLAG_CTOR) != 0
+                    {
+                        state = 3;
+                    }
                     break;
                 }
                 _ => break,
             }
         }
-        self.s.erased_cache[slot] = (e, gen_prefix | if erased { 2 } else { 1 });
-        erased
+        self.s.erased_cache[slot] = (e, gen_prefix | state);
+        state as u8
+    }
+
+    #[inline(always)]
+    pub(super) fn is_erased_src_expr(&mut self, e: E) -> bool {
+        self.classify_src_app_tag(e) == 2
     }
 
     /// Cached check for bare `TAG_CONST` nodes: fast-returns on `Def`/`Ind`/`Ctor`/`Rec`/`Quot`/`Axiom`/`Opaque`
@@ -2140,6 +2162,16 @@ impl<'a> Machine<'a> {
                         }
                         Cell::Lam(body, env) => {
                             if self.s.args.len() > self.base {
+                                if !SYMBOLIC {
+                                    match self.try_run_compiled_lam(body, env) {
+                                        CompiledCall::Control(next_ctrl) => {
+                                            ctrl = next_ctrl;
+                                            continue 'run;
+                                        }
+                                        CompiledCall::Abort => return None,
+                                        CompiledCall::Fallback => {}
+                                    }
+                                }
                                 let arg = self.s.args.pop()?;
                                 let mask = self.p.uses(body) & BVAR_MASK;
                                 let next_env = if mask == 0 {
@@ -2727,6 +2759,20 @@ impl<'a> Machine<'a> {
                 Some(val)
             }
             TAG_SORT | TAG_PI => Some(0),
+            TAG_LAM if !SYMBOLIC && (self.p.uses(e) & OPEN_LEVELS) == 0 => {
+                let body = node.b();
+                if (self.p.uses(body) & (BVAR_MASK | HIGH_USE)) < 2 {
+                    if let Some(&cached) = self.s.closed.get(&e) {
+                        return Some(cached);
+                    }
+                    let t = self.alloc(Cell::Lam(body, 0))?;
+                    if self.s.closed.len() < MAX_CLOSED_CACHE {
+                        self.s.closed.insert(e, t);
+                    }
+                    return Some(t);
+                }
+                self.alloc(Cell::Lam(body, env))
+            }
             TAG_CONST => {
                 let name = node.a();
                 if !SYMBOLIC && self.is_erased_const_expr(e, name) {
@@ -2739,10 +2785,11 @@ impl<'a> Machine<'a> {
             }
             _ => {
                 if !SYMBOLIC && node.tag() == TAG_APP {
-                    if self.is_erased_src_expr(e) {
+                    let app_tag = self.classify_src_app_tag(e);
+                    if app_tag == 2 {
                         return Some(0);
                     }
-                    if self.fuel <= self.memo_warmup_fuel {
+                    if app_tag == 3 && self.fuel <= self.memo_warmup_fuel {
                         if let Some(ctor_cell) = self.try_eager_ready_ctor(e, env) {
                             return Some(ctor_cell);
                         }
