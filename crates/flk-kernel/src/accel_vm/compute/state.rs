@@ -521,6 +521,18 @@ pub(super) enum TemplateTail {
         src: u16,
     },
     SwitchRec(u32),
+    SwitchCallConst {
+        switch_id: u32,
+        name: Name,
+        args_start: u32,
+        args_len: u16,
+    },
+    SwitchCallReg {
+        switch_id: u32,
+        fn_reg: u16,
+        args_start: u32,
+        args_len: u16,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -574,6 +586,9 @@ pub(super) struct TemplateStore {
     /// `TEMPLATE_UNCOMPILABLE` is permanently skipped, and `1..` indexes `defs[entry - 1]`.
     pub(super) fast_index: Box<[(Name, u32)]>,
     pub(super) by_name: Map<Name, u32>,
+    /// Compiled hot anonymous `Cell::Lam(body_e, env)` closures keyed by `(body_e, env_len)`.
+    pub(super) lam_by_body: Map<(E, u8), u32>,
+    pub(super) lam_hits: Map<(E, u8), u8>,
     pub(super) defs: Vec<CompiledDef>,
     pub(super) blocks: Vec<TemplateBlock>,
     pub(super) ops: Vec<TemplateOp>,
@@ -587,6 +602,8 @@ impl Default for TemplateStore {
         Self {
             fast_index: vec![(0u32, 0u32); TEMPLATE_FAST_SLOTS].into_boxed_slice(),
             by_name: Map::default(),
+            lam_by_body: Map::default(),
+            lam_hits: Map::default(),
             defs: Vec::new(),
             blocks: Vec::new(),
             ops: Vec::new(),
@@ -620,12 +637,31 @@ impl TemplateStore {
         }
     }
 
+    #[inline(always)]
+    pub(super) fn lookup_lam(&self, body_e: E, env_len: u8) -> TemplateLookup {
+        if self.lam_by_body.is_empty() {
+            return TemplateLookup::Unknown;
+        }
+        match self.lam_by_body.get(&(body_e, env_len)).copied() {
+            Some(TEMPLATE_UNCOMPILABLE) => TemplateLookup::Uncompilable,
+            Some(idx) => TemplateLookup::Compiled(idx - 1),
+            None => TemplateLookup::Unknown,
+        }
+    }
+
     pub(super) fn insert_compiled(&mut self, name: Name, def: CompiledDef) -> u32 {
         let id = self.defs.len() as u32;
         self.defs.push(def);
         let tag = id + 1;
         self.by_name.insert(name, tag);
         self.fast_index[Self::fast_slot(name)] = (name, tag);
+        id
+    }
+
+    pub(super) fn insert_compiled_lam(&mut self, body_e: E, env_len: u8, def: CompiledDef) -> u32 {
+        let id = self.defs.len() as u32;
+        self.defs.push(def);
+        self.lam_by_body.insert((body_e, env_len), id + 1);
         id
     }
 
@@ -636,9 +672,18 @@ impl TemplateStore {
         }
     }
 
+    pub(super) fn mark_uncompilable_lam(&mut self, body_e: E, env_len: u8) {
+        if self.lam_by_body.len() < MAX_COMPILED_DEFS * 2 {
+            self.lam_by_body
+                .insert((body_e, env_len), TEMPLATE_UNCOMPILABLE);
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         self.fast_index.fill((0, 0));
         self.by_name.clear();
+        self.lam_by_body.clear();
+        self.lam_hits.clear();
         self.defs.clear();
         self.blocks.clear();
         self.ops.clear();
