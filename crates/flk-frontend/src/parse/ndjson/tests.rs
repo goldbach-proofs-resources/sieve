@@ -1,4 +1,4 @@
-use super::compact::{AsciiIe, Compact};
+use super::compact::{decode_name_64, AsciiIe, Compact, SwarNameRec};
 use super::schema::ExportVersion;
 use super::sink::IdMap;
 use super::*;
@@ -1925,5 +1925,187 @@ fn issue_563_failed_ctor_validation_rejects_cleanly_without_panic() {
             KernelOutcome::Rejected(err) => assert_eq!(err.code, "UNDECLARED_LEVEL_PARAM"),
             other => panic!("parallel: expected UNDECLARED_LEVEL_PARAM rejection, got {other:?}"),
         }
+    }
+}
+
+#[test]
+fn compact_ascii_ie_24b_swar_name_64_and_const_many_edge_cases() {
+    // 1. `AsciiIe` fits in <= 24 bytes and matches across short (< 8) and long (>= 8) encodings,
+    //    including carry boundaries (9 -> 10, 99_999 -> 100_000, 999_999 -> 1_000_000).
+    assert!(std::mem::size_of::<AsciiIe>() <= 24);
+    let mut ie = AsciiIe::new();
+    for v in [
+        0u32,
+        1,
+        9,
+        10,
+        99,
+        100,
+        99_998,
+        99_999,
+        100_000,
+        999_999,
+        1_000_000,
+        123_456_789,
+    ] {
+        ie.sync(v);
+        let with_end = format!("{v}}}\nEXTRA");
+        assert_eq!(
+            ie.match_with_end(with_end.as_bytes()),
+            Some(b"EXTRA".as_slice()),
+            "match_with_end failed for {v}"
+        );
+        let digits = format!("{v},\"lam\":");
+        assert_eq!(
+            ie.match_digits(digits.as_bytes()),
+            Some(b",\"lam\":".as_slice()),
+            "match_digits failed for {v}"
+        );
+        let wrong = format!("{}}}\n", v.wrapping_add(1));
+        assert!(ie.match_with_end(wrong.as_bytes()).is_none());
+        let mut inc_ie = ie;
+        inc_ie.inc(v + 1);
+        let next_end = format!("{}}}\nOK", v + 1);
+        assert_eq!(
+            inc_ie.match_with_end(next_end.as_bytes()),
+            Some(b"OK".as_slice()),
+            "inc failed for {v} -> {}",
+            v + 1
+        );
+    }
+
+    // 2. 8-byte SWAR `decode_name_64`: test every byte `0x00..=0xff` at every 8-byte lane offset
+    //    (0..=7) plus boundary lengths crossing `j = 53..61` and `> 64`.
+    let pad = " ".repeat(96);
+    for lane in 0..8usize {
+        for byte in 0u8..=255u8 {
+            let mut rec = b"{\"in\":12,\"str\":{\"pre\":1,\"str\":\"".to_vec();
+            rec.resize(rec.len() + lane, b'a');
+            rec.push(byte);
+            rec.extend_from_slice(b"z\"}}\n");
+            let expected_len = rec.len();
+            rec.extend_from_slice(pad.as_bytes());
+            let got = decode_name_64(&rec);
+            if byte == b'"' || byte == b'\\' || byte < 0x20 {
+                // Control char, raw quote, or backslash must NOT be accepted as plain string.
+                assert!(
+                    got.is_none(),
+                    "byte 0x{byte:02x} at lane {lane} must not decode as plain SwarNameRec"
+                );
+            } else if byte < 0x80 {
+                match got {
+                    Some(SwarNameRec::Str {
+                        id,
+                        pre,
+                        str_off,
+                        str_len,
+                        adv,
+                    }) => {
+                        assert_eq!((id, pre), (12, 1));
+                        assert_eq!(adv, expected_len);
+                        assert_eq!(str_len, lane + 2);
+                        assert_eq!(rec[str_off + lane], byte);
+                    }
+                    _ => panic!("unexpected decode for ASCII 0x{byte:02x} lane {lane}"),
+                }
+            }
+        }
+    }
+    // Boundary lengths right across the `j <= 53` -> scalar tail `j < 61` -> `Compact` fallback.
+    for slen in 0..=42usize {
+        let name_s: String = (0..slen).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+        let line = format!("{{\"in\":7,\"str\":{{\"pre\":0,\"str\":\"{name_s}\"}}}}\n");
+        let buf = format!("{line}{pad}");
+        match decode_name_64(buf.as_bytes()) {
+            Some(SwarNameRec::Str {
+                id,
+                pre,
+                str_off,
+                str_len,
+                adv,
+            }) => {
+                assert_eq!((id, pre, adv), (7, 0, line.len()));
+                assert_eq!(
+                    &buf.as_bytes()[str_off..str_off + str_len],
+                    name_s.as_bytes()
+                );
+            }
+            _ => panic!("decode_name_64 failed for slen={slen}"),
+        }
+    }
+    // Valid multi-byte UTF-8 falls back cleanly from SWAR to `Compact::unescaped_str_bytes`.
+    let utf8_line = "{\"in\":9,\"str\":{\"pre\":0,\"str\":\"α_β_γ\"}}\n";
+    let utf8_buf = format!("{utf8_line}{pad}");
+    match decode_name_64(utf8_buf.as_bytes()) {
+        Some(SwarNameRec::Str {
+            id,
+            pre,
+            str_off,
+            str_len,
+            adv,
+        }) => {
+            assert_eq!((id, pre, adv), (9, 0, utf8_line.len()));
+            assert_eq!(
+                &utf8_buf.as_bytes()[str_off..str_off + str_len],
+                "α_β_γ".as_bytes()
+            );
+        }
+        _ => panic!("UTF-8 decode_name_64 fallback failed"),
+    }
+
+    // 3. `fast_const_word` -> `fast_const_many` 3- and 4-universe-arg continuation at `ie >= 100_000`
+    //    (where `ie.tot >= 8` enables `fast_const_word`), plus serial/parallel parser parity.
+    let mut ndjson = String::from("{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n");
+    ndjson.push_str("{\"in\":1,\"str\":{\"pre\":0,\"str\":\"u\"}}\n");
+    ndjson.push_str("{\"in\":2,\"str\":{\"pre\":0,\"str\":\"v\"}}\n");
+    ndjson.push_str("{\"in\":3,\"str\":{\"pre\":0,\"str\":\"w\"}}\n");
+    ndjson.push_str("{\"in\":4,\"str\":{\"pre\":0,\"str\":\"z\"}}\n");
+    ndjson.push_str("{\"in\":5,\"str\":{\"pre\":0,\"str\":\"Poly4\"}}\n");
+    ndjson.push_str("{\"in\":6,\"str\":{\"pre\":0,\"str\":\"Poly3\"}}\n");
+    ndjson.push_str("{\"in\":7,\"str\":{\"pre\":0,\"str\":\"UsePoly4\"}}\n");
+    ndjson.push_str("{\"in\":8,\"str\":{\"pre\":0,\"str\":\"UsePoly3\"}}\n");
+    ndjson.push_str("{\"il\":1,\"param\":1}\n");
+    ndjson.push_str("{\"il\":2,\"param\":2}\n");
+    ndjson.push_str("{\"il\":3,\"param\":3}\n");
+    ndjson.push_str("{\"il\":4,\"param\":4}\n");
+    ndjson.push_str("{\"ie\":0,\"sort\":0}\n");
+    // Pad `ie` past 100_000 so `ie.tot >= 8` exercises `fast_const_word` + `fast_const_many`.
+    for ie_id in 1..=100_000u32 {
+        ndjson.push_str(&format!("{{\"ie\":{ie_id},\"sort\":0}}\n"));
+    }
+    ndjson.push_str(
+        "{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[1,2,3],\"name\":6,\"type\":0}}\n",
+    );
+    ndjson.push_str(
+        "{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[1,2,3,4],\"name\":5,\"type\":0}}\n",
+    );
+    ndjson.push_str("{\"const\":{\"name\":6,\"us\":[1,2,3]},\"ie\":100001}\n");
+    ndjson.push_str("{\"const\":{\"name\":5,\"us\":[1,2,3,4]},\"ie\":100002}\n");
+    ndjson.push_str("{\"def\":{\"all\":[8],\"hints\":{\"regular\":1},\"levelParams\":[1,2,3],\"name\":8,\"safety\":\"safe\",\"type\":0,\"value\":100001}}\n");
+    ndjson.push_str("{\"def\":{\"all\":[7],\"hints\":{\"regular\":1},\"levelParams\":[1,2,3,4],\"name\":7,\"safety\":\"safe\",\"type\":0,\"value\":100002}}\n");
+    let prog_serial = parse_ndjson_direct(ndjson.as_bytes(), CheckPolicy::StrictArena).unwrap();
+    assert_eq!(prog_serial.name_count(), 9);
+    let (out_s, _) =
+        check_direct_program(&prog_serial, crate::kernel::decl::CheckConfig::default());
+    assert!(matches!(out_s, KernelOutcome::Accepted));
+
+    #[cfg(feature = "native-io")]
+    {
+        let mut cursor = std::io::Cursor::new(ndjson.as_bytes());
+        let (prog_par_res, _) = super::parallel::parse_ndjson_reader_direct_parallel(
+            &mut cursor,
+            ndjson.len(),
+            u64::MAX,
+            "<test>",
+            false,
+            CheckPolicy::StrictArena,
+            2,
+        )
+        .unwrap();
+        let prog_par = prog_par_res.unwrap();
+        assert_eq!(prog_par.name_count(), 9);
+        let (out_p, _) =
+            check_direct_program(&prog_par, crate::kernel::decl::CheckConfig::default());
+        assert!(matches!(out_p, KernelOutcome::Accepted));
     }
 }

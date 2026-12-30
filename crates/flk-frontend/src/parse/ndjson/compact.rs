@@ -489,20 +489,18 @@ impl<'a> Compact<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct AsciiIe {
     pub(super) val: u32,
-    pub(super) tot: u8,
     pub(super) head4: u32,
     pub(super) tail8: u64,
-    buf: [u8; 12],
+    pub(super) tot: u8,
 }
 
 impl AsciiIe {
     pub(super) fn new() -> Self {
         let mut s = Self {
             val: u32::MAX,
-            tot: 0,
             head4: 0,
             tail8: 0,
-            buf: [0u8; 12],
+            tot: 0,
         };
         s.set(0);
         s
@@ -524,23 +522,29 @@ impl AsciiIe {
             }
         }
         let dlen = 10 - pos;
-        self.buf[..dlen].copy_from_slice(&tmp[pos..10]);
-        self.buf[dlen] = b'}';
-        self.buf[dlen + 1] = b'\n';
+        let mut buf = [0u8; 12];
+        buf[..dlen].copy_from_slice(&tmp[pos..10]);
+        buf[dlen] = b'}';
+        buf[dlen + 1] = b'\n';
         let tot = dlen + 2;
         self.tot = tot as u8;
         if tot >= 8 {
-            self.head4 = u32::from_le_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]);
+            self.head4 = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
             let off = tot - 8;
             self.tail8 = u64::from_le_bytes([
-                self.buf[off],
-                self.buf[off + 1],
-                self.buf[off + 2],
-                self.buf[off + 3],
-                self.buf[off + 4],
-                self.buf[off + 5],
-                self.buf[off + 6],
-                self.buf[off + 7],
+                buf[off],
+                buf[off + 1],
+                buf[off + 2],
+                buf[off + 3],
+                buf[off + 4],
+                buf[off + 5],
+                buf[off + 6],
+                buf[off + 7],
+            ]);
+        } else {
+            self.head4 = 0;
+            self.tail8 = u64::from_le_bytes([
+                buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
             ]);
         }
     }
@@ -566,7 +570,8 @@ impl AsciiIe {
             }
             return None;
         }
-        s.strip_prefix(&self.buf[..tot])
+        let buf = self.tail8.to_le_bytes();
+        s.strip_prefix(&buf[..tot])
     }
 
     #[inline(always)]
@@ -584,7 +589,8 @@ impl AsciiIe {
             }
             return None;
         }
-        s.strip_prefix(&self.buf[..dlen])
+        let buf = self.tail8.to_le_bytes();
+        s.strip_prefix(&buf[..dlen])
     }
 
     #[inline(always)]
@@ -650,21 +656,47 @@ pub(super) fn decode_name_64(rest: &[u8]) -> Option<SwarNameRec> {
         if load_u64(&w[p2..]) != SEP_STR {
             return None;
         }
+        const HI: u64 = 0x8080_8080_8080_8080;
+        const LO_SPACE: u64 = 0x2020_2020_2020_2020;
+        const QUOTES: u64 = 0x2222_2222_2222_2222;
+        const BSLASH: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+        const ONES: u64 = 0x0101_0101_0101_0101;
+        const END_STR: u32 = u32::from_le_bytes(*b"\"}}\n");
         let s_start = p2 + 8;
         let mut j = s_start;
         let mut found = false;
-        while j < 61 {
-            let b = w[j];
-            if b == b'"' {
-                found = true;
-                break;
+        let mut done = false;
+        while j <= 53 {
+            let x = load_u64(&w[j..]);
+            let q = x ^ QUOTES;
+            let s = x ^ BSLASH;
+            let bad = (x & HI)
+                | (x.wrapping_sub(LO_SPACE) & HI)
+                | (q.wrapping_sub(ONES) & !q & HI)
+                | (s.wrapping_sub(ONES) & !s & HI);
+            if bad == 0 {
+                j += 8;
+                continue;
             }
-            if b < 0x20 || b == b'\\' || b >= 0x80 {
-                break;
-            }
-            j += 1;
+            j += (bad.trailing_zeros() >> 3) as usize;
+            found = load_u32(&w[j..]) == END_STR;
+            done = true;
+            break;
         }
-        if found && w[j + 1] == b'}' && w[j + 2] == b'}' && w[j + 3] == b'\n' {
+        if !done {
+            while j < 61 {
+                let b = w[j];
+                if b == b'"' {
+                    found = load_u32(&w[j..]) == END_STR;
+                    break;
+                }
+                if b < 0x20 || b == b'\\' || b >= 0x80 {
+                    break;
+                }
+                j += 1;
+            }
+        }
+        if found {
             return Some(SwarNameRec::Str {
                 id,
                 pre,
@@ -1346,7 +1378,8 @@ impl<S: NdjsonSink> NdjsonParser<S> {
 
     /// Word-level fixed-template decoder for canonical `const` records with 0, 1, or 2 universe
     /// level arguments (`{"const":{"name":N,"us":[...]},"ie":I}\n`) when `rest.len() >= 72` and
-    /// `ie.tot >= 8`. Falls back cleanly (`None`) for >=3 levels, >=9-digit IDs, or short tails.
+    /// `ie.tot >= 8`, continuing inline into `fast_const_many` for `>= 3` levels. Falls back
+    /// cleanly (`None`) for `>= 9`-digit IDs or short tails.
     #[inline(always)]
     fn fast_const_word<'a>(&mut self, rest: &'a [u8], ie: &AsciiIe, cur: u32) -> Option<&'a [u8]> {
         const PFX0: u64 = u64::from_le_bytes(*b"{\"const\"");
@@ -1401,14 +1434,17 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         let p_u1 = p1 + 1;
         let (u1, m1) = parse_u32_1to8(load_u64(&w[p_u1..]))?;
         let p2 = p_u1 + m1;
+        let l1 = self.level_map.get_dense(u64::from(u1))?;
         if load_u64(&w[p2..]) != CLOSE_IE {
+            if w[p2] == b',' {
+                return self.fast_const_many(&rest[p2..], name_id, l0, l1, ie, cur);
+            }
             return None;
         }
         let p_ie = p2 + 8;
         if load_u32(&w[p_ie..]) != ie.head4 || load_u64(&w[p_ie + off..]) != ie.tail8 {
             return None;
         }
-        let l1 = self.level_map.get_dense(u64::from(u1))?;
         let pushed = self.sink.push_const_2_fast(name_id, l0, l1)?;
         debug_assert_eq!(pushed, cur);
         Some(&rest[(p_ie + tot).min(72)..])
