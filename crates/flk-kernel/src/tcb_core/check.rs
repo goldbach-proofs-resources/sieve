@@ -236,6 +236,46 @@ impl<'a> Check<'a> {
         id as V
     }
 
+    /// Push a structurally irreducible `Val` (`Lam`/`Pi`/`Local`) with `memo.step = id` and
+    /// `memo.wh = id` pre-populated at allocation time (0 extra lookups, 0 extra branches).
+    #[inline(never)]
+    fn v_push_irred(&mut self, t: Val, ty: V, top: u32) -> V {
+        let id = self.h.slots.len();
+        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+        let id_v = id as V;
+        self.h.slots.push(ValEntry {
+            val: t,
+            memo: Memo {
+                ty,
+                step: id_v,
+                wh: id_v,
+                top,
+            },
+        });
+        self.h.uf_parent.push(id_v);
+        id_v
+    }
+
+    /// Push a `Val::Const` with `memo.step = id` (`core(id) == id`, `delta` uncached)
+    /// pre-populated at allocation time (0 extra lookups, 0 extra branches).
+    #[inline(never)]
+    fn v_push_const(&mut self, n: Name, l: List) -> V {
+        let id = self.h.slots.len();
+        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+        let id_v = id as V;
+        self.h.slots.push(ValEntry {
+            val: Val::Const(n, l),
+            memo: Memo {
+                ty: 0,
+                step: id_v,
+                wh: 0,
+                top: 0,
+            },
+        });
+        self.h.uf_parent.push(id_v);
+        id_v
+    }
+
     /// Monomorphic `Val::Const` interner with an L2-resident direct-mapped cache bypassing
     /// `DenseIndex` probes and `slots` indirection on repeated constant lookups.
     #[inline]
@@ -267,7 +307,7 @@ impl<'a> Check<'a> {
         ) {
             existing
         } else {
-            self.v_push_direct(Val::Const(n, l), 0, 0)
+            self.v_push_const(n, l)
         };
         let cache = self
             .h
@@ -290,7 +330,7 @@ impl<'a> Check<'a> {
             return existing;
         }
         let top = merge(self.top(d), self.scope_top(s));
-        self.v_push_direct(Val::Lam(d, s), 0, top)
+        self.v_push_irred(Val::Lam(d, s), 0, top)
     }
 
     /// Monomorphic `Val::Pi` interner bypassing `Val::fingerprint` and `Val::eq` jump tables.
@@ -306,7 +346,7 @@ impl<'a> Check<'a> {
             return existing;
         }
         let top = merge(self.top(d), self.scope_top(s));
-        self.v_push_direct(Val::Pi(d, s), 0, top)
+        self.v_push_irred(Val::Pi(d, s), 0, top)
     }
 
     /// Monomorphic `Val::Proj` interner bypassing `Val::fingerprint` and `Val::eq` jump tables.
@@ -338,36 +378,33 @@ impl<'a> Check<'a> {
             return existing;
         }
         let top = merge(self.top(ty), mark(i));
-        self.v_push_direct(Val::Local(i, ty), ty, top)
+        self.v_push_irred(Val::Local(i, ty), ty, top)
     }
 
     #[inline(never)]
     fn v_insert_miss(&mut self, t: Val) -> V {
         let id = self.h.slots.len();
         assert!(id < ABS as usize, "value ID overlaps abstraction tag");
-        let (ty, top) = match t {
-            Val::Local(i, ty) => (ty, merge(self.top(ty), mark(i))),
+        let id_v = id as V;
+        let (ty, top, step, wh) = match t {
+            Val::Local(i, ty) => (ty, merge(self.top(ty), mark(i)), id_v, id_v),
             Val::App(..) => unreachable!("App nodes must be created via reg()"),
-            Val::Proj(_, _, x) => (0, self.top(x)),
-            Val::Pi(d, s) | Val::Lam(d, s) => (0, merge(self.top(d), self.scope_top(s))),
-            Val::Let(d, x, b) => (0, merge(merge(self.top(d), self.top(x)), self.top(b))),
-            Val::Sort(_)
-            | Val::Const(..)
-            | Val::Small(_)
-            | Val::Big(_)
-            | Val::Str(_)
-            | Val::Bytes(_) => (0, 0),
+            Val::Proj(_, _, x) => (0, self.top(x), 0, 0),
+            Val::Pi(d, s) | Val::Lam(d, s) => {
+                (0, merge(self.top(d), self.scope_top(s)), id_v, id_v)
+            }
+            Val::Let(d, x, b) => (0, merge(merge(self.top(d), self.top(x)), self.top(b)), 0, 0),
+            Val::Const(..) => (0, 0, id_v, 0),
+            Val::Sort(_) | Val::Small(_) | Val::Big(_) | Val::Str(_) | Val::Bytes(_) => {
+                (0, 0, id_v, id_v)
+            }
         };
         self.h.slots.push(ValEntry {
             val: t,
-            memo: Memo {
-                ty,
-                top,
-                ..Default::default()
-            },
+            memo: Memo { ty, step, wh, top },
         });
-        self.h.uf_parent.push(id as V);
-        id as V
+        self.h.uf_parent.push(id_v);
+        id_v
     }
 
     #[inline(always)]
@@ -513,6 +550,19 @@ impl<'a> Check<'a> {
         let f_s = f_start as usize;
         let f_n = f_len as usize;
         let total = f_n + xs.len();
+        if total <= 6 {
+            let mut buf = [0u32; 6];
+            buf[..f_n].copy_from_slice(&self.h.args[f_s..f_s + f_n]);
+            buf[f_n..total].copy_from_slice(xs);
+            return match total {
+                2 => self.reg2(g, buf[0], buf[1]),
+                3 => self.reg_fixed::<3>(g, &[buf[0], buf[1], buf[2]]),
+                4 => self.reg_fixed::<4>(g, &[buf[0], buf[1], buf[2], buf[3]]),
+                5 => self.reg_fixed::<5>(g, &[buf[0], buf[1], buf[2], buf[3], buf[4]]),
+                6 => self.reg_fixed::<6>(g, &buf),
+                _ => unreachable!(),
+            };
+        }
         let f_args = &self.h.args[f_s..f_s + f_n];
         let hash = app_hash_two_slices(g, f_args, xs);
         let n = Self::arity_u32(total);
@@ -752,10 +802,122 @@ impl<'a> Check<'a> {
         id as V
     }
 
-    /// Zero-copy fixed-arity `Val::App` registration aliasing `self.h.args[span_start..+N]`.
+    /// Zero-copy 1-arg `Val::App` registration aliasing `self.h.args[span_start]`, fronted by `reg1_cache`.
+    #[inline]
+    fn reg_from_span_1(&mut self, f: V, span_start: usize) -> V {
+        let x0 = self.h.args[span_start];
+        debug_assert!(f != 0 && x0 != 0);
+        let key = u64::from(f) | (u64::from(x0) << 32);
+        let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let idx = (mixed >> (64 - crate::heap::REG1_CACHE_BITS)) as usize;
+        if let Some(cache) = self.h.reg1_cache.as_deref() {
+            let (ck, cv) = cache[idx];
+            if ck == key {
+                return cv;
+            }
+        }
+        self.reg_from_span_1_miss(f, span_start, x0, key, (mixed >> 32) as u32, idx)
+    }
+
+    #[inline(never)]
+    fn reg_from_span_1_miss(
+        &mut self,
+        f: V,
+        span_start: usize,
+        x0: V,
+        key: u64,
+        hash: u32,
+        idx: usize,
+    ) -> V {
+        let slots = &self.h.slots;
+        let args = &self.h.args;
+        let id = slots.len();
+        let v = if let Some(existing) = self.h.ids.register(
+            id,
+            hash,
+            |j| matches!(slots[j].val, Val::App(g, start, 1) if f == g && args[start as usize] == x0),
+        ) {
+            existing
+        } else {
+            let top = merge(self.top(f), self.top(x0));
+            assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+            let start = u32::try_from(span_start).unwrap_or_else(|_| Self::args_offset_overflow());
+            self.h.slots.push(ValEntry {
+                val: Val::App(f, start, 1),
+                memo: Memo {
+                    top,
+                    ..Default::default()
+                },
+            });
+            self.h.uf_parent.push(id as V);
+            id as V
+        };
+        let cache = self.h.reg1_cache.get_or_insert_with(Heap::alloc_reg1_cache);
+        cache[idx] = (key, v);
+        v
+    }
+
+    /// Zero-copy 2-arg `Val::App` registration aliasing `self.h.args[span_start..+2]`, fronted by `reg2_cache`.
+    #[inline]
+    fn reg_from_span_2(&mut self, f: V, span_start: usize) -> V {
+        let x0 = self.h.args[span_start];
+        let x1 = self.h.args[span_start + 1];
+        debug_assert!(f != 0 && x0 != 0 && x1 != 0);
+        let h0 = (u64::from(f) | (u64::from(x0) << 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mixed = (h0 ^ u64::from(x1)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let idx = (mixed >> (64 - crate::heap::REG2_CACHE_BITS)) as usize;
+        if let Some(cache) = self.h.reg2_cache.as_deref() {
+            let s = &cache[idx];
+            if s.f == f && s.x0 == x0 && s.x1 == x1 {
+                return s.v;
+            }
+        }
+        self.reg_from_span_2_miss(f, span_start, x0, x1, (mixed >> 32) as u32, idx)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn reg_from_span_2_miss(
+        &mut self,
+        f: V,
+        span_start: usize,
+        x0: V,
+        x1: V,
+        hash: u32,
+        idx: usize,
+    ) -> V {
+        let slots = &self.h.slots;
+        let args = &self.h.args;
+        let id = slots.len();
+        let v = if let Some(existing) = self.h.ids.register(id, hash, |j| {
+            matches!(slots[j].val, Val::App(g, start, 2)
+                if f == g && args[start as usize] == x0 && args[start as usize + 1] == x1)
+        }) {
+            existing
+        } else {
+            let top = merge(merge(self.top(f), self.top(x0)), self.top(x1));
+            assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+            let start = u32::try_from(span_start).unwrap_or_else(|_| Self::args_offset_overflow());
+            self.h.slots.push(ValEntry {
+                val: Val::App(f, start, 2),
+                memo: Memo {
+                    top,
+                    ..Default::default()
+                },
+            });
+            self.h.uf_parent.push(id as V);
+            id as V
+        };
+        let cache = self.h.reg2_cache.get_or_insert_with(Heap::alloc_reg2_cache);
+        cache[idx] = crate::heap::Reg2Slot { f, x0, x1, v };
+        v
+    }
+
+    /// Zero-copy fixed-arity `3..=6` `Val::App` registration aliasing `self.h.args[span_start..+N]`,
+    /// fronted by `reg36_cache`.
     #[inline]
     fn reg_from_span_fixed<const N: usize>(&mut self, f: V, span_start: usize) -> V {
-        debug_assert!(N >= 1);
+        debug_assert!((3..=6).contains(&N));
         let xs: [V; N] = self.h.args[span_start..span_start + N].try_into().unwrap();
         let mut h = app_hash_init(f, xs[0]);
         let mut i = 1;
@@ -766,31 +928,60 @@ impl<'a> Check<'a> {
         if i < N {
             h = app_hash_step(h, xs[i]);
         }
+        let hash = app_hash_finish(h);
+        let idx = (hash >> (32 - crate::heap::REG36_CACHE_BITS)) as usize;
+        if let Some(cache) = self.h.reg36_cache.as_deref() {
+            let s = &cache[idx];
+            if s.f == f && s.xs[..N] == xs && (N >= 6 || s.xs[N] == 0) {
+                return s.v;
+            }
+        }
+        self.reg_from_span_fixed36_miss::<N>(f, span_start, &xs, hash, idx)
+    }
+
+    #[inline(never)]
+    fn reg_from_span_fixed36_miss<const N: usize>(
+        &mut self,
+        f: V,
+        span_start: usize,
+        xs: &[V; N],
+        hash: u32,
+        idx: usize,
+    ) -> V {
         let n = N as u32;
         let slots = &self.h.slots;
         let args = &self.h.args;
         let id = slots.len();
-        if let Some(existing) = self.h.ids.register(id, app_hash_finish(h), |j| {
+        let v = if let Some(existing) = self.h.ids.register(id, hash, |j| {
             matches!(slots[j].val, Val::App(g, start, k)
-                if f == g && n == k && args[start as usize..start as usize + N] == xs)
+                if f == g && n == k && args[start as usize..start as usize + N] == *xs)
         }) {
-            return existing;
-        }
-        let mut top = self.top(f);
-        for &x in &xs {
-            top = merge(top, self.top(x));
-        }
-        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
-        let start = u32::try_from(span_start).unwrap_or_else(|_| Self::args_offset_overflow());
-        self.h.slots.push(ValEntry {
-            val: Val::App(f, start, n),
-            memo: Memo {
-                top,
-                ..Default::default()
-            },
-        });
-        self.h.uf_parent.push(id as V);
-        id as V
+            existing
+        } else {
+            let mut top = self.top(f);
+            for &x in xs {
+                top = merge(top, self.top(x));
+            }
+            assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+            let start = u32::try_from(span_start).unwrap_or_else(|_| Self::args_offset_overflow());
+            self.h.slots.push(ValEntry {
+                val: Val::App(f, start, n),
+                memo: Memo {
+                    top,
+                    ..Default::default()
+                },
+            });
+            self.h.uf_parent.push(id as V);
+            id as V
+        };
+        let mut slot = crate::heap::Reg36Slot { f, xs: [0; 6], v };
+        slot.xs[..N].copy_from_slice(xs);
+        let cache = self
+            .h
+            .reg36_cache
+            .get_or_insert_with(Heap::alloc_reg36_cache);
+        cache[idx] = slot;
+        v
     }
 
     /// Zero-copy `Val::App` registration for `f` applied to `args[span_start..+span_len]` plus one extra arg.
@@ -856,6 +1047,19 @@ impl<'a> Check<'a> {
         let f_s = f_start as usize;
         let f_n = f_len as usize;
         let total = f_n + span_len;
+        if total <= 6 {
+            let mut buf = [0u32; 6];
+            buf[..f_n].copy_from_slice(&self.h.args[f_s..f_s + f_n]);
+            buf[f_n..total].copy_from_slice(&self.h.args[span_start..span_start + span_len]);
+            return match total {
+                2 => self.reg2(g, buf[0], buf[1]),
+                3 => self.reg_fixed::<3>(g, &[buf[0], buf[1], buf[2]]),
+                4 => self.reg_fixed::<4>(g, &[buf[0], buf[1], buf[2], buf[3]]),
+                5 => self.reg_fixed::<5>(g, &[buf[0], buf[1], buf[2], buf[3], buf[4]]),
+                6 => self.reg_fixed::<6>(g, &buf),
+                _ => unreachable!(),
+            };
+        }
         let f_args = &self.h.args[f_s..f_s + f_n];
         let s_args = &self.h.args[span_start..span_start + span_len];
         let hash = app_hash_two_slices(g, f_args, s_args);
@@ -904,10 +1108,12 @@ impl<'a> Check<'a> {
             return self.apps_from_span_extend(f, g, f_start, f_len, span_start, span_len);
         }
         match span_len {
-            1 => self.reg_from_span_fixed::<1>(f, span_start),
-            2 => self.reg_from_span_fixed::<2>(f, span_start),
+            1 => self.reg_from_span_1(f, span_start),
+            2 => self.reg_from_span_2(f, span_start),
             3 => self.reg_from_span_fixed::<3>(f, span_start),
             4 => self.reg_from_span_fixed::<4>(f, span_start),
+            5 => self.reg_from_span_fixed::<5>(f, span_start),
+            6 => self.reg_from_span_fixed::<6>(f, span_start),
             _ => self.reg_from_span(f, span_start, span_len),
         }
     }
@@ -1653,5 +1859,130 @@ impl<'a> Check<'a> {
         debug_assert!(self.last_err.is_none());
         self.h.maybe_clear();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod span_cache_and_irred_memo_tests {
+    use super::*;
+    use crate::arena::intern::GlobalArena;
+    use crate::compute::SharedNaturals;
+    use crate::nat::Primitives;
+    use crate::source::OwnedProgram;
+    use crate::types::{Decl, DefinitionSafety, LevelId, NameId, ReducibilityHints};
+    use crate::{CheckPolicy, Scope};
+
+    #[test]
+    fn apps_from_span_and_extend_share_reg_caches_and_alias_zero_copy() {
+        let mut arena = GlobalArena::new();
+        let n_f = arena.intern_name_str(NameId::ANONYMOUS, "f");
+        let n_g = arena.intern_name_str(NameId::ANONYMOUS, "g");
+        arena.finalize_readonly();
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&arena);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+
+        let f = c.v_const(n_f.0, 0);
+        let g = c.v_const(n_g.0, 0);
+        let xs: [V; 6] = [
+            c.v(Val::Small(10)),
+            c.v(Val::Small(20)),
+            c.v(Val::Small(30)),
+            c.v(Val::Small(40)),
+            c.v(Val::Small(50)),
+            c.v(Val::Small(60)),
+        ];
+
+        // Create a source span via `apps(g, &xs)`.
+        let src_app = c.apps(g, &xs);
+        let (span_start, span_len) = c.arg_span(src_app);
+        assert_eq!(span_len, 6);
+
+        // 1. `apps_from_span` for arities 1..=6 must alias `span_start` zero-copy on miss
+        //    AND match `apps(f, &xs[..k])` via `reg1`/`reg2`/`reg36` cache hits!
+        for k in 1..=6 {
+            let args_len_before = c.h.args.len();
+            let v_span = c.apps_from_span(f, span_start, k);
+            assert_eq!(
+                c.h.args.len(),
+                args_len_before,
+                "apps_from_span(arity={k}) must alias span zero-copy without growing h.args"
+            );
+            let v_direct = c.apps(f, &xs[..k]);
+            assert_eq!(v_span, v_direct, "cache parity mismatch for arity={k}");
+            // Repeat `apps_from_span` to exercise the direct-mapped cache hit path.
+            assert_eq!(c.apps_from_span(f, span_start, k), v_direct);
+        }
+
+        // 2. `apps_extend` and `apps_from_span_extend` for total arities 2..=6 must hit
+        //    the exact same `Val` IDs produced by `apps`.
+        for split in 1..6 {
+            let prefix = c.apps(f, &xs[..split]);
+            for total in (split + 1)..=6 {
+                let expected = c.apps(f, &xs[..total]);
+                let via_extend = c.apps(prefix, &xs[split..total]);
+                let via_span_extend = c.apps_from_span(prefix, span_start + split, total - split);
+                assert_eq!(via_extend, expected, "apps_extend({split}->{total})");
+                assert_eq!(
+                    via_span_extend, expected,
+                    "apps_from_span_extend({split}->{total})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn irred_memo_init_preserves_core_whnf_and_const_delta() {
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let l1 = arena.intern_level(crate::types::LevelNode::Succ(LevelId::ZERO));
+        let type0 = arena.intern_sort(l1);
+        let n_def = arena.intern_name_str(NameId::ANONYMOUS, "my_def");
+        arena.push_decl(Decl::Definition {
+            name: n_def,
+            level_params: Box::new([]),
+            ty: type0,
+            val: prop,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_def]),
+        });
+        arena.finalize_readonly();
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&arena);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        c.limit = view.decls.len() as u32;
+
+        let v_prop = c.v(Val::Sort(0));
+        let v_l1 = c.h.levels.succ(0);
+        let v_type0 = c.v(Val::Sort(v_l1));
+        let v_loc = c.v_local(7, v_prop);
+        let v_lam = c.v_lam(v_prop, Scope(ABS | v_loc, v_prop));
+        let v_pi = c.v_pi(v_prop, Scope(ABS | v_loc, v_prop));
+        let v_small = c.v(Val::Small(42));
+
+        // Structurally irreducible variants have `memo.core(v) == v` and `memo.wh_raw() == v` immediately.
+        for v in [v_type0, v_loc, v_lam, v_pi, v_small] {
+            let m = c.h.slots[v as usize].memo;
+            assert_eq!(m.core(v), v);
+            assert_eq!(m.wh_raw(), v);
+            assert_eq!(c.core(v).unwrap(), v);
+            assert_eq!(c.whnf(v).unwrap(), v);
+        }
+
+        // `Val::Const` has `memo.core(v) == v` immediately, `memo.delta() == 0`, `memo.wh_raw() == 0`,
+        // and still unfolds cleanly via `delta()` and `whnf()`.
+        let v_def = c.v_const(n_def.0, 0);
+        let m_def = c.h.slots[v_def as usize].memo;
+        assert_eq!(m_def.core(v_def), v_def);
+        assert_eq!(m_def.delta(), 0);
+        assert_eq!(m_def.wh_raw(), 0);
+        assert_eq!(c.delta(v_def).unwrap(), v_prop);
+        assert_eq!(c.whnf(v_def).unwrap(), v_prop);
+        assert_eq!(c.core(v_def).unwrap(), v_def);
     }
 }
