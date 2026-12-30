@@ -1378,7 +1378,8 @@ impl<S: NdjsonSink> NdjsonParser<S> {
 
     /// Word-level fixed-template decoder for canonical `const` records with 0, 1, or 2 universe
     /// level arguments (`{"const":{"name":N,"us":[...]},"ie":I}\n`) when `rest.len() >= 72` and
-    /// `ie.tot >= 8`. Falls back cleanly (`None`) for >=3 levels, >=9-digit IDs, or short tails.
+    /// `ie.tot >= 8`, continuing inline into `fast_const_many` for `>= 3` levels. Falls back
+    /// cleanly (`None`) for `>= 9`-digit IDs or short tails.
     #[inline(always)]
     fn fast_const_word<'a>(&mut self, rest: &'a [u8], ie: &AsciiIe, cur: u32) -> Option<&'a [u8]> {
         const PFX0: u64 = u64::from_le_bytes(*b"{\"const\"");

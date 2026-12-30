@@ -2084,23 +2084,28 @@ fn compact_ascii_ie_24b_swar_name_64_and_const_many_edge_cases() {
     ndjson.push_str("{\"def\":{\"all\":[8],\"hints\":{\"regular\":1},\"levelParams\":[1,2,3],\"name\":8,\"safety\":\"safe\",\"type\":0,\"value\":100001}}\n");
     ndjson.push_str("{\"def\":{\"all\":[7],\"hints\":{\"regular\":1},\"levelParams\":[1,2,3,4],\"name\":7,\"safety\":\"safe\",\"type\":0,\"value\":100002}}\n");
     let prog_serial = parse_ndjson_direct(ndjson.as_bytes(), CheckPolicy::StrictArena).unwrap();
-    let mut cursor = std::io::Cursor::new(ndjson.as_bytes());
-    let (prog_par_res, _) = super::parallel::parse_ndjson_reader_direct_parallel(
-        &mut cursor,
-        ndjson.len(),
-        u64::MAX,
-        "<test>",
-        false,
-        CheckPolicy::StrictArena,
-        2,
-    )
-    .unwrap();
-    let prog_par = prog_par_res.unwrap();
     assert_eq!(prog_serial.name_count(), 9);
-    assert_eq!(prog_par.name_count(), 9);
     let (out_s, _) =
         check_direct_program(&prog_serial, crate::kernel::decl::CheckConfig::default());
-    let (out_p, _) = check_direct_program(&prog_par, crate::kernel::decl::CheckConfig::default());
     assert!(matches!(out_s, KernelOutcome::Accepted));
-    assert!(matches!(out_p, KernelOutcome::Accepted));
+
+    #[cfg(feature = "native-io")]
+    {
+        let mut cursor = std::io::Cursor::new(ndjson.as_bytes());
+        let (prog_par_res, _) = super::parallel::parse_ndjson_reader_direct_parallel(
+            &mut cursor,
+            ndjson.len(),
+            u64::MAX,
+            "<test>",
+            false,
+            CheckPolicy::StrictArena,
+            2,
+        )
+        .unwrap();
+        let prog_par = prog_par_res.unwrap();
+        assert_eq!(prog_par.name_count(), 9);
+        let (out_p, _) =
+            check_direct_program(&prog_par, crate::kernel::decl::CheckConfig::default());
+        assert!(matches!(out_p, KernelOutcome::Accepted));
+    }
 }
