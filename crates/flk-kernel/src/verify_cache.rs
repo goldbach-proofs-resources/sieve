@@ -742,6 +742,49 @@ impl Check<'_> {
     #[cfg(feature = "accel-vm")]
     #[cold]
     #[inline(never)]
+    pub(crate) fn verify_head_ret_hit(
+        &mut self,
+        f: V,
+        hdr: TeleHeader,
+        params: List,
+        us: List,
+        cached: V,
+    ) -> R<()> {
+        if !self.should_verify_cache_hit() {
+            return Ok(());
+        }
+        self.with_cache_verify_flags(false, false, true, |this| {
+            let mut sub = u32::MAX;
+            let expected = this.compute_tele_return_head_uncached(hdr, params, us, &mut sub);
+            if expected == 0 {
+                let err = this.take_err();
+                return Err(V2Error::invalid(
+                    "CACHE_VERIFY_MISMATCH",
+                    format!(
+                        "cache verification mismatch: head_ret_cache replay for {} failed: {err:?}",
+                        this.describe(f, 4),
+                    ),
+                ));
+            }
+            if expected == cached {
+                Ok(())
+            } else {
+                Err(V2Error::invalid(
+                    "CACHE_VERIFY_MISMATCH",
+                    format!(
+                        "cache verification mismatch: head_ret_cache hit {} != expected {} for {}",
+                        this.describe(cached, 4),
+                        this.describe(expected, 4),
+                        this.describe(f, 4),
+                    ),
+                ))
+            }
+        })
+    }
+
+    #[cfg(feature = "accel-vm")]
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn verify_def_plan_hit(
         &mut self,
@@ -1019,6 +1062,19 @@ impl Check<'_> {
         _base: V,
         _sname: Name,
         _field_idx: u32,
+        _cached: V,
+    ) -> R<()> {
+        Ok(())
+    }
+
+    #[cfg(feature = "accel-vm")]
+    #[inline(always)]
+    pub(crate) fn verify_head_ret_hit(
+        &mut self,
+        _f: V,
+        _hdr: TeleHeader,
+        _params: List,
+        _us: List,
         _cached: V,
     ) -> R<()> {
         Ok(())

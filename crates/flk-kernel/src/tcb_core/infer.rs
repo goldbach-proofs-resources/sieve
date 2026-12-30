@@ -1493,7 +1493,7 @@ impl Check<'_> {
                             }
                         } else {
                             let (next_i, ret_ty) =
-                                self.infer_app_tele_known(tele_id, d.params, us, i, n as usize);
+                                self.infer_app_tele_known(f, tele_id, d.params, us, i, n as usize);
                             if ret_ty == 0 {
                                 return 0;
                             }

@@ -83,9 +83,10 @@ const RET_SORT_PARAM: u8 = 3;
 const RET_SORT_SUCC_PARAM: u8 = 4;
 const RET_SORT_GENERAL: u8 = 5;
 const RET_MONO_CONST: u8 = 6;
-const RET_APP_CONST: u8 = 7;
-const RET_EXPR: u8 = 8;
-const RET_BINDER_FREE: u8 = 9;
+const RET_POLY_CONST: u8 = 7;
+const RET_APP_CONST: u8 = 8;
+const RET_EXPR: u8 = 9;
+const RET_BINDER_FREE: u8 = 10;
 
 /// 8-byte compiled telescope binder (8 binders per 64B cache line; only allocated for
 /// `all_binders_fast` telescopes).
@@ -523,6 +524,13 @@ impl Check<'_> {
                     && valid_const_in_decl_type(self.p, decl_ix, ret_node.a(), 0) =>
             {
                 (RET_MONO_CONST, ret_node.a(), 0)
+            }
+            TAG_CONST
+                if ret_node.b() != 0
+                    && valid_const_in_decl_type(self.p, decl_ix, ret_node.a(), ret_node.b())
+                    && level_list_declared_in(self.p, ret_node.b(), param_slice) =>
+            {
+                (RET_POLY_CONST, ret_node.a(), ret_node.b())
             }
             TAG_APP => {
                 if let Some(tapp) =
@@ -1006,9 +1014,93 @@ impl Check<'_> {
     }
 
     #[inline(always)]
+    pub(crate) fn compute_tele_return_head_uncached(
+        &mut self,
+        hdr: TeleHeader,
+        params: List,
+        us: List,
+        sub: &mut u32,
+    ) -> V {
+        match hdr.ret_kind {
+            RET_SORT_PARAM => {
+                let u0 = self.h.levels.lists.get(us)[hdr.ret_a as usize];
+                self.v(Val::Sort(u0))
+            }
+            RET_SORT_SUCC_PARAM => {
+                let u0 = self.h.levels.lists.get(us)[hdr.ret_a as usize];
+                let su0 = self.h.levels.succ(u0);
+                self.v(Val::Sort(su0))
+            }
+            RET_SORT_GENERAL => {
+                let s = self.tele_sub(params, us, sub);
+                match self.h.levels.instantiate(self.p, hdr.ret_a, s) {
+                    Ok(u) => self.v(Val::Sort(u)),
+                    Err(err) => self.fail_v(err),
+                }
+            }
+            RET_POLY_CONST => {
+                let s = self.tele_sub(params, us, sub);
+                match self.h.levels.apply(self.p, hdr.ret_b, s) {
+                    Ok(exp_us) => self.v_const(hdr.ret_a, exp_us),
+                    Err(err) => self.fail_v(err),
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    #[inline(never)]
+    fn eval_tele_return_head_miss(
+        &mut self,
+        f: V,
+        hdr: TeleHeader,
+        params: List,
+        us: List,
+        sub: &mut u32,
+        slot_idx: usize,
+    ) -> V {
+        let ty = self.compute_tele_return_head_uncached(hdr, params, us, sub);
+        if ty != 0 && !self.verify_bypass_v9_caches() {
+            let cache = self
+                .h
+                .head_ret_cache
+                .get_or_insert_with(crate::Heap::alloc_head_ret_cache);
+            cache[slot_idx] = (f, ty);
+        }
+        ty
+    }
+
+    #[inline(always)]
+    fn eval_tele_return_head_cached(
+        &mut self,
+        f: V,
+        hdr: TeleHeader,
+        params: List,
+        us: List,
+        sub: &mut u32,
+    ) -> V {
+        let slot_idx = (f.wrapping_mul(0x9e37_79b9) >> (32 - crate::heap::HEAD_RET_BITS)) as usize;
+        if !self.verify_bypass_v9_caches() {
+            if let Some(cache) = self.h.head_ret_cache.as_deref() {
+                let entry = cache[slot_idx];
+                if entry.0 == f {
+                    if self.verify_active() {
+                        if let Err(err) = self.verify_head_ret_hit(f, hdr, params, us, entry.1) {
+                            return self.fail_v(err);
+                        }
+                    }
+                    return entry.1;
+                }
+            }
+        }
+        self.eval_tele_return_head_miss(f, hdr, params, us, sub, slot_idx)
+    }
+
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn eval_tele_return(
         &mut self,
+        f: V,
         decl_ix: usize,
         hdr: TeleHeader,
         steps: usize,
@@ -1021,22 +1113,25 @@ impl Check<'_> {
             match hdr.ret_kind {
                 RET_BVAR => self.h.args[start + steps - 1 - hdr.ret_a as usize],
                 RET_SORT_PROP => 1,
-                RET_SORT_ONE => self.v(Val::Sort(1)),
+                RET_SORT_ONE => 2,
                 RET_SORT_PARAM => {
                     let u0 = self.h.levels.lists.get(us)[hdr.ret_a as usize];
-                    self.v(Val::Sort(u0))
+                    if u0 <= 1 {
+                        u0 + 1
+                    } else {
+                        self.eval_tele_return_head_cached(f, hdr, params, us, sub)
+                    }
                 }
                 RET_SORT_SUCC_PARAM => {
                     let u0 = self.h.levels.lists.get(us)[hdr.ret_a as usize];
-                    let su0 = self.h.levels.succ(u0);
-                    self.v(Val::Sort(su0))
-                }
-                RET_SORT_GENERAL => {
-                    let s = self.tele_sub(params, us, sub);
-                    match self.h.levels.instantiate(self.p, hdr.ret_a, s) {
-                        Ok(u) => self.v(Val::Sort(u)),
-                        Err(err) => self.fail_v(err),
+                    if u0 == 0 {
+                        2
+                    } else {
+                        self.eval_tele_return_head_cached(f, hdr, params, us, sub)
                     }
+                }
+                RET_SORT_GENERAL | RET_POLY_CONST => {
+                    self.eval_tele_return_head_cached(f, hdr, params, us, sub)
                 }
                 RET_MONO_CONST => self.v_const(hdr.ret_a, 0),
                 RET_APP_CONST => {
@@ -1200,7 +1295,7 @@ impl Check<'_> {
                 let matched = if op == SORT_PROP {
                     actual == 1
                 } else if op == SORT_ONE {
-                    matches!(self.node(actual), Val::Sort(1))
+                    actual == 2
                 } else if op < SORT_SUCC_PARAM_BASE {
                     matches!(self.node(actual), Val::Sort(act_u) if act_u == self.h.levels.lists.get(us)[(op - SORT_PARAM_BASE) as usize])
                 } else if op < SORT_GENERAL_BASE {
@@ -1262,7 +1357,7 @@ impl Check<'_> {
         } else {
             usize::MAX
         };
-        let ty = self.eval_tele_return(decl_ix, hdr, steps, start, params, us, &mut sub);
+        let ty = self.eval_tele_return(f, decl_ix, hdr, steps, start, params, us, &mut sub);
         (start + steps, ty)
     }
 
@@ -1270,6 +1365,7 @@ impl Check<'_> {
     #[inline(always)]
     pub(crate) fn infer_app_tele_known(
         &mut self,
+        f: V,
         tele_id: u32,
         params: List,
         us: List,
@@ -1280,7 +1376,7 @@ impl Check<'_> {
         let decl_ix = self.h.telescopes.decl_ixs[tele_id as usize] as usize;
         let steps = n.min(hdr.arity as usize);
         let mut sub = u32::MAX;
-        let ty = self.eval_tele_return(decl_ix, hdr, steps, start, params, us, &mut sub);
+        let ty = self.eval_tele_return(f, decl_ix, hdr, steps, start, params, us, &mut sub);
         (start + steps, ty)
     }
 
@@ -1516,7 +1612,7 @@ impl Check<'_> {
                 }
                 PAT_SORT => match pat.aux {
                     LVL_ZERO1 => cur_val == 1,
-                    LVL_ONE1 => matches!(self.node(cur_val), Val::Sort(1)),
+                    LVL_ONE1 => cur_val == 2,
                     LVL_PARAM1 => {
                         let u0 = self.h.levels.lists.get(us)[pat.p0 as usize];
                         matches!(self.node(cur_val), Val::Sort(au) if au == u0)
@@ -1916,46 +2012,19 @@ pub(crate) fn relocate_imported_tele(
     id
 }
 
-#[inline]
+#[inline(always)]
 fn pat_enabled() -> bool {
-    #[cfg(feature = "native-io")]
-    {
-        use std::sync::OnceLock;
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLK_NO_PAT").is_none())
-    }
-    #[cfg(not(feature = "native-io"))]
-    {
-        true
-    }
+    true
 }
 
-#[inline]
+#[inline(always)]
 fn bf_ret_enabled() -> bool {
-    #[cfg(feature = "native-io")]
-    {
-        use std::sync::OnceLock;
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLK_NO_BF_RET").is_none())
-    }
-    #[cfg(not(feature = "native-io"))]
-    {
-        true
-    }
+    true
 }
 
-#[inline]
+#[inline(always)]
 fn promote_ret_expr_enabled() -> bool {
-    #[cfg(feature = "native-io")]
-    {
-        use std::sync::OnceLock;
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("FLK_NO_PROMOTE_RET_EXPR").is_none())
-    }
-    #[cfg(not(feature = "native-io"))]
-    {
-        true
-    }
+    true
 }
 
 pub(crate) fn level_node_declared_in(
