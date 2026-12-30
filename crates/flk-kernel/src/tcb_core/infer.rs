@@ -1484,7 +1484,13 @@ impl Check<'_> {
                             }
                             if hdr.all_binders_fast != 0 {
                                 let (next_i, ret_ty) = self.infer_app_tele_fast_verify(
-                                    f, hdr, d.params, us, i, n as usize,
+                                    f,
+                                    decl_ix as usize,
+                                    hdr,
+                                    d.params,
+                                    us,
+                                    i,
+                                    n as usize,
                                 );
                                 if ret_ty == 0 {
                                     return 0;

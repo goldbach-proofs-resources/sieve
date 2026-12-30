@@ -599,9 +599,11 @@ impl Check<'_> {
     #[cfg(feature = "accel-vm")]
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn verify_fast_prefix_hit(
         &mut self,
         f: V,
+        decl_ix: usize,
         hdr: TeleHeader,
         params: List,
         us: List,
@@ -612,7 +614,8 @@ impl Check<'_> {
             return Ok(());
         }
         self.with_cache_verify_flags(false, false, true, |this| {
-            let (_, ty) = this.infer_app_tele_fast_verify(f, hdr, params, us, start, start_k);
+            let (_, ty) =
+                this.infer_app_tele_fast_verify(f, decl_ix, hdr, params, us, start, start_k);
             if ty == 0 {
                 let err = this.take_err();
                 return Err(V2Error::invalid(
@@ -1030,9 +1033,11 @@ impl Check<'_> {
 
     #[cfg(feature = "accel-vm")]
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn verify_fast_prefix_hit(
         &mut self,
         _f: V,
+        _decl_ix: usize,
         _hdr: TeleHeader,
         _params: List,
         _us: List,

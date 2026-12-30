@@ -1185,6 +1185,7 @@ impl Check<'_> {
     pub(crate) fn infer_app_tele_fast_verify(
         &mut self,
         f: V,
+        decl_ix: usize,
         hdr: TeleHeader,
         params: List,
         us: List,
@@ -1229,7 +1230,9 @@ impl Check<'_> {
                 }
             }
             if start_k > 0 && self.verify_active() {
-                if let Err(err) = self.verify_fast_prefix_hit(f, hdr, params, us, start, start_k) {
+                if let Err(err) =
+                    self.verify_fast_prefix_hit(f, decl_ix, hdr, params, us, start, start_k)
+                {
                     return (start, self.fail_v(err));
                 }
             }
@@ -1348,15 +1351,6 @@ impl Check<'_> {
             };
         }
 
-        let decl_ix = if hdr.ret_kind >= RET_EXPR {
-            if let Val::Const(cn, _) = self.node(f) {
-                self.p.by_name[cn as usize] as usize
-            } else {
-                usize::MAX
-            }
-        } else {
-            usize::MAX
-        };
         let ty = self.eval_tele_return(f, decl_ix, hdr, steps, start, params, us, &mut sub);
         (start + steps, ty)
     }
