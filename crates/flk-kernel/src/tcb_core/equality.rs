@@ -1068,6 +1068,8 @@ impl Check<'_> {
         Some(true)
     }
 
+    #[cold]
+    #[inline(never)]
     fn matching_projection(&mut self, field: V, original: V) -> R<Option<V>> {
         let Val::Proj(name, index, _) = self.node(field) else {
             return Ok(None);
@@ -1187,21 +1189,23 @@ impl Check<'_> {
         self.ok_opt(r)
     }
 
-    /// Cold reverse path-scan over spilled `eq_path_spill[spill_base..spill_base + spill_len]`.
+    /// Cold reverse path-scan over `eq_path_spill`, `path1`, and `path0` whenever a
+    /// head-bitmask hit (`check_b || check_a`) occurs during lazy delta reduction.
     /// Returns:
     /// - `None`: fatal error (stored in `self.last_err`)
-    /// - `Some(1)`: proved `a == b` (`return Some(true)`)
-    /// - `Some(2)`: speculation timed out (`break 'path_scan` with backoff updated)
-    /// - `Some(0)`: continue scanning inline `path1`/`path0`
+    /// - `Some(true)`: proved `a == b` (`return Some(true)`)
+    /// - `Some(false)`: continue comparison loop
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn compare_path_scan_spill(
+    fn compare_path_scan_opt(
         &mut self,
         a: V,
         b: V,
         spill_base: usize,
-        spill_len: usize,
+        path_len: usize,
+        path0: (V, V),
+        path1: (V, V),
         check_b: bool,
         check_a: bool,
         hb_head: V,
@@ -1209,19 +1213,53 @@ impl Check<'_> {
         spec_failed: &mut bool,
         spec_skip: &mut u32,
         spec_backoff: &mut u32,
-    ) -> Option<u8> {
-        for idx in (0..spill_len).rev() {
-            let (l, r) = self.h.eq_path_spill[spill_base + idx];
+    ) -> Option<bool> {
+        if path_len > 2 {
+            let spill_len = path_len - 2;
+            for idx in (0..spill_len).rev() {
+                let (l, r) = self.h.eq_path_spill[spill_base + idx];
+                if check_b && l != a && self.head(l) == hb_head {
+                    let steps_before = self.steps;
+                    let rs = self.speculate(l, b, true);
+                    match self.try_opt(rs)? {
+                        Some(true) => return Some(true),
+                        None if self.steps > steps_before => {
+                            *spec_failed = true;
+                            *spec_skip = *spec_backoff;
+                            *spec_backoff = spec_backoff.saturating_mul(2).min(1024);
+                            return Some(false);
+                        }
+                        _ => {}
+                    }
+                }
+                if check_a && r != b && self.head(r) == ha_head {
+                    let steps_before = self.steps;
+                    let rs = self.speculate(a, r, true);
+                    match self.try_opt(rs)? {
+                        Some(true) => return Some(true),
+                        None if self.steps > steps_before => {
+                            *spec_failed = true;
+                            *spec_skip = *spec_backoff;
+                            *spec_backoff = spec_backoff.saturating_mul(2).min(1024);
+                            return Some(false);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if path_len > 1 {
+            let (l, r) = path1;
             if check_b && l != a && self.head(l) == hb_head {
                 let steps_before = self.steps;
                 let rs = self.speculate(l, b, true);
                 match self.try_opt(rs)? {
-                    Some(true) => return Some(1),
+                    Some(true) => return Some(true),
                     None if self.steps > steps_before => {
                         *spec_failed = true;
                         *spec_skip = *spec_backoff;
                         *spec_backoff = spec_backoff.saturating_mul(2).min(1024);
-                        return Some(2);
+                        return Some(false);
                     }
                     _ => {}
                 }
@@ -1230,17 +1268,426 @@ impl Check<'_> {
                 let steps_before = self.steps;
                 let rs = self.speculate(a, r, true);
                 match self.try_opt(rs)? {
-                    Some(true) => return Some(1),
+                    Some(true) => return Some(true),
                     None if self.steps > steps_before => {
                         *spec_failed = true;
                         *spec_skip = *spec_backoff;
                         *spec_backoff = spec_backoff.saturating_mul(2).min(1024);
-                        return Some(2);
+                        return Some(false);
                     }
                     _ => {}
                 }
             }
         }
+        let (l, r) = path0;
+        if check_b && l != a && self.head(l) == hb_head {
+            let steps_before = self.steps;
+            let rs = self.speculate(l, b, true);
+            match self.try_opt(rs)? {
+                Some(true) => return Some(true),
+                None if self.steps > steps_before => {
+                    *spec_failed = true;
+                    *spec_skip = *spec_backoff;
+                    *spec_backoff = spec_backoff.saturating_mul(2).min(1024);
+                    return Some(false);
+                }
+                _ => {}
+            }
+        }
+        if check_a && r != b && self.head(r) == ha_head {
+            let steps_before = self.steps;
+            let rs = self.speculate(a, r, true);
+            match self.try_opt(rs)? {
+                Some(true) => return Some(true),
+                None if self.steps > steps_before => {
+                    *spec_failed = true;
+                    *spec_skip = *spec_backoff;
+                    *spec_backoff = spec_backoff.saturating_mul(2).min(1024);
+                    return Some(false);
+                }
+                _ => {}
+            }
+        }
+        Some(false)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compare_scalar_compute_opt(
+        &mut self,
+        a: &mut V,
+        b: &mut V,
+        observed: &mut bool,
+    ) -> Option<bool> {
+        if !(self.budget == u64::MAX || self.has_compute_budget()) {
+            return Some(false);
+        }
+        let candidate = |c: &Self, term: V, other: V| match c.node(term) {
+            Val::App(..) | Val::Let(..) | Val::Proj(..) => {
+                c.top(term) == 0 || (c.numeric(term) && matches!(c.node(other), Val::Small(_)))
+            }
+            Val::Const(k, 0) => !c.is_scalar(term) && (c.p.name_flag(k) & NAME_FLAG_DEF) != 0,
+            Val::Const(..)
+            | Val::Sort(_)
+            | Val::Local(..)
+            | Val::Pi(..)
+            | Val::Lam(..)
+            | Val::Small(_)
+            | Val::Big(_)
+            | Val::Str(_)
+            | Val::Bytes(_) => false,
+        };
+        if self.is_scalar(*a) && candidate(self, *b, *a) {
+            *observed = true;
+            let rc = self.compute(*b);
+            if let Some(v) = self.try_opt(rc)? {
+                if v != *b {
+                    self.eq_impure = true;
+                    *b = v;
+                    return Some(true);
+                }
+            }
+        } else if self.is_scalar(*b) && candidate(self, *a, *b) {
+            *observed = true;
+            let rc = self.compute(*a);
+            if let Some(v) = self.try_opt(rc)? {
+                if v != *a {
+                    self.eq_impure = true;
+                    *a = v;
+                    return Some(true);
+                }
+            }
+        }
+        Some(false)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn compare_separated_opt(
+        &mut self,
+        a: V,
+        b: V,
+        ha: Option<u32>,
+        hb: Option<u32>,
+        local_steps: u64,
+        spec_failed: bool,
+        sep_tested: &mut bool,
+    ) -> Option<bool> {
+        if !(self.budget == u64::MAX || self.has_compute_budget()) {
+            return Some(false);
+        }
+        let closed_pair = self.top(a) == 0 && self.top(b) == 0;
+        let trigger = if closed_pair {
+            if local_steps >= 3072 {
+                true
+            } else if ha.is_some()
+                && hb.is_some()
+                && matches!(
+                    (self.node(a), self.node(b)),
+                    (Val::Const(_, 0), Val::Const(_, 0))
+                )
+            {
+                let rt = self.known_type(a);
+                let t = self.try_opt(rt)?;
+                if matches!(self.node(self.head(t)), Val::Const(k, _) if self.structure(k).is_some())
+                {
+                    let rtb = self.known_type(b);
+                    self.try_opt(rtb)? == t
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            spec_failed || local_steps >= 3072
+        };
+        if trigger {
+            *sep_tested = true;
+            if self.separated(a, b) {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    /// Outlined numeric reduction step inside `compare_opt` (executed only when `na || nb`).
+    /// Returns:
+    /// - `None`: fatal error (stored in `self.last_err`)
+    /// - `Some(0)`: continue comparison with updated `(a, b, ha, hb)`
+    /// - `Some(1)`: `continue` loop immediately (`a` or `b` stepped)
+    /// - `Some(2)`: disproved (`return Some(false)`)
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn compare_numeric_step_opt(
+        &mut self,
+        a: &mut V,
+        b: &mut V,
+        na: bool,
+        nb: bool,
+        ha: &mut Option<u32>,
+        da: u32,
+        hb: &mut Option<u32>,
+        db: u32,
+        observed: &mut bool,
+    ) -> Option<u8> {
+        if !*observed
+            && self.steps >= 3072
+            && !self.in_speculate
+            && self.has_compute_budget()
+            && self.top(*a) == 0
+            && self.top(*b) == 0
+        {
+            *observed = true;
+            let rx = self.compute(*a);
+            if let Some(x) = self.try_opt(rx)? {
+                if self.is_scalar(x) {
+                    let ry = self.compute(*b);
+                    if let Some(y) = self.try_opt(ry)? {
+                        if self.is_scalar(y) {
+                            self.eq_impure = true;
+                            *a = x;
+                            *b = y;
+                            return Some(1);
+                        }
+                    }
+                }
+            }
+        }
+
+        if na && self.prim.nat_pred != 0 && matches!(self.node(*b), Val::App(_, _, 1)) {
+            let rs = self.step_nat_sub_against_pred(*a, *b);
+            if let Some(stepped) = self.try_opt(rs)? {
+                if !self.tick_step_ok() {
+                    return None;
+                }
+                *a = stepped;
+                return Some(1);
+            }
+        }
+        if nb && self.prim.nat_pred != 0 && matches!(self.node(*a), Val::App(_, _, 1)) {
+            let rs = self.step_nat_sub_against_pred(*b, *a);
+            if let Some(stepped) = self.try_opt(rs)? {
+                if !self.tick_step_ok() {
+                    return None;
+                }
+                *b = stepped;
+                return Some(1);
+            }
+        }
+
+        if na && !nb && hb.is_some() {
+            if !self.tick_step_ok() {
+                return None;
+            }
+            let next_b = self.delta_v_with_decl(*b, db);
+            if next_b == 0 {
+                return None;
+            }
+            *b = next_b;
+            return Some(1);
+        }
+        if nb && !na && ha.is_some() {
+            if !self.tick_step_ok() {
+                return None;
+            }
+            let next_a = self.delta_v_with_decl(*a, da);
+            if next_a == 0 {
+                return None;
+            }
+            *a = next_a;
+            return Some(1);
+        }
+
+        if na && self.is_nat_pow_app(*a) {
+            let rd = self.disprove_nat_pow_eq(*a, *b);
+            if self.try_opt(rd)? {
+                return Some(2);
+            }
+        }
+        if nb && self.is_nat_pow_app(*b) {
+            let rd = self.disprove_nat_pow_eq(*b, *a);
+            if self.try_opt(rd)? {
+                return Some(2);
+            }
+        }
+
+        let closed = self.top(*a) == 0 && self.top(*b) == 0;
+        let try_nat_a = na
+            && ((closed && self.allow_reduce_nat(*a, *b))
+                || matches!(self.node(self.head(*a)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub) || (self.p.v320 && k != 0 && (k == self.prim.byte_array_size || k == self.prim.byte_array_get_as_nat))));
+        if try_nat_a && nb && self.is_nat_pow_app(*a) && !self.is_nat_pow_app(*b) {
+            let try_nat_b_early = (closed && self.allow_reduce_nat(*b, *a))
+                || matches!(self.node(self.head(*b)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub) || (self.p.v320 && k != 0 && (k == self.prim.byte_array_size || k == self.prim.byte_array_get_as_nat)));
+            if try_nat_b_early {
+                let rn = self.reduce_nat(*b);
+                match self.try_opt(rn)? {
+                    NatStep::Reduced(v) if v != *b => {
+                        *b = v;
+                        return Some(1);
+                    }
+                    NatStep::DeferDelta => {
+                        *hb = None;
+                    }
+                    NatStep::Reduced(_) | NatStep::Fallback => {}
+                }
+            }
+        }
+        if try_nat_a {
+            let rn = self.reduce_nat(*a);
+            match self.try_opt(rn)? {
+                NatStep::Reduced(v) if v != *a => {
+                    *a = v;
+                    return Some(1);
+                }
+                NatStep::DeferDelta => {
+                    *ha = None;
+                }
+                NatStep::Reduced(_) | NatStep::Fallback => {}
+            }
+        }
+        let try_nat_b = nb
+            && ((closed && self.allow_reduce_nat(*b, *a))
+                || matches!(self.node(self.head(*b)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub) || (self.p.v320 && k != 0 && (k == self.prim.byte_array_size || k == self.prim.byte_array_get_as_nat))));
+        if try_nat_b {
+            let rn = self.reduce_nat(*b);
+            match self.try_opt(rn)? {
+                NatStep::Reduced(v) if v != *b => {
+                    *b = v;
+                    return Some(1);
+                }
+                NatStep::DeferDelta => {
+                    *hb = None;
+                }
+                NatStep::Reduced(_) | NatStep::Fallback => {}
+            }
+        }
+        Some(0)
+    }
+
+    /// Outlined fallback for stuck non-delta terms (`expand_literal`, `v320` partial recursor
+    /// eta, `struct_eta`, and `unit_like` type collapse).
+    /// Returns:
+    /// - `None`: fatal error (stored in `self.last_err`)
+    /// - `Some(0)`: `false` (`return Some(false)`)
+    /// - `Some(1)`: `true` (`return Some(true)`)
+    /// - `Some(2)`: unit-like type comparison rewrite (`a = *out_a`, `b = *out_b`, reset path & continue)
+    #[cold]
+    #[inline(never)]
+    fn compare_stuck_fallback_opt(
+        &mut self,
+        a: V,
+        b: V,
+        out_a: &mut V,
+        out_b: &mut V,
+    ) -> Option<u8> {
+        match (self.node(a), self.node(b)) {
+            (Val::Small(_) | Val::Big(_), _) => {
+                let rx = self.expand_literal(a);
+                let x = self.try_opt(rx)?;
+                return if x == a {
+                    Some(0)
+                } else {
+                    Some(u8::from(self.eq_args_opt(x, b)?))
+                };
+            }
+            (Val::Str(_), _) if !self.p.v320 => {
+                let rx = self.expand_literal(a);
+                let x = self.try_opt(rx)?;
+                return if x == a {
+                    Some(0)
+                } else {
+                    Some(u8::from(self.eq_args_opt(x, b)?))
+                };
+            }
+            (_, Val::Small(_) | Val::Big(_)) => {
+                let ry = self.expand_literal(b);
+                let y = self.try_opt(ry)?;
+                return if y == b {
+                    Some(0)
+                } else {
+                    Some(u8::from(self.eq_args_opt(a, y)?))
+                };
+            }
+            (_, Val::Str(_)) if !self.p.v320 => {
+                let ry = self.expand_literal(b);
+                let y = self.try_opt(ry)?;
+                return if y == b {
+                    Some(0)
+                } else {
+                    Some(u8::from(self.eq_args_opt(a, y)?))
+                };
+            }
+            _ => {}
+        }
+
+        if self.p.v320 {
+            if self.is_rec_head(b) {
+                let re = self.eta_expand_iota_reduce_recursor(b);
+                if let Some(new_b) = self.try_opt(re)? {
+                    self.eq_impure = true;
+                    if self.eq_opt(a, new_b)? {
+                        return Some(1);
+                    }
+                }
+            }
+            if self.is_rec_head(a) {
+                let re = self.eta_expand_iota_reduce_recursor(a);
+                if let Some(new_a) = self.try_opt(re)? {
+                    self.eq_impure = true;
+                    if self.eq_opt(new_a, b)? {
+                        return Some(1);
+                    }
+                }
+            }
+        }
+
+        if self.is_struct_ctor_head(a) {
+            let rs1 = self.struct_eta(a, b);
+            if self.try_opt(rs1)? {
+                self.eq_impure = true;
+                return Some(1);
+            }
+        }
+        if self.is_struct_ctor_head(b) {
+            let rs2 = self.struct_eta(b, a);
+            if self.try_opt(rs2)? {
+                self.eq_impure = true;
+                return Some(1);
+            }
+        }
+
+        if !self.not_unit_like_val(a) && !self.not_unit_like_val(b) {
+            let ty = self.known_type_v(a);
+            if ty == 0 {
+                return None;
+            }
+            let w = self.whnf_v(ty);
+            if w == 0 {
+                return None;
+            }
+            let is_unit = if self.p.v320 {
+                let ru = self.is_unit_like(w);
+                self.try_opt(ru)?
+            } else if let Val::Const(n, _) = self.node(self.head(w)) {
+                matches!(self.structure(n), Some((_, 0)))
+            } else {
+                false
+            };
+            if is_unit {
+                self.eq_impure = true;
+                let t = self.known_type_v(b);
+                if t == 0 {
+                    return None;
+                }
+                *out_a = w;
+                *out_b = t;
+                return Some(2);
+            }
+        }
+
         Some(0)
     }
 
@@ -1451,88 +1898,24 @@ impl Check<'_> {
                 };
                 let check_b = hb_head != 0 && (path_heads_l & (1u64 << (hb_head & 63))) != 0;
                 let check_a = ha_head != 0 && (path_heads_r & (1u64 << (ha_head & 63))) != 0;
-                if check_b || check_a {
-                    'path_scan: {
-                        if path_len > 2 {
-                            match self.compare_path_scan_spill(
-                                a,
-                                b,
-                                spill_base,
-                                path_len - 2,
-                                check_b,
-                                check_a,
-                                hb_head,
-                                ha_head,
-                                &mut spec_failed,
-                                &mut spec_skip,
-                                &mut spec_backoff,
-                            )? {
-                                1 => return Some(true),
-                                2 => break 'path_scan,
-                                _ => {}
-                            }
-                        }
-                        if path_len > 1 {
-                            let (l, r) = path1;
-                            if check_b && l != a && self.head(l) == hb_head {
-                                let steps_before = self.steps;
-                                let rs = self.speculate(l, b, true);
-                                match self.try_opt(rs)? {
-                                    Some(true) => return Some(true),
-                                    None if self.steps > steps_before => {
-                                        spec_failed = true;
-                                        spec_skip = spec_backoff;
-                                        spec_backoff = spec_backoff.saturating_mul(2).min(1024);
-                                        break 'path_scan;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            if check_a && r != b && self.head(r) == ha_head {
-                                let steps_before = self.steps;
-                                let rs = self.speculate(a, r, true);
-                                match self.try_opt(rs)? {
-                                    Some(true) => return Some(true),
-                                    None if self.steps > steps_before => {
-                                        spec_failed = true;
-                                        spec_skip = spec_backoff;
-                                        spec_backoff = spec_backoff.saturating_mul(2).min(1024);
-                                        break 'path_scan;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        let (l, r) = path0;
-                        if check_b && l != a && self.head(l) == hb_head {
-                            let steps_before = self.steps;
-                            let rs = self.speculate(l, b, true);
-                            match self.try_opt(rs)? {
-                                Some(true) => return Some(true),
-                                None if self.steps > steps_before => {
-                                    spec_failed = true;
-                                    spec_skip = spec_backoff;
-                                    spec_backoff = spec_backoff.saturating_mul(2).min(1024);
-                                    break 'path_scan;
-                                }
-                                _ => {}
-                            }
-                        }
-                        if check_a && r != b && self.head(r) == ha_head {
-                            let steps_before = self.steps;
-                            let rs = self.speculate(a, r, true);
-                            match self.try_opt(rs)? {
-                                Some(true) => return Some(true),
-                                None if self.steps > steps_before => {
-                                    spec_failed = true;
-                                    spec_skip = spec_backoff;
-                                    spec_backoff = spec_backoff.saturating_mul(2).min(1024);
-                                    break 'path_scan;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
+                if (check_b || check_a)
+                    && self.compare_path_scan_opt(
+                        a,
+                        b,
+                        spill_base,
+                        path_len,
+                        path0,
+                        path1,
+                        check_b,
+                        check_a,
+                        hb_head,
+                        ha_head,
+                        &mut spec_failed,
+                        &mut spec_skip,
+                        &mut spec_backoff,
+                    )?
+                {
+                    return Some(true);
                 }
             }
             prev_a = a;
@@ -1556,47 +1939,10 @@ impl Check<'_> {
 
             if !observed
                 && !self.in_speculate
-                && (self.budget == u64::MAX || self.has_compute_budget())
+                && (self.is_scalar(a) || self.is_scalar(b))
+                && self.compare_scalar_compute_opt(&mut a, &mut b, &mut observed)?
             {
-                let candidate = |c: &Self, term: V, other: V| match c.node(term) {
-                    Val::App(..) | Val::Let(..) | Val::Proj(..) => {
-                        c.top(term) == 0
-                            || (c.numeric(term) && matches!(c.node(other), Val::Small(_)))
-                    }
-                    Val::Const(k, 0) => {
-                        !c.is_scalar(term) && (c.p.name_flag(k) & NAME_FLAG_DEF) != 0
-                    }
-                    Val::Const(..)
-                    | Val::Sort(_)
-                    | Val::Local(..)
-                    | Val::Pi(..)
-                    | Val::Lam(..)
-                    | Val::Small(_)
-                    | Val::Big(_)
-                    | Val::Str(_)
-                    | Val::Bytes(_) => false,
-                };
-                if self.is_scalar(a) && candidate(self, b, a) {
-                    observed = true;
-                    let rc = self.compute(b);
-                    if let Some(v) = self.try_opt(rc)? {
-                        if v != b {
-                            self.eq_impure = true;
-                            b = v;
-                            continue;
-                        }
-                    }
-                } else if self.is_scalar(b) && candidate(self, a, b) {
-                    observed = true;
-                    let rc = self.compute(a);
-                    if let Some(v) = self.try_opt(rc)? {
-                        if v != a {
-                            self.eq_impure = true;
-                            a = v;
-                            continue;
-                        }
-                    }
-                }
+                continue;
             }
 
             if !proof_tested && !self.not_proof_val(a) && !self.not_proof_val(b) {
@@ -1679,6 +2025,7 @@ impl Check<'_> {
 
             if !sep_tested
                 && !self.in_speculate
+                && (ha.is_some() || hb.is_some())
                 && (self.steps.saturating_sub(start_steps) >= 3072
                     || spec_failed
                     || (ha.is_some()
@@ -1687,173 +2034,35 @@ impl Check<'_> {
                             (self.node(a), self.node(b)),
                             (Val::Const(_, 0), Val::Const(_, 0))
                         )))
-                && (self.budget == u64::MAX || self.has_compute_budget())
-                && (ha.is_some() || hb.is_some())
+                && self.compare_separated_opt(
+                    a,
+                    b,
+                    ha,
+                    hb,
+                    self.steps.saturating_sub(start_steps),
+                    spec_failed,
+                    &mut sep_tested,
+                )?
             {
-                let closed_pair = self.top(a) == 0 && self.top(b) == 0;
-                let local_steps = self.steps.saturating_sub(start_steps);
-                let trigger = if closed_pair {
-                    if local_steps >= 3072 {
-                        true
-                    } else if ha.is_some()
-                        && hb.is_some()
-                        && matches!(
-                            (self.node(a), self.node(b)),
-                            (Val::Const(_, 0), Val::Const(_, 0))
-                        )
-                    {
-                        let rt = self.known_type(a);
-                        let t = self.try_opt(rt)?;
-                        if matches!(self.node(self.head(t)), Val::Const(k, _) if self.structure(k).is_some())
-                        {
-                            let rtb = self.known_type(b);
-                            self.try_opt(rtb)? == t
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    spec_failed || local_steps >= 3072
-                };
-                if trigger {
-                    sep_tested = true;
-                    if self.separated(a, b) {
-                        return Some(false);
-                    }
-                }
+                return Some(false);
             }
             let na = self.numeric(a);
             let nb = self.numeric(b);
-            if (na || nb)
-                && !observed
-                && self.steps >= 3072
-                && !self.in_speculate
-                && self.has_compute_budget()
-                && self.top(a) == 0
-                && self.top(b) == 0
-            {
-                observed = true;
-                let rx = self.compute(a);
-                if let Some(x) = self.try_opt(rx)? {
-                    if self.is_scalar(x) {
-                        let ry = self.compute(b);
-                        if let Some(y) = self.try_opt(ry)? {
-                            if self.is_scalar(y) {
-                                self.eq_impure = true;
-                                a = x;
-                                b = y;
-                                continue;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if na && self.prim.nat_pred != 0 && matches!(self.node(b), Val::App(_, _, 1)) {
-                let rs = self.step_nat_sub_against_pred(a, b);
-                if let Some(stepped) = self.try_opt(rs)? {
-                    if !self.tick_step_ok() {
-                        return None;
-                    }
-                    a = stepped;
-                    continue;
-                }
-            }
-            if nb && self.prim.nat_pred != 0 && matches!(self.node(a), Val::App(_, _, 1)) {
-                let rs = self.step_nat_sub_against_pred(b, a);
-                if let Some(stepped) = self.try_opt(rs)? {
-                    if !self.tick_step_ok() {
-                        return None;
-                    }
-                    b = stepped;
-                    continue;
-                }
-            }
-
-            if na && !nb && hb.is_some() {
-                if !self.tick_step_ok() {
-                    return None;
-                }
-                b = self.delta_v_with_decl(b, db);
-                if b == 0 {
-                    return None;
-                }
-                continue;
-            }
-            if nb && !na && ha.is_some() {
-                if !self.tick_step_ok() {
-                    return None;
-                }
-                a = self.delta_v_with_decl(a, da);
-                if a == 0 {
-                    return None;
-                }
-                continue;
-            }
-
-            if na && self.is_nat_pow_app(a) {
-                let rd = self.disprove_nat_pow_eq(a, b);
-                if self.try_opt(rd)? {
-                    return Some(false);
-                }
-            }
-            if nb && self.is_nat_pow_app(b) {
-                let rd = self.disprove_nat_pow_eq(b, a);
-                if self.try_opt(rd)? {
-                    return Some(false);
-                }
-            }
-
-            let closed = (na || nb) && self.top(a) == 0 && self.top(b) == 0;
-            let try_nat_a = na
-                && ((closed && self.allow_reduce_nat(a, b))
-                    || matches!(self.node(self.head(a)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub) || (self.p.v320 && k != 0 && (k == self.prim.byte_array_size || k == self.prim.byte_array_get_as_nat))));
-            if try_nat_a && nb && self.is_nat_pow_app(a) && !self.is_nat_pow_app(b) {
-                let try_nat_b_early = (closed && self.allow_reduce_nat(b, a))
-                    || matches!(self.node(self.head(b)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub) || (self.p.v320 && k != 0 && (k == self.prim.byte_array_size || k == self.prim.byte_array_get_as_nat)));
-                if try_nat_b_early {
-                    let rn = self.reduce_nat(b);
-                    match self.try_opt(rn)? {
-                        NatStep::Reduced(v) if v != b => {
-                            b = v;
-                            continue;
-                        }
-                        NatStep::DeferDelta => {
-                            hb = None;
-                        }
-                        NatStep::Reduced(_) | NatStep::Fallback => {}
-                    }
-                }
-            }
-            if try_nat_a {
-                let rn = self.reduce_nat(a);
-                match self.try_opt(rn)? {
-                    NatStep::Reduced(v) if v != a => {
-                        a = v;
-                        continue;
-                    }
-                    NatStep::DeferDelta => {
-                        ha = None;
-                    }
-                    NatStep::Reduced(_) | NatStep::Fallback => {}
-                }
-            }
-            let try_nat_b = nb
-                && ((closed && self.allow_reduce_nat(b, a))
-                    || matches!(self.node(self.head(b)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub) || (self.p.v320 && k != 0 && (k == self.prim.byte_array_size || k == self.prim.byte_array_get_as_nat))));
-            if try_nat_b {
-                let rn = self.reduce_nat(b);
-                match self.try_opt(rn)? {
-                    NatStep::Reduced(v) if v != b => {
-                        b = v;
-                        continue;
-                    }
-                    NatStep::DeferDelta => {
-                        hb = None;
-                    }
-                    NatStep::Reduced(_) | NatStep::Fallback => {}
+            if na || nb {
+                match self.compare_numeric_step_opt(
+                    &mut a,
+                    &mut b,
+                    na,
+                    nb,
+                    &mut ha,
+                    da,
+                    &mut hb,
+                    db,
+                    &mut observed,
+                )? {
+                    1 => continue,
+                    2 => return Some(false),
+                    _ => {}
                 }
             }
 
@@ -1894,107 +2103,13 @@ impl Check<'_> {
                 continue;
             }
 
-            match (self.node(a), self.node(b)) {
-                (Val::Small(_) | Val::Big(_), _) => {
-                    let rx = self.expand_literal(a);
-                    let x = self.try_opt(rx)?;
-                    return if x == a {
-                        Some(false)
-                    } else {
-                        self.eq_args_opt(x, b)
-                    };
-                }
-                (Val::Str(_), _) if !self.p.v320 => {
-                    let rx = self.expand_literal(a);
-                    let x = self.try_opt(rx)?;
-                    return if x == a {
-                        Some(false)
-                    } else {
-                        self.eq_args_opt(x, b)
-                    };
-                }
-                (_, Val::Small(_) | Val::Big(_)) => {
-                    let ry = self.expand_literal(b);
-                    let y = self.try_opt(ry)?;
-                    return if y == b {
-                        Some(false)
-                    } else {
-                        self.eq_args_opt(a, y)
-                    };
-                }
-                (_, Val::Str(_)) if !self.p.v320 => {
-                    let ry = self.expand_literal(b);
-                    let y = self.try_opt(ry)?;
-                    return if y == b {
-                        Some(false)
-                    } else {
-                        self.eq_args_opt(a, y)
-                    };
-                }
-                _ => {}
-            }
-
-            if self.p.v320 {
-                if self.is_rec_head(b) {
-                    let re = self.eta_expand_iota_reduce_recursor(b);
-                    if let Some(new_b) = self.try_opt(re)? {
-                        self.eq_impure = true;
-                        if self.eq_opt(a, new_b)? {
-                            return Some(true);
-                        }
-                    }
-                }
-                if self.is_rec_head(a) {
-                    let re = self.eta_expand_iota_reduce_recursor(a);
-                    if let Some(new_a) = self.try_opt(re)? {
-                        self.eq_impure = true;
-                        if self.eq_opt(new_a, b)? {
-                            return Some(true);
-                        }
-                    }
-                }
-            }
-
-            if self.is_struct_ctor_head(a) {
-                let rs1 = self.struct_eta(a, b);
-                if self.try_opt(rs1)? {
-                    self.eq_impure = true;
-                    return Some(true);
-                }
-            }
-            if self.is_struct_ctor_head(b) {
-                let rs2 = self.struct_eta(b, a);
-                if self.try_opt(rs2)? {
-                    self.eq_impure = true;
-                    return Some(true);
-                }
-            }
-
-            if !self.not_unit_like_val(a) && !self.not_unit_like_val(b) {
-                let ty = self.known_type_v(a);
-                if ty == 0 {
-                    return None;
-                }
-                let w = self.whnf_v(ty);
-                if w == 0 {
-                    return None;
-                }
-                let is_unit = if self.p.v320 {
-                    let ru = self.is_unit_like(w);
-                    self.try_opt(ru)?
-                } else if let Val::Const(n, _) = self.node(self.head(w)) {
-                    matches!(self.structure(n), Some((_, 0)))
-                } else {
-                    false
-                };
-                if is_unit {
-                    self.eq_impure = true;
-                    let t = self.known_type_v(b);
-                    if t == 0 {
-                        return None;
-                    }
-                    a = w;
-                    b = t;
+            let mut next_a = 0;
+            let mut next_b = 0;
+            match self.compare_stuck_fallback_opt(a, b, &mut next_a, &mut next_b)? {
+                1 => return Some(true),
+                2 => {
+                    a = next_a;
+                    b = next_b;
                     proof_tested = false;
                     observed = false;
                     spec_skip = 0;
@@ -2005,12 +2120,13 @@ impl Check<'_> {
                     path_len = 0;
                     continue;
                 }
+                _ => return Some(false),
             }
-
-            return Some(false);
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn eta(&mut self, domain: V, s: Scope, v: V) -> R<bool> {
         let ty = self.known_type(v)?;
         let ty = self.whnf(ty)?;
@@ -2026,6 +2142,8 @@ impl Check<'_> {
         self.eq(a, b)
     }
 
+    #[cold]
+    #[inline(never)]
     fn literal_eta(&mut self, v: V, x: V) -> R<bool> {
         let Val::Const(n, _) = self.node(self.head(v)) else {
             return Ok(false);
@@ -2071,6 +2189,8 @@ impl Check<'_> {
     /// Partial recursor eta-expansion + iota-reduction (`lean4#15374` / `3.2.0`):
     /// if `s` is a partial application of a K-like or `has_eta` structure recursor that
     /// can reduce on a neutral major, returns `Some(fun x_0 ... x_{k-1} => red)`.
+    #[cold]
+    #[inline(never)]
     fn eta_expand_iota_reduce_recursor(&mut self, s: V) -> R<Option<V>> {
         if !self.p.v320 {
             return Ok(None);
@@ -2127,6 +2247,8 @@ impl Check<'_> {
     /// Iterative, memoized Lean `v4.38` (`#16896`) unit-like type recognizer:
     /// returns `true` iff `root` reduces (after peeling `Pi` arrows) to a `has_eta`
     /// structure whose every instantiated field type is either a `Prop` or itself unit-like.
+    #[cold]
+    #[inline(never)]
     fn is_unit_like(&mut self, root: V) -> R<bool> {
         const MAX_UNIT_LIKE_CACHE: usize = 65_536;
         let cache_ok = self.transparency == crate::TransparencyMode::All;
@@ -2265,6 +2387,8 @@ impl Check<'_> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn struct_eta(&mut self, mut v: V, mut x: V) -> R<bool> {
         let Val::Const(n, _) = self.node(self.head(v)) else {
             return Ok(false);
