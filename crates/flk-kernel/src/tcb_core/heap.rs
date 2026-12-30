@@ -1122,8 +1122,9 @@ impl Heap {
     #[cfg(all(feature = "accel-vm", any(feature = "native-io", test)))]
     #[inline(always)]
     pub(crate) fn is_empty_for_visibility_reset(&self) -> bool {
-        self.slots.len() <= 2
-            && self.slots.get(1).is_none_or(|e| e.memo.ty == 0)
+        self.slots.len() <= 3
+            && self.slots.get(1).is_none_or(|e| e.memo.ty == 2)
+            && self.slots.get(2).is_none_or(|e| e.memo.ty == 0)
             && self.env.len() <= 1
             && self.roots.len() <= 1
             && self.args.is_empty()
@@ -1508,8 +1509,8 @@ mod v7_tests {
         h.clear();
         assert!(h.is_empty_for_visibility_reset());
 
-        // Dirtying `slots[1].memo.ty` or `unit_like` or `unique` makes it non-empty.
-        h.slots[1].memo.ty = 2;
+        // Dirtying `slots[2].memo.ty` or `unit_like` or `unique` makes it non-empty.
+        h.slots[2].memo.ty = 3;
         assert!(!h.is_empty_for_visibility_reset());
         h.clear();
         assert!(h.is_empty_for_visibility_reset());
