@@ -1905,21 +1905,25 @@ fn issue_563_failed_ctor_validation_rejects_cleanly_without_panic() {
         other => panic!("serial: expected UNDECLARED_LEVEL_PARAM rejection, got {other:?}"),
     }
 
-    let mut cursor = std::io::Cursor::new(ndjson.as_bytes());
-    let (prog_par_res, _) = super::parallel::parse_ndjson_reader_direct_parallel(
-        &mut cursor,
-        ndjson.len(),
-        u64::MAX,
-        "issue_563",
-        false,
-        CheckPolicy::StrictArena,
-        2,
-    )
-    .unwrap();
-    let prog_par = prog_par_res.unwrap();
-    let (out_par, _) = check_direct_program(&prog_par, crate::kernel::decl::CheckConfig::default());
-    match out_par {
-        KernelOutcome::Rejected(err) => assert_eq!(err.code, "UNDECLARED_LEVEL_PARAM"),
-        other => panic!("parallel: expected UNDECLARED_LEVEL_PARAM rejection, got {other:?}"),
+    #[cfg(feature = "native-io")]
+    {
+        let mut cursor = std::io::Cursor::new(ndjson.as_bytes());
+        let (prog_par_res, _) = super::parallel::parse_ndjson_reader_direct_parallel(
+            &mut cursor,
+            ndjson.len(),
+            u64::MAX,
+            "issue_563",
+            false,
+            CheckPolicy::StrictArena,
+            2,
+        )
+        .unwrap();
+        let prog_par = prog_par_res.unwrap();
+        let (out_par, _) =
+            check_direct_program(&prog_par, crate::kernel::decl::CheckConfig::default());
+        match out_par {
+            KernelOutcome::Rejected(err) => assert_eq!(err.code, "UNDECLARED_LEVEL_PARAM"),
+            other => panic!("parallel: expected UNDECLARED_LEVEL_PARAM rejection, got {other:?}"),
+        }
     }
 }
