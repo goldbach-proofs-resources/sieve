@@ -686,15 +686,7 @@ impl DirectAppWriter<'_> {
 
     #[cold]
     #[inline(never)]
-    fn push_checked_grow(
-        &mut self,
-        id: usize,
-        fun: u32,
-        arg: u32,
-        uf: u32,
-        ua: u32,
-        u: u32,
-    ) -> bool {
+    fn push_checked_grow(&mut self, id: usize, fun: u32, arg: u32, u: u32) -> bool {
         if id >= MAX_28BIT {
             return false;
         }
@@ -705,9 +697,19 @@ impl DirectAppWriter<'_> {
         debug_assert!(self.nodes.capacity() <= MAX_28BIT);
         self.nodes.push(SrcNode::new(TAG_APP, fun, arg, u));
         if (u & HIGH_USE) != 0 {
+            let uf = self.nodes[fun as usize].uses;
+            let ua = self.nodes[arg as usize].uses;
             DirectProgramBuilder::propagate_high_use_app(self.uses_hi, id as E, fun, arg, uf, ua);
         }
         true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_checked_high_use(&mut self, id: E, fun: u32, arg: u32) {
+        let uf = self.nodes[fun as usize].uses;
+        let ua = self.nodes[arg as usize].uses;
+        DirectProgramBuilder::propagate_high_use_app(self.uses_hi, id, fun, arg, uf, ua);
     }
 
     /// Push one `App(fun, arg)` node if `fun < len`, `arg < len`, and `len < MAX_28BIT`.
@@ -719,15 +721,13 @@ impl DirectAppWriter<'_> {
         if (fun.max(arg) as usize) >= id {
             return false;
         }
-        let uf = self.nodes[fun as usize].uses;
-        let ua = self.nodes[arg as usize].uses;
-        let u = uf | ua;
+        let u = self.nodes[fun as usize].uses | self.nodes[arg as usize].uses;
         if id == self.nodes.capacity() {
-            return self.push_checked_grow(id, fun, arg, uf, ua, u);
+            return self.push_checked_grow(id, fun, arg, u);
         }
         self.nodes.push(SrcNode::new(TAG_APP, fun, arg, u));
         if (u & HIGH_USE) != 0 {
-            DirectProgramBuilder::propagate_high_use_app(self.uses_hi, id as E, fun, arg, uf, ua);
+            self.push_checked_high_use(id as E, fun, arg);
         }
         true
     }
