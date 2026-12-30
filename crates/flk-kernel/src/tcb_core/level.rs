@@ -1019,18 +1019,73 @@ impl Levels {
 
     /// Peel top-level `Max` / `Succ` structure of `root` into `out[base] = max_add`,
     /// establishing the tautological lower bound `base + max_add <= root` for every entry.
-    fn collect_max_atoms(&self, root: U, out: &mut Map<U, u64>, stack: &mut Vec<(U, u64)>) {
+    /// Uses DAG `(node, add)` deduplication (`prev >= add` skip) and a step cap so shared
+    /// `Max` DAGs never blow up exponentially.
+    fn collect_max_atoms(
+        &self,
+        root: U,
+        out: &mut Map<U, u64>,
+        stack: &mut Vec<(U, u64)>,
+        seen: &mut Map<U, u32>,
+    ) {
+        const MAX_ATOM_STEPS: usize = 4_096;
         out.clear();
         stack.clear();
         stack.push((root, 0));
+        let mut inline_seen = [(0u32, 0u32); 16];
+        let mut inline_len = 0usize;
+        let mut using_map = false;
+        let mut steps = 0usize;
         while let Some((mut cur, mut add)) = stack.pop() {
             loop {
+                steps += 1;
+                if steps > MAX_ATOM_STEPS {
+                    stack.clear();
+                    return;
+                }
                 match self.nodes[cur as usize] {
                     KLevel::Succ(x) => {
                         cur = x;
                         add += 1;
                     }
                     KLevel::Max(x, y) => {
+                        let add32 = add.min(u32::MAX as u64) as u32;
+                        if using_map {
+                            if seen.get(&cur).is_some_and(|&prev| prev >= add32) {
+                                break;
+                            }
+                            seen.insert(cur, add32);
+                        } else {
+                            let mut found = false;
+                            let mut skip = false;
+                            for entry in &mut inline_seen[..inline_len] {
+                                if entry.0 == cur {
+                                    found = true;
+                                    if entry.1 >= add32 {
+                                        skip = true;
+                                    } else {
+                                        entry.1 = add32;
+                                    }
+                                    break;
+                                }
+                            }
+                            if skip {
+                                break;
+                            }
+                            if !found {
+                                if inline_len < 16 {
+                                    inline_seen[inline_len] = (cur, add32);
+                                    inline_len += 1;
+                                } else {
+                                    seen.clear();
+                                    for &(k, v) in &inline_seen {
+                                        seen.insert(k, v);
+                                    }
+                                    seen.insert(cur, add32);
+                                    using_map = true;
+                                }
+                            }
+                        }
                         stack.push((y, add));
                         cur = x;
                     }
@@ -1126,9 +1181,16 @@ impl Levels {
                                 if !rhs_atoms_ready {
                                     let mut atoms = std::mem::take(&mut scratch.rhs_max_atoms);
                                     let mut astack = std::mem::take(&mut scratch.rhs_max_stack);
-                                    self.collect_max_atoms(root_b, &mut atoms, &mut astack);
+                                    let mut aseen = std::mem::take(&mut scratch.seen);
+                                    self.collect_max_atoms(
+                                        root_b,
+                                        &mut atoms,
+                                        &mut astack,
+                                        &mut aseen,
+                                    );
                                     scratch.rhs_max_atoms = atoms;
                                     scratch.rhs_max_stack = astack;
+                                    scratch.seen = aseen;
                                     rhs_atoms_ready = true;
                                 }
                                 hit_atom = self.rhs_atoms_dominate(a, &scratch.rhs_max_atoms);
@@ -2036,5 +2098,49 @@ mod tests {
         lvls.clear();
         assert_eq!(lvls.scratch.rhs_max_atoms.capacity(), 0);
         assert_eq!(lvls.scratch.rhs_max_stack.capacity(), 0);
+    }
+
+    #[test]
+    fn collect_max_atoms_deduplicates_shared_40_deep_max_dags() {
+        // Repro 1: `d_{i+1} = max(max(d_i, w_i), max(d_i, z_i))` for 40 layers (2^40 paths).
+        let mut lvls = Levels::new();
+        let u = lvls.param(1);
+        let v = lvls.param(2);
+        let x = lvls.param(3);
+        let mut d = lvls.max(u, v);
+        for i in 0..40u32 {
+            let w = lvls.param(100 + 2 * i);
+            let z = lvls.param(101 + 2 * i);
+            let l = lvls.max(d, w);
+            let r = lvls.max(d, z);
+            d = lvls.max(l, r);
+        }
+        let lhs_false = lvls.max(u, x);
+        let lhs_true = lvls.max(u, v);
+        assert!(!lvls.leq(lhs_false, d).unwrap());
+        assert!(lvls.leq(lhs_true, d).unwrap());
+
+        // Repro 2: 2-param `d_{i+1} = max(d_i, succ(succ(d_i)))` for 40 layers (increasing offsets).
+        let mut lvls2 = Levels::new();
+        let u2 = lvls2.param(1);
+        let v2 = lvls2.param(2);
+        let x2 = lvls2.param(3);
+        let mut d2 = lvls2.max(u2, v2);
+        for _ in 0..40 {
+            let s1 = lvls2.succ(d2);
+            let s2 = lvls2.succ(s1);
+            d2 = lvls2.max(d2, s2);
+        }
+        let lhs2_false = lvls2.max(u2, x2);
+        assert!(!lvls2.leq(lhs2_false, d2).unwrap());
+        let mut u2_plus_80 = u2;
+        for _ in 0..80 {
+            u2_plus_80 = lvls2.succ(u2_plus_80);
+        }
+        let lhs2_true = lvls2.max(u2_plus_80, v2);
+        assert!(lvls2.leq(lhs2_true, d2).unwrap());
+        let u2_plus_81 = lvls2.succ(u2_plus_80);
+        let lhs2_too_high = lvls2.max(u2_plus_81, v2);
+        assert!(!lvls2.leq(lhs2_too_high, d2).unwrap());
     }
 }

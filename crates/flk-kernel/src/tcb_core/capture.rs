@@ -478,9 +478,12 @@ impl Check<'_> {
                     Ok(m) => {
                         frame.acc |= if bind { shift_under_binder(m) } else { m };
                         if (frame.acc & MASK_RETAIN_ENV) != 0 {
-                            for f in stack.iter() {
-                                if f.depth >= (FREE_DEPTH_LIMIT - FREE_NATIVE_DEPTH) {
-                                    free[free_bucket(f.e)].set(f.e, MASK_RETAIN_ENV);
+                            if *budget > 0 {
+                                let cache_floor = max_depth.saturating_sub(FREE_NATIVE_DEPTH);
+                                for f in stack.iter() {
+                                    if f.depth >= cache_floor {
+                                        free[free_bucket(f.e)].set(f.e, MASK_RETAIN_ENV);
+                                    }
                                 }
                             }
                             stack.clear();

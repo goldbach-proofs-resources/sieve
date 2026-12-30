@@ -1882,11 +1882,13 @@ impl Check<'_> {
                                 match self.try_opt(rs)? {
                                     Some(true) => return Some(true),
                                     None => {
-                                        spec_failed = true;
                                         if self.steps > steps_before {
+                                            spec_failed = true;
                                             spec_timed_out = true;
                                             spec_skip = spec_backoff;
                                             spec_backoff = spec_backoff.saturating_mul(2).min(1024);
+                                        } else if (fl & crate::source::NAME_FLAG_DEF_TRIVIAL) == 0 {
+                                            spec_failed = true;
                                         }
                                     }
                                     Some(false) => {}
