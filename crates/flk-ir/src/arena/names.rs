@@ -58,15 +58,21 @@ impl NameRef<'_> {
 #[inline]
 fn hash_name_str_bytes(parent: u32, bytes: &[u8]) -> u64 {
     let mut h = (u64::from(parent) << 32) ^ (bytes.len() as u64) ^ 0x517c_c1b7_2722_0a95;
-    let (chunks, remainder) = bytes.as_chunks::<8>();
+    let (chunks, r) = bytes.as_chunks::<8>();
     for &chunk in chunks {
         h = (h ^ u64::from_le_bytes(chunk)).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
-    if !remainder.is_empty() {
-        let mut tail = 0u64;
-        for (i, &b) in remainder.iter().enumerate() {
-            tail |= u64::from(b) << (i * 8);
-        }
+    let rlen = r.len();
+    if rlen != 0 {
+        let tail = if rlen >= 4 {
+            let lo = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
+            let hi = u32::from_le_bytes([r[rlen - 4], r[rlen - 3], r[rlen - 2], r[rlen - 1]]);
+            u64::from(lo) | (u64::from(hi) << ((rlen - 4) * 8))
+        } else {
+            u64::from(r[0])
+                | (u64::from(r[rlen >> 1]) << ((rlen >> 1) * 8))
+                | (u64::from(r[rlen - 1]) << ((rlen - 1) * 8))
+        };
         h = (h ^ tail).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
     mix64(h)
@@ -1149,5 +1155,37 @@ mod tests {
         names.ensure_fully_indexed();
         assert_eq!(names.lookup_str(n_nat, "unrelated"), Some(n_other));
         assert_eq!(names.index_len(), names.len() - 1);
+    }
+
+    #[test]
+    fn hash_name_str_bytes_matches_byte_loop_all_lengths() {
+        fn reference_hash(parent: u32, bytes: &[u8]) -> u64 {
+            let mut h = (u64::from(parent) << 32) ^ (bytes.len() as u64) ^ 0x517c_c1b7_2722_0a95;
+            let (chunks, remainder) = bytes.as_chunks::<8>();
+            for &chunk in chunks {
+                h = (h ^ u64::from_le_bytes(chunk)).wrapping_mul(0x517c_c1b7_2722_0a95);
+            }
+            if !remainder.is_empty() {
+                let mut tail = 0u64;
+                for (i, &b) in remainder.iter().enumerate() {
+                    tail |= u64::from(b) << (i * 8);
+                }
+                h = (h ^ tail).wrapping_mul(0x517c_c1b7_2722_0a95);
+            }
+            mix64(h)
+        }
+        let sample: Vec<u8> = (0u8..32)
+            .map(|i| i.wrapping_mul(37).wrapping_add(11))
+            .collect();
+        for parent in [0u32, 1, 42, 1_234_567, u32::MAX] {
+            for len in 0..=sample.len() {
+                let slice = &sample[..len];
+                assert_eq!(
+                    hash_name_str_bytes(parent, slice),
+                    reference_hash(parent, slice),
+                    "hash mismatch for parent={parent} len={len}"
+                );
+            }
+        }
     }
 }
