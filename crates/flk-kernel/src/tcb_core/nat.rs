@@ -837,7 +837,7 @@ impl Check<'_> {
     }
 
     /// True iff `list_d` has canonical signature `List.{u} : Type u -> Type u`.
-    fn src_is_canonical_list_ty(&self, list_d: crate::source::DeclEntry) -> bool {
+    fn src_is_canonical_list_ty(&self, list_d: &crate::source::DeclEntry) -> bool {
         let ty = self.p.expr(list_d.ty);
         ty.tag() == TAG_PI
             && self.src_is_type_param(ty.a(), list_d.params)
@@ -845,7 +845,7 @@ impl Check<'_> {
     }
 
     /// True iff `nil_d` has canonical signature `List.nil.{u} : (α : Type u) -> List.{u} α`.
-    fn src_is_canonical_list_nil_ty(&self, list_n: Name, nil_d: crate::source::DeclEntry) -> bool {
+    fn src_is_canonical_list_nil_ty(&self, list_n: Name, nil_d: &crate::source::DeclEntry) -> bool {
         let ty = self.p.expr(nil_d.ty);
         ty.tag() == TAG_PI
             && self.src_is_type_param(ty.a(), nil_d.params)
@@ -857,7 +857,7 @@ impl Check<'_> {
     fn src_is_canonical_list_cons_ty(
         &self,
         list_n: Name,
-        cons_d: crate::source::DeclEntry,
+        cons_d: &crate::source::DeclEntry,
     ) -> bool {
         let ty = self.p.expr(cons_d.ty);
         if ty.tag() != TAG_PI || !self.src_is_type_param(ty.a(), cons_d.params) {
@@ -874,7 +874,7 @@ impl Check<'_> {
     }
 
     /// True iff `array_d` has canonical signature `Array.{u} : Type u -> Type u`.
-    fn src_is_canonical_array_ty(&self, array_d: crate::source::DeclEntry) -> bool {
+    fn src_is_canonical_array_ty(&self, array_d: &crate::source::DeclEntry) -> bool {
         let ty = self.p.expr(array_d.ty);
         ty.tag() == TAG_PI
             && self.src_is_type_param(ty.a(), array_d.params)
@@ -887,7 +887,7 @@ impl Check<'_> {
         &self,
         array_n: Name,
         list_n: Name,
-        mk_d: crate::source::DeclEntry,
+        mk_d: &crate::source::DeclEntry,
     ) -> bool {
         let ty = self.p.expr(mk_d.ty);
         if ty.tag() != TAG_PI || !self.src_is_type_param(ty.a(), mk_d.params) {

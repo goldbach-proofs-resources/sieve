@@ -33,7 +33,7 @@ impl Check<'_> {
         if self.p.decl_lists.get(d.params).len() != 1 || ind.ctors.len() != 1 {
             return Err(V2Error::invalid("BAD_EQ", "wrong Eq shape"));
         }
-        let (us, env) = self.fresh(d);
+        let (us, env) = self.fresh(*d);
         let alpha = self.v(Val::Sort(self.h.levels.lists.get(us)[0]));
         let a = self.local(alpha);
         let x = self.local(a);

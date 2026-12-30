@@ -313,6 +313,7 @@ impl Check<'_> {
         (a, b, peeled)
     }
 
+    #[inline(never)]
     fn eq_binders_opt(
         &mut self,
         mut d: V,
@@ -683,6 +684,7 @@ impl Check<'_> {
         self.speculate_inner(a, b, congr, 0, false)
     }
 
+    #[inline(never)]
     fn speculate_inner(
         &mut self,
         a: V,
@@ -1002,6 +1004,7 @@ impl Check<'_> {
         self.eq_args_opt_from(a, b, 0)
     }
 
+    #[inline(never)]
     fn eq_args_opt_from(&mut self, a: V, b: V, start_i: usize) -> Option<bool> {
         let f = self.head(a);
         let g = self.head(b);

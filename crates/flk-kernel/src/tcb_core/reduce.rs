@@ -852,7 +852,7 @@ impl Check<'_> {
         &mut self,
         rule: RecRuleEntry,
         us: List,
-        d: DeclEntry,
+        d: &DeclEntry,
         prefix: (usize, usize),
         fields: &[V],
         tail: (usize, usize),
@@ -919,7 +919,7 @@ impl Check<'_> {
         &mut self,
         rule: RecRuleEntry,
         us: List,
-        d: DeclEntry,
+        d: &DeclEntry,
         prefix: (usize, usize),
         fields: &[V],
         tail: (usize, usize),
@@ -938,7 +938,7 @@ impl Check<'_> {
         &mut self,
         rule: RecRuleEntry,
         us: List,
-        d: DeclEntry,
+        d: &DeclEntry,
         prefix: (usize, usize),
         fields: (usize, usize),
         tail: (usize, usize),
@@ -1007,7 +1007,7 @@ impl Check<'_> {
         &mut self,
         rule: RecRuleEntry,
         us: List,
-        d: DeclEntry,
+        d: &DeclEntry,
         prefix: (usize, usize),
         fields: (usize, usize),
         tail: (usize, usize),
@@ -2050,7 +2050,7 @@ impl Check<'_> {
         ((fields as usize) <= crate::MAX_CALL_ARITY).then_some((ctor, fields))
     }
 
-    pub(crate) fn iota_step(&mut self, t: V, d: DeclEntry, r: &RecEntry, us: List) -> CoreRes {
+    pub(crate) fn iota_step(&mut self, t: V, d: &DeclEntry, r: &RecEntry, us: List) -> CoreRes {
         if r.rules.is_empty() {
             return CoreRes::done(t);
         }
@@ -2252,7 +2252,7 @@ impl Check<'_> {
         )
     }
 
-    pub(crate) fn iota(&mut self, t: V, d: DeclEntry, r: &RecEntry, us: List) -> R<CoreStep> {
+    pub(crate) fn iota(&mut self, t: V, d: &DeclEntry, r: &RecEntry, us: List) -> R<CoreStep> {
         let res = self.iota_step(t, d, r, us);
         if res.is_err() {
             Err(self.take_err())
@@ -2368,7 +2368,7 @@ impl Check<'_> {
         let Val::Const(_, us) = self.node(self.head(t)) else {
             return t;
         };
-        let d = self.p.decls[decl_ix as usize];
+        let d = &self.p.decls[decl_ix as usize];
         self.delta_miss_resolved_v(t, decl_ix, d, us)
     }
 
@@ -2391,7 +2391,7 @@ impl Check<'_> {
     }
 
     #[inline(always)]
-    fn delta_miss_resolved_v(&mut self, t: V, decl_ix: u32, d: DeclEntry, us: List) -> V {
+    fn delta_miss_resolved_v(&mut self, t: V, decl_ix: u32, d: &DeclEntry, us: List) -> V {
         match d.kind {
             DeclKind::Def { rhs, fast, .. } => {
                 // Only Def/Thm-headed values have `core(t) == t` identically, so only
@@ -2692,7 +2692,7 @@ impl Check<'_> {
     fn finish_iota(
         &mut self,
         t: V,
-        d: DeclEntry,
+        d: &DeclEntry,
         r: &RecEntry,
         us: List,
         pos: usize,
@@ -2746,7 +2746,7 @@ impl Check<'_> {
             Whnf(V),
         }
 
-        enum Frame {
+        enum Frame<'a> {
             WhnfStep {
                 orig: V,
                 anchor: V,
@@ -2772,7 +2772,7 @@ impl Check<'_> {
             CoreIotaMajor {
                 root: V,
                 cur: V,
-                d: DeclEntry,
+                d: &'a DeclEntry,
                 rec_idx: u32,
                 us: List,
                 pos: usize,
@@ -2781,7 +2781,7 @@ impl Check<'_> {
             CoreIotaStructType {
                 root: V,
                 cur: V,
-                d: DeclEntry,
+                d: &'a DeclEntry,
                 rec_idx: u32,
                 us: List,
                 pos: usize,
@@ -2791,7 +2791,7 @@ impl Check<'_> {
             CoreIotaKType {
                 root: V,
                 cur: V,
-                d: DeclEntry,
+                d: &'a DeclEntry,
                 rec_idx: u32,
                 us: List,
                 pos: usize,
@@ -2801,14 +2801,14 @@ impl Check<'_> {
             CoreIotaKMajor {
                 root: V,
                 cur: V,
-                d: DeclEntry,
+                d: &'a DeclEntry,
                 rec_idx: u32,
                 us: List,
                 pos: usize,
             },
         }
 
-        let mut stack: Vec<Frame> = Vec::new();
+        let mut stack: Vec<Frame<'_>> = Vec::new();
         let mut goal = if want_whnf {
             Goal::Whnf(root)
         } else {

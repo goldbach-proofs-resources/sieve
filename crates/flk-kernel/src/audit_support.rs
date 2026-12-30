@@ -705,14 +705,14 @@ impl AuditEval<'_> {
                 format!("`{label}` missing from scoped program"),
             )
         })?;
-        let (_, env) = self.c.fresh(d_entry);
+        let (_, env) = self.c.fresh(*d_entry);
         let ty_v = self.c.eval(d_entry.ty, env).map_err(|e| {
             KernelError::new(
                 "BUILTINS_PIN_ERROR",
                 format!("`{label}` type eval failed: {:?}", e.into_outcome()),
             )
         })?;
-        self.c.quotient(d_entry, kind, ty_v).map_err(|e| {
+        self.c.quotient(*d_entry, kind, ty_v).map_err(|e| {
             KernelError::new(
                 "BUILTINS_PIN_ERROR",
                 format!("`{label}` failed pin check: {:?}", e.into_outcome()),
