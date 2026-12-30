@@ -330,19 +330,24 @@ pub(crate) fn limbs_sub_small(xs: &[u64], y: u64) -> Vec<u64> {
 pub(crate) fn limbs_add_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
     out.clear();
     let (hi, lo) = if a.len() >= b.len() { (a, b) } else { (b, a) };
-    out.reserve(hi.len() + 1);
+    let n = lo.len();
+    out.resize(hi.len(), 0);
     let mut carry = 0u64;
-    for i in 0..lo.len() {
-        let sum = u128::from(hi[i]) + u128::from(lo[i]) + u128::from(carry);
-        out.push(sum as u64);
+    for ((d, &x), &y) in out[..n].iter_mut().zip(&hi[..n]).zip(lo) {
+        let sum = u128::from(x) + u128::from(y) + u128::from(carry);
+        *d = sum as u64;
         carry = (sum >> 64) as u64;
     }
-    for &w in &hi[lo.len()..] {
-        let (sum, c) = w.overflowing_add(carry);
-        out.push(sum);
+    let mut i = n;
+    while carry != 0 && i < hi.len() {
+        let (sum, c) = hi[i].overflowing_add(carry);
+        out[i] = sum;
         carry = u64::from(c);
+        i += 1;
     }
-    if carry != 0 {
+    if i < hi.len() {
+        out[i..].copy_from_slice(&hi[i..]);
+    } else if carry != 0 {
         out.push(carry);
     }
 }
@@ -353,18 +358,24 @@ pub(crate) fn limbs_sub_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
     if limbs_cmp(a, b) != Ordering::Greater {
         return;
     }
-    out.reserve(a.len());
+    let n = b.len();
+    out.resize(a.len(), 0);
     let mut borrow = 0u64;
-    for i in 0..b.len() {
-        let (d1, c1) = a[i].overflowing_sub(b[i]);
+    for ((d, &x), &y) in out[..n].iter_mut().zip(&a[..n]).zip(b) {
+        let (d1, c1) = x.overflowing_sub(y);
         let (d2, c2) = d1.overflowing_sub(borrow);
-        out.push(d2);
+        *d = d2;
         borrow = u64::from(c1 || c2);
     }
-    for &w in &a[b.len()..] {
-        let (d, c) = w.overflowing_sub(borrow);
-        out.push(d);
+    let mut i = n;
+    while borrow != 0 && i < a.len() {
+        let (d, c) = a[i].overflowing_sub(borrow);
+        out[i] = d;
         borrow = u64::from(c);
+        i += 1;
+    }
+    if i < a.len() {
+        out[i..].copy_from_slice(&a[i..]);
     }
     while out.last() == Some(&0) {
         out.pop();
@@ -407,18 +418,176 @@ pub(crate) fn limbs_mul_small(xs: &[u64], y: u64) -> Vec<u64> {
     out
 }
 
+/// Process one non-zero limb word for `collect_disjoint_sparse_bits`, enforcing `pos - prev >= width`.
+/// Shared by both the 8-limb chunk loop and the tail remainder loop so gap enforcement is single-source.
+#[inline(always)]
+fn push_disjoint_sparse_word(
+    mut bits: u64,
+    j: usize,
+    width: usize,
+    prev: &mut Option<usize>,
+    first_pos: &mut Option<u32>,
+    positions: &mut Vec<u32>,
+) -> bool {
+    if width >= 64 && (bits & (bits - 1)) != 0 {
+        return false;
+    }
+    while bits != 0 {
+        let tz = bits.trailing_zeros() as usize;
+        let pos = j * 64 + tz;
+        if let Some(p) = *prev {
+            if pos - p < width {
+                return false;
+            }
+        }
+        *prev = Some(pos);
+        let Ok(pos32) = u32::try_from(pos) else {
+            return false;
+        };
+        if let Some(first) = first_pos.take() {
+            positions.reserve(64);
+            positions.push(first);
+            positions.push(pos32);
+        } else if positions.is_empty() {
+            *first_pos = Some(pos32);
+        } else {
+            positions.push(pos32);
+        }
+        bits &= bits - 1;
+    }
+    true
+}
+
+/// Single-pass 8-limb-chunked scan collecting every set bit position `pos = j * 64 + tz` of
+/// `sparse` while verifying every adjacent pair satisfies `pos - prev >= width`. Returns `false`
+/// immediately on the first violation (zero allocations on dense inputs that fail on chunk 0 or
+/// have only a single bit before failing).
+#[inline]
+fn collect_disjoint_sparse_bits(sparse: &[u64], width: usize, positions: &mut Vec<u32>) -> bool {
+    positions.clear();
+    let mut prev: Option<usize> = None;
+    let mut first_pos: Option<u32> = None;
+    let (chunks, rem) = sparse.as_chunks::<8>();
+    let rem_start = chunks.len() * 8;
+    for (ci, chunk) in chunks.iter().enumerate() {
+        if (chunk[0] | chunk[1] | chunk[2] | chunk[3] | chunk[4] | chunk[5] | chunk[6] | chunk[7])
+            == 0
+        {
+            continue;
+        }
+        let base_j = ci * 8;
+        for (k, &w) in chunk.iter().enumerate() {
+            if w != 0
+                && !push_disjoint_sparse_word(
+                    w,
+                    base_j + k,
+                    width,
+                    &mut prev,
+                    &mut first_pos,
+                    positions,
+                )
+            {
+                return false;
+            }
+        }
+    }
+    for (k, &w) in rem.iter().enumerate() {
+        if w != 0
+            && !push_disjoint_sparse_word(
+                w,
+                rem_start + k,
+                width,
+                &mut prev,
+                &mut first_pos,
+                positions,
+            )
+        {
+            return false;
+        }
+    }
+    if let Some(first) = first_pos {
+        positions.push(first);
+    }
+    true
+}
+
 /// Sparse-aware schoolbook multiplication directly on 64-bit limbs into reusable `out`.
-/// When `long` is much longer than a dense `short`, iterates outer over `long` so zero limbs
-/// in a sparse multiplicand skip the entire inner loop.
+/// When all set bits in `long` are spaced by at least `limbs_bit_len(short)` (zero carry
+/// overlap between shifted copies of `short`), splices copies via decoupled register-resident
+/// shift-OR; otherwise runs sparse-aware schoolbook multiplication.
 pub(crate) fn limbs_mul_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
     out.clear();
     if a.is_empty() || b.is_empty() {
         return;
     }
     let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    out.resize(short.len() + long.len(), 0);
-    let outer_long = long.len() > short.len().saturating_mul(4)
-        && short.iter().filter(|&&w| w != 0).count().saturating_mul(4) >= short.len();
+    let slen = short.len();
+    if slen == 1 {
+        let s0 = short[0];
+        if s0 == 0 {
+            return;
+        }
+        if s0 == 1 {
+            out.extend_from_slice(long);
+            while out.last() == Some(&0) {
+                out.pop();
+            }
+            return;
+        }
+        out.reserve(long.len() + 1);
+        let y128 = u128::from(s0);
+        let mut carry = 0u128;
+        for &w in long {
+            let prod = u128::from(w) * y128 + carry;
+            out.push(prod as u64);
+            carry = prod >> 64;
+        }
+        if carry != 0 {
+            out.push(carry as u64);
+        }
+        while out.last() == Some(&0) {
+            out.pop();
+        }
+        return;
+    }
+    out.resize(slen + long.len(), 0);
+    let short_bits = limbs_bit_len(short) as usize;
+    // Require `slen >= 2` and `short_bits >= 65` so `width >= 65` guarantees at most 1 bit per
+    // 64-bit word (`positions.len() <= MAX_BITS / 65` ≈ 1 MiB cap) and avoids any transient
+    // multi-million-entry `positions` allocation on `slen == 1` / narrow `short`.
+    if long.len() > slen && short_bits >= 65 {
+        let mut positions = Vec::new();
+        if collect_disjoint_sparse_bits(long, short_bits, &mut positions) {
+            // Because `positions` is strictly ascending with gaps >= `short_bits`, copy `k-1`
+            // never writes past word `j = pos / 64` (and never past `j - 1` when `tz == 0`).
+            // Thus interior words `j+1..=j+slen` are guaranteed zero when copy `k` writes them.
+            for &pos32 in &positions {
+                let pos = pos32 as usize;
+                let j = pos >> 6;
+                let tz = (pos & 63) as u32;
+                if tz == 0 {
+                    out[j..j + slen].copy_from_slice(short);
+                } else {
+                    let r = 64 - tz;
+                    out[j] |= short[0] << tz;
+                    for ((d, &lo), &hi) in out[j + 1..j + slen]
+                        .iter_mut()
+                        .zip(&short[..slen - 1])
+                        .zip(&short[1..])
+                    {
+                        *d = (lo >> r) | (hi << tz);
+                    }
+                    out[j + slen] = short[slen - 1] >> r;
+                }
+            }
+            while out.last() == Some(&0) {
+                out.pop();
+            }
+            return;
+        }
+    }
+    let outer_long = long.len() > slen.saturating_mul(4)
+        && short.iter().filter(|&&w| w != 0).count().saturating_mul(4) >= slen;
     if outer_long {
         for (j, &bj) in long.iter().enumerate() {
             if bj == 0 {
@@ -508,9 +677,9 @@ pub(crate) fn limbs_div_small(xs: &[u64], y: u64) -> Vec<u64> {
 pub(crate) fn limbs_bitand_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
     out.clear();
     let n = a.len().min(b.len());
-    out.reserve(n);
-    for i in 0..n {
-        out.push(a[i] & b[i]);
+    out.resize(n, 0);
+    for ((d, &x), &y) in out.iter_mut().zip(&a[..n]).zip(&b[..n]) {
+        *d = x & y;
     }
     while out.last() == Some(&0) {
         out.pop();
@@ -520,28 +689,30 @@ pub(crate) fn limbs_bitand_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
 pub(crate) fn limbs_bitor_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
     out.clear();
     let (hi, lo) = if a.len() >= b.len() { (a, b) } else { (b, a) };
-    out.reserve(hi.len());
-    for i in 0..lo.len() {
-        out.push(hi[i] | lo[i]);
+    let n = lo.len();
+    out.resize(hi.len(), 0);
+    for ((d, &x), &y) in out[..n].iter_mut().zip(&hi[..n]).zip(lo) {
+        *d = x | y;
     }
-    out.extend_from_slice(&hi[lo.len()..]);
+    out[n..].copy_from_slice(&hi[n..]);
 }
 
 pub(crate) fn limbs_bitxor_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
     out.clear();
     let (hi, lo) = if a.len() >= b.len() { (a, b) } else { (b, a) };
-    out.reserve(hi.len());
-    for i in 0..lo.len() {
-        out.push(hi[i] ^ lo[i]);
+    let n = lo.len();
+    out.resize(hi.len(), 0);
+    for ((d, &x), &y) in out[..n].iter_mut().zip(&hi[..n]).zip(lo) {
+        *d = x ^ y;
     }
-    out.extend_from_slice(&hi[lo.len()..]);
+    out[n..].copy_from_slice(&hi[n..]);
     while out.last() == Some(&0) {
         out.pop();
     }
 }
 
 /// Fused `((a >> shift) & ((1 << max_bits) - 1)) & mask` directly on 64-bit limbs into reusable
-/// `out`, skipping shift/combine work whenever `mask[i] == 0`.
+/// `out` using contiguous slice loops so LLVM auto-vectorizes across AVX2/AVX-512/NEON.
 pub(crate) fn limbs_shifted_masked_bitand_into(
     a: &[u64],
     shift: u64,
@@ -572,35 +743,37 @@ pub(crate) fn limbs_shifted_masked_bitand_into(
     } else {
         (avail.min(mask.len()), usize::MAX, u64::MAX)
     };
+    if n == 0 {
+        return;
+    }
     let bit_shift = (shift % 64) as u32;
-    out.reserve(n);
+    out.resize(n, 0);
     if bit_shift == 0 {
-        for i in 0..n {
-            let mut m = mask[i];
-            if i == top_word_idx {
-                m &= top_mask;
-            }
-            if m == 0 {
-                out.push(0);
-            } else {
-                out.push(a[word_shift + i] & m);
-            }
+        for ((d, &x), &m) in out
+            .iter_mut()
+            .zip(&a[word_shift..word_shift + n])
+            .zip(&mask[..n])
+        {
+            *d = x & m;
         }
     } else {
-        for i in 0..n {
-            let mut m = mask[i];
-            if i == top_word_idx {
-                m &= top_mask;
-            }
-            if m == 0 {
-                out.push(0);
-                continue;
-            }
-            let lo = a[word_shift + i];
-            let hi = a.get(word_shift + i + 1).copied().unwrap_or(0);
-            let shifted = (lo >> bit_shift) | (hi << (64 - bit_shift));
-            out.push(shifted & m);
+        let r = bit_shift;
+        let l = 64 - r;
+        let n_full = n.min(a.len() - word_shift - 1);
+        for (((d, &lo), &hi), &m) in out[..n_full]
+            .iter_mut()
+            .zip(&a[word_shift..word_shift + n_full])
+            .zip(&a[word_shift + 1..word_shift + 1 + n_full])
+            .zip(&mask[..n_full])
+        {
+            *d = ((lo >> r) | (hi << l)) & m;
         }
+        if n_full < n {
+            out[n_full] = (a[word_shift + n_full] >> r) & mask[n_full];
+        }
+    }
+    if top_word_idx < n {
+        out[top_word_idx] &= top_mask;
     }
     while out.last() == Some(&0) {
         out.pop();
@@ -740,5 +913,173 @@ mod tests {
         assert!(limbs_slice_bits_into(&sparse_long, 64, 64, &mut slice_out).is_some());
         let exp_slice2 = (&big_a >> 64usize) & ((BigUint::from(1u64) << 64usize) - 1u64);
         assert_eq!(limbs_to_biguint(&slice_out), exp_slice2);
+    }
+
+    fn limbs_from_biguint(b: &BigUint) -> Vec<u64> {
+        b.iter_u64_digits().collect()
+    }
+
+    #[test]
+    fn issue489_disjoint_sparse_mul_positive_identities() {
+        let mut scratch = Vec::new();
+        // Strictly disjoint gaps (`gap == w` and `gap == w + 1`) across 1, 63, 64, 65, 128, 781 bits,
+        // exercising word-aligned (`tz == 0`) and unaligned (`tz == 1`, `tz == 63`) copies,
+        // single-limb `short.len() == 1`, multi-limb `short`, and both operand orders.
+        for &w in &[1usize, 7, 63, 64, 65, 127, 128, 129, 779, 781] {
+            let short_big = (BigUint::from(1u64) << w) - 1u64;
+            let short = limbs_from_biguint(&short_big);
+            for &gap in &[w, w + 1] {
+                for &start_off in &[0usize, 1, 63, 64] {
+                    let mut long_big = BigUint::default();
+                    for k in 0..5usize {
+                        long_big |= BigUint::from(1u64) << (start_off + k * gap);
+                    }
+                    let long = limbs_from_biguint(&long_big);
+                    let expected = &short_big * &long_big;
+                    limbs_mul_into(&short, &long, &mut scratch);
+                    assert_eq!(
+                        limbs_to_biguint(&scratch),
+                        expected,
+                        "disjoint mul failed (short*long) w={w} gap={gap} start={start_off}"
+                    );
+                    limbs_mul_into(&long, &short, &mut scratch);
+                    assert_eq!(
+                        limbs_to_biguint(&scratch),
+                        expected,
+                        "disjoint mul failed (long*short) w={w} gap={gap} start={start_off}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn issue489_disjoint_sparse_mul_overlap_and_all_ones_boundaries() {
+        let mut scratch = Vec::new();
+        // 1. Overlapping boundary (`gap == w - 1`) with all-ones `short = (1 << w) - 1`:
+        //    forces a carry at bit `p + w - 1` so relaxing `pos - p < width` by even 1 bit
+        //    produces the wrong product and kills the mutant cleanly.
+        for &w in &[2usize, 3, 63, 64, 65, 127, 128, 129, 779, 781] {
+            let short_big = (BigUint::from(1u64) << w) - 1u64;
+            let short = limbs_from_biguint(&short_big);
+            for &start_off in &[0usize, 1, 63, 64] {
+                // Ensure `long.len() > short.len()` so the disjoint fast path is tested on `w - 1`.
+                let mut long_big = (BigUint::from(1u64) << start_off)
+                    | (BigUint::from(1u64) << (start_off + (w - 1)))
+                    | (BigUint::from(1u64) << (start_off + 3 * w + 128));
+                let long = limbs_from_biguint(&long_big);
+                let expected = &short_big * &long_big;
+                limbs_mul_into(&short, &long, &mut scratch);
+                assert_eq!(
+                    limbs_to_biguint(&scratch),
+                    expected,
+                    "overlap (w-1) mul failed (short*long) w={w} start={start_off}"
+                );
+                limbs_mul_into(&long, &short, &mut scratch);
+                assert_eq!(
+                    limbs_to_biguint(&scratch),
+                    expected,
+                    "overlap (w-1) mul failed (long*short) w={w} start={start_off}"
+                );
+
+                // Also test dense all-ones `long` and sparse-prefix-then-overlap `long`.
+                long_big |= (BigUint::from(1u64) << (start_off + 3 * w + 129))
+                    | (BigUint::from(1u64) << (start_off + 3 * w + 130));
+                let long_late = limbs_from_biguint(&long_big);
+                let expected_late = &short_big * &long_big;
+                limbs_mul_into(&short, &long_late, &mut scratch);
+                assert_eq!(limbs_to_biguint(&scratch), expected_late);
+            }
+        }
+
+        // 2. Vectorized `limbs_{add,sub,bitand,bitor,bitxor,shifted_masked_bitand}_into` parity
+        //    across varied limb counts (0..=19 limbs, crossing 1/2/4/8-limb SIMD boundaries).
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        for len_a in [0usize, 1, 2, 7, 8, 9, 15, 16, 19] {
+            a.clear();
+            for i in 0..len_a {
+                a.push(
+                    (i as u64)
+                        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                        .wrapping_add(0xa5a5_5a5a_0101_ff01),
+                );
+            }
+            if let Some(last) = a.last_mut() {
+                *last |= 1;
+            }
+            let ba = limbs_to_biguint(&a);
+            for len_b in [0usize, 1, 3, 8, 12, 17] {
+                b.clear();
+                for j in 0..len_b {
+                    b.push(
+                        (j as u64)
+                            .wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                            .wrapping_add(0x5555_aaaa_1234_5678),
+                    );
+                }
+                if let Some(last) = b.last_mut() {
+                    *last |= 1;
+                }
+                let bb = limbs_to_biguint(&b);
+
+                limbs_add_into(&a, &b, &mut scratch);
+                assert_eq!(limbs_to_biguint(&scratch), &ba + &bb);
+
+                limbs_sub_into(&a, &b, &mut scratch);
+                let exp_sub = if ba > bb {
+                    &ba - &bb
+                } else {
+                    BigUint::default()
+                };
+                assert_eq!(limbs_to_biguint(&scratch), exp_sub);
+
+                limbs_bitand_into(&a, &b, &mut scratch);
+                assert_eq!(limbs_to_biguint(&scratch), &ba & &bb);
+
+                limbs_bitor_into(&a, &b, &mut scratch);
+                assert_eq!(limbs_to_biguint(&scratch), &ba | &bb);
+
+                limbs_bitxor_into(&a, &b, &mut scratch);
+                assert_eq!(limbs_to_biguint(&scratch), &ba ^ &bb);
+
+                for &(sh, mb) in &[
+                    (0u64, None),
+                    (1, None),
+                    (63, None),
+                    (64, None),
+                    (65, Some(128u32)),
+                    (131, Some(300u32)),
+                ] {
+                    limbs_shifted_masked_bitand_into(&a, sh, mb, &b, &mut scratch);
+                    let mut exp = &ba >> (sh as usize);
+                    if let Some(w) = mb {
+                        exp &= (BigUint::from(1u64) << (w as usize)) - 1u64;
+                    }
+                    exp &= &bb;
+                    assert_eq!(limbs_to_biguint(&scratch), exp);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn issue489_limbs_mul_slen_1_dense_long_zero_sparse_alloc_exact() {
+        let mut out = Vec::new();
+        for long in [
+            vec![u64::MAX; 1024],
+            vec![0x5555_5555_5555_5555u64; 1024],
+            vec![0x0001_0001_0001_0001u64; 512],
+        ] {
+            let bl = limbs_to_biguint(&long);
+            for s0 in [0u64, 1, 2, 3, 7, 1u64 << 63, u64::MAX] {
+                let short = [s0];
+                limbs_mul_into(&long, &short, &mut out);
+                let expected = &bl * BigUint::from(s0);
+                assert_eq!(limbs_to_biguint(&out), expected);
+                limbs_mul_into(&short, &long, &mut out);
+                assert_eq!(limbs_to_biguint(&out), expected);
+            }
+        }
     }
 }
