@@ -188,13 +188,11 @@ pub(super) fn is_reserved_quot_name(names: &impl NameAccess, name: NameId) -> bo
 }
 
 #[inline]
-pub(crate) fn register_name(
+pub(crate) fn check_name_available(
     names: &impl NameAccess,
     by_name: &mut Vec<u32>,
     name: NameId,
-    encoded_id: u32,
     is_quot: bool,
-    undo: &mut Option<&mut Vec<(u32, u32)>>,
 ) -> R<()> {
     let ni = name.0 as usize;
     if ni >= names.name_count() {
@@ -223,6 +221,21 @@ pub(crate) fn register_name(
             format!("duplicate declaration: {}", names.format_name_str(name)),
         ));
     }
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn register_name(
+    names: &impl NameAccess,
+    by_name: &mut Vec<u32>,
+    name: NameId,
+    encoded_id: u32,
+    is_quot: bool,
+    undo: &mut Option<&mut Vec<(u32, u32)>>,
+) -> R<()> {
+    check_name_available(names, by_name, name, is_quot)?;
+    let ni = name.0 as usize;
+    let prev = by_name[ni];
     if let Some(log) = undo.as_deref_mut() {
         log.push((name.0, prev));
     }

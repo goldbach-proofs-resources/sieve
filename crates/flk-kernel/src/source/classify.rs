@@ -733,7 +733,9 @@ pub(super) fn pi_sort0_arity(
                 if idx >= PARTIAL_BIT {
                     return SORT_ARITY_NONE;
                 }
-                let d = decls[idx as usize];
+                let Some(&d) = decls.get(idx as usize) else {
+                    return SORT_ARITY_NONE;
+                };
                 if lists.len_of(head.b()) != decl_lists.len_of(d.params) {
                     return SORT_ARITY_NONE;
                 }
@@ -833,7 +835,9 @@ pub(super) fn expr_is_always_prop(
                 return false;
             }
             let ix = idx as usize;
-            let d = decls[ix];
+            let Some(&d) = decls.get(ix) else {
+                return false;
+            };
             let head_lvls = lists.get(head.b());
             let decl_params = decl_lists.get(d.params);
             if head_lvls.len() != decl_params.len() {
@@ -1125,7 +1129,7 @@ pub(super) fn ty_syntactically_not_proof(
                 if ind_ix >= PARTIAL_BIT {
                     return false;
                 }
-                let DeclKind::Ind(ii) = decls[ind_ix as usize].kind else {
+                let Some(DeclKind::Ind(ii)) = decls.get(ind_ix as usize).map(|d| d.kind) else {
                     return false;
                 };
                 let Some(ind) = inds.get(ii as usize) else {
@@ -1158,10 +1162,13 @@ pub(super) fn compute_ind_not_proof_fields(
     if ctor_ix >= PARTIAL_BIT {
         return 0;
     }
-    let DeclKind::Ctor(_) = decls[ctor_ix as usize].kind else {
+    let Some(ctor_decl) = decls.get(ctor_ix as usize) else {
         return 0;
     };
-    let mut e = decls[ctor_ix as usize].ty;
+    let DeclKind::Ctor(_) = ctor_decl.kind else {
+        return 0;
+    };
+    let mut e = ctor_decl.ty;
     for _ in 0..ind.params {
         let Some(&node) = nodes.get(e as usize) else {
             return 0;
@@ -1220,7 +1227,8 @@ pub(crate) fn decl_kind_flag(
             if let Some(c) = ctors.get(ci as usize) {
                 if let Some(&ind_ix) = by_name.get(c.induct as usize) {
                     if ind_ix < PARTIAL_BIT {
-                        if let DeclKind::Ind(ii) = decls[ind_ix as usize].kind {
+                        if let Some(DeclKind::Ind(ii)) = decls.get(ind_ix as usize).map(|d| d.kind)
+                        {
                             if let Some(ind) = inds.get(ii as usize) {
                                 if ind.returns_type {
                                     flags |= NAME_FLAG_TYPE_CTOR | NAME_FLAG_NOT_PROOF;
@@ -1250,11 +1258,15 @@ pub(crate) fn decl_kind_flag(
                 if let Some(rule) = rec.rules.first() {
                     if let Some(&c_ix) = by_name.get(rule.ctor as usize) {
                         if c_ix < PARTIAL_BIT {
-                            if let DeclKind::Ctor(ci) = decls[c_ix as usize].kind {
+                            if let Some(DeclKind::Ctor(ci)) =
+                                decls.get(c_ix as usize).map(|d| d.kind)
+                            {
                                 if let Some(c) = ctors.get(ci as usize) {
                                     if let Some(&ind_ix) = by_name.get(c.induct as usize) {
                                         if ind_ix < PARTIAL_BIT {
-                                            if let DeclKind::Ind(ii) = decls[ind_ix as usize].kind {
+                                            if let Some(DeclKind::Ind(ii)) =
+                                                decls.get(ind_ix as usize).map(|d| d.kind)
+                                            {
                                                 if let Some(ind) = inds.get(ii as usize) {
                                                     if ind.returns_type {
                                                         flags |= NAME_FLAG_REC_TYPE_FAM;
