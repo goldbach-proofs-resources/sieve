@@ -615,33 +615,44 @@ impl Check<'_> {
     ) -> Option<bool> {
         match tapp.lvl_kind {
             LVL_MONO => Some(act_us == 0),
-            LVL_ZERO1 => {
-                let s = self.h.levels.lists.get(act_us);
-                Some(s.len() == 1 && s[0] == 0)
-            }
-            LVL_ONE1 => {
-                let s = self.h.levels.lists.get(act_us);
-                Some(s.len() == 1 && s[0] == 1)
-            }
+            LVL_ZERO1 => Some(act_us == crate::level::Levels::LIST_ZERO1),
+            LVL_ONE1 => Some(act_us == crate::level::Levels::LIST_ONE1),
             LVL_PARAM1 => {
-                let u0 = self.h.levels.lists.get(us)[tapp.lvl_p0 as usize];
-                let s = self.h.levels.lists.get(act_us);
-                Some(s.len() == 1 && s[0] == u0)
+                if (us & flk_ir::src_ir::SINGLETON_BIT) != 0 {
+                    Some(act_us == us)
+                } else {
+                    let us_slice = self.h.levels.lists.get(us);
+                    if us_slice.len() == 1 {
+                        Some(act_us == us)
+                    } else {
+                        let u0 = us_slice[tapp.lvl_p0 as usize];
+                        Some(self.h.levels.is_singleton_list(act_us, u0))
+                    }
+                }
             }
             LVL_SUCC_PARAM1 => {
-                let u0 = self.h.levels.lists.get(us)[tapp.lvl_p0 as usize];
-                let s = self.h.levels.lists.get(act_us);
-                if s.len() != 1 {
-                    return Some(false);
-                }
-                Some(matches!(self.h.levels.view_node(s[0]), LevelView::Succ(x) if x == u0))
+                let u0 = self.h.levels.list_elem(us, tapp.lvl_p0 as usize);
+                let act_u = if (act_us & flk_ir::src_ir::SINGLETON_BIT) != 0 {
+                    act_us & !flk_ir::src_ir::SINGLETON_BIT
+                } else {
+                    let s = self.h.levels.lists.get(act_us);
+                    if s.len() != 1 {
+                        return Some(false);
+                    }
+                    s[0]
+                };
+                Some(matches!(self.h.levels.view_node(act_u), LevelView::Succ(x) if x == u0))
             }
             LVL_PARAM2 => {
                 let us_slice = self.h.levels.lists.get(us);
-                let u0 = us_slice[tapp.lvl_p0 as usize];
-                let u1 = us_slice[tapp.lvl_p1 as usize];
-                let s = self.h.levels.lists.get(act_us);
-                Some(s.len() == 2 && s[0] == u0 && s[1] == u1)
+                if us_slice.len() == 2 && tapp.lvl_p0 == 0 && tapp.lvl_p1 == 1 {
+                    Some(act_us == us)
+                } else {
+                    let u0 = us_slice[tapp.lvl_p0 as usize];
+                    let u1 = us_slice[tapp.lvl_p1 as usize];
+                    let s = self.h.levels.lists.get(act_us);
+                    Some(s.len() == 2 && s[0] == u0 && s[1] == u1)
+                }
             }
             _ => {
                 let s = self.tele_sub(params, us, sub);
@@ -667,22 +678,35 @@ impl Check<'_> {
     ) -> Option<List> {
         match tapp.lvl_kind {
             LVL_MONO => Some(0),
-            LVL_ZERO1 => Some(self.h.levels.intern_singleton(0)),
-            LVL_ONE1 => Some(self.h.levels.intern_singleton(1)),
+            LVL_ZERO1 => Some(crate::level::Levels::LIST_ZERO1),
+            LVL_ONE1 => Some(crate::level::Levels::LIST_ONE1),
             LVL_PARAM1 => {
-                let u0 = self.h.levels.lists.get(us)[tapp.lvl_p0 as usize];
-                Some(self.h.levels.intern_singleton(u0))
+                if (us & flk_ir::src_ir::SINGLETON_BIT) != 0 {
+                    Some(us)
+                } else {
+                    let us_slice = self.h.levels.lists.get(us);
+                    if us_slice.len() == 1 {
+                        Some(us)
+                    } else {
+                        let u0 = us_slice[tapp.lvl_p0 as usize];
+                        Some(self.h.levels.intern_singleton(u0))
+                    }
+                }
             }
             LVL_SUCC_PARAM1 => {
-                let u0 = self.h.levels.lists.get(us)[tapp.lvl_p0 as usize];
+                let u0 = self.h.levels.list_elem(us, tapp.lvl_p0 as usize);
                 let su0 = self.h.levels.succ(u0);
                 Some(self.h.levels.intern_singleton(su0))
             }
             LVL_PARAM2 => {
                 let us_slice = self.h.levels.lists.get(us);
-                let u0 = us_slice[tapp.lvl_p0 as usize];
-                let u1 = us_slice[tapp.lvl_p1 as usize];
-                Some(self.h.levels.intern_pair(u0, u1))
+                if us_slice.len() == 2 && tapp.lvl_p0 == 0 && tapp.lvl_p1 == 1 {
+                    Some(us)
+                } else {
+                    let u0 = us_slice[tapp.lvl_p0 as usize];
+                    let u1 = us_slice[tapp.lvl_p1 as usize];
+                    Some(self.h.levels.intern_pair(u0, u1))
+                }
             }
             _ => {
                 let s = self.tele_sub(params, us, sub);
@@ -859,7 +883,7 @@ impl Check<'_> {
                     *slot = self.h.args[reg_top - (o & 0xFF) as usize];
                     o >>= 8;
                 }
-                self.reg(head, &buf[..n as usize])
+                self.apps_non_app_5plus(head, &buf[..n as usize])
             }
         }
     }
@@ -956,9 +980,12 @@ impl Check<'_> {
             } else if op == SORT_ONE {
                 1
             } else if op < SORT_SUCC_PARAM_BASE {
-                self.h.levels.lists.get(us)[(op - SORT_PARAM_BASE) as usize]
+                self.h.levels.list_elem(us, (op - SORT_PARAM_BASE) as usize)
             } else if op < SORT_GENERAL_BASE {
-                let u0 = self.h.levels.lists.get(us)[(op - SORT_SUCC_PARAM_BASE) as usize];
+                let u0 = self
+                    .h
+                    .levels
+                    .list_elem(us, (op - SORT_SUCC_PARAM_BASE) as usize);
                 self.h.levels.succ(u0)
             } else {
                 let s = self.tele_sub(params, us, sub);
@@ -1023,11 +1050,11 @@ impl Check<'_> {
     ) -> V {
         match hdr.ret_kind {
             RET_SORT_PARAM => {
-                let u0 = self.h.levels.lists.get(us)[hdr.ret_a as usize];
+                let u0 = self.h.levels.list_elem(us, hdr.ret_a as usize);
                 self.v(Val::Sort(u0))
             }
             RET_SORT_SUCC_PARAM => {
-                let u0 = self.h.levels.lists.get(us)[hdr.ret_a as usize];
+                let u0 = self.h.levels.list_elem(us, hdr.ret_a as usize);
                 let su0 = self.h.levels.succ(u0);
                 self.v(Val::Sort(su0))
             }
@@ -1115,7 +1142,7 @@ impl Check<'_> {
                 RET_SORT_PROP => 1,
                 RET_SORT_ONE => 2,
                 RET_SORT_PARAM => {
-                    let u0 = self.h.levels.lists.get(us)[hdr.ret_a as usize];
+                    let u0 = self.h.levels.list_elem(us, hdr.ret_a as usize);
                     if u0 <= 1 {
                         u0 + 1
                     } else {
@@ -1123,7 +1150,7 @@ impl Check<'_> {
                     }
                 }
                 RET_SORT_SUCC_PARAM => {
-                    let u0 = self.h.levels.lists.get(us)[hdr.ret_a as usize];
+                    let u0 = self.h.levels.list_elem(us, hdr.ret_a as usize);
                     if u0 == 0 {
                         2
                     } else {
@@ -1297,10 +1324,13 @@ impl Check<'_> {
                 } else if op == SORT_ONE {
                     actual == 2
                 } else if op < SORT_SUCC_PARAM_BASE {
-                    matches!(self.node(actual), Val::Sort(act_u) if act_u == self.h.levels.lists.get(us)[(op - SORT_PARAM_BASE) as usize])
+                    matches!(self.node(actual), Val::Sort(act_u) if act_u == self.h.levels.list_elem(us, (op - SORT_PARAM_BASE) as usize))
                 } else if op < SORT_GENERAL_BASE {
                     if let Val::Sort(act_u) = self.node(actual) {
-                        let u0 = self.h.levels.lists.get(us)[(op - SORT_SUCC_PARAM_BASE) as usize];
+                        let u0 = self
+                            .h
+                            .levels
+                            .list_elem(us, (op - SORT_SUCC_PARAM_BASE) as usize);
                         matches!(self.h.levels.view_node(act_u), LevelView::Succ(inner) if inner == u0)
                     } else {
                         false
@@ -1522,33 +1552,44 @@ impl Check<'_> {
     ) -> Option<bool> {
         match lvl_kind {
             LVL_MONO => Some(act_us == 0),
-            LVL_ZERO1 => {
-                let s = self.h.levels.lists.get(act_us);
-                Some(s.len() == 1 && s[0] == 0)
-            }
-            LVL_ONE1 => {
-                let s = self.h.levels.lists.get(act_us);
-                Some(s.len() == 1 && s[0] == 1)
-            }
+            LVL_ZERO1 => Some(act_us == crate::level::Levels::LIST_ZERO1),
+            LVL_ONE1 => Some(act_us == crate::level::Levels::LIST_ONE1),
             LVL_PARAM1 => {
-                let u0 = self.h.levels.lists.get(us)[packed_p as usize];
-                let s = self.h.levels.lists.get(act_us);
-                Some(s.len() == 1 && s[0] == u0)
+                if (us & flk_ir::src_ir::SINGLETON_BIT) != 0 {
+                    Some(act_us == us)
+                } else {
+                    let us_slice = self.h.levels.lists.get(us);
+                    if us_slice.len() == 1 {
+                        Some(act_us == us)
+                    } else {
+                        let u0 = us_slice[packed_p as usize];
+                        Some(self.h.levels.is_singleton_list(act_us, u0))
+                    }
+                }
             }
             LVL_SUCC_PARAM1 => {
-                let u0 = self.h.levels.lists.get(us)[packed_p as usize];
-                let s = self.h.levels.lists.get(act_us);
-                if s.len() != 1 {
-                    return Some(false);
-                }
-                Some(matches!(self.h.levels.view_node(s[0]), LevelView::Succ(x) if x == u0))
+                let u0 = self.h.levels.list_elem(us, packed_p as usize);
+                let act_u = if (act_us & flk_ir::src_ir::SINGLETON_BIT) != 0 {
+                    act_us & !flk_ir::src_ir::SINGLETON_BIT
+                } else {
+                    let s = self.h.levels.lists.get(act_us);
+                    if s.len() != 1 {
+                        return Some(false);
+                    }
+                    s[0]
+                };
+                Some(matches!(self.h.levels.view_node(act_u), LevelView::Succ(x) if x == u0))
             }
             LVL_PARAM2 => {
                 let us_slice = self.h.levels.lists.get(us);
-                let u0 = us_slice[(packed_p & 0xFF) as usize];
-                let u1 = us_slice[(packed_p >> 8) as usize];
-                let s = self.h.levels.lists.get(act_us);
-                Some(s.len() == 2 && s[0] == u0 && s[1] == u1)
+                if us_slice.len() == 2 && packed_p == 0x0100 {
+                    Some(act_us == us)
+                } else {
+                    let u0 = us_slice[(packed_p & 0xFF) as usize];
+                    let u1 = us_slice[(packed_p >> 8) as usize];
+                    let s = self.h.levels.lists.get(act_us);
+                    Some(s.len() == 2 && s[0] == u0 && s[1] == u1)
+                }
             }
             _ => {
                 let s = self.tele_sub(params, us, sub);
@@ -1614,7 +1655,7 @@ impl Check<'_> {
                     LVL_ZERO1 => cur_val == 1,
                     LVL_ONE1 => cur_val == 2,
                     LVL_PARAM1 => {
-                        let u0 = self.h.levels.lists.get(us)[pat.p0 as usize];
+                        let u0 = self.h.levels.list_elem(us, pat.p0 as usize);
                         matches!(self.node(cur_val), Val::Sort(au) if au == u0)
                     }
                     LVL_SUCC_PARAM1 => {
