@@ -36,6 +36,29 @@ pub(super) fn parse_u32_exact8(x: u64) -> Option<u32> {
     Some((v.wrapping_mul(0x0000_2710_0000_0001) >> 32) as u32)
 }
 
+/// Fused 2-lane exact 8-digit SWAR decoder: combines both ASCII digit & non-zero leading checks
+/// into a single branch and exposes both 3-stage multiplies in one basic block for SLP vectorization.
+#[inline(always)]
+pub(super) fn parse_u32_exact8_pair(a: u64, b: u64) -> Option<(u32, u32)> {
+    const SUB_NZ: u64 = 0x3030_3030_3030_3031;
+    const ADD_9: u64 = 0x4646_4646_4646_4646;
+    const MASK: u64 = 0x8080_8080_8080_8080;
+    let bad = (a.wrapping_sub(SUB_NZ) | a.wrapping_add(ADD_9))
+        | (b.wrapping_sub(SUB_NZ) | b.wrapping_add(ADD_9));
+    if (bad & MASK) != 0 {
+        return None;
+    }
+    let da = a.wrapping_sub(0x3030_3030_3030_3030);
+    let db = b.wrapping_sub(0x3030_3030_3030_3030);
+    let va = (da.wrapping_mul(2561) >> 8) & 0x00ff_00ff_00ff_00ff;
+    let vb = (db.wrapping_mul(2561) >> 8) & 0x00ff_00ff_00ff_00ff;
+    let va = (va.wrapping_mul(6_553_601) >> 16) & 0x0000_ffff_0000_ffff;
+    let vb = (vb.wrapping_mul(6_553_601) >> 16) & 0x0000_ffff_0000_ffff;
+    let ra = (va.wrapping_mul(0x0000_2710_0000_0001) >> 32) as u32;
+    let rb = (vb.wrapping_mul(0x0000_2710_0000_0001) >> 32) as u32;
+    Some((ra, rb))
+}
+
 /// Decode 7 pre-validated little-endian ASCII digits in the low 7 bytes of `x`
 /// (`'1'..='9'` followed by 6 `'0'..='9'`) into `u32` with zero `tzcnt` and constant shift.
 #[inline(always)]
@@ -51,6 +74,30 @@ pub(super) fn parse_u32_exact7(x: u64) -> Option<u32> {
     let v = (d.wrapping_mul(2561) >> 8) & 0x00ff_00ff_00ff_00ff;
     let v = (v.wrapping_mul(6_553_601) >> 16) & 0x0000_ffff_0000_ffff;
     Some((v.wrapping_mul(0x0000_2710_0000_0001) >> 32) as u32)
+}
+
+/// Fused 2-lane exact 7-digit SWAR decoder.
+#[inline(always)]
+pub(super) fn parse_u32_exact7_pair(a: u64, b: u64) -> Option<(u32, u32)> {
+    const SUB_NZ: u64 = 0x0030_3030_3030_3031;
+    const ADD_9: u64 = 0x0046_4646_4646_4646;
+    const MASK: u64 = 0x0080_8080_8080_8080;
+    let a7 = a & 0x00ff_ffff_ffff_ffff;
+    let b7 = b & 0x00ff_ffff_ffff_ffff;
+    let bad = (a7.wrapping_sub(SUB_NZ) | a7.wrapping_add(ADD_9))
+        | (b7.wrapping_sub(SUB_NZ) | b7.wrapping_add(ADD_9));
+    if (bad & MASK) != 0 {
+        return None;
+    }
+    let da = a7.wrapping_sub(0x0030_3030_3030_3030) << 8;
+    let db = b7.wrapping_sub(0x0030_3030_3030_3030) << 8;
+    let va = (da.wrapping_mul(2561) >> 8) & 0x00ff_00ff_00ff_00ff;
+    let vb = (db.wrapping_mul(2561) >> 8) & 0x00ff_00ff_00ff_00ff;
+    let va = (va.wrapping_mul(6_553_601) >> 16) & 0x0000_ffff_0000_ffff;
+    let vb = (vb.wrapping_mul(6_553_601) >> 16) & 0x0000_ffff_0000_ffff;
+    let ra = (va.wrapping_mul(0x0000_2710_0000_0001) >> 32) as u32;
+    let rb = (vb.wrapping_mul(0x0000_2710_0000_0001) >> 32) as u32;
+    Some((ra, rb))
 }
 
 /// Pure-safe SWAR 1..=8-digit decimal parser over a pre-loaded 8-byte little-endian word.
@@ -673,8 +720,7 @@ pub(super) fn decode_app_fixed_64<const TOT: usize>(
             if ie_diff != 0 {
                 return None;
             }
-            let arg = parse_u32_exact8(load_u64(&w[14..]))?;
-            let fun = parse_u32_exact8(load_u64(&w[28..]))?;
+            let (arg, fun) = parse_u32_exact8_pair(load_u64(&w[14..]), load_u64(&w[28..]))?;
             Some((fun, arg, 53usize))
         } else {
             let arg = parse_u32_exact8(load_u64(&w[14..]))?;
@@ -694,8 +740,7 @@ pub(super) fn decode_app_fixed_64<const TOT: usize>(
             if ie_diff != 0 {
                 return None;
             }
-            let arg = parse_u32_exact7(load_u64(&w[14..]))?;
-            let fun = parse_u32_exact7(load_u64(&w[27..]))?;
+            let (arg, fun) = parse_u32_exact7_pair(load_u64(&w[14..]), load_u64(&w[27..]))?;
             Some((fun, arg, 50usize))
         } else {
             let arg = parse_u32_exact7(load_u64(&w[14..]))?;
@@ -715,9 +760,17 @@ pub(super) fn decode_app_fixed_64<const TOT: usize>(
             return None;
         }
         let p_fn = p_sep1 + 6;
-        let (fun, n2) = if TOT == 10 && w[p_fn + 8] == b'}' {
-            (parse_u32_exact8(load_u64(&w[p_fn..]))?, 8usize)
-        } else if TOT == 9 && w[p_fn + 7] == b'}' {
+        if TOT == 10 && w[p_fn + 8] == b'}' {
+            let p_sep2 = p_fn + 8;
+            let ie_diff =
+                (load_u64(&w[p_sep2 + 1..]) ^ sep_ie_word) | (load_u64(&w[p_sep2 + 9..]) ^ tail8);
+            if ie_diff != 0 {
+                return None;
+            }
+            let fun = parse_u32_exact8(load_u64(&w[p_fn..]))?;
+            return Some((fun, arg, p_sep2 + 17));
+        }
+        let (fun, n2) = if TOT == 9 && w[p_fn + 7] == b'}' {
             (parse_u32_exact7(load_u64(&w[p_fn..]))?, 7usize)
         } else {
             parse_u32_1to8(load_u64(&w[p_fn..]))?
@@ -761,16 +814,12 @@ pub(super) fn decode_app_9_64(
             let ie_diff = (load_u64(&w[39..]) ^ sep_ie_d01)
                 | (load_u64(&w[48..]) ^ tail8)
                 | u64::from(w[47] ^ head_d2);
-            if ie_diff != 0 {
-                return None;
-            }
-            let arg8 = parse_u32_exact8(load_u64(&w[14..]))?;
             let d1 = w[22].wrapping_sub(b'0');
-            let fun8 = parse_u32_exact8(load_u64(&w[29..]))?;
             let d2 = w[37].wrapping_sub(b'0');
-            if d1 > 9 || d2 > 9 {
+            if ie_diff != 0 || d1.max(d2) > 9 {
                 return None;
             }
+            let (arg8, fun8) = parse_u32_exact8_pair(load_u64(&w[14..]), load_u64(&w[29..]))?;
             Some((
                 fun8 * 10 + u32::from(d2),
                 arg8 * 10 + u32::from(d1),
@@ -780,15 +829,11 @@ pub(super) fn decode_app_9_64(
             let ie_diff = (load_u64(&w[38..]) ^ sep_ie_d01)
                 | (load_u64(&w[47..]) ^ tail8)
                 | u64::from(w[46] ^ head_d2);
-            if ie_diff != 0 {
-                return None;
-            }
-            let arg8 = parse_u32_exact8(load_u64(&w[14..]))?;
             let d1 = w[22].wrapping_sub(b'0');
-            let fun = parse_u32_exact8(load_u64(&w[29..]))?;
-            if d1 > 9 {
+            if ie_diff != 0 || d1 > 9 {
                 return None;
             }
+            let (arg8, fun) = parse_u32_exact8_pair(load_u64(&w[14..]), load_u64(&w[29..]))?;
             Some((fun, arg8 * 10 + u32::from(d1), 55usize))
         } else {
             let arg8 = parse_u32_exact8(load_u64(&w[14..]))?;
@@ -810,15 +855,11 @@ pub(super) fn decode_app_9_64(
         let ie_diff = (load_u64(&w[38..]) ^ sep_ie_d01)
             | (load_u64(&w[47..]) ^ tail8)
             | u64::from(w[46] ^ head_d2);
-        if ie_diff != 0 {
-            return None;
-        }
-        let arg = parse_u32_exact8(load_u64(&w[14..]))?;
-        let fun8 = parse_u32_exact8(load_u64(&w[28..]))?;
         let d2 = w[36].wrapping_sub(b'0');
-        if d2 > 9 {
+        if ie_diff != 0 || d2 > 9 {
             return None;
         }
+        let (arg, fun8) = parse_u32_exact8_pair(load_u64(&w[14..]), load_u64(&w[28..]))?;
         Some((fun8 * 10 + u32::from(d2), arg, 55usize))
     } else {
         let (arg, n1) = parse_u32_1to8(load_u64(&w[14..]))?;
@@ -2927,5 +2968,127 @@ mod tests {
             let d4 = d4.unwrap();
             assert_eq!(format!("{d1:?}"), format!("{d4:?}"));
         }
+    }
+
+    #[test]
+    fn paired_swar_exact7_and_exact8_match_single_lane_on_boundaries_and_invalid() {
+        let valid8: [&[u8; 8]; 5] = [
+            b"10000000",
+            b"12345678",
+            b"98765432",
+            b"99999999",
+            b"50000001",
+        ];
+        let bad8: [&[u8; 8]; 9] = [
+            b"01234567",
+            b"00000000",
+            b"/1234567",
+            b":1234567",
+            b"1234/678",
+            b"1234:678",
+            b"1234567}",
+            b"\xb01234567",
+            b"\xff9999999",
+        ];
+        for &a in &valid8 {
+            let wa = u64::from_le_bytes(*a);
+            for &b in &valid8 {
+                let wb = u64::from_le_bytes(*b);
+                let ea = parse_u32_exact8(wa).unwrap();
+                let eb = parse_u32_exact8(wb).unwrap();
+                assert_eq!(parse_u32_exact8_pair(wa, wb), Some((ea, eb)));
+            }
+            for &b in &bad8 {
+                let wb = u64::from_le_bytes(*b);
+                assert_eq!(parse_u32_exact8_pair(wa, wb), None);
+                assert_eq!(parse_u32_exact8_pair(wb, wa), None);
+            }
+        }
+
+        // Exact 7-digit pair ignores byte 7 (`','`, `'}'`, `0xFF`, etc.) and matches `parse_u32_exact7`.
+        let valid7: [&[u8; 8]; 4] = [b"1000000,", b"7654321}", b"9999999\xff", b"2030405\x00"];
+        let bad7: [&[u8; 8]; 6] = [
+            b"0123456,",
+            b"0000000}",
+            b"123456:,",
+            b"123/567}",
+            b"\x80123456,",
+            b"123456\xff}",
+        ];
+        for &a in &valid7 {
+            let wa = u64::from_le_bytes(*a);
+            for &b in &valid7 {
+                let wb = u64::from_le_bytes(*b);
+                let ea = parse_u32_exact7(wa).unwrap();
+                let eb = parse_u32_exact7(wb).unwrap();
+                assert_eq!(parse_u32_exact7_pair(wa, wb), Some((ea, eb)));
+            }
+            for &b in &bad7 {
+                let wb = u64::from_le_bytes(*b);
+                assert_eq!(parse_u32_exact7_pair(wa, wb), None);
+                assert_eq!(parse_u32_exact7_pair(wb, wa), None);
+            }
+        }
+    }
+
+    #[test]
+    fn decode_app_paired_swar_paths_cover_7_8_9_digit_and_mixed_arities() {
+        let mut ie7 = AsciiIe::new();
+        ie7.set(1_234_567);
+        let s7 = b"{\"app\":{\"arg\":1000001,\"fn\":1234566},\"ie\":1234567}\n0123456789abcdef";
+        let w7: &[u8; 64] = s7[..64].try_into().unwrap();
+        let sep_ie_7 = u64::from_le_bytes(*b"},\"ie\":1");
+        assert_eq!(
+            decode_app_fixed_64::<9>(w7, sep_ie_7, ie7.tail8),
+            Some((1_234_566, 1_000_001, 50))
+        );
+
+        let mut ie8 = AsciiIe::new();
+        ie8.set(12_345_678);
+        let sep_ie_8 = u64::from_le_bytes(*b",\"ie\":12");
+        // Both 8-digit (`TOT == 10`).
+        let s8 = b"{\"app\":{\"arg\":10000001,\"fn\":12345677},\"ie\":12345678}\n0123456789ab";
+        let w8: &[u8; 64] = s8[..64].try_into().unwrap();
+        assert_eq!(
+            decode_app_fixed_64::<10>(w8, sep_ie_8, ie8.tail8),
+            Some((12_345_677, 10_000_001, 53))
+        );
+        // Short arg + 8-digit fn (`TOT == 10`, early-return `w[p_fn + 8] == b'}'` path).
+        let s8_mix = b"{\"app\":{\"arg\":42,\"fn\":12345677},\"ie\":12345678}\n0123456789abcdef01";
+        let w8_mix: &[u8; 64] = s8_mix[..64].try_into().unwrap();
+        assert_eq!(
+            decode_app_fixed_64::<10>(w8_mix, sep_ie_8, ie8.tail8),
+            Some((12_345_677, 42, 47))
+        );
+        // Bad leading zero in either lane must reject cleanly.
+        let s8_bad = b"{\"app\":{\"arg\":10000001,\"fn\":02345677},\"ie\":12345678}\n0123456789ab";
+        let w8_bad: &[u8; 64] = s8_bad[..64].try_into().unwrap();
+        assert_eq!(decode_app_fixed_64::<10>(w8_bad, sep_ie_8, ie8.tail8), None);
+
+        // 9-digit pairs (`decode_app_9_64`: 9+9, 9+8, 8+9, and bad trailing 9th digit).
+        let mut ie9 = AsciiIe::new();
+        ie9.set(123_456_789);
+        let sep_ie_d01 = u64::from_le_bytes(*b",\"ie\":12");
+        let s99 = b"{\"app\":{\"arg\":100000001,\"fn\":123456788},\"ie\":123456789}\n012345678";
+        let w99: &[u8; 64] = s99[..64].try_into().unwrap();
+        assert_eq!(
+            decode_app_9_64(w99, sep_ie_d01, b'3', ie9.tail8),
+            Some((123_456_788, 100_000_001, 56))
+        );
+        let s98 = b"{\"app\":{\"arg\":100000001,\"fn\":98765432},\"ie\":123456789}\n0123456789";
+        let w98: &[u8; 64] = s98[..64].try_into().unwrap();
+        assert_eq!(
+            decode_app_9_64(w98, sep_ie_d01, b'3', ie9.tail8),
+            Some((98_765_432, 100_000_001, 55))
+        );
+        let s89 = b"{\"app\":{\"arg\":98765432,\"fn\":123456788},\"ie\":123456789}\n0123456789";
+        let w89: &[u8; 64] = s89[..64].try_into().unwrap();
+        assert_eq!(
+            decode_app_9_64(w89, sep_ie_d01, b'3', ie9.tail8),
+            Some((123_456_788, 98_765_432, 55))
+        );
+        let s99_bad = b"{\"app\":{\"arg\":10000000x,\"fn\":123456788},\"ie\":123456789}\n012345678";
+        let w99_bad: &[u8; 64] = s99_bad[..64].try_into().unwrap();
+        assert_eq!(decode_app_9_64(w99_bad, sep_ie_d01, b'3', ie9.tail8), None);
     }
 }
