@@ -2384,16 +2384,16 @@ id = "issue489_disjoint_sparse_mul_gap_strict"
 category = "nat_fast"
 file = "crates/flk-kernel/src/accel_vm/compute/bignat_slab.rs"
 description = "Disjoint-sparse BigNatSlab multiplication must require adjacent set-bit gap >= short bit width (no 1-bit carry overlap)"
-anchor = '''                if let Some(p) = prev {
-                    if pos - p < width {
-                        return false;
-                    }
-                }'''
-replacement = '''                if let Some(p) = prev {
-                    if pos - p + 1 < width {
-                        return false;
-                    }
-                }'''
+anchor = '''        if let Some(p) = *prev {
+            if pos - p < width {
+                return false;
+            }
+        }'''
+replacement = '''        if let Some(p) = *prev {
+            if pos - p + 1 < width {
+                return false;
+            }
+        }'''
 target = "lib"
 positive_test = "accel_vm::compute::bignat_slab::tests::issue489_disjoint_sparse_mul_positive_identities"
 negative_test = "accel_vm::compute::bignat_slab::tests::issue489_disjoint_sparse_mul_overlap_and_all_ones_boundaries"

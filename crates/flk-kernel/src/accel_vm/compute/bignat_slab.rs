@@ -418,13 +418,55 @@ pub(crate) fn limbs_mul_small(xs: &[u64], y: u64) -> Vec<u64> {
     out
 }
 
+/// Process one non-zero limb word for `collect_disjoint_sparse_bits`, enforcing `pos - prev >= width`.
+/// Shared by both the 8-limb chunk loop and the tail remainder loop so gap enforcement is single-source.
+#[inline(always)]
+fn push_disjoint_sparse_word(
+    mut bits: u64,
+    j: usize,
+    width: usize,
+    prev: &mut Option<usize>,
+    first_pos: &mut Option<u32>,
+    positions: &mut Vec<u32>,
+) -> bool {
+    if width >= 64 && (bits & (bits - 1)) != 0 {
+        return false;
+    }
+    while bits != 0 {
+        let tz = bits.trailing_zeros() as usize;
+        let pos = j * 64 + tz;
+        if let Some(p) = *prev {
+            if pos - p < width {
+                return false;
+            }
+        }
+        *prev = Some(pos);
+        let Ok(pos32) = u32::try_from(pos) else {
+            return false;
+        };
+        if let Some(first) = first_pos.take() {
+            positions.reserve(64);
+            positions.push(first);
+            positions.push(pos32);
+        } else if positions.is_empty() {
+            *first_pos = Some(pos32);
+        } else {
+            positions.push(pos32);
+        }
+        bits &= bits - 1;
+    }
+    true
+}
+
 /// Single-pass 8-limb-chunked scan collecting every set bit position `pos = j * 64 + tz` of
 /// `sparse` while verifying every adjacent pair satisfies `pos - prev >= width`. Returns `false`
-/// immediately on the first violation (zero allocations on dense inputs that fail on chunk 0).
+/// immediately on the first violation (zero allocations on dense inputs that fail on chunk 0 or
+/// have only a single bit before failing).
 #[inline]
 fn collect_disjoint_sparse_bits(sparse: &[u64], width: usize, positions: &mut Vec<u32>) -> bool {
     positions.clear();
     let mut prev: Option<usize> = None;
+    let mut first_pos: Option<u32> = None;
     let (chunks, rem) = sparse.as_chunks::<8>();
     let rem_start = chunks.len() * 8;
     for (ci, chunk) in chunks.iter().enumerate() {
@@ -435,61 +477,36 @@ fn collect_disjoint_sparse_bits(sparse: &[u64], width: usize, positions: &mut Ve
         }
         let base_j = ci * 8;
         for (k, &w) in chunk.iter().enumerate() {
-            let mut bits = w;
-            if bits == 0 {
-                continue;
-            }
-            if width >= 64 && (bits & (bits - 1)) != 0 {
+            if w != 0
+                && !push_disjoint_sparse_word(
+                    w,
+                    base_j + k,
+                    width,
+                    &mut prev,
+                    &mut first_pos,
+                    positions,
+                )
+            {
                 return false;
-            }
-            let j = base_j + k;
-            while bits != 0 {
-                let tz = bits.trailing_zeros() as usize;
-                let pos = j * 64 + tz;
-                if let Some(p) = prev {
-                    if pos - p < width {
-                        return false;
-                    }
-                }
-                prev = Some(pos);
-                let Ok(pos32) = u32::try_from(pos) else {
-                    return false;
-                };
-                if positions.is_empty() {
-                    positions.reserve(256);
-                }
-                positions.push(pos32);
-                bits &= bits - 1;
             }
         }
     }
     for (k, &w) in rem.iter().enumerate() {
-        let mut bits = w;
-        if bits == 0 {
-            continue;
-        }
-        if width >= 64 && (bits & (bits - 1)) != 0 {
+        if w != 0
+            && !push_disjoint_sparse_word(
+                w,
+                rem_start + k,
+                width,
+                &mut prev,
+                &mut first_pos,
+                positions,
+            )
+        {
             return false;
         }
-        let j = rem_start + k;
-        while bits != 0 {
-            let tz = bits.trailing_zeros() as usize;
-            let pos = j * 64 + tz;
-            if let Some(p) = prev {
-                if pos - p < width {
-                    return false;
-                }
-            }
-            prev = Some(pos);
-            let Ok(pos32) = u32::try_from(pos) else {
-                return false;
-            };
-            if positions.is_empty() {
-                positions.reserve(256);
-            }
-            positions.push(pos32);
-            bits &= bits - 1;
-        }
+    }
+    if let Some(first) = first_pos {
+        positions.push(first);
     }
     true
 }
@@ -505,9 +522,40 @@ pub(crate) fn limbs_mul_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
     }
     let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
     let slen = short.len();
+    if slen == 1 {
+        let s0 = short[0];
+        if s0 == 0 {
+            return;
+        }
+        if s0 == 1 {
+            out.extend_from_slice(long);
+            while out.last() == Some(&0) {
+                out.pop();
+            }
+            return;
+        }
+        out.reserve(long.len() + 1);
+        let y128 = u128::from(s0);
+        let mut carry = 0u128;
+        for &w in long {
+            let prod = u128::from(w) * y128 + carry;
+            out.push(prod as u64);
+            carry = prod >> 64;
+        }
+        if carry != 0 {
+            out.push(carry as u64);
+        }
+        while out.last() == Some(&0) {
+            out.pop();
+        }
+        return;
+    }
     out.resize(slen + long.len(), 0);
     let short_bits = limbs_bit_len(short) as usize;
-    if long.len() > slen && short_bits > 0 {
+    // Require `slen >= 2` and `short_bits >= 65` so `width >= 65` guarantees at most 1 bit per
+    // 64-bit word (`positions.len() <= MAX_BITS / 65` ≈ 1 MiB cap) and avoids any transient
+    // multi-million-entry `positions` allocation on `slen == 1` / narrow `short`.
+    if long.len() > slen && short_bits >= 65 {
         let mut positions = Vec::new();
         if collect_disjoint_sparse_bits(long, short_bits, &mut positions) {
             // Because `positions` is strictly ascending with gaps >= `short_bits`, copy `k-1`
@@ -1011,6 +1059,26 @@ mod tests {
                     exp &= &bb;
                     assert_eq!(limbs_to_biguint(&scratch), exp);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn issue489_limbs_mul_slen_1_dense_long_zero_sparse_alloc_exact() {
+        let mut out = Vec::new();
+        for long in [
+            vec![u64::MAX; 1024],
+            vec![0x5555_5555_5555_5555u64; 1024],
+            vec![0x0001_0001_0001_0001u64; 512],
+        ] {
+            let bl = limbs_to_biguint(&long);
+            for s0 in [0u64, 1, 2, 3, 7, 1u64 << 63, u64::MAX] {
+                let short = [s0];
+                limbs_mul_into(&long, &short, &mut out);
+                let expected = &bl * BigUint::from(s0);
+                assert_eq!(limbs_to_biguint(&out), expected);
+                limbs_mul_into(&short, &long, &mut out);
+                assert_eq!(limbs_to_biguint(&out), expected);
             }
         }
     }
