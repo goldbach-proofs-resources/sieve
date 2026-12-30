@@ -1361,12 +1361,17 @@ impl Check<'_> {
         Ok(())
     }
 
-    /// Lower `proj% ByteArray 0 (Val::Bytes(bi))` to `Array.mk.{0} UInt8 [UInt8.ofNat b_0, ...]`
-    /// per Lean `v4.38` (`pr_16917`).
-    pub(crate) fn byte_array_lit_data(&mut self, bi: u32) -> R<V> {
+    /// Verify that all primitives spliced when lowering `proj% ByteArray 0 (Val::Bytes(bi))`
+    /// to `Array.mk.{0} UInt8 [UInt8.ofNat b_0, ...]` are in scope and have canonical Lean 4
+    /// type signatures (cached via `self.byte_array_expand_valid_after`).
+    pub(crate) fn validate_byte_array_expansion(&mut self) -> R<()> {
+        if self.limit > self.byte_array_expand_valid_after {
+            return Ok(());
+        }
         self.validate_byte_array()?;
         self.validate_nat()?;
-        let ba_d = self.decl(self.prim.byte_array)?;
+        let ba_n = self.prim.byte_array;
+        let ba_d = self.decl(ba_n)?;
         if !matches!(ba_d.kind, DeclKind::Ind(_)) {
             return Err(V2Error::invalid(
                 "INVALID_BYTE_ARRAY",
@@ -1488,6 +1493,31 @@ impl Check<'_> {
                 "ByteArray literal projection requires canonical UInt8, UInt8.ofNat, Array, Array.mk, and List",
             ));
         }
+        if self.byte_array_valid_after < self.limit && self.nat_valid_after < self.limit {
+            let max_ix = self.p.by_name[ba_n as usize]
+                .max(self.p.by_name[uint8_n as usize])
+                .max(self.p.by_name[uint8_of_nat_n as usize])
+                .max(self.p.by_name[array_n as usize])
+                .max(self.p.by_name[array_mk_n as usize])
+                .max(self.p.by_name[list_n as usize])
+                .max(self.p.by_name[nil_n as usize])
+                .max(self.p.by_name[cons_n as usize])
+                .max(self.byte_array_valid_after)
+                .max(self.nat_valid_after);
+            self.byte_array_expand_valid_after = max_ix;
+        }
+        Ok(())
+    }
+
+    /// Lower `proj% ByteArray 0 (Val::Bytes(bi))` to `Array.mk.{0} UInt8 [UInt8.ofNat b_0, ...]`
+    /// per Lean `v4.38` (`pr_16917`).
+    pub(crate) fn byte_array_lit_data(&mut self, bi: u32) -> R<V> {
+        self.validate_byte_array_expansion()?;
+        let uint8_n = self.prim.uint8;
+        let uint8_of_nat_n = self.prim.uint8_of_nat;
+        let array_mk_n = self.prim.array_mk;
+        let nil_n = self.prim.list_nil;
+        let cons_n = self.prim.list_cons;
         let uint8 = self.require_builtin(uint8_n, "UInt8", 0)?;
         let uint8_of_nat = self.require_builtin(uint8_of_nat_n, "UInt8.ofNat", 0)?;
         let level = self.h.levels.lists.intern(&[0]);
