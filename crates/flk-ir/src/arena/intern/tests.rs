@@ -800,6 +800,7 @@ fn pr459_p2_append_uninterned_split_bulk_atomic_on_error() {
     let before_cold_binders = dst.cold_binders.len();
     let before_cold_bignats = dst.cold_bignats.len();
     let before_cold_strings = dst.cold_strings.len();
+    let before_cold_bytes = dst.cold_bytes.len();
     let before_lets = dst.exprs.lets.len();
     let before_let_nd = dst.expr_wide.let_non_dep_bits.clone();
     let before_projs = dst.exprs.projs.len();
@@ -809,7 +810,7 @@ fn pr459_p2_append_uninterned_split_bulk_atomic_on_error() {
 
     let mut src_exprs = ExprStore::new();
     src_exprs.nodes.push(SrcNode::new(TAG_SORT, 0, 0, 0));
-    src_exprs.nodes.push(SrcNode::new(TAG_BYTES, 0, 0, 0)); // triggers Err
+    src_exprs.nodes.push(SrcNode::new(TAG_INVALID, 0, 0, 0)); // triggers Err
     src_exprs.lists.intern(&[0, 1]);
     src_exprs.lets.push((0, 0));
     src_exprs.projs.push((0, 1));
@@ -824,6 +825,7 @@ fn pr459_p2_append_uninterned_split_bulk_atomic_on_error() {
     }];
     let mut src_bignats = vec![BigUint::from(99u32)];
     let mut src_strings: Vec<Box<str>> = vec!["tmp".into()];
+    let mut src_bytes: Vec<Box<[u8]>> = vec![vec![1u8, 2, 3].into_boxed_slice()];
 
     let name_map = vec![NameId::ANONYMOUS, n0];
     let level_map = vec![LevelId::ZERO, l0];
@@ -834,12 +836,13 @@ fn pr459_p2_append_uninterned_split_bulk_atomic_on_error() {
             &mut src_binders,
             &mut src_bignats,
             &mut src_strings,
+            &mut src_bytes,
             0,
             0,
             &name_map,
             &level_map,
         )
-        .expect_err("LitBytes in split bulk append must return Err");
+        .expect_err("invalid tag in split bulk append must return Err");
     assert_eq!(err.code, "olean_format");
 
     // Destination arena must be 100% untouched on error.
@@ -848,6 +851,7 @@ fn pr459_p2_append_uninterned_split_bulk_atomic_on_error() {
     assert_eq!(dst.cold_binders.len(), before_cold_binders);
     assert_eq!(dst.cold_bignats.len(), before_cold_bignats);
     assert_eq!(dst.cold_strings.len(), before_cold_strings);
+    assert_eq!(dst.cold_bytes.len(), before_cold_bytes);
     assert_eq!(dst.exprs.lets.len(), before_lets);
     assert_eq!(dst.expr_wide.let_non_dep_bits, before_let_nd);
     assert_eq!(dst.exprs.projs.len(), before_projs);

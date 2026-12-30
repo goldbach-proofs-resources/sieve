@@ -342,6 +342,9 @@ struct PersistShard {
     cold_binders: Vec<ColdBinder>,
     cold_bignats: Vec<num_bigint::BigUint>,
     cold_strings: Vec<Box<str>>,
+    cold_bytes: Vec<Box<[u8]>>,
+    ind_v320_flags: Vec<(NameId, u8)>,
+    format_version: Option<Box<str>>,
     decls: Vec<Decl>,
     inductive_blocks: Vec<InductiveBlockSpan>,
 }
@@ -357,6 +360,7 @@ struct ProofTailShard {
     cold_binders: Vec<ColdBinder>,
     cold_bignats: Vec<num_bigint::BigUint>,
     cold_strings: Vec<Box<str>>,
+    cold_bytes: Vec<Box<[u8]>>,
 }
 
 struct DecodedLazyModule {
@@ -462,6 +466,7 @@ struct LazySplitScratch {
     expr_stack: Vec<ExprId>,
     bignat_refs: Vec<u32>,
     string_refs: Vec<u32>,
+    bytes_refs: Vec<u32>,
     unit_of_name: Vec<u32>,
     max_unit: Vec<u32>,
     seen_ext_names: Vec<u32>,
@@ -488,6 +493,7 @@ impl LazySplitScratch {
         trim_vec(&mut self.expr_stack, 262_144);
         trim_vec(&mut self.bignat_refs, 65_536);
         trim_vec(&mut self.string_refs, 65_536);
+        trim_vec(&mut self.bytes_refs, 65_536);
         trim_vec(&mut self.unit_of_name, MAX_RETAINED_SPLIT_SCRATCH_ELEMS);
         trim_vec(&mut self.max_unit, MAX_RETAINED_SPLIT_SCRATCH_ELEMS);
         trim_vec(&mut self.seen_ext_names, 262_144);
@@ -758,6 +764,9 @@ struct LazyChunkBuilder {
     p_cold_binders: Vec<ColdBinder>,
     p_cold_bignats: Vec<num_bigint::BigUint>,
     p_cold_strings: Vec<Box<str>>,
+    p_cold_bytes: Vec<Box<[u8]>>,
+    ind_v320_flags: Vec<(NameId, u8)>,
+    format_version: Option<Box<str>>,
     decls: Vec<Decl>,
     inductive_blocks: Vec<InductiveBlockSpan>,
 
@@ -771,6 +780,7 @@ struct LazyChunkBuilder {
     t_cold_binders: Vec<ColdBinder>,
     t_cold_bignats: Vec<num_bigint::BigUint>,
     t_cold_strings: Vec<Box<str>>,
+    t_cold_bytes: Vec<Box<[u8]>>,
 
     private_files_loaded: usize,
     total_bytes: u64,
@@ -794,6 +804,9 @@ impl LazyChunkBuilder {
             p_cold_binders: Vec::new(),
             p_cold_bignats: Vec::new(),
             p_cold_strings: Vec::new(),
+            p_cold_bytes: Vec::new(),
+            ind_v320_flags: Vec::new(),
+            format_version: None,
             decls: Vec::new(),
             inductive_blocks: Vec::new(),
             tail_name_nodes: Vec::new(),
@@ -804,6 +817,7 @@ impl LazyChunkBuilder {
             t_cold_binders: Vec::new(),
             t_cold_bignats: Vec::new(),
             t_cold_strings: Vec::new(),
+            t_cold_bytes: Vec::new(),
             private_files_loaded: 0,
             total_bytes: 0,
             digests: Vec::new(),
@@ -943,14 +957,7 @@ impl LazyChunkBuilder {
                             );
                         }
                     }
-                    TAG_APP => {
-                        push_unmarked(expr_state, expr_stack, node.a());
-                        push_unmarked(expr_state, expr_stack, node.b());
-                    }
-                    TAG_LAM | TAG_PI => {
-                        if let Some(b) = raw.get_expr_binder(eid) {
-                            mark_name(&raw.names, name_state, b.name, state);
-                        }
+                    TAG_APP | TAG_LAM | TAG_PI => {
                         push_unmarked(expr_state, expr_stack, node.a());
                         push_unmarked(expr_state, expr_stack, node.b());
                     }
@@ -1145,6 +1152,15 @@ impl LazyChunkBuilder {
             }
         }
 
+        // Mark persistent binder names in one O(B) linear sweep over `binder_entries`,
+        // avoiding O(log B) binary searches inside `mark_expr`.
+        for &(expr_id, packed) in &raw.expr_wide.binder_entries {
+            if scratch.expr_state[expr_id as usize] == 1 {
+                let b = flk_ir::types::WideStore::decode_binder(packed, &raw.cold_binders);
+                mark_name(&raw.names, &mut scratch.name_state, b.name, 1);
+            }
+        }
+
         // Verify intra-module persistent topological order and collect module-external refs
         // while `expr_state` marks only persistent nodes (`1`).
         if check_order && !self.needs_wave_topo {
@@ -1176,6 +1192,12 @@ impl LazyChunkBuilder {
                         *val,
                         2,
                     );
+                }
+            }
+            for &(expr_id, packed) in &raw.expr_wide.binder_entries {
+                if scratch.expr_state[expr_id as usize] == 2 {
+                    let b = flk_ir::types::WideStore::decode_binder(packed, &raw.cold_binders);
+                    mark_name(&raw.names, &mut scratch.name_state, b.name, 2);
                 }
             }
         }
@@ -1364,12 +1386,16 @@ impl LazyChunkBuilder {
         // Single-pass dense split expression ID assignment + literal reference counting.
         scratch.expr_remap.clear();
         scratch.expr_remap.resize(raw.exprs.nodes.len(), u32::MAX);
-        let has_cold_lits = !raw.cold_bignats.is_empty() || !raw.cold_strings.is_empty();
+        let has_cold_lits = !raw.cold_bignats.is_empty()
+            || !raw.cold_strings.is_empty()
+            || !raw.cold_bytes.is_empty();
         if has_cold_lits {
             scratch.bignat_refs.clear();
             scratch.bignat_refs.resize(raw.cold_bignats.len(), 0);
             scratch.string_refs.clear();
             scratch.string_refs.resize(raw.cold_strings.len(), 0);
+            scratch.bytes_refs.clear();
+            scratch.bytes_refs.resize(raw.cold_bytes.len(), 0);
         }
         let mut p_next = self.p_exprs.nodes.len();
         let mut t_next = self.t_exprs.nodes.len();
@@ -1407,6 +1433,9 @@ impl LazyChunkBuilder {
                     TAG_STR => {
                         scratch.string_refs[node.b() as usize] += 1;
                     }
+                    TAG_BYTES => {
+                        scratch.bytes_refs[node.b() as usize] += 1;
+                    }
                     _ => {}
                 }
             }
@@ -1432,6 +1461,8 @@ impl LazyChunkBuilder {
         let level_remap = &scratch.level_remap;
         let expr_remap = &scratch.expr_remap;
         let has_mdata = !raw.expr_wide.mdata_aliases.is_empty();
+        let binder_entries = raw.expr_wide.binder_entries.as_slice();
+        let mut binder_cur = 0usize;
         let mut lvl_buf: Vec<u32> = Vec::with_capacity(8);
         for (i, &st) in scratch.expr_state.iter().enumerate() {
             if st == 0 {
@@ -1445,13 +1476,15 @@ impl LazyChunkBuilder {
             } else {
                 None
             };
-            let (dst_exprs, dst_wide, dst_binders, dst_bignats, dst_strings) = if st == 1 {
+            let (dst_exprs, dst_wide, dst_binders, dst_bignats, dst_strings, dst_bytes) = if st == 1
+            {
                 (
                     &mut self.p_exprs,
                     &mut self.p_expr_wide,
                     &mut self.p_cold_binders,
                     &mut self.p_cold_bignats,
                     &mut self.p_cold_strings,
+                    &mut self.p_cold_bytes,
                 )
             } else {
                 (
@@ -1460,6 +1493,7 @@ impl LazyChunkBuilder {
                     &mut self.t_cold_binders,
                     &mut self.t_cold_bignats,
                     &mut self.t_cold_strings,
+                    &mut self.t_cold_bytes,
                 )
             };
             let local_id = dst_exprs.nodes.len() as u32;
@@ -1485,7 +1519,19 @@ impl LazyChunkBuilder {
                 );
             }
             let new_node = match node.tag() {
-                TAG_BVAR | TAG_FVAR | TAG_BYTES => node,
+                TAG_BVAR | TAG_FVAR => node,
+                TAG_BYTES => {
+                    let slot = node.b() as usize;
+                    let b = if scratch.bytes_refs[slot] <= 1 {
+                        std::mem::take(&mut raw.cold_bytes[slot])
+                    } else {
+                        scratch.bytes_refs[slot] -= 1;
+                        raw.cold_bytes[slot].clone()
+                    };
+                    let new_idx = dst_bytes.len() as u32;
+                    dst_bytes.push(b);
+                    SrcNode::new(TAG_BYTES, 0, new_idx, 0)
+                }
                 TAG_SORT => SrcNode::new(TAG_SORT, 0, level_remap[node.b() as usize], uses),
                 TAG_CONST => {
                     let nm = name_remap[node.a() as usize];
@@ -1512,10 +1558,24 @@ impl LazyChunkBuilder {
                 ),
                 TAG_LAM | TAG_PI => {
                     if mdata_pair.is_none() {
-                        let b = raw.get_expr_binder(src_id).unwrap_or(ColdBinder {
-                            name: NameId::ANONYMOUS,
-                            info: BinderInfo::Default,
-                        });
+                        let i_u32 = i as u32;
+                        while binder_cur < binder_entries.len()
+                            && binder_entries[binder_cur].0 < i_u32
+                        {
+                            binder_cur += 1;
+                        }
+                        let b = if binder_cur < binder_entries.len()
+                            && binder_entries[binder_cur].0 == i_u32
+                        {
+                            let packed = binder_entries[binder_cur].1;
+                            binder_cur += 1;
+                            flk_ir::types::WideStore::decode_binder(packed, &raw.cold_binders)
+                        } else {
+                            ColdBinder {
+                                name: NameId::ANONYMOUS,
+                                info: BinderInfo::Default,
+                            }
+                        };
                         dst_wide.push_binder(
                             local_id,
                             ColdBinder {
@@ -1613,6 +1673,17 @@ impl LazyChunkBuilder {
         }
 
         // Remap all declaration indices in-place and append to the chunk.
+        if self.format_version.is_none() {
+            self.format_version = raw.format_version.take();
+        }
+        if !raw.ind_v320_flags.is_empty() {
+            for (name, flags) in std::mem::take(&mut raw.ind_v320_flags) {
+                let mapped = name_remap[name.0 as usize];
+                if mapped != u32::MAX && (mapped & TAIL_TAG) == 0 {
+                    self.ind_v320_flags.push((NameId(mapped), flags));
+                }
+            }
+        }
         let decl_base = u32::try_from(self.decls.len())
             .map_err(|_| KernelError::new("olean_format", "lazy wave chunk decl count overflow"))?;
         let mut decls = std::mem::take(&mut raw.decls);
@@ -1885,6 +1956,7 @@ impl LazyChunkBuilder {
                 cold_binders: self.t_cold_binders,
                 cold_bignats: self.t_cold_bignats,
                 cold_strings: self.t_cold_strings,
+                cold_bytes: self.t_cold_bytes,
             })
         };
 
@@ -1896,6 +1968,9 @@ impl LazyChunkBuilder {
             cold_binders: self.p_cold_binders,
             cold_bignats: self.p_cold_bignats,
             cold_strings: self.p_cold_strings,
+            cold_bytes: self.p_cold_bytes,
+            ind_v320_flags: self.ind_v320_flags,
+            format_version: self.format_version,
             decls: self.decls,
             inductive_blocks: self.inductive_blocks,
         };
@@ -2506,12 +2581,21 @@ fn stage_wave_persistent(
             &mut shard.level_map,
             arena,
         );
+        if arena.format_version.is_none() {
+            arena.format_version = persist.format_version.take();
+        }
+        if !persist.ind_v320_flags.is_empty() {
+            for (name, flags) in std::mem::take(&mut persist.ind_v320_flags) {
+                arena.set_ind_v320_flags(shard.name_map[name.0 as usize], flags);
+            }
+        }
         let persist_base = arena.append_uninterned_exprs_split_bulk(
             &mut persist.exprs,
             &mut persist.expr_wide,
             &mut persist.cold_binders,
             &mut persist.cold_bignats,
             &mut persist.cold_strings,
+            &mut persist.cold_bytes,
             0,
             0,
             &shard.name_map,
@@ -2875,6 +2959,7 @@ fn materialize_wave_proofs(
                     &mut tail.cold_binders,
                     &mut tail.cold_bignats,
                     &mut tail.cold_strings,
+                    &mut tail.cold_bytes,
                     shard.persist_exprs_len,
                     shard.persist_base,
                     &shard.name_map,
@@ -3728,6 +3813,7 @@ mod tests {
                 &mut persist.cold_binders,
                 &mut persist.cold_bignats,
                 &mut persist.cold_strings,
+                &mut persist.cold_bytes,
                 0,
                 0,
                 &name_map,
@@ -3763,6 +3849,7 @@ mod tests {
                 &mut tail.cold_binders,
                 &mut tail.cold_bignats,
                 &mut tail.cold_strings,
+                &mut tail.cold_bytes,
                 persist_exprs_len,
                 persist_base,
                 &name_map,

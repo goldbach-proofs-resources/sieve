@@ -642,6 +642,7 @@ struct RegionHeader {
     base: u64,
     first: u64,
     len: u64,
+    data_len: u64,
     root_ptr: u64,
 }
 
@@ -649,6 +650,15 @@ impl RegionHeader {
     fn overlaps(&self, other: &Self) -> bool {
         self.base < other.base.saturating_add(other.len)
             && other.base < self.base.saturating_add(self.len)
+    }
+
+    #[inline(always)]
+    const fn module_fields(&self) -> u8 {
+        if self.format_version >= 4 {
+            7
+        } else {
+            5
+        }
     }
 }
 
@@ -697,8 +707,8 @@ fn read_region_header<R: Read + Seek>(
     stream: &mut RegionStream<'_, R>,
     len: u64,
 ) -> Result<RegionHeader> {
-    let prefix_len = usize::try_from(len.min(96)).unwrap_or(96);
-    let mut buf = [0u8; 96];
+    let prefix_len = usize::try_from(len.min(104)).unwrap_or(104);
+    let mut buf = [0u8; 104];
     stream.read_exact_at(len, 0, &mut buf[..prefix_len])?;
     let (hdr, header_len) = super::header::OleanHeader::read_prefix(&buf[..prefix_len], len)?;
     let root_bytes: [u8; 8] = buf[..prefix_len]
@@ -707,6 +717,19 @@ fn read_region_header<R: Read + Seek>(
         .ok_or_else(|| format_error("truncated import metadata"))?;
     let root_ptr = u64::from_le_bytes(root_bytes);
     let header = header_len as u64;
+    let data_len = if hdr.format_version >= 4 {
+        let end = len
+            .checked_sub(8)
+            .ok_or_else(|| format_error("truncated olean v4/v5 footer"))?;
+        let mut footer = [0u8; 8];
+        stream.read_exact_at(len, end, &mut footer)?;
+        if footer != [0u8; 8] {
+            return Err(format_error("unsupported non-zero olean v4/v5 footer"));
+        }
+        end
+    } else {
+        len
+    };
     Ok(RegionHeader {
         format_version: hdr.format_version,
         flags: hdr.flags,
@@ -717,6 +740,7 @@ fn read_region_header<R: Read + Seek>(
         base: hdr.base_addr,
         first: header + 8,
         len,
+        data_len,
         root_ptr,
     })
 }
@@ -741,7 +765,7 @@ impl<'a, R: Read + Seek, F: FnMut() -> Result<Option<(R, u64)>>> ImportReader<'a
     fn check_range(&self, seg: usize, at: u64, size: u64) -> Result<()> {
         if at
             .checked_add(size)
-            .is_none_or(|end| end > self.regions[seg].header.len)
+            .is_none_or(|end| end > self.regions[seg].header.data_len)
         {
             return Err(format_error("truncated import metadata"));
         }
@@ -757,10 +781,9 @@ impl<'a, R: Read + Seek, F: FnMut() -> Result<Option<(R, u64)>>> ImportReader<'a
     }
     fn find_region(&self, p: u64) -> Option<(usize, u64)> {
         for (idx, reg) in self.regions.iter().enumerate() {
-            if let Some(off) = p
-                .checked_sub(reg.header.base)
-                .filter(|&v| v >= reg.header.first && v.is_multiple_of(8) && v < reg.header.len)
-            {
+            if let Some(off) = p.checked_sub(reg.header.base).filter(|&v| {
+                v >= reg.header.first && v.is_multiple_of(8) && v < reg.header.data_len
+            }) {
                 return Some((idx, off));
             }
         }
@@ -819,11 +842,12 @@ impl<'a, R: Read + Seek, F: FnMut() -> Result<Option<(R, u64)>>> ImportReader<'a
     }
     fn module_flags(&mut self, seg: usize, root: u64, sz: u16) -> Result<(bool, u8)> {
         self.check_range(seg, root, u64::from(sz))?;
-        let scalars_len = sz - 48;
+        let scalars_off = 8 + u16::from(self.regions[seg].header.module_fields()) * 8;
+        let scalars_len = sz - scalars_off;
         if scalars_len == 0 {
             return Ok((false, 1));
         }
-        let is_module = match self.fixed::<1>(seg, root + 48)?[0] {
+        let is_module = match self.fixed::<1>(seg, root + u64::from(scalars_off))?[0] {
             0 => false,
             1 => true,
             _ => return Err(format_error("invalid module boolean")),
@@ -894,7 +918,8 @@ impl<'a, R: Read + Seek, F: FnMut() -> Result<Option<(R, u64)>>> ImportReader<'a
         Ok(imports)
     }
     fn read_root_imports(&mut self, root_ptr: u64) -> Result<(bool, u8, u64, Vec<String>)> {
-        let (seg, root, sz) = self.head(root_ptr, 0, 5)?;
+        let fields = self.regions[0].header.module_fields();
+        let (seg, root, sz) = self.head(root_ptr, 0, fields)?;
         let (is_module, import_flags) = self.module_flags(seg, root, sz)?;
         let array_ptr = self.word(seg, root + 8)?;
         let imports = self.decode_import_array(array_ptr, import_flags)?;
@@ -1032,7 +1057,8 @@ fn metadata_with_private_stream<R: Read + Seek>(
     let priv_imports = if priv_root_ptr == pub_root_ptr {
         Vec::new()
     } else {
-        let (seg, root, sz) = reader.head(priv_root_ptr, 0, 5)?;
+        let fields = reader.regions[0].header.module_fields();
+        let (seg, root, sz) = reader.head(priv_root_ptr, 0, fields)?;
         let (_, priv_import_flags) = reader.module_flags(seg, root, sz)?;
         let priv_array_ptr = reader.word(seg, root + 8)?;
         if priv_array_ptr == pub_array_ptr && priv_import_flags == import_flags {

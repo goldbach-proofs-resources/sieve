@@ -180,7 +180,7 @@ pub(super) fn decode<'a>(
                 _ => Err(invalid("zero element width")),
             }
         }
-        250 => {
+        250 if h.format_version < 5 => {
             let count = i32::from_le_bytes(fixed(b, 12)?);
             let abs_count = count.unsigned_abs() as usize;
             let gmp = h.flags & 1 != 0
@@ -227,6 +227,7 @@ pub(super) fn decode<'a>(
 struct Segment<'a> {
     header: OleanHeader<'a>,
     bytes: &'a [u8],
+    data_len: usize,
     // Zero for payload/padding, 1 pending, 2 active, 3 fully validated.
     state: Vec<u8>,
     ctors: usize,
@@ -235,7 +236,7 @@ impl<'a> Segment<'a> {
     #[inline(always)]
     fn index_aligned(&self, p: u64) -> Option<usize> {
         let off = p.wrapping_sub(self.header.base_addr);
-        (off < self.bytes.len() as u64).then_some((off >> 3) as usize)
+        (off < self.data_len as u64).then_some((off >> 3) as usize)
     }
     #[inline(always)]
     fn is_validated(&self, i: usize) -> bool {
@@ -335,6 +336,66 @@ impl DecodeScratch {
 }
 
 #[inline(never)]
+fn decode_non_ctor_for_scan<'a>(
+    rem: &'a [u8],
+    addr: u64,
+    header: OleanHeader<'_>,
+) -> Result<(&'a [u8], usize, bool)> {
+    let head = fixed::<8>(rem, 0)?;
+    let tag = head[7];
+    match tag {
+        246 => {
+            if head[..4] != [0; 4] || u16::from_le_bytes([head[4], head[5]]) != 1 {
+                return Err(invalid("invalid compact container"));
+            }
+            let n = size(rem, 8)?;
+            if size(rem, 16)? != n {
+                return Err(invalid("invalid compact container"));
+            }
+            let (p, e) = payload(rem, 24, n, 8)?;
+            Ok((p, e, false))
+        }
+        248 => {
+            if head[..4] != [0; 4] || u16::from_le_bytes([head[4], head[5]]) != 1 || head[6] == 0 {
+                return Err(invalid("invalid compact container"));
+            }
+            let n = size(rem, 8)?;
+            if size(rem, 16)? != n {
+                return Err(invalid("invalid compact container"));
+            }
+            let (_, e) = payload(rem, 24, n, head[6] as usize)?;
+            Ok((&[][..], e, false))
+        }
+        249 => {
+            // Validate compact String framing, NUL terminator, and char-count bound in O(1)
+            // without running UTF-8 / `chars().count()` scans over unreachable docstring or
+            // `EnvExtensionEntry` payloads; reachable strings are UTF-8 + char-count verified
+            // on read in `OleanModule::string` / `decode`.
+            if head[..4] != [0; 4] || u16::from_le_bytes([head[4], head[5]]) != 1 {
+                return Err(invalid("invalid compact container"));
+            }
+            let n = size(rem, 8)?;
+            if size(rem, 16)? != n {
+                return Err(invalid("invalid compact container"));
+            }
+            let (p, e) = payload(rem, 32, n, 1)?;
+            let Some(raw) = p.strip_suffix(&[0]) else {
+                return Err(invalid("missing string terminator"));
+            };
+            if size(rem, 24)? > raw.len() {
+                return Err(invalid("invalid string length"));
+            }
+            Ok((&[][..], e, false))
+        }
+        _ => {
+            let (obj, n) = decode(rem, addr, header)?;
+            let is_ctor = matches!(obj, Object::Ctor { .. });
+            Ok((obj.fields().0, n, is_ctor))
+        }
+    }
+}
+
+#[inline(never)]
 fn scan_segment<'a, const MULTI: bool>(
     prev: &[Segment<'a>],
     bytes: &'a [u8],
@@ -343,8 +404,12 @@ fn scan_segment<'a, const MULTI: bool>(
     mut state: Vec<u8>,
 ) -> Result<(Segment<'a>, Vec<usize>)> {
     let seg_base = header.base_addr;
-    let seg_len = bytes.len() as u64;
-    let words = bytes.len().div_ceil(8);
+    let data_len = header.data_len(bytes.len())?;
+    if header.format_version >= 4 && bytes[data_len..] != [0u8; 8] {
+        return Err(invalid("unsupported non-zero olean v4/v5 footer"));
+    }
+    let seg_len = data_len as u64;
+    let words = data_len.div_ceil(8);
     if state.len() != words {
         state.clear();
         state.resize(words, 0);
@@ -352,8 +417,8 @@ fn scan_segment<'a, const MULTI: bool>(
     let mut pending = Vec::new();
     let mut at = h + 8;
     let mut ctors = 0usize;
-    while at < bytes.len() {
-        let rem = &bytes[at..];
+    while at < data_len {
+        let rem = &bytes[at..data_len];
         let head = fixed::<8>(rem, 0)?;
         let tag = head[7];
         let (fields, n) = if tag <= 243 {
@@ -368,11 +433,11 @@ fn scan_segment<'a, const MULTI: bool>(
             ctors += 1;
             (&rem[8..fields_end], sz)
         } else {
-            let (obj, n) = decode(rem, seg_base + at as u64, header)?;
-            if matches!(obj, Object::Ctor { .. }) {
+            let (f, n, is_ctor) = decode_non_ctor_for_scan(rem, seg_base + at as u64, header)?;
+            if is_ctor {
                 ctors += 1;
             }
-            (obj.fields().0, n)
+            (f, n)
         };
         let mut ready = true;
         for chunk in fields.as_chunks::<8>().0 {
@@ -403,13 +468,14 @@ fn scan_segment<'a, const MULTI: bool>(
             .ok_or_else(|| invalid("size overflow"))?
             & !7;
     }
-    if at != bytes.len() {
+    if at != data_len {
         return Err(invalid("truncated object padding"));
     }
     Ok((
         Segment {
             header,
             bytes,
+            data_len,
             state,
             ctors,
         },
@@ -609,7 +675,7 @@ impl<'a> OleanModule<'a> {
                 if !seg.is_validated(i) {
                     break;
                 }
-                let b = &seg.bytes[i * 8..];
+                let b = &seg.bytes[i * 8..seg.data_len];
                 let head = fixed::<8>(b, 0)?;
                 if head[7] != 249 {
                     return Err(invalid("expected string"));
@@ -622,7 +688,49 @@ impl<'a> OleanModule<'a> {
                     .get(32..end)
                     .and_then(|s| s.strip_suffix(&[0]))
                     .ok_or_else(|| invalid("missing string terminator"))?;
-                return std::str::from_utf8(raw).map_err(|_| invalid("invalid UTF-8"));
+                let expected_chars = size(b, 24)?;
+                let s = std::str::from_utf8(raw).map_err(|_| invalid("invalid UTF-8"))?;
+                let chars_ok = if expected_chars == s.len() {
+                    s.is_ascii()
+                } else if expected_chars < s.len() {
+                    s.chars().count() == expected_chars
+                } else {
+                    false
+                };
+                if !chars_ok {
+                    return Err(invalid("invalid string length"));
+                }
+                return Ok(s);
+            }
+        }
+        Err(invalid(
+            "pointer does not address an aligned object in a loaded region",
+        ))
+    }
+    #[inline]
+    fn byte_array(&self, p: u64) -> Result<&'a [u8]> {
+        if p & 7 != 0 {
+            return Err(if p & 1 != 0 {
+                invalid("expected byte array")
+            } else {
+                invalid("pointer does not address an aligned object in a loaded region")
+            });
+        }
+        for seg in self.regions.parts.iter().rev() {
+            if let Some(i) = seg.index_aligned(p) {
+                if !seg.is_validated(i) {
+                    break;
+                }
+                let b = &seg.bytes[i * 8..seg.data_len];
+                let head = fixed::<8>(b, 0)?;
+                if head[7] != 248 || head[6] != 1 {
+                    return Err(invalid("expected byte array"));
+                }
+                let n = size(b, 8)?;
+                let end = 24usize
+                    .checked_add(n)
+                    .ok_or_else(|| invalid("object size overflow"))?;
+                return b.get(24..end).ok_or_else(|| invalid("truncated payload"));
             }
         }
         Err(invalid(
@@ -633,6 +741,10 @@ impl<'a> OleanModule<'a> {
     fn nat(&self, p: u64) -> Result<u64> {
         if p & 1 != 0 {
             return Ok(p >> 1);
+        }
+        if self.header.format_version >= 5 {
+            let limbs = self.byte_array(p)?;
+            return limbs_to_u64(limbs).ok_or_else(|| invalid("natural exceeds u64"));
         }
         match self.object(p)? {
             Object::Mpz {
@@ -676,7 +788,7 @@ fn module_view<'a>(regions: Arc<Regions<'a>>, root: u64, len: usize) -> Result<O
         constants: empty,
         extra_const_names: empty,
     };
-    let (f, s) = m.record(root, 0, 5)?;
+    let (f, s) = m.record(root, 0, m.header.module_fields() as usize)?;
     // ModuleData gained the isModule scalar with Lean's module system.
     let import_flags = if s.is_empty() {
         1
@@ -996,6 +1108,24 @@ impl<'a, 'b> Lower<'a, 'b> {
             } else {
                 self.arena.intern_nat_u64(val >> 1).0
             }),
+            0 if self.m.header.format_version >= 5 => {
+                let limbs = self.m.byte_array(val)?;
+                self.charge(limbs.len())?;
+                if let Some(v) = limbs_to_u64(limbs) {
+                    Ok(if uninterned {
+                        self.arena.push_uninterned_nat_u64(v).0
+                    } else {
+                        self.arena.intern_nat_u64(v).0
+                    })
+                } else {
+                    let big = BigUint::from_bytes_le(limbs);
+                    Ok(if uninterned {
+                        self.arena.push_uninterned_nat_big(&big).0
+                    } else {
+                        self.arena.intern_nat_big(&big).0
+                    })
+                }
+            }
             0 => match self.m.object(val)? {
                 Object::Mpz {
                     negative: false,
@@ -1033,6 +1163,15 @@ impl<'a, 'b> Lower<'a, 'b> {
                     self.arena.push_uninterned_str(st).0
                 } else {
                     self.arena.intern_str(st).0
+                })
+            }
+            2 if self.m.header.format_version >= 5 => {
+                let bytes = self.m.byte_array(val)?;
+                self.charge(bytes.len())?;
+                Ok(if uninterned {
+                    self.arena.push_uninterned_bytes(bytes).0
+                } else {
+                    self.arena.intern_bytes(bytes).0
                 })
             }
             _ => Err(invalid("invalid literal")),
@@ -1669,6 +1808,30 @@ impl<'a, 'b> Lower<'a, 'b> {
             },
             5 => {
                 let (num_params, num_indices, num_nested) = (nat(1)?, nat(2)?, nat(5)?);
+                let is_rec = flag(s, 0)?;
+                let is_unsafe = flag(s, 1)?;
+                let is_reflexive = if self.m.header.format_version >= 5 {
+                    let mut v320 = ind_flags::HAS_EXPLICIT_V320;
+                    if flag(s, 2)? {
+                        v320 |= ind_flags::IS_IMPREDICATIVE;
+                    }
+                    if flag(s, 3)? {
+                        v320 |= ind_flags::IS_K;
+                    }
+                    if flag(s, 4)? {
+                        v320 |= ind_flags::HAS_PROJECTIONS;
+                    }
+                    if flag(s, 5)? {
+                        v320 |= ind_flags::HAS_ETA;
+                    }
+                    if flag(s, 6)? {
+                        v320 |= ind_flags::HAS_LARGE_ELIM;
+                    }
+                    self.arena.set_ind_v320_flags(name, v320);
+                    false
+                } else {
+                    flag(s, 2)?
+                };
                 Decl::Inductive(InductiveInfo {
                     name,
                     level_params,
@@ -1678,9 +1841,9 @@ impl<'a, 'b> Lower<'a, 'b> {
                     all: self.names(f.at(3)?)?,
                     ctors: self.names(f.at(4)?)?,
                     num_nested,
-                    is_rec: flag(s, 0)?,
-                    is_unsafe: flag(s, 1)?,
-                    is_reflexive: flag(s, 2)?,
+                    is_rec,
+                    is_unsafe,
+                    is_reflexive,
                 })
             }
             6 => {
@@ -1810,8 +1973,8 @@ pub(super) fn load_olean_into_arena_with_scratch(
             total_ctors,
         );
         staged.copy_arena_id_from(arena);
-        let summary = lower_module_with_scratch(&m, &mut staged, scratch)?;
         staged.format_version = arena.format_version.take();
+        let summary = lower_module_with_scratch(&m, &mut staged, scratch)?;
         *arena = staged;
         return Ok(summary);
     }
@@ -1829,6 +1992,9 @@ fn lower_module_with_scratch(
     arena: &mut GlobalArena,
     scratch: &mut DecodeScratch,
 ) -> Result<OleanSummary> {
+    if m.header.format_version >= 5 && arena.format_version.is_none() {
+        arena.format_version = Some("3.2.0".into());
+    }
     let before = arena.num_exprs();
     let ids = TypedIds::new_with_scratch(m, scratch);
     let mut l = Lower::new_with_scratch(m, arena, ids, m.budget, scratch);
@@ -1966,10 +2132,10 @@ pub(super) fn lower_private_parts_with_scratch(
         None
     };
     let root = regions.push_with_scratch(private, scratch)?;
-    let prefix = if regions.parts[0].header.format_version == 1 {
-        64
-    } else {
-        96
+    let prefix = match regions.parts[0].header.format_version {
+        1 => 64,
+        2 => 96,
+        _ => 104,
     };
     let len = regions.parts.iter().skip(1).fold(public.len(), |n, s| {
         n.saturating_add(s.bytes.len() - prefix)
@@ -1999,6 +2165,9 @@ pub(super) fn lower_private_parts_with_scratch(
             .max(private_mod.extra_const_names.len()),
         total_ctors,
     );
+    if public_mod.header.format_version >= 5 {
+        arena.format_version = Some("3.2.0".into());
+    }
     if let Some(upgrades) =
         lower_shared_with_scratch(&public_mod, &private_mod, &mut arena, scratch)?
     {
@@ -2043,6 +2212,16 @@ fn validate_server_layer(
     if server.imports.len() == 0
         && server.extra_const_names.len() == 0
         && server.const_names.len() == 0
+    {
+        return Ok(());
+    }
+    // Zero-allocation fast path: in Lean's compact-region multi-part saves, `.olean.server`
+    // commonly shares identical import/extra/constant pointer arrays with `.olean.private` (or
+    // shares a strict wire-identical prefix with `.olean` / `.olean.private`).
+    if server.imports.0 == private.imports.0
+        && server.extra_const_names.0 == private.extra_const_names.0
+        && server.const_names.0 == private.const_names.0
+        && server.constants.0 == private.constants.0
     {
         return Ok(());
     }
@@ -2488,5 +2667,56 @@ mod tests {
         assert!(matches!(arena.get_decl(keep_id), Decl::Axiom { .. }));
         assert!(matches!(arena.get_decl(stub_id), Decl::Theorem { .. }));
         assert!(matches!(arena.get_decl(extra_id), Decl::Axiom { .. }));
+    }
+
+    #[test]
+    fn olean_v5_rejects_tag_250_and_nonzero_footer() {
+        let mut mpz = vec![0u8; 32];
+        mpz[4..6].copy_from_slice(&32u16.to_le_bytes());
+        mpz[7] = 250;
+        mpz[8..12].copy_from_slice(&1u32.to_le_bytes());
+        mpz[12..16].copy_from_slice(&1i32.to_le_bytes());
+        mpz[16..24].copy_from_slice(&(0x20000u64 + 24).to_le_bytes());
+        mpz[24..32].copy_from_slice(&7u64.to_le_bytes());
+
+        let h4 = OleanHeader {
+            format_version: 4,
+            flags: 1,
+            lean_version: Some("4.37.0"),
+            git_hash: "",
+            base_addr: 0x20000,
+        };
+        assert!(matches!(
+            decode(&mpz, 0x20000, h4).unwrap().0,
+            Object::Mpz {
+                negative: false,
+                ..
+            }
+        ));
+        let h5 = OleanHeader {
+            format_version: 5,
+            flags: 0,
+            lean_version: Some("4.38.0"),
+            git_hash: "",
+            base_addr: 0x20000,
+        };
+        assert_eq!(decode(&mpz, 0x20000, h5).unwrap_err().code, "olean_format");
+
+        // Non-zero 8-byte trailing footer in v4/v5 compact region must be rejected.
+        let mut region = vec![0u8; 104 + 16];
+        region[..5].copy_from_slice(b"olean");
+        region[5] = 5;
+        region[6] = 0;
+        region[7..13].copy_from_slice(b"4.38.0");
+        region[80..88].copy_from_slice(&0x20000u64.to_le_bytes());
+        region[88..96].copy_from_slice(&16u64.to_le_bytes());
+        region[96..104].copy_from_slice(&1u64.to_le_bytes());
+        // Valid empty 8B ctor at offset 104..112.
+        region[104 + 4..104 + 6].copy_from_slice(&8u16.to_le_bytes());
+        // Non-zero footer at last 8 bytes (112..120).
+        region[112] = 1;
+        let err = Regions::default().push(&region).unwrap_err();
+        assert_eq!(err.code, "olean_format");
+        assert!(err.detail.contains("footer"), "{err}");
     }
 }

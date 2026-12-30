@@ -31,6 +31,7 @@ impl GlobalArena {
             &mut src.cold_binders,
             &mut src.cold_bignats,
             &mut src.cold_strings,
+            &mut src.cold_bytes,
             0,
             0,
             name_map,
@@ -48,6 +49,7 @@ impl GlobalArena {
         src_cold_binders: &mut Vec<ColdBinder>,
         src_cold_bignats: &mut Vec<BigUint>,
         src_cold_strings: &mut Vec<Box<str>>,
+        src_cold_bytes: &mut Vec<Box<[u8]>>,
         persist_exprs_len: u32,
         persist_base: u32,
         name_map: &[NameId],
@@ -81,6 +83,8 @@ impl GlobalArena {
             .map_err(|_| KernelError::new("olean_format", "cold_bignats overflow"))?;
         let base_str = u32::try_from(self.cold_strings.len())
             .map_err(|_| KernelError::new("olean_format", "cold_strings overflow"))?;
+        let base_bytes = u32::try_from(self.cold_bytes.len())
+            .map_err(|_| KernelError::new("olean_format", "cold_bytes overflow"))?;
 
         if self
             .cold_binders
@@ -96,6 +100,11 @@ impl GlobalArena {
                 .cold_strings
                 .len()
                 .checked_add(src_cold_strings.len())
+                .is_none_or(|n| n > u32::MAX as usize)
+            || self
+                .cold_bytes
+                .len()
+                .checked_add(src_cold_bytes.len())
                 .is_none_or(|n| n > u32::MAX as usize)
             || self
                 .exprs
@@ -142,6 +151,7 @@ impl GlobalArena {
         let saved_cold_binders = self.cold_binders.len();
         let saved_cold_bignats = self.cold_bignats.len();
         let saved_cold_strings = self.cold_strings.len();
+        let saved_cold_bytes = self.cold_bytes.len();
         let saved_first_mdata = self.expr_wide.first_mdata_expr;
 
         let res: Result<(), KernelError> = (|| {
@@ -209,6 +219,7 @@ impl GlobalArena {
 
             self.cold_bignats.append(src_cold_bignats);
             self.cold_strings.append(src_cold_strings);
+            self.cold_bytes.append(src_cold_bytes);
 
             // Remap multi-element Lists spans from `src_exprs.lists` into `self.exprs.lists`.
             let mut list_remap: Vec<u32> = Vec::with_capacity(src_exprs.lists.spans.len());
@@ -301,10 +312,7 @@ impl GlobalArena {
                         *slot = SrcNode::new(TAG_PROJ, na, nb, uses);
                     }
                     TAG_BYTES => {
-                        return Err(KernelError::new(
-                            "olean_format",
-                            "LitBytes unsupported in split bulk append",
-                        ));
+                        *slot = SrcNode::new(TAG_BYTES, 0, slot.b() + base_bytes, 0);
                     }
                     _ => {
                         return Err(KernelError::new(
@@ -324,6 +332,7 @@ impl GlobalArena {
             self.cold_binders.truncate(saved_cold_binders);
             self.cold_bignats.truncate(saved_cold_bignats);
             self.cold_strings.truncate(saved_cold_strings);
+            self.cold_bytes.truncate(saved_cold_bytes);
             return Err(err);
         }
 
