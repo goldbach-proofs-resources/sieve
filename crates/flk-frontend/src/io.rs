@@ -14,10 +14,25 @@ pub fn check_file(path: &str) -> KernelOutcome {
 
 /// Convenience wrapper for verifying an NDJSON file directly with the unified kernel.
 pub fn check_file_v2(path: &str, config: CheckConfig) -> (KernelOutcome, CheckStats) {
-    check_file_with_config(path, config)
+    check_file_with_config_inner(path, config, false)
+}
+
+/// One-shot CLI variant of [`check_file_v2`] for processes about to call `std::process::exit`:
+/// skips sequential `DirectProgram` teardown via safe `std::mem::forget` once checking completes
+/// so the OS reclaims multi-GiB proof arenas in O(1) at process exit.
+pub fn check_file_v2_oneshot(path: &str, config: CheckConfig) -> (KernelOutcome, CheckStats) {
+    check_file_with_config_inner(path, config, true)
 }
 
 pub fn check_file_with_config(path: &str, config: CheckConfig) -> (KernelOutcome, CheckStats) {
+    check_file_with_config_inner(path, config, false)
+}
+
+fn check_file_with_config_inner(
+    path: &str,
+    config: CheckConfig,
+    leak_on_exit: bool,
+) -> (KernelOutcome, CheckStats) {
     let (parse_result, summary) =
         match crate::parse::ndjson::parse_ndjson_file_direct_bounded_with_threads(
             Path::new(path),
@@ -49,7 +64,13 @@ pub fn check_file_with_config(path: &str, config: CheckConfig) -> (KernelOutcome
                 CheckStats::default(),
             )
         }
-        Ok(program) => check_direct_program(&program, config),
+        Ok(program) => {
+            let res = check_direct_program(&program, config);
+            if leak_on_exit {
+                std::mem::forget(program);
+            }
+            res
+        }
         Err(e) => (
             crate::axiom_audit::ndjson_error_to_outcome(e),
             CheckStats::default(),

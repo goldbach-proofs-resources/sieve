@@ -14,7 +14,693 @@ use crate::src_ir::{
 };
 use crate::types::*;
 use num_bigint::BigUint;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+/// Validated pre-expression snapshot tables (`SEC_NAMES`, `SEC_LEVELS`, `SEC_COLD`) ready to
+/// stream `SEC_EXPRS_V2` directly into canonical 12-byte [`ExprStore`] with zero temporary
+/// `Vec<ExprHot>` allocation.
+pub struct SnapshotStreamedPrefix {
+    names: crate::arena::names::CompactNames,
+    levels: Vec<LevelNode>,
+    level_table: InternTable,
+    level_has_param: Vec<bool>,
+    src_cold_binders: Vec<ColdBinder>,
+    cold_levels: Vec<LevelId>,
+    cold_bignats: Vec<BigUint>,
+    cold_strings: Vec<Box<str>>,
+}
+
+impl SnapshotStreamedPrefix {
+    pub fn new(
+        mut names: crate::arena::names::CompactNames,
+        levels: Vec<LevelNode>,
+        cold_binders: Vec<ColdBinder>,
+        cold_levels: Vec<LevelId>,
+        cold_bignats: Vec<BigUint>,
+        cold_strings: Vec<Box<str>>,
+    ) -> Result<Self, KernelError> {
+        let bad = |msg: &str| KernelError::new("SNAPSHOT_CORRUPT", msg);
+        if names.is_empty() || !matches!(names.get(NameId::ANONYMOUS), Some(NameRef::Anonymous)) {
+            return Err(bad("snapshot names table missing root Anonymous entry"));
+        }
+        if levels.is_empty() || levels[0] != LevelNode::Zero {
+            return Err(bad("snapshot levels table missing root Zero entry"));
+        }
+        if names.len() >= MAX_28BIT
+            || levels.len() > u32::MAX as usize
+            || cold_binders.len() > u32::MAX as usize
+            || cold_levels.len() > u32::MAX as usize
+            || cold_bignats.len() >= u32::MAX as usize
+            || cold_strings.len() > u32::MAX as usize
+        {
+            return Err(bad("snapshot table exceeds index capacity"));
+        }
+        names.ensure_fully_indexed();
+
+        let mut level_table = InternTable::with_capacity(levels.len());
+        let mut level_has_param = Vec::with_capacity(levels.len());
+        for (i, &lv) in levels.iter().enumerate() {
+            let has_param = match lv {
+                LevelNode::Zero => {
+                    if i != 0 {
+                        return Err(bad("duplicate Zero level in snapshot"));
+                    }
+                    false
+                }
+                LevelNode::Succ(u) => {
+                    if (u.0 as usize) >= i {
+                        return Err(bad("invalid Succ level index in snapshot"));
+                    }
+                    level_has_param[u.0 as usize]
+                }
+                LevelNode::Max(u, v) | LevelNode::IMax(u, v) => {
+                    if (u.0 as usize) >= i || (v.0 as usize) >= i {
+                        return Err(bad("invalid Max/IMax level index in snapshot"));
+                    }
+                    level_has_param[u.0 as usize] || level_has_param[v.0 as usize]
+                }
+                LevelNode::Param(n) => {
+                    if (n.0 as usize) >= names.len() {
+                        return Err(bad("invalid level param name index in snapshot"));
+                    }
+                    true
+                }
+            };
+            level_has_param.push(has_param);
+            if i > 0 {
+                let h = hash_level_node(lv);
+                let empty_idx =
+                    match level_table.find_or_slot(h, |slot| levels[slot as usize] == lv) {
+                        Ok(_) => return Err(bad("duplicate level entry in snapshot")),
+                        Err(idx) => idx,
+                    };
+                level_table.insert_at_or_grow(empty_idx, h, i as u32, |slot| {
+                    hash_level_node(levels[slot as usize])
+                });
+            }
+        }
+        for b in &cold_binders {
+            if (b.name.0 as usize) >= names.len() {
+                return Err(bad("invalid cold_binder name index in snapshot"));
+            }
+        }
+        for &lv in &cold_levels {
+            if (lv.0 as usize) >= levels.len() {
+                return Err(bad("invalid cold_levels entry in snapshot"));
+            }
+        }
+        Ok(Self {
+            names,
+            levels,
+            level_table,
+            level_has_param,
+            src_cold_binders: cold_binders,
+            cold_levels,
+            cold_bignats,
+            cold_strings,
+        })
+    }
+
+    pub fn begin_exprs(
+        self,
+        expected_exprs: usize,
+    ) -> Result<SnapshotExprStoreBuilder, KernelError> {
+        let bad = |msg: &str| KernelError::new("SNAPSHOT_CORRUPT", msg);
+        if expected_exprs >= MAX_GLOBAL_EXPR_ID {
+            return Err(bad("snapshot table exceeds index capacity"));
+        }
+        let mut exprs = ExprStore::new();
+        exprs
+            .nodes
+            .try_reserve_exact(expected_exprs)
+            .map_err(|_| bad("snapshot exprs.nodes allocation failed"))?;
+        exprs.lists.ensure_singletons(self.levels.len());
+        let max_list_items = self
+            .cold_levels
+            .len()
+            .saturating_mul(8)
+            .max(1_048_576)
+            .min(u32::MAX as usize);
+        Ok(SnapshotExprStoreBuilder {
+            prefix: self,
+            exprs,
+            expr_wide: WideStore::new(),
+            new_cold_binders: Vec::new(),
+            lvl_buf: Vec::with_capacity(8),
+            max_list_items,
+            fvar_set: FxHashSet::default(),
+            overflow_loose: FxHashMap::default(),
+        })
+    }
+}
+
+/// Single-pass streaming builder that decodes `FLKSNAP v2` `SEC_EXPRS_V2` records directly into
+/// canonical 12-byte [`ExprStore`] + [`WideStore`] with zero temporary `Vec<ExprHot>` allocation.
+pub struct SnapshotExprStoreBuilder {
+    prefix: SnapshotStreamedPrefix,
+    exprs: ExprStore,
+    expr_wide: WideStore,
+    new_cold_binders: Vec<ColdBinder>,
+    lvl_buf: Vec<u32>,
+    max_list_items: usize,
+    fvar_set: FxHashSet<u32>,
+    overflow_loose: FxHashMap<u32, u16>,
+}
+
+impl SnapshotExprStoreBuilder {
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.exprs.nodes.len()
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.exprs.nodes.is_empty()
+    }
+
+    #[inline(always)]
+    fn loose_of(&self, raw_id: u32) -> u16 {
+        let canon = self.expr_wide.resolve_mdata(raw_id);
+        let u = self.exprs.nodes[canon as usize].uses;
+        if (u & HIGH_USE) != 0 {
+            let hi = self.exprs.uses_hi.get(canon);
+            if (hi & crate::src_ir::HIGH_USE_HI_OVERFLOW) != 0 {
+                return self.overflow_loose.get(&canon).copied().unwrap_or(u16::MAX);
+            }
+            return ((32 - hi.leading_zeros()) + 30).min(u16::MAX as u32) as u16;
+        }
+        let low = u & crate::src_ir::LOW_USE_MASK;
+        if low == 0 {
+            0
+        } else {
+            (32 - low.leading_zeros()) as u16
+        }
+    }
+
+    #[inline(always)]
+    pub fn push_expr(&mut self, e: ExprHot) -> Result<(), KernelError> {
+        let bad = |msg: &str| KernelError::new("SNAPSHOT_CORRUPT", msg);
+        let i = self.exprs.nodes.len();
+        let id = i as u32;
+        let n_names = self.prefix.names.len();
+        let n_levels = self.prefix.levels.len();
+        let has_any_fvar = !self.fvar_set.is_empty();
+
+        let (node, hi, has_fvar, loose_ovf) = match e.tag {
+            ExprTag::BVar => {
+                let (lo, hi) = uses_bvar(e.a);
+                let ovf = if (hi & crate::src_ir::HIGH_USE_HI_OVERFLOW) != 0 {
+                    Some(e.a.saturating_add(1).min(u16::MAX as u32) as u16)
+                } else {
+                    None
+                };
+                (SrcNode::new(TAG_BVAR, 0, e.a, lo), hi, false, ovf)
+            }
+            ExprTag::FVar => (SrcNode::new(TAG_FVAR, 0, e.a, 0), 0, true, None),
+            ExprTag::Sort => {
+                if (e.a as usize) >= n_levels {
+                    return Err(bad("invalid Sort level index in snapshot"));
+                }
+                let lo = if self.prefix.level_has_param[e.a as usize] {
+                    OPEN_LEVELS
+                } else {
+                    0
+                };
+                (SrcNode::new(TAG_SORT, 0, e.a, lo), 0, false, None)
+            }
+            ExprTag::Const => {
+                if (e.a as usize) >= n_names {
+                    return Err(bad("invalid Const name index in snapshot"));
+                }
+                let start = e.b as usize;
+                let end = start
+                    .checked_add(e.c as usize)
+                    .ok_or_else(|| bad("Const cold_levels span overflow in snapshot"))?;
+                if end > self.prefix.cold_levels.len() {
+                    return Err(bad("invalid Const cold_levels span in snapshot"));
+                }
+                let lvls = &self.prefix.cold_levels[start..end];
+                let mut has_param = false;
+                for &lv in lvls {
+                    has_param |= self.prefix.level_has_param[lv.0 as usize];
+                }
+                let list_id = match lvls {
+                    [] => 0,
+                    [l0] => self
+                        .exprs
+                        .lists
+                        .try_intern_singleton_bounded(l0.0, self.max_list_items)
+                        .map_err(|_| {
+                            bad("snapshot Const level list amplification exceeded limit")
+                        })?,
+                    [l0, l1] => self
+                        .exprs
+                        .lists
+                        .try_intern_pair_bounded(l0.0, l1.0, self.max_list_items)
+                        .map_err(|_| {
+                            bad("snapshot Const level list amplification exceeded limit")
+                        })?,
+                    _ => {
+                        self.lvl_buf.clear();
+                        self.lvl_buf.extend(lvls.iter().map(|l| l.0));
+                        self.exprs
+                            .lists
+                            .try_intern_bounded(&self.lvl_buf, self.max_list_items)
+                            .map_err(|_| {
+                                bad("snapshot Const level list amplification exceeded limit")
+                            })?
+                    }
+                };
+                let lo = if has_param { OPEN_LEVELS } else { 0 };
+                (SrcNode::new(TAG_CONST, e.a, list_id, lo), 0, false, None)
+            }
+            ExprTag::App => {
+                if (e.a as usize) >= i || (e.b as usize) >= i {
+                    return Err(bad("invalid App child index in snapshot"));
+                }
+                let a = self.expr_wide.resolve_mdata(e.a);
+                let b = self.expr_wide.resolve_mdata(e.b);
+                let ua = self.exprs.nodes[a as usize].uses;
+                let ub = self.exprs.nodes[b as usize].uses;
+                let ha = if (ua & HIGH_USE) != 0 {
+                    self.exprs.uses_hi.get(a)
+                } else {
+                    0
+                };
+                let hb = if (ub & HIGH_USE) != 0 {
+                    self.exprs.uses_hi.get(b)
+                } else {
+                    0
+                };
+                let hi = ha | hb;
+                let fv =
+                    has_any_fvar && (self.fvar_set.contains(&e.a) || self.fvar_set.contains(&e.b));
+                let ovf = if (hi & crate::src_ir::HIGH_USE_HI_OVERFLOW) != 0 {
+                    Some(self.loose_of(e.a).max(self.loose_of(e.b)))
+                } else {
+                    None
+                };
+                (SrcNode::new(TAG_APP, a, b, ua | ub), hi, fv, ovf)
+            }
+            ExprTag::Lam | ExprTag::ForallE => {
+                if (e.a as usize) >= i
+                    || (e.b as usize) >= i
+                    || (e.c as usize) >= self.prefix.src_cold_binders.len()
+                {
+                    return Err(bad("invalid Lam/ForallE index in snapshot"));
+                }
+                let b_meta = self.prefix.src_cold_binders[e.c as usize];
+                self.expr_wide
+                    .push_binder(id, b_meta, &mut self.new_cold_binders);
+                let a = self.expr_wide.resolve_mdata(e.a);
+                let b = self.expr_wide.resolve_mdata(e.b);
+                let ua = self.exprs.nodes[a as usize].uses;
+                let ub = self.exprs.nodes[b as usize].uses;
+                let ha = if (ua & HIGH_USE) != 0 {
+                    self.exprs.uses_hi.get(a)
+                } else {
+                    0
+                };
+                let hb = if (ub & HIGH_USE) != 0 {
+                    self.exprs.uses_hi.get(b)
+                } else {
+                    0
+                };
+                let (blo, bhi) = uses_under_binder(ub, hb);
+                let hi = ha | bhi;
+                let fv =
+                    has_any_fvar && (self.fvar_set.contains(&e.a) || self.fvar_set.contains(&e.b));
+                let ovf = if (hi & crate::src_ir::HIGH_USE_HI_OVERFLOW) != 0 {
+                    Some(self.loose_of(e.a).max(dec_loose(self.loose_of(e.b))))
+                } else {
+                    None
+                };
+                let stag = if e.tag == ExprTag::Lam {
+                    TAG_LAM
+                } else {
+                    TAG_PI
+                };
+                (SrcNode::new(stag, a, b, ua | blo), hi, fv, ovf)
+            }
+            ExprTag::LetE => {
+                if (e.a as usize) >= i || (e.b as usize) >= i || (e.c as usize) >= i {
+                    return Err(bad("invalid LetE child index in snapshot"));
+                }
+                let ty = self.expr_wide.resolve_mdata(e.a);
+                let val = self.expr_wide.resolve_mdata(e.b);
+                let body = self.expr_wide.resolve_mdata(e.c);
+                let ut = self.exprs.nodes[ty as usize].uses;
+                let uv = self.exprs.nodes[val as usize].uses;
+                let ub = self.exprs.nodes[body as usize].uses;
+                let ht = if (ut & HIGH_USE) != 0 {
+                    self.exprs.uses_hi.get(ty)
+                } else {
+                    0
+                };
+                let hv = if (uv & HIGH_USE) != 0 {
+                    self.exprs.uses_hi.get(val)
+                } else {
+                    0
+                };
+                let hb = if (ub & HIGH_USE) != 0 {
+                    self.exprs.uses_hi.get(body)
+                } else {
+                    0
+                };
+                let (blo, bhi) = uses_under_binder(ub, hb);
+                let hi = ht | hv | bhi;
+                let let_idx = u32::try_from(self.exprs.lets.len())
+                    .map_err(|_| bad("snapshot LetE table overflow"))?;
+                if (let_idx as usize) >= MAX_28BIT {
+                    return Err(bad("snapshot LetE table exceeds 28-bit limit"));
+                }
+                self.exprs.lets.push((ty, val));
+                self.expr_wide
+                    .mark_let_non_dep(let_idx, (e.flags & expr_flags::NON_DEP_LET) != 0);
+                let fv = has_any_fvar
+                    && (self.fvar_set.contains(&e.a)
+                        || self.fvar_set.contains(&e.b)
+                        || self.fvar_set.contains(&e.c));
+                let ovf = if (hi & crate::src_ir::HIGH_USE_HI_OVERFLOW) != 0 {
+                    Some(
+                        self.loose_of(e.a)
+                            .max(self.loose_of(e.b))
+                            .max(dec_loose(self.loose_of(e.c))),
+                    )
+                } else {
+                    None
+                };
+                (
+                    SrcNode::new(TAG_LET, let_idx, body, ut | uv | blo),
+                    hi,
+                    fv,
+                    ovf,
+                )
+            }
+            ExprTag::LitNat => {
+                if e.c > 0 && ((e.c - 1) as usize) >= self.prefix.cold_bignats.len() {
+                    return Err(bad("invalid LitNat bignat index in snapshot"));
+                }
+                let node = if e.c == 0 {
+                    if e.b == 0 {
+                        SrcNode::new(TAG_NAT, NAT_INLINE_U32, e.a, 0)
+                    } else {
+                        let idx64 = self.exprs.nat64s.len() as u32;
+                        self.exprs.nat64s.push(((e.b as u64) << 32) | (e.a as u64));
+                        SrcNode::new(TAG_NAT, NAT_TABLE_U64, idx64, 0)
+                    }
+                } else {
+                    SrcNode::new(TAG_NAT, NAT_COLD_BIG, e.c - 1, 0)
+                };
+                (node, 0, false, None)
+            }
+            ExprTag::LitStr => {
+                if (e.a as usize) >= self.prefix.cold_strings.len() {
+                    return Err(bad("invalid LitStr string index in snapshot"));
+                }
+                (SrcNode::new(TAG_STR, 0, e.a, 0), 0, false, None)
+            }
+            ExprTag::LitBytes => {
+                return Err(bad("LitBytes unsupported in snapshot arena parts"));
+            }
+            ExprTag::MData => {
+                if (e.a as usize) >= i {
+                    return Err(bad("invalid MData child index in snapshot"));
+                }
+                let canon = self.expr_wide.resolve_mdata(e.a);
+                let inner_node = self.exprs.nodes[canon as usize];
+                let hi = if (inner_node.uses & HIGH_USE) != 0 {
+                    self.exprs.uses_hi.get(canon)
+                } else {
+                    0
+                };
+                self.expr_wide.record_mdata(id);
+                self.expr_wide.mdata_aliases.insert(id, (e.a, canon));
+                let fv = has_any_fvar && self.fvar_set.contains(&e.a);
+                let ovf = if (hi & crate::src_ir::HIGH_USE_HI_OVERFLOW) != 0 {
+                    Some(self.loose_of(e.a))
+                } else {
+                    None
+                };
+                (inner_node, hi, fv, ovf)
+            }
+            ExprTag::Proj => {
+                if (e.a as usize) >= n_names || (e.c as usize) >= i {
+                    return Err(bad("invalid Proj index in snapshot"));
+                }
+                let se = self.expr_wide.resolve_mdata(e.c);
+                let u = self.exprs.nodes[se as usize].uses;
+                let hi = if (u & HIGH_USE) != 0 {
+                    self.exprs.uses_hi.get(se)
+                } else {
+                    0
+                };
+                let proj_idx = u32::try_from(self.exprs.projs.len())
+                    .map_err(|_| bad("snapshot Proj table overflow"))?;
+                if (proj_idx as usize) >= MAX_28BIT {
+                    return Err(bad("snapshot Proj table exceeds 28-bit limit"));
+                }
+                self.exprs.projs.push((e.a, e.b));
+                let fv = has_any_fvar && self.fvar_set.contains(&e.c);
+                let ovf = if (hi & crate::src_ir::HIGH_USE_HI_OVERFLOW) != 0 {
+                    Some(self.loose_of(e.c))
+                } else {
+                    None
+                };
+                (SrcNode::new(TAG_PROJ, proj_idx, se, u), hi, fv, ovf)
+            }
+        };
+
+        if has_fvar {
+            self.fvar_set.insert(id);
+            self.expr_wide.fvar_exprs.push(id);
+        }
+        self.exprs.nodes.push(node);
+        if hi != 0 {
+            self.exprs.uses_hi.set(id, hi);
+            if let Some(loose) = loose_ovf {
+                self.overflow_loose.insert(id, loose);
+                self.expr_wide.overflow_loose.push((id, loose));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish_arena(
+        self,
+        decls: Vec<Decl>,
+        inductive_blocks: Vec<super::InductiveBlockSpan>,
+        extra_theorems: Vec<Decl>,
+        uninterned_exprs: bool,
+    ) -> Result<GlobalArena, KernelError> {
+        let bad = |msg: &str| KernelError::new("SNAPSHOT_CORRUPT", msg);
+        if decls.len() > u32::MAX as usize {
+            return Err(bad("snapshot table exceeds index capacity"));
+        }
+        let n_names = self.prefix.names.len();
+        let n_exprs = self.exprs.nodes.len();
+        let decl_by_name = validate_snapshot_decls_and_blocks(
+            n_names,
+            n_exprs,
+            &decls,
+            &inductive_blocks,
+            &extra_theorems,
+        )?;
+        Ok(GlobalArena {
+            names: self.prefix.names,
+            levels: self.prefix.levels,
+            exprs: self.exprs,
+            expr_wide: self.expr_wide,
+            cold_binders: self.new_cold_binders,
+            cold_bignats: self.prefix.cold_bignats,
+            cold_strings: self.prefix.cold_strings,
+            cold_bytes: Vec::new(),
+            decls,
+            decl_by_name,
+            level_has_param: self.prefix.level_has_param,
+            inductive_blocks,
+            ind_v320_flags: FxHashMap::default(),
+            extra_theorems,
+            format_version: None,
+            level_table: self.prefix.level_table,
+            expr_table: InternTable::default(),
+            adjacent_pairs: Vec::new(),
+            arena_id: alloc_arena_id(),
+            mutation_epoch: 0,
+            has_uninterned_exprs: true,
+            skip_expr_side_caches: uninterned_exprs,
+        })
+    }
+}
+
+fn validate_snapshot_decls_and_blocks(
+    n_names: usize,
+    n_exprs: usize,
+    decls: &[Decl],
+    inductive_blocks: &[super::InductiveBlockSpan],
+    extra_theorems: &[Decl],
+) -> Result<FxHashMap<NameId, DeclId>, KernelError> {
+    let bad = |msg: &str| KernelError::new("SNAPSHOT_CORRUPT", msg);
+    let validate_decl = |d: &Decl| -> Result<(), KernelError> {
+        let check_name = |n: NameId| {
+            if (n.0 as usize) >= n_names {
+                Err(bad("invalid Decl name index in snapshot"))
+            } else {
+                Ok(())
+            }
+        };
+        let check_expr = |e: ExprId| {
+            if (e.0 as usize) >= n_exprs {
+                Err(bad("invalid Decl expr index in snapshot"))
+            } else {
+                Ok(())
+            }
+        };
+        match d {
+            Decl::Axiom {
+                name,
+                level_params,
+                ty,
+                ..
+            }
+            | Decl::Quot {
+                name,
+                level_params,
+                ty,
+                ..
+            } => {
+                check_name(*name)?;
+                for &p in level_params.iter() {
+                    check_name(p)?;
+                }
+                check_expr(*ty)?;
+            }
+            Decl::Definition {
+                name,
+                level_params,
+                ty,
+                val,
+                all,
+                ..
+            }
+            | Decl::Theorem {
+                name,
+                level_params,
+                ty,
+                val,
+                all,
+            }
+            | Decl::Opaque {
+                name,
+                level_params,
+                ty,
+                val,
+                all,
+                ..
+            } => {
+                check_name(*name)?;
+                for &p in level_params.iter() {
+                    check_name(p)?;
+                }
+                check_expr(*ty)?;
+                check_expr(*val)?;
+                for &a in all.iter() {
+                    check_name(a)?;
+                }
+            }
+            Decl::Inductive(info) => {
+                check_name(info.name)?;
+                for &p in info.level_params.iter() {
+                    check_name(p)?;
+                }
+                check_expr(info.ty)?;
+                for &a in info.all.iter() {
+                    check_name(a)?;
+                }
+                for &c in info.ctors.iter() {
+                    check_name(c)?;
+                }
+            }
+            Decl::Constructor(info) => {
+                check_name(info.name)?;
+                for &p in info.level_params.iter() {
+                    check_name(p)?;
+                }
+                check_expr(info.ty)?;
+                check_name(info.indep_ind)?;
+            }
+            Decl::Recursor(info) => {
+                check_name(info.name)?;
+                for &p in info.level_params.iter() {
+                    check_name(p)?;
+                }
+                check_expr(info.ty)?;
+                for &a in info.all.iter() {
+                    check_name(a)?;
+                }
+                for r in info.rules.iter() {
+                    check_name(r.ctor)?;
+                    check_expr(r.rhs)?;
+                }
+            }
+        }
+        Ok(())
+    };
+
+    let mut decl_by_name = FxHashMap::with_capacity_and_hasher(decls.len(), Default::default());
+    for (i, d) in decls.iter().enumerate() {
+        validate_decl(d)?;
+        if decl_by_name.insert(d.name(), DeclId(i as u32)).is_some() {
+            return Err(bad("duplicate declaration name in snapshot"));
+        }
+    }
+    for d in extra_theorems {
+        if !matches!(d, Decl::Theorem { .. }) {
+            return Err(bad("non-theorem entry in snapshot extra_theorems"));
+        }
+        validate_decl(d)?;
+    }
+
+    let mut prev_end = 0u32;
+    let n_decls_u32 = decls.len() as u32;
+    for span in inductive_blocks {
+        if span.types_start < prev_end
+            || span.types_start >= span.types_end
+            || span.types_end != span.ctors_start
+            || span.ctors_start > span.ctors_end
+            || span.ctors_end != span.recs_start
+            || span.recs_start > span.recs_end
+            || span.recs_end > n_decls_u32
+        {
+            return Err(bad(
+                "invalid or non-monotonic inductive_blocks span in snapshot",
+            ));
+        }
+        for idx in span.types_start..span.types_end {
+            if !matches!(decls[idx as usize], Decl::Inductive(_)) {
+                return Err(bad(
+                    "non-Inductive decl inside snapshot inductive_blocks types span",
+                ));
+            }
+        }
+        for idx in span.ctors_start..span.ctors_end {
+            if !matches!(decls[idx as usize], Decl::Constructor(_)) {
+                return Err(bad(
+                    "non-Constructor decl inside snapshot inductive_blocks ctors span",
+                ));
+            }
+        }
+        for idx in span.recs_start..span.recs_end {
+            if !matches!(decls[idx as usize], Decl::Recursor(_)) {
+                return Err(bad(
+                    "non-Recursor decl inside snapshot inductive_blocks recs span",
+                ));
+            }
+        }
+        prev_end = span.recs_end;
+    }
+    Ok(decl_by_name)
+}
 
 impl GlobalArena {
     /// Bulk-append all expressions and cold tables from `src` into an uninterned `self` with zero

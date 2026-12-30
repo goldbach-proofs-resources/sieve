@@ -20,7 +20,10 @@
 //!   provenance and detects any drift or deletion of underlying `.olean` / `.olean.private` /
 //!   `.olean.server` / `.kproof` files.
 
-use crate::arena::intern::{GlobalArena, InductiveBlockSpan, SnapshotArenaParts};
+use crate::arena::intern::{
+    GlobalArena, InductiveBlockSpan, SnapshotArenaParts, SnapshotExprStoreBuilder,
+    SnapshotStreamedPrefix,
+};
 use crate::arena::names::{CompactNames, NameRef};
 use crate::kernel::CheckPolicy;
 use crate::sha256::Sha256;
@@ -350,6 +353,34 @@ fn encode_snapshot_v2_bytes_with_stripe_size(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn assemble_loaded_snapshot_from_arena(
+    hdr: &ParsedHeader,
+    modules: Vec<String>,
+    provenance: Vec<SnapshotInputProvenance>,
+    arena: GlobalArena,
+    lazy_meta: Option<SnapshotLazyMeta>,
+) -> Result<LoadedSnapshot, KernelError> {
+    if let Some(lazy) = lazy_meta.as_ref() {
+        validate_lazy_meta_against_arena(lazy, &arena)?;
+    }
+    let meta = SnapshotMeta {
+        policy: hdr.policy,
+        flags: hdr.flags,
+        verified_decl_len: arena.decls.len(),
+        modules,
+        provenance,
+        merkle_root_hex: digest_to_hex(&hdr.recorded_root),
+        stripe_count: hdr.stripe_count,
+        payload_bytes: hdr.payload_len_u64,
+    };
+    Ok(LoadedSnapshot {
+        arena,
+        meta,
+        lazy_meta,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn assemble_loaded_snapshot(
     hdr: &ParsedHeader,
     modules: Vec<String>,
@@ -386,24 +417,7 @@ fn assemble_loaded_snapshot(
         SNAPSHOT_FORMAT_VERSION_V2 => GlobalArena::from_snapshot_parts_recomputed(parts)?,
         _ => unreachable!(),
     };
-    if let Some(lazy) = lazy_meta.as_ref() {
-        validate_lazy_meta_against_arena(lazy, &arena)?;
-    }
-    let meta = SnapshotMeta {
-        policy: hdr.policy,
-        flags: hdr.flags,
-        verified_decl_len: arena.decls.len(),
-        modules,
-        provenance,
-        merkle_root_hex: digest_to_hex(&hdr.recorded_root),
-        stripe_count: hdr.stripe_count,
-        payload_bytes: hdr.payload_len_u64,
-    };
-    Ok(LoadedSnapshot {
-        arena,
-        meta,
-        lazy_meta,
-    })
+    assemble_loaded_snapshot_from_arena(hdr, modules, provenance, arena, lazy_meta)
 }
 
 /// Verify the unkeyed SHA-256 integrity root and all striped SHA-256 digests, then
@@ -463,20 +477,47 @@ pub fn decode_snapshot_bytes(bytes: &[u8], threads: usize) -> Result<LoadedSnaps
     let names = decode_sec_names(&mut Reader::new(section(SEC_NAMES)?))?;
     let levels = decode_sec_levels(&mut Reader::new(section(SEC_LEVELS)?))?;
     let cold = decode_sec_cold(&mut Reader::new(section(SEC_COLD)?))?;
-    let (expr_hot, expr_uses, decls, lazy_meta) = match hdr.version {
+    let inductive_blocks = decode_sec_ind_blocks(&mut Reader::new(section(SEC_IND_BLOCKS)?))?;
+    let extra_theorems = decode_sec_extra_theorems(&mut Reader::new(section(SEC_EXTRA_THEOREMS)?))?;
+    match hdr.version {
         SNAPSHOT_FORMAT_VERSION => {
-            let (eh, eu) = decode_sec_exprs(&mut Reader::new(section(SEC_EXPRS)?))?;
-            let ds =
+            let (expr_hot, expr_uses) = decode_sec_exprs(&mut Reader::new(section(SEC_EXPRS)?))?;
+            let decls =
                 decode_sec_decls(&mut Reader::new(section(SEC_DECLS)?), hdr.verified_decl_len)?;
-            (eh, eu, ds, None)
+            assemble_loaded_snapshot(
+                &hdr,
+                modules,
+                provenance,
+                names,
+                levels,
+                expr_hot,
+                expr_uses,
+                cold.binders,
+                cold.levels,
+                cold.bignats,
+                cold.strings,
+                decls,
+                inductive_blocks,
+                extra_theorems,
+                None,
+            )
         }
         SNAPSHOT_FORMAT_VERSION_V2 => {
-            let eh = decode_sec_exprs_v2(&mut Reader::new(section(SEC_EXPRS_V2)?))?;
-            let ds = decode_sec_decls_v2(
+            let prefix = SnapshotStreamedPrefix::new(
+                names,
+                levels,
+                cold.binders,
+                cold.levels,
+                cold.bignats,
+                cold.strings,
+            )?;
+            let builder =
+                decode_sec_exprs_v2_streamed(&mut Reader::new(section(SEC_EXPRS_V2)?), prefix)?;
+            let decls = decode_sec_decls_v2(
                 &mut Reader::new(section(SEC_DECLS_V2)?),
                 hdr.verified_decl_len,
             )?;
-            let lm = if (hdr.flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0 {
+            let lazy_meta = if (hdr.flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0 {
                 Some(decode_sec_lazy_meta(
                     &mut Reader::new(section(SEC_LAZY_META)?),
                     hdr.verified_decl_len,
@@ -484,30 +525,16 @@ pub fn decode_snapshot_bytes(bytes: &[u8], threads: usize) -> Result<LoadedSnaps
             } else {
                 None
             };
-            (eh, Vec::new(), ds, lm)
+            let arena = builder.finish_arena(
+                decls,
+                inductive_blocks,
+                extra_theorems,
+                (hdr.flags & SNAPSHOT_FLAG_UNINTERNED_EXPRS) != 0,
+            )?;
+            assemble_loaded_snapshot_from_arena(&hdr, modules, provenance, arena, lazy_meta)
         }
         _ => unreachable!(),
-    };
-    let inductive_blocks = decode_sec_ind_blocks(&mut Reader::new(section(SEC_IND_BLOCKS)?))?;
-    let extra_theorems = decode_sec_extra_theorems(&mut Reader::new(section(SEC_EXTRA_THEOREMS)?))?;
-
-    assemble_loaded_snapshot(
-        &hdr,
-        modules,
-        provenance,
-        names,
-        levels,
-        expr_hot,
-        expr_uses,
-        cold.binders,
-        cold.levels,
-        cold.bignats,
-        cold.strings,
-        decls,
-        inductive_blocks,
-        extra_theorems,
-        lazy_meta,
-    )
+    }
 }
 
 // =============================================================================
@@ -1018,22 +1045,48 @@ fn load_snapshot_file_inner(
     };
 
     let full_sha = full_dig.map(|dig| digest_to_hex(&dig));
-    let loaded = assemble_loaded_snapshot(
-        &hdr,
-        decoded.modules,
-        decoded.provenance,
-        decoded.names,
-        decoded.levels,
-        decoded.expr_hot,
-        decoded.expr_uses,
-        decoded.cold.binders,
-        decoded.cold.levels,
-        decoded.cold.bignats,
-        decoded.cold.strings,
-        decoded.decls,
-        decoded.inductive_blocks,
-        decoded.extra_theorems,
-        decoded.lazy_meta,
-    )?;
+    let loaded = match decoded.core {
+        DecodedSnapshotCore::StreamedV2(builder) => {
+            let arena = builder.finish_arena(
+                decoded.decls,
+                decoded.inductive_blocks,
+                decoded.extra_theorems,
+                (hdr.flags & SNAPSHOT_FLAG_UNINTERNED_EXPRS) != 0,
+            )?;
+            assemble_loaded_snapshot_from_arena(
+                &hdr,
+                decoded.modules,
+                decoded.provenance,
+                arena,
+                decoded.lazy_meta,
+            )?
+        }
+        DecodedSnapshotCore::Parts(parts) => {
+            let DecodedSnapshotParts {
+                names,
+                levels,
+                expr_hot,
+                expr_uses,
+                cold,
+            } = *parts;
+            assemble_loaded_snapshot(
+                &hdr,
+                decoded.modules,
+                decoded.provenance,
+                names,
+                levels,
+                expr_hot,
+                expr_uses,
+                cold.binders,
+                cold.levels,
+                cold.bignats,
+                cold.strings,
+                decoded.decls,
+                decoded.inductive_blocks,
+                decoded.extra_theorems,
+                decoded.lazy_meta,
+            )?
+        }
+    };
     Ok((loaded, total_len, full_sha))
 }

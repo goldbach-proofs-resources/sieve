@@ -11,6 +11,7 @@ mod table;
 mod tests;
 mod unpack;
 
+pub use self::bulk::{SnapshotExprStoreBuilder, SnapshotStreamedPrefix};
 pub(in crate::arena) use table::{mix64, InternTable};
 
 use self::hash::{
