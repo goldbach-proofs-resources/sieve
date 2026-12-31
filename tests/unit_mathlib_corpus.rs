@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
-use fast_lean_kernel::arena::intern::GlobalArena;
-use fast_lean_kernel::parse::olean_loader::{load_module_closure, LoadOptions, OleanSearchPath};
-use fast_lean_kernel::types::{Decl, DefinitionSafety, ExprId, LevelId, NameId, ReducibilityHints};
+use sieve::arena::intern::GlobalArena;
+use sieve::parse::olean_loader::{load_module_closure, LoadOptions, OleanSearchPath};
+use sieve::types::{Decl, DefinitionSafety, ExprId, LevelId, NameId, ReducibilityHints};
 use std::collections::HashSet;
 use std::env;
 use std::fs;
@@ -48,7 +48,7 @@ fn reachable(arena: &GlobalArena, start: impl IntoIterator<Item = ExprId>) -> Ha
             continue;
         }
         let expr = arena.get_expr(id);
-        use fast_lean_kernel::types::ExprTag::*;
+        use sieve::types::ExprTag::*;
         match expr.tag {
             App | Lam | ForallE => stack.extend([ExprId(expr.a), ExprId(expr.b)]),
             LetE => stack.extend([ExprId(expr.a), ExprId(expr.b), ExprId(expr.c)]),

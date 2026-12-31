@@ -29,7 +29,7 @@ num-traits = "0.2"
 mimalloc = { version = "0.1", default-features = false }
 
 [package]
-name = "fast-lean-kernel"
+name = "sieve"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -48,7 +48,7 @@ force-iter = ["flk-kernel/force-iter"]
 verify-caches = ["flk-kernel/verify-caches", "flk-cli?/verify-caches"]
 
 [[bin]]
-name = "fast-lean-kernel"
+name = "sieve"
 path = "src/main.rs"
 required-features = ["native-io"]
 

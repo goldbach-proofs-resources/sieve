@@ -5,12 +5,12 @@
 //! Every case is cross-checked across BOTH `DirectProgram` and `GlobalArena`
 //! pipelines and across `-j 1` and `-j 4` (and also runs under `--features force-iter`).
 
-use fast_lean_kernel::builtins_pin::{verify_builtins, verify_builtins_direct};
-use fast_lean_kernel::kernel::decl::CheckConfig;
-use fast_lean_kernel::kernel::{check_arena_v2, check_direct_program, CheckPolicy};
-use fast_lean_kernel::parse::ndjson::{parse_ndjson, parse_ndjson_direct};
-use fast_lean_kernel::snapshot::{save_snapshot_file, SnapshotSaveOptions};
-use fast_lean_kernel::types::{KernelError, KernelOutcome};
+use sieve::builtins_pin::{verify_builtins, verify_builtins_direct};
+use sieve::kernel::decl::CheckConfig;
+use sieve::kernel::{check_arena_v2, check_direct_program, CheckPolicy};
+use sieve::parse::ndjson::{parse_ndjson, parse_ndjson_direct};
+use sieve::snapshot::{save_snapshot_file, SnapshotSaveOptions};
+use sieve::types::{KernelError, KernelOutcome};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;

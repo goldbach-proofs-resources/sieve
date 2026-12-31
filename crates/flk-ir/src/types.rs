@@ -1,4 +1,4 @@
-//! Frozen Core Type Contract for `fast-lean-kernel`
+//! Frozen Core Type Contract for `sieve`
 //!
 //! OWNER: Role 0 (Lead Architect).
 //! DO NOT MODIFY without Role 0 approval! All parallel agents (Roles 1/2/3/5)

@@ -147,7 +147,7 @@ def self_test():
     assert abs(p1["alien"] - 66.9 * 1.2) < 1e-9 and p1["nano-lean"] == 1.5 and abs(p1["gruszka"] - 66.9) < 1e-9
     assert payload["cases"]["std"] == {"alien": None, "nano-lean": None, "gruszka": None, "official": 111.0}
     assert payload["cases"]["mathlib"]["official"] == 1800.0
-    assert cal.load_ref(payload, "fast-lean-kernel")[0] == payload["checkers"]
+    assert cal.load_ref(payload, "sieve")[0] == payload["checkers"]
 
     def run(*argv):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -160,7 +160,7 @@ def self_test():
         Path(tmp, "good").mkdir(); Path(tmp, "good/init-prelude.ndjson").write_text("", encoding="utf-8")
         assert run("--input", str(html_p), "--tests-root", tmp, "-o", str(out_p), "--json") == 0 and run("--input", str(html_p)) == 0
         remapped = json.loads(out_p.resolve().read_text(encoding="utf-8"))
-        assert "good/init-prelude.ndjson" in remapped["cases"] and len(cal.load_ref(remapped, "fast-lean-kernel")[1]) == 4
+        assert "good/init-prelude.ndjson" in remapped["cases"] and len(cal.load_ref(remapped, "sieve")[1]) == 4
         bad_htmls = ("<table><tr><th>A</th></tr></table>", "<table></table><table><tr><th>Name</th><th>official</th></tr></table>",
                      "<table></table><table><tr><th>Name</th><th>official</th></tr><tr><td>x</td><td>✋</td></tr></table>")
         for idx, body in enumerate(bad_htmls):

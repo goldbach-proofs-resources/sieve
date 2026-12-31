@@ -73,7 +73,7 @@ jobs:
       - name: Ring 0 minimal-tcb physical isolation gate (zero accel-vm / compute-accel / prim-cert)
         run: |
           RUSTFLAGS="-D warnings" cargo test --no-default-features --features minimal-tcb -p flk-kernel --lib --release --locked
-          RUSTFLAGS="-D warnings" cargo check --no-default-features --features native-io,minimal-tcb --bin fast-lean-kernel --locked
+          RUSTFLAGS="-D warnings" cargo check --no-default-features --features native-io,minimal-tcb --bin sieve --locked
 
       - name: Cargo clippy (workspace all targets, warnings denied)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -93,7 +93,7 @@ jobs:
       - name: Build release binary & CLI smoke gate
         run: |
           cargo build --release --locked
-          ./target/release/fast-lean-kernel --help
+          ./target/release/sieve --help
 
       - name: Check pinned Arena corpus (all 71 bad + core good) with 1 and 4 threads
         id: arena_mt
@@ -128,7 +128,7 @@ jobs:
           test "$good_count" -eq 102
 
           cd "$GITHUB_WORKSPACE"
-          python3 scripts/run_mt_arena_matrix.py --bin ./target/release/fast-lean-kernel \
+          python3 scripts/run_mt_arena_matrix.py --bin ./target/release/sieve \
             --assets "$assets" --threads 1,4 --jobs 1 --timeout 60 --strict --out "$evidence/arena-mt.json"
           jq -e '
             .ok and

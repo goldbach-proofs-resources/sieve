@@ -8,11 +8,11 @@
 //!    and `compute.rs` (`Nat` / `Bool` shortcuts and `collect_closed_scalar_locals`) MUST
 //!    gate on `nat_canonical` / `bool_canonical` (IND-205(a)).
 
-use fast_lean_kernel::arena::intern::GlobalArena;
-use fast_lean_kernel::kernel::check_arena_v2;
-use fast_lean_kernel::kernel::decl::CheckConfig;
-use fast_lean_kernel::kernel::CheckPolicy;
-use fast_lean_kernel::types::{
+use sieve::arena::intern::GlobalArena;
+use sieve::kernel::check_arena_v2;
+use sieve::kernel::decl::CheckConfig;
+use sieve::kernel::CheckPolicy;
+use sieve::types::{
     ConstructorInfo, Decl, DefinitionSafety, InductiveInfo, KernelOutcome, LevelId, NameId,
     RecursorInfo, RecursorRule, ReducibilityHints,
 };

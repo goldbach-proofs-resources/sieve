@@ -1231,14 +1231,14 @@ mod linux_impl {
         #[test]
         fn parse_proc_status_threads_enforces_exact_single_thread() {
             assert_eq!(
-                parse_proc_status_threads("Name:\tfast-lean-kernel\nThreads:\t1\n").unwrap(),
+                parse_proc_status_threads("Name:\tsieve\nThreads:\t1\n").unwrap(),
                 1
             );
             assert_eq!(
-                parse_proc_status_threads("Name:\tfast-lean-kernel\nThreads:\t4\n").unwrap(),
+                parse_proc_status_threads("Name:\tsieve\nThreads:\t4\n").unwrap(),
                 4
             );
-            assert!(parse_proc_status_threads("Name:\tfast-lean-kernel\n").is_err());
+            assert!(parse_proc_status_threads("Name:\tsieve\n").is_err());
         }
 
         #[test]

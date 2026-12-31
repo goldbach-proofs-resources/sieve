@@ -11,7 +11,7 @@ DEFAULT_MODULES = "Init.Prelude,Init.Core,Init.Data.Nat.Basic,Init.Data.Char.Bas
 STUB_CODE = """import json, os, signal, sys, time
 mod = sys.argv[sys.argv.index("--olean") + 1]
 if mod == "Init.PassWrap":
-    print(json.dumps({"kernel": "fast-lean-kernel", "runs": [{"decls": 120, "modules_loaded": 3, "peak_rss_mib": 42.5, "wall_s": 0.12}]}))
+    print(json.dumps({"kernel": "sieve", "runs": [{"decls": 120, "modules_loaded": 3, "peak_rss_mib": 42.5, "wall_s": 0.12}]}))
 elif mod == "Init.PassFlat":
     print("debug line\\n" + json.dumps({"decls": 55, "modules_loaded": 2, "peak_rss_mib": 18.0, "wall_s": 0.05}))
 elif mod == "Init.Reject": sys.exit(1)

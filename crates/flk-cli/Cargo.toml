@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "CLI entrypoint and Linux seccomp/landlock sandbox for fast-lean-kernel"
+description = "CLI entrypoint and Linux seccomp/landlock sandbox for sieve"
 
 [features]
 default = ["accel-vm", "builtins-audit"]

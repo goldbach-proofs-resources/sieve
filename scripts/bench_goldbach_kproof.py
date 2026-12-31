@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Batch-verify Goldbach .kproof bundles with fast-lean-kernel and summarize timings/RSS."""
+"""Batch-verify Goldbach .kproof bundles with sieve and summarize timings/RSS."""
 
 import argparse, json, math, subprocess, sys, time
 from pathlib import Path

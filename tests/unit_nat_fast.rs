@@ -1,4 +1,4 @@
-//! Comprehensive differential test suite for `fast_lean_kernel::kernel::nat_fast`.
+//! Comprehensive differential test suite for `sieve::kernel::nat_fast`.
 //!
 //! Verifies all 1+14 native Lean 4 `Nat` operations (`succ`, `add`, `sub`, `mul`, `pow`,
 //! `gcd`, `mod`, `div`, `beq`, `ble`, `land`, `lor`, `xor`, `shiftLeft`, `shiftRight`),
@@ -13,13 +13,13 @@ use std::cmp::Ordering;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use fast_lean_kernel::kernel::nat_fast::{
+use num_bigint::BigUint;
+use num_traits::{One, ToPrimitive, Zero};
+use sieve::kernel::nat_fast::{
     add_big_ref, add_big_small_ref, big_rem_u64, big_shr_to_u128, big_shr_to_u64, big_to_u128,
     div_big_ref, div_big_u64_ref, gcd_big_ref, gcd_u64, mul_big_ref, mul_big_small_ref,
     pow_big_u32_ref, rem_big_ref, sqr_big_ref, sub_big_ref, sub_big_small_ref, NatVal,
 };
-use num_bigint::BigUint;
-use num_traits::{One, ToPrimitive, Zero};
 
 /// Deterministic SplitMix64 PRNG (zero external dependencies).
 struct SplitMix64(u64);
@@ -1236,7 +1236,7 @@ fn differential_ltr_pow_and_large_decimal_stack_boundaries() {
 
 #[test]
 fn issue237_pow_and_shift_left_enforce_result_bit_width_dos_cap() {
-    use fast_lean_kernel::kernel::nat_fast::{shift_left_big_u32_checked, MAX_NAT_RESULT_BITS};
+    use sieve::kernel::nat_fast::{shift_left_big_u32_checked, MAX_NAT_RESULT_BITS};
     use std::time::Instant;
 
     let t0 = Instant::now();

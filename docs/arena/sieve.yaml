@@ -72,5 +72,4 @@ build: |
     elan run --install leanprover/lean4:v4.38.0-rc1 lean --print-prefix >/dev/null 2>&1 || true
   fi
   ELAN_TOOLCHAIN=leanprover/lean4:v4.38.0-rc1 bash scripts/arena_build.sh --train-init
-# Note: Cargo package/binary name remains `fast-lean-kernel` until the standalone rename PR.
-run: ./target/release/fast-lean-kernel --strict-arena -j 4 --parse-threads 1 -- "$IN"
+run: ./target/release/sieve --strict-arena -j 4 --parse-threads 1 -- "$IN"

@@ -292,7 +292,7 @@ def self_test() -> int:
         head_sha = _git_init_head(r)
         yaml_ok = (
             f"language: rust\nrev: {head_sha}\nthreads: 4\n"
-            'build: cargo build --release --locked\nrun: ./target/release/fast-lean-kernel --strict-arena -j 4 "$IN"\n'
+            'build: cargo build --release --locked\nrun: ./target/release/sieve --strict-arena -j 4 "$IN"\n'
         )
         (r / "Cargo.toml").write_text(cargo_ok, encoding="utf-8")
         (r / "k.yaml").write_text(yaml_ok, encoding="utf-8")

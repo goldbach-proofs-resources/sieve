@@ -1192,7 +1192,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--norm-levels", action="store_true", help="Normalize max/imax levels inside Theorem proof bodies")
     ap.add_argument("--prune-to-module", action="store_true", help="Prune declarations unreachable from header.module")
     ap.add_argument("--roots", default="", help="Comma-separated root declaration names to keep when pruning")
-    ap.add_argument("--verify-bin", default=None, help="Optional fast-lean-kernel binary to verify output before publishing")
+    ap.add_argument("--verify-bin", default=None, help="Optional sieve binary to verify output before publishing")
     ap.add_argument("--olean", action="append", default=[], help="Base --olean modules passed to --verify-bin")
     ap.add_argument("--lean-path", default=None, help="--lean-path passed to --verify-bin")
     ap.add_argument("--allowed-axioms", action="append", default=None, help="Repeatable --allowed-axioms forwarded to --verify-bin")

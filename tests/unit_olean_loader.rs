@@ -1,4 +1,4 @@
-use fast_lean_kernel::parse::olean_loader::{load_module_closure, LoadOptions, OleanSearchPath};
+use sieve::parse::olean_loader::{load_module_closure, LoadOptions, OleanSearchPath};
 #[test]
 #[ignore = "requires the Lean 4.36.0 public library; set LEAN_INIT_LIB"]
 fn installed_init() {
@@ -21,7 +21,7 @@ fn installed_init() {
     for (i, d) in arena.decls.iter().enumerate() {
         assert_eq!(arena.get_decl_id(d.name()).unwrap().0 as usize, i);
     }
-    use fast_lean_kernel::types::Decl;
+    use sieve::types::Decl;
     for b in &arena.inductive_blocks {
         for d in b.types_start..b.types_end {
             assert!(matches!(arena.decls[d as usize], Decl::Inductive(_)))
@@ -35,7 +35,7 @@ fn installed_init() {
     }
 }
 
-use fast_lean_kernel::types::KernelError;
+use sieve::types::KernelError;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -269,14 +269,14 @@ fn symlink_cannot_resolve_outside_root() {
 
 #[test]
 fn issue235_duplicate_theorem_with_distinct_proof_body_must_be_rejected_in_both_orders() {
-    use fast_lean_kernel::kernel::{
+    use sieve::kernel::{
         decl::{check_arena_with_config, CheckConfig},
         CheckPolicy,
     };
-    use fast_lean_kernel::parse::{
+    use sieve::parse::{
         olean_fast::load_module_closure_parallel, olean_private::load_module_closure_with_private,
     };
-    use fast_lean_kernel::types::KernelOutcome;
+    use sieve::types::KernelOutcome;
 
     fn build_thm_module(imports: &[&str], thm_name: &str, mode: &str) -> Vec<u8> {
         let mut b = FileBuilder::new();
@@ -420,8 +420,8 @@ fn issue235_duplicate_theorem_with_distinct_proof_body_must_be_rejected_in_both_
 
 #[test]
 fn issue269_load_olean_into_arena_preserves_arena_id_and_rolls_back() {
-    use fast_lean_kernel::arena::intern::GlobalArena;
-    use fast_lean_kernel::parse::olean::load_olean_into_arena;
+    use sieve::arena::intern::GlobalArena;
+    use sieve::parse::olean::load_olean_into_arena;
 
     let mod_a = FileBuilder::build(&[], "ModA.c");
     let mut arena = GlobalArena::new();

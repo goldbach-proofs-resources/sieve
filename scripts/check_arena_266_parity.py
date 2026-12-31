@@ -264,7 +264,7 @@ def self_test() -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--bin", help="path to fast-lean-kernel executable")
+    ap.add_argument("--bin", help="path to sieve executable")
     ap.add_argument("--assets", type=Path, help="Arena assets directory (bad/, good/, lean-kernel-arena/tests/)")
     ap.add_argument("--release-manifest", type=Path, help="verify all 266 cases against a UTF-8 sha256sum manifest")
     ap.add_argument("--extra-dir", action="append", type=Path, default=[], help="additional directory of .ndjson cases")

@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 /*
- * Experimental C ABI bindings for embedding fast-lean-kernel.
+ * Experimental C ABI bindings for embedding sieve.
  *
  * Common preconditions across all verification entrypoints:
  * - data / len: when output buffer lengths are valid and len > 0, if data == NULL or

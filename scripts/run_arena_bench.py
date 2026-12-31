@@ -142,7 +142,7 @@ def self_test():
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--bin", default="./target/release/fast-lean-kernel")
+    ap.add_argument("--bin", default="./target/release/sieve")
     ap.add_argument("--tests", default=os.path.expanduser("~/arena-assets"))
     ap.add_argument("--jobs", type=int, default=min(16, os.cpu_count() or 4))
     ap.add_argument("--timeout", type=float, default=30)

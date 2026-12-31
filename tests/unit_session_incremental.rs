@@ -1,4 +1,4 @@
-use fast_lean_kernel::{
+use sieve::{
     arena::intern::{ExprInput, GlobalArena},
     builtins_pin::{verify_builtins, BuiltinsPinWatchlist},
     kernel::{
@@ -1137,7 +1137,7 @@ fn issue450_v2_session_new_verify_cache_rate_fails_closed_when_uncompiled() {
         session_budget_mib: 0,
     };
 
-    if !fast_lean_kernel::kernel::VERIFY_CACHES_COMPILED {
+    if !sieve::kernel::VERIFY_CACHES_COMPILED {
         let mut session = V2Session::new(cfg);
 
         assert!(

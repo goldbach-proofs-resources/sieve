@@ -2,7 +2,7 @@
 
 > **Rust 独立 Lean 4 校验内核（原 `fast-lean-kernel` · 仓库 [`goldbach-proofs-resources/sieve`](https://github.com/goldbach-proofs-resources/sieve)）**
 >
-> *说明：项目对外名称与仓库名已统一为 **Sieve**（对应 [`arena.lean-lang.org`](https://arena.lean-lang.org/) 的 `checkers/sieve.yaml`）。Cargo package 与 CLI 二进制名在独立原子改名 PR（`#341` / `IND-302`）完成前暂保持 `fast-lean-kernel`。*
+> *说明：项目对外名称与仓库名已统一为 **Sieve**（对应 [`arena.lean-lang.org`](https://arena.lean-lang.org/) 的 `checkers/sieve.yaml`）。Cargo package 与 CLI 二进制名已统一为 `sieve`（`#341` / `IND-302`）。*
 
 ---
 

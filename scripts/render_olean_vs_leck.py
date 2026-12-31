@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Module-level PK report: fast-lean-kernel (--ours) vs the official leck on .olean verification runs.
+"""Module-level PK report: sieve (--ours) vs the official leck on .olean verification runs.
 
 Usage: python3 scripts/render_olean_vs_leck.py --ours OURS.json --leck LECK.json [--json] [--strict] [--require-1t] | --self-test
 Each input is {"kernel": "...", "runs": [{"module": "Init", "constants": 52191, "wall_s": 1.23,
@@ -134,7 +134,7 @@ def markdown(report):
 
 def self_test():
     """Synthetic benchmark pair: metrics, the red failure marking, --strict and every exit-2 path."""
-    ours = {"kernel": "fast-lean-kernel", "runs": [
+    ours = {"kernel": "sieve", "runs": [
         {"module": "Init", "constants": 60000, "wall_s": 2.0, "peak_rss_mib": 300.0, "ok": True},
         {"module": "Std", "constants": 30000, "wall_s": 1.0, "peak_rss_mib": 100.0, "ok": True},
         {"module": "OnlyOurs", "constants": 1, "wall_s": 1.0, "peak_rss_mib": 1.0, "ok": True}]}
@@ -213,7 +213,7 @@ def self_test():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--ours", type=Path, help="module-level benchmark JSON of fast-lean-kernel")
+    parser.add_argument("--ours", type=Path, help="module-level benchmark JSON of sieve")
     parser.add_argument("--leck", type=Path, help="module-level benchmark JSON of the official leck")
     parser.add_argument("--json", action="store_true", help="print the PK report as JSON")
     parser.add_argument("--strict", action="store_true", help="exit 1 if any module has ok == false")

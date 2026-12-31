@@ -12,12 +12,12 @@
 //!    `Unsafe` skipped & invisible to safe decls, `trust_axioms` counted & typechecked,
 //!    bad safe theorems still `Rejected`.
 
-use fast_lean_kernel::arena::intern::GlobalArena;
-use fast_lean_kernel::kernel::decl::{
+use sieve::arena::intern::GlobalArena;
+use sieve::kernel::decl::{
     check_arena, check_arena_parallel, check_arena_with_config, CheckConfig,
 };
-use fast_lean_kernel::kernel::CheckPolicy;
-use fast_lean_kernel::types::{
+use sieve::kernel::CheckPolicy;
+use sieve::types::{
     BinderInfo, ConstructorInfo, Decl, DefinitionSafety, ExprId, InductiveInfo, KernelOutcome,
     LevelId, LevelNode, NameId, QuotKind, RecursorInfo, RecursorRule, ReducibilityHints,
 };
@@ -2043,7 +2043,7 @@ fn topo_sort_olean_auto_param_and_inductive_avoids_artificial_cycle() {
         "unsorted arena must fail with UNKNOWN_CONST before topo_sort, got {pre_sort:?}"
     );
 
-    fast_lean_kernel::kernel::decl::topo_sort_olean_arena(&mut arena)
+    sieve::kernel::decl::topo_sort_olean_arena(&mut arena)
         .expect("topo_sort_olean_arena must succeed");
 
     // Verify `Unit` now precedes both `autoParam` and `Unit.unit_alias`.
@@ -2105,7 +2105,7 @@ fn topo_sort_olean_truly_cyclic_arena_still_rejected() {
             all: Box::new([b_n]),
         });
         let mut arena = b.finish();
-        fast_lean_kernel::kernel::decl::topo_sort_olean_arena(&mut arena)
+        sieve::kernel::decl::topo_sort_olean_arena(&mut arena)
             .expect("topo_sort_olean_arena returns Ok and leaves cycle check to kernel");
 
         for threads in [1usize, 4, 8] {
@@ -2215,7 +2215,7 @@ fn topo_sort_olean_truly_cyclic_arena_still_rejected() {
         );
 
         let mut arena = b.finish();
-        fast_lean_kernel::kernel::decl::topo_sort_olean_arena(&mut arena)
+        sieve::kernel::decl::topo_sort_olean_arena(&mut arena)
             .expect("topo_sort_olean_arena returns Ok");
 
         for threads in [1usize, 4, 8] {
@@ -2251,7 +2251,7 @@ fn topo_sort_olean_truly_cyclic_arena_still_rejected() {
             all: Box::new([loop_n]),
         });
         let mut arena = b.finish();
-        fast_lean_kernel::kernel::decl::topo_sort_olean_arena(&mut arena).unwrap();
+        sieve::kernel::decl::topo_sort_olean_arena(&mut arena).unwrap();
         for threads in [1usize, 4, 8] {
             let (outcome, _) = check_arena_with_config(
                 &arena,
@@ -5294,8 +5294,8 @@ fn issue197_lazy_type_annotations_and_lazy_persistent_levels_parallel_parity() {
 
 #[test]
 fn incremental_axiom_upgrade_referencing_nat_rec_matches_full_check() {
-    use fast_lean_kernel::kernel::decl::topo_sort_olean_arena;
-    use fast_lean_kernel::kernel::V2Session;
+    use sieve::kernel::decl::topo_sort_olean_arena;
+    use sieve::kernel::V2Session;
 
     let build_base_and_upgrade = || {
         let mut b = Builder::new();
@@ -5483,10 +5483,8 @@ fn incremental_axiom_upgrade_referencing_nat_rec_matches_full_check() {
 
 #[test]
 fn incremental_upgraded_base_theorem_unfolded_by_delta_and_ordering_parity() {
-    use fast_lean_kernel::kernel::decl::{
-        topo_sort_arena_range_with_upgrades, topo_sort_olean_arena,
-    };
-    use fast_lean_kernel::kernel::V2Session;
+    use sieve::kernel::decl::{topo_sort_arena_range_with_upgrades, topo_sort_olean_arena};
+    use sieve::kernel::V2Session;
 
     let mut b = Builder::new();
     let prop = b.sort(LevelId::ZERO);
@@ -7231,8 +7229,8 @@ fn rat_inst_encodable_and_rec_unfolds_theorem_major() {
 
 #[test]
 fn issue270_dag_invalid_expr_and_unsorted_ind_blocks_rejected_end_to_end() {
-    use fast_lean_kernel::arena::intern::InductiveBlockSpan;
-    use fast_lean_kernel::kernel::{check_arena_v2, V2Session};
+    use sieve::arena::intern::InductiveBlockSpan;
+    use sieve::kernel::{check_arena_v2, V2Session};
 
     // 1. Out-of-bounds ExprId in declaration must return Rejected(INVALID_EXPR)
     //    from `check_arena_v2` AND from `V2Session::check_delta` without panic.
@@ -7307,7 +7305,7 @@ fn issue270_dag_invalid_expr_and_unsorted_ind_blocks_rejected_end_to_end() {
 
 #[test]
 fn chunk_parallel_matches_sequential_on_rich_arena_and_adversarial_cases() {
-    use fast_lean_kernel::kernel::decl::check_arena_chunk_parallel;
+    use sieve::kernel::decl::check_arena_chunk_parallel;
 
     // 1. Rich arena parity across 1 / 4 / 8 threads.
     let arena = build_rich_valid_arena();
@@ -7493,8 +7491,8 @@ fn chunk_parallel_matches_sequential_on_rich_arena_and_adversarial_cases() {
 
 #[test]
 fn p2_monotonic_worker_cache_soundness_and_level_param_isolation() {
-    use fast_lean_kernel::kernel::decl::check_arena_chunk_parallel;
-    use fast_lean_kernel::types::LevelNode;
+    use sieve::kernel::decl::check_arena_chunk_parallel;
+    use sieve::types::LevelNode;
 
     // End-to-end arena test: Decl 0 valid with `[u]`, Decl 1 uses same `Sort(u)` with `[]`.
     {

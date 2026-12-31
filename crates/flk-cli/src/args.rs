@@ -67,7 +67,7 @@ impl RunMode {
 
 pub(crate) fn print_usage() {
     println!(
-        "Usage: fast-lean-kernel [OPTIONS] [FILE.ndjson]\n\
+        "Usage: sieve [OPTIONS] [FILE.ndjson]\n\
          \n\
          Modes:\n\
          \x20 [FILE.ndjson]            Verify a Lean4Lean NDJSON export (or $IN env var, or stdin)\n\

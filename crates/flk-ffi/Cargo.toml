@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Experimental C ABI bindings for embedding fast-lean-kernel in C/C++/Python/Go hosts"
+description = "Experimental C ABI bindings for embedding sieve in C/C++/Python/Go hosts"
 
 [lib]
 crate-type = ["rlib", "staticlib", "cdylib"]

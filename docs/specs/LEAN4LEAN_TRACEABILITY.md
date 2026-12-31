@@ -19,7 +19,7 @@ This document maps every typing, definitional-equality, universe-level, inductiv
 | **Frontends** | `crates/flk-frontend/` | Yes | CLI only (`native-io,minimal-tcb`) | NDJSON (`v3.1.0`/`v3.2.0`), `.olean` v2/v4/v5 (Lean `v4.36`–`v4.38-rc1`), `.kproof` (`KPRF\x01`), `.flksnap` v1/v2, transitive axiom closure (`PagedBitset`, `LazyAxiomTracker`) |
 
 - **Ring 0 vs Ring 1 module split**: All authoritative type-checking, DefEq, reduction, inductive, quotient, and literal validation live in `crates/flk-kernel/src/tcb_core/`, while optional fast-path caches, speculative/compiled VMs, and parallel scheduling live in `crates/flk-kernel/src/accel_vm/`.
-- **Minimal-TCB build targets**: `-p flk-kernel --no-default-features --features minimal-tcb` builds Ring 0 (`flk-kernel` + `flk-ir`) without `flk-frontend`, `flk-builtins-audit`, or any Ring 1 code; the CLI build `--no-default-features --features native-io,minimal-tcb --bin fast-lean-kernel` pairs Ring 0 with `flk-frontend` and `flk-cli` with zero Ring 1 acceleration crates.
+- **Minimal-TCB build targets**: `-p flk-kernel --no-default-features --features minimal-tcb` builds Ring 0 (`flk-kernel` + `flk-ir`) without `flk-frontend`, `flk-builtins-audit`, or any Ring 1 code; the CLI build `--no-default-features --features native-io,minimal-tcb --bin sieve` pairs Ring 0 with `flk-frontend` and `flk-cli` with zero Ring 1 acceleration crates.
 
 ---
 
@@ -108,7 +108,7 @@ This document maps every typing, definitional-equality, universe-level, inductiv
 cargo test --offline --locked --no-default-features --features minimal-tcb -p flk-kernel --lib --release
 
 # 2. Verify minimal-TCB CLI pairing Ring 0 with flk-frontend (zero Ring 1 crates)
-cargo check --offline --locked --no-default-features --features native-io,minimal-tcb --bin fast-lean-kernel
+cargo check --offline --locked --no-default-features --features native-io,minimal-tcb --bin sieve
 
 # 3. Verify iterative-driver parity (`NATIVE_DEPTH_LIMIT = 0`)
 cargo test --offline --locked --features force-iter -p flk-kernel --lib --release
@@ -120,5 +120,5 @@ cargo test --offline --locked --features verify-caches -p flk-kernel --lib --rel
 python3 scripts/check_guard_mutation.py --jobs 4 --strict
 
 # 6. Run official Lean 4 C++ kernel .olean parity benchmark
-python3 scripts/bench_olean_lean4checker_parity.py --bin target/release/fast-lean-kernel --with-lazy
+python3 scripts/bench_olean_lean4checker_parity.py --bin target/release/sieve --with-lazy
 ```

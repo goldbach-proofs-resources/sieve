@@ -15,6 +15,6 @@ labels: ["tier:S-critical", "bug:soundness", "status:ready"]
 
 ## 验收命令
 ```bash
-./target/release/fast-lean-kernel < tests/redteam/...
+./target/release/sieve < tests/redteam/...
 echo "exit=$?" # 必须为 1
 ```

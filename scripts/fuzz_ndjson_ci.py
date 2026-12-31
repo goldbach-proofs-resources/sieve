@@ -109,7 +109,7 @@ def infer_profile(name_or_cmd: str) -> str:
             return "con-ron"
         if token in ("official", "lean4lean", "lean4checker"):
             return "official"
-        if token in ("fast-lean-kernel", "flk") or token.startswith("flk-"):
+        if token in ("sieve", "fast-lean-kernel", "flk") or token.startswith("flk-"):
             return "flk"
     return "generic"
 
@@ -952,7 +952,7 @@ def self_test() -> None:
             (
                 "import json, sys\n"
                 "if '--help' in sys.argv:\n"
-                "    print('fast-lean-kernel mock [--json] [--allowed-axioms]')\n"
+                "    print('sieve mock [--json] [--allowed-axioms]')\n"
                 "    sys.exit(0)\n"
                 "print(json.dumps({'runs':[{'outcome':'accepted','axioms':['Quot.sound','propext'],'sorry_declarations':[]}]}))\n"
                 "sys.exit(0)\n"

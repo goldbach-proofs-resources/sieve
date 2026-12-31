@@ -2,7 +2,7 @@
 
 > **适用对象**：Goldbach / AI4S 证明验证工程与 CI 集成团队。
 >
-> **对齐基线**：**Sieve v2（7-Crate 工作区主线）**——仓库地址 `https://github.com/goldbach-proofs-resources/sieve`（Cargo package 与编译产物二进制名现状仍保留 `fast-lean-kernel`，参见 [`docs/HANDOFF_ROADMAP.md`](./HANDOFF_ROADMAP.md) 与 [`docs/ARCHITECTURE_AND_METHODS.md`](./ARCHITECTURE_AND_METHODS.md)）。本文档严格逐字段对齐 v2 源码：
+> **对齐基线**：**Sieve v2（7-Crate 工作区主线）**——仓库地址 `https://github.com/goldbach-proofs-resources/sieve`（二进制名 `sieve`，原 `fast-lean-kernel`；参见 [`docs/HANDOFF_ROADMAP.md`](./HANDOFF_ROADMAP.md) 与 [`docs/ARCHITECTURE_AND_METHODS.md`](./ARCHITECTURE_AND_METHODS.md)）。本文档严格逐字段对齐 v2 源码：
 > - 内核与会话层：`crates/flk-ir/`（`GlobalArena` / `ArenaCheckpoint` / IR 类型）、`crates/flk-kernel/src/`（统一单值域 `kernel_v2`、`session.rs` `V2Session`、`tx.rs` `V2Transaction`、`scheduler.rs` 无锁双队列分块调度器与 `ProgramView<'a>`、`compute/` 可选 `compute-accel` 加速层）、`crates/flk-builtins-audit/src/`（`--verify-builtins` 45 项规范内置原语审计）；
 > - 前端与协议层：`crates/flk-frontend/src/daemon.rs`、`crates/flk-frontend/src/receipt/`、`crates/flk-frontend/src/snapshot/`、`crates/flk-frontend/src/fs_safe.rs`、`crates/flk-frontend/src/parse/kproof.rs`、`crates/flk-frontend/src/parse/olean/`（`mod.rs` / `header.rs` / `discover.rs` / `fast.rs` / `lazy.rs` / `private.rs` / `remap.rs`）、`crates/flk-frontend/src/parse/reexport.rs`、`crates/flk-frontend/src/parse/ndjson/`；
 > - CLI 与沙箱层：`src/main.rs`（薄入口）→ `crates/flk-cli/src/`（`lib.rs` / `args.rs` / `base_env.rs` / `runner.rs` / `daemon.rs` / `ndjson.rs` / `report.rs` / `sandbox_linux.rs`）；
@@ -18,7 +18,7 @@
 
 Goldbach 证明验证场景的典型负载是**共享大型静态基座（`Mathlib` + `ResearchSupport.Defs`）+ 高频提交小型增量证明模块（单个 `Conjectures.Cuts.*` 引理）**。三种校验方案的核心差异如下：
 
-| 维度 | `lean4export` (NDJSON) | 官方 C++ `leanchecker --fresh` | **Sieve**（二进制名 `fast-lean-kernel`，`.olean` 基座 + `KPRF\x01` / `--serve-kproof`） |
+| 维度 | `lean4export` (NDJSON) | 官方 C++ `leanchecker --fresh` | **Sieve**（主二进制 `sieve`，`.olean` 基座 + `KPRF\x01` / `--serve-kproof`） |
 | :--- | :--- | :--- | :--- |
 | **序列化载荷** | 将完整依赖闭包导出为文本 NDJSON（Mathlib 级底座导出可达数 GB 文本） | 直接读取 `.olean`，但每轮进程冷启动需重放 C++ 指针区域并重建 `Environment` | **基座直读 `.olean` + `.olean.server` + `.olean.private`**（或通过 `.flksnap` 无密钥完整性快照热启动）；增量证明仅导出单模块二进制 `KPRF\x01` DAG（真实样本 `0.8–4.7 MB`） |
 | **解码与校验开销** | 每轮重复扫描/解析 GB 级文本 | 单进程冷启动耗时与峰值工作集较高（详见[第 6.3 节](#63-已实测同口径-olean-核验对比官方-leanchecker---fresh)同口径对照） | **零 `serde`、零 `unsafe` 有界整文件读取 + 游标解码** `KPRF\x01`（`795 KB` 实测 `p50 = 8.78 ms`，`85.24 MiB/s`）；支持**单次 CLI**、**`--lazy-proofs` 流式回收**与**`--serve-kproof` 常驻基座复用** |
@@ -27,7 +27,7 @@ Goldbach 证明验证场景的典型负载是**共享大型静态基座（`Mathl
 
 ### 1.2 与 Goldbach `CheckLemma.lean` 四阶段职责边界对齐
 
-**Sieve**（二进制名 `fast-lean-kernel`）是纯内核类型检查器（不含 Lean 前端 Parser / Elaborator / Pretty-Printer，仅在 `crates/flk-kernel/src/lib.rs` 导出诊断用 `PrettyPrinter`），与 `CheckLemma.lean` 的 `verifyLoaded` 四阶段精确互补：
+**Sieve**（二进制 `sieve`，原 `fast-lean-kernel`）是纯内核类型检查器（不含 Lean 前端 Parser / Elaborator / Pretty-Printer，仅在 `crates/flk-kernel/src/lib.rs` 导出诊断用 `PrettyPrinter`），与 `CheckLemma.lean` 的 `verifyLoaded` 四阶段精确互补：
 
 | `CheckLemma.lean` 阶段 | `CheckLemma.lean` 职责 | Sieve v2 主线对齐状态 |
 | :--- | :--- | :--- |
@@ -190,13 +190,13 @@ python3 scripts/inspect_kproof.py --strict --json path/to/kproof_dir
 
 ```bash
 # 单包核验（默认策略 strict_arena）
-./target/release/fast-lean-kernel \
+./target/release/sieve \
   --kproof path/to/leaf.kproof \
   --allowed-axioms propext,Classical.choice,Quot.sound \
   -j 0 --stats --json
 
 # 多包叠加核验（支持重复 --kproof，自动重建拓扑序并合并重导出）
-./target/release/fast-lean-kernel \
+./target/release/sieve \
   --kproof path/to/base.kproof \
   --kproof path/to/leaf.kproof \
   --allowed-axioms propext,Classical.choice,Quot.sound \
@@ -216,7 +216,7 @@ export LEAN_SYS_LIB="$(cd /path/to/goldbach/lean && lean --print-prefix)/lib/lea
 # 联合核验基座 .olean（默认加载 .olean.server/.olean.private）+ 目标 .kproof
 # 注意：基座按 OleanLibrary 核验，.kproof 增量强制按 StrictArena 核验；
 # 联合模式下未传 --check-axioms-of 时，--allowed-axioms 自动仅从 .kproof 声明集合执行传递闭包审计
-./target/release/fast-lean-kernel \
+./target/release/sieve \
   --olean Mathlib \
   --olean ResearchSupport.Defs \
   --lean-path "${GOLD_LEAN_PATH}:${LEAN_SYS_LIB}" \
@@ -230,7 +230,7 @@ export LEAN_SYS_LIB="$(cd /path/to/goldbach/lean && lean --print-prefix)/lib/lea
 
 ```bash
 # 对全量基座（或基座 + 单次 .kproof）启用两阶段流式证明回收，默认波次预算 32 MiB（可调为 24 MiB）
-./target/release/fast-lean-kernel \
+./target/release/sieve \
   --olean Mathlib \
   --olean ResearchSupport.Defs \
   --lean-path "${GOLD_LEAN_PATH}:${LEAN_SYS_LIB}" \
@@ -274,7 +274,7 @@ export LEAN_SYS_LIB="$(cd /path/to/goldbach/lean && lean --print-prefix)/lib/lea
 
 ```json
 {
-  "kernel": "fast-lean-kernel",
+  "kernel": "sieve",
   "schema_version": 1,
   "runs": [
     {
@@ -387,7 +387,7 @@ export LEAN_SYS_LIB="$(cd /path/to/goldbach/lean && lean --print-prefix)/lib/lea
 # 启动常驻守护进程：预热并完整核验 Mathlib + ResearchSupport.Defs 基座一次
 # 推荐生产环境始终配置 --kproof-root 与 --verify-builtins（Linux 下可叠加 --sandbox-dir）
 # stdout 严格仅输出 JSONL 响应；--stats 诊断日志仅输出到 stderr
-./target/release/fast-lean-kernel \
+./target/release/sieve \
   --serve-kproof \
   --olean Mathlib \
   --olean ResearchSupport.Defs \
@@ -402,7 +402,7 @@ export LEAN_SYS_LIB="$(cd /path/to/goldbach/lean && lean --print-prefix)/lib/lea
 也可以不带 `--olean` 启动纯自包含 `.kproof` 守护进程（此时默认策略为 `StrictArena`）：
 
 ```bash
-./target/release/fast-lean-kernel \
+./target/release/sieve \
   --serve-kproof \
   --kproof-root /var/lib/goldbach/kproof_inbox \
   --allowed-axioms propext,Classical.choice,Quot.sound \
@@ -423,8 +423,8 @@ export LEAN_SYS_LIB="$(cd /path/to/goldbach/lean && lean --print-prefix)/lib/lea
   - **推荐就绪握手**：客户端拉起子进程后直接向 `stdin` 写入 `{"cmd":"ping","id":"ready"}\n`，阻塞读取 `stdout` 首行；收到 `{"ok":true,"cmd":"ping","version":"kproof-daemon-v1","id":"ready"}` 即确认基座预热完成且协议版本匹配。
   - 若基座加载/拓扑/预验证失败，进程在读取 `stdin` 前直接向 `stderr` 打印 `REJECTED:`（exit `1`，含全部 `SNAPSHOT_*` 错误）或 `DECLINED:`（exit `2`，含 `olean_io`）并退出。
 - **`--stats` 日志（仅写 `stderr`，绝不进入 `stdout`）**：
-  - 启动就绪：`[fast-lean-kernel] daemon ready | base_modules=[...] base_decls=... policy=... public_only=... taint=[...] threads=... preload=...s rss=...MiB`（若有 `--olean` 基座则紧跟 `  preload: modules=... bytes=... exprs=... elapsed=...s`）
-  - 正常退出：`[fast-lean-kernel] daemon exit | requests=... accepted=... rejected=... declined=... errors=... uptime_ms=... cache_hits=0 cache_misses=0 rss=...MiB`（v2 `cache_hits`/`cache_misses` 当前恒为 `0`）
+  - 启动就绪：`[sieve] daemon ready | base_modules=[...] base_decls=... policy=... public_only=... taint=[...] threads=... preload=...s rss=...MiB`（若有 `--olean` 基座则紧跟 `  preload: modules=... bytes=... exprs=... elapsed=...s`）
+  - 正常退出：`[sieve] daemon exit | requests=... accepted=... rejected=... declined=... errors=... uptime_ms=... cache_hits=0 cache_misses=0 rss=...MiB`（v2 `cache_hits`/`cache_misses` 当前恒为 `0`）
 - **守护进程退出码**：
   - 收到 `shutdown` 命令或 `stdin` EOF：exit **`0`**
   - 启动期基座 `.olean` 加载或校验被拒：exit **`1`**（`REJECTED:`）或 **`2`**（`DECLINED:`，含 `olean_io`）
@@ -558,8 +558,8 @@ export LEAN_SYS_LIB="$(cd /path/to/goldbach/lean && lean --print-prefix)/lib/lea
 
 1. **前端导出与规范检查（`CheckLemma.lean`）**：在隔离环境中完成阶段 2（同名定理 `THEOREM`）与阶段 4（`STATEMENT` / `reduceShape` / `ppExpr`），并导出目标模块二进制 `.kproof`。
 2. **离线头体检（`scripts/inspect_kproof.py`）**：校验 `KPRF\x01` 魔数、版本与 Name 表条目上限（`1 <= n_names <= 2_000_000`）并落盘字节数与 SHA-256 指纹（不校验后续表段或 256 MiB 上限）。
-3. **异构内核复检 + 传递公理审计（Sieve，二进制名 `fast-lean-kernel`）**：
-   - 高频评审池 / 在线服务：连接常驻 `fast-lean-kernel --serve-kproof`（推荐开启 `--kproof-root` 与 `--verify-builtins`，见 5.2 节）；
+3. **异构内核复检 + 传递公理审计（Sieve，主二进制 `sieve`）**：
+   - 高频评审池 / 在线服务：连接常驻 `sieve --serve-kproof`（推荐开启 `--kproof-root` 与 `--verify-builtins`，见 5.2 节）；
    - CI 离线批量任务：使用 `scripts/bench_goldbach_kproof.py` 或单次 `--json` 串联 `scripts/check_kproof_axioms_report.py`（见 5.3 节）。
 4. **权威留档**：保存 `.kproof` SHA-256、核验结果 JSON（含 `outcome`、`used_axioms`、`disallowed_axioms`、`decls`、`elapsed_ms`）与工具链审计记录。
 
@@ -572,7 +572,7 @@ gold_lean_path = os.environ["GOLD_LEAN_PATH"]
 lean_sys_lib = os.environ["LEAN_SYS_LIB"]
 
 cmd = [
-    "./target/release/fast-lean-kernel",
+    "./target/release/sieve",
     "--serve-kproof",
     "--olean", "Mathlib",
     "--olean", "ResearchSupport.Defs",
@@ -620,9 +620,9 @@ assert bye["ok"] and proc.wait() == 0
 #### 1. 批量单次核验与耗时/RSS 汇总：`scripts/bench_goldbach_kproof.py`
 
 ```bash
-# 递归扫描目录中全部 *.kproof，逐个调用 fast-lean-kernel --json 核验并输出 Markdown / JSON 汇总
+# 递归扫描目录中全部 *.kproof，逐个调用 sieve --json 核验并输出 Markdown / JSON 汇总
 python3 scripts/bench_goldbach_kproof.py \
-  --bin ./target/release/fast-lean-kernel \
+  --bin ./target/release/sieve \
   --olean Mathlib \
   --olean ResearchSupport.Defs \
   --lean-path "${GOLD_LEAN_PATH}:${LEAN_SYS_LIB}" \
@@ -638,14 +638,14 @@ python3 scripts/bench_goldbach_kproof.py \
 
 #### 2. 传递公理审计聚合报表与硬门禁：`scripts/check_kproof_axioms_report.py`
 
-> **输入格式注意**：`scripts/check_kproof_axioms_report.py` 解析的是 **`fast-lean-kernel --json` 的原始输出文件**（含 `runs[].{module, outcome, checked_axiom_roots, used_axioms, allowed_axioms, disallowed_axioms}`）或**单条 JSON 核验对象**（例如逐请求保存的 `--serve-kproof` `check` 响应 JSON）；**严禁直接喂入** `scripts/bench_goldbach_kproof.py` 的外层汇总 JSON，也**严禁直接喂入完整的 `check_batch` 外层信封**（后者顶层 `ok: true` 可能在子项失败时被误判为通过，必须先拆出 `results[]` 逐条落盘）。另注意：若前置循环中因 `|| true` 残留了空文件或非法 JSON，`check_kproof_axioms_report.py` 将返回 exit **`2`**（而非 exit `1`）。
+> **输入格式注意**：`scripts/check_kproof_axioms_report.py` 解析的是 **`sieve --json` 的原始输出文件**（含 `runs[].{module, outcome, checked_axiom_roots, used_axioms, allowed_axioms, disallowed_axioms}`）或**单条 JSON 核验对象**（例如逐请求保存的 `--serve-kproof` `check` 响应 JSON）；**严禁直接喂入** `scripts/bench_goldbach_kproof.py` 的外层汇总 JSON，也**严禁直接喂入完整的 `check_batch` 外层信封**（后者顶层 `ok: true` 可能在子项失败时被误判为通过，必须先拆出 `results[]` 逐条落盘）。另注意：若前置循环中因 `|| true` 残留了空文件或非法 JSON，`check_kproof_axioms_report.py` 将返回 exit **`2`**（而非 exit `1`）。
 
 ```bash
-# 步骤 1：逐份生成 fast-lean-kernel 原始 --json 审计产物
+# 步骤 1：逐份生成 sieve 原始 --json 审计产物
 mkdir -p /tmp/kproof_audit_runs
 for kp in path/to/kproof_dir/*.kproof; do
   name="$(basename "$kp" .kproof)"
-  ./target/release/fast-lean-kernel \
+  ./target/release/sieve \
     --olean Mathlib \
     --olean ResearchSupport.Defs \
     --lean-path "${GOLD_LEAN_PATH}:${LEAN_SYS_LIB}" \
@@ -667,7 +667,7 @@ python3 scripts/check_kproof_axioms_report.py \
 # 拉起 --serve-kproof，自动完成 ping 就绪探测、多轮循环 check、stats、shutdown，
 # 统计 ready_ms、p50/p90/p99/max_ms、吞吐量与 Linux /proc/<pid>/status VmRSS 漂移
 python3 scripts/bench_kproof_daemon.py \
-  --bin ./target/release/fast-lean-kernel \
+  --bin ./target/release/sieve \
   --olean Mathlib \
   --olean ResearchSupport.Defs \
   --lean-path "${GOLD_LEAN_PATH}:${LEAN_SYS_LIB}" \
@@ -789,7 +789,7 @@ python3 scripts/render_lazy_rss_report.py \
 
 ```mermaid
 flowchart TD
-    S["执行 fast-lean-kernel (单次 CLI / --diff-receipt / --serve-kproof)"] --> M{"运行模式?"}
+    S["执行 sieve (单次 CLI / --diff-receipt / --serve-kproof)"] --> M{"运行模式?"}
 
     M -->|"--diff-receipt"| DR{"退出码?"}
     DR -->|"exit 0"| DROK["无 TierA 回退 (或未启用 --no-regressions)"]

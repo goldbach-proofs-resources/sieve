@@ -1,10 +1,10 @@
-use fast_lean_kernel::{
+use num_bigint::BigUint;
+use sieve::{
     arena::intern::GlobalArena,
     arena::names::NameRef,
     parse::olean::{load_olean_into_arena, parse_olean_bytes},
     types::{Decl, ExprTag},
 };
-use num_bigint::BigUint;
 const BASE: u64 = 0x10000;
 fn fixture(version: u8) -> (Vec<u8>, usize) {
     let h = if version == 1 { 56 } else { 88 };
@@ -1020,10 +1020,10 @@ fn malformed_bignat_mpz_and_valid_bignat() {
             &mut arena,
         )
         .unwrap();
-        let Decl::Axiom { ty: ty1, .. } = arena.get_decl(fast_lean_kernel::types::DeclId(0)) else {
+        let Decl::Axiom { ty: ty1, .. } = arena.get_decl(sieve::types::DeclId(0)) else {
             panic!("expected axiom 0");
         };
-        let Decl::Axiom { ty: ty2, .. } = arena.get_decl(fast_lean_kernel::types::DeclId(1)) else {
+        let Decl::Axiom { ty: ty2, .. } = arena.get_decl(sieve::types::DeclId(1)) else {
             panic!("expected axiom 1");
         };
         assert_eq!(arena.get_lit_bignat(*ty1), Some(&expected_big));
@@ -1038,7 +1038,7 @@ fn malformed_bignat_mpz_and_valid_bignat() {
         let ax = b.axiom_info(n_big, 1, e_big, 0);
         let mut arena = GlobalArena::new();
         load_olean_into_arena(&b.finish_with_consts(&[(n_big, ax)]), &mut arena).unwrap();
-        let Decl::Axiom { ty, .. } = arena.get_decl(fast_lean_kernel::types::DeclId(0)) else {
+        let Decl::Axiom { ty, .. } = arena.get_decl(sieve::types::DeclId(0)) else {
             panic!("expected axiom");
         };
         assert_eq!(arena.get_lit_bignat(*ty), Some(&expected_big));
@@ -1107,8 +1107,7 @@ fn malformed_invalid_utf8_and_string_layouts() {
         let ax = b.axiom_info(n, 1, lit, 0);
         let mut arena = GlobalArena::new();
         load_olean_into_arena(&b.finish_with_consts(&[(n, ax)]), &mut arena).unwrap();
-        let Decl::Axiom { name, ty, .. } = arena.get_decl(fast_lean_kernel::types::DeclId(0))
-        else {
+        let Decl::Axiom { name, ty, .. } = arena.get_decl(sieve::types::DeclId(0)) else {
             panic!("expected axiom");
         };
         assert!(matches!(arena.get_name(*name), NameRef::Str { s, .. } if s == sample));
@@ -1119,9 +1118,7 @@ fn malformed_invalid_utf8_and_string_layouts() {
 
 #[test]
 fn issue249_olean_v3_closure_header_explicitly_rejected_in_parser_and_loader() {
-    use fast_lean_kernel::parse::olean_loader::{
-        load_module_closure, LoadOptions, OleanSearchPath,
-    };
+    use sieve::parse::olean_loader::{load_module_closure, LoadOptions, OleanSearchPath};
 
     // Craft a full-sized v2 fixture and flip format_version byte to `3` (`b"olean\x03"`).
     let (mut v3_bytes, _) = fixture(2);
@@ -1168,7 +1165,7 @@ fn issue249_olean_v3_closure_header_explicitly_rejected_in_parser_and_loader() {
 #[cfg(unix)]
 #[test]
 fn issue249_kproof_rejects_leaf_symlink_via_o_nofollow() {
-    use fast_lean_kernel::parse::kproof::load_kproof_file;
+    use sieve::parse::kproof::load_kproof_file;
 
     let tmp = std::env::temp_dir().join(format!(
         "flk_issue249_kproof_symlink_{}",
@@ -1190,8 +1187,8 @@ fn issue249_kproof_rejects_leaf_symlink_via_o_nofollow() {
 
 #[test]
 fn issue249_bounded_ndjson_file_reader_enforces_size_limit_and_regular_file() {
-    use fast_lean_kernel::parse::ndjson::{parse_ndjson_file_bounded, read_ndjson_file_bounded};
-    use fast_lean_kernel::parse::olean_loader::DEFAULT_MAX_NDJSON_FILE_BYTES;
+    use sieve::parse::ndjson::{parse_ndjson_file_bounded, read_ndjson_file_bounded};
+    use sieve::parse::olean_loader::DEFAULT_MAX_NDJSON_FILE_BYTES;
 
     const {
         assert!(
@@ -1243,7 +1240,7 @@ fn issue249_bounded_ndjson_file_reader_enforces_size_limit_and_regular_file() {
     assert!(summary.has_records);
     assert_eq!(
         summary.sha256.as_deref(),
-        Some(fast_lean_kernel::receipt::sha256_hex(valid_doc.as_bytes()).as_str())
+        Some(sieve::receipt::sha256_hex(valid_doc.as_bytes()).as_str())
     );
 
     // 4. On Unix (Issue #296): symlinks to regular NDJSON files are accepted (Arena mounts
@@ -1251,8 +1248,8 @@ fn issue249_bounded_ndjson_file_reader_enforces_size_limit_and_regular_file() {
     //    FIFOs (direct or via symlink) remain rejected without blocking.
     #[cfg(unix)]
     {
-        use fast_lean_kernel::io::check_file;
-        use fast_lean_kernel::types::KernelOutcome;
+        use sieve::io::check_file;
+        use sieve::types::KernelOutcome;
 
         let link_file = tmp.join("alias.ndjson");
         std::os::unix::fs::symlink(&file, &link_file).expect("create file symlink");

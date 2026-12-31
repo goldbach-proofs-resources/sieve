@@ -6,11 +6,11 @@ This benchmark directly validates Sieve's real-world `.olean` verification fidel
 
 - **Host**: Linux x86_64 (`Ryzen 7 9800X3D`), Native `-C target-cpu=native` release build (`origin/main @ 3b3cb8f`)
 - **Lean 4 Toolchain**: `leanprover/lean4:v4.38.0-rc1` (multi-part `.olean` + `.olean.server` + `.olean.private`)
-- **Harness**: `scripts/bench_olean_lean4checker_parity.py` (reads all `.olean*` module parts via `Lean.readModuleDataParts`, replays all unique constants into a fresh `Kernel.Environment`, and compares verdict, unique declaration count, and full axiom set against `fast-lean-kernel --olean <Module> -j 4` in both eager and `--lazy-proofs` modes)
+- **Harness**: `scripts/bench_olean_lean4checker_parity.py` (reads all `.olean*` module parts via `Lean.readModuleDataParts`, replays all unique constants into a fresh `Kernel.Environment`, and compares verdict, unique declaration count, and full axiom set against `sieve --olean <Module> -j 4` in both eager and `--lazy-proofs` modes)
 
 ```bash
 python3 scripts/bench_olean_lean4checker_parity.py \
-  --bin target/release/fast-lean-kernel \
+  --bin target/release/sieve \
   --lean-bin "$(which lean)" \
   --lean-path "$(lean --print-libdir)" \
   --modules Init.Prelude Init Std Lean \

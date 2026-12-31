@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Three-stage LLVM Profile-Guided Optimization (PGO) build driver for fast-lean-kernel.
+# Three-stage LLVM Profile-Guided Optimization (PGO) build driver for sieve.
 #
 # Usage:
 #   scripts/pgo.sh [--tests DIR] [--train-olean MODULE] [--out-dir DIR] [--offline]
@@ -312,7 +312,7 @@ if [[ "$LLVM_MATCH" -eq 1 ]] && ! probe_profile_compatibility; then
 fi
 
 BASE_RUSTFLAGS="${RUSTFLAGS:-}"
-STAGE1_BIN="$TARGET_DIR/release/fast-lean-kernel"
+STAGE1_BIN="$TARGET_DIR/release/sieve"
 
 build_variant() {
   local name="$1" flags="$2" variant_target="$TARGET_DIR/ab-$1"
@@ -331,8 +331,8 @@ try:
     with open(sys.argv[1]) as source:
         report = json.load(source)
     runs = report["runs"]
-    if report["kernel"] != "fast-lean-kernel" or len(runs) != 1:
-        raise ValueError("expected one fast-lean-kernel run")
+    if report["kernel"] != "sieve" or len(runs) != 1:
+        raise ValueError("expected one sieve run")
     run = runs[0]
     expected = sys.argv[3]
     code = {"accepted": 0, "rejected": 1, "declined": 2}[expected]
@@ -389,8 +389,8 @@ if [[ "$AB_COMPARE" -eq 1 ]]; then
   fi
   echo "[pgo] A/B workload: $fixture (expected: $EXPECTED_OUTCOME; semantic equivalence required)"
   printf '%-18s %8s\n' variant wall
-  benchmark_variant default-release "$TARGET_DIR/ab-default-release/release/fast-lean-kernel" "$fixture"
-  benchmark_variant target-cpu=native "$TARGET_DIR/ab-native-release/release/fast-lean-kernel" "$fixture"
+  benchmark_variant default-release "$TARGET_DIR/ab-default-release/release/sieve" "$fixture"
+  benchmark_variant target-cpu=native "$TARGET_DIR/ab-native-release/release/sieve" "$fixture"
   if [[ "$LLVM_MATCH" -ne 1 ]]; then
     if [[ "$ALLOW_NO_PGO" -eq 1 ]]; then
       exit 0

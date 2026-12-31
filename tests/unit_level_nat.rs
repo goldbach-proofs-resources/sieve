@@ -1,5 +1,5 @@
-use fast_lean_kernel::kernel::{level::Levels, nat_fast::NatVal};
 use num_bigint::BigUint;
+use sieve::kernel::{level::Levels, nat_fast::NatVal};
 
 #[test]
 fn nat_arithmetic_across_word_boundaries() {

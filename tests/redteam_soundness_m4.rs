@@ -9,16 +9,16 @@
 //! 4. Parallel visibility & `CheckPolicy` isolation across 1 / 2 / 4 / 8 threads.
 //! 5. Inductive / K-like / Positivity / metadata forgery & poisoned type-annotation defenses.
 
-use fast_lean_kernel::arena::intern::GlobalArena;
-use fast_lean_kernel::kernel::check_arena_v2;
-use fast_lean_kernel::kernel::decl::{CheckConfig, CheckStats};
-use fast_lean_kernel::kernel::CheckPolicy;
-use fast_lean_kernel::parse::ndjson::parse_ndjson;
-use fast_lean_kernel::types::{
+use num_bigint::BigUint;
+use sieve::arena::intern::GlobalArena;
+use sieve::kernel::check_arena_v2;
+use sieve::kernel::decl::{CheckConfig, CheckStats};
+use sieve::kernel::CheckPolicy;
+use sieve::parse::ndjson::parse_ndjson;
+use sieve::types::{
     ConstructorInfo, Decl, DefinitionSafety, ExprId, InductiveInfo, KernelOutcome, LevelId,
     LevelNode, NameId, QuotKind, RecursorInfo, RecursorRule, ReducibilityHints,
 };
-use num_bigint::BigUint;
 
 const THREAD_MATRIX: [usize; 4] = [1, 2, 4, 8];
 
@@ -3615,7 +3615,7 @@ fn m4_nat_dos_guard_huge_pow_and_shift_left_no_oom_or_panic() {
         let refl1 = b.cnst(eq_refl, &[l1]);
         let n1 = b.nat_u64(1);
         let n2 = b.nat_u64(2);
-        let over_cap = b.nat_u64(fast_lean_kernel::kernel::nat_fast::MAX_NAT_RESULT_BITS + 1);
+        let over_cap = b.nat_u64(sieve::kernel::nat_fast::MAX_NAT_RESULT_BITS + 1);
         let lhs = b.app(b.cnst(ops.pow, &[]), &[n2, over_cap]);
         let rhs = b.app(b.cnst(ops.shift_left, &[]), &[n1, over_cap]);
         let thm_n = b.name(&["validOverCap"]);
@@ -7160,7 +7160,7 @@ fn m4_issue266_forged_eq_bad_ctor_rejected_before_quot() {
 
 #[test]
 fn m4_issue266_oob_level_id_and_is_prop_sort_universe_check() {
-    use fast_lean_kernel::types::{ExprHot, ExprTag};
+    use sieve::types::{ExprHot, ExprTag};
 
     let make_arena = |kind: u8| -> GlobalArena {
         let mut arena = GlobalArena::new();
@@ -7644,7 +7644,7 @@ fn m4_issue249_forged_nat_add_proves_false_and_requires_verify_builtins() {
     );
 
     // Direct `verify_builtins` MUST reject this poisoned `Nat.add` environment!
-    let pin_err = fast_lean_kernel::builtins_pin::verify_builtins(&arena)
+    let pin_err = sieve::builtins_pin::verify_builtins(&arena)
         .expect_err("forged def Nat.add _ _ := 0 must fail verify_builtins");
     assert_eq!(pin_err.code, "BUILTIN_PIN_VIOLATION", "err={pin_err:?}");
 
@@ -7828,7 +7828,7 @@ fn m4_issue249_forged_nat_add_proves_false_and_requires_verify_builtins() {
         )
     );
 
-    let bin = env!("CARGO_BIN_EXE_fast-lean-kernel");
+    let bin = env!("CARGO_BIN_EXE_sieve");
     let run_stdin = |args: &[&str], input: &[u8]| {
         let mut child = Command::new(bin)
             .args(args)
@@ -7836,9 +7836,9 @@ fn m4_issue249_forged_nat_add_proves_false_and_requires_verify_builtins() {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn fast-lean-kernel");
+            .expect("spawn sieve");
         child.stdin.take().unwrap().write_all(input).unwrap();
-        child.wait_with_output().expect("wait fast-lean-kernel")
+        child.wait_with_output().expect("wait sieve")
     };
 
     // (a) Default mode MUST reject `evil : False` (exit 1, TYPE_MISMATCH).
@@ -7915,7 +7915,7 @@ fn m4_issue249_forged_nat_add_proves_false_and_requires_verify_builtins() {
 
 #[test]
 fn m4_issue249_builtins_pin_rejects_forged_primitives_matrix_and_accepts_canonical() {
-    use fast_lean_kernel::builtins_pin::verify_builtins;
+    use sieve::builtins_pin::verify_builtins;
 
     let assert_pin_err = |arena: &GlobalArena, label: &str| {
         let err = verify_builtins(arena)
@@ -8200,7 +8200,7 @@ fn m4_issue249_builtins_pin_rejects_forged_primitives_matrix_and_accepts_canonic
 /// `--verify-builtins` MUST reject this with `BUILTIN_PIN_VIOLATION`.
 #[test]
 fn m4_issue249_critical1_acc_rec_stuck_head_forged_nat_div_proves_false() {
-    use fast_lean_kernel::builtins_pin::verify_builtins;
+    use sieve::builtins_pin::verify_builtins;
 
     let b = Builder::new();
     let false_n = b.add_false();
@@ -8463,7 +8463,7 @@ fn m4_issue249_critical1_acc_rec_stuck_head_forged_nat_div_proves_false() {
 /// `--verify-builtins` MUST reject this with `BUILTIN_PIN_VIOLATION`.
 #[test]
 fn m4_issue249_critical2_lookup_table_forged_nat_mod_proves_false() {
-    use fast_lean_kernel::builtins_pin::verify_builtins;
+    use sieve::builtins_pin::verify_builtins;
 
     let b = Builder::new();
     let false_n = b.add_false();
@@ -8759,7 +8759,7 @@ fn m4_issue249_critical2_lookup_table_forged_nat_mod_proves_false() {
 /// proves `Eq String "hello" ""` with zero axioms. `--verify-builtins` MUST reject it!
 #[test]
 fn m4_issue249_major1_forged_string_oflist_and_char_ofnat_proves_eq_hello_empty() {
-    use fast_lean_kernel::builtins_pin::verify_builtins;
+    use sieve::builtins_pin::verify_builtins;
 
     let b = Builder::new();
     let (true_n, true_intro_n) = b.add_true();
@@ -10637,11 +10637,9 @@ fn m4_ind001_reversed_list_cons_length_cannot_forge_false() {
 
 #[test]
 fn m4_issue423_default_prim_cert_across_all_entrypoints_and_benign_fallback() {
-    use fast_lean_kernel::kernel::{check_arena_v2_consuming, check_direct_program, V2Session};
-    use fast_lean_kernel::parse::ndjson::parse_ndjson_direct;
-    use fast_lean_kernel::snapshot::{
-        decode_snapshot_bytes, encode_snapshot_bytes, SnapshotSaveOptions,
-    };
+    use sieve::kernel::{check_arena_v2_consuming, check_direct_program, V2Session};
+    use sieve::parse::ndjson::parse_ndjson_direct;
+    use sieve::snapshot::{decode_snapshot_bytes, encode_snapshot_bytes, SnapshotSaveOptions};
 
     // Build a forged `def Nat.add _ _ := 0` arena with:
     // - benign base: `zero_eq_add_one : ∀ x, Eq Nat 0 (Nat.add x 1)` (valid by delta unfolding!)

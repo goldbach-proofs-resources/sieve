@@ -15,21 +15,18 @@ pub fn run_bin(bin: &str, args: &[&str], stdin_bytes: Option<&[u8]>) -> Output {
         cmd.stdin(Stdio::null());
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn fast-lean-kernel");
+    let mut child = cmd.spawn().expect("spawn sieve");
     if let Some(bytes) = stdin_bytes {
         let mut stdin = child.stdin.take().expect("piped stdin");
         stdin.write_all(bytes).expect("write stdin");
     }
-    child.wait_with_output().expect("wait fast-lean-kernel")
+    child.wait_with_output().expect("wait sieve")
 }
 
 pub fn parse_first_run(out: &Output) -> (JsonVal, JsonVal) {
     let stdout = std::str::from_utf8(&out.stdout).expect("utf8 stdout");
     let root = JsonParser::parse(stdout).expect("valid json stdout");
-    assert_eq!(
-        root.get("kernel").and_then(JsonVal::as_str),
-        Some("fast-lean-kernel")
-    );
+    assert_eq!(root.get("kernel").and_then(JsonVal::as_str), Some("sieve"));
     let runs = root.get("runs").and_then(JsonVal::as_array).expect("runs");
     assert_eq!(runs.len(), 1);
     let run_stdout = JsonParser::parse(stdout).unwrap();

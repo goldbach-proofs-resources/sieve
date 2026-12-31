@@ -22,7 +22,7 @@ walls = cfg["wall"].get(f"{mod}:{t}", [0.1])
 w = walls[n % len(walls)]
 rec = {"module": mod, "constants": (1000 if mod == "ModA" else 2000) + int(t), "wall_s": w,
        "check_s": w / 2, "load_s": w / 10, "peak_rss_mib": 100.0 + n, "ok": True}
-print(json.dumps(rec if mode == "single" else {"kernel": "fast-lean-kernel", "runs": [rec]}))
+print(json.dumps(rec if mode == "single" else {"kernel": "sieve", "runs": [rec]}))
 '''
 
 def parse_modules(text):
@@ -96,7 +96,7 @@ def bench(bin_path, lean_path, modules, threads, repeat, timeout, public_only):
             runs.append({"module": mod, "threads": t, "constants": consts[0] if consts else 0, "wall_s": med("wall_s"),
                          "check_s": med("check_s"), "load_s": med("load_s"), "peak_rss_mib": max(rss) if rss else None,
                          "ok": len(valid) == repeat, "samples_wall_s": [s for _, s, _ in rounds], "errors": [e for _, _, e in rounds if e]})
-    return {"kernel": "fast-lean-kernel", "modules": modules, "threads": threads, "ok": all(r["ok"] for r in runs), "runs": runs}
+    return {"kernel": "sieve", "modules": modules, "threads": threads, "ok": all(r["ok"] for r in runs), "runs": runs}
 
 def render_md(report):
     lines = ["| Module | Threads | Constants | Wall (s) | Check (s) | Peak RSS (MiB) | Status |",
@@ -134,7 +134,7 @@ def self_test():
             rc, txt = run(*good, "--threads", "1,4", "--repeat", "3", "--public-only", "-o", str(out), "--strict")
             assert rc == 1 and "| Module | Threads | Constants | Wall (s) | Check (s) | Peak RSS (MiB) | Status |" in txt
             rep = json.loads(out.resolve().read_text(encoding="utf-8"))
-            assert rep["kernel"] == "fast-lean-kernel" and rep["modules"] == ["ModA", "ModB"] and rep["threads"] == [1, 4] and not rep["ok"]
+            assert rep["kernel"] == "sieve" and rep["modules"] == ["ModA", "ModB"] and rep["threads"] == [1, 4] and not rep["ok"]
             r0, r1, r2, r3 = rep["runs"]
             assert (r0["wall_s"], r0["check_s"], r0["load_s"], r0["peak_rss_mib"], r0["constants"], r0["ok"]) == (0.2, 0.1, 0.02, 102.0, 1001, True)
             assert r0["samples_wall_s"] == [0.3, 0.1, 0.2] and (r1["wall_s"], r1["constants"], r1["ok"]) == (0.06, 1004, True)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end Data Flywheel orchestrator for fast-lean-kernel.
+"""End-to-end Data Flywheel orchestrator for sieve.
 
 Pipeline stages (all executed with shell=False):
   1. Hygiene gate        (audit_repo_hygiene.py --strict, unless --skip-hygiene)
@@ -229,7 +229,7 @@ def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
             and bool(d["checkers"])
             and all(isinstance(c, str) and c for c in d["checkers"])
             and len(set(d["checkers"])) == len(d["checkers"])
-            and "fast-lean-kernel" not in d["checkers"]
+            and "sieve" not in d["checkers"]
             and isinstance(d.get("cases"), dict)
         ),
         "--leaderboard-ref must be a JSON object with unique non-empty 'checkers' and a 'cases' object",
@@ -594,6 +594,8 @@ def stage_leaderboard(
         str(profile_json),
         "--ref",
         str(cfg["leaderboard_ref"]),
+        "--ours-name",
+        "sieve",
     ]
     return stage_json_and_md(
         base_cmd,
@@ -1005,7 +1007,7 @@ def self_test() -> None:
         "        'peak_rss_mib': 12.5,\n"
         "        'ok': True,\n"
         "    }\n"
-        "    print(json.dumps({'kernel': 'fast-lean-kernel', 'runs': [rec]}))\n"
+        "    print(json.dumps({'kernel': 'sieve', 'runs': [rec]}))\n"
         "    raise SystemExit(0)\n"
         "code = int(Path(a[0]).resolve().read_text(encoding='utf-8').strip())\n"
         "raise SystemExit(code)\n"

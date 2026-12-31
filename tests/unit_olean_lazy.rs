@@ -3,7 +3,7 @@
 //! Unit, red-team, and real-corpus tests for M5 `#172` Gruszka-style lazy proof-block
 //! materialization and immediate check-and-reclaim (`src/parse/olean_lazy.rs`).
 
-use fast_lean_kernel::{
+use sieve::{
     arena::intern::GlobalArena,
     kernel::{
         decl::{
@@ -35,7 +35,7 @@ use std::{
     time::Duration,
 };
 
-const BIN: &str = env!("CARGO_BIN_EXE_fast-lean-kernel");
+const BIN: &str = env!("CARGO_BIN_EXE_sieve");
 
 struct TempDir(PathBuf);
 
@@ -437,12 +437,7 @@ fn lazy_hook_error_propagates_and_still_rolls_back_cleanly() {
         &["BadWave"],
         &LazyLoadOptions::default(),
         1,
-        |_arena, _ctx| {
-            Err(fast_lean_kernel::types::KernelError::new(
-                "TEST_FAIL",
-                "injected",
-            ))
-        },
+        |_arena, _ctx| Err(sieve::types::KernelError::new("TEST_FAIL", "injected")),
     )
     .expect_err("hook error must abort lazy load");
     assert_eq!(err.code, "TEST_FAIL");
@@ -623,7 +618,7 @@ fn streaming_session_rejects_ill_typed_theorem_proof_in_wave_k() {
             "--json",
         ])
         .output()
-        .expect("run fast-lean-kernel");
+        .expect("run sieve");
     assert_eq!(
         output.status.code(),
         Some(1),
@@ -893,7 +888,7 @@ fn cli_lazy_proofs_e2e_stats_json_axioms_and_flag_validation() {
             "--json",
         ])
         .output()
-        .expect("run fast-lean-kernel --lazy-proofs");
+        .expect("run sieve --lazy-proofs");
     assert_eq!(
         ok_out.status.code(),
         Some(0),
@@ -1758,7 +1753,7 @@ fn duplicate_theorem_distinct_proof_body_rejected_order_independently_same_and_c
                     "--json",
                 ])
                 .output()
-                .expect("run fast-lean-kernel");
+                .expect("run sieve");
             assert_eq!(
                 cli_out.status.code(),
                 Some(1),
@@ -1893,7 +1888,7 @@ fn duplicate_theorem_reexport_axiom_audit_catches_cross_wave_disallowed_axiom() 
             "--json",
         ])
         .output()
-        .expect("run fast-lean-kernel disallowed axiom check");
+        .expect("run sieve disallowed axiom check");
     assert_eq!(
         out_reject.status.code(),
         Some(1),
@@ -1931,7 +1926,7 @@ fn duplicate_theorem_reexport_axiom_audit_catches_cross_wave_disallowed_axiom() 
             "--json",
         ])
         .output()
-        .expect("run fast-lean-kernel allowed axiom check");
+        .expect("run sieve allowed axiom check");
     assert_eq!(
         out_ok.status.code(),
         Some(0),
@@ -2055,7 +2050,7 @@ fn cross_wave_axiom_upgrade_and_extra_theorem_cycles_through_stripped_proofs_rej
                 "--json",
             ])
             .output()
-            .expect("run fast-lean-kernel");
+            .expect("run sieve");
         assert_eq!(
             cli.status.code(),
             Some(1),
@@ -2826,7 +2821,7 @@ fn issue267_two_phase_wave_omega_theorem_with_dependent_sibling_rejects_without_
             arena.decls.push(t2_stub);
             arena
                 .decl_by_name
-                .insert(t2_name, fast_lean_kernel::types::DeclId(slot_t2 as u32));
+                .insert(t2_name, sieve::types::DeclId(slot_t2 as u32));
             assert!(matches!(
                 session.verify_wave_durable(&arena, wave1_start),
                 KernelOutcome::Accepted
@@ -3185,9 +3180,7 @@ fn bench_real_corpus_lazy_reclaim_and_stripped_soundness() {
 
 #[test]
 fn p0_1_streaming_session_multi_wave_persisted_inductive_result_level_soundness() {
-    use fast_lean_kernel::types::{
-        ConstructorInfo, ExprId, InductiveInfo, RecursorInfo, RecursorRule,
-    };
+    use sieve::types::{ConstructorInfo, ExprId, InductiveInfo, RecursorInfo, RecursorRule};
 
     fn mk_pi(a: &mut GlobalArena, binders: &[(NameId, ExprId)], ret: ExprId) -> ExprId {
         let mut cur = ret;

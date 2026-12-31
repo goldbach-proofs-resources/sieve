@@ -1,7 +1,7 @@
 //! End-to-end private-closure benchmark. Set LEAN_INIT_LIB to Lean's lib/lean.
 //! BENCH_MODULES and BENCH_THREADS are comma-separated. BENCH_OUT_JSON is optional.
 //! For the scaling renderer select one module; for the module comparator select one thread count.
-use fast_lean_kernel::{
+use sieve::{
     arena::intern::GlobalArena,
     kernel::{
         decl::{check_arena_with_config, topo_sort_olean_arena, CheckConfig, CheckStats},
@@ -894,10 +894,7 @@ impl Sample {
 }
 
 fn document(rows: &[String]) -> String {
-    format!(
-        "{{\"kernel\":\"fast-lean-kernel\",\"runs\":[{}]}}\n",
-        rows.join(",\n")
-    )
+    format!("{{\"kernel\":\"sieve\",\"runs\":[{}]}}\n", rows.join(",\n"))
 }
 
 fn output_path(path: &Path) -> bool {
@@ -920,7 +917,7 @@ fn report_format_and_output_path() {
         peak_kib: 1536,
     };
     let expected = concat!(
-        r#"{"kernel":"fast-lean-kernel","runs":[{"module":"α\"\\\n\r\t\u0001","threads":4,"constants":5,"ok":true,"outcome":"accepted","modules_loaded":2,"load_s":0.5,"topo_s":0,"dag_s":0,"check_s":0.125,"wall_s":1,"peak_rss_mib":1.5,"safe_checked":0,"inductive_blocks":0,"unsafe_skipped":0,"trust_axioms":0,"dag_nodes":0,"dag_edges":0,"cache_hits":0,"cache_misses":0}]}"#,
+        r#"{"kernel":"sieve","runs":[{"module":"α\"\\\n\r\t\u0001","threads":4,"constants":5,"ok":true,"outcome":"accepted","modules_loaded":2,"load_s":0.5,"topo_s":0,"dag_s":0,"check_s":0.125,"wall_s":1,"peak_rss_mib":1.5,"safe_checked":0,"inductive_blocks":0,"unsafe_skipped":0,"trust_axioms":0,"dag_nodes":0,"dag_edges":0,"cache_hits":0,"cache_misses":0}]}"#,
         "\n"
     );
     assert_eq!(document(&[sample.json("α\"\\\n\r\t\x01", 4)]), expected);

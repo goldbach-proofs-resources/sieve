@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Non-TCB canonical Lean 4 built-in primitive symbolic auditor (--verify-builtins) for fast-lean-kernel"
+description = "Non-TCB canonical Lean 4 built-in primitive symbolic auditor (--verify-builtins) for sieve"
 
 [dependencies]
 flk-ir = { workspace = true }

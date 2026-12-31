@@ -1,4 +1,4 @@
-use fast_lean_kernel::{
+use sieve::{
     arena::intern::GlobalArena,
     kernel::{decl::CheckConfig, CheckPolicy, LocalCtx, V2Session},
     types::{
