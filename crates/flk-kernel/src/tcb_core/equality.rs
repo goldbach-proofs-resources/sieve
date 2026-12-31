@@ -1075,26 +1075,60 @@ impl Check<'_> {
             }
         }
         let prop_mask = self.head_prop_dom(f);
-        // O(1) trailing cheap-refutation peek (handles `refute-cheap-last` without scanning
-        // or sorting all arguments on every multi-arg congruence check).
-        if n >= 2 && start_i + 1 < n && (n > 64 || (prop_mask & (1u64 << (n - 1))) == 0) {
-            let x = self.h.args[sa + n - 1];
-            let y = self.h.args[sb + n - 1];
-            if x != y
-                && matches!(
-                    (self.node(x), self.node(y)),
-                    (Val::Small(_), Val::Small(_))
-                        | (Val::Small(_), Val::Big(_))
-                        | (Val::Big(_), Val::Small(_))
-                        | (Val::Big(_), Val::Big(_))
-                )
-                && !self.eq_opt(x, y)?
-            {
-                return Some(false);
+        let use_uf = self.transparency == crate::TransparencyMode::All && !self.verify_bypass_eq();
+        let mut checked_idx = usize::MAX;
+        // On stuck recursors (`NAME_FLAG_REC`, e.g. `Bool.rec` / `Nat.rec`), compare the major
+        // premise BEFORE earlier minor branches so mismatches in the scrutinee refute in O(1)
+        // instead of traversing nested recursive minor premises (e.g. `loop-unfolded-once-bad`).
+        if n >= 2 && start_i + 1 < n {
+            if let Val::Const(k, _) = self.node(f) {
+                if (self.p.name_flag(k) & NAME_FLAG_REC) != 0 {
+                    if let Some(DeclKind::Rec(ri)) = self.p.get(k).map(|d| d.kind) {
+                        if let Some(major_pos) = self.p.recs[ri as usize].checked_major() {
+                            if major_pos > start_i
+                                && major_pos < n
+                                && (major_pos >= 64 || (prop_mask & (1u64 << major_pos)) == 0)
+                            {
+                                let x = self.h.args[sa + major_pos];
+                                let y = self.h.args[sb + major_pos];
+                                if x != y && !(use_uf && self.h.uf_same(x, y)) {
+                                    if self.proof_argument_opt(x)? {
+                                        self.eq_impure = true;
+                                    } else if !self.eq_opt(x, y)? {
+                                        return Some(false);
+                                    }
+                                }
+                                checked_idx = major_pos;
+                            }
+                        }
+                    }
+                }
+            }
+            // O(1) trailing cheap-refutation peek (handles `refute-cheap-last` without scanning
+            // or sorting all arguments on every multi-arg congruence check).
+            if checked_idx != n - 1 && (n > 64 || (prop_mask & (1u64 << (n - 1))) == 0) {
+                let x = self.h.args[sa + n - 1];
+                let y = self.h.args[sb + n - 1];
+                if x != y
+                    && matches!(
+                        (self.node(x), self.node(y)),
+                        (Val::Small(_), Val::Small(_))
+                            | (Val::Small(_), Val::Big(_))
+                            | (Val::Big(_), Val::Small(_))
+                            | (Val::Big(_), Val::Big(_))
+                    )
+                {
+                    if !self.eq_opt(x, y)? {
+                        return Some(false);
+                    }
+                    checked_idx = n - 1;
+                }
             }
         }
-        let use_uf = self.transparency == crate::TransparencyMode::All && !self.verify_bypass_eq();
         for i in start_i..n {
+            if i == checked_idx {
+                continue;
+            }
             let x = self.h.args[sa + i];
             let y = self.h.args[sb + i];
             if x == y || (use_uf && self.h.uf_same(x, y)) {

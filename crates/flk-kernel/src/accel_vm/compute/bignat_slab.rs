@@ -131,6 +131,436 @@ impl BigNatSlab {
     pub(crate) fn to_biguint(&self, id: u32) -> BigUint {
         limbs_to_biguint(self.limbs(id))
     }
+
+    /// Finalize a limb span written starting at `st`, trimming trailing zero limbs and
+    /// collapsing `<= u64::MAX` values to `SlabNat::Small`. Reverts `self.limbs` on overflow.
+    #[inline]
+    fn finish_pushed_span(&mut self, st: usize) -> Option<(SlabNat, usize)> {
+        while self.limbs.len() > st && self.limbs.last() == Some(&0) {
+            self.limbs.pop();
+        }
+        let n = self.limbs.len() - st;
+        match n {
+            0 => Some((SlabNat::Small(0), 0)),
+            1 => {
+                let v = self.limbs.pop().unwrap_or(0);
+                Some((SlabNat::Small(v), 0))
+            }
+            n if n > MAX_LIMBS || limbs_bit_len(&self.limbs[st..]) > MAX_BITS => {
+                self.limbs.truncate(st);
+                None
+            }
+            n => {
+                let Ok(st32) = u32::try_from(st) else {
+                    self.limbs.truncate(st);
+                    return None;
+                };
+                let Ok(ln32) = u32::try_from(n) else {
+                    self.limbs.truncate(st);
+                    return None;
+                };
+                let Ok(id) = u32::try_from(self.spans.len()) else {
+                    self.limbs.truncate(st);
+                    return None;
+                };
+                self.spans.push((st32, ln32));
+                Some((SlabNat::Slab(id), n.saturating_mul(8)))
+            }
+        }
+    }
+
+    /// Direct-into-slab addition `limbs(ia) + limbs(ib)` via `resize` + `split_at_mut`
+    /// (single tight contiguous carry loop directly in `self.limbs`, zero `limb_scratch` copy).
+    pub(crate) fn push_add_ids(&mut self, ia: u32, ib: u32) -> Option<(SlabNat, usize)> {
+        let (sa, la) = self.spans[ia as usize];
+        let (sb, lb) = self.spans[ib as usize];
+        let ((sh, lh), (sl, ll)) = if la >= lb {
+            ((sa as usize, la as usize), (sb as usize, lb as usize))
+        } else {
+            ((sb as usize, lb as usize), (sa as usize, la as usize))
+        };
+        if lh > MAX_LIMBS {
+            return None;
+        }
+        let st = self.limbs.len();
+        self.limbs.resize(st + lh, 0);
+        let carry = {
+            let (prev, dst) = self.limbs.split_at_mut(st);
+            let hi = &prev[sh..sh + lh];
+            let lo = &prev[sl..sl + ll];
+            let mut carry = 0u64;
+            let (dc, dr) = dst[..ll].as_chunks_mut::<4>();
+            let (hc, hr) = hi[..ll].as_chunks::<4>();
+            let (lc, lr) = lo.as_chunks::<4>();
+            for ((d, h), l) in dc.iter_mut().zip(hc).zip(lc) {
+                let s0 = u128::from(h[0]) + u128::from(l[0]) + u128::from(carry);
+                d[0] = s0 as u64;
+                let s1 = u128::from(h[1]) + u128::from(l[1]) + (s0 >> 64);
+                d[1] = s1 as u64;
+                let s2 = u128::from(h[2]) + u128::from(l[2]) + (s1 >> 64);
+                d[2] = s2 as u64;
+                let s3 = u128::from(h[3]) + u128::from(l[3]) + (s2 >> 64);
+                d[3] = s3 as u64;
+                carry = (s3 >> 64) as u64;
+            }
+            for ((d, &x), &y) in dr.iter_mut().zip(hr).zip(lr) {
+                let sum = u128::from(x) + u128::from(y) + u128::from(carry);
+                *d = sum as u64;
+                carry = (sum >> 64) as u64;
+            }
+            let mut i = ll;
+            while carry != 0 && i < lh {
+                let (sum, c) = hi[i].overflowing_add(carry);
+                dst[i] = sum;
+                carry = u64::from(c);
+                i += 1;
+            }
+            if i < lh {
+                dst[i..].copy_from_slice(&hi[i..]);
+            }
+            carry
+        };
+        if carry != 0 {
+            self.limbs.push(carry);
+        }
+        self.finish_pushed_span(st)
+    }
+
+    /// Direct-into-slab saturating subtraction `limbs(ia).saturating_sub(limbs(ib))`.
+    pub(crate) fn push_sub_ids(&mut self, ia: u32, ib: u32) -> Option<(SlabNat, usize)> {
+        if limbs_cmp(self.limbs(ia), self.limbs(ib)) != Ordering::Greater {
+            return Some((SlabNat::Small(0), 0));
+        }
+        let (sa, la) = self.spans[ia as usize];
+        let (sb, lb) = self.spans[ib as usize];
+        let (sa, la, sb, lb) = (sa as usize, la as usize, sb as usize, lb as usize);
+        let st = self.limbs.len();
+        self.limbs.resize(st + la, 0);
+        {
+            let (prev, dst) = self.limbs.split_at_mut(st);
+            let a = &prev[sa..sa + la];
+            let b = &prev[sb..sb + lb];
+            let mut borrow = 0u64;
+            let (dc, dr) = dst[..lb].as_chunks_mut::<4>();
+            let (ac, ar) = a[..lb].as_chunks::<4>();
+            let (bc, br) = b.as_chunks::<4>();
+            for ((d, x), y) in dc.iter_mut().zip(ac).zip(bc) {
+                for k in 0..4 {
+                    let (d1, c1) = x[k].overflowing_sub(y[k]);
+                    let (d2, c2) = d1.overflowing_sub(borrow);
+                    d[k] = d2;
+                    borrow = u64::from(c1 || c2);
+                }
+            }
+            for ((d, &x), &y) in dr.iter_mut().zip(ar).zip(br) {
+                let (d1, c1) = x.overflowing_sub(y);
+                let (d2, c2) = d1.overflowing_sub(borrow);
+                *d = d2;
+                borrow = u64::from(c1 || c2);
+            }
+            let mut i = lb;
+            while borrow != 0 && i < la {
+                let (d, c) = a[i].overflowing_sub(borrow);
+                dst[i] = d;
+                borrow = u64::from(c);
+                i += 1;
+            }
+            if i < la {
+                dst[i..].copy_from_slice(&a[i..]);
+            }
+        }
+        self.finish_pushed_span(st)
+    }
+
+    /// Direct-into-slab bitwise AND `limbs(ia) & limbs(ib)`.
+    /// Uses explicit 8-limb fixed chunks so LLVM SLP vectorization emits SIMD even in
+    /// PGO-cold functions where `LoopVectorize` is disabled.
+    pub(crate) fn push_bitand_ids(&mut self, ia: u32, ib: u32) -> Option<(SlabNat, usize)> {
+        let (sa, la) = self.spans[ia as usize];
+        let (sb, lb) = self.spans[ib as usize];
+        let n = (la as usize).min(lb as usize);
+        let (sa, sb) = (sa as usize, sb as usize);
+        let st = self.limbs.len();
+        self.limbs.resize(st + n, 0);
+        {
+            let (prev, dst) = self.limbs.split_at_mut(st);
+            let a = &prev[sa..sa + n];
+            let b = &prev[sb..sb + n];
+            let (dc, dr) = dst.as_chunks_mut::<8>();
+            let (ac, ar) = a.as_chunks::<8>();
+            let (bc, br) = b.as_chunks::<8>();
+            for ((d, x), y) in dc.iter_mut().zip(ac).zip(bc) {
+                *d = [
+                    x[0] & y[0],
+                    x[1] & y[1],
+                    x[2] & y[2],
+                    x[3] & y[3],
+                    x[4] & y[4],
+                    x[5] & y[5],
+                    x[6] & y[6],
+                    x[7] & y[7],
+                ];
+            }
+            for ((d, &x), &y) in dr.iter_mut().zip(ar).zip(br) {
+                *d = x & y;
+            }
+        }
+        self.finish_pushed_span(st)
+    }
+
+    /// Direct-into-slab bitwise OR `limbs(ia) | limbs(ib)`.
+    pub(crate) fn push_bitor_ids(&mut self, ia: u32, ib: u32) -> Option<(SlabNat, usize)> {
+        let (sa, la) = self.spans[ia as usize];
+        let (sb, lb) = self.spans[ib as usize];
+        let ((sh, lh), (sl, ll)) = if la >= lb {
+            ((sa as usize, la as usize), (sb as usize, lb as usize))
+        } else {
+            ((sb as usize, lb as usize), (sa as usize, la as usize))
+        };
+        let st = self.limbs.len();
+        self.limbs.resize(st + lh, 0);
+        {
+            let (prev, dst) = self.limbs.split_at_mut(st);
+            let hi = &prev[sh..sh + lh];
+            let lo = &prev[sl..sl + ll];
+            let (dc, dr) = dst[..ll].as_chunks_mut::<8>();
+            let (hc, hr) = hi[..ll].as_chunks::<8>();
+            let (lc, lr) = lo.as_chunks::<8>();
+            for ((d, x), y) in dc.iter_mut().zip(hc).zip(lc) {
+                *d = [
+                    x[0] | y[0],
+                    x[1] | y[1],
+                    x[2] | y[2],
+                    x[3] | y[3],
+                    x[4] | y[4],
+                    x[5] | y[5],
+                    x[6] | y[6],
+                    x[7] | y[7],
+                ];
+            }
+            for ((d, &x), &y) in dr.iter_mut().zip(hr).zip(lr) {
+                *d = x | y;
+            }
+            dst[ll..].copy_from_slice(&hi[ll..]);
+        }
+        self.finish_pushed_span(st)
+    }
+
+    /// Direct-into-slab bitwise XOR `limbs(ia) ^ limbs(ib)`.
+    pub(crate) fn push_bitxor_ids(&mut self, ia: u32, ib: u32) -> Option<(SlabNat, usize)> {
+        let (sa, la) = self.spans[ia as usize];
+        let (sb, lb) = self.spans[ib as usize];
+        let ((sh, lh), (sl, ll)) = if la >= lb {
+            ((sa as usize, la as usize), (sb as usize, lb as usize))
+        } else {
+            ((sb as usize, lb as usize), (sa as usize, la as usize))
+        };
+        let st = self.limbs.len();
+        self.limbs.resize(st + lh, 0);
+        {
+            let (prev, dst) = self.limbs.split_at_mut(st);
+            let hi = &prev[sh..sh + lh];
+            let lo = &prev[sl..sl + ll];
+            let (dc, dr) = dst[..ll].as_chunks_mut::<8>();
+            let (hc, hr) = hi[..ll].as_chunks::<8>();
+            let (lc, lr) = lo.as_chunks::<8>();
+            for ((d, x), y) in dc.iter_mut().zip(hc).zip(lc) {
+                *d = [
+                    x[0] ^ y[0],
+                    x[1] ^ y[1],
+                    x[2] ^ y[2],
+                    x[3] ^ y[3],
+                    x[4] ^ y[4],
+                    x[5] ^ y[5],
+                    x[6] ^ y[6],
+                    x[7] ^ y[7],
+                ];
+            }
+            for ((d, &x), &y) in dr.iter_mut().zip(hr).zip(lr) {
+                *d = x ^ y;
+            }
+            dst[ll..].copy_from_slice(&hi[ll..]);
+        }
+        self.finish_pushed_span(st)
+    }
+
+    /// Direct-into-slab fused `((limbs(ia) >> shift) & ((1 << max_bits) - 1)) & limbs(ib)`.
+    pub(crate) fn push_shifted_masked_bitand_ids(
+        &mut self,
+        ia: u32,
+        shift: u64,
+        max_bits: Option<u32>,
+        ib: u32,
+    ) -> Option<(SlabNat, usize)> {
+        let Ok(word_shift) = usize::try_from(shift / 64) else {
+            return Some((SlabNat::Small(0), 0));
+        };
+        let (sa, la) = self.spans[ia as usize];
+        let (sb, lb) = self.spans[ib as usize];
+        let (sa, la, sb, lb) = (sa as usize, la as usize, sb as usize, lb as usize);
+        if word_shift >= la || lb == 0 {
+            return Some((SlabNat::Small(0), 0));
+        }
+        let avail = la - word_shift;
+        let (n, top_word_idx, top_mask) = if let Some(mb) = max_bits {
+            if mb == 0 {
+                return Some((SlabNat::Small(0), 0));
+            }
+            let max_words = (mb as usize).div_ceil(64);
+            let rem = mb % 64;
+            let tm = if rem == 0 {
+                u64::MAX
+            } else {
+                (1u64 << rem) - 1
+            };
+            (avail.min(lb).min(max_words), max_words - 1, tm)
+        } else {
+            (avail.min(lb), usize::MAX, u64::MAX)
+        };
+        if n == 0 {
+            return Some((SlabNat::Small(0), 0));
+        }
+        let bit_shift = (shift % 64) as u32;
+        let st = self.limbs.len();
+        self.limbs.resize(st + n, 0);
+        {
+            let (prev, dst) = self.limbs.split_at_mut(st);
+            let a = &prev[sa..sa + la];
+            let mask = &prev[sb..sb + lb];
+            if bit_shift == 0 {
+                let (dc, dr) = dst.as_chunks_mut::<8>();
+                let (xc, xr) = a[word_shift..word_shift + n].as_chunks::<8>();
+                let (mc, mr) = mask[..n].as_chunks::<8>();
+                for ((d, x), m) in dc.iter_mut().zip(xc).zip(mc) {
+                    *d = [
+                        x[0] & m[0],
+                        x[1] & m[1],
+                        x[2] & m[2],
+                        x[3] & m[3],
+                        x[4] & m[4],
+                        x[5] & m[5],
+                        x[6] & m[6],
+                        x[7] & m[7],
+                    ];
+                }
+                for ((d, &x), &m) in dr.iter_mut().zip(xr).zip(mr) {
+                    *d = x & m;
+                }
+            } else {
+                let r = bit_shift;
+                let l = 64 - r;
+                let n_full = n.min(la - word_shift - 1);
+                let (dc, dr) = dst[..n_full].as_chunks_mut::<8>();
+                let (loc, lor) = a[word_shift..word_shift + n_full].as_chunks::<8>();
+                let (hic, hir) = a[word_shift + 1..word_shift + 1 + n_full].as_chunks::<8>();
+                let (mc, mr) = mask[..n_full].as_chunks::<8>();
+                for (((d, lo), hi), m) in dc.iter_mut().zip(loc).zip(hic).zip(mc) {
+                    *d = [
+                        ((lo[0] >> r) | (hi[0] << l)) & m[0],
+                        ((lo[1] >> r) | (hi[1] << l)) & m[1],
+                        ((lo[2] >> r) | (hi[2] << l)) & m[2],
+                        ((lo[3] >> r) | (hi[3] << l)) & m[3],
+                        ((lo[4] >> r) | (hi[4] << l)) & m[4],
+                        ((lo[5] >> r) | (hi[5] << l)) & m[5],
+                        ((lo[6] >> r) | (hi[6] << l)) & m[6],
+                        ((lo[7] >> r) | (hi[7] << l)) & m[7],
+                    ];
+                }
+                for (((d, &lo), &hi), &m) in dr.iter_mut().zip(lor).zip(hir).zip(mr) {
+                    *d = ((lo >> r) | (hi << l)) & m;
+                }
+                if n_full < n {
+                    dst[n_full] = (a[word_shift + n_full] >> r) & mask[n_full];
+                }
+            }
+            if top_word_idx < n {
+                dst[top_word_idx] &= top_mask;
+            }
+        }
+        self.finish_pushed_span(st)
+    }
+
+    /// Direct-into-slab disjoint sparse splice `short * sparse_long`, where every adjacent
+    /// bit in `positions` is strictly spaced by `>= limbs_bit_len(short)`.
+    pub(crate) fn push_mul_disjoint_sparse_slice(
+        &mut self,
+        short: &[u64],
+        long_len: usize,
+        positions: &[u32],
+    ) -> Option<(SlabNat, usize)> {
+        let slen = short.len();
+        if slen == 0 || long_len == 0 || positions.is_empty() {
+            return Some((SlabNat::Small(0), 0));
+        }
+        let out_len = slen.checked_add(long_len)?;
+        if out_len > MAX_LIMBS + 1 {
+            return None;
+        }
+        let st = self.limbs.len();
+        self.limbs.resize(st + out_len, 0);
+        splice_disjoint_sparse(short, positions, &mut self.limbs[st..st + out_len]);
+        self.finish_pushed_span(st)
+    }
+
+    /// Direct-into-slab disjoint sparse splice `limbs(short_id) * sparse_long` using
+    /// `split_at_mut` so zero intermediate scratch buffer is touched.
+    pub(crate) fn push_mul_disjoint_sparse_id(
+        &mut self,
+        short_id: u32,
+        long_len: usize,
+        positions: &[u32],
+    ) -> Option<(SlabNat, usize)> {
+        let (s_st, s_ln) = self.spans[short_id as usize];
+        let slen = s_ln as usize;
+        if slen == 0 || long_len == 0 || positions.is_empty() {
+            return Some((SlabNat::Small(0), 0));
+        }
+        let out_len = slen.checked_add(long_len)?;
+        if out_len > MAX_LIMBS + 1 {
+            return None;
+        }
+        let st = self.limbs.len();
+        self.limbs.resize(st + out_len, 0);
+        let (prev, dst) = self.limbs.split_at_mut(st);
+        let short = &prev[s_st as usize..s_st as usize + slen];
+        splice_disjoint_sparse(short, positions, dst);
+        self.finish_pushed_span(st)
+    }
+}
+
+#[inline]
+fn splice_disjoint_sparse(short: &[u64], positions: &[u32], out: &mut [u64]) {
+    let slen = short.len();
+    for &pos32 in positions {
+        let pos = pos32 as usize;
+        let j = pos >> 6;
+        let tz = (pos & 63) as u32;
+        if tz == 0 {
+            out[j..j + slen].copy_from_slice(short);
+        } else {
+            let r = 64 - tz;
+            out[j] |= short[0] << tz;
+            let (dc, dr) = out[j + 1..j + slen].as_chunks_mut::<8>();
+            let (loc, lor) = short[..slen - 1].as_chunks::<8>();
+            let (hic, hir) = short[1..].as_chunks::<8>();
+            for ((d, lo), hi) in dc.iter_mut().zip(loc).zip(hic) {
+                *d = [
+                    (lo[0] >> r) | (hi[0] << tz),
+                    (lo[1] >> r) | (hi[1] << tz),
+                    (lo[2] >> r) | (hi[2] << tz),
+                    (lo[3] >> r) | (hi[3] << tz),
+                    (lo[4] >> r) | (hi[4] << tz),
+                    (lo[5] >> r) | (hi[5] << tz),
+                    (lo[6] >> r) | (hi[6] << tz),
+                    (lo[7] >> r) | (hi[7] << tz),
+                ];
+            }
+            for ((d, &lo), &hi) in dr.iter_mut().zip(lor).zip(hir) {
+                *d = (lo >> r) | (hi << tz);
+            }
+            out[j + slen] = short[slen - 1] >> r;
+        }
+    }
 }
 
 #[inline]
@@ -327,6 +757,7 @@ pub(crate) fn limbs_sub_small(xs: &[u64], y: u64) -> Vec<u64> {
     out
 }
 
+#[cfg(test)]
 pub(crate) fn limbs_add_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
     out.clear();
     let (hi, lo) = if a.len() >= b.len() { (a, b) } else { (b, a) };
@@ -353,6 +784,7 @@ pub(crate) fn limbs_add_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
 }
 
 /// Saturating subtraction `a.saturating_sub(b)` into reusable `out`.
+#[cfg(test)]
 pub(crate) fn limbs_sub_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
     out.clear();
     if limbs_cmp(a, b) != Ordering::Greater {
@@ -418,14 +850,77 @@ pub(crate) fn limbs_mul_small(xs: &[u64], y: u64) -> Vec<u64> {
     out
 }
 
-/// Process one non-zero limb word for `collect_disjoint_sparse_bits`, enforcing `pos - prev >= width`.
-/// Shared by both the 8-limb chunk loop and the tail remainder loop so gap enforcement is single-source.
+/// Single-pass 8-limb-chunked scan collecting every set bit position `pos = j * 64 + tz` of
+/// `sparse` while tracking the exact minimum adjacent gap. Returns `0` immediately on the first
+/// pair with `pos - prev < min_req_gap`, `usize::MAX` if `sparse` has a single set bit, or the
+/// exact minimum gap `>= min_req_gap` otherwise (zero allocations on dense inputs failing chunk 0).
+#[inline]
+pub(crate) fn collect_disjoint_sparse_bits_min_gap(
+    sparse: &[u64],
+    min_req_gap: usize,
+    positions: &mut Vec<u32>,
+) -> usize {
+    positions.clear();
+    let mut prev: Option<usize> = None;
+    let mut first_pos: Option<u32> = None;
+    let mut min_gap = usize::MAX;
+    let (chunks, rem) = sparse.as_chunks::<8>();
+    let rem_start = chunks.len() * 8;
+    for (ci, chunk) in chunks.iter().enumerate() {
+        if (chunk[0] | chunk[1] | chunk[2] | chunk[3] | chunk[4] | chunk[5] | chunk[6] | chunk[7])
+            == 0
+        {
+            continue;
+        }
+        let base_j = ci * 8;
+        for (k, &w) in chunk.iter().enumerate() {
+            if w != 0
+                && !push_disjoint_sparse_word_gap(
+                    w,
+                    base_j + k,
+                    min_req_gap,
+                    &mut prev,
+                    &mut min_gap,
+                    &mut first_pos,
+                    positions,
+                )
+            {
+                return 0;
+            }
+        }
+    }
+    for (k, &w) in rem.iter().enumerate() {
+        if w != 0
+            && !push_disjoint_sparse_word_gap(
+                w,
+                rem_start + k,
+                min_req_gap,
+                &mut prev,
+                &mut min_gap,
+                &mut first_pos,
+                positions,
+            )
+        {
+            return 0;
+        }
+    }
+    if let Some(first) = first_pos {
+        positions.push(first);
+    }
+    if positions.is_empty() {
+        0
+    } else {
+        min_gap
+    }
+}
+
 #[inline(always)]
-fn push_disjoint_sparse_word(
+fn push_disjoint_sparse_word_gap(
     mut bits: u64,
     j: usize,
     width: usize,
     prev: &mut Option<usize>,
+    min_gap: &mut usize,
     first_pos: &mut Option<u32>,
     positions: &mut Vec<u32>,
 ) -> bool {
@@ -438,6 +933,12 @@ fn push_disjoint_sparse_word(
         if let Some(p) = *prev {
             if pos - p < width {
                 return false;
+            }
+        }
+        if let Some(p) = *prev {
+            let gap = pos - p;
+            if gap < *min_gap {
+                *min_gap = gap;
             }
         }
         *prev = Some(pos);
@@ -464,58 +965,14 @@ fn push_disjoint_sparse_word(
 /// have only a single bit before failing).
 #[inline]
 fn collect_disjoint_sparse_bits(sparse: &[u64], width: usize, positions: &mut Vec<u32>) -> bool {
-    positions.clear();
-    let mut prev: Option<usize> = None;
-    let mut first_pos: Option<u32> = None;
-    let (chunks, rem) = sparse.as_chunks::<8>();
-    let rem_start = chunks.len() * 8;
-    for (ci, chunk) in chunks.iter().enumerate() {
-        if (chunk[0] | chunk[1] | chunk[2] | chunk[3] | chunk[4] | chunk[5] | chunk[6] | chunk[7])
-            == 0
-        {
-            continue;
-        }
-        let base_j = ci * 8;
-        for (k, &w) in chunk.iter().enumerate() {
-            if w != 0
-                && !push_disjoint_sparse_word(
-                    w,
-                    base_j + k,
-                    width,
-                    &mut prev,
-                    &mut first_pos,
-                    positions,
-                )
-            {
-                return false;
-            }
-        }
-    }
-    for (k, &w) in rem.iter().enumerate() {
-        if w != 0
-            && !push_disjoint_sparse_word(
-                w,
-                rem_start + k,
-                width,
-                &mut prev,
-                &mut first_pos,
-                positions,
-            )
-        {
-            return false;
-        }
-    }
-    if let Some(first) = first_pos {
-        positions.push(first);
-    }
-    true
+    collect_disjoint_sparse_bits_min_gap(sparse, width, positions) != 0
 }
 
 /// Sparse-aware schoolbook multiplication directly on 64-bit limbs into reusable `out`.
-/// When all set bits in `long` are spaced by at least `limbs_bit_len(short)` (zero carry
-/// overlap between shifted copies of `short`), splices copies via decoupled register-resident
-/// shift-OR; otherwise runs sparse-aware schoolbook multiplication.
-pub(crate) fn limbs_mul_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
+/// When `TRY_SPARSE` is true and all set bits in `long` are spaced by at least `limbs_bit_len(short)`
+/// (zero carry overlap between shifted copies of `short`), splices copies via decoupled
+/// register-resident shift-OR; otherwise runs sparse-aware schoolbook multiplication.
+pub(crate) fn limbs_mul_into_opt<const TRY_SPARSE: bool>(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
     out.clear();
     if a.is_empty() || b.is_empty() {
         return;
@@ -551,39 +1008,20 @@ pub(crate) fn limbs_mul_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
         return;
     }
     out.resize(slen + long.len(), 0);
-    let short_bits = limbs_bit_len(short) as usize;
-    // Require `slen >= 2` and `short_bits >= 65` so `width >= 65` guarantees at most 1 bit per
-    // 64-bit word (`positions.len() <= MAX_BITS / 65` ≈ 1 MiB cap) and avoids any transient
-    // multi-million-entry `positions` allocation on `slen == 1` / narrow `short`.
-    if long.len() > slen && short_bits >= 65 {
-        let mut positions = Vec::new();
-        if collect_disjoint_sparse_bits(long, short_bits, &mut positions) {
-            // Because `positions` is strictly ascending with gaps >= `short_bits`, copy `k-1`
-            // never writes past word `j = pos / 64` (and never past `j - 1` when `tz == 0`).
-            // Thus interior words `j+1..=j+slen` are guaranteed zero when copy `k` writes them.
-            for &pos32 in &positions {
-                let pos = pos32 as usize;
-                let j = pos >> 6;
-                let tz = (pos & 63) as u32;
-                if tz == 0 {
-                    out[j..j + slen].copy_from_slice(short);
-                } else {
-                    let r = 64 - tz;
-                    out[j] |= short[0] << tz;
-                    for ((d, &lo), &hi) in out[j + 1..j + slen]
-                        .iter_mut()
-                        .zip(&short[..slen - 1])
-                        .zip(&short[1..])
-                    {
-                        *d = (lo >> r) | (hi << tz);
-                    }
-                    out[j + slen] = short[slen - 1] >> r;
+    if TRY_SPARSE {
+        let short_bits = limbs_bit_len(short) as usize;
+        // Require `slen >= 2` and `short_bits >= 65` so `width >= 65` guarantees at most 1 bit per
+        // 64-bit word (`positions.len() <= MAX_BITS / 65` ≈ 1 MiB cap) and avoids any transient
+        // multi-million-entry `positions` allocation on `slen == 1` / narrow `short`.
+        if long.len() > slen && short_bits >= 65 {
+            let mut positions = Vec::new();
+            if collect_disjoint_sparse_bits(long, short_bits, &mut positions) {
+                splice_disjoint_sparse(short, &positions, out);
+                while out.last() == Some(&0) {
+                    out.pop();
                 }
+                return;
             }
-            while out.last() == Some(&0) {
-                out.pop();
-            }
-            return;
         }
     }
     let outer_long = long.len() > slen.saturating_mul(4)
@@ -623,6 +1061,11 @@ pub(crate) fn limbs_mul_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
     while out.last() == Some(&0) {
         out.pop();
     }
+}
+
+#[cfg(test)]
+pub(crate) fn limbs_mul_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
+    limbs_mul_into_opt::<true>(a, b, out);
 }
 
 #[cfg(test)]
@@ -674,6 +1117,7 @@ pub(crate) fn limbs_div_small(xs: &[u64], y: u64) -> Vec<u64> {
     out
 }
 
+#[cfg(test)]
 pub(crate) fn limbs_bitand_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
     out.clear();
     let n = a.len().min(b.len());
@@ -686,6 +1130,7 @@ pub(crate) fn limbs_bitand_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn limbs_bitor_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
     out.clear();
     let (hi, lo) = if a.len() >= b.len() { (a, b) } else { (b, a) };
@@ -697,6 +1142,7 @@ pub(crate) fn limbs_bitor_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
     out[n..].copy_from_slice(&hi[n..]);
 }
 
+#[cfg(test)]
 pub(crate) fn limbs_bitxor_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
     out.clear();
     let (hi, lo) = if a.len() >= b.len() { (a, b) } else { (b, a) };
@@ -713,6 +1159,7 @@ pub(crate) fn limbs_bitxor_into(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
 
 /// Fused `((a >> shift) & ((1 << max_bits) - 1)) & mask` directly on 64-bit limbs into reusable
 /// `out` using contiguous slice loops so LLVM auto-vectorizes across AVX2/AVX-512/NEON.
+#[cfg(test)]
 pub(crate) fn limbs_shifted_masked_bitand_into(
     a: &[u64],
     shift: u64,
@@ -1081,5 +1528,97 @@ mod tests {
                 assert_eq!(limbs_to_biguint(&out), expected);
             }
         }
+    }
+
+    #[test]
+    fn issue573_direct_slab_ops_and_sparse_min_gap_parity() {
+        let mut slab = BigNatSlab::default();
+        let a_big = (BigUint::from(1u64) << 781usize)
+            + (BigUint::from(0xdead_beef_cafe_babe_u64) << 128usize)
+            + BigUint::from(0xffff_ffff_ffff_ffff_u64);
+        let b_big = (BigUint::from(1u64) << 512usize)
+            + (BigUint::from(0x1234_5678_9abc_def0_u64) << 64usize)
+            + BigUint::from(0x0000_0000_0000_0001_u64);
+        let (SlabNat::Slab(ia), _) = slab.push_biguint(&a_big).unwrap() else {
+            panic!("expected Slab for a_big");
+        };
+        let (SlabNat::Slab(ib), _) = slab.push_biguint(&b_big).unwrap() else {
+            panic!("expected Slab for b_big");
+        };
+        let to_big = |s: &BigNatSlab, sn: SlabNat| match sn {
+            SlabNat::Small(k) => BigUint::from(k),
+            SlabNat::Slab(id) => s.to_biguint(id),
+        };
+
+        let (sum_sn, _) = slab.push_add_ids(ia, ib).unwrap();
+        assert_eq!(to_big(&slab, sum_sn), &a_big + &b_big);
+        let (sub_sn, _) = slab.push_sub_ids(ia, ib).unwrap();
+        assert_eq!(to_big(&slab, sub_sn), &a_big - &b_big);
+        let (sub_zero, _) = slab.push_sub_ids(ib, ia).unwrap();
+        assert_eq!(sub_zero, SlabNat::Small(0));
+        let (and_sn, _) = slab.push_bitand_ids(ia, ib).unwrap();
+        assert_eq!(to_big(&slab, and_sn), &a_big & &b_big);
+        let (or_sn, _) = slab.push_bitor_ids(ia, ib).unwrap();
+        assert_eq!(to_big(&slab, or_sn), &a_big | &b_big);
+        let (xor_sn, _) = slab.push_bitxor_ids(ia, ib).unwrap();
+        assert_eq!(to_big(&slab, xor_sn), &a_big ^ &b_big);
+        // Self-XOR collapses cleanly to `SlabNat::Small(0)` without leaving garbage in slab.
+        let (xor_self, _) = slab.push_bitxor_ids(ia, ia).unwrap();
+        assert_eq!(xor_self, SlabNat::Small(0));
+
+        for &(sh, mb) in &[
+            (0u64, None),
+            (37, None),
+            (64, Some(256u32)),
+            (129, Some(300u32)),
+        ] {
+            let (sh_sn, _) = slab.push_shifted_masked_bitand_ids(ia, sh, mb, ib).unwrap();
+            let mut exp = &a_big >> (sh as usize);
+            if let Some(w) = mb {
+                exp &= (BigUint::from(1u64) << (w as usize)) - 1u64;
+            }
+            exp &= &b_big;
+            assert_eq!(to_big(&slab, sh_sn), exp);
+        }
+
+        // Disjoint sparse scan `min_gap` exactness + direct-into-slab splice (`id` and `slice`).
+        let mut ci_big = BigUint::default();
+        for k in 0..8usize {
+            ci_big |= BigUint::from(1u64) << (k * 781);
+        }
+        let (SlabNat::Slab(i_ci), _) = slab.push_biguint(&ci_big).unwrap() else {
+            panic!("expected Slab for ci_big");
+        };
+        let mut positions = Vec::new();
+        let min_gap = collect_disjoint_sparse_bits_min_gap(slab.limbs(i_ci), 65, &mut positions);
+        assert_eq!(min_gap, 781);
+        assert_eq!(positions.len(), 8);
+
+        let row_big = (BigUint::from(1u64) << 780usize) + BigUint::from(0xabcd_ef01_2345_6789_u64);
+        let (SlabNat::Slab(i_row), _) = slab.push_biguint(&row_big).unwrap() else {
+            panic!("expected Slab for row_big");
+        };
+        let ci_len = slab.limbs(i_ci).len();
+        let (prod_id, _) = slab
+            .push_mul_disjoint_sparse_id(i_row, ci_len, &positions)
+            .unwrap();
+        assert_eq!(to_big(&slab, prod_id), &row_big * &ci_big);
+        let row_limbs: Vec<u64> = slab.limbs(i_row).to_vec();
+        let (prod_slice, _) = slab
+            .push_mul_disjoint_sparse_slice(&row_limbs, ci_len, &positions)
+            .unwrap();
+        assert_eq!(to_big(&slab, prod_slice), &row_big * &ci_big);
+
+        // Single-bit sparse returns `usize::MAX`; overlapping bits (`gap < 65`) return `0`.
+        let single_bit = [0u64, 0u64, 1u64 << 17];
+        assert_eq!(
+            collect_disjoint_sparse_bits_min_gap(&single_bit, 65, &mut positions),
+            usize::MAX
+        );
+        let dense = [0u64, (1u64 << 10) | (1u64 << 20), 0u64];
+        assert_eq!(
+            collect_disjoint_sparse_bits_min_gap(&dense, 65, &mut positions),
+            0
+        );
     }
 }

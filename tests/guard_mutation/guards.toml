@@ -2397,3 +2397,16 @@ replacement = '''        if let Some(p) = *prev {
 target = "lib"
 positive_test = "accel_vm::compute::bignat_slab::tests::issue489_disjoint_sparse_mul_positive_identities"
 negative_test = "accel_vm::compute::bignat_slab::tests::issue489_disjoint_sparse_mul_overlap_and_all_ones_boundaries"
+
+[[guards]]
+id = "issue573_nat_rec_iterated_trans_requires_certified_add"
+category = "compute"
+file = "crates/flk-kernel/src/accel_vm/compute/machine.rs"
+description = "Iterated Nat.rec translation fold must require certified Nat.add (never fold forged binary ops)"
+anchor = '''        if !is_add {
+            return None;
+        }'''
+replacement = '''        let _ = is_add;'''
+target = "lib"
+positive_test = "accel_vm::compute::tests::issue573_nat_rec_iterated_trans_fold_positive"
+negative_test = "accel_vm::compute::tests::issue573_nat_rec_iterated_trans_rejects_forged_add"

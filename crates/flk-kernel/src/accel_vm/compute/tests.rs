@@ -5439,3 +5439,532 @@ fn v320_expand_bytes_to_array_rejects_axiom_ctors_and_disabled_projections() {
         );
     }
 }
+
+fn build_issue573_nat_rec_iterated_trans_fixture() -> (
+    crate::arena::intern::GlobalArena,
+    crate::types::NameId,
+    crate::types::NameId,
+    crate::types::NameId,
+    crate::types::ExprId,
+    crate::types::ExprId,
+    crate::types::ExprId,
+    crate::types::ExprId,
+) {
+    use crate::arena::intern::GlobalArena;
+    use crate::types::{
+        BinderInfo, ConstructorInfo, Decl, DefinitionSafety, InductiveInfo, LevelId, LevelNode,
+        NameId, RecursorInfo, RecursorRule, ReducibilityHints,
+    };
+
+    // Build a minimal canonical `Nat` + `Nat.rec` + canonical `Nat.add` AND a forged `ForgedAdd`
+    // (defined as `λ a b => Nat.succ (Nat.add a b)`).
+    let mut a = GlobalArena::new();
+    let l0 = LevelId::ZERO;
+    let l1 = a.intern_level(LevelNode::Succ(l0));
+    let type0 = a.intern_sort(l1);
+    let u = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+    let b0 = a.intern_bvar(0);
+    let b1 = a.intern_bvar(1);
+    let b2 = a.intern_bvar(2);
+    let b3 = a.intern_bvar(3);
+
+    let nat_n = a.intern_name_str(NameId::ANONYMOUS, "Nat");
+    let zero_n = a.intern_name_str(nat_n, "zero");
+    let succ_n = a.intern_name_str(nat_n, "succ");
+    let nat_rec_n = a.intern_name_str(nat_n, "rec");
+    let nat_c = a.intern_const(nat_n, &[]);
+    let zero_c = a.intern_const(zero_n, &[]);
+    let succ_c = a.intern_const(succ_n, &[]);
+    let lu = a.intern_level(LevelNode::Param(u));
+    let nat_rec_u = a.intern_const(nat_rec_n, &[lu]);
+    let nat_rec_c = a.intern_const(nat_rec_n, &[l1]);
+    let nat_to_nat = a.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+
+    // `Nat.rec` rule RHSs (Lean 4 `keep + fields` lambda form):
+    //   zero: `λ m z s => z` (`b1`)
+    //   succ: `λ m z s n => s n (Nat.rec.{u} m z s n)` (`b1 b0 (Nat.rec.{u} b3 b2 b1 b0)`)
+    let r_zero_rhs = {
+        let e = a.intern_lam(nx, nat_c, b1, BinderInfo::Default);
+        let e = a.intern_lam(nx, nat_c, e, BinderInfo::Default);
+        a.intern_lam(nx, nat_c, e, BinderInfo::Default)
+    };
+    let r_succ_rhs = {
+        let rec_ih = a.intern_app(nat_rec_u, b3);
+        let rec_ih = a.intern_app(rec_ih, b2);
+        let rec_ih = a.intern_app(rec_ih, b1);
+        let rec_ih = a.intern_app(rec_ih, b0);
+        let s_n = a.intern_app(b1, b0);
+        let s_n_ih = a.intern_app(s_n, rec_ih);
+        let e = a.intern_lam(nx, nat_c, s_n_ih, BinderInfo::Default);
+        let e = a.intern_lam(nx, nat_c, e, BinderInfo::Default);
+        let e = a.intern_lam(nx, nat_c, e, BinderInfo::Default);
+        a.intern_lam(nx, nat_c, e, BinderInfo::Default)
+    };
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: nat_n,
+            level_params: Box::default(),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([nat_n]),
+            ctors: Box::new([zero_n, succ_n]),
+            num_nested: 0,
+            is_rec: true,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![
+            ConstructorInfo {
+                name: zero_n,
+                level_params: Box::default(),
+                ty: nat_c,
+                indep_ind: nat_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+            ConstructorInfo {
+                name: succ_n,
+                level_params: Box::default(),
+                ty: nat_to_nat,
+                indep_ind: nat_n,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            },
+        ],
+        vec![RecursorInfo {
+            name: nat_rec_n,
+            level_params: Box::new([u]),
+            ty: type0,
+            all: Box::new([nat_n]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 2,
+            rules: Box::new([
+                RecursorRule {
+                    ctor: zero_n,
+                    nfields: 0,
+                    rhs: r_zero_rhs,
+                },
+                RecursorRule {
+                    ctor: succ_n,
+                    nfields: 1,
+                    rhs: r_succ_rhs,
+                },
+            ]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // Canonical `Nat.add := λ x y => Nat.rec (λ _ => Nat) x (λ _ ih => Nat.succ ih) y`.
+    let add_n = a.intern_name_str(nat_n, "add");
+    let add_ty = a.intern_forall(nx, nat_c, nat_to_nat, BinderInfo::Default);
+    let add_val = {
+        let mot = a.intern_lam(nx, nat_c, nat_c, BinderInfo::Default);
+        let succ_ih = a.intern_app(succ_c, b0);
+        let step_inner = a.intern_lam(nx, nat_c, succ_ih, BinderInfo::Default);
+        let step = a.intern_lam(nx, nat_c, step_inner, BinderInfo::Default);
+        let e = a.intern_app(nat_rec_c, mot);
+        let e = a.intern_app(e, b1);
+        let e = a.intern_app(e, step);
+        let e = a.intern_app(e, b0);
+        let e = a.intern_lam(nx, nat_c, e, BinderInfo::Default);
+        a.intern_lam(nx, nat_c, e, BinderInfo::Default)
+    };
+    a.push_decl(Decl::Definition {
+        name: add_n,
+        level_params: Box::default(),
+        ty: add_ty,
+        val: add_val,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([add_n]),
+    });
+    let add_c = a.intern_const(add_n, &[]);
+
+    // Forged binary op `ForgedAdd := λ x y => Nat.succ (Nat.add x y)` (must NOT fold as `Nat.add`).
+    let forged_n = a.intern_name_str(NameId::ANONYMOUS, "ForgedAdd");
+    let forged_val = {
+        let app1 = a.intern_app(add_c, b1);
+        let app2 = a.intern_app(app1, b0);
+        let s = a.intern_app(succ_c, app2);
+        let e = a.intern_lam(nx, nat_c, s, BinderInfo::Default);
+        a.intern_lam(nx, nat_c, e, BinderInfo::Default)
+    };
+    a.push_decl(Decl::Definition {
+        name: forged_n,
+        level_params: Box::default(),
+        ty: add_ty,
+        val: forged_val,
+        hints: ReducibilityHints::Regular(2),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([forged_n]),
+    });
+    let forged_c = a.intern_const(forged_n, &[]);
+
+    let mot_fn = a.intern_lam(nx, nat_c, nat_to_nat, BinderInfo::Default);
+    let step_k2 = {
+        let inner = a.intern_app(b1, b0);
+        let outer = a.intern_app(b1, inner);
+        let e = a.intern_lam(nx, nat_c, outer, BinderInfo::Default);
+        let e = a.intern_lam(nx, nat_to_nat, e, BinderInfo::Default);
+        a.intern_lam(nx, nat_c, e, BinderInfo::Default)
+    };
+    let step_k3 = {
+        let e1 = a.intern_app(b1, b0);
+        let e2 = a.intern_app(b1, e1);
+        let e3 = a.intern_app(b1, e2);
+        let e = a.intern_lam(nx, nat_c, e3, BinderInfo::Default);
+        let e = a.intern_lam(nx, nat_to_nat, e, BinderInfo::Default);
+        a.intern_lam(nx, nat_c, e, BinderInfo::Default)
+    };
+
+    // 1. `g_succ 25 7 = 7 + 2^25 = 33_554_439` (impossible in 200 fuel without O(1) fold).
+    let base_succ = {
+        let body = a.intern_app(succ_c, b0);
+        a.intern_lam(nx, nat_c, body, BinderInfo::Default)
+    };
+    let n25 = a.intern_nat_u64(25);
+    let n7 = a.intern_nat_u64(7);
+    let expr_succ = {
+        let e = a.intern_app(nat_rec_c, mot_fn);
+        let e = a.intern_app(e, base_succ);
+        let e = a.intern_app(e, step_k2);
+        let e = a.intern_app(e, n25);
+        a.intern_app(e, n7)
+    };
+
+    // 2. `g_add3_k3 10 5 = 5 + 3 * 3^10 = 177_152` (3-fold composition with `Nat.add #0 3`).
+    let n3 = a.intern_nat_u64(3);
+    let n10 = a.intern_nat_u64(10);
+    let n5 = a.intern_nat_u64(5);
+    let base_add3 = {
+        let e1 = a.intern_app(add_c, b0);
+        let e2 = a.intern_app(e1, n3);
+        a.intern_lam(nx, nat_c, e2, BinderInfo::Default)
+    };
+    let expr_k3 = {
+        let e = a.intern_app(nat_rec_c, mot_fn);
+        let e = a.intern_app(e, base_add3);
+        let e = a.intern_app(e, step_k3);
+        let e = a.intern_app(e, n10);
+        a.intern_app(e, n5)
+    };
+
+    // 3. Forged base `λ a => ForgedAdd a 1` iterated 4 times on `0`:
+    //    `ForgedAdd a 1 = a + 2`, so 2^4 = 16 applications MUST yield `32`, NOT `16`!
+    let n1 = a.intern_nat_u64(1);
+    let n4 = a.intern_nat_u64(4);
+    let base_forged = {
+        let e1 = a.intern_app(forged_c, b0);
+        let e2 = a.intern_app(e1, n1);
+        a.intern_lam(nx, nat_c, e2, BinderInfo::Default)
+    };
+    let expr_forged = {
+        let e = a.intern_app(nat_rec_c, mot_fn);
+        let e = a.intern_app(e, base_forged);
+        let e = a.intern_app(e, step_k2);
+        let e = a.intern_app(e, n4);
+        a.intern_app(e, zero_c)
+    };
+
+    // Canonical wrapper `GoodAddWrap := λ x y => Nat.add x y` (symbolically certified by `lookup_binary`).
+    let good_wrap_n = a.intern_name_str(NameId::ANONYMOUS, "GoodAddWrap");
+    let good_wrap_val = {
+        let app1 = a.intern_app(add_c, b1);
+        let app2 = a.intern_app(app1, b0);
+        let e = a.intern_lam(nx, nat_c, app2, BinderInfo::Default);
+        a.intern_lam(nx, nat_c, e, BinderInfo::Default)
+    };
+    a.push_decl(Decl::Definition {
+        name: good_wrap_n,
+        level_params: Box::default(),
+        ty: add_ty,
+        val: good_wrap_val,
+        hints: ReducibilityHints::Regular(2),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([good_wrap_n]),
+    });
+    let good_wrap_c = a.intern_const(good_wrap_n, &[]);
+
+    // 4. Certified wrapper `λ a => GoodAddWrap a 2` iterated 20 times on `3`:
+    //    `lookup_binary(GoodAddWrap) == Some(Add)` -> folds to `3 + 2 * 2^20` in < 200 fuel.
+    let n2 = a.intern_nat_u64(2);
+    let n20 = a.intern_nat_u64(20);
+    let base_good_wrap = {
+        let e1 = a.intern_app(good_wrap_c, b0);
+        let e2 = a.intern_app(e1, n2);
+        a.intern_lam(nx, nat_c, e2, BinderInfo::Default)
+    };
+    let expr_good_wrap = {
+        let e = a.intern_app(nat_rec_c, mot_fn);
+        let e = a.intern_app(e, base_good_wrap);
+        let e = a.intern_app(e, step_k2);
+        let e = a.intern_app(e, n20);
+        a.intern_app(e, n3)
+    };
+
+    a.finalize_readonly();
+    (
+        a,
+        add_n,
+        forged_n,
+        good_wrap_n,
+        expr_succ,
+        expr_k3,
+        expr_good_wrap,
+        expr_forged,
+    )
+}
+
+#[test]
+fn issue573_nat_rec_iterated_trans_fold_positive() {
+    use crate::source::OwnedProgram;
+    use crate::{CheckPolicy, Primitives, SharedNaturals};
+
+    let (a, add_n, forged_n, good_wrap_n, expr_succ, expr_k3, expr_good_wrap, _) =
+        build_issue573_nat_rec_iterated_trans_fixture();
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new_uncertified(&view);
+    assert_eq!(prim.nat_op(add_n.0), Some(crate::nat::NatOp::Add));
+    assert_eq!(prim.nat_op(forged_n.0), None);
+    assert_eq!(prim.nat_op(good_wrap_n.0), None);
+    let nats = SharedNaturals::default();
+    let limit = view.decls.len() as u32;
+    let mut scratch = ComputeScratch::default();
+
+    let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+    m.set_fuel(200);
+    let r1 = m
+        .drive::<false>(Control::Code(expr_succ.0, 0))
+        .expect("g_succ 25 7 must fold in < 200 fuel");
+    assert_eq!(m.as_u64(r1), Some(7 + (1u64 << 25)));
+
+    let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+    m.set_fuel(200);
+    let r2 = m
+        .drive::<false>(Control::Code(expr_k3.0, 0))
+        .expect("g_add3_k3 10 5 must fold in < 200 fuel");
+    assert_eq!(m.as_u64(r2), Some(5 + 3 * 3u64.pow(10)));
+
+    let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+    m.set_fuel(200);
+    let r4 = m
+        .drive::<false>(Control::Code(expr_good_wrap.0, 0))
+        .expect("certified GoodAddWrap wrapper must fold in < 200 fuel");
+    assert_eq!(m.as_u64(r4), Some(3 + 2 * (1u64 << 20)));
+}
+
+#[test]
+fn issue573_nat_rec_iterated_trans_rejects_forged_add() {
+    use crate::source::OwnedProgram;
+    use crate::{CheckPolicy, Primitives, SharedNaturals};
+
+    let (a, _, forged_n, _, _, _, _, expr_forged) = build_issue573_nat_rec_iterated_trans_fixture();
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new_uncertified(&view);
+    assert_eq!(prim.nat_op(forged_n.0), None);
+    let nats = SharedNaturals::default();
+    let limit = view.decls.len() as u32;
+    let mut scratch = ComputeScratch::default();
+
+    let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+    m.set_fuel(50_000);
+    let r3 = m
+        .drive::<false>(Control::Code(expr_forged.0, 0))
+        .expect("forged add must still evaluate faithfully");
+    assert_eq!(
+        m.as_u64(r3),
+        Some(32),
+        "forged add MUST NOT fold as canonical Nat.add"
+    );
+}
+
+#[test]
+fn issue573_list_walk_and_len_cache_gc_soundness() {
+    use crate::arena::intern::GlobalArena;
+    use crate::source::OwnedProgram;
+    use crate::types::{
+        BinderInfo, ConstructorInfo, InductiveInfo, LevelId, LevelNode, NameId, RecursorInfo,
+    };
+    use crate::{CheckPolicy, Primitives, SharedNaturals};
+
+    let mut a = GlobalArena::new();
+    let l0 = LevelId::ZERO;
+    let l1 = a.intern_level(LevelNode::Succ(l0));
+    let type0 = a.intern_sort(l1);
+    let u = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+    let b0 = a.intern_bvar(0);
+    let b1 = a.intern_bvar(1);
+
+    let nat_n = a.intern_name_str(NameId::ANONYMOUS, "Nat");
+    let zero_n = a.intern_name_str(nat_n, "zero");
+    let succ_n = a.intern_name_str(nat_n, "succ");
+    let nat_rec_n = a.intern_name_str(nat_n, "rec");
+    let nat_c = a.intern_const(nat_n, &[]);
+    let nat_to_nat = a.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: nat_n,
+            level_params: Box::default(),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([nat_n]),
+            ctors: Box::new([zero_n, succ_n]),
+            num_nested: 0,
+            is_rec: true,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![
+            ConstructorInfo {
+                name: zero_n,
+                level_params: Box::default(),
+                ty: nat_c,
+                indep_ind: nat_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+            ConstructorInfo {
+                name: succ_n,
+                level_params: Box::default(),
+                ty: nat_to_nat,
+                indep_ind: nat_n,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            },
+        ],
+        vec![RecursorInfo {
+            name: nat_rec_n,
+            level_params: Box::new([u]),
+            ty: type0,
+            all: Box::new([nat_n]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 2,
+            rules: Box::default(),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    let list_n = a.intern_name_str(NameId::ANONYMOUS, "List");
+    let nil_n = a.intern_name_str(list_n, "nil");
+    let cons_n = a.intern_name_str(list_n, "cons");
+    let list_rec_n = a.intern_name_str(list_n, "rec");
+    let list_ty = a.intern_forall(nx, type0, type0, BinderInfo::Default);
+    let list_c = a.intern_const(list_n, &[]);
+    let list_b0 = a.intern_app(list_c, b0);
+    let list_b1 = a.intern_app(list_c, b1);
+    let nil_ty = a.intern_forall(nx, type0, list_b0, BinderInfo::Default);
+    let cons_tail = a.intern_forall(nx, list_b1, list_b1, BinderInfo::Default);
+    let cons_head = a.intern_forall(nx, b0, cons_tail, BinderInfo::Default);
+    let cons_ty = a.intern_forall(nx, type0, cons_head, BinderInfo::Default);
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: list_n,
+            level_params: Box::new([u]),
+            ty: list_ty,
+            num_params: 1,
+            num_indices: 0,
+            all: Box::new([list_n]),
+            ctors: Box::new([nil_n, cons_n]),
+            num_nested: 0,
+            is_rec: true,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![
+            ConstructorInfo {
+                name: nil_n,
+                level_params: Box::new([u]),
+                ty: nil_ty,
+                indep_ind: list_n,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+            ConstructorInfo {
+                name: cons_n,
+                level_params: Box::new([u]),
+                ty: cons_ty,
+                indep_ind: list_n,
+                cidx: 1,
+                num_params: 1,
+                num_fields: 2,
+                is_unsafe: false,
+            },
+        ],
+        vec![RecursorInfo {
+            name: list_rec_n,
+            level_params: Box::new([u]),
+            ty: type0,
+            all: Box::new([list_n]),
+            num_params: 1,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 2,
+            rules: Box::default(),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    a.finalize_readonly();
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    let limit = view.decls.len() as u32;
+    let mut scratch = ComputeScratch::default();
+    let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+
+    // Build `[0, 1, ..., 47]` and exercise `step_list_length`, `step_list_get`, and GC clearing.
+    let mut list = DATA0_TAG | nil_n.0;
+    for i in (0u32..48).rev() {
+        list = m.alloc(Cell::Data2(cons_n.0, NUM_TAG | i, list)).unwrap();
+    }
+    let Control::Atom(len1) = m.step_list_length(list, 0).unwrap() else {
+        panic!("expected immediate length");
+    };
+    assert_eq!(m.as_u64(len1), Some(48));
+    // Second call hits `list_len_cache`.
+    let Control::Atom(len2) = m.step_list_length(list, 0).unwrap() else {
+        panic!("expected cached length");
+    };
+    assert_eq!(m.as_u64(len2), Some(48));
+
+    for i in 0u32..48 {
+        let Control::Atom(v) = m.step_list_get(list, i).unwrap() else {
+            panic!("expected element {i}");
+        };
+        assert_eq!(m.as_u64(v), Some(u64::from(i)));
+    }
+    // After GC, caches MUST be cleared and `list` relocated cleanly.
+    let Control::Atom(list_gc) = m.gc(Control::Atom(list)).unwrap() else {
+        panic!("expected Atom after GC");
+    };
+    assert_eq!(m.s.list_walk_cache, [(0, 0, 0); 8]);
+    assert_eq!(m.s.list_len_cache, [(0, 0); 8]);
+    let Control::Atom(v47) = m.step_list_get(list_gc, 47).unwrap() else {
+        panic!("expected element 47 post-GC");
+    };
+    assert_eq!(m.as_u64(v47), Some(47));
+}
