@@ -43,3 +43,10 @@ path = "fuzz_targets/fuzz_snapshot_decoder.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_builtin_soundness"
+path = "fuzz_targets/fuzz_builtin_soundness.rs"
+test = false
+doc = false
+bench = false
