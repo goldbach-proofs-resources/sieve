@@ -317,6 +317,49 @@ class SieveLeanFfiTests(unittest.TestCase):
                 with mock.patch.dict(os.environ, clean_env, clear=True):
                     self.assertEqual(find_library_path(), cwd_lib)
 
+    def test_embedded_nul_and_newline_in_used_axioms_cannot_hide_sorryax(self) -> None:
+        # Real end-to-end NDJSON with an embedded NUL axiom name sorting before "sorryAx":
+        # decoding by exact byte length (not C-string NUL stop) must still surface "sorryAx".
+        nul_ndjson = "\n".join([
+            '{"meta":{"format":{"version":"3.1.0"}}}',
+            '{"in":1,"str":{"pre":0,"str":"A\\u0000x"}}',
+            '{"in":2,"str":{"pre":0,"str":"sorryAx"}}',
+            '{"ie":0,"sort":0}',
+            '{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}',
+            '{"axiom":{"name":2,"levelParams":[],"type":0,"isUnsafe":false}}',
+        ]) + "\n"
+        rep = self.verifier.verify_ndjson(nul_ndjson)
+        self.assertEqual(rep.status, VerifyStatus.ACCEPTED)
+        self.assertEqual(len(rep.used_axioms), 2)
+        self.assertIn("sorryAx", rep.used_axioms)
+        self.assertIn("A\x00x", rep.used_axioms)
+
+        # An embedded newline inside an axiom name breaks '\n'-delimited framing and must fail closed.
+        nl_ndjson = "\n".join([
+            '{"meta":{"format":{"version":"3.1.0"}}}',
+            '{"in":1,"str":{"pre":0,"str":"A\\nx"}}',
+            '{"in":2,"str":{"pre":0,"str":"sorryAx"}}',
+            '{"ie":0,"sort":0}',
+            '{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}',
+            '{"axiom":{"name":2,"levelParams":[],"type":0,"isUnsafe":false}}',
+        ]) + "\n"
+        with self.assertRaises(SieveError):
+            self.verifier.verify_ndjson(nl_ndjson)
+
+        # Defensive framing check: count == 0 with non-zero length fails closed.
+        def invoke_bad_count(rep_p, cb, cl, db, dl, ab, al):
+            r = rep_p._obj
+            r.status = int(VerifyStatus.ACCEPTED)
+            r.used_axioms_count = 0
+            r.used_axioms_len = 7
+            ctypes.memmove(ab, b"sorryAx", 7)
+            ab[7] = 0
+            return int(VerifyStatus.ACCEPTED)
+
+        with self.assertRaises(SieveError):
+            ffi_mod._call_report_fn(invoke_bad_count)
+
+
 
 if __name__ == "__main__":
     unittest.main()

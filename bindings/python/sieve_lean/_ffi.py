@@ -167,6 +167,12 @@ def _decode_cstr(buf: ctypes.Array[ctypes.c_char]) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
+def _decode_exact_bytes(buf: ctypes.Array[ctypes.c_char], length: int) -> str:
+    if length <= 0:
+        return ""
+    return buf.raw[:length].decode("utf-8", errors="replace")
+
+
 class _FfiLib:
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -329,15 +335,32 @@ def _call_report_fn(
                 VerifyStatus.REJECTED,
             )
 
-    axioms_raw = _decode_cstr(axioms_buf)
-    axioms = tuple(line for line in axioms_raw.splitlines() if line) if axioms_raw else ()
+    axioms_len = int(rep.used_axioms_len)
+    axioms_count = int(rep.used_axioms_count)
+    axioms_raw = _decode_exact_bytes(axioms_buf, axioms_len)
+    if axioms_count == 0:
+        if axioms_len != 0:
+            raise SieveError(
+                f"FFI report axiom framing mismatch (fail-closed): "
+                f"used_axioms_count=0 but used_axioms_len={axioms_len}",
+                VerifyStatus.REJECTED,
+            )
+        axioms: tuple[str, ...] = ()
+    else:
+        axioms = tuple(axioms_raw.split("\n"))
+        if len(axioms) != axioms_count:
+            raise SieveError(
+                f"FFI report axiom framing mismatch (fail-closed): "
+                f"decoded {len(axioms)} entries != used_axioms_count={axioms_count}",
+                VerifyStatus.REJECTED,
+            )
     return VerifyReport(
         status=VerifyStatus(rc),
         total_decls=int(rep.total_decls),
         safe_checked=int(rep.safe_checked),
         used_axioms=axioms,
-        err_code=_decode_cstr(code_buf),
-        err_detail=_decode_cstr(detail_buf),
+        err_code=_decode_exact_bytes(code_buf, int(rep.err_code_len)),
+        err_detail=_decode_exact_bytes(detail_buf, int(rep.err_detail_len)),
     )
 
 
