@@ -15,7 +15,7 @@
 | **Rust `#[test]` 计数** | **831 条**（`crates/` 368 + `tests/` 453 + `benches/` 10） | 全量 `cargo test --workspace --release --locked` 与 `--features force-iter` (166/166) 全绿 |
 | **Guard-Mutation 守卫** | **128 条**（`tests/guard_mutation/guards.toml`） | 全量 **128/128 KILLED**（覆盖 37 个源文件；`flk-ir/src/arena/intern/` 全目录 fail-closed 保护） |
 | **直接/锁定依赖** | `Cargo.lock` **19 个包**（含 8 个 workspace crate） | 核心 `--no-default-features` 仅 `memchr`、`rustc-hash`、`num-bigint`、`num-traits`（无 `serde`/`memmap2`/`libc`） |
-| **`scripts/` 工具池** | **53 个文件**（50 `.py` + 3 `.sh`，18,040 LOC） | 保持冻结新建冗余脚本原则 |
+| **`scripts/` 工具池** | **54 个文件**（51 `.py` + 3 `.sh`） | 保持冻结新建冗余脚本原则 |
 | **开源归属（`NOTICE`）** | **已完备** | 根级 [`NOTICE`](../NOTICE) 与 `README.md` / `docs/arena/sieve.yaml` 写明派生自 `Goldbach-Proofs/leck`（Apache-2.0） |
 | **正确性回归基线** | **全绿（0 declines）** | Arena-238 **`98/98 BAD` + `140/140 GOOD`**；Lean `v4.38.0-rc1` Arena-494 + `either-12` **`234/234 BAD` + `260/260 GOOD` + `12/12 EITHER`**；Archived Leck Suite `69/78` exact + `9` 预期策略差异（`0` 失败，`4/4` 伪造原语 `--verify-builtins` 拒收）+ `8/8` 边界 + `6/6 magma-*`；**9/9 大型语料全通** |
 
@@ -56,6 +56,12 @@
 
 ---
 
+## 四、下次会话唤醒步骤
+
+1. 阅读本文件与 [`docs/agents/TEAM_CHARTER.md`](./agents/TEAM_CHARTER.md)，确认当前活跃 PR 与文件锁。
+2. 执行 `git fetch --all --prune` 同步 `origin/main`，在独立 `git worktree` 中开发。
+3. 提交 PR 前必须本地跑通全套离线 CI 门禁、`wasm32`、`force-iter`、`check_guard_mutation.py --strict`、Arena-238、Archived Leck Suite（`--with-magma`）与 9 大库同口径 A/B。
+
 ### CI 测试配置对照
 
 提交前可运行 `python3 scripts/bench_ci_profiles.py --preflight`。它在独立的
@@ -67,19 +73,13 @@ Cargo 命令中覆盖 `release-fast` 的 LTO 为 `off`，保留 16 个代码生�
 `python3 scripts/bench_ci_profiles.py --out /tmp/sieve-profiles`（输出目录须不存在）。
 脚本先用锁文件预取依赖，再在独立空目标目录中分别执行正式 `release` 和上述
 预检的同一套测试，随后按相反顺序复用各自的目录重跑。冷启动只指目标目录，
-文件系统缓存仍由两组共享。可用 `--reverse` 交换首轮顺序，或用 `--thin` 对照
-原有的 `release-fast`。
+文件系统缓存仍由两组共享。可用 `--reverse` 交换首轮顺序，用 `--thin` 对照
+原有的 `release-fast`，或用 `--scratch-dir` 指定临时目标根目录。
 
 检查产物中的 `report.json`、每阶段测试日志及 GNU time 原始值。只有四轮测试
 均成功、分阶段测试名和忽略状态一致时才写入 `matched=true`。墙钟、CPU 和单进程
 峰值 RSS 用于衡量 CI 测试成本。该对照不测 Arena 内核性能，也不替代正式发布、
 差分、CLI 冒烟或 Arena 检查。
-
-## 四、下次会话唤醒步骤
-
-1. 阅读本文件与 [`docs/agents/TEAM_CHARTER.md`](./agents/TEAM_CHARTER.md)，确认当前活跃 PR 与文件锁。
-2. 执行 `git fetch --all --prune` 同步 `origin/main`，在独立 `git worktree` 中开发。
-3. 提交 PR 前必须本地跑通全套离线 CI 门禁、`wasm32`、`force-iter`、`check_guard_mutation.py --strict`、Arena-238、Archived Leck Suite（`--with-magma`）与 9 大库同口径 A/B。
 
 ---
 
