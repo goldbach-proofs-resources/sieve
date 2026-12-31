@@ -21,6 +21,7 @@ pub(crate) struct CliArgs {
     pub(crate) allowed_axioms: Option<Vec<String>>,
     pub(crate) check_axioms_of: Vec<String>,
     pub(crate) threads: Option<usize>,
+    pub(crate) parse_threads: Option<usize>,
     pub(crate) policy: Option<CheckPolicy>,
     pub(crate) serve_kproof: bool,
     pub(crate) public_only: bool,
@@ -73,6 +74,7 @@ pub(crate) fn print_usage() {
          \n\
          Options:\n\
          \x20 -j, --threads <N>        Worker threads (0 = all cores; default 1 for NDJSON, 0 for --olean/--kproof)\n\
+         \x20 --parse-threads <N>      NDJSON parser threads (0 = match -j; 1 = zero-copy serial parse while checking runs with -j workers)\n\
          \x20 --lean-path <Dir>        Search path for .olean lookup (repeatable, ':'/';'-separated; fallback: LEAN_PATH, LEAN_INIT_LIB)\n\
          \x20 --kproof-root <Dir>      Trusted root directory for --serve-kproof and --verify-snapshot-inputs .kproof provenance (repeatable)\n\
          \x20 --sandbox-dir <Dir>      Linux PureKernel self-sandbox directory (Landlock + seccomp, --serve-kproof)\n\
@@ -301,6 +303,14 @@ pub(crate) fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<C
                 )?;
                 cli.threads = Some(parse_threads_value(&val)?);
             }
+            ("--parse-threads", inline) => {
+                let val = take_opt_val(
+                    inline,
+                    &mut it,
+                    "--parse-threads requires a numeric argument",
+                )?;
+                cli.parse_threads = Some(parse_threads_value(&val)?);
+            }
             ("--olean", inline) => {
                 cli.olean_modules.push(take_opt_val(
                     inline,
@@ -378,6 +388,7 @@ fn validate_cli_args(cli: &CliArgs) -> Result<(), String> {
             || cli.public_only
             || cli.lazy_proofs
             || cli.policy.is_some()
+            || cli.parse_threads.is_some()
             || cli.verify_builtins
             || cli.verify_cache_rate != 0
             || cli.session_budget_mib.is_some()
@@ -533,5 +544,15 @@ pub(crate) fn effective_thread_count(requested: usize) -> usize {
             .clamp(1, MAX_CLI_THREADS)
     } else {
         requested.clamp(1, MAX_CLI_THREADS)
+    }
+}
+
+pub(crate) fn effective_parse_thread_count(
+    requested: Option<usize>,
+    check_threads: usize,
+) -> usize {
+    match requested {
+        None | Some(0) => check_threads.clamp(1, MAX_CLI_THREADS),
+        Some(n) => n.clamp(1, MAX_CLI_THREADS),
     }
 }

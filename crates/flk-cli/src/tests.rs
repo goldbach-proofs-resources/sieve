@@ -1861,3 +1861,160 @@ fn issue448_cli_session_budget_parsing_and_validation() {
         "--session-budget cannot be combined with --diff-receipt"
     );
 }
+
+#[test]
+fn cli_parse_threads_parsing_validation_and_ndjson_parity() {
+    use crate::args::{effective_parse_thread_count, MAX_CLI_THREADS};
+    use crate::ndjson::check_ndjson_file_for_audit;
+    use crate::report::ReceiptCollectOpts;
+    use flk_frontend::io::check_file_v2_oneshot_with_parse_threads;
+    use flk_ir::types::KernelOutcome;
+    use flk_kernel::decl::CheckConfig;
+    use flk_kernel::CheckPolicy;
+    use std::time::Instant;
+
+    let cli_default =
+        parse_args_from(["-j".to_string(), "8".to_string(), "foo.ndjson".to_string()].into_iter())
+            .unwrap();
+    assert_eq!(cli_default.threads, Some(8));
+    assert_eq!(cli_default.parse_threads, None);
+    assert_eq!(
+        effective_parse_thread_count(cli_default.parse_threads, 8),
+        8
+    );
+
+    let cli_zero = parse_args_from(
+        [
+            "-j".to_string(),
+            "8".to_string(),
+            "--parse-threads".to_string(),
+            "0".to_string(),
+            "foo.ndjson".to_string(),
+        ]
+        .into_iter(),
+    )
+    .unwrap();
+    assert_eq!(cli_zero.parse_threads, Some(0));
+    assert_eq!(effective_parse_thread_count(cli_zero.parse_threads, 8), 8);
+
+    let cli_one = parse_args_from(
+        [
+            "-j".to_string(),
+            "8".to_string(),
+            "--parse-threads".to_string(),
+            "1".to_string(),
+            "foo.ndjson".to_string(),
+        ]
+        .into_iter(),
+    )
+    .unwrap();
+    assert_eq!(cli_one.threads, Some(8));
+    assert_eq!(cli_one.parse_threads, Some(1));
+    assert_eq!(effective_parse_thread_count(cli_one.parse_threads, 8), 1);
+
+    let cli_eq =
+        parse_args_from(["--parse-threads=4".to_string(), "foo.ndjson".to_string()].into_iter())
+            .unwrap();
+    assert_eq!(cli_eq.parse_threads, Some(4));
+    assert_eq!(effective_parse_thread_count(cli_eq.parse_threads, 8), 4);
+    assert_eq!(
+        effective_parse_thread_count(Some(MAX_CLI_THREADS + 64), 8),
+        MAX_CLI_THREADS
+    );
+
+    assert!(
+        parse_args_from(["--parse-threads".to_string()].into_iter()).is_err(),
+        "missing --parse-threads value must be rejected"
+    );
+    assert!(
+        parse_args_from(["--parse-threads".to_string(), "abc".to_string()].into_iter()).is_err(),
+        "non-numeric --parse-threads must be rejected"
+    );
+    assert!(
+        parse_args_from(
+            [
+                "--parse-threads".to_string(),
+                "1".to_string(),
+                "--diff-receipt".to_string(),
+                "a.json".to_string(),
+                "b.json".to_string(),
+            ]
+            .into_iter()
+        )
+        .is_err(),
+        "--parse-threads cannot be combined with --diff-receipt"
+    );
+
+    // End-to-end NDJSON parity: `--parse-threads 1` vs `--parse-threads 4` under `-j 4`
+    // produce identical `Accepted` verdicts and `CheckStats` on both plain and audited paths.
+    let ndjson = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"A\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"idA\"}}\n",
+        "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"x\"}}\n",
+        "{\"il\":1,\"succ\":0}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"ie\":1,\"sort\":1}\n",
+        "{\"ie\":2,\"const\":{\"name\":1,\"us\":[]}}\n",
+        "{\"ie\":3,\"bvar\":0}\n",
+        "{\"ie\":4,\"forallE\":{\"name\":3,\"type\":2,\"body\":2,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":5,\"lam\":{\"name\":3,\"type\":2,\"body\":3,\"binderInfo\":\"default\"}}\n",
+        "{\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":1,\"isUnsafe\":false}}\n",
+        "{\"def\":{\"name\":2,\"levelParams\":[],\"type\":4,\"value\":5,\"hints\":{\"regular\":1},\"safety\":\"safe\",\"all\":[2]}}\n",
+    );
+    let tmp_path = std::env::temp_dir().join(format!(
+        "flk_cli_parse_threads_parity_{}_{}.ndjson",
+        std::process::id(),
+        Instant::now().elapsed().as_nanos()
+    ));
+    std::fs::write(&tmp_path, ndjson).expect("write temp ndjson");
+    let path_str = tmp_path.to_string_lossy().into_owned();
+    let cfg = CheckConfig {
+        num_threads: 4,
+        policy: CheckPolicy::StrictArena,
+        ..CheckConfig::default()
+    };
+
+    let (o1, s1) = check_file_v2_oneshot_with_parse_threads(&path_str, cfg, 1);
+    let (o4, s4) = check_file_v2_oneshot_with_parse_threads(&path_str, cfg, 4);
+    assert!(matches!(o1, KernelOutcome::Accepted));
+    assert!(matches!(o4, KernelOutcome::Accepted));
+    assert_eq!(s1.total_decls, 2);
+    assert_eq!(s1.total_decls, s4.total_decls);
+    assert_eq!(s1.safe_checked, s4.safe_checked);
+
+    let (ao1, as1, _, _, _, _) = check_ndjson_file_for_audit(
+        &path_str,
+        cfg,
+        1,
+        false,
+        false,
+        None,
+        &[],
+        false,
+        false,
+        ReceiptCollectOpts::default(),
+        Instant::now(),
+        false,
+    );
+    let (ao4, as4, _, _, _, _) = check_ndjson_file_for_audit(
+        &path_str,
+        cfg,
+        4,
+        false,
+        false,
+        None,
+        &[],
+        false,
+        false,
+        ReceiptCollectOpts::default(),
+        Instant::now(),
+        false,
+    );
+    let _ = std::fs::remove_file(&tmp_path);
+    assert!(matches!(ao1, KernelOutcome::Accepted));
+    assert!(matches!(ao4, KernelOutcome::Accepted));
+    assert_eq!(as1.total_decls, 2);
+    assert_eq!(as1.total_decls, as4.total_decls);
+    assert_eq!(as1.safe_checked, as4.safe_checked);
+}

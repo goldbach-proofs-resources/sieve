@@ -14,7 +14,7 @@ pub fn check_file(path: &str) -> KernelOutcome {
 
 /// Convenience wrapper for verifying an NDJSON file directly with the unified kernel.
 pub fn check_file_v2(path: &str, config: CheckConfig) -> (KernelOutcome, CheckStats) {
-    check_file_with_config_inner(path, config, false)
+    check_file_with_config_inner(path, config, config.num_threads, false)
 }
 
 /// One-shot CLI variant of [`check_file_v2`] for processes about to call `std::process::exit`:
@@ -22,16 +22,29 @@ pub fn check_file_v2(path: &str, config: CheckConfig) -> (KernelOutcome, CheckSt
 /// so the OS reclaims multi-GiB proof arenas in O(1) at process exit.
 #[doc(hidden)]
 pub fn check_file_v2_oneshot(path: &str, config: CheckConfig) -> (KernelOutcome, CheckStats) {
-    check_file_with_config_inner(path, config, true)
+    check_file_with_config_inner(path, config, config.num_threads, true)
+}
+
+/// One-shot CLI variant of [`check_file_v2`] with an explicit NDJSON parser thread count
+/// (`parse_threads = 1` selects the zero-copy serial parser while kernel checking still runs
+/// with `config.num_threads` workers).
+#[doc(hidden)]
+pub fn check_file_v2_oneshot_with_parse_threads(
+    path: &str,
+    config: CheckConfig,
+    parse_threads: usize,
+) -> (KernelOutcome, CheckStats) {
+    check_file_with_config_inner(path, config, parse_threads, true)
 }
 
 pub fn check_file_with_config(path: &str, config: CheckConfig) -> (KernelOutcome, CheckStats) {
-    check_file_with_config_inner(path, config, false)
+    check_file_with_config_inner(path, config, config.num_threads, false)
 }
 
 fn check_file_with_config_inner(
     path: &str,
     config: CheckConfig,
+    parse_threads: usize,
     leak_on_exit: bool,
 ) -> (KernelOutcome, CheckStats) {
     let (parse_result, summary) =
@@ -40,7 +53,7 @@ fn check_file_with_config_inner(
             crate::parse::olean_loader::DEFAULT_MAX_NDJSON_FILE_BYTES,
             false,
             config.policy,
-            config.num_threads,
+            parse_threads,
         ) {
             Ok(res) => res,
             Err(e) if e.code == "NDJSON_LIMIT" => {

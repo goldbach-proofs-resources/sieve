@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::builtins_audit::verify_builtins_direct;
 use flk_frontend::axiom_audit::ndjson_error_to_outcome;
-use flk_frontend::io::check_file_v2_oneshot;
+use flk_frontend::io::check_file_v2_oneshot_with_parse_threads;
 use flk_frontend::parse::ndjson::{
     parse_ndjson_file_direct_bounded_with_threads, parse_ndjson_reader_direct_with_summary,
     NdjsonStreamSummary,
@@ -23,7 +23,7 @@ use flk_ir::types::{KernelError, KernelOutcome};
 use flk_kernel::decl::{CheckConfig, CheckStats};
 use flk_kernel::{check_direct_program, CheckPolicy, DirectProgram};
 
-use crate::args::{effective_thread_count, CliArgs, RunMode};
+use crate::args::{effective_parse_thread_count, effective_thread_count, CliArgs, RunMode};
 use crate::report::{
     audit_axioms_direct, build_verifier_flags, canonical_input_file_path,
     collect_receipt_data_direct, empty_audit_report, finish_run, peak_rss_mib, AxiomAuditReport,
@@ -156,6 +156,7 @@ pub(crate) fn check_ndjson_direct_for_audit(
 pub(crate) fn check_ndjson_file_for_audit(
     path: &str,
     config: CheckConfig,
+    parse_threads: usize,
     verify_builtins_flag: bool,
     sandbox_strict: bool,
     allowed: Option<&[String]>,
@@ -191,7 +192,7 @@ pub(crate) fn check_ndjson_file_for_audit(
         DEFAULT_MAX_NDJSON_FILE_BYTES,
         include_inputs,
         config.policy,
-        config.num_threads,
+        parse_threads,
     ) {
         Ok(res) => res,
         Err(e) => {
@@ -361,6 +362,7 @@ pub(crate) fn read_ndjson_from_reader_for_receipt_inner<R: Read>(
 pub(crate) fn run_ndjson_mode(cli: &CliArgs) -> ! {
     let req_threads = cli.threads.unwrap_or(1);
     let eff_threads = effective_thread_count(req_threads);
+    let eff_parse_threads = effective_parse_thread_count(cli.parse_threads, eff_threads);
     let policy = cli.policy.unwrap_or(CheckPolicy::StrictArena);
     let config = CheckConfig {
         num_threads: eff_threads,
@@ -389,6 +391,7 @@ pub(crate) fn run_ndjson_mode(cli: &CliArgs) -> ! {
                     check_ndjson_file_for_audit(
                         &path,
                         config,
+                        eff_parse_threads,
                         cli.verify_builtins,
                         cli.sandbox_strict,
                         cli.allowed_axioms.as_deref(),
@@ -409,7 +412,8 @@ pub(crate) fn run_ndjson_mode(cli: &CliArgs) -> ! {
                     total_wall,
                 )
             } else {
-                let (outcome, stats) = check_file_v2_oneshot(&path, config);
+                let (outcome, stats) =
+                    check_file_v2_oneshot_with_parse_threads(&path, config, eff_parse_threads);
                 (
                     path,
                     outcome,
