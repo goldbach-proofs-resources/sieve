@@ -64,17 +64,16 @@ dependencies = [
 name = "flk-ffi"
 version = "0.1.0"
 dependencies = [
- "flk-builtins-audit",
  "flk-frontend",
  "flk-ir",
  "flk-kernel",
- "flk-wasm",
 ]
 
 [[package]]
 name = "flk-frontend"
 version = "0.1.0"
 dependencies = [
+ "flk-builtins-audit",
  "flk-ir",
  "flk-kernel",
  "memchr",
@@ -106,7 +105,6 @@ dependencies = [
 name = "flk-wasm"
 version = "0.1.0"
 dependencies = [
- "flk-builtins-audit",
  "flk-frontend",
  "flk-ir",
  "flk-kernel",

@@ -1,0 +1,20 @@
+{
+  "name": "@sieve-lean/wasm",
+  "version": "0.1.0",
+  "description": "Zero-dependency JavaScript/TypeScript wrapper for Sieve Lean 4 proof verifier WebAssembly module (flk_wasm.wasm)",
+  "type": "module",
+  "main": "./sieve-wasm.mjs",
+  "types": "./sieve-wasm.d.ts",
+  "exports": {
+    ".": {
+      "types": "./sieve-wasm.d.ts",
+      "import": "./sieve-wasm.mjs"
+    }
+  },
+  "license": "Apache-2.0",
+  "files": [
+    "sieve-wasm.mjs",
+    "sieve-wasm.d.ts",
+    "README.md"
+  ]
+}

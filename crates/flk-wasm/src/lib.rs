@@ -1,516 +1,21 @@
-//! Experimental pure zero-I/O Rust `rlib` verification entrypoints for `fast-lean-kernel`.
+//! Zero-I/O WebAssembly (`cdylib` + `rlib`) verification entrypoints for `fast-lean-kernel`.
 //!
-//! Compiles cleanly on `wasm32-unknown-unknown` with `#![forbid(unsafe_code)]` and zero OS I/O.
-//! Note: this crate is currently a pure-Rust `rlib` (no `cdylib`, `wasm-bindgen`, or `extern "C"`
-//! exports); hosts calling from Rust/WASM link it directly as a library crate.
+//! Compiles cleanly on `wasm32-unknown-unknown` with zero OS I/O and zero `unsafe` blocks:
+//! core verification crates remain `#![forbid(unsafe_code)]`, while this crate enforces
+//! `#![deny(unsafe_code)]` with `#[allow(unsafe_code)]` scoped exclusively to each `#[no_mangle]`
+//! WASM32 export symbol in [`wasm_abi`].
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
 
-use flk_builtins_audit::{verify_builtins, verify_builtins_direct, BuiltinsPinWatchlist};
-use flk_frontend::parse::kproof::{load_kproof_bytes, load_kproof_overlay_daemon_bytes};
-use flk_frontend::parse::ndjson::{
-    check_ndjson_bytes_with_config, parse_ndjson, parse_ndjson_direct,
+pub mod wasm_abi;
+
+pub use flk_frontend::verify::{
+    check_config, check_direct_and_collect_axioms, ndjson_error_to_outcome, policy_from_strict,
+    verify_kproof_bytes, verify_kproof_outcome, verify_ndjson_bytes, verify_ndjson_direct_outcome,
+    verify_olean_bytes, verify_olean_outcome, verify_snapshot_bytes, VerifyResult, VerifySession,
+    VerifyStatus,
 };
-use flk_frontend::parse::olean::load_olean_into_arena;
-use flk_frontend::parse::reexport::{collect_arena_axioms, collect_transitive_axioms_for_roots};
-use flk_frontend::receipt::is_compiler_trust_axiom;
-use flk_frontend::snapshot::{decode_snapshot_bytes, SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS};
-use flk_ir::arena::intern::GlobalArena;
-use flk_ir::types::{KernelError, KernelOutcome, NameId};
-use flk_kernel::decl::{
-    topo_sort_arena_range_with_upgrades, topo_sort_olean_arena, CheckConfig, CheckStats,
-};
-use flk_kernel::{
-    check_arena_v2, check_arena_v2_consuming, check_direct_program, CheckPolicy, DirectProgram,
-    V2Session,
-};
-
-/// Outcome classification matching the `fast-lean-kernel` CLI / Arena exit-code contract.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(i32)]
-pub enum VerifyStatus {
-    Accepted = 0,
-    Rejected = 1,
-    Declined = 2,
-}
-
-/// Pure-Rust verification result suitable for WASM hosts and embedding runtimes.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct VerifyResult {
-    pub status: VerifyStatus,
-    pub message: String,
-    pub total_decls: usize,
-    pub safe_checked: usize,
-}
-
-impl VerifyResult {
-    fn from_outcome(outcome: KernelOutcome, total_decls: usize, safe_checked: usize) -> Self {
-        match outcome {
-            KernelOutcome::Accepted => Self {
-                status: VerifyStatus::Accepted,
-                message: String::new(),
-                total_decls,
-                safe_checked,
-            },
-            KernelOutcome::Rejected(err) => Self {
-                status: VerifyStatus::Rejected,
-                message: format!("{}: {}", err.code, err.detail),
-                total_decls,
-                safe_checked,
-            },
-            KernelOutcome::Declined(reason) => Self {
-                status: VerifyStatus::Declined,
-                message: reason,
-                total_decls,
-                safe_checked,
-            },
-        }
-    }
-}
-
-#[inline]
-pub fn policy_from_strict(strict_arena: bool) -> CheckPolicy {
-    if strict_arena {
-        CheckPolicy::StrictArena
-    } else {
-        CheckPolicy::OleanLibrary
-    }
-}
-
-#[inline]
-pub fn check_config(strict_arena: bool, threads: usize) -> CheckConfig {
-    CheckConfig {
-        num_threads: threads,
-        policy: policy_from_strict(strict_arena),
-        ..CheckConfig::default()
-    }
-}
-
-pub use flk_frontend::axiom_audit::ndjson_error_to_outcome;
-
-/// Check a pre-parsed `DirectProgram`, optionally verify built-ins, and collect its axioms.
-pub fn check_direct_and_collect_axioms(
-    program: &DirectProgram,
-    strict_arena: bool,
-    check_builtins: bool,
-    threads: usize,
-) -> (KernelOutcome, CheckStats, Vec<String>) {
-    let config = check_config(strict_arena, threads);
-    let (mut outcome, stats) = check_direct_program(program, config);
-    if check_builtins && matches!(outcome, KernelOutcome::Accepted) {
-        if let Err(err) = verify_builtins_direct(program) {
-            outcome = KernelOutcome::Rejected(err);
-        }
-    }
-    let axioms = if matches!(outcome, KernelOutcome::Accepted) {
-        program.collect_axioms()
-    } else {
-        Vec::new()
-    };
-    (outcome, stats, axioms)
-}
-
-/// Verify an in-memory `lean4export` v3.1.0 NDJSON buffer via `DirectProgram`, returning the
-/// full outcome, stats, and sorted axiom list.
-pub fn verify_ndjson_direct_outcome(
-    bytes: &[u8],
-    strict_arena: bool,
-    check_builtins: bool,
-    threads: usize,
-) -> (KernelOutcome, CheckStats, Vec<String>) {
-    if bytes
-        .iter()
-        .all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-    {
-        return (
-            KernelOutcome::Rejected(KernelError::new("EMPTY_INPUT", "empty ndjson input")),
-            CheckStats::default(),
-            Vec::new(),
-        );
-    }
-    match parse_ndjson_direct(bytes, policy_from_strict(strict_arena)) {
-        Ok(program) => {
-            check_direct_and_collect_axioms(&program, strict_arena, check_builtins, threads)
-        }
-        Err(err) => (
-            ndjson_error_to_outcome(err),
-            CheckStats::default(),
-            Vec::new(),
-        ),
-    }
-}
-
-/// Verify a standalone `KPRF\x01` binary proof bundle in memory, returning the outcome, stats,
-/// and (when `collect_axioms` is true) arena axiom list.
-pub fn verify_kproof_outcome(
-    bytes: &[u8],
-    check_builtins: bool,
-    threads: usize,
-    collect_axioms: bool,
-) -> (KernelOutcome, CheckStats, Vec<String>) {
-    let mut arena = GlobalArena::new_uninterned();
-    if let Err(err) = load_kproof_bytes(bytes, &mut arena) {
-        return (
-            KernelOutcome::Rejected(err),
-            CheckStats::default(),
-            Vec::new(),
-        );
-    }
-    if let Err(err) = topo_sort_olean_arena(&mut arena) {
-        return (
-            KernelOutcome::Rejected(err),
-            CheckStats::default(),
-            Vec::new(),
-        );
-    }
-    let axioms = if collect_axioms {
-        collect_arena_axioms(&arena)
-    } else {
-        Vec::new()
-    };
-    let config = check_config(true, threads);
-    let (mut outcome, stats) = if check_builtins {
-        check_arena_v2(&arena, config)
-    } else {
-        check_arena_v2_consuming(&mut arena, config)
-    };
-    if check_builtins && matches!(outcome, KernelOutcome::Accepted) {
-        if let Err(err) = verify_builtins(&arena) {
-            outcome = KernelOutcome::Rejected(err);
-        }
-    }
-    (outcome, stats, axioms)
-}
-
-/// Verify a single self-contained `.olean` module buffer in memory.
-pub fn verify_olean_outcome(
-    bytes: &[u8],
-    strict_arena: bool,
-    check_builtins: bool,
-    threads: usize,
-) -> (KernelOutcome, CheckStats) {
-    let mut arena = GlobalArena::new_uninterned();
-    if let Err(err) = load_olean_into_arena(bytes, &mut arena) {
-        return (KernelOutcome::Rejected(err), CheckStats::default());
-    }
-    if let Err(err) = topo_sort_olean_arena(&mut arena) {
-        return (KernelOutcome::Rejected(err), CheckStats::default());
-    }
-    let config = check_config(strict_arena, threads);
-    let (mut outcome, stats) = if check_builtins {
-        check_arena_v2(&arena, config)
-    } else {
-        check_arena_v2_consuming(&mut arena, config)
-    };
-    if check_builtins && matches!(outcome, KernelOutcome::Accepted) {
-        if let Err(err) = verify_builtins(&arena) {
-            outcome = KernelOutcome::Rejected(err);
-        }
-    }
-    (outcome, stats)
-}
-
-/// Verify a `lean4export` v3.1.0 NDJSON payload in memory.
-pub fn verify_ndjson_bytes(bytes: &[u8], strict_arena: bool) -> VerifyResult {
-    let (outcome, stats) = check_ndjson_bytes_with_config(bytes, check_config(strict_arena, 1));
-    VerifyResult::from_outcome(outcome, stats.total_decls, stats.safe_checked)
-}
-
-/// Verify a standalone `KPRF\x01` binary proof bundle in memory (optionally enforcing
-/// `--verify-builtins` canonical primitive pinning).
-pub fn verify_kproof_bytes(bytes: &[u8], check_builtins: bool) -> VerifyResult {
-    let (outcome, stats, _) = verify_kproof_outcome(bytes, check_builtins, 1, false);
-    VerifyResult::from_outcome(outcome, stats.total_decls, stats.safe_checked)
-}
-
-/// Verify a single self-contained `.olean` module buffer in memory (optionally enforcing
-/// `--verify-builtins` canonical primitive pinning).
-pub fn verify_olean_bytes(bytes: &[u8], strict_arena: bool, check_builtins: bool) -> VerifyResult {
-    let (outcome, stats) = verify_olean_outcome(bytes, strict_arena, check_builtins, 1);
-    VerifyResult::from_outcome(outcome, stats.total_decls, stats.safe_checked)
-}
-
-/// Verify the keyless striped SHA-256 integrity root and structural bounds of an in-memory
-/// `FLKSNAP\x01` snapshot payload.
-///
-/// Note: this checks snapshot integrity and arena bounds only and does **not** re-typecheck
-/// declarations; accordingly `safe_checked` is always `0` while `total_decls` reports the number
-/// of loaded declarations.
-pub fn verify_snapshot_bytes(bytes: &[u8]) -> VerifyResult {
-    match decode_snapshot_bytes(bytes, 1) {
-        Ok(loaded) => VerifyResult {
-            status: VerifyStatus::Accepted,
-            message: String::new(),
-            total_decls: loaded.arena.decls.len(),
-            safe_checked: 0,
-        },
-        Err(err) => VerifyResult::from_outcome(KernelOutcome::Rejected(err), 0, 0),
-    }
-}
-
-/// Pure-safe, zero-I/O stateful verification session shared by WASM and FFI bindings.
-///
-/// Holds a pre-verified base environment (`GlobalArena` + `V2Session`) so repeated `.kproof`
-/// overlays verify in O(delta) time with atomic rollback and strict compiler-axiom gating.
-pub struct VerifySession {
-    arena: GlobalArena,
-    session: V2Session,
-    base_builtins_verified: bool,
-    watchlist: Option<BuiltinsPinWatchlist>,
-}
-
-impl VerifySession {
-    fn from_verified_arena(
-        arena: GlobalArena,
-        strict_arena: bool,
-        check_builtins: bool,
-        threads: usize,
-    ) -> Result<Self, Box<(KernelOutcome, CheckStats)>> {
-        let config = check_config(strict_arena, threads);
-        let (res, stats) = V2Session::from_arena(&arena, config);
-        match res {
-            Ok(session) => {
-                if check_builtins {
-                    if let Err(err) = verify_builtins(&arena) {
-                        return Err(Box::new((KernelOutcome::Rejected(err), stats)));
-                    }
-                }
-                let watchlist = check_builtins.then(|| BuiltinsPinWatchlist::from_arena(&arena));
-                Ok(Self {
-                    arena,
-                    session,
-                    base_builtins_verified: check_builtins,
-                    watchlist,
-                })
-            }
-            Err(outcome) => Err(Box::new((outcome, stats))),
-        }
-    }
-
-    /// Create an empty stateful session ready to check standalone `.kproof` bundles.
-    pub fn new_empty(strict_arena: bool) -> Self {
-        let arena = GlobalArena::new_uninterned();
-        let config = check_config(strict_arena, 1);
-        let (res, _) = V2Session::from_arena(&arena, config);
-        let session = res.expect("empty GlobalArena must initialize V2Session");
-        let watchlist = BuiltinsPinWatchlist::from_arena(&arena);
-        Self {
-            arena,
-            session,
-            base_builtins_verified: true,
-            watchlist: Some(watchlist),
-        }
-    }
-
-    /// Restore a stateful session from a trusted, pre-verified `FLKSNAP` snapshot payload
-    /// without re-typechecking base declarations.
-    pub fn from_snapshot_bytes(
-        bytes: &[u8],
-        decode_threads: usize,
-        session_threads: usize,
-    ) -> Result<Self, Box<(KernelOutcome, CheckStats)>> {
-        let loaded = match decode_snapshot_bytes(bytes, decode_threads) {
-            Ok(loaded) => loaded,
-            Err(err) => {
-                return Err(Box::new((
-                    KernelOutcome::Rejected(err),
-                    CheckStats::default(),
-                )))
-            }
-        };
-        if (loaded.meta.flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0 {
-            return Err(Box::new((
-                KernelOutcome::Rejected(KernelError::new(
-                    "SNAPSHOT_LAZY_UNSUPPORTED_IN_DAEMON",
-                    "cannot create stateful session from a --lazy-proofs snapshot (elided proofs omit axiom dependencies)",
-                )),
-                CheckStats::default(),
-            )));
-        }
-        let config = CheckConfig {
-            num_threads: session_threads,
-            policy: loaded.meta.policy,
-            ..CheckConfig::default()
-        };
-        let (res, stats) = V2Session::from_verified_snapshot(&loaded.arena, config);
-        match res {
-            Ok(session) => Ok(Self {
-                arena: loaded.arena,
-                session,
-                base_builtins_verified: false,
-                watchlist: None,
-            }),
-            Err(outcome) => Err(Box::new((outcome, stats))),
-        }
-    }
-
-    /// Build and type-check a base session from an in-memory `lean4export` v3.1.0 NDJSON payload.
-    pub fn from_ndjson_bytes(
-        bytes: &[u8],
-        strict_arena: bool,
-        check_builtins: bool,
-        threads: usize,
-    ) -> Result<Self, Box<(KernelOutcome, CheckStats)>> {
-        if bytes
-            .iter()
-            .all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-        {
-            return Err(Box::new((
-                KernelOutcome::Rejected(KernelError::new("EMPTY_INPUT", "empty ndjson input")),
-                CheckStats::default(),
-            )));
-        }
-        let arena = match parse_ndjson(bytes) {
-            Ok(arena) => arena,
-            Err(err) => {
-                return Err(Box::new((
-                    ndjson_error_to_outcome(err),
-                    CheckStats::default(),
-                )))
-            }
-        };
-        Self::from_verified_arena(arena, strict_arena, check_builtins, threads)
-    }
-
-    /// Build and type-check a base session from a single self-contained `.olean` buffer.
-    pub fn from_olean_bytes(
-        bytes: &[u8],
-        strict_arena: bool,
-        check_builtins: bool,
-        threads: usize,
-    ) -> Result<Self, Box<(KernelOutcome, CheckStats)>> {
-        let mut arena = GlobalArena::new_uninterned();
-        if let Err(err) = load_olean_into_arena(bytes, &mut arena) {
-            return Err(Box::new((
-                KernelOutcome::Rejected(err),
-                CheckStats::default(),
-            )));
-        }
-        if let Err(err) = topo_sort_olean_arena(&mut arena) {
-            let stats = CheckStats {
-                total_decls: arena.decls.len(),
-                ..CheckStats::default()
-            };
-            return Err(Box::new((KernelOutcome::Rejected(err), stats)));
-        }
-        Self::from_verified_arena(arena, strict_arena, check_builtins, threads)
-    }
-
-    /// Number of declarations permanently committed in this session's base environment.
-    pub fn base_decls(&self) -> usize {
-        self.arena.decls.len()
-    }
-
-    /// Verify a `.kproof` overlay against the base environment and atomically roll back all
-    /// delta state afterwards (whether accepted, rejected, or declined).
-    pub fn check_kproof_bytes_with_axioms(
-        &mut self,
-        bytes: &[u8],
-        check_builtins: bool,
-        threads: usize,
-    ) -> (KernelOutcome, CheckStats, Vec<String>) {
-        // Lazily validate base built-ins once before any delta is applied so subsequent deltas
-        // only need an O(delta) watchlist check.
-        if check_builtins && !self.base_builtins_verified {
-            if let Err(err) = verify_builtins(&self.arena) {
-                let stats = CheckStats {
-                    total_decls: self.arena.decls.len(),
-                    ..CheckStats::default()
-                };
-                return (KernelOutcome::Rejected(err), stats, Vec::new());
-            }
-            self.base_builtins_verified = true;
-            self.watchlist = Some(BuiltinsPinWatchlist::from_arena(&self.arena));
-        }
-
-        let base_ckpt = self.arena.checkpoint();
-        let base_decl_len = self.arena.num_decls();
-        let mut root_names: Vec<NameId> = Vec::new();
-        let mut merge_delta =
-            match load_kproof_overlay_daemon_bytes(bytes, &mut self.arena, &mut root_names) {
-                Ok((_, delta)) => delta,
-                Err(err) => {
-                    self.arena.rollback(base_ckpt);
-                    return (
-                        KernelOutcome::Rejected(err),
-                        CheckStats::default(),
-                        Vec::new(),
-                    );
-                }
-            };
-
-        let upgraded_indices: Vec<usize> = merge_delta
-            .upgraded_base_undo
-            .iter()
-            .map(|entry| entry.0)
-            .collect();
-
-        if let Err(err) =
-            topo_sort_arena_range_with_upgrades(&mut self.arena, base_decl_len, &upgraded_indices)
-        {
-            merge_delta.restore_base(&mut self.arena);
-            self.arena.rollback(base_ckpt);
-            return (
-                KernelOutcome::Rejected(err),
-                CheckStats::default(),
-                Vec::new(),
-            );
-        }
-
-        let (mut outcome, stats) = self.session.check_delta_with_policy(
-            &self.arena,
-            threads,
-            &merge_delta.extra_theorems,
-            &upgraded_indices,
-            CheckPolicy::StrictArena,
-        );
-
-        if check_builtins && matches!(outcome, KernelOutcome::Accepted) {
-            let needs_check = self.watchlist.as_ref().is_none_or(|wl| {
-                wl.delta_touches_builtins(
-                    &self.arena,
-                    base_decl_len,
-                    &upgraded_indices,
-                    &merge_delta.extra_theorems,
-                )
-            });
-            if needs_check {
-                if let Err(err) = verify_builtins(&self.arena) {
-                    outcome = KernelOutcome::Rejected(err);
-                }
-            }
-        }
-
-        let mut used_axioms = if matches!(outcome, KernelOutcome::Accepted) {
-            collect_transitive_axioms_for_roots(
-                &self.arena,
-                &root_names,
-                &merge_delta.extra_theorems,
-            )
-        } else {
-            Vec::new()
-        };
-        if matches!(outcome, KernelOutcome::Accepted) {
-            if let Some(compiler_ax) = used_axioms
-                .iter()
-                .find(|a| is_compiler_trust_axiom(a))
-                .cloned()
-            {
-                outcome =
-                    KernelOutcome::Declined(format!("unsupported compiler axiom: {compiler_ax}"));
-                used_axioms.clear();
-            }
-        }
-
-        // Unconditional O(delta) rollback: leave the base session & arena bit-for-bit invariant.
-        self.session.rollback_delta();
-        merge_delta.restore_base(&mut self.arena);
-        self.arena.rollback(base_ckpt);
-
-        (outcome, stats, used_axioms)
-    }
-}
 
 /// Stateful zero-I/O single-threaded verification session for WASM hosts.
 pub struct WasmSession(VerifySession);
@@ -521,10 +26,23 @@ impl WasmSession {
         Self(VerifySession::new_empty(strict_arena))
     }
 
-    /// Restore a stateful session from a trusted, pre-verified `FLKSNAP\x01` snapshot payload
-    /// without re-typechecking base declarations.
+    /// Restore a stateful session from a trusted, pre-verified `FLKSNAP` snapshot payload
+    /// without re-typechecking base declarations. Rejects `--lazy-proofs` snapshots by default;
+    /// use [`Self::from_snapshot_bytes_with_options`] with `allow_lazy_v2 = true` to opt in to
+    /// verified `FLKSNAP\x02` `--lazy-proofs` snapshots carrying `SEC_LAZY_META`.
     pub fn from_snapshot_bytes(bytes: &[u8]) -> Result<Self, VerifyResult> {
-        VerifySession::from_snapshot_bytes(bytes, 1, 1)
+        Self::from_snapshot_bytes_with_options(bytes, false)
+    }
+
+    /// Restore a stateful session from a trusted, pre-verified `FLKSNAP\x01`/`FLKSNAP\x02`
+    /// snapshot payload, optionally allowing verified `FLKSNAP\x02` `--lazy-proofs` snapshots
+    /// carrying `SEC_LAZY_META` (`allow_lazy_v2 = true`). Legacy v1 lazy snapshots are always
+    /// rejected.
+    pub fn from_snapshot_bytes_with_options(
+        bytes: &[u8],
+        allow_lazy_v2: bool,
+    ) -> Result<Self, VerifyResult> {
+        VerifySession::from_snapshot_bytes_with_options(bytes, 1, 1, allow_lazy_v2)
             .map(Self)
             .map_err(|err| {
                 let (outcome, stats) = *err;
@@ -565,6 +83,11 @@ impl WasmSession {
         self.0.base_decls()
     }
 
+    /// Whether this session is backed by a verified `--lazy-proofs` `FLKSNAP\x02` snapshot.
+    pub fn is_lazy_snapshot_base(&self) -> bool {
+        self.0.is_lazy_snapshot_base()
+    }
+
     /// Verify a `.kproof` overlay against the base environment and atomically roll back all
     /// delta state afterwards (whether accepted, rejected, or declined).
     pub fn check_kproof_bytes(&mut self, bytes: &[u8], check_builtins: bool) -> VerifyResult {
@@ -591,6 +114,10 @@ impl WasmSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flk_frontend::snapshot::SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS;
+    use flk_ir::arena::intern::GlobalArena;
+    use flk_ir::types::NameId;
+    use flk_kernel::CheckPolicy;
 
     fn put_var_u64(out: &mut Vec<u8>, mut v: u64) {
         loop {
@@ -1141,5 +668,203 @@ mod tests {
             pin_err.message.contains("BUILTIN_PIN_VIOLATION"),
             "expected BUILTIN_PIN_VIOLATION, got {pin_err:?}"
         );
+    }
+
+    #[test]
+    fn issue574_wasm_abi_and_verified_lazy_v2_snapshot_opt_in() {
+        use crate::wasm_abi::WasmAbiState;
+        use flk_frontend::snapshot::{
+            encode_snapshot_bytes, encode_snapshot_v2_bytes, SnapshotLazyMeta, SnapshotSaveOptions,
+        };
+        use flk_ir::types::{Decl, LevelId};
+
+        // Build a base arena where slot 2 (`BaseThm : P`) was a verified theorem demoted to an
+        // axiom during `--lazy-proofs`, with stripped proof dependency on slot 1 (`sorryAx`).
+        let mut arena = GlobalArena::new_uninterned();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+        let n_sorry = arena.intern_name_str(NameId::ANONYMOUS, "sorryAx");
+        let n_base_thm = arena.intern_name_str(NameId::ANONYMOUS, "BaseThm");
+        let e_p = arena.intern_const(n_p, &[]);
+        arena.push_decl(Decl::Axiom {
+            name: n_p,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        }); // slot 0
+        arena.push_decl(Decl::Axiom {
+            name: n_sorry,
+            level_params: Box::default(),
+            ty: e_p,
+            is_unsafe: false,
+        }); // slot 1
+        arena.push_decl(Decl::Axiom {
+            name: n_base_thm,
+            level_params: Box::default(),
+            ty: e_p,
+            is_unsafe: false,
+        }); // slot 2 (demoted verified theorem)
+
+        let opts = SnapshotSaveOptions {
+            policy: CheckPolicy::OleanLibrary,
+            flags: SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS,
+            modules: &["LazyV2".to_string()],
+            provenance: &[],
+            threads: 1,
+        };
+        let lazy_meta = SnapshotLazyMeta {
+            demoted_theorem_slots: vec![2],
+            elided_proof_deps: vec![(2, vec![1])],
+            stripped_val_deps: vec![(2, vec![1])],
+        };
+        let (v2_lazy, _) =
+            encode_snapshot_v2_bytes(&arena, &opts, Some(&lazy_meta)).expect("encode v2 lazy");
+        let (v1_lazy, _) = encode_snapshot_bytes(&arena, &opts).expect("encode v1 lazy");
+
+        // 1. Default opt-out rejects v2 lazy snapshot.
+        let err_default = match WasmSession::from_snapshot_bytes(&v2_lazy) {
+            Ok(_) => panic!("default from_snapshot_bytes must reject lazy v2"),
+            Err(err) => err,
+        };
+        assert!(err_default
+            .message
+            .contains("SNAPSHOT_LAZY_UNSUPPORTED_IN_DAEMON"));
+
+        // 2. Opt-in still rejects legacy v1 lazy snapshot lacking SEC_LAZY_META.
+        let err_v1 = match WasmSession::from_snapshot_bytes_with_options(&v1_lazy, true) {
+            Ok(_) => panic!("allow_lazy_v2 must still reject v1 lazy snapshots"),
+            Err(err) => err,
+        };
+        assert!(err_v1.message.contains("SNAPSHOT_LAZY_V1_UNSUPPORTED"));
+
+        // 3. Opt-in accepts verified FLKSNAP v2 lazy snapshot and tracks transitive `sorryAx`
+        //    through the stripped theorem slot while NOT reporting `BaseThm` itself as an axiom!
+        let mut sess = WasmSession::from_snapshot_bytes_with_options(&v2_lazy, true)
+            .expect("verified FLKSNAP v2 lazy snapshot must restore");
+        assert!(sess.is_lazy_snapshot_base());
+        assert_eq!(sess.base_decls(), 3);
+        let kp = build_kproof_theorem_using_base_axiom("M", "P", "BaseThm", "UserThm", false);
+        let (res, axioms) = sess.check_kproof_bytes_with_axioms(&kp, false);
+        assert_eq!(res.status, VerifyStatus::Accepted, "msg={}", res.message);
+        assert!(
+            axioms.iter().any(|a| a == "sorryAx"),
+            "must transitively recover stripped sorryAx dep: {axioms:?}"
+        );
+        assert!(
+            !axioms.iter().any(|a| a == "BaseThm"),
+            "demoted verified theorem must not be reported as an axiom: {axioms:?}"
+        );
+
+        // 4. Exercise pure-safe WasmAbiState handle round-trip (alloc -> write -> verify -> free).
+        let mut abi = WasmAbiState::new();
+        let ver_h = abi.version_alloc();
+        assert!(ver_h > 0);
+        assert_eq!(
+            abi.buf_as_slice(ver_h).unwrap(),
+            env!("CARGO_PKG_VERSION").as_bytes()
+        );
+        abi.buf_free(ver_h);
+
+        let snap_h = abi.buf_alloc(v2_lazy.len() as u32);
+        abi.buf_as_mut_slice(snap_h)
+            .unwrap()
+            .copy_from_slice(&v2_lazy);
+        let sess_h = abi.session_from_snapshot(snap_h, true);
+        assert!(sess_h > 0);
+        assert_eq!(abi.session_base_decls(sess_h), 3);
+
+        let kp_h = abi.buf_alloc(kp.len() as u32);
+        abi.buf_as_mut_slice(kp_h).unwrap().copy_from_slice(&kp);
+        let out_h = abi.session_check_kproof(sess_h, kp_h, false);
+        let json = std::str::from_utf8(abi.buf_as_slice(out_h).unwrap()).unwrap();
+        assert!(json.contains("\"status\":0"), "json={json}");
+        assert!(json.contains("\"sorryAx\""), "json={json}");
+        assert!(!json.contains("\"BaseThm\""), "json={json}");
+        abi.buf_free(out_h);
+        abi.buf_free(kp_h);
+        abi.buf_free(snap_h);
+        abi.session_free(sess_h);
+    }
+
+    #[test]
+    fn issue581_wasm_abi_checks_buf_capacity_before_alloc_and_hides_rejected_kproof_axioms() {
+        use crate::wasm_abi::{WasmAbiState, MAX_WASM_BUF_BYTES};
+
+        // 1. Rejected standalone `.kproof` with an axiom must emit empty `used_axioms`.
+        let mut names = Vec::new();
+        let push_str = |buf: &mut Vec<u8>, parent: u64, s: &str| {
+            buf.push(1);
+            put_var_u64(buf, parent);
+            put_var_u64(buf, s.len() as u64);
+            buf.extend_from_slice(s.as_bytes());
+        };
+        push_str(&mut names, 0, "RejWasm"); // 1
+        push_str(&mut names, 0, "SecretAx"); // 2
+        push_str(&mut names, 0, "BadThm"); // 3
+
+        let mut exprs = Vec::new();
+        exprs.push(1);
+        put_var_u64(&mut exprs, 0); // 0: Sort(0)
+        exprs.push(2);
+        put_var_u64(&mut exprs, 2);
+        put_var_u64(&mut exprs, 0); // 1: Const(SecretAx)
+
+        let mut consts = Vec::new();
+        consts.push(3); // Axiom SecretAx : Prop
+        put_var_u64(&mut consts, 2);
+        put_var_u64(&mut consts, 0);
+        put_var_u64(&mut consts, 0);
+        consts.push(0);
+        consts.push(0); // Theorem BadThm : SecretAx := Prop (ill-typed)
+        put_var_u64(&mut consts, 3);
+        put_var_u64(&mut consts, 0);
+        put_var_u64(&mut consts, 1);
+        put_var_u64(&mut consts, 0);
+        put_var_u64(&mut consts, 1);
+        put_var_u64(&mut consts, 3);
+
+        let mut rej_kp = Vec::from(*b"KPRF\x01");
+        put_var_u64(&mut rej_kp, 4);
+        rej_kp.extend_from_slice(&names);
+        put_var_u64(&mut rej_kp, 1);
+        put_var_u64(&mut rej_kp, 2);
+        rej_kp.extend_from_slice(&exprs);
+        put_var_u64(&mut rej_kp, 1);
+        put_var_u64(&mut rej_kp, 0);
+        put_var_u64(&mut rej_kp, 2);
+        rej_kp.extend_from_slice(&consts);
+
+        let mut abi = WasmAbiState::new();
+        let kp_h = abi.buf_alloc(rej_kp.len() as u32);
+        abi.buf_as_mut_slice(kp_h).unwrap().copy_from_slice(&rej_kp);
+        let out_h = abi.verify_kproof(kp_h, false);
+        let json = std::str::from_utf8(abi.buf_as_slice(out_h).unwrap()).unwrap();
+        assert!(json.contains("\"status\":1"), "json={json}");
+        assert!(json.ends_with("\"used_axioms\":[]}"), "json={json}");
+        abi.buf_free(out_h);
+        abi.buf_free(kp_h);
+
+        // 2. Exhausting buffer handle slots fails immediately BEFORE allocating MAX_WASM_BUF_BYTES.
+        let mut handles = Vec::new();
+        loop {
+            let h = abi.buf_alloc(0);
+            if h == 0 {
+                break;
+            }
+            handles.push(h);
+        }
+        assert_eq!(handles.len(), 4096);
+        assert_eq!(
+            abi.buf_alloc(MAX_WASM_BUF_BYTES as u32),
+            0,
+            "full handle table must fail before reserving 256 MiB"
+        );
+        abi.buf_free(handles.pop().unwrap());
+        let reused = abi.buf_alloc(4);
+        assert!(reused > 0, "freeing one handle slot must allow allocation");
+        abi.buf_free(reused);
+        for h in handles {
+            abi.buf_free(h);
+        }
     }
 }
