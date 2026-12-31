@@ -9,10 +9,12 @@ description = "NDJSON, .olean, .kproof frontends, receipts, and stdio daemon for
 [features]
 default = ["native-io"]
 native-io = ["flk-kernel/native-io"]
+builtins-audit = ["dep:flk-builtins-audit"]
 
 [dependencies]
 flk-ir = { workspace = true }
 flk-kernel = { workspace = true }
+flk-builtins-audit = { workspace = true, optional = true }
 memchr = { workspace = true }
 rustc-hash = { workspace = true }
 num-bigint = { workspace = true }

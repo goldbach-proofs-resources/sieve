@@ -1,0 +1,45 @@
+[package]
+name = "sieve-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+flk-ir = { path = "../crates/flk-ir" }
+flk-kernel = { path = "../crates/flk-kernel" }
+flk-frontend = { path = "../crates/flk-frontend", features = ["builtins-audit"] }
+
+[[bin]]
+name = "fuzz_ndjson_direct"
+path = "fuzz_targets/fuzz_ndjson_direct.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_olean_parser"
+path = "fuzz_targets/fuzz_olean_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_kproof_parser"
+path = "fuzz_targets/fuzz_kproof_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_snapshot_decoder"
+path = "fuzz_targets/fuzz_snapshot_decoder.rs"
+test = false
+doc = false
+bench = false

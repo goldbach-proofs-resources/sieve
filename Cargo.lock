@@ -68,13 +68,13 @@ dependencies = [
  "flk-frontend",
  "flk-ir",
  "flk-kernel",
- "flk-wasm",
 ]
 
 [[package]]
 name = "flk-frontend"
 version = "0.1.0"
 dependencies = [
+ "flk-builtins-audit",
  "flk-ir",
  "flk-kernel",
  "memchr",

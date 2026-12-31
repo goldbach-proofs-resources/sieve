@@ -569,6 +569,18 @@ pub fn collect_transitive_axioms_for_roots(
     root_names: &[NameId],
     extra_theorems: &[Decl],
 ) -> Vec<String> {
+    collect_transitive_axioms_for_roots_with_lazy(arena, root_names, extra_theorems, None)
+}
+
+/// Like [`collect_transitive_axioms_for_roots`], additionally honoring `lazy_axioms` for
+/// proof-elided `FLKSNAP\x02` bases so stripped theorem slots are not reported as axioms while
+/// their captured proof-body dependencies remain transitively audited.
+pub fn collect_transitive_axioms_for_roots_with_lazy(
+    arena: &GlobalArena,
+    root_names: &[NameId],
+    extra_theorems: &[Decl],
+    lazy_axioms: Option<&LazyAxiomTracker>,
+) -> Vec<String> {
     let mut base_extra_by_name: FxHashMap<NameId, Vec<(ExprId, ExprId)>> = FxHashMap::default();
     for ex in &arena.extra_theorems {
         if let Decl::Theorem { name, ty, val, .. } = ex {
@@ -601,7 +613,7 @@ pub fn collect_transitive_axioms_for_roots(
         extra_theorems,
         &wk,
         &roots,
-        None,
+        lazy_axioms,
         &mut visited_decls,
         &mut visited_exprs,
         |name, push| {

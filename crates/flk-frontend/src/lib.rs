@@ -17,3 +17,5 @@ pub mod parse;
 pub mod receipt;
 pub mod sha256;
 pub mod snapshot;
+#[cfg(feature = "builtins-audit")]
+pub mod verify;

@@ -152,6 +152,20 @@ FlkSession *flk_session_from_snapshot(
 );
 
 /*
+ * Restore a stateful session from a pre-verified FLKSNAP\x01 / FLKSNAP\x02 snapshot
+ * buffer, optionally allowing verified FLKSNAP\x02 --lazy-proofs bases carrying
+ * SEC_LAZY_META (allow_lazy_v2 = true). Legacy v1 lazy snapshots are always rejected.
+ */
+FlkSession *flk_session_from_snapshot_ex(
+    const uint8_t *data,
+    size_t len,
+    bool allow_lazy_v2,
+    uint32_t threads,
+    uint8_t *err_buf,
+    size_t err_buf_len
+);
+
+/*
  * Build and type-check a stateful session from a lean4export v3.1.0 NDJSON base buffer.
  * Returns NULL on error and writes err_buf.
  */

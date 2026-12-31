@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sieve-lean"
+version = "0.1.0"
+description = "Zero-dependency Python ctypes bindings for the Sieve Lean 4 proof verifier (libflk_ffi)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+keywords = ["lean4", "proof-checker", "formal-verification", "theorem-proving", "sieve"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["sieve_lean*"]

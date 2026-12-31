@@ -16,12 +16,12 @@ use core::mem::{align_of, MaybeUninit};
 use flk_frontend::parse::ndjson::{check_ndjson_bytes_with_config, DirectNdjsonStream};
 use flk_frontend::parse::olean_loader::DEFAULT_MAX_NDJSON_FILE_BYTES;
 use flk_frontend::snapshot::decode_snapshot_bytes;
-use flk_ir::types::KernelOutcome;
-use flk_kernel::decl::CheckStats;
-use flk_wasm::{
+use flk_frontend::verify::{
     check_config, check_direct_and_collect_axioms, ndjson_error_to_outcome, policy_from_strict,
     verify_kproof_outcome, verify_ndjson_direct_outcome, VerifySession,
 };
+use flk_ir::types::KernelOutcome;
+use flk_kernel::decl::CheckStats;
 
 pub const FLK_STATUS_ACCEPTED: i32 = 0;
 pub const FLK_STATUS_REJECTED: i32 = 1;
@@ -569,12 +569,33 @@ pub unsafe extern "C" fn flk_session_from_snapshot(
     err_buf: *mut u8,
     err_buf_len: usize,
 ) -> *mut FlkSession {
+    unsafe { flk_session_from_snapshot_ex(data, len, false, threads, err_buf, err_buf_len) }
+}
+
+/// Restore a stateful [`FlkSession`] from a pre-verified `FLKSNAP\x01`/`FLKSNAP\x02` snapshot
+/// payload, optionally enabling verified `FLKSNAP\x02` `--lazy-proofs` bases carrying
+/// `SEC_LAZY_META` (`allow_lazy_v2 = true`). Legacy v1 lazy snapshots without `SEC_LAZY_META`
+/// remain unconditionally rejected.
+///
+/// # Safety
+/// Same pointer/length preconditions for `data`/`len` and `err_buf`/`err_buf_len` as
+/// [`flk_verify_snapshot`].
+#[no_mangle]
+pub unsafe extern "C" fn flk_session_from_snapshot_ex(
+    data: *const u8,
+    len: usize,
+    allow_lazy_v2: bool,
+    threads: u32,
+    err_buf: *mut u8,
+    err_buf_len: usize,
+) -> *mut FlkSession {
     let err_slice = ffi_err_slice!(err_buf, err_buf_len, std::ptr::null_mut());
     let bytes = ffi_input_bytes!(data, len, err_slice, std::ptr::null_mut());
-    match VerifySession::from_snapshot_bytes(
+    match VerifySession::from_snapshot_bytes_with_options(
         bytes,
         resolve_snapshot_threads(threads),
         threads as usize,
+        allow_lazy_v2,
     ) {
         Ok(session) => {
             write_err(err_slice, "");
@@ -2094,5 +2115,119 @@ mod tests {
             msg.contains("BUILTIN_PIN_VIOLATION"),
             "expected BUILTIN_PIN_VIOLATION, got {msg:?}"
         );
+    }
+
+    #[test]
+    fn issue574_ffi_session_from_snapshot_ex_supports_verified_lazy_v2_and_rejects_v1() {
+        use flk_frontend::snapshot::{
+            encode_snapshot_bytes, encode_snapshot_v2_bytes, SnapshotLazyMeta, SnapshotSaveOptions,
+            SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS,
+        };
+        use flk_ir::arena::intern::GlobalArena;
+        use flk_ir::types::{Decl, LevelId, NameId};
+        use flk_kernel::CheckPolicy;
+
+        let mut arena = GlobalArena::new_uninterned();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+        let n_sorry = arena.intern_name_str(NameId::ANONYMOUS, "sorryAx");
+        let n_base_thm = arena.intern_name_str(NameId::ANONYMOUS, "BaseThm");
+        let e_p = arena.intern_const(n_p, &[]);
+        arena.push_decl(Decl::Axiom {
+            name: n_p,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Axiom {
+            name: n_sorry,
+            level_params: Box::default(),
+            ty: e_p,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Axiom {
+            name: n_base_thm,
+            level_params: Box::default(),
+            ty: e_p,
+            is_unsafe: false,
+        });
+
+        let opts = SnapshotSaveOptions {
+            policy: CheckPolicy::OleanLibrary,
+            flags: SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS,
+            modules: &["FfiLazyV2".to_string()],
+            provenance: &[],
+            threads: 1,
+        };
+        let lazy_meta = SnapshotLazyMeta {
+            demoted_theorem_slots: vec![2],
+            elided_proof_deps: vec![(2, vec![1])],
+            stripped_val_deps: vec![(2, vec![1])],
+        };
+        let (v2_lazy, _) =
+            encode_snapshot_v2_bytes(&arena, &opts, Some(&lazy_meta)).expect("encode v2 lazy");
+        let (v1_lazy, _) = encode_snapshot_bytes(&arena, &opts).expect("encode v1 lazy");
+
+        let mut err_buf = [0u8; 256];
+        let v1_sess = unsafe {
+            flk_session_from_snapshot_ex(
+                v1_lazy.as_ptr(),
+                v1_lazy.len(),
+                true,
+                1,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        assert!(v1_sess.is_null());
+        let v1_msg = unsafe { CStr::from_ptr(err_buf.as_ptr().cast::<c_char>()) }
+            .to_str()
+            .unwrap();
+        assert!(
+            v1_msg.contains("SNAPSHOT_LAZY_V1_UNSUPPORTED"),
+            "unexpected v1 msg: {v1_msg}"
+        );
+
+        let v2_sess = unsafe {
+            flk_session_from_snapshot_ex(
+                v2_lazy.as_ptr(),
+                v2_lazy.len(),
+                true,
+                1,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        assert!(!v2_sess.is_null(), "v2 lazy session must succeed");
+        assert_eq!(unsafe { flk_session_base_decls(v2_sess) }, 3);
+
+        let kp = build_kproof_theorem("M", "P", "BaseThm", "UserThm", false);
+        let mut rep = FlkVerifyReport::default();
+        let mut code_buf = [0u8; 64];
+        let mut detail_buf = [0u8; 256];
+        let mut ax_buf = [0u8; 256];
+        let rc = unsafe {
+            flk_session_check_kproof(
+                v2_sess,
+                kp.as_ptr(),
+                kp.len(),
+                false,
+                1,
+                &mut rep,
+                code_buf.as_mut_ptr(),
+                code_buf.len(),
+                detail_buf.as_mut_ptr(),
+                detail_buf.len(),
+                ax_buf.as_mut_ptr(),
+                ax_buf.len(),
+            )
+        };
+        assert_eq!(rc, FLK_STATUS_ACCEPTED);
+        let axioms = unsafe { CStr::from_ptr(ax_buf.as_ptr().cast::<c_char>()) }
+            .to_str()
+            .unwrap();
+        assert!(axioms.contains("sorryAx"), "axioms={axioms:?}");
+        assert!(!axioms.contains("BaseThm"), "axioms={axioms:?}");
+        unsafe { flk_session_free(v2_sess) };
     }
 }
