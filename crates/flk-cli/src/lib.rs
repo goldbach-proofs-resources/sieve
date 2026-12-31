@@ -61,6 +61,7 @@ pub(crate) mod builtins_audit {
 mod args;
 mod base_env;
 mod daemon;
+mod lake;
 mod ndjson;
 mod report;
 mod runner;
@@ -81,7 +82,7 @@ use crate::report::{paths_refer_to_same_file, run_diff_receipt_mode};
 use crate::runner::run_module_or_kproof_mode;
 
 pub fn run_cli() {
-    let cli = match parse_args() {
+    let mut cli = match parse_args() {
         Ok(c) => c,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -93,6 +94,23 @@ pub fn run_cli() {
     if cli.help {
         print_usage();
         process::exit(0);
+    }
+
+    if cli.lake_mode {
+        match lake::resolve_lake_project(
+            cli.project_dir.as_deref(),
+            &cli.olean_modules,
+            &cli.lean_paths,
+        ) {
+            Ok(resolved) => {
+                cli.olean_modules = resolved.modules;
+                cli.lean_paths = resolved.search_paths;
+            }
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                process::exit(2);
+            }
+        }
     }
 
     if let Some((base, head)) = cli.diff_receipt.as_ref() {

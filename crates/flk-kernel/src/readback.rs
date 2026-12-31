@@ -543,82 +543,663 @@ pub fn pretty_print_expr(arena: &GlobalArena, root: ExprId, max_depth: usize) ->
         .format_expr(root)
 }
 
+#[cold]
+fn push_bounded_str(out: &mut String, s: &str, max_chars: usize) {
+    let rem = max_chars.saturating_sub(out.len());
+    if rem == 0 {
+        return;
+    }
+    if s.len() <= rem {
+        out.push_str(s);
+        return;
+    }
+    let ellipsis = "...";
+    let cap = rem.saturating_sub(ellipsis.len());
+    let mut end = 0;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > cap {
+            break;
+        }
+        end = next;
+    }
+    out.push_str(&s[..end]);
+    if out.len() + ellipsis.len() <= max_chars {
+        out.push_str(ellipsis);
+    }
+}
+
+#[cold]
+fn fmt_bounded_escaped_str(out: &mut String, s: &str, max_chars: usize) {
+    if out.len() >= max_chars {
+        return;
+    }
+    out.push('"');
+    let mut truncated = false;
+    for ch in s.chars() {
+        let mut esc_buf = String::new();
+        for ec in ch.escape_debug() {
+            esc_buf.push(ec);
+        }
+        // Leave room for closing `..."` when truncating.
+        if out.len() + esc_buf.len() + 4 > max_chars {
+            truncated = true;
+            break;
+        }
+        out.push_str(&esc_buf);
+    }
+    if truncated {
+        if out.len() + 4 <= max_chars {
+            out.push_str("...\"");
+        }
+    } else if out.len() < max_chars {
+        out.push('"');
+    }
+}
+
+#[cold]
+fn fmt_bounded_bytes(out: &mut String, bytes: &[u8], max_chars: usize) {
+    if out.len() + 3 > max_chars {
+        push_bounded_str(out, "...", max_chars);
+        return;
+    }
+    out.push_str("b[");
+    let mut truncated = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        let seg = if idx == 0 {
+            format!("{b}")
+        } else {
+            format!(", {b}")
+        };
+        if out.len() + seg.len() + 6 > max_chars {
+            truncated = true;
+            break;
+        }
+        out.push_str(&seg);
+    }
+    if truncated {
+        push_bounded_str(out, ", ...]", max_chars);
+    } else if out.len() < max_chars {
+        out.push(']');
+    }
+}
+
 impl Check<'_> {
-    /// Human-readable cold-path description of a `Val` using preserved cold
-    /// `GlobalArena` names and binder annotations recorded in `Memo::src`.
+    #[cold]
+    fn fmt_val_level_bounded(
+        &self,
+        root: U,
+        budget: &mut usize,
+        max_chars: usize,
+        out: &mut String,
+    ) {
+        fn peel(this: &Check<'_>, mut u: U) -> (U, u32) {
+            let mut off = 0u32;
+            while off < 256 {
+                if let LevelView::Succ(inner) = this.h.levels.view_node(u) {
+                    u = inner;
+                    off += 1;
+                } else {
+                    break;
+                }
+            }
+            (u, off)
+        }
+        fn fmt(
+            this: &Check<'_>,
+            u: U,
+            depth: usize,
+            budget: &mut usize,
+            max_chars: usize,
+            out: &mut String,
+        ) {
+            if depth == 0 || *budget == 0 || out.len() >= max_chars {
+                push_bounded_str(out, "...", max_chars);
+                return;
+            }
+            *budget -= 1;
+            let (base, off) = peel(this, u);
+            match this.h.levels.view_node(base) {
+                LevelView::Zero => push_bounded_str(out, &off.to_string(), max_chars),
+                LevelView::Param(p) => {
+                    let pname = this.p.display_name(p);
+                    if pname.is_empty() {
+                        push_bounded_str(out, &format!("u_{p}"), max_chars);
+                    } else {
+                        push_bounded_str(out, &pname, max_chars);
+                    }
+                    if off > 0 {
+                        push_bounded_str(out, &format!("+{off}"), max_chars);
+                    }
+                }
+                LevelView::Max(a, b) => {
+                    if off > 0 {
+                        push_bounded_str(out, "(", max_chars);
+                    }
+                    push_bounded_str(out, "max ", max_chars);
+                    fmt_atom(this, a, depth - 1, budget, max_chars, out);
+                    push_bounded_str(out, " ", max_chars);
+                    fmt_atom(this, b, depth - 1, budget, max_chars, out);
+                    if off > 0 {
+                        push_bounded_str(out, &format!(")+{off}"), max_chars);
+                    }
+                }
+                LevelView::IMax(a, b) => {
+                    if off > 0 {
+                        push_bounded_str(out, "(", max_chars);
+                    }
+                    push_bounded_str(out, "imax ", max_chars);
+                    fmt_atom(this, a, depth - 1, budget, max_chars, out);
+                    push_bounded_str(out, " ", max_chars);
+                    fmt_atom(this, b, depth - 1, budget, max_chars, out);
+                    if off > 0 {
+                        push_bounded_str(out, &format!(")+{off}"), max_chars);
+                    }
+                }
+                LevelView::Succ(_) => push_bounded_str(out, "...", max_chars),
+            }
+        }
+        fn fmt_atom(
+            this: &Check<'_>,
+            u: U,
+            depth: usize,
+            budget: &mut usize,
+            max_chars: usize,
+            out: &mut String,
+        ) {
+            if *budget == 0 || out.len() >= max_chars {
+                push_bounded_str(out, "...", max_chars);
+                return;
+            }
+            let (base, off) = peel(this, u);
+            let compound = matches!(
+                this.h.levels.view_node(base),
+                LevelView::Max(_, _) | LevelView::IMax(_, _)
+            ) || (off > 0
+                && matches!(this.h.levels.view_node(base), LevelView::Param(_)));
+            if compound {
+                push_bounded_str(out, "(", max_chars);
+                fmt(this, u, depth, budget, max_chars, out);
+                push_bounded_str(out, ")", max_chars);
+            } else {
+                fmt(this, u, depth, budget, max_chars, out);
+            }
+        }
+        fmt(self, root, 16, budget, max_chars, out);
+    }
+
+    #[cold]
+    fn fmt_sort_bounded(&self, u: U, budget: &mut usize, max_chars: usize, out: &mut String) {
+        let mut lv_buf = String::new();
+        let rem = max_chars.saturating_sub(out.len());
+        match self.h.levels.view_node(u) {
+            LevelView::Zero => push_bounded_str(out, "Prop", max_chars),
+            LevelView::Succ(inner) => match self.h.levels.view_node(inner) {
+                LevelView::Zero => push_bounded_str(out, "Type", max_chars),
+                LevelView::Succ(_)
+                | LevelView::Max(..)
+                | LevelView::IMax(..)
+                | LevelView::Param(_) => {
+                    self.fmt_val_level_bounded(inner, budget, rem.saturating_sub(7), &mut lv_buf);
+                    if lv_buf.contains(' ') || lv_buf.contains('+') {
+                        push_bounded_str(out, "Type (", max_chars);
+                        push_bounded_str(out, &lv_buf, max_chars);
+                        push_bounded_str(out, ")", max_chars);
+                    } else {
+                        push_bounded_str(out, "Type ", max_chars);
+                        push_bounded_str(out, &lv_buf, max_chars);
+                    }
+                }
+            },
+            LevelView::Max(..) | LevelView::IMax(..) | LevelView::Param(_) => {
+                self.fmt_val_level_bounded(u, budget, rem.saturating_sub(7), &mut lv_buf);
+                if lv_buf.contains(' ') || lv_buf.contains('+') {
+                    push_bounded_str(out, "Sort (", max_chars);
+                    push_bounded_str(out, &lv_buf, max_chars);
+                    push_bounded_str(out, ")", max_chars);
+                } else {
+                    push_bounded_str(out, "Sort ", max_chars);
+                    push_bounded_str(out, &lv_buf, max_chars);
+                }
+            }
+        }
+    }
+
+    /// Human-readable bounded cold-path description of a `Val` (`&self`, no heap mutation),
+    /// using preserved cold `GlobalArena` names and binder annotations recorded in `Memo::src`
+    /// under strict node (`192`) and character (`1024`) budgets.
     #[cold]
     pub(crate) fn describe(&self, v: V, depth: u8) -> String {
-        if depth == 0 {
-            return format!("#{v}");
+        const MAX_DIAG_NODES: usize = 192;
+        const MAX_DIAG_CHARS: usize = 1024;
+        let mut budget = MAX_DIAG_NODES;
+        let mut out = String::new();
+        self.describe_bounded(v, Prec::Top, depth, &mut budget, MAX_DIAG_CHARS, &mut out);
+        out
+    }
+
+    #[cold]
+    fn describe_bounded(
+        &self,
+        v: V,
+        prec: Prec,
+        depth: u8,
+        budget: &mut usize,
+        max_chars: usize,
+        out: &mut String,
+    ) {
+        if depth == 0 || *budget == 0 || out.len() >= max_chars {
+            push_bounded_str(out, "...", max_chars);
+            return;
         }
+        *budget -= 1;
         match self.node(v) {
-            Val::Sort(0) => "Prop".to_string(),
-            Val::Sort(1) => "Type".to_string(),
-            Val::Sort(u) => format!("Sort({u})"),
-            Val::Const(n, _) => self.p.display_name(n),
+            Val::Sort(u) => self.fmt_sort_bounded(u, budget, max_chars, out),
+            Val::Const(n, _) => push_bounded_str(out, &self.p.display_name(n), max_chars),
             Val::App(f, ..) => {
-                let args = self.slice(v);
-                let mut out = format!("({}", self.describe(f, depth - 1));
-                for &x in args.iter().take(8) {
-                    out.push(' ');
-                    out.push_str(&self.describe(x, depth - 1));
+                let mut stack_args = [0u32; 12];
+                let total_args = {
+                    let s = self.slice(v);
+                    let n = s.len().min(stack_args.len());
+                    stack_args[..n].copy_from_slice(&s[..n]);
+                    s.len()
+                };
+                let shown = total_args.min(stack_args.len());
+                let need_parens = prec >= Prec::AppArg;
+                if need_parens {
+                    push_bounded_str(out, "(", max_chars);
                 }
-                if args.len() > 8 {
-                    out.push_str(" ...");
+                self.describe_bounded(f, Prec::ArrowLhs, depth - 1, budget, max_chars, out);
+                for &x in &stack_args[..shown] {
+                    if *budget == 0 || out.len() >= max_chars {
+                        push_bounded_str(out, " ...", max_chars);
+                        break;
+                    }
+                    push_bounded_str(out, " ", max_chars);
+                    self.describe_bounded(x, Prec::AppArg, depth - 1, budget, max_chars, out);
                 }
-                out.push(')');
-                out
+                if total_args > shown {
+                    push_bounded_str(out, " ...", max_chars);
+                }
+                if need_parens {
+                    push_bounded_str(out, ")", max_chars);
+                }
             }
             Val::Local(i, _) => {
                 if (i & ABS) != 0 {
-                    format!("_f{}", i & !ABS)
+                    push_bounded_str(out, &format!("_f{}", i & !ABS), max_chars);
                 } else {
-                    format!("_x{i}")
+                    push_bounded_str(out, &format!("_x{i}"), max_chars);
                 }
             }
             Val::Lam(dom, _) => {
-                let dom_str = self.describe(dom, depth - 1);
-                let src = self.memo_src(v);
-                if src != u32::MAX {
-                    if let Some((bname, open, close)) = self.p.cold_binder_prefix(src) {
-                        return format!("fun {open}{bname} : {dom_str}{close} => ...");
-                    }
+                let need_parens = prec >= Prec::ArrowLhs;
+                if need_parens {
+                    push_bounded_str(out, "(", max_chars);
                 }
-                format!("fun (_ : {dom_str}) => ...")
+                let src = self.memo_src(v);
+                let (bname, open, close) = if src != u32::MAX {
+                    self.p
+                        .cold_binder_prefix(src)
+                        .unwrap_or_else(|| ("_".to_string(), "(", ")"))
+                } else {
+                    ("_".to_string(), "(", ")")
+                };
+                push_bounded_str(out, "fun ", max_chars);
+                push_bounded_str(out, open, max_chars);
+                push_bounded_str(out, &bname, max_chars);
+                push_bounded_str(out, " : ", max_chars);
+                self.describe_bounded(dom, Prec::Top, depth - 1, budget, max_chars, out);
+                push_bounded_str(out, close, max_chars);
+                push_bounded_str(out, " => ...", max_chars);
+                if need_parens {
+                    push_bounded_str(out, ")", max_chars);
+                }
             }
             Val::Pi(dom, _) => {
-                let dom_str = self.describe(dom, depth - 1);
-                let src = self.memo_src(v);
-                if src != u32::MAX {
-                    if let Some((bname, open, close)) = self.p.cold_binder_prefix(src) {
-                        return format!("∀ {open}{bname} : {dom_str}{close}, ...");
-                    }
+                let need_parens = prec >= Prec::ArrowLhs;
+                if need_parens {
+                    push_bounded_str(out, "(", max_chars);
                 }
-                format!("({dom_str} → ...)")
+                let src = self.memo_src(v);
+                let (bname, open, close) = if src != u32::MAX {
+                    self.p
+                        .cold_binder_prefix(src)
+                        .unwrap_or_else(|| ("_".to_string(), "(", ")"))
+                } else {
+                    ("_".to_string(), "(", ")")
+                };
+                if open == "(" && bname == "_" {
+                    self.describe_bounded(dom, Prec::ArrowLhs, depth - 1, budget, max_chars, out);
+                    push_bounded_str(out, " → ...", max_chars);
+                } else {
+                    push_bounded_str(out, "∀ ", max_chars);
+                    push_bounded_str(out, open, max_chars);
+                    push_bounded_str(out, &bname, max_chars);
+                    push_bounded_str(out, " : ", max_chars);
+                    self.describe_bounded(dom, Prec::Top, depth - 1, budget, max_chars, out);
+                    push_bounded_str(out, close, max_chars);
+                    push_bounded_str(out, ", ...", max_chars);
+                }
+                if need_parens {
+                    push_bounded_str(out, ")", max_chars);
+                }
             }
-            Val::Let(_, _, body) => self.describe(body, depth - 1),
-            Val::Proj(n, i, x) => format!(
-                "{}.{} {}",
-                self.p.display_name(n),
-                i,
-                self.describe(x, depth - 1)
-            ),
-            Val::Small(k) => k.to_string(),
-            Val::Big(i) => self.big(i).to_string(),
-            Val::Str(i) => format!("{:?}", self.p.strings[i as usize]),
-            Val::Bytes(i) => format!("b{:?}", self.p_bytes(i)),
+            Val::Let(_, _, body) => {
+                self.describe_bounded(body, prec, depth - 1, budget, max_chars, out);
+            }
+            Val::Proj(n, i, x) => {
+                let need_parens = prec >= Prec::AppArg;
+                if need_parens {
+                    push_bounded_str(out, "(", max_chars);
+                }
+                push_bounded_str(out, &self.p.display_name(n), max_chars);
+                push_bounded_str(out, ".", max_chars);
+                push_bounded_str(out, &i.to_string(), max_chars);
+                push_bounded_str(out, " ", max_chars);
+                self.describe_bounded(x, Prec::AppArg, depth - 1, budget, max_chars, out);
+                if need_parens {
+                    push_bounded_str(out, ")", max_chars);
+                }
+            }
+            Val::Small(k) => push_bounded_str(out, &k.to_string(), max_chars),
+            Val::Big(i) => {
+                let bits = self.big(i).bits();
+                if bits > 1024 {
+                    push_bounded_str(out, &format!("<nat:{bits}b>"), max_chars);
+                } else {
+                    let s = self.big(i).to_string();
+                    push_bounded_str(out, &s, max_chars);
+                }
+            }
+            Val::Str(i) => fmt_bounded_escaped_str(out, &self.p.strings[i as usize], max_chars),
+            Val::Bytes(i) => fmt_bounded_bytes(out, self.p_bytes(i), max_chars),
         }
     }
 
     /// Rich cold-path pretty-printer for a kernel `Val`, instantiating `Lam`/`Pi` closures
     /// with fresh display locals up to `max_depth` and recovering binder names from `Memo::src`.
+    #[cfg(test)]
     #[cold]
-    #[allow(dead_code)]
     pub(crate) fn pretty_val(&mut self, v: V, max_depth: usize) -> String {
         let mut names: Vec<(u32, String)> = Vec::new();
         self.pretty_val_inner(v, max_depth, &mut names)
     }
 
+    /// Bounded, precedence-aware Lean 4 surface pretty-printer for verification failure diagnostics.
+    /// Formats `Prop`/`Type`/`Type u`/`Sort u`, non-dependent arrows `A → B`, telescopes with
+    /// original binder names/brackets, unparenthesized top-level applications `f a b`, projections,
+    /// and literals under strict node (`192`) and character (`1024`) budgets without ever emitting
+    /// raw internal heap IDs or panicking on full heaps.
+    #[cold]
+    pub(crate) fn pretty_val_diagnostic(&mut self, v: V, max_depth: usize) -> String {
+        const MAX_DIAG_NODES: usize = 192;
+        const MAX_DIAG_CHARS: usize = 1024;
+        let mut names: Vec<(u32, String)> = Vec::new();
+        let mut budget = MAX_DIAG_NODES;
+        let mut out = String::new();
+        self.pretty_diag_inner(
+            v,
+            Prec::Top,
+            max_depth,
+            &mut budget,
+            MAX_DIAG_CHARS,
+            &mut names,
+            &mut out,
+        );
+        out
+    }
+
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn pretty_diag_inner(
+        &mut self,
+        v: V,
+        prec: Prec,
+        depth: usize,
+        budget: &mut usize,
+        max_chars: usize,
+        local_names: &mut Vec<(u32, String)>,
+        out: &mut String,
+    ) {
+        if depth == 0 || *budget == 0 || out.len() >= max_chars {
+            push_bounded_str(out, "...", max_chars);
+            return;
+        }
+        *budget -= 1;
+        match self.node(v) {
+            Val::Sort(u) => self.fmt_sort_bounded(u, budget, max_chars, out),
+            Val::Const(n, _) => push_bounded_str(out, &self.p.display_name(n), max_chars),
+            Val::App(f, ..) => {
+                let mut stack_args = [0u32; 12];
+                let total_args = {
+                    let s = self.slice(v);
+                    let n = s.len().min(stack_args.len());
+                    stack_args[..n].copy_from_slice(&s[..n]);
+                    s.len()
+                };
+                let shown = total_args.min(stack_args.len());
+                let need_parens = prec >= Prec::AppArg;
+                if need_parens {
+                    push_bounded_str(out, "(", max_chars);
+                }
+                self.pretty_diag_inner(
+                    f,
+                    Prec::ArrowLhs,
+                    depth - 1,
+                    budget,
+                    max_chars,
+                    local_names,
+                    out,
+                );
+                for &x in &stack_args[..shown] {
+                    if *budget == 0 || out.len() >= max_chars {
+                        push_bounded_str(out, " ...", max_chars);
+                        break;
+                    }
+                    push_bounded_str(out, " ", max_chars);
+                    self.pretty_diag_inner(
+                        x,
+                        Prec::AppArg,
+                        depth - 1,
+                        budget,
+                        max_chars,
+                        local_names,
+                        out,
+                    );
+                }
+                if total_args > shown {
+                    push_bounded_str(out, " ...", max_chars);
+                }
+                if need_parens {
+                    push_bounded_str(out, ")", max_chars);
+                }
+            }
+            Val::Local(i, _) => {
+                if let Some((_, name)) = local_names.iter().rev().find(|(id, _)| *id == i) {
+                    push_bounded_str(out, name, max_chars);
+                } else if (i & ABS) != 0 {
+                    push_bounded_str(out, &format!("_f{}", i & !ABS), max_chars);
+                } else {
+                    push_bounded_str(out, &format!("_x{i}"), max_chars);
+                }
+            }
+            Val::Lam(dom, scope) => {
+                let need_parens = prec >= Prec::ArrowLhs;
+                if need_parens {
+                    push_bounded_str(out, "(", max_chars);
+                }
+                let src = self.memo_src(v);
+                let (bname, open, close) = if src != u32::MAX {
+                    self.p
+                        .cold_binder_prefix(src)
+                        .unwrap_or_else(|| ("_".to_string(), "(", ")"))
+                } else {
+                    ("_".to_string(), "(", ")")
+                };
+                push_bounded_str(out, "fun ", max_chars);
+                push_bounded_str(out, open, max_chars);
+                push_bounded_str(out, &bname, max_chars);
+                push_bounded_str(out, " : ", max_chars);
+                self.pretty_diag_inner(
+                    dom,
+                    Prec::Top,
+                    depth - 1,
+                    budget,
+                    max_chars,
+                    local_names,
+                    out,
+                );
+                push_bounded_str(out, close, max_chars);
+                push_bounded_str(out, " => ", max_chars);
+                if let Ok(x) = self.try_local(dom) {
+                    if let Val::Local(x_id, _) = self.node(x) {
+                        if let Ok(body) = self.inst(scope, x) {
+                            let display = if bname == "_" {
+                                format!("_x{}", local_names.len())
+                            } else {
+                                bname
+                            };
+                            local_names.push((x_id, display));
+                            self.pretty_diag_inner(
+                                body,
+                                Prec::Top,
+                                depth - 1,
+                                budget,
+                                max_chars,
+                                local_names,
+                                out,
+                            );
+                            local_names.pop();
+                        } else {
+                            push_bounded_str(out, "...", max_chars);
+                        }
+                    } else {
+                        push_bounded_str(out, "...", max_chars);
+                    }
+                } else {
+                    push_bounded_str(out, "...", max_chars);
+                }
+                if need_parens {
+                    push_bounded_str(out, ")", max_chars);
+                }
+            }
+            Val::Pi(dom, scope) => {
+                let need_parens = prec >= Prec::ArrowLhs;
+                if need_parens {
+                    push_bounded_str(out, "(", max_chars);
+                }
+                let src = self.memo_src(v);
+                let (bname, open, close) = if src != u32::MAX {
+                    self.p
+                        .cold_binder_prefix(src)
+                        .unwrap_or_else(|| ("_".to_string(), "(", ")"))
+                } else {
+                    ("_".to_string(), "(", ")")
+                };
+                let rem_total = max_chars.saturating_sub(out.len());
+                let mut dom_buf = String::new();
+                self.pretty_diag_inner(
+                    dom,
+                    Prec::ArrowLhs,
+                    depth - 1,
+                    budget,
+                    rem_total,
+                    local_names,
+                    &mut dom_buf,
+                );
+                let rem_body = rem_total.saturating_sub(dom_buf.len());
+                let mut body_buf = String::new();
+                let mut used_placeholder = false;
+                if let Ok(x) = self.try_local(dom) {
+                    if let Val::Local(x_id, _) = self.node(x) {
+                        if let Ok(body) = self.inst(scope, x) {
+                            let placeholder = format!("_x{}", local_names.len());
+                            let display = if bname == "_" {
+                                placeholder.clone()
+                            } else {
+                                bname.clone()
+                            };
+                            local_names.push((x_id, display));
+                            self.pretty_diag_inner(
+                                body,
+                                Prec::Top,
+                                depth - 1,
+                                budget,
+                                rem_body,
+                                local_names,
+                                &mut body_buf,
+                            );
+                            local_names.pop();
+                            used_placeholder = body_buf.contains(&placeholder);
+                        } else {
+                            push_bounded_str(&mut body_buf, "...", rem_body);
+                        }
+                    } else {
+                        push_bounded_str(&mut body_buf, "...", rem_body);
+                    }
+                } else {
+                    push_bounded_str(&mut body_buf, "...", rem_body);
+                }
+                if open == "(" && bname == "_" && !used_placeholder {
+                    push_bounded_str(out, &dom_buf, max_chars);
+                    push_bounded_str(out, " → ", max_chars);
+                    push_bounded_str(out, &body_buf, max_chars);
+                } else {
+                    push_bounded_str(out, "∀ ", max_chars);
+                    push_bounded_str(out, open, max_chars);
+                    push_bounded_str(out, &bname, max_chars);
+                    push_bounded_str(out, " : ", max_chars);
+                    push_bounded_str(out, &dom_buf, max_chars);
+                    push_bounded_str(out, close, max_chars);
+                    push_bounded_str(out, ", ", max_chars);
+                    push_bounded_str(out, &body_buf, max_chars);
+                }
+                if need_parens {
+                    push_bounded_str(out, ")", max_chars);
+                }
+            }
+            Val::Let(_, _, body) => {
+                self.pretty_diag_inner(body, prec, depth - 1, budget, max_chars, local_names, out);
+            }
+            Val::Proj(n, i, x) => {
+                let need_parens = prec >= Prec::AppArg;
+                if need_parens {
+                    push_bounded_str(out, "(", max_chars);
+                }
+                push_bounded_str(out, &self.p.display_name(n), max_chars);
+                push_bounded_str(out, ".", max_chars);
+                push_bounded_str(out, &i.to_string(), max_chars);
+                push_bounded_str(out, " ", max_chars);
+                self.pretty_diag_inner(
+                    x,
+                    Prec::AppArg,
+                    depth - 1,
+                    budget,
+                    max_chars,
+                    local_names,
+                    out,
+                );
+                if need_parens {
+                    push_bounded_str(out, ")", max_chars);
+                }
+            }
+            Val::Small(k) => push_bounded_str(out, &k.to_string(), max_chars),
+            Val::Big(i) => {
+                let bits = self.big(i).bits();
+                if bits > 1024 {
+                    push_bounded_str(out, &format!("<nat:{bits}b>"), max_chars);
+                } else {
+                    let s = self.big(i).to_string();
+                    push_bounded_str(out, &s, max_chars);
+                }
+            }
+            Val::Str(i) => fmt_bounded_escaped_str(out, &self.p.strings[i as usize], max_chars),
+            Val::Bytes(i) => fmt_bounded_bytes(out, self.p_bytes(i), max_chars),
+        }
+    }
+
+    #[cfg(test)]
     #[cold]
     fn pretty_val_inner(
         &mut self,
@@ -1552,5 +2133,197 @@ mod tests {
         handle
             .join()
             .expect("1 MiB readback thread panicked or overflowed");
+    }
+
+    #[test]
+    fn issue574_pretty_val_diagnostic_formats_lean_syntax_and_bounds_deep_terms() {
+        use crate::nat::Primitives;
+        use crate::source::OwnedProgram;
+        use crate::types::{Decl, DefinitionSafety, ReducibilityHints};
+        use crate::{CheckPolicy, SharedNaturals};
+
+        let mut a = GlobalArena::new();
+        let u_n = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let nat_n = a.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let bool_n = a.intern_name_str(NameId::ANONYMOUS, "Bool");
+        let f_n = a.intern_name_str(NameId::ANONYMOUS, "f");
+        let g_n = a.intern_name_str(NameId::ANONYMOUS, "g");
+        let x_n = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let bad_n = a.intern_name_str(NameId::ANONYMOUS, "bad_thm");
+
+        let l0 = LevelId::ZERO;
+        let l1 = a.intern_level(LevelNode::Succ(l0));
+        let l2 = a.intern_level(LevelNode::Succ(l1));
+        let prop = a.intern_sort(l0);
+        let type0 = a.intern_sort(l1);
+        let type1 = a.intern_sort(l2);
+        let nat_c = a.intern_const(nat_n, &[]);
+        let bool_c = a.intern_const(bool_n, &[]);
+        let b0 = a.intern_bvar(0);
+
+        a.push_decl(Decl::Axiom {
+            name: nat_n,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: bool_n,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        });
+        let nat_to_nat = a.intern_forall(NameId::ANONYMOUS, nat_c, nat_c, BinderInfo::Default);
+        let f_ty = a.intern_forall(NameId::ANONYMOUS, nat_c, nat_to_nat, BinderInfo::Default);
+        a.push_decl(Decl::Axiom {
+            name: f_n,
+            level_params: Box::new([]),
+            ty: f_ty,
+            is_unsafe: false,
+        });
+        let g_ty = a.intern_forall(NameId::ANONYMOUS, nat_c, nat_c, BinderInfo::Default);
+        a.push_decl(Decl::Axiom {
+            name: g_n,
+            level_params: Box::new([]),
+            ty: g_ty,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: x_n,
+            level_params: Box::new([]),
+            ty: nat_c,
+            is_unsafe: false,
+        });
+
+        let lam_id = a.intern_lam(x_n, nat_c, b0, BinderInfo::Default);
+        let arrow_nb = a.intern_forall(NameId::ANONYMOUS, nat_c, bool_c, BinderInfo::Default);
+        let dep_pi = a.intern_forall(x_n, prop, b0, BinderInfo::Implicit);
+        let f_c = a.intern_const(f_n, &[]);
+        let g_c = a.intern_const(g_n, &[]);
+        let x_c = a.intern_const(x_n, &[]);
+        let gx = a.intern_app(g_c, x_c);
+        let fgx_1 = a.intern_app(f_c, gx);
+        let fgx = a.intern_app(fgx_1, x_c);
+        // Deliberately ill-typed def (`fun (x : Nat) => x : Nat → Bool`) to test live TYPE_MISMATCH formatting.
+        a.push_decl(Decl::Definition {
+            name: bad_n,
+            level_params: Box::new([]),
+            ty: arrow_nb,
+            val: lam_id,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([bad_n]),
+        });
+        a.finalize_readonly();
+
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        c.limit = 5;
+
+        let v_prop = c.eval(prop.0, 0).unwrap();
+        let v_type0 = c.eval(type0.0, 0).unwrap();
+        let v_type1 = c.eval(type1.0, 0).unwrap();
+        let u_param = c.h.levels.param(u_n.0);
+        let u_succ = c.h.levels.succ(u_param);
+        let v_type_u = c.v(Val::Sort(u_succ));
+        let v_lam = c.eval(lam_id.0, 0).unwrap();
+        let v_arrow = c.eval(arrow_nb.0, 0).unwrap();
+        let v_dep = c.eval(dep_pi.0, 0).unwrap();
+        let v_fgx = c.eval(fgx.0, 0).unwrap();
+
+        assert_eq!(c.pretty_val_diagnostic(v_prop, 6), "Prop");
+        assert_eq!(c.pretty_val_diagnostic(v_type0, 6), "Type");
+        assert_eq!(c.pretty_val_diagnostic(v_type1, 6), "Type 1");
+        assert_eq!(c.pretty_val_diagnostic(v_type_u, 6), "Type u");
+        assert_eq!(c.pretty_val_diagnostic(v_lam, 6), "fun (x : Nat) => x");
+        assert_eq!(c.pretty_val_diagnostic(v_arrow, 6), "Nat → Bool");
+        assert_eq!(c.pretty_val_diagnostic(v_dep, 6), "∀ {x : Prop}, x");
+        assert_eq!(c.pretty_val_diagnostic(v_fgx, 6), "f (g x) x");
+
+        // Depth-0 truncation must emit `...`, never raw `#123` heap IDs.
+        let deep_s = c.pretty_val_diagnostic(v_fgx, 1);
+        assert!(deep_s.contains("..."), "expected ellipsis, got: {deep_s}");
+        assert!(
+            !deep_s.contains('#'),
+            "must never leak raw internal heap IDs: {deep_s}"
+        );
+
+        // Live type-mismatch diagnostic must render clean Lean syntax.
+        let err = c.check_group(view.groups[5]).unwrap_err();
+        let outcome = err.into_outcome();
+        let crate::types::KernelOutcome::Rejected(kerr) = outcome else {
+            panic!("expected Rejected outcome for bad_thm");
+        };
+        assert_eq!(kerr.code, "TYPE_MISMATCH");
+        assert!(
+            kerr.detail.contains("Nat")
+                && kerr.detail.contains("Bool")
+                && !kerr.detail.contains('#'),
+            "expected readable Lean error without raw heap IDs, got: {}",
+            kerr.detail
+        );
+
+        // Hardening regression: exponential universe `max` DAG, huge `BigUint`, and huge `Str`
+        // must remain strictly bounded within MAX_DIAG_CHARS (1024).
+        let mut dag_u = u_param;
+        for _ in 0..16 {
+            let s = c.h.levels.succ(dag_u);
+            dag_u = c.h.levels.max(dag_u, s);
+        }
+        let v_dag_sort = c.v(Val::Sort(dag_u));
+        let dag_str = c.pretty_val_diagnostic(v_dag_sort, 6);
+        assert!(
+            dag_str.len() <= 1024,
+            "max-level DAG diagnostic exceeded 1024 bytes: {}",
+            dag_str.len()
+        );
+
+        let huge_big = num_bigint::BigUint::from(1u32) << 4096usize;
+        let v_big = c.intern_big(huge_big).unwrap();
+        let big_str = c.pretty_val_diagnostic(v_big, 6);
+        assert!(
+            big_str.len() <= 1024 && big_str.contains("4097b"),
+            "got {big_str}"
+        );
+
+        let mut str_out = String::new();
+        fmt_bounded_escaped_str(&mut str_out, &"a".repeat(8192), 1024);
+        assert!(str_out.len() <= 1024 && str_out.ends_with("...\""));
+
+        let mut bytes_out = String::new();
+        fmt_bounded_bytes(&mut bytes_out, &vec![42u8; 4096], 1024);
+        assert!(bytes_out.len() <= 1024 && bytes_out.ends_with(", ...]"));
+
+        // Hardening regression: untrusted multi-KiB binder names on `Val::Lam` / `Val::Pi`
+        // (and referenced `Val::Local`s) must stay strictly bounded by MAX_DIAG_CHARS (1024).
+        let mut a_big_name = GlobalArena::new();
+        let huge_binder = a_big_name.intern_name_str(NameId(0), &"z".repeat(4096));
+        let prop2 = a_big_name.intern_sort(LevelId(0));
+        let b0_2 = a_big_name.intern_bvar(0);
+        let lam_huge = a_big_name.intern_lam(huge_binder, prop2, b0_2, BinderInfo::Default);
+        let pi_huge = a_big_name.intern_forall(huge_binder, prop2, b0_2, BinderInfo::Default);
+        a_big_name.finalize_readonly();
+        let owned2 = OwnedProgram::from_arena(&a_big_name, CheckPolicy::StrictArena, 1).unwrap();
+        let view2 = owned2.view(&a_big_name);
+        let prim2 = Primitives::new(&view2);
+        let nats2 = SharedNaturals::default();
+        let mut c2 = Check::new(&view2, prim2, &nats2);
+        let v_lam_huge = c2.eval(lam_huge.0, 0).unwrap();
+        let v_pi_huge = c2.eval(pi_huge.0, 0).unwrap();
+        let lam_huge_s = c2.pretty_val_diagnostic(v_lam_huge, 6);
+        let pi_huge_s = c2.pretty_val_diagnostic(v_pi_huge, 6);
+        assert!(
+            lam_huge_s.len() <= 1024,
+            "huge Lam binder name exceeded 1024 bytes: {}",
+            lam_huge_s.len()
+        );
+        assert!(
+            pi_huge_s.len() <= 1024,
+            "huge Pi binder name exceeded 1024 bytes: {}",
+            pi_huge_s.len()
+        );
     }
 }

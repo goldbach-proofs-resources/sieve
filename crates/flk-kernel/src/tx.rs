@@ -233,7 +233,11 @@ impl Check<'_> {
             });
         }
 
-        let cached = cached_slot.as_mut().expect("cached local ctx initialized");
+        let Some(cached) = cached_slot.as_mut() else {
+            return Err(V2Error::declined(
+                "internal error: cached local context not initialized",
+            ));
+        };
         let lcp = cached
             .decls
             .iter()
@@ -270,10 +274,11 @@ impl Check<'_> {
         let mut pushed_decls: Vec<LocalDecl> = Vec::with_capacity(tail.len());
         let mut pushed_locals: Vec<u32> = Vec::new();
 
-        let arena = self
-            .p
-            .arena_ref()
-            .expect("V2Transaction requires GlobalArena-backed ProgramView");
+        let Some(arena) = self.p.arena_ref() else {
+            return Err(V2Error::declined(
+                "V2Transaction requires GlobalArena-backed ProgramView",
+            ));
+        };
         let res: R<()> = (|| {
             for &decl in tail {
                 validate_tx_expr(arena, decl.ty)?;
@@ -285,21 +290,27 @@ impl Check<'_> {
                     let val_resolved = arena.expr_wide.resolve_mdata(val_e.0);
                     let val_v = self.eval(val_resolved, root_env)?;
                     self.check(val_v, ty_v)?;
-                    self.fvar_vals
-                        .as_mut()
-                        .expect("fvar_vals initialized")
-                        .insert(decl.fvar_id.0, val_v);
+                    let Some(fv) = self.fvar_vals.as_mut() else {
+                        return Err(V2Error::declined(
+                            "internal error: fvar_vals not initialized",
+                        ));
+                    };
+                    fv.insert(decl.fvar_id.0, val_v);
                 } else {
                     let lv = self.try_local(ty_v)?;
                     let Val::Local(raw_id, _) = self.node(lv) else {
-                        unreachable!("local returns Val::Local")
+                        return Err(V2Error::declined(
+                            "internal error: try_local did not return Val::Local",
+                        ));
                     };
                     cached.local_to_fvar.insert(raw_id, decl.fvar_id);
                     pushed_locals.push(raw_id);
-                    self.fvar_vals
-                        .as_mut()
-                        .expect("fvar_vals initialized")
-                        .insert(decl.fvar_id.0, lv);
+                    let Some(fv) = self.fvar_vals.as_mut() else {
+                        return Err(V2Error::declined(
+                            "internal error: fvar_vals not initialized",
+                        ));
+                    };
+                    fv.insert(decl.fvar_id.0, lv);
                 }
                 pushed_decls.push(decl);
             }
@@ -482,11 +493,18 @@ impl<'a> V2Transaction<'a> {
         let res = match checker.sync_local_ctx(ctx, level_params, params_list, &mut cached_ctx) {
             Ok(root_env) => {
                 let clears_after_sync = checker.h.clear_count;
-                let local_to_fvar = &cached_ctx
-                    .as_ref()
-                    .expect("cached local ctx populated")
-                    .local_to_fvar;
-                let out = f(&mut checker, root_env, local_to_fvar, readback_scratch);
+                let out = if let Some(cached_ref) = cached_ctx.as_ref() {
+                    f(
+                        &mut checker,
+                        root_env,
+                        &cached_ref.local_to_fvar,
+                        readback_scratch,
+                    )
+                } else {
+                    Err(V2Error::declined(
+                        "internal error: cached local context missing after sync",
+                    ))
+                };
                 if checker.h.clear_count != clears_after_sync {
                     cached_ctx = None;
                 } else if let Some(c) = cached_ctx.as_mut() {
@@ -806,18 +824,13 @@ impl<'a> V2Transaction<'a> {
                             let touches = self.arena.decls[decl_start..]
                                 .iter()
                                 .any(|d| unc.tracks_name(d.name().0));
-                            let fresh = if !touches
-                                && arena_epoch == self.expected_arena_epoch
-                                && matches!(
-                                    self.session.cached_prim.as_ref(),
-                                    Some((s_len, _)) if *s_len == owned_decls_before
-                                ) {
-                                self.session
-                                    .cached_prim
-                                    .as_ref()
-                                    .expect("checked cached_prim")
-                                    .1
-                                    .clone()
+                            let fresh = if !touches && arena_epoch == self.expected_arena_epoch {
+                                match self.session.cached_prim.as_ref() {
+                                    Some((s_len, cached)) if *s_len == owned_decls_before => {
+                                        cached.clone()
+                                    }
+                                    _ => Primitives::new_with_verify_rate(&program, verify_rate),
+                                }
                             } else {
                                 Primitives::new_with_verify_rate(&program, verify_rate)
                             };

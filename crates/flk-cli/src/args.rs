@@ -12,6 +12,9 @@ pub(crate) const MAX_CLI_THREADS: usize = 256;
 #[derive(Default)]
 pub(crate) struct CliArgs {
     pub(crate) input_file: Option<String>,
+    pub(crate) lake_mode: bool,
+    pub(crate) project_dir: Option<String>,
+    pub(crate) fresh: bool,
     pub(crate) olean_modules: Vec<String>,
     pub(crate) kproof_files: Vec<String>,
     pub(crate) kproof_roots: Vec<String>,
@@ -24,6 +27,7 @@ pub(crate) struct CliArgs {
     pub(crate) parse_threads: Option<usize>,
     pub(crate) policy: Option<CheckPolicy>,
     pub(crate) serve_kproof: bool,
+    pub(crate) max_request_mib: Option<usize>,
     pub(crate) public_only: bool,
     pub(crate) lazy_proofs: bool,
     pub(crate) wave_budget_mib: Option<u64>,
@@ -67,6 +71,7 @@ pub(crate) fn print_usage() {
          \n\
          Modes:\n\
          \x20 [FILE.ndjson]            Verify a Lean4Lean NDJSON export (or $IN env var, or stdin)\n\
+         \x20 lake [OPTIONS] [Mod...]  Lake/lean4checker-compatible mode: auto-discover .lake/build/lib + toolchain LEAN_PATH\n\
          \x20 --olean <Module>         Verify Lean 4 .olean module closure (repeatable)\n\
          \x20 --kproof <File>          Verify Goldbach \"KPRF\\x01\" binary proof bundle (repeatable; combinable with --olean)\n\
          \x20 --serve-kproof           Run persistent JSONL daemon over stdin/stdout (combinable with --olean)\n\
@@ -75,8 +80,11 @@ pub(crate) fn print_usage() {
          Options:\n\
          \x20 -j, --threads <N>        Worker threads (0 = all cores; default 1 for NDJSON, 0 for --olean/--kproof)\n\
          \x20 --parse-threads <N>      NDJSON parser threads (0 = match -j; 1 = zero-copy serial parse while checking runs with -j workers)\n\
+         \x20 --project-dir <Dir>      Lake project root directory for `lake` / `--lake` mode (default: current directory)\n\
+         \x20 --fresh                  lean4checker-compatible flag (independent full-closure checking; always enabled)\n\
          \x20 --lean-path <Dir>        Search path for .olean lookup (repeatable, ':'/';'-separated; fallback: LEAN_PATH, LEAN_INIT_LIB)\n\
          \x20 --kproof-root <Dir>      Trusted root directory for --serve-kproof and --verify-snapshot-inputs .kproof provenance (repeatable)\n\
+         \x20 --max-request-mib <MiB>  Per-request payload & decoded-delta memory quota for --serve-kproof (MiB >= 1)\n\
          \x20 --sandbox-dir <Dir>      Linux PureKernel self-sandbox directory (Landlock + seccomp, --serve-kproof)\n\
          \x20 --public-only            Load public .olean only (skip .olean.private proof bodies)\n\
          \x20 --lazy-proofs            Stream .olean waves, verify theorem proofs, and immediately reclaim proof terms\n\
@@ -144,6 +152,19 @@ fn parse_session_budget_mib(val: &str) -> Result<usize, String> {
     Ok(mib)
 }
 
+fn parse_max_request_mib(val: &str) -> Result<usize, String> {
+    let mib = val
+        .parse::<usize>()
+        .map_err(|_| format!("invalid --max-request-mib value: {val:?}"))?;
+    if mib == 0 {
+        return Err("--max-request-mib must be >= 1".to_string());
+    }
+    if (mib as u64).checked_mul(1024 * 1024).is_none() {
+        return Err(format!("--max-request-mib overflows byte budget: {val:?}"));
+    }
+    Ok(mib)
+}
+
 fn push_allowed_axioms(slot: &mut Option<Vec<String>>, raw: &str) {
     let list = slot.get_or_insert_with(Vec::new);
     for part in raw.split(',') {
@@ -203,9 +224,20 @@ pub(crate) fn parse_args() -> Result<CliArgs, String> {
 pub(crate) fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, String> {
     let mut cli = CliArgs::default();
     let mut positional_only = false;
+    let mut first_arg = true;
 
     while let Some(arg) = it.next() {
+        let is_first = first_arg;
+        first_arg = false;
+        if is_first && arg == "lake" {
+            cli.lake_mode = true;
+            continue;
+        }
         if positional_only {
+            if cli.lake_mode {
+                cli.olean_modules.push(arg);
+                continue;
+            }
             if cli.input_file.is_some() {
                 return Err(format!("unexpected extra positional argument: {arg}"));
             }
@@ -219,9 +251,25 @@ pub(crate) fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<C
         match (flag, inline) {
             ("--", None) => positional_only = true,
             ("-h" | "--help", None) => cli.help = true,
+            ("--lake", None) => cli.lake_mode = true,
+            ("--fresh", None) => cli.fresh = true,
+            ("--project-dir", inline) => {
+                if cli.project_dir.is_some() {
+                    return Err("--project-dir can only be specified once".to_string());
+                }
+                cli.project_dir = Some(parse_non_empty_dir_path("--project-dir", inline, &mut it)?);
+            }
             ("--strict-arena", None) => cli.policy = Some(CheckPolicy::StrictArena),
             ("--allow-unsafe", None) => cli.policy = Some(CheckPolicy::OleanLibrary),
             ("--serve-kproof", None) => cli.serve_kproof = true,
+            ("--max-request-mib", inline) => {
+                let val = take_opt_val(
+                    inline,
+                    &mut it,
+                    "--max-request-mib requires a positive integer (MiB >= 1)",
+                )?;
+                cli.max_request_mib = Some(parse_max_request_mib(&val)?);
+            }
             ("--public-only", None) => cli.public_only = true,
             ("--lazy-proofs", None) => cli.lazy_proofs = true,
             ("--no-regressions", None) => cli.no_regressions = true,
@@ -362,6 +410,10 @@ pub(crate) fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<C
                 return Err(format!("unknown option: {arg}"));
             }
             _ => {
+                if cli.lake_mode {
+                    cli.olean_modules.push(arg);
+                    continue;
+                }
                 if cli.input_file.is_some() {
                     return Err(format!("unexpected extra positional argument: {arg}"));
                 }
@@ -379,7 +431,11 @@ fn validate_cli_args(cli: &CliArgs) -> Result<(), String> {
         return Err("--no-regressions requires --diff-receipt".to_string());
     }
     if cli.diff_receipt.is_some()
-        && (!cli.olean_modules.is_empty()
+        && (cli.lake_mode
+            || cli.project_dir.is_some()
+            || cli.fresh
+            || cli.max_request_mib.is_some()
+            || !cli.olean_modules.is_empty()
             || !cli.kproof_files.is_empty()
             || !cli.kproof_roots.is_empty()
             || cli.sandbox_dir.is_some()
@@ -401,6 +457,21 @@ fn validate_cli_args(cli: &CliArgs) -> Result<(), String> {
             || cli.verify_snapshot_inputs)
     {
         return Err("--diff-receipt cannot be combined with verification options".to_string());
+    }
+    if cli.project_dir.is_some() && !cli.lake_mode {
+        return Err("--project-dir requires `lake` / `--lake` mode".to_string());
+    }
+    if cli.fresh && !cli.lake_mode {
+        return Err("--fresh requires `lake` / `--lake` mode".to_string());
+    }
+    if cli.lake_mode && cli.input_file.is_some() {
+        return Err("cannot combine `lake` mode with a positional NDJSON file".to_string());
+    }
+    if cli.lake_mode && cli.snapshot_in.is_some() {
+        return Err("cannot combine `lake` mode with --snapshot-in".to_string());
+    }
+    if cli.max_request_mib.is_some() && !cli.serve_kproof {
+        return Err("--max-request-mib requires --serve-kproof".to_string());
     }
     if cli.verify_snapshot_inputs && cli.snapshot_in.is_none() {
         return Err("--verify-snapshot-inputs requires --snapshot-in".to_string());
@@ -426,8 +497,9 @@ fn validate_cli_args(cli: &CliArgs) -> Result<(), String> {
         if cli.input_file.is_some() {
             return Err("cannot combine --snapshot-out with a positional NDJSON file".to_string());
         }
-        if !cli.help && cli.olean_modules.is_empty() && cli.snapshot_in.is_none() {
-            return Err("--snapshot-out requires --olean (or --snapshot-in)".to_string());
+        if !cli.help && !cli.lake_mode && cli.olean_modules.is_empty() && cli.snapshot_in.is_none()
+        {
+            return Err("--snapshot-out requires --olean, `lake`, or --snapshot-in".to_string());
         }
     }
     if cli.serve_kproof && (cli.receipt_out.is_some() || cli.timing_sidecar_out.is_some()) {
@@ -491,7 +563,7 @@ fn validate_cli_args(cli: &CliArgs) -> Result<(), String> {
     if cli.lazy_proofs && cli.input_file.is_some() {
         return Err("cannot combine --lazy-proofs with a positional NDJSON file".to_string());
     }
-    if !cli.help && cli.lazy_proofs && cli.olean_modules.is_empty() {
+    if !cli.help && cli.lazy_proofs && !cli.lake_mode && cli.olean_modules.is_empty() {
         return Err("--lazy-proofs requires at least one --olean module".to_string());
     }
     Ok(())
