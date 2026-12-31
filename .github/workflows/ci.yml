@@ -95,7 +95,7 @@ jobs:
           cargo build --release --locked
           ./target/release/sieve --help
 
-      - name: Check pinned Arena corpus (round-2026-12: all 98 bad + 140 good = 238) with 1 and 4 threads
+      - name: "Check pinned Arena corpus (round-2026-12: all 98 bad + 140 good = 238) with 1 and 4 threads"
         id: arena_mt
         env:
           ARENA_ROUND: round-2026-12
