@@ -813,3 +813,1180 @@ fn pr436_verify_builtins_rejects_unsafe_and_partial_watched_decls() {
         assert_eq!(err.code, ERR_CODE);
     }
 }
+
+#[derive(Clone, Copy)]
+struct AuditUtf8Cfg {
+    lean438_mode: bool,
+    forged_char_false_branch: bool,
+    append_lparams: usize,
+    flat_map_lparams: usize,
+    utf8_enc_lparams: usize,
+    concat_lparams: usize,
+    to_ba_lparams: usize,
+    append_as_thm: bool,
+}
+
+impl Default for AuditUtf8Cfg {
+    fn default() -> Self {
+        Self {
+            lean438_mode: true,
+            forged_char_false_branch: false,
+            append_lparams: 1,
+            flat_map_lparams: 2,
+            utf8_enc_lparams: 0,
+            concat_lparams: 1,
+            to_ba_lparams: 0,
+            append_as_thm: false,
+        }
+    }
+}
+
+fn run_audit_char_and_utf8_fixture(cfg: AuditUtf8Cfg) -> Result<(), flk_ir::types::KernelError> {
+    use crate::families::{BoolFamily, ListFamily, NatFamily};
+    use crate::nat_ops::VerifiedNatOps;
+    use crate::string_ops::{check_char_family_strict, verify_utf8_encode_chain, UInt32Repr};
+    use crate::subset::{AuditDeclIndex, LevelPool};
+    use crate::PinTc;
+    use flk_ir::types::ExprId;
+    use flk_kernel::audit_support::AuditProgram;
+
+    struct B(std::cell::RefCell<GlobalArena>);
+    impl B {
+        fn new() -> Self {
+            Self(std::cell::RefCell::new(GlobalArena::new()))
+        }
+        fn nm(&self, parent: NameId, seg: &str) -> NameId {
+            self.0.borrow_mut().intern_name_str(parent, seg)
+        }
+        fn lvl(&self, node: LevelNode) -> LevelId {
+            self.0.borrow_mut().intern_level(node)
+        }
+        fn sort(&self, l: LevelId) -> ExprId {
+            self.0.borrow_mut().intern_sort(l)
+        }
+        fn bvar(&self, i: u32) -> ExprId {
+            self.0.borrow_mut().intern_bvar(i)
+        }
+        fn cnst(&self, n: NameId, ls: &[LevelId]) -> ExprId {
+            self.0.borrow_mut().intern_const(n, ls)
+        }
+        fn nat_u64(&self, v: u64) -> ExprId {
+            self.0.borrow_mut().intern_nat_u64(v)
+        }
+        fn proj(&self, s: NameId, i: u32, e: ExprId) -> ExprId {
+            self.0.borrow_mut().intern_proj(s, i, e)
+        }
+        fn app(&self, f: ExprId, x: ExprId) -> ExprId {
+            self.0.borrow_mut().intern_app(f, x)
+        }
+        fn apps(&self, mut f: ExprId, xs: &[ExprId]) -> ExprId {
+            for &x in xs {
+                f = self.app(f, x);
+            }
+            f
+        }
+        fn pis(&self, ds: &[ExprId], mut body: ExprId) -> ExprId {
+            for &d in ds.iter().rev() {
+                body = self.0.borrow_mut().intern_forall(
+                    NameId::ANONYMOUS,
+                    d,
+                    body,
+                    BinderInfo::Default,
+                );
+            }
+            body
+        }
+        fn lams(&self, ds: &[ExprId], mut body: ExprId) -> ExprId {
+            for &d in ds.iter().rev() {
+                body =
+                    self.0
+                        .borrow_mut()
+                        .intern_lam(NameId::ANONYMOUS, d, body, BinderInfo::Default);
+            }
+            body
+        }
+        fn push_decl(&self, d: Decl) {
+            self.0.borrow_mut().push_decl(d);
+        }
+        fn push_ind(
+            &self,
+            inds: Vec<InductiveInfo>,
+            ctors: Vec<ConstructorInfo>,
+            recs: Vec<RecursorInfo>,
+        ) {
+            self.0.borrow_mut().push_inductive_block(inds, ctors, recs);
+        }
+        fn into_inner(self) -> GlobalArena {
+            self.0.into_inner()
+        }
+    }
+
+    let b = B::new();
+    let l1 = b.lvl(LevelNode::Succ(LevelId::ZERO));
+    let prop = b.sort(LevelId::ZERO);
+    let type0 = b.sort(l1);
+    let u = b.nm(NameId::ANONYMOUS, "u");
+    let v = b.nm(NameId::ANONYMOUS, "v");
+    let w = b.nm(NameId::ANONYMOUS, "w");
+    let lu = b.lvl(LevelNode::Param(u));
+    let lv = b.lvl(LevelNode::Param(v));
+    let lsu = b.lvl(LevelNode::Succ(lu));
+    let lsv = b.lvl(LevelNode::Succ(lv));
+    let su = b.sort(lu);
+    let sv = b.sort(lv);
+    let type_u = b.sort(lsu);
+    let type_v = b.sort(lsv);
+    let (b0, b1, b2, b3, b4, b5) = (
+        b.bvar(0),
+        b.bvar(1),
+        b.bvar(2),
+        b.bvar(3),
+        b.bvar(4),
+        b.bvar(5),
+    );
+    let mk_lparams = |n: usize| -> Box<[NameId]> {
+        match n {
+            0 => Box::new([]),
+            1 => Box::new([u]),
+            2 => Box::new([u, v]),
+            _ => Box::new([u, v, w]),
+        }
+    };
+
+    // Canonical `Nat`
+    let nat = b.nm(NameId::ANONYMOUS, "Nat");
+    let zero = b.nm(nat, "zero");
+    let succ = b.nm(nat, "succ");
+    let nc = b.cnst(nat, &[]);
+    let zc = b.cnst(zero, &[]);
+    let sc = b.cnst(succ, &[]);
+    b.push_ind(
+        vec![InductiveInfo {
+            name: nat,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([nat]),
+            ctors: Box::new([zero, succ]),
+            num_nested: 0,
+            is_rec: true,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![
+            ConstructorInfo {
+                name: zero,
+                level_params: Box::new([]),
+                ty: nc,
+                indep_ind: nat,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+            ConstructorInfo {
+                name: succ,
+                level_params: Box::new([]),
+                ty: b.pis(&[nc], nc),
+                indep_ind: nat,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            },
+        ],
+        vec![],
+    );
+
+    // Canonical `Bool` + `Bool.rec`
+    let bool_n = b.nm(NameId::ANONYMOUS, "Bool");
+    let b_false = b.nm(bool_n, "false");
+    let b_true = b.nm(bool_n, "true");
+    let b_rec = b.nm(bool_n, "rec");
+    let bool_c = b.cnst(bool_n, &[]);
+    let bf_c = b.cnst(b_false, &[]);
+    let bt_c = b.cnst(b_true, &[]);
+    let bm_ty = b.pis(&[bool_c], su);
+    let b_rec_ty = b.pis(
+        &[bm_ty, b.app(b0, bf_c), b.app(b1, bt_c), bool_c],
+        b.app(b3, b0),
+    );
+    let b_rf = b.lams(&[bm_ty, b.app(b0, bf_c), b.app(b1, bt_c)], b1);
+    let b_rt = b.lams(&[bm_ty, b.app(b0, bf_c), b.app(b1, bt_c)], b0);
+    b.push_ind(
+        vec![InductiveInfo {
+            name: bool_n,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([bool_n]),
+            ctors: Box::new([b_false, b_true]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![
+            ConstructorInfo {
+                name: b_false,
+                level_params: Box::new([]),
+                ty: bool_c,
+                indep_ind: bool_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+            ConstructorInfo {
+                name: b_true,
+                level_params: Box::new([]),
+                ty: bool_c,
+                indep_ind: bool_n,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+        ],
+        vec![RecursorInfo {
+            name: b_rec,
+            level_params: Box::new([u]),
+            ty: b_rec_ty,
+            all: Box::new([bool_n]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 2,
+            rules: Box::new([
+                RecursorRule {
+                    ctor: b_false,
+                    nfields: 0,
+                    rhs: b_rf,
+                },
+                RecursorRule {
+                    ctor: b_true,
+                    nfields: 0,
+                    rhs: b_rt,
+                },
+            ]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+    let brec1 = b.cnst(b_rec, &[l1]);
+
+    // `Or`, `And`, `Nat.le`
+    let or_n = b.nm(NameId::ANONYMOUS, "Or");
+    let or_inl = b.nm(or_n, "inl");
+    let or_inr = b.nm(or_n, "inr");
+    let or_c = b.cnst(or_n, &[]);
+    b.push_ind(
+        vec![InductiveInfo {
+            name: or_n,
+            level_params: Box::new([]),
+            ty: b.pis(&[prop, prop], prop),
+            num_params: 2,
+            num_indices: 0,
+            all: Box::new([or_n]),
+            ctors: Box::new([or_inl, or_inr]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![
+            ConstructorInfo {
+                name: or_inl,
+                level_params: Box::new([]),
+                ty: b.pis(&[prop, prop, b1], b.apps(or_c, &[b2, b1])),
+                indep_ind: or_n,
+                cidx: 0,
+                num_params: 2,
+                num_fields: 1,
+                is_unsafe: false,
+            },
+            ConstructorInfo {
+                name: or_inr,
+                level_params: Box::new([]),
+                ty: b.pis(&[prop, prop, b0], b.apps(or_c, &[b2, b1])),
+                indep_ind: or_n,
+                cidx: 1,
+                num_params: 2,
+                num_fields: 1,
+                is_unsafe: false,
+            },
+        ],
+        vec![],
+    );
+
+    let and_n = b.nm(NameId::ANONYMOUS, "And");
+    let and_intro = b.nm(and_n, "intro");
+    let and_c = b.cnst(and_n, &[]);
+    b.push_ind(
+        vec![InductiveInfo {
+            name: and_n,
+            level_params: Box::new([]),
+            ty: b.pis(&[prop, prop], prop),
+            num_params: 2,
+            num_indices: 0,
+            all: Box::new([and_n]),
+            ctors: Box::new([and_intro]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: and_intro,
+            level_params: Box::new([]),
+            ty: b.pis(&[prop, prop, b1, b1], b.apps(and_c, &[b3, b2])),
+            indep_ind: and_n,
+            cidx: 0,
+            num_params: 2,
+            num_fields: 2,
+            is_unsafe: false,
+        }],
+        vec![],
+    );
+
+    let nat_le = b.nm(nat, "le");
+    let le_refl = b.nm(nat_le, "refl");
+    let le_step = b.nm(nat_le, "step");
+    let le_c = b.cnst(nat_le, &[]);
+    b.push_ind(
+        vec![InductiveInfo {
+            name: nat_le,
+            level_params: Box::new([]),
+            ty: b.pis(&[nc, nc], prop),
+            num_params: 1,
+            num_indices: 1,
+            all: Box::new([nat_le]),
+            ctors: Box::new([le_refl, le_step]),
+            num_nested: 0,
+            is_rec: true,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![
+            ConstructorInfo {
+                name: le_refl,
+                level_params: Box::new([]),
+                ty: b.pis(&[nc], b.apps(le_c, &[b0, b0])),
+                indep_ind: nat_le,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+            ConstructorInfo {
+                name: le_step,
+                level_params: Box::new([]),
+                ty: b.pis(
+                    &[nc, nc, b.apps(le_c, &[b1, b0])],
+                    b.apps(le_c, &[b2, b.app(sc, b1)]),
+                ),
+                indep_ind: nat_le,
+                cidx: 1,
+                num_params: 1,
+                num_fields: 2,
+                is_unsafe: false,
+            },
+        ],
+        vec![],
+    );
+
+    // `True`
+    let true_n = b.nm(NameId::ANONYMOUS, "True");
+    let true_intro = b.nm(true_n, "intro");
+    let true_c = b.cnst(true_n, &[]);
+    let true_intro_c = b.cnst(true_intro, &[]);
+    b.push_ind(
+        vec![InductiveInfo {
+            name: true_n,
+            level_params: Box::new([]),
+            ty: prop,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([true_n]),
+            ctors: Box::new([true_intro]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: true_intro,
+            level_params: Box::new([]),
+            ty: true_c,
+            indep_ind: true_n,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 0,
+            is_unsafe: false,
+        }],
+        vec![],
+    );
+
+    // `Nat.{add,pow,div,mod,ble}` stubs for `VerifiedNatOps`
+    let nat_bin_ty = b.pis(&[nc, nc], nc);
+    let nat_ble_ty = b.pis(&[nc, nc], bool_c);
+    let nat_add = b.nm(nat, "add");
+    let nat_pow = b.nm(nat, "pow");
+    let nat_div = b.nm(nat, "div");
+    let nat_mod = b.nm(nat, "mod");
+    let nat_ble = b.nm(nat, "ble");
+    for (nm, ty) in [
+        (nat_add, nat_bin_ty),
+        (nat_pow, nat_bin_ty),
+        (nat_div, nat_bin_ty),
+        (nat_mod, nat_bin_ty),
+        (nat_ble, nat_ble_ty),
+    ] {
+        b.push_decl(Decl::Axiom {
+            name: nm,
+            level_params: Box::new([]),
+            ty,
+            is_unsafe: false,
+        });
+    }
+    let add_c = b.cnst(nat_add, &[]);
+    let pow_c = b.cnst(nat_pow, &[]);
+    let div_c = b.cnst(nat_div, &[]);
+    let mod_c = b.cnst(nat_mod, &[]);
+    let ble_c = b.cnst(nat_ble, &[]);
+
+    // `Fin`, `BitVec`, `UInt8`, `UInt32`, `Char`
+    let fin = b.nm(NameId::ANONYMOUS, "Fin");
+    let fin_mk = b.nm(fin, "mk");
+    let fin_c = b.cnst(fin, &[]);
+    let fin_mk_c = b.cnst(fin_mk, &[]);
+    b.push_ind(
+        vec![InductiveInfo {
+            name: fin,
+            level_params: Box::new([]),
+            ty: b.pis(&[nc], type0),
+            num_params: 1,
+            num_indices: 0,
+            all: Box::new([fin]),
+            ctors: Box::new([fin_mk]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: fin_mk,
+            level_params: Box::new([]),
+            ty: b.pis(
+                &[nc, nc, b.apps(le_c, &[b.app(sc, b0), b1])],
+                b.app(fin_c, b2),
+            ),
+            indep_ind: fin,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 2,
+            is_unsafe: false,
+        }],
+        vec![],
+    );
+
+    let bv = b.nm(NameId::ANONYMOUS, "BitVec");
+    let bv_of_fin = b.nm(bv, "ofFin");
+    let bv_c = b.cnst(bv, &[]);
+    let bv_of_fin_c = b.cnst(bv_of_fin, &[]);
+    let n2 = b.nat_u64(2);
+    let n8 = b.nat_u64(8);
+    let n32 = b.nat_u64(32);
+    let n256 = b.nat_u64(256);
+    let n2p32 = b.nat_u64(1u64 << 32);
+    b.push_ind(
+        vec![InductiveInfo {
+            name: bv,
+            level_params: Box::new([]),
+            ty: b.pis(&[nc], type0),
+            num_params: 1,
+            num_indices: 0,
+            all: Box::new([bv]),
+            ctors: Box::new([bv_of_fin]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: bv_of_fin,
+            level_params: Box::new([]),
+            ty: b.pis(
+                &[nc, b.app(fin_c, b.apps(pow_c, &[n2, b0]))],
+                b.app(bv_c, b1),
+            ),
+            indep_ind: bv,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![],
+    );
+
+    let u8_n = b.nm(NameId::ANONYMOUS, "UInt8");
+    let u8_ctor = b.nm(u8_n, "ofBitVec");
+    let u8_c = b.cnst(u8_n, &[]);
+    let u8_ctor_c = b.cnst(u8_ctor, &[]);
+    b.push_ind(
+        vec![InductiveInfo {
+            name: u8_n,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([u8_n]),
+            ctors: Box::new([u8_ctor]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: u8_ctor,
+            level_params: Box::new([]),
+            ty: b.pis(&[b.app(bv_c, n8)], u8_c),
+            indep_ind: u8_n,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![],
+    );
+    let u8_of_nat = b.nm(u8_n, "ofNat");
+    b.push_decl(Decl::Definition {
+        name: u8_of_nat,
+        level_params: Box::new([]),
+        ty: b.pis(&[nc], u8_c),
+        val: b.lams(
+            &[nc],
+            b.app(
+                u8_ctor_c,
+                b.apps(
+                    bv_of_fin_c,
+                    &[
+                        n8,
+                        b.apps(fin_mk_c, &[n256, b.apps(mod_c, &[b0, n256]), true_intro_c]),
+                    ],
+                ),
+            ),
+        ),
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: Box::new([u8_of_nat]),
+    });
+    let u8_on_c = b.cnst(u8_of_nat, &[]);
+
+    let u32_n = b.nm(NameId::ANONYMOUS, "UInt32");
+    let u32_ctor = b.nm(u32_n, "ofBitVec");
+    let u32_c = b.cnst(u32_n, &[]);
+    let u32_ctor_c = b.cnst(u32_ctor, &[]);
+    b.push_ind(
+        vec![InductiveInfo {
+            name: u32_n,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([u32_n]),
+            ctors: Box::new([u32_ctor]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: u32_ctor,
+            level_params: Box::new([]),
+            ty: b.pis(&[b.app(bv_c, n32)], u32_c),
+            indep_ind: u32_n,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![],
+    );
+
+    let char_n = b.nm(NameId::ANONYMOUS, "Char");
+    let char_mk = b.nm(char_n, "mk");
+    let char_c = b.cnst(char_n, &[]);
+    let char_mk_c = b.cnst(char_mk, &[]);
+    let c_d800 = b.nat_u64(0xd800);
+    let c_e000 = b.nat_u64(0xe000);
+    let c_110000 = b.nat_u64(0x110000);
+    let v_u32_nat = b.proj(fin, 0, b.proj(bv, 0, b.proj(u32_n, 0, b0)));
+    let valid_char_prop = b.apps(
+        or_c,
+        &[
+            b.apps(le_c, &[b.app(sc, v_u32_nat), c_d800]),
+            b.apps(
+                and_c,
+                &[
+                    b.apps(le_c, &[c_e000, v_u32_nat]),
+                    b.apps(le_c, &[b.app(sc, v_u32_nat), c_110000]),
+                ],
+            ),
+        ],
+    );
+    b.push_ind(
+        vec![InductiveInfo {
+            name: char_n,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([char_n]),
+            ctors: Box::new([char_mk]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: char_mk,
+            level_params: Box::new([]),
+            ty: b.pis(&[u32_c, valid_char_prop], char_c),
+            indep_ind: char_n,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 2,
+            is_unsafe: false,
+        }],
+        vec![],
+    );
+
+    // Lean 4.38 `Char.ofNat` (3-level nested `Bool.rec` decision tree without `Bool.or`/`Bool.and`)
+    let char_of_nat = b.nm(char_n, "ofNat");
+    let mk_char = |cp: ExprId| -> ExprId {
+        let fin_v = b.apps(fin_mk_c, &[n2p32, cp, true_intro_c]);
+        let bv_v = b.apps(bv_of_fin_c, &[n32, fin_v]);
+        b.apps(char_mk_c, &[b.app(u32_ctor_c, bv_v), true_intro_c])
+    };
+    let n1 = b.nat_u64(1);
+    let char_fallback = mk_char(if cfg.forged_char_false_branch { n1 } else { zc });
+    let char_zero = mk_char(zc);
+    let char_b0 = mk_char(b0);
+    let succ_b0 = b.app(sc, b0);
+    let cond_lo = b.apps(ble_c, &[succ_b0, c_d800]);
+    let cond_hi1 = b.apps(ble_c, &[c_e000, b0]);
+    let cond_hi2 = b.apps(ble_c, &[succ_b0, c_110000]);
+    let char_mot = b.lams(&[bool_c], char_c);
+    let br2 = b.apps(brec1, &[char_mot, char_fallback, char_b0, cond_hi2]);
+    let br1 = b.apps(brec1, &[char_mot, char_zero, br2, cond_hi1]);
+    let char_on_body = b.apps(brec1, &[char_mot, br1, char_b0, cond_lo]);
+    b.push_decl(Decl::Definition {
+        name: char_of_nat,
+        level_params: Box::new([]),
+        ty: b.pis(&[nc], char_c),
+        val: b.lams(&[nc], char_on_body),
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: Box::new([char_of_nat]),
+    });
+
+    // `List.{u}` + `List.rec`, `Array.{u}`, `ByteArray`
+    let list = b.nm(NameId::ANONYMOUS, "List");
+    let nil = b.nm(list, "nil");
+    let cons = b.nm(list, "cons");
+    let list_rec = b.nm(list, "rec");
+    let list_u_c = b.cnst(list, &[lu]);
+    let nil_u_c = b.cnst(nil, &[lu]);
+    let cons_u_c = b.cnst(cons, &[lu]);
+    let list_rec_vu_c = b.cnst(list_rec, &[lv, lu]);
+    let list_a = b.app(list_u_c, b0);
+    let list_a1 = b.app(list_u_c, b1);
+    let list_a2 = b.app(list_u_c, b2);
+    let list_a3 = b.app(list_u_c, b3);
+    let lm_ty = b.pis(&[list_a], sv);
+    let lmn_ty = b.app(b0, b.app(nil_u_c, b1));
+    let lmc_ty = b.pis(
+        &[b2, list_a3, b.app(b3, b0)],
+        b.app(b4, b.apps(cons_u_c, &[b5, b2, b1])),
+    );
+    let lrec_ty = b.pis(&[type_u, lm_ty, lmn_ty, lmc_ty, list_a3], b.app(b3, b0));
+    let lrhs_nil = b.lams(&[type_u, lm_ty, lmn_ty, lmc_ty], b1);
+    let lrhs_cons = b.lams(
+        &[type_u, lm_ty, lmn_ty, lmc_ty, b3, b.app(list_u_c, b4)],
+        b.apps(b2, &[b1, b0, b.apps(list_rec_vu_c, &[b5, b4, b3, b2, b0])]),
+    );
+    b.push_ind(
+        vec![InductiveInfo {
+            name: list,
+            level_params: Box::new([u]),
+            ty: b.pis(&[type_u], type_u),
+            num_params: 1,
+            num_indices: 0,
+            all: Box::new([list]),
+            ctors: Box::new([nil, cons]),
+            num_nested: 0,
+            is_rec: true,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![
+            ConstructorInfo {
+                name: nil,
+                level_params: Box::new([u]),
+                ty: b.pis(&[type_u], list_a),
+                indep_ind: list,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+            ConstructorInfo {
+                name: cons,
+                level_params: Box::new([u]),
+                ty: b.pis(&[type_u, b0, list_a1], list_a2),
+                indep_ind: list,
+                cidx: 1,
+                num_params: 1,
+                num_fields: 2,
+                is_unsafe: false,
+            },
+        ],
+        vec![RecursorInfo {
+            name: list_rec,
+            level_params: Box::new([v, u]),
+            ty: lrec_ty,
+            all: Box::new([list]),
+            num_params: 1,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 2,
+            rules: Box::new([
+                RecursorRule {
+                    ctor: nil,
+                    nfields: 0,
+                    rhs: lrhs_nil,
+                },
+                RecursorRule {
+                    ctor: cons,
+                    nfields: 2,
+                    rhs: lrhs_cons,
+                },
+            ]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    let array = b.nm(NameId::ANONYMOUS, "Array");
+    let array_mk = b.nm(array, "mk");
+    let array_u_c = b.cnst(array, &[lu]);
+    b.push_ind(
+        vec![InductiveInfo {
+            name: array,
+            level_params: Box::new([u]),
+            ty: b.pis(&[type_u], type_u),
+            num_params: 1,
+            num_indices: 0,
+            all: Box::new([array]),
+            ctors: Box::new([array_mk]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: array_mk,
+            level_params: Box::new([u]),
+            ty: b.pis(&[type_u, list_a], b.app(array_u_c, b1)),
+            indep_ind: array,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![],
+    );
+
+    let ba = b.nm(NameId::ANONYMOUS, "ByteArray");
+    let ba_mk = b.nm(ba, "mk");
+    let ba_c = b.cnst(ba, &[]);
+    let ba_mk_c = b.cnst(ba_mk, &[]);
+    let arr0_u8 = b.app(b.cnst(array, &[LevelId::ZERO]), u8_c);
+    b.push_ind(
+        vec![InductiveInfo {
+            name: ba,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([ba]),
+            ctors: Box::new([ba_mk]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: ba_mk,
+            level_params: Box::new([]),
+            ty: b.pis(&[arr0_u8], ba_c),
+            indep_ind: ba,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![],
+    );
+
+    // `List.append` (with configurable level params / Theorem kind; body only uses `u` so an
+    // unused extra `v` tests `check_def_lparams` directly without crashing `Levels::instantiate`).
+    let append = b.nm(list, "append");
+    let append_ty = b.pis(&[type_u, list_a, list_a1], list_a2);
+    let lrec_su_u = b.cnst(list_rec, &[lsu, lu]);
+    let app_mot = b.lams(&[b.app(list_u_c, b2)], b.app(list_u_c, b3));
+    let app_step = b.lams(
+        &[b2, b.app(list_u_c, b3), b.app(list_u_c, b4)],
+        b.apps(cons_u_c, &[b5, b2, b0]),
+    );
+    let append_val = b.lams(
+        &[type_u, list_a, list_a1],
+        b.apps(lrec_su_u, &[b2, app_mot, b0, app_step, b1]),
+    );
+    if cfg.append_as_thm {
+        b.push_decl(Decl::Theorem {
+            name: append,
+            level_params: mk_lparams(cfg.append_lparams),
+            ty: append_ty,
+            val: append_val,
+            all: Box::new([append]),
+        });
+    } else {
+        b.push_decl(Decl::Definition {
+            name: append,
+            level_params: mk_lparams(cfg.append_lparams),
+            ty: append_ty,
+            val: append_val,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([append]),
+        });
+    }
+
+    // `List.flatMap`
+    let flat_map = b.nm(list, "flatMap");
+    let list_v_c = b.cnst(list, &[lv]);
+    let nil_v_c = b.cnst(nil, &[lv]);
+    let append_v_c = b.cnst(append, &[lv]);
+    let lrec_sv_u = b.cnst(list_rec, &[lsv, lu]);
+    let f_ty = b.pis(&[b1], b.app(list_v_c, b1));
+    let fm_ty = b.pis(
+        &[type_u, type_v, f_ty, b.app(list_u_c, b2)],
+        b.app(list_v_c, b2),
+    );
+    let fm_mot = b.lams(&[b.app(list_u_c, b3)], b.app(list_v_c, b3));
+    let fm_nil = b.app(nil_v_c, b2);
+    let fm_step = b.lams(
+        &[b3, b.app(list_u_c, b4), b.app(list_v_c, b4)],
+        b.apps(append_v_c, &[b5, b.app(b4, b2), b0]),
+    );
+    b.push_decl(Decl::Definition {
+        name: flat_map,
+        level_params: mk_lparams(cfg.flat_map_lparams),
+        ty: fm_ty,
+        val: b.lams(
+            &[type_u, type_v, f_ty, b.app(list_u_c, b2)],
+            b.apps(lrec_sv_u, &[b3, fm_mot, fm_nil, fm_step, b0]),
+        ),
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: Box::new([flat_map]),
+    });
+
+    // `String.utf8EncodeChar`
+    let str_n = b.nm(NameId::ANONYMOUS, "String");
+    let enc_char = b.nm(str_n, "utf8EncodeChar");
+    let list0_u8 = b.app(b.cnst(list, &[LevelId::ZERO]), u8_c);
+    let nil0_u8 = b.app(b.cnst(nil, &[LevelId::ZERO]), u8_c);
+    let cons0_u8 = b.app(b.cnst(cons, &[LevelId::ZERO]), u8_c);
+    let v_nat = b.proj(
+        fin,
+        0,
+        b.proj(bv, 0, b.proj(u32_n, 0, b.proj(char_n, 0, b0))),
+    );
+    let mk_bytes = |specs: &[(u64, u64, u64)]| -> ExprId {
+        let mut acc = nil0_u8;
+        for &(d, m, t) in specs.iter().rev() {
+            let mut x = v_nat;
+            for (k, op_c) in [(d, div_c), (m, mod_c), (t, add_c)] {
+                if k != 0 {
+                    x = b.apps(op_c, &[x, b.nat_u64(k)]);
+                }
+            }
+            acc = b.apps(cons0_u8, &[b.app(u8_on_c, x), acc]);
+        }
+        acc
+    };
+    let b1_list = mk_bytes(&[(0, 0, 0)]);
+    let b2_list = mk_bytes(&[(64, 0x20, 0xc0), (0, 0x40, 0x80)]);
+    let b3_list = mk_bytes(&[(4096, 0x10, 0xe0), (64, 0x40, 0x80), (0, 0x40, 0x80)]);
+    let b4_list = mk_bytes(&[
+        (262_144, 0x08, 0xf0),
+        (4096, 0x40, 0x80),
+        (64, 0x40, 0x80),
+        (0, 0x40, 0x80),
+    ]);
+    let lu8_mot = b.lams(&[bool_c], list0_u8);
+    let e3 = b.apps(
+        brec1,
+        &[
+            lu8_mot,
+            b4_list,
+            b3_list,
+            b.apps(ble_c, &[v_nat, b.nat_u64(0xffff)]),
+        ],
+    );
+    let e2 = b.apps(
+        brec1,
+        &[
+            lu8_mot,
+            e3,
+            b2_list,
+            b.apps(ble_c, &[v_nat, b.nat_u64(0x7ff)]),
+        ],
+    );
+    let e1 = b.apps(
+        brec1,
+        &[
+            lu8_mot,
+            e2,
+            b1_list,
+            b.apps(ble_c, &[v_nat, b.nat_u64(0x7f)]),
+        ],
+    );
+    b.push_decl(Decl::Definition {
+        name: enc_char,
+        level_params: Box::new([]),
+        ty: b.pis(&[char_c], list0_u8),
+        val: b.lams(&[char_c], e1),
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: Box::new([enc_char]),
+    });
+
+    let list0_char = b.app(b.cnst(list, &[LevelId::ZERO]), char_c);
+    let enc_char_c = b.cnst(enc_char, &[]);
+    let flat_map_00 = b.cnst(flat_map, &[LevelId::ZERO, LevelId::ZERO]);
+    let flat_bytes = b.apps(flat_map_00, &[char_c, u8_c, enc_char_c, b0]);
+    let arr0_mk_u8 = b.app(b.cnst(array_mk, &[LevelId::ZERO]), u8_c);
+
+    let utf8_enc = b.nm(list, "utf8Encode");
+    let utf8_enc_val = if cfg.lean438_mode {
+        b.lams(&[list0_char], b.app(ba_mk_c, b.app(arr0_mk_u8, flat_bytes)))
+    } else {
+        let concat = b.nm(list, "concat");
+        let concat_ty = b.pis(&[type_u, list_a, b1], list_a2);
+        let cat_mot = b.lams(&[b.app(list_u_c, b2)], b.app(list_u_c, b3));
+        let cat_nil = b.apps(cons_u_c, &[b2, b0, b.app(nil_u_c, b2)]);
+        let cat_step = b.lams(
+            &[b2, b.app(list_u_c, b3), b.app(list_u_c, b4)],
+            b.apps(cons_u_c, &[b5, b2, b0]),
+        );
+        b.push_decl(Decl::Definition {
+            name: concat,
+            level_params: mk_lparams(cfg.concat_lparams),
+            ty: concat_ty,
+            val: b.lams(
+                &[type_u, list_a, b1],
+                b.apps(lrec_su_u, &[b2, cat_mot, cat_nil, cat_step, b1]),
+            ),
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([concat]),
+        });
+        let to_ba = b.nm(list, "toByteArray");
+        let to_ba_loop = b.nm(to_ba, "loop");
+        let lrec_1_0 = b.cnst(list_rec, &[l1, LevelId::ZERO]);
+        let concat0_u8 = b.app(b.cnst(concat, &[LevelId::ZERO]), u8_c);
+        let ba_to_ba = b.pis(&[ba_c], ba_c);
+        let loop_mot = b.lams(&[list0_u8], ba_to_ba);
+        let loop_nil = b.lams(&[ba_c], b0);
+        let r_list = b.proj(array, 0, b.proj(ba, 0, b0));
+        let r_next = b.app(
+            ba_mk_c,
+            b.app(arr0_mk_u8, b.apps(concat0_u8, &[r_list, b3])),
+        );
+        let loop_step = b.lams(&[u8_c, list0_u8, ba_to_ba, ba_c], b.app(b1, r_next));
+        b.push_decl(Decl::Definition {
+            name: to_ba_loop,
+            level_params: Box::new([]),
+            ty: b.pis(&[list0_u8, ba_c], ba_c),
+            val: b.lams(
+                &[list0_u8],
+                b.apps(lrec_1_0, &[u8_c, loop_mot, loop_nil, loop_step, b0]),
+            ),
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([to_ba_loop]),
+        });
+        let to_ba_loop_c = b.cnst(to_ba_loop, &[]);
+        let ba_empty = b.app(ba_mk_c, b.app(arr0_mk_u8, nil0_u8));
+        b.push_decl(Decl::Definition {
+            name: to_ba,
+            level_params: mk_lparams(cfg.to_ba_lparams),
+            ty: b.pis(&[list0_u8], ba_c),
+            val: b.lams(&[list0_u8], b.apps(to_ba_loop_c, &[b0, ba_empty])),
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([to_ba]),
+        });
+        b.lams(&[list0_char], b.app(b.cnst(to_ba, &[]), flat_bytes))
+    };
+    b.push_decl(Decl::Definition {
+        name: utf8_enc,
+        level_params: mk_lparams(cfg.utf8_enc_lparams),
+        ty: b.pis(&[list0_char], ba_c),
+        val: utf8_enc_val,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: Box::new([utf8_enc]),
+    });
+    let a = b.into_inner();
+
+    let decl_indices: Vec<flk_ir::types::DeclId> = (0..a.decls.len() as u32)
+        .map(flk_ir::types::DeclId)
+        .collect();
+    let audit_prog = AuditProgram::from_arena_subset(&a, &decl_indices).unwrap();
+    let nat_fam = NatFamily { nat, zero, succ };
+    let bool_fam = BoolFamily {
+        bool_n,
+        false_n: b_false,
+        true_n: b_true,
+        rec: Some(b_rec),
+    };
+    let list_fam = ListFamily { list, nil, cons };
+    let verified_nat = VerifiedNatOps {
+        add: Some(nat_add),
+        pow: Some(nat_pow),
+        div: Some(nat_div),
+        mod_n: Some(nat_mod),
+        ble: Some(nat_ble),
+        ..VerifiedNatOps::default()
+    };
+    let u32_r = UInt32Repr::BitVec {
+        u32_n,
+        bitvec_n: bv,
+        fin_n: fin,
+    };
+
+    audit_prog.with_view(&a, |view| {
+        let idx = AuditDeclIndex::build(view)?;
+        let mut pool = LevelPool::new(view.levels());
+        view.with_eval(|ev| {
+            let mut tc = PinTc::new(ev);
+            check_char_family_strict(
+                view,
+                &idx,
+                &mut pool,
+                &mut tc,
+                Some(nat_fam),
+                Some(bool_fam),
+                &verified_nat,
+                Some(u32_r),
+            )?;
+            verify_utf8_encode_chain(
+                view,
+                &idx,
+                &mut tc,
+                nat_fam,
+                bool_fam,
+                list_fam,
+                &verified_nat,
+                u32_r,
+                char_n,
+                ba,
+                u8_n,
+                bv,
+                fin,
+            )?;
+            Ok(())
+        })
+    })
+}
+
+#[test]
+fn issue589_audit_utf8_chain_canonical_accepts() {
+    run_audit_char_and_utf8_fixture(AuditUtf8Cfg::default())
+        .expect("Lean 4.38 Char.ofNat (instDecidableOr) + direct List.utf8Encode must pass audit");
+    run_audit_char_and_utf8_fixture(AuditUtf8Cfg {
+        lean438_mode: false,
+        ..AuditUtf8Cfg::default()
+    })
+    .expect("Lean 4.36/4.37 List.toByteArray utf8Encode chain must pass audit");
+}
+
+#[test]
+fn issue589_audit_utf8_chain_rejects_forged_char_lparams_and_non_def() {
+    let cases: &[(&str, AuditUtf8Cfg)] = &[
+        (
+            "forged_char_of_nat_false_branch",
+            AuditUtf8Cfg {
+                forged_char_false_branch: true,
+                ..AuditUtf8Cfg::default()
+            },
+        ),
+        (
+            "List.append.{u,v}",
+            AuditUtf8Cfg {
+                append_lparams: 2,
+                ..AuditUtf8Cfg::default()
+            },
+        ),
+        (
+            "List.flatMap.{u}",
+            AuditUtf8Cfg {
+                flat_map_lparams: 1,
+                ..AuditUtf8Cfg::default()
+            },
+        ),
+        (
+            "List.utf8Encode.{u}",
+            AuditUtf8Cfg {
+                utf8_enc_lparams: 1,
+                ..AuditUtf8Cfg::default()
+            },
+        ),
+        (
+            "List.concat.{u,v}",
+            AuditUtf8Cfg {
+                lean438_mode: false,
+                concat_lparams: 2,
+                ..AuditUtf8Cfg::default()
+            },
+        ),
+        (
+            "List.toByteArray.{u}",
+            AuditUtf8Cfg {
+                lean438_mode: false,
+                to_ba_lparams: 1,
+                ..AuditUtf8Cfg::default()
+            },
+        ),
+        (
+            "List.append_as_theorem",
+            AuditUtf8Cfg {
+                append_as_thm: true,
+                ..AuditUtf8Cfg::default()
+            },
+        ),
+    ];
+    for &(label, cfg) in cases {
+        let err = run_audit_char_and_utf8_fixture(cfg).expect_err(&format!(
+            "{label}: audit must reject with BUILTIN_PIN_VIOLATION"
+        ));
+        assert_eq!(err.code, ERR_CODE, "{label}: {err:?}");
+    }
+}

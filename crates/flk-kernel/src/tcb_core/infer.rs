@@ -1874,8 +1874,8 @@ impl Check<'_> {
                 }
                 self.v_const(self.prim.nat, 0)
             }
-            Val::Str(_) => {
-                if let Err(err) = self.validate_string() {
+            Val::Str(si) => {
+                if let Err(err) = self.validate_string_lit(si) {
                     return self.fail_v(err);
                 }
                 self.v_const(self.prim.string, 0)
@@ -2569,8 +2569,8 @@ impl Check<'_> {
                                 self.h.slots[v as usize].memo.ty = ty;
                                 result = ty;
                             }
-                            Val::Str(_) => {
-                                self.validate_string()?;
+                            Val::Str(si) => {
+                                self.validate_string_lit(si)?;
                                 let ty = self.v(Val::Const(self.prim.string, 0));
                                 self.h.slots[v as usize].memo.ty = ty;
                                 result = ty;

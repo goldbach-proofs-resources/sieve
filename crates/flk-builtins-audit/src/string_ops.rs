@@ -127,6 +127,21 @@ fn check_def0_sig(
     Ok(())
 }
 
+fn check_def_lparams(
+    decl: AuditDecl<'_>,
+    label: &str,
+    expected_lparams: usize,
+) -> Result<(), KernelError> {
+    if !matches!(decl.kind, AuditDeclKind::Def { .. })
+        || decl.level_params.len() != expected_lparams
+    {
+        return Err(pin_err(format!(
+            "`{label}` must be a safe definition with {expected_lparams} level param(s)"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_uint32_strict(
     view: &AuditProgramView<'_>,
     idx: &AuditDeclIndex,
@@ -275,30 +290,12 @@ pub(crate) fn check_char_family_strict(
         let ble_n = verified_nat
             .ble
             .ok_or_else(|| pin_err("`Char.ofNat` body verification requires verified `Nat.ble`"))?;
-        let (or_b_n, _) = idx.require_path(view, &["Bool", "or"], "Char.ofNat")?;
-        let (and_b_n, _) = idx.require_path(view, &["Bool", "and"], "Char.ofNat")?;
-        let or_tbl = [
-            (false, false, false),
-            (false, true, true),
-            (true, false, true),
-            (true, true, true),
-        ];
-        let and_tbl = [
-            (false, false, false),
-            (false, true, false),
-            (true, false, false),
-            (true, true, true),
-        ];
-        for (op_n, tbl, lbl) in [(or_b_n, or_tbl, "Bool.or"), (and_b_n, and_tbl, "Bool.and")] {
-            let op_c = tc.mk_const(op_n, &[]);
-            tc.check_bool_bin_truth_table(op_c, bf.false_n, bf.true_n, tbl, lbl)?;
-        }
 
         let (nat_c, zero_c) = (tc.mk_const(nat.nat, &[]), tc.mk_const(nat.zero, &[]));
         let vn = tc.push_local(nat_c);
         let succ_vn = tc.call(nat.succ, &[vn]);
         let call = tc.call(of_nat_n, &[vn]);
-        let Some(br) = tc.extract_bool_branch(call, bool_rec_n)? else {
+        let Some(br0) = tc.extract_bool_branch(call, bool_rec_n)? else {
             return Err(pin_err(
                 "`Char.ofNat` body does not branch on canonical `Nat.isValidChar` predicate",
             ));
@@ -308,8 +305,6 @@ pub(crate) fn check_char_family_strict(
             tc.call(ble_n, &[c_e000, vn]),
             tc.call(ble_n, &[succ_vn, c_110000]),
         );
-        let cond_hi = tc.call(and_b_n, &[cond_hi1, cond_hi2]);
-        let exp_cond = tc.call(or_b_n, &[cond_lo, cond_hi]);
         let check_cp = |tc: &mut PinTc<'_>, char_expr: V, exp_cp: V| -> Result<bool, KernelError> {
             let w = tc.whnf(char_expr)?;
             let mut sp = Vec::new();
@@ -320,10 +315,53 @@ pub(crate) fn check_char_family_strict(
             let cp = u32_r.project_to_nat(tc, sp[0]);
             Ok(tc.eq_ok(cp, exp_cp))
         };
-        if !(tc.eq_ok(br.major, exp_cond)
-            && check_cp(tc, br.true_branch, vn)?
-            && check_cp(tc, br.false_branch, zero_c)?)
-        {
+        let char_of_nat_ok = if tc.eq_ok(br0.major, cond_lo) {
+            // Lean 4.38 `dite` + `instDecidableOr` + `instDecidableAnd` nested decision tree:
+            // `if n < 0xd800 then n else if 0xe000 <= n then (if n < 0x110000 then n else 0) else 0`
+            if !check_cp(tc, br0.true_branch, vn)? {
+                false
+            } else if let Some(br1) = tc.extract_bool_branch(br0.false_branch, bool_rec_n)? {
+                if !(tc.eq_ok(br1.major, cond_hi1) && check_cp(tc, br1.false_branch, zero_c)?) {
+                    false
+                } else if let Some(br2) = tc.extract_bool_branch(br1.true_branch, bool_rec_n)? {
+                    tc.eq_ok(br2.major, cond_hi2)
+                        && check_cp(tc, br2.true_branch, vn)?
+                        && check_cp(tc, br2.false_branch, zero_c)?
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            // Lean 4.36/4.37 combined `Bool.or` / `Bool.and` branch:
+            let (or_b_n, or_b_d) = idx.require_path(view, &["Bool", "or"], "Char.ofNat")?;
+            let (and_b_n, and_b_d) = idx.require_path(view, &["Bool", "and"], "Char.ofNat")?;
+            check_def_lparams(or_b_d, "Bool.or", 0)?;
+            check_def_lparams(and_b_d, "Bool.and", 0)?;
+            let or_tbl = [
+                (false, false, false),
+                (false, true, true),
+                (true, false, true),
+                (true, true, true),
+            ];
+            let and_tbl = [
+                (false, false, false),
+                (false, true, false),
+                (true, false, false),
+                (true, true, true),
+            ];
+            for (op_n, tbl, lbl) in [(or_b_n, or_tbl, "Bool.or"), (and_b_n, and_tbl, "Bool.and")] {
+                let op_c = tc.mk_const(op_n, &[]);
+                tc.check_bool_bin_truth_table(op_c, bf.false_n, bf.true_n, tbl, lbl)?;
+            }
+            let cond_hi = tc.call(and_b_n, &[cond_hi1, cond_hi2]);
+            let exp_cond = tc.call(or_b_n, &[cond_lo, cond_hi]);
+            tc.eq_ok(br0.major, exp_cond)
+                && check_cp(tc, br0.true_branch, vn)?
+                && check_cp(tc, br0.false_branch, zero_c)?
+        };
+        if !char_of_nat_ok {
             return Err(pin_err(
                 "`Char.ofNat` body violates canonical Unicode scalar value conversion",
             ));
@@ -473,8 +511,11 @@ pub(crate) fn check_uint8_array_bytearray_strict(
                 "`ByteArray.IsValidUTF8.intro` requires pinned `Char` and `Eq`",
             ));
         };
-        let (utf8_enc_n, _) =
+        let (utf8_enc_n, utf8_enc_d) =
             idx.require_path(view, &["List", "utf8Encode"], "ByteArray.IsValidUTF8.intro")?;
+        if !utf8_enc_d.level_params.is_empty() {
+            return Err(pin_err("`List.utf8Encode` must have 0 level params"));
+        }
         let l1 = tc.level_one();
         let (ba_c, char_c) = (tc.mk_const(ba_n, &[]), tc.mk_const(char_id, &[]));
         let list_char = tc.call_lvls(list.list, &[0], &[char_c]);
@@ -588,7 +629,7 @@ pub(crate) fn check_uint8_array_bytearray_strict(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn verify_utf8_encode_chain(
+pub(crate) fn verify_utf8_encode_chain(
     view: &AuditProgramView<'_>,
     idx: &AuditDeclIndex,
     tc: &mut PinTc<'_>,
@@ -618,18 +659,27 @@ fn verify_utf8_encode_chain(
         ));
     };
 
-    let (u8_of_nat_n, _) = idx.require_path(view, &["UInt8", "ofNat"], "List.utf8Encode")?;
-    let (enc_char_n, _) =
+    let (u8_of_nat_n, u8_of_nat_d) =
+        idx.require_path(view, &["UInt8", "ofNat"], "List.utf8Encode")?;
+    let (enc_char_n, enc_char_d) =
         idx.require_path(view, &["String", "utf8EncodeChar"], "List.utf8Encode")?;
-    let (append_n, _) = idx.require_path(view, &["List", "append"], "List.utf8Encode")?;
-    let (concat_n, _) = idx.require_path(view, &["List", "concat"], "List.utf8Encode")?;
-    let (flat_map_n, _) = idx.require_path(view, &["List", "flatMap"], "List.utf8Encode")?;
-    let (to_ba_n, _) = idx.require_path(view, &["List", "toByteArray"], "List.utf8Encode")?;
-    let (to_ba_loop_n, _) =
-        idx.require_path(view, &["List", "toByteArray", "loop"], "List.utf8Encode")?;
-    let (utf8_enc_n, _) = idx.require_path(view, &["List", "utf8Encode"], "String.ofList")?;
-    let (arr_mk_n, _) = idx.require_path(view, &["Array", "mk"], "List.utf8Encode")?;
-    let (ba_mk_n, _) = idx.require_path(view, &["ByteArray", "mk"], "List.utf8Encode")?;
+    let (append_n, append_d) = idx.require_path(view, &["List", "append"], "List.utf8Encode")?;
+    let (flat_map_n, flat_map_d) =
+        idx.require_path(view, &["List", "flatMap"], "List.utf8Encode")?;
+    let (utf8_enc_n, utf8_enc_d) =
+        idx.require_path(view, &["List", "utf8Encode"], "String.ofList")?;
+    let (arr_mk_n, arr_mk_d) = idx.require_path(view, &["Array", "mk"], "List.utf8Encode")?;
+    let (ba_mk_n, ba_mk_d) = idx.require_path(view, &["ByteArray", "mk"], "List.utf8Encode")?;
+    check_def_lparams(u8_of_nat_d, "UInt8.ofNat", 0)?;
+    check_def_lparams(enc_char_d, "String.utf8EncodeChar", 0)?;
+    check_def_lparams(append_d, "List.append", 1)?;
+    check_def_lparams(flat_map_d, "List.flatMap", 2)?;
+    check_def_lparams(utf8_enc_d, "List.utf8Encode", 0)?;
+    if arr_mk_d.level_params.len() != 1 || !ba_mk_d.level_params.is_empty() {
+        return Err(pin_err(
+            "`Array.mk` (1 level param) and `ByteArray.mk` (0 level params) have invalid universe arity",
+        ));
+    }
 
     let (nat_c, u8_c, char_c, ba_c) = (
         tc.mk_const(nat.nat, &[]),
@@ -717,7 +767,7 @@ fn verify_utf8_encode_chain(
         }
     }
 
-    // 3. `List.append` & `List.concat` at abstract `α : Type 0`.
+    // 3. `List.append` at abstract `α : Type 0`.
     {
         let va = tc.push_local(type0);
         let (list_a, nil_a, cons_a) = (
@@ -725,17 +775,13 @@ fn verify_utf8_encode_chain(
             tc.call_lvls(list.nil, &[0], &[va]),
             tc.call_lvls(list.cons, &[0], &[va]),
         );
-        let (vx, vy, vxs, vys) = (
-            tc.push_local(va),
+        let (vx, vxs, vys) = (
             tc.push_local(va),
             tc.push_local(list_a),
             tc.push_local(list_a),
         );
         let cons_x_xs = tc.apps(cons_a, &[vx, vxs]);
-        let (app_c, cat_c) = (
-            tc.call_lvls(append_n, &[0], &[va]),
-            tc.call_lvls(concat_n, &[0], &[va]),
-        );
+        let app_c = tc.call_lvls(append_n, &[0], &[va]);
         let (app_nil, app_cons, app_xs_ys) = (
             tc.apps(app_c, &[nil_a, vys]),
             tc.apps(app_c, &[cons_x_xs, vys]),
@@ -747,19 +793,10 @@ fn verify_utf8_encode_chain(
                 "`List.append` violates canonical list concatenation equations",
             ));
         }
-        let (cat_nil, singleton_x, cat_cons, cat_xs_y) = (
-            tc.apps(cat_c, &[nil_a, vx]),
-            tc.apps(cons_a, &[vx, nil_a]),
-            tc.apps(cat_c, &[cons_x_xs, vy]),
-            tc.apps(cat_c, &[vxs, vy]),
-        );
-        let cons_x_cat = tc.apps(cons_a, &[vx, cat_xs_y]);
-        if !tc.eq_ok(cat_nil, singleton_x) || !tc.eq_ok(cat_cons, cons_x_cat) {
-            return Err(pin_err("`List.concat` violates canonical snoc equations"));
-        }
     }
 
-    // 4. `List.flatMap`, `List.toByteArray(.loop)`, and `List.utf8Encode`.
+    // 4. `List.flatMap` and `List.utf8Encode` (supports both Lean >= 4.38 direct
+    //    `ByteArray.mk (Array.mk UInt8 (List.flatMap ...))` and Lean 4.36/4.37 `List.toByteArray`).
     let (list_char, list_u8, nil_u8, cons_u8) = (
         tc.call_lvls(list.list, &[0], &[char_c]),
         tc.call_lvls(list.list, &[0], &[u8_c]),
@@ -790,6 +827,44 @@ fn verify_utf8_encode_chain(
             return Err(pin_err(
                 "`List.flatMap` violates canonical flatMap equations",
             ));
+        }
+    }
+    let vl = tc.push_local(list_char);
+    let lhs = tc.call(utf8_enc_n, &[vl]);
+    let enc_fn = tc.mk_const(enc_char_n, &[]);
+    let bytes = tc.call_lvls(flat_map_n, &[0, 0], &[char_c, u8_c, enc_fn, vl]);
+    let arr_bytes = tc.call_lvls(arr_mk_n, &[0], &[u8_c, bytes]);
+    let direct_rhs = tc.call(ba_mk_n, &[arr_bytes]);
+    if tc.eq_ok(lhs, direct_rhs) {
+        return Ok(utf8_enc_n);
+    }
+
+    let (concat_n, concat_d) = idx.require_path(view, &["List", "concat"], "List.utf8Encode")?;
+    let (to_ba_n, to_ba_d) = idx.require_path(view, &["List", "toByteArray"], "List.utf8Encode")?;
+    let (to_ba_loop_n, to_ba_loop_d) =
+        idx.require_path(view, &["List", "toByteArray", "loop"], "List.utf8Encode")?;
+    check_def_lparams(concat_d, "List.concat", 1)?;
+    check_def_lparams(to_ba_d, "List.toByteArray", 0)?;
+    check_def_lparams(to_ba_loop_d, "List.toByteArray.loop", 0)?;
+    {
+        let va = tc.push_local(type0);
+        let (list_a, nil_a, cons_a) = (
+            tc.call_lvls(list.list, &[0], &[va]),
+            tc.call_lvls(list.nil, &[0], &[va]),
+            tc.call_lvls(list.cons, &[0], &[va]),
+        );
+        let (vx, vy, vxs) = (tc.push_local(va), tc.push_local(va), tc.push_local(list_a));
+        let cons_x_xs = tc.apps(cons_a, &[vx, vxs]);
+        let cat_c = tc.call_lvls(concat_n, &[0], &[va]);
+        let (cat_nil, singleton_x, cat_cons, cat_xs_y) = (
+            tc.apps(cat_c, &[nil_a, vx]),
+            tc.apps(cons_a, &[vx, nil_a]),
+            tc.apps(cat_c, &[cons_x_xs, vy]),
+            tc.apps(cat_c, &[vxs, vy]),
+        );
+        let cons_x_cat = tc.apps(cons_a, &[vx, cat_xs_y]);
+        if !tc.eq_ok(cat_nil, singleton_x) || !tc.eq_ok(cat_cons, cons_x_cat) {
+            return Err(pin_err("`List.concat` violates canonical snoc equations"));
         }
     }
     {
@@ -823,17 +898,11 @@ fn verify_utf8_encode_chain(
             ));
         }
     }
-    {
-        let vl = tc.push_local(list_char);
-        let lhs = tc.call(utf8_enc_n, &[vl]);
-        let enc_fn = tc.mk_const(enc_char_n, &[]);
-        let bytes = tc.call_lvls(flat_map_n, &[0, 0], &[char_c, u8_c, enc_fn, vl]);
-        let rhs = tc.call(to_ba_n, &[bytes]);
-        if !tc.eq_ok(lhs, rhs) {
-            return Err(pin_err(
-                "`List.utf8Encode` body does not match `List.toByteArray (List.flatMap String.utf8EncodeChar l)`",
-            ));
-        }
+    let rhs = tc.call(to_ba_n, &[bytes]);
+    if !tc.eq_ok(lhs, rhs) {
+        return Err(pin_err(
+            "`List.utf8Encode` body does not match `List.toByteArray (List.flatMap String.utf8EncodeChar l)`",
+        ));
     }
     Ok(utf8_enc_n)
 }

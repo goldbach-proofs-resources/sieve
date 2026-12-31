@@ -1507,7 +1507,7 @@ impl Check<'_> {
             if self.p.v320 {
                 if let Val::Str(si) = self.node(a) {
                     if cur_sname == self.prim.string && cur_i == 0 {
-                        if let Err(err) = self.validate_string() {
+                        if let Err(err) = self.validate_string_lit(si) {
                             self.fail_v(err);
                             return CoreRes::ERR;
                         }

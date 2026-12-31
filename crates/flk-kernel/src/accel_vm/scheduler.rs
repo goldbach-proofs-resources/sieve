@@ -876,7 +876,12 @@ fn compute_pin_end(
     }
     let extra = &extra[..extra_len];
     let mut pin_end = 0usize;
+    let utf8_valid_after = prim.utf8_encode_valid_after;
     for (gi, &g) in groups.iter().enumerate() {
+        if utf8_valid_after != u32::MAX && g.first <= utf8_valid_after {
+            pin_end = pin_end.max(gi + 1);
+            continue;
+        }
         for ix in g.first..g.end {
             let d = program.decls[ix as usize];
             let tracked =
@@ -4281,5 +4286,96 @@ mod locality_scheduler_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arena::intern::{ExprInput, GlobalArena};
+    use crate::source::OwnedProgram;
+    use crate::types::{Decl, LevelId, LevelNode, NameId};
+    use crate::CheckPolicy;
+
+    fn intern_path(a: &mut GlobalArena, segs: &[&str]) -> NameId {
+        let mut cur = NameId::ANONYMOUS;
+        for &s in segs {
+            cur = a.intern_name_str(cur, s);
+        }
+        cur
+    }
+
+    #[test]
+    fn issue589_compute_pin_end_advances_past_utf8_encode_valid_after() {
+        let mut a = GlobalArena::new_uninterned();
+        let prop = a.intern_expr(ExprInput::Sort(LevelId::ZERO));
+        let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_expr(ExprInput::Sort(l1));
+
+        let n_nat = intern_path(&mut a, &["Nat"]);
+        a.push_decl(Decl::Axiom {
+            name: n_nat,
+            level_params: Box::default(),
+            ty: type0,
+            is_unsafe: false,
+        });
+        let n_ba = intern_path(&mut a, &["ByteArray"]);
+        a.push_decl(Decl::Axiom {
+            name: n_ba,
+            level_params: Box::default(),
+            ty: type0,
+            is_unsafe: false,
+        });
+        let n_semi = intern_path(&mut a, &["semiOutParam"]);
+        a.push_decl(Decl::Axiom {
+            name: n_semi,
+            level_params: Box::default(),
+            ty: type0,
+            is_unsafe: false,
+        });
+        for i in 0..1_100usize {
+            let nm = intern_path(
+                &mut a,
+                &["Mod", &format!("Sub{}", i % 7), &format!("d_{i}")],
+            );
+            a.push_decl(Decl::Axiom {
+                name: nm,
+                level_params: Box::default(),
+                ty: prop,
+                is_unsafe: false,
+            });
+        }
+        a.finalize_readonly();
+
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let mut prim = Primitives::new(&view);
+        assert_eq!(prim.utf8_encode_valid_after, u32::MAX);
+        assert_eq!(
+            compute_pin_end(&view, &view.groups, &prim),
+            3,
+            "uncertified utf8_encode_valid_after (u32::MAX) must keep pin_end at synthesized prefix"
+        );
+
+        // When `prim.utf8_encode_valid_after` points to a later declaration `view.groups[50].first`,
+        // `compute_pin_end`, `try_related_order`, and `LocalityChunkPlan::build_with_related` MUST
+        // advance `pin_end` strictly past `utf8_encode_valid_after` so `AnyPlace` cannot reuse
+        // cached `memo[Val::Str].ty` from a group `> utf8_encode_valid_after` on an earlier group.
+        prim.utf8_encode_valid_after = view.groups[50].first;
+        assert_eq!(
+            compute_pin_end(&view, &view.groups, &prim),
+            51,
+            "compute_pin_end must advance strictly past prim.utf8_encode_valid_after"
+        );
+        let (ord, pin_end) = try_related_order(&view, &view.groups, &prim)
+            .expect("RelatedOrder must still activate on >1024-decl arena");
+        assert_eq!(pin_end, 51);
+        assert_eq!(&ord[..51], &(0..51).collect::<Vec<_>>()[..]);
+
+        let plan = LocalityChunkPlan::build_with_related(&view, &view.groups, &prim, 4);
+        assert_eq!(
+            plan.any_place_from_decl, view.groups[51].first,
+            "AnyPlace boundary must sit strictly after prim.utf8_encode_valid_after"
+        );
     }
 }

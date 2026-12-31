@@ -438,61 +438,13 @@ impl Builder {
         let type0 = self.type0();
         let prop = self.prop();
 
-        // ByteArray : Type 0 | ByteArray.mk : ByteArray
+        // Canonical abstract `ByteArray : Type 0` (passes `validate_byte_array` so tests exercise
+        // `validate_string_expansion` directly rather than failing early on a toy inductive `ByteArray`).
         let ba_n = self.name(&["ByteArray"]);
         let ba_mk_n = self.name(&["ByteArray", "mk"]);
-        let ba_rec_n = self.name(&["ByteArray", "rec"]);
         let ba_c = self.cnst(ba_n, &[]);
-        let ba_mk_c = self.cnst(ba_mk_n, &[]);
-        let ba_mot = self.pi(&[ba_c], sort_u);
-        let ba_min = self.app(self.bvar(0), &[ba_mk_c]);
-        let ba_rec_ty = self.pi(
-            &[ba_mot, ba_min, ba_c],
-            self.app(self.bvar(2), &[self.bvar(0)]),
-        );
-        let ba_rhs = self.lam(&[ba_mot, ba_min], self.bvar(0));
-        self.push_inductive_block(
-            vec![InductiveInfo {
-                name: ba_n,
-                level_params: Box::new([]),
-                ty: type0,
-                num_params: 0,
-                num_indices: 0,
-                all: Box::new([ba_n]),
-                ctors: Box::new([ba_mk_n]),
-                num_nested: 0,
-                is_rec: false,
-                is_unsafe: false,
-                is_reflexive: false,
-            }],
-            vec![ConstructorInfo {
-                name: ba_mk_n,
-                level_params: Box::new([]),
-                ty: ba_c,
-                indep_ind: ba_n,
-                cidx: 0,
-                num_params: 0,
-                num_fields: 0,
-                is_unsafe: false,
-            }],
-            vec![RecursorInfo {
-                name: ba_rec_n,
-                level_params: Box::new([u_n]),
-                ty: ba_rec_ty,
-                all: Box::new([ba_n]),
-                num_params: 0,
-                num_indices: 0,
-                num_motives: 1,
-                num_minors: 1,
-                rules: Box::new([RecursorRule {
-                    ctor: ba_mk_n,
-                    nfields: 0,
-                    rhs: ba_rhs,
-                }]),
-                k: false,
-                is_unsafe: false,
-            }],
-        );
+        self.add_axiom(ba_n, Box::new([]), type0);
+        self.add_axiom(ba_mk_n, Box::new([]), ba_c);
 
         // ByteArray.IsValidUTF8 (b : ByteArray) : Prop | intro : ByteArray.IsValidUTF8 b
         let utf8_n = self.name(&["ByteArray", "IsValidUTF8"]);
@@ -1442,58 +1394,14 @@ fn issue366_forged_list_cons_fields_cannot_prove_false_with_zero_axioms() {
         b.lam(&[nat_c], b.app(char_mk_c, &[b.bvar(0)])),
     );
 
-    // Canonical `inductive ByteArray : Type 0 | mk : Nat -> ByteArray` + `ByteArray.IsValidUTF8`
+    // Abstract `axiom ByteArray : Type 0` + `axiom ByteArray.mk : Nat -> ByteArray` so
+    // `validate_string` passes and execution reaches `validate_string_expansion`'s `List.cons` check.
     let ba_n = b.name(&["ByteArray"]);
     let ba_mk_n = b.name(&["ByteArray", "mk"]);
-    let ba_rec_n = b.name(&["ByteArray", "rec"]);
     let ba_c = b.cnst(ba_n, &[]);
     let ba_mk_c = b.cnst(ba_mk_n, &[]);
-    let ba_mot = b.pi(&[ba_c], sort_v);
-    let ba_min = b.pi(&[nat_c], b.app(b.bvar(1), &[b.app(ba_mk_c, &[b.bvar(0)])]));
-    let ba_rec_ty = b.pi(&[ba_mot, ba_min, ba_c], b.app(b.bvar(2), &[b.bvar(0)]));
-    let ba_rhs = b.lam(&[ba_mot, ba_min, nat_c], b.app(b.bvar(1), &[b.bvar(0)]));
-    b.push_inductive_block(
-        vec![InductiveInfo {
-            name: ba_n,
-            level_params: Box::default(),
-            ty: type0,
-            num_params: 0,
-            num_indices: 0,
-            all: Box::new([ba_n]),
-            ctors: Box::new([ba_mk_n]),
-            num_nested: 0,
-            is_rec: false,
-            is_unsafe: false,
-            is_reflexive: false,
-        }],
-        vec![ConstructorInfo {
-            name: ba_mk_n,
-            level_params: Box::default(),
-            ty: b.pi(&[nat_c], ba_c),
-            indep_ind: ba_n,
-            cidx: 0,
-            num_params: 0,
-            num_fields: 1,
-            is_unsafe: false,
-        }],
-        vec![RecursorInfo {
-            name: ba_rec_n,
-            level_params: Box::new([v_n]),
-            ty: ba_rec_ty,
-            all: Box::new([ba_n]),
-            num_params: 0,
-            num_indices: 0,
-            num_motives: 1,
-            num_minors: 1,
-            rules: Box::new([RecursorRule {
-                ctor: ba_mk_n,
-                nfields: 1,
-                rhs: ba_rhs,
-            }]),
-            k: false,
-            is_unsafe: false,
-        }],
-    );
+    b.add_axiom(ba_n, Box::default(), type0);
+    b.add_axiom(ba_mk_n, Box::default(), b.pi(&[nat_c], ba_c));
 
     // Canonical `inductive ByteArray.IsValidUTF8 (b : ByteArray) : Prop | intro : ByteArray.IsValidUTF8 b`
     let utf8_n = b.name(&["ByteArray", "IsValidUTF8"]);

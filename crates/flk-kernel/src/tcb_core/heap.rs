@@ -672,6 +672,11 @@ pub(crate) struct Heap {
     /// Memoized Lean `v4.38` (`#16896`) `is_unit_like` results (`type_val -> bool`) for
     /// recursive unit-like eta without exponential blowup on deeply nested structs.
     pub(crate) unit_like: Map<V, bool>,
+    /// String literal indices already constructively verified via Tier-2 Ring 0 witness
+    /// (`List.utf8Encode [Char.ofNat c_0, ...] ≡ ByteArray.mk (Array.mk [UInt8.ofNat b_0, ...])`),
+    /// mapped to `min_limit_after` so out-of-order `RelatedOrder` checking preserves strict
+    /// prefix visibility (`self.limit > valid_after`). Empty (zero allocation) on Tier-1 runs.
+    pub(crate) verified_str_lits: Map<u32, u32>,
     pub(crate) levels: Levels,
     pub(crate) telescopes: TelescopeTable,
     pub(crate) accel_l1: crate::accel_vm::WorkerAccelCache,
@@ -958,6 +963,7 @@ impl Heap {
             equal: EqCache::with_bits(eq_bits),
             checked_binders: Vec::new(),
             unit_like: Map::default(),
+            verified_str_lits: Map::default(),
             levels: Levels::new(),
             telescopes: TelescopeTable::new(),
             accel_l1: crate::accel_vm::WorkerAccelCache::new(),
@@ -1101,6 +1107,11 @@ impl Heap {
         } else {
             self.k_impure_core.clear();
         }
+        if self.verified_str_lits.capacity() > 1_024 {
+            self.verified_str_lits = Map::default();
+        } else {
+            self.verified_str_lits.clear();
+        }
         self.args.clear();
         let args_cap = ids_cap.saturating_mul(2);
         if self.args.capacity() > args_cap {
@@ -1197,6 +1208,7 @@ impl Heap {
             && self.args.is_empty()
             && self.memo_src.is_empty()
             && self.k_impure_core.is_empty()
+            && self.verified_str_lits.is_empty()
             && self.big.is_empty()
             && self.unit_like.is_empty()
             && self.unique == 0
@@ -1488,6 +1500,9 @@ impl Heap {
     /// without a full `Heap::clear()`.
     #[inline]
     pub(crate) fn invalidate_prefix_caches(&mut self) {
+        if !self.verified_str_lits.is_empty() {
+            self.verified_str_lits.clear();
+        }
         if self.fast_prefix_cache.is_some()
             || self.slow_prefix_cache.is_some()
             || self.proj_step_cache.is_some()

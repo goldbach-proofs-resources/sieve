@@ -642,6 +642,12 @@ impl Levels {
         self.intern_list(&args)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn level_arity_err() -> V2Error {
+        V2Error::invalid("LEVEL_ARITY", "universe parameter arity mismatch")
+    }
+
     pub(crate) fn instantiate(&mut self, p: &ProgramView<'_>, l: U, s: u32) -> R<U> {
         if l == 0 {
             return Ok(0);
@@ -675,7 +681,11 @@ impl Levels {
                         format!("undeclared universe {}", p.display_name(name.0)),
                     ));
                 };
-                self.lists.get(vs)[i]
+                self.lists
+                    .get(vs)
+                    .get(i)
+                    .copied()
+                    .ok_or_else(Self::level_arity_err)?
             }
             LevelNode::Succ(x) => {
                 let a = self.instantiate_inner(p, x.0, s, depth + 1)?;
@@ -735,7 +745,11 @@ impl Levels {
                                 format!("undeclared universe {}", p.display_name(name.0)),
                             ));
                         };
-                        self.lists.get(vs)[i]
+                        self.lists
+                            .get(vs)
+                            .get(i)
+                            .copied()
+                            .ok_or_else(Self::level_arity_err)?
                     }
                     LevelNode::Succ(x) => {
                         let a = if x.0 == 0 { 0 } else { self.done[&(x.0, s)] };
@@ -808,34 +822,67 @@ impl Levels {
         };
         if perm != PERM_GENERAL {
             let r = if perm == PERM_IDENTITY {
+                if self.lists.get(vs).len() != p.decl_lists.get(params).len() {
+                    return Err(Self::level_arity_err());
+                }
                 vs
             } else {
                 let len = perm >> 28;
                 let vs_slice = self.lists.get(vs);
                 match len {
                     1 => {
-                        let u0 = vs_slice[(perm & 0x7F) as usize];
+                        let u0 = vs_slice
+                            .get((perm & 0x7F) as usize)
+                            .copied()
+                            .ok_or_else(Self::level_arity_err)?;
                         self.intern_singleton(u0)
                     }
                     2 => {
-                        let u0 = vs_slice[(perm & 0x7F) as usize];
-                        let u1 = vs_slice[((perm >> 7) & 0x7F) as usize];
+                        let u0 = vs_slice
+                            .get((perm & 0x7F) as usize)
+                            .copied()
+                            .ok_or_else(Self::level_arity_err)?;
+                        let u1 = vs_slice
+                            .get(((perm >> 7) & 0x7F) as usize)
+                            .copied()
+                            .ok_or_else(Self::level_arity_err)?;
                         self.intern_pair(u0, u1)
                     }
                     3 => {
                         let buf = [
-                            vs_slice[(perm & 0x7F) as usize],
-                            vs_slice[((perm >> 7) & 0x7F) as usize],
-                            vs_slice[((perm >> 14) & 0x7F) as usize],
+                            vs_slice
+                                .get((perm & 0x7F) as usize)
+                                .copied()
+                                .ok_or_else(Self::level_arity_err)?,
+                            vs_slice
+                                .get(((perm >> 7) & 0x7F) as usize)
+                                .copied()
+                                .ok_or_else(Self::level_arity_err)?,
+                            vs_slice
+                                .get(((perm >> 14) & 0x7F) as usize)
+                                .copied()
+                                .ok_or_else(Self::level_arity_err)?,
                         ];
                         self.intern_list(&buf)
                     }
                     _ => {
                         let buf = [
-                            vs_slice[(perm & 0x7F) as usize],
-                            vs_slice[((perm >> 7) & 0x7F) as usize],
-                            vs_slice[((perm >> 14) & 0x7F) as usize],
-                            vs_slice[((perm >> 21) & 0x7F) as usize],
+                            vs_slice
+                                .get((perm & 0x7F) as usize)
+                                .copied()
+                                .ok_or_else(Self::level_arity_err)?,
+                            vs_slice
+                                .get(((perm >> 7) & 0x7F) as usize)
+                                .copied()
+                                .ok_or_else(Self::level_arity_err)?,
+                            vs_slice
+                                .get(((perm >> 14) & 0x7F) as usize)
+                                .copied()
+                                .ok_or_else(Self::level_arity_err)?,
+                            vs_slice
+                                .get(((perm >> 21) & 0x7F) as usize)
+                                .copied()
+                                .ok_or_else(Self::level_arity_err)?,
                         ];
                         self.intern_list(&buf)
                     }
@@ -2142,5 +2189,120 @@ mod tests {
         let u2_plus_81 = lvls2.succ(u2_plus_80);
         let lhs2_too_high = lvls2.max(u2_plus_81, v2);
         assert!(!lvls2.leq(lhs2_too_high, d2).unwrap());
+    }
+
+    #[test]
+    fn issue589_level_instantiate_and_apply_valid_arity_accepts() {
+        use crate::arena::intern::GlobalArena;
+        use crate::types::{Decl, LevelId, LevelNode, NameId};
+        use crate::{CheckPolicy, OwnedProgram};
+
+        let mut a = GlobalArena::new();
+        let u = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let v = a.intern_name_str(NameId::ANONYMOUS, "v");
+        let lu = a.intern_level(LevelNode::Param(u));
+        let lv = a.intern_level(LevelNode::Param(v));
+        let prop = a.intern_sort(LevelId::ZERO);
+        let d2 = a.intern_name_str(NameId::ANONYMOUS, "D2");
+        a.push_decl(Decl::Axiom {
+            name: d2,
+            level_params: Box::new([u, v]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let c_id = a.intern_const(d2, &[lu, lv]);
+        let c_swap = a.intern_const(d2, &[lv, lu]);
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let p = owned.view(&a);
+        let params2 = p.get(d2.0).unwrap().params;
+        let xs_id = p.expr(c_id.0).b();
+        let xs_swap = p.expr(c_swap.0).b();
+
+        let mut lvls = Levels::new();
+        let k1 = lvls.param(10);
+        let k2 = lvls.param(20);
+        let us2 = lvls.intern_pair(k1, k2);
+        let sub = lvls.bind(params2, us2);
+        assert_eq!(lvls.instantiate(&p, lv.0, sub).unwrap(), k2);
+        assert_eq!(lvls.apply(&p, xs_id, sub).unwrap(), us2);
+        let sw = lvls.apply(&p, xs_swap, sub).unwrap();
+        assert_eq!(lvls.lists.get(sw), &[k2, k1]);
+    }
+
+    #[test]
+    fn issue589_level_instantiate_and_apply_reject_arity_mismatch_without_panic() {
+        use crate::arena::intern::GlobalArena;
+        use crate::types::{Decl, LevelId, LevelNode, NameId};
+        use crate::{CheckPolicy, OwnedProgram};
+
+        let mut a = GlobalArena::new();
+        let u = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let v = a.intern_name_str(NameId::ANONYMOUS, "v");
+        let lu = a.intern_level(LevelNode::Param(u));
+        let lv = a.intern_level(LevelNode::Param(v));
+        // Build a deep level `Succ^(NATIVE_DEPTH_LIMIT + 8)(v)` to also hit `instantiate_iter`.
+        let mut deep_v = lv;
+        for _ in 0..(NATIVE_DEPTH_LIMIT + 8) {
+            deep_v = a.intern_level(LevelNode::Succ(deep_v));
+        }
+        let prop = a.intern_sort(LevelId::ZERO);
+        let d2 = a.intern_name_str(NameId::ANONYMOUS, "D2");
+        a.push_decl(Decl::Axiom {
+            name: d2,
+            level_params: Box::new([u, v]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let c_id = a.intern_const(d2, &[lu, lv]);
+        let c_p1 = a.intern_const(d2, &[lv]);
+        let c_p2 = a.intern_const(d2, &[lv, lu]);
+        let c_p3 = a.intern_const(d2, &[lu, lv, lu]);
+        let c_p4 = a.intern_const(d2, &[lu, lu, lu, lv]);
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let p = owned.view(&a);
+        let params2 = p.get(d2.0).unwrap().params;
+
+        let mut lvls = Levels::new();
+        let k1 = lvls.param(10);
+        let us1 = lvls.intern_singleton(k1);
+        let us3 = lvls.intern_list(&[k1, k1, k1]);
+        let sub_empty = lvls.bind(params2, 0);
+        let sub_short = lvls.bind(params2, us1);
+        let sub_long = lvls.bind(params2, us3);
+
+        for (label, res) in [
+            (
+                "instantiate_inner_empty",
+                lvls.instantiate(&p, lu.0, sub_empty),
+            ),
+            (
+                "instantiate_inner_short",
+                lvls.instantiate(&p, lv.0, sub_short),
+            ),
+            (
+                "instantiate_iter_short",
+                lvls.instantiate(&p, deep_v.0, sub_short),
+            ),
+        ] {
+            let err = res
+                .expect_err(&format!("{label} must fail with LEVEL_ARITY"))
+                .into_kernel_error();
+            assert_eq!(err.code, "LEVEL_ARITY", "{label}: {err:?}");
+        }
+        for (label, c, sub) in [
+            ("apply_id_short", c_id, sub_short),
+            ("apply_id_long", c_id, sub_long),
+            ("apply_perm1_short", c_p1, sub_short),
+            ("apply_perm2_short", c_p2, sub_short),
+            ("apply_perm3_short", c_p3, sub_short),
+            ("apply_perm4_short", c_p4, sub_short),
+        ] {
+            let xs = p.expr(c.0).b();
+            let err = lvls
+                .apply(&p, xs, sub)
+                .expect_err(&format!("{label} must fail with LEVEL_ARITY"))
+                .into_kernel_error();
+            assert_eq!(err.code, "LEVEL_ARITY", "{label}: {err:?}");
+        }
     }
 }
