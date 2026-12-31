@@ -909,6 +909,15 @@ impl DirectProgramBuilder {
     }
 
     #[inline]
+    pub fn intern_name_ascii(
+        &mut self,
+        parent: NameId,
+        s: crate::arena::names::AsciiNameBytes<'_>,
+    ) -> Result<NameId, KernelError> {
+        self.names.try_intern_ascii(parent, s, MAX_28BIT)
+    }
+
+    #[inline]
     pub fn intern_name_num(&mut self, parent: NameId, n: u64) -> Result<NameId, KernelError> {
         self.names.try_intern_num(parent, n, MAX_28BIT)
     }

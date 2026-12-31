@@ -1,7 +1,7 @@
 //! Compact flat-buffer hierarchical Lean name storage (`CompactNames`).
 //!
 //! Stores each hierarchical `Name` node in a 12-byte [`CompactName`] record paired with a
-//! single flat UTF-8 `String` segment buffer and a 4-byte-per-slot [`InternTable`] index,
+//! single flat UTF-8 `Vec<u8>` segment buffer and a 4-byte-per-slot [`InternTable`] index,
 //! eliminating per-name `Box<str>` heap allocations across `GlobalArena`, `DirectProgram`,
 //! `.olean`, `.kproof`, and `.flksnap`.
 
@@ -100,13 +100,100 @@ fn rehash_node(nodes: &[CompactName], bytes: &[u8], slot: u32) -> u64 {
     }
 }
 
+/// Sealed pure-safe witness that a byte slice contains exclusively 7-bit ASCII bytes
+/// (`< 0x80`, hence trivially valid UTF-8) without re-running `std::str::from_utf8` / AVX-512.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct AsciiNameBytes<'a>(&'a [u8]);
+
+impl<'a> AsciiNameBytes<'a> {
+    /// Borrow the underlying 7-bit ASCII bytes.
+    #[inline(always)]
+    pub fn as_bytes(self) -> &'a [u8] {
+        self.0
+    }
+
+    /// Pure-safe 8-byte SWAR scanner for an unescaped ASCII JSON string segment ending in
+    /// `"}}\n` inside a 64-byte window starting at `s_start`.
+    ///
+    /// Proves every returned byte lies in `0x20..=0x7F` (neither control, `"`, `\`, nor `>= 0x80`)
+    /// and returns `(witness, quote_offset_in_window)` in a single pass.
+    #[inline(always)]
+    pub fn scan_json_str_64(w: &'a [u8; 64], s_start: usize) -> Option<(Self, usize)> {
+        const HI: u64 = 0x8080_8080_8080_8080;
+        const LO_SPACE: u64 = 0x2020_2020_2020_2020;
+        const QUOTES: u64 = 0x2222_2222_2222_2222;
+        const BSLASH: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+        const ONES: u64 = 0x0101_0101_0101_0101;
+        const END_STR: u32 = u32::from_le_bytes(*b"\"}}\n");
+        let mut j = s_start;
+        while j <= 53 {
+            let x = u64::from_le_bytes([
+                w[j],
+                w[j + 1],
+                w[j + 2],
+                w[j + 3],
+                w[j + 4],
+                w[j + 5],
+                w[j + 6],
+                w[j + 7],
+            ]);
+            let q = x ^ QUOTES;
+            let s = x ^ BSLASH;
+            let bad = (x & HI)
+                | (x.wrapping_sub(LO_SPACE) & HI)
+                | (q.wrapping_sub(ONES) & !q & HI)
+                | (s.wrapping_sub(ONES) & !s & HI);
+            if bad == 0 {
+                j += 8;
+                continue;
+            }
+            j += (bad.trailing_zeros() >> 3) as usize;
+            let end4 = u32::from_le_bytes([w[j], w[j + 1], w[j + 2], w[j + 3]]);
+            return (end4 == END_STR).then_some((Self(&w[s_start..j]), j));
+        }
+        while j < 61 {
+            let b = w[j];
+            if b == b'"' {
+                let end4 = u32::from_le_bytes([w[j], w[j + 1], w[j + 2], w[j + 3]]);
+                return (end4 == END_STR).then_some((Self(&w[s_start..j]), j));
+            }
+            if b < 0x20 || b == b'\\' || b >= 0x80 {
+                return None;
+            }
+            j += 1;
+        }
+        None
+    }
+
+    /// Pure-safe 8-byte SWAR ASCII validator (zero AVX-512 / `vzeroupper` overhead).
+    #[inline(always)]
+    pub fn try_from_ascii(bytes: &'a [u8]) -> Option<Self> {
+        const HI: u64 = 0x8080_8080_8080_8080;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        let mut acc = 0u64;
+        for &c in chunks {
+            acc |= u64::from_le_bytes(c);
+        }
+        if (acc & HI) != 0 {
+            return None;
+        }
+        let mut racc = 0u8;
+        for &b in rem {
+            racc |= b;
+        }
+        ((racc & 0x80) == 0).then_some(Self(bytes))
+    }
+}
+
 /// Compact flat-buffer name table with exact `(parent, segment)` hash-consing backed by
 /// a 4-byte-per-slot [`InternTable`], O(delta) rollback, and optional post-parse shrinking
 /// via [`Self::finalize_special_index`].
 #[derive(Clone, Debug)]
 pub struct CompactNames {
     nodes: Vec<CompactName>,
-    bytes: String,
+    /// Flat UTF-8 byte buffer (invariant: every appended segment is valid UTF-8, either from
+    /// `&str` or a sealed [`AsciiNameBytes`] witness).
+    bytes: Vec<u8>,
     table: InternTable,
     lean_root: Option<u32>,
     lean_of_reduce_bool: Option<u32>,
@@ -149,7 +236,7 @@ impl CompactNames {
             a: 0,
             b: 0,
         });
-        let bytes = String::with_capacity(est_names.saturating_mul(6));
+        let bytes = Vec::with_capacity(est_names.saturating_mul(6));
         let table = InternTable::with_capacity(est_names);
         Self {
             nodes,
@@ -176,7 +263,7 @@ impl CompactNames {
             a: 0,
             b: 0,
         });
-        let mut bytes = String::new();
+        let mut bytes = Vec::new();
         if !prealloc_failed
             && est_names > 0
             && bytes.try_reserve(est_names.saturating_mul(6)).is_err()
@@ -230,7 +317,7 @@ impl CompactNames {
             a: 0,
             b: 0,
         });
-        let mut bytes = String::new();
+        let mut bytes = Vec::new();
         if est_bytes > 0 {
             let _ = bytes.try_reserve(est_bytes);
         }
@@ -310,15 +397,15 @@ impl CompactNames {
     }
 
     #[inline]
-    fn record_decline_cache(&mut self, id: u32, parent: u32, s: &str) {
-        if parent == 0 && s == "Lean" {
+    fn record_decline_cache(&mut self, id: u32, parent: u32, sb: &[u8]) {
+        if parent == 0 && sb == b"Lean" {
             self.lean_root = Some(id);
         } else if self.lean_root == Some(parent) {
-            if s == "ofReduceBool" {
+            if sb == b"ofReduceBool" {
                 self.lean_of_reduce_bool = Some(id);
-            } else if s == "ofReduceNat" {
+            } else if sb == b"ofReduceNat" {
                 self.lean_of_reduce_nat = Some(id);
-            } else if s == "trustCompiler" {
+            } else if sb == b"trustCompiler" {
                 self.lean_trust_compiler = Some(id);
             }
         }
@@ -339,10 +426,9 @@ impl CompactNames {
             let parent = NameId(node.parent_and_tag);
             let start = node.a as usize;
             let end = start + (node.b as usize);
-            Some(NameRef::Str {
-                parent,
-                s: &self.bytes[start..end],
-            })
+            let s = std::str::from_utf8(&self.bytes[start..end])
+                .expect("CompactNames stores valid UTF-8 segments");
+            Some(NameRef::Str { parent, s })
         }
     }
 
@@ -402,7 +488,7 @@ impl CompactNames {
             return false;
         }
         let eb = expected.as_bytes();
-        let bytes = self.bytes.as_bytes();
+        let bytes = self.bytes.as_slice();
         node.b as usize == eb.len()
             && &bytes[node.a as usize..node.a as usize + node.b as usize] == eb
     }
@@ -415,10 +501,7 @@ impl CompactNames {
         }
         let start = node.a as usize;
         let len = node.b as usize;
-        Some((
-            node.parent_and_tag,
-            &self.bytes.as_bytes()[start..start + len],
-        ))
+        Some((node.parent_and_tag, &self.bytes[start..start + len]))
     }
 
     #[inline]
@@ -448,7 +531,7 @@ impl CompactNames {
                 leaf_buckets.entry(lb).or_default().push(pi);
             }
         }
-        let bytes = self.bytes.as_bytes();
+        let bytes = self.bytes.as_slice();
         let mut matched = Vec::with_capacity(paths.len());
         for id in 1..self.nodes.len() {
             let node = self.nodes[id];
@@ -479,7 +562,7 @@ impl CompactNames {
         let sb = s.as_bytes();
         let hash = hash_name_str_bytes(parent.0, sb);
         let nodes = &self.nodes;
-        let bytes = self.bytes.as_bytes();
+        let bytes = self.bytes.as_slice();
         self.table
             .find(hash, |slot| {
                 let n = nodes[slot as usize];
@@ -500,12 +583,13 @@ impl CompactNames {
         Some(cur)
     }
 
-    /// Checked hash-consing for a `Str` name segment with explicit `max_names` ceiling.
-    #[inline]
-    pub fn try_intern_str(
+    /// Internal UTF-8-validated byte-slice interner shared by [`Self::try_intern_str`] and
+    /// [`Self::try_intern_ascii`]. Callers MUST only pass valid UTF-8 byte slices.
+    #[inline(always)]
+    fn try_intern_utf8_bytes(
         &mut self,
         parent: NameId,
-        s: &str,
+        sb: &[u8],
         max_names: usize,
     ) -> Result<NameId, KernelError> {
         debug_assert!(!self.finalized, "cannot intern into finalized CompactNames");
@@ -516,10 +600,9 @@ impl CompactNames {
                 format!("parent NameId({}) out of bounds", parent.0),
             ));
         }
-        let sb = s.as_bytes();
         let hash = hash_name_str_bytes(parent.0, sb);
         let nodes = &self.nodes;
-        let bytes = self.bytes.as_bytes();
+        let bytes = self.bytes.as_slice();
         let empty_idx = match self.table.find_or_slot(hash, |slot| {
             let n = nodes[slot as usize];
             n.parent_and_tag == parent.0
@@ -554,7 +637,7 @@ impl CompactNames {
 
         let start = self.bytes.len() as u32;
         let len = sb.len() as u32;
-        self.bytes.push_str(s);
+        self.bytes.extend_from_slice(sb);
         self.nodes.push(CompactName {
             parent_and_tag: parent.0,
             a: start,
@@ -562,11 +645,34 @@ impl CompactNames {
         });
         let id = next_id as u32;
         let nodes = &self.nodes;
-        let bytes = self.bytes.as_bytes();
+        let bytes = self.bytes.as_slice();
         self.table
             .insert_at_or_grow(empty_idx, hash, id, |slot| rehash_node(nodes, bytes, slot));
-        self.record_decline_cache(id, parent.0, s);
+        self.record_decline_cache(id, parent.0, sb);
         Ok(NameId(id))
+    }
+
+    /// Checked hash-consing for a `Str` name segment with explicit `max_names` ceiling.
+    #[inline]
+    pub fn try_intern_str(
+        &mut self,
+        parent: NameId,
+        s: &str,
+        max_names: usize,
+    ) -> Result<NameId, KernelError> {
+        self.try_intern_utf8_bytes(parent, s.as_bytes(), max_names)
+    }
+
+    /// Checked hash-consing for a sealed pure-ASCII [`AsciiNameBytes`] segment without
+    /// re-running `std::str::from_utf8`.
+    #[inline]
+    pub fn try_intern_ascii(
+        &mut self,
+        parent: NameId,
+        s: AsciiNameBytes<'_>,
+        max_names: usize,
+    ) -> Result<NameId, KernelError> {
+        self.try_intern_utf8_bytes(parent, s.as_bytes(), max_names)
     }
 
     /// Checked hash-consing for a `Num` name segment with explicit `max_names` ceiling.
@@ -617,7 +723,7 @@ impl CompactNames {
         });
         let id = next_id as u32;
         let nodes = &self.nodes;
-        let bytes = self.bytes.as_bytes();
+        let bytes = self.bytes.as_slice();
         self.table
             .insert_at_or_grow(empty_idx, hash, id, |slot| rehash_node(nodes, bytes, slot));
         Ok(NameId(id))
@@ -629,6 +735,14 @@ impl CompactNames {
         debug_assert!((parent.0 as usize) < self.nodes.len());
         self.try_intern_str(parent, s, MAX_NAME_ID_31BIT)
             .expect("CompactNames::intern_str capacity exceeded")
+    }
+
+    /// Zero-allocation-on-hit interning for a sealed pure-ASCII name segment.
+    #[inline]
+    pub fn intern_ascii(&mut self, parent: NameId, s: AsciiNameBytes<'_>) -> NameId {
+        debug_assert!((parent.0 as usize) < self.nodes.len());
+        self.try_intern_ascii(parent, s, MAX_NAME_ID_31BIT)
+            .expect("CompactNames::intern_ascii capacity exceeded")
     }
 
     /// Intern a `Num` name segment.
@@ -664,7 +778,7 @@ impl CompactNames {
         let sb = s.as_bytes();
         let hash = hash_name_str_bytes(parent.0, sb);
         let nodes = &self.nodes;
-        let bytes = self.bytes.as_bytes();
+        let bytes = self.bytes.as_slice();
         let empty_idx = match self.table.find_or_slot(hash, |slot| {
             let n = nodes[slot as usize];
             n.parent_and_tag == parent.0
@@ -685,7 +799,7 @@ impl CompactNames {
         }
         let start = self.bytes.len() as u32;
         let len = sb.len() as u32;
-        self.bytes.push_str(s);
+        self.bytes.extend_from_slice(sb);
         self.nodes.push(CompactName {
             parent_and_tag: parent.0,
             a: start,
@@ -693,10 +807,10 @@ impl CompactNames {
         });
         let id = next_id as u32;
         let nodes = &self.nodes;
-        let bytes = self.bytes.as_bytes();
+        let bytes = self.bytes.as_slice();
         self.table
             .insert_at_or_grow(empty_idx, hash, id, |slot| rehash_node(nodes, bytes, slot));
-        self.record_decline_cache(id, parent.0, s);
+        self.record_decline_cache(id, parent.0, sb);
         Ok(NameId(id))
     }
 
@@ -734,7 +848,7 @@ impl CompactNames {
         });
         let id = next_id as u32;
         let nodes = &self.nodes;
-        let bytes = self.bytes.as_bytes();
+        let bytes = self.bytes.as_slice();
         self.table
             .insert_at_or_grow(empty_idx, hash, id, |slot| rehash_node(nodes, bytes, slot));
         Ok(NameId(id))
@@ -748,7 +862,7 @@ impl CompactNames {
         }
         let mut table = InternTable::with_capacity(self.nodes.len());
         let nodes = &self.nodes;
-        let bytes = self.bytes.as_bytes();
+        let bytes = self.bytes.as_slice();
         for id in 1..nodes.len() as u32 {
             let h = rehash_node(nodes, bytes, id);
             table.insert_unique(h, id, |slot| rehash_node(nodes, bytes, slot));
@@ -768,14 +882,15 @@ impl CompactNames {
             self.nodes.len()
         );
         assert!(
-            bytes_len <= self.bytes.len() && self.bytes.is_char_boundary(bytes_len),
+            bytes_len <= self.bytes.len()
+                && (bytes_len == self.bytes.len() || (self.bytes[bytes_len] & 0xC0) != 0x80),
             "CompactNames::rollback bytes_len ({bytes_len}) out of bounds (<= {})",
             self.bytes.len()
         );
 
         let old_len = self.nodes.len();
         let nodes = &self.nodes;
-        let bytes = self.bytes.as_bytes();
+        let bytes = self.bytes.as_slice();
         self.table.rollback_range(
             1,
             names_len,
@@ -839,7 +954,7 @@ impl CompactNames {
             InternTable::with_capacity(keep_ids.len())
         };
         let nodes = &self.nodes;
-        let bytes = self.bytes.as_bytes();
+        let bytes = self.bytes.as_slice();
         for &id in keep_ids {
             if let Some((parent, seg)) = self.str_seg_bytes(id) {
                 let hash = hash_name_str_bytes(parent, seg);
@@ -1155,6 +1270,107 @@ mod tests {
         names.ensure_fully_indexed();
         assert_eq!(names.lookup_str(n_nat, "unrelated"), Some(n_other));
         assert_eq!(names.index_len(), names.len() - 1);
+    }
+
+    #[test]
+    fn ascii_name_bytes_swar_scanners_and_compact_names_parity() {
+        // 1. `try_from_ascii`: lengths 0..=25 (8-byte chunks + 0..7 tail) and high-bit rejection at every offset.
+        for len in 0..=25usize {
+            let valid: Vec<u8> = (0..len).map(|i| b'a' + (i as u8 % 26)).collect();
+            let witness = AsciiNameBytes::try_from_ascii(&valid).expect("pure ASCII must succeed");
+            assert_eq!(witness.as_bytes(), valid.as_slice());
+            for bad_pos in 0..len {
+                let mut invalid = valid.clone();
+                invalid[bad_pos] = 0x80;
+                assert_eq!(
+                    AsciiNameBytes::try_from_ascii(&invalid),
+                    None,
+                    "0x80 at offset {bad_pos} (len {len}) must fail"
+                );
+                invalid[bad_pos] = 0xFF;
+                assert_eq!(AsciiNameBytes::try_from_ascii(&invalid), None);
+            }
+        }
+
+        // 2. `scan_json_str_64`: empty, short, chunk-boundary, tail-boundary, and rejection of
+        //    control chars, backslash escapes, non-ASCII bytes, and wrong trailers.
+        let make_win = |s_start: usize, payload: &[u8], trailer: &[u8; 4]| -> [u8; 64] {
+            let mut w = [b' '; 64];
+            w[s_start..s_start + payload.len()].copy_from_slice(payload);
+            w[s_start + payload.len()..s_start + payload.len() + 4].copy_from_slice(trailer);
+            w
+        };
+        for &s_start in &[0usize, 17, 25, 28] {
+            for len in [
+                0usize,
+                1,
+                7,
+                8,
+                9,
+                15,
+                16,
+                24,
+                60usize.saturating_sub(s_start),
+            ] {
+                if s_start + len + 4 > 64 {
+                    continue;
+                }
+                let payload: Vec<u8> = (0..len).map(|i| b'A' + (i as u8 % 26)).collect();
+                let w = make_win(s_start, &payload, b"\"}}\n");
+                let (got, q_off) = AsciiNameBytes::scan_json_str_64(&w, s_start)
+                    .expect("valid ASCII JSON string ending in \"}}\\n must succeed");
+                assert_eq!(got.as_bytes(), payload.as_slice());
+                assert_eq!(q_off, s_start + len);
+
+                // Wrong trailer must fail (`\r` instead of `\n`).
+                let w_bad_tr = make_win(s_start, &payload, b"\"}}\r");
+                assert_eq!(AsciiNameBytes::scan_json_str_64(&w_bad_tr, s_start), None);
+
+                // Control char (`0x1F`), backslash (`\\`), and non-ASCII (`0x80`/`0xC3`) must fail.
+                if len > 0 {
+                    for &bad_byte in &[0x00u8, 0x1F, b'\\', 0x80, 0xC3, 0xFF] {
+                        let mut p_bad = payload.clone();
+                        p_bad[len / 2] = bad_byte;
+                        let wb = make_win(s_start, &p_bad, b"\"}}\n");
+                        assert_eq!(
+                            AsciiNameBytes::scan_json_str_64(&wb, s_start),
+                            None,
+                            "byte 0x{bad_byte:02x} at len={len} s_start={s_start} must bail"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. `CompactNames::{intern_ascii, try_intern_ascii}` parity with `intern_str`,
+        //    dedup, decline-axiom cache, Unicode coexistence, and rollback.
+        let mut names = CompactNames::new();
+        let w_lean = AsciiNameBytes::try_from_ascii(b"Lean").unwrap();
+        let w_tc = AsciiNameBytes::try_from_ascii(b"trustCompiler").unwrap();
+        let n_lean = names.intern_ascii(NameId::ANONYMOUS, w_lean);
+        assert_eq!(names.intern_str(NameId::ANONYMOUS, "Lean"), n_lean);
+        let n_uni = names.intern_str(n_lean, "αβγ");
+        let ckpt_len = names.len();
+        let ckpt_bytes = names.bytes_len();
+        let n_tc = names.try_intern_ascii(n_lean, w_tc, 16).unwrap();
+        assert!(names.is_decline_axiom(n_tc));
+        assert_eq!(
+            names.get(n_tc),
+            Some(NameRef::Str {
+                parent: n_lean,
+                s: "trustCompiler"
+            })
+        );
+        assert_eq!(
+            names.get(n_uni),
+            Some(NameRef::Str {
+                parent: n_lean,
+                s: "αβγ"
+            })
+        );
+        names.rollback(ckpt_len, ckpt_bytes);
+        assert!(!names.is_decline_axiom(n_tc));
+        assert_eq!(names.lookup_str(n_lean, "αβγ"), Some(n_uni));
     }
 
     #[test]

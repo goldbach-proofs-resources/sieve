@@ -471,6 +471,15 @@ impl GlobalArena {
     }
 
     #[inline]
+    pub fn intern_name_ascii(
+        &mut self,
+        parent: NameId,
+        s: crate::arena::names::AsciiNameBytes<'_>,
+    ) -> NameId {
+        self.names.intern_ascii(parent, s)
+    }
+
+    #[inline]
     pub fn intern_name_num(&mut self, parent: NameId, n: u64) -> NameId {
         self.names.intern_num(parent, n)
     }

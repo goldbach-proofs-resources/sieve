@@ -78,15 +78,16 @@ impl IdMap {
 
     /// Fast-path registration when `self.direct_len == Some(ext)`.
     /// Caller has already verified `self.direct_len == Some(ext)` so `ext` cannot duplicate an
-    /// existing ID. If `internal == ext`, advances `direct_len` in 2 instructions; otherwise
-    /// (semantic deduplication `internal < ext`) materializes the dense table cleanly.
+    /// existing ID. If `internal == ext`, advances `direct_len` in 2 instructions and returns
+    /// `true`; otherwise (semantic deduplication `internal < ext` or `ext == UNSET_ID`)
+    /// materializes the dense table cleanly and returns `false`.
     #[inline(always)]
-    pub(super) fn set_direct_unchecked_fresh(&mut self, ext: u32, internal: u32) {
+    pub(super) fn set_direct_unchecked_fresh(&mut self, ext: u32, internal: u32) -> bool {
         debug_assert_eq!(self.direct_len, Some(ext));
         if internal == ext && ext < UNSET_ID {
             self.direct_len = Some(ext + 1);
             self.count = (ext as usize) + 1;
-            return;
+            return true;
         }
         self.materialize_direct(ext as usize);
         if (ext as usize) < DENSE_ID_LIMIT {
@@ -96,6 +97,7 @@ impl IdMap {
             self.sparse.insert(u64::from(ext), internal);
         }
         self.count += 1;
+        false
     }
 
     #[inline(always)]
@@ -328,6 +330,16 @@ impl ExprIdMap {
 pub(super) trait NdjsonSink {
     fn set_format_version(&mut self, ver: Box<str>);
     fn intern_name_str(&mut self, parent: NameId, s: &str) -> Result<NameId, KernelError>;
+    #[inline]
+    fn intern_name_ascii(
+        &mut self,
+        parent: NameId,
+        s: crate::arena::names::AsciiNameBytes<'_>,
+    ) -> Result<NameId, KernelError> {
+        let utf8 = std::str::from_utf8(s.as_bytes())
+            .expect("AsciiNameBytes witness guarantees valid UTF-8");
+        self.intern_name_str(parent, utf8)
+    }
     fn intern_name_num(&mut self, parent: NameId, n: u64) -> Result<NameId, KernelError>;
     fn intern_level(&mut self, node: LevelNode) -> Result<LevelId, KernelError>;
     fn push_bvar(&mut self, idx: u32) -> Result<ExprId, KernelError>;
@@ -437,6 +449,15 @@ impl NdjsonSink for GlobalArena {
     #[inline]
     fn intern_name_str(&mut self, parent: NameId, s: &str) -> Result<NameId, KernelError> {
         Ok(GlobalArena::intern_name_str(self, parent, s))
+    }
+
+    #[inline]
+    fn intern_name_ascii(
+        &mut self,
+        parent: NameId,
+        s: crate::arena::names::AsciiNameBytes<'_>,
+    ) -> Result<NameId, KernelError> {
+        Ok(GlobalArena::intern_name_ascii(self, parent, s))
     }
 
     #[inline]
@@ -695,6 +716,15 @@ impl NdjsonSink for DirectProgramBuilder {
     #[inline]
     fn intern_name_str(&mut self, parent: NameId, s: &str) -> Result<NameId, KernelError> {
         DirectProgramBuilder::intern_name_str(self, parent, s)
+    }
+
+    #[inline]
+    fn intern_name_ascii(
+        &mut self,
+        parent: NameId,
+        s: crate::arena::names::AsciiNameBytes<'_>,
+    ) -> Result<NameId, KernelError> {
+        DirectProgramBuilder::intern_name_ascii(self, parent, s)
     }
 
     #[inline]
