@@ -990,6 +990,7 @@ impl<'a> Check<'a> {
 
     /// Zero-copy `Val::App` registration for `f` applied to `args[span_start..+span_len]` plus one extra arg.
     #[inline]
+    #[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
     pub(crate) fn reg_from_span_plus_one(
         &mut self,
         f: V,

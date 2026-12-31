@@ -56,6 +56,7 @@ mod direct;
 mod readback;
 mod session;
 mod source;
+pub(crate) mod topo;
 mod tx;
 mod verify_cache;
 

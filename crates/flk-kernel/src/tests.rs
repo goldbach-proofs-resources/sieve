@@ -2476,14 +2476,16 @@ fn issue446_type_ctor_chain_peel_and_prop_ctor_soundness() {
         let before_steps = c.steps;
         assert!(c.eq(app_l, app_r).unwrap(), "force_iter={force_iter}");
         let used_steps = c.steps - before_steps;
-        assert!(
-            used_steps < 50,
-            "deep Type ctor chain peel must resolve in O(1) steps (force_iter={force_iter}, used_steps={used_steps})"
-        );
+        if cfg!(feature = "accel-vm") {
+            assert!(
+                used_steps < 50,
+                "deep Type ctor chain peel must resolve in O(1) steps (force_iter={force_iter}, used_steps={used_steps})"
+            );
+        }
 
         // Direct non-speculative comparison (`!in_speculate`) must ALSO hit `peel_unary_type_ctor_chain`
         // rather than recursing through `eq_args` into `eq_iter` (preserving O(1) steps, purity, and UF union).
-        if !force_iter && NATIVE_DEPTH_LIMIT > 0 {
+        if cfg!(feature = "accel-vm") && !force_iter && NATIVE_DEPTH_LIMIT > 0 {
             let mut c_dir = Check::new(&view, prim.clone(), &nats);
             c_dir.limit = view.decls.len() as u32;
             let s_fn = c_dir.v(Val::Const(n_s.0, 0));
@@ -3625,7 +3627,7 @@ fn issue447_lazy_ctor_proj_chain_transparency_and_v320_projection_guards() {
             vb,
             "nested lazy ctor + KIND_PROJ1 chain must resolve to b0 (force_iter={force_iter})"
         );
-        if !force_iter && NATIVE_DEPTH_LIMIT > 0 {
+        if cfg!(feature = "accel-vm") && !force_iter && NATIVE_DEPTH_LIMIT > 0 {
             assert_eq!(
                 c.h.slots[call as usize].memo.wh_raw(),
                 0,
@@ -4306,7 +4308,7 @@ fn issue465_cold_error_sentinels_root_cache_apps_from_span_and_lazy_compare_path
     c.budget = saved_budget;
     assert_eq!(
         spec_res,
-        if NATIVE_DEPTH_LIMIT > 0 {
+        if cfg!(feature = "accel-vm") && NATIVE_DEPTH_LIMIT > 0 {
             Err(V2Error::BudgetExhausted)
         } else {
             Ok(None)
@@ -4319,7 +4321,7 @@ fn issue465_cold_error_sentinels_root_cache_apps_from_span_and_lazy_compare_path
     // Subsequent speculative and normal checks must succeed cleanly with zero stale error state.
     assert_eq!(
         c.speculate(fd3, fb, true).unwrap(),
-        if NATIVE_DEPTH_LIMIT > 0 {
+        if cfg!(feature = "accel-vm") && NATIVE_DEPTH_LIMIT > 0 {
             Some(false)
         } else {
             None
@@ -4468,6 +4470,7 @@ fn v6_route_a_app_interning_parity_across_all_arities_and_splits() {
     }
 }
 
+#[cfg(feature = "accel-vm")]
 #[test]
 fn issue509_match_ctor_field_src_saturated_seam_under_over_saturated_and_guards() {
     use crate::types::{

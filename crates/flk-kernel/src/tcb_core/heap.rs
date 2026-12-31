@@ -457,6 +457,7 @@ const _: () = assert!(std::mem::size_of::<SlowPrefixSlot>() == 64);
 
 /// Cached syntactic single-field extraction for `try_lazy_proj_def_chain`.
 /// Keyed by `(def_name, sname, field_idx, args_len)`; immutable per `ProgramView`.
+#[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ProjDefCacheSlot {
     pub(crate) key: u64,
@@ -470,9 +471,13 @@ pub(crate) struct ProjDefCacheSlot {
     pub(crate) peeled_flags: u32,
 }
 
+#[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
 pub(crate) const PROJ_DEF_BF_KNOWN_BIT: u32 = 1 << 29;
+#[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
 pub(crate) const PROJ_DEF_BF_BIT: u32 = 1 << 30;
+#[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
 pub(crate) const PROJ_DEF_EXTRA_BIT: u32 = 1 << 31;
+#[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
 pub(crate) const PROJ_DEF_PEELED_MASK: u32 = (1 << 24) - 1;
 
 pub(crate) enum EvalFrame {
@@ -1441,6 +1446,7 @@ impl Heap {
             .expect("fixed reg36_cache size")
     }
 
+    #[cfg(feature = "accel-vm")]
     #[cold]
     #[inline(never)]
     pub(crate) fn alloc_proj_def_cache() -> Box<[ProjDefCacheSlot; PROJ_DEF_LEN]> {
@@ -1507,6 +1513,7 @@ impl Heap {
             .expect("fixed head_ret_cache size")
     }
 
+    #[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
     #[cold]
     #[inline(never)]
     pub(crate) fn alloc_proj_step_cache() -> Box<[ProjStepSlot; PROJ_STEP_LEN]> {
