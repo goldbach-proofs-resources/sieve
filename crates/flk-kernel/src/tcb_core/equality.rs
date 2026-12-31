@@ -6,10 +6,9 @@ use rustc_hash::FxHashSet as Set;
 use crate::locals::merge;
 use crate::nat::{NatOp, NatStep};
 use crate::source::{
-    DeclKind, SrcNodeExt as _, BVAR_MASK, NAME_FLAG_CTOR, NAME_FLAG_DEF, NAME_FLAG_HAS_PROP_DOM,
-    NAME_FLAG_IND, NAME_FLAG_NOT_PROOF, NAME_FLAG_QUOT_ELIM, NAME_FLAG_REC, NAME_FLAG_REC_TYPE_FAM,
-    NAME_FLAG_STRUCT_CTOR, NAME_FLAG_THM, NAME_FLAG_TYPE_CTOR, NAME_FLAG_TYPE_IND, OPEN_LEVELS,
-    TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM, TAG_PI,
+    DeclKind, SrcNodeExt as _, BVAR_MASK, NAME_FLAG_DEF, NAME_FLAG_HAS_PROP_DOM, NAME_FLAG_IND,
+    NAME_FLAG_NOT_PROOF, NAME_FLAG_REC, NAME_FLAG_STRUCT_CTOR, NAME_FLAG_THM, NAME_FLAG_TYPE_CTOR,
+    OPEN_LEVELS, TAG_BVAR, TAG_LAM, TAG_PI,
 };
 use crate::{Check, Scope, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V};
 
@@ -272,45 +271,127 @@ impl Check<'_> {
         self.eq(a, b)
     }
 
-    /// Return true iff `f` is a constructor of an inductive family whose return type is
-    /// syntactically nonzero `Sort` (`returns_type == true`).
-    ///
-    /// Sound & complete for unary peeling: no application of such a constructor can ever
-    /// inhabit `Prop` or fire delta/iota/quot reduction.
+    #[cfg(not(feature = "accel-vm"))]
     #[inline(always)]
-    fn is_type_ctor_head(&self, f: V) -> bool {
-        matches!(
-            self.node(f),
-            Val::Const(k, _) if (self.p.name_flag(k) & NAME_FLAG_TYPE_CTOR) != 0
-        )
+    pub(crate) fn is_type_ctor_head(&self, _f: V) -> bool {
+        false
     }
 
-    /// Peel a pre-existing depth >= 2 chain of matching unary `Type`-valued constructor
-    /// applications (`C (C ... x) =?= C (C ... y)`), verifying `returns_type == true` once
-    /// per distinct constructor head. Outlined (`#[cold] #[inline(never)]`) so non-chain
-    /// comparisons incur zero code-size or register-pressure overhead in `compare`.
-    #[cold]
-    #[inline(never)]
-    fn peel_unary_type_ctor_chain(&self, mut cur_f: V, mut a: V, mut b: V) -> (V, V, u64) {
-        let mut peeled = 1u64;
-        while let (Val::App(f2, sa2, 1), Val::App(g2, sb2, 1)) = (self.node(a), self.node(b)) {
-            if f2 != g2 {
-                break;
-            }
-            if f2 != cur_f {
-                if !self.is_type_ctor_head(f2) {
-                    break;
-                }
-                cur_f = f2;
-            }
-            a = self.h.args[sa2 as usize];
-            b = self.h.args[sb2 as usize];
-            peeled += 1;
-            if a == b {
-                break;
-            }
-        }
-        (a, b, peeled)
+    #[cfg(not(feature = "accel-vm"))]
+    #[inline(always)]
+    pub(crate) fn peel_unary_type_ctor_chain(&self, _cur_f: V, a: V, b: V) -> (V, V, u64) {
+        (a, b, 0)
+    }
+
+    #[cfg(not(feature = "accel-vm"))]
+    #[inline(always)]
+    pub(crate) fn head_prop_dom(&self, _f: V) -> u64 {
+        0
+    }
+
+    #[cfg(not(feature = "accel-vm"))]
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn begin_spec_frame(&mut self) -> (u64, u64) {
+        (self.budget, self.budget)
+    }
+
+    #[cfg(not(feature = "accel-vm"))]
+    #[inline(always)]
+    pub(crate) fn speculate(&mut self, _a: V, _b: V, _congr: bool) -> R<Option<bool>> {
+        Ok(None)
+    }
+
+    #[cfg(not(feature = "accel-vm"))]
+    #[inline(always)]
+    pub(crate) fn speculate_inner(
+        &mut self,
+        _a: V,
+        _b: V,
+        _congr: bool,
+        _start_i: usize,
+        _skip_can_check: bool,
+    ) -> R<Option<bool>> {
+        Ok(None)
+    }
+
+    #[cfg(not(feature = "accel-vm"))]
+    #[inline(always)]
+    pub(crate) fn is_non_prop_type_val(&self, _ty: V) -> bool {
+        false
+    }
+
+    #[cfg(not(feature = "accel-vm"))]
+    #[inline(always)]
+    pub(crate) fn is_not_proof_proj(&self, _sname: u32, _fidx: u32) -> bool {
+        false
+    }
+
+    #[cfg(not(feature = "accel-vm"))]
+    #[inline(always)]
+    pub(crate) fn not_unit_like_val(&self, _v: V) -> bool {
+        false
+    }
+
+    #[cfg(not(feature = "accel-vm"))]
+    #[inline(always)]
+    pub(crate) fn not_proof_val(&self, _v: V) -> bool {
+        false
+    }
+
+    #[cfg(not(feature = "accel-vm"))]
+    #[inline(always)]
+    pub(crate) fn is_inert_for_whnf(&self, _v: V) -> bool {
+        false
+    }
+
+    #[cfg(not(feature = "accel-vm"))]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compare_path_scan_opt(
+        &mut self,
+        _a: V,
+        _b: V,
+        _spill_base: usize,
+        _path_len: usize,
+        _path0: (V, V),
+        _path1: (V, V),
+        _check_b: bool,
+        _check_a: bool,
+        _hb_head: V,
+        _ha_head: V,
+        _spec_failed: &mut bool,
+        _spec_skip: &mut u32,
+        _spec_backoff: &mut u32,
+    ) -> Option<bool> {
+        Some(false)
+    }
+
+    #[cfg(not(feature = "accel-vm"))]
+    #[inline(always)]
+    pub(crate) fn compare_scalar_compute_opt(
+        &mut self,
+        _a: &mut V,
+        _b: &mut V,
+        _observed: &mut bool,
+    ) -> Option<bool> {
+        Some(false)
+    }
+
+    #[cfg(not(feature = "accel-vm"))]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compare_separated_opt(
+        &mut self,
+        _a: V,
+        _b: V,
+        _ha: Option<u32>,
+        _hb: Option<u32>,
+        _local_steps: u64,
+        _spec_failed: bool,
+        _sep_tested: &mut bool,
+    ) -> Option<bool> {
+        Some(false)
     }
 
     #[inline(never)]
@@ -485,425 +566,8 @@ impl Check<'_> {
         }
     }
 
-    fn case_major(&self, v: V) -> Option<usize> {
-        let Val::Const(k, _) = self.node(self.head(v)) else {
-            return None;
-        };
-        match self.p.get(k)?.kind {
-            DeclKind::Rec(i) => self.p.recs[i as usize].checked_major(),
-            DeclKind::Def { rhs, .. } => {
-                let mut e = self.p.expr(rhs);
-                let mut binders = 0usize;
-                while e.tag() == TAG_LAM {
-                    binders += 1;
-                    e = self.p.expr(e.b());
-                }
-                if e.tag() != TAG_APP {
-                    return None;
-                }
-                let arg = self.p.expr(e.b());
-                if arg.tag() != TAG_BVAR {
-                    return None;
-                }
-                let mut arity = 0usize;
-                while e.tag() == TAG_APP {
-                    arity += 1;
-                    e = self.p.expr(e.a());
-                }
-                if e.tag() == TAG_CONST {
-                    if let DeclKind::Rec(i) = self.p.get(e.a())?.kind {
-                        if self.p.recs[i as usize]
-                            .checked_major()
-                            .and_then(|m| m.checked_add(1))
-                            == Some(arity)
-                        {
-                            return (arg.b() as usize)
-                                .checked_add(1)
-                                .and_then(|n| binders.checked_sub(n));
-                        }
-                    }
-                }
-                None
-            }
-            DeclKind::Axiom
-            | DeclKind::Thm(_)
-            | DeclKind::Opaque(_)
-            | DeclKind::Quot(_)
-            | DeclKind::Ind(_)
-            | DeclKind::Ctor(_) => None,
-        }
-    }
-
-    fn case_split(&self, a: V, b: V) -> bool {
-        let Some(pos) = self.case_major(a) else {
-            return false;
-        };
-        let Some(&major) = self.slice(a).get(pos) else {
-            return false;
-        };
-        if self.slice(b).get(pos) != Some(&major) {
-            return false;
-        }
-        match self.node(self.head(major)) {
-            Val::Const(c, _) => self.p.ctor(c).is_some(),
-            Val::Small(0) => true,
-            Val::Sort(_)
-            | Val::Local(..)
-            | Val::App(..)
-            | Val::Pi(..)
-            | Val::Lam(..)
-            | Val::Let(..)
-            | Val::Proj(..)
-            | Val::Small(_)
-            | Val::Big(_)
-            | Val::Str(_)
-            | Val::Bytes(_) => false,
-        }
-    }
-
-    fn different_tags(&self, x: V, y: V) -> bool {
-        if x == y || self.top(x) != 0 || self.top(y) != 0 {
-            return false;
-        }
-        match (self.node(self.head(x)), self.node(self.head(y))) {
-            (Val::Small(i), Val::Small(j)) => i != j,
-            (Val::Const(f, _), Val::Const(g, _)) if f != g => {
-                (self.p.name_flag(f) & NAME_FLAG_CTOR) != 0
-                    && (self.p.name_flag(g) & NAME_FLAG_CTOR) != 0
-            }
-            (Val::Const(..), Val::Const(..)) => {
-                self.slice(x).iter().zip(self.slice(y)).any(|(&l, &r)| {
-                    l != r && matches!((self.node(l), self.node(r)), (Val::Small(_), Val::Small(_)))
-                })
-            }
-            _ => false,
-        }
-    }
-
-    #[inline]
-    fn can_speculate_app(&self, a: V, b: V) -> bool {
-        self.can_speculate_app_from(a, b, 0)
-    }
-
-    fn can_speculate_app_from(&self, a: V, b: V, start_i: usize) -> bool {
-        let sa = self.slice(a);
-        let sb = self.slice(b);
-        if sa.len() != sb.len() {
-            return false;
-        }
-        let mut head_flags = 0u16;
-        if let Val::Const(n, _) = self.node(self.head(a)) {
-            let fl = self.p.name_flag(n);
-            head_flags = fl;
-            if (fl & crate::source::NAME_FLAG_DEF_TRIVIAL) != 0 {
-                if let Ok(d) = self.decl(n) {
-                    if let DeclKind::Def { fast, .. } = d.kind {
-                        if self.can_unfold_kind(d.kind)
-                            && fast.kind() != crate::source::DefFast::KIND_NONE
-                            && sa.len() >= fast.arity()
-                        {
-                            return false;
-                        }
-                    }
-                }
-            }
-            if (fl & NAME_FLAG_REC) != 0 {
-                if let Some(DeclKind::Rec(i)) = self.p.get(n).map(|d| d.kind) {
-                    let rec = &self.p.recs[i as usize];
-                    let Some(pos) = rec.checked_major() else {
-                        return false;
-                    };
-                    if sa.get(pos) != sb.get(pos) && (fl & NAME_FLAG_REC_TYPE_FAM) == 0 {
-                        return false;
-                    }
-                }
-            }
-        }
-        if !self.in_speculate {
-            return true;
-        }
-        let check_tags = self.top(a) != 0 && self.top(b) != 0;
-        let check_case = (head_flags & (NAME_FLAG_REC | NAME_FLAG_DEF)) != 0;
-        if !check_tags && !check_case {
-            return true;
-        }
-        let mut has_diff_lam = false;
-        for (&x, &y) in sa[start_i..].iter().zip(&sb[start_i..]) {
-            if x == y {
-                continue;
-            }
-            if check_tags && self.different_tags(x, y) {
-                return false;
-            }
-            if check_case
-                && !has_diff_lam
-                && (matches!(self.node(x), Val::Lam(..)) || matches!(self.node(y), Val::Lam(..)))
-            {
-                has_diff_lam = true;
-            }
-        }
-        !(has_diff_lam && self.case_split(a, b))
-    }
-
-    /// Universe-invariant `Prop` parameter bitmask for an application head `f`.
     #[inline(always)]
-    fn head_prop_dom(&self, f: V) -> u64 {
-        if let Val::Const(k, _) = self.node(f) {
-            if (self.p.name_flag(k) & NAME_FLAG_HAS_PROP_DOM) != 0 {
-                return self.p.prop_dom(k);
-            }
-        }
-        0
-    }
-
-    /// Collect differing non-`Prop` argument pairs for `(a, b)` ordered from highest cost to lowest
-    /// cost so `Vec::pop()` visits the cheapest (fastest-refuting) pair first, matching `eq_args`.
-    /// Also returns whether any differing argument was skipped via `prop_dom` (marking impurity).
-    fn collect_ordered_diff_args(&self, a: V, b: V) -> (Vec<(V, V)>, bool) {
-        let prop_mask = self.head_prop_dom(self.head(a));
-        let sa = self.slice(a);
-        let sb = self.slice(b);
-        let mut pairs: Vec<(V, V)> = Vec::new();
-        let mut skipped_prop = false;
-        for (i, (&x, &y)) in sa.iter().zip(sb.iter()).enumerate() {
-            if x != y {
-                if i < 64 && (prop_mask & (1u64 << i)) != 0 {
-                    skipped_prop = true;
-                    continue;
-                }
-                pairs.push((x, y));
-            }
-        }
-        if pairs.len() > 1 {
-            let numeric_head = self.numeric(a);
-            // Sort descending by cost so `pop()` yields cheapest first.
-            pairs.sort_by_key(|&(x, y)| std::cmp::Reverse(self.arg_pair_cost(x, y, numeric_head)));
-        }
-        (pairs, skipped_prop)
-    }
-
-    #[inline]
-    fn begin_spec_frame(&mut self) -> (u64, u64) {
-        let saved_budget = self.budget;
-        let spec_budget = self.steps.saturating_add(3072).min(saved_budget);
-        self.in_speculate = true;
-        self.spec_depth = 1;
-        self.budget = spec_budget;
-        (saved_budget, spec_budget)
-    }
-
-    pub(crate) fn speculate(&mut self, a: V, b: V, congr: bool) -> R<Option<bool>> {
-        self.speculate_inner(a, b, congr, 0, false)
-    }
-
-    #[inline(never)]
-    fn speculate_inner(
-        &mut self,
-        a: V,
-        b: V,
-        congr: bool,
-        start_i: usize,
-        skip_can_check: bool,
-    ) -> R<Option<bool>> {
-        debug_assert!(self.last_err.is_none());
-        if self.depth >= NATIVE_DEPTH_LIMIT {
-            return Ok(None);
-        }
-        if congr && !skip_can_check && !self.can_speculate_app_from(a, b, start_i) {
-            return Ok(None);
-        }
-        if self.in_speculate {
-            if !congr {
-                return Ok(None);
-            }
-            let rem = self.budget.saturating_sub(self.steps);
-            if self.spec_depth == 1 && rem > 64 {
-                let sub_cap = rem / 2;
-                let saved_depth = self.depth;
-                let saved_impure = self.eq_impure;
-                let saved_budget = self.budget;
-                let sub_budget = self.steps.saturating_add(sub_cap).min(saved_budget);
-                self.eq_impure = false;
-                self.budget = sub_budget;
-                self.spec_depth = 2;
-                let opt = self.eq_args_opt_from(a, b, start_i);
-                let res = self.ok_opt(opt);
-                let child_impure = self.eq_impure;
-                let expired = self.steps >= sub_budget;
-                self.spec_depth = 1;
-                self.budget = saved_budget;
-                self.depth = saved_depth;
-                if self.steps >= saved_budget {
-                    self.eq_impure = saved_impure;
-                    return Err(V2Error::BudgetExhausted);
-                }
-                return match res {
-                    Ok(true) if !expired => {
-                        self.eq_impure = saved_impure || child_impure;
-                        Ok(Some(true))
-                    }
-                    Ok(false) if !expired => {
-                        self.eq_impure = saved_impure;
-                        Ok(Some(false))
-                    }
-                    Ok(_) | Err(V2Error::BudgetExhausted) => {
-                        self.eq_impure = saved_impure;
-                        if self.steps >= saved_budget {
-                            Err(V2Error::BudgetExhausted)
-                        } else {
-                            Ok(None)
-                        }
-                    }
-                    Err(e) => {
-                        self.eq_impure = saved_impure;
-                        Err(e)
-                    }
-                };
-            }
-            let saved_impure = self.eq_impure;
-            self.eq_impure = false;
-            let opt = self.eq_args_opt_from(a, b, start_i);
-            let res = self.ok_opt(opt);
-            let child_impure = self.eq_impure;
-            return match res {
-                Ok(true) => {
-                    self.eq_impure = saved_impure || child_impure;
-                    Ok(Some(true))
-                }
-                Ok(false) => {
-                    self.eq_impure = saved_impure;
-                    Ok(Some(false))
-                }
-                Err(e) => {
-                    self.eq_impure = saved_impure;
-                    Err(e)
-                }
-            };
-        }
-        let saved_steps = self.steps;
-        let saved_depth = self.depth;
-        let saved_impure = self.eq_impure;
-        self.eq_impure = false;
-        let (saved_budget, spec_budget) = self.begin_spec_frame();
-        let opt = if congr {
-            self.eq_args_opt_from(a, b, start_i)
-        } else {
-            self.eq_opt(a, b)
-        };
-        let res = self.ok_opt(opt);
-        let child_impure = self.eq_impure;
-        let expired = self.steps >= spec_budget;
-        self.in_speculate = false;
-        self.spec_depth = 0;
-        self.budget = saved_budget;
-        self.depth = saved_depth;
-        if self.steps >= saved_budget {
-            self.eq_impure = saved_impure;
-            return Err(V2Error::BudgetExhausted);
-        }
-        match res {
-            Ok(true) if !expired => {
-                self.eq_impure = saved_impure || child_impure;
-                Ok(Some(true))
-            }
-            Ok(false) if !expired => {
-                self.eq_impure = saved_impure;
-                Ok(Some(false))
-            }
-            Ok(_) | Err(V2Error::BudgetExhausted) => {
-                self.eq_impure = saved_impure;
-                // Abandoned speculation did not advance the outer comparison; charge a
-                // bounded slice so one failed trial cannot trip `steps >= 3072`, while
-                // repeated failed trials still escalate to `compute()` promptly.
-                self.steps = saved_steps.saturating_add(256);
-                if self.steps >= saved_budget {
-                    return Err(V2Error::BudgetExhausted);
-                }
-                Ok(None)
-            }
-            Err(e) => {
-                self.eq_impure = saved_impure;
-                Err(e)
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn is_non_prop_type_val(&self, ty: V) -> bool {
-        match self.node(ty) {
-            Val::Sort(_) => true,
-            Val::Const(n, _) => (self.p.name_flag(n) & NAME_FLAG_TYPE_IND) != 0,
-            Val::App(f, ..) => matches!(
-                self.node(f),
-                Val::Const(n, _) if (self.p.name_flag(n) & NAME_FLAG_TYPE_IND) != 0
-            ),
-            Val::Local(..)
-            | Val::Pi(..)
-            | Val::Lam(..)
-            | Val::Let(..)
-            | Val::Proj(..)
-            | Val::Small(_)
-            | Val::Big(_)
-            | Val::Str(_)
-            | Val::Bytes(_) => false,
-        }
-    }
-
-    #[inline(always)]
-    fn is_not_proof_proj(&self, sname: u32, fidx: u32) -> bool {
-        fidx < 64
-            && self
-                .p
-                .ind(sname)
-                .is_some_and(|ind| (ind.not_proof_fields & (1u64 << fidx)) != 0)
-    }
-
-    #[inline(always)]
-    pub(crate) fn not_unit_like_val(&self, v: V) -> bool {
-        match self.node(v) {
-            Val::Sort(_) | Val::Pi(..) | Val::Small(_) | Val::Big(_) => true,
-            Val::Local(_, ty) => matches!(self.node(ty), Val::Sort(_)),
-            Val::Const(n, _) => (self.p.name_flag(n) & NAME_FLAG_IND) != 0,
-            Val::App(f, ..) => matches!(
-                self.node(f),
-                Val::Const(n, _) if (self.p.name_flag(n) & NAME_FLAG_IND) != 0
-            ),
-            Val::Lam(..) | Val::Let(..) | Val::Proj(..) | Val::Str(_) | Val::Bytes(_) => false,
-        }
-    }
-
-    #[inline(always)]
-    fn not_proof_val(&self, v: V) -> bool {
-        match self.node(v) {
-            Val::Sort(_)
-            | Val::Pi(..)
-            | Val::Small(_)
-            | Val::Big(_)
-            | Val::Str(_)
-            | Val::Bytes(_) => true,
-            Val::Local(_, ty) => self.is_non_prop_type_val(ty),
-            Val::Const(n, _) => (self.p.name_flag(n) & NAME_FLAG_NOT_PROOF) != 0,
-            Val::Proj(sname, fidx, _) => self.is_not_proof_proj(sname, fidx),
-            Val::App(f, ..) => match self.node(f) {
-                Val::Const(n, _) => (self.p.name_flag(n) & NAME_FLAG_NOT_PROOF) != 0,
-                Val::Proj(sname, fidx, _) => self.is_not_proof_proj(sname, fidx),
-                Val::Sort(_)
-                | Val::Local(..)
-                | Val::App(..)
-                | Val::Pi(..)
-                | Val::Lam(..)
-                | Val::Let(..)
-                | Val::Small(_)
-                | Val::Big(_)
-                | Val::Str(_)
-                | Val::Bytes(_) => false,
-            },
-            Val::Lam(..) | Val::Let(..) => false,
-        }
-    }
-
-    #[inline(always)]
-    fn proof_argument_opt(&mut self, x: V) -> Option<bool> {
+    pub(crate) fn proof_argument_opt(&mut self, x: V) -> Option<bool> {
         match self.node(x) {
             Val::Local(_, ty) => {
                 if self.is_non_prop_type_val(ty) {
@@ -1013,44 +677,13 @@ impl Check<'_> {
         self.prop_opt(ty)
     }
 
-    #[inline]
-    fn arg_pair_cost(&self, x: V, y: V, numeric_head: bool) -> u8 {
-        if self.is_scalar(x) || self.is_scalar(y) {
-            return 0;
-        }
-        match (self.node(self.head(x)), self.node(self.head(y))) {
-            (Val::Const(nx, _), Val::Const(ny, _))
-                if nx != ny
-                    && (self.p.name_flag(nx) & NAME_FLAG_CTOR) != 0
-                    && (self.p.name_flag(ny) & NAME_FLAG_CTOR) != 0 =>
-            {
-                return 0;
-            }
-            _ => {}
-        }
-        if numeric_head || self.numeric(x) || self.numeric(y) {
-            let px = self.is_pure_nat_val(x);
-            let py = self.is_pure_nat_val(y);
-            if px && py {
-                return 1;
-            }
-            if px || py {
-                return 2;
-            }
-        }
-        if self.delta_height(x).is_none() && self.delta_height(y).is_none() {
-            return 3;
-        }
-        4
-    }
-
     #[inline(always)]
     fn eq_args_opt(&mut self, a: V, b: V) -> Option<bool> {
         self.eq_args_opt_from(a, b, 0)
     }
 
     #[inline(never)]
-    fn eq_args_opt_from(&mut self, a: V, b: V, start_i: usize) -> Option<bool> {
+    pub(crate) fn eq_args_opt_from(&mut self, a: V, b: V, start_i: usize) -> Option<bool> {
         let f = self.head(a);
         let g = self.head(b);
         let (sa, n) = self.arg_span(a);
@@ -1173,66 +806,10 @@ impl Check<'_> {
         Err(V2Error::BudgetExhausted)
     }
 
-    /// True iff `v` is syntactically inert (cannot match any intermediate `Def` head of the
-    /// opposite side via `speculate`, `literal_eta`, `matching_projection`, or `Nat` arithmetic
-    /// shortcuts), allowing the lazy delta loop to fast-forward the opposite side via `whnf`.
-    #[inline(always)]
-    fn is_inert_for_whnf(&self, v: V) -> bool {
-        match self.node(v) {
-            Val::Sort(_) | Val::Pi(..) | Val::Local(..) | Val::Str(_) | Val::Bytes(_) => true,
-            Val::Const(k, _) => {
-                let fl = self.p.name_flag(k);
-                if (fl
-                    & (NAME_FLAG_DEF
-                        | NAME_FLAG_THM
-                        | NAME_FLAG_REC
-                        | NAME_FLAG_QUOT_ELIM
-                        | NAME_FLAG_STRUCT_CTOR))
-                    != 0
-                {
-                    return false;
-                }
-                if (fl & NAME_FLAG_CTOR) != 0 && (k == self.prim.zero || k == self.prim.succ) {
-                    return false;
-                }
-                true
-            }
-            Val::App(f, ..) => match self.node(f) {
-                Val::Local(..) | Val::Sort(_) | Val::Pi(..) => true,
-                Val::Const(k, _) => {
-                    let fl = self.p.name_flag(k);
-                    if (fl
-                        & (NAME_FLAG_DEF
-                            | NAME_FLAG_THM
-                            | NAME_FLAG_REC
-                            | NAME_FLAG_QUOT_ELIM
-                            | NAME_FLAG_STRUCT_CTOR))
-                        != 0
-                    {
-                        return false;
-                    }
-                    if (fl & NAME_FLAG_CTOR) != 0 && (k == self.prim.zero || k == self.prim.succ) {
-                        return false;
-                    }
-                    true
-                }
-                Val::Lam(..)
-                | Val::Let(..)
-                | Val::Proj(..)
-                | Val::App(..)
-                | Val::Small(_)
-                | Val::Big(_)
-                | Val::Str(_)
-                | Val::Bytes(_) => false,
-            },
-            Val::Lam(..) | Val::Let(..) | Val::Proj(..) | Val::Small(_) | Val::Big(_) => false,
-        }
-    }
-
     /// Run `self.whnf(v)` from inside `compare`/`eq_iter_compare`, strictly propagating
     /// any K-reduction / struct-eta / non-`All` impurity into `self.eq_impure`.
     #[inline]
-    fn whnf_for_eq(&mut self, v: V) -> R<V> {
+    pub(crate) fn whnf_for_eq(&mut self, v: V) -> R<V> {
         let saved_k = self.whnf_used_k;
         self.whnf_used_k = false;
         let res = self.whnf(v);
@@ -1268,229 +845,6 @@ impl Check<'_> {
             self.h.eq_path_spill.truncate(spill_base);
         }
         self.ok_opt(r)
-    }
-
-    /// Cold reverse path-scan over `eq_path_spill`, `path1`, and `path0` whenever a
-    /// head-bitmask hit (`check_b || check_a`) occurs during lazy delta reduction.
-    /// Returns:
-    /// - `None`: fatal error (stored in `self.last_err`)
-    /// - `Some(true)`: proved `a == b` (`return Some(true)`)
-    /// - `Some(false)`: continue comparison loop
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn compare_path_scan_opt(
-        &mut self,
-        a: V,
-        b: V,
-        spill_base: usize,
-        path_len: usize,
-        path0: (V, V),
-        path1: (V, V),
-        check_b: bool,
-        check_a: bool,
-        hb_head: V,
-        ha_head: V,
-        spec_failed: &mut bool,
-        spec_skip: &mut u32,
-        spec_backoff: &mut u32,
-    ) -> Option<bool> {
-        if path_len > 2 {
-            let spill_len = path_len - 2;
-            for idx in (0..spill_len).rev() {
-                let (l, r) = self.h.eq_path_spill[spill_base + idx];
-                if check_b && l != a && self.head(l) == hb_head {
-                    let steps_before = self.steps;
-                    let rs = self.speculate(l, b, true);
-                    match self.try_opt(rs)? {
-                        Some(true) => return Some(true),
-                        None if self.steps > steps_before => {
-                            *spec_failed = true;
-                            *spec_skip = *spec_backoff;
-                            *spec_backoff = spec_backoff.saturating_mul(2).min(1024);
-                            return Some(false);
-                        }
-                        _ => {}
-                    }
-                }
-                if check_a && r != b && self.head(r) == ha_head {
-                    let steps_before = self.steps;
-                    let rs = self.speculate(a, r, true);
-                    match self.try_opt(rs)? {
-                        Some(true) => return Some(true),
-                        None if self.steps > steps_before => {
-                            *spec_failed = true;
-                            *spec_skip = *spec_backoff;
-                            *spec_backoff = spec_backoff.saturating_mul(2).min(1024);
-                            return Some(false);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        if path_len > 1 {
-            let (l, r) = path1;
-            if check_b && l != a && self.head(l) == hb_head {
-                let steps_before = self.steps;
-                let rs = self.speculate(l, b, true);
-                match self.try_opt(rs)? {
-                    Some(true) => return Some(true),
-                    None if self.steps > steps_before => {
-                        *spec_failed = true;
-                        *spec_skip = *spec_backoff;
-                        *spec_backoff = spec_backoff.saturating_mul(2).min(1024);
-                        return Some(false);
-                    }
-                    _ => {}
-                }
-            }
-            if check_a && r != b && self.head(r) == ha_head {
-                let steps_before = self.steps;
-                let rs = self.speculate(a, r, true);
-                match self.try_opt(rs)? {
-                    Some(true) => return Some(true),
-                    None if self.steps > steps_before => {
-                        *spec_failed = true;
-                        *spec_skip = *spec_backoff;
-                        *spec_backoff = spec_backoff.saturating_mul(2).min(1024);
-                        return Some(false);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let (l, r) = path0;
-        if check_b && l != a && self.head(l) == hb_head {
-            let steps_before = self.steps;
-            let rs = self.speculate(l, b, true);
-            match self.try_opt(rs)? {
-                Some(true) => return Some(true),
-                None if self.steps > steps_before => {
-                    *spec_failed = true;
-                    *spec_skip = *spec_backoff;
-                    *spec_backoff = spec_backoff.saturating_mul(2).min(1024);
-                    return Some(false);
-                }
-                _ => {}
-            }
-        }
-        if check_a && r != b && self.head(r) == ha_head {
-            let steps_before = self.steps;
-            let rs = self.speculate(a, r, true);
-            match self.try_opt(rs)? {
-                Some(true) => return Some(true),
-                None if self.steps > steps_before => {
-                    *spec_failed = true;
-                    *spec_skip = *spec_backoff;
-                    *spec_backoff = spec_backoff.saturating_mul(2).min(1024);
-                    return Some(false);
-                }
-                _ => {}
-            }
-        }
-        Some(false)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn compare_scalar_compute_opt(
-        &mut self,
-        a: &mut V,
-        b: &mut V,
-        observed: &mut bool,
-    ) -> Option<bool> {
-        if !(self.budget == u64::MAX || self.has_compute_budget()) {
-            return Some(false);
-        }
-        let candidate = |c: &Self, term: V, other: V| match c.node(term) {
-            Val::App(..) | Val::Let(..) | Val::Proj(..) => {
-                c.top(term) == 0 || (c.numeric(term) && matches!(c.node(other), Val::Small(_)))
-            }
-            Val::Const(k, 0) => !c.is_scalar(term) && (c.p.name_flag(k) & NAME_FLAG_DEF) != 0,
-            Val::Const(..)
-            | Val::Sort(_)
-            | Val::Local(..)
-            | Val::Pi(..)
-            | Val::Lam(..)
-            | Val::Small(_)
-            | Val::Big(_)
-            | Val::Str(_)
-            | Val::Bytes(_) => false,
-        };
-        if self.is_scalar(*a) && candidate(self, *b, *a) {
-            *observed = true;
-            let rc = self.compute(*b);
-            if let Some(v) = self.try_opt(rc)? {
-                if v != *b {
-                    self.eq_impure = true;
-                    *b = v;
-                    return Some(true);
-                }
-            }
-        } else if self.is_scalar(*b) && candidate(self, *a, *b) {
-            *observed = true;
-            let rc = self.compute(*a);
-            if let Some(v) = self.try_opt(rc)? {
-                if v != *a {
-                    self.eq_impure = true;
-                    *a = v;
-                    return Some(true);
-                }
-            }
-        }
-        Some(false)
-    }
-
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn compare_separated_opt(
-        &mut self,
-        a: V,
-        b: V,
-        ha: Option<u32>,
-        hb: Option<u32>,
-        local_steps: u64,
-        spec_failed: bool,
-        sep_tested: &mut bool,
-    ) -> Option<bool> {
-        if !(self.budget == u64::MAX || self.has_compute_budget()) {
-            return Some(false);
-        }
-        let closed_pair = self.top(a) == 0 && self.top(b) == 0;
-        let trigger = if closed_pair {
-            if local_steps >= 3072 {
-                true
-            } else if ha.is_some()
-                && hb.is_some()
-                && matches!(
-                    (self.node(a), self.node(b)),
-                    (Val::Const(_, 0), Val::Const(_, 0))
-                )
-            {
-                let rt = self.known_type(a);
-                let t = self.try_opt(rt)?;
-                if matches!(self.node(self.head(t)), Val::Const(k, _) if self.structure(k).is_some())
-                {
-                    let rtb = self.known_type(b);
-                    self.try_opt(rtb)? == t
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        } else {
-            spec_failed || local_steps >= 3072
-        };
-        if trigger {
-            *sep_tested = true;
-            if self.separated(a, b) {
-                return Some(true);
-            }
-        }
-        Some(false)
     }
 
     /// Outlined numeric reduction step inside `compare_opt` (executed only when `na || nb`).
@@ -2614,9 +1968,14 @@ impl Check<'_> {
         loop {
             let step_res = match drive {
                 EqDrive::Pair(cur_a, cur_b) => self.eq_iter_pair(&mut stack, cur_a, cur_b),
-                EqDrive::Compare(cur_a, cur_b) => {
-                    self.eq_iter_compare(&mut stack, cur_a, cur_b, None)
-                }
+                EqDrive::Compare(cur_a, cur_b) => self.eq_iter_compare(
+                    &mut stack,
+                    cur_a,
+                    cur_b,
+                    #[cfg(feature = "accel-vm")]
+                    None,
+                ),
+                #[cfg(feature = "accel-vm")]
                 EqDrive::Resume(spec) => {
                     let a = spec.a;
                     let b = spec.b;
@@ -2627,6 +1986,7 @@ impl Check<'_> {
             };
             match step_res {
                 Ok(next) => drive = next,
+                #[cfg(feature = "accel-vm")]
                 Err(V2Error::BudgetExhausted) => {
                     let mut resumed = None;
                     while let Some(frame) = stack.pop() {
@@ -2740,8 +2100,9 @@ impl Check<'_> {
         stack: &mut Vec<EqFrame>,
         mut a: V,
         mut b: V,
-        resumed: Option<Box<SpecResume>>,
+        #[cfg(feature = "accel-vm")] resumed: Option<Box<SpecResume>>,
     ) -> R<EqDrive> {
+        #[cfg(feature = "accel-vm")]
         let (
             mut proof_tested,
             mut observed,
@@ -2771,6 +2132,9 @@ impl Check<'_> {
                 1u32,
             )
         };
+        #[cfg(not(feature = "accel-vm"))]
+        let (mut proof_tested, mut observed, mut path_buf, mut path_len, mut stage) =
+            (false, false, [(0u32, 0u32); 32], 0usize, SpecStage::Start);
 
         let use_uf = self.transparency == crate::TransparencyMode::All && !self.verify_bypass_eq();
         loop {
@@ -2830,8 +2194,11 @@ impl Check<'_> {
                         proof_tested = false;
                         // Keep `observed` sticky across `Nat.succ` peeling (matching `compare_opt`)
                         // so open `Nat.succ^N` terms do not re-trigger `short_probe` at every layer.
-                        spec_skip = 0;
-                        spec_backoff = 1;
+                        #[cfg(feature = "accel-vm")]
+                        {
+                            spec_skip = 0;
+                            spec_backoff = 1;
+                        }
                         path_len = 0;
                         stage = SpecStage::Start;
                         continue;
@@ -2861,8 +2228,11 @@ impl Check<'_> {
                         }
                         proof_tested = false;
                         observed = false;
-                        spec_skip = 0;
-                        spec_backoff = 1;
+                        #[cfg(feature = "accel-vm")]
+                        {
+                            spec_skip = 0;
+                            spec_backoff = 1;
+                        }
                         path_len = 0;
                         stage = SpecStage::Start;
                         continue;
@@ -2886,6 +2256,7 @@ impl Check<'_> {
                         });
                         return Ok(EqDrive::Deliver(true));
                     }
+                    #[cfg(feature = "accel-vm")]
                     (Val::App(..), Val::App(..))
                         if spec_skip == 0
                             && self.head(a) == self.head(b)
@@ -2946,9 +2317,13 @@ impl Check<'_> {
                     }
                     _ => {}
                 }
-                stage = SpecStage::AfterDirectApp;
+                #[cfg(feature = "accel-vm")]
+                {
+                    stage = SpecStage::AfterDirectApp;
+                }
             }
 
+            #[cfg(feature = "accel-vm")]
             if matches!(stage, SpecStage::AfterDirectApp) {
                 if !self.in_speculate && spec_skip == 0 {
                     if let (Val::Proj(n, i, x), Val::Proj(m, j, y)) = (self.node(a), self.node(b)) {
@@ -2980,6 +2355,7 @@ impl Check<'_> {
                 stage = SpecStage::AfterDirectProj;
             }
 
+            #[cfg(feature = "accel-vm")]
             if matches!(stage, SpecStage::AfterDirectProj) {
                 if spec_skip > 0 {
                     spec_skip -= 1;
@@ -2992,6 +2368,7 @@ impl Check<'_> {
                 }
             }
 
+            #[cfg(feature = "accel-vm")]
             if let SpecStage::PathScan {
                 mut next_idx,
                 mut try_right,
@@ -3144,8 +2521,11 @@ impl Check<'_> {
                     b = ty_b;
                     proof_tested = false;
                     observed = false;
-                    spec_skip = 0;
-                    spec_backoff = 1;
+                    #[cfg(feature = "accel-vm")]
+                    {
+                        spec_skip = 0;
+                        spec_backoff = 1;
+                    }
                     path_len = 0;
                     stage = SpecStage::Start;
                     continue;
@@ -3387,8 +2767,11 @@ impl Check<'_> {
                     }
                     self.tick_step()?;
                     proof_tested = false;
-                    spec_skip = 0;
-                    spec_backoff = 1;
+                    #[cfg(feature = "accel-vm")]
+                    {
+                        spec_skip = 0;
+                        spec_backoff = 1;
+                    }
                     path_len = 0;
                     stage = SpecStage::Start;
                     continue;
@@ -3407,8 +2790,11 @@ impl Check<'_> {
                     }
                     self.tick_step()?;
                     proof_tested = false;
-                    spec_skip = 0;
-                    spec_backoff = 1;
+                    #[cfg(feature = "accel-vm")]
+                    {
+                        spec_skip = 0;
+                        spec_backoff = 1;
+                    }
                     path_len = 0;
                     stage = SpecStage::Start;
                     continue;
@@ -3436,6 +2822,7 @@ impl Check<'_> {
                         self.h.equal.put(a, b, result);
                     }
                 }
+                #[cfg(feature = "accel-vm")]
                 EqFrame::SpecResume(mut spec) => {
                     if spec.owns_budget {
                         let expired = self.steps >= spec.spec_budget;
@@ -3485,6 +2872,7 @@ impl Check<'_> {
                     }
                     return Ok(EqDrive::Resume(spec));
                 }
+                #[cfg(feature = "accel-vm")]
                 EqFrame::SpecArgs { mut pairs } => {
                     if !result {
                         continue;
@@ -3866,6 +3254,7 @@ impl Check<'_> {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
 enum SpecStage {
     Start,
     AfterDirectApp,
@@ -3874,6 +3263,7 @@ enum SpecStage {
     AfterPathScan,
 }
 
+#[cfg(feature = "accel-vm")]
 struct SpecResume {
     a: V,
     b: V,
@@ -3895,6 +3285,7 @@ struct SpecResume {
 enum EqDrive {
     Pair(V, V),
     Compare(V, V),
+    #[cfg(feature = "accel-vm")]
     Resume(Box<SpecResume>),
     Deliver(bool),
     Done(bool),
@@ -3905,7 +3296,9 @@ enum EqFrame {
         a: V,
         b: V,
     },
+    #[cfg(feature = "accel-vm")]
     SpecResume(Box<SpecResume>),
+    #[cfg(feature = "accel-vm")]
     SpecArgs {
         pairs: Vec<(V, V)>,
     },
@@ -4210,6 +3603,7 @@ mod tests {
         assert!(c.same_syntax(pi_id_y, pi_id_z).unwrap());
     }
 
+    #[cfg(feature = "accel-vm")]
     fn mk_chain_arena(len: u32) -> (GlobalArena, NameId, NameId, NameId, NameId) {
         let mut a = GlobalArena::new();
         let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
@@ -4289,6 +3683,7 @@ mod tests {
     #[test]
     fn in_speculate_split_from_finite_budget_and_depth_errors() {
         let mut a = GlobalArena::new();
+        #[cfg_attr(not(feature = "accel-vm"), allow(unused_variables))]
         let nfoo = a.intern_name_str(NameId::ANONYMOUS, "Foo");
         a.finalize_readonly();
         let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
@@ -4323,30 +3718,34 @@ mod tests {
         c.in_speculate = false;
         c.depth = 0;
 
-        // `begin_spec_frame` clamps via `saturating_add` without overflowing `u64::MAX`.
-        c.steps = u64::MAX - 5;
-        c.budget = u64::MAX - 1;
-        let (saved, cap) = c.begin_spec_frame();
-        assert_eq!(saved, u64::MAX - 1);
-        assert_eq!(cap, u64::MAX - 1);
-        assert!(c.in_speculate);
-        c.in_speculate = false;
-        c.budget = saved;
+        #[cfg(feature = "accel-vm")]
+        {
+            // `begin_spec_frame` clamps via `saturating_add` without overflowing `u64::MAX`.
+            c.steps = u64::MAX - 5;
+            c.budget = u64::MAX - 1;
+            let (saved, cap) = c.begin_spec_frame();
+            assert_eq!(saved, u64::MAX - 1);
+            assert_eq!(cap, u64::MAX - 1);
+            assert!(c.in_speculate);
+            c.in_speculate = false;
+            c.budget = saved;
 
-        // `can_speculate_app` only suppresses tag-mismatched open apps when `in_speculate`.
-        c.steps = 0;
-        c.budget = u64::MAX - 1;
-        let f = c.v(Val::Const(nfoo.0, 0));
-        let loc = c.local(f);
-        let s0 = c.v(Val::Small(0));
-        let s1 = c.v(Val::Small(1));
-        let app0 = c.apps(f, &[loc, s0]);
-        let app1 = c.apps(f, &[loc, s1]);
-        assert!(c.can_speculate_app(app0, app1));
-        c.in_speculate = true;
-        assert!(!c.can_speculate_app(app0, app1));
+            // `can_speculate_app` only suppresses tag-mismatched open apps when `in_speculate`.
+            c.steps = 0;
+            c.budget = u64::MAX - 1;
+            let f = c.v(Val::Const(nfoo.0, 0));
+            let loc = c.local(f);
+            let s0 = c.v(Val::Small(0));
+            let s1 = c.v(Val::Small(1));
+            let app0 = c.apps(f, &[loc, s0]);
+            let app1 = c.apps(f, &[loc, s1]);
+            assert!(c.can_speculate_app(app0, app1));
+            c.in_speculate = true;
+            assert!(!c.can_speculate_app(app0, app1));
+        }
     }
 
+    #[cfg(feature = "accel-vm")]
     #[test]
     fn speculate_and_eq_iter_preserve_finite_budget_and_outer_exhaustion() {
         let (a, nc0, nc1, nconst, nd_last) = mk_chain_arena(4000);
@@ -4959,6 +4358,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "accel-vm")]
     #[test]
     fn trivial_def_flag_skips_speculation_and_preserves_soundness() {
         use crate::source::{OwnedProgram, NAME_FLAG_DEF_TRIVIAL};
@@ -5077,5 +4477,194 @@ mod tests {
         let nt_b = c.app(v_nontriv, vb);
         assert!(c.can_speculate_app_from(nt_a, nt_b, 0));
         assert!(!c.eq(nt_a, nt_b).unwrap());
+    }
+
+    #[test]
+    fn issue583_eq_iter_same_field_proj_preserves_budget_in_minimal_tcb() {
+        use crate::decl::CheckConfig;
+        use crate::heap::{Memo, ValEntry};
+        use crate::{check_arena_v2, TransparencyMode};
+
+        // Build `Wrap (α : Type) | mk (val : α)` with:
+        // - `wa : Wrap A`, `wa_other : Wrap A` (distinct axioms of the same type)
+        // - `alias_wa : Wrap A := wa` (reducible delta)
+        // - `id_wrap : Wrap A → Wrap A := fun x => x` (reducible app delta)
+        // - end-to-end theorem equating `Wrap.0 alias_wa` and `Wrap.0 wa` inside `P : A → Prop`
+        let (mut a, nw, _nmk, na, _nb, nwa, _nwb) = mk_wrap_arena();
+        let prop = a.intern_sort(LevelId::ZERO);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let nh = a.intern_name_str(NameId::ANONYMOUS, "h");
+        let b0 = a.intern_bvar(0);
+        let cw = a.intern_const(nw, &[]);
+        let ea = a.intern_const(na, &[]);
+        let ewa = a.intern_const(nwa, &[]);
+        let ty_wa = a.intern_app(cw, ea);
+
+        let nwa_other = a.intern_name_str(NameId::ANONYMOUS, "wa_other");
+        let nalias_wa = a.intern_name_str(NameId::ANONYMOUS, "alias_wa");
+        let nid_wrap = a.intern_name_str(NameId::ANONYMOUS, "id_wrap");
+        let np = a.intern_name_str(NameId::ANONYMOUS, "P");
+        let nthm = a.intern_name_str(NameId::ANONYMOUS, "proj_eq_thm");
+
+        a.push_decl(Decl::Axiom {
+            name: nwa_other,
+            level_params: Box::new([]),
+            ty: ty_wa,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Definition {
+            name: nalias_wa,
+            level_params: Box::new([]),
+            ty: ty_wa,
+            val: ewa,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([nalias_wa]),
+        });
+        let ty_wrap_fn = a.intern_forall(nx, ty_wa, ty_wa, BinderInfo::Default);
+        let lam_id_wrap = a.intern_lam(nx, ty_wa, b0, BinderInfo::Default);
+        a.push_decl(Decl::Definition {
+            name: nid_wrap,
+            level_params: Box::new([]),
+            ty: ty_wrap_fn,
+            val: lam_id_wrap,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([nid_wrap]),
+        });
+        let p_ty = a.intern_forall(nx, ea, prop, BinderInfo::Default);
+        a.push_decl(Decl::Axiom {
+            name: np,
+            level_params: Box::new([]),
+            ty: p_ty,
+            is_unsafe: false,
+        });
+        let ep = a.intern_const(np, &[]);
+        let ealias = a.intern_const(nalias_wa, &[]);
+        let eproj_wa = a.intern_proj(nw, 0, ewa);
+        let eproj_alias = a.intern_proj(nw, 0, ealias);
+        let p_proj_wa = a.intern_app(ep, eproj_wa);
+        let p_proj_alias = a.intern_app(ep, eproj_alias);
+        let thm_ty = a.intern_forall(nh, p_proj_wa, p_proj_alias, BinderInfo::Default);
+        let thm_val = a.intern_lam(nh, p_proj_wa, b0, BinderInfo::Default);
+        a.push_decl(Decl::Theorem {
+            name: nthm,
+            level_params: Box::new([]),
+            ty: thm_ty,
+            val: thm_val,
+            all: Box::new([nthm]),
+        });
+        a.finalize_readonly();
+
+        // Full kernel end-to-end check (exercises `eq_iter` directly under `minimal-tcb,force-iter`).
+        let (outcome, _) = check_arena_v2(
+            &a,
+            CheckConfig {
+                policy: CheckPolicy::StrictArena,
+                num_threads: 1,
+                ..CheckConfig::default()
+            },
+        );
+        assert!(
+            matches!(outcome, KernelOutcome::Accepted),
+            "end-to-end same-field Proj defeq theorem must be accepted, got {outcome:?}"
+        );
+
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+
+        for budget in [u64::MAX, 10_000] {
+            for use_iter in [true, false] {
+                let mut c = Check::new(&view, prim.clone(), &nats);
+                c.limit = view.decls.len() as u32;
+                c.budget = budget;
+                c.steps = 17;
+
+                #[cfg(not(feature = "accel-vm"))]
+                {
+                    assert_eq!(c.begin_spec_frame(), (budget, budget));
+                    assert_eq!(c.budget, budget);
+                    assert!(!c.in_speculate);
+                }
+
+                let vwa = c.v(Val::Const(nwa.0, 0));
+                let vwa_other = c.v(Val::Const(nwa_other.0, 0));
+                let valias = c.v(Val::Const(nalias_wa.0, 0));
+                let vid_wrap = c.v(Val::Const(nid_wrap.0, 0));
+                let vid_wa = c.app(vid_wrap, vwa);
+
+                let p_wa = c.v(Val::Proj(nw.0, 0, vwa));
+                // Allocate a second distinct `V` for the identical `Val::Proj(nw, 0, vwa)`
+                // (simulating `ValIds` cache eviction) so `eq_iter` enters `eq_iter_compare`.
+                let p_wa_dup = c.h.slots.len() as V;
+                c.h.slots.push(ValEntry {
+                    val: Val::Proj(nw.0, 0, vwa),
+                    memo: Memo::default(),
+                });
+                c.h.uf_parent.push(p_wa_dup);
+                assert_ne!(p_wa, p_wa_dup);
+
+                let p_alias = c.v(Val::Proj(nw.0, 0, valias));
+                let p_id_wa = c.v(Val::Proj(nw.0, 0, vid_wa));
+                let p_other = c.v(Val::Proj(nw.0, 0, vwa_other));
+
+                let run = |c: &mut Check<'_>, lhs: V, rhs: V| {
+                    if use_iter {
+                        c.eq_iter(lhs, rhs)
+                    } else {
+                        c.eq(lhs, rhs)
+                    }
+                };
+
+                // 1. Reflexive `x == y` (identical `V` and distinct `V` handles, both with UF
+                //    enabled under `All` and with UF disabled under `Default` so `eq_iter_compare`
+                //    cannot short-circuit at `uf_find(x) == uf_find(y)`).
+                assert!(run(&mut c, p_wa, p_wa).unwrap());
+                assert_eq!(c.budget, budget);
+                assert!(!c.in_speculate && c.spec_depth == 0);
+
+                assert!(run(&mut c, p_wa, p_wa_dup).unwrap());
+                assert_eq!(c.budget, budget);
+                assert!(!c.in_speculate && c.spec_depth == 0);
+
+                // Fresh duplicate handle under `TransparencyMode::Default` (bypasses UF fast-path).
+                let p_wa_dup2 = c.h.slots.len() as V;
+                c.h.slots.push(ValEntry {
+                    val: Val::Proj(nw.0, 0, vwa),
+                    memo: Memo::default(),
+                });
+                c.h.uf_parent.push(p_wa_dup2);
+                c.transparency = TransparencyMode::Default;
+                assert!(run(&mut c, p_wa, p_wa_dup2).unwrap());
+                assert_eq!(c.budget, budget);
+                assert!(!c.in_speculate && c.spec_depth == 0);
+                c.transparency = TransparencyMode::All;
+
+                // 2. Non-trivial delta `x ≡ y` (constant alias and beta/delta wrapper).
+                assert!(
+                    run(&mut c, p_alias, p_wa).unwrap(),
+                    "Proj(Wrap, 0, alias_wa) ≡ Proj(Wrap, 0, wa) (budget={budget}, use_iter={use_iter})"
+                );
+                assert_eq!(c.budget, budget);
+                assert!(!c.in_speculate && c.spec_depth == 0);
+
+                assert!(
+                    run(&mut c, p_id_wa, p_wa).unwrap(),
+                    "Proj(Wrap, 0, id_wrap wa) ≡ Proj(Wrap, 0, wa) (budget={budget}, use_iter={use_iter})"
+                );
+                assert_eq!(c.budget, budget);
+                assert!(!c.in_speculate && c.spec_depth == 0);
+
+                // 3. Distinct `x ≠ y` (must return Ok(false), never BudgetExhausted).
+                assert!(
+                    !run(&mut c, p_wa, p_other).unwrap(),
+                    "Proj(Wrap, 0, wa) ≠ Proj(Wrap, 0, wa_other) (budget={budget}, use_iter={use_iter})"
+                );
+                assert_eq!(c.budget, budget);
+                assert!(!c.in_speculate && c.spec_depth == 0);
+            }
+        }
     }
 }

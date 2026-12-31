@@ -147,6 +147,7 @@ impl Check<'_> {
         }
     }
 
+    #[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn set_verify_active(&mut self, active: bool) -> bool {
         #[cfg(any(test, feature = "verify-caches"))]
@@ -690,6 +691,7 @@ impl Check<'_> {
 
     #[cold]
     #[inline(never)]
+    #[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
     pub(crate) fn verify_proj_step_hit(
         &mut self,
         base: V,
@@ -1062,6 +1064,7 @@ impl Check<'_> {
     }
 
     #[inline(always)]
+    #[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
     pub(crate) fn verify_proj_step_hit(
         &mut self,
         _base: V,

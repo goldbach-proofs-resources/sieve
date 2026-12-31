@@ -24,6 +24,10 @@ pub(crate) mod code_store;
 #[cfg(feature = "accel-vm")]
 pub(crate) mod copies;
 #[cfg(feature = "accel-vm")]
+pub(crate) mod eq_accel;
+#[cfg(feature = "accel-vm")]
+pub(crate) mod nat_accel;
+#[cfg(feature = "accel-vm")]
 pub mod nat_fast;
 #[cfg(feature = "accel-vm")]
 pub(crate) mod plan_vm;
@@ -31,6 +35,8 @@ pub(crate) mod plan_vm;
 pub(crate) mod prim_cert;
 #[cfg(feature = "accel-vm")]
 pub(crate) mod quick_ind;
+#[cfg(feature = "accel-vm")]
+pub(crate) mod reduce_accel;
 #[cfg(feature = "accel-vm")]
 pub(crate) mod scheduler;
 #[cfg(feature = "accel-vm")]

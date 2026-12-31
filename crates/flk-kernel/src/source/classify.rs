@@ -39,6 +39,7 @@ impl DefFast {
         self.meta >> 30
     }
 
+    #[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
     #[inline(always)]
     pub(crate) const fn open_levels(self) -> bool {
         (self.meta & Self::OPEN_BIT) != 0
@@ -1327,8 +1328,10 @@ pub(crate) struct RecRuleEntry {
     /// - `λ p_0 .. p_{P-1} f_0 .. f_{F-1} => p_m f_0 .. f_{F-1} (Rec.{params} p_0 .. p_{P-1} f_r)`
     ///   for a non-indexed recursor (`rec_field == r < F`),
     ///   stores `m` (< `P`); otherwise `u32::MAX`.
+    #[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
     pub(crate) simple_minor: u32,
     /// Field index `r` passed to the single recursive `Rec` call (`u8::MAX` if non-recursive or complex).
+    #[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
     pub(crate) rec_field: u8,
 }
 

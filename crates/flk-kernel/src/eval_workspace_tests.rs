@@ -4179,10 +4179,13 @@ fn v10_not_unit_like_val_keeps_str_and_bytes_eligible_for_unit_like_eta() {
         !c.not_unit_like_val(v_bytes),
         "Val::Bytes must remain eligible for extended unit-like eta"
     );
+    #[cfg(feature = "accel-vm")]
     assert!(
         c.not_unit_like_val(v_nat),
         "Val::Small (Nat, 2 ctors) is never unit-like"
     );
+    #[cfg(not(feature = "accel-vm"))]
+    let _ = v_nat;
     assert!(
         c.eq(v_str, v_x).unwrap(),
         "\"hello\" ≡ x must succeed via recursive unit-like eta when List is 0-field structure"

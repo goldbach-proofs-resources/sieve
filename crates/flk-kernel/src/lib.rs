@@ -22,6 +22,7 @@
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
+#![cfg_attr(feature = "force-iter", allow(clippy::absurd_extreme_comparisons))]
 
 #[cfg(all(
     feature = "minimal-tcb",
@@ -56,6 +57,7 @@ mod direct;
 mod readback;
 mod session;
 mod source;
+pub(crate) mod topo;
 mod tx;
 mod verify_cache;
 
