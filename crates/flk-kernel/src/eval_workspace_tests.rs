@@ -5,7 +5,7 @@ use crate::compute::SharedNaturals;
 use crate::decl::CheckConfig;
 use crate::heap::{
     DEFAULT_HEAP_ENV_LIMIT, DEFAULT_HEAP_VAL_LIMIT, MODERATE_PARALLEL_HEAP_VAL_LIMIT,
-    SINGLE_THREAD_HEAP_VAL_LIMIT,
+    SINGLE_THREAD_HEAP_VAL_LIMIT, WIDE_PARALLEL_HEAP_VAL_LIMIT,
 };
 use crate::nat::Primitives;
 #[allow(unused_imports)]
@@ -2101,9 +2101,10 @@ fn issue408_heap_for_workers_tiers_and_zero_mid_cycle_grow_invariants() {
     let h1 = Heap::for_workers(1);
     let h4 = Heap::for_workers(4);
     let h8 = Heap::for_workers(8);
+    let h16 = Heap::for_workers(16);
     let hdef = Heap::new();
 
-    for h in [&h1, &h4, &h8, &hdef] {
+    for h in [&h1, &h4, &h8, &h16, &hdef] {
         assert!(h.table_cap.is_power_of_two());
         assert!(
             h.val_limit * 4 < h.table_cap * 3,
@@ -2120,7 +2121,8 @@ fn issue408_heap_for_workers_tiers_and_zero_mid_cycle_grow_invariants() {
     }
     assert_eq!(hdef.val_limit, DEFAULT_HEAP_VAL_LIMIT);
     assert_eq!(hdef.env_limit, DEFAULT_HEAP_ENV_LIMIT);
-    assert_eq!(h8.val_limit, DEFAULT_HEAP_VAL_LIMIT);
+    assert_eq!(h16.val_limit, DEFAULT_HEAP_VAL_LIMIT);
+    assert_eq!(h8.val_limit, WIDE_PARALLEL_HEAP_VAL_LIMIT);
     assert_eq!(h4.val_limit, MODERATE_PARALLEL_HEAP_VAL_LIMIT);
     assert_eq!(h1.val_limit, SINGLE_THREAD_HEAP_VAL_LIMIT);
 }
@@ -2693,11 +2695,14 @@ fn issue448_session_budget_tiers_eq_cache_and_spike_reset_invariants() {
     let z1 = Heap::for_workers_with_budget(1, 0);
     let z4 = Heap::for_workers_with_budget(4, 0);
     let z8 = Heap::for_workers_with_budget(8, 0);
+    let z16 = Heap::for_workers_with_budget(16, 0);
     assert_eq!(z1.val_limit, crate::heap::SINGLE_THREAD_HEAP_VAL_LIMIT);
     #[cfg(not(target_arch = "wasm32"))]
     assert_eq!(z4.val_limit, crate::heap::MODERATE_PARALLEL_HEAP_VAL_LIMIT);
-    assert_eq!(z8.val_limit, crate::heap::DEFAULT_HEAP_VAL_LIMIT);
-    for w in [1usize, 2, 4, 8] {
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(z8.val_limit, crate::heap::WIDE_PARALLEL_HEAP_VAL_LIMIT);
+    assert_eq!(z16.val_limit, crate::heap::DEFAULT_HEAP_VAL_LIMIT);
+    for w in [1usize, 2, 4, 8, 16] {
         let base = Heap::for_workers(w);
         let zero = Heap::for_workers_with_budget(w, 0);
         assert_eq!(zero.val_limit, base.val_limit, "w={w} val_limit mismatch");

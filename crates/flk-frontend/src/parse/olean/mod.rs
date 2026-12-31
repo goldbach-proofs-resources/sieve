@@ -15,12 +15,20 @@ pub use header::OleanHeader;
 
 use self::header::{fixed, invalid, word};
 use crate::arena::intern::GlobalArena;
+use crate::arena::names::AsciiNameBytes;
 use crate::types::*;
 use num_bigint::BigUint;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::Arc;
 
 type Result<T> = std::result::Result<T, KernelError>;
+
+/// Validated `.olean` string slice preserving a zero-`from_utf8` ASCII witness when
+/// `expected_chars == raw.len()` (99.9%+ of Lean `Name` segments).
+enum OleanStr<'a> {
+    Ascii(AsciiNameBytes<'a>),
+    Utf8(&'a str),
+}
 fn size(b: &[u8], off: usize) -> Result<usize> {
     usize::try_from(word(b, off)?).map_err(|_| invalid("size overflow"))
 }
@@ -691,6 +699,58 @@ impl<'a> OleanModule<'a> {
             | Object::Thunk(_)
             | Object::RuntimeRef(_) => Err(invalid("expected array")),
         }
+    }
+    #[inline]
+    fn string_or_ascii(&self, p: u64) -> Result<OleanStr<'a>> {
+        if p & 7 != 0 {
+            return Err(if p & 1 != 0 {
+                invalid("expected string")
+            } else {
+                invalid("pointer does not address an aligned object in a loaded region")
+            });
+        }
+        for seg in self.regions.parts.iter().rev() {
+            if let Some(i) = seg.index_aligned(p) {
+                if !seg.is_validated(i) {
+                    break;
+                }
+                let b = &seg.bytes[i * 8..seg.data_len];
+                let head = fixed::<8>(b, 0)?;
+                if head[7] != 249 {
+                    return Err(invalid("expected string"));
+                }
+                let n = size(b, 8)?;
+                let end = 32usize
+                    .checked_add(n)
+                    .ok_or_else(|| invalid("object size overflow"))?;
+                let raw = b
+                    .get(32..end)
+                    .and_then(|s| s.strip_suffix(&[0]))
+                    .ok_or_else(|| invalid("missing string terminator"))?;
+                let expected_chars = size(b, 24)?;
+                if expected_chars == raw.len() {
+                    // Single-pass SWAR/SIMD ASCII validation proves both UTF-8 validity and
+                    // `chars().count() == raw.len()`, avoiding a double `from_utf8` + `is_ascii`
+                    // scan and allowing direct `GlobalArena::intern_name_ascii`.
+                    return match AsciiNameBytes::try_from_ascii(raw) {
+                        Some(ascii) => Ok(OleanStr::Ascii(ascii)),
+                        None => {
+                            let _ =
+                                std::str::from_utf8(raw).map_err(|_| invalid("invalid UTF-8"))?;
+                            Err(invalid("invalid string length"))
+                        }
+                    };
+                }
+                let s = std::str::from_utf8(raw).map_err(|_| invalid("invalid UTF-8"))?;
+                if expected_chars < s.len() && s.chars().count() == expected_chars {
+                    return Ok(OleanStr::Utf8(s));
+                }
+                return Err(invalid("invalid string length"));
+            }
+        }
+        Err(invalid(
+            "pointer does not address an aligned object in a loaded region",
+        ))
     }
     #[inline]
     fn string(&self, p: u64) -> Result<&'a str> {
@@ -1508,9 +1568,16 @@ impl<'a, 'b> Lower<'a, 'b> {
                     (Name, 1) => {
                         let [p0, p1] = f.words::<2>()?;
                         if let Some(parent) = self.ids.get(Name, p0) {
-                            let st = self.m.string(p1)?;
-                            self.charge(st.len())?;
-                            let id = self.arena.intern_name_str(NameId(parent), st).0;
+                            let id = match self.m.string_or_ascii(p1)? {
+                                OleanStr::Ascii(ascii) => {
+                                    self.charge(ascii.as_bytes().len())?;
+                                    self.arena.intern_name_ascii(NameId(parent), ascii).0
+                                }
+                                OleanStr::Utf8(st) => {
+                                    self.charge(st.len())?;
+                                    self.arena.intern_name_str(NameId(parent), st).0
+                                }
+                            };
                             self.ids.insert_loc(loc, Name, p, id);
                         } else {
                             self.stack.push(Frame::finish(loc, Name, p, 1));
@@ -1688,9 +1755,16 @@ impl<'a, 'b> Lower<'a, 'b> {
                 (Name, 1) => {
                     let [p0, p1] = f.words::<2>()?;
                     let parent = NameId(self.id(Name, p0)?);
-                    let st = self.m.string(p1)?;
-                    self.charge(st.len())?;
-                    self.arena.intern_name_str(parent, st).0
+                    match self.m.string_or_ascii(p1)? {
+                        OleanStr::Ascii(ascii) => {
+                            self.charge(ascii.as_bytes().len())?;
+                            self.arena.intern_name_ascii(parent, ascii).0
+                        }
+                        OleanStr::Utf8(st) => {
+                            self.charge(st.len())?;
+                            self.arena.intern_name_str(parent, st).0
+                        }
+                    }
                 }
                 (Name, 2) => {
                     let [p0, p1] = f.words::<2>()?;
@@ -3087,5 +3161,82 @@ mod tests {
             assert_eq!(err_srv.code, "olean_server_conflict");
             assert!(err_srv.detail.contains("ind_v320_flags"), "{err_srv}");
         }
+    }
+
+    #[test]
+    fn issue573_olean_string_or_ascii_parity_and_rejection() {
+        let parse_str_module = |raw: &[u8], expected_chars: usize| -> (Vec<u8>, u64) {
+            let base = 0x10000u64;
+            let mut bytes = vec![0u8; 104];
+            bytes[..5].copy_from_slice(b"olean");
+            bytes[5] = 5;
+            bytes[6] = 0;
+            bytes[7..13].copy_from_slice(b"4.38.0");
+            bytes[80..88].copy_from_slice(&base.to_le_bytes());
+
+            let str_addr = base + bytes.len() as u64;
+            let n = (raw.len() + 1) as u64;
+            bytes.extend([0, 0, 0, 0, 1, 0, 0, 249]);
+            bytes.extend(n.to_le_bytes());
+            bytes.extend(n.to_le_bytes());
+            bytes.extend((expected_chars as u64).to_le_bytes());
+            bytes.extend_from_slice(raw);
+            bytes.push(0);
+            while !bytes.len().is_multiple_of(8) {
+                bytes.push(0);
+            }
+            bytes[96..104].copy_from_slice(&1u64.to_le_bytes());
+            let sz = (bytes.len() - 96) as u64;
+            bytes[88..96].copy_from_slice(&sz.to_le_bytes());
+            bytes.extend([0u8; 8]); // v5 zero footer
+            (bytes, str_addr)
+        };
+        fn make_mod(bytes: &[u8]) -> OleanModule<'_> {
+            let mut regions = Regions::default();
+            regions.push(bytes).unwrap();
+            let header = regions.parts[0].header;
+            OleanModule {
+                header,
+                imports: Fields(&[]),
+                const_names: Fields(&[]),
+                constants: Fields(&[]),
+                extra_const_names: Fields(&[]),
+                regions: Arc::new(regions),
+                budget: 1 << 20,
+                import_flags: 0,
+            }
+        }
+
+        // 1. Pure ASCII -> `OleanStr::Ascii`
+        let (b_ascii, p_ascii) = parse_str_module(b"Mathlib", 7);
+        let m_ascii = make_mod(&b_ascii);
+        match m_ascii.string_or_ascii(p_ascii).unwrap() {
+            OleanStr::Ascii(a) => assert_eq!(a.as_bytes(), b"Mathlib"),
+            OleanStr::Utf8(_) => panic!("expected OleanStr::Ascii for pure-ASCII string"),
+        }
+
+        // 2. Multi-byte UTF-8 -> `OleanStr::Utf8`
+        let utf8 = "αβγ";
+        let (b_utf8, p_utf8) = parse_str_module(utf8.as_bytes(), utf8.chars().count());
+        let m_utf8 = make_mod(&b_utf8);
+        match m_utf8.string_or_ascii(p_utf8).unwrap() {
+            OleanStr::Utf8(s) => assert_eq!(s, utf8),
+            OleanStr::Ascii(_) => panic!("expected OleanStr::Utf8 for multi-byte UTF-8"),
+        }
+
+        // 3. Invalid UTF-8 with `expected_chars == raw.len()` -> preserves exact `"invalid UTF-8"` error
+        let (b_bad_utf8, p_bad_utf8) = parse_str_module(&[0xFF, 0xFE], 2);
+        let m_bad_utf8 = make_mod(&b_bad_utf8);
+        let err_utf8 = m_bad_utf8.string_or_ascii(p_bad_utf8).err().unwrap();
+        assert!(err_utf8.detail.contains("invalid UTF-8"), "{err_utf8}");
+
+        // 4. Valid multi-byte UTF-8 claiming `expected_chars == raw.len()` -> `"invalid string length"`
+        let (b_bad_len, p_bad_len) = parse_str_module(utf8.as_bytes(), utf8.len());
+        let m_bad_len = make_mod(&b_bad_len);
+        let err_len = m_bad_len.string_or_ascii(p_bad_len).err().unwrap();
+        assert!(
+            err_len.detail.contains("invalid string length"),
+            "{err_len}"
+        );
     }
 }
