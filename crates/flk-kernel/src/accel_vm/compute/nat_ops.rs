@@ -1,10 +1,9 @@
 use num_traits::{ToPrimitive, Zero};
 
 use super::bignat_slab::{
-    limbs_add_into, limbs_add_small, limbs_bit_len, limbs_bitand_into, limbs_bitor_into,
-    limbs_bitxor_into, limbs_cmp, limbs_div_small, limbs_mul_into, limbs_mul_small,
-    limbs_rem_small, limbs_shifted_masked_bitand_into, limbs_shl, limbs_shr_to_u64,
-    limbs_slice_bits_into, limbs_sub_into, limbs_sub_small,
+    collect_disjoint_sparse_bits_min_gap, limbs_add_small, limbs_bit_len, limbs_cmp,
+    limbs_div_small, limbs_mul_into_opt, limbs_mul_small, limbs_rem_small, limbs_shl,
+    limbs_shr_to_u64, limbs_slice_bits_into, limbs_sub_small, SlabNat,
 };
 use super::state::*;
 use crate::nat::{power_count, shift_count, NatOp, MAX_BITS};
@@ -698,39 +697,29 @@ impl<'a> Machine<'a> {
                         );
                     }
                     NatOp::Add => {
-                        let mut buf = std::mem::take(&mut self.s.limb_scratch);
-                        limbs_add_into(self.s.bigs.limbs(ia), self.s.bigs.limbs(ib), &mut buf);
-                        let res = self.big_limbs(&buf);
-                        self.s.limb_scratch = buf;
-                        return res;
+                        let (sn, bytes) = self.s.bigs.push_add_ids(ia, ib)?;
+                        self.big_bytes += bytes;
+                        return self.slab_nat_to_t(sn);
                     }
                     NatOp::Sub => {
-                        let mut buf = std::mem::take(&mut self.s.limb_scratch);
-                        limbs_sub_into(self.s.bigs.limbs(ia), self.s.bigs.limbs(ib), &mut buf);
-                        let res = self.big_limbs(&buf);
-                        self.s.limb_scratch = buf;
-                        return res;
+                        let (sn, bytes) = self.s.bigs.push_sub_ids(ia, ib)?;
+                        self.big_bytes += bytes;
+                        return self.slab_nat_to_t(sn);
                     }
                     NatOp::And => {
-                        let mut buf = std::mem::take(&mut self.s.limb_scratch);
-                        limbs_bitand_into(self.s.bigs.limbs(ia), self.s.bigs.limbs(ib), &mut buf);
-                        let res = self.big_limbs(&buf);
-                        self.s.limb_scratch = buf;
-                        return res;
+                        let (sn, bytes) = self.s.bigs.push_bitand_ids(ia, ib)?;
+                        self.big_bytes += bytes;
+                        return self.slab_nat_to_t(sn);
                     }
                     NatOp::Or => {
-                        let mut buf = std::mem::take(&mut self.s.limb_scratch);
-                        limbs_bitor_into(self.s.bigs.limbs(ia), self.s.bigs.limbs(ib), &mut buf);
-                        let res = self.big_limbs(&buf);
-                        self.s.limb_scratch = buf;
-                        return res;
+                        let (sn, bytes) = self.s.bigs.push_bitor_ids(ia, ib)?;
+                        self.big_bytes += bytes;
+                        return self.slab_nat_to_t(sn);
                     }
                     NatOp::Xor => {
-                        let mut buf = std::mem::take(&mut self.s.limb_scratch);
-                        limbs_bitxor_into(self.s.bigs.limbs(ia), self.s.bigs.limbs(ib), &mut buf);
-                        let res = self.big_limbs(&buf);
-                        self.s.limb_scratch = buf;
-                        return res;
+                        let (sn, bytes) = self.s.bigs.push_bitxor_ids(ia, ib)?;
+                        self.big_bytes += bytes;
+                        return self.slab_nat_to_t(sn);
                     }
                     NatOp::Mul => {
                         let la = self.s.bigs.limbs(ia);
@@ -739,8 +728,36 @@ impl<'a> Machine<'a> {
                             return None;
                         }
                         if la.len().min(lb.len()) <= 64 {
+                            let (short_id, long_id) = if la.len() <= lb.len() {
+                                (ia, ib)
+                            } else {
+                                (ib, ia)
+                            };
+                            let short_len = self.s.bigs.limbs(short_id).len();
+                            let short_bits = self.s.bigs.bit_len(short_id) as usize;
+                            let long_len = self.s.bigs.limbs(long_id).len();
+                            if long_len > short_len && short_bits >= 65 {
+                                if let Some(cache_idx) =
+                                    self.find_or_scan_sparse_slab(long_id, short_bits)
+                                {
+                                    let positions = std::mem::take(
+                                        &mut self.s.slab_sparse_cache[cache_idx].positions,
+                                    );
+                                    let pushed = self.s.bigs.push_mul_disjoint_sparse_id(
+                                        short_id, long_len, &positions,
+                                    );
+                                    self.s.slab_sparse_cache[cache_idx].positions = positions;
+                                    let (sn, bytes) = pushed?;
+                                    self.big_bytes += bytes;
+                                    return self.slab_nat_to_t(sn);
+                                }
+                            }
                             let mut buf = std::mem::take(&mut self.s.limb_scratch);
-                            limbs_mul_into(self.s.bigs.limbs(ia), self.s.bigs.limbs(ib), &mut buf);
+                            limbs_mul_into_opt::<false>(
+                                self.s.bigs.limbs(ia),
+                                self.s.bigs.limbs(ib),
+                                &mut buf,
+                            );
                             let res = self.big_limbs(&buf);
                             self.s.limb_scratch = buf;
                             return res;
@@ -823,27 +840,17 @@ impl<'a> Machine<'a> {
             } else if matches!(op, NatOp::And)
                 && ((off_b == 0 && max_b.is_none()) || (off_a == 0 && max_a.is_none()))
             {
-                let mut buf = std::mem::take(&mut self.s.limb_scratch);
-                if off_b == 0 && max_b.is_none() {
-                    limbs_shifted_masked_bitand_into(
-                        self.s.bigs.limbs(ia),
-                        u64::from(off_a),
-                        max_a,
-                        self.s.bigs.limbs(ib),
-                        &mut buf,
-                    );
+                let (sn, bytes) = if off_b == 0 && max_b.is_none() {
+                    self.s
+                        .bigs
+                        .push_shifted_masked_bitand_ids(ia, u64::from(off_a), max_a, ib)?
                 } else {
-                    limbs_shifted_masked_bitand_into(
-                        self.s.bigs.limbs(ib),
-                        u64::from(off_b),
-                        max_b,
-                        self.s.bigs.limbs(ia),
-                        &mut buf,
-                    );
-                }
-                let res = self.big_limbs(&buf);
-                self.s.limb_scratch = buf;
-                return res;
+                    self.s
+                        .bigs
+                        .push_shifted_masked_bitand_ids(ib, u64::from(off_b), max_b, ia)?
+                };
+                self.big_bytes += bytes;
+                return self.slab_nat_to_t(sn);
             } else if matches!(op, NatOp::Mul) {
                 // Direct slab multiply when one operand is a plain `Big` and the other is a
                 // bounded `MaskedShift` (`<= 4096` bits = `<= 64` limbs): avoids `BigUint`
@@ -871,8 +878,25 @@ impl<'a> Machine<'a> {
                         self.s.limb_scratch2 = buf2;
                         return None;
                     }
+                    let short_bits = limbs_bit_len(&buf2) as usize;
+                    let full_len = self.s.bigs.limbs(full_i).len();
+                    if full_len > buf2.len() && buf2.len() >= 2 && short_bits >= 65 {
+                        if let Some(cache_idx) = self.find_or_scan_sparse_slab(full_i, short_bits) {
+                            let positions =
+                                std::mem::take(&mut self.s.slab_sparse_cache[cache_idx].positions);
+                            let pushed = self
+                                .s
+                                .bigs
+                                .push_mul_disjoint_sparse_slice(&buf2, full_len, &positions);
+                            self.s.slab_sparse_cache[cache_idx].positions = positions;
+                            self.s.limb_scratch2 = buf2;
+                            let (sn, bytes) = pushed?;
+                            self.big_bytes += bytes;
+                            return self.slab_nat_to_t(sn);
+                        }
+                    }
                     let mut buf = std::mem::take(&mut self.s.limb_scratch);
-                    limbs_mul_into(self.s.bigs.limbs(full_i), &buf2, &mut buf);
+                    limbs_mul_into_opt::<false>(self.s.bigs.limbs(full_i), &buf2, &mut buf);
                     let res = self.big_limbs(&buf);
                     self.s.limb_scratch = buf;
                     self.s.limb_scratch2 = buf2;
@@ -934,6 +958,53 @@ impl<'a> Machine<'a> {
                 self.bigint(nat_fast::pow_big_u32_ref(x, exp)?)
             }
         }
+    }
+
+    #[inline(always)]
+    fn slab_nat_to_t(&mut self, sn: SlabNat) -> Option<T> {
+        match sn {
+            SlabNat::Small(k) => self.num(k),
+            SlabNat::Slab(idx) => self.alloc(Cell::Big(idx)),
+        }
+    }
+
+    /// Look up or scan `long_id` in the 4-slot GC-cleared positive-only `slab_sparse_cache`,
+    /// returning its cache index iff all adjacent set bits in `long_id` are spaced by `>= short_bits`.
+    /// Dense operands (`min_gap == 0`, which fail on chunk 0 in ~3 ns) are never inserted so they
+    /// never evict hot sparse constants such as GF(3) column-indicator masks (`CI`).
+    #[inline]
+    fn find_or_scan_sparse_slab(&mut self, long_id: u32, short_bits: usize) -> Option<usize> {
+        for (idx, e) in self.s.slab_sparse_cache.iter().enumerate() {
+            if e.slab_id == long_id {
+                return (e.min_gap >= short_bits && !e.positions.is_empty()).then_some(idx);
+            }
+        }
+        let mut positions = Vec::new();
+        let min_gap =
+            collect_disjoint_sparse_bits_min_gap(self.s.bigs.limbs(long_id), 65, &mut positions);
+        if min_gap == 0 || positions.is_empty() {
+            return None;
+        }
+        let idx = if self.s.slab_sparse_cache.len() < 4 {
+            let i = self.s.slab_sparse_cache.len();
+            self.s.slab_sparse_cache.push(SlabSparseEntry {
+                slab_id: long_id,
+                min_gap,
+                positions,
+            });
+            i
+        } else {
+            self.s.slab_sparse_cache.rotate_left(1);
+            let last = self.s.slab_sparse_cache.len() - 1;
+            self.s.slab_sparse_cache[last] = SlabSparseEntry {
+                slab_id: long_id,
+                min_gap,
+                positions,
+            };
+            last
+        };
+        let e = &self.s.slab_sparse_cache[idx];
+        (e.min_gap >= short_bits).then_some(idx)
     }
 
     #[inline(always)]

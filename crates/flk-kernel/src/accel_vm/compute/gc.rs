@@ -64,6 +64,7 @@ impl GcState<'_> {
             | Cell::Power(_)
             | Cell::Ones(_)
             | Cell::Inverted(..)
+            | Cell::NatTrans(_)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -111,6 +112,7 @@ impl GcState<'_> {
                 | Cell::Power(_)
                 | Cell::Ones(_)
                 | Cell::Inverted(..)
+                | Cell::NatTrans(_)
                 | Cell::Alias(_)
                 | Cell::Moved(_)
                 | Cell::Busy
@@ -193,6 +195,10 @@ impl GcState<'_> {
                     let nb = self.evacuate(base)?;
                     self.new_cells[*scan] = Cell::Inverted(nb, w);
                 }
+                Cell::NatTrans(delta) => {
+                    let nd = self.evacuate(delta)?;
+                    self.new_cells[*scan] = Cell::NatTrans(nd);
+                }
                 Cell::Data1(name, f0) => {
                     let nf0 = self.evacuate(f0)?;
                     self.new_cells[*scan] = Cell::Data1(name, nf0);
@@ -244,6 +250,9 @@ impl<'a> Machine<'a> {
     #[cold]
     pub(super) fn gc(&mut self, ctrl: Control) -> Option<Control> {
         self.sparse_factors.invalidate();
+        self.s.slab_sparse_cache.clear();
+        self.s.list_walk_cache = [(0, 0, 0); 8];
+        self.s.list_len_cache = [(0, 0); 8];
         let big_gc = self.big_bytes >= self.byte_target;
         let mut old_cells = std::mem::take(&mut self.s.cells);
         let old_packed = std::mem::take(&mut self.s.packed);
@@ -305,7 +314,8 @@ impl<'a> Machine<'a> {
                 Need::Right(_, lhs)
                 | Need::FieldLeft(lhs)
                 | Need::KRight(lhs)
-                | Need::StdlibListLast(lhs) => {
+                | Need::StdlibListLast(lhs)
+                | Need::NatTransScale(lhs) => {
                     *lhs = gc.evacuate(*lhs)?;
                 }
                 Need::Update

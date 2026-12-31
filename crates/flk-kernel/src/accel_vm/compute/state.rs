@@ -225,6 +225,9 @@ pub(super) enum Cell {
     Ones(u32),
     /// Symbolic bitwise complement `((1 << width) - 1) ^ base`.
     Inverted(T, u32),
+    /// Certified `Nat -> Nat` additive translation closure `λ a => Nat.add a delta`
+    /// (where `delta` is a concrete `Nat` WHNF); folds iterated self-composition in O(n) steps.
+    NatTrans(T),
     Alias(T),
     Moved(T),
     Busy,
@@ -291,6 +294,8 @@ pub(super) enum Need {
     ByteArrayGetArr(E),
     /// Certified Lean 4.38 (`v320`) `ByteArray.getAsNat!` with literal `Bytes(bi)` waiting on `idx : Nat`.
     ByteArrayGetIdx(u32),
+    /// Scaling a base `Nat` translation delta by `mult_t = k^n` to form `Cell::NatTrans(d * mult)`.
+    NatTransScale(T),
 }
 
 const _: () = assert!(std::mem::size_of::<Need>() == 8);
@@ -714,6 +719,16 @@ impl TemplateStore {
     }
 }
 
+/// Cached positive disjoint-sparse bit-position scan for a `BigNatSlab` entry (cleared on GC).
+/// Only positive sparse scans (`min_gap > 0` and `!positions.is_empty()`) are inserted by
+/// `find_or_scan_sparse_slab`; dense operands (`min_gap == 0`) are never cached.
+#[derive(Default)]
+pub(super) struct SlabSparseEntry {
+    pub(super) slab_id: u32,
+    pub(super) min_gap: usize,
+    pub(super) positions: Vec<u32>,
+}
+
 /// Per-worker reusable buffers for `compute()` and `separated()` so repeated scalar
 /// observations avoid heap alloc/free churn while releasing large spikes immediately.
 pub(crate) struct ComputeScratch {
@@ -759,6 +774,12 @@ pub(crate) struct ComputeScratch {
     /// Reusable 64-bit limb scratch buffers for zero-allocation `BigNatSlab` arithmetic.
     pub(super) limb_scratch: Vec<u64>,
     pub(super) limb_scratch2: Vec<u64>,
+    /// Bounded 4-slot cache of sparse bit positions per `BigNatSlab` ID (cleared on GC).
+    pub(super) slab_sparse_cache: Vec<SlabSparseEntry>,
+    /// Direct-mapped 8-slot `(list_head, idx, cons_node)` walk cursor cache (cleared on GC).
+    pub(super) list_walk_cache: [(T, u32, T); 8],
+    /// Direct-mapped 8-slot `(list_head, length)` cache (cleared on GC).
+    pub(super) list_len_cache: [(T, u32); 8],
     /// Session-persistence metadata for reusing `cells`/`val_memo`/`closed`/`answers` across
     /// consecutive closed `compute()` calls within the same `(limit, heap.clear_count)` scope.
     pub(super) session_valid: bool,
@@ -807,6 +828,9 @@ impl ComputeScratch {
             probe_scratch: None,
             limb_scratch: Vec::new(),
             limb_scratch2: Vec::new(),
+            slab_sparse_cache: Vec::new(),
+            list_walk_cache: [(0, 0, 0); 8],
+            list_len_cache: [(0, 0); 8],
             session_valid: false,
             session_limit: u32::MAX,
             session_heap_clear: 0,
@@ -855,6 +879,9 @@ impl Default for ComputeScratch {
             probe_scratch: None,
             limb_scratch: Vec::new(),
             limb_scratch2: Vec::new(),
+            slab_sparse_cache: Vec::new(),
+            list_walk_cache: [(0, 0, 0); 8],
+            list_len_cache: [(0, 0); 8],
             session_valid: false,
             session_limit: u32::MAX,
             session_heap_clear: 0,
@@ -911,6 +938,9 @@ impl ComputeScratch {
             self.ans_fn_dirty = false;
         }
         self.val_memo.clear();
+        self.slab_sparse_cache.clear();
+        self.list_walk_cache = [(0, 0, 0); 8];
+        self.list_len_cache = [(0, 0); 8];
         if self.mask_cache.len() > 4_096 {
             self.mask_cache.clear();
         }
@@ -973,6 +1003,9 @@ impl ComputeScratch {
         if self.limb_scratch2.capacity() > 16_384 {
             self.limb_scratch2 = Vec::new();
         }
+        self.slab_sparse_cache.clear();
+        self.list_walk_cache = [(0, 0, 0); 8];
+        self.list_len_cache = [(0, 0); 8];
         self.args.clear();
         if self.args.capacity() > 16_384 {
             self.args = Vec::new();
@@ -1434,14 +1467,14 @@ impl Check<'_> {
             if locals.is_empty() {
                 false
             } else {
-                // Probe 1: small distinct closed values (`Nat`: 0, 1, 2, ...; `Bool`: false, true, ...).
-                let status1 = {
+                let n_nat = locals.iter().filter(|&&(_, is_bool)| !is_bool).count();
+                let run_probe = |scratch: &mut ComputeScratch, high_bit: bool| -> DisjointStatus {
                     let mut m = Machine::new(
                         self.p,
                         &self.prim,
                         self.naturals,
                         self.limit,
-                        &mut scratch,
+                        scratch,
                         false,
                     );
                     m.string_canonical = string_canonical;
@@ -1449,16 +1482,28 @@ impl Check<'_> {
                     m.byte_array_expand_ok = byte_array_expand_ok;
                     m.set_fuel(30_000_000);
                     let mut subst: Vec<(V, T)> = Vec::with_capacity(locals.len());
-                    let mut nat_idx = 0u64;
+                    let mut nat_idx = 0u32;
                     let mut bool_idx = 0usize;
                     let mut ok = true;
                     for &(lv, is_bool) in &locals {
                         let tv = if is_bool {
-                            let val = (bool_idx & 1) != 0;
+                            let val = if high_bit {
+                                (bool_idx & 1) == 0
+                            } else {
+                                (bool_idx & 1) != 0
+                            };
                             bool_idx += 1;
                             m.boolean(val)
+                        } else if high_bit {
+                            let tv = if n_nat >= 2 && nat_idx == 0 {
+                                m.num(0)
+                            } else {
+                                m.alloc(Cell::Power(65_536 + nat_idx))
+                            };
+                            nat_idx += 1;
+                            tv
                         } else {
-                            let val = nat_idx;
+                            let val = u64::from(nat_idx);
                             nat_idx += 1;
                             m.num(val)
                         };
@@ -1482,65 +1527,19 @@ impl Check<'_> {
                         DisjointStatus::Unknown
                     }
                 };
-                if status1 == DisjointStatus::Disjoint {
-                    true
-                } else if status1 == DisjointStatus::Equal
-                    && locals.iter().any(|&(_, is_bool)| !is_bool)
-                {
-                    // Probe 2: high-bit symbolic `Power(65536 + i)` (O(1) arithmetic, zero BigUint
-                    // allocation, O(1) bailout on `Nat.rec`) to refute finite bit-width truncations.
-                    let n_nat = locals.iter().filter(|&&(_, is_bool)| !is_bool).count();
-                    let mut m = Machine::new(
-                        self.p,
-                        &self.prim,
-                        self.naturals,
-                        self.limit,
-                        &mut scratch,
-                        false,
-                    );
-                    m.string_canonical = string_canonical;
-                    m.byte_array_valid = byte_array_valid;
-                    m.byte_array_expand_ok = byte_array_expand_ok;
-                    m.set_fuel(30_000_000);
-                    let mut subst: Vec<(V, T)> = Vec::with_capacity(locals.len());
-                    let mut nat_idx = 0u32;
-                    let mut bool_idx = 0usize;
-                    let mut ok = true;
-                    for &(lv, is_bool) in &locals {
-                        let tv = if is_bool {
-                            let val = (bool_idx & 1) == 0;
-                            bool_idx += 1;
-                            m.boolean(val)
-                        } else {
-                            let tv = if n_nat >= 2 && nat_idx == 0 {
-                                m.num(0)
-                            } else {
-                                m.alloc(Cell::Power(65_536 + nat_idx))
-                            };
-                            nat_idx += 1;
-                            tv
-                        };
-                        if let Some(t) = tv {
-                            subst.push((lv, t));
-                        } else {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if ok {
-                        if let (Some(ta), Some(tb)) = (
-                            m.translate_val(self, a, Some(&subst)),
-                            m.translate_val(self, b, Some(&subst)),
-                        ) {
-                            m.disjoint(ta, tb, 4_096) == DisjointStatus::Disjoint
-                        } else {
-                            false
-                        }
+                if n_nat > 0 {
+                    // Try high-bit symbolic `Power(65536 + i)` FIRST: O(1) bit arithmetic refutes
+                    // finite-width bit-packing bugs in 1 probe (e.g. `short-circuit-and-bad`),
+                    // while `Nat.rec` on `Power(65536)` bails out in O(1) (`Unknown`) and falls
+                    // through immediately to the small-value probe `(0, 1, 2, ...)`.
+                    let status_hi = run_probe(&mut scratch, true);
+                    if status_hi == DisjointStatus::Disjoint {
+                        true
                     } else {
-                        false
+                        run_probe(&mut scratch, false) == DisjointStatus::Disjoint
                     }
                 } else {
-                    false
+                    run_probe(&mut scratch, false) == DisjointStatus::Disjoint
                 }
             }
         } else {

@@ -290,6 +290,7 @@ impl<'a> Machine<'a> {
                     | Cell::Bytes(_)
                     | Cell::Slot(..)
                     | Cell::Evacuated(..)
+                    | Cell::NatTrans(_)
                     | Cell::Alias(_)
                     | Cell::Moved(_)
                     | Cell::Busy
@@ -751,7 +752,8 @@ impl<'a> Machine<'a> {
                         | Need::StdlibNatLog2
                         | Need::ByteArraySize(_)
                         | Need::ByteArrayGetArr(_)
-                        | Need::ByteArrayGetIdx(_) => {
+                        | Need::ByteArrayGetIdx(_)
+                        | Need::NatTransScale(_) => {
                             return Err(TemplateExit::Control(Control::Atom(val)));
                         }
                     }
@@ -5204,6 +5206,38 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         let DeclKind::Rec(ri) = self.m.p.decls[rec_ix as usize].kind else {
             return None;
         };
+        // Do not lower iterated self-composition `Nat.rec motive z (λ _ ih a => ih^k a) n`
+        // into an exponential recursive template; let `Machine::reduce_rec` fold `k^n` in O(1).
+        if rec_name == self.m.prim.nat_rec && self.m.can_nat && spine.len() >= 4 {
+            let s0 = self.m.p.expr(spine[2]);
+            if s0.tag() == TAG_LAM {
+                let s1 = self.m.p.expr(s0.b());
+                if s1.tag() == TAG_LAM {
+                    let s2 = self.m.p.expr(s1.b());
+                    if s2.tag() == TAG_LAM {
+                        let mut cur = s2.b();
+                        let mut k = 0u32;
+                        while k < 8 {
+                            let cn = self.m.p.expr(cur);
+                            if cn.tag() != TAG_APP {
+                                break;
+                            }
+                            let fn_n = self.m.p.expr(cn.a());
+                            if fn_n.tag() != TAG_BVAR || fn_n.b() != 1 {
+                                k = 0;
+                                break;
+                            }
+                            k += 1;
+                            cur = cn.b();
+                        }
+                        let end_n = self.m.p.expr(cur);
+                        if k >= 2 && end_n.tag() == TAG_BVAR && end_n.b() == 0 {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
 
         let saved_blocks = self.blocks.len();
         let saved_store_ops = self.ops.len();

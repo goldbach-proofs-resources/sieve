@@ -803,6 +803,7 @@ impl<'a> Machine<'a> {
             | Cell::Power(_)
             | Cell::Ones(_)
             | Cell::Inverted(..)
+            | Cell::NatTrans(_)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -846,6 +847,7 @@ impl<'a> Machine<'a> {
             | Cell::Power(_)
             | Cell::Ones(_)
             | Cell::Inverted(..)
+            | Cell::NatTrans(_)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -888,6 +890,7 @@ impl<'a> Machine<'a> {
             | Cell::Power(_)
             | Cell::Ones(_)
             | Cell::Inverted(..)
+            | Cell::NatTrans(_)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -924,6 +927,7 @@ impl<'a> Machine<'a> {
             | Cell::Power(_)
             | Cell::Ones(_)
             | Cell::Inverted(..)
+            | Cell::NatTrans(_)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -994,6 +998,7 @@ impl<'a> Machine<'a> {
             | Cell::Evacuated(..)
             | Cell::Wide(_)
             | Cell::Bytes(_)
+            | Cell::NatTrans(_)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -1063,6 +1068,7 @@ impl<'a> Machine<'a> {
             | Cell::Evacuated(..)
             | Cell::Wide(_)
             | Cell::Bytes(_)
+            | Cell::NatTrans(_)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -1174,6 +1180,7 @@ impl<'a> Machine<'a> {
             | Cell::Power(_)
             | Cell::Ones(_)
             | Cell::Inverted(..)
+            | Cell::NatTrans(_)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -1488,7 +1495,8 @@ impl<'a> Machine<'a> {
             | Need::StdlibNatLog2
             | Need::ByteArraySize(_)
             | Need::ByteArrayGetArr(_)
-            | Need::ByteArrayGetIdx(_)) => self.finish_value_cold(need, val),
+            | Need::ByteArrayGetIdx(_)
+            | Need::NatTransScale(_)) => self.finish_value_cold(need, val),
         }
     }
 
@@ -1700,6 +1708,15 @@ impl<'a> Machine<'a> {
                 let out = self.byte_array_get_nat(bi, idx)?;
                 Some(Control::Atom(self.num(u64::from(out))?))
             }
+            Need::NatTransScale(mult_t) => {
+                let vd = self.deref(val);
+                if !self.is_nat_whnf(vd) {
+                    return None;
+                }
+                let delta = self.eval_nat_op(NatOp::Mul, vd, mult_t)?;
+                let nt = self.alloc(Cell::NatTrans(delta))?;
+                Some(Control::Atom(nt))
+            }
             Need::Update
             | Need::Observe(_)
             | Need::Succ
@@ -1802,6 +1819,7 @@ impl<'a> Machine<'a> {
             | Cell::TypeConst(_)
             | Cell::Slot(..)
             | Cell::Evacuated(..)
+            | Cell::NatTrans(_)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -1813,9 +1831,21 @@ impl<'a> Machine<'a> {
     pub(super) fn step_list_length(&mut self, mut cur: T, mut acc: u32) -> Option<Control> {
         let nil_t = DATA0_TAG | self.prim.list_nil;
         let cons_n = self.prim.list_cons;
+        let orig = if acc == 0 { self.deref(cur) } else { 0 };
+        if orig != 0 && (orig & KIND) == 0 {
+            let slot = (orig.wrapping_mul(0x9e37_79b1) >> 29) as usize;
+            let (h, len) = self.s.list_len_cache[slot];
+            if h == orig {
+                return Some(Control::Atom(self.num(u64::from(len))?));
+            }
+        }
         loop {
             cur = self.deref(cur);
             if cur == nil_t {
+                if orig != 0 && (orig & KIND) == 0 && acc >= 8 {
+                    let slot = (orig.wrapping_mul(0x9e37_79b1) >> 29) as usize;
+                    self.s.list_len_cache[slot] = (orig, acc);
+                }
                 return Some(Control::Atom(self.num(u64::from(acc))?));
             }
             if (cur & KIND) == 0 && cur != 0 {
@@ -1836,6 +1866,16 @@ impl<'a> Machine<'a> {
     pub(super) fn step_list_get_opt(&mut self, mut cur: T, mut rem: u32) -> Option<Control> {
         let nil_t = DATA0_TAG | self.prim.list_nil;
         let cons_n = self.prim.list_cons;
+        let orig = self.deref(cur);
+        let orig_idx = rem;
+        if orig != 0 && (orig & KIND) == 0 && rem >= 8 {
+            let slot = (orig.wrapping_mul(0x9e37_79b1) >> 29) as usize;
+            let (h, k, node) = self.s.list_walk_cache[slot];
+            if h == orig && k <= rem && node != 0 {
+                cur = node;
+                rem -= k;
+            }
+        }
         loop {
             cur = self.deref(cur);
             if cur == nil_t {
@@ -1845,6 +1885,10 @@ impl<'a> Machine<'a> {
                 if let Cell::Data2(c, hd, tl) = self.s.cells[cur as usize] {
                     if c == cons_n {
                         if rem == 0 {
+                            if orig != 0 && (orig & KIND) == 0 && orig_idx >= 8 {
+                                let slot = (orig.wrapping_mul(0x9e37_79b1) >> 29) as usize;
+                                self.s.list_walk_cache[slot] = (orig, orig_idx, cur);
+                            }
                             let some = self.alloc(Cell::Data1(self.prim.option_some, hd))?;
                             return Some(Control::Atom(some));
                         }
@@ -1863,6 +1907,16 @@ impl<'a> Machine<'a> {
     pub(super) fn step_list_get(&mut self, mut cur: T, mut rem: u32) -> Option<Control> {
         let nil_t = DATA0_TAG | self.prim.list_nil;
         let cons_n = self.prim.list_cons;
+        let orig = self.deref(cur);
+        let orig_idx = rem;
+        if orig != 0 && (orig & KIND) == 0 && rem >= 8 {
+            let slot = (orig.wrapping_mul(0x9e37_79b1) >> 29) as usize;
+            let (h, k, node) = self.s.list_walk_cache[slot];
+            if h == orig && k <= rem && node != 0 {
+                cur = node;
+                rem -= k;
+            }
+        }
         loop {
             cur = self.deref(cur);
             if cur == nil_t {
@@ -1872,6 +1926,10 @@ impl<'a> Machine<'a> {
                 if let Cell::Data2(c, hd, tl) = self.s.cells[cur as usize] {
                     if c == cons_n {
                         if rem == 0 {
+                            if orig != 0 && (orig & KIND) == 0 && orig_idx >= 8 {
+                                let slot = (orig.wrapping_mul(0x9e37_79b1) >> 29) as usize;
+                                self.s.list_walk_cache[slot] = (orig, orig_idx, cur);
+                            }
                             return Some(Control::Atom(hd));
                         }
                         rem -= 1;
@@ -1924,6 +1982,40 @@ impl<'a> Machine<'a> {
         let drop_after_keep = rec.indices as usize + 1; // indices + major
         if self.s.args.len() < self.base + keep + drop_after_keep {
             return None;
+        }
+        // Fast O(1) algebraic fold for iterated `Nat -> Nat` translation via `Nat.rec`:
+        // `Nat.rec motive (λ a => a + d) (λ _ ih a => ih^k a) n === λ a => a + d * k^n`
+        // (certified strictly below `self.limit` via `can_nat` + `prim.nat_op` / `lookup_binary`).
+        if self.sym_mode == SymMode::None
+            && self.can_nat
+            && self.prim.nat_rec != 0
+            && rec.name == self.prim.nat_rec
+            && rec.params == 0
+            && rec.motives == 1
+            && rec.minors == 2
+            && rec.indices == 0
+            && rec.rules.len() == 2
+            && rec.rules[0].ctor == self.prim.zero
+            && rec.rules[0].fields == 0
+            && rec.rules[0].simple_minor == 1
+            && rec.rules[0].rec_field == u8::MAX
+            && rec.rules[1].ctor == self.prim.succ
+            && rec.rules[1].fields == 1
+            && rec.rules[1].simple_minor == 2
+            && rec.rules[1].rec_field == 0
+        {
+            if let Some(n) = self.as_u64(val) {
+                if (2..=1024).contains(&n) {
+                    let top = self.s.args.len();
+                    let minor_zero = self.deref(self.s.args[top - 2]);
+                    let minor_succ = self.deref(self.s.args[top - 3]);
+                    if let Some(ctrl) =
+                        self.try_fold_nat_rec_iterated_trans(minor_zero, minor_succ, n, top - 4)
+                    {
+                        return Some(ctrl);
+                    }
+                }
+            }
         }
         // Fast path for validated `λ p_0 .. p_{P-1} f_0 .. f_{F-1} => p_m f_0 .. f_{F-1} [ih]`
         // rules (`Bool.rec`, `Decidable.rec`, `Option.rec`, `Fin.rec`, `List.rec`, `Nat.rec`, etc.):
@@ -2166,6 +2258,7 @@ impl<'a> Machine<'a> {
             | Cell::Power(_)
             | Cell::Ones(_)
             | Cell::Inverted(..)
+            | Cell::NatTrans(_)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -2192,6 +2285,7 @@ impl<'a> Machine<'a> {
             | Cell::Power(_)
             | Cell::Ones(_)
             | Cell::Inverted(..)
+            | Cell::NatTrans(_)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -2390,6 +2484,25 @@ impl<'a> Machine<'a> {
                                     self.alloc(Cell::Slot(arg, env))?
                                 };
                                 ctrl = Control::Code(body, next_env);
+                            } else {
+                                if self.s.frames.is_empty() && self.update == 0 {
+                                    return Some(t);
+                                }
+                                ctrl = self.finish_value(t)?;
+                            }
+                        }
+                        Cell::NatTrans(delta) => {
+                            if self.s.args.len() > self.base {
+                                let raw_arg = self.s.args.pop()?;
+                                let arg = self.deref(raw_arg);
+                                let d = self.deref(delta);
+                                if self.is_nat_whnf(arg) && self.is_nat_whnf(d) {
+                                    let res = self.eval_nat_op(NatOp::Add, arg, d)?;
+                                    ctrl = Control::Atom(res);
+                                } else {
+                                    self.push_frame(Need::Right(NatOp::Add, d));
+                                    ctrl = Control::Atom(arg);
+                                }
                             } else {
                                 if self.s.frames.is_empty() && self.update == 0 {
                                     return Some(t);
@@ -2673,6 +2786,7 @@ impl<'a> Machine<'a> {
                 | Cell::Shifted(..)
                 | Cell::MaskedShift(..)
                 | Cell::Inverted(..)
+                | Cell::NatTrans(_)
                 | Cell::Alias(_)
                 | Cell::Moved(_)
                 | Cell::Busy
@@ -3174,6 +3288,7 @@ impl<'a> Machine<'a> {
                 | Cell::Data(..)
                 | Cell::Quot(..)
                 | Cell::Lam(..)
+                | Cell::NatTrans(_)
                 | Cell::Big(..)
                 | Cell::Wide(..)
                 | Cell::Bytes(_)
@@ -3598,6 +3713,181 @@ impl<'a> Machine<'a> {
     }
 
     #[inline(always)]
+    fn lookup_env_slot(&self, mut env: T, mut idx: u32) -> Option<T> {
+        while idx > 0 {
+            if env == 0 || (env & KIND) != 0 {
+                return None;
+            }
+            let Cell::Slot(_, prev) = self.s.cells[env as usize] else {
+                return None;
+            };
+            env = prev;
+            idx -= 1;
+        }
+        if env == 0 || (env & KIND) != 0 {
+            return None;
+        }
+        let Cell::Slot(val, _) = self.s.cells[env as usize] else {
+            return None;
+        };
+        Some(val)
+    }
+
+    /// Match `Nat.rec motive base step n` where:
+    /// - `step` is `λ _ ih a => ih (ih (... (ih a)))` (`k`-fold self-application, `2 <= k <= 8`), and
+    /// - `base` is a certified `Nat -> Nat` translation (`λ a => Nat.succ a`, `λ a => a + d`, or
+    ///   `λ a => d + a` via certified `Nat.add` / `lookup_binary == Add`),
+    ///
+    /// folding all `k^n` compositions into a single `Cell::NatTrans(d * k^n)` in O(1).
+    #[inline(never)]
+    fn try_fold_nat_rec_iterated_trans(
+        &mut self,
+        minor_zero: T,
+        minor_succ: T,
+        n: u64,
+        truncate_to: usize,
+    ) -> Option<Control> {
+        if (minor_zero & KIND) != 0
+            || minor_zero == 0
+            || (minor_succ & KIND) != 0
+            || minor_succ == 0
+        {
+            return None;
+        }
+        let Cell::Lam(s1, _) = self.s.cells[minor_succ as usize] else {
+            return None;
+        };
+        let s1n = self.p.expr(s1);
+        if s1n.tag() != TAG_LAM {
+            return None;
+        }
+        let s2n = self.p.expr(s1n.b());
+        if s2n.tag() != TAG_LAM {
+            return None;
+        }
+        let mut cur = s2n.b();
+        let mut k = 0u64;
+        while k < 8 {
+            let cn = self.p.expr(cur);
+            if cn.tag() != TAG_APP {
+                break;
+            }
+            let fn_n = self.p.expr(cn.a());
+            if fn_n.tag() != TAG_BVAR || fn_n.b() != 1 {
+                return None;
+            }
+            k += 1;
+            cur = cn.b();
+        }
+        let end_n = self.p.expr(cur);
+        if k < 2 || end_n.tag() != TAG_BVAR || end_n.b() != 0 {
+            return None;
+        }
+
+        // Compute scaling multiplier `mult = k^n` (enforcing `MAX_BITS` cleanly).
+        let compute_mult = |this: &mut Self| -> Option<T> {
+            let n_t = this.num(n)?;
+            if k == 2 {
+                this.eval_nat_op(NatOp::Shl, NUM_TAG | 1, n_t)
+            } else {
+                let k_t = this.num(k)?;
+                this.eval_nat_op(NatOp::Pow, k_t, n_t)
+            }
+        };
+
+        // Base case 0: `minor_zero` was already folded in-place to `Cell::NatTrans(d)`.
+        if let Cell::NatTrans(d) = self.s.cells[minor_zero as usize] {
+            let mult = compute_mult(self)?;
+            let delta = self.eval_nat_op(NatOp::Mul, d, mult)?;
+            let nt = self.alloc(Cell::NatTrans(delta))?;
+            self.s.args.truncate(truncate_to);
+            return Some(Control::Atom(nt));
+        }
+
+        let Cell::Lam(z_body, z_env) = self.s.cells[minor_zero as usize] else {
+            return None;
+        };
+        let znode = self.p.expr(z_body);
+        if znode.tag() != TAG_APP {
+            return None;
+        }
+        let zfn = self.p.expr(znode.a());
+        let zarg = self.p.expr(znode.b());
+
+        // Base case A: `λ a => Nat.succ a` (`d = 1`, total delta = `k^n`).
+        if zfn.tag() == TAG_CONST
+            && zfn.a() == self.prim.succ
+            && self.prim.succ != 0
+            && zarg.tag() == TAG_BVAR
+            && zarg.b() == 0
+        {
+            let mult = compute_mult(self)?;
+            let nt = self.alloc(Cell::NatTrans(mult))?;
+            self.s.args.truncate(truncate_to);
+            return Some(Control::Atom(nt));
+        }
+
+        // Base case B: `λ a => bin_fn a d` or `λ a => bin_fn d a` (`bin_fn` certified `Nat.add`).
+        if zfn.tag() != TAG_APP {
+            return None;
+        }
+        let bin_fn = zfn.a();
+        let lhs_e = zfn.b();
+        let rhs_e = znode.b();
+        let lhs_n = self.p.expr(lhs_e);
+        let lhs_is_b0 = lhs_n.tag() == TAG_BVAR && lhs_n.b() == 0;
+        let rhs_is_b0 = zarg.tag() == TAG_BVAR && zarg.b() == 0;
+        let d_e = if lhs_is_b0 && (self.p.uses(rhs_e) & 1) == 0 {
+            rhs_e
+        } else if rhs_is_b0 && (self.p.uses(lhs_e) & 1) == 0 {
+            lhs_e
+        } else {
+            return None;
+        };
+        if (self.p.uses(bin_fn) & (BVAR_MASK | HIGH_USE | OPEN_LEVELS)) != 0 {
+            return None;
+        }
+        let bn = self.p.expr(bin_fn);
+        let is_add = if bn.tag() == TAG_CONST && self.prim.nat_op(bn.a()) == Some(NatOp::Add) {
+            self.p
+                .by_name
+                .get(bn.a() as usize)
+                .is_some_and(|&ix| ix < self.limit)
+        } else if matches!(bn.tag(), TAG_APP | TAG_CONST) {
+            self.lookup_binary(bin_fn) == Some(NatOp::Add)
+        } else {
+            false
+        };
+        if !is_add {
+            return None;
+        }
+        let mult = compute_mult(self)?;
+        let d_uses = self.p.uses(d_e) & (BVAR_MASK | HIGH_USE);
+        if d_uses == 0 {
+            self.s.args.truncate(truncate_to);
+            self.push_frame(Need::NatTransScale(mult));
+            return Some(Control::Code(d_e, 0));
+        }
+        let dn = self.p.expr(d_e);
+        if dn.tag() == TAG_BVAR && dn.b() >= 1 {
+            let dt = self.deref(self.lookup_env_slot(z_env, dn.b() - 1)?);
+            if self.is_nat_whnf(dt) {
+                let delta = self.eval_nat_op(NatOp::Mul, dt, mult)?;
+                let nt = self.alloc(Cell::NatTrans(delta))?;
+                self.s.args.truncate(truncate_to);
+                return Some(Control::Atom(nt));
+            }
+            self.s.args.truncate(truncate_to);
+            self.push_frame(Need::NatTransScale(mult));
+            return Some(Control::Atom(dt));
+        }
+        let shifted_env = self.alloc(Cell::Slot(0, z_env))?;
+        self.s.args.truncate(truncate_to);
+        self.push_frame(Need::NatTransScale(mult));
+        Some(Control::Code(d_e, shifted_env))
+    }
+
+    #[inline(always)]
     pub(super) fn finish_cap_probe(&mut self) {
         if self.cap_probes >= self.cap_window {
             // Require >= 3.125% hit rate (`hits * 32 >= probes`) to remain active.
@@ -3653,6 +3943,7 @@ impl<'a> Machine<'a> {
                     | Cell::Data(..)
                     | Cell::Quot(..)
                     | Cell::Lam(..)
+                    | Cell::NatTrans(_)
                     | Cell::Big(..)
                     | Cell::Wide(..)
                     | Cell::Bytes(_)
