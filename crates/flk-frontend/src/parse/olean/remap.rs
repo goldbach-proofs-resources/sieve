@@ -343,6 +343,16 @@ impl RemapBuf {
         {
             return Err(invalid("too many declarations for global arena"));
         }
+        if (dst.num_decls() > 0 || dst.format_version.is_some())
+            && (src.num_decls() > 0 || src.format_version.is_some())
+            && (dst.format_version.as_deref() == Some("3.2.0"))
+                != (src.format_version.as_deref() == Some("3.2.0"))
+        {
+            return Err(KernelError::new(
+                "olean_format_version_mismatch",
+                "cannot merge .olean v5 (v3.2.0) and pre-v5 arenas",
+            ));
+        }
         let first_block = dst.inductive_blocks.len();
 
         self.names.clear();
@@ -373,6 +383,14 @@ impl RemapBuf {
             self.remap_exprs_interned(&src, dst);
         }
 
+        if dst.format_version.is_none() {
+            dst.format_version = src.format_version.take();
+        }
+        if !src.ind_v320_flags.is_empty() {
+            for (name, flags) in std::mem::take(&mut src.ind_v320_flags) {
+                dst.set_ind_v320_flags(self.name(name), flags);
+            }
+        }
         let src_decls = std::mem::take(&mut src.decls);
         reserve_tight(&mut dst.decls, src_decls.len(), 65_536);
         let mut has_duplicates = false;
@@ -457,6 +475,16 @@ pub(super) fn stub_signature(d: &Decl) -> Option<(ExprId, &[NameId], bool)> {
 }
 
 pub(super) fn reconcile(public: &mut GlobalArena, mut private: GlobalArena) -> Result<usize> {
+    if (public.num_decls() > 0 || public.format_version.is_some())
+        && (private.num_decls() > 0 || private.format_version.is_some())
+        && (public.format_version.as_deref() == Some("3.2.0"))
+            != (private.format_version.as_deref() == Some("3.2.0"))
+    {
+        return Err(KernelError::new(
+            "olean_format_version_mismatch",
+            "cannot reconcile .olean v5 (v3.2.0) and pre-v5 parts",
+        ));
+    }
     let mut map = RemapBuf::new();
     map.remap_borrowed(&private, public);
     let mut upgrades = Vec::new();
@@ -490,6 +518,14 @@ pub(super) fn reconcile(public: &mut GlobalArena, mut private: GlobalArena) -> R
         .is_none_or(|v| v > u32::MAX as usize)
     {
         return Err(invalid("too many declarations"));
+    }
+    if public.format_version.is_none() {
+        public.format_version = private.format_version.take();
+    }
+    if !private.ind_v320_flags.is_empty() {
+        for (name, flags) in std::mem::take(&mut private.ind_v320_flags) {
+            public.set_ind_v320_flags(map.name(name), flags);
+        }
     }
     let mut boundaries = Vec::with_capacity(private.num_decls() + 1);
     for mut d in private.decls {

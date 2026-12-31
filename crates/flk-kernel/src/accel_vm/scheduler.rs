@@ -194,7 +194,7 @@ impl WorkerSlot {
         let mut heap = self.heap.take().unwrap_or_default();
         let mut compute = self.compute.take();
         if self.dirty {
-            heap.clear_for_wave_reuse();
+            heap.clear_for_reuse();
             if let Some(c) = compute.as_mut() {
                 c.clear_for_new_program();
             }
@@ -452,8 +452,15 @@ pub(crate) fn run_theorems_with_slots(
             }
             Ok(entries.len())
         })();
-        checker.h.clear_for_wave_reuse();
-        slots[0].put_back(checker.h, None, false);
+        if res.is_ok() {
+            checker.h.clear_for_wave_reuse();
+        } else {
+            checker.h.clear_for_reuse();
+        }
+        if let Some(c) = checker.compute.as_mut() {
+            c.clear_for_new_program();
+        }
+        slots[0].put_back(checker.h, checker.compute, res.is_err());
         return res;
     }
 
@@ -476,8 +483,15 @@ pub(crate) fn run_theorems_with_slots(
                     &earliest_err,
                     &|c, d| c.check_extra_theorem(d),
                 );
-                checker.h.clear_for_wave_reuse();
-                slot.put_back(checker.h, None, false);
+                if err_opt.is_none() {
+                    checker.h.clear_for_wave_reuse();
+                } else {
+                    checker.h.clear_for_reuse();
+                }
+                if let Some(c) = checker.compute.as_mut() {
+                    c.clear_for_new_program();
+                }
+                slot.put_back(checker.h, checker.compute, err_opt.is_some());
                 (0, err_opt)
             },
         )?;

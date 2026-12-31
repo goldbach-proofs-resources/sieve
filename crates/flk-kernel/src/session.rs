@@ -1201,6 +1201,7 @@ impl V2Session {
             rollback_wave(self, by_name_undo);
             return err.into_outcome();
         }
+        let prev_v320 = self.owned.v320;
         let delta = match self.owned.sync_decls_tracked(
             arena,
             wave_decl_start,
@@ -1214,6 +1215,9 @@ impl V2Session {
                 return err.into_outcome();
             }
         };
+        if self.owned.v320 != prev_v320 {
+            self.mark_worker_slots_dirty();
+        }
         self.stats.unsafe_skipped += delta.unsafe_skipped;
         self.stats.trust_axioms += delta.trust_axioms;
         self.stats.inductive_blocks += delta.inductive_blocks;

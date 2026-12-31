@@ -1252,11 +1252,59 @@ impl Heap {
         self.init();
     }
 
-    /// Compact reset for `V2Session` cross-wave `WorkerSlot` reuse: retains modest L2-friendly
-    /// capacities (~6 MiB total per worker) so large proof-wave spikes do not stay pinned in RSS
-    /// or inflate per-wave table clearing overhead.
+    /// Monotonic cross-wave reset for `--lazy-proofs` `WorkerSlot` reuse: clears all
+    /// `ExprId`/`LevelId`/`NameId`-bearing heap tables (protecting against post-wave
+    /// proof-tail rollback) while retaining durable declaration-keyed `accel_l1` (`PlanVm` /
+    /// `CasesVm`), `proj_def_cache`, and warm fixed-size cache allocations so consecutive waves
+    /// avoid repeated multi-MiB `calloc`/page-fault churn and plan recompilation.
     pub(crate) fn clear_for_wave_reuse(&mut self) {
-        self.clear_for_reuse();
+        let next_clear = self.clear_count.wrapping_add(1);
+        if self.slots.len() > self.table_cap || self.env.len() > self.table_cap {
+            let saved_accel_l1 = std::mem::take(&mut self.accel_l1);
+            let saved_proj_def = self.proj_def_cache.take();
+            *self = Self::with_tuning(
+                self.val_limit,
+                self.env_limit,
+                self.table_cap,
+                self.eq_bits,
+                self.eval_target_bits,
+                self.evp_target_bits,
+                self.copy_memo_bits,
+                self.copy_dedup_bits,
+            );
+            self.accel_l1 = saved_accel_l1;
+            self.proj_def_cache = saved_proj_def;
+            self.clear_count = next_clear;
+            return;
+        }
+        // Clear all `ExprId`/`LevelId`/`Val`-bearing tables, retaining `accel_l1` and
+        // `proj_def_cache` (which are keyed strictly by monotonic durable `DeclEntry`s) plus
+        // warm fixed-size cache buffers (`push`/`const`/`reg*`/`prefix`/`head_ret`) in place.
+        self.clear_tables(131_072, 131_072, true, false);
+        self.telescopes.clear();
+        if self.slots.capacity() > 131_072 {
+            self.slots.shrink_to(65_536);
+        }
+        if self.uf_parent.capacity() > 131_072 {
+            self.uf_parent.shrink_to(65_536);
+        }
+        if self.memo_src.capacity() > 131_072 {
+            self.memo_src = Vec::new();
+        }
+        if self.env.capacity() > 65_536 {
+            self.env.shrink_to(32_768);
+        }
+        if self.args.capacity() > 262_144 {
+            self.args.shrink_to(65_536);
+        }
+        if self.checked_binders.capacity() > 16_384 {
+            self.checked_binders = Vec::new();
+        }
+        self.evp.clear();
+        self.copies.clear();
+        self.captures.clear_all();
+        self.clear_count = next_clear;
+        self.init();
     }
 
     /// Compact reset for `V2Session` reusable daemon/batch worker heaps: keeps warm backing
@@ -1544,6 +1592,34 @@ mod v7_tests {
         });
         h.clear_for_reuse();
         assert_eq!(h.telescopes.headers.len(), 1);
+    }
+
+    #[test]
+    fn clear_for_wave_reuse_evicts_ephemeral_tables_and_retains_durable_accel() {
+        let mut h = Heap::new();
+        let _ = h.levels.succ(1);
+        h.telescopes.headers.push(crate::telescope::TeleHeader {
+            binder_start: 0,
+            ret_a: 3,
+            ret_b: 0,
+            ret_e: 0,
+            root_pi: 0,
+            arity: 1,
+            ret_kind: 0,
+            all_binders_fast: 1,
+        });
+        h.accel_l1.by_def.resize(43, 0);
+        h.accel_l1.by_def[42] = 7;
+        h.proj_def_cache = Some(Heap::alloc_proj_def_cache());
+        let before_clear = h.clear_count;
+
+        h.clear_for_wave_reuse();
+        assert_eq!(h.clear_count, before_clear + 1);
+        // Ephemeral tables cleared (telescopes reset to sentinel 1, levels reset).
+        assert_eq!(h.telescopes.headers.len(), 1);
+        // Monotonic declaration-keyed durable caches retained across waves.
+        assert_eq!(h.accel_l1.by_def.get(42).copied(), Some(7));
+        assert!(h.proj_def_cache.is_some());
     }
 
     #[test]
