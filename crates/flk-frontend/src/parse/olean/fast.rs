@@ -1154,9 +1154,14 @@ mod tests {
             };
             let lam = dst.get_expr(val);
             assert_eq!(lam.tag, ExprTag::Lam);
-            let mdata = dst.get_expr(ExprId(lam.b));
-            assert_eq!(mdata.tag, ExprTag::MData);
-            let app = dst.get_expr(ExprId(mdata.a));
+            // Unified ExprStore transparently strips MData wrappers from child links so
+            // `ProgramView` borrows `GlobalArena::exprs` zero-copy without MData hops.
+            let body = dst.get_expr(ExprId(lam.b));
+            let app = if body.tag == ExprTag::MData {
+                dst.get_expr(ExprId(body.a))
+            } else {
+                body
+            };
             assert_eq!(app.tag, ExprTag::App);
             let head = dst.get_expr(ExprId(app.a));
             assert_eq!(head.tag, ExprTag::Const);

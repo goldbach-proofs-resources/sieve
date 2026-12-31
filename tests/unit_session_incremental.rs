@@ -10,8 +10,8 @@ use fast_lean_kernel::{
         olean_private::load_module_closure_with_private,
     },
     types::{
-        BinderInfo, Decl, DeclId, DefinitionSafety, FVarId, InductiveInfo, KernelOutcome, LevelId,
-        LevelNode, NameId, ReducibilityHints,
+        BinderInfo, Decl, DeclId, DefinitionSafety, ExprTag, FVarId, InductiveInfo, KernelOutcome,
+        LevelId, LevelNode, NameId, ReducibilityHints,
     },
 };
 
@@ -1043,6 +1043,43 @@ fn issue344_v2_tx_rejects_arena_rollback_truncation_and_extra_theorems() {
             session.try_begin_tx(&mut other_arena).err().unwrap().code,
             "SESSION_FAILED"
         );
+    }
+
+    // 6. Truncating `arena.expr_wide.overflow_loose` via `arena_mut()` is caught by
+    //    `arena_prefix_lengths_intact` (returning ARENA_MUTATED without panicking in Drop).
+    {
+        let (mut arena, mut session, prop) = make_session();
+        let deep_bv = arena.intern_bvar(70_000);
+        let x_name = arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let _ = arena.intern_lam(x_name, prop, deep_bv, BinderInfo::Default);
+        assert!(!arena.expr_wide.overflow_loose.is_empty());
+        {
+            let mut tx = session.try_begin_tx(&mut arena).unwrap();
+            tx.arena_mut().expr_wide.overflow_loose.clear();
+            assert_eq!(tx.try_commit().unwrap_err().code, "ARENA_MUTATED");
+        }
+        assert_eq!(
+            session.try_begin_tx(&mut arena).err().unwrap().code,
+            "SESSION_FAILED"
+        );
+    }
+
+    // 7. `V2Transaction` query on outer `MData`-wrapped `Lam`/`Pi` preserves cold binder name.
+    {
+        let (mut arena, mut session, prop) = make_session();
+        let bname = arena.intern_name_str(NameId::ANONYMOUS, "kept_binder");
+        let b0 = arena.intern_bvar(0);
+        let lam = arena.intern_lam(bname, prop, b0, BinderInfo::Implicit);
+        let wrapped = arena.intern_mdata(lam);
+        let mut tx = session.try_begin_tx(&mut arena).unwrap();
+        let out = tx.whnf(&LocalCtx::new(), wrapped, &[]).unwrap();
+        tx.commit();
+        assert_eq!(arena.get_expr(out).tag, ExprTag::Lam);
+        let binder = arena
+            .get_expr_binder(out)
+            .expect("whnf of MData(Lam) must preserve cold binder metadata");
+        assert_eq!(arena.format_name(binder.name), "kept_binder");
+        assert_eq!(binder.info, BinderInfo::Implicit);
     }
 
     // 6. Truncating the arena inside an unusable `pending_delta` handle poisons and `rollback_delta()` cannot clear it.

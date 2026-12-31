@@ -29,6 +29,11 @@ use super::{
 use crate::arena::intern::{GlobalArena, InductiveBlockSpan};
 use crate::arena::names::{CompactNames, NameRef};
 use crate::types::*;
+use flk_ir::src_ir::{
+    ExprStore, SrcNode, HIGH_USE, MAX_28BIT, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64,
+    SINGLETON_BIT, TAG_APP, TAG_BVAR, TAG_BYTES, TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT,
+    TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     io::Cursor,
@@ -332,11 +337,9 @@ impl CompactNameChunk {
 struct PersistShard {
     names: CompactNameChunk,
     levels: Vec<LevelNode>,
-    expr_packed: Vec<u64>,
+    exprs: ExprStore,
     expr_wide: WideStore,
-    expr_uses: Vec<u16>,
     cold_binders: Vec<ColdBinder>,
-    cold_levels: Vec<LevelId>,
     cold_bignats: Vec<num_bigint::BigUint>,
     cold_strings: Vec<Box<str>>,
     decls: Vec<Decl>,
@@ -349,11 +352,9 @@ struct PersistShard {
 struct ProofTailShard {
     extra_names: CompactNameChunk,
     extra_levels: Vec<LevelNode>,
-    expr_packed: Vec<u64>,
+    exprs: ExprStore,
     expr_wide: WideStore,
-    expr_uses: Vec<u16>,
     cold_binders: Vec<ColdBinder>,
-    cold_levels: Vec<LevelId>,
     cold_bignats: Vec<num_bigint::BigUint>,
     cold_strings: Vec<Box<str>>,
 }
@@ -606,51 +607,54 @@ fn check_module_persist_order(
     }
 
     max_unit.clear();
-    max_unit.resize(raw.expr_packed.len(), 0);
+    max_unit.resize(raw.exprs.nodes.len(), 0);
+    let has_mdata = !raw.expr_wide.mdata_aliases.is_empty();
     for (i, &st) in expr_state.iter().enumerate() {
         if st != 1 {
             continue;
         }
         let i_u32 = i as u32;
-        let p = PackedExpr::from_raw(raw.expr_packed[i]);
-        let m = match p.tag() {
-            packed_tag::CONST => {
-                let u = unit_of_name.get(p.a() as usize).copied().unwrap_or(0);
+        if has_mdata {
+            if let Some(&(raw_in, _)) = raw.expr_wide.mdata_aliases.get(&i_u32) {
+                if raw_in >= i_u32 {
+                    return false;
+                }
+                max_unit[i] = max_unit[raw_in as usize];
+                continue;
+            }
+        }
+        let node = raw.exprs.nodes[i];
+        let m = match node.tag() {
+            TAG_CONST => {
+                let u = unit_of_name.get(node.a() as usize).copied().unwrap_or(0);
                 if u == 0 {
-                    seen_ext_names.push(p.a());
+                    seen_ext_names.push(node.a());
                 }
                 u
             }
-            packed_tag::PROJ => {
-                let obj = p.b();
+            TAG_PROJ => {
+                let obj = node.b();
                 if obj >= i_u32 {
                     return false;
                 }
-                let sname = raw.expr_wide.projs[p.a() as usize].0;
+                let sname = raw.exprs.projs[node.a() as usize].0;
                 let u = unit_of_name.get(sname as usize).copied().unwrap_or(0);
                 if u == 0 {
                     seen_ext_names.push(sname);
                 }
                 u.max(max_unit[obj as usize])
             }
-            packed_tag::MDATA => {
-                let inner = p.b();
-                if inner >= i_u32 {
-                    return false;
-                }
-                max_unit[inner as usize]
-            }
-            packed_tag::APP | packed_tag::LAM | packed_tag::PI => {
-                let a = p.a();
-                let b = p.b();
+            TAG_APP | TAG_LAM | TAG_PI => {
+                let a = node.a();
+                let b = node.b();
                 if a >= i_u32 || b >= i_u32 {
                     return false;
                 }
                 max_unit[a as usize].max(max_unit[b as usize])
             }
-            packed_tag::LET => {
-                let (ty, val) = raw.expr_wide.lets[p.a() as usize];
-                let body = p.b();
+            TAG_LET => {
+                let (ty, val) = raw.exprs.lets[node.a() as usize];
+                let body = node.b();
                 if ty >= i_u32 || val >= i_u32 || body >= i_u32 {
                     return false;
                 }
@@ -658,60 +662,7 @@ fn check_module_persist_order(
                     .max(max_unit[val as usize])
                     .max(max_unit[body as usize])
             }
-            packed_tag::NAT
-            | packed_tag::STR
-            | packed_tag::BYTES
-            | packed_tag::SORT
-            | packed_tag::BVAR
-            | packed_tag::FVAR => 0,
-            packed_tag::WIDE => {
-                let e = raw.expr_wide.overflow[p.b() as usize];
-                match e.tag {
-                    ExprTag::Const => {
-                        let u = unit_of_name.get(e.a as usize).copied().unwrap_or(0);
-                        if u == 0 {
-                            seen_ext_names.push(e.a);
-                        }
-                        u
-                    }
-                    ExprTag::Proj => {
-                        if e.c >= i_u32 {
-                            return false;
-                        }
-                        let u = unit_of_name.get(e.a as usize).copied().unwrap_or(0);
-                        if u == 0 {
-                            seen_ext_names.push(e.a);
-                        }
-                        u.max(max_unit[e.c as usize])
-                    }
-                    ExprTag::MData => {
-                        if e.a >= i_u32 {
-                            return false;
-                        }
-                        max_unit[e.a as usize]
-                    }
-                    ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                        if e.a >= i_u32 || e.b >= i_u32 {
-                            return false;
-                        }
-                        max_unit[e.a as usize].max(max_unit[e.b as usize])
-                    }
-                    ExprTag::LetE => {
-                        if e.a >= i_u32 || e.b >= i_u32 || e.c >= i_u32 {
-                            return false;
-                        }
-                        max_unit[e.a as usize]
-                            .max(max_unit[e.b as usize])
-                            .max(max_unit[e.c as usize])
-                    }
-                    ExprTag::LitNat
-                    | ExprTag::LitStr
-                    | ExprTag::LitBytes
-                    | ExprTag::Sort
-                    | ExprTag::BVar
-                    | ExprTag::FVar => 0,
-                }
-            }
+            TAG_NAT | TAG_STR | TAG_BYTES | TAG_SORT | TAG_BVAR | TAG_FVAR => 0,
             _ => return false,
         };
         max_unit[i] = m;
@@ -802,11 +753,9 @@ struct LazyChunkBuilder {
     persist_names: CompactNames,
     persist_levels: Vec<LevelNode>,
     persist_level_map: FxHashMap<LevelNode, LevelId>,
-    p_expr_packed: Vec<u64>,
+    p_exprs: ExprStore,
     p_expr_wide: WideStore,
-    p_expr_uses: Vec<u16>,
     p_cold_binders: Vec<ColdBinder>,
-    p_cold_levels: Vec<LevelId>,
     p_cold_bignats: Vec<num_bigint::BigUint>,
     p_cold_strings: Vec<Box<str>>,
     decls: Vec<Decl>,
@@ -817,11 +766,9 @@ struct LazyChunkBuilder {
     tail_name_nodes: Vec<(u32, u32, u32)>,
     tail_name_bytes: String,
     t_levels: Vec<LevelNode>,
-    t_expr_packed: Vec<u64>,
+    t_exprs: ExprStore,
     t_expr_wide: WideStore,
-    t_expr_uses: Vec<u16>,
     t_cold_binders: Vec<ColdBinder>,
-    t_cold_levels: Vec<LevelId>,
     t_cold_bignats: Vec<num_bigint::BigUint>,
     t_cold_strings: Vec<Box<str>>,
 
@@ -842,11 +789,9 @@ impl LazyChunkBuilder {
             persist_names: CompactNames::new(),
             persist_levels: vec![LevelNode::Zero],
             persist_level_map,
-            p_expr_packed: Vec::new(),
+            p_exprs: ExprStore::new(),
             p_expr_wide: WideStore::new(),
-            p_expr_uses: Vec::new(),
             p_cold_binders: Vec::new(),
-            p_cold_levels: Vec::new(),
             p_cold_bignats: Vec::new(),
             p_cold_strings: Vec::new(),
             decls: Vec::new(),
@@ -854,11 +799,9 @@ impl LazyChunkBuilder {
             tail_name_nodes: Vec::new(),
             tail_name_bytes: String::new(),
             t_levels: Vec::new(),
-            t_expr_packed: Vec::new(),
+            t_exprs: ExprStore::new(),
             t_expr_wide: WideStore::new(),
-            t_expr_uses: Vec::new(),
             t_cold_binders: Vec::new(),
-            t_cold_levels: Vec::new(),
             t_cold_bignats: Vec::new(),
             t_cold_strings: Vec::new(),
             private_files_loaded: 0,
@@ -888,7 +831,7 @@ impl LazyChunkBuilder {
             scratch.level_state[LevelId::ZERO.0 as usize] = 1;
         }
         scratch.expr_state.clear();
-        scratch.expr_state.resize(raw.expr_packed.len(), 0);
+        scratch.expr_state.resize(raw.exprs.nodes.len(), 0);
         scratch.level_stack.clear();
         scratch.expr_stack.clear();
 
@@ -957,6 +900,7 @@ impl LazyChunkBuilder {
                 }
             }
 
+            let has_mdata = !raw.expr_wide.mdata_aliases.is_empty();
             expr_stack.push(root);
             while let Some(eid) = expr_stack.pop() {
                 let idx = eid.0 as usize;
@@ -964,28 +908,30 @@ impl LazyChunkBuilder {
                     continue;
                 }
                 expr_state[idx] = state;
-                let p = PackedExpr::from_raw(raw.expr_packed[idx]);
-                match p.tag() {
-                    packed_tag::BVAR
-                    | packed_tag::NAT
-                    | packed_tag::STR
-                    | packed_tag::BYTES
-                    | packed_tag::FVAR => {}
-                    packed_tag::SORT => {
+                if has_mdata {
+                    if let Some(&(raw_in, _)) = raw.expr_wide.mdata_aliases.get(&eid.0) {
+                        push_unmarked(expr_state, expr_stack, raw_in);
+                        continue;
+                    }
+                }
+                let node = raw.exprs.nodes[idx];
+                match node.tag() {
+                    TAG_BVAR | TAG_NAT | TAG_STR | TAG_BYTES | TAG_FVAR => {}
+                    TAG_SORT => {
                         mark_level(
                             &raw.names,
                             &raw.levels,
                             name_state,
                             level_state,
                             level_stack,
-                            LevelId(p.b()),
+                            LevelId(node.b()),
                             state,
                         );
                     }
-                    packed_tag::CONST => {
-                        mark_name(&raw.names, name_state, NameId(p.a()), state);
+                    TAG_CONST => {
+                        mark_name(&raw.names, name_state, NameId(node.a()), state);
                         let lvls = raw.get_const_levels(eid);
-                        for &u in lvls.iter() {
+                        for u in lvls.iter() {
                             mark_level(
                                 &raw.names,
                                 &raw.levels,
@@ -997,85 +943,27 @@ impl LazyChunkBuilder {
                             );
                         }
                     }
-                    packed_tag::APP => {
-                        push_unmarked(expr_state, expr_stack, p.a());
-                        push_unmarked(expr_state, expr_stack, p.b());
+                    TAG_APP => {
+                        push_unmarked(expr_state, expr_stack, node.a());
+                        push_unmarked(expr_state, expr_stack, node.b());
                     }
-                    packed_tag::LAM | packed_tag::PI => {
+                    TAG_LAM | TAG_PI => {
                         if let Some(b) = raw.get_expr_binder(eid) {
                             mark_name(&raw.names, name_state, b.name, state);
                         }
-                        push_unmarked(expr_state, expr_stack, p.a());
-                        push_unmarked(expr_state, expr_stack, p.b());
+                        push_unmarked(expr_state, expr_stack, node.a());
+                        push_unmarked(expr_state, expr_stack, node.b());
                     }
-                    packed_tag::LET => {
-                        let (ty, val) = raw.expr_wide.lets[p.a() as usize];
+                    TAG_LET => {
+                        let (ty, val) = raw.exprs.lets[node.a() as usize];
                         push_unmarked(expr_state, expr_stack, ty);
                         push_unmarked(expr_state, expr_stack, val);
-                        push_unmarked(expr_state, expr_stack, p.b());
+                        push_unmarked(expr_state, expr_stack, node.b());
                     }
-                    packed_tag::MDATA => push_unmarked(expr_state, expr_stack, p.b()),
-                    packed_tag::PROJ => {
-                        let (sname, _) = raw.expr_wide.projs[p.a() as usize];
+                    TAG_PROJ => {
+                        let (sname, _) = raw.exprs.projs[node.a() as usize];
                         mark_name(&raw.names, name_state, NameId(sname), state);
-                        push_unmarked(expr_state, expr_stack, p.b());
-                    }
-                    packed_tag::WIDE => {
-                        let e = raw.expr_wide.overflow[p.b() as usize];
-                        match e.tag {
-                            ExprTag::BVar
-                            | ExprTag::LitNat
-                            | ExprTag::LitStr
-                            | ExprTag::LitBytes
-                            | ExprTag::FVar => {}
-                            ExprTag::Sort => {
-                                mark_level(
-                                    &raw.names,
-                                    &raw.levels,
-                                    name_state,
-                                    level_state,
-                                    level_stack,
-                                    LevelId(e.a),
-                                    state,
-                                );
-                            }
-                            ExprTag::Const => {
-                                mark_name(&raw.names, name_state, NameId(e.a), state);
-                                let start = e.b as usize;
-                                let end = start + e.c as usize;
-                                for &u in &raw.cold_levels[start..end] {
-                                    mark_level(
-                                        &raw.names,
-                                        &raw.levels,
-                                        name_state,
-                                        level_state,
-                                        level_stack,
-                                        u,
-                                        state,
-                                    );
-                                }
-                            }
-                            ExprTag::App => {
-                                push_unmarked(expr_state, expr_stack, e.a);
-                                push_unmarked(expr_state, expr_stack, e.b);
-                            }
-                            ExprTag::Lam | ExprTag::ForallE => {
-                                let b = raw.cold_binders[e.c as usize];
-                                mark_name(&raw.names, name_state, b.name, state);
-                                push_unmarked(expr_state, expr_stack, e.a);
-                                push_unmarked(expr_state, expr_stack, e.b);
-                            }
-                            ExprTag::LetE => {
-                                push_unmarked(expr_state, expr_stack, e.a);
-                                push_unmarked(expr_state, expr_stack, e.b);
-                                push_unmarked(expr_state, expr_stack, e.c);
-                            }
-                            ExprTag::MData => push_unmarked(expr_state, expr_stack, e.a),
-                            ExprTag::Proj => {
-                                mark_name(&raw.names, name_state, NameId(e.a), state);
-                                push_unmarked(expr_state, expr_stack, e.c);
-                            }
-                        }
+                        push_unmarked(expr_state, expr_stack, node.b());
                     }
                     _ => {}
                 }
@@ -1475,7 +1363,7 @@ impl LazyChunkBuilder {
 
         // Single-pass dense split expression ID assignment + literal reference counting.
         scratch.expr_remap.clear();
-        scratch.expr_remap.resize(raw.expr_packed.len(), u32::MAX);
+        scratch.expr_remap.resize(raw.exprs.nodes.len(), u32::MAX);
         let has_cold_lits = !raw.cold_bignats.is_empty() || !raw.cold_strings.is_empty();
         if has_cold_lits {
             scratch.bignat_refs.clear();
@@ -1483,8 +1371,8 @@ impl LazyChunkBuilder {
             scratch.string_refs.clear();
             scratch.string_refs.resize(raw.cold_strings.len(), 0);
         }
-        let mut p_next = self.p_expr_packed.len();
-        let mut t_next = self.t_expr_packed.len();
+        let mut p_next = self.p_exprs.nodes.len();
+        let mut t_next = self.t_exprs.nodes.len();
         let p_start = p_next;
         let t_start = t_next;
         for (i, &st) in scratch.expr_state.iter().enumerate() {
@@ -1511,36 +1399,13 @@ impl LazyChunkBuilder {
                 t_next += 1;
             }
             if has_cold_lits {
-                let p = PackedExpr::from_raw(raw.expr_packed[i]);
-                match p.tag() {
-                    packed_tag::NAT if p.a() == packed_tag::NAT_COLD_BIG => {
-                        scratch.bignat_refs[p.b() as usize] += 1;
+                let node = raw.exprs.nodes[i];
+                match node.tag() {
+                    TAG_NAT if node.a() == NAT_COLD_BIG => {
+                        scratch.bignat_refs[node.b() as usize] += 1;
                     }
-                    packed_tag::STR => {
-                        scratch.string_refs[p.b() as usize] += 1;
-                    }
-                    packed_tag::WIDE => {
-                        let e = raw.expr_wide.overflow[p.b() as usize];
-                        match e.tag {
-                            ExprTag::LitNat if e.c > 0 => {
-                                scratch.bignat_refs[(e.c - 1) as usize] += 1;
-                            }
-                            ExprTag::LitStr => {
-                                scratch.string_refs[e.a as usize] += 1;
-                            }
-                            ExprTag::BVar
-                            | ExprTag::Sort
-                            | ExprTag::Const
-                            | ExprTag::App
-                            | ExprTag::Lam
-                            | ExprTag::ForallE
-                            | ExprTag::LetE
-                            | ExprTag::LitNat
-                            | ExprTag::LitBytes
-                            | ExprTag::Proj
-                            | ExprTag::MData
-                            | ExprTag::FVar => {}
-                        }
+                    TAG_STR => {
+                        scratch.string_refs[node.b() as usize] += 1;
                     }
                     _ => {}
                 }
@@ -1558,146 +1423,144 @@ impl LazyChunkBuilder {
 
         let p_add = p_next - p_start;
         let t_add = t_next - t_start;
-        reserve_chunk_tight(&mut self.p_expr_packed, p_add);
-        reserve_chunk_tight(&mut self.p_expr_uses, p_add);
+        reserve_chunk_tight(&mut self.p_exprs.nodes, p_add);
         if t_add > 0 {
-            reserve_chunk_tight(&mut self.t_expr_packed, t_add);
-            reserve_chunk_tight(&mut self.t_expr_uses, t_add);
+            reserve_chunk_tight(&mut self.t_exprs.nodes, t_add);
         }
 
         let name_remap = &scratch.name_remap;
         let level_remap = &scratch.level_remap;
         let expr_remap = &scratch.expr_remap;
+        let has_mdata = !raw.expr_wide.mdata_aliases.is_empty();
+        let mut lvl_buf: Vec<u32> = Vec::with_capacity(8);
         for (i, &st) in scratch.expr_state.iter().enumerate() {
             if st == 0 {
                 continue;
             }
             let src_id = ExprId(i as u32);
-            let p = PackedExpr::from_raw(raw.expr_packed[i]);
-            let uses = raw.expr_uses[i];
-            let (dst_packed, dst_wide, dst_uses, dst_binders, dst_levels, dst_bignats, dst_strings) =
-                if st == 1 {
-                    (
-                        &mut self.p_expr_packed,
-                        &mut self.p_expr_wide,
-                        &mut self.p_expr_uses,
-                        &mut self.p_cold_binders,
-                        &mut self.p_cold_levels,
-                        &mut self.p_cold_bignats,
-                        &mut self.p_cold_strings,
-                    )
-                } else {
-                    (
-                        &mut self.t_expr_packed,
-                        &mut self.t_expr_wide,
-                        &mut self.t_expr_uses,
-                        &mut self.t_cold_binders,
-                        &mut self.t_cold_levels,
-                        &mut self.t_cold_bignats,
-                        &mut self.t_cold_strings,
-                    )
-                };
-            let local_id = dst_packed.len() as u32;
-            if (uses & crate::arena::intern::expr_uses::HIGH) != 0 {
-                dst_wide
-                    .high_loose
-                    .push((local_id, raw.loose_bvar_range(src_id)));
+            let node = raw.exprs.nodes[i];
+            let uses = node.uses;
+            let mdata_pair = if has_mdata {
+                raw.expr_wide.mdata_aliases.get(&(i as u32)).copied()
+            } else {
+                None
+            };
+            let (dst_exprs, dst_wide, dst_binders, dst_bignats, dst_strings) = if st == 1 {
+                (
+                    &mut self.p_exprs,
+                    &mut self.p_expr_wide,
+                    &mut self.p_cold_binders,
+                    &mut self.p_cold_bignats,
+                    &mut self.p_cold_strings,
+                )
+            } else {
+                (
+                    &mut self.t_exprs,
+                    &mut self.t_expr_wide,
+                    &mut self.t_cold_binders,
+                    &mut self.t_cold_bignats,
+                    &mut self.t_cold_strings,
+                )
+            };
+            let local_id = dst_exprs.nodes.len() as u32;
+            if (uses & HIGH_USE) != 0 {
+                let hi = raw.exprs.uses_hi.get(i as u32);
+                if hi != 0 {
+                    dst_exprs.uses_hi.set(local_id, hi);
+                    if (hi & flk_ir::src_ir::HIGH_USE_HI_OVERFLOW) != 0 {
+                        dst_wide
+                            .overflow_loose
+                            .push((local_id, raw.loose_bvar_range(src_id)));
+                    }
+                }
             }
             if raw.expr_has_fvar(src_id) {
                 dst_wide.fvar_exprs.push(local_id);
             }
-            let new_raw = match p.tag() {
-                packed_tag::BVAR | packed_tag::FVAR | packed_tag::BYTES => p.raw(),
-                packed_tag::SORT => {
-                    PackedExpr::new(packed_tag::SORT, 0, level_remap[p.b() as usize]).raw()
-                }
-                packed_tag::CONST => {
-                    let nm = name_remap[p.a() as usize];
-                    let b = p.b();
+            if let Some((raw_in, canon)) = mdata_pair {
+                dst_wide.record_mdata(local_id);
+                dst_wide.mdata_aliases.insert(
+                    local_id,
+                    (expr_remap[raw_in as usize], expr_remap[canon as usize]),
+                );
+            }
+            let new_node = match node.tag() {
+                TAG_BVAR | TAG_FVAR | TAG_BYTES => node,
+                TAG_SORT => SrcNode::new(TAG_SORT, 0, level_remap[node.b() as usize], uses),
+                TAG_CONST => {
+                    let nm = name_remap[node.a() as usize];
+                    let b = node.b();
                     let new_b = if b == 0 {
                         0
-                    } else if (b & packed_tag::CONST_SINGLETON_BIT) != 0 {
-                        let u = level_remap[(b & !packed_tag::CONST_SINGLETON_BIT) as usize];
-                        packed_tag::CONST_SINGLETON_BIT | u
+                    } else if (b & SINGLETON_BIT) != 0 {
+                        let u = level_remap[(b & !SINGLETON_BIT) as usize];
+                        SINGLETON_BIT | u
                     } else {
-                        let (old_s, cnt) = raw.expr_wide.const_spans[(b - 1) as usize];
-                        let st_off = u32::try_from(dst_levels.len()).map_err(|_| {
-                            KernelError::new("olean_format", "lazy chunk cold_levels overflow")
-                        })?;
-                        dst_levels.extend(
-                            raw.cold_levels[old_s as usize..(old_s + cnt) as usize]
-                                .iter()
-                                .map(|u| LevelId(level_remap[u.0 as usize])),
-                        );
-                        let sp = u32::try_from(dst_wide.const_spans.len()).map_err(|_| {
-                            KernelError::new("olean_format", "lazy chunk const_spans overflow")
-                        })?;
-                        if sp + 1 >= packed_tag::CONST_SINGLETON_BIT {
-                            return Err(KernelError::new(
-                                "olean_format",
-                                "lazy chunk const_spans capacity exceeded",
-                            ));
+                        lvl_buf.clear();
+                        for &u in raw.exprs.lists.get(b) {
+                            lvl_buf.push(level_remap[u as usize]);
                         }
-                        dst_wide.const_spans.push((st_off, cnt));
-                        sp + 1
+                        dst_exprs.lists.intern(&lvl_buf)
                     };
-                    PackedExpr::new(packed_tag::CONST, nm, new_b).raw()
+                    SrcNode::new(TAG_CONST, nm, new_b, uses)
                 }
-                packed_tag::APP => PackedExpr::new(
-                    packed_tag::APP,
-                    expr_remap[p.a() as usize],
-                    expr_remap[p.b() as usize],
-                )
-                .raw(),
-                packed_tag::LAM | packed_tag::PI => {
-                    let b = raw.get_expr_binder(src_id).unwrap_or(ColdBinder {
-                        name: NameId::ANONYMOUS,
-                        info: BinderInfo::Default,
-                    });
-                    dst_wide.push_binder(
-                        local_id,
-                        ColdBinder {
-                            name: NameId(name_remap[b.name.0 as usize]),
-                            info: b.info,
-                        },
-                        dst_binders,
-                    );
-                    PackedExpr::new(
-                        p.tag(),
-                        expr_remap[p.a() as usize],
-                        expr_remap[p.b() as usize],
+                TAG_APP => SrcNode::new(
+                    TAG_APP,
+                    expr_remap[node.a() as usize],
+                    expr_remap[node.b() as usize],
+                    uses,
+                ),
+                TAG_LAM | TAG_PI => {
+                    if mdata_pair.is_none() {
+                        let b = raw.get_expr_binder(src_id).unwrap_or(ColdBinder {
+                            name: NameId::ANONYMOUS,
+                            info: BinderInfo::Default,
+                        });
+                        dst_wide.push_binder(
+                            local_id,
+                            ColdBinder {
+                                name: NameId(name_remap[b.name.0 as usize]),
+                                info: b.info,
+                            },
+                            dst_binders,
+                        );
+                    }
+                    SrcNode::new(
+                        node.tag(),
+                        expr_remap[node.a() as usize],
+                        expr_remap[node.b() as usize],
+                        uses,
                     )
-                    .raw()
                 }
-                packed_tag::LET => {
-                    let old_idx = p.a();
-                    let (old_ty, old_val) = raw.expr_wide.lets[old_idx as usize];
+                TAG_LET => {
+                    let old_idx = node.a();
+                    let (old_ty, old_val) = raw.exprs.lets[old_idx as usize];
                     let non_dep = raw.expr_wide.let_is_non_dep(old_idx);
-                    let new_let_idx = dst_wide.push_let(
-                        expr_remap[old_ty as usize],
-                        expr_remap[old_val as usize],
-                        non_dep,
-                    );
-                    if new_let_idx >= packed_tag::MAX_28BIT {
+                    let new_let_idx = dst_exprs.lets.len() as u32;
+                    if (new_let_idx as usize) >= MAX_28BIT {
                         return Err(KernelError::new(
                             "olean_format",
                             "lazy chunk LetE index exceeds 28-bit limit",
                         ));
                     }
-                    PackedExpr::new(packed_tag::LET, new_let_idx, expr_remap[p.b() as usize]).raw()
+                    dst_exprs
+                        .lets
+                        .push((expr_remap[old_ty as usize], expr_remap[old_val as usize]));
+                    dst_wide.mark_let_non_dep(new_let_idx, non_dep);
+                    SrcNode::new(TAG_LET, new_let_idx, expr_remap[node.b() as usize], uses)
                 }
-                packed_tag::NAT => match p.a() {
-                    packed_tag::NAT_INLINE_U32 => p.raw(),
-                    packed_tag::NAT_TABLE_U64 => {
-                        let v = raw.expr_wide.nat64s[p.b() as usize];
-                        let idx64 = u32::try_from(dst_wide.nat64s.len()).map_err(|_| {
+                TAG_NAT => match node.a() {
+                    NAT_INLINE_U32 => node,
+                    NAT_TABLE_U64 => {
+                        let v = raw.exprs.nat64s[node.b() as usize];
+                        let idx64 = u32::try_from(dst_exprs.nat64s.len()).map_err(|_| {
                             KernelError::new("olean_format", "lazy chunk nat64 table overflow")
                         })?;
-                        dst_wide.nat64s.push(v);
-                        PackedExpr::new(packed_tag::NAT, packed_tag::NAT_TABLE_U64, idx64).raw()
+                        dst_exprs.nat64s.push(v);
+                        SrcNode::new(TAG_NAT, NAT_TABLE_U64, idx64, 0)
                     }
-                    packed_tag::NAT_COLD_BIG => {
-                        let slot = p.b() as usize;
+                    NAT_COLD_BIG => {
+                        let slot = node.b() as usize;
                         let v = if scratch.bignat_refs[slot] <= 1 {
                             std::mem::take(&mut raw.cold_bignats[slot])
                         } else {
@@ -1706,7 +1569,7 @@ impl LazyChunkBuilder {
                         };
                         let new_idx = dst_bignats.len() as u32;
                         dst_bignats.push(v);
-                        PackedExpr::new(packed_tag::NAT, packed_tag::NAT_COLD_BIG, new_idx).raw()
+                        SrcNode::new(TAG_NAT, NAT_COLD_BIG, new_idx, 0)
                     }
                     _ => {
                         return Err(KernelError::new(
@@ -1715,8 +1578,8 @@ impl LazyChunkBuilder {
                         ));
                     }
                 },
-                packed_tag::STR => {
-                    let slot = p.b() as usize;
+                TAG_STR => {
+                    let slot = node.b() as usize;
                     let s = if scratch.string_refs[slot] <= 1 {
                         std::mem::take(&mut raw.cold_strings[slot])
                     } else {
@@ -1725,110 +1588,28 @@ impl LazyChunkBuilder {
                     };
                     let new_idx = dst_strings.len() as u32;
                     dst_strings.push(s);
-                    PackedExpr::new(packed_tag::STR, 0, new_idx).raw()
+                    SrcNode::new(TAG_STR, 0, new_idx, 0)
                 }
-                packed_tag::MDATA => {
-                    dst_wide.record_mdata(local_id);
-                    PackedExpr::new(packed_tag::MDATA, 0, expr_remap[p.b() as usize]).raw()
-                }
-                packed_tag::PROJ => {
-                    let (sname, fidx) = raw.expr_wide.projs[p.a() as usize];
-                    let new_proj_idx = dst_wide.projs.len() as u32;
-                    if new_proj_idx >= packed_tag::MAX_28BIT {
+                TAG_PROJ => {
+                    let (sname, fidx) = raw.exprs.projs[node.a() as usize];
+                    let new_proj_idx = dst_exprs.projs.len() as u32;
+                    if (new_proj_idx as usize) >= MAX_28BIT {
                         return Err(KernelError::new(
                             "olean_format",
                             "lazy chunk Proj index exceeds 28-bit limit",
                         ));
                     }
-                    dst_wide.projs.push((name_remap[sname as usize], fidx));
-                    PackedExpr::new(packed_tag::PROJ, new_proj_idx, expr_remap[p.b() as usize])
-                        .raw()
-                }
-                packed_tag::WIDE => {
-                    let mut e = raw.expr_wide.overflow[p.b() as usize];
-                    match e.tag {
-                        ExprTag::BVar | ExprTag::FVar | ExprTag::LitBytes => {}
-                        ExprTag::Sort => {
-                            e.a = level_remap[e.a as usize];
-                        }
-                        ExprTag::Const => {
-                            e.a = name_remap[e.a as usize];
-                            if e.c > 0 {
-                                let old_s = e.b as usize;
-                                let old_e = old_s + e.c as usize;
-                                e.b = dst_levels.len() as u32;
-                                dst_levels.extend(
-                                    raw.cold_levels[old_s..old_e]
-                                        .iter()
-                                        .map(|u| LevelId(level_remap[u.0 as usize])),
-                                );
-                            }
-                        }
-                        ExprTag::App => {
-                            e.a = expr_remap[e.a as usize];
-                            e.b = expr_remap[e.b as usize];
-                        }
-                        ExprTag::Lam | ExprTag::ForallE => {
-                            let b = raw.cold_binders[e.c as usize];
-                            e.a = expr_remap[e.a as usize];
-                            e.b = expr_remap[e.b as usize];
-                            e.c = dst_binders.len() as u32;
-                            dst_binders.push(ColdBinder {
-                                name: NameId(name_remap[b.name.0 as usize]),
-                                info: b.info,
-                            });
-                        }
-                        ExprTag::LetE => {
-                            e.a = expr_remap[e.a as usize];
-                            e.b = expr_remap[e.b as usize];
-                            e.c = expr_remap[e.c as usize];
-                        }
-                        ExprTag::LitNat => {
-                            if e.c > 0 {
-                                let slot = (e.c - 1) as usize;
-                                let v = if scratch.bignat_refs[slot] <= 1 {
-                                    std::mem::take(&mut raw.cold_bignats[slot])
-                                } else {
-                                    scratch.bignat_refs[slot] -= 1;
-                                    raw.cold_bignats[slot].clone()
-                                };
-                                dst_bignats.push(v);
-                                e.c = dst_bignats.len() as u32;
-                            }
-                        }
-                        ExprTag::LitStr => {
-                            let slot = e.a as usize;
-                            let s = if scratch.string_refs[slot] <= 1 {
-                                std::mem::take(&mut raw.cold_strings[slot])
-                            } else {
-                                scratch.string_refs[slot] -= 1;
-                                raw.cold_strings[slot].clone()
-                            };
-                            e.a = dst_strings.len() as u32;
-                            dst_strings.push(s);
-                        }
-                        ExprTag::MData => {
-                            dst_wide.record_mdata(local_id);
-                            e.a = expr_remap[e.a as usize];
-                        }
-                        ExprTag::Proj => {
-                            e.a = name_remap[e.a as usize];
-                            e.c = expr_remap[e.c as usize];
-                        }
-                    }
-                    let ov = dst_wide.overflow.len() as u32;
-                    dst_wide.overflow.push(e);
-                    PackedExpr::new(packed_tag::WIDE, 0, ov).raw()
+                    dst_exprs.projs.push((name_remap[sname as usize], fidx));
+                    SrcNode::new(TAG_PROJ, new_proj_idx, expr_remap[node.b() as usize], uses)
                 }
                 _ => {
                     return Err(KernelError::new(
                         "olean_format",
-                        "invalid packed expr tag in lazy chunk",
+                        "invalid SrcNode tag in lazy chunk",
                     ));
                 }
             };
-            dst_packed.push(new_raw);
-            dst_uses.push(uses);
+            dst_exprs.nodes.push(new_node);
         }
 
         // Remap all declaration indices in-place and append to the chunk.
@@ -1947,11 +1728,11 @@ impl LazyChunkBuilder {
     fn finish(mut self) -> Result<DecodedLazyModule> {
         let p_names_len = self.persist_names.len() as u32;
         let p_levels_len = self.persist_levels.len() as u32;
-        let p_exprs_len = self.p_expr_packed.len() as u32;
+        let p_exprs_len = self.p_exprs.nodes.len() as u32;
 
         if p_names_len
             .checked_add(self.tail_name_nodes.len() as u32)
-            .is_none_or(|n| n >= packed_tag::MAX_28BIT)
+            .is_none_or(|n| (n as usize) >= MAX_28BIT)
         {
             return Err(KernelError::new(
                 "olean_format",
@@ -1959,8 +1740,8 @@ impl LazyChunkBuilder {
             ));
         }
         if p_exprs_len
-            .checked_add(self.t_expr_packed.len() as u32)
-            .is_none_or(|n| n >= packed_tag::MAX_28BIT)
+            .checked_add(self.t_exprs.nodes.len() as u32)
+            .is_none_or(|n| (n as usize) >= MAX_28BIT)
         {
             return Err(KernelError::new(
                 "olean_format",
@@ -1969,7 +1750,7 @@ impl LazyChunkBuilder {
         }
         if p_levels_len
             .checked_add(self.t_levels.len() as u32)
-            .is_none_or(|n| (n & packed_tag::CONST_SINGLETON_BIT) != 0)
+            .is_none_or(|n| (n & SINGLETON_BIT) != 0)
         {
             return Err(KernelError::new(
                 "olean_format",
@@ -1992,7 +1773,7 @@ impl LazyChunkBuilder {
         drop(self.chunk_defined);
         drop(self.ext_ref_seen);
 
-        let has_tail = !self.t_expr_packed.is_empty()
+        let has_tail = !self.t_exprs.nodes.is_empty()
             || !self.tail_name_nodes.is_empty()
             || !self.t_levels.is_empty();
 
@@ -2035,93 +1816,54 @@ impl LazyChunkBuilder {
                     *encoded = WideStore::encode_binder(b, &mut self.t_cold_binders);
                 }
             }
-            for l in &mut self.t_cold_levels {
-                *l = LevelId(untag_level_tail(l.0, p_levels_len));
+            for (raw_in, canon) in self.t_expr_wide.mdata_aliases.values_mut() {
+                *raw_in = untag_tail(*raw_in, p_exprs_len);
+                *canon = untag_tail(*canon, p_exprs_len);
             }
-            for (ty, val) in &mut self.t_expr_wide.lets {
+            for u in &mut self.t_exprs.lists.items {
+                *u = untag_level_tail(*u, p_levels_len);
+            }
+            for (ty, val) in &mut self.t_exprs.lets {
                 *ty = untag_tail(*ty, p_exprs_len);
                 *val = untag_tail(*val, p_exprs_len);
             }
-            for (sname, _) in &mut self.t_expr_wide.projs {
+            for (sname, _) in &mut self.t_exprs.projs {
                 *sname = untag_tail(*sname, p_names_len);
             }
-            for e in &mut self.t_expr_wide.overflow {
-                match e.tag {
-                    ExprTag::BVar
-                    | ExprTag::FVar
-                    | ExprTag::LitNat
-                    | ExprTag::LitStr
-                    | ExprTag::LitBytes => {}
-                    ExprTag::Sort => {
-                        e.a = untag_level_tail(e.a, p_levels_len);
-                    }
-                    ExprTag::Const => {
-                        e.a = untag_tail(e.a, p_names_len);
-                    }
-                    ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                        e.a = untag_tail(e.a, p_exprs_len);
-                        e.b = untag_tail(e.b, p_exprs_len);
-                    }
-                    ExprTag::LetE => {
-                        e.a = untag_tail(e.a, p_exprs_len);
-                        e.b = untag_tail(e.b, p_exprs_len);
-                        e.c = untag_tail(e.c, p_exprs_len);
-                    }
-                    ExprTag::MData => {
-                        e.a = untag_tail(e.a, p_exprs_len);
-                    }
-                    ExprTag::Proj => {
-                        e.a = untag_tail(e.a, p_names_len);
-                        e.c = untag_tail(e.c, p_exprs_len);
-                    }
-                }
-            }
-            for slot in &mut self.t_expr_packed {
-                let p = PackedExpr::from_raw(*slot);
-                match p.tag() {
-                    packed_tag::BVAR
-                    | packed_tag::FVAR
-                    | packed_tag::NAT
-                    | packed_tag::STR
-                    | packed_tag::BYTES
-                    | packed_tag::WIDE => {}
-                    packed_tag::SORT => {
-                        *slot = PackedExpr::new(
-                            packed_tag::SORT,
+            for slot in &mut self.t_exprs.nodes {
+                let tag = slot.tag();
+                let uses = slot.uses;
+                match tag {
+                    TAG_BVAR | TAG_FVAR | TAG_NAT | TAG_STR | TAG_BYTES => {}
+                    TAG_SORT => {
+                        *slot = SrcNode::new(
+                            TAG_SORT,
                             0,
-                            untag_level_tail(p.b(), p_levels_len),
-                        )
-                        .raw();
+                            untag_level_tail(slot.b(), p_levels_len),
+                            uses,
+                        );
                     }
-                    packed_tag::CONST => {
-                        let nm = untag_tail(p.a(), p_names_len);
-                        let b = if (p.b() & packed_tag::CONST_SINGLETON_BIT) != 0 {
-                            packed_tag::CONST_SINGLETON_BIT
-                                | untag_level_tail(
-                                    p.b() & !packed_tag::CONST_SINGLETON_BIT,
-                                    p_levels_len,
-                                )
+                    TAG_CONST => {
+                        let nm = untag_tail(slot.a(), p_names_len);
+                        let b = if (slot.b() & SINGLETON_BIT) != 0 {
+                            SINGLETON_BIT
+                                | untag_level_tail(slot.b() & !SINGLETON_BIT, p_levels_len)
                         } else {
-                            p.b()
+                            slot.b()
                         };
-                        *slot = PackedExpr::new(packed_tag::CONST, nm, b).raw();
+                        *slot = SrcNode::new(TAG_CONST, nm, b, uses);
                     }
-                    packed_tag::APP | packed_tag::LAM | packed_tag::PI => {
-                        *slot = PackedExpr::new(
-                            p.tag(),
-                            untag_tail(p.a(), p_exprs_len),
-                            untag_tail(p.b(), p_exprs_len),
-                        )
-                        .raw();
+                    TAG_APP | TAG_LAM | TAG_PI => {
+                        *slot = SrcNode::new(
+                            tag,
+                            untag_tail(slot.a(), p_exprs_len),
+                            untag_tail(slot.b(), p_exprs_len),
+                            uses,
+                        );
                     }
-                    packed_tag::LET | packed_tag::PROJ => {
+                    TAG_LET | TAG_PROJ => {
                         *slot =
-                            PackedExpr::new(p.tag(), p.a(), untag_tail(p.b(), p_exprs_len)).raw();
-                    }
-                    packed_tag::MDATA => {
-                        *slot =
-                            PackedExpr::new(packed_tag::MDATA, 0, untag_tail(p.b(), p_exprs_len))
-                                .raw();
+                            SrcNode::new(tag, slot.a(), untag_tail(slot.b(), p_exprs_len), uses);
                     }
                     _ => {}
                 }
@@ -2138,11 +1880,9 @@ impl LazyChunkBuilder {
                     has_anon_zero: false,
                 },
                 extra_levels: self.t_levels,
-                expr_packed: self.t_expr_packed,
+                exprs: self.t_exprs,
                 expr_wide: self.t_expr_wide,
-                expr_uses: self.t_expr_uses,
                 cold_binders: self.t_cold_binders,
-                cold_levels: self.t_cold_levels,
                 cold_bignats: self.t_cold_bignats,
                 cold_strings: self.t_cold_strings,
             })
@@ -2151,11 +1891,9 @@ impl LazyChunkBuilder {
         let persist = PersistShard {
             names: p_names,
             levels: self.persist_levels,
-            expr_packed: self.p_expr_packed,
+            exprs: self.p_exprs,
             expr_wide: self.p_expr_wide,
-            expr_uses: self.p_expr_uses,
             cold_binders: self.p_cold_binders,
-            cold_levels: self.p_cold_levels,
             cold_bignats: self.p_cold_bignats,
             cold_strings: self.p_cold_strings,
             decls: self.decls,
@@ -2657,7 +2395,6 @@ fn stage_wave_persistent(
     let mut total_p_exprs = 0usize;
     let mut total_p_binder_entries = 0usize;
     let mut total_p_binders = 0usize;
-    let mut total_p_levels = 0usize;
     let mut total_p_bignats = 0usize;
     let mut total_p_strings = 0usize;
     let mut total_decls = 0usize;
@@ -2665,27 +2402,24 @@ fn stage_wave_persistent(
     let mut total_t_exprs = 0usize;
     let mut total_t_binder_entries = 0usize;
     let mut total_t_binders = 0usize;
-    let mut total_t_levels = 0usize;
     let mut total_t_bignats = 0usize;
     let mut total_t_strings = 0usize;
 
     for shard in shards.iter_mut() {
         let persist = shard.persist.as_mut().expect("persist shard present");
-        total_p_exprs = total_p_exprs.saturating_add(persist.expr_packed.len());
+        total_p_exprs = total_p_exprs.saturating_add(persist.exprs.nodes.len());
         total_p_binder_entries =
             total_p_binder_entries.saturating_add(persist.expr_wide.binder_entries.len());
         total_p_binders = total_p_binders.saturating_add(persist.cold_binders.len());
-        total_p_levels = total_p_levels.saturating_add(persist.cold_levels.len());
         total_p_bignats = total_p_bignats.saturating_add(persist.cold_bignats.len());
         total_p_strings = total_p_strings.saturating_add(persist.cold_strings.len());
         total_decls = total_decls.saturating_add(persist.decls.len());
         total_blocks = total_blocks.saturating_add(persist.inductive_blocks.len());
         if let Some(tail) = shard.proof_tail.as_ref() {
-            total_t_exprs = total_t_exprs.saturating_add(tail.expr_packed.len());
+            total_t_exprs = total_t_exprs.saturating_add(tail.exprs.nodes.len());
             total_t_binder_entries =
                 total_t_binder_entries.saturating_add(tail.expr_wide.binder_entries.len());
             total_t_binders = total_t_binders.saturating_add(tail.cold_binders.len());
-            total_t_levels = total_t_levels.saturating_add(tail.cold_levels.len());
             total_t_bignats = total_t_bignats.saturating_add(tail.cold_bignats.len());
             total_t_strings = total_t_strings.saturating_add(tail.cold_strings.len());
         }
@@ -2717,8 +2451,7 @@ fn stage_wave_persistent(
 
     // Reserve smoothly once per wave with slacks matching `GlobalArena::rollback` so consecutive
     // waves perform O(log N) reallocations and zero shrink/regrow ping-pong.
-    reserve_vec_phase_a(&mut arena.expr_packed, total_p_exprs, total_t_exprs, 65_536);
-    reserve_vec_phase_a(&mut arena.expr_uses, total_p_exprs, total_t_exprs, 65_536);
+    reserve_vec_phase_a(&mut arena.exprs.nodes, total_p_exprs, total_t_exprs, 65_536);
     reserve_vec_phase_a(
         &mut arena.expr_wide.binder_entries,
         total_p_binder_entries,
@@ -2729,12 +2462,6 @@ fn stage_wave_persistent(
         &mut arena.cold_binders,
         total_p_binders,
         total_t_binders,
-        16_384,
-    );
-    reserve_vec_phase_a(
-        &mut arena.cold_levels,
-        total_p_levels,
-        total_t_levels,
         16_384,
     );
     reserve_vec_phase_a(
@@ -2780,11 +2507,9 @@ fn stage_wave_persistent(
             arena,
         );
         let persist_base = arena.append_uninterned_exprs_split_bulk(
-            &mut persist.expr_packed,
-            &mut persist.expr_uses,
+            &mut persist.exprs,
             &mut persist.expr_wide,
             &mut persist.cold_binders,
-            &mut persist.cold_levels,
             &mut persist.cold_bignats,
             &mut persist.cold_strings,
             0,
@@ -3094,28 +2819,24 @@ fn materialize_wave_proofs(
         let mut total_exprs = 0usize;
         let mut total_binder_entries = 0usize;
         let mut total_binders = 0usize;
-        let mut total_levels = 0usize;
         let mut total_bignats = 0usize;
         let mut total_strings = 0usize;
         for shard in shards.iter() {
             if let Some(tail) = shard.proof_tail.as_ref() {
-                total_exprs = total_exprs.saturating_add(tail.expr_packed.len());
+                total_exprs = total_exprs.saturating_add(tail.exprs.nodes.len());
                 total_binder_entries =
                     total_binder_entries.saturating_add(tail.expr_wide.binder_entries.len());
                 total_binders = total_binders.saturating_add(tail.cold_binders.len());
-                total_levels = total_levels.saturating_add(tail.cold_levels.len());
                 total_bignats = total_bignats.saturating_add(tail.cold_bignats.len());
                 total_strings = total_strings.saturating_add(tail.cold_strings.len());
             }
         }
-        let base_exprs = arena.expr_packed.len();
+        let base_exprs = arena.exprs.nodes.len();
         let base_binder_entries = arena.expr_wide.binder_entries.len();
         let base_binders = arena.cold_binders.len();
-        let base_levels = arena.cold_levels.len();
         let base_bignats = arena.cold_bignats.len();
         let base_strings = arena.cold_strings.len();
-        reserve_vec_smooth(&mut arena.expr_packed, total_exprs, base_exprs, 65_536);
-        reserve_vec_smooth(&mut arena.expr_uses, total_exprs, base_exprs, 65_536);
+        reserve_vec_smooth(&mut arena.exprs.nodes, total_exprs, base_exprs, 65_536);
         reserve_vec_smooth(
             &mut arena.expr_wide.binder_entries,
             total_binder_entries,
@@ -3123,7 +2844,6 @@ fn materialize_wave_proofs(
             16_384,
         );
         reserve_vec_smooth(&mut arena.cold_binders, total_binders, base_binders, 16_384);
-        reserve_vec_smooth(&mut arena.cold_levels, total_levels, base_levels, 16_384);
         reserve_vec_smooth(&mut arena.cold_bignats, total_bignats, base_bignats, 4_096);
         reserve_vec_smooth(&mut arena.cold_strings, total_strings, base_strings, 4_096);
     }
@@ -3150,11 +2870,9 @@ fn materialize_wave_proofs(
                     arena,
                 );
                 let b = arena.append_uninterned_exprs_split_bulk(
-                    &mut tail.expr_packed,
-                    &mut tail.expr_uses,
+                    &mut tail.exprs,
                     &mut tail.expr_wide,
                     &mut tail.cold_binders,
-                    &mut tail.cold_levels,
                     &mut tail.cold_bignats,
                     &mut tail.cold_strings,
                     shard.persist_exprs_len,
@@ -3522,7 +3240,7 @@ where
                 module_names: wave_mod_names,
                 wave_decl_start,
                 wave_decl_end: arena.num_decls(),
-                proof_ckpt_exprs: proof_ckpt.exprs_len,
+                proof_ckpt_exprs: proof_ckpt.exprs_len(),
                 materialized_theorem_slots: &materialized_slots,
                 extra_theorems: &extra_theorems,
             };
@@ -3550,7 +3268,7 @@ where
                         module_names: wave_mod_names,
                         wave_decl_start,
                         wave_decl_end: arena.num_decls(),
-                        proof_ckpt_exprs: proof_ckpt.exprs_len,
+                        proof_ckpt_exprs: proof_ckpt.exprs_len(),
                         materialized_theorem_slots: &materialized_slots,
                         extra_theorems: &extra_theorems,
                     };
@@ -4005,11 +3723,9 @@ mod tests {
         intern_level_nodes_into(&persist.levels, &name_map, &mut level_map, &mut dst);
         let persist_base = dst
             .append_uninterned_exprs_split_bulk(
-                &mut persist.expr_packed,
-                &mut persist.expr_uses,
+                &mut persist.exprs,
                 &mut persist.expr_wide,
                 &mut persist.cold_binders,
-                &mut persist.cold_levels,
                 &mut persist.cold_bignats,
                 &mut persist.cold_strings,
                 0,
@@ -4042,11 +3758,9 @@ mod tests {
         intern_level_nodes_into(&tail.extra_levels, &name_map, &mut level_map, &mut dst);
         let tail_base = dst
             .append_uninterned_exprs_split_bulk(
-                &mut tail.expr_packed,
-                &mut tail.expr_uses,
+                &mut tail.exprs,
                 &mut tail.expr_wide,
                 &mut tail.cold_binders,
-                &mut tail.cold_levels,
                 &mut tail.cold_bignats,
                 &mut tail.cold_strings,
                 persist_exprs_len,

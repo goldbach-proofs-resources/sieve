@@ -69,9 +69,9 @@ fn ind202_ndjson_inflated_size_hint_uses_fallible_prealloc_and_shrinks() {
     let arena = res.expect("tiny NDJSON must parse");
     assert_eq!(arena.num_exprs(), 1);
     assert!(
-        arena.expr_packed.capacity() <= 1024,
-        "parse_ndjson_reader_with_summary must shrink over-reserved expr_packed capacity (got {})",
-        arena.expr_packed.capacity()
+        arena.exprs.nodes.capacity() <= 1024,
+        "parse_ndjson_reader_with_summary must shrink over-reserved exprs.nodes capacity (got {})",
+        arena.exprs.nodes.capacity()
     );
     assert!(
         arena.decl_by_name.capacity() <= 1024,
@@ -166,9 +166,9 @@ fn issue367_ndjson_size_hint_clamped_to_max_bytes() {
     let arena = res.expect("tiny NDJSON must parse");
     assert_eq!(arena.num_exprs(), 1);
     assert!(
-        arena.expr_packed.capacity() <= 1024,
-        "clamped size_hint must not over-reserve expr_packed (got {})",
-        arena.expr_packed.capacity()
+        arena.exprs.nodes.capacity() <= 1024,
+        "clamped size_hint must not over-reserve exprs.nodes (got {})",
+        arena.exprs.nodes.capacity()
     );
     assert!(
         arena.names.capacity() <= 1024,
@@ -478,10 +478,9 @@ fn main() {
                     names,
                     levels,
                     level_has_param,
-                    expr_packed,
+                    exprs,
                     expr_wide,
                     cold_binders,
-                    cold_levels,
                     cold_bignats,
                     cold_strings,
                     inductive_blocks,

@@ -1,4 +1,4 @@
-use super::compact::{AsciiIe, Compact};
+use super::compact::{decode_name_64, AsciiIe, Compact, SwarNameRec};
 use super::schema::ExportVersion;
 use super::sink::IdMap;
 use super::*;
@@ -170,63 +170,88 @@ fn wave0_decl_all_reserved_quot_and_future_format_declined() {
     );
 
     // 3. Declaration group `all` validation across canonical fast-path and fallback paths.
+    // Lean v4.38.0-rc1's official kernel (and real Mathlib `Mathlib.Util.CompileInductive`
+    // definitions) accept `all` values that are empty, lack `name` itself, or contain duplicates,
+    // while rejecting out-of-bounds `NameId` references.
     let hdr = format!(
         "{meta}\
          {{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"D\"}}}}\n\
          {{\"in\":2,\"str\":{{\"pre\":0,\"str\":\"E\"}}}}\n\
          {{\"il\":1,\"succ\":0}}\n\
          {{\"ie\":0,\"sort\":0}}\n\
-         {{\"ie\":1,\"sort\":1}}\n"
+         {{\"ie\":1,\"sort\":1}}\n\
+         {{\"ie\":2,\"bvar\":0}}\n\
+         {{\"ie\":3,\"bvar\":1}}\n\
+         {{\"ie\":4,\"forallE\":{{\"binderInfo\":\"default\",\"body\":3,\"name\":0,\"type\":2}}}}\n\
+         {{\"ie\":5,\"forallE\":{{\"binderInfo\":\"default\",\"body\":4,\"name\":0,\"type\":0}}}}\n\
+         {{\"ie\":6,\"lam\":{{\"binderInfo\":\"default\",\"body\":2,\"name\":0,\"type\":2}}}}\n\
+         {{\"ie\":7,\"lam\":{{\"binderInfo\":\"default\",\"body\":6,\"name\":0,\"type\":0}}}}\n"
     );
-    for bad_all in ["[]", "[2]", "[1,1]"] {
+    for ok_all in ["[]", "[2]", "[1,1]", "[1,2]"] {
         // Canonical fast def
         let def_fast = format!(
-            "{hdr}{{\"def\":{{\"all\":{bad_all},\"hints\":\"abbrev\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":1,\"value\":0}}}}\n"
+            "{hdr}{{\"def\":{{\"all\":{ok_all},\"hints\":\"abbrev\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":1,\"value\":0}}}}\n"
         );
         let out = check_ndjson_bytes(def_fast.as_bytes());
         assert!(
-            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "INVALID_DECL_ALL"),
-            "fast def all={bad_all} should reject with INVALID_DECL_ALL, got {out:?}"
+            matches!(out, KernelOutcome::Accepted),
+            "fast def all={ok_all} should accept (matching Lean 4.38 kernel), got {out:?}"
         );
         // General-path def (scrambled keys)
         let def_gen = format!(
-            "{hdr}{{\"def\":{{\"name\":1,\"all\":{bad_all},\"hints\":\"abbrev\",\"levelParams\":[],\"safety\":\"safe\",\"type\":1,\"value\":0}}}}\n"
+            "{hdr}{{\"def\":{{\"name\":1,\"all\":{ok_all},\"hints\":\"abbrev\",\"levelParams\":[],\"safety\":\"safe\",\"type\":1,\"value\":0}}}}\n"
         );
         let out = check_ndjson_bytes(def_gen.as_bytes());
         assert!(
-            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "INVALID_DECL_ALL"),
-            "general def all={bad_all} should reject with INVALID_DECL_ALL, got {out:?}"
+            matches!(out, KernelOutcome::Accepted),
+            "general def all={ok_all} should accept (matching Lean 4.38 kernel), got {out:?}"
         );
-        // Canonical fast thm
+        // Canonical fast thm (`∀ (P : Prop), P → P := fun P h => h`)
         let thm_fast = format!(
-            "{hdr}{{\"thm\":{{\"all\":{bad_all},\"levelParams\":[],\"name\":1,\"type\":0,\"value\":0}}}}\n"
+            "{hdr}{{\"thm\":{{\"all\":{ok_all},\"levelParams\":[],\"name\":1,\"type\":5,\"value\":7}}}}\n"
         );
         let out = check_ndjson_bytes(thm_fast.as_bytes());
         assert!(
-            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "INVALID_DECL_ALL"),
-            "fast thm all={bad_all} should reject with INVALID_DECL_ALL, got {out:?}"
+            matches!(out, KernelOutcome::Accepted),
+            "fast thm all={ok_all} should accept (matching Lean 4.38 kernel), got {out:?}"
         );
         // Opaque
         let opq = format!(
-            "{hdr}{{\"opaque\":{{\"all\":{bad_all},\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"type\":1,\"value\":0}}}}\n"
+            "{hdr}{{\"opaque\":{{\"all\":{ok_all},\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"type\":1,\"value\":0}}}}\n"
         );
         let out = check_ndjson_bytes(opq.as_bytes());
         assert!(
-            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "INVALID_DECL_ALL"),
-            "opaque all={bad_all} should reject with INVALID_DECL_ALL, got {out:?}"
+            matches!(out, KernelOutcome::Accepted),
+            "opaque all={ok_all} should accept (matching Lean 4.38 kernel), got {out:?}"
         );
     }
-    // Valid mutual group containing self without duplicates must accept.
-    let def_mut_ok = format!(
-        "{hdr}{{\"def\":{{\"all\":[1,2],\"hints\":\"abbrev\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":1,\"value\":0}}}}\n"
-    );
-    assert!(
-        matches!(
-            check_ndjson_bytes(def_mut_ok.as_bytes()),
-            KernelOutcome::Accepted
-        ),
-        "valid mutual all=[1,2] containing self must accept"
-    );
+    for oob_all in ["[3]", "[1,3]"] {
+        for (label, line) in [
+            (
+                "fast def",
+                format!("{{\"def\":{{\"all\":{oob_all},\"hints\":\"abbrev\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":1,\"value\":0}}}}\n"),
+            ),
+            (
+                "general def",
+                format!("{{\"def\":{{\"name\":1,\"all\":{oob_all},\"hints\":\"abbrev\",\"levelParams\":[],\"safety\":\"safe\",\"type\":1,\"value\":0}}}}\n"),
+            ),
+            (
+                "fast thm",
+                format!("{{\"thm\":{{\"all\":{oob_all},\"levelParams\":[],\"name\":1,\"type\":5,\"value\":7}}}}\n"),
+            ),
+            (
+                "opaque",
+                format!("{{\"opaque\":{{\"all\":{oob_all},\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"type\":1,\"value\":0}}}}\n"),
+            ),
+        ] {
+            let src = format!("{hdr}{line}");
+            let out = check_ndjson_bytes(src.as_bytes());
+            assert!(
+                matches!(out, KernelOutcome::Rejected(_)),
+                "{label} oob all={oob_all} must reject, got {out:?}"
+            );
+        }
+    }
 
     // 4. Reserved quotient names rejected as plain axioms in DirectProgram NDJSON path; siblings allowed.
     let qhdr = format!(
@@ -315,6 +340,138 @@ fn rejects_duplicate_ids_across_sparse_dense_boundary() {
     let err = map_hole.set(32768, 11, 32771).unwrap_err();
     assert_eq!(err.code, "PARSE_ERROR");
     assert_eq!(map_hole.get(32768, 32772).unwrap(), 10);
+}
+
+#[test]
+fn issue491_expr_id_map_frozen_identity_prefix_o1_memory_and_boundary_parity() {
+    use super::sink::ExprIdMap;
+
+    // 1. O(1) memory proof: 1,000,000-element contiguous prefix followed by one late jump
+    //    must freeze `identity_prefix = 1_000_000` with O(1) suffix allocation (never 4 MiB!).
+    let mut big = ExprIdMap::new();
+    big.direct_len = Some(1_000_000);
+    big.set(1_000_005, 1_000_000, 1_000_001).unwrap();
+    assert!(big.direct_len.is_none());
+    assert!(
+        big.fallback_dense_len() <= 16,
+        "late jump must allocate only suffix slots, got dense len {}",
+        big.fallback_dense_len()
+    );
+    assert_eq!(big.get(0, 1).unwrap(), 0);
+    assert_eq!(big.get(999_999, 1).unwrap(), 999_999);
+    assert_eq!(big.get(1_000_005, 1).unwrap(), 1_000_000);
+    // Hole in suffix [1_000_000..1_000_005) must stay undefined until explicitly filled.
+    assert_eq!(big.get(1_000_002, 2).unwrap_err().code, "PARSE_ERROR");
+    // Prefix tail redefinition must be rejected as duplicate.
+    let dup = big.set(999_999, 1_000_001, 3).unwrap_err();
+    assert!(dup.detail.contains("duplicate expr id 999999"));
+    // Filling a suffix hole works and subsequent duplicate is rejected.
+    big.set(1_000_002, 1_000_001, 4).unwrap();
+    assert_eq!(big.get(1_000_002, 5).unwrap(), 1_000_001);
+    assert!(big
+        .set(1_000_002, 1_000_002, 6)
+        .unwrap_err()
+        .detail
+        .contains("duplicate expr id 1000002"));
+    // `u64::MAX` sparse ID works and rejects duplicate.
+    big.set(u64::MAX, 1_000_002, 7).unwrap();
+    assert_eq!(big.get(u64::MAX, 8).unwrap(), 1_000_002);
+    assert!(big
+        .set(u64::MAX, 1_000_003, 9)
+        .unwrap_err()
+        .detail
+        .contains("duplicate expr id 18446744073709551615"));
+
+    // 2. Sparse-to-dense suffix boundary collision after non-zero frozen prefix:
+    //    prefix = 1000, `far_id = 45_000` starts in sparse (`max_dense_idx = 40_768`), then
+    //    insert 1000 suffix items (`1000..2000`) so `max_dense_idx = 48_776 > 45_000` and
+    //    `45_000 - (1000 + 1000) <= MAX_DENSE_GAP`; duplicating `45_000` enters the dense
+    //    suffix branch and MUST still detect the earlier sparse entry without overwriting it!
+    let mut map = ExprIdMap::new();
+    for i in 0..1_000u64 {
+        map.set(i, i as u32, (i + 1) as usize).unwrap();
+    }
+    let far_id = 45_000u64;
+    map.set(far_id, 5_000, 1_001).unwrap();
+    assert_eq!(map.fallback_dense_len(), 0);
+    for i in 1_000..2_000u64 {
+        map.set(i, (6_000 + i) as u32, (i + 2) as usize).unwrap();
+    }
+    let dup_far = map.set(far_id, 9_999, 2_003).unwrap_err();
+    assert!(dup_far.detail.contains("duplicate expr id 45000"));
+    assert_eq!(map.get(far_id, 2_004).unwrap(), 5_000);
+
+    // 3. End-to-end sequential, parallel, GlobalArena, and DirectProgram parity on a late-jump
+    //    NDJSON stream (contiguous prefix, then high shifted ie + backfilled hole + u64::MAX).
+    let mut ndjson = String::from(
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"P\"}}\n\
+         {\"in\":2,\"str\":{\"pre\":0,\"str\":\"x\"}}\n\
+         {\"ie\":0,\"sort\":0}\n",
+    );
+    for i in 1..64u64 {
+        use std::fmt::Write;
+        let _ = writeln!(ndjson, "{{\"ie\":{i},\"bvar\":0}}");
+    }
+    // Jump from 64 to 120, then fill hole 80, then use 18446744073709551615 (`u64::MAX`), then decl.
+    ndjson.push_str(
+        "{\"ie\":120,\"const\":{\"name\":1,\"us\":[]}}\n\
+         {\"ie\":80,\"app\":{\"fn\":120,\"arg\":0}}\n\
+         {\"ie\":18446744073709551615,\"forallE\":{\"name\":2,\"type\":0,\"body\":0,\"binderInfo\":\"default\"}}\n\
+         {\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}\n",
+    );
+    let arena_seq = parse_ndjson(ndjson.as_bytes()).unwrap();
+    let dp_seq = parse_ndjson_direct(ndjson.as_bytes(), CheckPolicy::StrictArena).unwrap();
+    assert_eq!(arena_seq.decls.len(), dp_seq.total_decls());
+
+    // First-error parity across sequential GlobalArena, DirectProgram, and parallel DirectProgram
+    // on duplicate prefix tail.
+    let mut bad = ndjson.clone();
+    bad.push_str("{\"ie\":63,\"sort\":0}\n");
+    let e_seq = parse_ndjson(bad.as_bytes()).unwrap_err();
+    let e_dp = parse_ndjson_direct(bad.as_bytes(), CheckPolicy::StrictArena).unwrap_err();
+    assert_eq!(e_seq.code, "PARSE_ERROR");
+    assert_eq!(e_seq.detail, e_dp.detail);
+    assert!(e_seq.detail.contains("duplicate expr id 63"));
+
+    #[cfg(feature = "native-io")]
+    {
+        use super::parallel::parse_ndjson_reader_direct_parallel_with_window;
+        let raw = ndjson.as_bytes();
+        let mut cursor = std::io::Cursor::new(raw);
+        let (res_par, _) = parse_ndjson_reader_direct_parallel_with_window(
+            &mut cursor,
+            raw.len(),
+            raw.len() as u64,
+            DEFAULT_MAX_NDJSON_LINE_BYTES,
+            512,
+            "<par>",
+            false,
+            CheckPolicy::StrictArena,
+            4,
+        )
+        .unwrap();
+        let dp_par = res_par.unwrap();
+        assert_eq!(dp_par.expr_count(), dp_seq.expr_count());
+        assert_eq!(dp_par.total_decls(), dp_seq.total_decls());
+
+        let bad_raw = bad.as_bytes();
+        let mut bad_cursor = std::io::Cursor::new(bad_raw);
+        let (bad_res_par, _) = parse_ndjson_reader_direct_parallel_with_window(
+            &mut bad_cursor,
+            bad_raw.len(),
+            bad_raw.len() as u64,
+            DEFAULT_MAX_NDJSON_LINE_BYTES,
+            512,
+            "<par-bad>",
+            false,
+            CheckPolicy::StrictArena,
+            4,
+        )
+        .unwrap();
+        let e_par = bad_res_par.unwrap_err();
+        assert_eq!(e_par.code, "PARSE_ERROR");
+        assert_eq!(e_par.detail, e_seq.detail);
+    }
 }
 
 #[test]
@@ -607,10 +764,11 @@ fn p1_expr_uses_bitmask_and_swar_number_edges() {
     assert_eq!(arena.get_expr_uses(ExprId(5)), (1 << 0) | (1 << 3));
     // Under one binder: BVar(0) is bound, BVar(3) becomes BVar(2).
     assert_eq!(arena.get_expr_uses(ExprId(6)), 1 << 2);
-    // Under one binder: HIGH shifts down to set bit 13 AND stays sticky; domain sets OPEN_LEVELS.
+    // Under one binder: exact 0..=61 uses shift BVar(14) down to BVar(13) without sticky HIGH;
+    // domain sets OPEN_LEVELS.
     assert_eq!(
         arena.get_expr_uses(ExprId(7)),
-        (1 << 13) | expr_uses::HIGH | expr_uses::OPEN_LEVELS
+        (1 << 13) | expr_uses::OPEN_LEVELS
     );
 
     // SWAR number parser boundary cases (0..=19 digits, leading zeros, <8 bytes).
@@ -1444,4 +1602,510 @@ fn issue424_parallel_sliding_window_seams_limits_and_earliest_error_parity() {
         assert!(matches!(out, KernelOutcome::Accepted));
     }
     let _ = std::fs::remove_file(&tmp_path);
+}
+
+#[test]
+fn v10_swar_exact7_exact8_binder_u32_and_fast_name_run_edge_cases() {
+    use super::compact::{load_u64, parse_u32_1to8, parse_u32_exact7, parse_u32_exact8, Compact};
+    use crate::types::BinderInfo;
+
+    // 1. `parse_u32_exact8`: valid 8-digit range, leading-zero rejection, non-digit rejection at all 8 lanes.
+    for &(s, expected) in &[
+        (b"10000000", Some(10_000_000)),
+        (b"12345678", Some(12_345_678)),
+        (b"99999999", Some(99_999_999)),
+        (b"01234567", None),
+        (b"00000000", None),
+        (b"1234567}", None),
+        (b"1234567,", None),
+        (b"/2345678", None),
+        (b":2345678", None),
+        (b"1234a678", None),
+    ] {
+        let got = parse_u32_exact8(load_u64(s));
+        assert_eq!(
+            got,
+            expected,
+            "exact8 mismatch for {:?}",
+            std::str::from_utf8(s)
+        );
+        if let Some(v) = expected {
+            assert_eq!(parse_u32_1to8(load_u64(s)), Some((v, 8)));
+        }
+    }
+
+    // 2. `parse_u32_exact7`: valid 7-digit range, ignores high byte, rejects leading zero & non-digits.
+    for &(s, expected) in &[
+        (b"1000000,", Some(1_000_000)),
+        (b"7654321}", Some(7_654_321)),
+        (b"9999999\xff", Some(9_999_999)),
+        (b"0123456,", None),
+        (b"0000000,", None),
+        (b"123456},", None),
+        (b"123:567,", None),
+        (b"/234567,", None),
+    ] {
+        let got = parse_u32_exact7(load_u64(s));
+        assert_eq!(got, expected, "exact7 mismatch for {s:?}");
+        if let Some(v) = expected {
+            assert_eq!(parse_u32_1to8(load_u64(s)), Some((v, 7)));
+        }
+    }
+
+    // 3. `Compact::binder_u32`: 7-digit `ie+lam` (`...1234567}}\n` MUST NOT collide with 8-digit
+    //    `w[p+8] == '}'` lookahead), 8-digit `body`/`ty`, 9-digit `body`/`ty`, all 4 `BinderInfo`s,
+    //    and leading-zero rejection.
+    let pad = "                                                                ";
+    let cases: &[(&str, BinderInfo, u32, u32, u32, &str)] = &[
+        (
+            r#"{"binderInfo":"default","body":1234567,"name":42,"type":7654321}}"#,
+            BinderInfo::Default,
+            1_234_567,
+            42,
+            7_654_321,
+            "}",
+        ),
+        (
+            r#"{"binderInfo":"implicit","body":12345678,"name":9999,"type":87654321}}"#,
+            BinderInfo::Implicit,
+            12_345_678,
+            9_999,
+            87_654_321,
+            "}",
+        ),
+        (
+            r#"{"binderInfo":"instImplicit","body":123456789,"name":7,"type":100000001},"ie":100000002}"#,
+            BinderInfo::InstImplicit,
+            123_456_789,
+            7,
+            100_000_001,
+            r#","ie":100000002}"#,
+        ),
+        (
+            r#"{"binderInfo":"strictImplicit","body":10000000,"name":12345678,"type":0},"ie":10000001}"#,
+            BinderInfo::StrictImplicit,
+            10_000_000,
+            12_345_678,
+            0,
+            r#","ie":10000001}"#,
+        ),
+    ];
+    for &(line, exp_bi, exp_body, exp_name, exp_ty, exp_tail) in cases {
+        let buf = format!("{line}\n{pad}");
+        let mut c = Compact(buf.as_bytes());
+        let got = c.binder_u32().expect("binder_u32 should succeed");
+        assert_eq!(got, (exp_bi, exp_body, exp_name, exp_ty), "line={line}");
+        assert!(
+            c.0.starts_with(exp_tail.as_bytes()),
+            "remaining slice mismatch for {line}: {:?}",
+            std::str::from_utf8(&c.0[..exp_tail.len().min(c.0.len())])
+        );
+    }
+    let bad_lz = format!(
+        r#"{{"binderInfo":"default","body":01234567,"name":1,"type":1}}}}
+{pad}"#
+    );
+    assert!(Compact(bad_lz.as_bytes()).binder_u32().is_none());
+
+    // 4. `fast_name_run`: mixed contiguous `in+str` and `in+num` runs must parse identically
+    //    to `parse_ndjson_direct` and reject forward parent references.
+    let mut ndjson = String::from("{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n");
+    ndjson.push_str("{\"in\":1,\"str\":{\"pre\":0,\"str\":\"A\"}}\n");
+    ndjson.push_str("{\"in\":2,\"num\":{\"i\":7,\"pre\":1}}\n");
+    ndjson.push_str("{\"in\":3,\"str\":{\"pre\":2,\"str\":\"B\"}}\n");
+    ndjson.push_str("{\"in\":4,\"num\":{\"i\":42,\"pre\":3}}\n");
+    ndjson.push_str("{\"ie\":0,\"sort\":0}\n");
+    ndjson.push_str("{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[],\"name\":4,\"type\":0}}\n");
+    let prog = parse_ndjson_direct(ndjson.as_bytes(), CheckPolicy::StrictArena).unwrap();
+    assert_eq!(prog.name_count(), 5);
+    let (out, _) = check_direct_program(&prog, crate::kernel::decl::CheckConfig::default());
+    assert!(matches!(out, KernelOutcome::Accepted));
+}
+
+#[test]
+fn issue_563_failed_ctor_validation_rejects_cleanly_without_panic() {
+    // Exact 83-line invalid v3.2.0 export reported in issue #563: constructor
+    // `PestycydUnboundCtor.mk` references undeclared universe param `u` (`il:1`).
+    // Must cleanly return `KernelOutcome::Rejected("UNDECLARED_LEVEL_PARAM")` rather than
+    // panicking in `rebuild_name_flags` (`classify.rs`).
+    let ndjson = concat!(
+        r#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.2.0"},"lean":{"githash":"5045d0056413266e57c625dcd7c365b10e377c52","version":"4.34.1"}}}"#,
+        "\n",
+        r#"{"in":1,"str":{"pre":0,"str":"SwapBox"}}"#,
+        "\n",
+        r#"{"in":2,"str":{"pre":0,"str":"u"}}"#,
+        "\n",
+        r#"{"in":3,"str":{"pre":0,"str":"v"}}"#,
+        "\n",
+        r#"{"il":1,"param":2}"#,
+        "\n",
+        r#"{"il":2,"param":3}"#,
+        "\n",
+        r#"{"in":4,"str":{"pre":0,"str":"α"}}"#,
+        "\n",
+        r#"{"il":3,"succ":1}"#,
+        "\n",
+        r#"{"ie":0,"sort":3}"#,
+        "\n",
+        r#"{"in":5,"str":{"pre":0,"str":"β"}}"#,
+        "\n",
+        r#"{"il":4,"succ":2}"#,
+        "\n",
+        r#"{"ie":1,"sort":4}"#,
+        "\n",
+        r#"{"il":5,"max":[1,2]}"#,
+        "\n",
+        r#"{"il":6,"succ":5}"#,
+        "\n",
+        r#"{"ie":2,"sort":6}"#,
+        "\n",
+        r#"{"forallE":{"binderInfo":"default","body":2,"name":5,"type":1},"ie":3}"#,
+        "\n",
+        r#"{"forallE":{"binderInfo":"default","body":3,"name":4,"type":0},"ie":4}"#,
+        "\n",
+        r#"{"in":6,"str":{"pre":1,"str":"mk"}}"#,
+        "\n",
+        r#"{"in":7,"str":{"pre":0,"str":"a"}}"#,
+        "\n",
+        r#"{"in":8,"str":{"pre":7,"str":"_@"}}"#,
+        "\n",
+        r#"{"in":9,"str":{"pre":8,"str":"_internal"}}"#,
+        "\n",
+        r#"{"in":10,"str":{"pre":9,"str":"_hyg"}}"#,
+        "\n",
+        r#"{"in":11,"num":{"i":0,"pre":10}}"#,
+        "\n",
+        r#"{"bvar":1,"ie":5}"#,
+        "\n",
+        r#"{"const":{"name":1,"us":[1,2]},"ie":6}"#,
+        "\n",
+        r#"{"bvar":2,"ie":7}"#,
+        "\n",
+        r#"{"app":{"arg":7,"fn":6},"ie":8}"#,
+        "\n",
+        r#"{"app":{"arg":5,"fn":8},"ie":9}"#,
+        "\n",
+        r#"{"forallE":{"binderInfo":"default","body":9,"name":11,"type":5},"ie":10}"#,
+        "\n",
+        r#"{"forallE":{"binderInfo":"implicit","body":10,"name":5,"type":1},"ie":11}"#,
+        "\n",
+        r#"{"forallE":{"binderInfo":"implicit","body":11,"name":4,"type":0},"ie":12}"#,
+        "\n",
+        r#"{"in":12,"str":{"pre":1,"str":"rec"}}"#,
+        "\n",
+        r#"{"in":13,"str":{"pre":0,"str":"u_1"}}"#,
+        "\n",
+        r#"{"il":7,"param":13}"#,
+        "\n",
+        r#"{"in":14,"str":{"pre":0,"str":"motive"}}"#,
+        "\n",
+        r#"{"in":15,"str":{"pre":0,"str":"t"}}"#,
+        "\n",
+        r#"{"app":{"arg":5,"fn":6},"ie":13}"#,
+        "\n",
+        r#"{"bvar":0,"ie":14}"#,
+        "\n",
+        r#"{"app":{"arg":14,"fn":13},"ie":15}"#,
+        "\n",
+        r#"{"ie":16,"sort":7}"#,
+        "\n",
+        r#"{"forallE":{"binderInfo":"default","body":16,"name":15,"type":15},"ie":17}"#,
+        "\n",
+        r#"{"in":16,"str":{"pre":0,"str":"mk"}}"#,
+        "\n",
+        r#"{"const":{"name":6,"us":[1,2]},"ie":18}"#,
+        "\n",
+        r#"{"bvar":3,"ie":19}"#,
+        "\n",
+        r#"{"app":{"arg":19,"fn":18},"ie":20}"#,
+        "\n",
+        r#"{"app":{"arg":7,"fn":20},"ie":21}"#,
+        "\n",
+        r#"{"app":{"arg":14,"fn":21},"ie":22}"#,
+        "\n",
+        r#"{"app":{"arg":22,"fn":5},"ie":23}"#,
+        "\n",
+        r#"{"forallE":{"binderInfo":"default","body":23,"name":11,"type":7},"ie":24}"#,
+        "\n",
+        r#"{"app":{"arg":19,"fn":6},"ie":25}"#,
+        "\n",
+        r#"{"app":{"arg":7,"fn":25},"ie":26}"#,
+        "\n",
+        r#"{"app":{"arg":14,"fn":7},"ie":27}"#,
+        "\n",
+        r#"{"forallE":{"binderInfo":"default","body":27,"name":15,"type":26},"ie":28}"#,
+        "\n",
+        r#"{"forallE":{"binderInfo":"default","body":28,"name":16,"type":24},"ie":29}"#,
+        "\n",
+        r#"{"forallE":{"binderInfo":"implicit","body":29,"name":14,"type":17},"ie":30}"#,
+        "\n",
+        r#"{"forallE":{"binderInfo":"implicit","body":30,"name":5,"type":1},"ie":31}"#,
+        "\n",
+        r#"{"forallE":{"binderInfo":"implicit","body":31,"name":4,"type":0},"ie":32}"#,
+        "\n",
+        r#"{"app":{"arg":14,"fn":5},"ie":33}"#,
+        "\n",
+        r#"{"ie":34,"lam":{"binderInfo":"default","body":33,"name":11,"type":19}}"#,
+        "\n",
+        r#"{"ie":35,"lam":{"binderInfo":"default","body":34,"name":16,"type":24}}"#,
+        "\n",
+        r#"{"ie":36,"lam":{"binderInfo":"default","body":35,"name":14,"type":17}}"#,
+        "\n",
+        r#"{"ie":37,"lam":{"binderInfo":"default","body":36,"name":5,"type":1}}"#,
+        "\n",
+        r#"{"ie":38,"lam":{"binderInfo":"default","body":37,"name":4,"type":0}}"#,
+        "\n",
+        r#"{"inductive":{"ctors":[{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[2,3],"name":6,"numFields":1,"numParams":2,"type":12}],"recs":[{"all":[1],"isUnsafe":false,"k":false,"levelParams":[13,2,3],"name":12,"numIndices":0,"numMinors":1,"numMotives":1,"numParams":2,"rules":[{"ctor":6,"nfields":1,"rhs":38}],"type":32}],"types":[{"all":[1],"ctors":[6],"isRec":false,"isUnsafe":false,"levelParams":[2,3],"name":1,"numIndices":0,"numNested":0,"numParams":2,"type":4,"isImpredicative":false,"isK":false,"hasProjections":true,"hasEta":true,"hasLargeElim":true}]}}"#,
+        "\n",
+        r#"{"in":17,"str":{"pre":0,"str":"PestycydUnboundCtor"}}"#,
+        "\n",
+        r#"{"in":18,"str":{"pre":17,"str":"mk"}}"#,
+        "\n",
+        r#"{"in":19,"str":{"pre":17,"str":"rec"}}"#,
+        "\n",
+        r#"{"ie":39,"const":{"name":17,"us":[]}}"#,
+        "\n",
+        r#"{"ie":40,"const":{"name":18,"us":[]}}"#,
+        "\n",
+        r#"{"ie":41,"sort":1}"#,
+        "\n",
+        r#"{"ie":42,"sort":0}"#,
+        "\n",
+        r#"{"ie":43,"forallE":{"binderInfo":"default","name":7,"type":41,"body":39}}"#,
+        "\n",
+        r#"{"ie":44,"forallE":{"binderInfo":"default","name":15,"type":39,"body":42}}"#,
+        "\n",
+        r#"{"ie":45,"app":{"fn":40,"arg":14}}"#,
+        "\n",
+        r#"{"ie":46,"app":{"fn":5,"arg":45}}"#,
+        "\n",
+        r#"{"ie":47,"forallE":{"binderInfo":"default","name":7,"type":41,"body":46}}"#,
+        "\n",
+        r#"{"ie":48,"lam":{"binderInfo":"default","name":7,"type":41,"body":33}}"#,
+        "\n",
+        r#"{"ie":49,"lam":{"binderInfo":"default","name":18,"type":47,"body":48}}"#,
+        "\n",
+        r#"{"ie":50,"lam":{"binderInfo":"default","name":14,"type":44,"body":49}}"#,
+        "\n",
+        r#"{"ie":51,"forallE":{"binderInfo":"default","name":15,"type":39,"body":27}}"#,
+        "\n",
+        r#"{"ie":52,"forallE":{"binderInfo":"default","name":18,"type":47,"body":51}}"#,
+        "\n",
+        r#"{"ie":53,"forallE":{"binderInfo":"implicit","name":14,"type":44,"body":52}}"#,
+        "\n",
+        r#"{"inductive":{"types":[{"all":[17],"ctors":[18],"isRec":false,"isUnsafe":false,"isImpredicative":true,"isK":false,"hasProjections":false,"hasEta":false,"hasLargeElim":false,"levelParams":[],"name":17,"numIndices":0,"numNested":0,"numParams":0,"type":42}],"ctors":[{"cidx":0,"induct":17,"isUnsafe":false,"levelParams":[],"name":18,"numFields":1,"numParams":0,"type":43}],"recs":[{"all":[17],"isUnsafe":false,"k":false,"levelParams":[],"name":19,"numIndices":0,"numMinors":1,"numMotives":1,"numParams":0,"rules":[],"type":53}]}}"#,
+        "\n",
+    );
+
+    let prog_serial = parse_ndjson_direct(ndjson.as_bytes(), CheckPolicy::StrictArena).unwrap();
+    let (out_serial, _) =
+        check_direct_program(&prog_serial, crate::kernel::decl::CheckConfig::default());
+    match out_serial {
+        KernelOutcome::Rejected(err) => assert_eq!(err.code, "UNDECLARED_LEVEL_PARAM"),
+        other => panic!("serial: expected UNDECLARED_LEVEL_PARAM rejection, got {other:?}"),
+    }
+
+    #[cfg(feature = "native-io")]
+    {
+        let mut cursor = std::io::Cursor::new(ndjson.as_bytes());
+        let (prog_par_res, _) = super::parallel::parse_ndjson_reader_direct_parallel(
+            &mut cursor,
+            ndjson.len(),
+            u64::MAX,
+            "issue_563",
+            false,
+            CheckPolicy::StrictArena,
+            2,
+        )
+        .unwrap();
+        let prog_par = prog_par_res.unwrap();
+        let (out_par, _) =
+            check_direct_program(&prog_par, crate::kernel::decl::CheckConfig::default());
+        match out_par {
+            KernelOutcome::Rejected(err) => assert_eq!(err.code, "UNDECLARED_LEVEL_PARAM"),
+            other => panic!("parallel: expected UNDECLARED_LEVEL_PARAM rejection, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn compact_ascii_ie_24b_swar_name_64_and_const_many_edge_cases() {
+    // 1. `AsciiIe` fits in <= 24 bytes and matches across short (< 8) and long (>= 8) encodings,
+    //    including carry boundaries (9 -> 10, 99_999 -> 100_000, 999_999 -> 1_000_000).
+    assert!(std::mem::size_of::<AsciiIe>() <= 24);
+    let mut ie = AsciiIe::new();
+    for v in [
+        0u32,
+        1,
+        9,
+        10,
+        99,
+        100,
+        99_998,
+        99_999,
+        100_000,
+        999_999,
+        1_000_000,
+        123_456_789,
+    ] {
+        ie.sync(v);
+        let with_end = format!("{v}}}\nEXTRA");
+        assert_eq!(
+            ie.match_with_end(with_end.as_bytes()),
+            Some(b"EXTRA".as_slice()),
+            "match_with_end failed for {v}"
+        );
+        let digits = format!("{v},\"lam\":");
+        assert_eq!(
+            ie.match_digits(digits.as_bytes()),
+            Some(b",\"lam\":".as_slice()),
+            "match_digits failed for {v}"
+        );
+        let wrong = format!("{}}}\n", v.wrapping_add(1));
+        assert!(ie.match_with_end(wrong.as_bytes()).is_none());
+        let mut inc_ie = ie;
+        inc_ie.inc(v + 1);
+        let next_end = format!("{}}}\nOK", v + 1);
+        assert_eq!(
+            inc_ie.match_with_end(next_end.as_bytes()),
+            Some(b"OK".as_slice()),
+            "inc failed for {v} -> {}",
+            v + 1
+        );
+    }
+
+    // 2. 8-byte SWAR `decode_name_64`: test every byte `0x00..=0xff` at every 8-byte lane offset
+    //    (0..=7) plus boundary lengths crossing `j = 53..61` and `> 64`.
+    let pad = " ".repeat(96);
+    for lane in 0..8usize {
+        for byte in 0u8..=255u8 {
+            let mut rec = b"{\"in\":12,\"str\":{\"pre\":1,\"str\":\"".to_vec();
+            rec.resize(rec.len() + lane, b'a');
+            rec.push(byte);
+            rec.extend_from_slice(b"z\"}}\n");
+            let expected_len = rec.len();
+            rec.extend_from_slice(pad.as_bytes());
+            let got = decode_name_64(&rec);
+            if byte == b'"' || byte == b'\\' || byte < 0x20 {
+                // Control char, raw quote, or backslash must NOT be accepted as plain string.
+                assert!(
+                    got.is_none(),
+                    "byte 0x{byte:02x} at lane {lane} must not decode as plain SwarNameRec"
+                );
+            } else if byte < 0x80 {
+                match got {
+                    Some(SwarNameRec::Str {
+                        id,
+                        pre,
+                        str_off,
+                        str_len,
+                        adv,
+                    }) => {
+                        assert_eq!((id, pre), (12, 1));
+                        assert_eq!(adv, expected_len);
+                        assert_eq!(str_len, lane + 2);
+                        assert_eq!(rec[str_off + lane], byte);
+                    }
+                    _ => panic!("unexpected decode for ASCII 0x{byte:02x} lane {lane}"),
+                }
+            }
+        }
+    }
+    // Boundary lengths right across the `j <= 53` -> scalar tail `j < 61` -> `Compact` fallback.
+    for slen in 0..=42usize {
+        let name_s: String = (0..slen).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+        let line = format!("{{\"in\":7,\"str\":{{\"pre\":0,\"str\":\"{name_s}\"}}}}\n");
+        let buf = format!("{line}{pad}");
+        match decode_name_64(buf.as_bytes()) {
+            Some(SwarNameRec::Str {
+                id,
+                pre,
+                str_off,
+                str_len,
+                adv,
+            }) => {
+                assert_eq!((id, pre, adv), (7, 0, line.len()));
+                assert_eq!(
+                    &buf.as_bytes()[str_off..str_off + str_len],
+                    name_s.as_bytes()
+                );
+            }
+            _ => panic!("decode_name_64 failed for slen={slen}"),
+        }
+    }
+    // Valid multi-byte UTF-8 falls back cleanly from SWAR to `Compact::unescaped_str_bytes`.
+    let utf8_line = "{\"in\":9,\"str\":{\"pre\":0,\"str\":\"α_β_γ\"}}\n";
+    let utf8_buf = format!("{utf8_line}{pad}");
+    match decode_name_64(utf8_buf.as_bytes()) {
+        Some(SwarNameRec::Str {
+            id,
+            pre,
+            str_off,
+            str_len,
+            adv,
+        }) => {
+            assert_eq!((id, pre, adv), (9, 0, utf8_line.len()));
+            assert_eq!(
+                &utf8_buf.as_bytes()[str_off..str_off + str_len],
+                "α_β_γ".as_bytes()
+            );
+        }
+        _ => panic!("UTF-8 decode_name_64 fallback failed"),
+    }
+
+    // 3. `fast_const_word` -> `fast_const_many` 3- and 4-universe-arg continuation at `ie >= 100_000`
+    //    (where `ie.tot >= 8` enables `fast_const_word`), plus serial/parallel parser parity.
+    let mut ndjson = String::from("{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n");
+    ndjson.push_str("{\"in\":1,\"str\":{\"pre\":0,\"str\":\"u\"}}\n");
+    ndjson.push_str("{\"in\":2,\"str\":{\"pre\":0,\"str\":\"v\"}}\n");
+    ndjson.push_str("{\"in\":3,\"str\":{\"pre\":0,\"str\":\"w\"}}\n");
+    ndjson.push_str("{\"in\":4,\"str\":{\"pre\":0,\"str\":\"z\"}}\n");
+    ndjson.push_str("{\"in\":5,\"str\":{\"pre\":0,\"str\":\"Poly4\"}}\n");
+    ndjson.push_str("{\"in\":6,\"str\":{\"pre\":0,\"str\":\"Poly3\"}}\n");
+    ndjson.push_str("{\"in\":7,\"str\":{\"pre\":0,\"str\":\"UsePoly4\"}}\n");
+    ndjson.push_str("{\"in\":8,\"str\":{\"pre\":0,\"str\":\"UsePoly3\"}}\n");
+    ndjson.push_str("{\"il\":1,\"param\":1}\n");
+    ndjson.push_str("{\"il\":2,\"param\":2}\n");
+    ndjson.push_str("{\"il\":3,\"param\":3}\n");
+    ndjson.push_str("{\"il\":4,\"param\":4}\n");
+    ndjson.push_str("{\"ie\":0,\"sort\":0}\n");
+    // Pad `ie` past 100_000 so `ie.tot >= 8` exercises `fast_const_word` + `fast_const_many`.
+    for ie_id in 1..=100_000u32 {
+        ndjson.push_str(&format!("{{\"ie\":{ie_id},\"sort\":0}}\n"));
+    }
+    ndjson.push_str(
+        "{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[1,2,3],\"name\":6,\"type\":0}}\n",
+    );
+    ndjson.push_str(
+        "{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[1,2,3,4],\"name\":5,\"type\":0}}\n",
+    );
+    ndjson.push_str("{\"const\":{\"name\":6,\"us\":[1,2,3]},\"ie\":100001}\n");
+    ndjson.push_str("{\"const\":{\"name\":5,\"us\":[1,2,3,4]},\"ie\":100002}\n");
+    ndjson.push_str("{\"def\":{\"all\":[8],\"hints\":{\"regular\":1},\"levelParams\":[1,2,3],\"name\":8,\"safety\":\"safe\",\"type\":0,\"value\":100001}}\n");
+    ndjson.push_str("{\"def\":{\"all\":[7],\"hints\":{\"regular\":1},\"levelParams\":[1,2,3,4],\"name\":7,\"safety\":\"safe\",\"type\":0,\"value\":100002}}\n");
+    let prog_serial = parse_ndjson_direct(ndjson.as_bytes(), CheckPolicy::StrictArena).unwrap();
+    assert_eq!(prog_serial.name_count(), 9);
+    let (out_s, _) =
+        check_direct_program(&prog_serial, crate::kernel::decl::CheckConfig::default());
+    assert!(matches!(out_s, KernelOutcome::Accepted));
+
+    #[cfg(feature = "native-io")]
+    {
+        let mut cursor = std::io::Cursor::new(ndjson.as_bytes());
+        let (prog_par_res, _) = super::parallel::parse_ndjson_reader_direct_parallel(
+            &mut cursor,
+            ndjson.len(),
+            u64::MAX,
+            "<test>",
+            false,
+            CheckPolicy::StrictArena,
+            2,
+        )
+        .unwrap();
+        let prog_par = prog_par_res.unwrap();
+        assert_eq!(prog_par.name_count(), 9);
+        let (out_p, _) =
+            check_direct_program(&prog_par, crate::kernel::decl::CheckConfig::default());
+        assert!(matches!(out_p, KernelOutcome::Accepted));
+    }
 }

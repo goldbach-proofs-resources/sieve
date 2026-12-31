@@ -63,8 +63,14 @@ ref: main
 rev: e8b76eac47234ec0837f8d41c4fe235b60acfdb3
 # Reserve 4 CPU slots in the Arena parallel runner to match `-j 4` in `run`.
 threads: 4
-# Native CPU target + standard-library Init PGO (falls back cleanly to native cargo release
-# if `lean4export`/`leanexport`, matching `llvm-profdata`, or any PGO stage fails).
-build: bash scripts/arena_build.sh --train-init
+# Native CPU target + standard-library Init/Std PGO trained on Lean v4.38.0-rc1
+# (falls back cleanly to native cargo release if `lean4export`/`leanexport`,
+# matching `llvm-profdata`, or any PGO stage fails).
+build: |
+  set -eu
+  if command -v elan >/dev/null 2>&1; then
+    elan run --install leanprover/lean4:v4.38.0-rc1 lean --print-prefix >/dev/null 2>&1 || true
+  fi
+  ELAN_TOOLCHAIN=leanprover/lean4:v4.38.0-rc1 bash scripts/arena_build.sh --train-init
 # Note: Cargo package/binary name remains `fast-lean-kernel` until the standalone rename PR.
 run: ./target/release/fast-lean-kernel --strict-arena -j 4 -- "$IN"

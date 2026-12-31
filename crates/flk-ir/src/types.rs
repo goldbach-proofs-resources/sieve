@@ -4,8 +4,8 @@
 //! DO NOT MODIFY without Role 0 approval! All parallel agents (Roles 1/2/3/5)
 //! compile against these exact handles, 16-byte hot layout, and traits.
 
+use rustc_hash::FxHashMap;
 use std::fmt;
-use std::ops::Deref;
 
 /// Compact 32-bit interned handle for hierarchical Lean `Name`.
 /// `NameId(0)` is always `Name::Anonymous`.
@@ -159,130 +159,54 @@ pub struct ExprHot {
 // Compile-time guarantee: 16 bytes exact = 4 ExprHot per 64B cache line.
 const _: () = assert!(std::mem::size_of::<ExprHot>() == 16);
 
-/// Bit-packed tags and constants for 8-byte [`PackedExpr`] storage in `GlobalArena::expr_packed`.
-///
-/// Tag numbers `0..=11` match `flk_kernel::source::SrcExpr` bit-for-bit so one-shot consuming
-/// verification can move `GlobalArena::expr_packed: Vec<u64>` directly into `OwnedProgram::exprs`
-/// with zero allocation and zero copy.
-pub mod packed_tag {
-    pub const BVAR: u32 = 0;
-    pub const SORT: u32 = 1;
-    pub const CONST: u32 = 2;
-    pub const APP: u32 = 3;
-    pub const LAM: u32 = 4;
-    pub const PI: u32 = 5;
-    pub const LET: u32 = 6;
-    pub const NAT: u32 = 7;
-    pub const STR: u32 = 8;
-    pub const PROJ: u32 = 9;
-    pub const FVAR: u32 = 10;
-    pub const BYTES: u32 = 11;
-    pub const MDATA: u32 = 12;
-    pub const WIDE: u32 = 13;
-    pub const INVALID: u32 = 15;
+/// Zero-allocation view over a `Const` expression's universe level arguments backed directly by
+/// `ExprStore::lists` (`&[u32]`).
+#[derive(Clone, Copy, Debug)]
+pub struct ConstLevels<'a>(&'a [u32]);
 
-    pub const NAT_INLINE_U32: u32 = 0;
-    pub const NAT_TABLE_U64: u32 = 1;
-    pub const NAT_COLD_BIG: u32 = 2;
+impl<'a> ConstLevels<'a> {
+    pub const EMPTY: Self = Self(&[]);
 
-    /// Bit 31 in `CONST` `b` payload: inline 1-level `LevelId(b & !CONST_SINGLETON_BIT)`.
-    /// Identical to `OwnedProgram::Lists::SINGLETON_BIT`, avoiding both `cold_levels` storage
-    /// and consuming-mode rewrites for 0- and 1-level constants.
-    pub const CONST_SINGLETON_BIT: u32 = 1 << 31;
-    pub const MAX_28BIT: u32 = 1 << 28;
-    pub const A_MASK: u32 = (1 << 28) - 1;
-}
-
-/// Compact 8-byte expression node (8 nodes per 64B cache line):
-/// `bits 0..28 = a`, `bits 28..32 = tag`, `bits 32..64 = b`.
-///
-/// Payload encoding by `tag`:
-/// - `BVAR`:  `a = 0`, `b = de_bruijn_index`
-/// - `SORT`:  `a = 0`, `b = LevelId.0`
-/// - `CONST`: `a = NameId.0`, `b = 0` (`&[]`) | `CONST_SINGLETON_BIT | LevelId.0` (`&[l]`)
-///   | `span_idx + 1` into `WideStore::const_spans`
-/// - `APP`:   `a = fn ExprId.0`, `b = arg ExprId.0`
-/// - `LAM`:   `a = domain_ty ExprId.0`, `b = body ExprId.0`
-/// - `PI`:    `a = domain_ty ExprId.0`, `b = body ExprId.0`
-/// - `LET`:   `a = WideStore::lets idx`, `b = body ExprId.0`
-/// - `NAT`:   `a = NAT_INLINE_U32` (`b = u32`) | `NAT_TABLE_U64` (`b = WideStore::nat64s idx`)
-///   | `NAT_COLD_BIG` (`b = cold_bignats idx`)
-/// - `STR`:   `a = 0`, `b = cold_strings idx`
-/// - `PROJ`:  `a = WideStore::projs idx`, `b = struct_expr ExprId.0`
-/// - `FVAR`:  `a = 0`, `b = FVarId.0`
-/// - `BYTES`: `a = 0`, `b = cold_bytes idx`
-/// - `MDATA`: `a = 0`, `b = inner ExprId.0`
-/// - `WIDE`:  `a = 0`, `b = WideStore::overflow idx` (16B `ExprHot` fallback)
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
-#[repr(transparent)]
-pub struct PackedExpr(pub u64);
-
-const _: () = assert!(std::mem::size_of::<PackedExpr>() == 8);
-
-impl PackedExpr {
     #[inline(always)]
-    pub const fn new(tag: u32, a: u32, b: u32) -> Self {
-        Self((((tag << 28) | (a & packed_tag::A_MASK)) as u64) | ((b as u64) << 32))
+    pub const fn from_u32_slice(slice: &'a [u32]) -> Self {
+        Self(slice)
     }
 
     #[inline(always)]
-    pub const fn raw(self) -> u64 {
+    pub const fn as_u32_slice(self) -> &'a [u32] {
         self.0
     }
 
     #[inline(always)]
-    pub const fn from_raw(raw: u64) -> Self {
-        Self(raw)
+    pub const fn len(self) -> usize {
+        self.0.len()
     }
 
     #[inline(always)]
-    pub const fn tag(self) -> u32 {
-        (self.0 as u32) >> 28
+    pub const fn is_empty(self) -> bool {
+        self.0.is_empty()
     }
 
     #[inline(always)]
-    pub const fn a(self) -> u32 {
-        (self.0 as u32) & packed_tag::A_MASK
+    pub fn get(self, idx: usize) -> Option<LevelId> {
+        self.0.get(idx).copied().map(LevelId)
     }
 
     #[inline(always)]
-    pub const fn b(self) -> u32 {
-        (self.0 >> 32) as u32
+    pub fn iter(self) -> impl ExactSizeIterator<Item = LevelId> + DoubleEndedIterator + 'a {
+        self.0.iter().copied().map(LevelId)
     }
-}
 
-/// Zero-allocation slice view over a `Const` expression's universe level arguments.
-#[derive(Clone, Copy, Debug)]
-pub enum ConstLevels<'a> {
-    Empty,
-    Single([LevelId; 1]),
-    Slice(&'a [LevelId]),
-}
-
-impl<'a> ConstLevels<'a> {
-    #[inline(always)]
-    pub fn as_slice(&self) -> &[LevelId] {
-        match self {
-            Self::Empty => &[],
-            Self::Single(arr) => arr.as_slice(),
-            Self::Slice(s) => s,
-        }
-    }
-}
-
-impl Deref for ConstLevels<'_> {
-    type Target = [LevelId];
-
-    #[inline(always)]
-    fn deref(&self) -> &[LevelId] {
-        self.as_slice()
+    #[inline]
+    pub fn to_vec(self) -> Vec<LevelId> {
+        self.0.iter().copied().map(LevelId).collect()
     }
 }
 
 impl PartialEq for ConstLevels<'_> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
+        self.0 == other.0
     }
 }
 
@@ -291,70 +215,64 @@ impl Eq for ConstLevels<'_> {}
 impl PartialEq<[LevelId]> for ConstLevels<'_> {
     #[inline]
     fn eq(&self, other: &[LevelId]) -> bool {
-        self.as_slice() == other
+        self.0.len() == other.len() && self.0.iter().zip(other.iter()).all(|(&a, b)| a == b.0)
     }
 }
 
 impl PartialEq<&[LevelId]> for ConstLevels<'_> {
     #[inline]
     fn eq(&self, other: &&[LevelId]) -> bool {
-        self.as_slice() == *other
+        *self == **other
     }
 }
 
 impl<const N: usize> PartialEq<[LevelId; N]> for ConstLevels<'_> {
     #[inline]
     fn eq(&self, other: &[LevelId; N]) -> bool {
-        self.as_slice() == other.as_slice()
+        *self == other.as_slice()
     }
 }
 
 impl<const N: usize> PartialEq<&[LevelId; N]> for ConstLevels<'_> {
     #[inline]
     fn eq(&self, other: &&[LevelId; N]) -> bool {
-        self.as_slice() == other.as_slice()
+        *self == other.as_slice()
     }
 }
 
-/// Exact watermarks for [`WideStore`] rollback.
+/// Exact watermarks for [`WideStore`] cold metadata rollback.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WideCheckpoint {
     pub lets_len: usize,
-    pub projs_len: usize,
-    pub nat64s_len: usize,
-    pub const_spans_len: usize,
     pub binder_entries_len: usize,
-    pub high_loose_len: usize,
     pub fvar_exprs_len: usize,
-    pub overflow_len: usize,
+    pub overflow_loose_len: usize,
 }
 
-/// Append-only side tables for wide/cold expression payloads outside 8-byte [`PackedExpr`].
+/// Cold metadata side tables paired with [`crate::src_ir::ExprStore`] inside `GlobalArena`
+/// (never read on the Ring 0 / Ring 1 kernel hot path).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WideStore {
-    /// `(ty, value)` pairs for `TAG_LET` (identical layout to `OwnedProgram::lets` for O(1) move).
-    pub lets: Vec<(u32, u32)>,
-    /// 1-bit-per-let `NON_DEP_LET` bitset parallel to `lets`.
+    /// 1-bit-per-let `NON_DEP_LET` bitset parallel to `ExprStore::lets`.
     pub let_non_dep_bits: Vec<u64>,
-    /// `(struct_name, field_idx)` pairs for `TAG_PROJ` (identical layout to `OwnedProgram::projs`).
-    pub projs: Vec<(u32, u32)>,
-    /// Full 64-bit integer literals (`> u32::MAX`) for `TAG_NAT` (`NAT_TABLE_U64`).
-    pub nat64s: Vec<u64>,
-    /// `(start, len)` spans into `GlobalArena::cold_levels` for `TAG_CONST` with `len >= 2`
-    /// (or rare singleton `LevelId >= 2^31`). Indexed by `PackedExpr::b() - 1`.
-    pub const_spans: Vec<(u32, u32)>,
     /// Sorted `(expr_id, packed_binder)` for `TAG_LAM` / `TAG_PI`:
     /// - bit 31 == 0: inline `(name.0 << 2) | (info as u32)` for `name.0 < 2^29`
     /// - bit 31 == 1: `(packed & 0x7FFF_FFFF)` indexes `GlobalArena::cold_binders`.
     pub binder_entries: Vec<(u32, u32)>,
-    /// Sorted `(expr_id, loose_bvar_range)` strictly for expressions with `(expr_uses[id] & HIGH) != 0`.
-    pub high_loose: Vec<(u32, u16)>,
     /// Sorted `expr_id` strictly for expressions carrying `expr_flags::HAS_FVAR`.
     pub fvar_exprs: Vec<u32>,
-    /// Lossless 16-byte `ExprHot` overflow fallback for `TAG_WIDE` (`a >= 2^28` or test-forged nodes).
-    pub overflow: Vec<ExprHot>,
-    /// Lowest `expr_id` carrying `TAG_MDATA` (or `u32::MAX` if no `MData` exists).
+    /// Sorted `(expr_id, loose_bvar_range)` strictly for expressions whose `uses_hi` has
+    /// `HIGH_USE_HI_OVERFLOW` set (`BVar >= 61`), guaranteeing O(log K) / O(1) `loose_bvar_range`
+    /// even on adversarial 65k-deep lambda chains (empty on virtually all real Lean corpora).
+    pub overflow_loose: Vec<(u32, u16)>,
+    /// Sparse map `mdata_expr_id -> (raw_inner_id, canonical_non_mdata_id)` for cold
+    /// `get_expr` / snapshot round-trips while `ExprStore::nodes` remains 100% MData-free.
+    pub mdata_aliases: FxHashMap<u32, (u32, u32)>,
+    /// Lowest `expr_id` carrying `MData` (or `u32::MAX` if no `MData` exists).
     pub first_mdata_expr: u32,
+    /// Strictly test-only overrides populated exclusively by `push_forged_expr_hot` /
+    /// `tamper_expr_for_test` (always empty in production).
+    pub tampered: FxHashMap<u32, ExprHot>,
 }
 
 impl Default for WideStore {
@@ -369,33 +287,27 @@ impl WideStore {
     pub const BINDER_INLINE_NAME_MAX: u32 = 1 << 29;
 
     #[inline]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
-            lets: Vec::new(),
             let_non_dep_bits: Vec::new(),
-            projs: Vec::new(),
-            nat64s: Vec::new(),
-            const_spans: Vec::new(),
             binder_entries: Vec::new(),
-            high_loose: Vec::new(),
             fvar_exprs: Vec::new(),
-            overflow: Vec::new(),
+            overflow_loose: Vec::new(),
+            mdata_aliases: FxHashMap::default(),
             first_mdata_expr: u32::MAX,
+            tampered: FxHashMap::default(),
         }
     }
 
     pub fn with_expr_capacity(exprs_cap: usize) -> Self {
         Self {
-            lets: Vec::new(),
             let_non_dep_bits: Vec::new(),
-            projs: Vec::new(),
-            nat64s: Vec::new(),
-            const_spans: Vec::with_capacity(exprs_cap / 24),
             binder_entries: Vec::with_capacity(exprs_cap / 6),
-            high_loose: Vec::new(),
             fvar_exprs: Vec::new(),
-            overflow: Vec::new(),
+            overflow_loose: Vec::new(),
+            mdata_aliases: FxHashMap::default(),
             first_mdata_expr: u32::MAX,
+            tampered: FxHashMap::default(),
         }
     }
 
@@ -412,17 +324,23 @@ impl WideStore {
     }
 
     #[inline(always)]
-    pub fn push_let(&mut self, ty: u32, val: u32, non_dep: bool) -> u32 {
-        let idx = self.lets.len() as u32;
-        self.lets.push((ty, val));
+    pub fn resolve_mdata(&self, id: u32) -> u32 {
+        if self.mdata_aliases.is_empty() {
+            id
+        } else {
+            self.mdata_aliases.get(&id).map_or(id, |&(_, canon)| canon)
+        }
+    }
+
+    #[inline(always)]
+    pub fn mark_let_non_dep(&mut self, let_idx: u32, non_dep: bool) {
         if non_dep {
-            let word = (idx as usize) >> 6;
+            let word = (let_idx as usize) >> 6;
             if self.let_non_dep_bits.len() <= word {
                 self.let_non_dep_bits.resize(word + 1, 0);
             }
-            self.let_non_dep_bits[word] |= 1u64 << (idx & 63);
+            self.let_non_dep_bits[word] |= 1u64 << (let_idx & 63);
         }
-        idx
     }
 
     #[inline(always)]
@@ -432,10 +350,10 @@ impl WideStore {
             .is_some_and(|&w| (w & (1u64 << (let_idx & 63))) != 0)
     }
 
-    /// Clear `NON_DEP_LET` across all packed and overflow `LetE` nodes (used by exporter parity tests).
+    /// Clear `NON_DEP_LET` across all `LetE` nodes (used by exporter parity tests).
     pub fn clear_all_let_non_dep(&mut self) {
         self.let_non_dep_bits.clear();
-        for e in &mut self.overflow {
+        for e in self.tampered.values_mut() {
             if e.tag == ExprTag::LetE {
                 e.flags &= !expr_flags::NON_DEP_LET;
             }
@@ -511,47 +429,46 @@ impl WideStore {
         Self::decode_binder(self.binder_entries[idx as usize].1, cold_binders)
     }
 
-    #[inline]
-    pub fn find_high_loose(&self, expr_id: u32) -> Option<u16> {
-        let pos = self
-            .high_loose
-            .binary_search_by_key(&expr_id, |&(eid, _)| eid)
-            .ok()?;
-        Some(self.high_loose[pos].1)
-    }
-
     #[inline(always)]
     pub fn has_fvar(&self, expr_id: u32) -> bool {
         !self.fvar_exprs.is_empty() && self.fvar_exprs.binary_search(&expr_id).is_ok()
     }
 
+    #[inline(always)]
+    pub fn find_overflow_loose(&self, expr_id: u32) -> Option<u16> {
+        if let Some(&(last_id, last_v)) = self.overflow_loose.last() {
+            if last_id == expr_id {
+                return Some(last_v);
+            }
+            if expr_id > last_id {
+                return None;
+            }
+        } else {
+            return None;
+        }
+        self.overflow_loose
+            .binary_search_by_key(&expr_id, |&(eid, _)| eid)
+            .ok()
+            .map(|pos| self.overflow_loose[pos].1)
+    }
+
     #[inline]
-    pub fn checkpoint(&self) -> WideCheckpoint {
+    pub fn checkpoint(&self, lets_len: usize) -> WideCheckpoint {
         WideCheckpoint {
-            lets_len: self.lets.len(),
-            projs_len: self.projs.len(),
-            nat64s_len: self.nat64s.len(),
-            const_spans_len: self.const_spans.len(),
+            lets_len,
             binder_entries_len: self.binder_entries.len(),
-            high_loose_len: self.high_loose.len(),
             fvar_exprs_len: self.fvar_exprs.len(),
-            overflow_len: self.overflow.len(),
+            overflow_loose_len: self.overflow_loose.len(),
         }
     }
 
     pub fn assert_checkpoint_valid(&self, ckpt: WideCheckpoint) {
-        assert!(ckpt.lets_len <= self.lets.len());
-        assert!(ckpt.projs_len <= self.projs.len());
-        assert!(ckpt.nat64s_len <= self.nat64s.len());
-        assert!(ckpt.const_spans_len <= self.const_spans.len());
         assert!(ckpt.binder_entries_len <= self.binder_entries.len());
-        assert!(ckpt.high_loose_len <= self.high_loose.len());
         assert!(ckpt.fvar_exprs_len <= self.fvar_exprs.len());
-        assert!(ckpt.overflow_len <= self.overflow.len());
+        assert!(ckpt.overflow_loose_len <= self.overflow_loose.len());
     }
 
     pub fn rollback(&mut self, ckpt: WideCheckpoint, exprs_len: usize) {
-        self.lets.truncate(ckpt.lets_len);
         let words = ckpt.lets_len.div_ceil(64);
         if self.let_non_dep_bits.len() > words {
             self.let_non_dep_bits.truncate(words);
@@ -562,13 +479,29 @@ impl WideStore {
                 *last &= (1u64 << rem) - 1;
             }
         }
-        self.projs.truncate(ckpt.projs_len);
-        self.nat64s.truncate(ckpt.nat64s_len);
-        self.const_spans.truncate(ckpt.const_spans_len);
         self.binder_entries.truncate(ckpt.binder_entries_len);
-        self.high_loose.truncate(ckpt.high_loose_len);
         self.fvar_exprs.truncate(ckpt.fvar_exprs_len);
-        self.overflow.truncate(ckpt.overflow_len);
+        self.overflow_loose.truncate(ckpt.overflow_loose_len);
+        if !self.mdata_aliases.is_empty() {
+            self.mdata_aliases.retain(|&k, _| (k as usize) < exprs_len);
+            if self.mdata_aliases.is_empty() {
+                if self.mdata_aliases.capacity() > 4_096 {
+                    self.mdata_aliases = FxHashMap::default();
+                }
+            } else if self.mdata_aliases.capacity()
+                > self
+                    .mdata_aliases
+                    .len()
+                    .saturating_add(self.mdata_aliases.len() / 2)
+                    .saturating_add(4_096)
+            {
+                self.mdata_aliases
+                    .shrink_to(self.mdata_aliases.len() + self.mdata_aliases.len() / 4 + 1_024);
+            }
+        }
+        if !self.tampered.is_empty() {
+            self.tampered.retain(|&k, _| (k as usize) < exprs_len);
+        }
         if (self.first_mdata_expr as usize) >= exprs_len {
             self.first_mdata_expr = u32::MAX;
         }
@@ -582,15 +515,10 @@ impl WideStore {
             }
         }
 
-        maybe_shrink(&mut self.lets, ckpt.lets_len, 4_096);
         maybe_shrink(&mut self.let_non_dep_bits, words, 1_024);
-        maybe_shrink(&mut self.projs, ckpt.projs_len, 4_096);
-        maybe_shrink(&mut self.nat64s, ckpt.nat64s_len, 1_024);
-        maybe_shrink(&mut self.const_spans, ckpt.const_spans_len, 8_192);
         maybe_shrink(&mut self.binder_entries, ckpt.binder_entries_len, 16_384);
-        maybe_shrink(&mut self.high_loose, ckpt.high_loose_len, 4_096);
         maybe_shrink(&mut self.fvar_exprs, ckpt.fvar_exprs_len, 1_024);
-        maybe_shrink(&mut self.overflow, ckpt.overflow_len, 1_024);
+        maybe_shrink(&mut self.overflow_loose, ckpt.overflow_loose_len, 1_024);
     }
 
     pub fn shrink_excess_capacity(&mut self) {
@@ -601,15 +529,10 @@ impl WideStore {
                 v.shrink_to_fit();
             }
         }
-        shrink_vec(&mut self.lets);
         shrink_vec(&mut self.let_non_dep_bits);
-        shrink_vec(&mut self.projs);
-        shrink_vec(&mut self.nat64s);
-        shrink_vec(&mut self.const_spans);
         shrink_vec(&mut self.binder_entries);
-        shrink_vec(&mut self.high_loose);
         shrink_vec(&mut self.fvar_exprs);
-        shrink_vec(&mut self.overflow);
+        shrink_vec(&mut self.overflow_loose);
     }
 
     /// Append `src_bits` (`src_let_count` bits) at bit offset `base_let` into `self.let_non_dep_bits`.

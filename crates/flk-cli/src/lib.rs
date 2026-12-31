@@ -1,6 +1,63 @@
 #![deny(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
 
+#[cfg(feature = "builtins-audit")]
+pub(crate) mod builtins_audit {
+    pub(crate) use flk_builtins_audit::{
+        verify_builtins, verify_builtins_direct, verify_builtins_view, BuiltinsPinWatchlist,
+    };
+}
+
+#[cfg(not(feature = "builtins-audit"))]
+pub(crate) mod builtins_audit {
+    use flk_ir::arena::intern::GlobalArena;
+    use flk_ir::types::{Decl, KernelError};
+    use flk_kernel::audit_support::AuditProgramView;
+    use flk_kernel::DirectProgram;
+
+    const UNAVAILABLE_MSG: &str =
+        "--verify-builtins requires rebuilding with `--features builtins-audit` (excluded in `minimal-tcb` builds)";
+
+    pub(crate) fn verify_builtins(_arena: &GlobalArena) -> Result<(), KernelError> {
+        Err(KernelError::new(
+            "BUILTINS_AUDIT_UNAVAILABLE",
+            UNAVAILABLE_MSG,
+        ))
+    }
+
+    pub(crate) fn verify_builtins_direct(_program: &DirectProgram) -> Result<(), KernelError> {
+        Err(KernelError::new(
+            "BUILTINS_AUDIT_UNAVAILABLE",
+            UNAVAILABLE_MSG,
+        ))
+    }
+
+    pub(crate) fn verify_builtins_view(_view: &AuditProgramView<'_>) -> Result<(), KernelError> {
+        Err(KernelError::new(
+            "BUILTINS_AUDIT_UNAVAILABLE",
+            UNAVAILABLE_MSG,
+        ))
+    }
+
+    pub(crate) struct BuiltinsPinWatchlist;
+
+    impl BuiltinsPinWatchlist {
+        pub(crate) fn from_arena(_arena: &GlobalArena) -> Self {
+            Self
+        }
+
+        pub(crate) fn delta_touches_builtins(
+            &self,
+            _arena: &GlobalArena,
+            _base_decls_len: usize,
+            _upgraded_indices: &[usize],
+            _extra_theorems: &[Decl],
+        ) -> bool {
+            true
+        }
+    }
+}
+
 mod args;
 mod base_env;
 mod daemon;
@@ -45,6 +102,14 @@ pub fn run_cli() {
     if cli.verify_cache_rate != 0 && !flk_kernel::VERIFY_CACHES_COMPILED {
         eprintln!(
             "error: --verify-caches / --verify-sample requires rebuilding with `--features verify-caches`"
+        );
+        process::exit(2);
+    }
+
+    #[cfg(not(feature = "builtins-audit"))]
+    if cli.verify_builtins {
+        eprintln!(
+            "error: --verify-builtins requires rebuilding with `--features builtins-audit` (excluded in `minimal-tcb` builds)"
         );
         process::exit(2);
     }

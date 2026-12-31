@@ -138,7 +138,7 @@ impl LocalCtx {
 }
 
 pub(crate) fn validate_tx_expr(arena: &GlobalArena, expr: ExprId) -> R<()> {
-    if (expr.0 as usize) >= arena.expr_packed.len() {
+    if (expr.0 as usize) >= arena.exprs.nodes.len() {
         return Err(V2Error::invalid(
             "INVALID_EXPR",
             format!("expression id {} out of bounds", expr.0),
@@ -198,12 +198,12 @@ impl Check<'_> {
         if params == 0 {
             return 0;
         }
-        let n = self.p.lists.get(params).len();
+        let n = self.p.decl_lists.get(params).len();
         let mut xs = SmallArgs::new();
         for i in 1..=n {
             xs.push(self.h.levels.param(i as u32));
         }
-        let args = self.h.levels.lists.intern(&xs);
+        let args = self.h.levels.intern_list(&xs);
         self.root(params, args)
     }
 
@@ -277,11 +277,13 @@ impl Check<'_> {
         let res: R<()> = (|| {
             for &decl in tail {
                 validate_tx_expr(arena, decl.ty)?;
-                let ty_v = self.eval(decl.ty.0, root_env)?;
+                let ty_e = arena.expr_wide.resolve_mdata(decl.ty.0);
+                let ty_v = self.eval(ty_e, root_env)?;
                 let _ = self.sort(ty_v)?;
                 if let Some(val_e) = decl.let_val {
                     validate_tx_expr(arena, val_e)?;
-                    let val_v = self.eval(val_e.0, root_env)?;
+                    let val_resolved = arena.expr_wide.resolve_mdata(val_e.0);
+                    let val_v = self.eval(val_resolved, root_env)?;
                     self.check(val_v, ty_v)?;
                     self.fvar_vals
                         .as_mut()
@@ -334,7 +336,7 @@ pub struct V2Transaction<'a> {
     pub(crate) arena_ckpt: ArenaCheckpoint,
     pub(crate) v2_ckpt: V2Checkpoint,
     pub(crate) by_name_undo: Vec<(u32, u32)>,
-    pub(crate) decl_upgrade_undo: Vec<(usize, DeclEntry)>,
+    pub(crate) decl_upgrade_undo: Vec<(usize, DeclEntry, u16, u8)>,
     pub(crate) preexisting_failed: bool,
     pub(crate) preexisting_pending_delta: bool,
     pub(crate) tx_delta_verified: bool,
@@ -461,7 +463,7 @@ impl<'a> V2Transaction<'a> {
         };
 
         let mut heap = self.query_cache.heap.take().unwrap_or_default();
-        if heap.val.len() > 262_144 || heap.env.len() > 262_144 || heap.big_bytes > (16 << 20) {
+        if heap.slots.len() > 262_144 || heap.env.len() > 262_144 || heap.big_bytes > (16 << 20) {
             heap.clear();
             self.query_cache.local_ctx = None;
         }
@@ -526,17 +528,16 @@ impl<'a> V2Transaction<'a> {
             && c.levels_len >= 1
             && a.levels.len() >= c.levels_len
             && a.level_has_param.len() >= c.levels_len
-            && a.expr_packed.len() >= c.exprs_len
-            && a.expr_wide.lets.len() >= c.wide.lets_len
-            && a.expr_wide.projs.len() >= c.wide.projs_len
-            && a.expr_wide.nat64s.len() >= c.wide.nat64s_len
-            && a.expr_wide.const_spans.len() >= c.wide.const_spans_len
+            && a.exprs.nodes.len() >= c.exprs.nodes_len
+            && a.exprs.lets.len() >= c.exprs.lets_len
+            && a.exprs.projs.len() >= c.exprs.projs_len
+            && a.exprs.nat64s.len() >= c.exprs.nat64s_len
+            && a.exprs.lists.items.len() >= c.exprs.lists.items_len
+            && a.exprs.lists.spans.len() >= c.exprs.lists.spans_len
             && a.expr_wide.binder_entries.len() >= c.wide.binder_entries_len
-            && a.expr_wide.high_loose.len() >= c.wide.high_loose_len
             && a.expr_wide.fvar_exprs.len() >= c.wide.fvar_exprs_len
-            && a.expr_wide.overflow.len() >= c.wide.overflow_len
+            && a.expr_wide.overflow_loose.len() >= c.wide.overflow_loose_len
             && a.cold_binders.len() >= c.cold_binders_len
-            && a.cold_levels.len() >= c.cold_levels_len
             && a.cold_bignats.len() >= c.cold_bignats_len
             && a.cold_strings.len() >= c.cold_strings_len
             && a.cold_bytes.len() >= c.cold_bytes_len
@@ -572,7 +573,7 @@ impl<'a> V2Transaction<'a> {
             ));
         }
         if self.arena.decls.len() < self.session.verified_decl_len
-            || self.arena.expr_packed.len() < self.session.owned.synced_exprs
+            || self.arena.exprs.nodes.len() < self.session.owned.synced_exprs
         {
             self.query_cache.invalidate();
             self.session.failed = true;
@@ -659,7 +660,7 @@ impl<'a> V2Transaction<'a> {
                 raw.push(n.0);
             }
         }
-        Ok(self.session.owned.lists.intern(&raw))
+        Ok(self.session.owned.decl_lists_mut().intern(&raw))
     }
 
     /// Infer the type of `expr` under local context `ctx` and universe parameters `level_params`,
@@ -671,11 +672,12 @@ impl<'a> V2Transaction<'a> {
         level_params: &[NameId],
     ) -> Result<ExprId, KernelError> {
         validate_tx_expr(self.arena, expr).map_err(V2Error::into_kernel_error)?;
+        let expr_resolved = self.arena.expr_wide.resolve_mdata(expr.0);
         let readback = self.run_tx_query(
             ctx,
             level_params,
             |checker, root_env, local_to_fvar, rb_scratch| {
-                let v = checker.eval(expr.0, root_env)?;
+                let v = checker.eval(expr_resolved, root_env)?;
                 if checker.verify_active() {
                     checker.verify_infer_cache_if_hit(v)?;
                 }
@@ -697,10 +699,12 @@ impl<'a> V2Transaction<'a> {
     ) -> Result<(), KernelError> {
         validate_tx_expr(self.arena, expected_ty).map_err(V2Error::into_kernel_error)?;
         validate_tx_expr(self.arena, expr).map_err(V2Error::into_kernel_error)?;
+        let exp_resolved = self.arena.expr_wide.resolve_mdata(expected_ty.0);
+        let expr_resolved = self.arena.expr_wide.resolve_mdata(expr.0);
         self.run_tx_query(ctx, level_params, |checker, root_env, _, _| {
-            let exp_v = checker.eval(expected_ty.0, root_env)?;
+            let exp_v = checker.eval(exp_resolved, root_env)?;
             let _ = checker.sort(exp_v)?;
-            let v = checker.eval(expr.0, root_env)?;
+            let v = checker.eval(expr_resolved, root_env)?;
             checker.check(v, exp_v)
         })
     }
@@ -715,9 +719,11 @@ impl<'a> V2Transaction<'a> {
     ) -> Result<bool, KernelError> {
         validate_tx_expr(self.arena, lhs).map_err(V2Error::into_kernel_error)?;
         validate_tx_expr(self.arena, rhs).map_err(V2Error::into_kernel_error)?;
+        let lhs_resolved = self.arena.expr_wide.resolve_mdata(lhs.0);
+        let rhs_resolved = self.arena.expr_wide.resolve_mdata(rhs.0);
         self.run_tx_query(ctx, level_params, |checker, root_env, _, _| {
-            let lv = checker.eval(lhs.0, root_env)?;
-            let rv = checker.eval(rhs.0, root_env)?;
+            let lv = checker.eval(lhs_resolved, root_env)?;
+            let rv = checker.eval(rhs_resolved, root_env)?;
             checker.eq(lv, rv)
         })
     }
@@ -731,11 +737,12 @@ impl<'a> V2Transaction<'a> {
         level_params: &[NameId],
     ) -> Result<ExprId, KernelError> {
         validate_tx_expr(self.arena, expr).map_err(V2Error::into_kernel_error)?;
+        let expr_resolved = self.arena.expr_wide.resolve_mdata(expr.0);
         let readback = self.run_tx_query(
             ctx,
             level_params,
             |checker, root_env, local_to_fvar, rb_scratch| {
-                let v = checker.eval(expr.0, root_env)?;
+                let v = checker.eval(expr_resolved, root_env)?;
                 let w = checker.whnf(v)?;
                 checker.readback_val_with_scratch(w, level_params, local_to_fvar, rb_scratch)
             },
@@ -838,7 +845,7 @@ impl<'a> V2Transaction<'a> {
                 if tx_transparency != TransparencyMode::All
                     || prim_or_epoch_changed
                     || delta_touches_prim
-                    || heap.val.len() > 262_144
+                    || heap.slots.len() > 262_144
                     || heap.env.len() > 262_144
                     || heap.big_bytes > (16 << 20)
                 {
@@ -849,8 +856,10 @@ impl<'a> V2Transaction<'a> {
                     heap.eval.clear();
                     heap.equal.clear();
                     heap.unit_like.clear();
+                    heap.invalidate_prefix_caches();
                 }
                 heap.evp.clear();
+                heap.clear_const_eval_cache();
                 heap.copies.clear();
                 let mut checker = Check::with_heap(
                     &program,
@@ -1170,7 +1179,7 @@ impl Drop for V2Transaction<'_> {
             let same_session_arena = self.session.arena_id == Some(self.arena.arena_id());
             let prefix_shrunk = same_session_arena
                 && (self.arena.decls.len() < self.session.verified_decl_len
-                    || self.arena.expr_packed.len() < self.session.owned.synced_exprs);
+                    || self.arena.exprs.nodes.len() < self.session.owned.synced_exprs);
 
             if self.preexisting_failed || self.preexisting_pending_delta {
                 // Preserve pre-existing session state (including `failed` and any uncommitted

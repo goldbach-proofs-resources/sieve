@@ -37,12 +37,15 @@ license.workspace = true
 description = "High-performance parallel Lean 4 independent proof checker in Rust (Unified Val Kernel + Dual Frontend)"
 
 [features]
-default = ["native-io", "mimalloc", "compute-accel"]
+default = ["native-io", "mimalloc", "accel-vm", "builtins-audit"]
 native-io = ["flk-kernel/native-io", "flk-frontend/native-io", "dep:flk-cli"]
-compute-accel = ["flk-kernel/compute-accel"]
+accel-vm = ["flk-kernel/accel-vm", "flk-cli?/accel-vm"]
+compute-accel = ["flk-kernel/compute-accel", "flk-cli?/compute-accel"]
+builtins-audit = ["dep:flk-builtins-audit", "flk-cli?/builtins-audit"]
+minimal-tcb = ["flk-kernel/minimal-tcb", "flk-cli?/minimal-tcb"]
 mimalloc = ["dep:mimalloc"]
 force-iter = ["flk-kernel/force-iter"]
-verify-caches = ["flk-kernel/verify-caches", "flk-cli/verify-caches"]
+verify-caches = ["flk-kernel/verify-caches", "flk-cli?/verify-caches"]
 
 [[bin]]
 name = "fast-lean-kernel"
@@ -52,7 +55,7 @@ required-features = ["native-io"]
 [dependencies]
 flk-ir = { workspace = true }
 flk-kernel = { workspace = true }
-flk-builtins-audit = { workspace = true }
+flk-builtins-audit = { workspace = true, optional = true }
 flk-frontend = { workspace = true }
 flk-cli = { workspace = true, optional = true }
 mimalloc = { workspace = true, optional = true }

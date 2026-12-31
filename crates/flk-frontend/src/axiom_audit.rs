@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::arena::intern::{GlobalArena, WellKnownNames};
+use crate::kernel::audit_support::{AuditDeclKind, AuditExpr, AuditFullExprKind, AuditProgramView};
 #[cfg(feature = "native-io")]
 use crate::parse::olean_lazy::LazyWaveContext;
 use crate::snapshot::SnapshotLazyMeta;
@@ -110,7 +111,7 @@ pub fn drain_expr_stack(
     mut mark_expr: impl FnMut(ExprId) -> bool,
     mut on_name: impl FnMut(NameId),
 ) {
-    let expr_len = arena.expr_packed.len();
+    let expr_len = arena.num_exprs();
     let mut push = |eid: ExprId, stack: &mut Vec<ExprId>| {
         if (eid.0 as usize) < expr_len && mark_expr(eid) {
             stack.push(eid);
@@ -382,7 +383,7 @@ pub fn collect_transitive_axioms_core(
 ) -> Vec<String> {
     let base_decls_len = arena.decls.len();
     let total_decls_len = base_decls_len + extra_decls.len();
-    let expr_len = arena.expr_packed.len();
+    let expr_len = arena.num_exprs();
 
     let mut decl_stack: Vec<usize> = Vec::with_capacity(roots.len());
     let mut expr_stack: Vec<ExprId> = Vec::new();
@@ -673,23 +674,19 @@ pub fn arena_mentions_sorry_ax(
     if sorry_slots.is_empty() {
         return false;
     }
-    if arena.expr_packed.iter().any(|&raw| {
-        let p = crate::types::PackedExpr::from_raw(raw);
-        match p.tag() {
-            crate::types::packed_tag::CONST => sorry_name_ids.contains(&p.a()),
-            crate::types::packed_tag::PROJ => arena
-                .expr_wide
+    if arena.exprs.nodes.iter().enumerate().any(|(i, &node)| {
+        if !arena.expr_wide.mdata_aliases.is_empty()
+            && arena.expr_wide.mdata_aliases.contains_key(&(i as u32))
+        {
+            return false;
+        }
+        match node.tag() {
+            flk_ir::src_ir::TAG_CONST => sorry_name_ids.contains(&node.a()),
+            flk_ir::src_ir::TAG_PROJ => arena
+                .exprs
                 .projs
-                .get(p.a() as usize)
+                .get(node.a() as usize)
                 .is_some_and(|&(sname, _)| sorry_name_ids.contains(&sname)),
-            crate::types::packed_tag::WIDE => arena
-                .expr_wide
-                .overflow
-                .get(p.b() as usize)
-                .is_some_and(|e| {
-                    (e.tag == ExprTag::Const || e.tag == ExprTag::Proj)
-                        && sorry_name_ids.contains(&e.a)
-                }),
             _ => false,
         }
     }) {
@@ -752,7 +749,7 @@ pub fn collect_sorry_declarations_with_lazy(
 
     let wk = WellKnownNames::from_arena(arena);
     let mut rev_adj: Vec<Vec<usize>> = vec![Vec::new(); arena.decls.len()];
-    let mut expr_stamp = vec![0u32; arena.expr_packed.len()];
+    let mut expr_stamp = vec![0u32; arena.num_exprs()];
     let mut dep_stamp = vec![0u32; arena.decls.len()];
     let mut expr_stack: Vec<ExprId> = Vec::new();
 
@@ -896,6 +893,377 @@ pub fn collect_sorry_declarations_with_lazy(
             let formatted = arena.format_name(arena.decls[root].name());
             if seen.insert(formatted.clone()) {
                 out.push(formatted);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Zero-copy `AuditProgramView` expression traversal for transitive axiom closure and `sorryAx`
+/// reachability (used by `DirectProgram` NDJSON auditing without instantiating `GlobalArena`).
+fn drain_expr_stack_view(
+    view: &AuditProgramView<'_>,
+    wk: &WellKnownNames,
+    expr_stack: &mut Vec<AuditExpr>,
+    implicit_seen: &mut ImplicitDepFlags,
+    mut mark_expr: impl FnMut(AuditExpr) -> bool,
+    mut on_name: impl FnMut(NameId),
+) {
+    let expr_len = view.expr_count();
+    let mut push = |e: AuditExpr, stack: &mut Vec<AuditExpr>| {
+        if e.index() < expr_len && mark_expr(e) {
+            stack.push(e);
+        }
+    };
+    while let Some(e) = expr_stack.pop() {
+        let Some(kind) = view.expr_full_kind(e) else {
+            continue;
+        };
+        match kind {
+            AuditFullExprKind::Const { name, .. } => {
+                on_name(name);
+                if !implicit_seen.nat_cmp && (Some(name) == wk.nat_beq || Some(name) == wk.nat_ble)
+                {
+                    implicit_seen.nat_cmp = true;
+                    enqueue_implicit_nat_cmp(wk, &mut on_name);
+                }
+            }
+            AuditFullExprKind::App(a, b)
+            | AuditFullExprKind::Lam(a, b)
+            | AuditFullExprKind::Pi(a, b) => {
+                push(a, expr_stack);
+                push(b, expr_stack);
+            }
+            AuditFullExprKind::Let { ty, val, body } => {
+                push(ty, expr_stack);
+                push(val, expr_stack);
+                push(body, expr_stack);
+            }
+            AuditFullExprKind::Proj {
+                struct_name,
+                struct_expr,
+                ..
+            } => {
+                on_name(struct_name);
+                push(struct_expr, expr_stack);
+            }
+            AuditFullExprKind::LitNatU64(_) | AuditFullExprKind::LitNatBig(_) => {
+                if !implicit_seen.lit_nat {
+                    implicit_seen.lit_nat = true;
+                    enqueue_implicit_lit_nat(wk, &mut on_name);
+                }
+            }
+            AuditFullExprKind::LitStr(_) => {
+                if !implicit_seen.lit_str {
+                    implicit_seen.lit_str = true;
+                    enqueue_implicit_lit_str(wk, &mut on_name);
+                }
+            }
+            AuditFullExprKind::LitBytes(_) => {
+                if !implicit_seen.lit_bytes {
+                    implicit_seen.lit_bytes = true;
+                    enqueue_implicit_lit_bytes(wk, &mut on_name);
+                }
+            }
+            AuditFullExprKind::BVar(_)
+            | AuditFullExprKind::Sort(_)
+            | AuditFullExprKind::FVar(_)
+            | AuditFullExprKind::Invalid => {}
+        }
+    }
+}
+
+/// Collect sorted, deduplicated display names of all axioms transitively reachable from `roots`
+/// directly over `AuditProgramView<'_>` (no `GlobalArena` required).
+pub fn collect_transitive_axioms_view(
+    view: &AuditProgramView<'_>,
+    roots: &[usize],
+    skipped_unsafe_axioms: &[u32],
+) -> Vec<String> {
+    let decl_count = view.decl_count();
+    let expr_len = view.expr_count();
+    let wk = view.well_known();
+
+    let mut visited_decls = PagedBitset::default();
+    let mut visited_exprs = PagedBitset::default();
+    let mut decl_stack: Vec<usize> = Vec::with_capacity(roots.len());
+    let mut expr_stack: Vec<AuditExpr> = Vec::new();
+    let mut implicit_seen = ImplicitDepFlags::default();
+    let mut used_axioms = Vec::new();
+    let mut seen_axiom_names = HashSet::new();
+    let skipped_set: FxHashSet<u32> = skipped_unsafe_axioms.iter().copied().collect();
+
+    let push_decl = |idx: usize, visited: &mut PagedBitset, stack: &mut Vec<usize>| {
+        if idx < decl_count && visited.insert(idx) {
+            stack.push(idx);
+        }
+    };
+    let push_expr = |e: AuditExpr, visited: &mut PagedBitset, stack: &mut Vec<AuditExpr>| {
+        if e.index() < expr_len && visited.insert(e.index()) {
+            stack.push(e);
+        }
+    };
+
+    for &root in roots {
+        push_decl(root, &mut visited_decls, &mut decl_stack);
+    }
+
+    while let Some(decl_idx) = decl_stack.pop() {
+        let Some(decl) = view.decl_at(decl_idx) else {
+            continue;
+        };
+        push_expr(decl.ty, &mut visited_exprs, &mut expr_stack);
+        match decl.kind {
+            AuditDeclKind::Axiom => {
+                let formatted = view.format_name(decl.name);
+                if seen_axiom_names.insert(formatted.clone()) {
+                    used_axioms.push(formatted);
+                }
+            }
+            AuditDeclKind::Def { rhs }
+            | AuditDeclKind::Thm { rhs }
+            | AuditDeclKind::Opaque { rhs } => {
+                push_expr(rhs, &mut visited_exprs, &mut expr_stack);
+            }
+            AuditDeclKind::Quot(_) => {}
+            AuditDeclKind::Ind(ind) => {
+                for &sib in ind.all {
+                    view.for_each_decl_index_by_name(NameId(sib), |idx| {
+                        push_decl(idx, &mut visited_decls, &mut decl_stack);
+                    });
+                }
+                for &ctor in ind.ctors {
+                    view.for_each_decl_index_by_name(NameId(ctor), |idx| {
+                        push_decl(idx, &mut visited_decls, &mut decl_stack);
+                    });
+                }
+            }
+            AuditDeclKind::Ctor(c) => {
+                view.for_each_decl_index_by_name(c.induct, |idx| {
+                    push_decl(idx, &mut visited_decls, &mut decl_stack);
+                });
+            }
+            AuditDeclKind::Rec(r) => {
+                for &ind_n in r.all {
+                    view.for_each_decl_index_by_name(NameId(ind_n), |idx| {
+                        push_decl(idx, &mut visited_decls, &mut decl_stack);
+                    });
+                }
+                for rule in r.rules_iter() {
+                    view.for_each_decl_index_by_name(rule.ctor, |idx| {
+                        push_decl(idx, &mut visited_decls, &mut decl_stack);
+                    });
+                    push_expr(rule.rhs, &mut visited_exprs, &mut expr_stack);
+                }
+            }
+        }
+
+        drain_expr_stack_view(
+            view,
+            &wk,
+            &mut expr_stack,
+            &mut implicit_seen,
+            |e| e.index() < expr_len && visited_exprs.insert(e.index()),
+            |name| {
+                let mut found = false;
+                view.for_each_decl_index_by_name(name, |idx| {
+                    found = true;
+                    push_decl(idx, &mut visited_decls, &mut decl_stack);
+                });
+                if !found && skipped_set.contains(&name.0) {
+                    let formatted = view.format_name(name);
+                    if seen_axiom_names.insert(formatted.clone()) {
+                        used_axioms.push(formatted);
+                    }
+                }
+            },
+        );
+    }
+
+    used_axioms.sort();
+    used_axioms
+}
+
+/// Fast O(N_expr) pre-check on `AuditProgramView`: true iff any expression mentions `sorryAx`
+/// (including `unsafe axiom sorryAx` entries recorded in `skipped_unsafe_axioms`).
+pub fn view_mentions_sorry_ax(view: &AuditProgramView<'_>, skipped_unsafe_axioms: &[u32]) -> bool {
+    let mut sorry_name_ids: Vec<u32> = Vec::new();
+    for idx in 0..view.decl_count() {
+        if let Some(decl) = view.decl_at(idx) {
+            if matches!(decl.kind, AuditDeclKind::Axiom)
+                && view.format_name(decl.name) == "sorryAx"
+                && !sorry_name_ids.contains(&decl.name.0)
+            {
+                sorry_name_ids.push(decl.name.0);
+            }
+        }
+    }
+    for &nid in skipped_unsafe_axioms {
+        if view.format_name(NameId(nid)) == "sorryAx" && !sorry_name_ids.contains(&nid) {
+            sorry_name_ids.push(nid);
+        }
+    }
+    if sorry_name_ids.is_empty() {
+        return false;
+    }
+    view.any_expr_mentions_names(&sorry_name_ids)
+}
+
+/// Collect sorted, deduplicated display names of all declarations in `scope_roots` that
+/// transitively depend on `sorryAx` directly over `AuditProgramView<'_>` (including
+/// `unsafe axiom sorryAx` recorded in `skipped_unsafe_axioms`).
+pub fn collect_sorry_declarations_view(
+    view: &AuditProgramView<'_>,
+    scope_roots: &[usize],
+    skipped_unsafe_axioms: &[u32],
+) -> Vec<String> {
+    let decl_count = view.decl_count();
+    if decl_count == 0
+        || scope_roots.is_empty()
+        || !view_mentions_sorry_ax(view, skipped_unsafe_axioms)
+    {
+        return Vec::new();
+    }
+
+    let mut sorry_ax_indices = Vec::new();
+    let mut is_sorry_ax = vec![false; decl_count];
+    for (idx, is_sorry) in is_sorry_ax.iter_mut().enumerate() {
+        if let Some(decl) = view.decl_at(idx) {
+            if matches!(decl.kind, AuditDeclKind::Axiom) && view.format_name(decl.name) == "sorryAx"
+            {
+                *is_sorry = true;
+                sorry_ax_indices.push(idx);
+            }
+        }
+    }
+    let mut skipped_sorry_names: Vec<u32> = Vec::new();
+    for &nid in skipped_unsafe_axioms {
+        if view.format_name(NameId(nid)) == "sorryAx" && !skipped_sorry_names.contains(&nid) {
+            skipped_sorry_names.push(nid);
+        }
+    }
+    if sorry_ax_indices.is_empty() && skipped_sorry_names.is_empty() {
+        return Vec::new();
+    }
+
+    let wk = view.well_known();
+    let mut rev_adj: Vec<Vec<usize>> = vec![Vec::new(); decl_count];
+    let mut expr_stamp = vec![0u32; view.expr_count()];
+    let mut dep_stamp = vec![0u32; decl_count];
+    let mut expr_stack: Vec<AuditExpr> = Vec::new();
+    let mut direct_sorry_roots: Vec<usize> = Vec::new();
+
+    for (idx, &is_sorry) in is_sorry_ax.iter().enumerate() {
+        let Some(decl) = view.decl_at(idx) else {
+            continue;
+        };
+        let stamp = (idx as u32).saturating_add(1);
+        expr_stack.clear();
+        let mut touches_skipped_sorry = false;
+
+        let push_expr = |e: AuditExpr, stamps: &mut [u32], stack: &mut Vec<AuditExpr>| {
+            if let Some(slot) = stamps.get_mut(e.index()) {
+                if *slot != stamp {
+                    *slot = stamp;
+                    stack.push(e);
+                }
+            }
+        };
+        let mut add_name_dep = |target: NameId, rev: &mut [Vec<usize>], dstamp: &mut [u32]| {
+            if !skipped_sorry_names.is_empty() && skipped_sorry_names.contains(&target.0) {
+                touches_skipped_sorry = true;
+            }
+            view.for_each_decl_index_by_name(target, |dep_idx| {
+                if dep_idx != idx && dep_idx < rev.len() && dstamp[dep_idx] != stamp {
+                    dstamp[dep_idx] = stamp;
+                    rev[dep_idx].push(idx);
+                }
+            });
+        };
+
+        push_expr(decl.ty, &mut expr_stamp, &mut expr_stack);
+        match decl.kind {
+            AuditDeclKind::Axiom | AuditDeclKind::Quot(_) => {}
+            AuditDeclKind::Def { rhs }
+            | AuditDeclKind::Thm { rhs }
+            | AuditDeclKind::Opaque { rhs } => {
+                push_expr(rhs, &mut expr_stamp, &mut expr_stack);
+            }
+            AuditDeclKind::Ind(ind) => {
+                for &sib in ind.all {
+                    add_name_dep(NameId(sib), &mut rev_adj, &mut dep_stamp);
+                }
+                for &ctor in ind.ctors {
+                    add_name_dep(NameId(ctor), &mut rev_adj, &mut dep_stamp);
+                }
+            }
+            AuditDeclKind::Ctor(c) => {
+                add_name_dep(c.induct, &mut rev_adj, &mut dep_stamp);
+            }
+            AuditDeclKind::Rec(r) => {
+                for &ind_n in r.all {
+                    add_name_dep(NameId(ind_n), &mut rev_adj, &mut dep_stamp);
+                }
+                for rule in r.rules_iter() {
+                    add_name_dep(rule.ctor, &mut rev_adj, &mut dep_stamp);
+                    push_expr(rule.rhs, &mut expr_stamp, &mut expr_stack);
+                }
+            }
+        }
+
+        let mut implicit_seen = ImplicitDepFlags::default();
+        drain_expr_stack_view(
+            view,
+            &wk,
+            &mut expr_stack,
+            &mut implicit_seen,
+            |e| match expr_stamp.get_mut(e.index()) {
+                Some(slot) if *slot != stamp => {
+                    *slot = stamp;
+                    true
+                }
+                _ => false,
+            },
+            |target_name| {
+                add_name_dep(target_name, &mut rev_adj, &mut dep_stamp);
+            },
+        );
+        if touches_skipped_sorry && !is_sorry {
+            direct_sorry_roots.push(idx);
+        }
+    }
+
+    let mut reaches_sorry = vec![false; decl_count];
+    let mut queue = Vec::new();
+    for &s_idx in &sorry_ax_indices {
+        reaches_sorry[s_idx] = true;
+        queue.push(s_idx);
+    }
+    for &d_idx in &direct_sorry_roots {
+        if !reaches_sorry[d_idx] {
+            reaches_sorry[d_idx] = true;
+            queue.push(d_idx);
+        }
+    }
+    while let Some(cur) = queue.pop() {
+        for &parent in &rev_adj[cur] {
+            if !reaches_sorry[parent] {
+                reaches_sorry[parent] = true;
+                queue.push(parent);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for &root in scope_roots {
+        if root < reaches_sorry.len() && reaches_sorry[root] && !is_sorry_ax[root] {
+            if let Some(decl) = view.decl_at(root) {
+                let formatted = view.format_name(decl.name);
+                if seen.insert(formatted.clone()) {
+                    out.push(formatted);
+                }
             }
         }
     }

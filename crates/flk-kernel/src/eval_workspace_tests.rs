@@ -8,6 +8,7 @@ use crate::heap::{
     SINGLE_THREAD_HEAP_VAL_LIMIT,
 };
 use crate::nat::Primitives;
+#[allow(unused_imports)]
 use crate::scheduler::*;
 use crate::session::*;
 use crate::source::OwnedProgram;
@@ -263,15 +264,16 @@ fn heap_lazy_captures_maybe_clear_env_bound_and_spike_shrink() {
         "Heap::maybe_clear must not wipe warm fixed-size ValueCache on cumulative writes"
     );
     let dummy = Binding {
-        slots: [1, 0, 0, 0],
+        slots: [1, 0, 0, 0, 0, 0, 0, 0],
         out: [0; 4],
+        out8: 0,
         pad: 0,
         sub: 0,
         top: 0,
     };
     let env_trigger = h.env_limit + 1;
     h.env.resize(env_trigger, dummy);
-    assert!(h.val.len() <= h.val_limit);
+    assert!(h.slots.len() <= h.val_limit);
     h.maybe_clear();
     assert!(
         h.env.len() <= 4,
@@ -290,8 +292,7 @@ fn heap_lazy_captures_maybe_clear_env_bound_and_spike_shrink() {
     // 3. `Heap::clear()` must shrink peak capacities across `val`, `memo`, `uf_parent`,
     //    `roots`, `big`, `replaced`, and `checked_binders` on spikes above `table_cap`,
     //    and clear `equal`.
-    h.val.reserve(h.table_cap + 200_000);
-    h.memo.reserve(h.table_cap + 200_000);
+    h.slots.reserve(h.table_cap + 200_000);
     h.uf_parent.reserve(h.table_cap + 200_000);
     h.roots.reserve(4_096);
     h.big.reserve(4_096);
@@ -299,8 +300,7 @@ fn heap_lazy_captures_maybe_clear_env_bound_and_spike_shrink() {
     h.equal.put(1, 2, true);
     h.checked_binders.reserve(MAX_CHECKED_BINDERS + 8_192);
     h.clear();
-    assert!(h.val.capacity() <= 262_144);
-    assert!(h.memo.capacity() <= 262_144);
+    assert!(h.slots.capacity() <= 262_144);
     assert!(h.uf_parent.capacity() <= 262_144);
     assert!(h.roots.capacity() <= 256);
     assert!(h.big.capacity() <= 256);
@@ -412,8 +412,8 @@ fn uf_parent_transitivity_congruence_transparency_isolation_and_clear() {
 
     // 2. Switching to `TransparencyMode::Reducible` MUST ignore `uf_parent` (soundness isolation!).
     c.transparency = TransparencyMode::Reducible;
-    c.h.memo[vd1 as usize] = Memo::default();
-    c.h.memo[vd2 as usize] = Memo::default();
+    c.h.slots[vd1 as usize].memo = Memo::default();
+    c.h.slots[vd2 as usize].memo = Memo::default();
     assert!(
         !c.eq(vd1, vx).unwrap(),
         "Reducible query must not inherit TransparencyMode::All uf_parent union"
@@ -425,7 +425,7 @@ fn uf_parent_transitivity_congruence_transparency_isolation_and_clear() {
 
     // 3. `Heap::clear()` resets `uf_parent` cleanly.
     c.h.clear();
-    assert_eq!(c.h.uf_parent.len(), c.h.val.len());
+    assert_eq!(c.h.uf_parent.len(), c.h.slots.len());
     assert_eq!(c.h.uf_find(1), 1);
 }
 
@@ -816,7 +816,7 @@ fn uf_parent_k_reduce_memo_core_hit_and_iota_struct_eta_stay_impure() {
     let vk = c.eval(k_app.0, 0).unwrap();
     let vprop = c.eval(prop.0, 0).unwrap();
     assert_eq!(c.core(vk).unwrap(), vprop);
-    assert_eq!(c.h.memo[vk as usize].wh_raw(), 0);
+    assert_eq!(c.h.slots[vk as usize].memo.wh_raw(), 0);
     assert!(
         c.h.k_impure_core.contains(&vk),
         "K-reduced core() must record vk in k_impure_core"
@@ -824,7 +824,7 @@ fn uf_parent_k_reduce_memo_core_hit_and_iota_struct_eta_stay_impure() {
     assert_ne!(c.h.uf_find(vk), c.h.uf_find(vprop));
     assert_eq!(c.whnf(vk).unwrap(), vprop);
     assert_eq!(
-        c.h.memo[vk as usize].wh_raw(),
+        c.h.slots[vk as usize].memo.wh_raw(),
         vprop | ABS,
         "whnf() hitting K-reduced core must tag Memo::wh with ABS"
     );
@@ -847,7 +847,7 @@ fn uf_parent_k_reduce_memo_core_hit_and_iota_struct_eta_stay_impure() {
     assert!(c.h.k_impure_core.contains(&vbox));
     assert_ne!(c.h.uf_find(vbox), c.h.uf_find(vbox_res));
     assert_eq!(c.whnf(vbox).unwrap(), vbox_res);
-    assert_eq!(c.h.memo[vbox as usize].wh_raw(), vbox_res | ABS);
+    assert_eq!(c.h.slots[vbox as usize].memo.wh_raw(), vbox_res | ABS);
     assert_ne!(c.h.uf_find(vbox), c.h.uf_find(vbox_res));
     assert!(c.eq(vbox, vbox_res).unwrap());
     assert_ne!(c.h.uf_find(vbox), c.h.uf_find(vbox_res));
@@ -1447,21 +1447,29 @@ fn issue389_p1_heap_clear_for_wave_reuse_preserves_canonical_sort0() {
     let mut heap = Heap::new();
     // Force growth beyond wave-reuse shrink thresholds before resetting.
     for i in 0..70_000u32 {
-        heap.val.push(Val::Sort(i));
-        heap.memo.push(Memo::default());
+        heap.slots.push(crate::ValEntry {
+            val: Val::Sort(i),
+            memo: Memo::default(),
+        });
     }
     heap.clear_for_wave_reuse();
     let mut checker = Check::with_heap(&program, prim, &naturals, heap, None);
-    assert_eq!(checker.h.val.len(), 2);
+    assert_eq!(checker.h.slots.len(), 3);
     assert_eq!(
         checker.v(Val::Sort(0)),
         1,
         "canonical Val::Sort(0) must map to V=1 after clear_for_wave_reuse"
     );
     assert_eq!(
-        checker.h.val.len(),
+        checker.v(Val::Sort(1)),
         2,
-        "v(Val::Sort(0)) must hit existing ids entry instead of allocating duplicate V=2"
+        "canonical Val::Sort(1) must map to V=2 after clear_for_wave_reuse"
+    );
+    assert_eq!(checker.h.slots[1].memo.ty, 2);
+    assert_eq!(
+        checker.h.slots.len(),
+        3,
+        "v(Val::Sort(0..=1)) must hit pre-interned ids instead of allocating duplicates"
     );
 }
 
@@ -1555,7 +1563,7 @@ fn issue390_v2tx_monotonic_add_decl_preserves_cache_and_rollback_invalidates() {
             .query_cache
             .heap
             .as_ref()
-            .map(|h| h.val.len())
+            .map(|h| h.slots.len())
             .unwrap_or(0);
         assert!(vals_before_add > 2, "heap should be warm before add_decl");
 
@@ -1578,7 +1586,7 @@ fn issue390_v2tx_monotonic_add_decl_preserves_cache_and_rollback_invalidates() {
             .query_cache
             .heap
             .as_ref()
-            .map(|h| h.val.len())
+            .map(|h| h.slots.len())
             .unwrap_or(0);
         assert!(
             vals_after_add >= vals_before_add,
@@ -1994,10 +2002,15 @@ fn issue390_p0_tx_add_decl_heap_maybe_clear_invalidates_cached_local_ctx() {
     let h = tx.query_cache.heap.as_mut().expect("warm heap");
     h.val_limit = 350_000;
     let target_pre = 260_000usize;
-    if h.val.len() < target_pre {
-        let start = h.val.len();
-        h.val.resize(target_pre, Val::Sort(0));
-        h.memo.resize(target_pre, Memo::default());
+    if h.slots.len() < target_pre {
+        let start = h.slots.len();
+        h.slots.resize(
+            target_pre,
+            crate::ValEntry {
+                val: Val::Sort(0),
+                memo: Memo::default(),
+            },
+        );
         h.uf_parent.extend((start as u32)..(target_pre as u32));
     }
     let clears_before = h.clear_count;
@@ -2059,20 +2072,28 @@ fn issue390_p1_heap_clear_for_reuse_preserves_canonical_sort0() {
     let naturals = SharedNaturals::default();
     let mut heap = Heap::new();
     for i in 0..70_000u32 {
-        heap.val.push(Val::Sort(i));
-        heap.memo.push(Memo::default());
+        heap.slots.push(crate::ValEntry {
+            val: Val::Sort(i),
+            memo: Memo::default(),
+        });
     }
     let prev_clears = heap.clear_count;
     heap.clear_for_reuse();
     assert_eq!(heap.clear_count, prev_clears + 1);
     let mut checker = Check::with_heap(&program, prim, &naturals, heap, None);
-    assert_eq!(checker.h.val.len(), 2);
+    assert_eq!(checker.h.slots.len(), 3);
     assert_eq!(
         checker.v(Val::Sort(0)),
         1,
         "canonical Val::Sort(0) must remain V=1 after clear_for_reuse"
     );
-    assert_eq!(checker.h.val.len(), 2);
+    assert_eq!(
+        checker.v(Val::Sort(1)),
+        2,
+        "canonical Val::Sort(1) must remain V=2 after clear_for_reuse"
+    );
+    assert_eq!(checker.h.slots[1].memo.ty, 2);
+    assert_eq!(checker.h.slots.len(), 3);
 }
 
 #[test]
@@ -2386,14 +2407,14 @@ fn issue390_r2_p1_tx_add_decl_clears_stale_eq_cache_for_new_def() {
     let (v_axa, v_axb) = {
         let h = tx.query_cache.heap.as_ref().expect("warm heap");
         let va = h
-            .val
+            .slots
             .iter()
-            .position(|v| matches!(v, Val::Const(n, 0) if *n == n_axa.0))
+            .position(|e| matches!(e.val, Val::Const(n, 0) if n == n_axa.0))
             .expect("AxA interned in heap") as V;
         let vb = h
-            .val
+            .slots
             .iter()
-            .position(|v| matches!(v, Val::Const(n, 0) if *n == n_axb.0))
+            .position(|e| matches!(e.val, Val::Const(n, 0) if n == n_axb.0))
             .expect("AxB interned in heap") as V;
         assert_eq!(
             h.equal.get(va, vb),
@@ -3358,6 +3379,7 @@ fn issue458_lists_pair_cache_uf_same_sort0_and_sparse_apply_source_span() {
     assert_eq!(c.whnf(app_g_full).unwrap(), vc);
 }
 
+#[cfg(feature = "accel-vm")]
 #[test]
 fn issue463_v5_1_copy_cache_evp_binder_canonicalization_and_soundness() {
     use crate::types::{BinderInfo, LevelId, LevelNode};
@@ -3562,4 +3584,1652 @@ fn issue464_v5_2_monomorphic_interners_and_wide_apps_parity() {
             "arity {arity} extended app must unify"
         );
     }
+}
+
+#[test]
+fn v10_not_proof_flags_and_ind_not_proof_fields_soundness() {
+    use crate::arena::intern::InductiveBlockSpan;
+    use crate::source::{NAME_FLAG_NOT_PROOF, NAME_FLAG_TYPE_IND};
+    use crate::types::{
+        BinderInfo, ConstructorInfo, Decl, InductiveInfo, LevelId, LevelNode, RecursorInfo,
+    };
+
+    let mut a = GlobalArena::new();
+    let prop = a.intern_sort(LevelId::ZERO);
+    let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = a.intern_sort(l1);
+    let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let lu = a.intern_level(LevelNode::Param(nu));
+    let lsucc_u = a.intern_level(LevelNode::Succ(lu));
+    let sort_u = a.intern_sort(lu);
+    let type_u = a.intern_sort(lsucc_u);
+    let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+    let np = a.intern_name_str(NameId::ANONYMOUS, "p");
+
+    // 1. Type-returning inductive `MyNat : Type 0` + ctor `MyNat.z : MyNat` + rec `MyNat.rec`.
+    let n_nat = a.intern_name_str(NameId::ANONYMOUS, "MyNat");
+    let n_nat_z = a.intern_name_str(n_nat, "z");
+    let n_nat_rec = a.intern_name_str(n_nat, "rec");
+    let e_nat = a.intern_const(n_nat, &[]);
+    let b0_start = a.decls.len() as u32;
+    a.push_decl(Decl::Inductive(InductiveInfo {
+        name: n_nat,
+        level_params: Box::new([]),
+        ty: type0,
+        num_params: 0,
+        num_indices: 0,
+        num_nested: 0,
+        is_rec: false,
+        is_reflexive: false,
+        is_unsafe: false,
+        ctors: Box::new([n_nat_z]),
+        all: Box::new([n_nat]),
+    }));
+    a.push_decl(Decl::Constructor(ConstructorInfo {
+        name: n_nat_z,
+        level_params: Box::new([]),
+        ty: e_nat,
+        indep_ind: n_nat,
+        cidx: 0,
+        num_params: 0,
+        num_fields: 0,
+        is_unsafe: false,
+    }));
+    a.push_decl(Decl::Recursor(RecursorInfo {
+        name: n_nat_rec,
+        level_params: Box::new([nu]),
+        ty: prop,
+        all: Box::new([n_nat]),
+        num_params: 0,
+        num_indices: 0,
+        num_motives: 1,
+        num_minors: 1,
+        rules: Box::new([]),
+        k: false,
+        is_unsafe: false,
+    }));
+    a.inductive_blocks.push(InductiveBlockSpan {
+        types_start: b0_start,
+        types_end: b0_start + 1,
+        ctors_start: b0_start + 1,
+        ctors_end: b0_start + 2,
+        recs_start: b0_start + 2,
+        recs_end: b0_start + 3,
+    });
+
+    // 2. Prop-returning inductive `MyTrue : Prop` + ctor `MyTrue.intro : MyTrue`.
+    let n_true = a.intern_name_str(NameId::ANONYMOUS, "MyTrue");
+    let n_true_i = a.intern_name_str(n_true, "intro");
+    let e_true = a.intern_const(n_true, &[]);
+    let b1_start = a.decls.len() as u32;
+    a.push_decl(Decl::Inductive(InductiveInfo {
+        name: n_true,
+        level_params: Box::new([]),
+        ty: prop,
+        num_params: 0,
+        num_indices: 0,
+        num_nested: 0,
+        is_rec: false,
+        is_reflexive: false,
+        is_unsafe: false,
+        ctors: Box::new([n_true_i]),
+        all: Box::new([n_true]),
+    }));
+    a.push_decl(Decl::Constructor(ConstructorInfo {
+        name: n_true_i,
+        level_params: Box::new([]),
+        ty: e_true,
+        indep_ind: n_true,
+        cidx: 0,
+        num_params: 0,
+        num_fields: 0,
+        is_unsafe: false,
+    }));
+    a.inductive_blocks.push(InductiveBlockSpan {
+        types_start: b1_start,
+        types_end: b1_start + 1,
+        ctors_start: b1_start + 1,
+        ctors_end: b1_start + 2,
+        recs_start: b1_start + 2,
+        recs_end: b1_start + 2,
+    });
+
+    // 3. Structure `MyBox (α : Type u) : Type u` with 3 fields:
+    //    f0 : MyNat (WHNF-rigid Type-Ind -> bit 0 SET)
+    //    f1 : MyTrue (Prop-Ind -> bit 1 CLEAR)
+    //    f2 : α (polymorphic BVar -> bit 2 CLEAR; α can instantiate to `(p : Prop) -> p`!)
+    let n_box = a.intern_name_str(NameId::ANONYMOUS, "MyBox");
+    let n_box_mk = a.intern_name_str(n_box, "mk");
+    let e_box_ty = a.intern_forall(nx, type_u, type_u, BinderInfo::Default);
+    let b0 = a.intern_bvar(0);
+    let b2 = a.intern_bvar(2);
+    let b3 = a.intern_bvar(3);
+    let e_box_u = a.intern_const(n_box, &[lu]);
+    let ret_box = a.intern_app(e_box_u, b3);
+    let c2 = a.intern_forall(nx, b2, ret_box, BinderInfo::Default);
+    let c1 = a.intern_forall(nx, e_true, c2, BinderInfo::Default);
+    let c0 = a.intern_forall(nx, e_nat, c1, BinderInfo::Default);
+    let c_ty = a.intern_forall(nx, type_u, c0, BinderInfo::Default);
+    let b2_start = a.decls.len() as u32;
+    a.push_decl(Decl::Inductive(InductiveInfo {
+        name: n_box,
+        level_params: Box::new([nu]),
+        ty: e_box_ty,
+        num_params: 1,
+        num_indices: 0,
+        num_nested: 0,
+        is_rec: false,
+        is_reflexive: false,
+        is_unsafe: false,
+        ctors: Box::new([n_box_mk]),
+        all: Box::new([n_box]),
+    }));
+    a.push_decl(Decl::Constructor(ConstructorInfo {
+        name: n_box_mk,
+        level_params: Box::new([nu]),
+        ty: c_ty,
+        indep_ind: n_box,
+        cidx: 0,
+        num_params: 1,
+        num_fields: 3,
+        is_unsafe: false,
+    }));
+    a.inductive_blocks.push(InductiveBlockSpan {
+        types_start: b2_start,
+        types_end: b2_start + 1,
+        ctors_start: b2_start + 1,
+        ctors_end: b2_start + 2,
+        recs_start: b2_start + 2,
+        recs_end: b2_start + 2,
+    });
+
+    // 4. `def H : Type 0 := (p : Prop) -> p` (Sort-returning Def -> NOT_PROOF),
+    //    AND `axiom bad : H` (Def-returning Axiom -> MUST NOT get NOT_PROOF because
+    //    `bad False : False : Prop` is a proof!).
+    let n_h = a.intern_name_str(NameId::ANONYMOUS, "H");
+    let e_h_rhs = a.intern_forall(np, prop, b0, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: n_h,
+        level_params: Box::new([]),
+        ty: type0,
+        val: e_h_rhs,
+        hints: crate::types::ReducibilityHints::Abbrev,
+        safety: crate::types::DefinitionSafety::Safe,
+        all: Box::new([n_h]),
+    });
+    let n_bad = a.intern_name_str(NameId::ANONYMOUS, "bad");
+    let e_h = a.intern_const(n_h, &[]);
+    a.push_decl(Decl::Axiom {
+        name: n_bad,
+        level_params: Box::new([]),
+        ty: e_h,
+        is_unsafe: false,
+    });
+
+    // 5. `def nat_id : MyNat -> MyNat := fun x => x` (Ind(returns_type) -> NOT_PROOF)
+    //    and `def pred : MyNat -> Prop := fun _ => MyTrue` (Sort(0) -> NOT_PROOF)
+    //    and `thm th : MyTrue := MyTrue.intro` (Thm -> MUST NOT get NOT_PROOF)
+    //    and `axiom poly : (α : Sort u) -> α` (BVar -> MUST NOT get NOT_PROOF).
+    let n_nat_id = a.intern_name_str(NameId::ANONYMOUS, "nat_id");
+    let nat_to_nat = a.intern_forall(nx, e_nat, e_nat, BinderInfo::Default);
+    let nat_id_val = a.intern_lam(nx, e_nat, b0, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: n_nat_id,
+        level_params: Box::new([]),
+        ty: nat_to_nat,
+        val: nat_id_val,
+        hints: crate::types::ReducibilityHints::Regular(1),
+        safety: crate::types::DefinitionSafety::Safe,
+        all: Box::new([n_nat_id]),
+    });
+    let n_pred = a.intern_name_str(NameId::ANONYMOUS, "pred");
+    let nat_to_prop = a.intern_forall(nx, e_nat, prop, BinderInfo::Default);
+    let pred_val = a.intern_lam(nx, e_nat, e_true, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: n_pred,
+        level_params: Box::new([]),
+        ty: nat_to_prop,
+        val: pred_val,
+        hints: crate::types::ReducibilityHints::Regular(1),
+        safety: crate::types::DefinitionSafety::Safe,
+        all: Box::new([n_pred]),
+    });
+    let n_thm = a.intern_name_str(NameId::ANONYMOUS, "th");
+    let e_true_i = a.intern_const(n_true_i, &[]);
+    a.push_decl(Decl::Theorem {
+        name: n_thm,
+        level_params: Box::new([]),
+        ty: e_true,
+        val: e_true_i,
+        all: Box::new([n_thm]),
+    });
+    let n_poly = a.intern_name_str(NameId::ANONYMOUS, "poly");
+    let poly_ty = a.intern_forall(nx, sort_u, b0, BinderInfo::Default);
+    a.push_decl(Decl::Axiom {
+        name: n_poly,
+        level_params: Box::new([nu]),
+        ty: poly_ty,
+        is_unsafe: false,
+    });
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let p = owned.view(&a);
+
+    // Positive assertions
+    assert_ne!(p.name_flag(n_nat.0) & NAME_FLAG_NOT_PROOF, 0);
+    assert_ne!(p.name_flag(n_nat.0) & NAME_FLAG_TYPE_IND, 0);
+    assert_ne!(p.name_flag(n_nat_z.0) & NAME_FLAG_NOT_PROOF, 0);
+    assert_ne!(p.name_flag(n_true.0) & NAME_FLAG_NOT_PROOF, 0);
+    assert_eq!(p.name_flag(n_true.0) & NAME_FLAG_TYPE_IND, 0);
+    assert_ne!(p.name_flag(n_h.0) & NAME_FLAG_NOT_PROOF, 0);
+    assert_ne!(p.name_flag(n_nat_id.0) & NAME_FLAG_NOT_PROOF, 0);
+    assert_ne!(p.name_flag(n_pred.0) & NAME_FLAG_NOT_PROOF, 0);
+
+    // Critical negative soundness assertions
+    assert_eq!(
+        p.name_flag(n_true_i.0) & NAME_FLAG_NOT_PROOF,
+        0,
+        "Prop constructor must NOT be marked NOT_PROOF"
+    );
+    assert_eq!(
+        p.name_flag(n_bad.0) & NAME_FLAG_NOT_PROOF,
+        0,
+        "Def-returning axiom (`bad : H` where `H := (p:Prop)->p`) must NOT be marked NOT_PROOF"
+    );
+    assert_eq!(
+        p.name_flag(n_thm.0) & NAME_FLAG_NOT_PROOF,
+        0,
+        "Theorem must NOT be marked NOT_PROOF"
+    );
+    assert_eq!(
+        p.name_flag(n_nat_rec.0) & NAME_FLAG_NOT_PROOF,
+        0,
+        "Recursor must NOT be marked NOT_PROOF (motive may target Prop)"
+    );
+    assert_eq!(
+        p.name_flag(n_poly.0) & NAME_FLAG_NOT_PROOF,
+        0,
+        "Polymorphic BVar-returning axiom must NOT be marked NOT_PROOF"
+    );
+
+    // Structure `not_proof_fields` bitmask check: bit 0 (MyNat) set; bit 1 (MyTrue) & bit 2 (α) clear!
+    let box_ind = p.ind(n_box.0).expect("MyBox inductive");
+    assert_eq!(
+        box_ind.not_proof_fields, 0b001,
+        "only WHNF-rigid non-Prop field 0 (MyNat) may be marked not_proof"
+    );
+}
+
+#[test]
+fn v10_multi_lambda_beta_peel_with_captured_env_and_outer_bvar() {
+    use crate::types::{BinderInfo, Decl, LevelId, LevelNode};
+
+    let mut a = GlobalArena::new();
+    let prop = a.intern_sort(LevelId::ZERO);
+    let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let lu = a.intern_level(LevelNode::Param(nu));
+    let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+    let nf = a.intern_name_str(NameId::ANONYMOUS, "f");
+    let b0 = a.intern_bvar(0);
+    let b2 = a.intern_bvar(2);
+    let b3 = a.intern_bvar(3);
+    let f_u = a.intern_const(nf, &[lu]);
+    a.push_decl(Decl::Axiom {
+        name: nf,
+        level_params: Box::new([nu]),
+        ty: prop,
+        is_unsafe: false,
+    });
+
+    // Outer binder binds `y` (outermost captured env slot); inner 3-lambda body returns
+    // `f.{u} y a c` (`App(App(App(f_u, b3), b2), b0)`), exercising:
+    //  - 3-lambda peeling in `apply_lam_scope_span_v`
+    //  - `BVar(idx >= peeled)` (`b3` -> captured `y` from outer env)
+    //  - `OPEN_LEVELS` propagation from `f.{u}` under non-zero universe substitution `u := 1`
+    //  - Direct `BVar(idx >= peeled)` body (`fun a b => y`)
+    let app1 = a.intern_app(f_u, b3);
+    let app2 = a.intern_app(app1, b2);
+    let app3 = a.intern_app(app2, b0);
+    let lam_c = a.intern_lam(nx, prop, app3, BinderInfo::Default);
+    let lam_b = a.intern_lam(nx, prop, lam_c, BinderInfo::Default);
+    let lam_a = a.intern_lam(nx, prop, lam_b, BinderInfo::Default);
+
+    // Second multi-lambda whose body is directly `BVar(2)` (= captured outer `y` after peeling 2 lambdas).
+    let lam_const2 = a.intern_lam(nx, prop, b2, BinderInfo::Default);
+    let lam_const1 = a.intern_lam(nx, prop, lam_const2, BinderInfo::Default);
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let ns_shared = SharedNaturals::default();
+    let mut c = Check::new(&view, Primitives::new(&view), &ns_shared);
+    c.limit = owned.decls.len() as u32;
+
+    let d_f = view.get(nf.0).expect("f decl");
+    let l1 = c.h.levels.succ(0);
+    let us1 = c.h.levels.lists.intern(&[l1]);
+    let root_u1 = c.root(d_f.params, us1);
+    let vy = c.v_local(10, 1);
+    let va = c.v_local(11, 1);
+    let vb = c.v_local(12, 1);
+    let vc = c.v_local(13, 1);
+    let env_y = c.push(root_u1, vy);
+
+    let v_lam3 = c.eval(lam_a.0, env_y).unwrap();
+    let app_full = c.apps(v_lam3, &[va, vb, vc]);
+    let reduced = c.core(app_full).unwrap();
+    let vf = c.v_const(nf.0, us1);
+    let expected = c.apps(vf, &[vy, va, vc]);
+    assert!(
+        c.same_syntax(reduced, expected).unwrap(),
+        "3-lambda peel with captured env and OPEN_LEVELS must reduce to f.{{1}} y a c"
+    );
+
+    let v_lam2 = c.eval(lam_const1.0, env_y).unwrap();
+    let app_const = c.apps(v_lam2, &[va, vb]);
+    let reduced_const = c.core(app_const).unwrap();
+    assert_eq!(
+        reduced_const, vy,
+        "2-lambda peel returning outer BVar(2) must resolve directly to captured y"
+    );
+}
+
+#[test]
+fn v10_not_unit_like_val_keeps_str_and_bytes_eligible_for_unit_like_eta() {
+    use crate::types::{
+        ind_flags, BinderInfo, ConstructorInfo, Decl, InductiveInfo, LevelId, LevelNode,
+        RecursorInfo, RecursorRule,
+    };
+    use crate::Val;
+
+    // Under Lean 4.38 (`v320`) recursive `is_unit_like`, a custom prelude where `List` is a
+    // 0-field structure (`has_eta = true`) makes `String` (`String.mk : List Char -> String`)
+    // unit-like as well. Comparing `Val::Str("hello")` against `x : String` must NOT be
+    // short-circuited by `not_unit_like_val`.
+    let mut a = GlobalArena::new();
+    a.format_version = Some(Box::from("3.2.0"));
+    let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = a.intern_sort(l1);
+    let n_u = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let lvl_u = a.intern_level(LevelNode::Param(n_u));
+    let lvl_u_succ = a.intern_level(LevelNode::Succ(lvl_u));
+    let sort_u = a.intern_sort(lvl_u);
+    let type_u = a.intern_sort(lvl_u_succ);
+    let b0 = a.intern_bvar(0);
+    let b1 = a.intern_bvar(1);
+    let b2 = a.intern_bvar(2);
+    let b3 = a.intern_bvar(3);
+
+    let n_nat = a.intern_name_str(NameId::ANONYMOUS, "Nat");
+    let n_char = a.intern_name_str(NameId::ANONYMOUS, "Char");
+    let n_list = a.intern_name_str(NameId::ANONYMOUS, "List");
+    let n_list_nil = a.intern_name_str(n_list, "nil");
+    let n_list_rec = a.intern_name_str(n_list, "rec");
+    let n_str = a.intern_name_str(NameId::ANONYMOUS, "String");
+    let n_str_mk = a.intern_name_str(n_str, "mk");
+    let n_str_rec = a.intern_name_str(n_str, "rec");
+    let n_x = a.intern_name_str(NameId::ANONYMOUS, "x");
+
+    a.push_decl(Decl::Axiom {
+        name: n_nat,
+        level_params: Box::default(),
+        ty: type0,
+        is_unsafe: false,
+    });
+    a.push_decl(Decl::Axiom {
+        name: n_char,
+        level_params: Box::default(),
+        ty: type0,
+        is_unsafe: false,
+    });
+
+    // 0-field `structure List.{u} (α : Type u) : Type u | nil` with `HAS_ETA`.
+    let list_ty = a.intern_forall(NameId::ANONYMOUS, type_u, type_u, BinderInfo::Default);
+    let e_list_u = a.intern_const(n_list, &[lvl_u]);
+    let list_b0 = a.intern_app(e_list_u, b0);
+    let nil_ty = a.intern_forall(NameId::ANONYMOUS, type_u, list_b0, BinderInfo::Default);
+    let e_list_nil_u = a.intern_const(n_list_nil, &[lvl_u]);
+    let list_b1 = a.intern_app(e_list_u, b1);
+    let list_b2 = a.intern_app(e_list_u, b2);
+    let list_mot_ty = a.intern_forall(NameId::ANONYMOUS, list_b0, sort_u, BinderInfo::Default);
+    let nil_b1 = a.intern_app(e_list_nil_u, b1);
+    let list_min_ty = a.intern_app(b0, nil_b1);
+    let list_ret = a.intern_app(b2, b0);
+    let lr2 = a.intern_forall(NameId::ANONYMOUS, list_b2, list_ret, BinderInfo::Default);
+    let lr1 = a.intern_forall(NameId::ANONYMOUS, list_min_ty, lr2, BinderInfo::Default);
+    let lr0 = a.intern_forall(NameId::ANONYMOUS, list_mot_ty, lr1, BinderInfo::Implicit);
+    let list_rec_ty = a.intern_forall(NameId::ANONYMOUS, type_u, lr0, BinderInfo::Implicit);
+    let list_rhs2 = a.intern_lam(NameId::ANONYMOUS, list_min_ty, b0, BinderInfo::Default);
+    let list_rhs1 = a.intern_lam(
+        NameId::ANONYMOUS,
+        list_mot_ty,
+        list_rhs2,
+        BinderInfo::Implicit,
+    );
+    let list_rhs = a.intern_lam(NameId::ANONYMOUS, type_u, list_rhs1, BinderInfo::Implicit);
+    let _ = list_b1;
+    a.set_ind_v320_flags(
+        n_list,
+        ind_flags::HAS_EXPLICIT_V320
+            | ind_flags::HAS_PROJECTIONS
+            | ind_flags::HAS_ETA
+            | ind_flags::HAS_LARGE_ELIM,
+    );
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: n_list,
+            level_params: Box::new([n_u]),
+            ty: list_ty,
+            num_params: 1,
+            num_indices: 0,
+            all: Box::new([n_list]),
+            ctors: Box::new([n_list_nil]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: n_list_nil,
+            level_params: Box::new([n_u]),
+            ty: nil_ty,
+            indep_ind: n_list,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 0,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: n_list_rec,
+            level_params: Box::new([n_u]),
+            ty: list_rec_ty,
+            all: Box::new([n_list]),
+            num_params: 1,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: n_list_nil,
+                nfields: 0,
+                rhs: list_rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // 1-field `structure String : Type 0 | mk (data : List Char)` with `HAS_ETA`.
+    let e_char = a.intern_const(n_char, &[]);
+    let e_list_char = {
+        let l0 = a.intern_const(n_list, &[LevelId::ZERO]);
+        a.intern_app(l0, e_char)
+    };
+    let e_str = a.intern_const(n_str, &[]);
+    let e_str_mk = a.intern_const(n_str_mk, &[]);
+    let mk_ty = a.intern_forall(NameId::ANONYMOUS, e_list_char, e_str, BinderInfo::Default);
+    let str_mot_ty = a.intern_forall(NameId::ANONYMOUS, e_str, sort_u, BinderInfo::Default);
+    let mk_b0 = a.intern_app(e_str_mk, b0);
+    let str_min_body = a.intern_app(b1, mk_b0);
+    let str_min_ty = a.intern_forall(
+        NameId::ANONYMOUS,
+        e_list_char,
+        str_min_body,
+        BinderInfo::Default,
+    );
+    let str_ret = a.intern_app(b2, b0);
+    let sr2 = a.intern_forall(NameId::ANONYMOUS, e_str, str_ret, BinderInfo::Default);
+    let sr1 = a.intern_forall(NameId::ANONYMOUS, str_min_ty, sr2, BinderInfo::Default);
+    let str_rec_ty = a.intern_forall(NameId::ANONYMOUS, str_mot_ty, sr1, BinderInfo::Implicit);
+    let str_rhs_body = a.intern_app(b1, b0);
+    let str_rhs1 = a.intern_lam(
+        NameId::ANONYMOUS,
+        e_list_char,
+        str_rhs_body,
+        BinderInfo::Default,
+    );
+    let str_rhs2 = a.intern_lam(NameId::ANONYMOUS, str_min_ty, str_rhs1, BinderInfo::Default);
+    let str_rhs = a.intern_lam(
+        NameId::ANONYMOUS,
+        str_mot_ty,
+        str_rhs2,
+        BinderInfo::Implicit,
+    );
+    let _ = b3;
+    a.set_ind_v320_flags(
+        n_str,
+        ind_flags::HAS_EXPLICIT_V320
+            | ind_flags::HAS_PROJECTIONS
+            | ind_flags::HAS_ETA
+            | ind_flags::HAS_LARGE_ELIM,
+    );
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: n_str,
+            level_params: Box::default(),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([n_str]),
+            ctors: Box::new([n_str_mk]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: n_str_mk,
+            level_params: Box::default(),
+            ty: mk_ty,
+            indep_ind: n_str,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: n_str_rec,
+            level_params: Box::new([n_u]),
+            ty: str_rec_ty,
+            all: Box::new([n_str]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: n_str_mk,
+                nfields: 1,
+                rhs: str_rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    a.push_decl(Decl::Axiom {
+        name: n_x,
+        level_params: Box::default(),
+        ty: e_str,
+        is_unsafe: false,
+    });
+    let lit_hello = a.intern_expr(ExprInput::LitStr("hello"));
+    let e_x = a.intern_const(n_x, &[]);
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let ns_shared = SharedNaturals::default();
+    let mut c = Check::new(&view, Primitives::new(&view), &ns_shared);
+    c.limit = view.decls.len() as u32;
+
+    let v_str = c.eval(lit_hello.0, 0).unwrap();
+    let v_bytes = c.v(Val::Bytes(0));
+    let v_nat = c.v(Val::Small(42));
+    let v_x = c.eval(e_x.0, 0).unwrap();
+    assert!(
+        !c.not_unit_like_val(v_str),
+        "Val::Str must remain eligible for extended unit-like eta"
+    );
+    assert!(
+        !c.not_unit_like_val(v_bytes),
+        "Val::Bytes must remain eligible for extended unit-like eta"
+    );
+    assert!(
+        c.not_unit_like_val(v_nat),
+        "Val::Small (Nat, 2 ctors) is never unit-like"
+    );
+    assert!(
+        c.eq(v_str, v_x).unwrap(),
+        "\"hello\" ≡ x must succeed via recursive unit-like eta when List is 0-field structure"
+    );
+}
+
+#[test]
+fn v11_rec_entry_major_and_type_ind_sort_arity_soundness() {
+    use crate::source::{RecEntry, NAME_FLAG_REC, NAME_FLAG_STRUCT_CTOR, NAME_FLAG_TYPE_IND};
+    use crate::types::{BinderInfo, Decl, DefinitionSafety, LevelId, LevelNode, ReducibilityHints};
+
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<RecEntry>(), 64);
+
+    let mut a = GlobalArena::new();
+    let prop = a.intern_sort(LevelId::ZERO);
+    let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = a.intern_sort(l1);
+    let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let lu = a.intern_level(LevelNode::Param(nu));
+    let sort_u = a.intern_sort(lu);
+    let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+    let b0 = a.intern_bvar(0);
+
+    // 1. Multi-param indexed inductive + recursor to verify `RecEntry::major == params+motives+minors+indices`.
+    let n_vec = a.intern_name_str(NameId::ANONYMOUS, "MyVec");
+    let n_nil = a.intern_name_str(n_vec, "nil");
+    let n_rec = a.intern_name_str(n_vec, "rec");
+    let e_vec = a.intern_const(n_vec, &[]);
+    let vec_inner = a.intern_forall(nx, prop, type0, BinderInfo::Default);
+    let vec_ty = a.intern_forall(nx, type0, vec_inner, BinderInfo::Default);
+    let b1 = a.intern_bvar(1);
+    let vec_b1 = a.intern_app(e_vec, b1);
+    let vec_b1_b0 = a.intern_app(vec_b1, b0);
+    let nil_inner = a.intern_forall(nx, prop, vec_b1_b0, BinderInfo::Default);
+    let nil_ty = a.intern_forall(nx, type0, nil_inner, BinderInfo::Default);
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: n_vec,
+            level_params: Box::new([]),
+            ty: vec_ty,
+            num_params: 1,
+            num_indices: 1,
+            all: Box::new([n_vec]),
+            ctors: Box::new([n_nil]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: n_nil,
+            level_params: Box::new([]),
+            ty: nil_ty,
+            indep_ind: n_vec,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: n_rec,
+            level_params: Box::new([]),
+            ty: prop,
+            all: Box::new([n_vec]),
+            num_params: 1,
+            num_indices: 1,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // 1b. Non-indexed 1-ctor structure `MyPair` to verify `NAME_FLAG_STRUCT_CTOR`.
+    let n_pair = a.intern_name_str(NameId::ANONYMOUS, "MyPair");
+    let n_pair_mk = a.intern_name_str(n_pair, "mk");
+    let n_pair_rec = a.intern_name_str(n_pair, "rec");
+    let e_pair = a.intern_const(n_pair, &[]);
+    let pair_mk_ty = a.intern_forall(nx, prop, e_pair, BinderInfo::Default);
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: n_pair,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([n_pair]),
+            ctors: Box::new([n_pair_mk]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: n_pair_mk,
+            level_params: Box::new([]),
+            ty: pair_mk_ty,
+            indep_ind: n_pair,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: n_pair_rec,
+            level_params: Box::new([]),
+            ty: prop,
+            all: Box::new([n_pair]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // 2. Positive: `def MySet (α : Type 0) : Type 0 := α -> Prop` (`Sort(1)` -> `NAME_FLAG_TYPE_IND`).
+    let n_set = a.intern_name_str(NameId::ANONYMOUS, "MySet");
+    let set_ty = a.intern_forall(nx, type0, type0, BinderInfo::Default);
+    let set_body = a.intern_forall(nx, b0, prop, BinderInfo::Default);
+    let set_val = a.intern_lam(nx, type0, set_body, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: n_set,
+        level_params: Box::new([]),
+        ty: set_ty,
+        val: set_val,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: Box::new([n_set]),
+    });
+
+    // 3. Negative (soundness critical!): `def MyPred (α : Type 0) : Prop := True`-like `Prop`-returning Def.
+    let n_true = a.intern_name_str(NameId::ANONYMOUS, "MyTrue");
+    a.push_decl(Decl::Axiom {
+        name: n_true,
+        level_params: Box::new([]),
+        ty: prop,
+        is_unsafe: false,
+    });
+    let e_true = a.intern_const(n_true, &[]);
+    let n_pred = a.intern_name_str(NameId::ANONYMOUS, "MyPred");
+    let pred_ty = a.intern_forall(nx, type0, prop, BinderInfo::Default);
+    let pred_val = a.intern_lam(nx, type0, e_true, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: n_pred,
+        level_params: Box::new([]),
+        ty: pred_ty,
+        val: pred_val,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([n_pred]),
+    });
+
+    // 4. Negative (soundness critical!): universe-polymorphic `def PolySort.{u} (α : Sort u) : Sort u := α`
+    //    can instantiate `u := 0` (`Prop`), so it MUST NOT receive `NAME_FLAG_TYPE_IND`!
+    let n_poly = a.intern_name_str(NameId::ANONYMOUS, "PolySort");
+    let poly_ty = a.intern_forall(nx, sort_u, sort_u, BinderInfo::Default);
+    let poly_val = a.intern_lam(nx, sort_u, b0, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: n_poly,
+        level_params: Box::new([nu]),
+        ty: poly_ty,
+        val: poly_val,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([n_poly]),
+    });
+
+    // 5. Negative: `BVar`-returning `def IdType (T : Type 0) (x : T) : T := x` and `Thm`.
+    let n_id = a.intern_name_str(NameId::ANONYMOUS, "IdType");
+    let id_inner = a.intern_forall(nx, b0, b1, BinderInfo::Default);
+    let id_ty = a.intern_forall(nx, type0, id_inner, BinderInfo::Default);
+    let id_val_inner = a.intern_lam(nx, b0, b0, BinderInfo::Default);
+    let id_val = a.intern_lam(nx, type0, id_val_inner, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: n_id,
+        level_params: Box::new([]),
+        ty: id_ty,
+        val: id_val,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([n_id]),
+    });
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let p = owned.view(&a);
+
+    let rec = owned
+        .recs
+        .iter()
+        .find(|r| r.name == n_rec.0)
+        .expect("MyVec.rec");
+    assert_eq!(rec.major, 4);
+    assert_eq!(rec.checked_major(), Some(4));
+    assert_ne!(p.name_flag(n_rec.0) & NAME_FLAG_REC, 0);
+    assert_eq!(
+        p.name_flag(n_nil.0) & NAME_FLAG_STRUCT_CTOR,
+        0,
+        "indexed inductive constructor must NOT receive NAME_FLAG_STRUCT_CTOR"
+    );
+    assert_ne!(
+        p.name_flag(n_pair_mk.0) & NAME_FLAG_STRUCT_CTOR,
+        0,
+        "0-index 1-ctor structure constructor must receive NAME_FLAG_STRUCT_CTOR"
+    );
+
+    // Broadened `NAME_FLAG_TYPE_IND` positive & soundness-critical negative checks.
+    assert_ne!(
+        p.name_flag(n_set.0) & NAME_FLAG_TYPE_IND,
+        0,
+        "Sort(1)-returning Def (`MySet : Type 0 -> Type 0`) must receive NAME_FLAG_TYPE_IND"
+    );
+    assert_eq!(
+        p.name_flag(n_pred.0) & NAME_FLAG_TYPE_IND,
+        0,
+        "Prop-returning Def (`MyPred : Type 0 -> Prop`) must NOT receive NAME_FLAG_TYPE_IND"
+    );
+    assert_eq!(
+        p.name_flag(n_poly.0) & NAME_FLAG_TYPE_IND,
+        0,
+        "Universe-poly `Sort u`-returning Def must NOT receive NAME_FLAG_TYPE_IND (u may be 0)"
+    );
+    assert_eq!(
+        p.name_flag(n_id.0) & NAME_FLAG_TYPE_IND,
+        0,
+        "BVar-returning Def must NOT receive NAME_FLAG_TYPE_IND"
+    );
+
+    // Verify proof irrelevance still holds for locals of `MyPred Prop` and `PolySort.{0} MyTrue`,
+    // while two distinct locals of `MySet Prop` are NOT equal.
+    let ns = SharedNaturals::default();
+    let mut c = Check::new(&p, Primitives::new(&p), &ns);
+    c.limit = owned.decls.len() as u32;
+    let v_pred = c.v_const(n_pred.0, 0);
+    let ty_pred = c.reg1(v_pred, 1);
+    let p1 = c.v_local(100, ty_pred);
+    let p2 = c.v_local(101, ty_pred);
+    assert!(
+        c.eq(p1, p2).unwrap(),
+        "proof irrelevance must still equate distinct locals of Prop-returning Def `MyPred Prop`"
+    );
+
+    let l0_list = c.h.levels.lists.intern(&[0]);
+    let v_poly0 = c.v_const(n_poly.0, l0_list);
+    let v_true = c.v_const(n_true.0, 0);
+    let ty_poly0 = c.reg1(v_poly0, v_true);
+    let q1 = c.v_local(102, ty_poly0);
+    let q2 = c.v_local(103, ty_poly0);
+    assert!(
+        c.eq(q1, q2).unwrap(),
+        "proof irrelevance must still equate distinct locals of `PolySort.{{0}} MyTrue`"
+    );
+
+    let v_set = c.v_const(n_set.0, 0);
+    let ty_set = c.reg1(v_set, 1);
+    let s1 = c.v_local(104, ty_set);
+    let s2 = c.v_local(105, ty_set);
+    assert!(
+        !c.eq(s1, s2).unwrap(),
+        "distinct locals of `MySet Prop : Type 0` must not be equated"
+    );
+}
+
+#[test]
+fn v11_eq_path_spill_nested_and_unwind_invariants() {
+    use crate::types::{Decl, DefinitionSafety, LevelId, ReducibilityHints};
+
+    let mut a = GlobalArena::new();
+    let prop = a.intern_sort(LevelId::ZERO);
+    let n_base = a.intern_name_str(NameId::ANONYMOUS, "base");
+    let n_other = a.intern_name_str(NameId::ANONYMOUS, "other");
+    a.push_decl(Decl::Axiom {
+        name: n_base,
+        level_params: Box::new([]),
+        ty: prop,
+        is_unsafe: false,
+    });
+    a.push_decl(Decl::Axiom {
+        name: n_other,
+        level_params: Box::new([]),
+        ty: prop,
+        is_unsafe: false,
+    });
+    // Chain 8 transparent definitions `d0 -> d1 -> ... -> d7 -> base` so `compare_opt`
+    // exceeds inline `(path0, path1)` and spills into `Heap::eq_path_spill`.
+    let mut prev = a.intern_const(n_base, &[]);
+    let mut names = Vec::new();
+    for i in 0..8u32 {
+        let nm = a.intern_name_str(NameId::ANONYMOUS, &format!("d{i}"));
+        a.push_decl(Decl::Definition {
+            name: nm,
+            level_params: Box::new([]),
+            ty: prop,
+            val: prev,
+            hints: ReducibilityHints::Regular(i + 1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([nm]),
+        });
+        prev = a.intern_const(nm, &[]);
+        names.push(nm);
+    }
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let p = owned.view(&a);
+    let ns = SharedNaturals::default();
+    let mut c = Check::new(&p, Primitives::new(&p), &ns);
+    c.limit = owned.decls.len() as u32;
+
+    let v_top = c.v_const(names[7].0, 0);
+    let v_base = c.v_const(n_base.0, 0);
+
+    // 1. Equal deep chain -> `Ok(true)` and `eq_path_spill` cleanly unwound.
+    assert!(c.eq(v_top, v_base).unwrap());
+    assert!(c.h.eq_path_spill.is_empty());
+
+    // 2. Unequal deep chain -> `Ok(false)` and `eq_path_spill` cleanly unwound.
+    let mut c2 = Check::new(&p, Primitives::new(&p), &ns);
+    c2.limit = owned.decls.len() as u32;
+    let v_top2 = c2.v_const(names[7].0, 0);
+    let v_other2 = c2.v_const(n_other.0, 0);
+    assert!(!c2.eq(v_top2, v_other2).unwrap());
+    assert!(c2.h.eq_path_spill.is_empty());
+
+    // 3. Budget exhaustion mid-spill -> `Err(...)` and `eq_path_spill` still unwound cleanly.
+    let mut c3 = Check::new(&p, Primitives::new(&p), &ns);
+    c3.limit = owned.decls.len() as u32;
+    let v_top3 = c3.v_const(names[7].0, 0);
+    let v_other3 = c3.v_const(n_other.0, 0);
+    c3.budget = 5;
+    assert!(c3.compare(v_top3, v_other3).is_err());
+    assert!(c3.h.eq_path_spill.is_empty());
+}
+
+#[test]
+fn v11_capture_fast8_8step_masks_sparse_and_env_of_small() {
+    use crate::types::{BinderInfo, LevelId};
+
+    let mut a = GlobalArena::new();
+    let prop = a.intern_sort(LevelId::ZERO);
+    let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+
+    // 1. Binder body using free BVars (1-indexed in body -> 0-indexed env slots) across
+    //    8-step mask boundaries: env slots {0, 4, 7, 8, 15, 16, 23, 28}.
+    let env_slots_29 = [0u32, 4, 7, 8, 15, 16, 23, 28];
+    let mut body_29 = a.intern_bvar(env_slots_29[0] + 1);
+    for &s in &env_slots_29[1..] {
+        let bv = a.intern_bvar(s + 1);
+        body_29 = a.intern_app(body_29, bv);
+    }
+
+    // 2. Sparse binder body (> 60 BVars): references env slots {0, 9, 64} (body BVars 1, 10, 65).
+    let bv1 = a.intern_bvar(1);
+    let bv10 = a.intern_bvar(10);
+    let bv65 = a.intern_bvar(65);
+    let sp_a = a.intern_app(bv65, bv10);
+    let body_sparse = a.intern_app(sp_a, bv1);
+
+    // 3. Open structurally-identical 4-var lambdas to exercise `eval_open_binder_v` + `env_of_small`.
+    let bv2 = a.intern_bvar(2);
+    let bv3 = a.intern_bvar(3);
+    let bv4 = a.intern_bvar(4);
+    let ab1 = a.intern_app(bv4, bv3);
+    let ab2 = a.intern_app(ab1, bv2);
+    let open_body_a = a.intern_app(ab2, bv1);
+    let open_lam_a = a.intern_lam(nx, prop, open_body_a, BinderInfo::Default);
+    let bb1 = a.intern_app(bv4, bv3);
+    let bb2 = a.intern_app(bb1, bv2);
+    let open_body_b = a.intern_app(bb2, bv1);
+    let open_lam_b = a.intern_lam(nx, prop, open_body_b, BinderInfo::Default);
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let p = owned.view(&a);
+    let ns = SharedNaturals::default();
+    let mut c = Check::new(&p, Primitives::new(&p), &ns);
+
+    // Build an env of depth 66 with distinct Small values.
+    let mut envs = vec![0u32];
+    for i in 1..=66u64 {
+        let v = c.v(Val::Small(1000 + i));
+        let next = c.push(*envs.last().unwrap(), v);
+        envs.push(next);
+    }
+
+    // Capture `body_29` under depth 29 (exact) and depth 66 (trim), verifying all captured slots.
+    for depth in [29usize, 66usize] {
+        let scope = c.capture(body_29.0, envs[depth]).unwrap();
+        for &s in &env_slots_29 {
+            let expected = c.slot(envs[depth], s).unwrap();
+            let got = c.slot(scope.1, s).unwrap();
+            assert_eq!(got, expected, "depth={depth} slot={s}");
+        }
+        // Unreferenced slot must be padded with `1`.
+        assert_eq!(c.slot(scope.1, 1).unwrap(), 1);
+        assert_eq!(c.slot(scope.1, 12).unwrap(), 1);
+    }
+    // Escaping BVar check on `capture_mask_u32` (depth 20 < 29 -> LOOSE_BVAR).
+    assert!(c.capture(body_29.0, envs[20]).is_err());
+
+    // Capture `body_sparse` under depth 66 -> exercises 8-step `out8` + `pad` in `capture_sparse`.
+    let sp_scope = c.capture(body_sparse.0, envs[66]).unwrap();
+    for &s in &[0u32, 9, 64] {
+        assert_eq!(
+            c.slot(sp_scope.1, s).unwrap(),
+            c.slot(envs[66], s).unwrap(),
+            "sparse slot={s}"
+        );
+    }
+    assert_eq!(c.slot(sp_scope.1, 5).unwrap(), 1);
+    assert!(c.capture(body_sparse.0, envs[40]).is_err());
+
+    // Exercise `eval_open_binder_v` + `env_of_small` across two identical 4-var open lambdas.
+    let va = c.eval(open_lam_a.0, envs[6]).unwrap();
+    let vb = c.eval(open_lam_b.0, envs[6]).unwrap();
+    assert_eq!(va, vb);
+}
+
+#[test]
+fn v11_const_reg1_reg2_caches_canonicality_and_clear_invalidation() {
+    use crate::types::{Decl, LevelId};
+
+    let mut a = GlobalArena::new();
+    let prop = a.intern_sort(LevelId::ZERO);
+    let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let nf = a.intern_name_str(NameId::ANONYMOUS, "F");
+    let ng = a.intern_name_str(NameId::ANONYMOUS, "G");
+    a.push_decl(Decl::Axiom {
+        name: nf,
+        level_params: Box::new([nu]),
+        ty: prop,
+        is_unsafe: false,
+    });
+    a.push_decl(Decl::Axiom {
+        name: ng,
+        level_params: Box::new([]),
+        ty: prop,
+        is_unsafe: false,
+    });
+    a.finalize_readonly();
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let p = owned.view(&a);
+    let ns = SharedNaturals::default();
+    let mut c = Check::new(&p, Primitives::new(&p), &ns);
+    c.limit = owned.decls.len() as u32;
+
+    let l1 = c.h.levels.succ(0);
+    let us1 = c.h.levels.lists.intern(&[l1]);
+
+    // 1. `v_const` cache hit & canonicality parity with `v(Val::Const(..))`.
+    let c_f0_a = c.v_const(nf.0, 0);
+    let c_f0_b = c.v_const(nf.0, 0);
+    let c_f0_v = c.v(Val::Const(nf.0, 0));
+    assert_eq!(c_f0_a, c_f0_b);
+    assert_eq!(c_f0_a, c_f0_v);
+
+    let c_f1_a = c.v_const(nf.0, us1);
+    let c_f1_b = c.v_const(nf.0, us1);
+    assert_eq!(c_f1_a, c_f1_b);
+    assert_ne!(c_f1_a, c_f0_a);
+
+    // 2. `reg1` and `reg2` cache hit & canonicality parity with `apps`/`reg`.
+    let x0 = c.v(Val::Small(7));
+    let x1 = c.v(Val::Small(9));
+    let r1_a = c.reg1(c_f0_a, x0);
+    let r1_b = c.reg1(c_f0_a, x0);
+    let r1_generic = c.reg(c_f0_a, &[x0]);
+    assert_eq!(r1_a, r1_b);
+    assert_eq!(r1_a, r1_generic);
+
+    let r2_a = c.reg2(c_f0_a, x0, x1);
+    let r2_b = c.reg2(c_f0_a, x0, x1);
+    let r2_generic = c.reg(c_f0_a, &[x0, x1]);
+    assert_eq!(r2_a, r2_b);
+    assert_eq!(r2_a, r2_generic);
+
+    // 3. `Heap::clear()` must invalidate `const_cache`, `reg1_cache`, and `reg2_cache`:
+    //    allocating different values first shifts IDs, proving no stale pre-clear IDs leak.
+    c.h.clear();
+    let _pad_a = c.v(Val::Small(111));
+    let _pad_b = c.v(Val::Small(222));
+    let _pad_c = c.v(Val::Small(333));
+    let c_g_new = c.v_const(ng.0, 0);
+    let c_f0_new = c.v_const(nf.0, 0);
+    assert_ne!(
+        c_f0_new, c_f0_a,
+        "const_cache must not return stale pre-clear ID"
+    );
+    assert_eq!(c.node(c_f0_new), Val::Const(nf.0, 0));
+    assert_eq!(c.node(c_g_new), Val::Const(ng.0, 0));
+
+    let x0_new = c.v(Val::Small(7));
+    let x1_new = c.v(Val::Small(9));
+    let r1_new = c.reg1(c_f0_new, x0_new);
+    assert_eq!(c.head(r1_new), c_f0_new);
+    assert_eq!(c.slice(r1_new), &[x0_new]);
+    let r2_new = c.reg2(c_f0_new, x0_new, x1_new);
+    assert_eq!(c.head(r2_new), c_f0_new);
+    assert_eq!(c.slice(r2_new), &[x0_new, x1_new]);
+
+    // 4. `clear_for_reuse()` and `clear_for_new_program()` must drop the 768 KiB lazy caches
+    //    so idle / wave-reused workers do not pin cache memory or redundantly fill them.
+    assert!(c.h.const_cache.is_some());
+    assert!(c.h.reg1_cache.is_some());
+    assert!(c.h.reg2_cache.is_some());
+
+    c.h.clear_for_reuse();
+    assert!(c.h.const_cache.is_none());
+    assert!(c.h.reg1_cache.is_none());
+    assert!(c.h.reg2_cache.is_none());
+
+    let c_f0_r = c.v_const(nf.0, 0);
+    let x0_r = c.v(Val::Small(7));
+    let x1_r = c.v(Val::Small(9));
+    assert_eq!(c.reg1(c_f0_r, x0_r), c.reg(c_f0_r, &[x0_r]));
+    assert_eq!(c.reg2(c_f0_r, x0_r, x1_r), c.reg(c_f0_r, &[x0_r, x1_r]));
+    assert!(c.h.const_cache.is_some());
+    assert!(c.h.reg1_cache.is_some());
+    assert!(c.h.reg2_cache.is_some());
+
+    c.h.clear_for_new_program();
+    assert!(c.h.const_cache.is_none());
+    assert!(c.h.reg1_cache.is_none());
+    assert!(c.h.reg2_cache.is_none());
+}
+
+#[test]
+fn issue511_quot_lift_and_ind_distinguishable_trailing_args_core() {
+    use crate::types::{
+        BinderInfo, ConstructorInfo, DefinitionSafety, InductiveInfo, LevelId, LevelNode, QuotKind,
+        RecursorInfo, RecursorRule, ReducibilityHints,
+    };
+
+    let mut a = GlobalArena::new();
+    let l0 = LevelId::ZERO;
+    let l1 = a.intern_level(LevelNode::Succ(l0));
+    let prop = a.intern_sort(l0);
+    let type0 = a.intern_sort(l1);
+    let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let nv = a.intern_name_str(NameId::ANONYMOUS, "v");
+    let lu = a.intern_level(LevelNode::Param(nu));
+    let lv = a.intern_level(LevelNode::Param(nv));
+    let sort_u = a.intern_sort(lu);
+    let sort_v = a.intern_sort(lv);
+    let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+    let b0 = a.intern_bvar(0);
+    let b1 = a.intern_bvar(1);
+    let b2 = a.intern_bvar(2);
+    let b3 = a.intern_bvar(3);
+    let b4 = a.intern_bvar(4);
+
+    // 1. Canonical Eq (required by Quot)
+    let eq_n = a.intern_name_str(NameId::ANONYMOUS, "Eq");
+    let eq_refl_n = a.intern_name_str(eq_n, "refl");
+    let eq_rec_n = a.intern_name_str(eq_n, "rec");
+    let eq_u = a.intern_const(eq_n, &[lu]);
+    let refl_u = a.intern_const(eq_refl_n, &[lu]);
+    let eq_ty = {
+        let t = a.intern_forall(nx, b1, prop, BinderInfo::Default);
+        let t = a.intern_forall(nx, b0, t, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    let eq_refl_ty = {
+        let r1 = a.intern_app(eq_u, b1);
+        let r2 = a.intern_app(r1, b0);
+        let r3 = a.intern_app(r2, b0);
+        let t = a.intern_forall(nx, b0, r3, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    let eq_mot_ty = {
+        let e1 = a.intern_app(eq_u, b2);
+        let e2 = a.intern_app(e1, b1);
+        let e3 = a.intern_app(e2, b0);
+        let t = a.intern_forall(nx, e3, sort_v, BinderInfo::Default);
+        a.intern_forall(nx, b1, t, BinderInfo::Default)
+    };
+    let eq_minor_ty = {
+        let r1 = a.intern_app(refl_u, b2);
+        let r2 = a.intern_app(r1, b1);
+        let m1 = a.intern_app(b0, b1);
+        a.intern_app(m1, r2)
+    };
+    let eq_rec_ty = {
+        let e1 = a.intern_app(eq_u, b4);
+        let e2 = a.intern_app(e1, b3);
+        let e3 = a.intern_app(e2, b0);
+        let ret1 = a.intern_app(b3, b1);
+        let ret = a.intern_app(ret1, b0);
+        let t = a.intern_forall(nx, e3, ret, BinderInfo::Default);
+        let t = a.intern_forall(nx, b3, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, eq_minor_ty, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, eq_mot_ty, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, b0, t, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    let eq_rhs = {
+        let t = a.intern_lam(nx, eq_minor_ty, b0, BinderInfo::Default);
+        let t = a.intern_lam(nx, eq_mot_ty, t, BinderInfo::Default);
+        let t = a.intern_lam(nx, b0, t, BinderInfo::Default);
+        a.intern_lam(nx, sort_u, t, BinderInfo::Default)
+    };
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: eq_n,
+            level_params: Box::new([nu]),
+            ty: eq_ty,
+            num_params: 2,
+            num_indices: 1,
+            all: Box::new([eq_n]),
+            ctors: Box::new([eq_refl_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: eq_refl_n,
+            level_params: Box::new([nu]),
+            ty: eq_refl_ty,
+            indep_ind: eq_n,
+            cidx: 0,
+            num_params: 2,
+            num_fields: 0,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: eq_rec_n,
+            level_params: Box::new([nv, nu]),
+            ty: eq_rec_ty,
+            all: Box::new([eq_n]),
+            num_params: 2,
+            num_indices: 1,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: eq_refl_n,
+                nfields: 0,
+                rhs: eq_rhs,
+            }]),
+            k: true,
+            is_unsafe: false,
+        }],
+    );
+
+    // 2. Checked Quot, Quot.mk, Quot.lift, Quot.ind
+    let quot_n = a.intern_name_str(NameId::ANONYMOUS, "Quot");
+    let quot_mk_n = a.intern_name_str(quot_n, "mk");
+    let quot_lift_n = a.intern_name_str(quot_n, "lift");
+    let quot_ind_n = a.intern_name_str(quot_n, "ind");
+    let rel_ty = {
+        let t = a.intern_forall(nx, b1, prop, BinderInfo::Default);
+        a.intern_forall(nx, b0, t, BinderInfo::Default)
+    };
+    let quot_ty = {
+        let t = a.intern_forall(nx, rel_ty, sort_u, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    let quot_u = a.intern_const(quot_n, &[lu]);
+    let quot_mk_u = a.intern_const(quot_mk_n, &[lu]);
+    let eq_v = a.intern_const(eq_n, &[lv]);
+    let quot_mk_ty = {
+        let q1 = a.intern_app(quot_u, b2);
+        let q2 = a.intern_app(q1, b1);
+        let t = a.intern_forall(nx, b1, q2, BinderInfo::Default);
+        let t = a.intern_forall(nx, rel_ty, t, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    let quot_lift_ty = {
+        // forall (a : Sort u) (r : a -> a -> Prop) (b : Sort v) (f : a -> b)
+        //   (h : forall (x y : a), r x y -> Eq.{v} b (f x) (f y)) (q : Quot.{u} a r), b
+        let f_ty = a.intern_forall(nx, b2, b1, BinderInfo::Default);
+        let r_xy = {
+            let r1 = a.intern_app(b4, b1);
+            a.intern_app(r1, b0)
+        };
+        let eq_fx_fy = {
+            let fx = a.intern_app(b3, b2);
+            let fy = a.intern_app(b3, b1);
+            let e1 = a.intern_app(eq_v, b4);
+            let e2 = a.intern_app(e1, fx);
+            a.intern_app(e2, fy)
+        };
+        let h_ty = {
+            let t = a.intern_forall(nx, r_xy, eq_fx_fy, BinderInfo::Default);
+            let t = a.intern_forall(nx, b4, t, BinderInfo::Default);
+            a.intern_forall(nx, b3, t, BinderInfo::Default)
+        };
+        let q_ar = {
+            let q1 = a.intern_app(quot_u, b4);
+            a.intern_app(q1, b3)
+        };
+        let t = a.intern_forall(nx, q_ar, b3, BinderInfo::Default);
+        let t = a.intern_forall(nx, h_ty, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, f_ty, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, sort_v, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, rel_ty, t, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    let quot_ind_ty = {
+        // forall (a : Sort u) (r : a -> a -> Prop) (B : Quot.{u} a r -> Prop)
+        //   (h : forall (x : a), B (Quot.mk.{u} a r x)) (q : Quot.{u} a r), B q
+        let q_ar_2 = {
+            let q1 = a.intern_app(quot_u, b1);
+            a.intern_app(q1, b0)
+        };
+        let pred_ty = a.intern_forall(nx, q_ar_2, prop, BinderInfo::Default);
+        let h_ty = {
+            let mk1 = a.intern_app(quot_mk_u, b3);
+            let mk2 = a.intern_app(mk1, b2);
+            let mk3 = a.intern_app(mk2, b0);
+            let app_b = a.intern_app(b1, mk3);
+            a.intern_forall(nx, b2, app_b, BinderInfo::Default)
+        };
+        let q_ar_4 = {
+            let q1 = a.intern_app(quot_u, b3);
+            a.intern_app(q1, b2)
+        };
+        let ret = a.intern_app(b2, b0);
+        let t = a.intern_forall(nx, q_ar_4, ret, BinderInfo::Default);
+        let t = a.intern_forall(nx, h_ty, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, pred_ty, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, rel_ty, t, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    a.push_decl(Decl::Quot {
+        name: quot_n,
+        level_params: Box::new([nu]),
+        ty: quot_ty,
+        kind: QuotKind::Type,
+    });
+    a.push_decl(Decl::Quot {
+        name: quot_mk_n,
+        level_params: Box::new([nu]),
+        ty: quot_mk_ty,
+        kind: QuotKind::Ctor,
+    });
+    a.push_decl(Decl::Quot {
+        name: quot_lift_n,
+        level_params: Box::new([nu, nv]),
+        ty: quot_lift_ty,
+        kind: QuotKind::Lift,
+    });
+    a.push_decl(Decl::Quot {
+        name: quot_ind_n,
+        level_params: Box::new([nu]),
+        ty: quot_ind_ty,
+        kind: QuotKind::Ind,
+    });
+
+    // 3. Axioms and transparent wrapper for testing Quot.ind and Quot.lift
+    let n_a = a.intern_name_str(NameId::ANONYMOUS, "A");
+    let n_p = a.intern_name_str(NameId::ANONYMOUS, "P");
+    let n_rep = a.intern_name_str(NameId::ANONYMOUS, "a_rep");
+    let n_a1 = a.intern_name_str(NameId::ANONYMOUS, "a1");
+    let n_a2 = a.intern_name_str(NameId::ANONYMOUS, "a2");
+    let n_p1 = a.intern_name_str(NameId::ANONYMOUS, "p_pf");
+    let n_p2 = a.intern_name_str(NameId::ANONYMOUS, "q_pf");
+    let n_hind = a.intern_name_str(NameId::ANONYMOUS, "h_ind");
+    let n_hlift = a.intern_name_str(NameId::ANONYMOUS, "h_lift");
+    let n_qneut = a.intern_name_str(NameId::ANONYMOUS, "q_neutral");
+    let n_wrap = a.intern_name_str(NameId::ANONYMOUS, "wrap_mk");
+
+    let c_a = a.intern_const(n_a, &[]);
+    let c_p = a.intern_const(n_p, &[]);
+    let c_rep = a.intern_const(n_rep, &[]);
+    let c_a1 = a.intern_const(n_a1, &[]);
+    let c_a2 = a.intern_const(n_a2, &[]);
+    let c_p1 = a.intern_const(n_p1, &[]);
+    let c_p2 = a.intern_const(n_p2, &[]);
+    let c_hind = a.intern_const(n_hind, &[]);
+    let c_hlift = a.intern_const(n_hlift, &[]);
+    let c_qneut = a.intern_const(n_qneut, &[]);
+    let c_wrap = a.intern_const(n_wrap, &[]);
+
+    let p_to_p = a.intern_forall(nx, c_p, c_p, BinderInfo::Default);
+    let p_to_p_to_p = a.intern_forall(nx, c_p, p_to_p, BinderInfo::Default);
+    let hind_ty = a.intern_forall(nx, c_a, p_to_p_to_p, BinderInfo::Default);
+
+    let a_to_a = a.intern_forall(nx, c_a, c_a, BinderInfo::Default);
+    let a_to_a_to_a = a.intern_forall(nx, c_a, a_to_a, BinderInfo::Default);
+    let hlift_ty = a.intern_forall(nx, c_a, a_to_a_to_a, BinderInfo::Default);
+
+    let eq_a = {
+        let e = a.intern_const(eq_n, &[l1]);
+        a.intern_app(e, c_a)
+    };
+    let quot_a_eq = {
+        let q = a.intern_const(quot_n, &[l1]);
+        let q1 = a.intern_app(q, c_a);
+        a.intern_app(q1, eq_a)
+    };
+    let mk_rep = {
+        let mk = a.intern_const(quot_mk_n, &[l1]);
+        let m1 = a.intern_app(mk, c_a);
+        let m2 = a.intern_app(m1, eq_a);
+        a.intern_app(m2, c_rep)
+    };
+
+    for (name, ty) in [
+        (n_a, type0),
+        (n_p, prop),
+        (n_rep, c_a),
+        (n_a1, c_a),
+        (n_a2, c_a),
+        (n_p1, c_p),
+        (n_p2, c_p),
+        (n_hind, hind_ty),
+        (n_hlift, hlift_ty),
+        (n_qneut, quot_a_eq),
+    ] {
+        a.push_decl(Decl::Axiom {
+            name,
+            level_params: Box::default(),
+            ty,
+            is_unsafe: false,
+        });
+    }
+    a.push_decl(Decl::Definition {
+        name: n_wrap,
+        level_params: Box::default(),
+        ty: quot_a_eq,
+        val: mk_rep,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([n_wrap]),
+    });
+
+    // Respect proof for `Quot.lift`:
+    // `resp := fun (x y : A) (h : Eq A x y) =>
+    //    Eq.rec.{0, 1} A x (fun z _ => Eq.{1} (A -> A -> A) (h_lift x) (h_lift z))
+    //      (Eq.refl.{1} (A -> A -> A) (h_lift x)) y h`
+    let resp_expr = {
+        let eq_rec_01 = a.intern_const(eq_rec_n, &[l0, l1]);
+        let eq_1 = a.intern_const(eq_n, &[l1]);
+        let refl_1 = a.intern_const(eq_refl_n, &[l1]);
+        // Inside `fun (x y : A) (h : Eq A x y) => ...`: x=b2, y=b1, h=b0
+        let eq_a_x_y = {
+            let e1 = a.intern_app(eq_a, b1);
+            a.intern_app(e1, b0)
+        };
+        // Motive: `fun (z : A) (_ : Eq A x z) => Eq (A->A->A) (h_lift x) (h_lift z)`
+        // Inside motive: x=b4, z=b1, _=b0
+        let eq_a_x_z = {
+            let e1 = a.intern_app(eq_a, b3);
+            a.intern_app(e1, b0)
+        };
+        let mot_body = {
+            let fx = a.intern_app(c_hlift, b4);
+            let fz = a.intern_app(c_hlift, b1);
+            let e1 = a.intern_app(eq_1, a_to_a_to_a);
+            let e2 = a.intern_app(e1, fx);
+            a.intern_app(e2, fz)
+        };
+        let mot = {
+            let t = a.intern_lam(nx, eq_a_x_z, mot_body, BinderInfo::Default);
+            a.intern_lam(nx, c_a, t, BinderInfo::Default)
+        };
+        let minor = {
+            let fx = a.intern_app(c_hlift, b2);
+            let r1 = a.intern_app(refl_1, a_to_a_to_a);
+            a.intern_app(r1, fx)
+        };
+        let r1 = a.intern_app(eq_rec_01, c_a);
+        let r2 = a.intern_app(r1, b2);
+        let r3 = a.intern_app(r2, mot);
+        let r4 = a.intern_app(r3, minor);
+        let r5 = a.intern_app(r4, b1);
+        let r6 = a.intern_app(r5, b0);
+        let t = a.intern_lam(nx, eq_a_x_y, r6, BinderInfo::Default);
+        let t = a.intern_lam(nx, c_a, t, BinderInfo::Default);
+        a.intern_lam(nx, c_a, t, BinderInfo::Default)
+    };
+
+    let ind_motive = a.intern_lam(nx, quot_a_eq, p_to_p_to_p, BinderInfo::Default);
+    let ind_const = a.intern_const(quot_ind_n, &[l1]);
+    let lift_const = a.intern_const(quot_lift_n, &[l1, l1]);
+
+    // Build all Quot.ind test expressions (0 trailing, 2 trailing, direct/wrapped/neutral/missing)
+    let mk_ind = |a: &mut GlobalArena,
+                  major: Option<crate::types::ExprId>,
+                  extra: &[crate::types::ExprId]| {
+        let mut e = a.intern_app(ind_const, c_a);
+        e = a.intern_app(e, eq_a);
+        e = a.intern_app(e, ind_motive);
+        e = a.intern_app(e, c_hind);
+        if let Some(m) = major {
+            e = a.intern_app(e, m);
+        }
+        for &arg in extra {
+            e = a.intern_app(e, arg);
+        }
+        e
+    };
+    let ind_mk_0 = mk_ind(&mut a, Some(mk_rep), &[]);
+    let ind_mk_2 = mk_ind(&mut a, Some(mk_rep), &[c_p1, c_p2]);
+    let ind_wrap_2 = mk_ind(&mut a, Some(c_wrap), &[c_p1, c_p2]);
+    let ind_neut_2 = mk_ind(&mut a, Some(c_qneut), &[c_p1, c_p2]);
+    let ind_missing = mk_ind(&mut a, None, &[]);
+
+    let exp_ind_0 = a.intern_app(c_hind, c_rep);
+    let exp_ind_pq = {
+        let t = a.intern_app(exp_ind_0, c_p1);
+        a.intern_app(t, c_p2)
+    };
+    let exp_ind_qp = {
+        let t = a.intern_app(exp_ind_0, c_p2);
+        a.intern_app(t, c_p1)
+    };
+
+    // Build all Quot.lift test expressions (0 trailing, 2 trailing, direct/wrapped/neutral/missing)
+    let mk_lift = |a: &mut GlobalArena,
+                   major: Option<crate::types::ExprId>,
+                   extra: &[crate::types::ExprId]| {
+        let mut e = a.intern_app(lift_const, c_a);
+        e = a.intern_app(e, eq_a);
+        e = a.intern_app(e, a_to_a_to_a);
+        e = a.intern_app(e, c_hlift);
+        e = a.intern_app(e, resp_expr);
+        if let Some(m) = major {
+            e = a.intern_app(e, m);
+        }
+        for &arg in extra {
+            e = a.intern_app(e, arg);
+        }
+        e
+    };
+    let lift_mk_0 = mk_lift(&mut a, Some(mk_rep), &[]);
+    let lift_mk_2 = mk_lift(&mut a, Some(mk_rep), &[c_a1, c_a2]);
+    let lift_wrap_2 = mk_lift(&mut a, Some(c_wrap), &[c_a1, c_a2]);
+    let lift_neut_2 = mk_lift(&mut a, Some(c_qneut), &[c_a1, c_a2]);
+    let lift_missing = mk_lift(&mut a, None, &[]);
+
+    let exp_lift_0 = a.intern_app(c_hlift, c_rep);
+    let exp_lift_12 = {
+        let t = a.intern_app(exp_lift_0, c_a1);
+        a.intern_app(t, c_a2)
+    };
+    let exp_lift_21 = {
+        let t = a.intern_app(exp_lift_0, c_a2);
+        a.intern_app(t, c_a1)
+    };
+    let exp_lift_wrong_rep = {
+        let t = a.intern_app(c_hlift, c_a1);
+        let t = a.intern_app(t, c_rep);
+        a.intern_app(t, c_a2)
+    };
+
+    a.finalize_readonly();
+
+    // First verify the entire signature environment passes full kernel verification!
+    let (outcome, _) = crate::check_arena_v2(&a, crate::decl::CheckConfig::default());
+    assert!(
+        matches!(outcome, crate::types::KernelOutcome::Accepted),
+        "Quot.lift/Quot.ind fixture arena must pass full kernel check, got {outcome:?}"
+    );
+
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let nats = SharedNaturals::default();
+    let mut c = Check::new(&view, Primitives::new(&view), &nats);
+    c.limit = view.decls.len() as u32;
+
+    let ty_p = c.eval(c_p.0, 0).unwrap();
+    let ty_a = c.eval(c_a.0, 0).unwrap();
+    let ty_ppp = c.eval(p_to_p_to_p.0, 0).unwrap();
+    let ty_aaa = c.eval(a_to_a_to_a.0, 0).unwrap();
+
+    // Check types of every term before testing `Check::core` + `same_syntax`.
+    for (expr, expected_ty, label) in [
+        (ind_mk_0, ty_ppp, "ind_mk_0"),
+        (ind_mk_2, ty_p, "ind_mk_2"),
+        (ind_wrap_2, ty_p, "ind_wrap_2"),
+        (ind_neut_2, ty_p, "ind_neut_2"),
+        (lift_mk_0, ty_aaa, "lift_mk_0"),
+        (lift_mk_2, ty_a, "lift_mk_2"),
+        (lift_wrap_2, ty_a, "lift_wrap_2"),
+        (lift_neut_2, ty_a, "lift_neut_2"),
+    ] {
+        let val = c.eval(expr.0, 0).unwrap();
+        let inferred = c
+            .infer(val)
+            .unwrap_or_else(|e| panic!("infer failed for {label}: {e:?}"));
+        assert!(
+            c.eq(inferred, expected_ty).unwrap(),
+            "inferred type mismatch for {label}"
+        );
+    }
+
+    let v_exp_ind_0 = c.eval(exp_ind_0.0, 0).unwrap();
+    let v_exp_ind_pq = c.eval(exp_ind_pq.0, 0).unwrap();
+    let v_exp_ind_qp = c.eval(exp_ind_qp.0, 0).unwrap();
+
+    // Quot.ind (0 trailing, 2 trailing direct & wrapped, neutral & missing stay unreduced)
+    let v_ind_0 = c.eval(ind_mk_0.0, 0).unwrap();
+    let r_ind_0 = c.core(v_ind_0).unwrap();
+    assert!(c.same_syntax(r_ind_0, v_exp_ind_0).unwrap());
+
+    for (expr, label) in [(ind_mk_2, "ind_mk_2"), (ind_wrap_2, "ind_wrap_2")] {
+        let v = c.eval(expr.0, 0).unwrap();
+        let r = c.core(v).unwrap();
+        assert!(
+            c.same_syntax(r, v_exp_ind_pq).unwrap(),
+            "{label}: core reduction must produce `h_ind a_rep p_pf q_pf`"
+        );
+        assert!(
+            !c.same_syntax(r, v_exp_ind_qp).unwrap(),
+            "{label}: same_syntax must distinguish `(p_pf, q_pf)` from `(q_pf, p_pf)` despite Prop irrelevance"
+        );
+    }
+    let v_ind_neut = c.eval(ind_neut_2.0, 0).unwrap();
+    let r_ind_neut = c.core(v_ind_neut).unwrap();
+    assert!(c.same_syntax(r_ind_neut, v_ind_neut).unwrap());
+    let v_ind_miss = c.eval(ind_missing.0, 0).unwrap();
+    let r_ind_miss = c.core(v_ind_miss).unwrap();
+    assert!(c.same_syntax(r_ind_miss, v_ind_miss).unwrap());
+
+    let v_exp_lift_0 = c.eval(exp_lift_0.0, 0).unwrap();
+    let v_exp_lift_12 = c.eval(exp_lift_12.0, 0).unwrap();
+    let v_exp_lift_21 = c.eval(exp_lift_21.0, 0).unwrap();
+    let v_exp_lift_wrong = c.eval(exp_lift_wrong_rep.0, 0).unwrap();
+
+    // Quot.lift (0 trailing, 2 trailing direct & wrapped, neutral & missing stay unreduced)
+    let v_lift_0 = c.eval(lift_mk_0.0, 0).unwrap();
+    let r_lift_0 = c.core(v_lift_0).unwrap();
+    assert!(c.same_syntax(r_lift_0, v_exp_lift_0).unwrap());
+
+    for (expr, label) in [(lift_mk_2, "lift_mk_2"), (lift_wrap_2, "lift_wrap_2")] {
+        let v = c.eval(expr.0, 0).unwrap();
+        let r = c.core(v).unwrap();
+        assert!(
+            c.same_syntax(r, v_exp_lift_12).unwrap(),
+            "{label}: core reduction must produce `h_lift a_rep a1 a2`"
+        );
+        assert!(
+            !c.same_syntax(r, v_exp_lift_21).unwrap(),
+            "{label}: trailing arguments must preserve exact order `(a1, a2)`"
+        );
+        assert!(
+            !c.same_syntax(r, v_exp_lift_wrong).unwrap(),
+            "{label}: representative must precede trailing arguments"
+        );
+    }
+    let v_lift_neut = c.eval(lift_neut_2.0, 0).unwrap();
+    let r_lift_neut = c.core(v_lift_neut).unwrap();
+    assert!(c.same_syntax(r_lift_neut, v_lift_neut).unwrap());
+    let v_lift_miss = c.eval(lift_missing.0, 0).unwrap();
+    let r_lift_miss = c.core(v_lift_miss).unwrap();
+    assert!(c.same_syntax(r_lift_miss, v_lift_miss).unwrap());
 }

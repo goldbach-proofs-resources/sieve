@@ -31,15 +31,21 @@ fn build_arena_with_nat_and_chains(t_chain_len: u32, nat_chain_len: u32) -> Test
     let b2 = a.intern_bvar(2);
     let b3 = a.intern_bvar(3);
 
-    // Abstract type `T` with `c0`, `const_c0 x := c0`, and a transparent `delta` chain `d_*`.
+    // Abstract type `T` with `c0`, non-trivial 1-hop `const_c0 x := const_c0_inner x` (so
+    // `can_speculate_app` enters speculation unlike direct `NAME_FLAG_DEF_TRIVIAL` constants),
+    // and a transparent `delta` chain `d_*`.
     let nt = a.intern_name_str(NameId::ANONYMOUS, "T");
     let nc0 = a.intern_name_str(NameId::ANONYMOUS, "c0");
+    let nconst_inner = a.intern_name_str(NameId::ANONYMOUS, "const_c0_inner");
     let nconst = a.intern_name_str(NameId::ANONYMOUS, "const_c0");
     let et = a.intern_const(nt, &[]);
     let ec0 = a.intern_const(nc0, &[]);
+    let econst_inner = a.intern_const(nconst_inner, &[]);
     let econst = a.intern_const(nconst, &[]);
     let t_to_t = a.intern_forall(nx, et, et, BinderInfo::Default);
-    let const_body = a.intern_lam(nx, et, ec0, BinderInfo::Default);
+    let const_inner_body = a.intern_lam(nx, et, ec0, BinderInfo::Default);
+    let const_wrap_app = a.intern_app(econst_inner, b0);
+    let const_body = a.intern_lam(nx, et, const_wrap_app, BinderInfo::Default);
     a.push_decl(Decl::Axiom {
         name: nt,
         level_params: Box::default(),
@@ -53,11 +59,20 @@ fn build_arena_with_nat_and_chains(t_chain_len: u32, nat_chain_len: u32) -> Test
         is_unsafe: false,
     });
     a.push_decl(Decl::Definition {
+        name: nconst_inner,
+        level_params: Box::default(),
+        ty: t_to_t,
+        val: const_inner_body,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: vec![nconst_inner].into(),
+    });
+    a.push_decl(Decl::Definition {
         name: nconst,
         level_params: Box::default(),
         ty: t_to_t,
         val: const_body,
-        hints: ReducibilityHints::Regular(1),
+        hints: ReducibilityHints::Regular(2),
         safety: DefinitionSafety::Safe,
         all: vec![nconst].into(),
     });

@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process;
 use std::time::Instant;
 
-use flk_builtins_audit::{verify_builtins, BuiltinsPinWatchlist};
+use crate::builtins_audit::{verify_builtins, BuiltinsPinWatchlist};
 use flk_frontend::axiom_audit::{collect_transitive_axioms_core, LazyAxiomTracker, PagedBitset};
 use flk_frontend::daemon::{serve_stdio, CheckOutcome, CheckRequest, CheckResponse, DaemonBackend};
 use flk_frontend::fs_safe::{
@@ -15,7 +15,7 @@ use flk_frontend::fs_safe::{
 };
 use flk_frontend::parse::kproof::{
     decode_kproof_decls_detached_with_scratch, load_kproof_overlay_daemon_bytes_with_scratch,
-    load_kproof_overlay_daemon_with_demoted_bytes, KProofParseScratch,
+    load_kproof_overlay_daemon_with_demoted_bytes_with_scratch, KProofParseScratch,
     DEFAULT_MAX_KPROOF_FILE_BYTES,
 };
 use flk_frontend::parse::olean_loader::{ModuleClosureSummary, ReexportMergeDelta};
@@ -104,12 +104,15 @@ where
     })
 }
 
-pub(crate) fn name_needs_formatted_fallback(arena: &GlobalArena, mut nid: NameId) -> bool {
+pub(crate) fn names_need_formatted_fallback(
+    names: &flk_ir::arena::names::CompactNames,
+    mut nid: NameId,
+) -> bool {
     if nid == NameId::ANONYMOUS {
         return true;
     }
     loop {
-        match arena.names.get(nid) {
+        match names.get(nid) {
             Some(NameRef::Anonymous) => return false,
             Some(NameRef::Num { .. }) | None => return true,
             Some(NameRef::Str { parent, s }) => {
@@ -120,6 +123,10 @@ pub(crate) fn name_needs_formatted_fallback(arena: &GlobalArena, mut nid: NameId
             }
         }
     }
+}
+
+pub(crate) fn name_needs_formatted_fallback(arena: &GlobalArena, nid: NameId) -> bool {
+    names_need_formatted_fallback(&arena.names, nid)
 }
 
 const SANITIZED_KPROOF_IO_ERROR: &str = "kproof_io: failed to access kproof file";
@@ -316,7 +323,7 @@ fn decls_have_internal_const_ref(arena: &GlobalArena, decls: &[Decl]) -> bool {
         }
     };
 
-    let expr_len = arena.expr_packed.len();
+    let expr_len = arena.num_exprs();
     let mut stack: Vec<ExprId> = Vec::with_capacity(decls.len() * 2);
     let mut seen: FxHashSet<ExprId> = FxHashSet::default();
     for decl in decls {
@@ -936,7 +943,7 @@ pub(crate) struct KProofDaemonBackend {
 impl KProofDaemonBackend {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        arena: GlobalArena,
+        mut arena: GlobalArena,
         session: V2Session,
         default_threads: usize,
         default_allowed_axioms: Option<Vec<String>>,
@@ -946,6 +953,15 @@ impl KProofDaemonBackend {
         kproof_roots: Vec<PathBuf>,
         base_lazy_axioms: Option<LazyAxiomTracker>,
     ) -> Self {
+        if !arena.exprs.nodes.is_empty() {
+            arena.reserve_ephemeral_tail(1, 1, 1);
+        }
+        if arena.levels.len() > 1 {
+            arena.reserve_ephemeral_levels(1);
+        }
+        if !arena.decls.is_empty() {
+            arena.reserve_ephemeral_decls(1);
+        }
         let base_ckpt = arena.checkpoint();
         let base_name_to_decls = build_name_to_decls(&arena);
         let mut base_special_formatted_names: FxHashMap<String, Vec<usize>> = FxHashMap::default();
@@ -1103,11 +1119,12 @@ impl KProofDaemonBackend {
     ) -> CheckResponse {
         let mut kproof_root_names = Vec::new();
         let load_res = if let Some(lazy_tracker) = self.base_lazy_axioms.as_ref() {
-            load_kproof_overlay_daemon_with_demoted_bytes(
+            load_kproof_overlay_daemon_with_demoted_bytes_with_scratch(
                 bytes,
                 &mut self.arena,
                 &mut kproof_root_names,
                 Some(&lazy_tracker.demoted_theorem_slots),
+                &mut self.kproof_scratch,
             )
         } else {
             load_kproof_overlay_daemon_bytes_with_scratch(
@@ -1437,9 +1454,9 @@ impl DaemonBackend for KProofDaemonBackend {
                     continue;
                 }
 
-                let total_exprs = self.arena.expr_packed.len();
+                let total_exprs = self.arena.num_exprs();
                 let total_names = self.arena.names.len();
-                let staged_exprs = total_exprs - self.base_ckpt.exprs_len;
+                let staged_exprs = total_exprs - self.base_ckpt.exprs_len();
                 let exceeds_28bit = total_exprs >= MAX_28BIT_SAFE_EXPR_LIMIT
                     || total_names >= MAX_28BIT_SAFE_EXPR_LIMIT;
                 let pushes_over_chunk = !staged_items.is_empty()

@@ -7,13 +7,16 @@ license.workspace = true
 description = "CLI entrypoint and Linux seccomp/landlock sandbox for fast-lean-kernel"
 
 [features]
-default = ["compute-accel"]
+default = ["accel-vm", "builtins-audit"]
+accel-vm = ["flk-kernel/accel-vm"]
 compute-accel = ["flk-kernel/compute-accel"]
+builtins-audit = ["dep:flk-builtins-audit"]
+minimal-tcb = ["flk-kernel/minimal-tcb"]
 verify-caches = ["flk-kernel/verify-caches"]
 
 [dependencies]
 flk-ir = { workspace = true }
 flk-kernel = { workspace = true, features = ["native-io"] }
-flk-builtins-audit = { workspace = true }
+flk-builtins-audit = { workspace = true, optional = true }
 flk-frontend = { workspace = true, features = ["native-io"] }
 rustc-hash = { workspace = true }
