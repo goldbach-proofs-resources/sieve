@@ -589,6 +589,45 @@ impl<'a> Machine<'a> {
         None
     }
 
+    /// Zero-allocation inline 30-bit `NUM_TAG` fast path for binary `NatOp`s.
+    /// Exact Lean 4 `Nat` semantics (`div x 0 == 0`, `mod x 0 == x`, `boolean` guard);
+    /// returns `None` on overflow past `ID_MASK` or `Pow`/`Gcd` so callers fall back to `eval_nat_op`.
+    #[inline(always)]
+    pub(super) fn eval_nat_op_num_fast(&self, op: NatOp, a: T, b: T) -> Option<T> {
+        let x = a & ID_MASK;
+        let y = b & ID_MASK;
+        match op {
+            NatOp::Add => {
+                let z = x + y;
+                (z <= ID_MASK).then_some(NUM_TAG | z)
+            }
+            NatOp::Sub => Some(NUM_TAG | x.saturating_sub(y)),
+            NatOp::Mul => {
+                let z = u64::from(x) * u64::from(y);
+                (z <= u64::from(ID_MASK)).then_some(NUM_TAG | (z as u32))
+            }
+            NatOp::Div => Some(NUM_TAG | x.checked_div(y).unwrap_or(0)),
+            NatOp::Mod => Some(NUM_TAG | x.checked_rem(y).unwrap_or(x)),
+            NatOp::Beq => self.can_bool.then(|| self.boolean(x == y)).flatten(),
+            NatOp::Ble => self.can_bool.then(|| self.boolean(x <= y)).flatten(),
+            NatOp::And => Some(NUM_TAG | (x & y)),
+            NatOp::Or => Some(NUM_TAG | (x | y)),
+            NatOp::Xor => Some(NUM_TAG | (x ^ y)),
+            NatOp::Shr => Some(NUM_TAG | if y >= 32 { 0 } else { x >> y }),
+            NatOp::Shl => {
+                if x == 0 {
+                    Some(NUM_TAG)
+                } else if y < 30 {
+                    let z = u64::from(x) << y;
+                    (z <= u64::from(ID_MASK)).then_some(NUM_TAG | (z as u32))
+                } else {
+                    None
+                }
+            }
+            NatOp::Pow | NatOp::Gcd => None,
+        }
+    }
+
     pub(super) fn eval_nat_op(&mut self, op: NatOp, a: T, b: T) -> Option<T> {
         let a = self.deref(a);
         let b = self.deref(b);

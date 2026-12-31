@@ -6783,3 +6783,571 @@ fn ones_div_mod_and_sparse_masked_bitand_lru_exact() {
     }
     assert!(m.s.slab_sparse_cache.len() <= 8);
 }
+
+#[test]
+fn template_eval_nat_op_num_fast_edges_and_can_bool_guard() {
+    use crate::source::OwnedProgram;
+    use crate::{CheckPolicy, Primitives, SharedNaturals};
+
+    let mut fx = build_k_compute_arena();
+    fx.arena.finalize_readonly();
+    let owned = OwnedProgram::from_arena(&fx.arena, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&fx.arena);
+    let prim = Primitives::new_uncertified(&view);
+    let nats = SharedNaturals::default();
+    let limit = view.decls.len() as u32;
+    let mut scratch = ComputeScratch::default();
+
+    let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+    assert!(m.can_nat && m.can_bool);
+
+    // Exact Lean 4 `Nat` inline semantics: div/mod by 0, saturating sub, bitwise, shifts.
+    assert_eq!(
+        m.eval_nat_op_num_fast(NatOp::Div, NUM_TAG | 42, NUM_TAG),
+        Some(NUM_TAG)
+    );
+    assert_eq!(
+        m.eval_nat_op_num_fast(NatOp::Mod, NUM_TAG | 42, NUM_TAG),
+        Some(NUM_TAG | 42)
+    );
+    assert_eq!(
+        m.eval_nat_op_num_fast(NatOp::Div, NUM_TAG | 42, NUM_TAG | 5),
+        Some(NUM_TAG | 8)
+    );
+    assert_eq!(
+        m.eval_nat_op_num_fast(NatOp::Mod, NUM_TAG | 42, NUM_TAG | 5),
+        Some(NUM_TAG | 2)
+    );
+    assert_eq!(
+        m.eval_nat_op_num_fast(NatOp::Sub, NUM_TAG | 3, NUM_TAG | 10),
+        Some(NUM_TAG)
+    );
+    assert_eq!(
+        m.eval_nat_op_num_fast(NatOp::And, NUM_TAG | 0b1101, NUM_TAG | 0b1011),
+        Some(NUM_TAG | 0b1001)
+    );
+    assert_eq!(
+        m.eval_nat_op_num_fast(NatOp::Or, NUM_TAG | 0b1100, NUM_TAG | 0b0011),
+        Some(NUM_TAG | 0b1111)
+    );
+    assert_eq!(
+        m.eval_nat_op_num_fast(NatOp::Xor, NUM_TAG | 0b1100, NUM_TAG | 0b1010),
+        Some(NUM_TAG | 0b0110)
+    );
+    assert_eq!(
+        m.eval_nat_op_num_fast(NatOp::Shr, NUM_TAG | 32, NUM_TAG | 3),
+        Some(NUM_TAG | 4)
+    );
+    assert_eq!(
+        m.eval_nat_op_num_fast(NatOp::Shr, NUM_TAG | ID_MASK, NUM_TAG | 30),
+        Some(NUM_TAG)
+    );
+    assert_eq!(
+        m.eval_nat_op_num_fast(NatOp::Shl, NUM_TAG | 3, NUM_TAG | 4),
+        Some(NUM_TAG | 48)
+    );
+
+    // Overflow past `ID_MASK` (`(1 << 30) - 1`) MUST return `None` so callers fall back to `eval_nat_op`.
+    assert_eq!(
+        m.eval_nat_op_num_fast(NatOp::Add, NUM_TAG | ID_MASK, NUM_TAG | 1),
+        None
+    );
+    assert_eq!(
+        m.eval_nat_op_num_fast(NatOp::Mul, NUM_TAG | (1 << 16), NUM_TAG | (1 << 16)),
+        None
+    );
+    assert_eq!(
+        m.eval_nat_op_num_fast(NatOp::Shl, NUM_TAG | 1, NUM_TAG | 30),
+        None
+    );
+    assert_eq!(
+        m.eval_nat_op_num_fast(NatOp::Pow, NUM_TAG | 2, NUM_TAG | 3),
+        None
+    );
+    assert_eq!(
+        m.eval_nat_op_num_fast(NatOp::Gcd, NUM_TAG | 12, NUM_TAG | 8),
+        None
+    );
+    // Fallback `eval_nat_op` produces exact wide result on overflow.
+    let ov_add = m
+        .eval_nat_op(NatOp::Add, NUM_TAG | ID_MASK, NUM_TAG | 1)
+        .unwrap();
+    assert_eq!(m.as_u64(ov_add), Some(u64::from(ID_MASK) + 1));
+
+    // `Beq` / `Ble` respect `can_bool` fail-closed guard.
+    assert_eq!(
+        m.eval_nat_op_num_fast(NatOp::Beq, NUM_TAG | 7, NUM_TAG | 7),
+        Some(DATA0_TAG | fx.btrue.0)
+    );
+    assert_eq!(
+        m.eval_nat_op_num_fast(NatOp::Ble, NUM_TAG | 7, NUM_TAG | 6),
+        Some(DATA0_TAG | prim.no)
+    );
+    m.can_bool = false;
+    assert_eq!(
+        m.eval_nat_op_num_fast(NatOp::Beq, NUM_TAG | 7, NUM_TAG | 7),
+        None,
+        "Beq MUST fail closed when can_bool == false"
+    );
+    assert_eq!(
+        m.eval_nat_op_num_fast(NatOp::Ble, NUM_TAG | 6, NUM_TAG | 7),
+        None,
+        "Ble MUST fail closed when can_bool == false"
+    );
+}
+
+#[test]
+fn template_try_dispatch_switch_fast_and_lam_fast_index() {
+    use crate::source::OwnedProgram;
+    use crate::{CheckPolicy, Primitives, SharedNaturals};
+
+    let mut fx = build_k_compute_arena();
+    fx.arena.finalize_readonly();
+    let owned = OwnedProgram::from_arena(&fx.arena, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&fx.arena);
+    let prim = Primitives::new_uncertified(&view);
+    let nats = SharedNaturals::default();
+    let limit = view.decls.len() as u32;
+    let mut scratch = ComputeScratch::default();
+    let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+
+    // Build a synthetic `TemplateStore` covering 2-arm (`Nat`), 3-arm (`Data1`/`Data2`/`Data`),
+    // and strict-identity (`arms_len == 0`) switches.
+    let mut store = TemplateStore::default();
+    let c0 = fx.btrue.0;
+    let c1 = fx.intro.0;
+    let c2 = fx.fin_mk.0;
+    let c3 = fx.quot_mk.0;
+    store.arms.extend_from_slice(&[
+        SwitchArm {
+            ctor: prim.zero,
+            fields: 0,
+            field_dst_reg: 0,
+            block: 10,
+        },
+        SwitchArm {
+            ctor: prim.succ,
+            fields: 1,
+            field_dst_reg: 3,
+            block: 11,
+        },
+        SwitchArm {
+            ctor: c0,
+            fields: 0,
+            field_dst_reg: 0,
+            block: 20,
+        },
+        SwitchArm {
+            ctor: c1,
+            fields: 1,
+            field_dst_reg: 4,
+            block: 21,
+        },
+        SwitchArm {
+            ctor: c2,
+            fields: 2,
+            field_dst_reg: 5,
+            block: 22,
+        },
+        SwitchArm {
+            ctor: c3,
+            fields: 3,
+            field_dst_reg: 7,
+            block: 23,
+        },
+    ]);
+    let sw_nat = TemplateSwitch {
+        major_reg: 0,
+        cap_start: 0,
+        cap_len: 0,
+        arms_start: 0,
+        arms_len: 2,
+    };
+    let sw_multi = TemplateSwitch {
+        major_reg: 0,
+        cap_start: 0,
+        cap_len: 0,
+        arms_start: 2,
+        arms_len: 4,
+    };
+    let sw_strict = TemplateSwitch {
+        major_reg: 2,
+        cap_start: 0,
+        cap_len: 0,
+        arms_start: 99,
+        arms_len: 0,
+    };
+
+    let mut regs = [0u32; MAX_TCO_REGS];
+    // `NUM_TAG` 0 and >0
+    assert_eq!(
+        m.try_dispatch_switch_fast(&store, sw_nat, NUM_TAG, &mut regs),
+        Some(10)
+    );
+    assert_eq!(
+        m.try_dispatch_switch_fast(&store, sw_nat, NUM_TAG | 9, &mut regs),
+        Some(11)
+    );
+    assert_eq!(regs[3], NUM_TAG | 8);
+
+    // `DATA0_TAG`, `Data1`, `Data2`, `Data` (3 fields stored reversed in `packed`)
+    assert_eq!(
+        m.try_dispatch_switch_fast(&store, sw_multi, DATA0_TAG | c0, &mut regs),
+        Some(20)
+    );
+    let d1 = m.alloc(Cell::Data1(c1, NUM_TAG | 77)).unwrap();
+    assert_eq!(
+        m.try_dispatch_switch_fast(&store, sw_multi, d1, &mut regs),
+        Some(21)
+    );
+    assert_eq!(regs[4], NUM_TAG | 77);
+
+    let d2 = m
+        .alloc(Cell::Data2(c2, NUM_TAG | 11, NUM_TAG | 22))
+        .unwrap();
+    assert_eq!(
+        m.try_dispatch_switch_fast(&store, sw_multi, d2, &mut regs),
+        Some(22)
+    );
+    assert_eq!((regs[5], regs[6]), (NUM_TAG | 11, NUM_TAG | 22));
+
+    let f3 = Fields::append(
+        &mut m.s.packed,
+        &[NUM_TAG | 300, NUM_TAG | 200, NUM_TAG | 100],
+    )
+    .unwrap();
+    let d3 = m.alloc(Cell::Data(c3, f3)).unwrap();
+    assert_eq!(
+        m.try_dispatch_switch_fast(&store, sw_multi, d3, &mut regs),
+        Some(23)
+    );
+    assert_eq!(
+        (regs[7], regs[8], regs[9]),
+        (NUM_TAG | 100, NUM_TAG | 200, NUM_TAG | 300)
+    );
+
+    // Strict-identity (`arms_len == 0`) accepts `NUM_TAG` and rejects `Cell::Wide`.
+    assert_eq!(
+        m.try_dispatch_switch_fast(&store, sw_strict, NUM_TAG | 55, &mut regs),
+        Some(99)
+    );
+    assert_eq!(regs[2], NUM_TAG | 55);
+    let wide = m.alloc(Cell::Wide(1u64 << 40)).unwrap();
+    assert_eq!(
+        m.try_dispatch_switch_fast(&store, sw_strict, wide, &mut regs),
+        None
+    );
+    assert_eq!(regs[2], NUM_TAG | 55);
+    assert_eq!(
+        m.try_dispatch_switch_fast(&store, sw_nat, wide, &mut regs),
+        None
+    );
+
+    // `TemplateStore::lam_fast_index`: insert, hit, uncompilable, collision fallback, clear.
+    let dummy_def = CompiledDef {
+        arity: 1,
+        min_limit: 0,
+        entry_block: 0,
+        need_can_nat: false,
+        need_can_bool: false,
+        need_string_canonical: false,
+        need_byte_array_valid: false,
+        memoizable: false,
+    };
+    let id_a = store.insert_compiled_lam(100, 2, dummy_def);
+    assert!(matches!(
+        store.lookup_lam(100, 2),
+        TemplateLookup::Compiled(id) if id == id_a
+    ));
+    assert!(matches!(store.lookup_lam(100, 3), TemplateLookup::Unknown));
+    store.mark_uncompilable_lam(200, 1);
+    assert!(matches!(
+        store.lookup_lam(200, 1),
+        TemplateLookup::Uncompilable
+    ));
+    // Force a direct-mapped slot collision and verify fallback to `lam_by_body` stays exact.
+    let target_slot = TemplateStore::lam_fast_slot(100, 2);
+    let mut collider = 101u32;
+    while TemplateStore::lam_fast_slot(collider, 2) != target_slot {
+        collider += 1;
+    }
+    let id_b = store.insert_compiled_lam(collider, 2, dummy_def);
+    assert!(matches!(
+        store.lookup_lam(collider, 2),
+        TemplateLookup::Compiled(id) if id == id_b
+    ));
+    assert!(matches!(
+        store.lookup_lam(100, 2),
+        TemplateLookup::Compiled(id) if id == id_a
+    ));
+    store.clear();
+    assert!(matches!(store.lookup_lam(100, 2), TemplateLookup::Unknown));
+    assert!(matches!(store.lookup_lam(200, 1), TemplateLookup::Unknown));
+}
+
+#[test]
+fn template_idem_lam_erased_lam_thunk_entry_and_uncacheable_cooldown() {
+    use super::template::{CompileOutcome, EnterTarget, TemplateExit};
+    use crate::source::OwnedProgram;
+    use crate::types::{BinderInfo, Decl, DefinitionSafety, LevelId, NameId, ReducibilityHints};
+    use crate::{CheckPolicy, Primitives, SharedNaturals};
+
+    let mut fx = build_k_compute_arena();
+    let a = &mut fx.arena;
+    let l0 = LevelId::ZERO;
+    let prop = a.intern_sort(l0);
+    let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+    let b0 = a.intern_bvar(0);
+    let b1 = a.intern_bvar(1);
+    let b2 = a.intern_bvar(2);
+    let nat_c = a.intern_const(fx.nat, &[]);
+    let add_c = a.intern_const(fx.nat_add, &[]);
+    let true_c = a.intern_const(fx.btrue, &[]);
+    let n1 = a.intern_nat_u64(1);
+
+    // Proof theorem `proof_erased : Nat -> True` (not a rec major -> erased!).
+    let pf_thm_n = a.intern_name_str(NameId::ANONYMOUS, "proof_erased");
+    let pf_thm_ty = a.intern_forall(nx, nat_c, prop, BinderInfo::Default);
+    let intro_c = a.intern_const(fx.intro, &[]);
+    let pf_thm_val = a.intern_lam(nx, nat_c, intro_c, BinderInfo::Default);
+    a.push_decl(Decl::Theorem {
+        name: pf_thm_n,
+        level_params: Box::default(),
+        ty: pf_thm_ty,
+        val: pf_thm_val,
+        all: Box::new([pf_thm_n]),
+    });
+    let pf_thm_c = a.intern_const(pf_thm_n, &[]);
+
+    // `wrap_idem (f : Nat -> Prop -> Nat) := Fin.mk 0 (λ x h => f x (proof_erased x)) 0`
+    // (wrapped in `Fin.mk` so top-level `compile` has `arity = 1` and compiles the inner lambda
+    // via `TemplateOp::Lam` with `idem_tag != 0`!)
+    let fn_ty = {
+        let p_to_nat = a.intern_forall(nx, prop, nat_c, BinderInfo::Default);
+        a.intern_forall(nx, nat_c, p_to_nat, BinderInfo::Default)
+    };
+    let fin_mk_c = a.intern_const(fx.fin_mk, &[]);
+    let n0 = a.intern_nat_u64(0);
+    let wrap_idem_n = a.intern_name_str(NameId::ANONYMOUS, "wrap_idem");
+    let wrap_idem_rhs = {
+        let pf_x = a.intern_app(pf_thm_c, b1);
+        let f_x = a.intern_app(b2, b1);
+        let body = a.intern_app(f_x, pf_x);
+        let l_h = a.intern_lam(nx, prop, body, BinderInfo::Default);
+        let l_x = a.intern_lam(nx, nat_c, l_h, BinderInfo::Default);
+        let b_1 = a.intern_app(fin_mk_c, n0);
+        let b_2 = a.intern_app(b_1, l_x);
+        let boxed = a.intern_app(b_2, n0);
+        a.intern_lam(nx, fn_ty, boxed, BinderInfo::Default)
+    };
+    let wrap_idem_ty = a.intern_forall(nx, fn_ty, fn_ty, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: wrap_idem_n,
+        level_params: Box::default(),
+        ty: wrap_idem_ty,
+        val: wrap_idem_rhs,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([wrap_idem_n]),
+    });
+
+    // `wrap_non_idem (f : Nat -> Prop -> Nat) := Fin.mk 0 (λ x h => f (Nat.add x 1) (proof_erased x)) 0`
+    let wrap_non_idem_n = a.intern_name_str(NameId::ANONYMOUS, "wrap_non_idem");
+    let wrap_non_idem_rhs = {
+        let add_b1 = a.intern_app(add_c, b1);
+        let x_plus_1 = a.intern_app(add_b1, n1);
+        let pf_x = a.intern_app(pf_thm_c, b1);
+        let f_x = a.intern_app(b2, x_plus_1);
+        let body = a.intern_app(f_x, pf_x);
+        let l_h = a.intern_lam(nx, prop, body, BinderInfo::Default);
+        let l_x = a.intern_lam(nx, nat_c, l_h, BinderInfo::Default);
+        let b_1 = a.intern_app(fin_mk_c, n0);
+        let b_2 = a.intern_app(b_1, l_x);
+        let boxed = a.intern_app(b_2, n0);
+        a.intern_lam(nx, fn_ty, boxed, BinderInfo::Default)
+    };
+    a.push_decl(Decl::Definition {
+        name: wrap_non_idem_n,
+        level_params: Box::default(),
+        ty: wrap_idem_ty,
+        val: wrap_non_idem_rhs,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([wrap_non_idem_n]),
+    });
+
+    // `mk_erased_lam (n : Nat) := Fin.mk n n (λ k => proof_erased k)`
+    // Verifies erased-body `TAG_LAM` compiles to `TemplateOp::Imm(0)` instead of `TemplateOp::Lam`.
+    let mk_erased_n = a.intern_name_str(NameId::ANONYMOUS, "mk_erased_lam");
+    let mk_erased_rhs = {
+        let pf_b0 = a.intern_app(pf_thm_c, b0);
+        let pf_lam = a.intern_lam(nx, nat_c, pf_b0, BinderInfo::Default);
+        let f_mk = a.intern_const(fx.fin_mk, &[]);
+        let e = a.intern_app(f_mk, b0);
+        let e = a.intern_app(e, b0);
+        let e = a.intern_app(e, pf_lam);
+        a.intern_lam(nx, nat_c, e, BinderInfo::Default)
+    };
+    let nat_to_nat = a.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: mk_erased_n,
+        level_params: Box::default(),
+        ty: nat_to_nat,
+        val: mk_erased_rhs,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([mk_erased_n]),
+    });
+
+    // `inc1 (n : Nat) := Nat.add n 1` (for `try_enter_thunk_or_app` direct thunk entry test).
+    let inc1_n = a.intern_name_str(NameId::ANONYMOUS, "inc1");
+    let inc1_rhs = {
+        let add_b0 = a.intern_app(add_c, b0);
+        let body = a.intern_app(add_b0, n1);
+        a.intern_lam(nx, nat_c, body, BinderInfo::Default)
+    };
+    a.push_decl(Decl::Definition {
+        name: inc1_n,
+        level_params: Box::default(),
+        ty: nat_to_nat,
+        val: inc1_rhs,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([inc1_n]),
+    });
+    let inc1_c = a.intern_const(inc1_n, &[]);
+    let inc1_app_b0 = a.intern_app(inc1_c, b0);
+    let _ = true_c;
+
+    a.finalize_readonly();
+    let owned = OwnedProgram::from_arena(&fx.arena, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&fx.arena);
+    let prim = Primitives::new_uncertified(&view);
+    let nats = SharedNaturals::default();
+    let limit = view.decls.len() as u32;
+    let mut scratch = ComputeScratch::default();
+    let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+    m.s.templates = Some(Box::new(TemplateStore::default()));
+
+    // 1. `wrap_idem` collapses `F(F(f)) == F(f)` to the exact same `Cell::Lam` cell id,
+    //    while `wrap_non_idem` MUST allocate a fresh `Cell::Lam` cell!
+    let w_ix = view.by_name[wrap_idem_n.0 as usize];
+    let wn_ix = view.by_name[wrap_non_idem_n.0 as usize];
+    assert!(matches!(
+        m.compile_def_into_store(wrap_idem_n.0, w_ix, wrap_idem_rhs.0),
+        CompileOutcome::Compiled(_)
+    ));
+    assert!(matches!(
+        m.compile_def_into_store(wrap_non_idem_n.0, wn_ix, wrap_non_idem_rhs.0),
+        CompileOutcome::Compiled(_)
+    ));
+    // Verify `wrap_idem` emitted `TemplateOp::Lam` with non-zero `idem_tag` and `wrap_non_idem` has `idem_tag == 0`.
+    {
+        let store = m.s.templates.as_ref().unwrap();
+        let TemplateLookup::Compiled(wid) = store.lookup(wrap_idem_n.0) else {
+            panic!("wrap_idem must compile");
+        };
+        let wblk = store.blocks[store.defs[wid as usize].entry_block as usize];
+        let wops = &store.ops[wblk.ops_start as usize..][..wblk.ops_len as usize];
+        assert!(
+            wops.iter()
+                .any(|op| matches!(*op, TemplateOp::Lam(_, _, meta) if (meta >> 8) != 0)),
+            "wrap_idem must set idem_tag in TemplateOp::Lam"
+        );
+        let TemplateLookup::Compiled(wnid) = store.lookup(wrap_non_idem_n.0) else {
+            panic!("wrap_non_idem must compile");
+        };
+        let wnblk = store.blocks[store.defs[wnid as usize].entry_block as usize];
+        let wnops = &store.ops[wnblk.ops_start as usize..][..wnblk.ops_len as usize];
+        assert!(
+            wnops
+                .iter()
+                .any(|op| matches!(*op, TemplateOp::Lam(_, _, meta) if (meta >> 8) == 0)),
+            "wrap_non_idem MUST NOT set idem_tag"
+        );
+    }
+    let f0 = m.alloc(Cell::Lam(inc1_rhs.0, 0)).unwrap();
+    let app_w1 = m.alloc(Cell::App(SYM_TAG | wrap_idem_n.0, f0)).unwrap();
+    let box_f1 = m.drive::<false>(Control::Atom(app_w1)).unwrap();
+    let Cell::Data2(_, f1, _) = m.s.cells[box_f1 as usize] else {
+        panic!("expected Fin.mk box from wrap_idem");
+    };
+    let app_w2 = m.alloc(Cell::App(SYM_TAG | wrap_idem_n.0, f1)).unwrap();
+    let box_f2 = m.drive::<false>(Control::Atom(app_w2)).unwrap();
+    let Cell::Data2(_, f2, _) = m.s.cells[box_f2 as usize] else {
+        panic!("expected Fin.mk box from wrap_idem(f1)");
+    };
+    assert_eq!(f1, f2, "idempotent wrapper F(F(f)) must reuse F(f) cell");
+
+    let app_n1 = m.alloc(Cell::App(SYM_TAG | wrap_non_idem_n.0, f0)).unwrap();
+    let box_g1 = m.drive::<false>(Control::Atom(app_n1)).unwrap();
+    let Cell::Data2(_, g1, _) = m.s.cells[box_g1 as usize] else {
+        panic!("expected Fin.mk box from wrap_non_idem");
+    };
+    let app_n2 = m.alloc(Cell::App(SYM_TAG | wrap_non_idem_n.0, g1)).unwrap();
+    let box_g2 = m.drive::<false>(Control::Atom(app_n2)).unwrap();
+    let Cell::Data2(_, g2, _) = m.s.cells[box_g2 as usize] else {
+        panic!("expected Fin.mk box from wrap_non_idem(g1)");
+    };
+    assert_ne!(g1, g2, "non-idempotent wrapper MUST NOT collapse");
+
+    // 2. Erased-body `TAG_LAM` compiles to `TemplateOp::Imm(0)` (zero `TemplateOp::Lam`).
+    let mke_ix = view.by_name[mk_erased_n.0 as usize];
+    let CompileOutcome::Compiled(mke_id) =
+        m.compile_def_into_store(mk_erased_n.0, mke_ix, mk_erased_rhs.0)
+    else {
+        panic!("mk_erased_lam must compile");
+    };
+    {
+        let store = m.s.templates.as_ref().unwrap();
+        let blk = store.blocks[store.defs[mke_id as usize].entry_block as usize];
+        let ops = &store.ops[blk.ops_start as usize..][..blk.ops_len as usize];
+        assert!(
+            !ops.iter().any(|op| matches!(*op, TemplateOp::Lam(..))),
+            "erased-body lambda must compile to Imm(0), not TemplateOp::Lam"
+        );
+    }
+
+    // 3. `try_enter_thunk_or_app` enters compiled `Cell::Thunk(inc1 #0, Slot(41, 0))` directly
+    //    and marks `target` with `begin_value_update` (`Cell::Busy` -> `Cell::Alias(42)`).
+    let inc_ix = view.by_name[inc1_n.0 as usize];
+    assert!(matches!(
+        m.compile_def_into_store(inc1_n.0, inc_ix, inc1_rhs.0),
+        CompileOutcome::Compiled(_)
+    ));
+    let env_41 = m.alloc(Cell::Slot(NUM_TAG | 41, 0)).unwrap();
+    let thunk = m.alloc(Cell::Thunk(inc1_app_b0.0, env_41)).unwrap();
+    let mut regs = [0u32; MAX_TCO_REGS];
+    let templates = m.s.templates.take().unwrap();
+    let entered = m.try_enter_thunk_or_app(&templates, thunk, &mut regs);
+    let EnterTarget::Jump(entry_blk) = entered else {
+        panic!("expected direct Jump into compiled inc1 template");
+    };
+    assert_eq!(regs[0], NUM_TAG | 41);
+    assert!(matches!(m.s.cells[thunk as usize], Cell::Busy));
+    let TemplateExit::Control(Control::Atom(res)) =
+        m.run_template_inner(&templates, entry_blk, &mut regs)
+    else {
+        panic!("expected Control::Atom result from inc1");
+    };
+    m.s.templates = Some(templates);
+    assert_eq!(res, NUM_TAG | 42);
+    assert!(
+        matches!(m.s.cells[thunk as usize], Cell::Alias(v) if v == (NUM_TAG | 42)),
+        "thunk must be memoized in-place as Cell::Alias(42)"
+    );
+
+    // 4. `try_probe_answer_args` counts uncacheable args (`0`) toward `ANS_FN_PROBE_WINDOW`
+    //    and activates cooldown instead of probing forever.
+    let probe_fn = inc1_n.0;
+    let slot = (probe_fn.wrapping_mul(0x9e37_79b1) >> 24) as usize;
+    for _ in 0..ANS_FN_PROBE_WINDOW {
+        assert_eq!(m.try_probe_answer_args(probe_fn, &[0]), None);
+    }
+    assert_eq!(
+        m.s.ans_fn_stats[slot].cooldown, ANS_FN_INITIAL_BACKOFF,
+        "uncacheable args must trigger adaptive cooldown after ANS_FN_PROBE_WINDOW calls"
+    );
+    assert_eq!(m.try_probe_answer_args(probe_fn, &[0]), None);
+    assert_eq!(m.s.ans_fn_stats[slot].cooldown, ANS_FN_INITIAL_BACKOFF - 1);
+}
