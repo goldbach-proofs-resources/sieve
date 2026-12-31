@@ -592,13 +592,19 @@ fn malformed_cyclic_expr_name_level_graphs() {
         assert_format_err(&bytes, "cyclic level_params List");
     }
 
-    // 6. Unreachable cycle sitting inside the region must still be rejected.
+    // 6. Framing-only `scan_segment` validates every object's framing/tag/size/rc across the
+    //    region, while pointer targets and cycles are validated strictly on reachable traversal
+    //    from `ModuleData` roots (matching Lean's `EnvExtensionEntry` / framing-only string policy).
+    //    An unreachable framing-valid orphan cycle is therefore never dereferenced (0 decls loaded),
+    //    whereas any unreachable framing-invalid object is still rejected.
     {
         let mut b = CompactBuilder::new(2, 1);
         let orphan = b.ctor(0, &[1], &[]);
         b.patch_word(orphan, 8, orphan);
         let bytes = b.finish_with_consts(&[]);
-        assert_format_err(&bytes, "unreachable cycle in compact region");
+        let mut arena = GlobalArena::new();
+        let sum = load_olean_into_arena(&bytes, &mut arena).unwrap();
+        assert_eq!((sum.constants, sum.expr_nodes, sum.imports), (0, 0, 0));
     }
 
     // 7. Valid forward-edge diamond DAG (parent emitted BEFORE child) MUST succeed.
@@ -618,6 +624,187 @@ fn malformed_cyclic_expr_name_level_graphs() {
         let sum = load_olean_into_arena(&bytes, &mut arena).unwrap();
         assert_eq!(sum.constants, 1);
         assert_eq!(sum.expr_nodes, 3); // Sort, mid_app, parent_app
+    }
+}
+
+#[test]
+fn reachable_pointer_validation_mid_object_all_cycles_and_rec_iter_handoff() {
+    // 1. Mid-object pointers inside reachable Name::Str (string interior), Level::Succ (level interior),
+    //    Expr::Const level list (cons interior), and Expr::Lit(Nat) (mpz interior).
+    {
+        let mut b = CompactBuilder::new(2, 1);
+        let s = b.string("hello_world");
+        let n = b.ctor(1, &[1, s + 8], &[0; 8]); // points inside String header
+        let ty = b.expr_sort(1);
+        let ax = b.axiom_info(n, 1, ty, 0);
+        assert_format_err(&b.finish_with_consts(&[(n, ax)]), "mid-String pointer");
+    }
+    {
+        let mut b = CompactBuilder::new(2, 1);
+        let n = b.name_str(1, "MidLvl");
+        let u = b.ctor(1, &[1], &[0; 8]);
+        let bad_u = b.ctor(1, &[u + 8], &[0; 8]); // interior of Level::Succ
+        let ty = b.expr_sort(bad_u);
+        let ax = b.axiom_info(n, 1, ty, 0);
+        assert_format_err(&b.finish_with_consts(&[(n, ax)]), "mid-Level pointer");
+    }
+    {
+        let mut b = CompactBuilder::new(2, 1);
+        let n = b.name_str(1, "MidConstLvlList");
+        let cell = b.cons(1, 1);
+        let c = b.ctor(4, &[n, cell + 8], &[0; 8]); // interior of Cons cell
+        let ax = b.axiom_info(n, 1, c, 0);
+        assert_format_err(
+            &b.finish_with_consts(&[(n, ax)]),
+            "mid-List pointer in Expr::Const",
+        );
+    }
+    {
+        let mut b = CompactBuilder::new(2, 1);
+        let n = b.name_str(1, "MidMpz");
+        let mpz = b.mpz_gmp(1, 1, None, &[1u64 << 63]);
+        let lit = b.expr_lit_nat(mpz + 8); // interior of MPZ
+        let ax = b.axiom_info(n, 1, lit, 0);
+        assert_format_err(&b.finish_with_consts(&[(n, ax)]), "mid-MPZ pointer");
+    }
+
+    // 2. Cycles through Expr::Lam, Expr::ForallE, Expr::LetE, Expr::MData, Expr::Proj.
+    for (label, build_cycle) in [
+        (
+            "cyclic Expr::Lam",
+            (|b: &mut CompactBuilder, s: u64| {
+                let e = b.ctor(6, &[1, s, s], &[0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                b.patch_word(e, 24, e); // body -> self
+                e
+            }) as fn(&mut CompactBuilder, u64) -> u64,
+        ),
+        ("cyclic Expr::ForallE", |b, s| {
+            let e = b.ctor(7, &[1, s, s], &[0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            b.patch_word(e, 16, e); // domain -> self
+            e
+        }),
+        ("cyclic Expr::LetE", |b, s| {
+            let e = b.ctor(8, &[1, s, s, s], &[0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            b.patch_word(e, 24, e); // val -> self
+            e
+        }),
+        ("cyclic Expr::MData", |b, s| {
+            let e = b.ctor(10, &[1, s], &[0; 8]);
+            b.patch_word(e, 16, e); // inner -> self
+            e
+        }),
+        ("cyclic Expr::Proj", |b, s| {
+            let sn = b.name_str(1, "S");
+            let e = b.ctor(11, &[sn, 1, s], &[0; 8]);
+            b.patch_word(e, 24, e); // inner -> self
+            e
+        }),
+    ] {
+        let mut b = CompactBuilder::new(2, 1);
+        let n = b.name_str(1, "Cyc");
+        let s = b.expr_sort(1);
+        let cyc = build_cycle(&mut b, s);
+        let ax = b.axiom_info(n, 1, cyc, 0);
+        assert_format_err(&b.finish_with_consts(&[(n, ax)]), label);
+    }
+
+    // 3. Cyclic List in Expr::Const levels (1-node self-cycle & 20-node Brent cycle).
+    for cycle_len in [1usize, 20] {
+        let mut b = CompactBuilder::new(2, 1);
+        let n = b.name_str(1, "CycConstLvls");
+        let mut nodes = Vec::with_capacity(cycle_len);
+        for _ in 0..cycle_len {
+            nodes.push(b.cons(1, 1));
+        }
+        for i in 0..cycle_len {
+            b.patch_word(nodes[i], 16, nodes[(i + 1) % cycle_len]);
+        }
+        let c = b.ctor(4, &[n, nodes[0]], &[0; 8]);
+        let ax = b.axiom_info(n, 1, c, 0);
+        assert_format_err(
+            &b.finish_with_consts(&[(n, ax)]),
+            &format!("cyclic Expr::Const level list (len={cycle_len})"),
+        );
+    }
+
+    // 4. Cyclic Recursor.rules list (1-node & 20-node cycle).
+    for cycle_len in [1usize, 20] {
+        let mut b = CompactBuilder::new(2, 1);
+        let ind_n = b.name_str(1, "MyRecInd");
+        let rec_n = b.name_str(ind_n, "rec");
+        let ty = b.expr_sort(1);
+        let common = b.ctor(0, &[rec_n, 1, ty], &[]);
+        let all = b.cons(ind_n, 1);
+        let rule = b.ctor(0, &[ind_n, 1, ty], &[]);
+        let mut cells = Vec::with_capacity(cycle_len);
+        for _ in 0..cycle_len {
+            cells.push(b.cons(rule, 1));
+        }
+        for i in 0..cycle_len {
+            b.patch_word(cells[i], 16, cells[(i + 1) % cycle_len]);
+        }
+        // RecursorVal: [common, all, numParams=0, numIndices=0, numMotives=0, numMinors=0, rules]
+        let rec_val = b.ctor(0, &[common, all, 1, 1, 1, 1, cells[0]], &[0, 0]);
+        let rec_info = b.ctor(7, &[rec_val], &[]);
+        assert_format_err(
+            &b.finish_with_consts(&[(rec_n, rec_info)]),
+            &format!("cyclic Recursor.rules list (len={cycle_len})"),
+        );
+    }
+
+    // 5. Deep 320-node backward chain (crosses `MAX_LOWER_REC_DEPTH = 256` into iterative handoff)
+    //    succeeds when acyclic, AND rejects cleanly when the deepest node loops back to the root!
+    {
+        let mut b = CompactBuilder::new(2, 1);
+        let n = b.name_str(1, "DeepHandoff");
+        let leaf = b.expr_sort(1);
+        let mut chain = Vec::with_capacity(320);
+        let mut cur = leaf;
+        for _ in 0..320 {
+            cur = b.ctor(5, &[cur, leaf], &[0; 8]);
+            chain.push(cur);
+        }
+        let ax = b.axiom_info(n, 1, cur, 0);
+        let ok_bytes = b.finish_with_consts(&[(n, ax)]);
+        let mut arena = GlobalArena::new();
+        let sum = load_olean_into_arena(&ok_bytes, &mut arena).unwrap();
+        assert_eq!(sum.constants, 1);
+        assert_eq!(sum.expr_nodes, 321);
+
+        // Close loop from bottom (`chain[0]`, past depth 256) back to top (`chain[319]`).
+        let mut cyclic = ok_bytes;
+        let off = (chain[0] - BASE) as usize + 8;
+        cyclic[off..off + 8].copy_from_slice(&chain[319].to_le_bytes());
+        assert_format_err(&cyclic, "320-deep recursive->iterative handoff cycle");
+    }
+
+    // 6. Multi-role object (same compact-region ctor referenced as BOTH Level::Succ and Name::Str?
+    //    Use tag 1 arity 2: valid as Name::Str(1, str_ptr) and referenced as Level::Succ? No,
+    //    Level::Succ has arity 1. Use tag 1 arity 2 for Name::Str AND Expr::App? No, App is tag 5.
+    //    Tag 2 arity 2 is valid as BOTH Name::Num(parent, nat) AND Level::Max(u, v)!)
+    {
+        let mut b = CompactBuilder::new(2, 1);
+        // Ctor(tag=2, [1, 1]): valid as Name::Num(Anon, 0) AND as Level::Max(0, 0)!
+        let dual = b.ctor(2, &[1, 1], &[0; 8]);
+        let ty = b.expr_sort(dual);
+        let ax = b.axiom_info(dual, 1, ty, 0);
+        let bytes = b.finish_with_consts(&[(dual, ax)]);
+        let mut arena = GlobalArena::new();
+        let sum = load_olean_into_arena(&bytes, &mut arena).unwrap();
+        assert_eq!(sum.constants, 1);
+    }
+    // Same multi-role object made cyclic in Level (dual -> dual) must be rejected!
+    {
+        let mut b = CompactBuilder::new(2, 1);
+        let dual = b.ctor(2, &[1, 1], &[0; 8]);
+        let ty = b.expr_sort(dual);
+        let ax = b.axiom_info(dual, 1, ty, 0);
+        // Patch field 0 of `dual` to point to `dual` itself -> cyclic in both Name and Level!
+        b.patch_word(dual, 8, dual);
+        assert_format_err(
+            &b.finish_with_consts(&[(dual, ax)]),
+            "cyclic multi-role object",
+        );
     }
 }
 
