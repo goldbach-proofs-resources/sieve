@@ -352,7 +352,6 @@ fn encode_snapshot_v2_bytes_with_stripe_size(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn assemble_loaded_snapshot_from_arena(
     hdr: &ParsedHeader,
     modules: Vec<String>,

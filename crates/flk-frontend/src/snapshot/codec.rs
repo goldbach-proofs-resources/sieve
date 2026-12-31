@@ -1877,7 +1877,7 @@ pub(super) fn decode_sec_exprs_v2_streamed<S: SnapSource>(
     Ok(builder)
 }
 
-#[cfg(feature = "native-io")]
+#[cfg(any(feature = "native-io", test))]
 pub(super) fn decode_sec_exprs_v2<S: SnapSource>(
     r: &mut Reader<S>,
 ) -> Result<Vec<ExprHot>, KernelError> {

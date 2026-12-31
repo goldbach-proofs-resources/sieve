@@ -1001,6 +1001,10 @@ fn snapshot_streamed_builder_matches_from_snapshot_parts_across_bvar_boundaries(
         wrapped = src.intern_forall(n_x, sortu, wrapped, info);
     }
     let mdata_wrapped = src.intern_mdata(wrapped);
+    let mdata_fv1 = src.intern_mdata(fv);
+    let mdata_fv2 = src.intern_mdata(mdata_fv1);
+    let mdata_bv61 = src.intern_mdata(bv61);
+    let app_mdata_fv_bv61 = src.intern_app(mdata_fv2, mdata_bv61);
     let app_fvar = src.intern_app(fv, bv29);
     let let_nd = src.intern_let(n_x, sort0, nat_small, bv0, true);
     let proj_e = src.intern_proj(n_s, 2, c3);
@@ -1013,6 +1017,7 @@ fn snapshot_streamed_builder_matches_from_snapshot_parts_across_bvar_boundaries(
         nat_big,
         lit_str,
         mdata_wrapped,
+        app_mdata_fv_bv61,
         app_fvar,
         let_nd,
         proj_e,
@@ -1068,31 +1073,31 @@ fn snapshot_streamed_builder_matches_from_snapshot_parts_across_bvar_boundaries(
     for e in expr_hot {
         builder.push_expr(e).expect("push_expr");
     }
+    // Pushing beyond `expected_exprs` must fail cleanly.
+    let err_over = builder
+        .push_expr(ExprHot {
+            tag: ExprTag::BVar,
+            flags: 0,
+            loose_bvar_range: 0,
+            a: 0,
+            b: 0,
+            c: 0,
+        })
+        .expect_err("push_expr past expected_exprs must fail");
+    assert_eq!(err_over.code, "SNAPSHOT_CORRUPT");
+
     let streamed = builder
         .finish_arena(Vec::new(), Vec::new(), Vec::new(), true)
         .expect("finish_arena");
 
     assert_eq!(streamed.exprs.nodes, ref_arena.exprs.nodes);
     assert_eq!(streamed.exprs.uses_hi, ref_arena.exprs.uses_hi);
+    assert_eq!(streamed.exprs.lists.items, ref_arena.exprs.lists.items);
+    assert_eq!(streamed.exprs.lists.spans, ref_arena.exprs.lists.spans);
     assert_eq!(streamed.exprs.lets, ref_arena.exprs.lets);
     assert_eq!(streamed.exprs.projs, ref_arena.exprs.projs);
     assert_eq!(streamed.exprs.nat64s, ref_arena.exprs.nat64s);
-    assert_eq!(
-        streamed.expr_wide.fvar_exprs,
-        ref_arena.expr_wide.fvar_exprs
-    );
-    assert_eq!(
-        streamed.expr_wide.mdata_aliases,
-        ref_arena.expr_wide.mdata_aliases
-    );
-    assert_eq!(
-        streamed.expr_wide.let_non_dep_bits,
-        ref_arena.expr_wide.let_non_dep_bits
-    );
-    assert_eq!(
-        streamed.expr_wide.overflow_loose,
-        ref_arena.expr_wide.overflow_loose
-    );
+    assert_eq!(streamed.expr_wide, ref_arena.expr_wide);
     assert_eq!(streamed.cold_binders, ref_arena.cold_binders);
     for i in 0..src.num_exprs() {
         let id = ExprId(i as u32);
@@ -1107,4 +1112,20 @@ fn snapshot_streamed_builder_matches_from_snapshot_parts_across_bvar_boundaries(
             "flags mismatch at expr {i}"
         );
     }
+
+    // Finishing with fewer expressions than `expected_exprs` must fail cleanly.
+    let short_prefix = SnapshotStreamedPrefix::new(
+        src.names.clone(),
+        src.levels.clone(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    )
+    .expect("short prefix");
+    let short_builder = short_prefix.begin_exprs(2).expect("begin_exprs(2)");
+    let err_short = short_builder
+        .finish_arena(Vec::new(), Vec::new(), Vec::new(), true)
+        .expect_err("finish_arena with underfilled builder must fail");
+    assert_eq!(err_short.code, "SNAPSHOT_CORRUPT");
 }

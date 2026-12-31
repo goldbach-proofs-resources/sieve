@@ -20,6 +20,7 @@ pub fn check_file_v2(path: &str, config: CheckConfig) -> (KernelOutcome, CheckSt
 /// One-shot CLI variant of [`check_file_v2`] for processes about to call `std::process::exit`:
 /// skips sequential `DirectProgram` teardown via safe `std::mem::forget` once checking completes
 /// so the OS reclaims multi-GiB proof arenas in O(1) at process exit.
+#[doc(hidden)]
 pub fn check_file_v2_oneshot(path: &str, config: CheckConfig) -> (KernelOutcome, CheckStats) {
     check_file_with_config_inner(path, config, true)
 }

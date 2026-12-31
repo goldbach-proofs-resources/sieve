@@ -14,7 +14,7 @@ use crate::src_ir::{
 };
 use crate::types::*;
 use num_bigint::BigUint;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 /// Validated pre-expression snapshot tables (`SEC_NAMES`, `SEC_LEVELS`, `SEC_COLD`) ready to
 /// stream `SEC_EXPRS_V2` directly into canonical 12-byte [`ExprStore`] with zero temporary
@@ -57,8 +57,12 @@ impl SnapshotStreamedPrefix {
         }
         names.ensure_fully_indexed();
 
-        let mut level_table = InternTable::with_capacity(levels.len());
-        let mut level_has_param = Vec::with_capacity(levels.len());
+        let mut level_table = InternTable::try_with_capacity(levels.len())
+            .map_err(|_| bad("snapshot level_table allocation failed"))?;
+        let mut level_has_param = Vec::new();
+        level_has_param
+            .try_reserve_exact(levels.len())
+            .map_err(|_| bad("snapshot level_has_param allocation failed"))?;
         for (i, &lv) in levels.iter().enumerate() {
             let has_param = match lv {
                 LevelNode::Zero => {
@@ -148,8 +152,7 @@ impl SnapshotStreamedPrefix {
             new_cold_binders: Vec::new(),
             lvl_buf: Vec::with_capacity(8),
             max_list_items,
-            fvar_set: FxHashSet::default(),
-            overflow_loose: FxHashMap::default(),
+            expected_exprs,
         })
     }
 }
@@ -163,8 +166,7 @@ pub struct SnapshotExprStoreBuilder {
     new_cold_binders: Vec<ColdBinder>,
     lvl_buf: Vec<u32>,
     max_list_items: usize,
-    fvar_set: FxHashSet<u32>,
-    overflow_loose: FxHashMap<u32, u16>,
+    expected_exprs: usize,
 }
 
 impl SnapshotExprStoreBuilder {
@@ -185,7 +187,10 @@ impl SnapshotExprStoreBuilder {
         if (u & HIGH_USE) != 0 {
             let hi = self.exprs.uses_hi.get(canon);
             if (hi & crate::src_ir::HIGH_USE_HI_OVERFLOW) != 0 {
-                return self.overflow_loose.get(&canon).copied().unwrap_or(u16::MAX);
+                return self
+                    .expr_wide
+                    .find_overflow_loose(canon)
+                    .unwrap_or(u16::MAX);
             }
             return ((32 - hi.leading_zeros()) + 30).min(u16::MAX as u32) as u16;
         }
@@ -201,10 +206,15 @@ impl SnapshotExprStoreBuilder {
     pub fn push_expr(&mut self, e: ExprHot) -> Result<(), KernelError> {
         let bad = |msg: &str| KernelError::new("SNAPSHOT_CORRUPT", msg);
         let i = self.exprs.nodes.len();
+        if i >= self.expected_exprs || i >= MAX_GLOBAL_EXPR_ID {
+            return Err(bad(
+                "snapshot expr count exceeds expected_exprs or MAX_GLOBAL_EXPR_ID",
+            ));
+        }
         let id = i as u32;
         let n_names = self.prefix.names.len();
         let n_levels = self.prefix.levels.len();
-        let has_any_fvar = !self.fvar_set.is_empty();
+        let has_any_fvar = !self.expr_wide.fvar_exprs.is_empty();
 
         let (node, hi, has_fvar, loose_ovf) = match e.tag {
             ExprTag::BVar => {
@@ -293,8 +303,7 @@ impl SnapshotExprStoreBuilder {
                     0
                 };
                 let hi = ha | hb;
-                let fv =
-                    has_any_fvar && (self.fvar_set.contains(&e.a) || self.fvar_set.contains(&e.b));
+                let fv = has_any_fvar && (self.expr_wide.has_fvar(a) || self.expr_wide.has_fvar(b));
                 let ovf = if (hi & crate::src_ir::HIGH_USE_HI_OVERFLOW) != 0 {
                     Some(self.loose_of(e.a).max(self.loose_of(e.b)))
                 } else {
@@ -328,8 +337,7 @@ impl SnapshotExprStoreBuilder {
                 };
                 let (blo, bhi) = uses_under_binder(ub, hb);
                 let hi = ha | bhi;
-                let fv =
-                    has_any_fvar && (self.fvar_set.contains(&e.a) || self.fvar_set.contains(&e.b));
+                let fv = has_any_fvar && (self.expr_wide.has_fvar(a) || self.expr_wide.has_fvar(b));
                 let ovf = if (hi & crate::src_ir::HIGH_USE_HI_OVERFLOW) != 0 {
                     Some(self.loose_of(e.a).max(dec_loose(self.loose_of(e.b))))
                 } else {
@@ -378,9 +386,9 @@ impl SnapshotExprStoreBuilder {
                 self.expr_wide
                     .mark_let_non_dep(let_idx, (e.flags & expr_flags::NON_DEP_LET) != 0);
                 let fv = has_any_fvar
-                    && (self.fvar_set.contains(&e.a)
-                        || self.fvar_set.contains(&e.b)
-                        || self.fvar_set.contains(&e.c));
+                    && (self.expr_wide.has_fvar(ty)
+                        || self.expr_wide.has_fvar(val)
+                        || self.expr_wide.has_fvar(body));
                 let ovf = if (hi & crate::src_ir::HIGH_USE_HI_OVERFLOW) != 0 {
                     Some(
                         self.loose_of(e.a)
@@ -436,7 +444,7 @@ impl SnapshotExprStoreBuilder {
                 };
                 self.expr_wide.record_mdata(id);
                 self.expr_wide.mdata_aliases.insert(id, (e.a, canon));
-                let fv = has_any_fvar && self.fvar_set.contains(&e.a);
+                let fv = has_any_fvar && self.expr_wide.has_fvar(canon);
                 let ovf = if (hi & crate::src_ir::HIGH_USE_HI_OVERFLOW) != 0 {
                     Some(self.loose_of(e.a))
                 } else {
@@ -461,7 +469,7 @@ impl SnapshotExprStoreBuilder {
                     return Err(bad("snapshot Proj table exceeds 28-bit limit"));
                 }
                 self.exprs.projs.push((e.a, e.b));
-                let fv = has_any_fvar && self.fvar_set.contains(&e.c);
+                let fv = has_any_fvar && self.expr_wide.has_fvar(se);
                 let ovf = if (hi & crate::src_ir::HIGH_USE_HI_OVERFLOW) != 0 {
                     Some(self.loose_of(e.c))
                 } else {
@@ -472,14 +480,12 @@ impl SnapshotExprStoreBuilder {
         };
 
         if has_fvar {
-            self.fvar_set.insert(id);
             self.expr_wide.fvar_exprs.push(id);
         }
         self.exprs.nodes.push(node);
         if hi != 0 {
             self.exprs.uses_hi.set(id, hi);
             if let Some(loose) = loose_ovf {
-                self.overflow_loose.insert(id, loose);
                 self.expr_wide.overflow_loose.push((id, loose));
             }
         }
@@ -494,6 +500,9 @@ impl SnapshotExprStoreBuilder {
         uninterned_exprs: bool,
     ) -> Result<GlobalArena, KernelError> {
         let bad = |msg: &str| KernelError::new("SNAPSHOT_CORRUPT", msg);
+        if self.exprs.nodes.len() != self.expected_exprs {
+            return Err(bad("snapshot expr count does not match expected_exprs"));
+        }
         if decls.len() > u32::MAX as usize {
             return Err(bad("snapshot table exceeds index capacity"));
         }
@@ -1323,165 +1332,13 @@ impl GlobalArena {
         }
 
         let n_exprs = parts.expr_hot.len();
-        let validate_decl = |d: &Decl| -> Result<(), KernelError> {
-            let check_name = |n: NameId| {
-                if (n.0 as usize) >= n_names {
-                    Err(bad("invalid Decl name index in snapshot"))
-                } else {
-                    Ok(())
-                }
-            };
-            let check_expr = |e: ExprId| {
-                if (e.0 as usize) >= n_exprs {
-                    Err(bad("invalid Decl expr index in snapshot"))
-                } else {
-                    Ok(())
-                }
-            };
-            match d {
-                Decl::Axiom {
-                    name,
-                    level_params,
-                    ty,
-                    ..
-                }
-                | Decl::Quot {
-                    name,
-                    level_params,
-                    ty,
-                    ..
-                } => {
-                    check_name(*name)?;
-                    for &p in level_params.iter() {
-                        check_name(p)?;
-                    }
-                    check_expr(*ty)?;
-                }
-                Decl::Definition {
-                    name,
-                    level_params,
-                    ty,
-                    val,
-                    all,
-                    ..
-                }
-                | Decl::Theorem {
-                    name,
-                    level_params,
-                    ty,
-                    val,
-                    all,
-                }
-                | Decl::Opaque {
-                    name,
-                    level_params,
-                    ty,
-                    val,
-                    all,
-                    ..
-                } => {
-                    check_name(*name)?;
-                    for &p in level_params.iter() {
-                        check_name(p)?;
-                    }
-                    check_expr(*ty)?;
-                    check_expr(*val)?;
-                    for &a in all.iter() {
-                        check_name(a)?;
-                    }
-                }
-                Decl::Inductive(info) => {
-                    check_name(info.name)?;
-                    for &p in info.level_params.iter() {
-                        check_name(p)?;
-                    }
-                    check_expr(info.ty)?;
-                    for &a in info.all.iter() {
-                        check_name(a)?;
-                    }
-                    for &c in info.ctors.iter() {
-                        check_name(c)?;
-                    }
-                }
-                Decl::Constructor(info) => {
-                    check_name(info.name)?;
-                    for &p in info.level_params.iter() {
-                        check_name(p)?;
-                    }
-                    check_expr(info.ty)?;
-                    check_name(info.indep_ind)?;
-                }
-                Decl::Recursor(info) => {
-                    check_name(info.name)?;
-                    for &p in info.level_params.iter() {
-                        check_name(p)?;
-                    }
-                    check_expr(info.ty)?;
-                    for &a in info.all.iter() {
-                        check_name(a)?;
-                    }
-                    for r in info.rules.iter() {
-                        check_name(r.ctor)?;
-                        check_expr(r.rhs)?;
-                    }
-                }
-            }
-            Ok(())
-        };
-
-        let mut decl_by_name =
-            FxHashMap::with_capacity_and_hasher(parts.decls.len(), Default::default());
-        for (i, d) in parts.decls.iter().enumerate() {
-            validate_decl(d)?;
-            if decl_by_name.insert(d.name(), DeclId(i as u32)).is_some() {
-                return Err(bad("duplicate declaration name in snapshot"));
-            }
-        }
-        for d in &parts.extra_theorems {
-            if !matches!(d, Decl::Theorem { .. }) {
-                return Err(bad("non-theorem entry in snapshot extra_theorems"));
-            }
-            validate_decl(d)?;
-        }
-
-        let mut prev_end = 0u32;
-        let n_decls_u32 = parts.decls.len() as u32;
-        for span in &parts.inductive_blocks {
-            if span.types_start < prev_end
-                || span.types_start >= span.types_end
-                || span.types_end != span.ctors_start
-                || span.ctors_start > span.ctors_end
-                || span.ctors_end != span.recs_start
-                || span.recs_start > span.recs_end
-                || span.recs_end > n_decls_u32
-            {
-                return Err(bad(
-                    "invalid or non-monotonic inductive_blocks span in snapshot",
-                ));
-            }
-            for idx in span.types_start..span.types_end {
-                if !matches!(parts.decls[idx as usize], Decl::Inductive(_)) {
-                    return Err(bad(
-                        "non-Inductive decl inside snapshot inductive_blocks types span",
-                    ));
-                }
-            }
-            for idx in span.ctors_start..span.ctors_end {
-                if !matches!(parts.decls[idx as usize], Decl::Constructor(_)) {
-                    return Err(bad(
-                        "non-Constructor decl inside snapshot inductive_blocks ctors span",
-                    ));
-                }
-            }
-            for idx in span.recs_start..span.recs_end {
-                if !matches!(parts.decls[idx as usize], Decl::Recursor(_)) {
-                    return Err(bad(
-                        "non-Recursor decl inside snapshot inductive_blocks recs span",
-                    ));
-                }
-            }
-            prev_end = span.recs_end;
-        }
+        let decl_by_name = validate_snapshot_decls_and_blocks(
+            n_names,
+            n_exprs,
+            &parts.decls,
+            &parts.inductive_blocks,
+            &parts.extra_theorems,
+        )?;
 
         // Convert validated `ExprHot` directly into canonical `ExprStore` (`SrcNode` + `Lists` +
         // `PagedHighUses`) with zero-amplification `Lists` deduplication and MData canonicalization.

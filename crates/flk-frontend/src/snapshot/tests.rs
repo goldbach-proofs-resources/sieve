@@ -939,7 +939,12 @@ fn issue388_flksnap_v2_rejects_bad_version_missing_lazy_meta_and_oob_lazy_indice
 
 #[test]
 fn flksnap_v1_and_v2_reject_28bit_expr_count_before_allocating() {
-    use super::codec::{decode_sec_exprs, decode_sec_exprs_v2, Reader};
+    use super::codec::{
+        decode_sec_exprs, decode_sec_exprs_v2, decode_sec_exprs_v2_streamed, Reader,
+    };
+    use flk_ir::arena::intern::SnapshotStreamedPrefix;
+    use flk_ir::arena::names::CompactNames;
+    use flk_ir::types::LevelNode;
 
     let n = flk_ir::arena::intern::MAX_GLOBAL_EXPR_ID as u32;
     let payload = n.to_le_bytes();
@@ -953,4 +958,28 @@ fn flksnap_v1_and_v2_reject_28bit_expr_count_before_allocating() {
     let err_v2 = decode_sec_exprs_v2(&mut r_v2)
         .expect_err("v2 decode_sec_exprs_v2 must reject n == MAX_GLOBAL_EXPR_ID before alloc_vec");
     assert_eq!(err_v2.code, "SNAPSHOT_CORRUPT");
+
+    let make_prefix = || {
+        SnapshotStreamedPrefix::new(
+            CompactNames::new(),
+            vec![LevelNode::Zero],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("empty prefix")
+    };
+    let mut r_stream_max = Reader::new(&payload);
+    let err_stream_max = decode_sec_exprs_v2_streamed(&mut r_stream_max, make_prefix())
+        .err()
+        .expect("v2 streamed must reject n == MAX_GLOBAL_EXPR_ID before allocating");
+    assert_eq!(err_stream_max.code, "SNAPSHOT_CORRUPT");
+
+    let trunc_payload = 1000u32.to_le_bytes();
+    let mut r_stream_trunc = Reader::new(&trunc_payload);
+    let err_stream_trunc = decode_sec_exprs_v2_streamed(&mut r_stream_trunc, make_prefix())
+        .err()
+        .expect("v2 streamed must reject truncated n * 2 > remaining before allocating");
+    assert_eq!(err_stream_trunc.code, "SNAPSHOT_CORRUPT");
 }
