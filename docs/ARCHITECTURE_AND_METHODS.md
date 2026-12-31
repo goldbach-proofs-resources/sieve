@@ -1,27 +1,27 @@
-# Sieve v2 架构、归属与信任边界手册 (`ARCHITECTURE_AND_METHODS.md`)
+# Sieve v3 架构、归属与信任边界手册 (`ARCHITECTURE_AND_METHODS.md`)
 
-> **对齐基线**：`origin/main @ ab42f00`（`2026-12-28`，7-Crate Workspace，已含 Sieve v10 `#532` 与 Sieve v11 `#535`；v1 已于 PR `#315` 退役；本手册随 `flk-ir/arena/intern/` 模块化同步更新）。  
+> **对齐基线**：`origin/main @ 3b3cb8f` + `#341` `sieve`（`2026-12-31`，7-Crate Workspace，已合入 Sieve v3 双环统一 IR `#549`–`#552` 与 Wave 1–4 `#553`–`#571`；v1 已于 PR `#315` 退役）。  
 > **安全边界**：核心库 crate（`flk-ir`、`flk-kernel`、`flk-builtins-audit`、`flk-frontend`、`flk-wasm`、`src/`）全线 **`#![forbid(unsafe_code)]`**；受控 `unsafe` 仅存于 `crates/flk-cli/src/sandbox_linux.rs`（原始 syscall）与 `crates/flk-ffi/src/lib.rs`（C ABI 边界），受 `scripts/audit_repo_hygiene.py --strict` 白名单约束。  
 > **发布配置**：`opt-level = 3`、`lto = "fat"`、`codegen-units = 1`、`panic = "abort"`（另提供 `release-fast`：`lto = "thin"`、`codegen-units = 16`）。
 
 ---
 
-## 一、7-Crate 工作区实盘盘点（`ab42f00` + `arena/intern/` 模块化）
+## 一、7-Crate 工作区实盘盘点（`origin/main @ 3b3cb8f` + `#341` `sieve`）
 
-全仓共 **214,462 行 Rust**（142 个 `.rs` 文件，**831 条 `#[test]`**）+ **18,040 行脚本**（53 个文件：50 `.py` + 3 `.sh`）：
+全仓共 **237,886 行 Rust**（159 个 `.rs` 文件）+ **18,040 行脚本**（53 个文件：50 `.py` + 3 `.sh`）：
 
 | Crate / 目录 | 文件数 | 总 LOC | 安全属性 | 职责与当前架构状态 |
 | :--- | ---: | ---: | :--- | :--- |
-| `crates/flk-ir` | 10 | 7,777 | `#![forbid(unsafe_code)]` | 纯不可变 IR：8B `PackedExpr` + `WideStore`、`CompactNames`（12B 扁平名表）、模块化 `arena/intern/{mod,table,hash,bulk,unpack,tests}.rs`（`nat_fast.rs` 已迁入 `flk-kernel/src/accel_vm/`） |
-| `crates/flk-kernel` | 48 | 88,200 | `#![forbid(unsafe_code)]` | **物理双环内核**：**Ring 0 `tcb_core/`**（17 文件，19.2k prod LOC 权威 CIC 内核，可独立通过 `--no-default-features --features minimal-tcb` 编测与 WASM32 校验）与 **Ring 1 `accel_vm/`**（16 文件，25.3k prod LOC：`compute/`、`nat_fast.rs`、`prim_cert.rs`、`telescope.rs`、`copies.rs`、`scheduler.rs`，受 `accel-vm`/`compute-accel`/`prim-cert` 特性门物理隔离）+ `source/`/`direct`/`session`/`tx`/`readback`/`verify_cache` |
-| `crates/flk-builtins-audit` | 7 | 3,902 | `#![forbid(unsafe_code)]` | 非 TCB 声明式原语审计器（`--verify-builtins`，`FamilySpec` + `RecHarness`，支持 `GlobalArena` 与 `DirectProgram`） |
-| `crates/flk-frontend` | 35 | 36,850 | `#![forbid(unsafe_code)]` | 模块化 `parse/ndjson/`（完整支持 Lean `v4.38.0-rc1` / `lean4export 3.2.0` + 窗口并行零 `tzcnt` SWAR）、`parse/olean/`（`.olean`/`.olean.private`/`.olean.server` + `--lazy-proofs`）、`KPRF\x01`、`snapshot/`（`FLKSNAP` v1/v2）、`receipt/`、`axiom_audit`、`fs_safe`、`json`、`sha256`、`equiv` |
-| `crates/flk-cli` | 9 | 9,112 | `#![deny(unsafe_code)]` | 模块化 CLI 编排（`args`/`base_env`/`daemon`/`ndjson`/`report`/`runner`）与 Linux Landlock v1–v6 / `seccomp(TSYNC)` 自沙箱（含 `--sandbox-strict` 零 `open/openat` 门禁） |
+| `crates/flk-ir` | 11 | 9,157 | `#![forbid(unsafe_code)]` | 规范统一 `ExprStore`（12B `SrcNode` + `PagedHighUses` + 有界 `Lists`）、零 `from_utf8` SWAR `AsciiNameBytes`、`GlobalArena` 与单遍流式 `SnapshotExprStoreBuilder` |
+| `crates/flk-kernel` | 54 | 100,671 | `#![forbid(unsafe_code)]` | **物理双环内核**：**Ring 0 `tcb_core/`**（17 文件，权威 CIC 内核，可独立通过 `--no-default-features --features minimal-tcb` 编测与 WASM32 校验）与 **Ring 1 `accel_vm/`**（20 文件：`code_store`/`plan_vm`/`cases_vm`/`quick_ind`/`compute/`/`nat_fast`/`prim_cert`/`telescope`/`copies`/`scheduler`，受特性门物理隔离）+ 模块化 `source/`、`direct`/`session`/`tx`/`readback`/`verify_cache` |
+| `crates/flk-builtins-audit` | 7 | 3,902 | `#![forbid(unsafe_code)]` | 非 TCB 声明式原语审计器（`--verify-builtins`，`FamilySpec` + `RecHarness`，受可选 `builtins-audit` 特性门控） |
+| `crates/flk-frontend` | 35 | 39,346 | `#![forbid(unsafe_code)]` | 模块化 `parse/ndjson/`（Lean `v4.38.0-rc1` / `lean4export 3.2.0` + 窗口并行零 `tzcnt` SWAR）、`parse/olean/`（v2–v5 覆盖 Lean `v4.36`–`v4.38-rc1` + `--lazy-proofs` 线性 binder 游标）、`KPRF\x01`、单遍流式 `FLKSNAP` v1/v2、`receipt/`、`axiom_audit`、`fs_safe`、`json`、`sha256` |
+| `crates/flk-cli` | 9 | 9,443 | `#![deny(unsafe_code)]` | 模块化 `sieve` CLI 编排、one-shot NDJSON 快速退出与 Linux Landlock v1–v6 / `seccomp(TSYNC)` 自沙箱（含 `--sandbox-strict` 零 `open/openat` 门禁） |
 | `crates/flk-ffi` | 1 | 2,098 | `#![deny(unsafe_op_in_unsafe_fn)]` | 有状态/一次性 C ABI 绑定（`crates/flk-ffi/include/flk.h`），复用 `flk-wasm::VerifySession` 统一会话逻辑 |
 | `crates/flk-wasm` | 1 | 1,145 | `#![forbid(unsafe_code)]` | 纯零 I/O `wasm32` 会话与核验封装（`rlib`） |
-| `src/` | 2 | 23 | `#![forbid(unsafe_code)]` | 根 crate 重导出与二进制入口 |
-| `tests/` | 34 | 66,725 | — | 共享 `tests/common/` 夹具、红队健全性/守护测试、Guard-Mutation（**128** 条守卫，覆盖 37 个文件） |
-| `benches/` | 2 | 2,925 | — | 内核与 `.olean` 闭包独立微基准（与日常 `cargo test` 解耦） |
+| `src/` | 2 | 24 | `#![forbid(unsafe_code)]` | 根 crate 重导出与 `sieve` 二进制入口 |
+| `tests/` | 37 | 69,178 | — | 共享 `tests/common/` 夹具、红队健全性/守护测试、Guard-Mutation（**133** 条守卫，fail-closed-all） |
+| `benches/` | 2 | 2,922 | — | 内核与 `.olean` 闭包独立微基准（与日常 `cargo test` 解耦） |
 
 ### 依赖面（`Cargo.lock` 共 19 个包）
 - **核心纯 Rust（`--no-default-features`）**：`memchr`、`rustc-hash`、`num-bigint`、`num-traits`（传递依赖仅 `num-integer`、`autocfg`），**零 `serde`、零 `memmap2`、零 `libc`、零 `proc-macro`**。

@@ -1,0 +1,128 @@
+name: Release Multi-Platform Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag label for dry-run artifacts"
+        required: false
+        default: "dev-snapshot"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.artifact }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: sieve-linux-x86_64
+            ext: ""
+            archive: tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            artifact: sieve-linux-aarch64
+            ext: ""
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: sieve-macos-aarch64
+            ext: ""
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: sieve-windows-x86_64
+            ext: ".exe"
+            archive: zip
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release sieve binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${{ matrix.target }}" --bin sieve
+          "target/${{ matrix.target }}/release/sieve${{ matrix.ext }}" --help >/dev/null
+
+      - name: Package release archive
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          ARTIFACT: ${{ matrix.artifact }}
+          TARGET: ${{ matrix.target }}
+          EXT: ${{ matrix.ext }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME:-}" == "workflow_dispatch" ]]; then
+            raw_tag="${INPUT_TAG:-dev-snapshot}"
+          else
+            raw_tag="${GITHUB_REF_NAME:-dev-snapshot}"
+          fi
+          tag="${raw_tag//\//-}"
+          if [[ ! "$tag" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Invalid release tag label: ${raw_tag}" >&2
+            exit 1
+          fi
+          stage="dist/${ARTIFACT}-${tag}"
+          mkdir -p "$stage"
+          cp "target/${TARGET}/release/sieve${EXT}" "$stage/"
+          cp README.md LICENSE NOTICE "$stage/"
+          mkdir -p release-assets
+          if [[ "$ARCHIVE" == "tar.gz" ]]; then
+            tar -C dist -czf "release-assets/${ARTIFACT}-${tag}.tar.gz" "${ARTIFACT}-${tag}"
+          else
+            pwsh -NoProfile -Command "Compress-Archive -Path 'dist/${ARTIFACT}-${tag}' -DestinationPath 'release-assets/${ARTIFACT}-${tag}.zip' -Force"
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: release-assets/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          LC_ALL=C sha256sum -- *.tar.gz *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" release-assets/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Sieve $GITHUB_REF_NAME" \
+            --generate-notes
