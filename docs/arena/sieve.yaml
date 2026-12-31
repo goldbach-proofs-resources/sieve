@@ -1,26 +1,18 @@
 # Canonical lean-kernel-arena checker definition for Sieve (formerly fast-lean-kernel).
 # Upstream target path in leanprover/lean-kernel-arena: checkers/sieve.yaml
 #
-# Status: DO NOT SUBMIT this draft upstream yet.
-#   - Currently live upstream `checkers/sieve.yaml` (PR #443 / #448) pins v1
-#     commit `41d90a1e8789f1fe0aa4ec28b46d4fc12b4d62ec` (2026-12-10).
-#   - Do not update `rev` to `HEAD` or open a bump PR until Phase 0 (soundness
-#     & CI fixes) and Phase 1 (Arena-238 + 10 large NDJSON baselines) in
-#     `docs/INDUSTRIALIZATION_DISPATCH.md` are green.
-#
-# Pre-PR checklist:
+# Pre-PR checklist when bumping upstream lean-kernel-arena:
 #   1. Update `rev` to the exact 40-character commit SHA (`git rev-parse HEAD`) of the release.
 #   2. If submitting a tagged release instead of `main`, update `ref` (and optionally `version`).
 #   3. Keep `threads` equal to `-j` in `run` so `lka.py` reserves the exact CPU slots.
-#   4. Ensure the `goldbach-proofs-resources/sieve` repository rename is live on GitHub
-#      (or verify redirect from `fast-lean-kernel`) and `NOTICE` attribution is intact.
+#   4. Ensure `NOTICE` attribution and `scripts/verify_arena_yaml.py docs/arena/sieve.yaml` pass.
 description: |
   **Sieve** (formerly `fast-lean-kernel`) is an independent Lean 4 proof checker
   written in Rust with `#![forbid(unsafe_code)]` across its core library crates
-  (zero-I/O `wasm32-unknown-unknown --no-default-features` check, zero `build.rs`
-  or proc-macros in core `--no-default-features` builds; the native CLI binary
-  optionally enables `mimalloc` via `libmimalloc-sys`). Developed with AI
-  assistance under human supervision.
+  (zero-I/O `wasm32-unknown-unknown --no-default-features` check, standalone Ring 0
+  `minimal-tcb` isolation gate, and zero `build.rs` or proc-macros in core
+  `--no-default-features` builds; the native CLI binary optionally enables `mimalloc`
+  via `libmimalloc-sys`). Developed with AI assistance under human supervision.
 
   The unified single-value-domain `Val` kernel core (`crates/flk-kernel`) is
   derived from and adapted from [Leck (`leck-kernel`)](https://github.com/Goldbach-Proofs/leck)
@@ -28,23 +20,22 @@ description: |
 
   Key architectural components:
 
-  - **Unified single-value-domain `Val` engine**: bidirectional type checking
-    (`check`/`infer`), weak-head reduction (`core`/`whnf`/`iota`/`Quot`),
-    definitional equality (`eq`/`compute`), and inductive/quotient verification
-    executing in one hash-consed `Val` space with 16-byte cache-line-aligned
-    `Memo[v]` slots, flat `Heap::args`, and hybrid inline/heap-backed stack
-    execution (with a `NATIVE_DEPTH_LIMIT=0` `force-iter` CI gate) so checks run
-    on default OS thread stacks and WASM32 without a 192 MiB worker stack.
-  - **Hot/cold structural arena**: cache-aligned 16-byte `ExprHot` terms, universe
-    levels, and hierarchical names interned in a shared `GlobalArena`, projected
-    into a compact 8-byte hot `SrcExpr` view with transparent `MData` stripping
-    and dense `by_name` lookup.
-  - **Group-parallel scheduler & production tooling**: dual-queue LPT parallel
-    verification across worker threads (`-j 4` / `-j 16`) over immutable
-    `ProgramView` with declaration-order prefix visibility, consuming
-    `.olean`/NDJSON execution, standalone `.olean`/`.olean.private`/`.olean.server`
-    and `--lazy-proofs` verification, `KPRF\x01` daemon mode, integrity-checked
-    `FLKSNAP\x01` snapshots, and Linux Landlock/seccomp containment.
+  - **Two-Ring unified `Val`-domain NbE engine**: Ring 0 `tcb_core/` authoritative
+    CIC checker (`check`/`infer`/`core`/`whnf`/`iota`/`Quot`/`eq`/inductive) paired
+    with Ring 1 `accel_vm/` optional accelerators (`SharedCodeStore`, `PlanVm`,
+    `CasesVm`, `quick_ind`, compiled telescopes, Cheney-GC demand `compute/` VM, and
+    `prim_cert`), with live `--features verify-caches` cross-audit and hybrid
+    inline/heap-backed iteration (`force-iter`) so checks run on default OS thread
+    stacks and WASM32 without a 192 MiB worker stack.
+  - **Unified rollback-capable `ExprStore`**: canonical 12-byte `SrcNode` storage
+    shared zero-copy by `GlobalArena` and `DirectProgram`, zero-`from_utf8` SWAR
+    `AsciiNameBytes`, and dense `by_name` lookup.
+  - **Group-parallel scheduler & production tooling**: `RelatedOrder` name-tree and
+    first-instance grouping across worker threads (`-j 8`) over immutable
+    `ProgramView` with declaration-order prefix visibility, standalone `.olean`
+    (v2–v5 covering Lean `v4.36`–`v4.38-rc1`) + `--lazy-proofs` verification,
+    `KPRF\x01` daemon mode, single-pass streaming `FLKSNAP` v1/v2 snapshots, and
+    Linux Landlock/seccomp containment.
 
   It parses raw `lean4export` v3.1.0/v3.2.0 NDJSON directly via a bounded streaming
   regular-file reader (zero `mmap`, recursive duplicate-key rejection, no `serde`,
@@ -59,10 +50,11 @@ description: |
 language: rust
 url: https://github.com/goldbach-proofs-resources/sieve
 ref: main
-# Pending release rev (intentionally NOT bumped to HEAD; see status header above).
+# Pending release rev (intentionally NOT bumped to an unmerged feature-branch SHA;
+# update to the merged `main` commit SHA when opening an upstream Arena bump PR).
 rev: e8b76eac47234ec0837f8d41c4fe235b60acfdb3
-# Reserve 4 CPU slots in the Arena parallel runner to match `-j 4` in `run`.
-threads: 4
+# Reserve 8 CPU slots in the Arena parallel runner to match `-j 8` in `run`.
+threads: 8
 # Native CPU target + standard-library Init/Std PGO trained on Lean v4.38.0-rc1
 # (falls back cleanly to native cargo release if `lean4export`/`leanexport`,
 # matching `llvm-profdata`, or any PGO stage fails).
@@ -72,4 +64,4 @@ build: |
     elan run --install leanprover/lean4:v4.38.0-rc1 lean --print-prefix >/dev/null 2>&1 || true
   fi
   ELAN_TOOLCHAIN=leanprover/lean4:v4.38.0-rc1 bash scripts/arena_build.sh --train-init
-run: ./target/release/sieve --strict-arena -j 4 --parse-threads 1 -- "$IN"
+run: ./target/release/sieve --strict-arena -j 8 --parse-threads 1 -- "$IN"

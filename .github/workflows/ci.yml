@@ -95,10 +95,10 @@ jobs:
           cargo build --release --locked
           ./target/release/sieve --help
 
-      - name: Check pinned Arena corpus (all 71 bad + core good) with 1 and 4 threads
+      - name: "Check pinned Arena corpus (round-2026-12: all 98 bad + 140 good = 238) with 1 and 4 threads"
         id: arena_mt
         env:
-          ARENA_ROUND: round-2026-09
+          ARENA_ROUND: round-2026-12
         run: |
           set -euo pipefail
           assets="$(mktemp -d)"
@@ -110,37 +110,31 @@ jobs:
           cd "$assets"
           curl --fail --location --silent --show-error --retry 3 --output tests.tar.gz \
             "https://github.com/leanprover/lean-kernel-arena/releases/download/$ARENA_ROUND/lean-arena-${ARENA_ROUND}-tests.tar.gz"
-          echo '98a69742b538296c5f413d0527dfeef8c4d1815fe64b12c8623cd33de63bee0d  tests.tar.gz' | sha256sum --check --strict
-          tar -xzf tests.tar.gz \
-            bad \
-            good/tutorial \
-            good/corner-cases \
-            good/other \
-            good/perf/app-lam.ndjson \
-            good/perf/beta-ladder.ndjson
+          echo '9eed60df0425cd93b7b672c507441d21734119e40ea448f524046a93ad7354d2  tests.tar.gz' | sha256sum --check --strict
+          tar -xzf tests.tar.gz bad good
           sha256sum --check --strict <<'CHECKSUMS'
-          d1342aceb5741fc040523d3b4bd5e1ae3160dc17213d1dc0f6d766559a93a227  bad/tutorial/002_badDef.ndjson
-          3f7b7a595dc29b0e289c9031c4edaef42d0e12b8aee3cbb48cf15cb715adc09a  good/perf/app-lam.ndjson
+          ac3314be1f67eb6f34ae863ca34d7b97672d3a4747db46946de4796a49e4d9e1  bad/tutorial/002_badDef.ndjson
+          557fbc2c92374f2067454aeefbe0a5e8d588a5ada2d7e3c0ac0e19164f45bbee  good/perf/app-lam.ndjson
           CHECKSUMS
           bad_count="$(find bad -type f -name '*.ndjson' | wc -l)"
           good_count="$(find good -type f -name '*.ndjson' | wc -l)"
-          test "$bad_count" -eq 71
-          test "$good_count" -eq 102
+          test "$bad_count" -eq 98
+          test "$good_count" -eq 140
 
           cd "$GITHUB_WORKSPACE"
           python3 scripts/run_mt_arena_matrix.py --bin ./target/release/sieve \
             --assets "$assets" --threads 1,4 --jobs 1 --timeout 60 --strict --out "$evidence/arena-mt.json"
           jq -e '
             .ok and
-            .cases == 173 and
+            .cases == 238 and
             .threads == [1,4] and
             (.unsound | length == 0) and
             (.divergences | length == 0) and
             all(.tiers[];
-              .bad == 71 and
-              .bad_pass == 71 and
-              .good == 102 and
-              .good_pass == 102 and
+              .bad == 98 and
+              .bad_pass == 98 and
+              .good == 140 and
+              .good_pass == 140 and
               .false_accepts == 0 and
               .all_pass and
               ((.counts.UNSOUND_FALSE_ACCEPT // 0) == 0) and
@@ -252,3 +246,46 @@ jobs:
           name: guard-mutation-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/guard-mutation-shard-${{ matrix.shard }}.json
           if-no-files-found: ignore
+
+  cross-platform:
+    name: Cross-Platform Build & Core Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            ext: ""
+          - os: windows-latest
+            ext: ".exe"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts (${{ matrix.os }})
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ matrix.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Build release-fast sieve binary & CLI smoke check
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --profile release-fast --locked --bin sieve
+          "./target/release-fast/sieve${{ matrix.ext }}" --help
+
+      - name: Run core library & CLI integration tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --profile release-fast --locked \
+            -p flk-ir -p flk-kernel -p flk-builtins-audit -p flk-frontend -p flk-cli --lib
+          cargo test --profile release-fast --locked --test cli_e2e

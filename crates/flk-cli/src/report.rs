@@ -33,6 +33,7 @@ use crate::args::{CliArgs, RunMode};
 use crate::base_env::loader_error_outcome;
 use crate::daemon::{name_needs_formatted_fallback, names_need_formatted_fallback};
 use crate::exit_for_outcome;
+#[cfg(target_os = "linux")]
 use crate::sandbox_linux;
 
 pub(crate) fn json_non_neg_f64(v: f64) -> f64 {

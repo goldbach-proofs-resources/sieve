@@ -117,6 +117,7 @@ pub fn peak_rss_kib_getrusage() -> Option<u64> {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn peak_rss_kib_getrusage() -> Option<u64> {
     None
 }
