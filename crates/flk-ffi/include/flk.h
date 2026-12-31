@@ -125,7 +125,8 @@ int32_t flk_verify_kproof_report(
 
 /*
  * Verify keyless striped SHA-256 integrity root and structural arena bounds of an
- * in-memory FLKSNAP\x01 snapshot buffer (does NOT re-typecheck declarations).
+ * in-memory FLKSNAP\x01 / FLKSNAP\x02 snapshot buffer (does NOT re-typecheck declarations
+ * and does NOT provide cryptographic authentication).
  * - threads: worker thread count (0 = auto-detect cores, 1 = single-threaded).
  */
 int32_t flk_verify_snapshot(
@@ -140,8 +141,13 @@ int32_t flk_verify_snapshot(
 FlkSession *flk_session_new_empty(bool strict_arena);
 
 /*
- * Restore a stateful session from a pre-verified FLKSNAP\x01 snapshot buffer without
- * re-typechecking base declarations. Returns NULL on error and writes err_buf.
+ * Restore a stateful session from a trusted, pre-verified FLKSNAP\x01 / FLKSNAP\x02 snapshot
+ * buffer without re-typechecking base declarations. Returns NULL on error and writes err_buf.
+ *
+ * Trust boundary: `.flksnap` payloads are unsigned (keyless SHA-256 integrity only); callers
+ * MUST only pass trusted, externally authenticated snapshot bytes produced by a trusted verifier.
+ * Rejects `--lazy-proofs` snapshots; use flk_session_from_snapshot_ex() with allow_lazy_v2=true
+ * to opt in to verified FLKSNAP\x02 lazy bases.
  */
 FlkSession *flk_session_from_snapshot(
     const uint8_t *data,
@@ -152,9 +158,13 @@ FlkSession *flk_session_from_snapshot(
 );
 
 /*
- * Restore a stateful session from a pre-verified FLKSNAP\x01 / FLKSNAP\x02 snapshot
+ * Restore a stateful session from a trusted, pre-verified FLKSNAP\x01 / FLKSNAP\x02 snapshot
  * buffer, optionally allowing verified FLKSNAP\x02 --lazy-proofs bases carrying
  * SEC_LAZY_META (allow_lazy_v2 = true). Legacy v1 lazy snapshots are always rejected.
+ *
+ * Trust boundary: `.flksnap` payloads are unsigned (keyless SHA-256 integrity only) and base
+ * declarations are NOT re-typechecked on load; callers MUST only supply trusted, externally
+ * authenticated snapshot bytes (especially when allow_lazy_v2 = true).
  */
 FlkSession *flk_session_from_snapshot_ex(
     const uint8_t *data,

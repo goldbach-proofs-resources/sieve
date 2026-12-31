@@ -12,6 +12,40 @@ from typing import Iterable, Optional, Union
 
 BytesLike = Union[bytes, bytearray, memoryview, str]
 
+_DEFAULT_CODE_CAP = 128
+_DEFAULT_DETAIL_CAP = 4096
+_DEFAULT_AXIOMS_CAP = 16384
+_DEFAULT_STREAM_AXIOMS_CAP = 65536
+_MAX_CODE_CAP = 64 * 1024
+_MAX_DETAIL_CAP = 1 * 1024 * 1024
+_MAX_AXIOMS_CAP = 16 * 1024 * 1024
+
+
+def _validate_u32(name: str, value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int, got {type(value).__name__}")
+    if value < 0 or value > 0xFFFFFFFF:
+        raise ValueError(f"{name} must be in [0, 2^32 - 1], got {value}")
+    return value
+
+
+def _validate_u64(name: str, value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int, got {type(value).__name__}")
+    if value < 0 or value > 0xFFFFFFFFFFFFFFFF:
+        raise ValueError(f"{name} must be in [0, 2^64 - 1], got {value}")
+    return value
+
+
+def _validate_cap(name: str, value: int, max_value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int, got {type(value).__name__}")
+    if value < 1:
+        raise ValueError(f"{name} must be >= 1, got {value}")
+    if value > max_value:
+        raise ValueError(f"{name} exceeds maximum cap ({max_value}), got {value}")
+    return value
+
 
 class VerifyStatus(IntEnum):
     ACCEPTED = 0
@@ -79,16 +113,34 @@ def find_library_path(explicit: Optional[Union[str, os.PathLike[str]]] = None) -
 
     names = _default_lib_names()
     here = Path(__file__).resolve()
-    search_roots = [
-        Path.cwd(),
-        here.parents[3] if len(here.parents) > 3 else here.parent,
-    ]
-    for root in search_roots:
+    pkg_dir = here.parent
+    repo_root = here.parents[3] if len(here.parents) > 3 else pkg_dir
+
+    # Search trusted locations (package dir, CARGO_TARGET_DIR, repo root) BEFORE Path.cwd()
+    # to mitigate working-directory library hijacking.
+    candidates: list[Path] = []
+    for name in names:
+        candidates.append(pkg_dir / name)
+
+    cargo_target_dir = os.environ.get("CARGO_TARGET_DIR")
+    if cargo_target_dir:
+        target_base = Path(cargo_target_dir)
         for profile in ("release", "release-fast", "debug"):
             for name in names:
-                cand = root / "target" / profile / name
-                if cand.is_file():
-                    return cand
+                candidates.append(target_base / profile / name)
+
+    for root in (repo_root, Path.cwd()):
+        for profile in ("release", "release-fast", "debug"):
+            for name in names:
+                candidates.append(root / "target" / profile / name)
+
+    seen: set[Path] = set()
+    for cand in candidates:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        if cand.is_file():
+            return cand
 
     raise FileNotFoundError(
         "could not locate compiled libflk_ffi shared library; build with "
@@ -191,26 +243,92 @@ class _FfiLib:
         lib.flk_ndjson_stream_free.restype = None
 
 
+def _truncated_buffers(
+    rep: _FlkVerifyReport, code_cap: int, detail_cap: int, axioms_cap: int
+) -> list[tuple[str, int, int]]:
+    truncated: list[tuple[str, int, int]] = []
+    if int(rep.err_code_len) >= code_cap:
+        truncated.append(("err_code", int(rep.err_code_len), code_cap))
+    if int(rep.err_detail_len) >= detail_cap:
+        truncated.append(("err_detail", int(rep.err_detail_len), detail_cap))
+    if int(rep.used_axioms_len) >= axioms_cap:
+        truncated.append(("used_axioms", int(rep.used_axioms_len), axioms_cap))
+    return truncated
+
+
 def _call_report_fn(
     invoke,
     *,
-    code_cap: int = 128,
-    detail_cap: int = 4096,
-    axioms_cap: int = 16384,
+    code_cap: int = _DEFAULT_CODE_CAP,
+    detail_cap: int = _DEFAULT_DETAIL_CAP,
+    axioms_cap: int = _DEFAULT_AXIOMS_CAP,
+    allow_retry: bool = True,
 ) -> VerifyReport:
-    rep = _FlkVerifyReport()
-    code_buf = ctypes.create_string_buffer(code_cap)
-    detail_buf = ctypes.create_string_buffer(detail_cap)
-    axioms_buf = ctypes.create_string_buffer(axioms_cap)
-    rc = invoke(
-        ctypes.byref(rep),
-        ctypes.cast(code_buf, ctypes.POINTER(ctypes.c_uint8)),
-        code_cap,
-        ctypes.cast(detail_buf, ctypes.POINTER(ctypes.c_uint8)),
-        detail_cap,
-        ctypes.cast(axioms_buf, ctypes.POINTER(ctypes.c_uint8)),
-        axioms_cap,
-    )
+    code_cap = _validate_cap("err_code_cap", code_cap, _MAX_CODE_CAP)
+    detail_cap = _validate_cap("err_detail_cap", detail_cap, _MAX_DETAIL_CAP)
+    axioms_cap = _validate_cap("axioms_cap", axioms_cap, _MAX_AXIOMS_CAP)
+
+    def _run(c_cap: int, d_cap: int, a_cap: int):
+        rep = _FlkVerifyReport()
+        code_buf = ctypes.create_string_buffer(c_cap)
+        detail_buf = ctypes.create_string_buffer(d_cap)
+        axioms_buf = ctypes.create_string_buffer(a_cap)
+        rc = invoke(
+            ctypes.byref(rep),
+            ctypes.cast(code_buf, ctypes.POINTER(ctypes.c_uint8)),
+            c_cap,
+            ctypes.cast(detail_buf, ctypes.POINTER(ctypes.c_uint8)),
+            d_cap,
+            ctypes.cast(axioms_buf, ctypes.POINTER(ctypes.c_uint8)),
+            a_cap,
+        )
+        return rc, rep, code_buf, detail_buf, axioms_buf
+
+    rc, rep, code_buf, detail_buf, axioms_buf = _run(code_cap, detail_cap, axioms_cap)
+    truncated = _truncated_buffers(rep, code_cap, detail_cap, axioms_cap)
+    if truncated:
+        if not allow_retry:
+            summary = ", ".join(
+                f"{name} (reported={reported} >= cap={cap})"
+                for name, reported, cap in truncated
+            )
+            raise SieveError(
+                f"FFI report output truncated (fail-closed): {summary}; "
+                "pass a larger axioms_cap / err_code_cap / err_detail_cap to finish()",
+                VerifyStatus.REJECTED,
+            )
+        next_code_cap = max(code_cap, int(rep.err_code_len) + 1)
+        next_detail_cap = max(detail_cap, int(rep.err_detail_len) + 1)
+        next_axioms_cap = max(axioms_cap, int(rep.used_axioms_len) + 1)
+        if (
+            next_code_cap > _MAX_CODE_CAP
+            or next_detail_cap > _MAX_DETAIL_CAP
+            or next_axioms_cap > _MAX_AXIOMS_CAP
+        ):
+            summary = ", ".join(
+                f"{name} (reported={reported} >= cap={cap})"
+                for name, reported, cap in truncated
+            )
+            raise SieveError(
+                f"FFI report output exceeds maximum retry ceiling (fail-closed): {summary}",
+                VerifyStatus.REJECTED,
+            )
+        rc, rep, code_buf, detail_buf, axioms_buf = _run(
+            next_code_cap, next_detail_cap, next_axioms_cap
+        )
+        still_truncated = _truncated_buffers(
+            rep, next_code_cap, next_detail_cap, next_axioms_cap
+        )
+        if still_truncated:
+            summary = ", ".join(
+                f"{name} (reported={reported} >= cap={cap})"
+                for name, reported, cap in still_truncated
+            )
+            raise SieveError(
+                f"FFI report output still truncated after retry (fail-closed): {summary}",
+                VerifyStatus.REJECTED,
+            )
+
     axioms_raw = _decode_cstr(axioms_buf)
     axioms = tuple(line for line in axioms_raw.splitlines() if line) if axioms_raw else ()
     return VerifyReport(
@@ -245,6 +363,7 @@ class SieveSession:
     ) -> VerifyReport:
         if not self._handle:
             raise SieveError("SieveSession is closed", VerifyStatus.INVALID_ARG)
+        threads = _validate_u32("threads", threads)
         raw = _as_bytes(kproof_bytes)
         return _call_report_fn(
             lambda rep, cb, cl, db, dl, ab, al: self._ffi.lib.flk_session_check_kproof(
@@ -264,9 +383,10 @@ class SieveSession:
         )
 
     def close(self) -> None:
-        if self._handle:
-            self._ffi.lib.flk_session_free(self._handle)
+        handle = getattr(self, "_handle", None)
+        if handle:
             self._handle = None
+            self._ffi.lib.flk_session_free(handle)
 
     def __enter__(self) -> SieveSession:
         return self
@@ -302,19 +422,35 @@ class SieveNdjsonStream:
             raise SieveError(_decode_cstr(err_buf) or f"stream push failed ({status.name})", status)
         return status
 
-    def finish(self) -> VerifyReport:
+    def finish(
+        self,
+        *,
+        axioms_cap: int = _DEFAULT_STREAM_AXIOMS_CAP,
+        err_code_cap: int = _DEFAULT_CODE_CAP,
+        err_detail_cap: int = _DEFAULT_DETAIL_CAP,
+    ) -> VerifyReport:
+        """Finalize and verify the stream (one-shot).
+
+        Raises ``SieveError`` (fail-closed) if the reported ``used_axioms`` or error buffers
+        would be truncated by ``axioms_cap`` / ``err_code_cap`` / ``err_detail_cap``.
+        """
         if not self._handle:
             raise SieveError("SieveNdjsonStream is closed", VerifyStatus.INVALID_ARG)
         return _call_report_fn(
             lambda rep, cb, cl, db, dl, ab, al: self._ffi.lib.flk_ndjson_stream_finish(
                 self._handle, rep, cb, cl, db, dl, ab, al
-            )
+            ),
+            code_cap=err_code_cap,
+            detail_cap=err_detail_cap,
+            axioms_cap=axioms_cap,
+            allow_retry=False,
         )
 
     def close(self) -> None:
-        if self._handle:
-            self._ffi.lib.flk_ndjson_stream_free(self._handle)
+        handle = getattr(self, "_handle", None)
+        if handle:
             self._handle = None
+            self._ffi.lib.flk_ndjson_stream_free(handle)
 
     def __enter__(self) -> SieveNdjsonStream:
         return self
@@ -348,6 +484,7 @@ class SieveVerifier:
         verify_builtins: bool = False,
         threads: int = 1,
     ) -> VerifyReport:
+        threads = _validate_u32("threads", threads)
         raw = _as_bytes(data)
         return _call_report_fn(
             lambda rep, cb, cl, db, dl, ab, al: self._ffi.lib.flk_verify_ndjson_report(
@@ -373,6 +510,7 @@ class SieveVerifier:
         verify_builtins: bool = False,
         threads: int = 1,
     ) -> VerifyReport:
+        threads = _validate_u32("threads", threads)
         raw = _as_bytes(data)
         return _call_report_fn(
             lambda rep, cb, cl, db, dl, ab, al: self._ffi.lib.flk_verify_kproof_report(
@@ -391,6 +529,12 @@ class SieveVerifier:
         )
 
     def verify_snapshot(self, data: BytesLike, *, threads: int = 1) -> tuple[VerifyStatus, str]:
+        """Verify keyless SHA-256 integrity and structural bounds of an ``FLKSNAP`` v1/v2 buffer.
+
+        Note: this checks structural integrity only; it does NOT re-typecheck declarations and
+        does NOT provide cryptographic authentication of snapshot origin.
+        """
+        threads = _validate_u32("threads", threads)
         raw = _as_bytes(data)
         err_buf = ctypes.create_string_buffer(2048)
         rc = self._ffi.lib.flk_verify_snapshot(
@@ -416,6 +560,7 @@ class SieveVerifier:
         verify_builtins: bool = False,
         threads: int = 1,
     ) -> SieveSession:
+        threads = _validate_u32("threads", threads)
         raw = _as_bytes(data)
         err_buf = ctypes.create_string_buffer(2048)
         handle = self._ffi.lib.flk_session_from_ndjson_base(
@@ -438,6 +583,14 @@ class SieveVerifier:
         allow_lazy_v2: bool = False,
         threads: int = 1,
     ) -> SieveSession:
+        """Restore a stateful session from a trusted, pre-verified ``FLKSNAP`` v1/v2 payload.
+
+        Trust boundary: ``.flksnap`` snapshots are unsigned (keyless SHA-256 integrity only) and
+        base declarations are NOT re-typechecked on load. Pass ONLY trusted, externally
+        authenticated snapshots produced by a trusted verifier—never untrusted user input
+        (especially when ``allow_lazy_v2=True``).
+        """
+        threads = _validate_u32("threads", threads)
         raw = _as_bytes(data)
         err_buf = ctypes.create_string_buffer(2048)
         handle = self._ffi.lib.flk_session_from_snapshot_ex(
@@ -460,6 +613,8 @@ class SieveVerifier:
         threads: int = 1,
         max_bytes: int = 0,
     ) -> SieveNdjsonStream:
+        threads = _validate_u32("threads", threads)
+        max_bytes = _validate_u64("max_bytes", max_bytes)
         handle = self._ffi.lib.flk_ndjson_stream_new(
             strict_arena, verify_builtins, threads, max_bytes
         )
@@ -475,6 +630,9 @@ class SieveVerifier:
         verify_builtins: bool = False,
         threads: int = 1,
         max_bytes: int = 0,
+        axioms_cap: int = _DEFAULT_STREAM_AXIOMS_CAP,
+        err_code_cap: int = _DEFAULT_CODE_CAP,
+        err_detail_cap: int = _DEFAULT_DETAIL_CAP,
     ) -> VerifyReport:
         with self.ndjson_stream(
             strict_arena=strict_arena,
@@ -484,4 +642,8 @@ class SieveVerifier:
         ) as stream:
             for chunk in chunks:
                 stream.push(chunk)
-            return stream.finish()
+            return stream.finish(
+                axioms_cap=axioms_cap,
+                err_code_cap=err_code_cap,
+                err_detail_cap=err_detail_cap,
+            )

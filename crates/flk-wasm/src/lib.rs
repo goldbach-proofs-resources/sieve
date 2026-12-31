@@ -1,8 +1,9 @@
-//! Experimental pure zero-I/O Rust `rlib` verification entrypoints for `fast-lean-kernel`.
+//! Zero-I/O WebAssembly (`cdylib` + `rlib`) verification entrypoints for `fast-lean-kernel`.
 //!
-//! Compiles cleanly on `wasm32-unknown-unknown` with `#![forbid(unsafe_code)]` and zero OS I/O.
-//! Note: this crate is currently a pure-Rust `rlib` (no `cdylib`, `wasm-bindgen`, or `extern "C"`
-//! exports); hosts calling from Rust/WASM link it directly as a library crate.
+//! Compiles cleanly on `wasm32-unknown-unknown` with zero OS I/O and zero `unsafe` blocks:
+//! core verification crates remain `#![forbid(unsafe_code)]`, while this crate enforces
+//! `#![deny(unsafe_code)]` with `#[allow(unsafe_code)]` scoped exclusively to each `#[no_mangle]`
+//! WASM32 export symbol in [`wasm_abi`].
 
 #![deny(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
@@ -783,5 +784,87 @@ mod tests {
         abi.buf_free(kp_h);
         abi.buf_free(snap_h);
         abi.session_free(sess_h);
+    }
+
+    #[test]
+    fn issue581_wasm_abi_checks_buf_capacity_before_alloc_and_hides_rejected_kproof_axioms() {
+        use crate::wasm_abi::{WasmAbiState, MAX_WASM_BUF_BYTES};
+
+        // 1. Rejected standalone `.kproof` with an axiom must emit empty `used_axioms`.
+        let mut names = Vec::new();
+        let push_str = |buf: &mut Vec<u8>, parent: u64, s: &str| {
+            buf.push(1);
+            put_var_u64(buf, parent);
+            put_var_u64(buf, s.len() as u64);
+            buf.extend_from_slice(s.as_bytes());
+        };
+        push_str(&mut names, 0, "RejWasm"); // 1
+        push_str(&mut names, 0, "SecretAx"); // 2
+        push_str(&mut names, 0, "BadThm"); // 3
+
+        let mut exprs = Vec::new();
+        exprs.push(1);
+        put_var_u64(&mut exprs, 0); // 0: Sort(0)
+        exprs.push(2);
+        put_var_u64(&mut exprs, 2);
+        put_var_u64(&mut exprs, 0); // 1: Const(SecretAx)
+
+        let mut consts = Vec::new();
+        consts.push(3); // Axiom SecretAx : Prop
+        put_var_u64(&mut consts, 2);
+        put_var_u64(&mut consts, 0);
+        put_var_u64(&mut consts, 0);
+        consts.push(0);
+        consts.push(0); // Theorem BadThm : SecretAx := Prop (ill-typed)
+        put_var_u64(&mut consts, 3);
+        put_var_u64(&mut consts, 0);
+        put_var_u64(&mut consts, 1);
+        put_var_u64(&mut consts, 0);
+        put_var_u64(&mut consts, 1);
+        put_var_u64(&mut consts, 3);
+
+        let mut rej_kp = Vec::from(*b"KPRF\x01");
+        put_var_u64(&mut rej_kp, 4);
+        rej_kp.extend_from_slice(&names);
+        put_var_u64(&mut rej_kp, 1);
+        put_var_u64(&mut rej_kp, 2);
+        rej_kp.extend_from_slice(&exprs);
+        put_var_u64(&mut rej_kp, 1);
+        put_var_u64(&mut rej_kp, 0);
+        put_var_u64(&mut rej_kp, 2);
+        rej_kp.extend_from_slice(&consts);
+
+        let mut abi = WasmAbiState::new();
+        let kp_h = abi.buf_alloc(rej_kp.len() as u32);
+        abi.buf_as_mut_slice(kp_h).unwrap().copy_from_slice(&rej_kp);
+        let out_h = abi.verify_kproof(kp_h, false);
+        let json = std::str::from_utf8(abi.buf_as_slice(out_h).unwrap()).unwrap();
+        assert!(json.contains("\"status\":1"), "json={json}");
+        assert!(json.ends_with("\"used_axioms\":[]}"), "json={json}");
+        abi.buf_free(out_h);
+        abi.buf_free(kp_h);
+
+        // 2. Exhausting buffer handle slots fails immediately BEFORE allocating MAX_WASM_BUF_BYTES.
+        let mut handles = Vec::new();
+        loop {
+            let h = abi.buf_alloc(0);
+            if h == 0 {
+                break;
+            }
+            handles.push(h);
+        }
+        assert_eq!(handles.len(), 4096);
+        assert_eq!(
+            abi.buf_alloc(MAX_WASM_BUF_BYTES as u32),
+            0,
+            "full handle table must fail before reserving 256 MiB"
+        );
+        abi.buf_free(handles.pop().unwrap());
+        let reused = abi.buf_alloc(4);
+        assert!(reused > 0, "freeing one handle slot must allow allocation");
+        abi.buf_free(reused);
+        for h in handles {
+            abi.buf_free(h);
+        }
     }
 }

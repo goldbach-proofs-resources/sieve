@@ -1,8 +1,9 @@
-//! Pure-safe (`#![forbid(unsafe_code)]`) WebAssembly linear-memory ABI for `flk-wasm`.
+//! WebAssembly linear-memory ABI for `flk-wasm` (`cdylib` + `rlib`).
 //!
 //! Hosts (Node.js, browsers, Deno, Wasmtime) interact with the compiled `flk_wasm.wasm` module
 //! via integer buffer and session handles without requiring `wasm-bindgen`, `serde`, or any
-//! `unsafe` Rust:
+//! `unsafe` blocks or raw pointer dereferences (crate-level `#![deny(unsafe_code)]`, with
+//! `#[allow(unsafe_code)]` scoped exclusively to each individual `#[no_mangle]` WASM32 export):
 //! 1. Allocate an input buffer with `flk_wasm_buf_alloc(len)` -> `handle` (1-indexed, `0` on failure).
 //! 2. Obtain its linear-memory offset via `flk_wasm_buf_ptr(handle)` and copy bytes directly into
 //!    `new Uint8Array(instance.exports.memory.buffer, ptr, len)`.
@@ -105,7 +106,7 @@ impl WasmAbiState {
 
     pub fn buf_alloc(&mut self, len: u32) -> u32 {
         let len_usize = len as usize;
-        if len_usize > MAX_WASM_BUF_BYTES {
+        if len_usize > MAX_WASM_BUF_BYTES || !self.has_free_buf_slot() {
             return 0;
         }
         let mut buf = Vec::new();
@@ -351,6 +352,10 @@ impl WasmAbiState {
             .and_then(Option::as_ref)
     }
 
+    fn has_free_buf_slot(&self) -> bool {
+        self.buffers.len() < MAX_LIVE_BUFFERS || self.buffers.iter().any(Option::is_none)
+    }
+
     fn insert_buf(&mut self, buf: Vec<u8>) -> u32 {
         for (idx, slot) in self.buffers.iter_mut().enumerate() {
             if slot.is_none() {
@@ -381,10 +386,9 @@ impl WasmAbiState {
     }
 }
 
-// Pure-safe WASM ABI exports: zero `unsafe` blocks or raw pointer dereferences;
-// `allow(unsafe_code)` is scoped exclusively to the `#[no_mangle]` symbol export attribute.
+// Zero-`unsafe`-block WASM32 ABI exports: no `unsafe` blocks or raw pointer dereferences exist
+// in this module; `#[allow(unsafe_code)]` is narrowly scoped to each `#[no_mangle]` symbol export.
 #[cfg(target_arch = "wasm32")]
-#[allow(unsafe_code)]
 mod wasm32_exports {
     use super::WasmAbiState;
     use std::cell::RefCell;
@@ -397,36 +401,43 @@ mod wasm32_exports {
         STATE.with(|cell| f(&mut cell.borrow_mut()))
     }
 
+    #[allow(unsafe_code)]
     #[no_mangle]
     pub extern "C" fn flk_wasm_version_alloc() -> u32 {
         with_state(|s| s.version_alloc())
     }
 
+    #[allow(unsafe_code)]
     #[no_mangle]
     pub extern "C" fn flk_wasm_buf_alloc(len: u32) -> u32 {
         with_state(|s| s.buf_alloc(len))
     }
 
+    #[allow(unsafe_code)]
     #[no_mangle]
     pub extern "C" fn flk_wasm_buf_ptr(handle: u32) -> u32 {
         with_state(|s| s.buf_ptr(handle) as u32)
     }
 
+    #[allow(unsafe_code)]
     #[no_mangle]
     pub extern "C" fn flk_wasm_buf_len(handle: u32) -> u32 {
         with_state(|s| s.buf_len(handle))
     }
 
+    #[allow(unsafe_code)]
     #[no_mangle]
     pub extern "C" fn flk_wasm_buf_free(handle: u32) {
         with_state(|s| s.buf_free(handle));
     }
 
+    #[allow(unsafe_code)]
     #[no_mangle]
     pub extern "C" fn flk_wasm_take_last_error() -> u32 {
         with_state(|s| s.take_last_error())
     }
 
+    #[allow(unsafe_code)]
     #[no_mangle]
     pub extern "C" fn flk_wasm_verify_ndjson(
         buf_handle: u32,
@@ -436,11 +447,13 @@ mod wasm32_exports {
         with_state(|s| s.verify_ndjson(buf_handle, strict_arena != 0, check_builtins != 0))
     }
 
+    #[allow(unsafe_code)]
     #[no_mangle]
     pub extern "C" fn flk_wasm_verify_kproof(buf_handle: u32, check_builtins: u32) -> u32 {
         with_state(|s| s.verify_kproof(buf_handle, check_builtins != 0))
     }
 
+    #[allow(unsafe_code)]
     #[no_mangle]
     pub extern "C" fn flk_wasm_verify_olean(
         buf_handle: u32,
@@ -450,16 +463,19 @@ mod wasm32_exports {
         with_state(|s| s.verify_olean(buf_handle, strict_arena != 0, check_builtins != 0))
     }
 
+    #[allow(unsafe_code)]
     #[no_mangle]
     pub extern "C" fn flk_wasm_verify_snapshot(buf_handle: u32) -> u32 {
         with_state(|s| s.verify_snapshot(buf_handle))
     }
 
+    #[allow(unsafe_code)]
     #[no_mangle]
     pub extern "C" fn flk_wasm_session_new_empty(strict_arena: u32) -> u32 {
         with_state(|s| s.session_new_empty(strict_arena != 0))
     }
 
+    #[allow(unsafe_code)]
     #[no_mangle]
     pub extern "C" fn flk_wasm_session_from_ndjson(
         buf_handle: u32,
@@ -469,6 +485,7 @@ mod wasm32_exports {
         with_state(|s| s.session_from_ndjson(buf_handle, strict_arena != 0, check_builtins != 0))
     }
 
+    #[allow(unsafe_code)]
     #[no_mangle]
     pub extern "C" fn flk_wasm_session_from_olean(
         buf_handle: u32,
@@ -478,16 +495,19 @@ mod wasm32_exports {
         with_state(|s| s.session_from_olean(buf_handle, strict_arena != 0, check_builtins != 0))
     }
 
+    #[allow(unsafe_code)]
     #[no_mangle]
     pub extern "C" fn flk_wasm_session_from_snapshot(buf_handle: u32, allow_lazy_v2: u32) -> u32 {
         with_state(|s| s.session_from_snapshot(buf_handle, allow_lazy_v2 != 0))
     }
 
+    #[allow(unsafe_code)]
     #[no_mangle]
     pub extern "C" fn flk_wasm_session_base_decls(session_handle: u32) -> u32 {
         with_state(|s| s.session_base_decls(session_handle))
     }
 
+    #[allow(unsafe_code)]
     #[no_mangle]
     pub extern "C" fn flk_wasm_session_check_kproof(
         session_handle: u32,
@@ -497,6 +517,7 @@ mod wasm32_exports {
         with_state(|s| s.session_check_kproof(session_handle, buf_handle, check_builtins != 0))
     }
 
+    #[allow(unsafe_code)]
     #[no_mangle]
     pub extern "C" fn flk_wasm_session_free(session_handle: u32) {
         with_state(|s| s.session_free(session_handle));

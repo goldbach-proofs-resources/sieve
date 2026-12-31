@@ -26,6 +26,13 @@ export interface KproofOptions {
 }
 
 export interface SnapshotSessionOptions {
+  /**
+   * Opt in to verified `FLKSNAP\x02` `--lazy-proofs` snapshots carrying `SEC_LAZY_META`.
+   *
+   * Security: `.flksnap` files are unsigned (keyless SHA-256 integrity only) and base
+   * declarations are NOT re-typechecked on load. Only pass trusted, externally authenticated
+   * snapshot bytes produced by a trusted verifier.
+   */
   allowLazyV2?: boolean;
 }
 
@@ -44,6 +51,14 @@ export class SieveWasm {
   createEmptySession(options?: { strictArena?: boolean }): SieveWasmSession;
   createSessionFromNdjson(ndjsonInput: ByteInput, options?: VerifyOptions): SieveWasmSession;
   createSessionFromOlean(oleanBytes: ByteInput, options?: VerifyOptions): SieveWasmSession;
+  /**
+   * Restore a stateful session from a trusted, pre-verified `FLKSNAP\x01`/`FLKSNAP\x02` snapshot
+   * without re-typechecking base declarations.
+   *
+   * Trust boundary: `.flksnap` payloads are unsigned (keyless SHA-256 integrity only); pass ONLY
+   * trusted, externally authenticated snapshots (never untrusted user input, especially when
+   * `allowLazyV2: true`).
+   */
   createSessionFromSnapshot(
     snapshotBytes: ByteInput,
     options?: SnapshotSessionOptions,

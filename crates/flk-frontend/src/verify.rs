@@ -20,7 +20,7 @@ use flk_kernel::{
 
 pub use crate::axiom_audit::ndjson_error_to_outcome;
 use crate::axiom_audit::{collect_transitive_axioms_for_roots_with_lazy, LazyAxiomTracker};
-use crate::parse::kproof::{load_kproof_bytes, load_kproof_overlay_daemon_bytes};
+use crate::parse::kproof::{load_kproof_bytes, load_kproof_overlay_daemon_with_demoted_bytes};
 use crate::parse::ndjson::{check_ndjson_bytes_with_config, parse_ndjson, parse_ndjson_direct};
 use crate::parse::olean::load_olean_into_arena;
 use crate::parse::reexport::collect_arena_axioms;
@@ -163,7 +163,7 @@ pub fn verify_kproof_outcome(
             Vec::new(),
         );
     }
-    let axioms = if collect_axioms {
+    let mut axioms = if collect_axioms {
         collect_arena_axioms(&arena)
     } else {
         Vec::new()
@@ -178,6 +178,9 @@ pub fn verify_kproof_outcome(
         if let Err(err) = verify_builtins(&arena) {
             outcome = KernelOutcome::Rejected(err);
         }
+    }
+    if !matches!(outcome, KernelOutcome::Accepted) {
+        axioms.clear();
     }
     (outcome, stats, axioms)
 }
@@ -470,18 +473,26 @@ impl VerifySession {
         let base_ckpt = self.arena.checkpoint();
         let base_decl_len = self.arena.num_decls();
         let mut root_names: Vec<NameId> = Vec::new();
-        let mut merge_delta =
-            match load_kproof_overlay_daemon_bytes(bytes, &mut self.arena, &mut root_names) {
-                Ok((_, delta)) => delta,
-                Err(err) => {
-                    self.arena.rollback(base_ckpt);
-                    return (
-                        KernelOutcome::Rejected(err),
-                        CheckStats::default(),
-                        Vec::new(),
-                    );
-                }
-            };
+        let demoted_slots = self
+            .lazy_axioms
+            .as_ref()
+            .map(|la| &la.demoted_theorem_slots);
+        let mut merge_delta = match load_kproof_overlay_daemon_with_demoted_bytes(
+            bytes,
+            &mut self.arena,
+            &mut root_names,
+            demoted_slots,
+        ) {
+            Ok((_, delta)) => delta,
+            Err(err) => {
+                self.arena.rollback(base_ckpt);
+                return (
+                    KernelOutcome::Rejected(err),
+                    CheckStats::default(),
+                    Vec::new(),
+                );
+            }
+        };
 
         let upgraded_indices: Vec<usize> = merge_delta
             .upgraded_base_undo
@@ -501,7 +512,7 @@ impl VerifySession {
             );
         }
 
-        let (mut outcome, stats) = self.session.check_delta_with_policy(
+        let (mut outcome, stats) = self.session.check_delta_ephemeral_with_policy(
             &self.arena,
             threads,
             &merge_delta.extra_theorems,
@@ -553,5 +564,385 @@ impl VerifySession {
         self.arena.rollback(base_ckpt);
 
         (outcome, stats, used_axioms)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::{encode_snapshot_v2_bytes, SnapshotLazyMeta, SnapshotSaveOptions};
+    use flk_ir::types::{BinderInfo, Decl, LevelId};
+
+    fn put_var_u64(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn push_name_str(buf: &mut Vec<u8>, parent: u64, s: &str) {
+        buf.push(1);
+        put_var_u64(buf, parent);
+        put_var_u64(buf, s.len() as u64);
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    #[test]
+    fn verify_kproof_outcome_clears_axioms_when_rejected() {
+        // Standalone `.kproof` containing an axiom `Ax : Prop` plus an ill-typed theorem
+        // `BadThm : Ax := Prop`. Must reject and return an empty axiom list.
+        let mut names = Vec::new();
+        push_name_str(&mut names, 0, "ModRej"); // 1
+        push_name_str(&mut names, 0, "Ax"); // 2
+        push_name_str(&mut names, 0, "BadThm"); // 3
+
+        let mut exprs = Vec::new();
+        // 0: Sort(0) = Prop
+        exprs.push(1);
+        put_var_u64(&mut exprs, 0);
+        // 1: Const(Ax, [])
+        exprs.push(2);
+        put_var_u64(&mut exprs, 2);
+        put_var_u64(&mut exprs, 0);
+
+        let mut consts = Vec::new();
+        // Axiom Ax : Prop
+        consts.push(3);
+        put_var_u64(&mut consts, 2);
+        put_var_u64(&mut consts, 0); // lps
+        put_var_u64(&mut consts, 0); // ty = Prop
+        consts.push(0); // is_unsafe = false
+                        // Theorem BadThm : Ax := Prop (ill-typed)
+        consts.push(0);
+        put_var_u64(&mut consts, 3);
+        put_var_u64(&mut consts, 0); // lps
+        put_var_u64(&mut consts, 1); // ty = Const(Ax)
+        put_var_u64(&mut consts, 0); // val = Prop (ill-typed)
+        put_var_u64(&mut consts, 1); // all len
+        put_var_u64(&mut consts, 3);
+
+        let mut kp = Vec::from(*b"KPRF\x01");
+        put_var_u64(&mut kp, 4); // anon + 3 names
+        kp.extend_from_slice(&names);
+        put_var_u64(&mut kp, 1); // level zero
+        put_var_u64(&mut kp, 2); // 2 exprs
+        kp.extend_from_slice(&exprs);
+        put_var_u64(&mut kp, 1); // module = ModRej
+        put_var_u64(&mut kp, 0); // extras
+        put_var_u64(&mut kp, 2); // 2 constants
+        kp.extend_from_slice(&consts);
+
+        let (outcome, _, axioms) = verify_kproof_outcome(&kp, false, 1, true);
+        assert!(
+            matches!(outcome, KernelOutcome::Rejected(_)),
+            "expected Rejected, got {outcome:?}"
+        );
+        assert!(
+            axioms.is_empty(),
+            "rejected standalone .kproof must not leak non-empty axioms: {axioms:?}"
+        );
+    }
+
+    #[test]
+    fn issue581_lazy_v2_overlay_accepts_non_prop_cheap_demoted_axiom_reexport() {
+        // Base arena:
+        // - slot 0: `sorryAx : Prop` (axiom)
+        // - slot 1: `PolyThm : ∀ (P : Prop), P → P` (verified theorem demoted to Decl::Axiom)
+        //   Its type ends in `BVar(1)`, which is NOT syntactically `is_prop_cheap`.
+        let mut arena = GlobalArena::new_uninterned();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let bvar0 = arena.intern_bvar(0);
+        let bvar1 = arena.intern_bvar(1);
+        let n_sorry = arena.intern_name_str(NameId::ANONYMOUS, "sorryAx");
+        let n_p_binder = arena.intern_name_str(NameId::ANONYMOUS, "P");
+        let n_h_binder = arena.intern_name_str(NameId::ANONYMOUS, "h");
+        let n_poly_thm = arena.intern_name_str(NameId::ANONYMOUS, "PolyThm");
+        let p_to_p = arena.intern_forall(n_h_binder, bvar0, bvar1, BinderInfo::Default);
+        let poly_ty = arena.intern_forall(n_p_binder, prop, p_to_p, BinderInfo::Default);
+
+        arena.push_decl(Decl::Axiom {
+            name: n_sorry,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        }); // slot 0
+        arena.push_decl(Decl::Axiom {
+            name: n_poly_thm,
+            level_params: Box::default(),
+            ty: poly_ty,
+            is_unsafe: false,
+        }); // slot 1 (demoted verified theorem)
+
+        let opts = SnapshotSaveOptions {
+            policy: CheckPolicy::OleanLibrary,
+            flags: SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS,
+            modules: &["LazyPolyBase".to_string()],
+            provenance: &[],
+            threads: 1,
+        };
+        let lazy_meta = SnapshotLazyMeta {
+            demoted_theorem_slots: vec![1],
+            elided_proof_deps: vec![(1, vec![0])],
+            stripped_val_deps: vec![(1, vec![0])],
+        };
+        let (snap_bytes, _) =
+            encode_snapshot_v2_bytes(&arena, &opts, Some(&lazy_meta)).expect("encode v2 lazy");
+
+        // `.kproof` overlay re-exporting `PolyThm` as an imported `Decl::Axiom` stub with type
+        // `∀ (P : Prop), P → P`, plus a theorem `UserPoly : ∀ (P : Prop), P → P := PolyThm`.
+        let mut names = Vec::new();
+        push_name_str(&mut names, 0, "OverlayPoly"); // 1
+        push_name_str(&mut names, 0, "P"); // 2
+        push_name_str(&mut names, 0, "h"); // 3
+        push_name_str(&mut names, 0, "PolyThm"); // 4
+        push_name_str(&mut names, 0, "UserPoly"); // 5
+
+        let mut exprs = Vec::new();
+        // 0: Sort(0) = Prop
+        exprs.push(1);
+        put_var_u64(&mut exprs, 0);
+        // 1: BVar(0)
+        exprs.push(0);
+        put_var_u64(&mut exprs, 0);
+        // 2: BVar(1)
+        exprs.push(0);
+        put_var_u64(&mut exprs, 1);
+        // 3: ForallE(h, BVar(0), BVar(1), Default) = P -> P
+        exprs.push(5);
+        put_var_u64(&mut exprs, 3);
+        put_var_u64(&mut exprs, 1);
+        put_var_u64(&mut exprs, 2);
+        exprs.push(0);
+        // 4: ForallE(P, Prop, P -> P, Default) = ∀ (P : Prop), P -> P
+        exprs.push(5);
+        put_var_u64(&mut exprs, 2);
+        put_var_u64(&mut exprs, 0);
+        put_var_u64(&mut exprs, 3);
+        exprs.push(0);
+        // 5: Const(PolyThm, [])
+        exprs.push(2);
+        put_var_u64(&mut exprs, 4);
+        put_var_u64(&mut exprs, 0);
+
+        let mut consts = Vec::new();
+        // Re-exported Axiom stub for PolyThm
+        consts.push(3);
+        put_var_u64(&mut consts, 4);
+        put_var_u64(&mut consts, 0); // lps
+        put_var_u64(&mut consts, 4); // ty = ∀ (P : Prop), P -> P
+        consts.push(0); // is_unsafe = false
+                        // Theorem UserPoly : ∀ (P : Prop), P -> P := PolyThm
+        consts.push(0);
+        put_var_u64(&mut consts, 5);
+        put_var_u64(&mut consts, 0); // lps
+        put_var_u64(&mut consts, 4); // ty
+        put_var_u64(&mut consts, 5); // val = Const(PolyThm)
+        put_var_u64(&mut consts, 1); // all len
+        put_var_u64(&mut consts, 5);
+
+        let mut kp = Vec::from(*b"KPRF\x01");
+        put_var_u64(&mut kp, 6); // anon + 5 names
+        kp.extend_from_slice(&names);
+        put_var_u64(&mut kp, 1); // level zero
+        put_var_u64(&mut kp, 6); // 6 exprs
+        kp.extend_from_slice(&exprs);
+        put_var_u64(&mut kp, 1); // module
+        put_var_u64(&mut kp, 0); // extras
+        put_var_u64(&mut kp, 2); // 2 constants
+        kp.extend_from_slice(&consts);
+
+        let mut sess = VerifySession::from_snapshot_bytes_with_options(&snap_bytes, 1, 1, true)
+            .expect("lazy v2 snapshot must load");
+        assert!(sess.is_lazy_snapshot_base());
+        assert_eq!(sess.base_decls(), 2);
+
+        let (outcome, _stats, axioms) = sess.check_kproof_bytes_with_axioms(&kp, false, 1);
+        assert!(
+            matches!(outcome, KernelOutcome::Accepted),
+            "demoted non-is_prop_cheap Axiom re-export must be accepted, got {outcome:?}"
+        );
+        assert!(
+            axioms.iter().any(|a| a == "sorryAx"),
+            "must recover stripped sorryAx dep: {axioms:?}"
+        );
+        assert!(
+            !axioms.iter().any(|a| a == "PolyThm"),
+            "demoted verified theorem must not be reported as axiom: {axioms:?}"
+        );
+        assert_eq!(sess.base_decls(), 2, "base must roll back cleanly");
+    }
+
+    #[test]
+    fn issue581_lazy_v2_overlay_routes_demoted_theorem_reexport_as_extra_thm_not_upgrade() {
+        // Base arena:
+        // - slot 0: `P : Prop`
+        // - slot 1: `sorryAx : P`
+        // - slot 2: `BaseThm : P` (verified theorem demoted to Decl::Axiom, stripped dep on slot 1)
+        // - slot 3: `LaterAx : P` (declared AFTER slot 2!)
+        //
+        // Overlay re-exports `BaseThm` as a `Decl::Theorem` whose proof references `LaterAx`
+        // (slot 3 > slot 2). Without `demoted_theorem_slots`, reexport.rs routes via
+        // `Step::Upgrade` (mutating slot 2 in place), which fails against base prefix `0..2`
+        // AND would invalidate `V2Session::cached_prim` on rollback!
+        let mut arena = GlobalArena::new_uninterned();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+        let n_sorry = arena.intern_name_str(NameId::ANONYMOUS, "sorryAx");
+        let n_base_thm = arena.intern_name_str(NameId::ANONYMOUS, "BaseThm");
+        let n_later = arena.intern_name_str(NameId::ANONYMOUS, "LaterAx");
+        let e_p = arena.intern_const(n_p, &[]);
+
+        arena.push_decl(Decl::Axiom {
+            name: n_p,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        }); // slot 0
+        arena.push_decl(Decl::Axiom {
+            name: n_sorry,
+            level_params: Box::default(),
+            ty: e_p,
+            is_unsafe: false,
+        }); // slot 1
+        arena.push_decl(Decl::Axiom {
+            name: n_base_thm,
+            level_params: Box::default(),
+            ty: e_p,
+            is_unsafe: false,
+        }); // slot 2 (demoted verified theorem)
+        arena.push_decl(Decl::Axiom {
+            name: n_later,
+            level_params: Box::default(),
+            ty: e_p,
+            is_unsafe: false,
+        }); // slot 3 (declared after BaseThm)
+
+        let opts = SnapshotSaveOptions {
+            policy: CheckPolicy::OleanLibrary,
+            flags: SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS,
+            modules: &["LazyUpgradeBase".to_string()],
+            provenance: &[],
+            threads: 1,
+        };
+        let lazy_meta = SnapshotLazyMeta {
+            demoted_theorem_slots: vec![2],
+            elided_proof_deps: vec![(2, vec![1])],
+            stripped_val_deps: vec![(2, vec![1])],
+        };
+        let (snap_bytes, _) =
+            encode_snapshot_v2_bytes(&arena, &opts, Some(&lazy_meta)).expect("encode v2 lazy");
+
+        // Overlay 1: re-export `BaseThm` as `Decl::Theorem` referencing `LaterAx` (slot 3).
+        let build_thm_kp = |mod_name: &str, thm_name: &str, ref_name: &str| {
+            let mut names = Vec::new();
+            push_name_str(&mut names, 0, mod_name); // 1
+            push_name_str(&mut names, 0, "P"); // 2
+            push_name_str(&mut names, 0, ref_name); // 3
+            push_name_str(&mut names, 0, thm_name); // 4
+
+            let mut exprs = Vec::new();
+            // 0: Const(P, [])
+            exprs.push(2);
+            put_var_u64(&mut exprs, 2);
+            put_var_u64(&mut exprs, 0);
+            // 1: Const(ref_name, [])
+            exprs.push(2);
+            put_var_u64(&mut exprs, 3);
+            put_var_u64(&mut exprs, 0);
+
+            let mut consts = Vec::new();
+            consts.push(0); // Theorem
+            put_var_u64(&mut consts, 4);
+            put_var_u64(&mut consts, 0); // lps
+            put_var_u64(&mut consts, 0); // ty = P
+            put_var_u64(&mut consts, 1); // val = ref_name
+            put_var_u64(&mut consts, 1); // all len
+            put_var_u64(&mut consts, 4);
+
+            let mut kp = Vec::from(*b"KPRF\x01");
+            put_var_u64(&mut kp, 5); // anon + 4 names
+            kp.extend_from_slice(&names);
+            put_var_u64(&mut kp, 1); // level zero
+            put_var_u64(&mut kp, 2); // 2 exprs
+            kp.extend_from_slice(&exprs);
+            put_var_u64(&mut kp, 1); // module
+            put_var_u64(&mut kp, 0); // extras
+            put_var_u64(&mut kp, 1); // 1 constant
+            kp.extend_from_slice(&consts);
+            kp
+        };
+
+        let reexport_thm_kp = build_thm_kp("OverlayReexportThm", "BaseThm", "LaterAx");
+        let followup_kp = build_thm_kp("OverlayFollowup", "UserAfterRollback", "BaseThm");
+
+        // Direct invariant check: with demoted_theorem_slots={2}, overlay MUST route via
+        // `Step::ExtraThm` with zero `upgraded_base_undo` (so rollback never invalidates
+        // `V2Session::cached_prim`).
+        let mut sess = VerifySession::from_snapshot_bytes_with_options(&snap_bytes, 1, 1, true)
+            .expect("lazy v2 snapshot must load");
+        assert_eq!(sess.base_decls(), 4);
+        {
+            let ckpt = sess.arena.checkpoint();
+            let mut roots = Vec::new();
+            let demoted = sess
+                .lazy_axioms
+                .as_ref()
+                .map(|la| &la.demoted_theorem_slots);
+            let (_, mut delta) = load_kproof_overlay_daemon_with_demoted_bytes(
+                &reexport_thm_kp,
+                &mut sess.arena,
+                &mut roots,
+                demoted,
+            )
+            .expect("overlay load with demoted slots must succeed");
+            assert!(
+                delta.upgraded_base_undo.is_empty(),
+                "demoted theorem re-export must NOT route via Step::Upgrade: {:?}",
+                delta.upgraded_base_undo
+            );
+            assert_eq!(
+                delta.extra_theorems.len(),
+                1,
+                "demoted theorem re-export must route via Step::ExtraThm"
+            );
+            delta.restore_base(&mut sess.arena);
+            sess.arena.rollback(ckpt);
+        }
+
+        // End-to-end check on VerifySession: accepts `BaseThm := LaterAx`, rolls back cleanly.
+        let (outcome1, _, axioms1) =
+            sess.check_kproof_bytes_with_axioms(&reexport_thm_kp, false, 1);
+        assert!(
+            matches!(outcome1, KernelOutcome::Accepted),
+            "demoted theorem re-export referencing later base decl must be accepted: {outcome1:?}"
+        );
+        assert!(
+            axioms1.iter().any(|a| a == "LaterAx"),
+            "extra_theorem proof dependency LaterAx must be audited: {axioms1:?}"
+        );
+        assert_eq!(sess.base_decls(), 4, "base must roll back cleanly");
+
+        // Follow-up overlay referencing `BaseThm` proves base slot 2 and lazy metadata remain intact.
+        let (outcome2, _, axioms2) = sess.check_kproof_bytes_with_axioms(&followup_kp, false, 1);
+        assert!(
+            matches!(outcome2, KernelOutcome::Accepted),
+            "follow-up overlay after rollback must be accepted: {outcome2:?}"
+        );
+        assert!(
+            axioms2.iter().any(|a| a == "sorryAx"),
+            "stripped dep sorryAx must remain intact after rollback: {axioms2:?}"
+        );
+        assert!(
+            !axioms2.iter().any(|a| a == "BaseThm"),
+            "BaseThm must remain classified as a demoted theorem: {axioms2:?}"
+        );
+        assert_eq!(sess.base_decls(), 4);
     }
 }

@@ -24,6 +24,10 @@ with v.session_from_snapshot(snapshot_bytes, allow_lazy_v2=True, threads=4) as s
     print(overlay.status, overlay.used_axioms)
 ```
 
+## Security & Snapshot Trust Boundary
+
+`.flksnap` snapshots (`FLKSNAP\x01` / `FLKSNAP\x02`) are unsigned and protected only by a keyless striped SHA-256 integrity root—they are **not** cryptographically authenticated and base declarations are **not** re-typechecked on load. Pass **only trusted, externally authenticated** `.flksnap` bytes produced by a trusted verifier to `session_from_snapshot(...)` (especially with `allow_lazy_v2=True`), and never feed untrusted user-supplied snapshots.
+
 ## Run Unit Tests
 
 ```bash

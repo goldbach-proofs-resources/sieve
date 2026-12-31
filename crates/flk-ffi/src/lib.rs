@@ -512,7 +512,8 @@ pub unsafe extern "C" fn flk_verify_kproof_report(
 }
 
 /// Verify keyless SHA-256 integrity and structural arena bounds of an in-memory
-/// `FLKSNAP\x01` snapshot payload (does NOT re-typecheck declarations).
+/// `FLKSNAP\x01`/`FLKSNAP\x02` snapshot payload (does NOT re-typecheck declarations and does NOT
+/// cryptographically authenticate the payload).
 ///
 /// Any panic across the `extern "C"` ABI boundary aborts the host process (Rust 1.81+ `extern "C"`
 /// ABI semantics, in addition to release `panic = "abort"`).
@@ -554,9 +555,13 @@ pub extern "C" fn flk_session_new_empty(strict_arena: bool) -> *mut FlkSession {
     Box::into_raw(Box::new(FlkSession(VerifySession::new_empty(strict_arena))))
 }
 
-/// Restore a stateful [`FlkSession`] from a pre-verified `FLKSNAP\x01` snapshot payload without
-/// re-typechecking base declarations. Returns `NULL` on failure (writing a diagnostic into
-/// `err_buf` when valid). Non-null handles must be released with [`flk_session_free`].
+/// Restore a stateful [`FlkSession`] from a trusted, pre-verified `FLKSNAP\x01`/`FLKSNAP\x02`
+/// snapshot payload without re-typechecking base declarations. Returns `NULL` on failure (writing
+/// a diagnostic into `err_buf` when valid). Non-null handles must be released with
+/// [`flk_session_free`].
+///
+/// Trust boundary: `.flksnap` files are unsigned (keyless SHA-256 integrity only); only pass
+/// trusted, authenticated snapshots produced by a trusted verifier.
 ///
 /// # Safety
 /// Same pointer/length preconditions for `data`/`len` and `err_buf`/`err_buf_len` as
@@ -572,10 +577,14 @@ pub unsafe extern "C" fn flk_session_from_snapshot(
     unsafe { flk_session_from_snapshot_ex(data, len, false, threads, err_buf, err_buf_len) }
 }
 
-/// Restore a stateful [`FlkSession`] from a pre-verified `FLKSNAP\x01`/`FLKSNAP\x02` snapshot
-/// payload, optionally enabling verified `FLKSNAP\x02` `--lazy-proofs` bases carrying
+/// Restore a stateful [`FlkSession`] from a trusted, pre-verified `FLKSNAP\x01`/`FLKSNAP\x02`
+/// snapshot payload, optionally enabling verified `FLKSNAP\x02` `--lazy-proofs` bases carrying
 /// `SEC_LAZY_META` (`allow_lazy_v2 = true`). Legacy v1 lazy snapshots without `SEC_LAZY_META`
 /// remain unconditionally rejected.
+///
+/// Trust boundary: `.flksnap` files are unsigned (keyless SHA-256 integrity only) and base
+/// declarations are not re-typechecked on load; only pass trusted, authenticated snapshots
+/// (especially when `allow_lazy_v2 = true`).
 ///
 /// # Safety
 /// Same pointer/length preconditions for `data`/`len` and `err_buf`/`err_buf_len` as

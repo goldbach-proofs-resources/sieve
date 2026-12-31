@@ -1,6 +1,6 @@
 # `@sieve-lean/wasm` (WebAssembly JS/TS Bindings)
 
-Zero-dependency JavaScript/TypeScript bindings for the pure-safe (`#![forbid(unsafe_code)]`) `flk_wasm.wasm` WebAssembly module.
+Zero-dependency JavaScript/TypeScript bindings for the `flk_wasm.wasm` (`cdylib`) WebAssembly module (core verification crates retain `#![forbid(unsafe_code)]`; `flk-wasm` enforces `#![deny(unsafe_code)]` with zero `unsafe` blocks and `#[allow(unsafe_code)]` strictly scoped to each `#[no_mangle]` export symbol).
 
 ## Build the `.wasm` Module
 
@@ -27,6 +27,10 @@ const session = sieve.createSessionFromSnapshot(snapshotBytes, { allowLazyV2: tr
 const overlay = session.checkKproof(kproofBytes, { verifyBuiltins: true });
 session.close();
 ```
+
+## Security & Snapshot Trust Boundary
+
+`.flksnap` snapshots (`FLKSNAP\x01` / `FLKSNAP\x02`) are unsigned and protected only by a keyless striped SHA-256 integrity root—they are **not** cryptographically authenticated and base declarations are **not** re-typechecked on load. Pass **only trusted, externally authenticated** `.flksnap` bytes produced by a trusted verifier to `createSessionFromSnapshot(...)` (especially with `{ allowLazyV2: true }`), and never feed untrusted user-supplied snapshots.
 
 ## Smoke Test
 
