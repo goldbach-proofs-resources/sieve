@@ -347,9 +347,9 @@ def _discover_workspace_info(root):
     allowed_member_dirs = set()
     cargo_toml = root / "Cargo.toml"
     if not cargo_toml.is_file():
-        return {"fast-lean-kernel"}, allowed_member_dirs
+        return {"sieve"}, allowed_member_dirs
     root_name = _parse_pkg_name(cargo_toml)
-    local_pkg_names.add(root_name or "fast-lean-kernel")
+    local_pkg_names.add(root_name or "sieve")
     raw = cargo_toml.resolve().read_text(encoding="utf-8", errors="replace")
     members = []
     if tomllib is not None:
@@ -414,7 +414,7 @@ def self_test():
         kernel.mkdir(parents=True)
         (kernel / "decl.rs").write_text("pub fn safe_only() -> u32 { 42 }\n", encoding="utf-8")
         good_lock = (
-            '[[package]]\nname = "fast-lean-kernel"\nversion = "0.1.0"\n\n'
+            '[[package]]\nname = "sieve"\nversion = "0.1.0"\n\n'
             '[[package]]\nname = "memchr"\nversion = "2.8.4"\n'
             f'source = "{CRATES_IO_SOURCE}"\n'
             'checksum = "' + "a" * 64 + '"\n'

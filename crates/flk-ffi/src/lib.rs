@@ -1,4 +1,4 @@
-//! Experimental C ABI bindings for embedding `fast-lean-kernel`.
+//! Experimental C ABI bindings for embedding `sieve`.
 //!
 //! All kernel verification logic remains 100% safe Rust in `flk-ir`, `flk-kernel`,
 //! `flk-builtins-audit`, and `flk-frontend`; `unsafe` in this crate is strictly confined

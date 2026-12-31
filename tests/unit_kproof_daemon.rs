@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use fast_lean_kernel::daemon::{
+use sieve::daemon::{
     serve_stdio, CheckOutcome, CheckRequest, CheckResponse, DaemonBackend, DaemonSummary,
     MAX_REQUEST_LINE_BYTES,
 };

@@ -1,17 +1,17 @@
 //! Issue #147 (Role-4 Red Team): Adversarial Malformed Binary & Differential
 //! Regression Suite for the `KPRF\x01` (`.kproof`) Streaming Wire Format.
 //!
-//! Uses only the public crate API (`fast_lean_kernel::*`) and a self-contained,
+//! Uses only the public crate API (`sieve::*`) and a self-contained,
 //! zero-`unsafe`, zero-external-dependency `KProofEncoder` wire builder.
 
-use fast_lean_kernel::arena::intern::GlobalArena;
-use fast_lean_kernel::kernel::decl::{check_arena_with_config, topo_sort_olean_arena, CheckConfig};
-use fast_lean_kernel::kernel::CheckPolicy;
-use fast_lean_kernel::parse::kproof::{
+use sieve::arena::intern::GlobalArena;
+use sieve::kernel::decl::{check_arena_with_config, topo_sort_olean_arena, CheckConfig};
+use sieve::kernel::CheckPolicy;
+use sieve::parse::kproof::{
     load_kproof_bytes, load_kproof_file, KPROOF_MAGIC, MAX_CONSTANTS, MAX_EXPRS, MAX_LEVELS,
     MAX_LIST_LEN, MAX_NAMES, MAX_STR_BYTES,
 };
-use fast_lean_kernel::types::{
+use sieve::types::{
     BinderInfo, Decl, DeclId, DefinitionSafety, ExprId, ExprTag, KernelOutcome, LevelId, LevelNode,
     NameId, ReducibilityHints,
 };
@@ -1007,7 +1007,7 @@ fn rejects_leb128_u64_10th_byte_overflow_and_overlong_streams() {
     assert_eq!(stats.header.module_name, u64::MAX.to_string());
     assert!(matches!(
         arena.get_name(stats.header.module),
-        fast_lean_kernel::arena::names::NameRef::Num { n, .. } if n == u64::MAX
+        sieve::arena::names::NameRef::Num { n, .. } if n == u64::MAX
     ));
 }
 
@@ -2878,8 +2878,7 @@ fn issue241_kproof_truncated_huge_counts_do_not_overallocate_and_non_regular_rej
     ));
     std::fs::write(&tmp, vec![0u8; 64]).expect("write temp kproof");
     let err_cap =
-        fast_lean_kernel::parse::kproof::load_kproof_file_with_max_bytes(&tmp, 16, &mut arena)
-            .unwrap_err();
+        sieve::parse::kproof::load_kproof_file_with_max_bytes(&tmp, 16, &mut arena).unwrap_err();
     let _ = std::fs::remove_file(&tmp);
     assert_eq!(err_cap.code, "kproof_limit");
     assert_arena_empty(&arena);
@@ -2934,7 +2933,7 @@ fn issue269_kproof_unix_fifo_rejected_immediately_without_blocking() {
 
 #[test]
 fn issue269_kproof_non_empty_arena_and_overlay_rollback_atomically_on_failure() {
-    use fast_lean_kernel::parse::kproof::{load_kproof_overlay, load_kproof_overlay_daemon};
+    use sieve::parse::kproof::{load_kproof_overlay, load_kproof_overlay_daemon};
 
     // Base bundle:
     // - `axiom BaseP : Prop`

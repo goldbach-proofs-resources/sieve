@@ -88,7 +88,7 @@ def fmt_olean(olean: dict, mod: str) -> str:
 
 def render_markdown(records: list[dict]) -> str:
     lines = [
-        "# `fast-lean-kernel` Benchmark History (SSOT Ledger)", "",
+        "# `sieve` Benchmark History (SSOT Ledger)", "",
         "> Canonical data source: `bench_data/history.jsonl`. Every entry is measured on real hardware with `bad.UNSOUND_FALSE_ACCEPT == 0`.",
         "", "## Arena 238 & `.olean.private` Milestone Ledger", "",
         "| Timestamp (UTC) | Label | Commit | Host | Arena 238 (`bad`/`unsound`/`good`) | Arena Wall | `p50` / `p90` | `Init.Prelude` (8T vs `leck --fresh`) | `Init.Core` (8T vs `leck --fresh`) |",

@@ -1,4 +1,4 @@
-use fast_lean_kernel::{
+use sieve::{
     arena::intern::GlobalArena,
     parse::{
         olean_fast::load_module_closure_parallel,

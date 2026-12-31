@@ -42,12 +42,12 @@ printf 'fn main() { std::hint::black_box(42); }\n' > build_helper.rs
 rustc -Cprofile-generate -Cllvm-args=-runtime-counter-relocation -Cllvm-args=-disable-vp=true build_helper.rs
 LLVM_PROFILE_FILE="$(cygpath -m "$PWD")/profiles/profraw/default_build%c.profraw" ./build_helper.exe
 mkdir -p "$CARGO_TARGET_DIR/release"
-cat > "$CARGO_TARGET_DIR/release/fast-lean-kernel" <<'CHECKER'
+cat > "$CARGO_TARGET_DIR/release/sieve" <<'CHECKER'
 #!/usr/bin/env bash
 echo "mock checker exited successfully" > "$PGO_TEST_DIR/checker-ran"
 exit 0
 CHECKER
-chmod +x "$CARGO_TARGET_DIR/release/fast-lean-kernel"
+chmod +x "$CARGO_TARGET_DIR/release/sieve"
 MOCK
   chmod +x "$work/mock-cargo"
   rc=0
@@ -65,9 +65,9 @@ fi
 # Save the actual checker commands so two identical invocations cannot satisfy
 # the test just by writing two sets of nonempty raw profiles.
 BASH_XTRACEFD=3 bash -x "${driver[@]}" 3>"$work/trace"
-grep -E '^\+ .*release/fast-lean-kernel .*/good/perf/app-lam\.ndjson' "$work/trace" > "$work/training-calls"
+grep -E '^\+ .*release/sieve .*/good/perf/app-lam\.ndjson' "$work/trace" > "$work/training-calls"
 [[ $(wc -l < "$work/training-calls") -eq 2 ]]
-grep -E 'fast-lean-kernel .*/good/perf/app-lam\.ndjson' "$work/training-calls" | grep -vF -- '-j '
+grep -E 'sieve .*/good/perf/app-lam\.ndjson' "$work/training-calls" | grep -vF -- '-j '
 grep -F -- '-j 0 ' "$work/training-calls"
 
 shopt -s nullglob
@@ -81,9 +81,9 @@ for file in "${raw[@]}"; do
 done
 [[ $(printf '%s\n' "${groups[@]}" | sort -u | wc -l) -eq 2 ]]
 "$profdata" show --counts --all-functions "$output/merged.profdata" > "$work/functions.txt"
-grep -m1 -E 'fast_lean_kernel.*kernel.*(whnf|infer|decl|defeq)' "$work/functions.txt"
+grep -m1 -E '(sieve|flk_kernel).*(whnf|infer|decl|defeq)' "$work/functions.txt"
 grep -E 'Total functions|Maximum function count' "$work/functions.txt"
-"$CARGO_TARGET_DIR/release/fast-lean-kernel" --json "$fixture" > "$work/optimized.json"
+"$CARGO_TARGET_DIR/release/sieve" --json "$fixture" > "$work/optimized.json"
 python - "$work/optimized.json" <<'PY'
 import json
 import sys
@@ -91,7 +91,7 @@ import sys
 with open(sys.argv[1], encoding="utf-8") as stream:
     report = json.load(stream)
 run, = report["runs"]
-if (report["kernel"] != "fast-lean-kernel" or run["outcome"] != "accepted"
+if (report["kernel"] != "sieve" or run["outcome"] != "accepted"
         or run["exit_code"] != 0 or run["ok"] is not True or run["decls"] != 34):
     sys.exit(f"unexpected optimized checker result: {run}")
 print(f"positive passed: optimized checker accepted {run['decls']} declarations")

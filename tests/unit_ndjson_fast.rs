@@ -1,6 +1,6 @@
 //! Run the full old/new comparison with ARENA_ASSETS set and --release -- --ignored --nocapture.
-use fast_lean_kernel::kernel::CheckPolicy;
-use fast_lean_kernel::parse::ndjson::{
+use sieve::kernel::CheckPolicy;
+use sieve::parse::ndjson::{
     parse_ndjson, parse_ndjson_reader_direct_with_summary, parse_ndjson_reader_with_summary,
 };
 
@@ -210,7 +210,7 @@ fn compact_and_reordered_records_share_id_maps() {
     assert_eq!(a.num_exprs(), 5);
     assert_eq!(a.cold_bignats[0].to_string(), "18446744073709551616");
     assert!(
-        matches!(a.get_name(fast_lean_kernel::types::NameId(1)), fast_lean_kernel::arena::names::NameRef::Str { s, .. } if s == "\u{1f600}")
+        matches!(a.get_name(sieve::types::NameId(1)), sieve::arena::names::NameRef::Str { s, .. } if s == "\u{1f600}")
     );
     let mut duplicate = input.to_vec();
     duplicate.extend_from_slice(b"\n{\"bvar\":1,\"ie\":1000001}");
@@ -254,8 +254,8 @@ fn compact_prefix_never_hides_an_invalid_suffix() {
 
 #[test]
 fn numerical_names_use_the_full_u64_range() {
-    use fast_lean_kernel::arena::names::NameRef;
-    use fast_lean_kernel::types::NameId;
+    use sieve::arena::names::NameRef;
+    use sieve::types::NameId;
     for n in [0, 9_999_999_999, 9_999_999_999_999_999_999, u64::MAX] {
         let row = format!(r#"{{"in":1,"num":{{"i":{n},"pre":0}}}}"#);
         let a = parse_ndjson(row.as_bytes()).unwrap();
@@ -389,20 +389,16 @@ fn arena_differential_and_throughput() {
     fs::write(dir.join("baseline.rs"), old.stdout).unwrap();
     fs::write(
         dir.join("lib.rs"),
-        "pub use fast_lean_kernel::{arena, types};\npub mod baseline;\n",
+        "pub use sieve::{arena, types};\npub mod baseline;\n",
     )
     .unwrap();
     // Reuse the exact dependency constraints, lockfile and release settings.
     let manifest = fs::read_to_string(repo.join("Cargo.toml"))
         .unwrap()
-        .replacen(
-            "name = \"fast-lean-kernel\"",
-            "name = \"ndjson-reference\"",
-            1,
-        )
+        .replacen("name = \"sieve\"", "name = \"ndjson-reference\"", 1)
         .replace(
             "[dependencies]",
-            &format!("[dependencies]\nfast-lean-kernel = {{ path = {repo:?} }}"),
+            &format!("[dependencies]\nsieve = {{ path = {repo:?} }}"),
         );
     let suite = repo.join("tests/unit_ndjson_fast.rs");
     fs::write(
@@ -425,10 +421,10 @@ fn arena_differential_and_throughput() {
 
 #[cfg(not(test))]
 fn main() {
-    use fast_lean_kernel::arena::intern::GlobalArena;
-    use fast_lean_kernel::parse::equiv::compare_common_decls;
-    use fast_lean_kernel::types::KernelError;
     use ndjson_reference::baseline;
+    use sieve::arena::intern::GlobalArena;
+    use sieve::parse::equiv::compare_common_decls;
+    use sieve::types::KernelError;
     use std::{
         fs,
         hint::black_box,

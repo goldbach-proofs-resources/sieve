@@ -1,13 +1,13 @@
 use std::cell::{Ref, RefCell, RefMut};
 
-use fast_lean_kernel::arena::intern::GlobalArena;
-use fast_lean_kernel::kernel::check_arena_v2;
-use fast_lean_kernel::kernel::decl::{CheckConfig, CheckStats};
-use fast_lean_kernel::types::{
+use num_bigint::BigUint;
+use sieve::arena::intern::GlobalArena;
+use sieve::kernel::check_arena_v2;
+use sieve::kernel::decl::{CheckConfig, CheckStats};
+use sieve::types::{
     BinderInfo, ConstructorInfo, Decl, DefinitionSafety, ExprId, InductiveInfo, KernelOutcome,
     LevelId, LevelNode, NameId, RecursorInfo, RecursorRule, ReducibilityHints,
 };
-use num_bigint::BigUint;
 
 pub fn check_arena(arena: &GlobalArena) -> KernelOutcome {
     check_arena_v2(arena, CheckConfig::default()).0

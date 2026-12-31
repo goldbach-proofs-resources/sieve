@@ -518,7 +518,7 @@ pub(crate) fn print_stats_stderr(r: &RunReport<'_>) {
         KernelOutcome::Declined(_) => "DECLINED",
     };
     eprintln!(
-        "[fast-lean-kernel] {} | mode={} status={status} policy={:?} threads={} wall={:.3}s rss={:.1}MiB",
+        "[sieve] {} | mode={} status={status} policy={:?} threads={} wall={:.3}s rss={:.1}MiB",
         r.label,
         r.mode.as_str(),
         r.policy,
@@ -708,7 +708,7 @@ pub(crate) fn format_json_report_with_receipt(r: &RunReport<'_>, receipt: &Recei
         }
     };
     format!(
-        "{{\"kernel\": \"fast-lean-kernel\", \"schema_version\": 1, \"runs\": [{{\"module\": {}, \"mode\": {}, \"constants\": {}, \"decls\": {}, \"wall_s\": {:.6}, \"elapsed_ms\": {:.3}, \"peak_rss_mib\": {:.3}, \"ok\": {}, \"outcome\": {}, \"exit_code\": {}, \"policy\": {}, \"threads\": {}, \"modules_loaded\": {}, \"load_s\": {:.6}, \"dag_s\": {:.6}, \"check_s\": {:.6}, \"safe_checked\": {}, \"inductive_blocks\": {}, \"unsafe_skipped\": {}, \"trust_axioms\": {}, \"dag_nodes\": {}, \"dag_edges\": {}, \"ideal_weighted_speedup\": {:.3}, \"cache_hits\": {}, \"cache_misses\": {}{}{}}}], \"receipt\": {}}}",
+        "{{\"kernel\": \"sieve\", \"schema_version\": 1, \"runs\": [{{\"module\": {}, \"mode\": {}, \"constants\": {}, \"decls\": {}, \"wall_s\": {:.6}, \"elapsed_ms\": {:.3}, \"peak_rss_mib\": {:.3}, \"ok\": {}, \"outcome\": {}, \"exit_code\": {}, \"policy\": {}, \"threads\": {}, \"modules_loaded\": {}, \"load_s\": {:.6}, \"dag_s\": {:.6}, \"check_s\": {:.6}, \"safe_checked\": {}, \"inductive_blocks\": {}, \"unsafe_skipped\": {}, \"trust_axioms\": {}, \"dag_nodes\": {}, \"dag_edges\": {}, \"ideal_weighted_speedup\": {:.3}, \"cache_hits\": {}, \"cache_misses\": {}{}{}}}], \"receipt\": {}}}",
         json_escape(r.label),
         json_escape(r.mode.as_str()),
         r.stats.total_decls,

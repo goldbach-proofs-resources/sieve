@@ -5,14 +5,14 @@
 //! Zero external test dependencies: uses self-contained synthetic `.olean` / `.olean.private` /
 //! `.kproof` builders inside RAII temp directories, plus 1 `#[ignore]` real-workspace smoke test.
 
-use fast_lean_kernel::arena::intern::GlobalArena;
-use fast_lean_kernel::kernel::decl::{check_arena_with_config, topo_sort_olean_arena, CheckConfig};
-use fast_lean_kernel::kernel::CheckPolicy;
-use fast_lean_kernel::parse::kproof::{load_kproof_bytes, KPROOF_MAGIC};
-use fast_lean_kernel::parse::olean_fast::load_module_closure_parallel;
-use fast_lean_kernel::parse::olean_loader::{load_module_closure, LoadOptions, OleanSearchPath};
-use fast_lean_kernel::parse::olean_private::load_module_closure_with_private;
-use fast_lean_kernel::types::{Decl, KernelOutcome};
+use sieve::arena::intern::GlobalArena;
+use sieve::kernel::decl::{check_arena_with_config, topo_sort_olean_arena, CheckConfig};
+use sieve::kernel::CheckPolicy;
+use sieve::parse::kproof::{load_kproof_bytes, KPROOF_MAGIC};
+use sieve::parse::olean_fast::load_module_closure_parallel;
+use sieve::parse::olean_loader::{load_module_closure, LoadOptions, OleanSearchPath};
+use sieve::parse::olean_private::load_module_closure_with_private;
+use sieve::types::{Decl, KernelOutcome};
 use std::collections::HashSet;
 use std::env;
 use std::ffi::OsString;
@@ -2158,7 +2158,7 @@ fn real_mathlib_and_batteries_multi_root_discovery_and_toposort() {
     for (i, d) in arena.decls.iter().enumerate() {
         assert_eq!(
             arena.get_decl_id(d.name()),
-            Some(fast_lean_kernel::types::DeclId(i as u32))
+            Some(sieve::types::DeclId(i as u32))
         );
     }
 }

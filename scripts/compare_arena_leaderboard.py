@@ -165,7 +165,7 @@ def self_test():
         "good/a.ndjson": {"official": 0.4, "alien": 0.1, "nano-lean": None},
         "good/b.ndjson": {"official": 2.0, "alien": 0.5},
         "bad/c.ndjson": {"official": 1.0, "alien": 0.9, "nano-lean": 0.8}}}
-    report = compare(load_ours(ours), "fast-lean-kernel", *load_ref(ref, "fast-lean-kernel"), "T")
+    report = compare(load_ours(ours), "sieve", *load_ref(ref, "sieve"), "T")
     failed, a, b = report["cases"]
     assert [row["path"] for row in report["cases"]] == ["bad/c.ndjson", "good/a.ndjson", "good/b.ndjson"]
     assert not failed["passed"] and failed["rank"] is None and set(failed["speedup"].values()) == {None}
@@ -209,7 +209,7 @@ def self_test():
         bad_ours += [dump([{**case0, key: value}]) for key, value in (("path", 1), ("seconds", -1), ("seconds", True),
                                                                      ("seconds", "0.1"), ("seconds", float("nan")), ("status", 1))]
         bad_ref = ["{}", "not json", dump(dict(ref0, checkers=[])), dump(dict(ref0, checkers=["o", "o"])), dump(dict(ref0, checkers=[""])),
-                   dump(dict(ref0, checkers=["fast-lean-kernel"])), dump(dict(ref0, checkers=[1])), dump(dict(ref0, cases=[])),
+                   dump(dict(ref0, checkers=["sieve"])), dump(dict(ref0, checkers=[1])), dump(dict(ref0, cases=[])),
                    dump(dict(ref0, cases={"good/a.ndjson": 0.4})), dump(dict(ref0, cases={"good/a.ndjson": {"alien": 0.4}})),
                    dump(dict(ref0, cases={"good/x.ndjson": {"official": 0.4}}))]
         bad_ref += [dump(dict(ref0, timing_metric="milliseconds"))]
@@ -228,7 +228,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--ours", type=Path, help="profile_slowest.py --json report")
     parser.add_argument("--ref", type=Path, help="Arena reference JSON: checkers + per-case seconds")
-    parser.add_argument("--ours-name", default="fast-lean-kernel", help="our name in the tables (default: fast-lean-kernel)")
+    parser.add_argument("--ours-name", default="sieve", help="our name in the tables (default: sieve)")
     parser.add_argument("--title", default="Lean Kernel Arena PK Leaderboard", help="leaderboard title")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     parser.add_argument("--strict", action="store_true", help="exit 1 unless every common case is PASS")

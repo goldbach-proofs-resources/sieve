@@ -14,7 +14,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-DEFAULT_TITLE = "fast-lean-kernel Arena Release Card"
+DEFAULT_TITLE = "sieve Arena Release Card"
 
 
 def number(value, what):

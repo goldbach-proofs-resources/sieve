@@ -499,7 +499,7 @@ def main(argv=None):
     parser.add_argument("--olean-leck")
     parser.add_argument("--leaderboard-ref")
     parser.add_argument("-o", "--out", default="flk_dashboard.html")
-    parser.add_argument("--title", default="fast-lean-kernel Performance & Soundness Flywheel")
+    parser.add_argument("--title", default="sieve Performance & Soundness Flywheel")
     parser.add_argument("--self-test", action="store_true", help="run stdlib-only end-to-end regression tests")
     args = parser.parse_args(argv)
     if args.self_test:

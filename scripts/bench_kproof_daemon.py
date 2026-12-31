@@ -192,7 +192,7 @@ def self_test() -> int:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Benchmark --serve-kproof daemon latency and RSS drift.")
     for name, kw in (
-        ("--bin", {"help": "Path to fast-lean-kernel binary or mock script"}), ("--kproof", {"action": "append", "default": [], "help": ".kproof file/dir"}),
+        ("--bin", {"help": "Path to sieve binary or mock script"}), ("--kproof", {"action": "append", "default": [], "help": ".kproof file/dir"}),
         ("--olean", {"action": "append", "default": [], "help": "Pass-through --olean"}), ("--lean-path", {"action": "append", "default": [], "help": "Pass-through --lean-path"}),
         ("--allowed-axioms", {"default": None, "help": "Pass-through --allowed-axioms"}), ("--repeat", {"type": int, "default": 1, "help": "Repeat rounds"}),
         ("--threads", {"type": int, "default": 4, "help": "Pass-through -j N"}), ("--timeout", {"type": float, "default": 60.0, "help": "Timeout (sec)"}),

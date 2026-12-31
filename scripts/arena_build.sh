@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Lean Kernel Arena build script for fast-lean-kernel.
+# Lean Kernel Arena build script for sieve.
 #
 # Builds the release binary with `-C target-cpu=native` (unless overridden in RUSTFLAGS)
 # and optional LLVM Profile-Guided Optimization trained on Lean's standard `Init`
@@ -28,7 +28,7 @@ fi
 
 BUILD_CMD=(cargo build --release --locked)
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
-BINARY="$TARGET_DIR/release/fast-lean-kernel"
+BINARY="$TARGET_DIR/release/sieve"
 
 find_matching_profdata() {
   local sysroot candidate ver

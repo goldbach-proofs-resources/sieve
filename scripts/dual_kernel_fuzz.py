@@ -4,7 +4,7 @@
 Subcommands:
   olean      Generate targeted Lean 4.36.0 modules across 10 kernel-corner
              families, compile with official `lean -o`, and differentially
-             check `fast-lean-kernel` across 1T / 4T / --lazy-proofs with
+             check `sieve` across 1T / 4T / --lazy-proofs with
              automatic declaration-level ddmin minimization.
   soundness  Run targeted + randomized semantic NDJSON v3.1.0 adversarial
              mutants across 1T and 4T to hunt CRITICAL_FALSE_ACCEPT bugs.

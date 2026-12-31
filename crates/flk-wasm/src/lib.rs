@@ -1,4 +1,4 @@
-//! Zero-I/O WebAssembly (`cdylib` + `rlib`) verification entrypoints for `fast-lean-kernel`.
+//! Zero-I/O WebAssembly (`cdylib` + `rlib`) verification entrypoints for `sieve`.
 //!
 //! Compiles cleanly on `wasm32-unknown-unknown` with zero OS I/O and zero `unsafe` blocks:
 //! core verification crates remain `#![forbid(unsafe_code)]`, while this crate enforces

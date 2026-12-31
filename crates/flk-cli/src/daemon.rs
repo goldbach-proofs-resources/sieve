@@ -1910,7 +1910,7 @@ pub(crate) fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
 
     if cli.stats {
         eprintln!(
-            "[fast-lean-kernel] daemon ready | base_modules=[{}] base_decls={} policy={:?} public_only={} taint=[{}] threads={} preload={:.3}s rss={:.1}MiB",
+            "[sieve] daemon ready | base_modules=[{}] base_decls={} policy={:?} public_only={} taint=[{}] threads={} preload={:.3}s rss={:.1}MiB",
             base_modules_label.join(","),
             base_stats.total_decls,
             policy,
@@ -1939,7 +1939,7 @@ pub(crate) fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
             if cli.stats {
                 let cache = backend.session.cache_stats();
                 eprintln!(
-                    "[fast-lean-kernel] daemon exit | requests={} accepted={} rejected={} declined={} errors={} uptime_ms={} cache_hits={} cache_misses={} rss={:.1}MiB",
+                    "[sieve] daemon exit | requests={} accepted={} rejected={} declined={} errors={} uptime_ms={} cache_hits={} cache_misses={} rss={:.1}MiB",
                     summary.requests,
                     summary.accepted,
                     summary.rejected,

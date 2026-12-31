@@ -1,4 +1,4 @@
-use fast_lean_kernel::parse::{
+use sieve::parse::{
     equiv::{compare_common_decls, inspect_common_decls},
     ndjson::parse_ndjson,
     olean_loader::{LoadOptions, OleanSearchPath},
@@ -455,7 +455,7 @@ fn simple_module(imports: &[&str], decl_name: &str) -> Vec<u8> {
 #[cfg(unix)]
 #[test]
 fn directory_cache_still_blocks_leaf_and_subdir_symlink_escapes() {
-    use fast_lean_kernel::parse::{
+    use sieve::parse::{
         olean_fast::load_module_closure_parallel, olean_loader::load_module_closure,
     };
 
@@ -532,7 +532,7 @@ fn directory_cache_still_blocks_leaf_and_subdir_symlink_escapes() {
 
 #[test]
 fn parallel_range_merge_is_deterministic_and_preserves_reexport_semantics() {
-    use fast_lean_kernel::parse::{
+    use sieve::parse::{
         olean_fast::load_module_closure_parallel, olean_loader::load_module_closure,
     };
 
@@ -636,7 +636,7 @@ fn parallel_range_merge_is_deterministic_and_preserves_reexport_semantics() {
         .unwrap();
     assert!(matches!(
         base_arena.get_decl(upg_id),
-        fast_lean_kernel::types::Decl::Theorem { .. }
+        sieve::types::Decl::Theorem { .. }
     ));
 
     for threads in [2, 4, 8] {
@@ -808,14 +808,12 @@ fn parallel_range_merge_is_deterministic_and_preserves_reexport_semantics() {
 
 #[test]
 fn issue235_private_import_with_cross_region_pointers_to_public_and_server() {
-    use fast_lean_kernel::kernel::decl::{
-        check_arena_with_config, CheckConfig, StreamingOleanSession,
-    };
-    use fast_lean_kernel::kernel::CheckPolicy;
-    use fast_lean_kernel::parse::olean_lazy::{
+    use sieve::kernel::decl::{check_arena_with_config, CheckConfig, StreamingOleanSession};
+    use sieve::kernel::CheckPolicy;
+    use sieve::parse::olean_lazy::{
         load_closure_lazy_with_two_phase_hooks, LazyLoadOptions, LazyWaveStage,
     };
-    use fast_lean_kernel::types::{Decl, KernelOutcome};
+    use sieve::types::{Decl, KernelOutcome};
 
     let dir = TempDir::new();
     let search = OleanSearchPath::new([&dir.0]);
@@ -928,9 +926,7 @@ fn issue235_private_import_with_cross_region_pointers_to_public_and_server() {
 
 #[test]
 fn issue235_server_sidecar_cannot_silently_hide_constants_or_imports() {
-    use fast_lean_kernel::parse::olean_lazy::{
-        load_closure_lazy_with_two_phase_hooks, LazyLoadOptions,
-    };
+    use sieve::parse::olean_lazy::{load_closure_lazy_with_two_phase_hooks, LazyLoadOptions};
 
     // Case A: `.olean.server` carries an extra constant missing from `.olean.private` -> MUST reject!
     {
@@ -1054,7 +1050,7 @@ fn issue235_server_sidecar_cannot_silently_hide_constants_or_imports() {
 
 #[test]
 fn issue269_lazy_demoted_theorem_all_preserved_and_same_wave_axiom_stubs_order_independent() {
-    use fast_lean_kernel::parse::olean_lazy::{
+    use sieve::parse::olean_lazy::{
         load_closure_lazy_with_hook, load_closure_lazy_with_two_phase_hooks, LazyLoadOptions,
     };
 
@@ -1261,7 +1257,7 @@ fn issue269_lazy_demoted_theorem_all_preserved_and_same_wave_axiom_stubs_order_i
 #[cfg(unix)]
 #[test]
 fn issue269_lazy_public_path_symlink_escape_after_discovery_rejected() {
-    use fast_lean_kernel::parse::olean_lazy::{
+    use sieve::parse::olean_lazy::{
         load_closure_lazy_with_two_phase_hooks, LazyLoadOptions, LazyWaveStage,
     };
 
@@ -1354,7 +1350,7 @@ fn issue269_server_layer_distinct_wire_objects_validated_in_arena() {
 
 #[test]
 fn issue269_private_sidecar_toctou_rejected_instead_of_silent_downgrade() {
-    use fast_lean_kernel::parse::olean_private::load_module_closure_with_private_with_after_discovery_hook;
+    use sieve::parse::olean_private::load_module_closure_with_private_with_after_discovery_hook;
 
     let (pub_bytes, n_t, ty_t) = {
         let mut w = OleanWriter::new(0x10000);
@@ -1508,10 +1504,8 @@ fn issue269_private_sidecar_toctou_rejected_instead_of_silent_downgrade() {
 
 #[test]
 fn issue301_oversized_sidecars_rejected_with_olean_format() {
-    use fast_lean_kernel::parse::olean_lazy::{
-        load_closure_lazy_with_two_phase_hooks, LazyLoadOptions,
-    };
-    use fast_lean_kernel::parse::olean_loader::DEFAULT_MAX_OLEAN_FILE_BYTES;
+    use sieve::parse::olean_lazy::{load_closure_lazy_with_two_phase_hooks, LazyLoadOptions};
+    use sieve::parse::olean_loader::DEFAULT_MAX_OLEAN_FILE_BYTES;
 
     let pub_bytes = {
         let mut w = OleanWriter::new(0x10000);
@@ -1563,12 +1557,12 @@ fn issue301_oversized_sidecars_rejected_with_olean_format() {
 
 #[test]
 fn issue301_zero_toctou_digests_and_extreme_threads_in_olean_loaders() {
-    use fast_lean_kernel::parse::olean_fast::load_module_closure_parallel_with_digests;
-    use fast_lean_kernel::parse::olean_lazy::{
+    use sieve::parse::olean_fast::load_module_closure_parallel_with_digests;
+    use sieve::parse::olean_lazy::{
         load_closure_lazy_with_two_phase_hooks_and_digests, plan_lazy_closure, LazyLoadOptions,
     };
-    use fast_lean_kernel::parse::olean_private::load_module_closure_with_private_with_digests;
-    use fast_lean_kernel::receipt::sha256_hex;
+    use sieve::parse::olean_private::load_module_closure_with_private_with_digests;
+    use sieve::receipt::sha256_hex;
 
     let dir = TempDir::new();
     let search = OleanSearchPath::new([&dir.0]);
@@ -1662,7 +1656,7 @@ fn issue301_zero_toctou_digests_and_extreme_threads_in_olean_loaders() {
 #[cfg(unix)]
 #[test]
 fn dangling_private_and_server_sidecar_symlinks_are_rejected_not_ignored() {
-    use fast_lean_kernel::parse::olean_lazy::{
+    use sieve::parse::olean_lazy::{
         load_closure_lazy_with_two_phase_hooks_and_digests, LazyLoadOptions,
     };
 

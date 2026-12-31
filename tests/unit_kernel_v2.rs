@@ -1,12 +1,10 @@
 //! Unit and regression tests for the unified single-value-domain `kernel` engine.
 
-use fast_lean_kernel::arena::intern::{ExprInput, GlobalArena};
-use fast_lean_kernel::kernel::decl::{
-    check_arena_chunk_parallel, topo_sort_olean_arena, CheckConfig,
-};
-use fast_lean_kernel::kernel::{check_arena_v2, CheckPolicy, StreamingV2Session};
-use fast_lean_kernel::parse::ndjson::parse_ndjson;
-use fast_lean_kernel::types::{
+use sieve::arena::intern::{ExprInput, GlobalArena};
+use sieve::kernel::decl::{check_arena_chunk_parallel, topo_sort_olean_arena, CheckConfig};
+use sieve::kernel::{check_arena_v2, CheckPolicy, StreamingV2Session};
+use sieve::parse::ndjson::parse_ndjson;
+use sieve::types::{
     BinderInfo, Decl, DefinitionSafety, ExprId, KernelOutcome, LevelId, LevelNode, NameId,
     ReducibilityHints,
 };
@@ -750,9 +748,7 @@ fn mdata_canonical_stripping_matches_v1_in_v2() {
 
 #[test]
 fn lam_dom_mismatch_fn_expected_and_quot_lift_reduction() {
-    use fast_lean_kernel::types::{
-        ConstructorInfo, InductiveInfo, QuotKind, RecursorInfo, RecursorRule,
-    };
+    use sieve::types::{ConstructorInfo, InductiveInfo, QuotKind, RecursorInfo, RecursorRule};
 
     // 1. Lambda domain mismatch: `theorem bad : P -> P := fun (x : Q) => x` -> LAM_DOM_MISMATCH
     {
@@ -1036,9 +1032,7 @@ fn lam_dom_mismatch_fn_expected_and_quot_lift_reduction() {
 
 #[test]
 fn v2_guard_level_app_and_quot_arity() {
-    use fast_lean_kernel::types::{
-        ConstructorInfo, InductiveInfo, QuotKind, RecursorInfo, RecursorRule,
-    };
+    use sieve::types::{ConstructorInfo, InductiveInfo, QuotKind, RecursorInfo, RecursorRule};
 
     // 1. Undeclared level parameter inside a polymorphic declaration (`level_params = [u]`, body uses `v`).
     {
@@ -1311,7 +1305,7 @@ fn v2_guard_level_app_and_quot_arity() {
 
 #[test]
 fn v2_guard_struct_eta_and_nested_reduction() {
-    use fast_lean_kernel::types::{ConstructorInfo, InductiveInfo, RecursorInfo, RecursorRule};
+    use sieve::types::{ConstructorInfo, InductiveInfo, RecursorInfo, RecursorRule};
 
     let push_eq_bool_true = |a: &mut GlobalArena| {
         let prop = a.intern_sort(LevelId::ZERO);
@@ -1973,7 +1967,7 @@ fn v2_guard_struct_eta_and_nested_reduction() {
 ///    `reduce_iter` without overflowing the OS stack.
 #[test]
 fn issue_316_eq_iter_speculative_congruence_and_reduce_iter() {
-    use fast_lean_kernel::types::{ConstructorInfo, InductiveInfo, RecursorInfo, RecursorRule};
+    use sieve::types::{ConstructorInfo, InductiveInfo, RecursorInfo, RecursorRule};
     let mut arena = GlobalArena::new();
     let prop = arena.intern_expr(ExprInput::Sort(LevelId::ZERO));
     let lvl1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
@@ -2670,7 +2664,7 @@ fn issue_316_eq_iter_speculative_congruence_and_reduce_iter() {
 /// `Frame::CoreIotaKType` iteratively without recursing into `self.whnf` on the OS stack.
 #[test]
 fn issue_316_left_nested_let_and_deep_k_reduction_on_1mib_stack() {
-    use fast_lean_kernel::types::{ConstructorInfo, InductiveInfo, RecursorInfo, RecursorRule};
+    use sieve::types::{ConstructorInfo, InductiveInfo, RecursorInfo, RecursorRule};
 
     // 1. Left-nested `let` of depth 4000 on a 1 MiB stack thread.
     let mut let_arena = GlobalArena::new();
@@ -3369,10 +3363,10 @@ fn issue_345_nested_let_and_reduce_app_on_1mib_stack() {
 fn assert_direct_vs_arena_parity(
     ndjson: &str,
     cfg: CheckConfig,
-) -> (KernelOutcome, fast_lean_kernel::kernel::decl::CheckStats) {
-    use fast_lean_kernel::kernel::decl::CheckStats;
-    use fast_lean_kernel::kernel::{check_arena_v2, check_direct_program};
-    use fast_lean_kernel::parse::ndjson::{parse_ndjson, parse_ndjson_direct};
+) -> (KernelOutcome, sieve::kernel::decl::CheckStats) {
+    use sieve::kernel::decl::CheckStats;
+    use sieve::kernel::{check_arena_v2, check_direct_program};
+    use sieve::parse::ndjson::{parse_ndjson, parse_ndjson_direct};
 
     let arena_res = parse_ndjson(ndjson.as_bytes());
     let direct_res = parse_ndjson_direct(ndjson.as_bytes(), cfg.policy);

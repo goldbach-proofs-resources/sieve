@@ -1,4 +1,4 @@
-//! End-to-end CLI integration tests executing the compiled `fast-lean-kernel` binary.
+//! End-to-end CLI integration tests executing the compiled `sieve` binary.
 
 use std::ffi::OsString;
 use std::fs;
@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const BIN: &str = env!("CARGO_BIN_EXE_fast-lean-kernel");
+const BIN: &str = env!("CARGO_BIN_EXE_sieve");
 
 struct TempDir(PathBuf);
 
@@ -70,12 +70,12 @@ fn run_bin(args: &[&str], envs: &[(&str, Option<&str>)], stdin_bytes: Option<&[u
         cmd.stdin(Stdio::null());
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn fast-lean-kernel");
+    let mut child = cmd.spawn().expect("spawn sieve");
     if let Some(bytes) = stdin_bytes {
         let mut stdin = child.stdin.take().expect("piped stdin");
         stdin.write_all(bytes).expect("write stdin");
     }
-    child.wait_with_output().expect("wait fast-lean-kernel")
+    child.wait_with_output().expect("wait sieve")
 }
 
 // Valid tiny NDJSON: `axiom myProp : Sort 0` and `def myDef : Sort 1 := Sort 0`.
@@ -472,7 +472,7 @@ fn cli_help_exits_zero() {
         let out = run_bin(&[flag], &[], None);
         assert_eq!(out.status.code(), Some(0), "flag={flag}");
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.contains("Usage: fast-lean-kernel"));
+        assert!(stdout.contains("Usage: sieve"));
         assert!(stdout.contains("--olean"));
         assert!(stdout.contains("--lean-path"));
         assert!(stdout.contains("--json"));
@@ -521,10 +521,7 @@ fn ndjson_valid_via_stdin_and_json_exits_zero() {
     );
     let stdout = std::str::from_utf8(&out.stdout).expect("utf8 json");
     let json = JsonParser::parse(stdout).expect("valid json output");
-    assert_eq!(
-        json.get("kernel").and_then(JsonVal::as_str),
-        Some("fast-lean-kernel")
-    );
+    assert_eq!(json.get("kernel").and_then(JsonVal::as_str), Some("sieve"));
     let run = &json.get("runs").and_then(JsonVal::as_array).unwrap()[0];
     assert_eq!(run.get("module").and_then(JsonVal::as_str), Some("<stdin>"));
     assert_eq!(run.get("ok").and_then(JsonVal::as_bool), Some(true));
@@ -611,10 +608,7 @@ fn olean_missing_module_with_json_emits_valid_json_and_exits_one() {
     assert_eq!(out.status.code(), Some(1));
     let stdout = std::str::from_utf8(&out.stdout).expect("utf8 json");
     let json = JsonParser::parse(stdout).expect("valid json output");
-    assert_eq!(
-        json.get("kernel").and_then(JsonVal::as_str),
-        Some("fast-lean-kernel")
-    );
+    assert_eq!(json.get("kernel").and_then(JsonVal::as_str), Some("sieve"));
     let runs = json.get("runs").and_then(JsonVal::as_array).unwrap();
     assert_eq!(runs.len(), 1);
     let run = &runs[0];
@@ -1313,7 +1307,7 @@ fn issue296_cli_strict_arena_and_receipt_accept_symlinked_ndjson_file() {
         String::from_utf8_lossy(&receipt_out.stderr)
     );
     let receipt_text = std::fs::read_to_string(&receipt_path).unwrap();
-    let expected_sha = fast_lean_kernel::receipt::sha256_hex(doc.as_bytes());
+    let expected_sha = sieve::receipt::sha256_hex(doc.as_bytes());
     assert!(
         receipt_text.contains(&expected_sha),
         "expected streaming sha256 {expected_sha} in receipt:\n{receipt_text}"
@@ -1348,7 +1342,7 @@ fn issue301_kproof_receipt_out_rejects_fifo_and_symlink_without_hang_or_leak() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let fifo_rcpt = fast_lean_kernel::receipt::ReceiptV1::from_file(&fifo_receipt)
+    let fifo_rcpt = sieve::receipt::ReceiptV1::from_file(&fifo_receipt)
         .expect("fifo receipt must be valid JSON");
     assert!(
         fifo_rcpt.inputs.is_empty(),
@@ -1360,7 +1354,7 @@ fn issue301_kproof_receipt_out_rejects_fifo_and_symlink_without_hang_or_leak() {
     let secret_target = dir.path().join("secret_outside.bin");
     let secret_bytes = b"TOP-SECRET-CONTENT-NEVER-LEAK-HASH";
     std::fs::write(&secret_target, secret_bytes).unwrap();
-    let secret_sha = fast_lean_kernel::receipt::sha256_hex(secret_bytes);
+    let secret_sha = sieve::receipt::sha256_hex(secret_bytes);
     let sym_kproof = dir.path().join("link.kproof");
     std::os::unix::fs::symlink(&secret_target, &sym_kproof).unwrap();
 
@@ -1387,7 +1381,7 @@ fn issue301_kproof_receipt_out_rejects_fifo_and_symlink_without_hang_or_leak() {
         !sym_text.contains(&secret_sha),
         "rejected symlink target SHA-256 leaked into receipt:\n{sym_text}"
     );
-    let sym_rcpt = fast_lean_kernel::receipt::ReceiptV1::from_file(&sym_receipt).unwrap();
+    let sym_rcpt = sieve::receipt::ReceiptV1::from_file(&sym_receipt).unwrap();
     assert!(sym_rcpt.inputs.is_empty(), "{:?}", sym_rcpt.inputs);
 }
 
@@ -1467,7 +1461,7 @@ fn issue301_empty_name_declaration_receipt_roundtrips_cleanly() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let receipt = fast_lean_kernel::receipt::ReceiptV1::from_file(&receipt_path)
+    let receipt = sieve::receipt::ReceiptV1::from_file(&receipt_path)
         .expect("emitted receipt for empty-name decl must validate cleanly");
     assert_eq!(receipt.validate_invariants(), Ok(()));
     assert_eq!(receipt.targets.len(), 1);
@@ -1657,10 +1651,10 @@ fn e2e_flksnap_save_load_verify_inputs_policy_daemon_and_tamper_rejection() {
 
 #[test]
 fn e2e_issue320_resigned_forged_flksnap_semantic_caches_duplicates_and_ind_blocks_rejected() {
-    use fast_lean_kernel::arena::intern::{GlobalArena, InductiveBlockSpan};
-    use fast_lean_kernel::kernel::CheckPolicy;
-    use fast_lean_kernel::snapshot::{encode_snapshot_bytes, SnapshotSaveOptions};
-    use fast_lean_kernel::types::{
+    use sieve::arena::intern::{GlobalArena, InductiveBlockSpan};
+    use sieve::kernel::CheckPolicy;
+    use sieve::snapshot::{encode_snapshot_bytes, SnapshotSaveOptions};
+    use sieve::types::{
         BinderInfo, Decl, DefinitionSafety, ExprTag, LevelId, NameId, ReducibilityHints,
     };
 
@@ -1705,20 +1699,16 @@ fn e2e_issue320_resigned_forged_flksnap_semantic_caches_duplicates_and_ind_block
     let cases: [(&str, ArenaMutator); 4] = [
         ("bad_expr_uses.flksnap", |a: &mut GlobalArena| {
             let idx = (0..a.num_exprs())
-                .find(|&i| {
-                    a.get_expr(fast_lean_kernel::types::ExprId(i as u32)).tag == ExprTag::BVar
-                })
+                .find(|&i| a.get_expr(sieve::types::ExprId(i as u32)).tag == ExprTag::BVar)
                 .unwrap();
-            a.tamper_expr_for_test(fast_lean_kernel::types::ExprId(idx as u32), |_| {});
+            a.tamper_expr_for_test(sieve::types::ExprId(idx as u32), |_| {});
             a.exprs.nodes[idx].uses = 0;
         }),
         ("bad_loose_bvar.flksnap", |a: &mut GlobalArena| {
             let idx = (0..a.num_exprs())
-                .find(|&i| {
-                    a.get_expr(fast_lean_kernel::types::ExprId(i as u32)).tag == ExprTag::BVar
-                })
+                .find(|&i| a.get_expr(sieve::types::ExprId(i as u32)).tag == ExprTag::BVar)
                 .unwrap();
-            a.tamper_expr_for_test(fast_lean_kernel::types::ExprId(idx as u32), |hot| {
+            a.tamper_expr_for_test(sieve::types::ExprId(idx as u32), |hot| {
                 hot.loose_bvar_range = 0;
             });
         }),
@@ -1761,9 +1751,9 @@ fn e2e_issue320_resigned_forged_flksnap_semantic_caches_duplicates_and_ind_block
 
 #[test]
 fn e2e_issue320_snapshot_taint_propagation_flag_chaining_and_lazy_daemon_guard() {
-    use fast_lean_kernel::kernel::CheckPolicy;
-    use fast_lean_kernel::receipt::{ReceiptV1, Verdict, VerificationTaint};
-    use fast_lean_kernel::snapshot::{
+    use sieve::kernel::CheckPolicy;
+    use sieve::receipt::{ReceiptV1, Verdict, VerificationTaint};
+    use sieve::snapshot::{
         load_snapshot_file, save_snapshot_file, SnapshotSaveOptions,
         SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS, SNAPSHOT_FLAG_PUBLIC_ONLY, SNAPSHOT_MAGIC_V2,
     };
@@ -2132,10 +2122,10 @@ fn e2e_ind104_verify_builtins_rejects_forged_eq_rec_and_accepts_canonical() {
 
 #[test]
 fn e2e_ind201_snapshot_security_and_five_cli_defects() {
-    use fast_lean_kernel::arena::intern::GlobalArena;
-    use fast_lean_kernel::kernel::CheckPolicy;
-    use fast_lean_kernel::receipt::{sha256_hex, ReceiptV1, Verdict, VerificationTaint};
-    use fast_lean_kernel::snapshot::{load_snapshot_file, save_snapshot_file, SnapshotSaveOptions};
+    use sieve::arena::intern::GlobalArena;
+    use sieve::kernel::CheckPolicy;
+    use sieve::receipt::{sha256_hex, ReceiptV1, Verdict, VerificationTaint};
+    use sieve::snapshot::{load_snapshot_file, save_snapshot_file, SnapshotSaveOptions};
 
     fn encode_var_u64(out: &mut Vec<u8>, mut v: u64) {
         loop {
@@ -2358,7 +2348,7 @@ fn e2e_ind201_snapshot_security_and_five_cli_defects() {
         &loaded_v2_lazy.arena,
         &SnapshotSaveOptions {
             policy: CheckPolicy::StrictArena,
-            flags: fast_lean_kernel::snapshot::SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS,
+            flags: sieve::snapshot::SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS,
             modules: &["ThmMod".to_string()],
             provenance: &[],
             threads: 1,
@@ -2828,10 +2818,10 @@ fn e2e_ind201_snapshot_security_and_five_cli_defects() {
 
 #[test]
 fn e2e_issue388_flksnap_v2_lazy_to_serve_kproof_and_kproof_soundness() {
-    use fast_lean_kernel::kernel::decl::CheckConfig;
-    use fast_lean_kernel::kernel::{CheckPolicy, V2Session};
-    use fast_lean_kernel::snapshot::{load_snapshot_file, SNAPSHOT_MAGIC_V2};
-    use fast_lean_kernel::types::{Decl, ExprId, KernelOutcome, NameId};
+    use sieve::kernel::decl::CheckConfig;
+    use sieve::kernel::{CheckPolicy, V2Session};
+    use sieve::snapshot::{load_snapshot_file, SNAPSHOT_MAGIC_V2};
+    use sieve::types::{Decl, ExprId, KernelOutcome, NameId};
 
     fn encode_var_u64(buf: &mut Vec<u8>, mut v: u64) {
         loop {

@@ -1,9 +1,9 @@
 //! Issue #12: NDJSON v3.1.0 parser + Arena boundary, public API only, no overlap with in-crate unit
 //! tests. Expected values are derived from source comments and `docs/agents/NDJSON_SPEC_NOTES.md`.
-use fast_lean_kernel::arena::intern::{GlobalArena, InductiveBlockSpan};
-use fast_lean_kernel::parse::ndjson::parse_ndjson;
-use fast_lean_kernel::types::*;
 use num_bigint::BigUint;
+use sieve::arena::intern::{GlobalArena, InductiveBlockSpan};
+use sieve::parse::ndjson::parse_ndjson;
+use sieve::types::*;
 
 /// (loose_bvar_range, has_level_param) exactly as precomputed in `ExprHot`.
 fn probe(a: &GlobalArena, e: ExprId) -> (u16, bool) {

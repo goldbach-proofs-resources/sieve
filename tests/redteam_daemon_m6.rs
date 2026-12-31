@@ -12,15 +12,15 @@
 
 #![forbid(unsafe_code)]
 
-use fast_lean_kernel::arena::intern::{GlobalArena, InductiveBlockSpan};
-use fast_lean_kernel::daemon::MAX_REQUEST_LINE_BYTES;
-use fast_lean_kernel::kernel::decl::{
+use sieve::arena::intern::{GlobalArena, InductiveBlockSpan};
+use sieve::daemon::MAX_REQUEST_LINE_BYTES;
+use sieve::kernel::decl::{
     check_arena_with_config, topo_sort_arena_range_with_upgrades, topo_sort_olean_arena,
     CheckConfig,
 };
-use fast_lean_kernel::kernel::{CheckPolicy, V2Session};
-use fast_lean_kernel::parse::kproof::{load_kproof_bytes, load_kproof_overlay_daemon};
-use fast_lean_kernel::types::{
+use sieve::kernel::{CheckPolicy, V2Session};
+use sieve::parse::kproof::{load_kproof_bytes, load_kproof_overlay_daemon};
+use sieve::types::{
     BinderInfo, ConstructorInfo, Decl, DefinitionSafety, FVarId, InductiveInfo, KernelOutcome,
     LevelNode, NameId, RecursorInfo, RecursorRule, ReducibilityHints,
 };
@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const BIN: &str = env!("CARGO_BIN_EXE_fast-lean-kernel");
+const BIN: &str = env!("CARGO_BIN_EXE_sieve");
 const KPROOF_MAGIC: &[u8; 5] = b"KPRF\x01";
 
 // -----------------------------------------------------------------------------
@@ -89,7 +89,7 @@ fn run_bin(args: &[&str], stdin_bytes: Option<&[u8]>) -> Output {
         cmd.stdin(Stdio::null());
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn fast-lean-kernel");
+    let mut child = cmd.spawn().expect("spawn sieve");
     let writer = stdin_bytes.map(|bytes| {
         let mut stdin = child.stdin.take().expect("piped stdin");
         let owned = bytes.to_vec();
@@ -99,7 +99,7 @@ fn run_bin(args: &[&str], stdin_bytes: Option<&[u8]>) -> Output {
             Err(e) => panic!("write stdin: {e}"),
         })
     });
-    let output = child.wait_with_output().expect("wait fast-lean-kernel");
+    let output = child.wait_with_output().expect("wait sieve");
     if let Some(handle) = writer {
         handle.join().expect("stdin writer thread");
     }
@@ -2367,16 +2367,16 @@ fn redteam_cat3_expr_id_reuse_session_cache_poisoning_defense() {
 
     // 2. Direct library-level verification of `GlobalArena::rollback` + `IncrementalCheckSession::rollback_delta_with_stats`.
     let mut arena = GlobalArena::new();
-    let n_a = arena.intern_name_str(fast_lean_kernel::types::NameId::ANONYMOUS, "A");
-    let n_b = arena.intern_name_str(fast_lean_kernel::types::NameId::ANONYMOUS, "B");
-    let e_prop = arena.intern_sort(fast_lean_kernel::types::LevelId::ZERO);
-    arena.push_decl(fast_lean_kernel::types::Decl::Axiom {
+    let n_a = arena.intern_name_str(sieve::types::NameId::ANONYMOUS, "A");
+    let n_b = arena.intern_name_str(sieve::types::NameId::ANONYMOUS, "B");
+    let e_prop = arena.intern_sort(sieve::types::LevelId::ZERO);
+    arena.push_decl(sieve::types::Decl::Axiom {
         name: n_a,
         level_params: Box::default(),
         ty: e_prop,
         is_unsafe: false,
     });
-    arena.push_decl(fast_lean_kernel::types::Decl::Axiom {
+    arena.push_decl(sieve::types::Decl::Axiom {
         name: n_b,
         level_params: Box::default(),
         ty: e_prop,
@@ -3483,9 +3483,9 @@ fn redteam_cat6_partial_interning_failure_leaves_arena_checkpoint_intact() {
     // directly into a non-empty arena and THEN fails with an out-of-bounds expr index at the end.
     // Verify `GlobalArena::rollback` restores EVERY watermark cleanly (zero dangling hash-table entries).
     let mut arena = GlobalArena::new();
-    let n_base = arena.intern_name_str(fast_lean_kernel::types::NameId::ANONYMOUS, "BaseProp");
-    let e_prop = arena.intern_sort(fast_lean_kernel::types::LevelId::ZERO);
-    arena.push_decl(fast_lean_kernel::types::Decl::Axiom {
+    let n_base = arena.intern_name_str(sieve::types::NameId::ANONYMOUS, "BaseProp");
+    let e_prop = arena.intern_sort(sieve::types::LevelId::ZERO);
+    arena.push_decl(sieve::types::Decl::Axiom {
         name: n_base,
         level_params: Box::default(),
         ty: e_prop,
@@ -3526,8 +3526,7 @@ fn redteam_cat6_partial_interning_failure_leaves_arena_checkpoint_intact() {
     assert_eq!(arena.lookup_name_path(&["BaseProp"]), Some(n_base));
 
     // Also explicitly verify manual `GlobalArena::rollback(ckpt)` after partial direct interning.
-    let n_manual =
-        arena.intern_name_str(fast_lean_kernel::types::NameId::ANONYMOUS, "PartialIntern");
+    let n_manual = arena.intern_name_str(sieve::types::NameId::ANONYMOUS, "PartialIntern");
     let _ = arena.intern_name_str(n_manual, "sym_0");
     let _ = arena.intern_str("payload_str_0");
     assert!(
@@ -4058,21 +4057,15 @@ fn redteam_cat8_pure_jsonl_stdout_contract_under_stats_and_all_outcomes() {
 
     // Diagnostic banners MUST appear on stderr only.
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("[fast-lean-kernel] daemon ready"),
-        "stderr={stderr}"
-    );
+    assert!(stderr.contains("[sieve] daemon ready"), "stderr={stderr}");
     assert!(stderr.contains("preload:"), "stderr={stderr}");
-    assert!(
-        stderr.contains("[fast-lean-kernel] daemon exit"),
-        "stderr={stderr}"
-    );
+    assert!(stderr.contains("[sieve] daemon exit"), "stderr={stderr}");
     assert!(!stderr.contains("panicked"), "stderr={stderr}");
 
     // Stdout MUST be pure JSONL: zero banners, zero blank lines, strictly 10 valid JSON objects.
     let stdout = std::str::from_utf8(&out.stdout).expect("utf-8 stdout");
     for forbidden in [
-        "[fast-lean-kernel]",
+        "[sieve]",
         "daemon ready",
         "daemon exit",
         "preload:",
@@ -4724,8 +4717,8 @@ fn redteam_issue232_verify_identity_annotation_must_not_poison_session_cache() {
     let n_hredex = arena.intern_name_str(NameId::ANONYMOUS, "hRedex");
     let n_out = arena.intern_name_str(NameId::ANONYMOUS, "outParam");
     let l_u = arena.intern_level(LevelNode::Param(n_u));
-    let l_one = arena.intern_level(LevelNode::Succ(fast_lean_kernel::types::LevelId::ZERO));
-    let e_prop = arena.intern_sort(fast_lean_kernel::types::LevelId::ZERO);
+    let l_one = arena.intern_level(LevelNode::Succ(sieve::types::LevelId::ZERO));
+    let e_prop = arena.intern_sort(sieve::types::LevelId::ZERO);
     let e_type0 = arena.intern_sort(l_one);
     let e_sort_u = arena.intern_sort(l_u);
     let e_b0 = arena.intern_bvar(0);
@@ -4817,7 +4810,7 @@ fn redteam_issue232_verify_identity_annotation_must_not_poison_session_cache() {
     let n_h = arena.intern_name_str(NameId::ANONYMOUS, "h");
     let n_t = arena.intern_name_str(NameId::ANONYMOUS, "t");
     let e_box = arena.intern_const(n_box, &[]);
-    let e_out_0 = arena.intern_const(n_out, &[fast_lean_kernel::types::LevelId::ZERO]);
+    let e_out_0 = arena.intern_const(n_out, &[sieve::types::LevelId::ZERO]);
     let e_out_hp = arena.intern_app(e_out_0, e_hp);
     let e_box_mk_ty = arena.intern_forall(n_x, e_out_hp, e_box, BinderInfo::Default);
     let e_box_mk = arena.intern_const(n_box_mk, &[]);
@@ -4966,7 +4959,7 @@ fn redteam_issue232_decl_and_inductive_headers_reject_loose_fvar() {
     //    `param_fvars[0]` inside `check_inductive_block`!) must be rejected with `LOOSE_FVAR`.
     {
         let mut arena = GlobalArena::new();
-        let e_prop = arena.intern_sort(fast_lean_kernel::types::LevelId::ZERO);
+        let e_prop = arena.intern_sort(sieve::types::LevelId::ZERO);
         let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
         let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
         let n_t = arena.intern_name_str(NameId::ANONYMOUS, "t");
@@ -5310,8 +5303,8 @@ fn redteam_issue235_delta_internal_duplicate_theorem_cannot_drop_bad_or_sorry_pr
 
 #[test]
 fn redteam_issue241_global_arena_rollback_shrinks_peak_capacity() {
-    use fast_lean_kernel::arena::intern::GlobalArena;
-    use fast_lean_kernel::types::{Decl, LevelId, NameId};
+    use sieve::arena::intern::GlobalArena;
+    use sieve::types::{Decl, LevelId, NameId};
 
     let mut arena = GlobalArena::new();
     let base_mod = arena.intern_name_str(NameId::ANONYMOUS, "Base");
@@ -6744,7 +6737,7 @@ fn redteam_issue250_linux_sandbox_dir_landlock_and_seccomp_enforced() {
 #[cfg(unix)]
 #[test]
 fn redteam_issue301_kproof_root_pinned_open_blocks_intermediate_dir_escape_and_fifo() {
-    use fast_lean_kernel::parse::olean_loader::open_regular_file_within_roots;
+    use sieve::parse::olean_loader::open_regular_file_within_roots;
     use std::os::unix::fs::symlink;
 
     let dir = TempDir::new("issue301-kproof-root-pinned");

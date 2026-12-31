@@ -5,7 +5,7 @@
 
 > **适用目标**：向 [`leanprover/lean-kernel-arena`](https://github.com/leanprover/lean-kernel-arena) 更新 `checkers/sieve.yaml` PR 前的**强制 10 项机械门禁**。  
 > **配置文件真源**：[`docs/arena/sieve.yaml`](./sieve.yaml)（对应仓库 `https://github.com/goldbach-proofs-resources/sieve`，原 `fast-lean-kernel`）  
-> **默认约定**：以下所有命令均在仓库根目录执行；`~/arena-assets`（或 `/root/fast-lean-kernel-assets`）为本地 Arena 语料库根目录，`$ARENA_REPO` 为本地 `leanprover/lean-kernel-arena` 克隆路径。Cargo/二进制名在 `IND-302` 完成前暂保留 `fast-lean-kernel`。
+> **默认约定**：以下所有命令均在仓库根目录执行；`~/arena-assets`（或 `/root/fast-lean-kernel-assets`）为本地 Arena 语料库根目录，`$ARENA_REPO` 为本地 `leanprover/lean-kernel-arena` 克隆路径。CLI 二进制名已统一为 `sieve`（原 `fast-lean-kernel`）。
 
 ---
 
@@ -28,7 +28,7 @@
 
 ## 1. Soundness 绝对红线（P0 零容忍）
 
-**目的**：确保 `fast-lean-kernel` 在默认和与 Arena 一致的 `--threads 4` / `--strict-arena` 配置下，对所有非法证明和已知 CVE 攻击面保持 `0` 误放行（`UNSOUND_FALSE_ACCEPT == 0`）。
+**目的**：确保 `sieve` 在默认和与 Arena 一致的 `--threads 4` / `--strict-arena` 配置下，对所有非法证明和已知 CVE 攻击面保持 `0` 误放行（`UNSOUND_FALSE_ACCEPT == 0`）。
 
 ### 执行命令
 ```bash
@@ -37,7 +37,7 @@ cargo test --release --locked --test redteam_soundness_m4
 
 # 注：保持 jobs * threads <= CPU 核数（如 48C 上 --threads 4 --jobs 8），避免与 Arena 槽位约定冲突导致超时
 python3 scripts/run_arena_bench.py \
-  --bin ./target/release/fast-lean-kernel \
+  --bin ./target/release/sieve \
   --tests ~/arena-assets \
   --threads 4 \
   --jobs 8 \
@@ -80,12 +80,12 @@ cargo test --release --locked --test cli_e2e
 
 # 4) 验证全量 266 .ndjson（冻结清单 140 good + 98 bad + 28 static）及官方 lka 联调
 python3 scripts/check_arena_266_parity.py \
-  --bin ./target/release/fast-lean-kernel \
+  --bin ./target/release/sieve \
   --assets ~/arena-assets \
   --release-manifest bench_data/manifests/issue238-3efc637b/release.sha256
 
 find "$ARENA_REPO/tests" -name '*.ndjson' | sort | while read -r f; do
-  IN="$f" /bin/sh -c './target/release/fast-lean-kernel --strict-arena -j 4 "$IN"' >/dev/null 2>&1
+  IN="$f" /bin/sh -c './target/release/sieve --strict-arena -j 4 "$IN"' >/dev/null 2>&1
   rc=$?
   echo "rc=$rc $f"
   test "$rc" -le 2
@@ -181,7 +181,7 @@ git -C "$TMP_ARENA_SRC" remote add origin "file://$(pwd)"
 git -C "$TMP_ARENA_SRC" fetch --depth 1 origin "$(git rev-parse HEAD)"
 git -C "$TMP_ARENA_SRC" checkout --quiet FETCH_HEAD
 (cd "$TMP_ARENA_SRC" && /bin/sh -c 'cargo build --release --locked')
-"$TMP_ARENA_SRC/target/release/fast-lean-kernel" --help
+"$TMP_ARENA_SRC/target/release/sieve" --help
 rm -rf "$TMP_ARENA_SRC"
 ```
 
@@ -210,7 +210,7 @@ cargo test --release --locked --lib
 (
   ulimit -s 8192
   python3 scripts/run_arena_bench.py \
-    --bin ./target/release/fast-lean-kernel \
+    --bin ./target/release/sieve \
     --tests ~/arena-assets \
     --threads 4 \
     --jobs 8 \
@@ -231,7 +231,7 @@ cargo test --release --locked --lib
 ### 执行命令
 ```bash
 python3 scripts/flywheel_run.py \
-  --bin ./target/release/fast-lean-kernel \
+  --bin ./target/release/sieve \
   --tests ~/arena-assets \
   --out-dir /tmp/arena_flywheel \
   --label "Arena-PreSubmit-$(git rev-parse --short HEAD)" \
@@ -273,7 +273,7 @@ python3 scripts/audit_local_oleans.py --root "$LEAN_INIT_LIB" --strict
 
 # 2) 运行 fast-lean-kernel 多线程 .olean 套件（1T / 4T / 8T）
 python3 scripts/bench_olean_suite.py \
-  --bin ./target/release/fast-lean-kernel \
+  --bin ./target/release/sieve \
   --lean-path "$LEAN_INIT_LIB" \
   --modules Init.Prelude,Init.Core,Init.Data.Nat.Basic,Init.Data.List.Basic \
   --threads 1,4,8 \

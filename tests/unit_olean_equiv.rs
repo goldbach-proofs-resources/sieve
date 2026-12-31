@@ -1,4 +1,5 @@
-use fast_lean_kernel::{
+use num_bigint::BigUint;
+use sieve::{
     arena::intern::GlobalArena,
     kernel::{
         check_arena_v2,
@@ -14,7 +15,6 @@ use fast_lean_kernel::{
     },
     types::*,
 };
-use num_bigint::BigUint;
 use std::{path::PathBuf, time::Instant};
 fn lib() -> PathBuf {
     std::env::var_os("LEAN_INIT_LIB")

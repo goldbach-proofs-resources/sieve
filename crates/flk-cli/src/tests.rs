@@ -244,7 +244,7 @@ fn format_json_report_includes_policy_modules_and_safe_floats() {
         receipt_sorry_declarations: &[],
     };
     let json = format_json_report(&report);
-    assert!(json.contains("\"kernel\": \"fast-lean-kernel\""));
+    assert!(json.contains("\"kernel\": \"sieve\""));
     assert!(json.contains("\"schema_version\": 1"));
     assert!(json.contains("\"mode\": \"olean\""));
     assert!(json.contains("\"module\": \"Init.Prelude,Init.Core\""));

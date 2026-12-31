@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Zero-dependency, zero-unsafe Rust microbenchmark and multi-core cache stress suite
-//! for `fast-lean-kernel` (Issue #148).
+//! for `sieve` (Issue #148).
 //!
 //! - Fast smoke test (`microbench_smoke_format_valid`, non-ignored): runs minimal iterations of
 //!   every benchmark function and strictly validates the generated JSON report schema and values.
@@ -10,7 +10,7 @@
 //!   - `FLK_BENCH_KPROOF=<path>`: additionally benchmark parsing a real `.kproof` file.
 //!   - `FLK_MICROBENCH_OUT=<path>`: write pure JSON report from `bench_suite_json_report`.
 
-use fast_lean_kernel::{
+use sieve::{
     arena::intern::GlobalArena,
     kernel::{
         decl::CheckConfig,
@@ -1320,7 +1320,7 @@ fn render_json_report(r: &SuiteReport) -> String {
     let mut out = String::with_capacity(8192);
     out.push_str("{\n");
     out.push_str("  \"schema_version\": 1,\n");
-    out.push_str("  \"suite\": \"fast-lean-kernel-microbench\",\n");
+    out.push_str("  \"suite\": \"sieve-microbench\",\n");
     let _ = writeln!(out, "  \"mode\": {},", json_str(r.mode.as_str()));
     let _ = writeln!(out, "  \"host_cpus\": {},", r.host_cpus);
     out.push_str("  \"benchmarks\": {\n");
@@ -1687,7 +1687,7 @@ fn validate_report_json(json: &str) {
     let root =
         SimpleJsonParser::parse(json).expect("generated microbench report must be valid JSON");
     assert_eq!(root.field("schema_version").as_f64(), 1.0);
-    assert!(matches!(root.field("suite"), JsonVal::Str(s) if s == "fast-lean-kernel-microbench"));
+    assert!(matches!(root.field("suite"), JsonVal::Str(s) if s == "sieve-microbench"));
     assert!(matches!(root.field("mode"), JsonVal::Str(s) if s == "smoke" || s == "full"));
     assert_pos_finite(root.field("host_cpus").as_f64(), "host_cpus");
 

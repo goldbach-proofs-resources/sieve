@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Aggregate fast-lean-kernel --kproof/--allowed-axioms JSON outputs into an axiom audit report."""
+"""Aggregate sieve --kproof/--allowed-axioms JSON outputs into an axiom audit report."""
 
 import argparse, json, subprocess, sys
 from pathlib import Path
@@ -39,7 +39,7 @@ def collect_json_files(inputs: list[Path]) -> list[Path]:
 
 
 def load_runs(path: Path) -> list[dict[str, object]]:
-    """Load one or more run records from a fast-lean-kernel JSON output file."""
+    """Load one or more run records from a sieve JSON output file."""
     rp = path.resolve()
     try:
         payload = json.loads(rp.read_text(encoding="utf-8"))
@@ -133,7 +133,7 @@ def self_test() -> None:
             "allowed_axioms": ["propext", "Classical.choice", "Quot.sound"], "disallowed_axioms": [],
         }), encoding="utf-8")
         (sub / "multi.json").resolve().write_text(json.dumps({
-            "kernel": "fast-lean-kernel",
+            "kernel": "sieve",
             "runs": [
                 {"module": "Goldbach.Aux", "outcome": "accepted", "ok": True, "checked_axiom_roots": 1,
                  "used_axioms": ["propext"], "allowed_axioms": ["propext"], "disallowed_axioms": []},

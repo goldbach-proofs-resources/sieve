@@ -1,13 +1,13 @@
-//! Black-box boundary & regression tests for `fast_lean_kernel::kernel::level`
-//! and `fast_lean_kernel::kernel::nat_fast`.
+//! Black-box boundary & regression tests for `sieve::kernel::level`
+//! and `sieve::kernel::nat_fast`.
 
 use std::cmp::Ordering;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use fast_lean_kernel::kernel::level::{Levels, U as LId};
-use fast_lean_kernel::kernel::nat_fast::{gcd_u64, NatVal};
 use num_bigint::BigUint;
+use sieve::kernel::level::{Levels, U as LId};
+use sieve::kernel::nat_fast::{gcd_u64, NatVal};
 
 fn nat(v: u64) -> NatVal {
     NatVal::from_u64(v)

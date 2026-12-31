@@ -1,9 +1,9 @@
 //! Issue #14: end-to-end boundary tests for `kernel::quot` and `kernel::inductive`,
 //! exercised through the public `check_arena` kernel API.
 
-use fast_lean_kernel::arena::intern::GlobalArena;
-use fast_lean_kernel::kernel::decl::check_arena;
-use fast_lean_kernel::types::*;
+use sieve::arena::intern::GlobalArena;
+use sieve::kernel::decl::check_arena;
+use sieve::types::*;
 use std::cell::RefCell;
 
 struct B(RefCell<GlobalArena>);

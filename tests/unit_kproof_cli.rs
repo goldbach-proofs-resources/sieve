@@ -14,7 +14,7 @@ use common::kproof::{put_var_u64, KProofBuilder};
 use common::olean::{write_olean, write_olean_axioms, OleanBuilder};
 use common::temp_dir::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_fast-lean-kernel");
+const BIN: &str = env!("CARGO_BIN_EXE_sieve");
 
 fn run_bin(args: &[&str], stdin_bytes: Option<&[u8]>) -> Output {
     common::cli::run_bin(BIN, args, stdin_bytes)
@@ -3239,7 +3239,7 @@ fn stdin_io_error_exits_two_cleanly_without_abort() {
             .stdin(Stdio::from(bad_stdin))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let out = cmd.output().expect("run fast-lean-kernel");
+        let out = cmd.output().expect("run sieve");
         assert_eq!(
             out.status.code(),
             Some(2),
@@ -3930,7 +3930,7 @@ fn e2e_receipt_relative_symlinked_lean_path_captures_canonical_private_input() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .expect("spawn fast-lean-kernel");
+        .expect("spawn sieve");
     assert_eq!(
         out.status.code(),
         Some(0),

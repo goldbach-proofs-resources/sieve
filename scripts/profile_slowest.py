@@ -308,7 +308,7 @@ def self_test():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bin", default="./target/release/fast-lean-kernel", help="checker executable")
+    parser.add_argument("--bin", default="./target/release/sieve", help="checker executable")
     parser.add_argument("--tests", type=Path, default=Path.home() / "arena-assets",
                         help="directory containing bad/ and good/")
     parser.add_argument("--jobs", type=int, default=min(16, os.cpu_count() or 1))
