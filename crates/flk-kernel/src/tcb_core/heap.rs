@@ -171,6 +171,35 @@ pub(crate) const CONST_CACHE_BITS: u32 = 14;
 pub(crate) const CONST_CACHE_BITS: u32 = 12;
 pub(crate) const CONST_CACHE_LEN: usize = 1 << CONST_CACHE_BITS;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) const CONST_EVAL_BITS: u32 = 15;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const CONST_EVAL_BITS: u32 = 12;
+pub(crate) const CONST_EVAL_LEN: usize = 1 << CONST_EVAL_BITS;
+
+/// 16-byte direct-mapped canonical `(SrcExpr::raw, sub) -> Val::Const` evaluation cache slot
+/// bypassing the 64 MiB `ValueCache` for uninterned `TAG_CONST` `SrcExpr` nodes.
+/// `sub == u32::MAX` denotes an empty slot (all valid `Env::sub` IDs are `< ABS`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ConstEvalSlot {
+    pub(crate) key0: u64,
+    pub(crate) sub: u32,
+    pub(crate) val: V,
+}
+
+impl Default for ConstEvalSlot {
+    #[inline(always)]
+    fn default() -> Self {
+        Self {
+            key0: 0,
+            sub: u32::MAX,
+            val: 0,
+        }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<ConstEvalSlot>() == 16);
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const REG1_CACHE_BITS: u32 = 16;
 #[cfg(target_arch = "wasm32")]
 pub(crate) const REG1_CACHE_BITS: u32 = 12;
@@ -579,6 +608,9 @@ pub(crate) struct Heap {
     /// L2-resident 256 KiB (64 KiB on wasm32) direct-mapped `(levels << 32 | name) -> Val::Const`
     /// cache bypassing large `DenseIndex` probes and `slots` chasing on repeated `Check::v_const`.
     pub(crate) const_cache: Option<Box<[(u64, V); CONST_CACHE_LEN]>>,
+    /// L2-resident 512 KiB (64 KiB on wasm32) direct-mapped `(name, src_list, sub) -> Val::Const`
+    /// evaluation cache bypassing the 64 MiB `ValueCache` for uninterned `TAG_CONST` `SrcExpr`s.
+    pub(crate) const_eval_cache: Option<Box<[ConstEvalSlot; CONST_EVAL_LEN]>>,
     /// L2/L3-resident 1 MiB (64 KiB on wasm32) direct-mapped `(x0 << 32 | f) -> Val::App(f, [x0])`
     /// cache bypassing `DenseIndex` + `slots` + `args` triple-indirection on `Check::reg1`.
     pub(crate) reg1_cache: Option<Box<[(u64, V); REG1_CACHE_LEN]>>,
@@ -873,6 +905,7 @@ impl Heap {
             root_cache: None,
             eigen_cache: None,
             const_cache: None,
+            const_eval_cache: None,
             reg1_cache: None,
             reg2_cache: None,
             reg36_cache: None,
@@ -1056,6 +1089,9 @@ impl Heap {
         if let Some(cache) = self.const_cache.as_deref_mut() {
             cache.fill((u64::MAX, 0));
         }
+        if let Some(cache) = self.const_eval_cache.as_deref_mut() {
+            cache.fill(ConstEvalSlot::default());
+        }
         if let Some(cache) = self.reg1_cache.as_deref_mut() {
             cache.fill((0, 0));
         }
@@ -1196,6 +1232,7 @@ impl Heap {
         }
         self.push_cache = None;
         self.const_cache = None;
+        self.const_eval_cache = None;
         self.reg1_cache = None;
         self.reg2_cache = None;
         self.reg36_cache = None;
@@ -1242,6 +1279,7 @@ impl Heap {
         }
         self.push_cache = None;
         self.const_cache = None;
+        self.const_eval_cache = None;
         self.reg1_cache = None;
         self.reg2_cache = None;
         self.reg36_cache = None;
@@ -1283,6 +1321,22 @@ impl Heap {
             .into_boxed_slice()
             .try_into()
             .expect("fixed push_cache size")
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_const_eval_cache() -> Box<[ConstEvalSlot; CONST_EVAL_LEN]> {
+        vec![ConstEvalSlot::default(); CONST_EVAL_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed const_eval_cache size")
+    }
+
+    #[inline]
+    pub(crate) fn clear_const_eval_cache(&mut self) {
+        if let Some(cache) = self.const_eval_cache.as_deref_mut() {
+            cache.fill(ConstEvalSlot::default());
+        }
     }
 
     #[cold]

@@ -30,7 +30,7 @@ pub(crate) const HOT_DEF_UNFOLDS: u8 = 8;
 pub(crate) const HOT_BF_DEF_UNFOLDS: u8 = 4;
 pub(crate) const HOT_RET_CALLS: u8 = 16;
 
-const SLOT_ARG_BIT: u8 = 0x80;
+const _: () = assert!(MAX_PLAN_ARITY + MAX_PLAN_OPS <= 128);
 
 // `PlanOp::kind` opcodes:
 const PLAN_MONO_CONST: u8 = 0;
@@ -149,7 +149,7 @@ impl<'a> LocalPlanBuilder<'a> {
         if self.ops_len >= MAX_PLAN_OPS {
             return None;
         }
-        let slot = self.ops_len as u8;
+        let slot = (self.arity + self.ops_len) as u8;
         self.ops[self.ops_len] = op;
         self.ops_len += 1;
         if self.cse_len < MAX_PLAN_OPS {
@@ -174,7 +174,7 @@ impl<'a> LocalPlanBuilder<'a> {
             if bv >= self.arity {
                 return None;
             }
-            return Some(SLOT_ARG_BIT | (bv as u8));
+            return Some((self.arity - 1 - bv) as u8);
         }
 
         for &(ce, cslot) in &self.cse[..self.cse_len] {
@@ -616,36 +616,62 @@ impl Check<'_> {
     }
 
     #[inline(always)]
-    fn read_plan_slot_args(
-        &self,
-        code: u8,
-        temps: &[V; MAX_PLAN_OPS],
-        args_start: usize,
-        arity: usize,
-    ) -> V {
-        if (code & SLOT_ARG_BIT) != 0 {
-            self.h.args[args_start + arity - 1 - (code & 0x7F) as usize]
-        } else {
-            temps[code as usize]
+    fn read_plan_reg(&self, code: u8) -> V {
+        self.h.accel_l1.plan_regs[(code as usize) & 127]
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_plan_app_constn(&mut self, op: PlanOp, params: List, us: List, sub: &mut u32) -> V {
+        let argc = (op.aux >> 3) as usize;
+        let lk = op.aux & 0x7;
+        let head = self.eval_plan_const_head(op.a, lk, op.p0, op.b, params, us, sub);
+        if head == 0 {
+            return 0;
         }
+        let off = op.c as usize;
+        let mut xs = [0u32; 16];
+        {
+            let opnds = &self.h.accel_l1.plan_operands[off..off + argc];
+            let regs = &self.h.accel_l1.plan_regs;
+            for j in 0..argc {
+                xs[j] = regs[(opnds[j] as usize) & 127];
+            }
+        }
+        self.apps_non_app_5plus(head, &xs[..argc])
+    }
+
+    #[inline(never)]
+    fn exec_plan_app_valn(&mut self, op: PlanOp) -> V {
+        let argc = op.aux as usize;
+        let h = self.read_plan_reg(op.a as u8);
+        let off = op.c as usize;
+        let mut xs = [0u32; 16];
+        {
+            let opnds = &self.h.accel_l1.plan_operands[off..off + argc];
+            let regs = &self.h.accel_l1.plan_regs;
+            for j in 0..argc {
+                xs[j] = regs[(opnds[j] as usize) & 127];
+            }
+        }
+        self.apps(h, &xs[..argc])
     }
 
     #[inline]
-    fn build_open_binder_env_args(
+    fn build_open_binder_env_regs(
         &mut self,
         outer_mask: u32,
         open_lvls: bool,
-        args_start: usize,
         arity: usize,
         params: List,
         us: List,
     ) -> Env {
         let mut env = if open_lvls { self.root(params, us) } else { 0 };
         let max_bv = (u32::BITS - 1 - outer_mask.leading_zeros()) as usize;
-        let reg_top = args_start + arity - 1;
+        let reg_top = arity - 1;
         for bv in (0..=max_bv).rev() {
             if (outer_mask & (1u32 << bv)) != 0 {
-                let x = self.h.args[reg_top - bv];
+                let x = self.h.accel_l1.plan_regs[(reg_top - bv) & 127];
                 env = self.push(env, x);
             } else {
                 let p = self.h.env[env as usize].pad;
@@ -655,7 +681,9 @@ impl Check<'_> {
         env
     }
 
-    /// Zero-copy L1 bytecode executor directly over `self.h.args[args_start..args_start + hdr.arity]`.
+    /// Unified-register L1 bytecode executor over `self.h.accel_l1.plan_regs` (`0..arity` args,
+    /// `arity..arity + op_count` temps), eliminating `SLOT_ARG_BIT` branches, `self.h.args`
+    /// bounds checks, and stack `[0u32; 48]` YMM zero-init / `vzeroupper`.
     #[inline(never)]
     pub(crate) fn exec_plan_args(
         &mut self,
@@ -666,10 +694,11 @@ impl Check<'_> {
         sub: &mut u32,
     ) -> V {
         let arity = hdr.arity as usize;
-        let mut temps = [0u32; MAX_PLAN_OPS];
+        self.h.accel_l1.plan_regs[..arity]
+            .copy_from_slice(&self.h.args[args_start..args_start + arity]);
         let op_base = hdr.op_start as usize;
         let op_end = op_base + hdr.op_count as usize;
-        for (dst, idx) in (op_base..op_end).enumerate() {
+        for (step, idx) in (op_base..op_end).enumerate() {
             let op = self.h.accel_l1.plan_ops[idx];
             let v: V = match op.kind {
                 PLAN_MONO_CONST => self.v_const(op.a, 0),
@@ -709,7 +738,7 @@ impl Check<'_> {
                     self.eval_loaded_non_bvar_v(op.a, expr, op.b, env0)
                 }
                 PLAN_PROJ => {
-                    let inner = self.read_plan_slot_args(op.aux, &temps, args_start, arity);
+                    let inner = self.read_plan_reg(op.aux);
                     self.v_proj(op.a, op.b, inner)
                 }
                 PLAN_APP_CONST1 => {
@@ -718,7 +747,7 @@ impl Check<'_> {
                     if head == 0 {
                         0
                     } else {
-                        let a0 = self.read_plan_slot_args(op.c as u8, &temps, args_start, arity);
+                        let a0 = self.read_plan_reg(op.c as u8);
                         self.reg1(head, a0)
                     }
                 }
@@ -728,9 +757,8 @@ impl Check<'_> {
                     if head == 0 {
                         0
                     } else {
-                        let a0 = self.read_plan_slot_args(op.c as u8, &temps, args_start, arity);
-                        let a1 =
-                            self.read_plan_slot_args((op.c >> 8) as u8, &temps, args_start, arity);
+                        let a0 = self.read_plan_reg(op.c as u8);
+                        let a1 = self.read_plan_reg((op.c >> 8) as u8);
                         self.reg2(head, a0, a1)
                     }
                 }
@@ -741,9 +769,9 @@ impl Check<'_> {
                         0
                     } else {
                         let xs = [
-                            self.read_plan_slot_args(op.c as u8, &temps, args_start, arity),
-                            self.read_plan_slot_args((op.c >> 8) as u8, &temps, args_start, arity),
-                            self.read_plan_slot_args((op.c >> 16) as u8, &temps, args_start, arity),
+                            self.read_plan_reg(op.c as u8),
+                            self.read_plan_reg((op.c >> 8) as u8),
+                            self.read_plan_reg((op.c >> 16) as u8),
                         ];
                         self.reg_fixed(head, &xs)
                     }
@@ -755,59 +783,29 @@ impl Check<'_> {
                         0
                     } else {
                         let xs = [
-                            self.read_plan_slot_args(op.c as u8, &temps, args_start, arity),
-                            self.read_plan_slot_args((op.c >> 8) as u8, &temps, args_start, arity),
-                            self.read_plan_slot_args((op.c >> 16) as u8, &temps, args_start, arity),
-                            self.read_plan_slot_args((op.c >> 24) as u8, &temps, args_start, arity),
+                            self.read_plan_reg(op.c as u8),
+                            self.read_plan_reg((op.c >> 8) as u8),
+                            self.read_plan_reg((op.c >> 16) as u8),
+                            self.read_plan_reg((op.c >> 24) as u8),
                         ];
                         self.reg_fixed(head, &xs)
                     }
                 }
-                PLAN_APP_CONSTN => {
-                    let argc = (op.aux >> 3) as usize;
-                    let lk = op.aux & 0x7;
-                    let mut op_slots = [0u8; 16];
-                    let off = op.c as usize;
-                    op_slots[..argc]
-                        .copy_from_slice(&self.h.accel_l1.plan_operands[off..off + argc]);
-                    let head = self.eval_plan_const_head(op.a, lk, op.p0, op.b, params, us, sub);
-                    if head == 0 {
-                        0
-                    } else {
-                        let mut xs = [0u32; 16];
-                        for j in 0..argc {
-                            xs[j] =
-                                self.read_plan_slot_args(op_slots[j], &temps, args_start, arity);
-                        }
-                        self.apps_non_app_5plus(head, &xs[..argc])
-                    }
-                }
+                PLAN_APP_CONSTN => self.exec_plan_app_constn(op, params, us, sub),
                 PLAN_APP_VAL1 => {
-                    let h = self.read_plan_slot_args(op.a as u8, &temps, args_start, arity);
-                    let a0 = self.read_plan_slot_args(op.b as u8, &temps, args_start, arity);
+                    let h = self.read_plan_reg(op.a as u8);
+                    let a0 = self.read_plan_reg(op.b as u8);
                     self.app(h, a0)
                 }
                 PLAN_APP_VAL2 => {
-                    let h = self.read_plan_slot_args(op.a as u8, &temps, args_start, arity);
-                    let a0 = self.read_plan_slot_args(op.b as u8, &temps, args_start, arity);
-                    let a1 = self.read_plan_slot_args(op.c as u8, &temps, args_start, arity);
+                    let h = self.read_plan_reg(op.a as u8);
+                    let a0 = self.read_plan_reg(op.b as u8);
+                    let a1 = self.read_plan_reg(op.c as u8);
                     self.app2(h, a0, a1)
                 }
-                PLAN_APP_VALN => {
-                    let argc = op.aux as usize;
-                    let mut op_slots = [0u8; 16];
-                    let off = op.c as usize;
-                    op_slots[..argc]
-                        .copy_from_slice(&self.h.accel_l1.plan_operands[off..off + argc]);
-                    let h = self.read_plan_slot_args(op.a as u8, &temps, args_start, arity);
-                    let mut xs = [0u32; 16];
-                    for j in 0..argc {
-                        xs[j] = self.read_plan_slot_args(op_slots[j], &temps, args_start, arity);
-                    }
-                    self.apps(h, &xs[..argc])
-                }
+                PLAN_APP_VALN => self.exec_plan_app_valn(op),
                 PLAN_PI_CLOSED_BODY | PLAN_LAM_CLOSED_BODY => {
-                    let dom = self.read_plan_slot_args(op.aux, &temps, args_start, arity);
+                    let dom = self.read_plan_reg(op.aux);
                     let root_env = if op.p0 != 0 { self.root(params, us) } else { 0 };
                     let scope = Scope(op.a, root_env);
                     let bv = if op.kind == PLAN_PI_CLOSED_BODY {
@@ -819,15 +817,9 @@ impl Check<'_> {
                     bv
                 }
                 PLAN_PI_OPEN_BODY | PLAN_LAM_OPEN_BODY => {
-                    let dom = self.read_plan_slot_args(op.aux, &temps, args_start, arity);
-                    let cap_env = self.build_open_binder_env_args(
-                        op.b,
-                        op.p0 != 0,
-                        args_start,
-                        arity,
-                        params,
-                        us,
-                    );
+                    let dom = self.read_plan_reg(op.aux);
+                    let cap_env =
+                        self.build_open_binder_env_regs(op.b, op.p0 != 0, arity, params, us);
                     let scope = Scope(op.a, cap_env);
                     let bv = if op.kind == PLAN_PI_OPEN_BODY {
                         self.v_pi(dom, scope)
@@ -842,9 +834,9 @@ impl Check<'_> {
             if v == 0 {
                 return 0;
             }
-            temps[dst] = v;
+            self.h.accel_l1.plan_regs[(arity + step) & 127] = v;
         }
-        self.read_plan_slot_args(hdr.res_slot, &temps, args_start, arity)
+        self.read_plan_reg(hdr.res_slot)
     }
 
     #[cold]

@@ -909,6 +909,15 @@ impl Check<'_> {
                 if self.is_non_prop_type_val(ty) {
                     return Some(false);
                 }
+                if !self.verify_active() {
+                    let ts = self.h.slots[ty as usize].memo.ty & !ABS;
+                    if ts == 1 {
+                        return Some(true);
+                    }
+                    if ts == 2 {
+                        return Some(false);
+                    }
+                }
             }
             Val::Const(n, _) => {
                 let fl = self.p.name_flag(n);
@@ -959,11 +968,26 @@ impl Check<'_> {
             }
             Val::Lam(..) | Val::Let(..) => {}
         }
+        if !self.verify_active() {
+            let ty = self.h.slots[x as usize].memo.ty & !ABS;
+            if ty != 0 {
+                if self.is_non_prop_type_val(ty) {
+                    return Some(false);
+                }
+                let ts = self.h.slots[ty as usize].memo.ty & !ABS;
+                if ts == 1 {
+                    return Some(true);
+                }
+                if ts == 2 {
+                    return Some(false);
+                }
+            }
+        }
         self.proof_argument_slow_opt(x)
     }
 
     #[inline(always)]
-    fn proof_argument(&mut self, x: V) -> R<bool> {
+    pub(crate) fn proof_argument(&mut self, x: V) -> R<bool> {
         let r = self.proof_argument_opt(x);
         self.ok_opt(r)
     }
@@ -973,6 +997,15 @@ impl Check<'_> {
         let ty = self.known_type_v(x);
         if ty == 0 {
             return None;
+        }
+        if !self.verify_active() {
+            let ts = self.h.slots[ty as usize].memo.ty & !ABS;
+            if ts == 1 {
+                return Some(true);
+            }
+            if ts == 2 {
+                return Some(false);
+            }
         }
         if matches!(self.node(ty), Val::Sort(_)) {
             return Some(false);
@@ -1055,7 +1088,6 @@ impl Check<'_> {
                         | (Val::Big(_), Val::Small(_))
                         | (Val::Big(_), Val::Big(_))
                 )
-                && !self.proof_argument_opt(x)?
                 && !self.eq_opt(x, y)?
             {
                 return Some(false);
