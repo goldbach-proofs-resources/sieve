@@ -719,8 +719,9 @@ impl TemplateStore {
     }
 }
 
-/// Cached disjoint-sparse bit-position scan for a `BigNatSlab` entry (cleared on GC).
-/// `min_gap == 0` caches a negative (dense) scan so dense multiplicands are never rescanned.
+/// Cached positive disjoint-sparse bit-position scan for a `BigNatSlab` entry (cleared on GC).
+/// Only positive sparse scans (`min_gap > 0` and `!positions.is_empty()`) are inserted by
+/// `find_or_scan_sparse_slab`; dense operands (`min_gap == 0`) are never cached.
 #[derive(Default)]
 pub(super) struct SlabSparseEntry {
     pub(super) slab_id: u32,

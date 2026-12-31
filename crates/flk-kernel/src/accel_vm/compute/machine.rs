@@ -1833,10 +1833,10 @@ impl<'a> Machine<'a> {
         let cons_n = self.prim.list_cons;
         let orig = if acc == 0 { self.deref(cur) } else { 0 };
         if orig != 0 && (orig & KIND) == 0 {
-            for &(h, len) in &self.s.list_len_cache {
-                if h == orig {
-                    return Some(Control::Atom(self.num(u64::from(len))?));
-                }
+            let slot = (orig.wrapping_mul(0x9e37_79b1) >> 29) as usize;
+            let (h, len) = self.s.list_len_cache[slot];
+            if h == orig {
+                return Some(Control::Atom(self.num(u64::from(len))?));
             }
         }
         loop {
@@ -1869,17 +1869,11 @@ impl<'a> Machine<'a> {
         let orig = self.deref(cur);
         let orig_idx = rem;
         if orig != 0 && (orig & KIND) == 0 && rem >= 8 {
-            let mut best_k = 0u32;
-            let mut best_node = 0u32;
-            for &(h, k, node) in &self.s.list_walk_cache {
-                if h == orig && k <= rem && k >= best_k && node != 0 {
-                    best_k = k;
-                    best_node = node;
-                }
-            }
-            if best_node != 0 {
-                cur = best_node;
-                rem -= best_k;
+            let slot = (orig.wrapping_mul(0x9e37_79b1) >> 29) as usize;
+            let (h, k, node) = self.s.list_walk_cache[slot];
+            if h == orig && k <= rem && node != 0 {
+                cur = node;
+                rem -= k;
             }
         }
         loop {
@@ -1916,17 +1910,11 @@ impl<'a> Machine<'a> {
         let orig = self.deref(cur);
         let orig_idx = rem;
         if orig != 0 && (orig & KIND) == 0 && rem >= 8 {
-            let mut best_k = 0u32;
-            let mut best_node = 0u32;
-            for &(h, k, node) in &self.s.list_walk_cache {
-                if h == orig && k <= rem && k >= best_k && node != 0 {
-                    best_k = k;
-                    best_node = node;
-                }
-            }
-            if best_node != 0 {
-                cur = best_node;
-                rem -= best_k;
+            let slot = (orig.wrapping_mul(0x9e37_79b1) >> 29) as usize;
+            let (h, k, node) = self.s.list_walk_cache[slot];
+            if h == orig && k <= rem && node != 0 {
+                cur = node;
+                rem -= k;
             }
         }
         loop {
@@ -2000,6 +1988,7 @@ impl<'a> Machine<'a> {
         // (certified strictly below `self.limit` via `can_nat` + `prim.nat_op` / `lookup_binary`).
         if self.sym_mode == SymMode::None
             && self.can_nat
+            && self.prim.nat_rec != 0
             && rec.name == self.prim.nat_rec
             && rec.params == 0
             && rec.motives == 1
@@ -2007,8 +1996,11 @@ impl<'a> Machine<'a> {
             && rec.indices == 0
             && rec.rules.len() == 2
             && rec.rules[0].ctor == self.prim.zero
+            && rec.rules[0].fields == 0
             && rec.rules[0].simple_minor == 1
+            && rec.rules[0].rec_field == u8::MAX
             && rec.rules[1].ctor == self.prim.succ
+            && rec.rules[1].fields == 1
             && rec.rules[1].simple_minor == 2
             && rec.rules[1].rec_field == 0
         {
@@ -3879,12 +3871,13 @@ impl<'a> Machine<'a> {
         let dn = self.p.expr(d_e);
         if dn.tag() == TAG_BVAR && dn.b() >= 1 {
             let dt = self.deref(self.lookup_env_slot(z_env, dn.b() - 1)?);
-            self.s.args.truncate(truncate_to);
             if self.is_nat_whnf(dt) {
                 let delta = self.eval_nat_op(NatOp::Mul, dt, mult)?;
                 let nt = self.alloc(Cell::NatTrans(delta))?;
+                self.s.args.truncate(truncate_to);
                 return Some(Control::Atom(nt));
             }
+            self.s.args.truncate(truncate_to);
             self.push_frame(Need::NatTransScale(mult));
             return Some(Control::Atom(dt));
         }

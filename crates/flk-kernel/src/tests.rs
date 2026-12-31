@@ -4711,3 +4711,502 @@ fn issue509_match_ctor_field_src_saturated_seam_under_over_saturated_and_guards(
     assert_eq!(c.match_ctor_field_src(bad_lvl_src.0, n_quad.0, 0, 0), None);
     assert_eq!(c.match_ctor_field_src(noproj_src.0, n_np.0, 0, 0), None);
 }
+
+#[test]
+fn issue573_major_first_stuck_recursor_prop_mask_and_eq_impure() {
+    use crate::arena::intern::ExprInput;
+    use crate::source::NAME_FLAG_HAS_PROP_DOM;
+    use crate::types::{
+        BinderInfo, ConstructorInfo, DefinitionSafety, InductiveInfo, LevelId, LevelNode,
+        RecursorInfo, RecursorRule, ReducibilityHints,
+    };
+
+    let mut a = GlobalArena::new();
+    let u = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let v = a.intern_name_str(NameId::ANONYMOUS, "v");
+    let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+    let lu = a.intern_level(LevelNode::Param(u));
+    let lv = a.intern_level(LevelNode::Param(v));
+    let l0 = LevelId::ZERO;
+    let l1 = a.intern_level(LevelNode::Succ(l0));
+    let prop = a.intern_sort(l0);
+    let type0 = a.intern_sort(l1);
+    let sort_u = a.intern_sort(lu);
+    let sort_v = a.intern_sort(lv);
+    let b0 = a.intern_expr(ExprInput::BVar(0));
+    let b1 = a.intern_expr(ExprInput::BVar(1));
+    let b2 = a.intern_expr(ExprInput::BVar(2));
+    let b3 = a.intern_expr(ExprInput::BVar(3));
+
+    // Base `Type 0` carrier `KT` with two distinct values `kx != ky` and pure alias `dx := kx`.
+    let n_t = a.intern_name_str(NameId::ANONYMOUS, "KT");
+    let n_x = a.intern_name_str(NameId::ANONYMOUS, "kx");
+    let n_y = a.intern_name_str(NameId::ANONYMOUS, "ky");
+    let n_dx = a.intern_name_str(NameId::ANONYMOUS, "dx");
+    let e_t = a.intern_const(n_t, &[]);
+    let e_x = a.intern_const(n_x, &[]);
+    a.push_decl(Decl::Axiom {
+        name: n_t,
+        level_params: Box::default(),
+        ty: type0,
+        is_unsafe: false,
+    });
+    for n in [n_x, n_y] {
+        a.push_decl(Decl::Axiom {
+            name: n,
+            level_params: Box::default(),
+            ty: e_t,
+            is_unsafe: false,
+        });
+    }
+    a.push_decl(Decl::Definition {
+        name: n_dx,
+        level_params: Box::default(),
+        ty: e_t,
+        val: e_x,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: vec![n_dx].into_boxed_slice(),
+    });
+
+    // Case A: Prop inductive `MySub : Prop` with `k = false` so `MySub.rec` stays stuck on axioms
+    // `p1 != p2 : MySub`, and `prop_dom(MySub.rec)` has bit `major_pos = 2` set!
+    let n_sub = a.intern_name_str(NameId::ANONYMOUS, "MySub");
+    let n_sub_mk = a.intern_name_str(n_sub, "mk");
+    let n_sub_rec = a.intern_name_str(n_sub, "rec");
+    let e_sub = a.intern_const(n_sub, &[]);
+    let e_sub_mk = a.intern_const(n_sub_mk, &[]);
+    let sub_mot = a.intern_forall(nx, e_sub, sort_u, BinderInfo::Default);
+    let sub_min = a.intern_app(b0, e_sub_mk);
+    let sub_rec_ty = {
+        let ret = a.intern_app(b2, b0);
+        let t = a.intern_forall(nx, e_sub, ret, BinderInfo::Default);
+        let t = a.intern_forall(nx, sub_min, t, BinderInfo::Default);
+        a.intern_forall(nx, sub_mot, t, BinderInfo::Default)
+    };
+    let sub_rhs = {
+        let t = a.intern_lam(nx, sub_min, b0, BinderInfo::Default);
+        a.intern_lam(nx, sub_mot, t, BinderInfo::Default)
+    };
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: n_sub,
+            level_params: Box::default(),
+            ty: prop,
+            num_params: 0,
+            num_indices: 0,
+            all: vec![n_sub].into_boxed_slice(),
+            ctors: vec![n_sub_mk].into_boxed_slice(),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: n_sub_mk,
+            level_params: Box::default(),
+            ty: e_sub,
+            indep_ind: n_sub,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 0,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: n_sub_rec,
+            level_params: vec![u].into_boxed_slice(),
+            ty: sub_rec_ty,
+            all: vec![n_sub].into_boxed_slice(),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: vec![RecursorRule {
+                ctor: n_sub_mk,
+                nfields: 0,
+                rhs: sub_rhs,
+            }]
+            .into_boxed_slice(),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+    let n_p1 = a.intern_name_str(NameId::ANONYMOUS, "p1");
+    let n_p2 = a.intern_name_str(NameId::ANONYMOUS, "p2");
+    for n in [n_p1, n_p2] {
+        a.push_decl(Decl::Axiom {
+            name: n,
+            level_params: Box::default(),
+            ty: e_sub,
+            is_unsafe: false,
+        });
+    }
+
+    // Case B: Universe-polymorphic inductive `MyBox.{u} (A : Sort u) : Sort u` (`k = false`),
+    // so `prop_dom(MyBox.rec)` has bit `major_pos = 3` CLEAR (`0`), yet at `u = 0` (`A = MySub`),
+    // `b1, b2 : MyBox.{0} MySub : Prop` are proofs caught by `proof_argument_opt` inside the
+    // major-first branch!
+    let n_box = a.intern_name_str(NameId::ANONYMOUS, "MyBox");
+    let n_box_mk = a.intern_name_str(n_box, "mk");
+    let n_box_rec = a.intern_name_str(n_box, "rec");
+    let e_box_u = a.intern_const(n_box, &[lu]);
+    let e_box_mk_u = a.intern_const(n_box_mk, &[lu]);
+    let box_ty = a.intern_forall(nx, sort_u, sort_u, BinderInfo::Default);
+    let box_mk_ty = {
+        let ret = a.intern_app(e_box_u, b1);
+        let t = a.intern_forall(nx, b0, ret, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    let box_mot = {
+        let box_a = a.intern_app(e_box_u, b0);
+        a.intern_forall(nx, box_a, sort_v, BinderInfo::Default)
+    };
+    let box_min = {
+        let mk_p = a.intern_app(e_box_mk_u, b2);
+        let mk_a = a.intern_app(mk_p, b0);
+        let ret = a.intern_app(b1, mk_a);
+        a.intern_forall(nx, b1, ret, BinderInfo::Default)
+    };
+    let box_rec_ty = {
+        let box_a = a.intern_app(e_box_u, b2);
+        let ret = a.intern_app(b2, b0);
+        let t = a.intern_forall(nx, box_a, ret, BinderInfo::Default);
+        let t = a.intern_forall(nx, box_min, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, box_mot, t, BinderInfo::Default);
+        a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+    };
+    let box_rhs = {
+        let body = a.intern_app(b1, b0);
+        let t = a.intern_lam(nx, b2, body, BinderInfo::Default);
+        let t = a.intern_lam(nx, box_min, t, BinderInfo::Default);
+        let t = a.intern_lam(nx, box_mot, t, BinderInfo::Default);
+        a.intern_lam(nx, sort_u, t, BinderInfo::Default)
+    };
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: n_box,
+            level_params: vec![u].into_boxed_slice(),
+            ty: box_ty,
+            num_params: 1,
+            num_indices: 0,
+            all: vec![n_box].into_boxed_slice(),
+            ctors: vec![n_box_mk].into_boxed_slice(),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: n_box_mk,
+            level_params: vec![u].into_boxed_slice(),
+            ty: box_mk_ty,
+            indep_ind: n_box,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: n_box_rec,
+            level_params: vec![v, u].into_boxed_slice(),
+            ty: box_rec_ty,
+            all: vec![n_box].into_boxed_slice(),
+            num_params: 1,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: vec![RecursorRule {
+                ctor: n_box_mk,
+                nfields: 1,
+                rhs: box_rhs,
+            }]
+            .into_boxed_slice(),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+    let e_box0 = a.intern_const(n_box, &[l0]);
+    let e_box0_sub = a.intern_app(e_box0, e_sub);
+    let n_b1 = a.intern_name_str(NameId::ANONYMOUS, "b1");
+    let n_b2 = a.intern_name_str(NameId::ANONYMOUS, "b2");
+    for n in [n_b1, n_b2] {
+        a.push_decl(Decl::Axiom {
+            name: n,
+            level_params: Box::default(),
+            ty: e_box0_sub,
+            is_unsafe: false,
+        });
+    }
+    let n_min_fn = a.intern_name_str(NameId::ANONYMOUS, "min_fn");
+    let n_dmin_fn = a.intern_name_str(NameId::ANONYMOUS, "dmin_fn");
+    let min_fn_ty = a.intern_forall(nx, e_sub, e_t, BinderInfo::Default);
+    a.push_decl(Decl::Axiom {
+        name: n_min_fn,
+        level_params: Box::default(),
+        ty: min_fn_ty,
+        is_unsafe: false,
+    });
+    let e_min_fn = a.intern_const(n_min_fn, &[]);
+    a.push_decl(Decl::Definition {
+        name: n_dmin_fn,
+        level_params: Box::default(),
+        ty: min_fn_ty,
+        val: e_min_fn,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: vec![n_dmin_fn].into_boxed_slice(),
+    });
+
+    // Case C: Stuck `MyBool.rec` for major-first fast refutation & pure UF merge verification.
+    let n_bool = a.intern_name_str(NameId::ANONYMOUS, "MyBool");
+    let n_bf = a.intern_name_str(n_bool, "false");
+    let n_bt = a.intern_name_str(n_bool, "true");
+    let n_brec = a.intern_name_str(n_bool, "rec");
+    let e_bool = a.intern_const(n_bool, &[]);
+    let e_bf = a.intern_const(n_bf, &[]);
+    let e_bt = a.intern_const(n_bt, &[]);
+    let bmot = a.intern_forall(nx, e_bool, sort_u, BinderInfo::Default);
+    let bmin_f = a.intern_app(b0, e_bf);
+    let bmin_t = a.intern_app(b1, e_bt);
+    let brec_ty = {
+        let ret = a.intern_app(b3, b0);
+        let t = a.intern_forall(nx, e_bool, ret, BinderInfo::Default);
+        let t = a.intern_forall(nx, bmin_t, t, BinderInfo::Default);
+        let t = a.intern_forall(nx, bmin_f, t, BinderInfo::Default);
+        a.intern_forall(nx, bmot, t, BinderInfo::Default)
+    };
+    let brhs_f = {
+        let t = a.intern_lam(nx, bmin_t, b1, BinderInfo::Default);
+        let t = a.intern_lam(nx, bmin_f, t, BinderInfo::Default);
+        a.intern_lam(nx, bmot, t, BinderInfo::Default)
+    };
+    let brhs_t = {
+        let t = a.intern_lam(nx, bmin_t, b0, BinderInfo::Default);
+        let t = a.intern_lam(nx, bmin_f, t, BinderInfo::Default);
+        a.intern_lam(nx, bmot, t, BinderInfo::Default)
+    };
+    a.push_inductive_block(
+        vec![InductiveInfo {
+            name: n_bool,
+            level_params: Box::default(),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: vec![n_bool].into_boxed_slice(),
+            ctors: vec![n_bf, n_bt].into_boxed_slice(),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![
+            ConstructorInfo {
+                name: n_bf,
+                level_params: Box::default(),
+                ty: e_bool,
+                indep_ind: n_bool,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+            ConstructorInfo {
+                name: n_bt,
+                level_params: Box::default(),
+                ty: e_bool,
+                indep_ind: n_bool,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+        ],
+        vec![RecursorInfo {
+            name: n_brec,
+            level_params: vec![u].into_boxed_slice(),
+            ty: brec_ty,
+            all: vec![n_bool].into_boxed_slice(),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 2,
+            rules: vec![
+                RecursorRule {
+                    ctor: n_bf,
+                    nfields: 0,
+                    rhs: brhs_f,
+                },
+                RecursorRule {
+                    ctor: n_bt,
+                    nfields: 0,
+                    rhs: brhs_t,
+                },
+            ]
+            .into_boxed_slice(),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+    let n_bx1 = a.intern_name_str(NameId::ANONYMOUS, "bx1");
+    let n_bx2 = a.intern_name_str(NameId::ANONYMOUS, "bx2");
+    for n in [n_bx1, n_bx2] {
+        a.push_decl(Decl::Axiom {
+            name: n,
+            level_params: Box::default(),
+            ty: e_bool,
+            is_unsafe: false,
+        });
+    }
+    // Deep delta chain `deep_chain_60 -> ... -> kx` so major-first refutation clearly beats
+    // unfolding the earlier minor branch.
+    let mut prev_e = e_x;
+    let mut n_deep = n_dx;
+    for i in 0..60u32 {
+        let dn = a.intern_name_str(NameId::ANONYMOUS, &format!("deep_minor_{i}"));
+        a.push_decl(Decl::Definition {
+            name: dn,
+            level_params: Box::default(),
+            ty: e_t,
+            val: prev_e,
+            hints: ReducibilityHints::Regular(i + 1),
+            safety: DefinitionSafety::Safe,
+            all: vec![dn].into_boxed_slice(),
+        });
+        prev_e = a.intern_const(dn, &[]);
+        n_deep = dn;
+    }
+
+    let sub_mot_val = a.intern_lam(nx, e_sub, e_t, BinderInfo::Default);
+    let box_mot_val = a.intern_lam(nx, e_box0_sub, e_t, BinderInfo::Default);
+    let bool_mot_val = a.intern_lam(nx, e_bool, e_t, BinderInfo::Default);
+
+    a.finalize_readonly();
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    assert_ne!(
+        view.name_flag(n_sub_rec.0) & NAME_FLAG_HAS_PROP_DOM,
+        0,
+        "MySub.rec must carry NAME_FLAG_HAS_PROP_DOM"
+    );
+    assert_ne!(
+        view.prop_dom(n_sub_rec.0) & (1 << 2),
+        0,
+        "MySub.rec major premise (pos 2) must be set in prop_dom"
+    );
+    assert_eq!(
+        view.prop_dom(n_box_rec.0) & (1 << 3),
+        0,
+        "polymorphic MyBox.rec major premise (pos 3) must NOT be set in static prop_dom"
+    );
+
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    for force_iter in [false, true] {
+        let mut c = Check::new(&view, prim.clone(), &nats);
+        c.limit = view.decls.len() as u32;
+        c.depth = if force_iter { NATIVE_DEPTH_LIMIT } else { 0 };
+
+        let l_zero = 0;
+        let l_one = c.h.levels.succ(l_zero);
+        let lv_1 = c.h.levels.lists.intern(&[l_one]);
+        let lv_1_0 = c.h.levels.lists.intern(&[l_one, l_zero]);
+
+        let vx = c.v(Val::Const(n_x.0, 0));
+        let vy = c.v(Val::Const(n_y.0, 0));
+        let vdx = c.v(Val::Const(n_dx.0, 0));
+        let vsub = c.v(Val::Const(n_sub.0, 0));
+        let vp1 = c.v(Val::Const(n_p1.0, 0));
+        let vp2 = c.v(Val::Const(n_p2.0, 0));
+        let vb1 = c.v(Val::Const(n_b1.0, 0));
+        let vb2 = c.v(Val::Const(n_b2.0, 0));
+        let vmin = c.v(Val::Const(n_min_fn.0, 0));
+        let vdmin = c.v(Val::Const(n_dmin_fn.0, 0));
+        let vbx1 = c.v(Val::Const(n_bx1.0, 0));
+        let vbx2 = c.v(Val::Const(n_bx2.0, 0));
+        let vdeep = c.v(Val::Const(n_deep.0, 0));
+
+        let v_sub_rec = c.v(Val::Const(n_sub_rec.0, lv_1));
+        let v_sub_mot = c.eval(sub_mot_val.0, 0).unwrap();
+        let v_box_rec = c.v(Val::Const(n_box_rec.0, lv_1_0));
+        let v_box_mot = c.eval(box_mot_val.0, 0).unwrap();
+        let v_bool_rec = c.v(Val::Const(n_brec.0, lv_1));
+        let v_bool_mot = c.eval(bool_mot_val.0, 0).unwrap();
+
+        // Case A: `prop_mask` bit set at `major_pos = 2`.
+        // `vdx != vx` ensures `known_eq_prefix = 1 < major_pos = 2`, so `eq_args_opt_from`
+        // enters the major-first guard, respects `prop_mask`, and propagates `eq_impure = true`.
+        let sub_a1 = c.apps(v_sub_rec, &[v_sub_mot, vdx, vp1]);
+        let sub_a2 = c.apps(v_sub_rec, &[v_sub_mot, vx, vp2]);
+        let sub_bad = c.apps(v_sub_rec, &[v_sub_mot, vy, vp2]);
+        c.eq_impure = false;
+        assert!(
+            c.eq(sub_a1, sub_a2).unwrap(),
+            "MySub.rec with differing Prop majors must compare equal (force_iter={force_iter})"
+        );
+        assert!(
+            c.eq_impure,
+            "MySub.rec major-premise prop_mask skip MUST propagate eq_impure=true (force_iter={force_iter})"
+        );
+        assert_ne!(
+            c.h.uf_find(sub_a1),
+            c.h.uf_find(sub_a2),
+            "MySub.rec prop_mask proof-irrelevance MUST NOT union into uf_parent (force_iter={force_iter})"
+        );
+        assert!(
+            !c.eq(sub_a1, sub_bad).unwrap(),
+            "MySub.rec differing non-Prop minors must remain unequal (force_iter={force_iter})"
+        );
+
+        // Case B: `prop_mask` bit clear at `major_pos = 3`, runtime `proof_argument_opt(vb1) == true`.
+        // `vdmin != vmin` ensures `known_eq_prefix = 2 < major_pos = 3`, so the major-first block
+        // runs on `vb1` vs `vb2`, detects proof irrelevance, and propagates `eq_impure = true`.
+        let box_a1 = c.apps(v_box_rec, &[vsub, v_box_mot, vdmin, vb1]);
+        let box_a2 = c.apps(v_box_rec, &[vsub, v_box_mot, vmin, vb2]);
+        c.eq_impure = false;
+        assert!(
+            c.eq(box_a1, box_a2).unwrap(),
+            "MyBox.rec at u=0 with differing Prop majors must compare equal (force_iter={force_iter})"
+        );
+        assert!(
+            c.eq_impure,
+            "MyBox.rec major-first proof_argument_opt MUST propagate eq_impure=true (force_iter={force_iter})"
+        );
+        assert_ne!(
+            c.h.uf_find(box_a1),
+            c.h.uf_find(box_a2),
+            "MyBox.rec major-first proof-irrelevance MUST NOT union into uf_parent (force_iter={force_iter})"
+        );
+
+        // Case C: Stuck `MyBool.rec` major-first fast refutation + pure UF merge when equal.
+        let b_ref1 = c.apps(v_bool_rec, &[v_bool_mot, vdeep, vx, vbx1]);
+        let b_ref2 = c.apps(v_bool_rec, &[v_bool_mot, vx, vx, vbx2]);
+        let steps_before = c.steps;
+        assert!(
+            !c.eq(b_ref1, b_ref2).unwrap(),
+            "MyBool.rec with differing scrutinees must compare unequal (force_iter={force_iter})"
+        );
+        let steps_used = c.steps - steps_before;
+        if !force_iter && NATIVE_DEPTH_LIMIT > 0 {
+            assert!(
+                steps_used < 30,
+                "major-first must refute bx1 != bx2 in O(1) without unfolding 60-step minor chain (used {steps_used} steps)"
+            );
+        }
+
+        let b_eq1 = c.apps(v_bool_rec, &[v_bool_mot, vdx, vx, vbx1]);
+        let b_eq2 = c.apps(v_bool_rec, &[v_bool_mot, vx, vx, vbx1]);
+        c.eq_impure = false;
+        assert!(
+            c.eq(b_eq1, b_eq2).unwrap(),
+            "pure equal MyBool.rec must compare equal (force_iter={force_iter})"
+        );
+        if !force_iter && NATIVE_DEPTH_LIMIT > 0 && !c.verify_bypass_eq() {
+            assert!(!c.eq_impure, "pure MyBool.rec equality must remain pure");
+            assert_eq!(
+                c.h.uf_find(b_eq1),
+                c.h.uf_find(b_eq2),
+                "pure MyBool.rec equality should merge into uf_parent"
+            );
+        }
+    }
+}
