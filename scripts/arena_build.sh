@@ -114,6 +114,41 @@ run_pgo_train() {
   return 0
 }
 
+PGO_TUNE_FLAGS=()
+
+build_pgo_tune_flags() {
+  PGO_TUNE_FLAGS=()
+  if [[ "${SIEVE_PGO_TUNE:-1}" != "1" ]]; then
+    return 0
+  fi
+  PGO_TUNE_FLAGS=(
+    "-Cllvm-args=-inline-enable-cost-benefit-analysis=false"
+    "-Cllvm-args=-hot-callsite-threshold=40000"
+    "-Cllvm-args=-inline-threshold=5000"
+    "-Cllvm-args=-regalloc-csr-first-time-cost=16384"
+    "-Cllvm-args=-enable-ext-tsp-block-placement=true"
+    "-Cllvm-args=-tail-dup-placement-threshold=8"
+    "-Cllvm-args=-tail-dup-size=12"
+    "-Cllvm-args=-disable-select-optimize"
+    "-Cllvm-args=-disable-cgp-select2branch"
+    "-Cllvm-args=-unroll-allow-peeling=false"
+    "-Cllvm-args=-disable-machine-licm"
+    "-Cllvm-args=-disable-machine-cse"
+  )
+  if [[ "$HOST_TARGET" == x86_64-* ]]; then
+    PGO_TUNE_FLAGS+=(
+      "-Cllvm-args=-x86-cmov-converter=false"
+      "-Cllvm-args=-x86-br-merging-base-cost=0"
+      "-Cllvm-args=-undef-reg-clearance=0"
+      "-Cllvm-args=-partial-reg-update-clearance=0"
+    )
+    if [[ "${RUSTFLAGS:-}" == *"target-cpu=native"* || "${RUSTFLAGS:-}" == *"target-feature=+avx2"* ]] \
+      && [[ -r /proc/cpuinfo ]] && grep -qw avx2 /proc/cpuinfo; then
+      PGO_TUNE_FLAGS+=("-Cllvm-args=-x86-use-vzeroupper=false")
+    fi
+  fi
+}
+
 if [[ "$TRAIN_INIT" == "1" ]]; then
   PROFDATA="$(find_matching_profdata || true)"
   LEANEXPORT="$(find_leanexport || true)"
@@ -164,9 +199,18 @@ if [[ "$TRAIN_INIT" == "1" ]]; then
               fi
             fi
             echo "[arena_build] merging PGO profile recipe=${recipe} files=${#verified_profraws[@]}" >&2
-            if "$PROFDATA" merge -o "$PROFILE_DIR/merged.profdata" "${verified_profraws[@]}" 2>/dev/null \
-              && RUSTFLAGS="$RUSTFLAGS $PGO_COMMON -Cprofile-use=$PROFILE_DIR/merged.profdata" "${BUILD_CMD[@]}"; then
-              exit 0
+            if "$PROFDATA" merge -o "$PROFILE_DIR/merged.profdata" "${verified_profraws[@]}" 2>/dev/null; then
+              build_pgo_tune_flags
+              if [[ ${#PGO_TUNE_FLAGS[@]} -gt 0 ]]; then
+                echo "[arena_build] building Stage 3 PGO with ${#PGO_TUNE_FLAGS[@]} LLVM backend tuning flags" >&2
+                if RUSTFLAGS="$RUSTFLAGS $PGO_COMMON -Cprofile-use=$PROFILE_DIR/merged.profdata ${PGO_TUNE_FLAGS[*]}" "${BUILD_CMD[@]}"; then
+                  exit 0
+                fi
+                echo "[arena_build] Stage 3 tuned PGO build failed; retrying plain Stage 3 PGO without tuning flags" >&2
+              fi
+              if RUSTFLAGS="$RUSTFLAGS $PGO_COMMON -Cprofile-use=$PROFILE_DIR/merged.profdata" "${BUILD_CMD[@]}"; then
+                exit 0
+              fi
             fi
           fi
         fi
