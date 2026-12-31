@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::builtins_audit::verify_builtins_direct;
 use flk_frontend::axiom_audit::ndjson_error_to_outcome;
-use flk_frontend::io::check_file_v2;
+use flk_frontend::io::check_file_v2_oneshot;
 use flk_frontend::parse::ndjson::{
     parse_ndjson_file_direct_bounded_with_threads, parse_ndjson_reader_direct_with_summary,
     NdjsonStreamSummary,
@@ -84,6 +84,7 @@ pub(crate) fn check_ndjson_direct_for_audit(
     receipt_summary_needed: bool,
     receipt_opts: ReceiptCollectOpts,
     wall_start: Option<Instant>,
+    leak_on_exit: bool,
 ) -> (
     KernelOutcome,
     CheckStats,
@@ -136,6 +137,9 @@ pub(crate) fn check_ndjson_direct_for_audit(
                 outcome = pre_audit_outcome;
             }
             let total_wall = wall_start.map_or(Duration::ZERO, |t| t.elapsed());
+            if leak_on_exit {
+                std::mem::forget(program);
+            }
             (outcome, stats, audit, receipt_data, total_wall)
         }
         Err(e) => (
@@ -160,6 +164,7 @@ pub(crate) fn check_ndjson_file_for_audit(
     include_inputs: bool,
     receipt_opts: ReceiptCollectOpts,
     wall_start: Instant,
+    leak_on_exit: bool,
 ) -> (
     KernelOutcome,
     CheckStats,
@@ -212,6 +217,7 @@ pub(crate) fn check_ndjson_file_for_audit(
         receipt_summary_needed,
         receipt_opts,
         Some(wall_start),
+        leak_on_exit,
     );
     (
         outcome,
@@ -244,6 +250,7 @@ pub(crate) fn read_ndjson_from_reader<R: Read>(
         false,
         ReceiptCollectOpts::default(),
         Instant::now(),
+        false,
     );
     (res.outcome, res.stats, res.audit)
 }
@@ -274,6 +281,7 @@ pub(crate) fn read_ndjson_from_reader_for_receipt<R: Read>(
         include_inputs,
         receipt_opts,
         wall_start,
+        false,
     )
 }
 
@@ -290,6 +298,7 @@ pub(crate) fn read_ndjson_from_reader_for_receipt_inner<R: Read>(
     include_inputs: bool,
     receipt_opts: ReceiptCollectOpts,
     wall_start: Instant,
+    leak_on_exit: bool,
 ) -> NdjsonReadOutcome {
     let (parse_result, summary) = match parse_ndjson_reader_direct_with_summary(
         reader,
@@ -323,6 +332,7 @@ pub(crate) fn read_ndjson_from_reader_for_receipt_inner<R: Read>(
         receipt_summary_needed,
         receipt_opts,
         Some(wall_start),
+        leak_on_exit,
     );
     let mut inputs = Vec::new();
     if include_inputs {
@@ -387,6 +397,7 @@ pub(crate) fn run_ndjson_mode(cli: &CliArgs) -> ! {
                         full_receipt,
                         receipt_opts,
                         wall_start,
+                        true,
                     );
                 (
                     path,
@@ -398,7 +409,7 @@ pub(crate) fn run_ndjson_mode(cli: &CliArgs) -> ! {
                     total_wall,
                 )
             } else {
-                let (outcome, stats) = check_file_v2(&path, config);
+                let (outcome, stats) = check_file_v2_oneshot(&path, config);
                 (
                     path,
                     outcome,
@@ -423,6 +434,7 @@ pub(crate) fn run_ndjson_mode(cli: &CliArgs) -> ! {
                 full_receipt,
                 receipt_opts,
                 wall_start,
+                true,
             );
             (
                 "<stdin>".to_string(),

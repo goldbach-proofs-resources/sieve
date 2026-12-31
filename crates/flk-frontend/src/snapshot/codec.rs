@@ -1829,6 +1829,55 @@ fn decode_v2_expr_slice(buf: &[u8]) -> Result<(ExprHot, usize), KernelError> {
     Ok((expr, V2_EXPR_LEN[tag_byte as usize] as usize))
 }
 
+pub(super) fn decode_sec_exprs_v2_streamed<S: SnapSource>(
+    r: &mut Reader<S>,
+    prefix: SnapshotStreamedPrefix,
+) -> Result<SnapshotExprStoreBuilder, KernelError> {
+    let n = r.read_u32()? as usize;
+    if n >= MAX_GLOBAL_EXPR_ID {
+        return Err(corrupt(
+            "snapshot expr_hot count exceeds MAX_GLOBAL_EXPR_ID",
+        ));
+    }
+    let min_total = n
+        .checked_mul(2)
+        .ok_or_else(|| corrupt("snapshot element count overflow"))?;
+    if min_total > r.remaining() {
+        return Err(corrupt(
+            "snapshot section truncated relative to declared count",
+        ));
+    }
+    let mut builder = prefix.begin_exprs(n)?;
+    while builder.len() < n {
+        let avail = r.src.peek_slice()?;
+        if avail.len() >= 13 {
+            let mut pos = 0usize;
+            while builder.len() < n && pos + 13 <= avail.len() {
+                let (expr, len) = decode_v2_expr_slice(&avail[pos..])?;
+                builder.push_expr(expr)?;
+                pos += len;
+            }
+            r.src.consume(pos);
+            continue;
+        }
+        let tag_byte = r.read_u8()?;
+        let Some(&total_len) = V2_EXPR_LEN.get(tag_byte as usize) else {
+            return Err(corrupt(format!(
+                "invalid v2 ExprTag byte {tag_byte} in snapshot"
+            )));
+        };
+        let total_len = total_len as usize;
+        let mut tmp = [0u8; 13];
+        tmp[0] = tag_byte;
+        r.src.read_exact_bytes(&mut tmp[1..total_len])?;
+        let (expr, _) = decode_v2_expr_slice(&tmp[..total_len])?;
+        builder.push_expr(expr)?;
+    }
+    r.finish()?;
+    Ok(builder)
+}
+
+#[cfg(any(feature = "native-io", test))]
 pub(super) fn decode_sec_exprs_v2<S: SnapSource>(
     r: &mut Reader<S>,
 ) -> Result<Vec<ExprHot>, KernelError> {

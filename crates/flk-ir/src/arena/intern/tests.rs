@@ -956,3 +956,180 @@ fn intern_pair_fast_path_records_overflow_loose_and_stays_linear() {
     assert_eq!(lists.spans.len(), spans_before);
     assert_eq!(lists.items.len(), items_before);
 }
+
+#[test]
+fn snapshot_streamed_builder_matches_from_snapshot_parts_across_bvar_boundaries() {
+    use super::bulk::SnapshotStreamedPrefix;
+    use super::SnapshotArenaParts;
+
+    // Build a rich arena exercising every expression variant and every `uses` bit boundary:
+    // BVar(0), BVar(29) (top of low mask), BVar(30) (bottom of high mask — regression test!),
+    // BVar(60) (top of high mask), BVar(61) (overflow), 33-nested binders mixing BVar(30) + BVar(61),
+    // FVar, MData, non-dep LetE, Const(0/1/2/3 levels), LitNat(u32/u64/BigUint), LitStr, and Proj.
+    let mut src = GlobalArena::new();
+    let n_x = src.intern_name_str(NameId::ANONYMOUS, "x");
+    let n_c = src.intern_name_str(NameId::ANONYMOUS, "MyConst");
+    let n_s = src.intern_name_str(NameId::ANONYMOUS, "MyStruct");
+    let n_u = src.intern_name_str(NameId::ANONYMOUS, "u");
+    let lu = src.intern_level(LevelNode::Param(n_u));
+    let l1 = src.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let l2 = src.intern_level(LevelNode::Max(lu, l1));
+
+    let sort0 = src.intern_sort(LevelId::ZERO);
+    let sortu = src.intern_sort(lu);
+    let bv0 = src.intern_bvar(0);
+    let bv29 = src.intern_bvar(29);
+    let bv30 = src.intern_bvar(30);
+    let bv60 = src.intern_bvar(60);
+    let bv61 = src.intern_bvar(61);
+    let fv = src.intern_fvar(FVarId(n_x.0));
+    let c0 = src.intern_const(n_c, &[]);
+    let c1 = src.intern_const(n_c, &[lu]);
+    let c2 = src.intern_const(n_c, &[lu, l1]);
+    let c3 = src.intern_const(n_c, &[lu, l1, l2]);
+    let nat_small = src.intern_nat_u64(42);
+    let nat_64 = src.intern_nat_u64(1u64 << 40);
+    let nat_big = src.intern_nat_big(&(BigUint::from(1u64) << 100));
+    let lit_str = src.intern_str("hello");
+
+    // Mix BVar(30) (in `uses_hi`, non-overflow) with Lam(_, BVar(61)) (overflow), then wrap in 33 binders.
+    let lam61 = src.intern_lam(n_x, sort0, bv61, BinderInfo::Implicit);
+    let mix_30_61 = src.intern_app(bv30, lam61);
+    let mut wrapped = mix_30_61;
+    for i in 0..33 {
+        let info = if i % 2 == 0 {
+            BinderInfo::Default
+        } else {
+            BinderInfo::InstImplicit
+        };
+        wrapped = src.intern_forall(n_x, sortu, wrapped, info);
+    }
+    let mdata_wrapped = src.intern_mdata(wrapped);
+    let mdata_fv1 = src.intern_mdata(fv);
+    let mdata_fv2 = src.intern_mdata(mdata_fv1);
+    let mdata_bv61 = src.intern_mdata(bv61);
+    let app_mdata_fv_bv61 = src.intern_app(mdata_fv2, mdata_bv61);
+    let app_fvar = src.intern_app(fv, bv29);
+    let let_nd = src.intern_let(n_x, sort0, nat_small, bv0, true);
+    let proj_e = src.intern_proj(n_s, 2, c3);
+    let _keep = (
+        c0,
+        c1,
+        c2,
+        bv60,
+        nat_64,
+        nat_big,
+        lit_str,
+        mdata_wrapped,
+        app_mdata_fv_bv61,
+        app_fvar,
+        let_nd,
+        proj_e,
+    );
+
+    // Extract raw v2-style `ExprHot` (flags/loose_bvar_range zeroed except NON_DEP_LET) + cold tables.
+    let mut expr_hot = Vec::with_capacity(src.num_exprs());
+    let mut cold_binders = Vec::new();
+    let mut cold_levels = Vec::new();
+    for i in 0..src.num_exprs() {
+        let mut e = src.get_expr(ExprId(i as u32));
+        if matches!(e.tag, ExprTag::Lam | ExprTag::ForallE) {
+            let b = src.get_expr_binder(ExprId(i as u32)).unwrap();
+            e.c = cold_binders.len() as u32;
+            cold_binders.push(b);
+        } else if e.tag == ExprTag::Const {
+            let lvls = src.get_const_levels(ExprId(i as u32));
+            e.b = cold_levels.len() as u32;
+            e.c = lvls.len() as u32;
+            cold_levels.extend(lvls.iter());
+        }
+        e.flags &= expr_flags::NON_DEP_LET;
+        e.loose_bvar_range = 0;
+        expr_hot.push(e);
+    }
+
+    let ref_arena = GlobalArena::from_snapshot_parts_recomputed(SnapshotArenaParts {
+        names: src.names.clone(),
+        levels: src.levels.clone(),
+        expr_hot: expr_hot.clone(),
+        expr_uses: Vec::new(),
+        cold_binders: cold_binders.clone(),
+        cold_levels: cold_levels.clone(),
+        cold_bignats: src.cold_bignats.clone(),
+        cold_strings: src.cold_strings.clone(),
+        decls: Vec::new(),
+        inductive_blocks: Vec::new(),
+        extra_theorems: Vec::new(),
+        uninterned_exprs: true,
+    })
+    .expect("reference from_snapshot_parts_recomputed");
+
+    let prefix = SnapshotStreamedPrefix::new(
+        src.names.clone(),
+        src.levels.clone(),
+        cold_binders,
+        cold_levels,
+        src.cold_bignats.clone(),
+        src.cold_strings.clone(),
+    )
+    .expect("streamed prefix");
+    let mut builder = prefix.begin_exprs(expr_hot.len()).expect("begin_exprs");
+    for e in expr_hot {
+        builder.push_expr(e).expect("push_expr");
+    }
+    // Pushing beyond `expected_exprs` must fail cleanly.
+    let err_over = builder
+        .push_expr(ExprHot {
+            tag: ExprTag::BVar,
+            flags: 0,
+            loose_bvar_range: 0,
+            a: 0,
+            b: 0,
+            c: 0,
+        })
+        .expect_err("push_expr past expected_exprs must fail");
+    assert_eq!(err_over.code, "SNAPSHOT_CORRUPT");
+
+    let streamed = builder
+        .finish_arena(Vec::new(), Vec::new(), Vec::new(), true)
+        .expect("finish_arena");
+
+    assert_eq!(streamed.exprs.nodes, ref_arena.exprs.nodes);
+    assert_eq!(streamed.exprs.uses_hi, ref_arena.exprs.uses_hi);
+    assert_eq!(streamed.exprs.lists.items, ref_arena.exprs.lists.items);
+    assert_eq!(streamed.exprs.lists.spans, ref_arena.exprs.lists.spans);
+    assert_eq!(streamed.exprs.lets, ref_arena.exprs.lets);
+    assert_eq!(streamed.exprs.projs, ref_arena.exprs.projs);
+    assert_eq!(streamed.exprs.nat64s, ref_arena.exprs.nat64s);
+    assert_eq!(streamed.expr_wide, ref_arena.expr_wide);
+    assert_eq!(streamed.cold_binders, ref_arena.cold_binders);
+    for i in 0..src.num_exprs() {
+        let id = ExprId(i as u32);
+        assert_eq!(
+            streamed.get_expr(id).loose_bvar_range,
+            ref_arena.get_expr(id).loose_bvar_range,
+            "loose_bvar_range mismatch at expr {i}"
+        );
+        assert_eq!(
+            streamed.get_expr(id).flags,
+            ref_arena.get_expr(id).flags,
+            "flags mismatch at expr {i}"
+        );
+    }
+
+    // Finishing with fewer expressions than `expected_exprs` must fail cleanly.
+    let short_prefix = SnapshotStreamedPrefix::new(
+        src.names.clone(),
+        src.levels.clone(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    )
+    .expect("short prefix");
+    let short_builder = short_prefix.begin_exprs(2).expect("begin_exprs(2)");
+    let err_short = short_builder
+        .finish_arena(Vec::new(), Vec::new(), Vec::new(), true)
+        .expect_err("finish_arena with underfilled builder must fail");
+    assert_eq!(err_short.code, "SNAPSHOT_CORRUPT");
+}

@@ -892,15 +892,25 @@ pub(super) fn stream_write_payload_pipelined(
 }
 
 #[cfg(feature = "native-io")]
-#[cfg(feature = "native-io")]
-pub(super) struct DecodedSnapshotSections {
-    pub(super) modules: Vec<String>,
-    pub(super) provenance: Vec<SnapshotInputProvenance>,
+pub(super) struct DecodedSnapshotParts {
     pub(super) names: CompactNames,
     pub(super) levels: Vec<LevelNode>,
     pub(super) expr_hot: Vec<ExprHot>,
     pub(super) expr_uses: Vec<u16>,
     pub(super) cold: DecodedColdTables,
+}
+
+#[cfg(feature = "native-io")]
+pub(super) enum DecodedSnapshotCore {
+    StreamedV2(Box<SnapshotExprStoreBuilder>),
+    Parts(Box<DecodedSnapshotParts>),
+}
+
+#[cfg(feature = "native-io")]
+pub(super) struct DecodedSnapshotSections {
+    pub(super) modules: Vec<String>,
+    pub(super) provenance: Vec<SnapshotInputProvenance>,
+    pub(super) core: DecodedSnapshotCore,
     pub(super) decls: Vec<Decl>,
     pub(super) inductive_blocks: Vec<InductiveBlockSpan>,
     pub(super) extra_theorems: Vec<Decl>,
@@ -918,6 +928,7 @@ pub(super) fn decode_sections_from_stream<P: StripePuller>(
     let mut levels: Option<Vec<LevelNode>> = None;
     let mut exprs_v1: Option<(Vec<ExprHot>, Vec<u16>)> = None;
     let mut exprs_v2: Option<Vec<ExprHot>> = None;
+    let mut streamed_v2: Option<SnapshotExprStoreBuilder> = None;
     let mut cold_opt: Option<DecodedColdTables> = None;
     let mut decls_v1: Option<Vec<Decl>> = None;
     let mut decls_v2: Option<Vec<Decl>> = None;
@@ -952,9 +963,25 @@ pub(super) fn decode_sections_from_stream<P: StripePuller>(
                 ))?);
             }
             SEC_EXPRS_V2 => {
-                exprs_v2 = Some(decode_sec_exprs_v2(&mut Reader::from_source(
-                    BufferedSectionSource::new(stream, len),
-                ))?);
+                if names.is_some() && levels.is_some() && cold_opt.is_some() {
+                    let cold = cold_opt.take().unwrap();
+                    let prefix = SnapshotStreamedPrefix::new(
+                        names.take().unwrap(),
+                        levels.take().unwrap(),
+                        cold.binders,
+                        cold.levels,
+                        cold.bignats,
+                        cold.strings,
+                    )?;
+                    streamed_v2 = Some(decode_sec_exprs_v2_streamed(
+                        &mut Reader::from_source(BufferedSectionSource::new(stream, len)),
+                        prefix,
+                    )?);
+                } else {
+                    exprs_v2 = Some(decode_sec_exprs_v2(&mut Reader::from_source(
+                        BufferedSectionSource::new(stream, len),
+                    ))?);
+                }
             }
             SEC_COLD => {
                 cold_opt = Some(decode_sec_cold(&mut Reader::from_source(
@@ -994,19 +1021,35 @@ pub(super) fn decode_sections_from_stream<P: StripePuller>(
     }
 
     let (modules, provenance) = modules_and_prov.expect("SEC_METADATA decoded");
-    let names = names.expect("SEC_NAMES decoded");
-    let levels = levels.expect("SEC_LEVELS decoded");
-    let cold = cold_opt.expect("SEC_COLD decoded");
-    let (expr_hot, expr_uses, decls) = match hdr.version {
+    let (core, decls) = match hdr.version {
         SNAPSHOT_FORMAT_VERSION => {
-            let (eh, eu) = exprs_v1.expect("SEC_EXPRS decoded");
+            let (expr_hot, expr_uses) = exprs_v1.expect("SEC_EXPRS decoded");
             let ds = decls_v1.expect("SEC_DECLS decoded");
-            (eh, eu, ds)
+            (
+                DecodedSnapshotCore::Parts(Box::new(DecodedSnapshotParts {
+                    names: names.expect("SEC_NAMES decoded"),
+                    levels: levels.expect("SEC_LEVELS decoded"),
+                    expr_hot,
+                    expr_uses,
+                    cold: cold_opt.expect("SEC_COLD decoded"),
+                })),
+                ds,
+            )
         }
         SNAPSHOT_FORMAT_VERSION_V2 => {
-            let eh = exprs_v2.expect("SEC_EXPRS_V2 decoded");
             let ds = decls_v2.expect("SEC_DECLS_V2 decoded");
-            (eh, Vec::new(), ds)
+            let core = if let Some(builder) = streamed_v2 {
+                DecodedSnapshotCore::StreamedV2(Box::new(builder))
+            } else {
+                DecodedSnapshotCore::Parts(Box::new(DecodedSnapshotParts {
+                    names: names.expect("SEC_NAMES decoded"),
+                    levels: levels.expect("SEC_LEVELS decoded"),
+                    expr_hot: exprs_v2.expect("SEC_EXPRS_V2 decoded"),
+                    expr_uses: Vec::new(),
+                    cold: cold_opt.expect("SEC_COLD decoded"),
+                }))
+            };
+            (core, ds)
         }
         _ => unreachable!(),
     };
@@ -1016,11 +1059,7 @@ pub(super) fn decode_sections_from_stream<P: StripePuller>(
     Ok(DecodedSnapshotSections {
         modules,
         provenance,
-        names,
-        levels,
-        expr_hot,
-        expr_uses,
-        cold,
+        core,
         decls,
         inductive_blocks,
         extra_theorems,
