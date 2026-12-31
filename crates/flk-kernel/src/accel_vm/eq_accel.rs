@@ -231,6 +231,37 @@ impl Check<'_> {
         0
     }
 
+    #[inline]
+    pub(crate) fn arg_pair_cost(&self, x: V, y: V, numeric_head: bool) -> u8 {
+        if self.is_scalar(x) || self.is_scalar(y) {
+            return 0;
+        }
+        match (self.node(self.head(x)), self.node(self.head(y))) {
+            (Val::Const(nx, _), Val::Const(ny, _))
+                if nx != ny
+                    && (self.p.name_flag(nx) & NAME_FLAG_CTOR) != 0
+                    && (self.p.name_flag(ny) & NAME_FLAG_CTOR) != 0 =>
+            {
+                return 0;
+            }
+            _ => {}
+        }
+        if numeric_head || self.numeric(x) || self.numeric(y) {
+            let px = self.is_pure_nat_val(x);
+            let py = self.is_pure_nat_val(y);
+            if px && py {
+                return 1;
+            }
+            if px || py {
+                return 2;
+            }
+        }
+        if self.delta_height(x).is_none() && self.delta_height(y).is_none() {
+            return 3;
+        }
+        4
+    }
+
     /// Collect differing non-`Prop` argument pairs for `(a, b)` ordered from highest cost to lowest
     /// cost so `Vec::pop()` visits the cheapest (fastest-refuting) pair first, matching `eq_args`.
     /// Also returns whether any differing argument was skipped via `prop_dom` (marking impurity).

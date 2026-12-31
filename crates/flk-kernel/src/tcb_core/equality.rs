@@ -5,8 +5,6 @@ use rustc_hash::FxHashSet as Set;
 
 use crate::locals::merge;
 use crate::nat::{NatOp, NatStep};
-#[cfg(feature = "accel-vm")]
-use crate::source::NAME_FLAG_CTOR;
 use crate::source::{
     DeclKind, SrcNodeExt as _, BVAR_MASK, NAME_FLAG_DEF, NAME_FLAG_HAS_PROP_DOM, NAME_FLAG_IND,
     NAME_FLAG_NOT_PROOF, NAME_FLAG_REC, NAME_FLAG_STRUCT_CTOR, NAME_FLAG_THM, NAME_FLAG_TYPE_CTOR,
@@ -287,34 +285,15 @@ impl Check<'_> {
 
     #[cfg(not(feature = "accel-vm"))]
     #[inline(always)]
-    pub(crate) fn can_speculate_app(&self, _a: V, _b: V) -> bool {
-        false
-    }
-
-    #[cfg(not(feature = "accel-vm"))]
-    #[inline(always)]
     pub(crate) fn head_prop_dom(&self, _f: V) -> u64 {
         0
     }
 
     #[cfg(not(feature = "accel-vm"))]
-    #[inline(always)]
-    pub(crate) fn collect_ordered_diff_args(&self, a: V, b: V) -> (Vec<(V, V)>, bool) {
-        let xs = self.slice(a);
-        let ys = self.slice(b);
-        let mut out = Vec::new();
-        for (&x, &y) in xs.iter().zip(ys.iter()) {
-            if x != y {
-                out.push((x, y));
-            }
-        }
-        (out, false)
-    }
-
-    #[cfg(not(feature = "accel-vm"))]
+    #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn begin_spec_frame(&mut self) -> (u64, u64) {
-        (self.steps, self.budget)
+        (self.budget, self.budget)
     }
 
     #[cfg(not(feature = "accel-vm"))]
@@ -696,38 +675,6 @@ impl Check<'_> {
             return Some(false);
         }
         self.prop_opt(ty)
-    }
-
-    #[inline]
-    #[cfg(feature = "accel-vm")]
-    pub(crate) fn arg_pair_cost(&self, x: V, y: V, numeric_head: bool) -> u8 {
-        if self.is_scalar(x) || self.is_scalar(y) {
-            return 0;
-        }
-        match (self.node(self.head(x)), self.node(self.head(y))) {
-            (Val::Const(nx, _), Val::Const(ny, _))
-                if nx != ny
-                    && (self.p.name_flag(nx) & NAME_FLAG_CTOR) != 0
-                    && (self.p.name_flag(ny) & NAME_FLAG_CTOR) != 0 =>
-            {
-                return 0;
-            }
-            _ => {}
-        }
-        if numeric_head || self.numeric(x) || self.numeric(y) {
-            let px = self.is_pure_nat_val(x);
-            let py = self.is_pure_nat_val(y);
-            if px && py {
-                return 1;
-            }
-            if px || py {
-                return 2;
-            }
-        }
-        if self.delta_height(x).is_none() && self.delta_height(y).is_none() {
-            return 3;
-        }
-        4
     }
 
     #[inline(always)]
@@ -1987,9 +1934,14 @@ impl Check<'_> {
         loop {
             let step_res = match drive {
                 EqDrive::Pair(cur_a, cur_b) => self.eq_iter_pair(&mut stack, cur_a, cur_b),
-                EqDrive::Compare(cur_a, cur_b) => {
-                    self.eq_iter_compare(&mut stack, cur_a, cur_b, None)
-                }
+                EqDrive::Compare(cur_a, cur_b) => self.eq_iter_compare(
+                    &mut stack,
+                    cur_a,
+                    cur_b,
+                    #[cfg(feature = "accel-vm")]
+                    None,
+                ),
+                #[cfg(feature = "accel-vm")]
                 EqDrive::Resume(spec) => {
                     let a = spec.a;
                     let b = spec.b;
@@ -2000,6 +1952,7 @@ impl Check<'_> {
             };
             match step_res {
                 Ok(next) => drive = next,
+                #[cfg(feature = "accel-vm")]
                 Err(V2Error::BudgetExhausted) => {
                     let mut resumed = None;
                     while let Some(frame) = stack.pop() {
@@ -2113,8 +2066,9 @@ impl Check<'_> {
         stack: &mut Vec<EqFrame>,
         mut a: V,
         mut b: V,
-        resumed: Option<Box<SpecResume>>,
+        #[cfg(feature = "accel-vm")] resumed: Option<Box<SpecResume>>,
     ) -> R<EqDrive> {
+        #[cfg(feature = "accel-vm")]
         let (
             mut proof_tested,
             mut observed,
@@ -2144,6 +2098,9 @@ impl Check<'_> {
                 1u32,
             )
         };
+        #[cfg(not(feature = "accel-vm"))]
+        let (mut proof_tested, mut observed, mut path_buf, mut path_len, mut stage) =
+            (false, false, [(0u32, 0u32); 32], 0usize, SpecStage::Start);
 
         let use_uf = self.transparency == crate::TransparencyMode::All && !self.verify_bypass_eq();
         loop {
@@ -2203,8 +2160,11 @@ impl Check<'_> {
                         proof_tested = false;
                         // Keep `observed` sticky across `Nat.succ` peeling (matching `compare_opt`)
                         // so open `Nat.succ^N` terms do not re-trigger `short_probe` at every layer.
-                        spec_skip = 0;
-                        spec_backoff = 1;
+                        #[cfg(feature = "accel-vm")]
+                        {
+                            spec_skip = 0;
+                            spec_backoff = 1;
+                        }
                         path_len = 0;
                         stage = SpecStage::Start;
                         continue;
@@ -2234,8 +2194,11 @@ impl Check<'_> {
                         }
                         proof_tested = false;
                         observed = false;
-                        spec_skip = 0;
-                        spec_backoff = 1;
+                        #[cfg(feature = "accel-vm")]
+                        {
+                            spec_skip = 0;
+                            spec_backoff = 1;
+                        }
                         path_len = 0;
                         stage = SpecStage::Start;
                         continue;
@@ -2259,6 +2222,7 @@ impl Check<'_> {
                         });
                         return Ok(EqDrive::Deliver(true));
                     }
+                    #[cfg(feature = "accel-vm")]
                     (Val::App(..), Val::App(..))
                         if spec_skip == 0
                             && self.head(a) == self.head(b)
@@ -2319,9 +2283,13 @@ impl Check<'_> {
                     }
                     _ => {}
                 }
-                stage = SpecStage::AfterDirectApp;
+                #[cfg(feature = "accel-vm")]
+                {
+                    stage = SpecStage::AfterDirectApp;
+                }
             }
 
+            #[cfg(feature = "accel-vm")]
             if matches!(stage, SpecStage::AfterDirectApp) {
                 if !self.in_speculate && spec_skip == 0 {
                     if let (Val::Proj(n, i, x), Val::Proj(m, j, y)) = (self.node(a), self.node(b)) {
@@ -2353,6 +2321,7 @@ impl Check<'_> {
                 stage = SpecStage::AfterDirectProj;
             }
 
+            #[cfg(feature = "accel-vm")]
             if matches!(stage, SpecStage::AfterDirectProj) {
                 if spec_skip > 0 {
                     spec_skip -= 1;
@@ -2365,6 +2334,7 @@ impl Check<'_> {
                 }
             }
 
+            #[cfg(feature = "accel-vm")]
             if let SpecStage::PathScan {
                 mut next_idx,
                 mut try_right,
@@ -2517,8 +2487,11 @@ impl Check<'_> {
                     b = ty_b;
                     proof_tested = false;
                     observed = false;
-                    spec_skip = 0;
-                    spec_backoff = 1;
+                    #[cfg(feature = "accel-vm")]
+                    {
+                        spec_skip = 0;
+                        spec_backoff = 1;
+                    }
                     path_len = 0;
                     stage = SpecStage::Start;
                     continue;
@@ -2760,8 +2733,11 @@ impl Check<'_> {
                     }
                     self.tick_step()?;
                     proof_tested = false;
-                    spec_skip = 0;
-                    spec_backoff = 1;
+                    #[cfg(feature = "accel-vm")]
+                    {
+                        spec_skip = 0;
+                        spec_backoff = 1;
+                    }
                     path_len = 0;
                     stage = SpecStage::Start;
                     continue;
@@ -2780,8 +2756,11 @@ impl Check<'_> {
                     }
                     self.tick_step()?;
                     proof_tested = false;
-                    spec_skip = 0;
-                    spec_backoff = 1;
+                    #[cfg(feature = "accel-vm")]
+                    {
+                        spec_skip = 0;
+                        spec_backoff = 1;
+                    }
                     path_len = 0;
                     stage = SpecStage::Start;
                     continue;
@@ -2809,6 +2788,7 @@ impl Check<'_> {
                         self.h.equal.put(a, b, result);
                     }
                 }
+                #[cfg(feature = "accel-vm")]
                 EqFrame::SpecResume(mut spec) => {
                     if spec.owns_budget {
                         let expired = self.steps >= spec.spec_budget;
@@ -2858,6 +2838,7 @@ impl Check<'_> {
                     }
                     return Ok(EqDrive::Resume(spec));
                 }
+                #[cfg(feature = "accel-vm")]
                 EqFrame::SpecArgs { mut pairs } => {
                     if !result {
                         continue;
@@ -3239,6 +3220,7 @@ impl Check<'_> {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
 enum SpecStage {
     Start,
     AfterDirectApp,
@@ -3247,6 +3229,7 @@ enum SpecStage {
     AfterPathScan,
 }
 
+#[cfg(feature = "accel-vm")]
 struct SpecResume {
     a: V,
     b: V,
@@ -3268,6 +3251,7 @@ struct SpecResume {
 enum EqDrive {
     Pair(V, V),
     Compare(V, V),
+    #[cfg(feature = "accel-vm")]
     Resume(Box<SpecResume>),
     Deliver(bool),
     Done(bool),
@@ -3278,7 +3262,9 @@ enum EqFrame {
         a: V,
         b: V,
     },
+    #[cfg(feature = "accel-vm")]
     SpecResume(Box<SpecResume>),
+    #[cfg(feature = "accel-vm")]
     SpecArgs {
         pairs: Vec<(V, V)>,
     },
@@ -4457,5 +4443,194 @@ mod tests {
         let nt_b = c.app(v_nontriv, vb);
         assert!(c.can_speculate_app_from(nt_a, nt_b, 0));
         assert!(!c.eq(nt_a, nt_b).unwrap());
+    }
+
+    #[test]
+    fn issue583_eq_iter_same_field_proj_preserves_budget_in_minimal_tcb() {
+        use crate::decl::CheckConfig;
+        use crate::heap::{Memo, ValEntry};
+        use crate::{check_arena_v2, TransparencyMode};
+
+        // Build `Wrap (α : Type) | mk (val : α)` with:
+        // - `wa : Wrap A`, `wa_other : Wrap A` (distinct axioms of the same type)
+        // - `alias_wa : Wrap A := wa` (reducible delta)
+        // - `id_wrap : Wrap A → Wrap A := fun x => x` (reducible app delta)
+        // - end-to-end theorem equating `Wrap.0 alias_wa` and `Wrap.0 wa` inside `P : A → Prop`
+        let (mut a, nw, _nmk, na, _nb, nwa, _nwb) = mk_wrap_arena();
+        let prop = a.intern_sort(LevelId::ZERO);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let nh = a.intern_name_str(NameId::ANONYMOUS, "h");
+        let b0 = a.intern_bvar(0);
+        let cw = a.intern_const(nw, &[]);
+        let ea = a.intern_const(na, &[]);
+        let ewa = a.intern_const(nwa, &[]);
+        let ty_wa = a.intern_app(cw, ea);
+
+        let nwa_other = a.intern_name_str(NameId::ANONYMOUS, "wa_other");
+        let nalias_wa = a.intern_name_str(NameId::ANONYMOUS, "alias_wa");
+        let nid_wrap = a.intern_name_str(NameId::ANONYMOUS, "id_wrap");
+        let np = a.intern_name_str(NameId::ANONYMOUS, "P");
+        let nthm = a.intern_name_str(NameId::ANONYMOUS, "proj_eq_thm");
+
+        a.push_decl(Decl::Axiom {
+            name: nwa_other,
+            level_params: Box::new([]),
+            ty: ty_wa,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Definition {
+            name: nalias_wa,
+            level_params: Box::new([]),
+            ty: ty_wa,
+            val: ewa,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([nalias_wa]),
+        });
+        let ty_wrap_fn = a.intern_forall(nx, ty_wa, ty_wa, BinderInfo::Default);
+        let lam_id_wrap = a.intern_lam(nx, ty_wa, b0, BinderInfo::Default);
+        a.push_decl(Decl::Definition {
+            name: nid_wrap,
+            level_params: Box::new([]),
+            ty: ty_wrap_fn,
+            val: lam_id_wrap,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([nid_wrap]),
+        });
+        let p_ty = a.intern_forall(nx, ea, prop, BinderInfo::Default);
+        a.push_decl(Decl::Axiom {
+            name: np,
+            level_params: Box::new([]),
+            ty: p_ty,
+            is_unsafe: false,
+        });
+        let ep = a.intern_const(np, &[]);
+        let ealias = a.intern_const(nalias_wa, &[]);
+        let eproj_wa = a.intern_proj(nw, 0, ewa);
+        let eproj_alias = a.intern_proj(nw, 0, ealias);
+        let p_proj_wa = a.intern_app(ep, eproj_wa);
+        let p_proj_alias = a.intern_app(ep, eproj_alias);
+        let thm_ty = a.intern_forall(nh, p_proj_wa, p_proj_alias, BinderInfo::Default);
+        let thm_val = a.intern_lam(nh, p_proj_wa, b0, BinderInfo::Default);
+        a.push_decl(Decl::Theorem {
+            name: nthm,
+            level_params: Box::new([]),
+            ty: thm_ty,
+            val: thm_val,
+            all: Box::new([nthm]),
+        });
+        a.finalize_readonly();
+
+        // Full kernel end-to-end check (exercises `eq_iter` directly under `minimal-tcb,force-iter`).
+        let (outcome, _) = check_arena_v2(
+            &a,
+            CheckConfig {
+                policy: CheckPolicy::StrictArena,
+                num_threads: 1,
+                ..CheckConfig::default()
+            },
+        );
+        assert!(
+            matches!(outcome, KernelOutcome::Accepted),
+            "end-to-end same-field Proj defeq theorem must be accepted, got {outcome:?}"
+        );
+
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+
+        for budget in [u64::MAX, 10_000] {
+            for use_iter in [true, false] {
+                let mut c = Check::new(&view, prim.clone(), &nats);
+                c.limit = view.decls.len() as u32;
+                c.budget = budget;
+                c.steps = 17;
+
+                #[cfg(not(feature = "accel-vm"))]
+                {
+                    assert_eq!(c.begin_spec_frame(), (budget, budget));
+                    assert_eq!(c.budget, budget);
+                    assert!(!c.in_speculate);
+                }
+
+                let vwa = c.v(Val::Const(nwa.0, 0));
+                let vwa_other = c.v(Val::Const(nwa_other.0, 0));
+                let valias = c.v(Val::Const(nalias_wa.0, 0));
+                let vid_wrap = c.v(Val::Const(nid_wrap.0, 0));
+                let vid_wa = c.app(vid_wrap, vwa);
+
+                let p_wa = c.v(Val::Proj(nw.0, 0, vwa));
+                // Allocate a second distinct `V` for the identical `Val::Proj(nw, 0, vwa)`
+                // (simulating `ValIds` cache eviction) so `eq_iter` enters `eq_iter_compare`.
+                let p_wa_dup = c.h.slots.len() as V;
+                c.h.slots.push(ValEntry {
+                    val: Val::Proj(nw.0, 0, vwa),
+                    memo: Memo::default(),
+                });
+                c.h.uf_parent.push(p_wa_dup);
+                assert_ne!(p_wa, p_wa_dup);
+
+                let p_alias = c.v(Val::Proj(nw.0, 0, valias));
+                let p_id_wa = c.v(Val::Proj(nw.0, 0, vid_wa));
+                let p_other = c.v(Val::Proj(nw.0, 0, vwa_other));
+
+                let run = |c: &mut Check<'_>, lhs: V, rhs: V| {
+                    if use_iter {
+                        c.eq_iter(lhs, rhs)
+                    } else {
+                        c.eq(lhs, rhs)
+                    }
+                };
+
+                // 1. Reflexive `x == y` (identical `V` and distinct `V` handles, both with UF
+                //    enabled under `All` and with UF disabled under `Default` so `eq_iter_compare`
+                //    cannot short-circuit at `uf_find(x) == uf_find(y)`).
+                assert!(run(&mut c, p_wa, p_wa).unwrap());
+                assert_eq!(c.budget, budget);
+                assert!(!c.in_speculate && c.spec_depth == 0);
+
+                assert!(run(&mut c, p_wa, p_wa_dup).unwrap());
+                assert_eq!(c.budget, budget);
+                assert!(!c.in_speculate && c.spec_depth == 0);
+
+                // Fresh duplicate handle under `TransparencyMode::Default` (bypasses UF fast-path).
+                let p_wa_dup2 = c.h.slots.len() as V;
+                c.h.slots.push(ValEntry {
+                    val: Val::Proj(nw.0, 0, vwa),
+                    memo: Memo::default(),
+                });
+                c.h.uf_parent.push(p_wa_dup2);
+                c.transparency = TransparencyMode::Default;
+                assert!(run(&mut c, p_wa, p_wa_dup2).unwrap());
+                assert_eq!(c.budget, budget);
+                assert!(!c.in_speculate && c.spec_depth == 0);
+                c.transparency = TransparencyMode::All;
+
+                // 2. Non-trivial delta `x ≡ y` (constant alias and beta/delta wrapper).
+                assert!(
+                    run(&mut c, p_alias, p_wa).unwrap(),
+                    "Proj(Wrap, 0, alias_wa) ≡ Proj(Wrap, 0, wa) (budget={budget}, use_iter={use_iter})"
+                );
+                assert_eq!(c.budget, budget);
+                assert!(!c.in_speculate && c.spec_depth == 0);
+
+                assert!(
+                    run(&mut c, p_id_wa, p_wa).unwrap(),
+                    "Proj(Wrap, 0, id_wrap wa) ≡ Proj(Wrap, 0, wa) (budget={budget}, use_iter={use_iter})"
+                );
+                assert_eq!(c.budget, budget);
+                assert!(!c.in_speculate && c.spec_depth == 0);
+
+                // 3. Distinct `x ≠ y` (must return Ok(false), never BudgetExhausted).
+                assert!(
+                    !run(&mut c, p_wa, p_other).unwrap(),
+                    "Proj(Wrap, 0, wa) ≠ Proj(Wrap, 0, wa_other) (budget={budget}, use_iter={use_iter})"
+                );
+                assert_eq!(c.budget, budget);
+                assert!(!c.in_speculate && c.spec_depth == 0);
+            }
+        }
     }
 }
