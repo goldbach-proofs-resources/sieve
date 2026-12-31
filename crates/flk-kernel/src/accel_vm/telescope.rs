@@ -936,14 +936,12 @@ impl Check<'_> {
 
     #[inline(never)]
     fn fail_type_mismatch(&mut self, x: V, actual: V, expected: V) -> bool {
+        let x_s = self.pretty_val_diagnostic(x, 5);
+        let actual_s = self.pretty_val_diagnostic(actual, 6);
+        let expected_s = self.pretty_val_diagnostic(expected, 6);
         self.fail_v(V2Error::invalid(
             "TYPE_MISMATCH",
-            format!(
-                "type mismatch: {} has type {} but expected {}",
-                self.describe(x, 4),
-                self.describe(actual, 5),
-                self.describe(expected, 5)
-            ),
+            format!("type mismatch: {x_s} has type {actual_s} but expected {expected_s}"),
         ));
         false
     }

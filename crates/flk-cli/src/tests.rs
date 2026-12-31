@@ -1238,10 +1238,21 @@ fn issue300_lazy_theorem_audit_retains_stripped_val_deps_even_when_slot_is_theor
     );
 }
 
-#[test]
-fn issue390_daemon_check_batch_concurrent_isolation_and_serial_parity() {
-    use flk_ir::types::{BinderInfo, LevelId};
+// Build minimal `"KPRF\x01"` binary payloads cleanly for daemon test cases.
+#[derive(Clone)]
+enum KExpr {
+    BVar(u32),
+    Const0(u64),
+    Lam(u64, u64, u64),
+    Forall(u64, u64, u64),
+}
 
+enum KDecl {
+    Thm { name: u64, ty: u64, val: u64 },
+    Def { name: u64, ty: u64, val: u64 },
+}
+
+fn build_kproof(names: &[(u64, &str)], exprs: &[KExpr], decls: &[KDecl]) -> Vec<u8> {
     fn put_var(out: &mut Vec<u8>, mut v: u64) {
         while v >= 0x80 {
             out.push(((v & 0x7f) as u8) | 0x80);
@@ -1253,91 +1264,82 @@ fn issue390_daemon_check_batch_concurrent_isolation_and_serial_parity() {
         put_var(out, s.len() as u64);
         out.extend_from_slice(s.as_bytes());
     }
-    // Build minimal `"KPRF\x01"` binary payloads cleanly for test cases.
-    #[derive(Clone)]
-    enum KExpr {
-        BVar(u32),
-        Const0(u64),
-        Lam(u64, u64, u64),
-        Forall(u64, u64, u64),
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"KPRF\x01");
+    // Name table: idx 0 is Anonymous, followed by `names`.
+    put_var(&mut buf, (names.len() + 1) as u64);
+    for &(parent, seg) in names {
+        buf.push(1); // Name::Str
+        put_var(&mut buf, parent);
+        put_str(&mut buf, seg);
     }
-    enum KDecl {
-        Thm { name: u64, ty: u64, val: u64 },
-        Def { name: u64, ty: u64, val: u64 },
-    }
-    fn build_kproof(names: &[(u64, &str)], exprs: &[KExpr], decls: &[KDecl]) -> Vec<u8> {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"KPRF\x01");
-        // Name table: idx 0 is Anonymous, followed by `names`.
-        put_var(&mut buf, (names.len() + 1) as u64);
-        for &(parent, seg) in names {
-            buf.push(1); // Name::Str
-            put_var(&mut buf, parent);
-            put_str(&mut buf, seg);
-        }
-        // Level table: just Zero.
-        put_var(&mut buf, 1);
-        // Expr table.
-        put_var(&mut buf, exprs.len() as u64);
-        for e in exprs {
-            match *e {
-                KExpr::BVar(i) => {
-                    buf.push(0);
-                    put_var(&mut buf, i as u64);
-                }
-                KExpr::Const0(n) => {
-                    buf.push(2);
-                    put_var(&mut buf, n);
-                    put_var(&mut buf, 0);
-                }
-                KExpr::Lam(nm, ty, bd) => {
-                    buf.push(4);
-                    put_var(&mut buf, nm);
-                    put_var(&mut buf, ty);
-                    put_var(&mut buf, bd);
-                    buf.push(0); // Default
-                }
-                KExpr::Forall(nm, ty, bd) => {
-                    buf.push(5);
-                    put_var(&mut buf, nm);
-                    put_var(&mut buf, ty);
-                    put_var(&mut buf, bd);
-                    buf.push(0); // Default
-                }
+    // Level table: just Zero.
+    put_var(&mut buf, 1);
+    // Expr table.
+    put_var(&mut buf, exprs.len() as u64);
+    for e in exprs {
+        match *e {
+            KExpr::BVar(i) => {
+                buf.push(0);
+                put_var(&mut buf, i as u64);
+            }
+            KExpr::Const0(n) => {
+                buf.push(2);
+                put_var(&mut buf, n);
+                put_var(&mut buf, 0);
+            }
+            KExpr::Lam(nm, ty, bd) => {
+                buf.push(4);
+                put_var(&mut buf, nm);
+                put_var(&mut buf, ty);
+                put_var(&mut buf, bd);
+                buf.push(0); // Default
+            }
+            KExpr::Forall(nm, ty, bd) => {
+                buf.push(5);
+                put_var(&mut buf, nm);
+                put_var(&mut buf, ty);
+                put_var(&mut buf, bd);
+                buf.push(0); // Default
             }
         }
-        // Module metadata: anonymous module, 0 extras.
-        put_var(&mut buf, 0);
-        put_var(&mut buf, 0);
-        // Constant decls.
-        put_var(&mut buf, decls.len() as u64);
-        for d in decls {
-            match *d {
-                KDecl::Thm { name, ty, val } => {
-                    buf.push(0); // Theorem
-                    put_var(&mut buf, name);
-                    put_var(&mut buf, 0); // level_params
-                    put_var(&mut buf, ty);
-                    put_var(&mut buf, val);
-                    put_var(&mut buf, 1); // all = [name]
-                    put_var(&mut buf, name);
-                }
-                KDecl::Def { name, ty, val } => {
-                    buf.push(1); // Definition
-                    put_var(&mut buf, name);
-                    put_var(&mut buf, 0); // level_params
-                    put_var(&mut buf, ty);
-                    put_var(&mut buf, val);
-                    buf.push(1); // Abbrev
-                    put_var(&mut buf, 0);
-                    buf.push(1); // Safe
-                    put_var(&mut buf, 1); // all = [name]
-                    put_var(&mut buf, name);
-                }
+    }
+    // Module metadata: anonymous module, 0 extras.
+    put_var(&mut buf, 0);
+    put_var(&mut buf, 0);
+    // Constant decls.
+    put_var(&mut buf, decls.len() as u64);
+    for d in decls {
+        match *d {
+            KDecl::Thm { name, ty, val } => {
+                buf.push(0); // Theorem
+                put_var(&mut buf, name);
+                put_var(&mut buf, 0); // level_params
+                put_var(&mut buf, ty);
+                put_var(&mut buf, val);
+                put_var(&mut buf, 1); // all = [name]
+                put_var(&mut buf, name);
+            }
+            KDecl::Def { name, ty, val } => {
+                buf.push(1); // Definition
+                put_var(&mut buf, name);
+                put_var(&mut buf, 0); // level_params
+                put_var(&mut buf, ty);
+                put_var(&mut buf, val);
+                buf.push(1); // Abbrev
+                put_var(&mut buf, 0);
+                buf.push(1); // Safe
+                put_var(&mut buf, 1); // all = [name]
+                put_var(&mut buf, name);
             }
         }
-        buf
     }
+    buf
+}
+
+#[test]
+fn issue390_daemon_check_batch_concurrent_isolation_and_serial_parity() {
+    use flk_ir::types::{BinderInfo, LevelId};
 
     // Base arena: `P : Prop` (axiom), `True : P -> P` (theorem), `BaseAx : P -> P` (axiom),
     // `sorryAx : Prop`, `Lean.trustCompiler : Prop`.
@@ -2017,4 +2019,314 @@ fn cli_parse_threads_parsing_validation_and_ndjson_parity() {
     assert_eq!(as1.total_decls, 2);
     assert_eq!(as1.total_decls, as4.total_decls);
     assert_eq!(as1.safe_checked, as4.safe_checked);
+}
+
+#[test]
+fn issue574_lake_subcommand_cli_args_and_project_auto_discovery() {
+    use crate::lake::{
+        discover_olean_modules_in_dir, elan_toolchain_dir_name, find_lake_project_root,
+        resolve_lake_project_with_env,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    // 1. CLI argument parsing for `lake`, `--lake`, `--fresh`, `--project-dir`, `--max-request-mib`.
+    let cli_lake = parse_args_from(
+        [
+            "lake".to_string(),
+            "--fresh".to_string(),
+            "--project-dir".to_string(),
+            "/tmp/demo".to_string(),
+            "MyPkg.Main".to_string(),
+            "MyPkg.Extra".to_string(),
+        ]
+        .into_iter(),
+    )
+    .unwrap();
+    assert!(cli_lake.lake_mode);
+    assert!(cli_lake.fresh);
+    assert_eq!(cli_lake.project_dir.as_deref(), Some("/tmp/demo"));
+    assert_eq!(cli_lake.olean_modules, vec!["MyPkg.Main", "MyPkg.Extra"]);
+    assert!(cli_lake.input_file.is_none());
+
+    let cli_daemon_quota = parse_args_from(
+        [
+            "--serve-kproof".to_string(),
+            "--max-request-mib=64".to_string(),
+        ]
+        .into_iter(),
+    )
+    .unwrap();
+    assert!(cli_daemon_quota.serve_kproof);
+    assert_eq!(cli_daemon_quota.max_request_mib, Some(64));
+
+    assert!(
+        parse_args_from(["--project-dir".to_string(), "/tmp".to_string()].into_iter()).is_err(),
+        "--project-dir without lake mode must be rejected"
+    );
+    assert!(
+        parse_args_from(["--fresh".to_string(), "foo.ndjson".to_string()].into_iter()).is_err(),
+        "--fresh outside lake mode must be rejected"
+    );
+    let cli_lake_snap = parse_args_from(
+        [
+            "lake".to_string(),
+            "--snapshot-out".to_string(),
+            "out.flksnap".to_string(),
+        ]
+        .into_iter(),
+    )
+    .unwrap();
+    assert!(cli_lake_snap.lake_mode);
+    assert_eq!(cli_lake_snap.snapshot_out.as_deref(), Some("out.flksnap"));
+    assert!(
+        parse_args_from(["--max-request-mib".to_string(), "16".to_string()].into_iter()).is_err(),
+        "--max-request-mib without --serve-kproof must be rejected"
+    );
+    assert!(
+        parse_args_from(
+            [
+                "--serve-kproof".to_string(),
+                "--max-request-mib".to_string(),
+                "0".to_string()
+            ]
+            .into_iter()
+        )
+        .is_err(),
+        "--max-request-mib 0 must be rejected"
+    );
+
+    // 2. Elan toolchain name normalization, shorthand support, and traversal rejection.
+    assert_eq!(
+        elan_toolchain_dir_name("leanprover/lean4:v4.38.0-rc1\n").as_deref(),
+        Some("leanprover--lean4---v4.38.0-rc1")
+    );
+    assert_eq!(
+        elan_toolchain_dir_name("v4.38.0-rc1\n").as_deref(),
+        Some("leanprover--lean4---v4.38.0-rc1")
+    );
+    assert!(elan_toolchain_dir_name("").is_none());
+    assert!(elan_toolchain_dir_name("..").is_none());
+    assert!(elan_toolchain_dir_name("../../attacker").is_none());
+    assert!(elan_toolchain_dir_name("..\\..\\attacker").is_none());
+    assert!(elan_toolchain_dir_name("lean\0evil").is_none());
+
+    // 3. Synthetic Lake project layout auto-discovery (project root, build lib, dep package, Elan toolchain).
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "sieve_issue574_lake_{}_{}",
+        std::process::id(),
+        nonce
+    ));
+    let sub = root.join("src").join("nested");
+    let own_lib = root.join(".lake/build/lib/lean");
+    let dep_lib = root.join(".lake/packages/batteries/.lake/build/lib/lean");
+    let elan_home = root.join("fake_elan");
+    let tc_lib = elan_home.join("toolchains/leanprover--lean4---v4.38.0-rc1/lib/lean");
+
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(own_lib.join("MyPkg")).unwrap();
+    std::fs::create_dir_all(&dep_lib).unwrap();
+    std::fs::create_dir_all(&tc_lib).unwrap();
+    std::fs::write(root.join("lakefile.toml"), "name = \"MyPkg\"\n").unwrap();
+    std::fs::write(
+        root.join("lean-toolchain"),
+        "leanprover/lean4:v4.38.0-rc1\n",
+    )
+    .unwrap();
+    std::fs::write(own_lib.join("MyPkg.olean"), b"stub").unwrap();
+    std::fs::write(own_lib.join("MyPkg.olean.private"), b"stub").unwrap();
+    std::fs::write(own_lib.join("MyPkg.olean.server"), b"stub").unwrap();
+    std::fs::write(own_lib.join("MyPkg/Main.olean"), b"stub").unwrap();
+    std::fs::write(own_lib.join("MyPkg/Main.ilean"), b"stub").unwrap();
+
+    assert_eq!(find_lake_project_root(&sub), root);
+    assert_eq!(
+        discover_olean_modules_in_dir(&own_lib),
+        vec!["MyPkg".to_string(), "MyPkg.Main".to_string()]
+    );
+
+    let resolved = resolve_lake_project_with_env(
+        Some(sub.to_str().unwrap()),
+        &[],
+        &[],
+        Some(&elan_home),
+        None,
+    )
+    .unwrap();
+    let canonical_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    assert_eq!(resolved.project_root, canonical_root);
+    assert_eq!(resolved.modules, vec!["MyPkg", "MyPkg.Main"]);
+    let canonical_tc_lib = std::fs::canonicalize(&tc_lib).unwrap_or_else(|_| tc_lib.clone());
+    let canonical_own_lib = std::fs::canonicalize(&own_lib).unwrap_or_else(|_| own_lib.clone());
+    let canonical_dep_lib = std::fs::canonicalize(&dep_lib).unwrap_or_else(|_| dep_lib.clone());
+    assert_eq!(
+        resolved.toolchain_dir.as_deref(),
+        Some(canonical_tc_lib.as_path())
+    );
+    assert!(
+        resolved
+            .search_paths
+            .iter()
+            .any(|p| p == canonical_own_lib.to_str().unwrap()),
+        "missing own_lib in {:?}",
+        resolved.search_paths
+    );
+    assert!(
+        resolved
+            .search_paths
+            .iter()
+            .any(|p| p == canonical_dep_lib.to_str().unwrap()),
+        "missing dep_lib in {:?}",
+        resolved.search_paths
+    );
+    assert!(
+        resolved
+            .search_paths
+            .iter()
+            .any(|p| p == canonical_tc_lib.to_str().unwrap()),
+        "missing tc_lib in {:?}",
+        resolved.search_paths
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn issue574_serve_kproof_per_request_memory_quota_declines_and_rolls_back() {
+    use flk_frontend::daemon::{CheckOutcome, CheckRequest, DaemonBackend};
+    use flk_ir::arena::intern::GlobalArena;
+    use flk_ir::types::{BinderInfo, Decl, DefinitionSafety, LevelId, NameId, ReducibilityHints};
+    use flk_kernel::decl::CheckConfig;
+    use flk_kernel::{CheckPolicy, V2Session};
+
+    // Build a minimal valid KPRF\x01 proving `thm_ok : P -> P := fun x => x`.
+    let kproof_ok = build_kproof(
+        &[(0, "thm_ok"), (0, "P"), (0, "x")],
+        &[
+            KExpr::Const0(2),       // 0: P
+            KExpr::BVar(0),         // 1: b0
+            KExpr::Forall(3, 0, 0), // 2: P -> P
+            KExpr::Lam(3, 0, 1),    // 3: fun x : P => x
+        ],
+        &[KDecl::Thm {
+            name: 1,
+            ty: 2,
+            val: 3,
+        }],
+    );
+
+    let make_base = || -> (GlobalArena, V2Session) {
+        let mut arena = GlobalArena::new();
+        let e_prop = arena.intern_sort(LevelId::ZERO);
+        let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+        let n_q = arena.intern_name_str(NameId::ANONYMOUS, "q");
+        let e_b0 = arena.intern_bvar(0);
+        let e_b1 = arena.intern_bvar(1);
+        let e_q_to_q = arena.intern_forall(NameId::ANONYMOUS, e_b0, e_b1, BinderInfo::Default);
+        let e_p_val = arena.intern_forall(n_q, e_prop, e_q_to_q, BinderInfo::Default);
+        arena.push_decl(Decl::Definition {
+            name: n_p,
+            level_params: Box::new([]),
+            ty: e_prop,
+            val: e_p_val,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_p]),
+        });
+        let (session_res, _) = V2Session::from_arena(
+            &arena,
+            CheckConfig {
+                num_threads: 1,
+                policy: CheckPolicy::StrictArena,
+                ..CheckConfig::default()
+            },
+        );
+        (arena, session_res.unwrap())
+    };
+
+    // 1. Tight quota (16 bytes) must decline oversized payload cleanly without aborting.
+    let (arena1, session1) = make_base();
+    let mut strict_backend = KProofDaemonBackend::new(
+        arena1,
+        session1,
+        1,
+        None,
+        Vec::new(),
+        false,
+        Vec::new(),
+        Vec::new(),
+        None,
+    )
+    .with_max_request_bytes_for_test(16);
+    let req_ok = CheckRequest {
+        id: Some("r1".to_string()),
+        kproof: String::new(),
+        kproof_bytes: Some(kproof_ok.clone()),
+        allowed_axioms: None,
+        roots: None,
+        threads: Some(1),
+    };
+    let resp_declined = strict_backend.check_kproof(&req_ok);
+    strict_backend.rollback_after_check();
+    assert_eq!(resp_declined.outcome, CheckOutcome::Declined);
+    assert!(
+        resp_declined
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("kproof_memory_limit"),
+        "expected kproof_memory_limit diagnostic, got: {:?}",
+        resp_declined.error
+    );
+
+    // 2. Quota larger than raw payload bytes (~70B) but smaller than decoded delta (~350B)
+    //    must catch post-decode memory amplification and roll back cleanly.
+    let (arena2, session2) = make_base();
+    let mut amp_backend = KProofDaemonBackend::new(
+        arena2,
+        session2,
+        1,
+        None,
+        Vec::new(),
+        false,
+        Vec::new(),
+        Vec::new(),
+        None,
+    )
+    .with_max_request_bytes_for_test((kproof_ok.len() + 16) as u64);
+    let base_decls_before = amp_backend.arena.decls.len();
+    let resp_amp = amp_backend.check_kproof(&req_ok);
+    amp_backend.rollback_after_check();
+    assert_eq!(resp_amp.outcome, CheckOutcome::Declined);
+    assert!(
+        resp_amp
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("kproof_memory_limit"),
+        "expected post-decode kproof_memory_limit, got: {:?}",
+        resp_amp.error
+    );
+    assert_eq!(amp_backend.arena.decls.len(), base_decls_before);
+
+    // 3. Generous quota (1 MiB) accepts the exact same request cleanly.
+    let (arena3, session3) = make_base();
+    let mut ok_backend = KProofDaemonBackend::new(
+        arena3,
+        session3,
+        1,
+        None,
+        Vec::new(),
+        false,
+        Vec::new(),
+        Vec::new(),
+        None,
+    )
+    .with_max_request_mib(Some(1));
+    let resp_ok = ok_backend.check_kproof(&req_ok);
+    ok_backend.rollback_after_check();
+    assert_eq!(resp_ok.outcome, CheckOutcome::Accepted, "{resp_ok:?}");
 }

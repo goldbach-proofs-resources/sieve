@@ -748,7 +748,7 @@ pub(super) fn stream_write_payload_pipelined(
             let htx = hashed_tx.clone();
             worker_joins.push(scope.spawn(move || loop {
                 let item = {
-                    let guard = raw_rx_ref.lock().expect("snapshot hash queue lock");
+                    let guard = raw_rx_ref.lock().unwrap_or_else(|e| e.into_inner());
                     guard.recv()
                 };
                 let Ok((idx, buf)) = item else {
@@ -963,20 +963,23 @@ pub(super) fn decode_sections_from_stream<P: StripePuller>(
                 ))?);
             }
             SEC_EXPRS_V2 => {
-                if names.is_some() && levels.is_some() && cold_opt.is_some() {
-                    let cold = cold_opt.take().unwrap();
-                    let prefix = SnapshotStreamedPrefix::new(
-                        names.take().unwrap(),
-                        levels.take().unwrap(),
-                        cold.binders,
-                        cold.levels,
-                        cold.bignats,
-                        cold.strings,
-                    )?;
-                    streamed_v2 = Some(decode_sec_exprs_v2_streamed(
-                        &mut Reader::from_source(BufferedSectionSource::new(stream, len)),
-                        prefix,
-                    )?);
+                if cold_opt.is_some() && names.is_some() && levels.is_some() {
+                    if let (Some(cold), Some(nm), Some(lv)) =
+                        (cold_opt.take(), names.take(), levels.take())
+                    {
+                        let prefix = SnapshotStreamedPrefix::new(
+                            nm,
+                            lv,
+                            cold.binders,
+                            cold.levels,
+                            cold.bignats,
+                            cold.strings,
+                        )?;
+                        streamed_v2 = Some(decode_sec_exprs_v2_streamed(
+                            &mut Reader::from_source(BufferedSectionSource::new(stream, len)),
+                            prefix,
+                        )?);
+                    }
                 } else {
                     exprs_v2 = Some(decode_sec_exprs_v2(&mut Reader::from_source(
                         BufferedSectionSource::new(stream, len),
@@ -1020,41 +1023,52 @@ pub(super) fn decode_sections_from_stream<P: StripePuller>(
         }
     }
 
-    let (modules, provenance) = modules_and_prov.expect("SEC_METADATA decoded");
+    let missing_sec = |name: &str| {
+        KernelError::new(
+            "SNAPSHOT_CORRUPT",
+            format!("snapshot missing required section {name}"),
+        )
+    };
+    let (modules, provenance) = modules_and_prov.ok_or_else(|| missing_sec("SEC_METADATA"))?;
     let (core, decls) = match hdr.version {
         SNAPSHOT_FORMAT_VERSION => {
-            let (expr_hot, expr_uses) = exprs_v1.expect("SEC_EXPRS decoded");
-            let ds = decls_v1.expect("SEC_DECLS decoded");
+            let (expr_hot, expr_uses) = exprs_v1.ok_or_else(|| missing_sec("SEC_EXPRS"))?;
+            let ds = decls_v1.ok_or_else(|| missing_sec("SEC_DECLS"))?;
             (
                 DecodedSnapshotCore::Parts(Box::new(DecodedSnapshotParts {
-                    names: names.expect("SEC_NAMES decoded"),
-                    levels: levels.expect("SEC_LEVELS decoded"),
+                    names: names.ok_or_else(|| missing_sec("SEC_NAMES"))?,
+                    levels: levels.ok_or_else(|| missing_sec("SEC_LEVELS"))?,
                     expr_hot,
                     expr_uses,
-                    cold: cold_opt.expect("SEC_COLD decoded"),
+                    cold: cold_opt.ok_or_else(|| missing_sec("SEC_COLD"))?,
                 })),
                 ds,
             )
         }
         SNAPSHOT_FORMAT_VERSION_V2 => {
-            let ds = decls_v2.expect("SEC_DECLS_V2 decoded");
+            let ds = decls_v2.ok_or_else(|| missing_sec("SEC_DECLS_V2"))?;
             let core = if let Some(builder) = streamed_v2 {
                 DecodedSnapshotCore::StreamedV2(Box::new(builder))
             } else {
                 DecodedSnapshotCore::Parts(Box::new(DecodedSnapshotParts {
-                    names: names.expect("SEC_NAMES decoded"),
-                    levels: levels.expect("SEC_LEVELS decoded"),
-                    expr_hot: exprs_v2.expect("SEC_EXPRS_V2 decoded"),
+                    names: names.ok_or_else(|| missing_sec("SEC_NAMES"))?,
+                    levels: levels.ok_or_else(|| missing_sec("SEC_LEVELS"))?,
+                    expr_hot: exprs_v2.ok_or_else(|| missing_sec("SEC_EXPRS_V2"))?,
                     expr_uses: Vec::new(),
-                    cold: cold_opt.expect("SEC_COLD decoded"),
+                    cold: cold_opt.ok_or_else(|| missing_sec("SEC_COLD"))?,
                 }))
             };
             (core, ds)
         }
-        _ => unreachable!(),
+        other => {
+            return Err(KernelError::new(
+                "SNAPSHOT_UNSUPPORTED_VERSION",
+                format!("unsupported snapshot format version {other}"),
+            ));
+        }
     };
-    let inductive_blocks = inductive_blocks.expect("SEC_IND_BLOCKS decoded");
-    let extra_theorems = extra_theorems.expect("SEC_EXTRA_THEOREMS decoded");
+    let inductive_blocks = inductive_blocks.ok_or_else(|| missing_sec("SEC_IND_BLOCKS"))?;
+    let extra_theorems = extra_theorems.ok_or_else(|| missing_sec("SEC_EXTRA_THEOREMS"))?;
 
     Ok(DecodedSnapshotSections {
         modules,

@@ -290,7 +290,7 @@ fn emit_reordered_units(
     first_block: usize,
     units: &[UnitSpan],
     emit_order: &[usize],
-) {
+) -> Result<(), KernelError> {
     let mut decl_slots: Vec<Option<Decl>> = arena.decls.drain(base_decl_len..).map(Some).collect();
     arena.inductive_blocks.truncate(first_block);
 
@@ -312,7 +312,12 @@ fn emit_reordered_units(
             UnitSpan::Single(old_idx) => {
                 let new_id = DeclId(arena.decls.len() as u32);
                 let rel = old_idx as usize - base_decl_len;
-                let decl = decl_slots[rel].take().expect("single decl emitted once");
+                let Some(decl) = decl_slots.get_mut(rel).and_then(Option::take) else {
+                    return Err(KernelError::new(
+                        "TOPO_SORT_INTERNAL",
+                        format!("missing single declaration slot {old_idx} during topo reorder"),
+                    ));
+                };
                 arena.decl_by_name.entry(decl.name()).or_insert(new_id);
                 arena.decls.push(decl);
             }
@@ -324,7 +329,14 @@ fn emit_reordered_units(
                 for old_idx in span.types_start..span.recs_end {
                     let new_id = DeclId(arena.decls.len() as u32);
                     let rel = old_idx as usize - base_decl_len;
-                    let decl = decl_slots[rel].take().expect("block decl emitted once");
+                    let Some(decl) = decl_slots.get_mut(rel).and_then(Option::take) else {
+                        return Err(KernelError::new(
+                            "TOPO_SORT_INTERNAL",
+                            format!(
+                                "missing inductive block declaration slot {old_idx} during topo reorder"
+                            ),
+                        ));
+                    };
                     arena.decl_by_name.entry(decl.name()).or_insert(new_id);
                     arena.decls.push(decl);
                 }
@@ -342,6 +354,7 @@ fn emit_reordered_units(
             }
         }
     }
+    Ok(())
 }
 
 /// Reorder declarations in an `.olean`-loaded `GlobalArena` into a deterministic topological
@@ -654,20 +667,34 @@ pub fn topo_sort_olean_arena(arena: &mut GlobalArena) -> Result<(), KernelError>
             .min(16);
         if hw > 1 && active_len >= 2048 {
             let chunk_size = active_len.div_ceil(hw);
-            std::thread::scope(|scope| {
+            std::thread::scope(|scope| -> Result<Vec<Vec<(u32, u32)>>, KernelError> {
                 let mut handles = Vec::with_capacity(hw);
+                let mut inline_chunks = Vec::new();
                 let mut lo = first_bad;
                 while lo < num_units {
                     let hi = (lo + chunk_size).min(num_units);
                     let f = &extract_chunk;
-                    handles.push(scope.spawn(move || f(lo..hi)));
+                    match std::thread::Builder::new().spawn_scoped(scope, move || f(lo..hi)) {
+                        Ok(h) => handles.push(h),
+                        Err(_) => inline_chunks.push(f(lo..hi)),
+                    }
                     lo = hi;
                 }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("topo_sort edge worker panicked"))
-                    .collect()
-            })
+                let mut out = Vec::with_capacity(handles.len() + inline_chunks.len());
+                for h in handles {
+                    match h.join() {
+                        Ok(edges) => out.push(edges),
+                        Err(_) => {
+                            return Err(KernelError::new(
+                                "TOPO_SORT_INTERNAL",
+                                "topological dependency extraction worker thread panicked",
+                            ));
+                        }
+                    }
+                }
+                out.extend(inline_chunks);
+                Ok(out)
+            })?
         } else {
             vec![extract_chunk(first_bad..num_units)]
         }
@@ -744,7 +771,7 @@ pub fn topo_sort_olean_arena(arena: &mut GlobalArena) -> Result<(), KernelError>
         return Ok(());
     }
 
-    emit_reordered_units(arena, 0, 0, &units, &emit_order);
+    emit_reordered_units(arena, 0, 0, &units, &emit_order)?;
     Ok(())
 }
 
@@ -935,7 +962,7 @@ pub fn topo_sort_arena_range_with_upgrades(
         return Ok(());
     }
 
-    emit_reordered_units(arena, base_decl_len, first_block, &units, &emit_order);
+    emit_reordered_units(arena, base_decl_len, first_block, &units, &emit_order)?;
     Ok(())
 }
 
@@ -1210,13 +1237,23 @@ pub(crate) fn collect_wave_theorem_deps_indexed(
             let chunk_len = tasks.len().div_ceil(eff);
             let parts: Vec<DepScanChunk> = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(eff);
+                let mut inline_parts = Vec::new();
                 for chunk in tasks.chunks(chunk_len) {
-                    handles.push(scope.spawn(move || scan_slice(chunk)));
+                    match std::thread::Builder::new().spawn_scoped(scope, move || scan_slice(chunk))
+                    {
+                        Ok(h) => handles.push((chunk, h)),
+                        Err(_) => inline_parts.push(scan_slice(chunk)),
+                    }
                 }
-                handles
+                let mut out: Vec<DepScanChunk> = handles
                     .into_iter()
-                    .map(|h| h.join().expect("wave dep scan worker panicked"))
-                    .collect()
+                    .map(|(chunk, h)| match h.join() {
+                        Ok(part) => part,
+                        Err(_) => scan_slice(chunk),
+                    })
+                    .collect();
+                out.extend(inline_parts);
+                out
             });
             let total_entries: usize = parts.iter().map(|(v, _, _)| v.len()).sum();
             let total_exact: usize = parts.iter().map(|(_, _, e)| e.len()).sum();

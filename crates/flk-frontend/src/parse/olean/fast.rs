@@ -87,9 +87,9 @@ pub(super) fn discover_generic<T: Send>(
     impl<T> Drop for InFlightGuard<'_, T> {
         fn drop(&mut self) {
             if self.active {
-                if let Ok(mut s) = self.state.lock() {
-                    s.in_flight = s.in_flight.saturating_sub(1);
-                }
+                let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                s.in_flight = s.in_flight.saturating_sub(1);
+                drop(s);
                 self.cv.notify_all();
             }
         }
@@ -104,7 +104,7 @@ pub(super) fn discover_generic<T: Send>(
     let cv = Condvar::new();
     let worker = || loop {
         let name = {
-            let mut s = state.lock().expect("discover queue");
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if let Some(n) = s.queue.pop_front() {
                     s.in_flight += 1;
@@ -113,7 +113,7 @@ pub(super) fn discover_generic<T: Send>(
                 if s.in_flight == 0 {
                     return;
                 }
-                s = cv.wait(s).expect("discover wait");
+                s = cv.wait(s).unwrap_or_else(|e| e.into_inner());
             }
         };
         let mut guard = InFlightGuard {
@@ -123,7 +123,7 @@ pub(super) fn discover_generic<T: Send>(
         };
         let file = read(&name);
         {
-            let mut s = state.lock().expect("discover queue");
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
             s.in_flight -= 1;
             guard.active = false;
             let mut added = 0usize;
@@ -145,6 +145,7 @@ pub(super) fn discover_generic<T: Send>(
             }
         }
     };
+    let mut worker_panicked = false;
     thread::scope(|scope| {
         let mut peers = Vec::with_capacity(threads - 1);
         for _ in 1..threads {
@@ -155,10 +156,24 @@ pub(super) fn discover_generic<T: Send>(
         }
         worker();
         for peer in peers {
-            peer.join().expect("discover worker panicked");
+            if peer.join().is_err() {
+                worker_panicked = true;
+            }
         }
     });
-    state.into_inner().expect("discover queue").files
+    let mut out_files = state.into_inner().unwrap_or_else(|e| e.into_inner()).files;
+    if worker_panicked {
+        for entry in entries {
+            out_files.insert(
+                entry.as_ref().to_string(),
+                Err(KernelError::new(
+                    "olean_internal",
+                    "olean discovery worker thread panicked",
+                )),
+            );
+        }
+    }
+    out_files
 }
 
 // Discovery can complete out of order. Keep errors with the module so that
@@ -529,7 +544,12 @@ fn build_chunk<J>(
     scratch: &mut DecodeScratch,
 ) -> std::result::Result<RangeArena, (usize, KernelError)> {
     let mut iter = jobs.into_iter().enumerate();
-    let (_, first_job) = iter.next().expect("non-empty chunk");
+    let Some((_, first_job)) = iter.next() else {
+        return Err((
+            first_module,
+            KernelError::new("olean_internal", "empty decode chunk"),
+        ));
+    };
     let first = decode(first_module, first_job, scratch).map_err(|e| (first_module, e))?;
     let mut range = RangeArena::from_single(first_module, first);
     for (offset, job) in iter {
@@ -571,7 +591,9 @@ pub(super) fn load_and_merge_ranges<J: Send>(
     }
     if n == 1 {
         let mut scratch = DecodeScratch::default();
-        let job = jobs.into_iter().next().expect("single job");
+        let Some(job) = jobs.into_iter().next() else {
+            return Err(KernelError::new("olean_internal", "missing single job"));
+        };
         let shard = decode(0, job, &mut scratch).map_err(|e| context(&load_order[0], e))?;
         return Ok(MergedClosure {
             arena: shard.arena,
@@ -586,7 +608,9 @@ pub(super) fn load_and_merge_ranges<J: Send>(
         let mut buf = RemapBuf::new();
         let mut scratch = DecodeScratch::default();
         let mut iter = jobs.into_iter().enumerate();
-        let (_, first_job) = iter.next().expect("first job");
+        let Some((_, first_job)) = iter.next() else {
+            return Err(KernelError::new("olean_internal", "missing first job"));
+        };
         let first = decode(0, first_job, &mut scratch).map_err(|e| context(&load_order[0], e))?;
         let mut acc = RangeArena::with_capacity(0, final_capacity(first.has_private));
         acc.merge_range(true, RangeArena::from_single(0, first), &mut buf)
@@ -654,7 +678,7 @@ pub(super) fn load_and_merge_ranges<J: Send>(
     }
 
     let take_work = |allow_reduce: bool, block: bool| -> Option<WorkerTask<J>> {
-        let mut p = pool.lock().expect("merge pool");
+        let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if p.aborted || p.next_merge >= num_chunks {
                 return None;
@@ -664,9 +688,12 @@ pub(super) fn load_and_merge_ranges<J: Send>(
             {
                 let chunk_idx = p.next_decode;
                 p.next_decode += 1;
+                let Some((first_module, chunk_jobs)) = p.chunks[chunk_idx].take() else {
+                    p.aborted = true;
+                    cv.notify_all();
+                    return None;
+                };
                 p.active_workers += 1;
-                let (first_module, chunk_jobs) =
-                    p.chunks[chunk_idx].take().expect("scheduled chunk");
                 return Some(WorkerTask::Decode {
                     chunk_idx,
                     first_module,
@@ -723,7 +750,7 @@ pub(super) fn load_and_merge_ranges<J: Send>(
             if p.next_decode >= p.earliest_err_chunk && p.active_workers == 0 {
                 return None;
             }
-            p = cv.wait(p).expect("merge pool wait");
+            p = cv.wait(p).unwrap_or_else(|e| e.into_inner());
         }
     };
 
@@ -753,7 +780,7 @@ pub(super) fn load_and_merge_ranges<J: Send>(
                        end_idx: usize,
                        res: std::result::Result<Box<RangeArena>, (usize, KernelError)>,
                        task_guard: &mut WorkerPanicGuard<'_, J>| {
-        let mut p = pool.lock().expect("merge pool");
+        let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
         p.active_workers -= 1;
         task_guard.armed = false;
         match res {
@@ -842,7 +869,7 @@ pub(super) fn load_and_merge_ranges<J: Send>(
                     Steal,
                 }
                 let next = {
-                    let mut p = pool.lock().expect("merge pool");
+                    let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
                         if p.aborted {
                             break Next::Aborted;
@@ -869,13 +896,19 @@ pub(super) fn load_and_merge_ranges<J: Send>(
                                 {
                                     break Next::Steal;
                                 }
-                                p = cv.wait(p).expect("merge wait");
+                                p = cv.wait(p).unwrap_or_else(|e| e.into_inner());
                             }
                         }
                     }
                 };
                 match next {
-                    Next::Done | Next::Aborted => break,
+                    Next::Done => break,
+                    Next::Aborted => {
+                        return Err(KernelError::new(
+                            "olean_internal",
+                            "olean merge aborted before merging all chunks",
+                        ));
+                    }
                     Next::Failed(mod_idx, err) => return Err(context(&load_order[mod_idx], err)),
                     Next::Steal => {
                         if let Some(task) = take_work(false, false) {
@@ -891,7 +924,7 @@ pub(super) fn load_and_merge_ranges<J: Send>(
                             }
                         };
                         if let Err((mod_idx, err)) = acc.merge_range(true, *range, &mut main_buf) {
-                            let mut p = pool.lock().expect("merge pool");
+                            let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
                             p.aborted = true;
                             cv.notify_all();
                             return Err(context(&load_order[mod_idx], err));
@@ -904,17 +937,39 @@ pub(super) fn load_and_merge_ranges<J: Send>(
         main_guard.armed = false;
 
         {
-            let mut p = pool.lock().expect("merge pool");
+            let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
             p.aborted = true;
             cv.notify_all();
         }
+        let mut worker_panicked = false;
         for h in handles {
-            h.join().expect("merge worker panicked");
+            if h.join().is_err() {
+                worker_panicked = true;
+            }
         }
-        merge_result
+        merge_result?;
+        if worker_panicked {
+            return Err(KernelError::new(
+                "olean_internal",
+                "olean merge worker thread panicked",
+            ));
+        }
+        let merged_chunks = pool.lock().unwrap_or_else(|e| e.into_inner()).next_merge;
+        if merged_chunks < num_chunks {
+            return Err(KernelError::new(
+                "olean_internal",
+                format!("olean merge completed only {merged_chunks} of {num_chunks} chunks"),
+            ));
+        }
+        Ok(())
     })?;
 
-    let acc = final_acc.expect("non-empty closure");
+    let Some(acc) = final_acc else {
+        return Err(KernelError::new(
+            "olean_internal",
+            "olean merge completed without producing closure arena",
+        ));
+    };
     Ok(MergedClosure {
         arena: acc.arena,
         total_bytes: acc.bytes,
@@ -979,7 +1034,13 @@ pub fn load_module_closure_parallel_with_digests(
     let mut public_bytes = 0usize;
     let mut jobs = Vec::with_capacity(load_order.len());
     for name in &load_order {
-        let item = discovered.remove(name).expect("discovered module")?;
+        let Some(item_res) = discovered.remove(name) else {
+            return Err(KernelError::new(
+                "olean_internal",
+                format!("discovered module missing during load: {name}"),
+            ));
+        };
+        let item = item_res?;
         public_bytes =
             public_bytes.saturating_add(usize::try_from(item.public_bytes).unwrap_or(usize::MAX));
         jobs.push(item);
@@ -1046,7 +1107,7 @@ pub fn load_module_closure_parallel_with_digests(
             if let Some(sink) = digest_sink.as_ref() {
                 let sha256 = crate::receipt::sha256_hex(&bytes);
                 sink.lock()
-                    .expect("public digest sink")
+                    .unwrap_or_else(|e| e.into_inner())
                     .push(LoadedInputDigest {
                         module: load_order[idx].clone(),
                         kind: "olean",
@@ -1076,7 +1137,7 @@ pub fn load_module_closure_parallel_with_digests(
         },
     );
     if let (Some(out), Some(sink)) = (digests, digest_sink) {
-        out.extend(sink.into_inner().expect("public digest sink"));
+        out.extend(sink.into_inner().unwrap_or_else(|e| e.into_inner()));
     }
     let merged = merged_res?;
     let end = Instant::now();
@@ -1281,38 +1342,37 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         let handle = thread::spawn(move || {
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let load_order: Vec<String> = (0..6).map(|i| format!("Mod{i}")).collect();
-                let jobs: Vec<usize> = (0..6).collect();
-                let _ = load_and_merge_ranges(
-                    &load_order,
-                    jobs,
-                    3,
-                    |_| 4096,
-                    |idx, _job, _scratch| {
-                        if idx == 1 {
-                            panic!("simulated decode worker panic");
-                        }
-                        Ok(DecodedShard {
-                            arena: GlobalArena::new_uninterned(),
-                            bytes: 64,
-                            constants: 0,
-                            upgrades: 0,
-                            has_private: false,
-                        })
-                    },
-                    |_| (16, 16, 16, 16),
-                );
-            }));
-            let _ = tx.send(res.is_err());
+            let load_order: Vec<String> = (0..6).map(|i| format!("Mod{i}")).collect();
+            let jobs: Vec<usize> = (0..6).collect();
+            let res = load_and_merge_ranges(
+                &load_order,
+                jobs,
+                3,
+                |_| 4096,
+                |idx, _job, _scratch| {
+                    if idx == 1 {
+                        panic!("simulated decode worker panic");
+                    }
+                    Ok(DecodedShard {
+                        arena: GlobalArena::new_uninterned(),
+                        bytes: 64,
+                        constants: 0,
+                        upgrades: 0,
+                        has_private: false,
+                    })
+                },
+                |_| (16, 16, 16, 16),
+            );
+            let _ = tx.send(res.err().map(|e| e.code));
         });
 
         match rx.recv_timeout(Duration::from_secs(3)) {
-            Ok(panicked) => {
+            Ok(err_code) => {
                 handle.join().expect("wrapper thread joined");
-                assert!(
-                    panicked,
-                    "worker panic must propagate instead of succeeding"
+                assert_eq!(
+                    err_code,
+                    Some("olean_internal"),
+                    "worker panic must return clean olean_internal error instead of succeeding or aborting"
                 );
             }
             Err(_) => {

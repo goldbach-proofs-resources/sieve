@@ -786,9 +786,9 @@ impl Check<'_> {
                 "TYPE_MISMATCH",
                 format!(
                     "type mismatch: {} has type {} but expected {}",
-                    self.describe(v, 4),
-                    self.describe(ty, 5),
-                    self.describe(t, 5)
+                    self.describe(v, 5),
+                    self.describe(ty, 6),
+                    self.describe(t, 6)
                 ),
             ));
         }
@@ -883,8 +883,8 @@ impl Check<'_> {
                                     "LAM_DOM_MISMATCH",
                                     format!(
                                         "lambda domain mismatch {} vs {}",
-                                        self.describe(d, 4),
-                                        self.describe(e, 4)
+                                        self.describe(d, 5),
+                                        self.describe(e, 5)
                                     ),
                                 ));
                             }
@@ -973,13 +973,11 @@ impl Check<'_> {
                                             return false;
                                         };
                                         if !eq {
+                                            let vd_s = self.pretty_val_diagnostic(vd, 5);
+                                            let td_s = self.pretty_val_diagnostic(td, 5);
                                             return self.fail_bool(V2Error::invalid(
                                                 "LAM_DOM_MISMATCH",
-                                                format!(
-                                                    "lambda domain mismatch {} vs {}",
-                                                    self.describe(vd, 4),
-                                                    self.describe(td, 4)
-                                                ),
+                                                format!("lambda domain mismatch {vd_s} vs {td_s}"),
                                             ));
                                         }
                                     }
@@ -2697,13 +2695,13 @@ impl Check<'_> {
                 match frame {
                     Frame::VerifyCheck { v, expected } => {
                         if !self.eq(result, expected)? {
+                            let v_s = self.pretty_val_diagnostic(v, 5);
+                            let res_s = self.pretty_val_diagnostic(result, 6);
+                            let exp_s = self.pretty_val_diagnostic(expected, 6);
                             return Err(V2Error::invalid(
                                 "TYPE_MISMATCH",
                                 format!(
-                                    "type mismatch: {} has type {} but expected {}",
-                                    self.describe(v, 4),
-                                    self.describe(result, 5),
-                                    self.describe(expected, 5)
+                                    "type mismatch: {v_s} has type {res_s} but expected {exp_s}"
                                 ),
                             ));
                         }
@@ -2902,13 +2900,11 @@ impl Check<'_> {
                     } => {
                         let _ = self.expect_sort_val(d, result)?;
                         if !self.eq(d, e)? {
+                            let d_s = self.pretty_val_diagnostic(d, 5);
+                            let e_s = self.pretty_val_diagnostic(e, 5);
                             return Err(V2Error::invalid(
                                 "LAM_DOM_MISMATCH",
-                                format!(
-                                    "lambda domain mismatch {} vs {}",
-                                    self.describe(d, 4),
-                                    self.describe(e, 4)
-                                ),
+                                format!("lambda domain mismatch {d_s} vs {e_s}"),
                             ));
                         }
                         let x = self.eigen(d, merge(self.top(lam_v), self.top(t)));
@@ -2951,14 +2947,14 @@ impl Check<'_> {
             | Val::Small(_)
             | Val::Big(_)
             | Val::Str(_)
-            | Val::Bytes(_) => Err(V2Error::invalid(
-                "NOT_A_SORT",
-                format!(
-                    "expected a type, got {} : {}",
-                    self.describe(term, 4),
-                    self.describe(w, 4)
-                ),
-            )),
+            | Val::Bytes(_) => {
+                let term_s = self.pretty_val_diagnostic(term, 5);
+                let w_s = self.pretty_val_diagnostic(w, 5);
+                Err(V2Error::invalid(
+                    "NOT_A_SORT",
+                    format!("expected a type, got {term_s} : {w_s}"),
+                ))
+            }
         }
     }
 }

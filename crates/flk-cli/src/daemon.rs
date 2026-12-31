@@ -745,19 +745,30 @@ fn load_daemon_request_bytes(
     kproof_roots: &[PathBuf],
     base_taint_reasons: &[String],
     started: Instant,
+    max_payload_bytes: u64,
+    custom_quota: bool,
 ) -> Result<Vec<u8>, Box<CheckResponse>> {
     if let Some(inline) = req.kproof_bytes.as_ref() {
-        if inline.len() as u64 > DEFAULT_MAX_KPROOF_FILE_BYTES {
+        if inline.len() as u64 > max_payload_bytes {
             let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
             return Err(Box::new(CheckResponse {
-                outcome: CheckOutcome::Rejected,
+                outcome: if custom_quota {
+                    CheckOutcome::Declined
+                } else {
+                    CheckOutcome::Rejected
+                },
                 decls: 0,
                 elapsed_ms,
                 parse_ms: 0,
                 used_axioms: Vec::new(),
                 disallowed_axioms: Vec::new(),
                 taint_reasons: base_taint_reasons.to_vec(),
-                error: Some("kproof_limit: kproof payload exceeds maximum size limit".to_string()),
+                error: Some(if custom_quota {
+                    "kproof_memory_limit: kproof payload exceeds --max-request-mib quota"
+                        .to_string()
+                } else {
+                    "kproof_limit: kproof payload exceeds maximum size limit".to_string()
+                }),
             }));
         }
         return Ok(inline.clone());
@@ -783,9 +794,13 @@ fn load_daemon_request_bytes(
         kproof_file,
         kproof_meta,
         &resolved_path,
-        DEFAULT_MAX_KPROOF_FILE_BYTES,
+        max_payload_bytes,
         "kproof_io",
-        "kproof_limit",
+        if custom_quota {
+            "kproof_memory_limit"
+        } else {
+            "kproof_limit"
+        },
     )
     .map_err(|err| {
         Box::new(map_daemon_kproof_load_error(
@@ -797,26 +812,42 @@ fn load_daemon_request_bytes(
     })
 }
 
+#[derive(Clone, Copy)]
+struct BatchIoLimits {
+    max_window_bytes: u64,
+    max_payload_bytes: u64,
+    custom_quota: bool,
+}
+
 fn load_batch_payload(
     req: &CheckRequest,
     kproof_roots: &[PathBuf],
     base_taint_reasons: &[String],
     started: Instant,
     window_bytes_used: &std::sync::atomic::AtomicU64,
-    max_window_bytes: u64,
+    limits: BatchIoLimits,
 ) -> BatchPayload {
     if let Some(inline) = req.kproof_bytes.as_deref() {
-        if inline.len() as u64 > DEFAULT_MAX_KPROOF_FILE_BYTES {
+        if inline.len() as u64 > limits.max_payload_bytes {
             let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
             BatchPayload::Error(Box::new(CheckResponse {
-                outcome: CheckOutcome::Rejected,
+                outcome: if limits.custom_quota {
+                    CheckOutcome::Declined
+                } else {
+                    CheckOutcome::Rejected
+                },
                 decls: 0,
                 elapsed_ms,
                 parse_ms: 0,
                 used_axioms: Vec::new(),
                 disallowed_axioms: Vec::new(),
                 taint_reasons: base_taint_reasons.to_vec(),
-                error: Some("kproof_limit: kproof payload exceeds maximum size limit".to_string()),
+                error: Some(if limits.custom_quota {
+                    "kproof_memory_limit: kproof payload exceeds --max-request-mib quota"
+                        .to_string()
+                } else {
+                    "kproof_limit: kproof payload exceeds maximum size limit".to_string()
+                }),
             }))
         } else {
             BatchPayload::Inline
@@ -840,11 +871,11 @@ fn load_batch_payload(
                 }
             };
         let file_len = kproof_meta.len();
-        if file_len <= DEFAULT_MAX_KPROOF_FILE_BYTES {
+        if file_len <= limits.max_payload_bytes {
             let mut cur = window_bytes_used.load(std::sync::atomic::Ordering::Relaxed);
             loop {
                 let next = cur.saturating_add(file_len);
-                if cur > 0 && next > max_window_bytes {
+                if cur > 0 && next > limits.max_window_bytes {
                     return BatchPayload::Deferred;
                 }
                 match window_bytes_used.compare_exchange_weak(
@@ -862,9 +893,13 @@ fn load_batch_payload(
             kproof_file,
             kproof_meta,
             &resolved_path,
-            DEFAULT_MAX_KPROOF_FILE_BYTES,
+            limits.max_payload_bytes,
             "kproof_io",
-            "kproof_limit",
+            if limits.custom_quota {
+                "kproof_memory_limit"
+            } else {
+                "kproof_limit"
+            },
         ) {
             Ok(bytes) => {
                 let actual_len = bytes.len() as u64;
@@ -893,6 +928,11 @@ fn map_daemon_kproof_load_error(
     let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     let (outcome, error_msg) = if err.code == "kproof_io" {
         (CheckOutcome::Error, SANITIZED_KPROOF_IO_ERROR.to_string())
+    } else if err.code == "kproof_memory_limit" {
+        (
+            CheckOutcome::Declined,
+            "kproof_memory_limit: kproof file exceeds --max-request-mib quota".to_string(),
+        )
     } else if err.code == "kproof_limit"
         && !kproof_roots.is_empty()
         && (err.detail.contains("file size") || err.detail.contains("file grew"))
@@ -938,6 +978,40 @@ pub(crate) struct KProofDaemonBackend {
     visited_exprs: PagedBitset,
     pub(crate) last_audit_touched_decls: usize,
     pending_merge_delta: Option<ReexportMergeDelta>,
+    max_request_bytes: Option<u64>,
+}
+
+/// Conservative byte estimate for an ephemeral `.kproof` overlay decoded into `arena` since `ckpt`.
+fn estimate_decoded_delta_bytes(
+    arena: &GlobalArena,
+    ckpt: ArenaCheckpoint,
+    extra_decls: usize,
+) -> u64 {
+    let delta_exprs = arena.num_exprs().saturating_sub(ckpt.exprs_len()) as u64;
+    let delta_decls = arena
+        .decls
+        .len()
+        .saturating_sub(ckpt.decls_len)
+        .saturating_add(extra_decls) as u64;
+    let delta_names = arena.names.len().saturating_sub(ckpt.names_len) as u64;
+    let delta_levels = arena.levels.len().saturating_sub(ckpt.levels_len) as u64;
+    let delta_strings = arena
+        .cold_strings
+        .len()
+        .saturating_sub(ckpt.cold_strings_len) as u64;
+    let delta_bignats = arena
+        .cold_bignats
+        .len()
+        .saturating_sub(ckpt.cold_bignats_len) as u64;
+    let delta_bytes = arena.cold_bytes.len().saturating_sub(ckpt.cold_bytes_len) as u64;
+    delta_exprs
+        .saturating_mul(24)
+        .saturating_add(delta_decls.saturating_mul(128))
+        .saturating_add(delta_names.saturating_mul(32))
+        .saturating_add(delta_levels.saturating_mul(16))
+        .saturating_add(delta_strings.saturating_mul(64))
+        .saturating_add(delta_bignats.saturating_mul(64))
+        .saturating_add(delta_bytes.saturating_mul(64))
 }
 
 impl KProofDaemonBackend {
@@ -1012,6 +1086,27 @@ impl KProofDaemonBackend {
             visited_exprs: PagedBitset::default(),
             last_audit_touched_decls: 0,
             pending_merge_delta: None,
+            max_request_bytes: None,
+        }
+    }
+
+    pub(crate) fn with_max_request_mib(mut self, max_request_mib: Option<usize>) -> Self {
+        self.max_request_bytes =
+            max_request_mib.map(|mib| (mib as u64).saturating_mul(1024 * 1024));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_max_request_bytes_for_test(mut self, max_bytes: u64) -> Self {
+        self.max_request_bytes = Some(max_bytes);
+        self
+    }
+
+    #[inline]
+    fn effective_max_payload_bytes(&self) -> (u64, bool) {
+        match self.max_request_bytes {
+            Some(lim) if lim <= DEFAULT_MAX_KPROOF_FILE_BYTES => (lim, true),
+            _ => (DEFAULT_MAX_KPROOF_FILE_BYTES, false),
         }
     }
 
@@ -1079,20 +1174,28 @@ impl KProofDaemonBackend {
         threads_override: Option<usize>,
     ) -> CheckResponse {
         let started = Instant::now();
+        let (max_payload, custom_quota) = self.effective_max_payload_bytes();
         if let Some(inline_bytes) = req.kproof_bytes.as_deref() {
-            if inline_bytes.len() as u64 > DEFAULT_MAX_KPROOF_FILE_BYTES {
+            if inline_bytes.len() as u64 > max_payload {
                 let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                 return CheckResponse {
-                    outcome: CheckOutcome::Rejected,
+                    outcome: if custom_quota {
+                        CheckOutcome::Declined
+                    } else {
+                        CheckOutcome::Rejected
+                    },
                     decls: 0,
                     elapsed_ms,
                     parse_ms: 0,
                     used_axioms: Vec::new(),
                     disallowed_axioms: Vec::new(),
                     taint_reasons: self.base_taint_reasons.clone(),
-                    error: Some(
-                        "kproof_limit: kproof payload exceeds maximum size limit".to_string(),
-                    ),
+                    error: Some(if custom_quota {
+                        "kproof_memory_limit: kproof payload exceeds --max-request-mib quota"
+                            .to_string()
+                    } else {
+                        "kproof_limit: kproof payload exceeds maximum size limit".to_string()
+                    }),
                 };
             }
             return self.check_kproof_from_bytes(req, inline_bytes, started, threads_override);
@@ -1103,6 +1206,8 @@ impl KProofDaemonBackend {
             &self.kproof_roots,
             &self.base_taint_reasons,
             started,
+            max_payload,
+            custom_quota,
         ) {
             Ok(b) => b,
             Err(resp) => return *resp,
@@ -1155,6 +1260,29 @@ impl KProofDaemonBackend {
             .map(|(idx, _)| *idx)
             .collect();
         self.pending_merge_delta = Some(merge_delta);
+
+        if let Some(limit_bytes) = self.max_request_bytes {
+            let est_bytes = (bytes.len() as u64).saturating_add(estimate_decoded_delta_bytes(
+                &self.arena,
+                self.base_ckpt,
+                extra_theorems.len(),
+            ));
+            if est_bytes > limit_bytes {
+                let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                return CheckResponse {
+                    outcome: CheckOutcome::Declined,
+                    decls,
+                    elapsed_ms,
+                    parse_ms,
+                    used_axioms: Vec::new(),
+                    disallowed_axioms: Vec::new(),
+                    taint_reasons: self.base_taint_reasons.clone(),
+                    error: Some(format!(
+                        "kproof_memory_limit: request delta ({est_bytes} bytes) exceeds --max-request-mib quota ({limit_bytes} bytes)"
+                    )),
+                };
+            }
+        }
 
         if let Err(err) = topo_sort_arena_range_with_upgrades(
             &mut self.arena,
@@ -1354,6 +1482,12 @@ impl DaemonBackend for KProofDaemonBackend {
             };
             let kproof_roots = &self.kproof_roots;
             let base_taints = &self.base_taint_reasons;
+            let (max_payload, custom_quota) = self.effective_max_payload_bytes();
+            let io_limits = BatchIoLimits {
+                max_window_bytes: MAX_IO_WINDOW_BYTES,
+                max_payload_bytes: max_payload,
+                custom_quota,
+            };
             let mut results: Vec<Option<BatchPayload>> = (0..win_len).map(|_| None).collect();
             for (local_idx, item) in run_scoped_indexed(
                 "daemon-io",
@@ -1367,7 +1501,7 @@ impl DaemonBackend for KProofDaemonBackend {
                         base_taints,
                         batch_started,
                         &window_bytes_used,
-                        MAX_IO_WINDOW_BYTES,
+                        io_limits,
                     )
                 },
             ) {
@@ -1427,6 +1561,30 @@ impl DaemonBackend for KProofDaemonBackend {
                         continue;
                     }
                 };
+
+                if let Some(limit_bytes) = self.max_request_bytes {
+                    let est_bytes = (bytes.len() as u64).saturating_add(
+                        estimate_decoded_delta_bytes(&self.arena, item_ckpt, decls.len()),
+                    );
+                    if est_bytes > limit_bytes {
+                        self.arena.rollback(item_ckpt);
+                        let elapsed_ms =
+                            batch_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                        responses[req_idx] = Some(CheckResponse {
+                            outcome: CheckOutcome::Declined,
+                            decls: kp_stats.constants as u64,
+                            elapsed_ms,
+                            parse_ms: json_non_neg_f64(kp_stats.parse_ms).round() as u64,
+                            used_axioms: Vec::new(),
+                            disallowed_axioms: Vec::new(),
+                            taint_reasons: self.base_taint_reasons.clone(),
+                            error: Some(format!(
+                                "kproof_memory_limit: request delta ({est_bytes} bytes) exceeds --max-request-mib quota ({limit_bytes} bytes)"
+                            )),
+                        });
+                        continue;
+                    }
+                }
 
                 let eligible = !has_inductive_decls
                     && !decls.is_empty()
@@ -1601,6 +1759,7 @@ pub(crate) fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
     let mut base_modules_label: Vec<String> = cli.olean_modules.clone();
     let mut loaded_snapshot_flags: u32 = 0;
     let mut base_lazy_axioms: Option<LazyAxiomTracker> = None;
+    let effective_session_budget_mib = cli.session_budget_mib.unwrap_or(0);
     let (session, base_stats) = if let Some(snap_path) = cli.snapshot_in.as_deref() {
         let loaded_snap = match load_snapshot_base(
             snap_path,
@@ -1622,7 +1781,12 @@ pub(crate) fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
             Err(err) => exit_for_outcome(&KernelOutcome::Rejected(err)),
         };
         let elided_deps_owned = if (loaded_snap.flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0 {
-            let lm = loaded_snap.lazy_meta.expect("checked above");
+            let Some(lm) = loaded_snap.lazy_meta else {
+                exit_for_outcome(&KernelOutcome::Rejected(KernelError::new(
+                    "SNAPSHOT_LAZY_UNSUPPORTED_IN_DAEMON",
+                    "snapshot flagged with lazy elided proofs is missing lazy metadata",
+                )));
+            };
             base_lazy_axioms = Some(LazyAxiomTracker::from_snapshot_meta(&lm));
             lm.elided_proof_deps
         } else {
@@ -1635,7 +1799,7 @@ pub(crate) fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
         let config = CheckConfig {
             num_threads: eff_threads,
             policy,
-            session_budget_mib: cli.session_budget_mib.unwrap_or(0),
+            session_budget_mib: effective_session_budget_mib,
             ..CheckConfig::default()
         };
         let (session_res, base_stats) =
@@ -1677,7 +1841,7 @@ pub(crate) fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
         let config = CheckConfig {
             num_threads: eff_threads,
             policy,
-            session_budget_mib: cli.session_budget_mib.unwrap_or(0),
+            session_budget_mib: effective_session_budget_mib,
             ..CheckConfig::default()
         };
         let (session_res, base_stats) = V2Session::from_arena(&arena, config);
@@ -1727,7 +1891,8 @@ pub(crate) fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
         base_taint_reasons.clone(),
         kproof_roots,
         base_lazy_axioms,
-    );
+    )
+    .with_max_request_mib(cli.max_request_mib);
 
     let ready_rss_mib = if cli.stats { peak_rss_mib() } else { 0.0 };
 
