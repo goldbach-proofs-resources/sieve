@@ -585,16 +585,16 @@ impl<'a> Machine<'a> {
         Some((op, max_ix))
     }
 
-    /// Helper: run `f α (cons H TL) [extra_arg]` intercepting `List.rec` on `cons H TL`
-    /// and verify `f α (cons H TL) extra ≡ K[List.rec α m z s (cons H TL)] extra`, where
+    /// Helper: run `f α list_arg extra_args...` intercepting `List.rec` on `list_arg`
+    /// and verify `f α list_arg extra... ≡ K[List.rec α m z s list_arg] extra...`, where
     /// `K[x] = x.0` (`is_brec_on = true`) or `K[x] = x` (`is_brec_on = false`).
     /// Returns `(is_brec_on, minor_nil, minor_cons)` inside the live probe machine `m`.
     pub(super) fn probe_list_rec_wrapper(
         m: &mut Machine<'_>,
         name: Name,
         alpha: T,
-        cons_htl: T,
-        extra_arg: Option<T>,
+        list_arg: T,
+        extra_args: &[T],
     ) -> Option<(bool, T, T)> {
         let rec_out = m.alloc(Cell::Empty)?;
         m.s.args.clear();
@@ -603,42 +603,73 @@ impl<'a> Machine<'a> {
         m.update = 0;
         m.stop_atom = 0;
         m.captured_minors = None;
-        m.rec_intercept = Some((m.prim.list_rec, cons_htl, rec_out));
-        if let Some(ex) = extra_arg {
+        m.rec_intercept = Some((m.prim.list_rec, list_arg, rec_out));
+        for &ex in extra_args.iter().rev() {
             m.s.args.push(ex);
         }
-        m.s.args.push(cons_htl);
+        m.s.args.push(list_arg);
         m.s.args.push(alpha);
         let _ = m.drive::<true>(Control::Atom(SYM_TAG | name));
         let (minor_nil, minor_cons) = m.captured_minors?;
         if m.stop_atom != rec_out {
             return None;
         }
-        // Case A: `List.brecOn` style (`frames == [Need::Project(0)]` with `extra_arg` below frame).
+        // Case A: `List.brecOn` style (`frames == [Need::Project(0)]` with `extra_args` below frame).
         if m.s.frames.len() == 1
             && matches!(m.s.frames[0].need, Need::Project(0))
             && m.s.args.len() == m.base
         {
             let below = &m.s.args[m.s.frames[0].base..m.base];
-            let args_ok = match extra_arg {
-                None => below.is_empty(),
-                Some(ex) => below.len() == 1 && m.deref(below[0]) == ex,
-            };
+            let args_ok = below.len() == extra_args.len()
+                && below
+                    .iter()
+                    .zip(extra_args.iter().rev())
+                    .all(|(&b, &ex)| m.deref(b) == ex);
             if args_ok {
                 return Some((true, minor_nil, minor_cons));
             }
         }
         // Case B: direct `List.rec` style (`frames.is_empty()`).
         if m.s.frames.is_empty() {
-            let args_ok = match extra_arg {
-                None => m.s.args.is_empty(),
-                Some(ex) => m.s.args.len() == 1 && m.deref(m.s.args[0]) == ex,
-            };
+            let args_ok = m.s.args.len() == extra_args.len()
+                && m.s
+                    .args
+                    .iter()
+                    .zip(extra_args.iter().rev())
+                    .all(|(&b, &ex)| m.deref(b) == ex);
             if args_ok {
                 return Some((false, minor_nil, minor_cons));
             }
         }
         None
+    }
+
+    fn probe_matches_opaque(m: &mut Machine<'_>, t: T, expected: T) -> bool {
+        let d = m.deref(t);
+        if d == expected {
+            return true;
+        }
+        m.s.args.clear();
+        m.s.frames.clear();
+        m.base = 0;
+        m.update = 0;
+        m.stop_atom = 0;
+        let _ = m.drive::<true>(Control::Atom(d));
+        m.stop_atom == expected && m.s.frames.is_empty() && m.s.args.is_empty()
+    }
+
+    fn probe_matches_imm(m: &mut Machine<'_>, t: T, expected: T) -> bool {
+        let d = m.deref(t);
+        if d == expected {
+            return true;
+        }
+        m.s.args.clear();
+        m.s.frames.clear();
+        m.base = 0;
+        m.update = 0;
+        m.stop_atom = 0;
+        m.drive::<true>(Control::Atom(d))
+            .is_some_and(|v| m.deref(v) == expected)
     }
 
     pub(super) fn verify_list_length(
@@ -687,7 +718,7 @@ impl<'a> Machine<'a> {
         let tl_out = m.alloc(Cell::Empty)?;
         let cons_htl = m.alloc(Cell::Data2(self.prim.list_cons, h_out, tl_out))?;
         let (is_brec, minor_nil, minor_cons) =
-            Self::probe_list_rec_wrapper(&mut m, name, alpha, cons_htl, None)?;
+            Self::probe_list_rec_wrapper(&mut m, name, alpha, cons_htl, &[])?;
         if is_brec {
             max_ix = max_ix.max(self.verify_canonical_pprod()?);
         }
@@ -809,7 +840,7 @@ impl<'a> Machine<'a> {
         let idx_out = m.alloc(Cell::Empty)?;
         let cons_htl = m.alloc(Cell::Data2(self.prim.list_cons, h_out, tl_out))?;
         let (is_brec, minor_nil, minor_cons) =
-            Self::probe_list_rec_wrapper(&mut m, name, alpha, cons_htl, Some(idx_out))?;
+            Self::probe_list_rec_wrapper(&mut m, name, alpha, cons_htl, &[idx_out])?;
         if is_brec {
             max_ix = max_ix.max(self.verify_canonical_pprod()?);
         }
@@ -912,7 +943,7 @@ impl<'a> Machine<'a> {
         let fin_out = m.alloc(Cell::Empty)?;
         let cons_htl = m.alloc(Cell::Data2(self.prim.list_cons, h_out, tl_out))?;
         let (is_brec, _minor_nil, minor_cons) =
-            Self::probe_list_rec_wrapper(&mut m, name, alpha, cons_htl, Some(fin_out))?;
+            Self::probe_list_rec_wrapper(&mut m, name, alpha, cons_htl, &[fin_out])?;
         if is_brec {
             max_ix = max_ix.max(self.verify_canonical_pprod()?);
         }
@@ -1105,7 +1136,7 @@ impl<'a> Machine<'a> {
         let pf_out = m.alloc(Cell::Empty)?;
         let cons_htl = m.alloc(Cell::Data2(self.prim.list_cons, h_out, tl_out))?;
         let (is_brec, _minor_nil, minor_cons) =
-            Self::probe_list_rec_wrapper(&mut m, name, alpha, cons_htl, Some(pf_out))?;
+            Self::probe_list_rec_wrapper(&mut m, name, alpha, cons_htl, &[pf_out])?;
         if is_brec {
             max_ix = max_ix.max(self.verify_canonical_pprod()?);
         }
@@ -1156,6 +1187,287 @@ impl<'a> Machine<'a> {
         }
         max_ix = max_ix.max(m.max_decl_seen);
         Some((StdlibOp::ListGetLast, max_ix))
+    }
+
+    pub(super) fn verify_list_concat(
+        &self,
+        name: Name,
+        probe_scratch: &mut ComputeScratch,
+    ) -> Option<(StdlibOp, u32)> {
+        let mut max_ix = self.verify_canonical_list(probe_scratch)?;
+        let nil_t = DATA0_TAG | self.prim.list_nil;
+        let cons_n = self.prim.list_cons;
+        // 1. Base case: `List.concat α List.nil A ≡ List.cons A List.nil`.
+        {
+            let mut m = Machine::new_symbolic_probe(
+                self.p,
+                self.prim,
+                self.naturals,
+                self.limit,
+                probe_scratch,
+                256,
+                SymMode::Stdlib,
+            );
+            let alpha = m.alloc(Cell::Empty)?;
+            let a_op = m.alloc(Cell::Empty)?;
+            m.s.args.extend_from_slice(&[a_op, nil_t, alpha]);
+            let res = m.drive::<true>(Control::Atom(SYM_TAG | name))?;
+            let res_d = m.deref(res);
+            if (res_d & KIND) != 0 || res_d == 0 {
+                return None;
+            }
+            let Cell::Data2(c, hd, tl) = m.s.cells[res_d as usize] else {
+                return None;
+            };
+            if c != cons_n
+                || !Self::probe_matches_opaque(&mut m, hd, a_op)
+                || !Self::probe_matches_imm(&mut m, tl, nil_t)
+            {
+                return None;
+            }
+            max_ix = max_ix.max(m.max_decl_seen);
+        }
+        // 2. Universal symbolic induction wrapper + `minor_nil` + `minor_cons`.
+        let mut m = Machine::new_symbolic_probe(
+            self.p,
+            self.prim,
+            self.naturals,
+            self.limit,
+            probe_scratch,
+            1024,
+            SymMode::Stdlib,
+        );
+        let alpha = m.alloc(Cell::Empty)?;
+        let xs_op = m.alloc(Cell::Empty)?;
+        let a_out = m.alloc(Cell::Empty)?;
+        let (is_brec, minor_nil, minor_cons) =
+            Self::probe_list_rec_wrapper(&mut m, name, alpha, xs_op, &[a_out])?;
+        if is_brec {
+            max_ix = max_ix.max(self.verify_canonical_pprod()?);
+        }
+        // 2a. `K[minor_nil] A2 ≡ List.cons A2 List.nil`.
+        let a2 = m.alloc(Cell::Empty)?;
+        m.s.args.clear();
+        m.s.frames.clear();
+        m.base = 0;
+        m.update = 0;
+        m.stop_atom = 0;
+        m.rec_intercept = None;
+        m.s.args.push(a2);
+        if is_brec {
+            m.push_frame(Need::Project(0));
+        }
+        let r_nil = m.drive::<true>(Control::Atom(minor_nil))?;
+        let r_nil_d = m.deref(r_nil);
+        if (r_nil_d & KIND) != 0 || r_nil_d == 0 {
+            return None;
+        }
+        let Cell::Data2(c_nil, nil_hd, nil_tl) = m.s.cells[r_nil_d as usize] else {
+            return None;
+        };
+        if c_nil != cons_n
+            || !Self::probe_matches_opaque(&mut m, nil_hd, a2)
+            || !Self::probe_matches_imm(&mut m, nil_tl, nil_t)
+        {
+            return None;
+        }
+        // 2b. `K[minor_cons H2 TL2 IH_CELL] A3 ≡ List.cons H2 (IH_VAL A3)`.
+        let h2 = m.alloc(Cell::Empty)?;
+        let tl2 = m.alloc(Cell::Empty)?;
+        let ih_val = m.alloc(Cell::Empty)?;
+        let ih_cell = if is_brec {
+            let below = m.alloc(Cell::Empty)?;
+            m.alloc(Cell::Data2(self.prim.pprod_mk, ih_val, below))?
+        } else {
+            ih_val
+        };
+        let a3 = m.alloc(Cell::Empty)?;
+        m.s.args.clear();
+        m.s.frames.clear();
+        m.base = 0;
+        m.update = 0;
+        m.stop_atom = 0;
+        m.s.args.push(a3);
+        if is_brec {
+            m.push_frame(Need::Project(0));
+        }
+        m.s.args.extend_from_slice(&[ih_cell, tl2, h2]);
+        let r_cons = m.drive::<true>(Control::Atom(minor_cons))?;
+        let r_cons_d = m.deref(r_cons);
+        if (r_cons_d & KIND) != 0 || r_cons_d == 0 {
+            return None;
+        }
+        let Cell::Data2(c_cons, cons_hd, cons_tl) = m.s.cells[r_cons_d as usize] else {
+            return None;
+        };
+        if c_cons != cons_n || !Self::probe_matches_opaque(&mut m, cons_hd, h2) {
+            return None;
+        }
+        m.s.args.clear();
+        m.s.frames.clear();
+        m.base = 0;
+        m.update = 0;
+        m.stop_atom = 0;
+        let _ = m.drive::<true>(Control::Atom(cons_tl));
+        if m.stop_atom != ih_val || !m.s.frames.is_empty() || m.s.args.len() != 1 {
+            return None;
+        }
+        let ih_arg = m.s.args[0];
+        if !Self::probe_matches_opaque(&mut m, ih_arg, a3) {
+            return None;
+        }
+        max_ix = max_ix.max(m.max_decl_seen);
+        Some((StdlibOp::ListConcat, max_ix))
+    }
+
+    pub(super) fn verify_list_set(
+        &self,
+        name: Name,
+        probe_scratch: &mut ComputeScratch,
+    ) -> Option<(StdlibOp, u32)> {
+        if !self.has_canonical_nat() {
+            return None;
+        }
+        let mut max_ix = self.verify_canonical_list(probe_scratch)?;
+        let nat_ix = *self.p.by_name.get(self.prim.nat as usize)?;
+        max_ix = max_ix.max(nat_ix);
+        let nil_t = DATA0_TAG | self.prim.list_nil;
+        let cons_n = self.prim.list_cons;
+        // 1. Base case: `List.set α List.nil IDX V ≡ List.nil` for any opaque `IDX, V`.
+        {
+            let mut m = Machine::new_symbolic_probe(
+                self.p,
+                self.prim,
+                self.naturals,
+                self.limit,
+                probe_scratch,
+                256,
+                SymMode::Stdlib,
+            );
+            let alpha = m.alloc(Cell::Empty)?;
+            let idx_op = m.alloc(Cell::Empty)?;
+            let v_op = m.alloc(Cell::Empty)?;
+            m.s.args.extend_from_slice(&[v_op, idx_op, nil_t, alpha]);
+            let res = m.drive::<true>(Control::Atom(SYM_TAG | name))?;
+            if m.deref(res) != nil_t {
+                return None;
+            }
+            max_ix = max_ix.max(m.max_decl_seen);
+        }
+        // 2. Universal symbolic induction wrapper + `minor_nil` + step `0` + step `succ K`.
+        let mut m = Machine::new_symbolic_probe(
+            self.p,
+            self.prim,
+            self.naturals,
+            self.limit,
+            probe_scratch,
+            1024,
+            SymMode::Stdlib,
+        );
+        let alpha = m.alloc(Cell::Empty)?;
+        let xs_op = m.alloc(Cell::Empty)?;
+        let idx_out = m.alloc(Cell::Empty)?;
+        let v_out = m.alloc(Cell::Empty)?;
+        let (is_brec, minor_nil, minor_cons) =
+            Self::probe_list_rec_wrapper(&mut m, name, alpha, xs_op, &[idx_out, v_out])?;
+        if is_brec {
+            max_ix = max_ix.max(self.verify_canonical_pprod()?);
+        }
+        // 2a. `K[minor_nil] IDX2 V2 ≡ List.nil`.
+        let idx2 = m.alloc(Cell::Empty)?;
+        let v2 = m.alloc(Cell::Empty)?;
+        m.s.args.clear();
+        m.s.frames.clear();
+        m.base = 0;
+        m.update = 0;
+        m.stop_atom = 0;
+        m.rec_intercept = None;
+        m.s.args.extend_from_slice(&[v2, idx2]);
+        if is_brec {
+            m.push_frame(Need::Project(0));
+        }
+        let r_nil = m.drive::<true>(Control::Atom(minor_nil))?;
+        if m.deref(r_nil) != nil_t {
+            return None;
+        }
+        // 2b. `K[minor_cons H2 TL2 IH_CELL] 0 V3 ≡ List.cons V3 TL2`.
+        let h2 = m.alloc(Cell::Empty)?;
+        let tl2 = m.alloc(Cell::Empty)?;
+        let ih_val = m.alloc(Cell::Empty)?;
+        let ih_cell = if is_brec {
+            let below = m.alloc(Cell::Empty)?;
+            m.alloc(Cell::Data2(self.prim.pprod_mk, ih_val, below))?
+        } else {
+            ih_val
+        };
+        let v3 = m.alloc(Cell::Empty)?;
+        m.s.args.clear();
+        m.s.frames.clear();
+        m.base = 0;
+        m.update = 0;
+        m.stop_atom = 0;
+        m.s.args.extend_from_slice(&[v3, NUM_TAG]);
+        if is_brec {
+            m.push_frame(Need::Project(0));
+        }
+        m.s.args.extend_from_slice(&[ih_cell, tl2, h2]);
+        let r_zero = m.drive::<true>(Control::Atom(minor_cons))?;
+        let r_zero_d = m.deref(r_zero);
+        if (r_zero_d & KIND) != 0 || r_zero_d == 0 {
+            return None;
+        }
+        let Cell::Data2(c_zero, z_hd, z_tl) = m.s.cells[r_zero_d as usize] else {
+            return None;
+        };
+        if c_zero != cons_n
+            || !Self::probe_matches_opaque(&mut m, z_hd, v3)
+            || !Self::probe_matches_opaque(&mut m, z_tl, tl2)
+        {
+            return None;
+        }
+        // 2c. `K[minor_cons H2 TL2 IH_CELL] (succ K_OP) V4 ≡ List.cons H2 (IH_VAL K_OP V4)`.
+        let k_op = m.alloc(Cell::Empty)?;
+        let succ_k = m.alloc(Cell::Data1(self.prim.succ, k_op))?;
+        let v4 = m.alloc(Cell::Empty)?;
+        m.s.args.clear();
+        m.s.frames.clear();
+        m.base = 0;
+        m.update = 0;
+        m.stop_atom = 0;
+        m.s.args.extend_from_slice(&[v4, succ_k]);
+        if is_brec {
+            m.push_frame(Need::Project(0));
+        }
+        m.s.args.extend_from_slice(&[ih_cell, tl2, h2]);
+        let r_succ = m.drive::<true>(Control::Atom(minor_cons))?;
+        let r_succ_d = m.deref(r_succ);
+        if (r_succ_d & KIND) != 0 || r_succ_d == 0 {
+            return None;
+        }
+        let Cell::Data2(c_succ, s_hd, s_tl) = m.s.cells[r_succ_d as usize] else {
+            return None;
+        };
+        if c_succ != cons_n || !Self::probe_matches_opaque(&mut m, s_hd, h2) {
+            return None;
+        }
+        m.s.args.clear();
+        m.s.frames.clear();
+        m.base = 0;
+        m.update = 0;
+        m.stop_atom = 0;
+        let _ = m.drive::<true>(Control::Atom(s_tl));
+        if m.stop_atom != ih_val || !m.s.frames.is_empty() || m.s.args.len() != 2 {
+            return None;
+        }
+        let ih_arg_k = m.s.args[1];
+        let ih_arg_v = m.s.args[0];
+        if !Self::probe_matches_opaque(&mut m, ih_arg_k, k_op)
+            || !Self::probe_matches_opaque(&mut m, ih_arg_v, v4)
+        {
+            return None;
+        }
+        max_ix = max_ix.max(m.max_decl_seen);
+        Some((StdlibOp::ListSet, max_ix))
     }
 
     pub(super) fn verify_nat_log2(
@@ -1300,6 +1612,8 @@ impl<'a> Machine<'a> {
             StdlibCandidate::ListGet => self.verify_list_get(name, &mut probe_scratch),
             StdlibCandidate::ListGetBang => self.verify_list_get_bang(name, &mut probe_scratch),
             StdlibCandidate::ListGetLast => self.verify_list_get_last(name, &mut probe_scratch),
+            StdlibCandidate::ListConcat => self.verify_list_concat(name, &mut probe_scratch),
+            StdlibCandidate::ListSet => self.verify_list_set(name, &mut probe_scratch),
             StdlibCandidate::NatLog2 => self.verify_nat_log2(name, &mut probe_scratch),
         };
         self.s.probe_scratch = Some(probe_scratch);
@@ -1522,6 +1836,63 @@ impl<'a> Machine<'a> {
                 let l = self.s.args.pop()?;
                 let _h = self.s.args.pop()?;
                 Some(Some(self.step_list_get_last(l, 0)?))
+            }
+            StdlibOp::ListConcat => {
+                if arity < 3 {
+                    return Some(None);
+                }
+                let _alpha = self.s.args.pop()?;
+                let raw_xs = self.s.args.pop()?;
+                let elem = self.s.args.pop()?;
+                let xs = self.deref(raw_xs);
+                let nil_t = DATA0_TAG | self.prim.list_nil;
+                let known_len = if xs == nil_t {
+                    1
+                } else if (xs & KIND) == 0 && xs != 0 {
+                    if let Cell::ListSnoc(_, _, kl) = self.s.cells[xs as usize] {
+                        if kl != 0 {
+                            kl.checked_add(1).unwrap_or(0)
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                let cell = self.alloc(Cell::ListSnoc(xs, elem, known_len))?;
+                Some(Some(Control::Atom(cell)))
+            }
+            StdlibOp::ListSet => {
+                if arity < 4 {
+                    return Some(None);
+                }
+                let _alpha = self.s.args.pop()?;
+                let l = self.s.args.pop()?;
+                let raw_i = self.s.args.pop()?;
+                let v = self.s.args.pop()?;
+                let ld = self.deref(l);
+                let nil_t = DATA0_TAG | self.prim.list_nil;
+                if ld == nil_t {
+                    return Some(Some(Control::Atom(nil_t)));
+                }
+                let i = self.deref(raw_i);
+                if let Some(idx64) = self.as_u64(i) {
+                    let idx = u32::try_from(idx64).ok()?;
+                    let prefix_start = self.s.args.len();
+                    return Some(Some(self.step_list_set_loop(
+                        ld,
+                        idx,
+                        v,
+                        ld,
+                        prefix_start,
+                    )?));
+                }
+                self.s.args.push(v);
+                self.s.args.push(ld);
+                self.push_frame(Need::StdlibListSetIdx);
+                Some(Some(Control::Atom(i)))
             }
             StdlibOp::NatLog2 => {
                 if arity < 1 {

@@ -106,6 +106,7 @@ const SPECIAL_PATHS: &[&[&str]] = &[
     &["List", "toByteArray"],
     &["List", "toByteArray", "loop"],
     &["List", "utf8Encode"],
+    &["List", "set"],
     &["Decidable"],
     &["Decidable", "intro"],
     &["Decidable", "isFalse"],

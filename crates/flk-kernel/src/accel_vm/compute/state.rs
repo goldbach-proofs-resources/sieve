@@ -228,6 +228,9 @@ pub(super) enum Cell {
     /// Certified `Nat -> Nat` additive translation closure `λ a => Nat.add a delta`
     /// (where `delta` is a concrete `Nat` WHNF); folds iterated self-composition in O(n) steps.
     NatTrans(T),
+    /// Lazy O(1) snoc list `List.concat xs elem` (`(xs, elem, known_len)` where `known_len > 0`
+    /// certifies a finite `List.nil`-rooted spine of exact length `known_len`, and `0` means unknown).
+    ListSnoc(T, T, u32),
     Alias(T),
     Moved(T),
     Busy,
@@ -284,6 +287,14 @@ pub(super) enum Need {
     StdlibListGetWalk(u32),
     /// Verified `List.getLast` continuing after forcing a list spine thunk (`prev_hd` is GC-rooted).
     StdlibListLast(T),
+    /// Flattening a `Cell::ListSnoc` chain after forcing its base spine thunk (`deep_id` is GC-rooted;
+    /// `orig` stays on top of `self.s.args`).
+    FlattenListSnoc(T),
+    /// Verified `List.set` waiting on `idx : Nat` (`v` and `l` stay on `self.s.args`).
+    StdlibListSetIdx,
+    /// Verified `List.set` continuing after forcing a list spine thunk (`[h_0..h_{k-1}, orig, v, NUM_TAG|k]`
+    /// stay on `self.s.args`).
+    StdlibListSetWalk(u32),
     /// Verified `Nat.log2` waiting on `n : Nat`.
     StdlibNatLog2,
     /// Certified Lean 4.38 (`v320`) `ByteArray.size` waiting on its `ByteArray` argument
@@ -413,6 +424,8 @@ pub(super) enum StdlibOp {
     ListGetBang,
     ListGetOpt,
     ListGetLast,
+    ListConcat,
+    ListSet,
     NatLog2,
 }
 
@@ -815,6 +828,8 @@ pub(crate) struct ComputeScratch {
     pub(super) sparse_pos_buf: Vec<u32>,
     /// Last slab ID known to be dense (`min_gap == 0`, cleared on GC) to skip repeated mask checks.
     pub(super) last_dense_slab_id: u32,
+    /// Reusable scratch buffer for transient `Cell::ListSnoc` flattening (never held across GC).
+    pub(super) list_scratch: Vec<T>,
     /// Direct-mapped 8-slot `(list_head, idx, cons_node)` walk cursor cache (cleared on GC).
     pub(super) list_walk_cache: [(T, u32, T); 8],
     /// Direct-mapped 8-slot `(list_head, length)` cache (cleared on GC).
@@ -871,6 +886,7 @@ impl ComputeScratch {
             sparse_pos_scratch: Vec::new(),
             sparse_pos_buf: Vec::new(),
             last_dense_slab_id: u32::MAX,
+            list_scratch: Vec::new(),
             list_walk_cache: [(0, 0, 0); 8],
             list_len_cache: [(0, 0); 8],
             session_valid: false,
@@ -925,6 +941,7 @@ impl Default for ComputeScratch {
             sparse_pos_scratch: Vec::new(),
             sparse_pos_buf: Vec::new(),
             last_dense_slab_id: u32::MAX,
+            list_scratch: Vec::new(),
             list_walk_cache: [(0, 0, 0); 8],
             list_len_cache: [(0, 0); 8],
             session_valid: false,
@@ -992,6 +1009,7 @@ impl ComputeScratch {
             self.sparse_pos_buf = Vec::new();
         }
         self.last_dense_slab_id = u32::MAX;
+        self.list_scratch.clear();
         self.list_walk_cache = [(0, 0, 0); 8];
         self.list_len_cache = [(0, 0); 8];
         if self.mask_cache.len() > 4_096 {
@@ -1065,6 +1083,10 @@ impl ComputeScratch {
             self.sparse_pos_buf = Vec::new();
         }
         self.last_dense_slab_id = u32::MAX;
+        self.list_scratch.clear();
+        if self.list_scratch.capacity() > 16_384 {
+            self.list_scratch = Vec::new();
+        }
         self.list_walk_cache = [(0, 0, 0); 8];
         self.list_len_cache = [(0, 0); 8];
         self.args.clear();

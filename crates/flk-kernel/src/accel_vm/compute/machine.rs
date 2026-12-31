@@ -802,6 +802,7 @@ impl<'a> Machine<'a> {
             | Cell::Ones(_)
             | Cell::Inverted(..)
             | Cell::NatTrans(_)
+            | Cell::ListSnoc(..)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -846,6 +847,7 @@ impl<'a> Machine<'a> {
             | Cell::Ones(_)
             | Cell::Inverted(..)
             | Cell::NatTrans(_)
+            | Cell::ListSnoc(..)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -889,6 +891,7 @@ impl<'a> Machine<'a> {
             | Cell::Ones(_)
             | Cell::Inverted(..)
             | Cell::NatTrans(_)
+            | Cell::ListSnoc(..)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -926,6 +929,7 @@ impl<'a> Machine<'a> {
             | Cell::Ones(_)
             | Cell::Inverted(..)
             | Cell::NatTrans(_)
+            | Cell::ListSnoc(..)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -997,6 +1001,7 @@ impl<'a> Machine<'a> {
             | Cell::Wide(_)
             | Cell::Bytes(_)
             | Cell::NatTrans(_)
+            | Cell::ListSnoc(..)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -1067,6 +1072,7 @@ impl<'a> Machine<'a> {
             | Cell::Wide(_)
             | Cell::Bytes(_)
             | Cell::NatTrans(_)
+            | Cell::ListSnoc(..)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -1179,6 +1185,7 @@ impl<'a> Machine<'a> {
             | Cell::Ones(_)
             | Cell::Inverted(..)
             | Cell::NatTrans(_)
+            | Cell::ListSnoc(..)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -1490,6 +1497,9 @@ impl<'a> Machine<'a> {
             | Need::StdlibListGetIdx
             | Need::StdlibListGetWalk(_)
             | Need::StdlibListLast(_)
+            | Need::FlattenListSnoc(_)
+            | Need::StdlibListSetIdx
+            | Need::StdlibListSetWalk(_)
             | Need::StdlibNatLog2
             | Need::ByteArraySize(_)
             | Need::ByteArrayGetArr(_)
@@ -1665,6 +1675,29 @@ impl<'a> Machine<'a> {
             }
             Need::StdlibListGetWalk(rem) => self.step_list_get(val, rem),
             Need::StdlibListLast(prev_hd) => self.step_list_get_last(val, prev_hd),
+            Need::FlattenListSnoc(deep_id) => self.continue_flatten_list_snoc(deep_id, val),
+            Need::StdlibListSetIdx => {
+                let l = self.s.args.pop()?;
+                let v = self.s.args.pop()?;
+                let idx = u32::try_from(self.as_u64(val)?).ok()?;
+                let prefix_start = self.s.args.len();
+                self.step_list_set_loop(l, idx, v, l, prefix_start)
+            }
+            Need::StdlibListSetWalk(rem) => {
+                let k_tag = self.s.args.pop()?;
+                if (k_tag & KIND) != NUM_TAG {
+                    return None;
+                }
+                let k = (k_tag & ID_MASK) as usize;
+                let new_val = self.s.args.pop()?;
+                let orig_list = self.s.args.pop()?;
+                let prefix_start = self.s.args.len().checked_sub(k)?;
+                if prefix_start < self.base {
+                    return None;
+                }
+                let orig_list = if k == 0 { self.deref(val) } else { orig_list };
+                self.step_list_set_loop(val, rem, new_val, orig_list, prefix_start)
+            }
             Need::StdlibNatLog2 => {
                 let bits = self.nat_bit_len(val)?;
                 let res = self.num(bits.saturating_sub(1))?;
@@ -1822,11 +1855,283 @@ impl<'a> Machine<'a> {
             | Cell::Slot(..)
             | Cell::Evacuated(..)
             | Cell::NatTrans(_)
+            | Cell::ListSnoc(..)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
             | Cell::Empty => None,
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn is_reducible(&self, t: T) -> bool {
+        let kind = t & KIND;
+        if kind == SYM_TAG {
+            return true;
+        }
+        if kind != 0 || t == 0 {
+            return false;
+        }
+        matches!(
+            self.s.cells[t as usize],
+            Cell::Thunk(..) | Cell::App(..) | Cell::Proj(..) | Cell::Alias(..)
+        )
+    }
+
+    /// Flatten a `Cell::ListSnoc` chain starting at `orig` into a `Cell::Data2(list_cons, ...)`
+    /// spine, aliasing `orig -> cons_head` in place without mutating intermediate `ListSnoc`s
+    /// and without forcing any lazy tail thunk past already-forced `cons` cells.
+    ///
+    /// Returns `Ok(cons_head)` immediately when the base spine is `List.nil` or `List.cons`;
+    /// returns `Err((deep_id, base_thunk))` when `base_thunk` must be forced via
+    /// `Need::FlattenListSnoc(deep_id)`; returns `None` when stuck or out of fuel/capacity.
+    #[inline(never)]
+    pub(super) fn flatten_list_snoc_step(&mut self, orig: T) -> Option<Result<T, (T, T)>> {
+        let orig = self.deref(orig);
+        let nil_t = DATA0_TAG | self.prim.list_nil;
+        let cons_n = self.prim.list_cons;
+        if (orig & KIND) != 0 || orig == 0 {
+            return None;
+        }
+        if let Cell::Data2(c, _, _) = self.s.cells[orig as usize] {
+            if c == cons_n {
+                return Some(Ok(orig));
+            }
+        }
+        let mut scratch = std::mem::take(&mut self.s.list_scratch);
+        scratch.clear();
+        let mut cur = orig;
+        let mut deep_id = 0u32;
+        while (cur & KIND) == 0 && cur != 0 {
+            if let Cell::ListSnoc(xs, elem, _) = self.s.cells[cur as usize] {
+                deep_id = cur;
+                scratch.push(elem);
+                cur = self.deref(xs);
+            } else {
+                break;
+            }
+        }
+        let snoc_count = scratch.len();
+        if snoc_count == 0 {
+            self.s.list_scratch = scratch;
+            return None;
+        }
+        if self.fuel < snoc_count as u64 {
+            self.s.list_scratch = scratch;
+            return None;
+        }
+        self.fuel -= snoc_count as u64;
+
+        if cur == nil_t {
+            let mut acc = nil_t;
+            for &e in &scratch[..snoc_count] {
+                let Some(c) = self.alloc(Cell::Data2(cons_n, e, acc)) else {
+                    self.s.list_scratch = scratch;
+                    return None;
+                };
+                acc = c;
+            }
+            self.s.list_scratch = scratch;
+            self.s.cells[orig as usize] = Cell::Alias(acc);
+            if snoc_count >= 8 && snoc_count <= u32::MAX as usize {
+                let slot = (acc.wrapping_mul(0x9e37_79b1) >> 29) as usize;
+                self.s.list_len_cache[slot] = (acc, snoc_count as u32);
+            }
+            return Some(Ok(acc));
+        }
+
+        if (cur & KIND) == 0 && cur != 0 {
+            if let Cell::Data2(c, _, _) = self.s.cells[cur as usize] {
+                if c == cons_n {
+                    let prefix_start = snoc_count;
+                    let mut tail = cur;
+                    while (tail & KIND) == 0 && tail != 0 {
+                        if let Cell::Data2(tc, hd, tl) = self.s.cells[tail as usize] {
+                            if tc == cons_n {
+                                scratch.push(hd);
+                                tail = self.deref(tl);
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    let prefix_len = scratch.len() - prefix_start;
+                    if self.fuel < prefix_len as u64 {
+                        self.s.list_scratch = scratch;
+                        return None;
+                    }
+                    self.fuel -= prefix_len as u64;
+                    let mut acc = if tail == nil_t {
+                        let mut a = nil_t;
+                        for &e in &scratch[..snoc_count] {
+                            let Some(cell) = self.alloc(Cell::Data2(cons_n, e, a)) else {
+                                self.s.list_scratch = scratch;
+                                return None;
+                            };
+                            a = cell;
+                        }
+                        a
+                    } else {
+                        let mut a = tail;
+                        let mut cur_kl = if (a & KIND) == 0 && a != 0 {
+                            if let Cell::ListSnoc(_, _, kl) = self.s.cells[a as usize] {
+                                kl
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        };
+                        for &e in scratch[..snoc_count].iter().rev() {
+                            cur_kl = if cur_kl != 0 {
+                                cur_kl.checked_add(1).unwrap_or(0)
+                            } else {
+                                0
+                            };
+                            let Some(cell) = self.alloc(Cell::ListSnoc(a, e, cur_kl)) else {
+                                self.s.list_scratch = scratch;
+                                return None;
+                            };
+                            a = cell;
+                        }
+                        a
+                    };
+                    for &h in scratch[prefix_start..].iter().rev() {
+                        let Some(cell) = self.alloc(Cell::Data2(cons_n, h, acc)) else {
+                            self.s.list_scratch = scratch;
+                            return None;
+                        };
+                        acc = cell;
+                    }
+                    let total_len = prefix_len + snoc_count;
+                    self.s.list_scratch = scratch;
+                    self.s.cells[orig as usize] = Cell::Alias(acc);
+                    if tail == nil_t && total_len >= 8 && total_len <= u32::MAX as usize {
+                        let slot = (acc.wrapping_mul(0x9e37_79b1) >> 29) as usize;
+                        self.s.list_len_cache[slot] = (acc, total_len as u32);
+                    }
+                    return Some(Ok(acc));
+                }
+            }
+        }
+
+        self.s.list_scratch = scratch;
+        if self.is_reducible(cur) {
+            Some(Err((deep_id, cur)))
+        } else {
+            None
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn continue_flatten_list_snoc(
+        &mut self,
+        deep_id: T,
+        base_val: T,
+    ) -> Option<Control> {
+        let deep_id = self.deref(deep_id);
+        let base_val = self.deref(base_val);
+        let nil_t = DATA0_TAG | self.prim.list_nil;
+        if (deep_id & KIND) != 0 || deep_id == 0 {
+            return None;
+        }
+        if let Cell::ListSnoc(_, deep_elem, _) = self.s.cells[deep_id as usize] {
+            let new_kl = if base_val == nil_t {
+                1
+            } else if (base_val & KIND) == 0 && base_val != 0 {
+                if let Cell::ListSnoc(_, _, kl) = self.s.cells[base_val as usize] {
+                    if kl != 0 {
+                        kl.checked_add(1).unwrap_or(0)
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            self.s.cells[deep_id as usize] = Cell::ListSnoc(base_val, deep_elem, new_kl);
+        }
+        // If `base_val` is itself another `ListSnoc` chain whose own base is a reducible thunk,
+        // walk ONLY from `base_val` (O(1) per lazy snoc!) while keeping `orig` on `self.s.args`.
+        if (base_val & KIND) == 0 && base_val != 0 {
+            let mut cur = base_val;
+            let mut next_deep = 0u32;
+            while (cur & KIND) == 0 && cur != 0 {
+                if let Cell::ListSnoc(xs, _, _) = self.s.cells[cur as usize] {
+                    next_deep = cur;
+                    cur = self.deref(xs);
+                } else {
+                    break;
+                }
+            }
+            if next_deep != 0 && self.is_reducible(cur) {
+                self.push_frame(Need::FlattenListSnoc(next_deep));
+                return Some(Control::Atom(cur));
+            }
+        }
+        let orig = self.s.args.pop()?;
+        match self.flatten_list_snoc_step(orig)? {
+            Ok(cons_head) => Some(Control::Atom(cons_head)),
+            Err((next_deep, next_base)) => {
+                self.s.args.push(orig);
+                self.push_frame(Need::FlattenListSnoc(next_deep));
+                Some(Control::Atom(next_base))
+            }
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn drive_flatten_list_snoc(&mut self, orig: T) -> Option<T> {
+        match self.flatten_list_snoc_step(orig)? {
+            Ok(cons_head) => Some(cons_head),
+            Err((deep_id, base_thunk)) => {
+                self.s.args.push(orig);
+                self.push_frame(Need::FlattenListSnoc(deep_id));
+                self.drive::<false>(Control::Atom(base_thunk))
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_list_length_slow(&mut self, mut cur: T, mut acc: u32, orig: T) -> Option<Control> {
+        let nil_t = DATA0_TAG | self.prim.list_nil;
+        let cons_n = self.prim.list_cons;
+        while (cur & KIND) == 0 && cur != 0 {
+            if let Cell::ListSnoc(xs, _, kl) = self.s.cells[cur as usize] {
+                if kl != 0 {
+                    let total = acc.checked_add(kl)?;
+                    if orig != 0 && (orig & KIND) == 0 && total >= 8 {
+                        let slot = (orig.wrapping_mul(0x9e37_79b1) >> 29) as usize;
+                        self.s.list_len_cache[slot] = (orig, total);
+                    }
+                    return Some(Control::Atom(self.num(u64::from(total))?));
+                }
+                acc = acc.checked_add(1)?;
+                cur = self.deref(xs);
+                if cur == nil_t {
+                    if orig != 0 && (orig & KIND) == 0 && acc >= 8 {
+                        let slot = (orig.wrapping_mul(0x9e37_79b1) >> 29) as usize;
+                        self.s.list_len_cache[slot] = (orig, acc);
+                    }
+                    return Some(Control::Atom(self.num(u64::from(acc))?));
+                }
+            } else if let Cell::Data2(c, _, _) = self.s.cells[cur as usize] {
+                if c == cons_n {
+                    return self.step_list_length(cur, acc);
+                }
+                break;
+            } else {
+                break;
+            }
+        }
+        if !self.is_reducible(cur) {
+            return None;
+        }
+        self.push_frame(Need::StdlibListLen(acc));
+        Some(Control::Atom(cur))
     }
 
     #[inline]
@@ -1859,9 +2164,39 @@ impl<'a> Machine<'a> {
                     }
                 }
             }
-            self.push_frame(Need::StdlibListLen(acc));
-            return Some(Control::Atom(cur));
+            return self.step_list_length_slow(cur, acc, orig);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_list_get_opt_slow(&mut self, cur: T, rem: u32) -> Option<Control> {
+        if (cur & KIND) == 0 && cur != 0 {
+            if let Cell::ListSnoc(_, elem, kl) = self.s.cells[cur as usize] {
+                if kl != 0 && rem >= kl - 1 {
+                    return if rem == kl - 1 {
+                        let some = self.alloc(Cell::Data1(self.prim.option_some, elem))?;
+                        Some(Control::Atom(some))
+                    } else {
+                        Some(Control::Atom(DATA0_TAG | self.prim.option_none))
+                    };
+                }
+                return match self.flatten_list_snoc_step(cur)? {
+                    Ok(cons_head) => self.step_list_get_opt(cons_head, rem),
+                    Err((deep_id, base_thunk)) => {
+                        self.push_frame(Need::StdlibListGetOptWalk(rem));
+                        self.s.args.push(cur);
+                        self.push_frame(Need::FlattenListSnoc(deep_id));
+                        Some(Control::Atom(base_thunk))
+                    }
+                };
+            }
+        }
+        if !self.is_reducible(cur) {
+            return None;
+        }
+        self.push_frame(Need::StdlibListGetOptWalk(rem));
+        Some(Control::Atom(cur))
     }
 
     #[inline]
@@ -1900,9 +2235,34 @@ impl<'a> Machine<'a> {
                     }
                 }
             }
-            self.push_frame(Need::StdlibListGetOptWalk(rem));
-            return Some(Control::Atom(cur));
+            return self.step_list_get_opt_slow(cur, rem);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_list_get_slow(&mut self, cur: T, rem: u32) -> Option<Control> {
+        if (cur & KIND) == 0 && cur != 0 {
+            if let Cell::ListSnoc(_, elem, kl) = self.s.cells[cur as usize] {
+                if kl != 0 && rem >= kl - 1 {
+                    return (rem == kl - 1).then_some(Control::Atom(elem));
+                }
+                return match self.flatten_list_snoc_step(cur)? {
+                    Ok(cons_head) => self.step_list_get(cons_head, rem),
+                    Err((deep_id, base_thunk)) => {
+                        self.push_frame(Need::StdlibListGetWalk(rem));
+                        self.s.args.push(cur);
+                        self.push_frame(Need::FlattenListSnoc(deep_id));
+                        Some(Control::Atom(base_thunk))
+                    }
+                };
+            }
+        }
+        if !self.is_reducible(cur) {
+            return None;
+        }
+        self.push_frame(Need::StdlibListGetWalk(rem));
+        Some(Control::Atom(cur))
     }
 
     #[inline]
@@ -1940,9 +2300,34 @@ impl<'a> Machine<'a> {
                     }
                 }
             }
-            self.push_frame(Need::StdlibListGetWalk(rem));
-            return Some(Control::Atom(cur));
+            return self.step_list_get_slow(cur, rem);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_list_get_last_slow(&mut self, cur: T, prev_hd: T) -> Option<Control> {
+        if (cur & KIND) == 0 && cur != 0 {
+            if let Cell::ListSnoc(_, elem, kl) = self.s.cells[cur as usize] {
+                if kl != 0 {
+                    return Some(Control::Atom(elem));
+                }
+                return match self.flatten_list_snoc_step(cur)? {
+                    Ok(cons_head) => self.step_list_get_last(cons_head, prev_hd),
+                    Err((deep_id, base_thunk)) => {
+                        self.push_frame(Need::StdlibListLast(prev_hd));
+                        self.s.args.push(cur);
+                        self.push_frame(Need::FlattenListSnoc(deep_id));
+                        Some(Control::Atom(base_thunk))
+                    }
+                };
+            }
+        }
+        if !self.is_reducible(cur) {
+            return None;
+        }
+        self.push_frame(Need::StdlibListLast(prev_hd));
+        Some(Control::Atom(cur))
     }
 
     #[inline]
@@ -1963,9 +2348,140 @@ impl<'a> Machine<'a> {
                     }
                 }
             }
-            self.push_frame(Need::StdlibListLast(prev_hd));
+            return self.step_list_get_last_slow(cur, prev_hd);
+        }
+    }
+
+    #[inline]
+    pub(super) fn step_list_set_loop(
+        &mut self,
+        mut cur: T,
+        mut rem: u32,
+        new_val: T,
+        orig_list: T,
+        prefix_start: usize,
+    ) -> Option<Control> {
+        let nil_t = DATA0_TAG | self.prim.list_nil;
+        let cons_n = self.prim.list_cons;
+        let mut steps = 0u64;
+        loop {
+            cur = self.deref(cur);
+            if cur == nil_t {
+                if self.fuel < steps {
+                    self.s.args.truncate(prefix_start);
+                    return None;
+                }
+                self.fuel -= steps;
+                self.s.args.truncate(prefix_start);
+                return Some(Control::Atom(self.deref(orig_list)));
+            }
+            if (cur & KIND) == 0 && cur != 0 {
+                if let Cell::Data2(c, hd, tl) = self.s.cells[cur as usize] {
+                    if c == cons_n {
+                        steps += 1;
+                        if rem == 0 {
+                            if self.fuel < steps {
+                                self.s.args.truncate(prefix_start);
+                                return None;
+                            }
+                            self.fuel -= steps;
+                            let mut acc = self.alloc(Cell::Data2(cons_n, new_val, tl))?;
+                            while self.s.args.len() > prefix_start {
+                                let h = self.s.args.pop()?;
+                                acc = self.alloc(Cell::Data2(cons_n, h, acc))?;
+                            }
+                            // Propagate verified list length from `orig_list` (`List.set` preserves length).
+                            let od = self.deref(orig_list);
+                            if od != 0 && (od & KIND) == 0 {
+                                let oslot = (od.wrapping_mul(0x9e37_79b1) >> 29) as usize;
+                                let (oh, olen) = self.s.list_len_cache[oslot];
+                                if oh == od && olen >= 8 {
+                                    let nslot = (acc.wrapping_mul(0x9e37_79b1) >> 29) as usize;
+                                    self.s.list_len_cache[nslot] = (acc, olen);
+                                }
+                            }
+                            return Some(Control::Atom(acc));
+                        }
+                        self.s.args.push(hd);
+                        rem -= 1;
+                        cur = tl;
+                        continue;
+                    }
+                } else if let Cell::ListSnoc(_, _, kl) = self.s.cells[cur as usize] {
+                    if kl != 0 && rem >= kl {
+                        if self.fuel < steps {
+                            self.s.args.truncate(prefix_start);
+                            return None;
+                        }
+                        self.fuel -= steps;
+                        self.s.args.truncate(prefix_start);
+                        return Some(Control::Atom(self.deref(orig_list)));
+                    }
+                    match self.flatten_list_snoc_step(cur)? {
+                        Ok(cons_head) => {
+                            cur = cons_head;
+                            continue;
+                        }
+                        Err((deep_id, base_thunk)) => {
+                            if self.fuel < steps {
+                                self.s.args.truncate(prefix_start);
+                                return None;
+                            }
+                            self.fuel -= steps;
+                            let k = u32::try_from(self.s.args.len() - prefix_start).ok()?;
+                            if k > ID_MASK {
+                                self.s.args.truncate(prefix_start);
+                                return None;
+                            }
+                            self.s.args.push(orig_list);
+                            self.s.args.push(new_val);
+                            self.s.args.push(NUM_TAG | k);
+                            self.push_frame(Need::StdlibListSetWalk(rem));
+                            self.s.args.push(cur);
+                            self.push_frame(Need::FlattenListSnoc(deep_id));
+                            return Some(Control::Atom(base_thunk));
+                        }
+                    }
+                }
+            }
+            if !self.is_reducible(cur) {
+                self.s.args.truncate(prefix_start);
+                return None;
+            }
+            if self.fuel < steps {
+                self.s.args.truncate(prefix_start);
+                return None;
+            }
+            self.fuel -= steps;
+            let k = u32::try_from(self.s.args.len() - prefix_start).ok()?;
+            if k > ID_MASK {
+                self.s.args.truncate(prefix_start);
+                return None;
+            }
+            self.s.args.push(orig_list);
+            self.s.args.push(new_val);
+            self.s.args.push(NUM_TAG | k);
+            self.push_frame(Need::StdlibListSetWalk(rem));
             return Some(Control::Atom(cur));
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reduce_rec_snoc_slow(&mut self, rec_idx: u32, val: T) -> Option<Control> {
+        let vd = self.deref(val);
+        if (vd & KIND) == 0 && vd != 0 && matches!(self.s.cells[vd as usize], Cell::ListSnoc(..)) {
+            match self.flatten_list_snoc_step(vd)? {
+                Ok(cons_head) => return self.reduce_rec(rec_idx, cons_head),
+                Err((deep_id, base_thunk)) => {
+                    self.push_frame(Need::Rec(rec_idx));
+                    self.s.args.push(vd);
+                    self.push_frame(Need::FlattenListSnoc(deep_id));
+                    return Some(Control::Atom(base_thunk));
+                }
+            }
+        }
+        None
     }
 
     /// Reduce a recursor elimination once its major premise `val` is in WHNF.
@@ -1973,7 +2489,9 @@ impl<'a> Machine<'a> {
     /// `rule.rhs` lambda peeling otherwise.
     #[inline]
     pub(super) fn reduce_rec(&mut self, rec_idx: u32, val: T) -> Option<Control> {
-        let (ctor_name, field_vals) = self.decompose_rec_major(val)?;
+        let Some((ctor_name, field_vals)) = self.decompose_rec_major(val) else {
+            return self.reduce_rec_snoc_slow(rec_idx, val);
+        };
         let rec = &self.p.recs[rec_idx as usize];
         let rule = rec.rules.iter().find(|r| r.ctor == ctor_name)?;
         if field_vals.len() != rule.fields as usize {
@@ -2261,6 +2779,7 @@ impl<'a> Machine<'a> {
             | Cell::Ones(_)
             | Cell::Inverted(..)
             | Cell::NatTrans(_)
+            | Cell::ListSnoc(..)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -2288,6 +2807,7 @@ impl<'a> Machine<'a> {
             | Cell::Ones(_)
             | Cell::Inverted(..)
             | Cell::NatTrans(_)
+            | Cell::ListSnoc(..)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -2424,6 +2944,7 @@ impl<'a> Machine<'a> {
                         | Cell::Data1(..)
                         | Cell::Data2(..)
                         | Cell::Data(..)
+                        | Cell::ListSnoc(..)
                         | Cell::Quot(..)
                         | Cell::Family(..)
                         | Cell::TypeConst(_) => {
@@ -2789,6 +3310,7 @@ impl<'a> Machine<'a> {
                 | Cell::MaskedShift(..)
                 | Cell::Inverted(..)
                 | Cell::NatTrans(_)
+                | Cell::ListSnoc(..)
                 | Cell::Alias(_)
                 | Cell::Moved(_)
                 | Cell::Busy
@@ -3288,6 +3810,7 @@ impl<'a> Machine<'a> {
             Cell::Data1(..)
                 | Cell::Data2(..)
                 | Cell::Data(..)
+                | Cell::ListSnoc(..)
                 | Cell::Quot(..)
                 | Cell::Lam(..)
                 | Cell::NatTrans(_)
@@ -3667,6 +4190,7 @@ impl<'a> Machine<'a> {
                         Cell::Data1(..)
                             | Cell::Data2(..)
                             | Cell::Data(..)
+                            | Cell::ListSnoc(..)
                             | Cell::Big(..)
                             | Cell::Wide(..)
                             | Cell::Bytes(_)
@@ -3987,6 +4511,7 @@ impl<'a> Machine<'a> {
                 Cell::Data1(..)
                     | Cell::Data2(..)
                     | Cell::Data(..)
+                    | Cell::ListSnoc(..)
                     | Cell::Quot(..)
                     | Cell::Lam(..)
                     | Cell::NatTrans(_)

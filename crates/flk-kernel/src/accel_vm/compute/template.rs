@@ -171,6 +171,7 @@ impl<'a> Machine<'a> {
                 Cell::Data1(..)
                     | Cell::Data2(..)
                     | Cell::Data(..)
+                    | Cell::ListSnoc(..)
                     | Cell::Quot(..)
                     | Cell::Lam(..)
                     | Cell::NatTrans(_)
@@ -409,7 +410,19 @@ impl<'a> Machine<'a> {
         }
     }
 
-    pub(super) fn resume_template_switch(&mut self, switch_id: u32, val: T) -> Option<Control> {
+    pub(super) fn resume_template_switch(&mut self, switch_id: u32, mut val: T) -> Option<Control> {
+        let vd = self.deref(val);
+        if (vd & KIND) == 0 && vd != 0 && matches!(self.s.cells[vd as usize], Cell::ListSnoc(..)) {
+            match self.flatten_list_snoc_step(vd)? {
+                Ok(cons_head) => val = cons_head,
+                Err((deep_id, base_thunk)) => {
+                    self.push_frame(Need::TemplateSwitch(switch_id));
+                    self.s.args.push(vd);
+                    self.push_frame(Need::FlattenListSnoc(deep_id));
+                    return Some(Control::Atom(base_thunk));
+                }
+            }
+        }
         let templates = self.s.templates.take()?;
         let Some(sw) = templates.switches.get(switch_id as usize).copied() else {
             self.s.templates = Some(templates);
@@ -540,6 +553,7 @@ impl<'a> Machine<'a> {
                 | Cell::Ones(_)
                 | Cell::Inverted(..)
                 | Cell::NatTrans(_)
+                | Cell::ListSnoc(..)
                 | Cell::Alias(_)
                 | Cell::Moved(_)
                 | Cell::Busy
@@ -613,6 +627,7 @@ impl<'a> Machine<'a> {
                     | Cell::Slot(..)
                     | Cell::Evacuated(..)
                     | Cell::NatTrans(_)
+                    | Cell::ListSnoc(..)
                     | Cell::Alias(_)
                     | Cell::Moved(_)
                     | Cell::Busy
@@ -1906,6 +1921,9 @@ impl<'a> Machine<'a> {
                     | Need::StdlibListGetIdx
                     | Need::StdlibListGetWalk(_)
                     | Need::StdlibListLast(_)
+                    | Need::FlattenListSnoc(_)
+                    | Need::StdlibListSetIdx
+                    | Need::StdlibListSetWalk(_)
                     | Need::StdlibNatLog2
                     | Need::ByteArraySize(_)
                     | Need::ByteArrayGetArr(_)

@@ -80,6 +80,8 @@ pub(crate) enum StdlibCandidate {
     ListGetBang,
     ListGetOpt,
     ListGetLast,
+    ListConcat,
+    ListSet,
     NatLog2,
 }
 
@@ -141,8 +143,8 @@ pub(crate) struct Primitives {
     pub(crate) ops_overflow: Vec<(Name, NatOp)>,
     pub(crate) stdlib_bloom: u64,
     pub(crate) stdlib_len: u8,
-    pub(crate) stdlib_names: [Name; 12],
-    pub(crate) stdlib_kinds: [StdlibCandidate; 12],
+    pub(crate) stdlib_names: [Name; 16],
+    pub(crate) stdlib_kinds: [StdlibCandidate; 16],
     pub(crate) verify_cache_rate: u32,
 }
 
@@ -586,8 +588,8 @@ impl Primitives {
 
         let mut stdlib_bloom = 0u64;
         let mut stdlib_len = 0u8;
-        let mut stdlib_names = [0u32; 12];
-        let mut stdlib_kinds = [StdlibCandidate::Ite; 12];
+        let mut stdlib_names = [0u32; 16];
+        let mut stdlib_kinds = [StdlibCandidate::Ite; 16];
         let stdlib_specs: &[(&[&str], StdlibCandidate)] = &[
             (&["ite"], StdlibCandidate::Ite),
             (&["dite"], StdlibCandidate::Dite),
@@ -598,6 +600,8 @@ impl Primitives {
             (&["List", "get?"], StdlibCandidate::ListGetOpt),
             (&["List", "get?Internal"], StdlibCandidate::ListGetOpt),
             (&["List", "getLast"], StdlibCandidate::ListGetLast),
+            (&["List", "concat"], StdlibCandidate::ListConcat),
+            (&["List", "set"], StdlibCandidate::ListSet),
             (&["Nat", "log2"], StdlibCandidate::NatLog2),
         ];
         for &(path, kind) in stdlib_specs {

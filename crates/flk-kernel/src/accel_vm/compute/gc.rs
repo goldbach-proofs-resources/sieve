@@ -65,6 +65,7 @@ impl GcState<'_> {
             | Cell::Ones(_)
             | Cell::Inverted(..)
             | Cell::NatTrans(_)
+            | Cell::ListSnoc(..)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -113,6 +114,7 @@ impl GcState<'_> {
                 | Cell::Ones(_)
                 | Cell::Inverted(..)
                 | Cell::NatTrans(_)
+                | Cell::ListSnoc(..)
                 | Cell::Alias(_)
                 | Cell::Moved(_)
                 | Cell::Busy
@@ -198,6 +200,11 @@ impl GcState<'_> {
                 Cell::NatTrans(delta) => {
                     let nd = self.evacuate(delta)?;
                     self.new_cells[*scan] = Cell::NatTrans(nd);
+                }
+                Cell::ListSnoc(xs, elem, known_len) => {
+                    let nxs = self.evacuate(xs)?;
+                    let nelem = self.evacuate(elem)?;
+                    self.new_cells[*scan] = Cell::ListSnoc(nxs, nelem, known_len);
                 }
                 Cell::Data1(name, f0) => {
                     let nf0 = self.evacuate(f0)?;
@@ -316,6 +323,7 @@ impl<'a> Machine<'a> {
                 | Need::FieldLeft(lhs)
                 | Need::KRight(lhs)
                 | Need::StdlibListLast(lhs)
+                | Need::FlattenListSnoc(lhs)
                 | Need::NatTransScale(lhs) => {
                     *lhs = gc.evacuate(*lhs)?;
                 }
@@ -341,6 +349,8 @@ impl<'a> Machine<'a> {
                 | Need::StdlibListGetFin
                 | Need::StdlibListGetIdx
                 | Need::StdlibListGetWalk(_)
+                | Need::StdlibListSetIdx
+                | Need::StdlibListSetWalk(_)
                 | Need::StdlibNatLog2
                 | Need::ByteArraySize(_)
                 | Need::ByteArrayGetArr(_)
