@@ -156,7 +156,7 @@ pub(crate) fn discover_toolchain_lib_dir_with_env(
         if !sysroot.is_empty() {
             let lib = PathBuf::from(sysroot).join("lib").join("lean");
             if lib.is_dir() {
-                return Some(lib);
+                return Some(fs::canonicalize(&lib).unwrap_or(lib));
             }
         }
     }
@@ -169,7 +169,7 @@ pub(crate) fn discover_toolchain_lib_dir_with_env(
                 .join("lib")
                 .join("lean");
             if candidate.is_dir() {
-                return Some(candidate);
+                return Some(fs::canonicalize(&candidate).unwrap_or(candidate));
             }
         }
     }
@@ -183,7 +183,7 @@ pub(crate) fn discover_toolchain_lib_dir_with_env(
                     .join("lib")
                     .join("lean");
                 if candidate.is_dir() {
-                    return Some(candidate);
+                    return Some(fs::canonicalize(&candidate).unwrap_or(candidate));
                 }
             }
         }

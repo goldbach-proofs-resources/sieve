@@ -73,6 +73,13 @@ pub fn unix_open_flags(nofollow: bool) -> i32 {
 
 /// Outcome of attempting a Linux `O_PATH` + `/proc/self/fd` pinned regular-file open.
 #[allow(clippy::large_enum_variant)]
+#[cfg_attr(
+    not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
 pub(crate) enum LinuxPinnedOpen {
     /// Successfully pinned, validated, and opened for read via `/proc/self/fd`.
     Opened(PathBuf, File, fs::Metadata),
