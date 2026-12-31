@@ -499,9 +499,14 @@ impl OwnedProgram {
         if self.by_name.len() < target_names {
             self.by_name.resize(target_names, u32::MAX);
         }
-        if arena.format_version.as_deref() == Some("3.2.0") {
-            self.v320 = true;
+        let arena_v320 = arena.format_version.as_deref() == Some("3.2.0");
+        if self.synced_decls > 0 && self.v320 != arena_v320 {
+            return Err(V2Error::invalid(
+                "FORMAT_VERSION_MISMATCH",
+                "cannot change arena format_version (v3.2.0 mode) mid-session after declarations were synced",
+            ));
         }
+        self.v320 = arena_v320;
 
         self.refresh_well_known(arena);
         let well_known = self.cached_well_known;

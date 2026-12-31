@@ -344,6 +344,11 @@ impl Comparison<'_> {
                 self.names("ctors", &a.ctors, &b.ctors)?;
                 same("is_rec", a.is_rec, b.is_rec)?;
                 same("is_unsafe", a.is_unsafe, b.is_unsafe)?;
+                same(
+                    "ind_v320_flags",
+                    self.a.ind_v320_flags(a.name),
+                    self.b.ind_v320_flags(b.name),
+                )?;
                 same("is_reflexive", a.is_reflexive, b.is_reflexive)
             }
             (Decl::Constructor(a), Decl::Constructor(b)) => {

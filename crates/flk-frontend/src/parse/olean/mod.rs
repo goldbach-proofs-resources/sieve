@@ -76,6 +76,36 @@ fn limbs_to_u64(limbs: &[u8]) -> Option<u64> {
     buf[..lo.len()].copy_from_slice(lo);
     Some(u64::from_le_bytes(buf))
 }
+
+/// Validate a Lean 4.38+ (`.olean` v5) canonical big-natural `ByteArray` in O(1):
+/// - little-endian 64-bit limbs: `len >= 8 && len % 8 == 0` (rejects negative big `Int`
+///   which carries a trailing `0x01` sign byte with `len % 8 == 1`);
+/// - highest 8-byte limb non-zero (canonical normalization);
+/// - if `len == 8`, value `>= 2^63` (smaller naturals must use scalar tagging).
+///
+/// Returns `Ok(Some(v))` when it fits in `u64` (`len == 8`), or `Ok(None)` when `len > 8`.
+#[inline]
+fn validate_v5_bignat(limbs: &[u8]) -> Result<Option<u64>> {
+    if limbs.len() < 8 || !limbs.len().is_multiple_of(8) {
+        return Err(invalid("non-canonical olean v5 natural"));
+    }
+    let top = u64::from_le_bytes(
+        limbs[limbs.len() - 8..]
+            .try_into()
+            .expect("8-byte top limb"),
+    );
+    if top == 0 {
+        return Err(invalid("non-canonical olean v5 natural"));
+    }
+    if limbs.len() == 8 {
+        if top < (1u64 << 63) {
+            return Err(invalid("non-canonical olean v5 natural"));
+        }
+        Ok(Some(top))
+    } else {
+        Ok(None)
+    }
+}
 #[derive(Clone, Copy, Debug)]
 pub enum Object<'a> {
     Scalar(u64),
@@ -244,7 +274,7 @@ impl<'a> Segment<'a> {
     }
     fn object(&self, i: usize) -> Result<Object<'a>> {
         Ok(decode(
-            &self.bytes[i * 8..],
+            &self.bytes[i * 8..self.data_len],
             self.header.base_addr + (i * 8) as u64,
             self.header,
         )?
@@ -252,7 +282,7 @@ impl<'a> Segment<'a> {
     }
     #[inline(always)]
     fn ctor_validated(&self, i: usize) -> Result<(u8, Fields<'a>, &'a [u8])> {
-        let b = &self.bytes[i * 8..];
+        let b = &self.bytes[i * 8..self.data_len];
         let head = fixed::<8>(b, 0)?;
         let sz = u16::from_le_bytes([head[4], head[5]]) as usize;
         let other = head[6] as usize;
@@ -268,7 +298,7 @@ impl<'a> Segment<'a> {
     }
     #[inline]
     fn fields_validated(&self, i: usize) -> Result<Fields<'a>> {
-        let b = &self.bytes[i * 8..];
+        let b = &self.bytes[i * 8..self.data_len];
         let head = fixed::<8>(b, 0)?;
         let tag = head[7];
         if tag <= 243 || (tag == 244 && self.header.format_version == 1) {
@@ -587,7 +617,8 @@ impl<'a> Regions<'a> {
             return Err(invalid("overlapping compact regions"));
         }
         let root = word(bytes, h)?;
-        let state = scratch.take_scan_state(bytes.len().div_ceil(8));
+        let data_len = header.data_len(bytes.len())?;
+        let state = scratch.take_scan_state(data_len.div_ceil(8));
         let (mut seg, pending) = if self.parts.is_empty() {
             scan_segment::<false>(&[], bytes, header, h, state)?
         } else {
@@ -744,7 +775,10 @@ impl<'a> OleanModule<'a> {
         }
         if self.header.format_version >= 5 {
             let limbs = self.byte_array(p)?;
-            return limbs_to_u64(limbs).ok_or_else(|| invalid("natural exceeds u64"));
+            return match validate_v5_bignat(limbs)? {
+                Some(v) => Ok(v),
+                None => Err(invalid("natural exceeds u64")),
+            };
         }
         match self.object(p)? {
             Object::Mpz {
@@ -1110,20 +1144,24 @@ impl<'a, 'b> Lower<'a, 'b> {
             }),
             0 if self.m.header.format_version >= 5 => {
                 let limbs = self.m.byte_array(val)?;
-                self.charge(limbs.len())?;
-                if let Some(v) = limbs_to_u64(limbs) {
-                    Ok(if uninterned {
-                        self.arena.push_uninterned_nat_u64(v).0
-                    } else {
-                        self.arena.intern_nat_u64(v).0
-                    })
-                } else {
-                    let big = BigUint::from_bytes_le(limbs);
-                    Ok(if uninterned {
-                        self.arena.push_uninterned_nat_big(&big).0
-                    } else {
-                        self.arena.intern_nat_big(&big).0
-                    })
+                match validate_v5_bignat(limbs)? {
+                    Some(v) => {
+                        self.charge(8)?;
+                        Ok(if uninterned {
+                            self.arena.push_uninterned_nat_u64(v).0
+                        } else {
+                            self.arena.intern_nat_u64(v).0
+                        })
+                    }
+                    None => {
+                        self.charge(limbs.len())?;
+                        let big = BigUint::from_bytes_le(limbs);
+                        Ok(if uninterned {
+                            self.arena.push_uninterned_nat_big(&big).0
+                        } else {
+                            self.arena.intern_nat_big(&big).0
+                        })
+                    }
                 }
             }
             0 => match self.m.object(val)? {
@@ -1733,7 +1771,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
         Ok(out.into_boxed_slice())
     }
-    fn decl(&mut self, p: u64) -> Result<Decl> {
+    fn decl(&mut self, p: u64) -> Result<(Decl, Option<u8>)> {
         let (t, outer, _) = self.m.ctor(p)?;
         let arity = *[1, 4, 3, 3, 1, 6, 5, 7]
             .get(t as usize)
@@ -1747,7 +1785,8 @@ impl<'a, 'b> Lower<'a, 'b> {
         let level_params = self.names(common.at(1)?)?;
         let ty = self.expr(common.at(2)?)?;
         let nat = |i| self.m.small(f.at(i)?);
-        Ok(match t {
+        let mut ind_v320 = None;
+        let decl = match t {
             0 => Decl::Axiom {
                 name,
                 level_params,
@@ -1827,7 +1866,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                     if flag(s, 6)? {
                         v320 |= ind_flags::HAS_LARGE_ELIM;
                     }
-                    self.arena.set_ind_v320_flags(name, v320);
+                    ind_v320 = Some(v320);
                     false
                 } else {
                     flag(s, 2)?
@@ -1892,7 +1931,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                 })
             }
             _ => return Err(invalid("invalid ConstantInfo tag")),
-        })
+        };
+        Ok((decl, ind_v320))
     }
 }
 #[derive(Default)]
@@ -1973,16 +2013,18 @@ pub(super) fn load_olean_into_arena_with_scratch(
             total_ctors,
         );
         staged.copy_arena_id_from(arena);
-        staged.format_version = arena.format_version.take();
+        staged.format_version = arena.format_version.clone();
         let summary = lower_module_with_scratch(&m, &mut staged, scratch)?;
         *arena = staged;
         return Ok(summary);
     }
     let ckpt = arena.checkpoint();
+    let saved_format_version = arena.format_version.clone();
     match lower_module_with_scratch(&m, arena, scratch) {
         Ok(summary) => Ok(summary),
         Err(err) => {
             arena.rollback(ckpt);
+            arena.format_version = saved_format_version;
             Err(err)
         }
     }
@@ -1992,16 +2034,26 @@ fn lower_module_with_scratch(
     arena: &mut GlobalArena,
     scratch: &mut DecodeScratch,
 ) -> Result<OleanSummary> {
-    if m.header.format_version >= 5 && arena.format_version.is_none() {
-        arena.format_version = Some("3.2.0".into());
+    let mod_v320 = m.header.format_version >= 5;
+    if arena.num_decls() > 0 || arena.format_version.is_some() {
+        let arena_v320 = arena.format_version.as_deref() == Some("3.2.0");
+        if arena_v320 != mod_v320 {
+            return Err(KernelError::new(
+                "olean_format_version_mismatch",
+                "cannot mix .olean v5 (v3.2.0) and pre-v5 modules in one arena",
+            ));
+        }
     }
     let before = arena.num_exprs();
     let ids = TypedIds::new_with_scratch(m, scratch);
     let mut l = Lower::new_with_scratch(m, arena, ids, m.budget, scratch);
     let res = (|| {
         read_header(&mut l, m)?;
-        let decls = decode_table(&mut l, m)?;
-        append_table(l.arena, decls)?;
+        let (decls, v320_flags) = decode_table(&mut l, m)?;
+        append_table(l.arena, decls, v320_flags)?;
+        if mod_v320 && l.arena.format_version.is_none() {
+            l.arena.format_version = Some("3.2.0".into());
+        }
         Ok(OleanSummary {
             constants: m.constants.len(),
             expr_nodes: l.arena.num_exprs() - before,
@@ -2025,21 +2077,31 @@ fn read_header(l: &mut Lower<'_, '_>, m: &OleanModule<'_>) -> Result<Vec<NameId>
     }
     Ok(imports)
 }
-fn decode_table(l: &mut Lower<'_, '_>, m: &OleanModule<'_>) -> Result<Vec<Decl>> {
+type DecodedTable = (Vec<Decl>, Vec<(NameId, u8)>);
+
+fn decode_table(l: &mut Lower<'_, '_>, m: &OleanModule<'_>) -> Result<DecodedTable> {
     let n = m.constants.len();
     let mut decls = Vec::with_capacity(n);
+    let mut v320_flags = Vec::new();
     let mut seen = HashSet::with_capacity_and_hasher(n, Default::default());
 
     for (n, c) in m.const_names.iter().zip(m.constants.iter()) {
-        let d = l.decl(c)?;
+        let (d, v320) = l.decl(c)?;
         if l.name(n)? != d.name() || !seen.insert(d.name()) {
             return Err(invalid("duplicate or mismatched module constant name"));
         }
+        if let Some(flags) = v320 {
+            v320_flags.push((d.name(), flags));
+        }
         decls.push(d);
     }
-    Ok(decls)
+    Ok((decls, v320_flags))
 }
-fn append_table(arena: &mut GlobalArena, decls: Vec<Decl>) -> Result<()> {
+fn append_table(
+    arena: &mut GlobalArena,
+    decls: Vec<Decl>,
+    v320_flags: Vec<(NameId, u8)>,
+) -> Result<()> {
     let mut owners = HashMap::default();
     for d in &decls {
         if let Decl::Inductive(i) = d {
@@ -2112,6 +2174,9 @@ fn append_table(arena: &mut GlobalArena, decls: Vec<Decl>) -> Result<()> {
                 }
             }
         }
+    }
+    for (name, flags) in v320_flags {
+        arena.set_ind_v320_flags(name, flags);
     }
     Ok(())
 }
@@ -2218,7 +2283,8 @@ fn validate_server_layer(
     // Zero-allocation fast path: in Lean's compact-region multi-part saves, `.olean.server`
     // commonly shares identical import/extra/constant pointer arrays with `.olean.private` (or
     // shares a strict wire-identical prefix with `.olean` / `.olean.private`).
-    if server.imports.0 == private.imports.0
+    if server.import_flags == private.import_flags
+        && server.imports.0 == private.imports.0
         && server.extra_const_names.0 == private.extra_const_names.0
         && server.const_names.0 == private.const_names.0
         && server.constants.0 == private.constants.0
@@ -2320,11 +2386,11 @@ fn validate_server_layer(
         // Slow path: server holds a distinct constant object from both public and private.
         // Accept only if server is an Axiom stub matching private's upgraded signature, or
         // semantically identical to private's declaration.
-        let srv_decl = l.decl(srv_ptr)?;
+        let (srv_decl, srv_v320) = l.decl(srv_ptr)?;
         if srv_decl.name() != name {
             return Err(invalid("mismatched server module constant name"));
         }
-        let priv_decl = l.decl(priv_ptr)?;
+        let (priv_decl, priv_v320) = l.decl(priv_ptr)?;
         if priv_decl.name() != name {
             return Err(invalid("mismatched private module constant name"));
         }
@@ -2356,6 +2422,15 @@ fn validate_server_layer(
                 )
             },
         )?;
+        if srv_v320 != priv_v320 {
+            return Err(KernelError::new(
+                "olean_server_conflict",
+                format!(
+                    "{} / ind_v320_flags: mismatch between .olean.server and .olean.private",
+                    l.arena.format_name(srv_decl.name())
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -2382,13 +2457,13 @@ fn lower_shared_with_scratch(
     let mut l = Lower::new_with_scratch(full, arena, ids, public.budget, scratch);
     let res = (|| -> Result<Option<usize>> {
         let _ = read_header(&mut l, public)?;
-        let decls = decode_table(&mut l, public)?;
+        let (decls, pub_v320) = decode_table(&mut l, public)?;
         let mut pointers: HashMap<_, _> = decls
             .iter()
             .zip(public.constants.iter())
             .map(|(d, p)| (d.name(), p))
             .collect();
-        append_table(l.arena, decls)?;
+        append_table(l.arena, decls, pub_v320)?;
         l.remaining = full.budget;
         // Validate private imports (including Lean 4.22+ `private import` additions) and
         // extra constant names without falling back to full double-decode when import lists differ.
@@ -2396,6 +2471,7 @@ fn lower_shared_with_scratch(
         let mut seen = HashSet::with_capacity_and_hasher(full.constants.len(), Default::default());
         let mut additional =
             Vec::with_capacity(full.constants.len().saturating_sub(public.constants.len()));
+        let mut additional_v320 = Vec::new();
         let mut upgraded = 0;
         for (n, p) in full.const_names.iter().zip(full.constants.iter()) {
             let name = l.name(n)?;
@@ -2406,7 +2482,7 @@ fn lower_shared_with_scratch(
             if old == Some(p) {
                 continue;
             }
-            let d = l.decl(p)?;
+            let (d, v320) = l.decl(p)?;
             if name != d.name() {
                 return Err(invalid("mismatched private module constant name"));
             }
@@ -2463,6 +2539,9 @@ fn lower_shared_with_scratch(
                 if overlaps {
                     return Ok(None);
                 }
+                if let Some(flags) = v320 {
+                    additional_v320.push((d.name(), flags));
+                }
                 additional.push(d);
             }
         }
@@ -2477,7 +2556,7 @@ fn lower_shared_with_scratch(
         }) {
             return Ok(None);
         }
-        append_table(l.arena, additional)?;
+        append_table(l.arena, additional, additional_v320)?;
         Ok(Some(upgraded))
     })();
     l.recycle_into(scratch);
@@ -2718,5 +2797,295 @@ mod tests {
         let err = Regions::default().push(&region).unwrap_err();
         assert_eq!(err.code, "olean_format");
         assert!(err.detail.contains("footer"), "{err}");
+    }
+
+    #[test]
+    fn olean_v5_ind_flags_bignat_bytearray_multipart_mix_and_rollback() {
+        struct SyntheticOlean {
+            ver: u8,
+            base: u64,
+            bytes: Vec<u8>,
+        }
+        impl SyntheticOlean {
+            fn new(ver: u8, base: u64) -> Self {
+                assert!(ver == 4 || ver == 5);
+                let mut bytes = vec![0u8; 104];
+                bytes[..5].copy_from_slice(b"olean");
+                bytes[5] = ver;
+                bytes[6] = 0;
+                let lv = if ver == 5 { b"4.38.0" } else { b"4.37.0" };
+                bytes[7..7 + lv.len()].copy_from_slice(lv);
+                bytes[80..88].copy_from_slice(&base.to_le_bytes());
+                // Header `size` field (bytes 88..96) is filled on `finish`.
+                Self { ver, base, bytes }
+            }
+            fn alloc(&mut self, obj: &[u8]) -> u64 {
+                let addr = self.base + self.bytes.len() as u64;
+                self.bytes.extend_from_slice(obj);
+                while !self.bytes.len().is_multiple_of(8) {
+                    self.bytes.push(0);
+                }
+                addr
+            }
+            fn string(&mut self, s: &str) -> u64 {
+                let mut b = Vec::new();
+                b.extend([0, 0, 0, 0, 1, 0, 0, 249]);
+                let n = (s.len() + 1) as u64;
+                b.extend(n.to_le_bytes());
+                b.extend(n.to_le_bytes());
+                b.extend((s.chars().count() as u64).to_le_bytes());
+                b.extend_from_slice(s.as_bytes());
+                b.push(0);
+                self.alloc(&b)
+            }
+            fn byte_array(&mut self, data: &[u8]) -> u64 {
+                let mut b = Vec::new();
+                b.extend([0, 0, 0, 0, 1, 0, 1, 248]);
+                let n = data.len() as u64;
+                b.extend(n.to_le_bytes());
+                b.extend(n.to_le_bytes());
+                b.extend_from_slice(data);
+                self.alloc(&b)
+            }
+            fn ctor(&mut self, tag: u8, fields: &[u64], scalars: &[u8]) -> u64 {
+                let mut b = Vec::new();
+                let cs_sz = (8 + 8 * fields.len() + scalars.len()).next_multiple_of(8) as u16;
+                b.extend([0, 0, 0, 0]);
+                b.extend(cs_sz.to_le_bytes());
+                b.push(fields.len() as u8);
+                b.push(tag);
+                for f in fields {
+                    b.extend(f.to_le_bytes());
+                }
+                b.extend_from_slice(scalars);
+                self.alloc(&b)
+            }
+            fn array(&mut self, items: &[u64]) -> u64 {
+                let mut b = Vec::new();
+                b.extend([0, 0, 0, 0, 1, 0, 0, 246]);
+                let n = items.len() as u64;
+                b.extend(n.to_le_bytes());
+                b.extend(n.to_le_bytes());
+                for x in items {
+                    b.extend(x.to_le_bytes());
+                }
+                self.alloc(&b)
+            }
+            fn name(&mut self, s: &str) -> u64 {
+                let mut cur = 1u64;
+                for seg in s.split('.') {
+                    let sp = self.string(seg);
+                    cur = self.ctor(1, &[cur, sp], &[0; 8]);
+                }
+                cur
+            }
+            fn sort0(&mut self) -> u64 {
+                self.ctor(3, &[1], &[0; 8])
+            }
+            fn lit_expr(&mut self, lit_tag: u8, payload: u64) -> u64 {
+                let lit = self.ctor(lit_tag, &[payload], &[]);
+                self.ctor(9, &[lit], &[0; 8])
+            }
+            fn axiom_decl_with_ty(&mut self, s: &str, ty: u64) -> (u64, u64) {
+                let name = self.name(s);
+                let common = self.ctor(0, &[name, 1, ty], &[]);
+                let val = self.ctor(0, &[common], &[0]);
+                let info = self.ctor(0, &[val], &[]);
+                (name, info)
+            }
+            fn ind_decl(&mut self, s: &str, scalars: &[u8]) -> (u64, u64) {
+                let name = self.name(s);
+                let prop = self.sort0();
+                let common = self.ctor(0, &[name, 1, prop], &[]);
+                let all = self.ctor(1, &[name, 1], &[]);
+                // InductiveVal: [common, numParams=0, numIndices=0, all, ctors=nil, numNested=0]
+                let val = self.ctor(0, &[common, 1, 1, all, 1, 1], scalars);
+                let info = self.ctor(5, &[val], &[]);
+                (name, info)
+            }
+            fn finish(mut self, entries: &[(u64, u64)]) -> Vec<u8> {
+                let empty = self.array(&[]);
+                let names: Vec<_> = entries.iter().map(|&(n, _)| n).collect();
+                let infos: Vec<_> = entries.iter().map(|&(_, c)| c).collect();
+                let names = self.array(&names);
+                let infos = self.array(&infos);
+                // v4/v5 ModuleData has 7 pointer fields + 1 scalar byte (`isModule`).
+                let root = self.ctor(0, &[empty, names, infos, empty, empty, empty, empty], &[0]);
+                let data_size = (self.bytes.len() - 96) as u64;
+                self.bytes[88..96].copy_from_slice(&data_size.to_le_bytes());
+                self.bytes[96..104].copy_from_slice(&root.to_le_bytes());
+                // Append 8-byte zero footer for v4/v5.
+                self.bytes.extend_from_slice(&[0u8; 8]);
+                let _ = self.ver;
+                self.bytes
+            }
+        }
+
+        // 1. Canonical v5 BigNat (2^63 and 2^64+7), Literal.byteArrayVal, and InductiveVal v320 flags.
+        let mut w5 = SyntheticOlean::new(5, 0x10000);
+        // [isRec=0, isUnsafe=0, isImpred=1, isK=0, hasProj=1, hasEta=0, hasLargeElim=1]
+        let ind_ok = w5.ind_decl("MyInd", &[0, 0, 1, 0, 1, 0, 1]);
+        let ba_u64 = w5.byte_array(&(1u64 << 63).to_le_bytes());
+        let e_u64 = w5.lit_expr(0, ba_u64);
+        let ax_u64 = w5.axiom_decl_with_ty("AxNat63", e_u64);
+        let mut limbs16 = [0u8; 16];
+        limbs16[0] = 7;
+        limbs16[8] = 1; // 2^64 + 7
+        let ba_big = w5.byte_array(&limbs16);
+        let e_big = w5.lit_expr(0, ba_big);
+        let ax_big = w5.axiom_decl_with_ty("AxNatBig", e_big);
+        let raw_bytes = w5.byte_array(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let e_bytes = w5.lit_expr(2, raw_bytes);
+        let ax_bytes = w5.axiom_decl_with_ty("AxBytes", e_bytes);
+        let v5_bytes = w5.finish(&[ind_ok, ax_u64, ax_big, ax_bytes]);
+
+        let mut arena = GlobalArena::new();
+        load_olean_into_arena(&v5_bytes, &mut arena).unwrap();
+        assert_eq!(arena.format_version.as_deref(), Some("3.2.0"));
+        let ind_name = arena.lookup_name_path(&["MyInd"]).unwrap();
+        assert_eq!(
+            arena.ind_v320_flags(ind_name),
+            ind_flags::HAS_EXPLICIT_V320
+                | ind_flags::IS_IMPREDICATIVE
+                | ind_flags::HAS_PROJECTIONS
+                | ind_flags::HAS_LARGE_ELIM
+        );
+        let d_u64 = arena.get_decl(
+            arena
+                .get_decl_id(arena.lookup_name_path(&["AxNat63"]).unwrap())
+                .unwrap(),
+        );
+        let Decl::Axiom { ty: ty_u64, .. } = d_u64 else {
+            panic!("expected axiom")
+        };
+        assert_eq!(arena.get_lit_nat_u64(*ty_u64), Some(1u64 << 63));
+        let d_big = arena.get_decl(
+            arena
+                .get_decl_id(arena.lookup_name_path(&["AxNatBig"]).unwrap())
+                .unwrap(),
+        );
+        let Decl::Axiom { ty: ty_big, .. } = d_big else {
+            panic!("expected axiom")
+        };
+        assert_eq!(
+            arena.get_lit_bignat(*ty_big),
+            Some(&BigUint::from_bytes_le(&limbs16))
+        );
+        let d_bytes = arena.get_decl(
+            arena
+                .get_decl_id(arena.lookup_name_path(&["AxBytes"]).unwrap())
+                .unwrap(),
+        );
+        let Decl::Axiom { ty: ty_bytes, .. } = d_bytes else {
+            panic!("expected axiom")
+        };
+        assert_eq!(arena.get_lit_bytes(*ty_bytes), &[0xDE, 0xAD, 0xBE, 0xEF]);
+
+        // 2. Reject non-canonical v5 BigNat: negative big Int (len % 8 == 1), boxed < 2^63,
+        //    trailing-zero limb, and empty array.
+        for bad_limbs in [
+            &[0u8, 0, 0, 0, 0, 0, 0, 0x80, 0x01][..], // negative big Int (9 bytes)
+            &42u64.to_le_bytes()[..],                 // < 2^63 boxed
+            &[1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..], // zero top limb
+            &[][..],                                  // empty
+        ] {
+            let mut wb = SyntheticOlean::new(5, 0x20000);
+            let ba = wb.byte_array(bad_limbs);
+            let e = wb.lit_expr(0, ba);
+            let ax = wb.axiom_decl_with_ty("BadNat", e);
+            let bytes = wb.finish(&[ax]);
+            let mut a = GlobalArena::new();
+            let err = load_olean_into_arena(&bytes, &mut a).unwrap_err();
+            assert_eq!(
+                err.code, "olean_format",
+                "expected rejection for {bad_limbs:?}"
+            );
+            assert_eq!(
+                a.format_version, None,
+                "rollback must preserve format_version"
+            );
+        }
+
+        // 3. Reject mixing v4 and v5 in load_olean_into_arena and RemapBuf::append.
+        let mut w4 = SyntheticOlean::new(4, 0x30000);
+        let prop4 = w4.sort0();
+        let ax4 = w4.axiom_decl_with_ty("AxV4", prop4);
+        let v4_bytes = w4.finish(&[ax4]);
+
+        let err_mix1 = load_olean_into_arena(&v4_bytes, &mut arena).unwrap_err();
+        assert_eq!(err_mix1.code, "olean_format_version_mismatch");
+        assert_eq!(arena.format_version.as_deref(), Some("3.2.0"));
+
+        let mut arena4 = GlobalArena::new();
+        load_olean_into_arena(&v4_bytes, &mut arena4).unwrap();
+        assert_eq!(arena4.format_version, None);
+        let err_mix2 = load_olean_into_arena(&v5_bytes, &mut arena4).unwrap_err();
+        assert_eq!(err_mix2.code, "olean_format_version_mismatch");
+        assert_eq!(arena4.format_version, None);
+
+        let mut remap_buf = remap::RemapBuf::new();
+        let mut arena5_copy = GlobalArena::new();
+        load_olean_into_arena(&v5_bytes, &mut arena5_copy).unwrap();
+        let err_remap = match remap_buf.remap_into(&mut arena4, arena5_copy) {
+            Err(e) => e,
+            Ok(_) => panic!("expected olean_format_version_mismatch"),
+        };
+        assert_eq!(err_remap.code, "olean_format_version_mismatch");
+
+        // 4. Atomic rollback on non-empty arena preserves format_version & ind_v320_flags.
+        let mut w_bad = SyntheticOlean::new(5, 0x40000);
+        // First decl sets differing v320 flags for `MyInd`; second decl duplicates `MyInd` -> decode error!
+        let ind_overwrite = w_bad.ind_decl("MyInd", &[0, 0, 0, 0, 0, 0, 0]);
+        let dup_name = w_bad.name("MyInd");
+        let bad_dup_bytes = w_bad.finish(&[ind_overwrite, (dup_name, ind_overwrite.1)]);
+        let err_dup = load_olean_into_arena(&bad_dup_bytes, &mut arena).unwrap_err();
+        assert_eq!(err_dup.code, "olean_format");
+        assert_eq!(
+            arena.ind_v320_flags(ind_name),
+            ind_flags::HAS_EXPLICIT_V320
+                | ind_flags::IS_IMPREDICATIVE
+                | ind_flags::HAS_PROJECTIONS
+                | ind_flags::HAS_LARGE_ELIM,
+            "failed load must not overwrite existing ind_v320_flags"
+        );
+
+        // 5. Multi-part v5 conflict: reconcile (.olean.private) and validate_server_layer (.olean.server)
+        //    must both reject differing `ind_v320_flags`.
+        #[cfg(feature = "native-io")]
+        {
+            let mut wp = SyntheticOlean::new(5, 0x50000);
+            let ind_pub = wp.ind_decl("SharedInd", &[0, 0, 0, 0, 1, 0, 0]);
+            let pub_bytes = wp.finish(&[ind_pub]);
+
+            let mut wpriv = SyntheticOlean::new(5, 0x70000);
+            let ind_priv = wpriv.ind_decl("SharedInd", &[0, 0, 0, 0, 0, 0, 0]);
+            let priv_bytes = wpriv.finish(&[ind_priv]);
+
+            let mut scratch = DecodeScratch::default();
+            let err_priv =
+                lower_private_parts_with_scratch(&pub_bytes, None, &priv_bytes, &mut scratch)
+                    .unwrap_err();
+            assert_eq!(err_priv.code, "olean_private_conflict");
+            assert!(err_priv.detail.contains("ind_v320_flags"), "{err_priv}");
+
+            // Server layer carries forged flags different from both public and private.
+            let mut wsrv = SyntheticOlean::new(5, 0x90000);
+            let ind_srv = wsrv.ind_decl("SharedInd", &[0, 0, 1, 1, 1, 1, 1]);
+            let srv_bytes = wsrv.finish(&[ind_srv]);
+
+            let mut wpriv_ok = SyntheticOlean::new(5, 0xB0000);
+            let ind_priv_ok = wpriv_ok.ind_decl("SharedInd", &[0, 0, 0, 0, 1, 0, 0]);
+            let priv_ok_bytes = wpriv_ok.finish(&[ind_priv_ok]);
+
+            let err_srv = lower_private_parts_with_scratch(
+                &pub_bytes,
+                Some(&srv_bytes),
+                &priv_ok_bytes,
+                &mut scratch,
+            )
+            .unwrap_err();
+            assert_eq!(err_srv.code, "olean_server_conflict");
+            assert!(err_srv.detail.contains("ind_v320_flags"), "{err_srv}");
+        }
     }
 }

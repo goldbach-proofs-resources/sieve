@@ -623,8 +623,16 @@ pub struct ModuleClosureSummary {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Toolchain {
+    format_version: u8,
     version: Option<String>,
     git_hash: String,
+}
+
+impl Toolchain {
+    #[inline(always)]
+    pub(super) const fn format_version(&self) -> u8 {
+        self.format_version
+    }
 }
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct Metadata {
@@ -734,6 +742,7 @@ fn read_region_header<R: Read + Seek>(
         format_version: hdr.format_version,
         flags: hdr.flags,
         toolchain: Toolchain {
+            format_version: hdr.format_version,
             version: hdr.lean_version.map(str::to_owned),
             git_hash: hdr.git_hash.to_owned(),
         },
@@ -760,7 +769,7 @@ struct ImportReader<'a, R, F> {
 impl<'a, R: Read + Seek, F: FnMut() -> Result<Option<(R, u64)>>> ImportReader<'a, R, F> {
     fn read_exact_at(&mut self, seg: usize, at: u64, buf: &mut [u8]) -> Result<()> {
         let region = &mut self.regions[seg];
-        region.stream.read_exact_at(region.header.len, at, buf)
+        region.stream.read_exact_at(region.header.data_len, at, buf)
     }
     fn check_range(&self, seg: usize, at: u64, size: u64) -> Result<()> {
         if at
@@ -1100,6 +1109,7 @@ fn plan(
     let mut finished = HashSet::new();
     let mut stack = Vec::<(Module, usize)>::new();
     let mut identity: Option<(String, Toolchain)> = None;
+    let mut v5_mode: Option<(String, u8)> = None;
     loop {
         let name = if let Some((module, next)) = stack.last_mut() {
             if let Some(child) = module.meta.imports.get(*next) {
@@ -1135,6 +1145,16 @@ fn plan(
             Some((parent, _)) => context(&format!("{} imports {name}", parent.name), e),
             None => context(&name, e),
         })?;
+        let cur_fv = module.meta.toolchain.format_version();
+        let (first_fv_name, expected_fv) = v5_mode.get_or_insert_with(|| (name.clone(), cur_fv));
+        if (*expected_fv >= 5) != (cur_fv >= 5) {
+            return Err(KernelError::new(
+                "olean_format_version_mismatch",
+                format!(
+                    "cannot mix .olean v5 (v3.2.0) and pre-v5 modules: {first_fv_name} (v{expected_fv}) and {name} (v{cur_fv})"
+                ),
+            ));
+        }
         if options.strict_toolchain {
             let (first, toolchain) =
                 identity.get_or_insert_with(|| (name.clone(), module.meta.toolchain.clone()));

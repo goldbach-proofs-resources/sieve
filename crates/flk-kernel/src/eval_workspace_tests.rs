@@ -5233,3 +5233,41 @@ fn issue511_quot_lift_and_ind_distinguishable_trailing_args_core() {
     let r_lift_miss = c.core(v_lift_miss).unwrap();
     assert!(c.same_syntax(r_lift_miss, v_lift_miss).unwrap());
 }
+
+#[test]
+fn v2_session_rejects_mid_session_v320_format_version_flip() {
+    use crate::types::LevelId;
+    let mut arena = GlobalArena::new();
+    let prop = arena.intern_sort(LevelId::ZERO);
+    let n_a = arena.intern_name_str(NameId::ANONYMOUS, "Wave0Ax");
+    arena.push_decl(Decl::Axiom {
+        name: n_a,
+        level_params: Box::default(),
+        ty: prop,
+        is_unsafe: false,
+    });
+    let mut session = V2Session::new(CheckConfig {
+        num_threads: 1,
+        ..CheckConfig::default()
+    });
+    assert!(matches!(
+        session.verify_wave_durable(&arena, 0),
+        KernelOutcome::Accepted
+    ));
+
+    // Flip `format_version` to "3.2.0" mid-session before Wave 1: TCB must reject so
+    // retained wave-reused `proj_def_cache` entries from Wave 0 cannot bypass v320 guards.
+    arena.format_version = Some(Box::from("3.2.0"));
+    let n_b = arena.intern_name_str(NameId::ANONYMOUS, "Wave1Ax");
+    arena.push_decl(Decl::Axiom {
+        name: n_b,
+        level_params: Box::default(),
+        ty: prop,
+        is_unsafe: false,
+    });
+    let out = session.verify_wave_durable(&arena, 1);
+    assert!(
+        matches!(out, KernelOutcome::Rejected(ref e) if e.code == "FORMAT_VERSION_MISMATCH"),
+        "expected FORMAT_VERSION_MISMATCH on mid-session v320 flip, got {out:?}"
+    );
+}

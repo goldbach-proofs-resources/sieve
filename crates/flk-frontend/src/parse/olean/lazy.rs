@@ -1673,6 +1673,16 @@ impl LazyChunkBuilder {
         }
 
         // Remap all declaration indices in-place and append to the chunk.
+        if (!self.decls.is_empty() || self.format_version.is_some())
+            && (!raw.decls.is_empty() || raw.format_version.is_some())
+            && (self.format_version.as_deref() == Some("3.2.0"))
+                != (raw.format_version.as_deref() == Some("3.2.0"))
+        {
+            return Err(KernelError::new(
+                "olean_format_version_mismatch",
+                "cannot mix .olean v5 (v3.2.0) and pre-v5 modules in a lazy wave chunk",
+            ));
+        }
         if self.format_version.is_none() {
             self.format_version = raw.format_version.take();
         }
@@ -2581,6 +2591,16 @@ fn stage_wave_persistent(
             &mut shard.level_map,
             arena,
         );
+        if (arena.num_decls() > 0 || arena.format_version.is_some())
+            && (!persist.decls.is_empty() || persist.format_version.is_some())
+            && (arena.format_version.as_deref() == Some("3.2.0"))
+                != (persist.format_version.as_deref() == Some("3.2.0"))
+        {
+            return Err(KernelError::new(
+                "olean_format_version_mismatch",
+                "cannot mix .olean v5 (v3.2.0) and pre-v5 modules across lazy waves",
+            ));
+        }
         if arena.format_version.is_none() {
             arena.format_version = persist.format_version.take();
         }

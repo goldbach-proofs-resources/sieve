@@ -194,6 +194,7 @@ pub(super) fn postorder_generic<'a, T>(
     let mut finished = HashSet::new();
     let mut order = Vec::new();
     let mut identity = None;
+    let mut v5_mode: Option<(&str, u8)> = None;
     while let Some(visit) = todo.pop() {
         match visit {
             Visit::Leave(n) => {
@@ -233,6 +234,16 @@ pub(super) fn postorder_generic<'a, T>(
                     }
                 };
                 let meta = meta_of(file);
+                let cur_fv = meta.toolchain.format_version();
+                let (first_fv_name, expected_fv) = *v5_mode.get_or_insert((n, cur_fv));
+                if (expected_fv >= 5) != (cur_fv >= 5) {
+                    return Err(KernelError::new(
+                        "olean_format_version_mismatch",
+                        format!(
+                            "cannot mix .olean v5 (v3.2.0) and pre-v5 modules: {first_fv_name} (v{expected_fv}) and {n} (v{cur_fv})"
+                        ),
+                    ));
+                }
                 if strict_toolchain {
                     let (first, expected) = *identity.get_or_insert((n, &meta.toolchain));
                     if expected != &meta.toolchain {
