@@ -116,6 +116,11 @@ def run_pipeline(input_path, out_dir, seed, ops, oracle=None, candidate=None, ti
 
 
 def self_test():
+    if __package__:
+        from .run_scripts_selftest import write_mock_checker
+    else:
+        from run_scripts_selftest import write_mock_checker
+
     sample = "\n".join([
         '{"meta":{"format":{"version":"3.1.0"}}}', '{"in":1,"str":{"pre":0,"str":"T"}}',
         '{"in":2,"str":{"pre":0,"str":"f"}}', '{"in":3,"str":{"pre":0,"str":"u"}}',
@@ -140,12 +145,13 @@ def self_test():
         assert '"bvar":999999' in texts["bad_bvar"] and '"not_a_number"' in texts["corrupt_nat"]
         assert '"bogusTag":1' in texts["bad_tag"] and '[3,3]' in texts["swap_level_params"]
         assert len(texts["dup_id"].splitlines()) == 13 and len(texts["drop_decl"].splitlines()) == 11
-        oracle, cand = (root / "oracle.py").resolve(), (root / "cand.py").resolve()
-        oracle.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(1)\n", encoding="utf-8")
-        cand.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(0 if 'bad_tag' in sys.argv[1] else 1)\n", encoding="utf-8")
-        oracle.chmod(0o755); cand.chmod(0o755)
+        oracle = write_mock_checker(root, "oracle", "import sys\nsys.exit(1)\n")
+        cand = write_mock_checker(root, "cand", "import sys\nsys.exit(0 if 'bad_tag' in sys.argv[1] else 1)\n")
         rdiff = subprocess.run([*base, "--out-dir", str(out3), "--oracle", str(oracle), "--candidate", str(cand), "--json"], capture_output=True, text=True)
         mdiff = json.loads(rdiff.stdout)
+        assert len(mdiff["entries"]) == len(OPS)
+        for entry in mdiff["entries"]:
+            assert entry["oracle_rc"] == 1 and entry["candidate_rc"] == (0 if entry["op"] == "bad_tag" else 1), entry
         assert rdiff.returncode == 1 and not mdiff["ok"] and any(e["op"] == "bad_tag" and e["unsound_divergence"] for e in mdiff["entries"])
         for bad in (["--input", str(root / "missing.ndjson"), "--out-dir", str(out1)], ["--input", str(inp), "--out-dir", str(out1), "--ops", "nope"],
                     ["--input", str(inp), "--out-dir", f"{root}/a/../b"], ["--input", str(inp), "--out-dir", str(out1), "--oracle", str(oracle)]):

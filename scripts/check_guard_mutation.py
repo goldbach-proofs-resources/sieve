@@ -486,7 +486,9 @@ def is_fail_closed_path(rel_path: str, fail_closed_set: set[str]) -> bool:
 
 TEST_PASS_RE = re.compile(r"test result: ok\. (\d+) passed; (\d+) failed;")
 TEST_FAIL_RE = re.compile(r"test result: FAILED\. (\d+) passed; (\d+) failed;")
-PANIC_LOC_RE = re.compile(r"panicked at ([^:\s]+):(\d+):(\d+):")
+# Rust paths can contain drive letters and spaces. Use the :line:column:
+# suffix as the delimiter without consuming the following message line.
+PANIC_LOC_RE = re.compile(r"panicked at ([^\r\n]+?):(\d+):(\d+):")
 MOD_TESTS_RE = re.compile(r"^\s*mod\s+tests\s*\{", re.MULTILINE)
 
 
@@ -1902,6 +1904,26 @@ line2\'\'\'
             is None,
             "PARSE_ERROR in test assertion must not trigger false crash rejection",
         )
+        # Exercise rustc paths from both platforms on every CI host.
+        for work_dir, source in (
+            (Path("C:/mutant"), r"C:\mutant\src\lib.rs"),
+            (Path("/tmp/guard suite"), "/tmp/guard suite/src/lib.rs"),
+        ):
+            assertion = f"thread 'test' panicked at {source}:14:5:\nassertion failed"
+            production = f"thread 'worker' panicked at {source}:2:5:\nboom"
+            _check(
+                detect_crash_or_production_panic(
+                    assertion, 101, fake_ctx, work_dir=work_dir
+                ) is None,
+                f"test assertion must remain eligible for a kill: {source}",
+            )
+            crash = detect_crash_or_production_panic(
+                f"{assertion}\n{production}", 101, fake_ctx, work_dir=work_dir
+            )
+            _check(
+                crash == "production-code panic at src/lib.rs:2",
+                f"production panic after test assertion was misclassified: {source}: {crash}",
+            )
         std_crash = detect_crash_or_production_panic(
             "thread 't' panicked at library/alloc/src/raw_vec.rs:518:17:\ncapacity overflow",
             101,

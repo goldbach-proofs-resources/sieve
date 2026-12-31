@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Probe .olean/.olean.private module closures with RLIMIT_AS memory limits."""
 
-import argparse, contextlib, io, json, math, os, shutil, subprocess, sys, time
+import argparse, contextlib, io, json, math, os, shutil, signal, subprocess, sys, time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 try: import resource
 except ImportError: resource = None
 
 DEFAULT_MODULES = "Init.Prelude,Init.Core,Init.Data.Nat.Basic,Init.Data.Char.Basic"
+STATUS_FATAL_APP_EXIT = 0x40000015  # Windows ntstatus.h
 STUB_CODE = """import json, os, signal, sys, time
 mod = sys.argv[sys.argv.index("--olean") + 1]
 if mod == "Init.PassWrap":
@@ -23,7 +24,8 @@ elif mod == "Init.SigAbrt":
     try:
         import resource as _r; _r.setrlimit(_r.RLIMIT_CORE, (0, 0))
     except Exception: pass
-    os.kill(os.getpid(), signal.SIGABRT)
+    # On Windows os.kill uses its argument as the process exit code.
+    os.kill(os.getpid(), 0x40000015 if os.name == "nt" else signal.SIGABRT)
 elif mod == "Init.AllocErr": print("fatal: memory allocation of 8589934592 bytes failed", file=sys.stderr); sys.exit(101)
 elif mod == "Init.Timeout": time.sleep(2.0)
 """
@@ -39,6 +41,10 @@ def parse_modules(text: str) -> list[str]:
 def _is_exec(bin_arg: str | None) -> str | None:
     if not bin_arg or not bin_arg.strip(): return None
     p = Path(bin_arg).expanduser()
+    if os.name == "nt":
+        # X_OK alone accepts ordinary text files on Windows, even for explicit paths.
+        exe = shutil.which(str(p))
+        return exe if exe and Path(exe).suffix.lower() in {".exe", ".com", ".cmd", ".bat"} else None
     return str(p) if p.is_file() and os.access(p, os.X_OK) else shutil.which(bin_arg)
 
 
@@ -84,7 +90,9 @@ def probe_module(bin_path: str, lean_path: str, mod: str, threads: int, timeout:
         return row
     rc, stderr = proc.returncode, proc.stderr or ""
     row.update(rc=rc, wall_s=round(time.perf_counter() - t0, 4))
-    if rc < 0 or "memory allocation" in stderr.lower():
+    if os.name == "nt" and rc == STATUS_FATAL_APP_EXIT:
+        row.update(status="OOM_OR_ABORT", detail=_last_err_line(stderr) or "STATUS_FATAL_APP_EXIT")
+    elif rc < 0 or "memory allocation" in stderr.lower():
         row.update(status="OOM_OR_ABORT", detail=_last_err_line(stderr) or f"signal {-rc}")
     elif rc == 0:
         row["status"] = "PASS"
@@ -130,6 +138,11 @@ def render_markdown(report: dict[str, object]) -> str:
 
 
 def self_test() -> None:
+    if __package__:
+        from .run_scripts_selftest import write_mock_checker
+    else:
+        from run_scripts_selftest import write_mock_checker
+
     def invoke(*argv: str) -> tuple[int, str]:
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
@@ -138,9 +151,9 @@ def self_test() -> None:
 
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
-        lean_dir, plain, checker, out = root / "lean", root / "plain.txt", root / "mock_checker", root / "report.json"
+        lean_dir, plain, out = root / "lean", root / "plain.txt", root / "report.json"
         lean_dir.mkdir(); plain.resolve().write_text("x", encoding="utf-8")
-        checker.resolve().write_text(f"#!{sys.executable}\n{STUB_CODE}", encoding="utf-8"); checker.chmod(0o755)
+        checker = write_mock_checker(root, "mock_checker", STUB_CODE)
         mods = "Init.PassWrap,Init.PassFlat,Init.Reject,Init.Declined,Init.SigAbrt,Init.AllocErr,Init.Timeout"
         rc, txt = invoke("--bin", str(checker), "--lean-path", str(lean_dir), "--modules", mods,
                          "--threads", "2", "--timeout", "0.8", "--mem-limit-gib", "2.0", "--json", "-o", str(out), "--strict")
@@ -153,6 +166,7 @@ def self_test() -> None:
         assert by["Init.PassFlat"]["peak_rss_mib"] == 18.0 and by["Init.PassFlat"]["wall_s"] == 0.05
         assert by["Init.Reject"]["status"] == "REJECT" and by["Init.Declined"]["status"] == "DECLINED"
         assert by["Init.SigAbrt"]["status"] == "OOM_OR_ABORT" and by["Init.AllocErr"]["status"] == "OOM_OR_ABORT"
+        assert by["Init.SigAbrt"]["rc"] == (STATUS_FATAL_APP_EXIT if os.name == "nt" else -signal.SIGABRT)
         assert by["Init.Timeout"]["status"] == "TIMEOUT"
         rc_ok, md_txt = invoke("--bin", str(checker), "--lean-path", str(lean_dir),
                                "--modules", "Init.PassWrap,Init.PassFlat", "--mem-limit-gib", "0", "--strict")

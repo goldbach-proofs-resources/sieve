@@ -53,6 +53,10 @@ def opt_val(val, name, is_int=False):
 def is_exec(bin_arg):
     if not bin_arg or not bin_arg.strip(): return False
     p = Path(bin_arg)
+    if os.name == "nt":
+        # X_OK alone accepts ordinary text files on Windows, even for explicit paths.
+        exe = shutil.which(bin_arg)
+        return bool(exe and Path(exe).suffix.lower() in {".exe", ".com", ".cmd", ".bat"})
     return shutil.which(bin_arg) is not None or (p.is_file() and os.access(p, os.X_OK))
 
 def run_once(cmd, timeout):
@@ -110,6 +114,11 @@ def render_md(report):
     return "\n".join(lines)
 
 def self_test():
+    if __package__:
+        from .run_scripts_selftest import write_mock_checker
+    else:
+        from run_scripts_selftest import write_mock_checker
+
     def run(*argv):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
@@ -120,10 +129,7 @@ def self_test():
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        stub, launcher = root / "stub.py", root / ("stub.cmd" if os.name == "nt" else "stub.sh")
-        stub.resolve().write_text(STUB, encoding="utf-8")
-        launcher.resolve().write_text(f'@"{sys.executable}" "{stub}" %*\n' if os.name == "nt" else f'#!/bin/sh\nexec "{sys.executable}" "{stub}" "$@"\n', encoding="utf-8")
-        if os.name != "nt": launcher.chmod(0o755)
+        launcher = write_mock_checker(root, "stub", STUB)
         lean_dir, nonexec, log = root / "lean", root / "plain.txt", root / "calls.log"
         lean_dir.mkdir(); nonexec.resolve().write_text("x", encoding="utf-8")
         modes = {"ModA:4": ["single"], "ModB:1": ["ok", "crash", "badjson"], "ModB:4": ["crash"]}

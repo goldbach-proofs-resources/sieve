@@ -112,9 +112,14 @@ def format_markdown(report: dict) -> str:
     return "\n".join(lines)
 
 def self_test() -> None:
+    if __package__:
+        from .run_scripts_selftest import write_mock_checker
+    else:
+        from run_scripts_selftest import write_mock_checker
+
     script = str(Path(__file__).resolve())
     mock_src = (
-        "#!/usr/bin/env python3\nimport json, sys, time\nfrom pathlib import Path\n"
+        "import json, sys, time\nfrom pathlib import Path\n"
         "kp = Path(sys.argv[sys.argv.index('--kproof') + 1]).name\n"
         "if kp == 'timeout.kproof': time.sleep(2.0)\n"
         "elif kp == 'badjson.kproof': print('not-json'); sys.exit(0)\n"
@@ -129,8 +134,7 @@ def self_test() -> None:
     )
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve(); sub = root / "sub"; sub.mkdir()
-        checker = root / "mock_checker.py"
-        checker.resolve().write_text(mock_src, encoding="utf-8"); checker.resolve().chmod(0o755)
+        checker = write_mock_checker(root, "mock_checker", mock_src)
         kp_pass = root / "pass.kproof"; kp_pass.resolve().write_bytes(b"KPRF\x01\x01")
         for name in ("reject.kproof", "timeout.kproof", "badjson.kproof"):
             (sub / name).resolve().write_bytes(b"KPRF\x01\x02")
