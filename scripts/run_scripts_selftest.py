@@ -5,10 +5,28 @@ import argparse
 import json
 import math
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
+
+
+def write_mock_checker(root: Path, name: str, source: str) -> Path:
+    """Launch a temporary Python checker through the current interpreter."""
+    script = (root / f"{name}.py").resolve()
+    script.write_text(source, encoding="utf-8", newline="\n")
+    if sys.platform == "win32":
+        launcher = script.with_suffix(".cmd")
+        launcher.write_text(f'@"{sys.executable}" "%~dp0{script.name}" %*\n', encoding="utf-8")
+    else:
+        launcher = script.with_suffix(".sh")
+        launcher.write_text(
+            f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(script))} "$@"\n',
+            encoding="utf-8", newline="\n",
+        )
+        launcher.chmod(0o755)
+    return launcher
 
 
 def _last_line(stderr: str | None, stdout: str | None) -> str:
@@ -114,6 +132,12 @@ def self_test() -> None:
     self_path = str(Path(__file__).resolve())
     with TemporaryDirectory() as tmp:
         d = Path(tmp).resolve()
+        fixtures = d / "checker with spaces"
+        fixtures.mkdir()
+        checker = write_mock_checker(fixtures, "stub", "import sys\nprint(sys.argv[1:])\nsys.exit(7)\n")
+        proc = subprocess.run([str(checker), "--input", "a b"], capture_output=True, text=True, timeout=5)
+        _check(proc.returncode == 7 and proc.stdout.strip() == "['--input', 'a b']",
+               f"launcher lost arguments or exit code: {proc}")
         (d / "a_pass.py").resolve().write_text(
             "import sys\nif '--self-test' in sys.argv:\n    print('ok')\n", encoding="utf-8"
         )

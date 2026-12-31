@@ -60,12 +60,16 @@ def _print_summary(tasks, bad_files, good_files, wall, jobs, summary, unsound, f
 
 
 def self_test():
+    if __package__:
+        from .run_scripts_selftest import write_mock_checker
+    else:
+        from run_scripts_selftest import write_mock_checker
+
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        checker = root / "mock_checker.py"
-        shebang = f"#!{sys.executable}" if " " not in sys.executable else "#!/usr/bin/env python3"
-        checker.write_text(
-            f"{shebang}\nimport sys, time\nfrom pathlib import Path\n"
+        checker = write_mock_checker(
+            root, "mock_checker",
+            "import sys, time\nfrom pathlib import Path\n"
             "a = sys.argv[1:]\n"
             "t = a[1] if len(a) >= 3 and a[0] == '--threads' else None\n"
             "cmd = Path(a[-1]).read_text(encoding='utf-8').strip()\n"
@@ -74,9 +78,7 @@ def self_test():
             "if cmd.startswith('req_t:'):\n"
             "    raise SystemExit(0 if t == cmd.split(':', 1)[1] else 4)\n"
             "raise SystemExit(int(cmd))\n",
-            encoding="utf-8",
         )
-        checker.chmod(0o755)
         for rel, body in (("bad/pass.ndjson", "1"), ("good/pass.ndjson", "req_t:4")):
             p = root / rel
             p.parent.mkdir(parents=True, exist_ok=True)

@@ -1337,11 +1337,15 @@ mod tests {
 
     #[test]
     fn issue269_load_and_merge_ranges_worker_panic_does_not_deadlock() {
-        use std::sync::mpsc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc};
         use std::time::Duration;
 
         let (tx, rx) = mpsc::channel();
+        let panicked_on_worker = Arc::new(AtomicBool::new(false));
+        let panicked_flag = Arc::clone(&panicked_on_worker);
         let handle = thread::spawn(move || {
+            let main_tid = thread::current().id();
             let load_order: Vec<String> = (0..6).map(|i| format!("Mod{i}")).collect();
             let jobs: Vec<usize> = (0..6).collect();
             let res = load_and_merge_ranges(
@@ -1350,7 +1354,16 @@ mod tests {
                 3,
                 |_| 4096,
                 |idx, _job, _scratch| {
-                    if idx == 1 {
+                    // Chunk 0 is never stolen by the merger thread while any worker exists
+                    // (`cur == 0`), so panicking on `idx == 0` deterministically exercises
+                    // worker-thread panic recovery instead of main-thread work stealing.
+                    if idx == 0 {
+                        assert_ne!(
+                            thread::current().id(),
+                            main_tid,
+                            "chunk 0 must be decoded on a worker thread when workers are spawned"
+                        );
+                        panicked_flag.store(true, Ordering::Release);
                         panic!("simulated decode worker panic");
                     }
                     Ok(DecodedShard {
@@ -1369,14 +1382,24 @@ mod tests {
         match rx.recv_timeout(Duration::from_secs(3)) {
             Ok(err_code) => {
                 handle.join().expect("wrapper thread joined");
+                assert!(
+                    panicked_on_worker.load(Ordering::Acquire),
+                    "simulated panic must execute on a decode worker thread"
+                );
                 assert_eq!(
                     err_code,
                     Some("olean_internal"),
                     "worker panic must return clean olean_internal error instead of succeeding or aborting"
                 );
             }
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
                 panic!("load_and_merge_ranges deadlocked when a worker thread panicked");
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let join_err = handle.join().err();
+                panic!(
+                    "load_and_merge_ranges wrapper thread panicked instead of returning olean_internal (join_err={join_err:?})"
+                );
             }
         }
     }
