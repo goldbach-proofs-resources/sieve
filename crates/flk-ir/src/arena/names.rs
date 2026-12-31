@@ -115,7 +115,7 @@ impl<'a> AsciiNameBytes<'a> {
     /// Pure-safe 8-byte SWAR scanner for an unescaped ASCII JSON string segment ending in
     /// `"}}\n` inside a 64-byte window starting at `s_start`.
     ///
-    /// Proves every returned byte lies in `0x20..0x7F` (neither control, `"`, `\`, nor `>= 0x80`)
+    /// Proves every returned byte lies in `0x20..=0x7F` (neither control, `"`, `\`, nor `>= 0x80`)
     /// and returns `(witness, quote_offset_in_window)` in a single pass.
     #[inline(always)]
     pub fn scan_json_str_64(w: &'a [u8; 64], s_start: usize) -> Option<(Self, usize)> {

@@ -918,10 +918,13 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                     let Ok(interned) = self.sink.intern_name_ascii(NameId(pre), s) else {
                         break;
                     };
-                    self.name_map.set_direct_unchecked_fresh(id, interned.0);
-                    cur_name += 1;
+                    let direct_ok = self.name_map.set_direct_unchecked_fresh(id, interned.0);
                     count += 1;
                     rest = &rest[adv..];
+                    if !direct_ok {
+                        return (rest, count);
+                    }
+                    cur_name = id + 1;
                 }
                 SwarNameRec::Str {
                     id,
@@ -940,10 +943,13 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                     let Ok(interned) = self.sink.intern_name_str(NameId(pre), name_str) else {
                         break;
                     };
-                    self.name_map.set_direct_unchecked_fresh(id, interned.0);
-                    cur_name += 1;
+                    let direct_ok = self.name_map.set_direct_unchecked_fresh(id, interned.0);
                     count += 1;
                     rest = &rest[adv..];
+                    if !direct_ok {
+                        return (rest, count);
+                    }
+                    cur_name = id + 1;
                 }
                 SwarNameRec::Num { id, pre, num, adv } => {
                     if id != cur_name || pre >= cur_name {
@@ -952,10 +958,13 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                     let Ok(interned) = self.sink.intern_name_num(NameId(pre), num) else {
                         break;
                     };
-                    self.name_map.set_direct_unchecked_fresh(id, interned.0);
-                    cur_name += 1;
+                    let direct_ok = self.name_map.set_direct_unchecked_fresh(id, interned.0);
                     count += 1;
                     rest = &rest[adv..];
+                    if !direct_ok {
+                        return (rest, count);
+                    }
+                    cur_name = id + 1;
                 }
             }
         }
@@ -983,10 +992,13 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                 let Ok(interned) = self.sink.intern_name_str(NameId(pre), name_str) else {
                     break;
                 };
-                self.name_map.set_direct_unchecked_fresh(id, interned.0);
-                cur_name += 1;
+                let direct_ok = self.name_map.set_direct_unchecked_fresh(id, interned.0);
                 count += 1;
                 rest = c.0;
+                if !direct_ok {
+                    return (rest, count);
+                }
+                cur_name = id + 1;
             } else if c.take(br#","num":{"i":"#).is_some() {
                 let Some(num) = c.number() else {
                     break;
@@ -1003,10 +1015,13 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                 let Ok(interned) = self.sink.intern_name_num(NameId(pre), num) else {
                     break;
                 };
-                self.name_map.set_direct_unchecked_fresh(id, interned.0);
-                cur_name += 1;
+                let direct_ok = self.name_map.set_direct_unchecked_fresh(id, interned.0);
                 count += 1;
                 rest = c.0;
+                if !direct_ok {
+                    return (rest, count);
+                }
+                cur_name = id + 1;
             } else {
                 break;
             }
@@ -3135,6 +3150,7 @@ mod tests {
         )
         .unwrap();
         let d1 = d1.unwrap();
+        assert!(format!("{d1:?}").contains("names: 6"));
 
         #[cfg(feature = "native-io")]
         {
@@ -3153,9 +3169,11 @@ mod tests {
             assert_eq!(format!("{d1:?}"), format!("{d4:?}"));
         }
 
-        // Invalid UTF-8 bytes inside a name string must be cleanly rejected in both serial & parallel parsers.
+        // Invalid UTF-8 bytes inside a name string must be cleanly rejected in both serial & parallel parsers,
+        // including when padded >= 64 bytes so `decode_name_64` / `AsciiNameBytes::scan_json_str_64` runs.
         let mut bad = Vec::from(b"{\"meta\":{\"formatVersion\":\"3.2.0\"}}\n".as_slice());
         bad.extend_from_slice(b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"bad\xff\xfe\"}}\n");
+        bad.extend_from_slice(b"{\"in\":2,\"str\":{\"pre\":0,\"str\":\"TrailingPadRecord\"}}\n");
         let mut rb1 = std::io::Cursor::new(bad.as_slice());
         let res1 = crate::parse::ndjson::parse_ndjson_reader_direct_with_summary(
             &mut rb1,
@@ -3180,6 +3198,109 @@ mod tests {
                 4,
             );
             assert!(res4.is_err() || res4.unwrap().0.is_err());
+        }
+    }
+
+    #[test]
+    fn fast_name_run_exits_after_semantic_dedup_and_preserves_trust_compiler_decline() {
+        use crate::kernel::decl::CheckConfig;
+        use crate::kernel::{check_direct_program, CheckPolicy};
+        use crate::types::KernelOutcome;
+
+        // Case 1: duplicate ASCII name followed by child referencing the deduplicated external ID
+        // (both >= 64-byte SWAR path and < 64-byte tail path).
+        let dedup_child = concat!(
+            "{\"meta\":{\"formatVersion\":\"3.2.0\"}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Alpha\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"Alpha\"}}\n",
+            "{\"in\":3,\"str\":{\"pre\":2,\"str\":\"Child\"}}\n",
+            "{\"in\":4,\"num\":{\"i\":9,\"pre\":3}}\n",
+            "{\"in\":5,\"num\":{\"i\":9,\"pre\":3}}\n",
+            "{\"in\":6,\"str\":{\"pre\":5,\"str\":\"Leaf\"}}\n",
+        );
+        let arena = crate::parse::ndjson::parse_ndjson(dedup_child.as_bytes()).unwrap();
+        assert_eq!(arena.names.len(), 5); // anon, Alpha, Alpha.Child, Alpha.Child.9, Alpha.Child.9.Leaf
+
+        let mut r1 = std::io::Cursor::new(dedup_child.as_bytes());
+        let (d1, _) = crate::parse::ndjson::parse_ndjson_reader_direct_with_summary(
+            &mut r1,
+            dedup_child.len(),
+            1 << 20,
+            "dedup-child",
+            false,
+            CheckPolicy::StrictArena,
+        )
+        .unwrap();
+        let d1 = d1.unwrap();
+        assert!(format!("{d1:?}").contains("names: 5"));
+
+        #[cfg(feature = "native-io")]
+        {
+            let mut r4 = std::io::Cursor::new(dedup_child.as_bytes());
+            let (d4, _) = super::super::parallel::parse_ndjson_reader_direct_parallel(
+                &mut r4,
+                dedup_child.len(),
+                1 << 20,
+                "dedup-child",
+                false,
+                CheckPolicy::StrictArena,
+                4,
+            )
+            .unwrap();
+            let d4 = d4.unwrap();
+            assert_eq!(format!("{d1:?}"), format!("{d4:?}"));
+        }
+
+        // Case 2: duplicate "Lean" followed by "Other" and child "trustCompiler" under ext id 2.
+        // Must still resolve to `Lean.trustCompiler` and trigger `Declined` under `StrictArena`.
+        let trust_compiler = concat!(
+            "{\"meta\":{\"formatVersion\":\"3.2.0\"}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Lean\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"Lean\"}}\n",
+            "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"Other\"}}\n",
+            "{\"in\":4,\"str\":{\"pre\":2,\"str\":\"trustCompiler\"}}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[],\"name\":4,\"type\":0}}\n",
+        );
+        let arena_tc = crate::parse::ndjson::parse_ndjson(trust_compiler.as_bytes()).unwrap();
+        assert_eq!(
+            arena_tc.format_name(arena_tc.decls[0].name()),
+            "Lean.trustCompiler"
+        );
+        let mut rtc1 = std::io::Cursor::new(trust_compiler.as_bytes());
+        let (dtc1, _) = crate::parse::ndjson::parse_ndjson_reader_direct_with_summary(
+            &mut rtc1,
+            trust_compiler.len(),
+            1 << 20,
+            "dedup-trust-compiler",
+            false,
+            CheckPolicy::StrictArena,
+        )
+        .unwrap();
+        let (out1, _) = check_direct_program(&dtc1.unwrap(), CheckConfig::default());
+        assert!(
+            matches!(out1, KernelOutcome::Declined(ref msg) if msg.contains("Lean.trustCompiler")),
+            "expected Declined for Lean.trustCompiler (serial), got {out1:?}"
+        );
+
+        #[cfg(feature = "native-io")]
+        {
+            let mut rtc4 = std::io::Cursor::new(trust_compiler.as_bytes());
+            let (dtc4, _) = super::super::parallel::parse_ndjson_reader_direct_parallel(
+                &mut rtc4,
+                trust_compiler.len(),
+                1 << 20,
+                "dedup-trust-compiler",
+                false,
+                CheckPolicy::StrictArena,
+                4,
+            )
+            .unwrap();
+            let (out4, _) = check_direct_program(&dtc4.unwrap(), CheckConfig::default());
+            assert!(
+                matches!(out4, KernelOutcome::Declined(ref msg) if msg.contains("Lean.trustCompiler")),
+                "expected Declined for Lean.trustCompiler (parallel), got {out4:?}"
+            );
         }
     }
 }
