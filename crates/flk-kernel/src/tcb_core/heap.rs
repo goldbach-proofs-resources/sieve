@@ -534,11 +534,20 @@ pub(crate) struct EvalScratch {
 // and then gets dropped by `clear_and_shrink`, eliminating `munmap/mmap` thrashing while keeping
 // `ValueCache` at its monomorphic, zero-dispatch L3-friendly 18-bit (`6 MiB`) backing array.
 //
-// Tier 1 (Default / daemon `V2Session` / `workers > 4` / `wasm32`): keeps `val`/`memo`/`uf_parent`
+// Tier 1 (Default / daemon `V2Session` / `workers > 8` / `wasm32`): keeps `val`/`memo`/`uf_parent`
 // in 524K buffers and `ids`/`eids` at 1M (`8 MiB` each; 75% grow threshold = `786_432`).
 pub(crate) const DEFAULT_HEAP_VAL_LIMIT: usize = 520_000;
 pub(crate) const DEFAULT_HEAP_ENV_LIMIT: usize = 750_000;
 const DEFAULT_HEAP_TABLE_CAP: usize = 1_048_576;
+
+// Tier 2b (Wide parallel `5..=8` workers, e.g. `-j 8` Arena/workstation): keeps `val`/`memo`/
+// `uf_parent`/`env` at `1.04M` (`< 2^20`, half of Tier 2 so `8 * 1.04M == 4 * 2.08M == 8.32M`
+// constant total working set across `-j 1`, `-j 4`, and `-j 8`) and `ids`/`eids` at 2M (`16 MiB`
+// each; 75% grow threshold = `1_572_864`), eliminating the 4× Heap / 32× EvpCache+CopyCache cliff
+// at `-j 8` while preserving low ~3.5 GiB RSS and adding ~0 MiB on small corpora via lazy growth.
+pub(crate) const WIDE_PARALLEL_HEAP_VAL_LIMIT: usize = 1_040_000;
+const WIDE_PARALLEL_HEAP_ENV_LIMIT: usize = 1_040_000;
+const WIDE_PARALLEL_HEAP_TABLE_CAP: usize = 2_097_152;
 
 // Tier 2 (Moderate parallel `2..=4` workers, e.g. `-j 4`): keeps `val`/`memo`/`uf_parent`/`env`
 // strictly below `2^21` (`2_097_152`, zero 2x Vec doubling vs `1.5M` `env_limit`) and `ids`/`eids`
@@ -567,11 +576,14 @@ const SINGLE_THREAD_HEAP_ENV_LIMIT: usize = DEFAULT_HEAP_ENV_LIMIT;
 #[cfg(target_arch = "wasm32")]
 const SINGLE_THREAD_HEAP_TABLE_CAP: usize = DEFAULT_HEAP_TABLE_CAP;
 
-// Compile-time zero-mid-cycle-grow & index-range invariants across all three tiers.
+// Compile-time zero-mid-cycle-grow & index-range invariants across all four tiers.
 const _: () = {
     assert!(DEFAULT_HEAP_TABLE_CAP.is_power_of_two());
     assert!(DEFAULT_HEAP_VAL_LIMIT * 4 < DEFAULT_HEAP_TABLE_CAP * 3);
     assert!(DEFAULT_HEAP_ENV_LIMIT * 4 < DEFAULT_HEAP_TABLE_CAP * 3);
+    assert!(WIDE_PARALLEL_HEAP_TABLE_CAP.is_power_of_two());
+    assert!(WIDE_PARALLEL_HEAP_VAL_LIMIT * 4 < WIDE_PARALLEL_HEAP_TABLE_CAP * 3);
+    assert!(WIDE_PARALLEL_HEAP_ENV_LIMIT * 4 < WIDE_PARALLEL_HEAP_TABLE_CAP * 3);
     assert!(MODERATE_PARALLEL_HEAP_TABLE_CAP.is_power_of_two());
     assert!(MODERATE_PARALLEL_HEAP_VAL_LIMIT * 4 < MODERATE_PARALLEL_HEAP_TABLE_CAP * 3);
     assert!(MODERATE_PARALLEL_HEAP_ENV_LIMIT * 4 < MODERATE_PARALLEL_HEAP_TABLE_CAP * 3);
@@ -779,6 +791,20 @@ impl Heap {
                         19,
                         19,
                         19,
+                    )
+                } else if workers <= 8 && !cfg!(target_arch = "wasm32") {
+                    // Unbudgeted Tier-2b (`-j 5..=8`) preserves the same ~8.3M aggregate value
+                    // working set as `-j 1` and `-j 4` (`8 * 1.04M = 8.32M`) with 18-bit lazy
+                    // `eq`/`evp`/`copy` tables (`eval = 20`), eliminating the `-j 8` cache cliff.
+                    (
+                        WIDE_PARALLEL_HEAP_VAL_LIMIT,
+                        WIDE_PARALLEL_HEAP_ENV_LIMIT,
+                        WIDE_PARALLEL_HEAP_TABLE_CAP,
+                        18,
+                        20,
+                        18,
+                        18,
+                        18,
                     )
                 } else {
                     (

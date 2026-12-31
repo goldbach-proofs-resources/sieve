@@ -2392,7 +2392,12 @@ fn intern_name_nodes_into(
             let parent = name_map[parent_and_tag as usize];
             let start = a as usize;
             let end = start + (b as usize);
-            arena.intern_name_str(parent, &chunk.bytes[start..end])
+            let s = &chunk.bytes[start..end];
+            if let Some(ascii) = crate::arena::names::AsciiNameBytes::try_from_ascii(s.as_bytes()) {
+                arena.intern_name_ascii(parent, ascii)
+            } else {
+                arena.intern_name_str(parent, s)
+            }
         };
         name_map.push(id);
     }
