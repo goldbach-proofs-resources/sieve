@@ -251,6 +251,7 @@ impl<'a> Machine<'a> {
     pub(super) fn gc(&mut self, ctrl: Control) -> Option<Control> {
         self.sparse_factors.invalidate();
         self.s.slab_sparse_cache.clear();
+        self.s.last_dense_slab_id = u32::MAX;
         self.s.list_walk_cache = [(0, 0, 0); 8];
         self.s.list_len_cache = [(0, 0); 8];
         let big_gc = self.big_bytes >= self.byte_target;
@@ -541,8 +542,9 @@ impl<'a> Machine<'a> {
         } else {
             Vec::new()
         };
+        let max_alt_big_limbs = (self.byte_target / 4).clamp(16_384, 16 << 20);
         let mut old_bigs = old_bigs;
-        old_bigs.shrink_if_oversized(16_384, 4_096);
+        old_bigs.shrink_if_oversized(max_alt_big_limbs, 8_192);
         self.s.alt_bigs = old_bigs;
 
         if live_cells > MAX_LIVE_CELLS {

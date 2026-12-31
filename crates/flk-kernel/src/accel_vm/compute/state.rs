@@ -726,6 +726,7 @@ impl TemplateStore {
 pub(super) struct SlabSparseEntry {
     pub(super) slab_id: u32,
     pub(super) min_gap: usize,
+    pub(super) exact_gap: bool,
     pub(super) positions: Vec<u32>,
 }
 
@@ -774,8 +775,14 @@ pub(crate) struct ComputeScratch {
     /// Reusable 64-bit limb scratch buffers for zero-allocation `BigNatSlab` arithmetic.
     pub(super) limb_scratch: Vec<u64>,
     pub(super) limb_scratch2: Vec<u64>,
-    /// Bounded 4-slot cache of sparse bit positions per `BigNatSlab` ID (cleared on GC).
+    /// Bounded 8-slot LRU cache of sparse bit positions per `BigNatSlab` ID (cleared on GC).
     pub(super) slab_sparse_cache: Vec<SlabSparseEntry>,
+    /// Reusable `Vec<u32>` buffer for sparse bit-position extraction / LRU slot recycling.
+    pub(super) sparse_pos_scratch: Vec<u32>,
+    /// Pre-sized write buffer for branchless sparse-mask bit extraction (zero per-call `memset`).
+    pub(super) sparse_pos_buf: Vec<u32>,
+    /// Last slab ID known to be dense (`min_gap == 0`, cleared on GC) to skip repeated mask checks.
+    pub(super) last_dense_slab_id: u32,
     /// Direct-mapped 8-slot `(list_head, idx, cons_node)` walk cursor cache (cleared on GC).
     pub(super) list_walk_cache: [(T, u32, T); 8],
     /// Direct-mapped 8-slot `(list_head, length)` cache (cleared on GC).
@@ -829,6 +836,9 @@ impl ComputeScratch {
             limb_scratch: Vec::new(),
             limb_scratch2: Vec::new(),
             slab_sparse_cache: Vec::new(),
+            sparse_pos_scratch: Vec::new(),
+            sparse_pos_buf: Vec::new(),
+            last_dense_slab_id: u32::MAX,
             list_walk_cache: [(0, 0, 0); 8],
             list_len_cache: [(0, 0); 8],
             session_valid: false,
@@ -880,6 +890,9 @@ impl Default for ComputeScratch {
             limb_scratch: Vec::new(),
             limb_scratch2: Vec::new(),
             slab_sparse_cache: Vec::new(),
+            sparse_pos_scratch: Vec::new(),
+            sparse_pos_buf: Vec::new(),
+            last_dense_slab_id: u32::MAX,
             list_walk_cache: [(0, 0, 0); 8],
             list_len_cache: [(0, 0); 8],
             session_valid: false,
@@ -939,6 +952,14 @@ impl ComputeScratch {
         }
         self.val_memo.clear();
         self.slab_sparse_cache.clear();
+        self.sparse_pos_scratch.clear();
+        if self.sparse_pos_scratch.capacity() > 16_384 {
+            self.sparse_pos_scratch = Vec::new();
+        }
+        if self.sparse_pos_buf.capacity() > 16_384 {
+            self.sparse_pos_buf = Vec::new();
+        }
+        self.last_dense_slab_id = u32::MAX;
         self.list_walk_cache = [(0, 0, 0); 8];
         self.list_len_cache = [(0, 0); 8];
         if self.mask_cache.len() > 4_096 {
@@ -1004,6 +1025,14 @@ impl ComputeScratch {
             self.limb_scratch2 = Vec::new();
         }
         self.slab_sparse_cache.clear();
+        self.sparse_pos_scratch.clear();
+        if self.sparse_pos_scratch.capacity() > 16_384 {
+            self.sparse_pos_scratch = Vec::new();
+        }
+        if self.sparse_pos_buf.capacity() > 16_384 {
+            self.sparse_pos_buf = Vec::new();
+        }
+        self.last_dense_slab_id = u32::MAX;
         self.list_walk_cache = [(0, 0, 0); 8];
         self.list_len_cache = [(0, 0); 8];
         self.args.clear();
@@ -1306,6 +1335,7 @@ impl Check<'_> {
             && scratch.packed.len() <= MAX_SESSION_CELLS
             && end_big_bytes <= MAX_SESSION_BIG_BYTES
         {
+            scratch.alt_bigs.shrink_if_oversized(16_384, 4_096);
             scratch.session_valid = true;
             scratch.session_limit = self.limit;
             scratch.session_heap_clear = heap_clear;

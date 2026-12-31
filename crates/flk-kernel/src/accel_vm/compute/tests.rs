@@ -6642,3 +6642,144 @@ fn issue573_nat_rec_iterated_trans_all_base_cases_and_reject_add_a_a() {
         );
     }
 }
+
+#[test]
+fn ones_div_mod_and_sparse_masked_bitand_lru_exact() {
+    use crate::types::{Decl, LevelId, LevelNode, NameId};
+
+    let mut a = GlobalArena::new();
+    let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = a.intern_sort(l1);
+    let nat_n = a.intern_name_str(NameId::ANONYMOUS, "Nat");
+    a.push_decl(Decl::Axiom {
+        name: nat_n,
+        level_params: Box::new([]),
+        ty: type0,
+        is_unsafe: false,
+    });
+    a.finalize_readonly();
+    let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&a);
+    let prim = Primitives::new_uncertified(&view);
+    let nats = SharedNaturals::default();
+    let limit = view.decls.len() as u32;
+    let mut scratch = ComputeScratch::default();
+    let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+
+    // 1. `Ones(k1) / Ones(k2)` and `Ones(k1) % Ones(k2)` exactness across all quotient/remainder shapes.
+    let cases = [
+        (0u32, 70u32),
+        (100, 0),
+        (70, 120),      // q = 0
+        (70, 70),       // q = 1, r = 0
+        (100, 70),      // q = 1, r = 30 < 64
+        (200, 100),     // q = 2, r = 0
+        (265, 130),     // q = 2, r = 5
+        (264, 132),     // q = 2, r = 0
+        (300, 180),     // q = 1, r = 120 >= 64 (Cell::Power(120))
+        (781 * 5, 781), // GF(3) rep1 pattern: q = 5, r = 0
+        (781 * 5 + 17, 781),
+        (781 * 5 + 100, 781),
+        (200, 65), // boundary k2 == 65
+        (200, 64), // k2 < 65 fallback
+    ];
+    for (k1, k2) in cases {
+        let c1 = m.alloc(Cell::Ones(k1)).unwrap();
+        let c2 = m.alloc(Cell::Ones(k2)).unwrap();
+        let b1 = (BigUint::from(1u64) << (k1 as usize)) - 1u64;
+        let b2 = (BigUint::from(1u64) << (k2 as usize)) - 1u64;
+
+        let q_cell = m.eval_nat_op(NatOp::Div, c1, c2).unwrap();
+        let exp_q = if k2 == 0 {
+            BigUint::default()
+        } else {
+            &b1 / &b2
+        };
+        assert_eq!(
+            m.operand(q_cell).unwrap().as_ref(),
+            &exp_q,
+            "Ones({k1}) / Ones({k2}) mismatch"
+        );
+
+        let r_cell = m.eval_nat_op(NatOp::Mod, c1, c2).unwrap();
+        let exp_r = if k2 == 0 { b1.clone() } else { &b1 % &b2 };
+        assert_eq!(
+            m.operand(r_cell).unwrap().as_ref(),
+            &exp_r,
+            "Ones({k1}) % Ones({k2}) mismatch"
+        );
+    }
+
+    // 2. `try_sparse_masked_bitand` + `exact_gap` lazy refinement + >8-mask LRU eviction.
+    // Build a 64+ limb sparse mask (`gap = 128`, 40 bits => 80 limbs >= 64 limbs).
+    let mut mask_big = BigUint::default();
+    for k in 0..40usize {
+        mask_big |= BigUint::from(1u64) << (k * 128);
+    }
+    let mask_cell = m.bigint(mask_big.clone()).unwrap();
+
+    // Build `src` with only EVERY SECOND mask bit set (so exact gap of `src & mask` is `256`,
+    // even though `mask_min_gap` is `128`).
+    let mut src_big = BigUint::default();
+    for k in (0..40usize).step_by(2) {
+        src_big |= BigUint::from(1u64) << (k * 128 + 37);
+    }
+    // Add dense noise at non-mask positions to ensure masking strips them cleanly.
+    for limb in 0..85usize {
+        src_big |= BigUint::from(0x5555_5555_0000_0000u64) << (limb * 64);
+    }
+    let src_cell = m.bigint(src_big.clone()).unwrap();
+    let shifted_src = m.alloc(Cell::Shifted(src_cell, 37)).unwrap();
+    let masked = m.eval_nat_op(NatOp::And, shifted_src, mask_cell).unwrap();
+    let exp_masked = (&src_big >> 37usize) & &mask_big;
+    assert_eq!(m.operand(masked).unwrap().as_ref(), &exp_masked);
+
+    // Multiply `masked` (cached with `min_gap = 128, exact_gap = false`) by a 200-bit short
+    // value (`128 < 200 <= 256`): triggers lazy `exact_gap` refinement to `256` and succeeds!
+    let short200 = (BigUint::from(1u64) << 199usize) + BigUint::from(0x1234_5678_9abc_def1_u64);
+    let short200_cell = m.bigint(short200.clone()).unwrap();
+    let prod200 = m.eval_nat_op(NatOp::Mul, masked, short200_cell).unwrap();
+    assert_eq!(
+        m.operand(prod200).unwrap().as_ref(),
+        &(&exp_masked * &short200)
+    );
+
+    // Multiply `masked` by a 300-bit short value (`300 > exact_gap = 256`): MUST NOT use
+    // disjoint splice and MUST produce the exact overlapping product!
+    let short300 = (BigUint::from(1u64) << 299usize)
+        + (BigUint::from(0xffff_ffff_ffff_ffff_u64) << 128usize)
+        + BigUint::from(0xffff_ffff_ffff_ffff_u64);
+    let short300_cell = m.bigint(short300.clone()).unwrap();
+    let prod300 = m.eval_nat_op(NatOp::Mul, masked, short300_cell).unwrap();
+    assert_eq!(
+        m.operand(prod300).unwrap().as_ref(),
+        &(&exp_masked * &short300)
+    );
+
+    // 3. Push >8 distinct sparse results through the 8-slot LRU cache to verify eviction &
+    //    `sparse_pos_scratch` recycling never corrupts cached bit positions.
+    for extra_shift in 0..12u32 {
+        let mut s_big = BigUint::default();
+        for k in 0..40usize {
+            if (k + extra_shift as usize).is_multiple_of(3) {
+                s_big |= BigUint::from(1u64) << (k * 128 + extra_shift as usize);
+            }
+        }
+        let s_cell = m.bigint(s_big.clone()).unwrap();
+        let sh = m.alloc(Cell::Shifted(s_cell, extra_shift)).unwrap();
+        let got = m.eval_nat_op(NatOp::And, sh, mask_cell).unwrap();
+        let exp = (&s_big >> (extra_shift as usize)) & &mask_big;
+        assert_eq!(
+            m.operand(got).unwrap().as_ref(),
+            &exp,
+            "LRU sparse mask mismatch extra_shift={extra_shift}"
+        );
+        let p = m.eval_nat_op(NatOp::Mul, got, short200_cell).unwrap();
+        assert_eq!(
+            m.operand(p).unwrap().as_ref(),
+            &(&exp * &short200),
+            "LRU sparse mul mismatch extra_shift={extra_shift}"
+        );
+    }
+    assert!(m.s.slab_sparse_cache.len() <= 8);
+}

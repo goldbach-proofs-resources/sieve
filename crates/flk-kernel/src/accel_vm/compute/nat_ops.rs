@@ -1,9 +1,8 @@
 use num_traits::{ToPrimitive, Zero};
 
 use super::bignat_slab::{
-    collect_disjoint_sparse_bits_min_gap, limbs_add_small, limbs_bit_len, limbs_cmp,
-    limbs_div_small, limbs_mul_into_opt, limbs_mul_small, limbs_rem_small, limbs_shl,
-    limbs_shr_to_u64, limbs_slice_bits_into, limbs_sub_small, SlabNat,
+    collect_disjoint_sparse_bits_min_gap, filter_sparse_bits, limbs_bit_len, limbs_cmp,
+    limbs_mul_into_opt, limbs_rem_small, limbs_shr_to_u64, limbs_slice_bits_into, SlabNat,
 };
 use super::state::*;
 use crate::nat::{power_count, shift_count, NatOp, MAX_BITS};
@@ -429,10 +428,26 @@ impl<'a> Machine<'a> {
                 }
             }
         }
-        // `Mod` by `Power(k)` or `Power(k) % y`.
+        // `Mod` by `Power(k)`, `Power(k) % y`, or `Ones(k1) % Ones(k2)`.
         if matches!(op, Mod) {
             if let (Some(Cell::Power(k)), Some(Cell::Power(w))) = (ca, cb) {
                 return if k >= w { Some(NUM_TAG) } else { Some(a) };
+            }
+            if let (Some(Cell::Ones(k1)), Some(Cell::Ones(k2))) = (ca, cb) {
+                if k2 == 0 {
+                    return Some(a);
+                }
+                if k1 < k2 {
+                    return Some(a);
+                }
+                let r = k1 % k2;
+                return if r == 0 {
+                    Some(NUM_TAG)
+                } else if r <= 64 {
+                    self.num(if r == 64 { u64::MAX } else { (1u64 << r) - 1 })
+                } else {
+                    self.alloc(Cell::Ones(r))
+                };
             }
             if let (Some(Cell::Power(k)), Some(y)) = (ca, self.as_u64(b)) {
                 if y == 0 {
@@ -489,6 +504,54 @@ impl<'a> Machine<'a> {
             }
         }
         if matches!(op, Div) {
+            if let (Some(Cell::Ones(k1)), Some(Cell::Ones(k2))) = (ca, cb) {
+                if k2 == 0 {
+                    return Some(NUM_TAG);
+                }
+                let q = k1 / k2;
+                let r = k1 % k2;
+                if q == 0 {
+                    return Some(NUM_TAG);
+                }
+                if q == 1 {
+                    return if r < 64 {
+                        self.num(1u64 << r)
+                    } else if u64::from(r) < MAX_BITS {
+                        self.alloc(Cell::Power(r))
+                    } else {
+                        None
+                    };
+                }
+                if k2 >= 65 {
+                    let top_bit = k1 - k2;
+                    if u64::from(top_bit) >= MAX_BITS {
+                        return None;
+                    }
+                    let mut positions = std::mem::take(&mut self.s.sparse_pos_scratch);
+                    positions.clear();
+                    let q_usize = q as usize;
+                    if positions.capacity() < q_usize {
+                        positions.reserve(q_usize);
+                    }
+                    let mut pos = r;
+                    for _ in 0..q_usize {
+                        positions.push(pos);
+                        pos = pos.wrapping_add(k2);
+                    }
+                    let pushed = self.s.bigs.push_sparse_bit_positions(&positions);
+                    let Some((sn, bytes)) = pushed else {
+                        self.s.sparse_pos_scratch = positions;
+                        return None;
+                    };
+                    self.big_bytes += bytes;
+                    if let SlabNat::Slab(new_id) = sn {
+                        self.insert_sparse_slab_cache(new_id, k2 as usize, true, positions);
+                    } else {
+                        self.s.sparse_pos_scratch = positions;
+                    }
+                    return self.slab_nat_to_t(sn);
+                }
+            }
             if let Some(Cell::Power(k)) = cb {
                 let shift_cell = self.num(u64::from(k))?;
                 return self.eval_nat_op(Shr, a, shift_cell);
@@ -603,29 +666,34 @@ impl<'a> Machine<'a> {
                     return self.eval_nat_op_big(NatOp::Shr, a, amt);
                 }
                 NatOp::Div if offset == 0 => {
-                    let q = limbs_div_small(self.s.bigs.limbs(ia), y);
-                    return self.big_limbs(&q);
+                    let (sn, bytes) = self.s.bigs.push_div_small_id(ia, y)?;
+                    self.big_bytes += bytes;
+                    return self.slab_nat_to_t(sn);
                 }
                 NatOp::Mul if y == 0 => return Some(NUM_TAG),
                 NatOp::Mul if y == 1 => return Some(a),
                 NatOp::Mul if offset == 0 => {
-                    let p = limbs_mul_small(self.s.bigs.limbs(ia), y);
-                    return self.big_limbs(&p);
+                    let (sn, bytes) = self.s.bigs.push_mul_small_id(ia, y)?;
+                    self.big_bytes += bytes;
+                    return self.slab_nat_to_t(sn);
                 }
                 NatOp::Add if y == 0 => return Some(a),
                 NatOp::Add if offset == 0 => {
-                    let s = limbs_add_small(self.s.bigs.limbs(ia), y);
-                    return self.big_limbs(&s);
+                    let (sn, bytes) = self.s.bigs.push_add_small_id(ia, y)?;
+                    self.big_bytes += bytes;
+                    return self.slab_nat_to_t(sn);
                 }
                 NatOp::Sub if y == 0 => return Some(a),
                 NatOp::Sub if offset == 0 => {
-                    let d = limbs_sub_small(self.s.bigs.limbs(ia), y);
-                    return self.big_limbs(&d);
+                    let (sn, bytes) = self.s.bigs.push_sub_small_id(ia, y)?;
+                    self.big_bytes += bytes;
+                    return self.slab_nat_to_t(sn);
                 }
                 NatOp::Shl if offset == 0 => {
                     let bits = shift_count(x_bits, y)?;
-                    let shifted = limbs_shl(self.s.bigs.limbs(ia), bits)?;
-                    return self.big_limbs(&shifted);
+                    let (sn, bytes) = self.s.bigs.push_shl_id(ia, bits)?;
+                    self.big_bytes += bytes;
+                    return self.slab_nat_to_t(sn);
                 }
                 NatOp::Beq | NatOp::Ble if rem_bits > 64 => return self.boolean(false),
                 NatOp::Add
@@ -657,13 +725,15 @@ impl<'a> Machine<'a> {
                 NatOp::Mul if x == 0 => return Some(NUM_TAG),
                 NatOp::Mul if x == 1 => return Some(b),
                 NatOp::Mul if offset == 0 => {
-                    let p = limbs_mul_small(self.s.bigs.limbs(ib), x);
-                    return self.big_limbs(&p);
+                    let (sn, bytes) = self.s.bigs.push_mul_small_id(ib, x)?;
+                    self.big_bytes += bytes;
+                    return self.slab_nat_to_t(sn);
                 }
                 NatOp::Add if x == 0 => return Some(b),
                 NatOp::Add if offset == 0 => {
-                    let s = limbs_add_small(self.s.bigs.limbs(ib), x);
-                    return self.big_limbs(&s);
+                    let (sn, bytes) = self.s.bigs.push_add_small_id(ib, x)?;
+                    self.big_bytes += bytes;
+                    return self.slab_nat_to_t(sn);
                 }
                 NatOp::Add
                 | NatOp::Sub
@@ -707,6 +777,12 @@ impl<'a> Machine<'a> {
                         return self.slab_nat_to_t(sn);
                     }
                     NatOp::And => {
+                        if let Some(res) = self.try_sparse_masked_bitand(ia, 0, None, ib) {
+                            return res;
+                        }
+                        if let Some(res) = self.try_sparse_masked_bitand(ib, 0, None, ia) {
+                            return res;
+                        }
                         let (sn, bytes) = self.s.bigs.push_bitand_ids(ia, ib)?;
                         self.big_bytes += bytes;
                         return self.slab_nat_to_t(sn);
@@ -840,15 +916,18 @@ impl<'a> Machine<'a> {
             } else if matches!(op, NatOp::And)
                 && ((off_b == 0 && max_b.is_none()) || (off_a == 0 && max_a.is_none()))
             {
-                let (sn, bytes) = if off_b == 0 && max_b.is_none() {
-                    self.s
-                        .bigs
-                        .push_shifted_masked_bitand_ids(ia, u64::from(off_a), max_a, ib)?
+                let (src_id, shift, max_bits, mask_id) = if off_b == 0 && max_b.is_none() {
+                    (ia, u64::from(off_a), max_a, ib)
                 } else {
-                    self.s
-                        .bigs
-                        .push_shifted_masked_bitand_ids(ib, u64::from(off_b), max_b, ia)?
+                    (ib, u64::from(off_b), max_b, ia)
                 };
+                if let Some(res) = self.try_sparse_masked_bitand(src_id, shift, max_bits, mask_id) {
+                    return res;
+                }
+                let (sn, bytes) = self
+                    .s
+                    .bigs
+                    .push_shifted_masked_bitand_ids(src_id, shift, max_bits, mask_id)?;
                 self.big_bytes += bytes;
                 return self.slab_nat_to_t(sn);
             } else if matches!(op, NatOp::Mul) {
@@ -968,41 +1047,154 @@ impl<'a> Machine<'a> {
         }
     }
 
-    /// Look up or scan `long_id` in the 4-slot GC-cleared positive-only `slab_sparse_cache`,
-    /// returning its cache index iff all adjacent set bits in `long_id` are spaced by `>= short_bits`.
-    /// Dense operands (`min_gap == 0`, which fail on chunk 0 in ~3 ns) are never inserted so they
-    /// never evict hot sparse constants such as GF(3) column-indicator masks (`CI`).
+    /// When `mask_id` is a large (`>= 64` limbs) disjoint-sparse mask (`min_gap >= 65`),
+    /// compute `((limbs(src_id) >> shift) & max_bits) & limbs(mask_id)` by testing ONLY
+    /// `mask_id`'s cached set bit positions via a branchless pre-trimmed loop, then immediately
+    /// cache the resulting sparse bit positions in `slab_sparse_cache` so downstream multiplies
+    /// hit O(1) without rescanning.
     #[inline]
-    fn find_or_scan_sparse_slab(&mut self, long_id: u32, short_bits: usize) -> Option<usize> {
-        for (idx, e) in self.s.slab_sparse_cache.iter().enumerate() {
-            if e.slab_id == long_id {
-                return (e.min_gap >= short_bits && !e.positions.is_empty()).then_some(idx);
-            }
-        }
-        let mut positions = Vec::new();
-        let min_gap =
-            collect_disjoint_sparse_bits_min_gap(self.s.bigs.limbs(long_id), 65, &mut positions);
-        if min_gap == 0 || positions.is_empty() {
+    fn try_sparse_masked_bitand(
+        &mut self,
+        src_id: u32,
+        shift: u64,
+        max_bits: Option<u32>,
+        mask_id: u32,
+    ) -> Option<Option<T>> {
+        if self.s.bigs.limbs(mask_id).len() < 64 {
             return None;
         }
-        let idx = if self.s.slab_sparse_cache.len() < 4 {
+        let cache_idx = self.find_or_scan_sparse_slab(mask_id, 65)?;
+        let a = self.s.bigs.limbs(src_id);
+        let a_bits = limbs_bit_len(a);
+        if shift >= a_bits {
+            return Some(Some(NUM_TAG));
+        }
+        let Ok(shift_usize) = usize::try_from(shift) else {
+            return Some(Some(NUM_TAG));
+        };
+        let limit_bit = max_bits.map_or(u64::MAX, u64::from);
+        let max_pos = limit_bit.min(a_bits - shift);
+        let mask_min_gap = self.s.slab_sparse_cache[cache_idx].min_gap;
+        let mask_positions = &self.s.slab_sparse_cache[cache_idx].positions;
+        let valid_end = if mask_positions
+            .last()
+            .is_some_and(|&p| u64::from(p) < max_pos)
+        {
+            mask_positions.len()
+        } else {
+            mask_positions.partition_point(|&p| u64::from(p) < max_pos)
+        };
+        if valid_end == 0 {
+            return Some(Some(NUM_TAG));
+        }
+        let mut buf = std::mem::take(&mut self.s.sparse_pos_buf);
+        let need_buf = valid_end.saturating_add(3);
+        if buf.len() < need_buf {
+            buf.resize(need_buf, 0);
+        }
+        let active = &self.s.slab_sparse_cache[cache_idx].positions[..valid_end];
+        let a = self.s.bigs.limbs(src_id);
+        let out_len = filter_sparse_bits(a, shift_usize, active, &mut buf);
+        let pushed = self.s.bigs.push_sparse_bit_positions(&buf[..out_len]);
+        let Some((sn, bytes)) = pushed else {
+            self.s.sparse_pos_buf = buf;
+            return Some(None);
+        };
+        self.big_bytes += bytes;
+        if let SlabNat::Slab(new_id) = sn {
+            let mut cached = std::mem::take(&mut self.s.sparse_pos_scratch);
+            cached.clear();
+            cached.extend_from_slice(&buf[..out_len]);
+            let (min_gap, exact_gap) = if out_len <= 1 {
+                (usize::MAX, true)
+            } else {
+                (mask_min_gap, false)
+            };
+            self.insert_sparse_slab_cache(new_id, min_gap, exact_gap, cached);
+        }
+        self.s.sparse_pos_buf = buf;
+        Some(self.slab_nat_to_t(sn))
+    }
+
+    #[inline]
+    fn insert_sparse_slab_cache(
+        &mut self,
+        slab_id: u32,
+        min_gap: usize,
+        exact_gap: bool,
+        positions: Vec<u32>,
+    ) -> usize {
+        const MAX_SPARSE_SLOTS: usize = 8;
+        if self.s.slab_sparse_cache.len() < MAX_SPARSE_SLOTS {
             let i = self.s.slab_sparse_cache.len();
             self.s.slab_sparse_cache.push(SlabSparseEntry {
-                slab_id: long_id,
+                slab_id,
                 min_gap,
+                exact_gap,
                 positions,
             });
             i
         } else {
             self.s.slab_sparse_cache.rotate_left(1);
             let last = self.s.slab_sparse_cache.len() - 1;
-            self.s.slab_sparse_cache[last] = SlabSparseEntry {
-                slab_id: long_id,
-                min_gap,
-                positions,
-            };
+            let old = std::mem::replace(
+                &mut self.s.slab_sparse_cache[last],
+                SlabSparseEntry {
+                    slab_id,
+                    min_gap,
+                    exact_gap,
+                    positions,
+                },
+            );
+            if old.positions.capacity() > self.s.sparse_pos_scratch.capacity() {
+                self.s.sparse_pos_scratch = old.positions;
+            }
             last
-        };
+        }
+    }
+
+    /// Look up or scan `long_id` in the 8-slot GC-cleared positive-only LRU `slab_sparse_cache`,
+    /// returning its cache index iff all adjacent set bits in `long_id` are spaced by `>= short_bits`.
+    /// Dense operands (`min_gap == 0`, which fail on chunk 0 in ~3 ns) are never inserted so they
+    /// never evict hot sparse constants such as GF(3) column-indicator masks (`CI`).
+    #[inline]
+    fn find_or_scan_sparse_slab(&mut self, long_id: u32, short_bits: usize) -> Option<usize> {
+        let len = self.s.slab_sparse_cache.len();
+        for idx in (0..len).rev() {
+            if self.s.slab_sparse_cache[idx].slab_id == long_id {
+                let entry = &mut self.s.slab_sparse_cache[idx];
+                if entry.min_gap < short_bits && !entry.exact_gap {
+                    let mut exact = usize::MAX;
+                    for pair in entry.positions.windows(2) {
+                        let gap = (pair[1] - pair[0]) as usize;
+                        if gap < exact {
+                            exact = gap;
+                        }
+                    }
+                    entry.min_gap = exact;
+                    entry.exact_gap = true;
+                }
+                let ok = entry.min_gap >= short_bits && !entry.positions.is_empty();
+                let mru = len - 1;
+                if idx != mru {
+                    self.s.slab_sparse_cache[idx..].rotate_left(1);
+                }
+                return ok.then_some(mru);
+            }
+        }
+        if long_id == self.s.last_dense_slab_id {
+            return None;
+        }
+        let mut positions = std::mem::take(&mut self.s.sparse_pos_scratch);
+        positions.clear();
+        let min_gap =
+            collect_disjoint_sparse_bits_min_gap(self.s.bigs.limbs(long_id), 65, &mut positions);
+        if min_gap == 0 || positions.is_empty() {
+            self.s.sparse_pos_scratch = positions;
+            self.s.last_dense_slab_id = long_id;
+            return None;
+        }
+        let idx = self.insert_sparse_slab_cache(long_id, min_gap, true, positions);
         let e = &self.s.slab_sparse_cache[idx];
         (e.min_gap >= short_bits).then_some(idx)
     }
