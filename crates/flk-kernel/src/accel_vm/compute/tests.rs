@@ -7351,3 +7351,908 @@ fn template_idem_lam_erased_lam_thunk_entry_and_uncacheable_cooldown() {
     assert_eq!(m.try_probe_answer_args(probe_fn, &[0]), None);
     assert_eq!(m.s.ans_fn_stats[slot].cooldown, ANS_FN_INITIAL_BACKOFF - 1);
 }
+
+#[test]
+fn pr595_idem_lam_rejects_non_prop_bvar_dependent_args_and_k_soundness() {
+    use super::template::CompileOutcome;
+    use crate::source::OwnedProgram;
+    use crate::types::{
+        BinderInfo, Decl, DefinitionSafety, LevelId, LevelNode, NameId, ReducibilityHints,
+    };
+    use crate::{CheckPolicy, Primitives, SharedNaturals};
+
+    let mut fx = build_k_compute_arena();
+    let a = &mut fx.arena;
+    let l0 = LevelId::ZERO;
+    let l1 = a.intern_level(LevelNode::Succ(l0));
+    let l2 = a.intern_level(LevelNode::Succ(l1));
+    let prop = a.intern_sort(l0);
+    let type0 = a.intern_sort(l1);
+    let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+    let b0 = a.intern_bvar(0);
+    let b1 = a.intern_bvar(1);
+    let b2 = a.intern_bvar(2);
+    let nat_c = a.intern_const(fx.nat, &[]);
+    let true_n = a.intern_name_str(NameId::ANONYMOUS, "True");
+    let true_c = a.intern_const(true_n, &[]);
+    let intro_c = a.intern_const(fx.intro, &[]);
+    let nat_rec_n = a.intern_name_str(fx.nat, "rec");
+    let eq_n = a.intern_name_str(NameId::ANONYMOUS, "Eq");
+    let eq_refl_n = a.intern_name_str(eq_n, "refl");
+    let fin_mk_c = a.intern_const(fx.fin_mk, &[]);
+    let n0 = a.intern_nat_u64(0);
+    let n1 = a.intern_nat_u64(1);
+    let n2 = a.intern_nat_u64(2);
+    let n3 = a.intern_nat_u64(3);
+
+    // 1. 100% axiom-free Type->Type counterexample:
+    //    `idT (T : Type) : Type := T`
+    //    `wrap_pi_rec (n : Nat) (f : Type -> Type) : Type -> Type :=`
+    //      `Nat.rec f (fun _ ih => fun X => ih (X -> Nat)) n`
+    //    (written using 1-step wrapper `wrap_pi` AND recursive `wrap_pi_rec` so `TemplateOp::Lam`
+    //    is exercised both inside `SwitchRec` and boxed `Fin.mk`).
+    let type_to_type = a.intern_forall(nx, type0, type0, BinderInfo::Default);
+    let id_t_n = a.intern_name_str(NameId::ANONYMOUS, "idT");
+    let id_t_rhs = a.intern_lam(nx, type0, b0, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: id_t_n,
+        level_params: Box::default(),
+        ty: type_to_type,
+        val: id_t_rhs,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([id_t_n]),
+    });
+    let id_t_c = a.intern_const(id_t_n, &[]);
+
+    // `wrap_pi_rec : Nat -> (Type -> Type) -> (Type -> Type)`
+    //   `fun n f => Nat.rec.{2} (fun _ => Type -> Type) f (fun _ _ => fun X => f (X -> Nat)) n`
+    // Zero arm is bare `f` (preventing `eta_extra` peeling), while Succ arm is `fun X => f (X -> Nat)`
+    // with `f` bound to `CompileBinding::Reg(1)`, so Succ arm MUST emit `TemplateOp::Lam` and
+    // directly exercises `detect_idem_lam_fn_reg`'s `ErasedKind::NonProp` bvar-dependency guard!
+    let wrap_pi_rec_n = a.intern_name_str(NameId::ANONYMOUS, "wrap_pi_rec");
+    let wrap_pi_rec_ty = {
+        let t = a.intern_forall(nx, type_to_type, type_to_type, BinderInfo::Default);
+        a.intern_forall(nx, nat_c, t, BinderInfo::Default)
+    };
+    let wrap_pi_rec_rhs = {
+        let rec_l2 = a.intern_const(nat_rec_n, &[l2]);
+        let mot = a.intern_lam(nx, nat_c, type_to_type, BinderInfo::Default);
+        // Succ arm (under `fun n f => fun _ _ =>`): `fun X => f (X -> Nat)` (`b0 = X, b3 = f`)
+        let x_to_nat = a.intern_forall(nx, b0, nat_c, BinderInfo::Default);
+        let b3 = a.intern_bvar(3);
+        let f_app_s = a.intern_app(b3, x_to_nat);
+        let lam_x_s = a.intern_lam(nx, type0, f_app_s, BinderInfo::Default);
+        let minor_s = a.intern_lam(nx, type_to_type, lam_x_s, BinderInfo::Default);
+        let minor_s = a.intern_lam(nx, nat_c, minor_s, BinderInfo::Default);
+        let r1 = a.intern_app(rec_l2, mot);
+        let r2 = a.intern_app(r1, b0); // zero arm = `f`
+        let r3 = a.intern_app(r2, minor_s);
+        let r4 = a.intern_app(r3, b1); // n
+        let t = a.intern_lam(nx, type_to_type, r4, BinderInfo::Default);
+        a.intern_lam(nx, nat_c, t, BinderInfo::Default)
+    };
+    a.push_decl(Decl::Definition {
+        name: wrap_pi_rec_n,
+        level_params: Box::default(),
+        ty: wrap_pi_rec_ty,
+        val: wrap_pi_rec_rhs,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([wrap_pi_rec_n]),
+    });
+    let wrap_pi_rec_c = a.intern_const(wrap_pi_rec_n, &[]);
+
+    // 2. Opaque counterexample:
+    //    `opaque f_op : Nat -> Nat := fun x => x`
+    //    `wrap_op_rec (n : Nat) (f : Nat -> Nat) : Nat -> Nat :=`
+    //      `Nat.rec.{1} (fun _ => Nat -> Nat) f (fun _ ih => fun x => ih (f_op x)) n`
+    let nat_to_nat = a.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+    let f_op_n = a.intern_name_str(NameId::ANONYMOUS, "f_op");
+    let id_nat_rhs = a.intern_lam(nx, nat_c, b0, BinderInfo::Default);
+    a.push_decl(Decl::Opaque {
+        name: f_op_n,
+        level_params: Box::default(),
+        ty: nat_to_nat,
+        val: id_nat_rhs,
+        is_unsafe: false,
+        all: Box::new([f_op_n]),
+    });
+    let f_op_c = a.intern_const(f_op_n, &[]);
+
+    let id_nat_n = a.intern_name_str(NameId::ANONYMOUS, "id_nat");
+    a.push_decl(Decl::Definition {
+        name: id_nat_n,
+        level_params: Box::default(),
+        ty: nat_to_nat,
+        val: id_nat_rhs,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([id_nat_n]),
+    });
+    let id_nat_c = a.intern_const(id_nat_n, &[]);
+
+    let wrap_op_rec_n = a.intern_name_str(NameId::ANONYMOUS, "wrap_op_rec");
+    let wrap_op_rec_ty = {
+        let t = a.intern_forall(nx, nat_to_nat, nat_to_nat, BinderInfo::Default);
+        a.intern_forall(nx, nat_c, t, BinderInfo::Default)
+    };
+    let wrap_op_rec_rhs = {
+        let rec_l1 = a.intern_const(nat_rec_n, &[l1]);
+        let mot = a.intern_lam(nx, nat_c, nat_to_nat, BinderInfo::Default);
+        let op_x = a.intern_app(f_op_c, b0);
+        let b3 = a.intern_bvar(3);
+        let f_app_s = a.intern_app(b3, op_x);
+        let lam_x_s = a.intern_lam(nx, nat_c, f_app_s, BinderInfo::Default);
+        let minor_s = a.intern_lam(nx, nat_to_nat, lam_x_s, BinderInfo::Default);
+        let minor_s = a.intern_lam(nx, nat_c, minor_s, BinderInfo::Default);
+        let r1 = a.intern_app(rec_l1, mot);
+        let r2 = a.intern_app(r1, b0); // zero arm = `f`
+        let r3 = a.intern_app(r2, minor_s);
+        let r4 = a.intern_app(r3, b1);
+        let t = a.intern_lam(nx, nat_to_nat, r4, BinderInfo::Default);
+        a.intern_lam(nx, nat_c, t, BinderInfo::Default)
+    };
+    a.push_decl(Decl::Definition {
+        name: wrap_op_rec_n,
+        level_params: Box::default(),
+        ty: wrap_op_rec_ty,
+        val: wrap_op_rec_rhs,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([wrap_op_rec_n]),
+    });
+    let wrap_op_rec_c = a.intern_const(wrap_op_rec_n, &[]);
+
+    // 3. Valid idempotent wrappers that MUST STILL collapse (`idem_tag != 0`):
+    //    (a) `wrap_prop_bvar`: `fun f => Fin.mk 0 (fun i (h : True) => f i (pf_step h)) 0`
+    //        where `pf_step : True -> True` is a `Decl::Theorem` mentioning non-pass-through `h`
+    //        (the exact `Nat.decidableBallLT` `Nat.lt_succ_of_lt h` proof-irrelevance pattern!).
+    //    (b) `wrap_pi_const`: `fun f => Fin.mk 0 (fun (_ : Type) => f (Nat -> Nat)) 0`
+    //        where `Nat -> Nat` is non-Prop `TAG_PI` that does NOT mention non-pass-through `b0`.
+    let pf_step_n = a.intern_name_str(NameId::ANONYMOUS, "pf_step");
+    let true_to_true = a.intern_forall(nx, true_c, true_c, BinderInfo::Default);
+    let pf_step_val = a.intern_lam(nx, true_c, intro_c, BinderInfo::Default);
+    a.push_decl(Decl::Theorem {
+        name: pf_step_n,
+        level_params: Box::default(),
+        ty: true_to_true,
+        val: pf_step_val,
+        all: Box::new([pf_step_n]),
+    });
+    let pf_step_c = a.intern_const(pf_step_n, &[]);
+
+    let nat_true_to_nat = {
+        let t = a.intern_forall(nx, true_c, nat_c, BinderInfo::Default);
+        a.intern_forall(nx, nat_c, t, BinderInfo::Default)
+    };
+    let wrap_prop_bvar_n = a.intern_name_str(NameId::ANONYMOUS, "wrap_prop_bvar");
+    let wrap_prop_bvar_rhs = {
+        let pf_h = a.intern_app(pf_step_c, b0);
+        let f_i = a.intern_app(b2, b1);
+        let body = a.intern_app(f_i, pf_h);
+        let l_h = a.intern_lam(nx, true_c, body, BinderInfo::Default);
+        let l_i = a.intern_lam(nx, nat_c, l_h, BinderInfo::Default);
+        let b_1 = a.intern_app(fin_mk_c, n0);
+        let b_2 = a.intern_app(b_1, l_i);
+        let boxed = a.intern_app(b_2, n0);
+        a.intern_lam(nx, nat_true_to_nat, boxed, BinderInfo::Default)
+    };
+    let wrap_prop_bvar_ty =
+        a.intern_forall(nx, nat_true_to_nat, nat_true_to_nat, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: wrap_prop_bvar_n,
+        level_params: Box::default(),
+        ty: wrap_prop_bvar_ty,
+        val: wrap_prop_bvar_rhs,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([wrap_prop_bvar_n]),
+    });
+
+    let wrap_pi_const_n = a.intern_name_str(NameId::ANONYMOUS, "wrap_pi_const");
+    let wrap_pi_const_rhs = {
+        let f_const = a.intern_app(b1, nat_to_nat);
+        let l_x = a.intern_lam(nx, type0, f_const, BinderInfo::Default);
+        let b_1 = a.intern_app(fin_mk_c, n0);
+        let b_2 = a.intern_app(b_1, l_x);
+        let boxed = a.intern_app(b_2, n0);
+        a.intern_lam(nx, type_to_type, boxed, BinderInfo::Default)
+    };
+    let wrap_pi_const_ty = a.intern_forall(nx, type_to_type, type_to_type, BinderInfo::Default);
+    a.push_decl(Decl::Definition {
+        name: wrap_pi_const_n,
+        level_params: Box::default(),
+        ty: wrap_pi_const_ty,
+        val: wrap_pi_const_rhs,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([wrap_pi_const_n]),
+    });
+
+    // Build K-reduction probe expressions using a shared `let g := wrap_pi_rec 1 idT` binding
+    // so `g` is memoized to a single `Cell::Lam` `c1` before `wrap_pi_rec 1 g` runs — reproducing
+    // the exact `same_endpoint(c1, c1)` exploit if `idem_tag` were erroneously set!
+    let wpi_1 = {
+        let t = a.intern_app(wrap_pi_rec_c, n1);
+        a.intern_app(t, id_t_c)
+    };
+    let wpi_2 = {
+        let t = a.intern_app(wrap_pi_rec_c, n1);
+        a.intern_app(t, wpi_1)
+    };
+    let wop_1 = {
+        let t = a.intern_app(wrap_op_rec_c, n1);
+        a.intern_app(t, id_nat_c)
+    };
+    let wop_2 = {
+        let t = a.intern_app(wrap_op_rec_c, n1);
+        a.intern_app(t, wop_1)
+    };
+    let eq_rec_pi = a.intern_const(fx.eq_rec, &[l1, l2]);
+    let eq_l2 = a.intern_const(eq_n, &[l2]);
+    let eq_pi_12 = {
+        let e1 = a.intern_app(eq_l2, type_to_type);
+        let e2 = a.intern_app(e1, wpi_1);
+        a.intern_app(e2, wpi_2)
+    };
+    let mot_pi = {
+        let eq_x = {
+            let e1 = a.intern_app(eq_l2, type_to_type);
+            let e2 = a.intern_app(e1, wpi_1);
+            a.intern_app(e2, b0)
+        };
+        let inner = a.intern_lam(nx, eq_x, nat_c, BinderInfo::Default);
+        a.intern_lam(nx, type_to_type, inner, BinderInfo::Default)
+    };
+    // `let g := wrap_pi_rec 1 idT in @Eq.rec (Type -> Type) g (fun _ _ => Nat) 0 (wrap_pi_rec 1 g) True.intro`
+    let k_pi_expr = {
+        let wpi_g = {
+            let t = a.intern_app(wrap_pi_rec_c, n1);
+            a.intern_app(t, b0)
+        };
+        let t = a.intern_app(eq_rec_pi, type_to_type);
+        let t = a.intern_app(t, b0);
+        let t = a.intern_app(t, mot_pi);
+        let t = a.intern_app(t, n0);
+        let t = a.intern_app(t, wpi_g);
+        let body = a.intern_app(t, intro_c);
+        a.intern_let(nx, type_to_type, wpi_1, body, false)
+    };
+
+    let eq_rec_op = a.intern_const(fx.eq_rec, &[l1, l1]);
+    let eq_l1 = a.intern_const(eq_n, &[l1]);
+    let eq_op_12 = {
+        let e1 = a.intern_app(eq_l1, nat_to_nat);
+        let e2 = a.intern_app(e1, wop_1);
+        a.intern_app(e2, wop_2)
+    };
+    let mot_op = {
+        let eq_x = {
+            let e1 = a.intern_app(eq_l1, nat_to_nat);
+            let e2 = a.intern_app(e1, wop_1);
+            a.intern_app(e2, b0)
+        };
+        let inner = a.intern_lam(nx, eq_x, nat_c, BinderInfo::Default);
+        a.intern_lam(nx, nat_to_nat, inner, BinderInfo::Default)
+    };
+    // `let g := wrap_op_rec 1 id_nat in @Eq.rec (Nat -> Nat) g (fun _ _ => Nat) 0 (wrap_op_rec 1 g) True.intro`
+    let k_op_expr = {
+        let wop_g = {
+            let t = a.intern_app(wrap_op_rec_c, n1);
+            a.intern_app(t, b0)
+        };
+        let t = a.intern_app(eq_rec_op, nat_to_nat);
+        let t = a.intern_app(t, b0);
+        let t = a.intern_app(t, mot_op);
+        let t = a.intern_app(t, n0);
+        let t = a.intern_app(t, wop_g);
+        let body = a.intern_app(t, intro_c);
+        a.intern_let(nx, nat_to_nat, wop_1, body, false)
+    };
+
+    // Also test full end-to-end kernel rejection on the exact axiom-free theorem:
+    //   `theorem bad_pi (H : wrap_pi_rec 1 idT = wrap_pi_rec 2 idT) :`
+    //     `@Eq.rec (Type -> Type) (wrap_pi_rec 1 idT) (fun _ _ => Nat) 0 (wrap_pi_rec 2 idT) H = 0 := Eq.refl 0`
+    let bad_pi_lhs = {
+        let t = a.intern_app(eq_rec_pi, type_to_type);
+        let t = a.intern_app(t, wpi_1);
+        let t = a.intern_app(t, mot_pi);
+        let t = a.intern_app(t, n0);
+        let t = a.intern_app(t, wpi_2);
+        a.intern_app(t, b0) // H
+    };
+    let bad_pi_ty = {
+        let e1 = a.intern_app(eq_l1, nat_c);
+        let e2 = a.intern_app(e1, bad_pi_lhs);
+        let eq0 = a.intern_app(e2, n0);
+        a.intern_forall(nx, eq_pi_12, eq0, BinderInfo::Default)
+    };
+    let bad_pi_val = {
+        let refl_l1 = a.intern_const(eq_refl_n, &[l1]);
+        let r1 = a.intern_app(refl_l1, nat_c);
+        let r2 = a.intern_app(r1, n0);
+        a.intern_lam(nx, eq_pi_12, r2, BinderInfo::Default)
+    };
+    let bad_pi_n = a.intern_name_str(NameId::ANONYMOUS, "bad_pi");
+    a.push_decl(Decl::Theorem {
+        name: bad_pi_n,
+        level_params: Box::default(),
+        ty: bad_pi_ty,
+        val: bad_pi_val,
+        all: Box::new([bad_pi_n]),
+    });
+
+    let bad_op_lhs = {
+        let t = a.intern_app(eq_rec_op, nat_to_nat);
+        let t = a.intern_app(t, wop_1);
+        let t = a.intern_app(t, mot_op);
+        let t = a.intern_app(t, n0);
+        let t = a.intern_app(t, wop_2);
+        a.intern_app(t, b0) // H
+    };
+    let bad_op_ty = {
+        let e1 = a.intern_app(eq_l1, nat_c);
+        let e2 = a.intern_app(e1, bad_op_lhs);
+        let eq0 = a.intern_app(e2, n0);
+        a.intern_forall(nx, eq_op_12, eq0, BinderInfo::Default)
+    };
+    let bad_op_val = {
+        let refl_l1 = a.intern_const(eq_refl_n, &[l1]);
+        let r1 = a.intern_app(refl_l1, nat_c);
+        let r2 = a.intern_app(r1, n0);
+        a.intern_lam(nx, eq_op_12, r2, BinderInfo::Default)
+    };
+    let bad_op_n = a.intern_name_str(NameId::ANONYMOUS, "bad_op");
+    a.push_decl(Decl::Theorem {
+        name: bad_op_n,
+        level_params: Box::default(),
+        ty: bad_op_ty,
+        val: bad_op_val,
+        all: Box::new([bad_op_n]),
+    });
+    let _ = (prop, n1, n2, n3);
+
+    a.finalize_readonly();
+    let owned = OwnedProgram::from_arena(&fx.arena, CheckPolicy::StrictArena, 1).unwrap();
+    let view = owned.view(&fx.arena);
+    let prim = Primitives::new(&view);
+    let nats = SharedNaturals::default();
+    let limit = view.decls.len() as u32;
+    let mut scratch = ComputeScratch::default();
+    let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+    m.s.templates = Some(Box::new(TemplateStore::default()));
+
+    // Verify compiled templates emit `TemplateOp::Lam` for all 4 wrappers, with `idem_tag == 0`
+    // for `wrap_pi_rec` and `wrap_op_rec`, and `idem_tag != 0` for `wrap_prop_bvar` and `wrap_pi_const`.
+    let inspect_lam_ops = |store: &TemplateStore, name: u32| -> (usize, bool) {
+        let TemplateLookup::Compiled(id) = store.lookup(name) else {
+            panic!("def {name} must compile");
+        };
+        let mut total_lams = 0usize;
+        let mut any_idem = false;
+        let def = store.defs[id as usize];
+        let mut visited = vec![false; store.blocks.len()];
+        let mut work = vec![def.entry_block as usize];
+        while let Some(bi) = work.pop() {
+            if visited[bi] {
+                continue;
+            }
+            visited[bi] = true;
+            let blk = store.blocks[bi];
+            let ops = &store.ops[blk.ops_start as usize..][..blk.ops_len as usize];
+            for op in ops {
+                if let TemplateOp::Lam(_, _, meta) = *op {
+                    total_lams += 1;
+                    if (meta >> 8) != 0 {
+                        any_idem = true;
+                    }
+                }
+            }
+            match blk.tail {
+                TemplateTail::SwitchRec(sw_id)
+                | TemplateTail::SwitchCallConst {
+                    switch_id: sw_id, ..
+                }
+                | TemplateTail::SwitchCallReg {
+                    switch_id: sw_id, ..
+                } => {
+                    let sw = store.switches[sw_id as usize];
+                    if sw.arms_len == 0 {
+                        work.push(sw.arms_start as usize);
+                    } else {
+                        for arm in &store.arms[sw.arms_start as usize..][..sw.arms_len as usize] {
+                            work.push(arm.block as usize);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (total_lams, any_idem)
+    };
+
+    for (name, rhs, expect_idem, label) in [
+        (wrap_pi_rec_n.0, wrap_pi_rec_rhs.0, false, "wrap_pi_rec"),
+        (wrap_op_rec_n.0, wrap_op_rec_rhs.0, false, "wrap_op_rec"),
+        (
+            wrap_prop_bvar_n.0,
+            wrap_prop_bvar_rhs.0,
+            true,
+            "wrap_prop_bvar",
+        ),
+        (
+            wrap_pi_const_n.0,
+            wrap_pi_const_rhs.0,
+            true,
+            "wrap_pi_const",
+        ),
+    ] {
+        let ix = view.by_name[name as usize];
+        assert!(
+            matches!(
+                m.compile_def_into_store(name, ix, rhs),
+                CompileOutcome::Compiled(_)
+            ),
+            "{label} must compile into TemplateStore"
+        );
+        let store = m.s.templates.as_ref().unwrap();
+        let (n_lams, has_idem) = inspect_lam_ops(store, name);
+        assert!(
+            n_lams > 0,
+            "{label} MUST emit at least one TemplateOp::Lam (non-vacuous test)"
+        );
+        assert_eq!(
+            has_idem, expect_idem,
+            "{label}: unexpected idem_tag classification"
+        );
+    }
+
+    // Verify `wrap_pi_rec 1 r_pi_1` allocates a DISTINCT `Cell::Lam` from `r_pi_1`
+    // and K-reduction via `Eq.rec` MUST NOT reduce `k_pi_expr` or `k_op_expr` to `0`!
+    let r_pi_1 = m.drive::<false>(Control::Code(wpi_1.0, 0)).unwrap();
+    let app_pi_2 = {
+        let c1 = m
+            .alloc(Cell::App(SYM_TAG | wrap_pi_rec_n.0, NUM_TAG | 1))
+            .unwrap();
+        m.alloc(Cell::App(c1, r_pi_1)).unwrap()
+    };
+    let r_pi_2 = m.drive::<false>(Control::Atom(app_pi_2)).unwrap();
+    assert_ne!(
+        r_pi_1, r_pi_2,
+        "wrap_pi_rec 1 (wrap_pi_rec 1 idT) MUST NOT collapse to the same Cell::Lam"
+    );
+    assert!(
+        !m.same_endpoint(r_pi_1, r_pi_2),
+        "same_endpoint MUST reject distinct Type->Type wrappers"
+    );
+    assert_eq!(
+        m.drive::<false>(Control::Code(k_pi_expr.0, 0)),
+        None,
+        "Eq.rec K-reduction MUST NOT accept wrap_pi_rec 1 idT == wrap_pi_rec 1 (wrap_pi_rec 1 idT)"
+    );
+
+    // Fresh `Machine` (preserving compiled `scratch.templates`) after the intentional `None` abort.
+    let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+    let r_op_1 = m.drive::<false>(Control::Code(wop_1.0, 0)).unwrap();
+    let app_op_2 = {
+        let c1 = m
+            .alloc(Cell::App(SYM_TAG | wrap_op_rec_n.0, NUM_TAG | 1))
+            .unwrap();
+        m.alloc(Cell::App(c1, r_op_1)).unwrap()
+    };
+    let r_op_2 = m.drive::<false>(Control::Atom(app_op_2)).unwrap();
+    assert_ne!(
+        r_op_1, r_op_2,
+        "wrap_op_rec 1 (wrap_op_rec 1 id_nat) MUST NOT collapse to the same Cell::Lam"
+    );
+    assert_eq!(
+        m.drive::<false>(Control::Code(k_op_expr.0, 0)),
+        None,
+        "Eq.rec K-reduction MUST NOT accept wrap_op_rec 1 id_nat == wrap_op_rec 1 (wrap_op_rec 1 id_nat)"
+    );
+
+    // Fresh `Machine` to verify valid `wrap_prop_bvar` (`PropProof` with non-pass-through `h`)
+    // and `wrap_pi_const` (constant `TAG_PI` not mentioning `X`) STILL collapse `W(W(f)) == W(f)`!
+    let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+    let f_prop0 = m.alloc(Cell::Lam(id_nat_rhs.0, 0)).unwrap();
+    let wp1 = m
+        .alloc(Cell::App(SYM_TAG | wrap_prop_bvar_n.0, f_prop0))
+        .unwrap();
+    let box_p1 = m.drive::<false>(Control::Atom(wp1)).unwrap();
+    let Cell::Data2(_, fp1, _) = m.s.cells[box_p1 as usize] else {
+        panic!("expected Fin.mk from wrap_prop_bvar");
+    };
+    let wp2 = m
+        .alloc(Cell::App(SYM_TAG | wrap_prop_bvar_n.0, fp1))
+        .unwrap();
+    let box_p2 = m.drive::<false>(Control::Atom(wp2)).unwrap();
+    let Cell::Data2(_, fp2, _) = m.s.cells[box_p2 as usize] else {
+        panic!("expected Fin.mk from wrap_prop_bvar(fp1)");
+    };
+    assert_eq!(
+        fp1, fp2,
+        "PropProof bvar-dependent wrapper (Nat.decidableBallLT pattern) must still collapse"
+    );
+
+    let f_t0 = m.alloc(Cell::Lam(id_t_rhs.0, 0)).unwrap();
+    let wc1 = m
+        .alloc(Cell::App(SYM_TAG | wrap_pi_const_n.0, f_t0))
+        .unwrap();
+    let box_c1 = m.drive::<false>(Control::Atom(wc1)).unwrap();
+    let Cell::Data2(_, fc1, _) = m.s.cells[box_c1 as usize] else {
+        panic!("expected Fin.mk from wrap_pi_const");
+    };
+    let wc2 = m
+        .alloc(Cell::App(SYM_TAG | wrap_pi_const_n.0, fc1))
+        .unwrap();
+    let box_c2 = m.drive::<false>(Control::Atom(wc2)).unwrap();
+    let Cell::Data2(_, fc2, _) = m.s.cells[box_c2 as usize] else {
+        panic!("expected Fin.mk from wrap_pi_const(fc1)");
+    };
+    assert_eq!(
+        fc1, fc2,
+        "constant non-Prop wrapper not referencing non-pass-through bvars must collapse"
+    );
+
+    // End-to-end full kernel check: verify our valid definitions typecheck cleanly,
+    // and BOTH unsound theorems `bad_pi` and `bad_op` MUST be REJECTED!
+    let mut checker = crate::Check::new(&view, prim, &nats);
+    for (valid_n, label) in [
+        (id_t_n, "idT"),
+        (wrap_pi_rec_n, "wrap_pi_rec"),
+        (f_op_n, "f_op"),
+        (id_nat_n, "id_nat"),
+        (wrap_op_rec_n, "wrap_op_rec"),
+        (pf_step_n, "pf_step"),
+    ] {
+        let ix = view.by_name[valid_n.0 as usize];
+        checker
+            .check_group(crate::source::Group {
+                first: ix,
+                end: ix + 1,
+            })
+            .unwrap_or_else(|e| panic!("valid setup decl {label} must typecheck: {e:?}"));
+    }
+    let bad_pi_ix = view.by_name[bad_pi_n.0 as usize];
+    assert!(
+        checker
+            .check_group(crate::source::Group {
+                first: bad_pi_ix,
+                end: bad_pi_ix + 1,
+            })
+            .is_err(),
+        "end-to-end kernel MUST REJECT axiom-free bad_pi theorem"
+    );
+    let bad_op_ix = view.by_name[bad_op_n.0 as usize];
+    assert!(
+        checker
+            .check_group(crate::source::Group {
+                first: bad_op_ix,
+                end: bad_op_ix + 1,
+            })
+            .is_err(),
+        "end-to-end kernel MUST REJECT opaque bad_op theorem"
+    );
+}
+
+#[test]
+fn pr595_switch_rec_nat_op_respects_limit_and_decl_kind_def() {
+    use super::template::CompileOutcome;
+    use crate::source::OwnedProgram;
+    use crate::types::{
+        BinderInfo, ConstructorInfo, Decl, DefinitionSafety, InductiveInfo, LevelId, LevelNode,
+        NameId, RecursorInfo, RecursorRule, ReducibilityHints,
+    };
+    use crate::{CheckPolicy, Primitives, SharedNaturals};
+
+    // Build a minimal arena with canonical `Nat`, a `SwitchRec` def `id_rec` declared BEFORE
+    // `Nat.add`, and test both:
+    //  (1) `limit <= nat_add_ix` (out-of-scope `Nat.add`) MUST NOT reduce via `SwitchRec` shortcut;
+    //  (2) `Nat.add` declared as `Decl::Axiom` under `Primitives::new_uncertified` MUST NOT reduce.
+    let build_arena = |add_is_axiom: bool| {
+        let mut a = GlobalArena::new();
+        let l0 = LevelId::ZERO;
+        let l1 = a.intern_level(LevelNode::Succ(l0));
+        let type0 = a.intern_sort(l1);
+        let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = a.intern_level(LevelNode::Param(nu));
+        let sort_u = a.intern_sort(lu);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+        let b2 = a.intern_bvar(2);
+        let b3 = a.intern_bvar(3);
+
+        let nat_n = a.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let zero_n = a.intern_name_str(nat_n, "zero");
+        let succ_n = a.intern_name_str(nat_n, "succ");
+        let nat_rec_n = a.intern_name_str(nat_n, "rec");
+        let nat_c = a.intern_const(nat_n, &[]);
+        let zero_c = a.intern_const(zero_n, &[]);
+        let succ_c = a.intern_const(succ_n, &[]);
+        let succ_ty = a.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+        let nat_mot_ty = a.intern_forall(nx, nat_c, sort_u, BinderInfo::Default);
+        let nat_min_z = a.intern_app(b0, zero_c);
+        let nat_min_s = {
+            let sb1 = a.intern_app(succ_c, b1);
+            let m_sb1 = a.intern_app(b3, sb1);
+            let m_b0 = a.intern_app(b2, b0);
+            let arr = a.intern_forall(nx, m_b0, m_sb1, BinderInfo::Default);
+            a.intern_forall(nx, nat_c, arr, BinderInfo::Default)
+        };
+        let nat_rec_ty = {
+            let ret = a.intern_app(b3, b0);
+            let t = a.intern_forall(nx, nat_c, ret, BinderInfo::Default);
+            let t = a.intern_forall(nx, nat_min_s, t, BinderInfo::Default);
+            let t = a.intern_forall(nx, nat_min_z, t, BinderInfo::Default);
+            a.intern_forall(nx, nat_mot_ty, t, BinderInfo::Default)
+        };
+        let nat_rhs_z = {
+            let t = a.intern_lam(nx, nat_min_s, b1, BinderInfo::Default);
+            let t = a.intern_lam(nx, nat_min_z, t, BinderInfo::Default);
+            a.intern_lam(nx, nat_mot_ty, t, BinderInfo::Default)
+        };
+        let nat_rhs_s = {
+            let rec_u = a.intern_const(nat_rec_n, &[lu]);
+            let r1 = a.intern_app(rec_u, b3);
+            let r2 = a.intern_app(r1, b2);
+            let r3 = a.intern_app(r2, b1);
+            let ih = a.intern_app(r3, b0);
+            let s1 = a.intern_app(b1, b0);
+            let body = a.intern_app(s1, ih);
+            let t = a.intern_lam(nx, nat_c, body, BinderInfo::Default);
+            let t = a.intern_lam(nx, nat_min_s, t, BinderInfo::Default);
+            let t = a.intern_lam(nx, nat_min_z, t, BinderInfo::Default);
+            a.intern_lam(nx, nat_mot_ty, t, BinderInfo::Default)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: nat_n,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([nat_n]),
+                ctors: Box::new([zero_n, succ_n]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: zero_n,
+                    level_params: Box::new([]),
+                    ty: nat_c,
+                    indep_ind: nat_n,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: succ_n,
+                    level_params: Box::new([]),
+                    ty: succ_ty,
+                    indep_ind: nat_n,
+                    cidx: 1,
+                    num_params: 0,
+                    num_fields: 1,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: nat_rec_n,
+                level_params: Box::new([nu]),
+                ty: nat_rec_ty,
+                all: Box::new([nat_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: zero_n,
+                        nfields: 0,
+                        rhs: nat_rhs_z,
+                    },
+                    RecursorRule {
+                        ctor: succ_n,
+                        nfields: 1,
+                        rhs: nat_rhs_s,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // `pred_rec (n : Nat) : Nat := Nat.rec.{1} (fun _ => Nat) 0 (fun m _ => m) n`
+        // Compiles to a 2-arm `SwitchRec` (NOT strict-identity) whose major is `regs[0]`.
+        let pred_rec_n = a.intern_name_str(NameId::ANONYMOUS, "pred_rec");
+        let rec_l1 = a.intern_const(nat_rec_n, &[l1]);
+        let mot = a.intern_lam(nx, nat_c, nat_c, BinderInfo::Default);
+        let minor_s = {
+            let inner = a.intern_lam(nx, nat_c, b1, BinderInfo::Default);
+            a.intern_lam(nx, nat_c, inner, BinderInfo::Default)
+        };
+        let pred_rec_rhs = {
+            let r1 = a.intern_app(rec_l1, mot);
+            let r2 = a.intern_app(r1, zero_c);
+            let r3 = a.intern_app(r2, minor_s);
+            let r4 = a.intern_app(r3, b0);
+            a.intern_lam(nx, nat_c, r4, BinderInfo::Default)
+        };
+        a.push_decl(Decl::Definition {
+            name: pred_rec_n,
+            level_params: Box::default(),
+            ty: succ_ty,
+            val: pred_rec_rhs,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([pred_rec_n]),
+        });
+
+        // `Nat.add` declared AFTER `pred_rec` (either as `Def` or as `Axiom`).
+        let nat_add_n = a.intern_name_str(nat_n, "add");
+        let nat_add_ty = a.intern_forall(nx, nat_c, succ_ty, BinderInfo::Default);
+        if add_is_axiom {
+            a.push_decl(Decl::Axiom {
+                name: nat_add_n,
+                level_params: Box::default(),
+                ty: nat_add_ty,
+                is_unsafe: false,
+            });
+        } else {
+            let add_minor_s = {
+                let s_ih = a.intern_app(succ_c, b0);
+                let inner = a.intern_lam(nx, nat_c, s_ih, BinderInfo::Default);
+                a.intern_lam(nx, nat_c, inner, BinderInfo::Default)
+            };
+            let add_rhs = {
+                let r1 = a.intern_app(rec_l1, mot);
+                let r2 = a.intern_app(r1, b1);
+                let r3 = a.intern_app(r2, add_minor_s);
+                let r4 = a.intern_app(r3, b0);
+                let inner = a.intern_lam(nx, nat_c, r4, BinderInfo::Default);
+                a.intern_lam(nx, nat_c, inner, BinderInfo::Default)
+            };
+            a.push_decl(Decl::Definition {
+                name: nat_add_n,
+                level_params: Box::default(),
+                ty: nat_add_ty,
+                val: add_rhs,
+                hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([nat_add_n]),
+            });
+        }
+
+        // Direct caller `call_add (x y : Nat) : Nat := Nat.add x y` (to also verify compile-time
+        // `TailNatBin` rejects `Axiom` `Nat.add`).
+        let call_add_n = a.intern_name_str(NameId::ANONYMOUS, "call_add");
+        let nat_add_c = a.intern_const(nat_add_n, &[]);
+        let call_add_rhs = {
+            let a1 = a.intern_app(nat_add_c, b1);
+            let a2 = a.intern_app(a1, b0);
+            let inner = a.intern_lam(nx, nat_c, a2, BinderInfo::Default);
+            a.intern_lam(nx, nat_c, inner, BinderInfo::Default)
+        };
+        a.push_decl(Decl::Definition {
+            name: call_add_n,
+            level_params: Box::default(),
+            ty: nat_add_ty,
+            val: call_add_rhs,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([call_add_n]),
+        });
+
+        a.finalize_readonly();
+        (
+            a,
+            pred_rec_n,
+            pred_rec_rhs,
+            nat_add_n,
+            call_add_n,
+            call_add_rhs,
+        )
+    };
+
+    // Case 1: Out-of-scope `Nat.add` (`limit == nat_add_ix`).
+    {
+        let (arena, pred_rec_n, pred_rec_rhs, nat_add_n, _, _) = build_arena(false);
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&arena);
+        let prim = Primitives::new_uncertified(&view);
+        let nats = SharedNaturals::default();
+        let pred_ix = view.by_name[pred_rec_n.0 as usize];
+        let add_ix = view.by_name[nat_add_n.0 as usize];
+        assert!(pred_ix < add_ix);
+
+        let mut scratch = ComputeScratch::default();
+        // Run with `limit = add_ix`: `pred_rec` is in scope, `Nat.add` is strictly OUT of scope!
+        let mut m = Machine::new(&view, &prim, &nats, add_ix, &mut scratch, false);
+        assert!(m.can_nat);
+        m.s.templates = Some(Box::new(TemplateStore::default()));
+        assert!(matches!(
+            m.compile_def_into_store(pred_rec_n.0, pred_ix, pred_rec_rhs.0),
+            CompileOutcome::Compiled(_)
+        ));
+        let f1 = m
+            .alloc(Cell::App(SYM_TAG | nat_add_n.0, NUM_TAG | 3))
+            .unwrap();
+        let add34 = m.alloc(Cell::App(f1, NUM_TAG | 4)).unwrap();
+        let call = m.alloc(Cell::App(SYM_TAG | pred_rec_n.0, add34)).unwrap();
+        assert_eq!(
+            m.drive::<false>(Control::Atom(call)),
+            None,
+            "SwitchRec NatOp shortcut MUST NOT reduce out-of-scope Nat.add (ix >= limit)"
+        );
+
+        // Now with `limit = view.decls.len()`: `Nat.add` IS in scope -> `pred_rec (3 + 4) == 6`.
+        let mut m2 = Machine::new(
+            &view,
+            &prim,
+            &nats,
+            view.decls.len() as u32,
+            &mut scratch,
+            false,
+        );
+        let f1 = m2
+            .alloc(Cell::App(SYM_TAG | nat_add_n.0, NUM_TAG | 3))
+            .unwrap();
+        let add34 = m2.alloc(Cell::App(f1, NUM_TAG | 4)).unwrap();
+        let call = m2.alloc(Cell::App(SYM_TAG | pred_rec_n.0, add34)).unwrap();
+        assert_eq!(
+            m2.drive::<false>(Control::Atom(call)),
+            Some(NUM_TAG | 6),
+            "in-scope Def Nat.add must reduce cleanly via SwitchRec shortcut"
+        );
+    }
+
+    // Case 2: `Nat.add` declared as `Decl::Axiom` under `Primitives::new_uncertified`.
+    {
+        let (arena, pred_rec_n, pred_rec_rhs, nat_add_n, call_add_n, call_add_rhs) =
+            build_arena(true);
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&arena);
+        let prim = Primitives::new_uncertified(&view);
+        let nats = SharedNaturals::default();
+        let full_limit = view.decls.len() as u32;
+        let pred_ix = view.by_name[pred_rec_n.0 as usize];
+        let call_add_ix = view.by_name[call_add_n.0 as usize];
+
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new(&view, &prim, &nats, full_limit, &mut scratch, false);
+        assert!(m.can_nat);
+        m.s.templates = Some(Box::new(TemplateStore::default()));
+        assert!(matches!(
+            m.compile_def_into_store(pred_rec_n.0, pred_ix, pred_rec_rhs.0),
+            CompileOutcome::Compiled(_)
+        ));
+        let f1 = m
+            .alloc(Cell::App(SYM_TAG | nat_add_n.0, NUM_TAG | 3))
+            .unwrap();
+        let add34 = m.alloc(Cell::App(f1, NUM_TAG | 4)).unwrap();
+        let call = m.alloc(Cell::App(SYM_TAG | pred_rec_n.0, add34)).unwrap();
+        assert_eq!(
+            m.drive::<false>(Control::Atom(call)),
+            None,
+            "SwitchRec NatOp shortcut MUST NOT reduce Axiom Nat.add"
+        );
+
+        // Compile-time `TailNatBin` / `NatBin` MUST ALSO not fold an Axiom `Nat.add`.
+        let _ = m.compile_def_into_store(call_add_n.0, call_add_ix, call_add_rhs.0);
+        let c1 = m
+            .alloc(Cell::App(SYM_TAG | call_add_n.0, NUM_TAG | 3))
+            .unwrap();
+        let c2 = m.alloc(Cell::App(c1, NUM_TAG | 4)).unwrap();
+        assert_eq!(
+            m.drive::<false>(Control::Atom(c2)),
+            None,
+            "compiled call_add MUST NOT reduce Axiom Nat.add via TailNatBin"
+        );
+    }
+}

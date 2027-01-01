@@ -1161,9 +1161,22 @@ impl<'a> Machine<'a> {
                                 if (f1 & KIND) == 0 && f1 != 0 && self.can_nat {
                                     if let Cell::App(f0, a0) = self.s.cells[f1 as usize] {
                                         if (f0 & KIND) == SYM_TAG {
-                                            if let Some(op) = self.prim.nat_op(f0 & ID_MASK) {
-                                                if !matches!(op, NatOp::Beq | NatOp::Ble)
-                                                    || self.can_bool
+                                            let op_name = f0 & ID_MASK;
+                                            if let Some(op) = self.prim.nat_op(op_name) {
+                                                let in_scope_def = self
+                                                    .p
+                                                    .by_name
+                                                    .get(op_name as usize)
+                                                    .is_some_and(|&ix| {
+                                                        ix < self.limit
+                                                            && matches!(
+                                                                self.p.decls[ix as usize].kind,
+                                                                DeclKind::Def { .. }
+                                                            )
+                                                    });
+                                                if in_scope_def
+                                                    && (!matches!(op, NatOp::Beq | NatOp::Ble)
+                                                        || self.can_bool)
                                                 {
                                                     self.begin_value_update(major);
                                                     let a0d = self.deref(a0);
@@ -1820,27 +1833,38 @@ impl<'a> Machine<'a> {
                             return TemplateExit::Control(Control::Atom(val));
                         }
                         let sw = templates.switches[sw_id as usize];
+                        let cap_slice =
+                            &templates.reg_args[sw.cap_start as usize..][..sw.cap_len as usize];
+                        let cap_n = cap_slice.len();
+                        let args_len = self.s.args.len();
+                        if args_len < cap_n {
+                            return TemplateExit::Abort;
+                        }
+                        let args_base = args_len - cap_n;
+                        if cap_n > 0 {
+                            let src = &self.s.args[args_base..];
+                            for (k, &cr) in cap_slice.iter().enumerate() {
+                                regs[cr as usize] = src[k];
+                            }
+                        }
+                        debug_assert!(if sw.arms_len == 0 {
+                            !cap_slice.contains(&sw.major_reg)
+                        } else {
+                            let arms =
+                                &templates.arms[sw.arms_start as usize..][..sw.arms_len as usize];
+                            arms.iter().all(|a| {
+                                !cap_slice.iter().any(|&cr| {
+                                    cr >= a.field_dst_reg && cr < a.field_dst_reg + a.fields
+                                })
+                            })
+                        });
                         if let Some(arm_block) =
                             self.try_dispatch_switch_fast(templates, sw, val, regs)
                         {
                             let frame = self.s.frames.pop().unwrap();
                             self.base = frame.base;
                             self.update = frame.update;
-                            let cap_slice =
-                                &templates.reg_args[sw.cap_start as usize..][..sw.cap_len as usize];
-                            let cap_n = cap_slice.len();
-                            if cap_n > 0 {
-                                let args_len = self.s.args.len();
-                                if args_len < cap_n {
-                                    return TemplateExit::Abort;
-                                }
-                                let args_base = args_len - cap_n;
-                                let src = &self.s.args[args_base..];
-                                for (k, &cr) in cap_slice.iter().enumerate() {
-                                    regs[cr as usize] = src[k];
-                                }
-                                self.s.args.truncate(args_base);
-                            }
+                            self.s.args.truncate(args_base);
                             block_id = arm_block;
                             continue 'tco;
                         }
@@ -1855,21 +1879,7 @@ impl<'a> Machine<'a> {
                         let frame = self.s.frames.pop().unwrap();
                         self.base = frame.base;
                         self.update = frame.update;
-                        let cap_slice =
-                            &templates.reg_args[sw.cap_start as usize..][..sw.cap_len as usize];
-                        let cap_n = cap_slice.len();
-                        if cap_n > 0 {
-                            let args_len = self.s.args.len();
-                            if args_len < cap_n {
-                                return TemplateExit::Abort;
-                            }
-                            let args_base = args_len - cap_n;
-                            let src = &self.s.args[args_base..];
-                            for (k, &cr) in cap_slice.iter().enumerate() {
-                                regs[cr as usize] = src[k];
-                            }
-                            self.s.args.truncate(args_base);
-                        }
+                        self.s.args.truncate(args_base);
                         let Some(arm_block) = self.match_switch_arm(templates, sw, val, regs)
                         else {
                             return TemplateExit::Abort;
@@ -2151,6 +2161,13 @@ pub(super) enum CompileBinding {
     InnerSelfRecCall(u16),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ErasedKind {
+    None,
+    NonProp,
+    PropProof,
+}
+
 pub(super) struct TemplateCompiler<'m, 'a> {
     m: &'m mut Machine<'a>,
     root_name: Name,
@@ -2379,9 +2396,11 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         Some(id)
     }
 
-    /// Returns `Some(true)` if `e` is definitely erased (proof/type or lambda returning a
-    /// provably erased proof/type -> `0`), folding any inspected declaration index into `min_limit`.
-    fn check_erased(&mut self, e: E) -> Option<bool> {
+    /// Classifies whether `e` is definitely erased in the compute VM, distinguishing
+    /// strictly `Prop`-valued theorem proofs (`PropProof`, subject to Lean 4 proof irrelevance)
+    /// from non-`Prop` compute-erased terms (`NonProp`: `Sort`, `Pi`, `Opaque`, `Axiom`).
+    /// Folds any inspected declaration index into `min_limit`.
+    fn classify_erased(&mut self, e: E) -> Option<ErasedKind> {
         let mut cur = e;
         for _ in 0..8 {
             let n = self.m.p.expr(cur);
@@ -2393,7 +2412,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         }
         let node = self.m.p.expr(cur);
         if matches!(node.tag(), TAG_SORT | TAG_PI) {
-            return Some(true);
+            return Some(ErasedKind::NonProp);
         }
         for _ in 0..16 {
             let n = self.m.p.expr(cur);
@@ -2404,25 +2423,45 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                     let ix = self.lookup_decl_ix(name)?;
                     let d = self.m.p.decls[ix as usize];
                     return match d.kind {
-                        DeclKind::Opaque(_) | DeclKind::Axiom => Some(true),
-                        DeclKind::Thm(_) => Some(!self.m.thm_may_be_rec_major(d.ty)),
+                        DeclKind::Opaque(_) | DeclKind::Axiom => Some(ErasedKind::NonProp),
+                        DeclKind::Thm(_) => Some(if !self.m.thm_may_be_rec_major(d.ty) {
+                            ErasedKind::PropProof
+                        } else {
+                            ErasedKind::None
+                        }),
                         DeclKind::Def { .. }
                         | DeclKind::Ind(_)
                         | DeclKind::Ctor(_)
                         | DeclKind::Rec(_)
-                        | DeclKind::Quot(_) => Some(false),
+                        | DeclKind::Quot(_) => Some(ErasedKind::None),
                     };
                 }
-                _ => return Some(false),
+                _ => return Some(ErasedKind::None),
             }
         }
-        Some(false)
+        Some(ErasedKind::None)
+    }
+
+    /// Returns `Some(true)` if `e` is definitely erased (proof/type or lambda returning a
+    /// provably erased proof/type -> `0`), folding any inspected declaration index into `min_limit`.
+    fn check_erased(&mut self, e: E) -> Option<bool> {
+        Some(self.classify_erased(e)? != ErasedKind::None)
     }
 
     /// Detect an idempotent eta/proof-erasing wrapper lambda:
-    /// `λ x_0 .. x_{k-1} => (#(k + m) a_0 ... a_{k-1})` where each `a_i` is either pass-through
-    /// `BVar(k - 1 - i)` or a provably erased expression (`check_erased == Some(true)`), and
-    /// outer variable `m` is bound to `CompileBinding::Reg(fn_reg)`.
+    /// `λ x_0 .. x_{k-1} => (#(k + m) a_0 ... a_{k-1})` (`1 <= k <= 8 < 30`) where each `a_i` is:
+    /// - pass-through `BVar(k - 1 - i)`, OR
+    /// - a strictly `Prop`-valued theorem proof (`ErasedKind::PropProof`), which is definitionally
+    ///   equal under iterated wrapping by Lean 4 proof irrelevance (e.g. `Nat.lt_succ_of_lt h`), OR
+    /// - a non-`Prop` erased term (`ErasedKind::NonProp`: `Sort`/`Pi`/`Axiom`/`Opaque`) that does
+    ///   NOT depend on any non-pass-through bound variable (`(uses(a_i) & (HIGH_USE | erased_bvars_mask)) == 0`).
+    ///
+    /// Outer variable `m` must be bound to `CompileBinding::Reg(fn_reg)`.
+    ///
+    /// Note on outer captures: even if `a_i` captures another outer variable `c`, collapsing
+    /// `W(c_out, W(c_in, g))` to `fv = W(c_in, g)` is exact because the inner `W(c_in, g)`
+    /// discards every non-pass-through `x_j` (or only uses it in a `PropProof` position) while
+    /// preserving pass-through `x_j` and its own inner capture `c_in`.
     fn detect_idem_lam_fn_reg(&mut self, e: E, env_id: u16) -> Option<u16> {
         let mut cur = e;
         let mut k = 0usize;
@@ -2446,15 +2485,29 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         let CompileBinding::Reg(fn_reg) = self.resolve_bvar(env_id, outer)? else {
             return None;
         };
+        let mut passthrough = [false; 8];
+        let mut erased_bvars_mask = 0u32;
         for (i, &ae) in args.iter().enumerate() {
             let an = self.m.p.expr(ae);
             if an.tag() == TAG_BVAR && an.b() == (k - 1 - i) as u32 {
+                passthrough[i] = true;
+            } else {
+                erased_bvars_mask |= 1u32 << (k - 1 - i);
+            }
+        }
+        for (i, &ae) in args.iter().enumerate() {
+            if passthrough[i] {
                 continue;
             }
-            if self.check_erased(ae)? {
-                continue;
+            match self.classify_erased(ae)? {
+                ErasedKind::PropProof => continue,
+                ErasedKind::NonProp => {
+                    if (self.m.p.uses(ae) & (HIGH_USE | erased_bvars_mask)) != 0 {
+                        return None;
+                    }
+                }
+                ErasedKind::None => return None,
             }
-            return None;
         }
         Some(fn_reg)
     }
@@ -2870,7 +2923,10 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         };
         let a_spec = parse_arg(bargs[0])?;
         let b_spec = parse_arg(bargs[1])?;
-        self.lookup_decl_ix(op_name)?;
+        let op_ix = self.lookup_decl_ix(op_name)?;
+        if !matches!(self.m.p.decls[op_ix as usize].kind, DeclKind::Def { .. }) {
+            return None;
+        }
         if a_spec.1 || b_spec.1 {
             self.lookup_decl_ix(self.m.prim.succ)?;
         }
@@ -3742,33 +3798,35 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                                     );
                                 }
                             }
-                            if let Some(op) = self.m.prim.nat_op(name) {
-                                let bool_ok =
-                                    !matches!(op, NatOp::Beq | NatOp::Ble) || self.m.can_bool;
-                                if self.m.can_nat && bool_ok {
-                                    self.need_can_nat = true;
-                                    if matches!(op, NatOp::Beq | NatOp::Ble) {
-                                        self.need_can_bool = true;
+                            if matches!(kind, DeclKind::Def { .. }) {
+                                if let Some(op) = self.m.prim.nat_op(name) {
+                                    let bool_ok =
+                                        !matches!(op, NatOp::Beq | NatOp::Ble) || self.m.can_bool;
+                                    if self.m.can_nat && bool_ok {
+                                        self.need_can_nat = true;
+                                        if matches!(op, NatOp::Beq | NatOp::Ble) {
+                                            self.need_can_bool = true;
+                                        }
+                                        let ra = self.compile_val_expr(
+                                            spine[0],
+                                            env_id,
+                                            block_ops,
+                                            base_reg,
+                                            depth - 1,
+                                        )?;
+                                        let rb = self.compile_val_expr(
+                                            spine[1],
+                                            env_id,
+                                            block_ops,
+                                            base_reg,
+                                            depth - 1,
+                                        )?;
+                                        return self.emit_op(
+                                            block_ops,
+                                            base_reg,
+                                            TemplateOp::NatBin(name, op, ra, rb),
+                                        );
                                     }
-                                    let ra = self.compile_val_expr(
-                                        spine[0],
-                                        env_id,
-                                        block_ops,
-                                        base_reg,
-                                        depth - 1,
-                                    )?;
-                                    let rb = self.compile_val_expr(
-                                        spine[1],
-                                        env_id,
-                                        block_ops,
-                                        base_reg,
-                                        depth - 1,
-                                    )?;
-                                    return self.emit_op(
-                                        block_ops,
-                                        base_reg,
-                                        TemplateOp::NatBin(name, op, ra, rb),
-                                    );
                                 }
                             }
                         }
@@ -4301,7 +4359,10 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                         let kind = self.m.p.decls[ix as usize].kind;
 
                         // Tail `NatOp`
-                        if extra.is_empty() && spine.len() == 2 {
+                        if extra.is_empty()
+                            && spine.len() == 2
+                            && matches!(kind, DeclKind::Def { .. })
+                        {
                             if let Some(op) = self.m.prim.nat_op(name) {
                                 let bool_ok =
                                     !matches!(op, NatOp::Beq | NatOp::Ble) || self.m.can_bool;
