@@ -780,7 +780,8 @@ impl Check<'_> {
         };
         if trigger {
             *sep_tested = true;
-            if self.separated(a, b) {
+            let rs = self.separated(a, b);
+            if self.try_opt(rs)? {
                 return Some(true);
             }
         }

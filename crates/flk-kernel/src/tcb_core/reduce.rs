@@ -380,10 +380,9 @@ impl Check<'_> {
             }
             match self.node(t) {
                 Val::Let(_, _, b) => {
-                    self.steps += 1;
-                    if self.steps >= self.budget {
+                    if !self.tick_step_ok() {
                         self.whnf_used_k |= saved_k;
-                        return self.fail_v(V2Error::BudgetExhausted);
+                        return 0;
                     }
                     t = b;
                     continue;
@@ -399,10 +398,9 @@ impl Check<'_> {
                                         "constructor field missing",
                                     ));
                                 };
-                                self.steps += 1;
-                                if self.steps >= self.budget {
+                                if !self.tick_step_ok() {
                                     self.whnf_used_k |= saved_k;
-                                    return self.fail_v(V2Error::BudgetExhausted);
+                                    return 0;
                                 }
                                 t = field;
                                 continue;
@@ -432,10 +430,9 @@ impl Check<'_> {
                     if !step.is_cont() {
                         break step.val();
                     }
-                    self.steps += 1;
-                    if self.steps >= self.budget {
+                    if !self.tick_step_ok() {
                         self.whnf_used_k |= saved_k;
-                        return self.fail_v(V2Error::BudgetExhausted);
+                        return 0;
                     }
                     t = step.val();
                     continue;
@@ -1419,10 +1416,7 @@ impl Check<'_> {
                         }
                         match self.node(cur) {
                             Val::Let(_, _, b) => {
-                                self.steps += 1;
-                                if self.steps >= self.budget {
-                                    return Err(V2Error::BudgetExhausted);
-                                }
+                                self.charge_step()?;
                                 cur = b;
                                 continue;
                             }
@@ -1546,12 +1540,7 @@ impl Check<'_> {
                                                                             CoreStep::Continue(
                                                                                 next,
                                                                             ) => {
-                                                                                self.steps += 1;
-                                                                                if self.steps
-                                                                                    >= self.budget
-                                                                                {
-                                                                                    return Err(V2Error::BudgetExhausted);
-                                                                                }
+                                                                                self.charge_step()?;
                                                                                 cur = next;
                                                                                 continue;
                                                                             }

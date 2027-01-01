@@ -2832,3 +2832,104 @@ replacement = '''            let _ = &spine[..=np];
 target = "lib"
 positive_test = "accel_vm::compute::tests::issue597_expr_uses_params_runtime_positive_prop_proof_self_rec_fuses"
 negative_test = "accel_vm::compute::tests::issue597_expr_uses_params_runtime_rejects_pi_nonprop_lam_domain_and_k_exploit"
+
+# ============================================================================
+# 17. Issue #596: Semantic Type 0 Sort & Cooperative Parallel Cancellation
+# ============================================================================
+
+[[guards]]
+id = "issue596_nat_canonical_semantic_type0_sort"
+category = "nat"
+file = "crates/flk-kernel/src/tcb_core/nat.rs"
+description = "Primitives::new_uncertified is_type0_sort must use semantic level equality (Levels::eq) so Nat : Sort (max 1 0) certifies for native Nat acceleration"
+anchor = '''        let is_type0_sort = |e: E| {
+            let node = p.expr(e);
+            node.tag() == TAG_SORT && crate::level::src_level_eq_const(p.levels, &[], node.b(), 1)
+        };'''
+replacement = '''        let is_type0_sort = |e: E| {
+            let node = p.expr(e);
+            node.tag() == TAG_SORT
+                && matches!(
+                    p.levels.get(node.b() as usize),
+                    Some(crate::types::LevelNode::Succ(inner)) if inner.0 == 0
+                )
+        };'''
+target = "lib"
+positive_test = "accel_vm::prim_cert::tests::issue596_non_type0_nat_sorts_never_certify_as_type0"
+negative_test = "accel_vm::prim_cert::tests::issue596_nat_sort_max_1_0_certifies_and_accelerates_large_nat_add"
+
+[[guards]]
+id = "issue596_prim_cert_is_type0_sort_semantic"
+category = "nat"
+file = "crates/flk-kernel/src/accel_vm/prim_cert.rs"
+description = "prim_cert::is_type0_sort must use semantic level equality (Levels::eq) rather than syntactic LevelNode::Succ(0)"
+anchor = '''fn is_type0_sort(p: &ProgramView<'_>, e: E) -> bool {
+    let node = p.expr(e);
+    node.tag() == TAG_SORT && crate::level::src_level_eq_const(p.levels, &[], node.b(), 1)
+}'''
+replacement = '''fn is_type0_sort(p: &ProgramView<'_>, e: E) -> bool {
+    let node = p.expr(e);
+    node.tag() == TAG_SORT
+        && matches!(
+            p.levels.get(node.b() as usize),
+            Some(crate::types::LevelNode::Succ(inner)) if inner.0 == 0
+        )
+}'''
+target = "lib"
+positive_test = "accel_vm::prim_cert::tests::issue596_non_type0_nat_sorts_never_certify_as_type0"
+negative_test = "accel_vm::prim_cert::tests::issue596_nat_sort_max_1_0_certifies_and_accelerates_large_nat_add"
+
+[[guards]]
+id = "issue596_src_level_eq_const_rejects_non_equal_and_undeclared"
+category = "level"
+file = "crates/flk-kernel/src/tcb_core/level.rs"
+description = "src_level_eq_const_slow must require full level equality (not one-sided target <= lv) so Sort (max u 1) and Sort 2 never falsely match Type 0"
+anchor = '''    scratch.eq(lv, target).unwrap_or(false)
+}
+
+/// True iff source universe level `l` is semantically equal (under Ring 0 `Levels::eq`)
+/// to `Param(param_name) + offset` over `allowed_params`.'''
+replacement = '''    scratch.leq(target, lv).unwrap_or(false)
+}
+
+/// True iff source universe level `l` is semantically equal (under Ring 0 `Levels::eq`)
+/// to `Param(param_name) + offset` over `allowed_params`.'''
+target = "lib"
+positive_test = "accel_vm::prim_cert::tests::issue596_nat_sort_max_1_0_certifies_and_accelerates_large_nat_add"
+negative_test = "tcb_core::level::tests::issue596_src_level_eq_const_and_param_plus_semantics"
+
+[[guards]]
+id = "issue596_check_heap_capacity_slow_polls_cancel"
+category = "scheduler"
+file = "crates/flk-kernel/src/tcb_core/check.rs"
+description = "Check::check_heap_capacity_slow must poll cooperative worker cancellation so spinning sibling workers abort promptly when an earlier decl fails"
+anchor = '''    pub(crate) fn check_heap_capacity_slow(&self) -> R<()> {
+        if self.is_cancelled() {
+            return Err(V2Error::CANCELLED);
+        }'''
+replacement = '''    pub(crate) fn check_heap_capacity_slow(&self) -> R<()> {
+        if false && self.is_cancelled() {
+            return Err(V2Error::CANCELLED);
+        }'''
+target = "lib"
+positive_test = "accel_vm::scheduler::locality_scheduler_tests::issue424_deterministic_earliest_reject_seq_across_thread_counts"
+negative_test = "accel_vm::scheduler::tests::issue596_check_cancels_via_check_heap_capacity_slow_and_respects_bound"
+
+[[guards]]
+id = "issue596_compute_machine_polls_cancel_on_fuel_chunk"
+category = "compute"
+file = "crates/flk-kernel/src/accel_vm/compute/machine.rs"
+description = "Machine::check_fuel_or_cancel must poll cooperative worker cancellation on each fuel chunk so compute-bound sibling workers abort promptly"
+anchor = '''        if self.is_cancelled() {
+            self.cancelled = true;
+            return false;
+        }
+        self.refresh_fuel_limit();'''
+replacement = '''        if false && self.is_cancelled() {
+            self.cancelled = true;
+            return false;
+        }
+        self.refresh_fuel_limit();'''
+target = "lib"
+positive_test = "accel_vm::scheduler::locality_scheduler_tests::issue424_deterministic_earliest_reject_seq_across_thread_counts"
+negative_test = "accel_vm::scheduler::tests::issue596_compute_machine_cancels_promptly_only_for_later_decls"
