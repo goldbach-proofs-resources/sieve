@@ -414,7 +414,13 @@ impl<'a> Machine<'a> {
         let vd = self.deref(val);
         if (vd & KIND) == 0 && vd != 0 && matches!(self.s.cells[vd as usize], Cell::ListSnoc(..)) {
             match self.flatten_list_snoc_step(vd)? {
-                Ok(cons_head) => val = cons_head,
+                Ok(cons_head) => {
+                    if self.s.cells.len() >= self.threshold {
+                        self.push_frame(Need::TemplateSwitch(switch_id));
+                        return Some(Control::Atom(cons_head));
+                    }
+                    val = cons_head;
+                }
                 Err((deep_id, base_thunk)) => {
                     self.push_frame(Need::TemplateSwitch(switch_id));
                     self.s.args.push(vd);

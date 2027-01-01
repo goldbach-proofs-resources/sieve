@@ -9255,3 +9255,833 @@ fn stdlib_list_set_rejects_forged_definitions() {
         assert_eq!(m.as_u64(h1), Some(20));
     }
 }
+
+#[test]
+fn stdlib_list_snoc_alternating_stack_gc_fuel_stress() {
+    use crate::types::{
+        BinderInfo, Decl, DefinitionSafety, ExprId, LevelId, LevelNode, NameId, ReducibilityHints,
+    };
+
+    // Build an arena with canonical `List`, `Option`, `Fin`, `Nat`, `List.length`, `List.get?`,
+    // `List.get`, `List.getLast`, `List.concat`, `List.set`, plus a lazy `base_list` def.
+    let build_arena = || {
+        let (mut fx, nlist, nnil, ncons, nlist_rec, nnone, nsome, npprod, npprod_mk) =
+            build_list_stdlib_fixture(false);
+        let a = &mut fx.arena;
+        let l0 = LevelId::ZERO;
+        let l1 = a.intern_level(LevelNode::Succ(l0));
+        let type0 = a.intern_sort(l1);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+        let b2 = a.intern_bvar(2);
+        let b3 = a.intern_bvar(3);
+        let b4 = a.intern_bvar(4);
+        let b5 = a.intern_bvar(5);
+        let b6 = a.intern_bvar(6);
+        let b7 = a.intern_bvar(7);
+        let b8 = a.intern_bvar(8);
+        let b9 = a.intern_bvar(9);
+        let b10 = a.intern_bvar(10);
+        let n0 = a.intern_nat_u64(0);
+        let n1 = a.intern_nat_u64(1);
+        let nat_c = a.intern_const(fx.nat, &[]);
+        let nat_rec = a.intern_name_str(fx.nat, "rec");
+        let nrec_c = a.intern_const(nat_rec, &[]);
+        let fin_rec = a.intern_name_str(fx.fin, "rec");
+        let fin_rec_c = a.intern_const(fin_rec, &[l0]);
+        let fin_mk_c = a.intern_const(fx.fin_mk, &[]);
+        let add_c = a.intern_const(fx.nat_add, &[]);
+        let lrec_c = a.intern_const(nlist_rec, &[l0]);
+        let nil_c = a.intern_const(nnil, &[l0]);
+        let cons_c = a.intern_const(ncons, &[l0]);
+        let none_c = a.intern_const(nnone, &[l0]);
+        let some_c = a.intern_const(nsome, &[l0]);
+        let pprod_mk_c = a.intern_const(npprod_mk, &[]);
+        let mk_app = |a: &mut GlobalArena, mut f: ExprId, args: &[ExprId]| {
+            for &arg in args {
+                f = a.intern_app(f, arg);
+            }
+            f
+        };
+        let mk_lam = |a: &mut GlobalArena, tys: &[ExprId], mut body: ExprId| {
+            for &ty in tys.iter().rev() {
+                body = a.intern_lam(nx, ty, body, BinderInfo::Default);
+            }
+            body
+        };
+        let push_def = |a: &mut GlobalArena, name: NameId, ty: ExprId, val: ExprId| {
+            a.push_decl(Decl::Definition {
+                name,
+                level_params: Box::new([]),
+                ty,
+                val,
+                hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([name]),
+            });
+        };
+
+        // `List.length`
+        let nlen = a.intern_name_str(nlist, "length");
+        let ih_p1 = mk_app(a, add_c, &[b0, n1]);
+        let step_len = mk_lam(a, &[type0, type0, nat_c], ih_p1);
+        let len_body = mk_app(a, lrec_c, &[b1, type0, n0, step_len, b0]);
+        let len_val = mk_lam(a, &[type0, type0], len_body);
+        push_def(a, nlen, type0, len_val);
+
+        // `List.get?`
+        let nget_opt = a.intern_name_str(nlist, "get?");
+        let none_b3 = mk_app(a, none_c, &[b3]);
+        let opt_nil_fn = mk_lam(a, &[nat_c], none_b3);
+        let ih_b1 = mk_app(a, b3, &[b1]);
+        let nat_step_opt = mk_lam(a, &[nat_c, type0], ih_b1);
+        let some_h = mk_app(a, some_c, &[b6, b3]);
+        let k_rec = mk_app(a, nrec_c, &[type0, some_h, nat_step_opt, b0]);
+        let opt_cons_fn = mk_lam(a, &[type0, type0, type0, nat_c], k_rec);
+        let get_opt_body = mk_app(a, lrec_c, &[b2, type0, opt_nil_fn, opt_cons_fn, b1, b0]);
+        let get_opt_val = mk_lam(a, &[type0, type0, nat_c], get_opt_body);
+        push_def(a, nget_opt, type0, get_opt_val);
+
+        // `List.get` (canonical `List.rec` + `Fin.rec` + `Nat.rec`)
+        let nget = a.intern_name_str(nlist, "get");
+        let get_nil = mk_lam(a, &[type0], n0);
+        // Inside `λ h t ih fin =>`: α=b6, h=b3, t=b2, ih=b1, fin=b0.
+        // Inside `Fin.rec _ _ (λ i pf => ...) fin`: α=b8, h=b5, t=b4, ih=b3, fin=b2, i=b1, pf=b0.
+        // Inside `Nat.rec _ h (λ k _ => ih (Fin.mk _ k pf)) i`: k=b1, _=b0, pf=b2, ih=b5, h=b7.
+        let fin_k_pf = mk_app(a, fin_mk_c, &[n0, b1, b2]);
+        let get_ih_call = mk_app(a, b5, &[fin_k_pf]);
+        let get_nat_step = mk_lam(a, &[nat_c, type0], get_ih_call);
+        let get_nat_rec = mk_app(a, nrec_c, &[type0, b5, get_nat_step, b1]);
+        let get_fin_minor = mk_lam(a, &[nat_c, type0], get_nat_rec);
+        let get_fin_rec = mk_app(a, fin_rec_c, &[n0, type0, get_fin_minor, b0]);
+        let get_cons = mk_lam(a, &[type0, type0, type0, type0], get_fin_rec);
+        let get_body = mk_app(a, lrec_c, &[b2, type0, get_nil, get_cons, b1, b0]);
+        let get_val = mk_lam(a, &[type0, type0, type0], get_body);
+        push_def(a, nget, type0, get_val);
+
+        // `List.getLast`
+        let nget_last = a.intern_name_str(nlist, "getLast");
+        let last_nil = mk_lam(a, &[type0], n0);
+        let last_cons_nil = mk_lam(a, &[type0], b4);
+        let last_cc_body = mk_app(a, b5, &[b0]);
+        let last_cons_cons = mk_lam(a, &[type0, type0, type0, type0], last_cc_body);
+        let last_cons_body = mk_app(
+            a,
+            lrec_c,
+            &[b6, type0, last_cons_nil, last_cons_cons, b2, b0],
+        );
+        let last_cons = mk_lam(a, &[type0, type0, type0, type0], last_cons_body);
+        let get_last_body = mk_app(a, lrec_c, &[b2, type0, last_nil, last_cons, b1, b0]);
+        let get_last_val = mk_lam(a, &[type0, type0, type0], get_last_body);
+        push_def(a, nget_last, type0, get_last_val);
+
+        // `List.concat` (`brecOn` style)
+        let nconcat = a.intern_name_str(nlist, "concat");
+        let nil_b3 = mk_app(a, nil_c, &[b3]);
+        let concat_nil_body = mk_app(a, cons_c, &[b3, b0, nil_b3]);
+        let concat_nil_fn = mk_lam(a, &[type0], concat_nil_body);
+        let concat_nil_pp = mk_app(a, pprod_mk_c, &[type0, type0, concat_nil_fn, n0]);
+        let ih_proj0 = a.intern_proj(npprod, 0, b1);
+        let ih_proj0_b0 = mk_app(a, ih_proj0, &[b0]);
+        let concat_cons_body = mk_app(a, cons_c, &[b6, b3, ih_proj0_b0]);
+        let concat_cons_fn = mk_lam(a, &[type0], concat_cons_body);
+        let concat_cons_pp_body = mk_app(a, pprod_mk_c, &[type0, type0, concat_cons_fn, b0]);
+        let concat_cons_pp = mk_lam(a, &[type0, type0, type0], concat_cons_pp_body);
+        let concat_rec = mk_app(a, lrec_c, &[b2, type0, concat_nil_pp, concat_cons_pp, b1]);
+        let concat_proj = a.intern_proj(npprod, 0, concat_rec);
+        let concat_app = mk_app(a, concat_proj, &[b0]);
+        let concat_val = mk_lam(a, &[type0, type0, type0], concat_app);
+        push_def(a, nconcat, type0, concat_val);
+
+        // `List.set` (`brecOn` style)
+        let nset = a.intern_name_str(nlist, "set");
+        let nil_b5 = mk_app(a, nil_c, &[b5]);
+        let set_nil_fn = mk_lam(a, &[nat_c, type0], nil_b5);
+        let set_nil_pp = mk_app(a, pprod_mk_c, &[type0, type0, set_nil_fn, n0]);
+        let set_zero = mk_app(a, cons_c, &[b8, b0, b3]);
+        let set_ih_proj0 = a.intern_proj(npprod, 0, b4);
+        let set_ih_call = mk_app(a, set_ih_proj0, &[b1, b2]);
+        let set_succ_body = mk_app(a, cons_c, &[b10, b6, set_ih_call]);
+        let set_succ = mk_lam(a, &[nat_c, type0], set_succ_body);
+        let set_cons_body = mk_app(a, nrec_c, &[type0, set_zero, set_succ, b1]);
+        let set_cons_fn = mk_lam(a, &[nat_c, type0], set_cons_body);
+        let set_cons_pp_body = mk_app(a, pprod_mk_c, &[type0, type0, set_cons_fn, b0]);
+        let set_cons_pp = mk_lam(a, &[type0, type0, type0], set_cons_pp_body);
+        let set_rec = mk_app(a, lrec_c, &[b3, type0, set_nil_pp, set_cons_pp, b2]);
+        let set_proj = a.intern_proj(npprod, 0, set_rec);
+        let set_app = mk_app(a, set_proj, &[b1, b0]);
+        let set_val = mk_lam(a, &[type0, type0, nat_c, type0], set_app);
+        push_def(a, nset, type0, set_val);
+
+        // Lazy base list `base_nil := List.nil Nat` to exercise `continue_flatten_list_snoc`
+        let nbase_nil = a.intern_name_str(NameId::ANONYMOUS, "base_nil");
+        let nil_nat = mk_app(a, nil_c, &[nat_c]);
+        push_def(a, nbase_nil, type0, nil_nat);
+
+        let _ = (b7, b9);
+        a.finalize_readonly();
+        (
+            fx, nnil, ncons, nsome, nlen, nget_opt, nget, nget_last, nconcat, nset, nbase_nil,
+        )
+    };
+
+    // Run on a 1 MiB stack thread to guarantee zero unbounded mutual Rust recursion!
+    let handle = std::thread::Builder::new()
+        .name("list-snoc-1mib-stress".to_string())
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            let (fx, nnil, ncons, nsome, nlen, nget_opt, nget, nget_last, nconcat, nset, nbase_nil) =
+                build_arena();
+            let owned = OwnedProgram::from_arena(&fx.arena, CheckPolicy::StrictArena, 1).unwrap();
+            let view = owned.view(&fx.arena);
+            let prim = Primitives::new(&view);
+            let nats = SharedNaturals::default();
+            let limit = view.decls.len() as u32;
+            let mut scratch = ComputeScratch::default();
+
+            let build_sym = |m: &mut Machine<'_>, n: u32| -> T {
+                let mut cur = DATA0_TAG | nnil.0;
+                for k in 1..=n {
+                    let c = m.alloc(Cell::Data2(ncons.0, NUM_TAG | k, cur)).unwrap();
+                    cur = m.alloc(Cell::ListSnoc(c, NUM_TAG | k, 0)).unwrap();
+                }
+                cur
+            };
+
+            // 1. `(sym 25_000).length == 50_000` on 1 MiB stack, populates `list_len_cache`
+            //    and decrements `fuel`.
+            {
+                let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+                assert_eq!(
+                    m.lookup_stdlib(nlen.0, StdlibCandidate::ListLength),
+                    Some(StdlibOp::ListLength)
+                );
+                assert_eq!(
+                    m.lookup_stdlib(nget_opt.0, StdlibCandidate::ListGetOpt),
+                    Some(StdlibOp::ListGetOpt)
+                );
+                assert_eq!(
+                    m.lookup_stdlib(nget.0, StdlibCandidate::ListGet),
+                    Some(StdlibOp::ListGet)
+                );
+                assert_eq!(
+                    m.lookup_stdlib(nget_last.0, StdlibCandidate::ListGetLast),
+                    Some(StdlibOp::ListGetLast)
+                );
+                assert_eq!(
+                    m.lookup_stdlib(nconcat.0, StdlibCandidate::ListConcat),
+                    Some(StdlibOp::ListConcat)
+                );
+                assert_eq!(
+                    m.lookup_stdlib(nset.0, StdlibCandidate::ListSet),
+                    Some(StdlibOp::ListSet)
+                );
+
+                let sym_25k = build_sym(&mut m, 25_000);
+                let fuel_before = m.fuel;
+                let app = m.alloc(Cell::App(SYM_TAG | nlen.0, 0)).unwrap();
+                let app = m.alloc(Cell::App(app, sym_25k)).unwrap();
+                let res = m.drive::<false>(Control::Atom(app)).unwrap();
+                assert_eq!(m.as_u64(res), Some(50_000));
+                assert!(
+                    fuel_before - m.fuel >= 25_000,
+                    "step_list_length_slow must charge fuel for ListSnoc walk"
+                );
+                let slot = (sym_25k.wrapping_mul(0x9e37_79b1) >> 29) as usize;
+                assert_eq!(
+                    m.s.list_len_cache[slot],
+                    (sym_25k, 50_000),
+                    "step_list_length_slow must preserve orig and populate list_len_cache"
+                );
+            }
+
+            // 2. `(sym 25_000).get? 5_000 == some 20_000` on 1 MiB stack + bounded cells via GC.
+            {
+                let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+                let sym_25k = build_sym(&mut m, 25_000);
+                m.threshold = 131_072;
+                let app = m.alloc(Cell::App(SYM_TAG | nget_opt.0, 0)).unwrap();
+                let app = m.alloc(Cell::App(app, sym_25k)).unwrap();
+                let app = m.alloc(Cell::App(app, NUM_TAG | 5_000)).unwrap();
+                let res = m.drive::<false>(Control::Atom(app)).unwrap();
+                assert!(
+                    matches!(m.s.cells[res as usize], Cell::Data1(c, v) if c == nsome.0 && m.as_u64(v) == Some(20_000))
+                );
+                assert!(
+                    m.s.cells.len() <= 2 * RAMP_CELL_THRESHOLD,
+                    "step_list_get_opt must yield to Cheney GC, cells.len()={}",
+                    m.s.cells.len()
+                );
+            }
+
+            // 3. `(sym 25_000).get (Fin.mk 5_000 _) == 20_000` on 1 MiB stack + bounded cells via GC.
+            {
+                let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+                let sym_25k = build_sym(&mut m, 25_000);
+                m.threshold = 131_072;
+                let fin_arg = m
+                    .alloc(Cell::Data2(fx.fin_mk.0, NUM_TAG | 5_000, 0))
+                    .unwrap();
+                let app = m.alloc(Cell::App(SYM_TAG | nget.0, 0)).unwrap();
+                let app = m.alloc(Cell::App(app, sym_25k)).unwrap();
+                let app = m.alloc(Cell::App(app, fin_arg)).unwrap();
+                let res = m.drive::<false>(Control::Atom(app)).unwrap();
+                assert_eq!(m.as_u64(res), Some(20_000));
+                assert!(
+                    m.s.cells.len() <= 2 * RAMP_CELL_THRESHOLD,
+                    "step_list_get must yield to Cheney GC, cells.len()={}",
+                    m.s.cells.len()
+                );
+            }
+
+            // 4. `(sym 4_000).getLast == 4_000` on 1 MiB stack + bounded cells via GC.
+            {
+                let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+                let sym_4k = build_sym(&mut m, 4_000);
+                m.threshold = 65_536;
+                let app = m.alloc(Cell::App(SYM_TAG | nget_last.0, 0)).unwrap();
+                let app = m.alloc(Cell::App(app, sym_4k)).unwrap();
+                let app = m.alloc(Cell::App(app, 0)).unwrap();
+                let res = m.drive::<false>(Control::Atom(app)).unwrap();
+                assert_eq!(m.as_u64(res), Some(4_000));
+                assert!(
+                    m.s.cells.len() <= 2 * RAMP_CELL_THRESHOLD,
+                    "step_list_get_last must yield to Cheney GC, cells.len()={}",
+                    m.s.cells.len()
+                );
+            }
+
+            // 5. `List.set (sym 4_000) 3_999 777` under tight GC threshold:
+            //    Total allocations across 4_000 flatten steps ~= 8_000_000 cells, so without
+            //    yielding to Cheney GC `cells.len()` would exceed 8M; with GC it stays bounded!
+            {
+                let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+                let sym_4k = build_sym(&mut m, 4_000);
+                m.threshold = 32_768;
+                let app = m.alloc(Cell::App(SYM_TAG | nset.0, 0)).unwrap();
+                let app = m.alloc(Cell::App(app, sym_4k)).unwrap();
+                let app = m.alloc(Cell::App(app, NUM_TAG | 3_999)).unwrap();
+                let app = m.alloc(Cell::App(app, NUM_TAG | 777)).unwrap();
+                let updated = m.drive::<false>(Control::Atom(app)).unwrap();
+                assert!(
+                    m.s.cells.len() < 2_500_000,
+                    "step_list_set_loop must trigger Cheney GC and bound cells.len(), got {}",
+                    m.s.cells.len()
+                );
+                // Check length == 8_000 and exact elements around the mutated slot.
+                let len_app = m.alloc(Cell::App(SYM_TAG | nlen.0, 0)).unwrap();
+                let len_app = m.alloc(Cell::App(len_app, updated)).unwrap();
+                let len_res = m.drive::<false>(Control::Atom(len_app)).unwrap();
+                assert_eq!(m.as_u64(len_res), Some(8_000));
+                for (idx, exp) in [
+                    (0u32, 4_000u64),
+                    (3_998, 2),
+                    (3_999, 777),
+                    (4_000, 1),
+                    (7_999, 4_000),
+                ] {
+                    let g = m.alloc(Cell::App(SYM_TAG | nget_opt.0, 0)).unwrap();
+                    let g = m.alloc(Cell::App(g, updated)).unwrap();
+                    let g = m.alloc(Cell::App(g, NUM_TAG | idx)).unwrap();
+                    let rv = m.drive::<false>(Control::Atom(g)).unwrap();
+                    assert!(
+                        matches!(m.s.cells[rv as usize], Cell::Data1(c, v) if c == nsome.0 && m.as_u64(v) == Some(exp)),
+                        "List.set (sym 4000) 3999 777 mismatch at idx={idx}"
+                    );
+                }
+            }
+
+            // 6. Fuel exhaustion checks for `step_list_length_slow` & `continue_flatten_list_snoc`.
+            {
+                let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+                let sym_500 = build_sym(&mut m, 500);
+                m.fuel = 100;
+                let app = m.alloc(Cell::App(SYM_TAG | nlen.0, 0)).unwrap();
+                let app = m.alloc(Cell::App(app, sym_500)).unwrap();
+                assert!(
+                    m.drive::<false>(Control::Atom(app)).is_none(),
+                    "step_list_length_slow must bail on fuel exhaustion"
+                );
+                assert!(m.s.list_scratch.is_empty());
+            }
+            {
+                let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+                // Nested lazy chain: `inner = ListSnoc^200(SYM_TAG | base_nil)`,
+                // `outer = ListSnoc(inner_thunk_via_app, 999)` where forcing `inner`
+                // delivers a 200-node `ListSnoc` chain to `continue_flatten_list_snoc`.
+                let mut inner = SYM_TAG | nbase_nil.0;
+                for k in 0..200u32 {
+                    inner = m.alloc(Cell::ListSnoc(inner, NUM_TAG | k, 0)).unwrap();
+                }
+                let outer = m.alloc(Cell::ListSnoc(inner, NUM_TAG | 999, 0)).unwrap();
+                m.fuel = 40;
+                m.s.args.push(outer);
+                assert!(
+                    m.continue_flatten_list_snoc(outer, inner).is_none(),
+                    "continue_flatten_list_snoc must bail on fuel exhaustion"
+                );
+                assert!(m.s.list_scratch.is_empty());
+            }
+        })
+        .expect("spawn 1 MiB stress thread");
+    handle
+        .join()
+        .expect("1 MiB alternating ListSnoc/cons stress test panicked or overflowed stack");
+}
+
+#[test]
+fn stdlib_list_set_rejects_forged_zero_one_succ2_and_false_proof() {
+    use crate::types::{
+        BinderInfo, ConstructorInfo, Decl, DefinitionSafety, ExprId, InductiveInfo, KernelOutcome,
+        LevelId, LevelNode, NameId, RecursorInfo, RecursorRule, ReducibilityHints,
+    };
+
+    // 0 = baseline (no forged False), 1 = forged False via bogus Eq.refl (MUST REJECT),
+    // 2 = same False derivation assuming an axiom `h_fake : [1,0,3] = List.set [1,2,3] 1 0`
+    //     (MUST ACCEPT, proving the exploit term is well-typed and only blocked by def_eq!).
+    let build_forged_arena = |mode: u8| {
+        let mut fx = build_k_compute_arena();
+        let a = &mut fx.arena;
+        let l0 = LevelId::ZERO;
+        let l1 = a.intern_level(LevelNode::Succ(l0));
+        let prop = a.intern_sort(l0);
+        let type0 = a.intern_sort(l1);
+        let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = a.intern_level(LevelNode::Param(nu));
+        let sort_u = a.intern_sort(lu);
+        let nv = a.intern_name_str(NameId::ANONYMOUS, "v");
+        let lv = a.intern_level(LevelNode::Param(nv));
+        let sort_v = a.intern_sort(lv);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+        let b2 = a.intern_bvar(2);
+        let b3 = a.intern_bvar(3);
+        let b4 = a.intern_bvar(4);
+        let b5 = a.intern_bvar(5);
+        let b6 = a.intern_bvar(6);
+        let b7 = a.intern_bvar(7);
+        let b8 = a.intern_bvar(8);
+        let b9 = a.intern_bvar(9);
+        let b10 = a.intern_bvar(10);
+        let b11 = a.intern_bvar(11);
+        let b12 = a.intern_bvar(12);
+        let mk_app = |a: &mut GlobalArena, mut f: ExprId, args: &[ExprId]| {
+            for &arg in args {
+                f = a.intern_app(f, arg);
+            }
+            f
+        };
+        let mk_pi = |a: &mut GlobalArena, tys: &[ExprId], mut body: ExprId| {
+            for &ty in tys.iter().rev() {
+                body = a.intern_forall(nx, ty, body, BinderInfo::Default);
+            }
+            body
+        };
+        let mk_lam = |a: &mut GlobalArena, tys: &[ExprId], mut body: ExprId| {
+            for &ty in tys.iter().rev() {
+                body = a.intern_lam(nx, ty, body, BinderInfo::Default);
+            }
+            body
+        };
+
+        // 1. Canonical `False : Prop`
+        let false_n = a.intern_name_str(NameId::ANONYMOUS, "False");
+        let false_rec_n = a.intern_name_str(false_n, "rec");
+        let false_c = a.intern_const(false_n, &[]);
+        let fmot = mk_pi(a, &[false_c], sort_u);
+        let frec_ty = {
+            let ret = mk_app(a, b1, &[b0]);
+            mk_pi(a, &[fmot, false_c], ret)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: false_n,
+                level_params: Box::new([]),
+                ty: prop,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([false_n]),
+                ctors: Box::new([]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![],
+            vec![RecursorInfo {
+                name: false_rec_n,
+                level_params: Box::new([nu]),
+                ty: frec_ty,
+                all: Box::new([false_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 0,
+                rules: Box::new([]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // 2. Full well-typed canonical `List.{u} : Type u -> Type u` + `List.rec.{v, u}`
+        let l_u_succ = a.intern_level(LevelNode::Succ(lu));
+        let type_u = a.intern_sort(l_u_succ);
+        let nlist = a.intern_name_str(NameId::ANONYMOUS, "List");
+        let nnil = a.intern_name_str(nlist, "nil");
+        let ncons = a.intern_name_str(nlist, "cons");
+        let nlist_rec = a.intern_name_str(nlist, "rec");
+        let list_u = a.intern_const(nlist, &[lu]);
+        let nil_u = a.intern_const(nnil, &[lu]);
+        let cons_u = a.intern_const(ncons, &[lu]);
+        let lrec_vu = a.intern_const(nlist_rec, &[lv, lu]);
+        let list_ty = mk_pi(a, &[type_u], type_u);
+        let list_b0 = mk_app(a, list_u, &[b0]);
+        let list_b1 = mk_app(a, list_u, &[b1]);
+        let list_b2 = mk_app(a, list_u, &[b2]);
+        let nil_ty = mk_pi(a, &[type_u], list_b0);
+        let cons_ty = mk_pi(a, &[type_u, b0, list_b1], list_b2);
+        // `motive : List α -> Sort v` (α = b0)
+        let lmot_ty = mk_pi(a, &[list_b0], sort_v);
+        // `minor_nil : motive (List.nil α)` (α = b1, motive = b0)
+        let lmin_nil = {
+            let nl = mk_app(a, nil_u, &[b1]);
+            mk_app(a, b0, &[nl])
+        };
+        // `minor_cons : (h : α) -> (t : List α) -> motive t -> motive (cons α h t)`
+        // (α = b2, motive = b1, minor_nil = b0)
+        let lmin_cons = {
+            // Inside `(h : b2) (t : List b3) (ih : b3 t)`: α=b5, mot=b4, h=b2, t=b1, ih=b0
+            let cht = mk_app(a, cons_u, &[b5, b2, b1]);
+            let ret = mk_app(a, b4, &[cht]);
+            let ih_ty = mk_app(a, b3, &[b0]);
+            let list_b3 = mk_app(a, list_u, &[b3]);
+            mk_pi(a, &[b2, list_b3, ih_ty], ret)
+        };
+        // `List.rec : (α : Type u) -> (motive) -> (minor_nil) -> (minor_cons) -> (t : List α) -> motive t`
+        let lrec_ty = {
+            let list_b3 = mk_app(a, list_u, &[b3]);
+            let ret = mk_app(a, b3, &[b0]);
+            mk_pi(a, &[type_u, lmot_ty, lmin_nil, lmin_cons, list_b3], ret)
+        };
+        let lrec_nil_rhs = mk_lam(a, &[type_u, lmot_ty, lmin_nil, lmin_cons], b1);
+        let lrec_cons_rhs = {
+            // λ α mot mn mc h t => mc h t (List.rec α mot mn mc t)
+            // α=b5, mot=b4, mn=b3, mc=b2, h=b1, t=b0
+            let ih = mk_app(a, lrec_vu, &[b5, b4, b3, b2, b0]);
+            let body = mk_app(a, b2, &[b1, b0, ih]);
+            let list_b4 = mk_app(a, list_u, &[b4]);
+            mk_lam(
+                a,
+                &[type_u, lmot_ty, lmin_nil, lmin_cons, b3, list_b4],
+                body,
+            )
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: nlist,
+                level_params: Box::new([nu]),
+                ty: list_ty,
+                num_params: 1,
+                num_indices: 0,
+                all: Box::new([nlist]),
+                ctors: Box::new([nnil, ncons]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: nnil,
+                    level_params: Box::new([nu]),
+                    ty: nil_ty,
+                    indep_ind: nlist,
+                    cidx: 0,
+                    num_params: 1,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: ncons,
+                    level_params: Box::new([nu]),
+                    ty: cons_ty,
+                    indep_ind: nlist,
+                    cidx: 1,
+                    num_params: 1,
+                    num_fields: 2,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: nlist_rec,
+                level_params: Box::new([nv, nu]),
+                ty: lrec_ty,
+                all: Box::new([nlist]),
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: nnil,
+                        nfields: 0,
+                        rhs: lrec_nil_rhs,
+                    },
+                    RecursorRule {
+                        ctor: ncons,
+                        nfields: 2,
+                        rhs: lrec_cons_rhs,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // 3. Well-typed FORGED `List.set` matching `0 / 1 / n+2`:
+        //    - `nil, _, _ => nil`
+        //    - `cons h t, 0, v => cons v t`
+        //    - `cons h t, 1, _ => cons h (cons h t)`  (FORGED at index 1!)
+        //    - `cons h t, m+2, v => cons h (ih (m+1) v)`
+        let nat_c = a.intern_const(fx.nat, &[]);
+        let succ_n = a.intern_name_str(fx.nat, "succ");
+        let succ_c = a.intern_const(succ_n, &[]);
+        let nat_rec_n = a.intern_name_str(fx.nat, "rec");
+        let nrec_1 = a.intern_const(nat_rec_n, &[l1]);
+        let lrec_10 = a.intern_const(nlist_rec, &[l1, l0]);
+        let list_0 = a.intern_const(nlist, &[l0]);
+        let nil_0 = a.intern_const(nnil, &[l0]);
+        let cons_0 = a.intern_const(ncons, &[l0]);
+
+        let nset = a.intern_name_str(nlist, "set");
+        let list_a0 = mk_app(a, list_0, &[b0]);
+        let list_a3 = mk_app(a, list_0, &[b3]);
+        let set_ty = mk_pi(a, &[type0, list_a0, nat_c, b2], list_a3);
+
+        // Inside `λ (α : Type 0) (xs : List α) (n : Nat) (v : α) =>`:
+        // α=b3, xs=b2, n=b1, v=b0.
+        // Motive for `List.rec`: `λ (_ : List α) => Nat -> α -> List α`
+        // Inside motive: α=b4, _=b0 -> `Nat -> b5 -> List b6`
+        let list_b6 = mk_app(a, list_0, &[b6]);
+        let set_mot_ret = mk_pi(a, &[nat_c, b5], list_b6);
+        let list_b3_m = mk_app(a, list_0, &[b3]);
+        let set_mot = mk_lam(a, &[list_b3_m], set_mot_ret);
+        // `minor_nil : Nat -> α -> List α` (α=b3): `λ (_ : Nat) (_ : α) => nil α`
+        let nil_b5 = mk_app(a, nil_0, &[b5]);
+        let set_nil = mk_lam(a, &[nat_c, b4], nil_b5);
+        // `minor_cons : (h : α) (t : List α) (ih : Nat -> α -> List α) (k : Nat) (v : α) => ...`
+        // Binders: h(b3), t(List b4), ih(Nat -> b5 -> List b6), k(Nat), v(b6)
+        // Inside body of `minor_cons`: α=b8, h=b4, t=b3, ih=b2, k=b1, v=b0.
+        let list_b7 = mk_app(a, list_0, &[b7]);
+        let ih_ty_in_cons = mk_pi(a, &[nat_c, b6], list_b7);
+        let list_b9 = mk_app(a, list_0, &[b9]);
+        let outer_nat_mot = mk_lam(a, &[nat_c], list_b9);
+        let case_zero = mk_app(a, cons_0, &[b8, b0, b3]); // `cons α v t`
+                                                          // Outer succ step: `λ (k1 : Nat) (_ : List α) => Nat.rec (λ _ => List α) (cons α h (cons α h t)) (λ m _ => cons α h (ih (succ m) v)) k1`
+                                                          // Inside outer succ step: α=b10, h=b6, t=b5, ih=b4, k=b3, v=b2, k1=b1, _=b0.
+        let list_b11 = mk_app(a, list_0, &[b11]);
+        let inner_nat_mot = mk_lam(a, &[nat_c], list_b11);
+        let ht = mk_app(a, cons_0, &[b10, b6, b5]);
+        let case_one_forged = mk_app(a, cons_0, &[b10, b6, ht]); // `cons α h (cons α h t)`!
+                                                                 // Inside inner succ step `λ (m : Nat) (_ : List α) =>`:
+                                                                 // α=b12, h=b8, t=b7, ih=b6, k=b5, v=b4, k1=b3, _=b2, m=b1, _=b0.
+        let succ_m = mk_app(a, succ_c, &[b1]);
+        let ih_sm_v = mk_app(a, b6, &[succ_m, b4]);
+        let case_succ2 = mk_app(a, cons_0, &[b12, b8, ih_sm_v]);
+        let inner_succ_step = mk_lam(a, &[nat_c, list_b11], case_succ2);
+        let outer_succ_body = mk_app(
+            a,
+            nrec_1,
+            &[inner_nat_mot, case_one_forged, inner_succ_step, b1],
+        );
+        let outer_succ_step = mk_lam(a, &[nat_c, list_b9], outer_succ_body);
+        let set_cons_body = mk_app(a, nrec_1, &[outer_nat_mot, case_zero, outer_succ_step, b1]);
+        let list_b4_c = mk_app(a, list_0, &[b4]);
+        let set_cons = mk_lam(a, &[b3, list_b4_c, ih_ty_in_cons, nat_c, b7], set_cons_body);
+        let set_body = mk_app(a, lrec_10, &[b3, set_mot, set_nil, set_cons, b2, b1, b0]);
+        let set_val = mk_lam(a, &[type0, list_a0, nat_c, b2], set_body);
+        a.push_decl(Decl::Definition {
+            name: nset,
+            level_params: Box::new([]),
+            ty: set_ty,
+            val: set_val,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([nset]),
+        });
+
+        // Helper lists `[1, 2, 3]`, `[1, 1, 2, 3]`, `[1, 0, 3]`
+        let list_nat = mk_app(a, list_0, &[nat_c]);
+        let nil_nat = mk_app(a, nil_0, &[nat_c]);
+        let n0 = a.intern_nat_u64(0);
+        let n1 = a.intern_nat_u64(1);
+        let n2 = a.intern_nat_u64(2);
+        let n3 = a.intern_nat_u64(3);
+        let l_123 = {
+            let l3 = mk_app(a, cons_0, &[nat_c, n3, nil_nat]);
+            let l23 = mk_app(a, cons_0, &[nat_c, n2, l3]);
+            mk_app(a, cons_0, &[nat_c, n1, l23])
+        };
+        let l_1123 = mk_app(a, cons_0, &[nat_c, n1, l_123]);
+        let l_103 = {
+            let l3 = mk_app(a, cons_0, &[nat_c, n3, nil_nat]);
+            let l03 = mk_app(a, cons_0, &[nat_c, n0, l3]);
+            mk_app(a, cons_0, &[nat_c, n1, l03])
+        };
+        let set_c = a.intern_const(nset, &[]);
+        let call_forged = mk_app(a, set_c, &[nat_c, l_123, n1, n0]);
+
+        // Positive witness theorem: `Eq (List Nat) (List.set Nat [1, 2, 3] 1 0) [1, 1, 2, 3]`
+        let eq_n = a.intern_name_str(NameId::ANONYMOUS, "Eq");
+        let eq_refl_n = a.intern_name_str(eq_n, "refl");
+        let eq_1 = a.intern_const(eq_n, &[l1]);
+        let eq_refl_1 = a.intern_const(eq_refl_n, &[l1]);
+        let ok_thm_n = a.intern_name_str(NameId::ANONYMOUS, "forged_set_actual_behavior");
+        let ok_thm_ty = mk_app(a, eq_1, &[list_nat, call_forged, l_1123]);
+        let ok_thm_val = mk_app(a, eq_refl_1, &[list_nat, l_1123]);
+        a.push_decl(Decl::Theorem {
+            name: ok_thm_n,
+            level_params: Box::new([]),
+            ty: ok_thm_ty,
+            val: ok_thm_val,
+            all: Box::new([ok_thm_n]),
+        });
+
+        if mode > 0 {
+            // `second_is_zero : List Nat -> Prop` maps `[1, 0, 3]` -> `True` and `[1, 1, 2, 3]` -> `False`.
+            let true_n = a.intern_name_str(NameId::ANONYMOUS, "True");
+            let true_c = a.intern_const(true_n, &[]);
+            let intro_c = a.intern_const(fx.intro, &[]);
+            let nrec_1_prop = a.intern_const(nat_rec_n, &[l1]);
+            let prop_mot_nat = mk_lam(a, &[nat_c], prop);
+            let is_zero_nat = {
+                let step = mk_lam(a, &[nat_c, prop], false_c);
+                let body = mk_app(a, nrec_1_prop, &[prop_mot_nat, true_c, step, b0]);
+                mk_lam(a, &[nat_c], body)
+            };
+            let prop_mot_list = mk_lam(a, &[list_nat], prop);
+            let hd_is_zero = {
+                // `List.rec Nat (λ _ => Prop) False (λ h _ _ => is_zero_nat h)`
+                let is_z_b2 = mk_app(a, is_zero_nat, &[b2]);
+                let minor_cons = mk_lam(a, &[nat_c, list_nat, prop], is_z_b2);
+                let body = mk_app(a, lrec_10, &[nat_c, prop_mot_list, false_c, minor_cons, b0]);
+                mk_lam(a, &[list_nat], body)
+            };
+            let second_is_zero = {
+                let hd_z_b1 = mk_app(a, hd_is_zero, &[b1]);
+                let minor_cons = mk_lam(a, &[nat_c, list_nat, prop], hd_z_b1);
+                let body = mk_app(a, lrec_10, &[nat_c, prop_mot_list, false_c, minor_cons, b0]);
+                mk_lam(a, &[list_nat], body)
+            };
+            let eq_proof = if mode == 2 {
+                let h_fake_n = a.intern_name_str(NameId::ANONYMOUS, "h_fake");
+                let h_fake_ty = mk_app(a, eq_1, &[list_nat, l_103, call_forged]);
+                a.push_decl(Decl::Axiom {
+                    name: h_fake_n,
+                    level_params: Box::new([]),
+                    ty: h_fake_ty,
+                    is_unsafe: false,
+                });
+                a.intern_const(h_fake_n, &[])
+            } else {
+                mk_app(a, eq_refl_1, &[list_nat, l_103])
+            };
+            // Forged proof of `False`:
+            // `Eq.rec (List Nat) [1, 0, 3] (λ l _ => second_is_zero l) True.intro (List.set Nat [1, 2, 3] 1 0) eq_proof`
+            let eq_rec_01 = a.intern_const(fx.eq_rec, &[l0, l1]);
+            let eq_mot = {
+                let eq_103_l = mk_app(a, eq_1, &[list_nat, l_103, b0]);
+                let s_b1 = mk_app(a, second_is_zero, &[b1]);
+                mk_lam(a, &[list_nat, eq_103_l], s_b1)
+            };
+            let forged_val = mk_app(
+                a,
+                eq_rec_01,
+                &[list_nat, l_103, eq_mot, intro_c, call_forged, eq_proof],
+            );
+            let forged_thm_n = a.intern_name_str(NameId::ANONYMOUS, "forged_false");
+            a.push_decl(Decl::Theorem {
+                name: forged_thm_n,
+                level_params: Box::new([]),
+                ty: false_c,
+                val: forged_val,
+                all: Box::new([forged_thm_n]),
+            });
+        }
+
+        a.finalize_readonly();
+        (fx, nset, nnil, ncons)
+    };
+
+    // 1. Positive baseline (without forged False): full kernel check ACCEPTS,
+    //    AND `verify_list_set` MUST return `None` (no shortcut enabled!).
+    let (fx_ok, nset, nnil, ncons) = build_forged_arena(0);
+    let (outcome_ok, _) = crate::check_arena_v2(&fx_ok.arena, crate::decl::CheckConfig::default());
+    assert!(
+        matches!(outcome_ok, KernelOutcome::Accepted),
+        "well-typed forged 0/1/n+2 List.set fixture must typecheck cleanly, got {outcome_ok:?}"
+    );
+    {
+        let owned = OwnedProgram::from_arena(&fx_ok.arena, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&fx_ok.arena);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new(
+            &view,
+            &prim,
+            &nats,
+            view.decls.len() as u32,
+            &mut scratch,
+            false,
+        );
+        assert_eq!(
+            m.lookup_stdlib(nset.0, StdlibCandidate::ListSet),
+            None,
+            "#342: forged 0/1/n+2 List.set MUST NOT enable ListSet shortcut"
+        );
+        // Verify runtime evaluation executes the forged 0/1/n+2 definition faithfully:
+        // `List.set [1, 2, 3] 1 0 == [1, 1, 2, 3]` (length 4, second elem == 1).
+        let c3 = m
+            .alloc(Cell::Data2(ncons.0, NUM_TAG | 3, DATA0_TAG | nnil.0))
+            .unwrap();
+        let c2 = m.alloc(Cell::Data2(ncons.0, NUM_TAG | 2, c3)).unwrap();
+        let c1 = m.alloc(Cell::Data2(ncons.0, NUM_TAG | 1, c2)).unwrap();
+        let app = m.alloc(Cell::App(SYM_TAG | nset.0, 0)).unwrap();
+        let app = m.alloc(Cell::App(app, c1)).unwrap();
+        let app = m.alloc(Cell::App(app, NUM_TAG | 1)).unwrap();
+        let app = m.alloc(Cell::App(app, NUM_TAG)).unwrap();
+        let res = m.drive::<false>(Control::Atom(app)).unwrap();
+        let Cell::Data2(cc0, h0, t0) = m.s.cells[res as usize] else {
+            panic!("expected cons 0");
+        };
+        assert_eq!(cc0, ncons.0);
+        assert_eq!(m.as_u64(h0), Some(1));
+        let Cell::Data2(cc1, h1, _) = m.s.cells[m.deref(t0) as usize] else {
+            panic!("expected cons 1");
+        };
+        assert_eq!(cc1, ncons.0);
+        assert_eq!(m.as_u64(h1), Some(1));
+    }
+
+    // 2. Exploit-term sanity check: with an explicit axiom `h_fake`, `forged_false : False`
+    //    typechecks cleanly (proving `second_is_zero` + `Eq.rec` derivation is well-typed).
+    let (fx_witness, _, _, _) = build_forged_arena(2);
+    let (outcome_witness, _) =
+        crate::check_arena_v2(&fx_witness.arena, crate::decl::CheckConfig::default());
+    assert!(
+        matches!(outcome_witness, KernelOutcome::Accepted),
+        "witness derivation with axiom h_fake must typecheck cleanly, got {outcome_witness:?}"
+    );
+
+    // 3. End-to-end kernel soundness check: forged proof of `False` via `Eq.refl` MUST BE REJECTED!
+    let (fx_bad, _, _, _) = build_forged_arena(1);
+    let (outcome_bad, _) =
+        crate::check_arena_v2(&fx_bad.arena, crate::decl::CheckConfig::default());
+    assert!(
+        matches!(outcome_bad, KernelOutcome::Rejected(_)),
+        "#342: forged False via 0/1/n+2 List.set MUST be REJECTED, got {outcome_bad:?}"
+    );
+}

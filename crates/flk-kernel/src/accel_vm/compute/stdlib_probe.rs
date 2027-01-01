@@ -682,7 +682,9 @@ impl<'a> Machine<'a> {
         }
         let mut max_ix = self.verify_canonical_list(probe_scratch)?;
         let nat_ix = *self.p.by_name.get(self.prim.nat as usize)?;
-        max_ix = max_ix.max(nat_ix);
+        let zero_ix = *self.p.by_name.get(self.prim.zero as usize)?;
+        let succ_ix = *self.p.by_name.get(self.prim.succ as usize)?;
+        max_ix = max_ix.max(nat_ix).max(zero_ix).max(succ_ix);
         // 1. Base case: `f α List.nil ≡ 0`.
         {
             let mut m = Machine::new_symbolic_probe(
@@ -1330,7 +1332,9 @@ impl<'a> Machine<'a> {
         }
         let mut max_ix = self.verify_canonical_list(probe_scratch)?;
         let nat_ix = *self.p.by_name.get(self.prim.nat as usize)?;
-        max_ix = max_ix.max(nat_ix);
+        let zero_ix = *self.p.by_name.get(self.prim.zero as usize)?;
+        let succ_ix = *self.p.by_name.get(self.prim.succ as usize)?;
+        max_ix = max_ix.max(nat_ix).max(zero_ix).max(succ_ix);
         let nil_t = DATA0_TAG | self.prim.list_nil;
         let cons_n = self.prim.list_cons;
         // 1. Base case: `List.set α List.nil IDX V ≡ List.nil` for any opaque `IDX, V`.
