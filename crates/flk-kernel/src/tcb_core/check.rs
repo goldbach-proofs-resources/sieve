@@ -1161,7 +1161,8 @@ impl<'a> Check<'a> {
         SmallArgs::from_slice(self.slice(v))
     }
 
-    /// Allocate an unconditionally unique local variable (inductive/alpha paths).
+    /// Allocate an unconditionally unique local variable (tests only; production code MUST use [`Self::try_local`]).
+    #[cfg(test)]
     #[inline]
     pub(crate) fn local(&mut self, ty: V) -> V {
         let next = self

@@ -598,7 +598,7 @@ impl Lists {
     }
 
     /// Fallible bounded variant of [`Self::intern_singleton`] for untrusted deserializers.
-    #[inline]
+    #[inline(always)]
     pub fn try_intern_singleton_bounded(
         &mut self,
         l0: u32,
@@ -615,7 +615,7 @@ impl Lists {
     }
 
     /// Fallible bounded variant of [`Self::intern_pair`] for untrusted deserializers.
-    #[inline]
+    #[inline(always)]
     pub fn try_intern_pair_bounded(
         &mut self,
         l0: u32,
@@ -633,6 +633,19 @@ impl Lists {
                 return Ok(bkt.v1);
             }
         }
+        self.try_intern_pair_bounded_miss(l0, l1, key, idx, max_items)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_intern_pair_bounded_miss(
+        &mut self,
+        l0: u32,
+        l1: u32,
+        key: u64,
+        idx: usize,
+        max_items: usize,
+    ) -> Result<List, &'static str> {
         let id = self.try_intern_bounded(&[l0, l1], max_items)?;
         let cache = self.pair_cache.get_or_insert_with(Self::alloc_pair_cache);
         let bkt = &mut cache[idx];

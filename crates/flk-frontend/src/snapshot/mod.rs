@@ -782,7 +782,12 @@ pub fn load_snapshot_file_with_digest(
     threads: usize,
 ) -> Result<(LoadedSnapshot, u64, String), KernelError> {
     let (loaded, bytes, sha_opt) = load_snapshot_file_inner(path, threads, true)?;
-    let sha = sha_opt.expect("full digest requested");
+    let sha = sha_opt.ok_or_else(|| {
+        KernelError::new(
+            "SNAPSHOT_IO",
+            "missing full SHA-256 digest after streaming snapshot read",
+        )
+    })?;
     Ok((loaded, bytes, sha))
 }
 
@@ -973,7 +978,14 @@ fn load_snapshot_file_inner(
                 let vtx = verified_tx.clone();
                 worker_joins.push(scope.spawn(move || loop {
                     let item = {
-                        let guard = raw_rx_ref.lock().expect("snapshot verify queue lock");
+                        let Ok(guard) = raw_rx_ref.lock() else {
+                            abort_ref.store(true, Ordering::Release);
+                            let _ = vtx.send(Err(KernelError::new(
+                                "SNAPSHOT_IO",
+                                "snapshot verify queue lock poisoned",
+                            )));
+                            break;
+                        };
                         guard.recv()
                     };
                     let Ok((idx, buf)) = item else {
@@ -1017,24 +1029,23 @@ fn load_snapshot_file_inner(
                 }
             };
 
-            let mut panic_payload = None;
+            let mut worker_panicked = false;
             for w in worker_joins {
-                if let Err(p) = w.join() {
-                    if panic_payload.is_none() {
-                        panic_payload = Some(p);
-                    }
+                if w.join().is_err() {
+                    worker_panicked = true;
                 }
             }
             match reader_handle.join() {
                 Ok(res) => reader_res = res,
-                Err(p) => {
-                    if panic_payload.is_none() {
-                        panic_payload = Some(p);
-                    }
+                Err(_) => {
+                    worker_panicked = true;
                 }
             }
-            if let Some(p) = panic_payload {
-                std::panic::resume_unwind(p);
+            if worker_panicked && decode_res.is_ok() {
+                decode_res = Err(KernelError::new(
+                    "SNAPSHOT_IO",
+                    "snapshot streaming verification worker panicked",
+                ));
             }
         });
 

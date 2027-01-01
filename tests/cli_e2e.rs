@@ -477,6 +477,24 @@ fn cli_help_exits_zero() {
         assert!(stdout.contains("--lean-path"));
         assert!(stdout.contains("--json"));
         assert!(stdout.contains("--strict-arena"));
+        assert!(stdout.contains("--version"));
+        assert!(stdout.contains("-V"));
+    }
+}
+
+#[test]
+fn cli_version_exits_zero() {
+    let expected = format!("sieve {}", env!("CARGO_PKG_VERSION"));
+    for flag in ["--version", "-V"] {
+        let out = run_bin(&[flag], &[], None);
+        assert_eq!(out.status.code(), Some(0), "flag={flag}");
+        assert!(
+            out.stderr.is_empty(),
+            "flag={flag} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(stdout.trim(), expected, "flag={flag}");
     }
 }
 

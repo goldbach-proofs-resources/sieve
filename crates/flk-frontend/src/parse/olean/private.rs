@@ -397,7 +397,9 @@ fn load_parts(
                 sha256: crate::receipt::sha256_hex(srv_bytes),
             });
         }
-        sink.lock().expect("private digest sink").extend(batch);
+        sink.lock()
+            .map_err(|_| KernelError::new("olean_io", "private digest sink lock poisoned"))?
+            .extend(batch);
     }
 
     if let Some(private) = private {
@@ -628,20 +630,27 @@ fn load_module_closure_with_private_inner<F: FnOnce()>(
         let (path, meta, sidecar) = inspect_module_metadata_with_sidecars(&cache, name, true)?;
         sidecar_stats
             .lock()
-            .expect("sidecar stats")
+            .map_err(|_| KernelError::new("olean_io", "sidecar stats lock poisoned"))?
             .insert(name.to_owned(), sidecar);
         Ok(Buffered { path, meta })
     });
     let load_order = postorder(&files, entries, options)?;
     after_discovery();
     let loading = Instant::now();
-    let mut sidecar_stats = sidecar_stats.into_inner().expect("sidecar stats");
+    let mut sidecar_stats = sidecar_stats
+        .into_inner()
+        .map_err(|_| KernelError::new("olean_io", "sidecar stats lock poisoned"))?;
     let mut with_private_pub_bytes = 0u64;
     let mut with_private_priv_bytes = 0u64;
     let mut public_only_bytes = 0u64;
     let mut jobs = Vec::with_capacity(load_order.len());
     for name in &load_order {
-        let file = files.remove(name).expect("discovered module")?;
+        let file = files.remove(name).ok_or_else(|| {
+            KernelError::new(
+                "olean_internal",
+                format!("discovered module `{name}` missing from discovery table"),
+            )
+        })??;
         let sidecar = sidecar_stats.remove(name).unwrap_or_default();
         let mod_bytes = sidecar.total_bytes();
         if sidecar.has_private {
@@ -690,7 +699,10 @@ fn load_module_closure_with_private_inner<F: FnOnce()>(
         },
     );
     if let (Some(out), Some(sink)) = (digests, digest_sink) {
-        out.extend(sink.into_inner().expect("private digest sink"));
+        let entries = sink
+            .into_inner()
+            .map_err(|_| KernelError::new("olean_io", "private digest sink lock poisoned"))?;
+        out.extend(entries);
     }
     let merged = merged_res?;
 

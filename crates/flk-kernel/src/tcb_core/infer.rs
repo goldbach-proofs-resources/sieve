@@ -2087,7 +2087,7 @@ impl Check<'_> {
             let p = if dep_on_j { self.v_proj(n, j, x) } else { 1 };
             let body = self.inst(s, p)?;
             if proof && !self.prop(field)? {
-                let fresh = self.local(field);
+                let fresh = self.try_local(field)?;
                 let alternate = self.inst(s, fresh)?;
                 if !self.same_syntax(body, alternate)? {
                     return Err(V2Error::invalid(
