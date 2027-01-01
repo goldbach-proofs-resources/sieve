@@ -1,7 +1,7 @@
 # `lean-kernel-arena` 官方提交与合规检查清单 (`SUBMISSION_CHECKLIST.md`)
 
-> [!WARNING]
-> **当前禁止递交上游升级 PR（`2026-12-17`）**：上游 `leanprover/lean-kernel-arena` 已收录本项目为 **`checkers/sieve.yaml`**（PR `#443` / `#448`，锁定 v1 `41d90a1`）。在 [`docs/INDUSTRIALIZATION_DISPATCH.md`](../INDUSTRIALIZATION_DISPATCH.md) 的 **Phase 0（`IND-001`–`IND-008`）与 Phase 1（`IND-101`–`IND-103`）** 全部通过前，**不得**将 `docs/arena/sieve.yaml` 的 `rev` 升至 `HEAD` 或向上游发 bump PR。
+> [!NOTE]
+> **当前上游同步状态（`origin/main @ fa87785`）**：上游 `leanprover/lean-kernel-arena` 早期已收录本项目为 **`checkers/sieve.yaml`**（PR `#443` / `#448`，最初锁定 v1 `41d90a1`）。[`docs/INDUSTRIALIZATION_DISPATCH.md`](../INDUSTRIALIZATION_DISPATCH.md) 的 Phase 0/1 及 Sieve v3 双环、Lean `v4.38.0-rc1` 全套里程碑（`#549`–`#598`）均已合入 `main`；当前 [`docs/arena/sieve.yaml`](./sieve.yaml) 已对齐至 `origin/main @ fa87785`（`threads: 8`、`-j 8 --parse-threads 1`、Stage 3 Tuned Init/Std PGO），在完成下表全部门禁后即可提交上游升级 PR。
 
 > **适用目标**：向 [`leanprover/lean-kernel-arena`](https://github.com/leanprover/lean-kernel-arena) 更新 `checkers/sieve.yaml` PR 前的**强制 10 项机械门禁**。  
 > **配置文件真源**：[`docs/arena/sieve.yaml`](./sieve.yaml)（对应仓库 `https://github.com/goldbach-proofs-resources/sieve`，原 `fast-lean-kernel`）  
@@ -17,18 +17,18 @@
 | 2 | Correctness 全覆盖与退出码契约 | `scripts/arena_manifest.py`, `scripts/check_arena_266_parity.py`, `tests/cli_e2e.rs`, Arena `lka` | `140/140 good` + 全量 266 `.ndjson` 冻结清单 + `trustCompiler` 严格退出码 `2` |
 | 3 | Schema 静态校验 | `scripts/verify_arena_yaml.py`, `schemas/checker.json` | `additionalProperties: false`、`oneOf` 命中 Git 检查器、40 位 `rev`、`threads == -j`、含 `"$IN"` |
 | 4 | 干净环境可复现构建 | `Cargo.toml`, `Cargo.lock`, `cargo build --release --locked` | `Cargo.lock` 同步、`0` 外部非 Cargo 依赖、`clippy -D warnings` 与 `fmt --check` 全绿 |
-| 5 | 栈深度与防 OOM 边界 | 显式堆工作栈（`force-iter` 门禁）、`crates/flk-ir/src/nat_fast.rs`, `crates/flk-frontend/src/parse/kproof.rs`, `panic = "abort"` | 深嵌套/超大 `pow`/`shl`（`MAX_NAT_RESULT_BITS = 1 << 24`）无 `SIGSEGV`、无 OOM 误报 exit `1` |
+| 5 | 栈深度与防 OOM 边界 | 显式堆工作栈（`force-iter` 门禁）、`crates/flk-kernel/src/accel_vm/nat_fast.rs`, `crates/flk-frontend/src/parse/kproof.rs`, `panic = "abort"` | 深嵌套/超大 `pow`/`shl`（`MAX_NAT_RESULT_BITS = 1 << 24`）无 `SIGSEGV`、无 OOM 误报 exit `1` |
 | 6 | 性能基线与 Top-K 回归 | `scripts/flywheel_run.py`, `scripts/bench_diff.py`, `scripts/compare_arena_leaderboard.py` | 零退化（`bench_diff` exit `0`）、无超时/崩溃、预算达标、全 10 家 Heavy/Tiny 披露 |
 | 7 | `.olean` / `--lazy-proofs` 一致性 | `scripts/bench_leck_baseline.py`, `scripts/bench_olean_suite.py`, `scripts/render_olean_vs_leck.py`, `scripts/render_lazy_rss_report.py` | 与官方 `leanchecker --fresh` 同线程口径一致，真证明 `--lazy-proofs` 全绿 |
 | 8 | 构建与容器兼容性 | `Cargo.toml` (`lto = "fat"`), `scripts/arena_build.sh`, Arena `flake.nix` | `docs/arena/sieve.yaml` 的 `build` 在缺少 `lean4export`/`llvm-profdata` 时干净回退，不依赖 `rustup` 或外网下载 |
 | 9 | 文档、Schema 与仓库卫生门禁 | `scripts/audit_repo_hygiene.py`, `scripts/check_repo_docs.py`, `scripts/validate_baselines_schema.py`, `scripts/run_scripts_selftest.py`, `scripts/check_release_readiness.py`, `NOTICE` | Hygiene `--strict` 5/5 PASS；`NOTICE` 保留 `Goldbach-Proofs/leck` 归属；全仓 `0` 缺失引用；`bench_data` schema 全绿；脚本自检全绿 |
-| 10 | 官方 PR 模板与版本更新流程 | `docs/arena/sieve.yaml`, `docs/BENCHMARK_HISTORY.md` | `rev` 与 `git rev-parse HEAD` 对齐、PR 附 v2 同机实测（含 10 大库）与 `leck` 致谢 |
+| 10 | 官方 PR 模板与版本更新流程 | `docs/arena/sieve.yaml`, `docs/BENCHMARK_HISTORY.md` | `rev` 与目标已合入 `origin/main` SHA 对齐、PR 附同机硬件实测与 `leck` 致谢 |
 
 ---
 
 ## 1. Soundness 绝对红线（P0 零容忍）
 
-**目的**：确保 `sieve` 在默认和与 Arena 一致的 `--threads 4` / `--strict-arena` 配置下，对所有非法证明和已知 CVE 攻击面保持 `0` 误放行（`UNSOUND_FALSE_ACCEPT == 0`）。
+**目的**：确保 `sieve` 在默认和与 Arena 一致的 `--threads 8 --parse-threads 1`（或本地 `-j 4` 并发回归）及 `--strict-arena` 配置下，对所有非法证明和已知 CVE 攻击面保持 `0` 误放行（`UNSOUND_FALSE_ACCEPT == 0`）。
 
 ### 执行命令
 ```bash
@@ -85,7 +85,7 @@ python3 scripts/check_arena_266_parity.py \
   --release-manifest bench_data/manifests/issue238-3efc637b/release.sha256
 
 find "$ARENA_REPO/tests" -name '*.ndjson' | sort | while read -r f; do
-  IN="$f" /bin/sh -c './target/release/sieve --strict-arena -j 4 "$IN"' >/dev/null 2>&1
+  IN="$f" /bin/sh -c './target/release/sieve --strict-arena -j 8 --parse-threads 1 -- "$IN"' >/dev/null 2>&1
   rc=$?
   echo "rc=$rc $f"
   test "$rc" -le 2
@@ -158,7 +158,7 @@ PY
 
 ### 通过标准
 - 退出码 `0`；打印 `jsonschema validation PASS`（或提供 `$ARENA_REPO/schemas/checker.json` 后的完整 Draft-07 校验通过）。
-- 顶层无任何额外键，严格匹配 `Git repository checker` 分支，`rev` 为 40 位 hex，`threads` 与 `run` 中的 `-j 4` 完全一致，且包含 `--strict-arena` 与 `"$IN"`。
+- 顶层无任何额外键，严格匹配 `Git repository checker` 分支，`rev` 为 40 位 hex，`threads` 与 `run` 中的 `-j 8` 完全一致，且包含 `--strict-arena` 与 `"$IN"`。
 
 ---
 
@@ -195,9 +195,9 @@ rm -rf "$TMP_ARENA_SRC"
 
 **目的**：Arena 测试集包含深度嵌套表达树、`Nat.pow` / `Nat.shiftLeft` 巨指数攻击与大体积 `.ndjson` / `.olean`。提交前必须核实不会因系统栈溢出触发 `SIGSEGV` 或因无界分配触发 OOM 并被误记为拒收（exit `1`）。
 
-### 架构不变量核对（v2）
-- **混合栈与堆迭代回退**：`crates/flk-kernel/src/{lib,infer,reduce,equality,nat,inductive,level}.rs` 采用浅层原生递归 + 深层堆续延迭代；`crates/flk-frontend/src/parse/ndjson.rs` 跳过未知字段受限于 `MAX_SKIP_DEPTH = 1024`。**注意**：`--features force-iter`（`NATIVE_DEPTH_LIMIT = 0`）会跳过原生递归入口路径，**必须同时在默认特性 + 1 MiB 线程栈下**验证深嵌套回归（见 `IND-004`、`IND-006`）。
-- **算术与内存 DoS 防护**：`NatVal::checked_pow` / `checked_shift_left`（`crates/flk-ir/src/nat_fast.rs`）与 `crates/flk-kernel/src/nat.rs` 的位数上限须保持一致（见 `IND-205`，超限须返回 `Declined` exit `2` 而非误报 `Rejected` exit `1`）；`crates/flk-frontend/src/parse/kproof.rs` 限制 `DEFAULT_MAX_KPROOF_FILE_BYTES = 256 MiB`。
+### 架构不变量核对（Sieve v3）
+- **混合栈与堆迭代回退**：`crates/flk-kernel/src/tcb_core/{check,infer,reduce,equality,nat,inductive,level}.rs` 采用浅层原生递归 + 深层堆续延迭代；`crates/flk-frontend/src/parse/ndjson/` 跳过未知字段受限于 `MAX_SKIP_DEPTH = 1024`。**注意**：`--features force-iter`（`NATIVE_DEPTH_LIMIT = 0`）会跳过原生递归入口路径，**必须同时在默认特性 + 1 MiB 线程栈下**验证深嵌套回归（见 `IND-004`、`IND-006`）。
+- **算术与内存 DoS 防护**：`NatVal::checked_pow` / `checked_shift_left`（`crates/flk-kernel/src/accel_vm/nat_fast.rs`）与 `crates/flk-kernel/src/tcb_core/nat.rs` 的位数上限须保持一致（`MAX_NAT_RESULT_BITS = 1 << 24`，超限须返回 `Declined` exit `2` 而非误报 `Rejected` exit `1`）；`crates/flk-frontend/src/parse/kproof.rs` 限制 `DEFAULT_MAX_KPROOF_FILE_BYTES = 256 MiB`。
 - **OOM 安全退出契约**：`Cargo.toml` 设置 `[profile.release]` `panic = "abort"`，任何不可恢复 Panic 或 OOM 中止均走 `SIGABRT`（非 exit `0/1/2`），绝不会伪装成 `exit 1`（误拒收合法证明）。
 
 ### 执行命令
@@ -271,7 +271,7 @@ python3 scripts/compare_arena_leaderboard.py \
 # 1) 审计本地 Lean .olean 头与 .olean.private 伴随文件完整性
 python3 scripts/audit_local_oleans.py --root "$LEAN_INIT_LIB" --strict
 
-# 2) 运行 fast-lean-kernel 多线程 .olean 套件（1T / 4T / 8T）
+# 2) 运行 sieve 多线程 .olean 套件（1T / 4T / 8T）
 python3 scripts/bench_olean_suite.py \
   --bin ./target/release/sieve \
   --lean-path "$LEAN_INIT_LIB" \
@@ -374,7 +374,7 @@ python3 scripts/check_release_readiness.py \
 
 ### 10.1 同步 `rev` SHA 与推送前准备
 ```bash
-# 1) 确保 fast-lean-kernel 目标分支已合入并推送到 GitHub origin/main（或发布 tag）
+# 1) 确保 sieve 目标分支已合入并推送到 GitHub origin/main（或发布 tag）
 RELEASE_REV="$(git rev-parse HEAD)"
 echo "Target 40-char SHA: $RELEASE_REV"
 
@@ -389,20 +389,20 @@ cp docs/arena/sieve.yaml "$ARENA_REPO/checkers/sieve.yaml"
 ```markdown
 ## Summary
 
-Update `sieve` (`checkers/sieve.yaml`, repository [`goldbach-proofs-resources/sieve`](https://github.com/goldbach-proofs-resources/sieve), formerly `fast-lean-kernel`) from `41d90a1` (v1) to `<40-char-SHA>` (v2). Developed with AI assistance under human supervision.
+Update `sieve` (`checkers/sieve.yaml`, repository [`goldbach-proofs-resources/sieve`](https://github.com/goldbach-proofs-resources/sieve), formerly `fast-lean-kernel`) to `<40-char-SHA>` (Sieve v3 Two-Ring). Developed with AI assistance under human supervision.
 
 ### Attribution & Lineage (Apache-2.0)
-The v2 unified single-value-domain `Val` kernel core (`crates/flk-kernel`) is derived from and adapted from [Leck (`leck-kernel`)](https://github.com/Goldbach-Proofs/leck) (Apache-2.0; see root `NOTICE` for details). Key changes include hybrid native/iterative stack execution (`force-iter`, avoiding a 192 MiB worker stack and supporting `wasm32`), pure-Rust core builds without `serde`/`memmap2`/`smallvec`/`dashu`/`malachite`, and standalone `.olean`/`--lazy-proofs`/`KPRF\x01`/sandbox/receipt tooling.
+The unified single-value-domain `Val` kernel core (`crates/flk-kernel`) is derived from and adapted from [Leck (`leck-kernel`)](https://github.com/Goldbach-Proofs/leck) (Apache-2.0; see root `NOTICE` for details). Key changes include physical Two-Ring isolation (Ring 0 `tcb_core/` standalone `minimal-tcb` vs Ring 1 `accel_vm/` with `TemplateVM`, zero-memset SLP `BigNatSlab`, and `#342`-verified `ListSnoc`/`ListSet`), hybrid native/iterative stack execution (`force-iter`, avoiding a 192 MiB worker stack and supporting `wasm32`), pure-Rust core builds without `serde`/`memmap2`/`smallvec`/`dashu`/`malachite`, and standalone `.olean`/`--lazy-proofs`/`sieve lake`/`KPRF\x01`/sandbox/receipt tooling.
 
-### Verification (Replace placeholders with actual post-Phase-1 measurements)
-- **Arena 238/266 (`--strict-arena -j 4`)**: `bad 98/98`, `good 140/140`, `0` unsound, `0` crashes/timeouts.
-- **Large external NDJSON inputs** (explicitly covering `41d90a1` failures: `navier-stokes-euler`, `cedar`, `mathlib`, `con-leche`, `cslib`, plus `init`, `std`, `reachability`, `magma-string-n4`, `magma-string-pair-n9`): `<attach exact outcomes, virtual times, wall times, peak RSS>`.
-- **Gates**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `wasm32-unknown-unknown --no-default-features`, `cargo test --workspace --release --locked`, `--features force-iter`, default-stack 1 MiB deep-nesting tests, Guard-Mutation CI, and `check_release_readiness.py` (`GO`).
+### Verification (Attach actual measurements for target release SHA)
+- **Arena-238 / Arena-494 (`--strict-arena -j 8 --parse-threads 1`)**: `98/98 bad`, `140/140 good` + Lean `v4.38.0-rc1` `234/234 bad`, `260/260 good`, `12/12 either`, `0` unsound, `0` crashes/timeouts.
+- **Large external NDJSON inputs** (all 9 cached corpora: `init-prelude`, `init`, `std`, `reachability`, `cedar`, `con-leche`, `navier-stokes-euler`, `cslib`, `mathlib`, plus `good/perf` 46/46 & `bad/perf` 8/8): `<attach exact outcomes, hardware instructions:u / virtual times, wall times, peak RSS>`.
+- **Gates**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `wasm32-unknown-unknown --no-default-features`, `--no-default-features --features minimal-tcb`, `cargo test --workspace --release --locked`, `--features force-iter`, `--features verify-caches --test fuzz_differential_soundness`, Guard-Mutation CI (`154/154 KILLED`), and `scripts/verify_arena_yaml.py`.
 
 ## Schema & Checklist
 
 - [ ] Validated `checkers/sieve.yaml` against `schemas/checker.json`.
-- [ ] Confirmed `threads: 4` matches `-j 4` in `run`, `url` points to `goldbach-proofs-resources/sieve`, and `NOTICE` attribution is intact.
+- [ ] Confirmed `threads: 8` matches `-j 8` in `run`, `url` points to `goldbach-proofs-resources/sieve`, and `NOTICE` attribution is intact.
 - [ ] Verified clean release build with `build` command in a shallow clone without `rustup` or network access.
 ```
 
