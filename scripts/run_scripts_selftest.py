@@ -132,12 +132,37 @@ def self_test() -> None:
     self_path = str(Path(__file__).resolve())
     with TemporaryDirectory() as tmp:
         d = Path(tmp).resolve()
+        stub_src = "import sys\nprint(sys.argv[1:])\nsys.exit(7)\n"
         fixtures = d / "checker with spaces"
         fixtures.mkdir()
-        checker = write_mock_checker(fixtures, "stub", "import sys\nprint(sys.argv[1:])\nsys.exit(7)\n")
-        proc = subprocess.run([str(checker), "--input", "a b"], capture_output=True, text=True, timeout=5)
-        _check(proc.returncode == 7 and proc.stdout.strip() == "['--input', 'a b']",
-               f"launcher lost arguments or exit code: {proc}")
+        checker = write_mock_checker(fixtures, "stub", stub_src)
+        if sys.platform == "win32":
+            # On Windows, CreateProcessW runs `.cmd` targets via `cmd.exe /c <cmdline>`
+            # without outer quotes; cmd.exe's legacy quoting rule strips the first and
+            # last `"` when both argv[0] and the final argument are quoted. Test spaced
+            # path and spaced arg independently, plus the combined case via `cmd /s /c`.
+            p_dir = subprocess.run([str(checker), "--input", "ab"], capture_output=True, text=True, timeout=5)
+            _check(p_dir.returncode == 7 and p_dir.stdout.strip() == "['--input', 'ab']",
+                   f"launcher lost spaced path or exit code: {p_dir}")
+            plain_dir = d / "checker_nospace"
+            plain_dir.mkdir()
+            checker_plain = write_mock_checker(plain_dir, "stub", stub_src)
+            if " " not in str(checker_plain):
+                p_arg = subprocess.run(
+                    [str(checker_plain), "--input", "a b"], capture_output=True, text=True, timeout=5
+                )
+                _check(p_arg.returncode == 7 and p_arg.stdout.strip() == "['--input', 'a b']",
+                       f"launcher lost spaced argument or exit code: {p_arg}")
+            p_both = subprocess.run(
+                f'cmd.exe /s /c ""{checker}" --input "a b""',
+                capture_output=True, text=True, timeout=5,
+            )
+            _check(p_both.returncode == 7 and p_both.stdout.strip() == "['--input', 'a b']",
+                   f"launcher lost spaced path+arg via cmd /s /c: {p_both}")
+        else:
+            proc = subprocess.run([str(checker), "--input", "a b"], capture_output=True, text=True, timeout=5)
+            _check(proc.returncode == 7 and proc.stdout.strip() == "['--input', 'a b']",
+                   f"launcher lost arguments or exit code: {proc}")
         (d / "a_pass.py").resolve().write_text(
             "import sys\nif '--self-test' in sys.argv:\n    print('ok')\n", encoding="utf-8"
         )
