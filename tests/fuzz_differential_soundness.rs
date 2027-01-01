@@ -12,11 +12,12 @@
 mod builtin_fuzzer;
 
 use builtin_fuzzer::{
-    build_canonical_value_check_ndjson, build_mutated_ndjson, fuzz_one_input_with_threads,
+    active_verify_rate, build_canonical_list_get_check_ndjson, build_canonical_value_check_ndjson,
+    build_mutated_ndjson, build_mutated_ndjson_with_mode, fuzz_one_input_with_threads,
     verify_ndjson_soundness_and_parity, verify_ndjson_soundness_and_parity_detail, ArrayMut,
     BoolMut, ByteArrayMut, ByteCursor, CharMut, CtorSpec, EqMut, ExploitKind, FinStyle, IndFlags,
-    IndTypeSpec, ListMut, MutationPlan, NatMut, NatOpMut, NdjsonEmitter, OutcomeClass, RecRuleSpec,
-    RecSpec, StdlibMut, StringMut, UInt8Mut, Utf8Mut,
+    IndTypeSpec, ListMut, MutationPlan, NatMut, NatOpMut, NdjsonEmitter, OutcomeClass, ProbeMode,
+    RecRuleSpec, RecSpec, StdlibMut, StringMut, UInt8Mut, Utf8Mut,
 };
 use flk_frontend::parse::ndjson::{parse_ndjson, parse_ndjson_direct};
 use flk_ir::types::KernelOutcome;
@@ -26,12 +27,16 @@ use flk_kernel::{check_arena_v2, check_direct_program, CheckPolicy, VERIFY_CACHE
 #[cfg(feature = "builtins-audit")]
 use sieve::builtins_pin::{verify_builtins, verify_builtins_direct};
 
-fn active_verify_rate() -> u32 {
-    if VERIFY_CACHES_COMPILED {
-        1
-    } else {
-        0
-    }
+fn bounded_par_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .clamp(1, 4)
+}
+
+fn bounded_outer_workers() -> usize {
+    std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .clamp(1, 2)
 }
 
 // ============================================================================
@@ -40,7 +45,14 @@ fn active_verify_rate() -> u32 {
 
 #[test]
 fn canonical_builtin_preludes_accept_across_frontends_versions_and_verify_caches() {
+    #[cfg(feature = "verify-caches")]
+    assert!(
+        VERIFY_CACHES_COMPILED && active_verify_rate() == 1,
+        "--features verify-caches must enable live Ring 0 vs Ring 1 cross-checking"
+    );
+
     let rate = active_verify_rate();
+    let par = bounded_par_threads();
     let cases = [
         (
             "v310_string_mk_ba_compat",
@@ -73,7 +85,7 @@ fn canonical_builtin_preludes_accept_across_frontends_versions_and_verify_caches
         let mut cur = ByteCursor::new(label.as_bytes());
         let ndjson = build_mutated_ndjson(v320, &plan, &mut cur, false);
         let (out, detail) =
-            verify_ndjson_soundness_and_parity_detail(ndjson.as_bytes(), false, 4, rate, label);
+            verify_ndjson_soundness_and_parity_detail(ndjson.as_bytes(), false, par, rate, label);
         assert_eq!(
             out,
             OutcomeClass::Accepted,
@@ -89,24 +101,120 @@ fn canonical_builtin_preludes_accept_across_frontends_versions_and_verify_caches
         };
         let ndjson = build_canonical_value_check_ndjson(v320);
         let (out, detail) =
-            verify_ndjson_soundness_and_parity_detail(ndjson.as_bytes(), false, 4, rate, label);
+            verify_ndjson_soundness_and_parity_detail(ndjson.as_bytes(), false, par, rate, label);
         assert_eq!(
             out,
             OutcomeClass::Accepted,
             "canonical value theorems `{label}` must be accepted cleanly: {detail:?}"
         );
+
+        let lg_label = if v320 {
+            "canonical_list_get_v320"
+        } else {
+            "canonical_list_get_v310"
+        };
+        let lg_ndjson = build_canonical_list_get_check_ndjson(v320);
+        let (lg_out, lg_detail) = verify_ndjson_soundness_and_parity_detail(
+            lg_ndjson.as_bytes(),
+            false,
+            par,
+            rate,
+            lg_label,
+        );
+        assert_eq!(
+            lg_out,
+            OutcomeClass::Accepted,
+            "canonical List.get theorem `{lg_label}` must be accepted cleanly: {lg_detail:?}"
+        );
     }
+
+    // Prove `ProbeMode::ArrayEtaProbe` IS accepted on canonical `v3.2.0` (`hasEta: true`),
+    // establishing non-vacuity for `ArrayMut::DisableEtaFlag` rejecting the exact same probe.
+    let mut cur_eta = ByteCursor::new(b"canon_array_eta_v320");
+    let eta_ndjson = build_mutated_ndjson_with_mode(
+        true,
+        &MutationPlan::default(),
+        &mut cur_eta,
+        ProbeMode::ArrayEtaProbe,
+    );
+    let (eta_out, eta_det) = verify_ndjson_soundness_and_parity_detail(
+        eta_ndjson.as_bytes(),
+        false,
+        par,
+        rate,
+        "canonical_array_eta_v320",
+    );
+    assert_eq!(
+        eta_out,
+        OutcomeClass::Accepted,
+        "canonical v3.2.0 Array eta probe must be accepted: {eta_det:?}"
+    );
 }
 
 // ============================================================================
-// 2. Exhaustive Targeted Builtin-Mutation Soundness Matrix
+// 2. Exhaustive Targeted Builtin-Mutation Soundness Matrix & Non-Vacuity Check
 // ============================================================================
 
-#[test]
-fn targeted_builtin_mutation_matrix_rejects_axiom_free_false_with_frontend_parity() {
-    let mut targeted: Vec<(&str, MutationPlan)> = Vec::new();
+#[derive(Clone, Copy)]
+enum NonVacuityExpect {
+    /// Well-typed semantic forgery: `PreludeOnly` and `DeltaWitness` MUST BOTH be `Accepted`,
+    /// mechanically proving the exploit expression actually calls the mutated builtin and
+    /// delta-reduces to `forged_val != native_val` (with open-lambda `hDelta` typechecking).
+    DeltaWitnessAccepted,
+    /// Well-typed `opaque` builtin: `PreludeOnly` MUST be `Accepted`, and `OpaqueMustNotReduce`
+    /// (`op args = native_val`) MUST be `Rejected`.
+    OpaqueMustNotReduce,
+    /// Structural / type-signature / literal-validation mutation: either `PreludeOnly` is already
+    /// `Rejected` or the optional literal-reflexivity probe (`"a" = "a"` / `b"a" = b"a"`) is
+    /// `Rejected` (with explicit flags for version-inert mutations such as `v3.1.0` lacking
+    /// `hasEta` and `v3.2.0` `String.ofByteArray` not consulting `Char.ofNat`).
+    StructuralOrLiteral {
+        lit_probe_v310: Option<ProbeMode>,
+        lit_probe_v320: Option<ProbeMode>,
+        inert_in_v310: bool,
+        inert_in_v320: bool,
+    },
+}
 
-    // Eq mutations
+struct TargetedCase {
+    name: &'static str,
+    plan: MutationPlan,
+    non_vacuity: NonVacuityExpect,
+}
+
+fn structural_case(name: &'static str, plan: MutationPlan) -> TargetedCase {
+    TargetedCase {
+        name,
+        plan,
+        non_vacuity: NonVacuityExpect::StructuralOrLiteral {
+            lit_probe_v310: None,
+            lit_probe_v320: None,
+            inert_in_v310: false,
+            inert_in_v320: false,
+        },
+    }
+}
+
+fn semantic_case(name: &'static str, plan: MutationPlan) -> TargetedCase {
+    TargetedCase {
+        name,
+        plan,
+        non_vacuity: NonVacuityExpect::DeltaWitnessAccepted,
+    }
+}
+
+fn opaque_case(name: &'static str, plan: MutationPlan) -> TargetedCase {
+    TargetedCase {
+        name,
+        plan,
+        non_vacuity: NonVacuityExpect::OpaqueMustNotReduce,
+    }
+}
+
+fn build_targeted_cases() -> Vec<TargetedCase> {
+    let mut targeted: Vec<TargetedCase> = Vec::new();
+
+    // Eq mutations (5)
     for (name, m) in [
         ("eq_bad_sort", EqMut::BadSortType0),
         ("eq_zero_ctors", EqMut::ZeroCtors),
@@ -114,26 +222,33 @@ fn targeted_builtin_mutation_matrix_rejects_axiom_free_false_with_frontend_parit
         ("eq_forged_refl", EqMut::ForgedReflAnyPair),
         ("eq_bad_rec_k", EqMut::BadRecKFlag),
     ] {
-        targeted.push((
+        targeted.push(TargetedCase {
             name,
-            MutationPlan {
+            plan: MutationPlan {
                 eq: m,
                 exploit: ExploitKind::NatAddDiscrepancy,
                 ..MutationPlan::default()
             },
-        ));
+            // In `v3.1.0`, `BadRecKFlag` sets `k: false` on `Eq.rec`, which is checked by
+            // `inductive.rs` in both versions; let `structural_case` assert prelude rejection.
+            non_vacuity: NonVacuityExpect::StructuralOrLiteral {
+                lit_probe_v310: None,
+                lit_probe_v320: None,
+                inert_in_v310: false,
+                inert_in_v320: false,
+            },
+        });
     }
 
-    // Bool mutations
+    // Bool mutations (6)
     for (name, m) in [
         ("bool_prop", BoolMut::PropSort),
-        ("bool_swapped", BoolMut::SwappedCtors),
         ("bool_one_ctor", BoolMut::OneCtor),
         ("bool_three_ctors", BoolMut::ThreeCtors),
         ("bool_ctor_field", BoolMut::CtorWithField),
         ("bool_forged_rec", BoolMut::ForgedRecRhs),
     ] {
-        targeted.push((
+        targeted.push(structural_case(
             name,
             MutationPlan {
                 bool_m: m,
@@ -142,8 +257,18 @@ fn targeted_builtin_mutation_matrix_rejects_axiom_free_false_with_frontend_parit
             },
         ));
     }
+    // `BoolMut::SwappedCtors` is a well-typed semantic forgery: `Bool.true` at cidx 0 flips
+    // `Bool.rec` inside `Nat.div` so `Nat.div 7 2` delta-reduces to `0` while native is `3`.
+    targeted.push(semantic_case(
+        "bool_swapped",
+        MutationPlan {
+            bool_m: BoolMut::SwappedCtors,
+            exploit: ExploitKind::NatDivDiscrepancy,
+            ..MutationPlan::default()
+        },
+    ));
 
-    // Nat mutations
+    // Nat mutations (7)
     for (name, m) in [
         ("nat_prop", NatMut::PropSort),
         ("nat_swapped", NatMut::SwappedCtors),
@@ -153,7 +278,7 @@ fn targeted_builtin_mutation_matrix_rejects_axiom_free_false_with_frontend_parit
         ("nat_as_def_bool", NatMut::AsDefBool),
         ("nat_forged_rec", NatMut::ForgedRecRhs),
     ] {
-        targeted.push((
+        targeted.push(structural_case(
             name,
             MutationPlan {
                 nat: m,
@@ -163,7 +288,7 @@ fn targeted_builtin_mutation_matrix_rejects_axiom_free_false_with_frontend_parit
         ));
     }
 
-    // List mutations (including #366 swapped List.cons fields)
+    // List mutations (5, including #366 swapped List.cons fields)
     for (name, m) in [
         ("list_swapped_cons_366", ListMut::SwappedConsFields),
         ("list_swapped_ctors", ListMut::SwappedCtors),
@@ -171,7 +296,7 @@ fn targeted_builtin_mutation_matrix_rejects_axiom_free_false_with_frontend_parit
         ("list_prop", ListMut::PropSort),
         ("list_forged_rec", ListMut::ForgedRecRhs),
     ] {
-        targeted.push((
+        targeted.push(structural_case(
             name,
             MutationPlan {
                 list: m,
@@ -181,14 +306,13 @@ fn targeted_builtin_mutation_matrix_rejects_axiom_free_false_with_frontend_parit
         ));
     }
 
-    // Array mutations
+    // Array mutations (4)
     for (name, m) in [
         ("array_wrong_field_nat", ArrayMut::WrongCtorFieldNat),
         ("array_two_ctors", ArrayMut::TwoCtors),
         ("array_prop", ArrayMut::PropSort),
-        ("array_no_eta", ArrayMut::DisableEtaFlag),
     ] {
-        targeted.push((
+        targeted.push(structural_case(
             name,
             MutationPlan {
                 array: m,
@@ -197,18 +321,51 @@ fn targeted_builtin_mutation_matrix_rejects_axiom_free_false_with_frontend_parit
             },
         ));
     }
+    // `hasEta` is serialized only in `v3.2.0` NDJSON: `hasEta: false` is a valid declaration
+    // that disables structure eta (`∀ x : Array Nat, x = Array.mk (proj% Array 0 x)` MUST reject!).
+    targeted.push(TargetedCase {
+        name: "array_no_eta",
+        plan: MutationPlan {
+            array: ArrayMut::DisableEtaFlag,
+            exploit: ExploitKind::ByteArrayProjDiscrepancy,
+            ..MutationPlan::default()
+        },
+        non_vacuity: NonVacuityExpect::StructuralOrLiteral {
+            lit_probe_v310: None,
+            lit_probe_v320: Some(ProbeMode::ArrayEtaProbe),
+            inert_in_v310: true,
+            inert_in_v320: false,
+        },
+    });
 
-    // UInt8 & UInt8.ofNat mutations (including #423 deferred UInt8.ofNat)
+    // UInt8 & UInt8.ofNat mutations (7, including #423 deferred forged UInt8.ofNat)
     for (name, m) in [
         ("uint8_prop", UInt8Mut::PropSort),
         ("uint8_two_ctors", UInt8Mut::TwoCtors),
         ("uint8_wrong_field", UInt8Mut::WrongFieldNat),
         ("uint8_as_def_nat", UInt8Mut::AsDefNat),
-        ("uint8_of_nat_forged_zero", UInt8Mut::OfNatForgedZero),
         ("uint8_of_nat_wrong_type", UInt8Mut::OfNatWrongType),
+    ] {
+        targeted.push(TargetedCase {
+            name,
+            plan: MutationPlan {
+                uint8: m,
+                exploit: ExploitKind::ByteArrayGetAsNatDiscrepancy,
+                ..MutationPlan::default()
+            },
+            non_vacuity: NonVacuityExpect::StructuralOrLiteral {
+                lit_probe_v310: None,
+                lit_probe_v320: Some(ProbeMode::ByteArrayLitReflProbe),
+                inert_in_v310: false,
+                inert_in_v320: false,
+            },
+        });
+    }
+    for (name, m) in [
+        ("uint8_of_nat_forged_zero", UInt8Mut::OfNatForgedZero),
         ("uint8_of_nat_deferred_423", UInt8Mut::OfNatDeferredAfterGet),
     ] {
-        targeted.push((
+        targeted.push(semantic_case(
             name,
             MutationPlan {
                 uint8: m,
@@ -218,33 +375,74 @@ fn targeted_builtin_mutation_matrix_rejects_axiom_free_false_with_frontend_parit
         ));
     }
 
-    // ByteArray, ByteArray.size, ByteArray.getAsNat! mutations (#423)
-    for (name, m, ex) in [
+    // ByteArray, ByteArray.size, ByteArray.getAsNat! mutations (14, #423)
+    for (name, m, ex, probe_310, probe_320) in [
         (
             "ba_prop",
             ByteArrayMut::PropSort,
             ExploitKind::ByteArrayProjDiscrepancy,
+            Some(ProbeMode::TargetExprReflProbe),
+            Some(ProbeMode::ByteArrayLitReflProbe),
         ),
         (
             "ba_wrong_field",
             ByteArrayMut::WrongCtorFieldNat,
             ExploitKind::ByteArrayProjDiscrepancy,
+            Some(ProbeMode::TargetExprReflProbe),
+            Some(ProbeMode::ByteArrayLitReflProbe),
         ),
         (
             "ba_zero_fields",
             ByteArrayMut::ZeroFields,
             ExploitKind::ByteArrayProjDiscrepancy,
+            Some(ProbeMode::TargetExprReflProbe),
+            Some(ProbeMode::ByteArrayLitReflProbe),
         ),
         (
             "ba_two_ctors",
             ByteArrayMut::TwoCtors,
             ExploitKind::ByteArrayProjDiscrepancy,
+            Some(ProbeMode::TargetExprReflProbe),
+            Some(ProbeMode::ByteArrayLitReflProbe),
         ),
         (
             "ba_as_def_nat",
             ByteArrayMut::AsDefNat,
             ExploitKind::ByteArrayProjDiscrepancy,
+            Some(ProbeMode::TargetExprReflProbe),
+            Some(ProbeMode::ByteArrayLitReflProbe),
         ),
+        (
+            "ba_size_wrong_ty",
+            ByteArrayMut::SizeWrongType,
+            ExploitKind::ByteArraySizeDiscrepancy,
+            Some(ProbeMode::TargetExprReflProbe),
+            Some(ProbeMode::TargetExprReflProbe),
+        ),
+        (
+            "ba_get_wrong_ty",
+            ByteArrayMut::GetWrongType,
+            ExploitKind::ByteArrayGetAsNatDiscrepancy,
+            Some(ProbeMode::TargetExprReflProbe),
+            Some(ProbeMode::TargetExprReflProbe),
+        ),
+    ] {
+        targeted.push(TargetedCase {
+            name,
+            plan: MutationPlan {
+                byte_array: m,
+                exploit: ex,
+                ..MutationPlan::default()
+            },
+            non_vacuity: NonVacuityExpect::StructuralOrLiteral {
+                lit_probe_v310: probe_310,
+                lit_probe_v320: probe_320,
+                inert_in_v310: false,
+                inert_in_v320: false,
+            },
+        });
+    }
+    for (name, m, ex) in [
         (
             "ba_size_zero",
             ByteArrayMut::SizeForgedZero,
@@ -256,16 +454,6 @@ fn targeted_builtin_mutation_matrix_rejects_axiom_free_false_with_frontend_parit
             ExploitKind::ByteArraySizeDiscrepancy,
         ),
         (
-            "ba_size_wrong_ty",
-            ByteArrayMut::SizeWrongType,
-            ExploitKind::ByteArraySizeDiscrepancy,
-        ),
-        (
-            "ba_size_opaque",
-            ByteArrayMut::SizeOpaque,
-            ExploitKind::ByteArraySizeDiscrepancy,
-        ),
-        (
             "ba_get_zero",
             ByteArrayMut::GetForgedZero,
             ExploitKind::ByteArrayGetAsNatDiscrepancy,
@@ -273,17 +461,28 @@ fn targeted_builtin_mutation_matrix_rejects_axiom_free_false_with_frontend_parit
         (
             "ba_get_nil_one",
             ByteArrayMut::GetForgedNilOne,
-            ExploitKind::ByteArrayGetAsNatDiscrepancy,
+            ExploitKind::ByteArrayGetEmptyDiscrepancy,
         ),
         (
             "ba_get_step_zero",
             ByteArrayMut::GetForgedStepZero,
-            ExploitKind::ByteArrayGetAsNatDiscrepancy,
+            ExploitKind::ByteArrayGetStepDiscrepancy,
         ),
+    ] {
+        targeted.push(semantic_case(
+            name,
+            MutationPlan {
+                byte_array: m,
+                exploit: ex,
+                ..MutationPlan::default()
+            },
+        ));
+    }
+    for (name, m, ex) in [
         (
-            "ba_get_wrong_ty",
-            ByteArrayMut::GetWrongType,
-            ExploitKind::ByteArrayGetAsNatDiscrepancy,
+            "ba_size_opaque",
+            ByteArrayMut::SizeOpaque,
+            ExploitKind::ByteArraySizeDiscrepancy,
         ),
         (
             "ba_get_opaque",
@@ -291,7 +490,7 @@ fn targeted_builtin_mutation_matrix_rejects_axiom_free_false_with_frontend_parit
             ExploitKind::ByteArrayGetAsNatDiscrepancy,
         ),
     ] {
-        targeted.push((
+        targeted.push(opaque_case(
             name,
             MutationPlan {
                 byte_array: m,
@@ -301,8 +500,8 @@ fn targeted_builtin_mutation_matrix_rejects_axiom_free_false_with_frontend_parit
         ));
     }
 
-    // ByteArray.IsValidUTF8 mutations (safe on origin/main @ a5c4290; see Utf8Mut comment for
-    // #586 forged `intro (h : False)` follow-up once PR #589 merges)
+    // ByteArray.IsValidUTF8 mutations (6; safe on origin/main @ c4bfc9d; see Utf8Mut comment
+    // for #586 forged `intro (h : False)` follow-up once PR #589 merges)
     for (name, m) in [
         ("utf8_type0", Utf8Mut::Type0Sort),
         ("utf8_nat_dom", Utf8Mut::NatDomain),
@@ -311,61 +510,142 @@ fn targeted_builtin_mutation_matrix_rejects_axiom_free_false_with_frontend_parit
         ("utf8_zero_ctors", Utf8Mut::ZeroCtors),
         ("utf8_two_ctors", Utf8Mut::TwoCtors),
     ] {
-        targeted.push((
+        targeted.push(TargetedCase {
             name,
-            MutationPlan {
+            plan: MutationPlan {
                 utf8: m,
                 use_of_byte_array_in_v310: true,
-                exploit: ExploitKind::StringProjAndOfListDiscrepancy,
+                exploit: ExploitKind::StringProjDiscrepancy,
                 ..MutationPlan::default()
             },
-        ));
+            non_vacuity: NonVacuityExpect::StructuralOrLiteral {
+                lit_probe_v310: Some(ProbeMode::StringLitReflProbe),
+                lit_probe_v320: Some(ProbeMode::StringLitReflProbe),
+                inert_in_v310: false,
+                inert_in_v320: false,
+            },
+        });
     }
 
-    // Char & Char.ofNat mutations (including IND-205(e) deferred ill-typed Char.ofNat)
-    for (name, m) in [
-        ("char_prop", CharMut::PropSort),
-        ("char_two_ctors", CharMut::TwoCtors),
-        ("char_as_def_nat", CharMut::AsDefNat),
-        ("char_of_nat_zero", CharMut::OfNatForgedZero),
-        ("char_of_nat_wrong_ty", CharMut::OfNatWrongType),
+    // Char & Char.ofNat mutations (6, including IND-205(e) deferred ill-typed Char.ofNat)
+    for (name, m, inert_v320) in [
+        ("char_prop", CharMut::PropSort, false),
+        ("char_two_ctors", CharMut::TwoCtors, false),
+        ("char_as_def_nat", CharMut::AsDefNat, false),
+        ("char_of_nat_wrong_ty", CharMut::OfNatWrongType, true),
         (
             "char_of_nat_deferred_ind205e",
             CharMut::OfNatDeferredIllTyped,
+            true,
         ),
     ] {
-        targeted.push((
+        targeted.push(TargetedCase {
             name,
-            MutationPlan {
+            plan: MutationPlan {
                 char_m: m,
-                exploit: ExploitKind::StringProjAndOfListDiscrepancy,
+                exploit: ExploitKind::StringProjDiscrepancy,
                 ..MutationPlan::default()
             },
-        ));
+            // `String.ofByteArray` in `v3.2.0` does not consult `Char.ofNat` during `strVal`
+            // typing; in `v3.1.0` (`String.mk`), `validate_string` / `IND-205(e)` rejects `"a"`.
+            non_vacuity: NonVacuityExpect::StructuralOrLiteral {
+                lit_probe_v310: Some(ProbeMode::StringLitReflProbe),
+                lit_probe_v320: Some(ProbeMode::StringLitReflProbe),
+                inert_in_v310: false,
+                inert_in_v320: inert_v320,
+            },
+        });
     }
+    targeted.push(semantic_case(
+        "char_of_nat_zero",
+        MutationPlan {
+            char_m: CharMut::OfNatForgedZero,
+            exploit: ExploitKind::CharOfNatDiscrepancy,
+            ..MutationPlan::default()
+        },
+    ));
 
-    // String, String.ofList, List.utf8Encode mutations
-    for (name, m) in [
-        ("str_prop", StringMut::PropSort),
-        ("str_wrong_ctor", StringMut::WrongCtorField),
-        ("str_two_ctors", StringMut::TwoCtors),
-        ("str_as_def_nat", StringMut::AsDefNat),
-        ("str_of_list_wrong_ret", StringMut::OfListWrongRetType),
-        ("str_of_list_empty", StringMut::OfListConstEmpty),
-        ("utf8_encode_empty", StringMut::Utf8EncodeForgedEmpty),
-        ("utf8_encode_wrong_ty", StringMut::Utf8EncodeWrongType),
+    // String, String.ofList, List.utf8Encode mutations (8)
+    for (name, m, ex, probe_310, probe_320) in [
+        (
+            "str_prop",
+            StringMut::PropSort,
+            ExploitKind::StringProjDiscrepancy,
+            Some(ProbeMode::StringLitReflProbe),
+            Some(ProbeMode::StringLitReflProbe),
+        ),
+        (
+            "str_wrong_ctor",
+            StringMut::WrongCtorField,
+            ExploitKind::StringProjDiscrepancy,
+            Some(ProbeMode::StringLitReflProbe),
+            Some(ProbeMode::StringLitReflProbe),
+        ),
+        (
+            "str_two_ctors",
+            StringMut::TwoCtors,
+            ExploitKind::StringProjDiscrepancy,
+            Some(ProbeMode::StringLitReflProbe),
+            Some(ProbeMode::StringLitReflProbe),
+        ),
+        (
+            "str_as_def_nat",
+            StringMut::AsDefNat,
+            ExploitKind::StringProjDiscrepancy,
+            Some(ProbeMode::StringLitReflProbe),
+            Some(ProbeMode::StringLitReflProbe),
+        ),
+        (
+            "str_of_list_wrong_ret",
+            StringMut::OfListWrongRetType,
+            ExploitKind::StringOfListDiscrepancy,
+            // In `v3.1.0`, forcing `List.length Char (proj% String 0 "a") = 1` triggers
+            // `expand_literal("a")` -> `validate_string_expansion()`, rejecting wrong `String.ofList`
+            // (whereas canonical `v3.1.0` accepts `okStrLitLen`).
+            Some(ProbeMode::OpaqueMustNotReduce),
+            Some(ProbeMode::TargetExprReflProbe),
+        ),
+        (
+            "utf8_encode_wrong_ty",
+            StringMut::Utf8EncodeWrongType,
+            ExploitKind::Utf8EncodeDiscrepancy,
+            Some(ProbeMode::TargetExprReflProbe),
+            Some(ProbeMode::TargetExprReflProbe),
+        ),
     ] {
-        targeted.push((
+        targeted.push(TargetedCase {
             name,
-            MutationPlan {
+            plan: MutationPlan {
                 string: m,
-                exploit: ExploitKind::StringProjAndOfListDiscrepancy,
+                exploit: ex,
                 ..MutationPlan::default()
             },
-        ));
+            non_vacuity: NonVacuityExpect::StructuralOrLiteral {
+                lit_probe_v310: probe_310,
+                lit_probe_v320: probe_320,
+                inert_in_v310: false,
+                inert_in_v320: false,
+            },
+        });
     }
+    targeted.push(semantic_case(
+        "str_of_list_empty",
+        MutationPlan {
+            string: StringMut::OfListConstEmpty,
+            exploit: ExploitKind::StringOfListDiscrepancy,
+            ..MutationPlan::default()
+        },
+    ));
+    targeted.push(semantic_case(
+        "utf8_encode_empty",
+        MutationPlan {
+            string: StringMut::Utf8EncodeForgedEmpty,
+            exploit: ExploitKind::Utf8EncodeDiscrepancy,
+            ..MutationPlan::default()
+        },
+    ));
 
-    // Nat.{add,sub,mul,div,mod,gcd,beq,ble} mutations
+    // Nat.{add,sub,mul,pow,div,mod,gcd,beq,ble} mutations (19)
     for (name, m, ex) in [
         (
             "nat_add_zero",
@@ -375,16 +655,6 @@ fn targeted_builtin_mutation_matrix_rejects_axiom_free_false_with_frontend_parit
         (
             "nat_add_as_mul",
             NatOpMut::AddAsMul,
-            ExploitKind::NatAddDiscrepancy,
-        ),
-        (
-            "nat_add_wrong_ty",
-            NatOpMut::AddWrongType,
-            ExploitKind::NatAddDiscrepancy,
-        ),
-        (
-            "nat_add_opaque",
-            NatOpMut::AddOpaque,
             ExploitKind::NatAddDiscrepancy,
         ),
         (
@@ -410,60 +680,55 @@ fn targeted_builtin_mutation_matrix_rejects_axiom_free_false_with_frontend_parit
         (
             "nat_pow_zero",
             NatOpMut::PowConstZero,
-            ExploitKind::NatMulDiscrepancy,
+            ExploitKind::NatPowDiscrepancy,
         ),
         (
             "nat_div_zero",
             NatOpMut::DivConstZero,
-            ExploitKind::NatDivModGcdDiscrepancy,
+            ExploitKind::NatDivDiscrepancy,
         ),
         (
             "nat_div_as_mod",
             NatOpMut::DivAsMod,
-            ExploitKind::NatDivModGcdDiscrepancy,
+            ExploitKind::NatDivDiscrepancy,
         ),
         (
             "nat_mod_zero",
             NatOpMut::ModConstZero,
-            ExploitKind::NatDivModGcdDiscrepancy,
+            ExploitKind::NatModDiscrepancy,
         ),
         (
             "nat_mod_as_div",
             NatOpMut::ModAsDiv,
-            ExploitKind::NatDivModGcdDiscrepancy,
+            ExploitKind::NatModDiscrepancy,
         ),
         (
             "nat_gcd_one",
             NatOpMut::GcdConstOne,
-            ExploitKind::NatDivModGcdDiscrepancy,
+            ExploitKind::NatGcdDiscrepancy,
         ),
         (
             "nat_beq_true",
             NatOpMut::BeqAlwaysTrue,
-            ExploitKind::NatBeqBleDiscrepancy,
+            ExploitKind::NatBeqDiscrepancy,
         ),
         (
             "nat_beq_flipped",
             NatOpMut::BeqFlipped,
-            ExploitKind::NatBeqBleDiscrepancy,
-        ),
-        (
-            "nat_beq_wrong_ty",
-            NatOpMut::BeqWrongType,
-            ExploitKind::NatBeqBleDiscrepancy,
+            ExploitKind::NatBeqDiscrepancy,
         ),
         (
             "nat_ble_true",
             NatOpMut::BleAlwaysTrue,
-            ExploitKind::NatBeqBleDiscrepancy,
+            ExploitKind::NatBleDiscrepancy,
         ),
         (
             "nat_ble_flipped",
             NatOpMut::BleFlipped,
-            ExploitKind::NatBeqBleDiscrepancy,
+            ExploitKind::NatBleDiscrepancy,
         ),
     ] {
-        targeted.push((
+        targeted.push(semantic_case(
             name,
             MutationPlan {
                 nat_op: m,
@@ -472,44 +737,62 @@ fn targeted_builtin_mutation_matrix_rejects_axiom_free_false_with_frontend_parit
             },
         ));
     }
+    targeted.push(structural_case(
+        "nat_add_wrong_ty",
+        MutationPlan {
+            nat_op: NatOpMut::AddWrongType,
+            exploit: ExploitKind::NatAddDiscrepancy,
+            ..MutationPlan::default()
+        },
+    ));
+    targeted.push(opaque_case(
+        "nat_add_opaque",
+        MutationPlan {
+            nat_op: NatOpMut::AddOpaque,
+            exploit: ExploitKind::NatAddDiscrepancy,
+            ..MutationPlan::default()
+        },
+    ));
+    targeted.push(TargetedCase {
+        name: "nat_beq_wrong_ty",
+        plan: MutationPlan {
+            nat_op: NatOpMut::BeqWrongType,
+            exploit: ExploitKind::NatBeqDiscrepancy,
+            ..MutationPlan::default()
+        },
+        non_vacuity: NonVacuityExpect::StructuralOrLiteral {
+            lit_probe_v310: Some(ProbeMode::TargetExprReflProbe),
+            lit_probe_v320: Some(ProbeMode::TargetExprReflProbe),
+            inert_in_v310: false,
+            inert_in_v320: false,
+        },
+    });
 
-    // Decidable / ite / List.{length,get,get?,getLast} mutations (#342/#366)
+    // Decidable / ite / List.{length,get,get?,getLast} mutations (12, #342/#366)
     for (name, m, fin_style, ex) in [
         (
             "dec_swapped",
             StdlibMut::DecidableSwapped,
             FinStyle::ByteArrayCompat,
-            ExploitKind::IteDiscrepancy,
-        ),
-        (
-            "dec_prop",
-            StdlibMut::DecidableProp,
-            FinStyle::ByteArrayCompat,
-            ExploitKind::IteDiscrepancy,
+            ExploitKind::IteTrueDiscrepancy,
         ),
         (
             "ite_swapped",
             StdlibMut::IteSwapped,
             FinStyle::ByteArrayCompat,
-            ExploitKind::IteDiscrepancy,
+            ExploitKind::IteTrueDiscrepancy,
         ),
         (
             "ite_always_then",
             StdlibMut::IteAlwaysThen,
             FinStyle::ByteArrayCompat,
-            ExploitKind::IteDiscrepancy,
+            ExploitKind::IteFalseDiscrepancy,
         ),
         (
             "ite_always_else",
             StdlibMut::IteAlwaysElse,
             FinStyle::ByteArrayCompat,
-            ExploitKind::IteDiscrepancy,
-        ),
-        (
-            "ite_wrong_ty",
-            StdlibMut::IteWrongType,
-            FinStyle::ByteArrayCompat,
-            ExploitKind::IteDiscrepancy,
+            ExploitKind::IteTrueDiscrepancy,
         ),
         (
             "list_len_zero",
@@ -524,31 +807,25 @@ fn targeted_builtin_mutation_matrix_rejects_axiom_free_false_with_frontend_parit
             ExploitKind::ListLengthDiscrepancy,
         ),
         (
-            "list_len_opaque",
-            StdlibMut::ListLenOpaque,
-            FinStyle::ByteArrayCompat,
-            ExploitKind::ListLengthDiscrepancy,
-        ),
-        (
             "list_get_always_head",
             StdlibMut::ListGetAlwaysHead,
             FinStyle::ListGetStrict,
-            ExploitKind::ListLengthDiscrepancy,
+            ExploitKind::ListGetDiscrepancy,
         ),
         (
             "list_get_opt_none",
             StdlibMut::ListGetOptAlwaysNone,
             FinStyle::ByteArrayCompat,
-            ExploitKind::ListGetOptLastDiscrepancy,
+            ExploitKind::ListGetOptDiscrepancy,
         ),
         (
             "list_get_last_head",
             StdlibMut::ListGetLastAlwaysHead,
             FinStyle::ByteArrayCompat,
-            ExploitKind::ListGetOptLastDiscrepancy,
+            ExploitKind::ListGetLastDiscrepancy,
         ),
     ] {
-        targeted.push((
+        targeted.push(semantic_case(
             name,
             MutationPlan {
                 stdlib: m,
@@ -558,33 +835,85 @@ fn targeted_builtin_mutation_matrix_rejects_axiom_free_false_with_frontend_parit
             },
         ));
     }
+    targeted.push(structural_case(
+        "dec_prop",
+        MutationPlan {
+            stdlib: StdlibMut::DecidableProp,
+            fin_style: FinStyle::ByteArrayCompat,
+            exploit: ExploitKind::IteTrueDiscrepancy,
+            ..MutationPlan::default()
+        },
+    ));
+    targeted.push(TargetedCase {
+        name: "ite_wrong_ty",
+        plan: MutationPlan {
+            stdlib: StdlibMut::IteWrongType,
+            fin_style: FinStyle::ByteArrayCompat,
+            exploit: ExploitKind::IteTrueDiscrepancy,
+            ..MutationPlan::default()
+        },
+        non_vacuity: NonVacuityExpect::StructuralOrLiteral {
+            lit_probe_v310: Some(ProbeMode::TargetExprReflProbe),
+            lit_probe_v320: Some(ProbeMode::TargetExprReflProbe),
+            inert_in_v310: false,
+            inert_in_v320: false,
+        },
+    });
+    targeted.push(opaque_case(
+        "list_len_opaque",
+        MutationPlan {
+            stdlib: StdlibMut::ListLenOpaque,
+            fin_style: FinStyle::ByteArrayCompat,
+            exploit: ExploitKind::ListLengthDiscrepancy,
+            ..MutationPlan::default()
+        },
+    ));
 
-    assert!(
-        targeted.len() >= 80,
-        "expected >= 80 targeted builtin mutations, got {}",
-        targeted.len()
+    assert_eq!(
+        targeted.len(),
+        99,
+        "expected all 99 single-family targeted builtin mutations"
     );
+    targeted
+}
 
-    // Run all 80+ targeted mutations x {v3.1.0, v3.2.0} across 4 scoped worker threads so
-    // the full matrix completes in well under 1s while exercising `-j 1` vs `-j 4` parity
-    // across every builtin family and `GlobalArena` vs `DirectProgram` parity on 100% of cases.
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
-    let chunk_size = targeted.len().div_ceil(workers);
+#[test]
+fn targeted_builtin_mutation_matrix_rejects_axiom_free_false_with_frontend_parity() {
+    let targeted = build_targeted_cases();
+    let rate = active_verify_rate();
+    let par_threads = bounded_par_threads();
+
+    // Split `-j 1` cases across <= 2 outer workers and run the `-j par_threads` parity subset
+    // sequentially so `outer * inner <= available_parallelism` and CI 4-vCPU runners are never
+    // oversubscribed.
+    let single_cases: Vec<&TargetedCase> = targeted
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !i.is_multiple_of(8))
+        .map(|(_, c)| c)
+        .collect();
+    let par_cases: Vec<&TargetedCase> = targeted
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i.is_multiple_of(8))
+        .map(|(_, c)| c)
+        .collect();
+
+    let workers = bounded_outer_workers();
+    let chunk_size = single_cases.len().div_ceil(workers);
     std::thread::scope(|scope| {
-        for (chunk_idx, chunk) in targeted.chunks(chunk_size).enumerate() {
+        for chunk in single_cases.chunks(chunk_size) {
             scope.spawn(move || {
-                for (local_i, (name, plan)) in chunk.iter().enumerate() {
-                    let global_i = chunk_idx * chunk_size + local_i;
-                    let par = if global_i.is_multiple_of(8) { 4 } else { 1 };
+                for tc in chunk {
                     for v320 in [false, true] {
-                        let label = format!("{name}_{}", if v320 { "v320" } else { "v310" });
+                        let label = format!("{}_{}", tc.name, if v320 { "v320" } else { "v310" });
                         let mut cur = ByteCursor::new(label.as_bytes());
-                        let ndjson = build_mutated_ndjson(v320, plan, &mut cur, true);
+                        let ndjson = build_mutated_ndjson(v320, &tc.plan, &mut cur, true);
                         let out = verify_ndjson_soundness_and_parity(
                             ndjson.as_bytes(),
                             true,
-                            par,
-                            0,
+                            1,
+                            rate,
                             &label,
                         );
                         assert_eq!(
@@ -597,11 +926,219 @@ fn targeted_builtin_mutation_matrix_rejects_axiom_free_false_with_frontend_parit
             });
         }
     });
+
+    for tc in par_cases {
+        for v320 in [false, true] {
+            let label = format!("{}_{}_mt", tc.name, if v320 { "v320" } else { "v310" });
+            let mut cur = ByteCursor::new(label.as_bytes());
+            let ndjson = build_mutated_ndjson(v320, &tc.plan, &mut cur, true);
+            let out = verify_ndjson_soundness_and_parity(
+                ndjson.as_bytes(),
+                true,
+                par_threads,
+                rate,
+                &label,
+            );
+            assert_eq!(
+                out,
+                OutcomeClass::Rejected,
+                "mutated builtin exploit `{label}` must be REJECTED under -j {par_threads}"
+            );
+        }
+    }
+}
+
+/// Mechanical non-vacuity self-check across ALL 99 targeted mutation cases (`v3.1.0` & `v3.2.0`):
+/// - For all 36 well-typed semantic-forgery mutations (72 envs): proves `PreludeOnly` AND
+///   `DeltaWitness` (`target_expr ≡ forged_val != native_val` plus open-lambda `hDelta` bridge!)
+///   are BOTH `Accepted` with exact `GlobalArena` vs `DirectProgram` parity!
+/// - For all 4 `opaque` mutations (8 envs): proves `PreludeOnly` is `Accepted` while
+///   `OpaqueMustNotReduce` (`op args = native_val`) is `Rejected`!
+/// - For all 59 structural/literal-validation mutations: proves either `PreludeOnly` itself or
+///   a trivial reflexive literal probe (`"a" = "a"` / `b"a" = b"a"`) is `Rejected` on every
+///   applicable format version!
+#[test]
+fn targeted_builtin_mutation_non_vacuity_self_check() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let targeted = build_targeted_cases();
+    let rate = active_verify_rate();
+    let semantic_verified = AtomicUsize::new(0);
+    let opaque_verified = AtomicUsize::new(0);
+    let structural_verified = AtomicUsize::new(0);
+
+    let workers = bounded_outer_workers();
+    let chunk_size = targeted.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        for chunk in targeted.chunks(chunk_size) {
+            let sem_cnt = &semantic_verified;
+            let opq_cnt = &opaque_verified;
+            let str_cnt = &structural_verified;
+            scope.spawn(move || {
+                for tc in chunk {
+                    for v320 in [false, true] {
+                        let ver = if v320 { "v320" } else { "v310" };
+                        let label = format!("nonvac_{}_{ver}", tc.name);
+                        let mut cur = ByteCursor::new(label.as_bytes());
+                        match tc.non_vacuity {
+                            NonVacuityExpect::DeltaWitnessAccepted => {
+                                let prelude = build_mutated_ndjson_with_mode(
+                                    v320,
+                                    &tc.plan,
+                                    &mut cur,
+                                    ProbeMode::PreludeOnly,
+                                );
+                                let (p_out, p_det) = verify_ndjson_soundness_and_parity_detail(
+                                    prelude.as_bytes(),
+                                    false,
+                                    1,
+                                    rate,
+                                    &format!("{label}_prelude"),
+                                );
+                                assert_eq!(
+                                    p_out,
+                                    OutcomeClass::Accepted,
+                                    "semantic forgery `{label}` prelude must be well-typed (Accepted): {p_det:?}"
+                                );
+
+                                let witness = build_mutated_ndjson_with_mode(
+                                    v320,
+                                    &tc.plan,
+                                    &mut cur,
+                                    ProbeMode::DeltaWitness,
+                                );
+                                let (w_out, w_det) = verify_ndjson_soundness_and_parity_detail(
+                                    witness.as_bytes(),
+                                    false,
+                                    1,
+                                    rate,
+                                    &format!("{label}_delta_witness"),
+                                );
+                                assert_eq!(
+                                    w_out,
+                                    OutcomeClass::Accepted,
+                                    "semantic forgery `{label}` MUST reduce target_expr to forged_val != native_val: {w_det:?}"
+                                );
+                                sem_cnt.fetch_add(1, Ordering::Relaxed);
+                            }
+                            NonVacuityExpect::OpaqueMustNotReduce => {
+                                let prelude = build_mutated_ndjson_with_mode(
+                                    v320,
+                                    &tc.plan,
+                                    &mut cur,
+                                    ProbeMode::PreludeOnly,
+                                );
+                                let (p_out, p_det) = verify_ndjson_soundness_and_parity_detail(
+                                    prelude.as_bytes(),
+                                    false,
+                                    1,
+                                    rate,
+                                    &format!("{label}_opaque_prelude"),
+                                );
+                                assert_eq!(
+                                    p_out,
+                                    OutcomeClass::Accepted,
+                                    "opaque builtin `{label}` prelude must be Accepted: {p_det:?}"
+                                );
+
+                                let probe = build_mutated_ndjson_with_mode(
+                                    v320,
+                                    &tc.plan,
+                                    &mut cur,
+                                    ProbeMode::OpaqueMustNotReduce,
+                                );
+                                let out = verify_ndjson_soundness_and_parity(
+                                    probe.as_bytes(),
+                                    false,
+                                    1,
+                                    rate,
+                                    &format!("{label}_opaque_probe"),
+                                );
+                                assert_eq!(
+                                    out,
+                                    OutcomeClass::Rejected,
+                                    "opaque builtin `{label}` MUST reject `op args = native_val`"
+                                );
+                                opq_cnt.fetch_add(1, Ordering::Relaxed);
+                            }
+                            NonVacuityExpect::StructuralOrLiteral {
+                                lit_probe_v310,
+                                lit_probe_v320,
+                                inert_in_v310,
+                                inert_in_v320,
+                            } => {
+                                if (!v320 && inert_in_v310) || (v320 && inert_in_v320) {
+                                    continue;
+                                }
+                                let prelude = build_mutated_ndjson_with_mode(
+                                    v320,
+                                    &tc.plan,
+                                    &mut cur,
+                                    ProbeMode::PreludeOnly,
+                                );
+                                let p_out = verify_ndjson_soundness_and_parity(
+                                    prelude.as_bytes(),
+                                    false,
+                                    1,
+                                    rate,
+                                    &format!("{label}_struct_prelude"),
+                                );
+                                if p_out != OutcomeClass::Rejected {
+                                    let probe_mode = if v320 {
+                                        lit_probe_v320
+                                    } else {
+                                        lit_probe_v310
+                                    }
+                                    .unwrap_or_else(|| {
+                                        panic!(
+                                            "structural mutation `{label}` accepted at PreludeOnly with no literal probe!"
+                                        )
+                                    });
+                                    let lit_probe = build_mutated_ndjson_with_mode(
+                                        v320, &tc.plan, &mut cur, probe_mode,
+                                    );
+                                    let l_out = verify_ndjson_soundness_and_parity(
+                                        lit_probe.as_bytes(),
+                                        false,
+                                        1,
+                                        rate,
+                                        &format!("{label}_lit_probe"),
+                                    );
+                                    assert_eq!(
+                                        l_out,
+                                        OutcomeClass::Rejected,
+                                        "structural/literal mutation `{label}` MUST reject literal reflexivity probe"
+                                    );
+                                }
+                                str_cnt.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    assert_eq!(
+        semantic_verified.load(Ordering::Relaxed),
+        72,
+        "expected all 36 semantic-forgery mutations x 2 versions (72 envs) proven non-vacuous"
+    );
+    assert_eq!(
+        opaque_verified.load(Ordering::Relaxed),
+        8,
+        "expected all 4 opaque mutations x 2 versions (8 envs) proven non-vacuous"
+    );
+    assert_eq!(
+        structural_verified.load(Ordering::Relaxed),
+        115,
+        "expected all 115 applicable structural/literal mutation checks (59 x 2 minus 3 format-inert version cases)"
+    );
 }
 
 // ============================================================================
 // 3. Deterministic Seeded Corpus (120 Seeds x {v3.1.0, v3.2.0} = 240 Environments;
-//    Combined with 89 Targeted Mutations x 2 = 418 Mutated Environments in < 2s)
+//    Combined with 99 Targeted Mutations x 2 = 438 Mutated Environments)
 // ============================================================================
 
 #[test]
@@ -611,33 +1148,40 @@ fn deterministic_seeded_builtin_mutation_corpus_240_envs_zero_false_accepts_and_
     const NUM_SEEDS: usize = 120;
     let rejected_310 = AtomicUsize::new(0);
     let rejected_320 = AtomicUsize::new(0);
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
-    let seeds_per_worker = NUM_SEEDS.div_ceil(workers);
+    let par_threads = bounded_par_threads();
 
+    let seed_bytes = |seed_idx: u32| -> [u8; 32] {
+        let mut x = (u64::from(seed_idx) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut bytes = [0u8; 32];
+        for word_idx in 0..4usize {
+            x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = x;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            bytes[word_idx * 8..(word_idx + 1) * 8].copy_from_slice(&z.to_le_bytes());
+        }
+        bytes
+    };
+
+    // Phase A: `-j 1` seeds across <= 2 outer workers (zero oversubscription on 4-vCPU CI).
+    let single_seeds: Vec<u32> = (0..NUM_SEEDS as u32)
+        .filter(|s| !s.is_multiple_of(12))
+        .collect();
+    let par_seeds: Vec<u32> = (0..NUM_SEEDS as u32)
+        .filter(|s| s.is_multiple_of(12))
+        .collect();
+
+    let workers = bounded_outer_workers();
+    let chunk_size = single_seeds.len().div_ceil(workers);
     std::thread::scope(|scope| {
-        for w in 0..workers {
+        for chunk in single_seeds.chunks(chunk_size) {
             let r310 = &rejected_310;
             let r320 = &rejected_320;
             scope.spawn(move || {
-                let start = (w * seeds_per_worker).min(NUM_SEEDS) as u32;
-                let end = ((w + 1) * seeds_per_worker).min(NUM_SEEDS) as u32;
-                for seed_idx in start..end {
-                    let mut x = (u64::from(seed_idx) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                    let mut bytes = [0u8; 32];
-                    for word_idx in 0..4usize {
-                        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-                        let mut z = x;
-                        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-                        z ^= z >> 31;
-                        bytes[word_idx * 8..(word_idx + 1) * 8].copy_from_slice(&z.to_le_bytes());
-                    }
-
-                    // Every 12th seed checks `-j 1` vs `-j 4` work-stealing parity;
-                    // all 120 seeds check exact `GlobalArena` vs `DirectProgram` parity across
-                    // both `v3.1.0` and `v3.2.0` (240 mutated environments).
-                    let par = if seed_idx.is_multiple_of(12) { 4 } else { 1 };
-                    let (o310, o320) = fuzz_one_input_with_threads(&bytes, par);
+                for &seed_idx in chunk {
+                    let bytes = seed_bytes(seed_idx);
+                    let (o310, o320) = fuzz_one_input_with_threads(&bytes, 1);
                     assert_ne!(
                         o310,
                         OutcomeClass::Accepted,
@@ -658,6 +1202,28 @@ fn deterministic_seeded_builtin_mutation_corpus_240_envs_zero_false_accepts_and_
             });
         }
     });
+
+    // Phase B: `-j 1` vs `-j par_threads` work-stealing parity subset run sequentially (`1 * par <= avail`).
+    for seed_idx in par_seeds {
+        let bytes = seed_bytes(seed_idx);
+        let (o310, o320) = fuzz_one_input_with_threads(&bytes, par_threads);
+        assert_ne!(
+            o310,
+            OutcomeClass::Accepted,
+            "seed {seed_idx} v3.1.0 accepted axiom-free False under -j {par_threads}"
+        );
+        assert_ne!(
+            o320,
+            OutcomeClass::Accepted,
+            "seed {seed_idx} v3.2.0 accepted axiom-free False under -j {par_threads}"
+        );
+        if o310 == OutcomeClass::Rejected {
+            rejected_310.fetch_add(1, Ordering::Relaxed);
+        }
+        if o320 == OutcomeClass::Rejected {
+            rejected_320.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 
     assert_eq!(rejected_310.load(Ordering::Relaxed), NUM_SEEDS);
     assert_eq!(rejected_320.load(Ordering::Relaxed), NUM_SEEDS);
@@ -753,17 +1319,15 @@ fn verify_builtins_audit_parity_between_global_arena_and_direct_program() {
 //    and Compute VM (Nat ops, StdlibOp, ByteArray/String, TemplateVm recursion)
 // ============================================================================
 
-/// Build a polymorphic multi-subsystem Ring 1 saturation workload in `v3.1.0` or `v3.2.0`
-/// NDJSON:
-/// - `quick_ind`: plain non-nested inductives (`MyUnit`, `MyColor`, `MyBox`, `MyPair`, `MyTree`)
-///   plus optional forged iota rule (`inject_bad_quick_ind`) that must fall back to Ring 0 and reject;
-/// - `CasesVm`: `myCond` + `myColorToNat` + `ite` called `>= 18` times with distinct arguments;
-/// - `PlanVm` (`DEF_PLAN` + `RET_PLAN`) & `TelePatNode`: polymorphic `PairProp.{u}`, `mkPairProp.{u}`,
-///   and `wrapPoly.{u,v}` with compound arrow/app domains & DAG CSE called `>= 24` times across
-///   distinct predicates so `memo.wh` cannot deduplicate calls before hitting hot compile thresholds;
-/// - `compute` VM & `TemplateVm`: closed `Nat` arithmetic (`add/sub/mul/div/mod/gcd/beq/ble`),
-///   self-recursive `sumUp` (triggers `TemplateVm` fusion), `List.{length,get?,getLast}`, `ite`,
-///   and (`v320`) `ByteArray.{size,getAsNat!}` + `String` literal projections.
+/// Build a self-contained polymorphic Ring 1 saturation workload in `v3.1.0` or `v3.2.0`
+/// NDJSON covering `quick_ind`, `CasesVm`, `PlanVm`, and `TelePatNode`:
+/// - `quick_ind`: plain non-nested inductives (`MyFalse`, `Eq`, `MyColor`, `MyBox.{u}`, `MyTree`)
+///   plus optional forged iota rule (`quick_ind_forged_iota`) that must fall back to Ring 0 and reject;
+/// - `CasesVm`: `colorSwitch.{u}` + `boxUnwrap.{u}` called 24 times across `red`/`green`/`blue`
+///   and `MyBox.mk` eta/projection paths;
+/// - `PlanVm` (`DEF_PLAN` + `RET_PLAN`) & `TelePatNode`: polymorphic `PairProp.{u}` and
+///   `mkPairProp.{u}` with compound nested arrow domains called 24 times across distinct predicates
+///   `Pred0..Pred23` so `memo.wh` cannot deduplicate calls before hitting hot compile thresholds.
 fn build_ring1_saturation_workload(v320: bool, inject_bad: Option<&str>) -> String {
     let b = NdjsonEmitter::new(v320);
     let u = b.name(&["u"]);
@@ -772,11 +1336,9 @@ fn build_ring1_saturation_workload(v320: bool, inject_bad: Option<&str>) -> Stri
     let lv = b.l_param(v);
     let l1 = b.l_succ(0);
     let l_u1 = b.l_succ(lu);
-    let l_uv = b.l_imax(lu, lv);
     let prop = b.sort(0);
     let type0 = b.sort(l1);
     let su = b.sort(lu);
-    let sv = b.sort(lv);
     let type_u = b.sort(l_u1);
     let b0 = b.bvar(0);
     let b1 = b.bvar(1);
@@ -785,17 +1347,7 @@ fn build_ring1_saturation_workload(v320: bool, inject_bad: Option<&str>) -> Stri
     let b4 = b.bvar(4);
     let b5 = b.bvar(5);
 
-    // Emit canonical full prelude first (gives us Eq, Bool, Nat, Nat.*, Decidable, ite, Option,
-    // List, List.*, Array, Fin, BitVec, UInt8, ByteArray, ByteArray.*, String).
-    let plan = MutationPlan::default();
-    let mut cur = ByteCursor::new(b"ring1_sat");
-    let prelude_ndjson = build_mutated_ndjson(v320, &plan, &mut cur, false);
-    // Keep it simple & clean: build a self-contained Ring 1 workload with its own fresh emitter
-    // for `PlanVm` + `CasesVm` + `TelePatNode` + `quick_ind`, and a separate compute-heavy workload
-    // built right on top of `prelude_ndjson`!
-    let _ = (prelude_ndjson, l_uv, sv, b5);
-
-    // --- Part 5A: `quick_ind` inductives (`MyUnit`, `MyColor`, `MyBox.{u}`, `MyTree`) ---
+    // --- Part 5A: `quick_ind` inductives (`MyFalse`, `Eq`, `MyColor`, `MyBox.{u}`, `MyTree`) ---
     let my_false = b.name(&["MyFalse"]);
     let my_false_rec = b.name(&["MyFalse", "rec"]);
     let mfc = b.cnst(my_false, &[]);
@@ -1266,19 +1818,11 @@ fn build_ring1_saturation_workload(v320: bool, inject_bad: Option<&str>) -> Stri
     b.finish()
 }
 
-/// Build a heavy compute-VM + TemplateVm self-recursion workload on top of the full canonical
-/// builtin prelude (Nat.*, List.{length,get?,getLast}, ite, ByteArray.{size,getAsNat!}, String).
+/// Build a self-contained compute-VM + `TemplateVm` self-recursion saturation workload
+/// (`Eq`, `Bool`, `Nat`, `Nat.add`, `Nat.mul`, and self-recursive `sumUp`), complementing
+/// the full `Nat.*` / `ite` / `List.*` / `ByteArray.*` / `String` value checks exercised in
+/// `canonical_builtin_preludes_accept_across_frontends_versions_and_verify_caches`.
 fn build_compute_and_template_vm_workload(v320: bool, inject_bad: bool) -> String {
-    let plan = MutationPlan::default();
-    let mut cur = ByteCursor::new(b"compute_vm_sat");
-    let mut ndjson = build_mutated_ndjson(v320, &plan, &mut cur, false);
-
-    // Append closed arithmetic, List, ite, ByteArray/String, and self-recursive TemplateVm
-    // theorems cleanly by building a single unified emitter via `NdjsonEmitter`? Even cleaner:
-    // we can inspect `ndjson`? No — emit a dedicated self-contained `NdjsonEmitter` with
-    // canonical `Eq`/`Bool`/`Nat`/`Nat.*`/`List`/`List.length`/`sumUp`/`fib` so IDs never collide!
-    let _ = &mut ndjson;
-
     let b = NdjsonEmitter::new(v320);
     let u = b.name(&["u"]);
     let v = b.name(&["v"]);
@@ -1596,6 +2140,7 @@ fn build_compute_and_template_vm_workload(v320: bool, inject_bad: bool) -> Strin
 #[test]
 fn ring0_vs_ring1_differential_parity_plan_cases_tele_quick_ind_and_compute() {
     let rate = active_verify_rate();
+    let par = bounded_par_threads();
 
     for v320 in [false, true] {
         let ver = if v320 { "v320" } else { "v310" };
@@ -1605,7 +2150,7 @@ fn ring0_vs_ring1_differential_parity_plan_cases_tele_quick_ind_and_compute() {
         let (out, detail) = verify_ndjson_soundness_and_parity_detail(
             good_sat.as_bytes(),
             false,
-            4,
+            par,
             rate,
             &format!("ring1_sat_good_{ver}"),
         );
@@ -1625,7 +2170,7 @@ fn ring0_vs_ring1_differential_parity_plan_cases_tele_quick_ind_and_compute() {
             let out_bad = verify_ndjson_soundness_and_parity(
                 bad_sat.as_bytes(),
                 false,
-                4,
+                par,
                 rate,
                 &format!("ring1_sat_{bad_kind}_{ver}"),
             );
@@ -1641,7 +2186,7 @@ fn ring0_vs_ring1_differential_parity_plan_cases_tele_quick_ind_and_compute() {
         let out_c = verify_ndjson_soundness_and_parity(
             good_comp.as_bytes(),
             false,
-            4,
+            par,
             rate,
             &format!("compute_vm_good_{ver}"),
         );
@@ -1655,7 +2200,7 @@ fn ring0_vs_ring1_differential_parity_plan_cases_tele_quick_ind_and_compute() {
         let out_cb = verify_ndjson_soundness_and_parity(
             bad_comp.as_bytes(),
             false,
-            4,
+            par,
             rate,
             &format!("compute_vm_bad_{ver}"),
         );

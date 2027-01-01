@@ -15,11 +15,12 @@ In high-performance Lean 4 proof checkers, the highest-severity soundness bugs (
 ## 2. Architecture
 
 1. **Shared Pure-Safe Mutation Engine (`tests/common/builtin_fuzzer.rs`)**:
-   - 100% safe Rust (`#![forbid(unsafe_code)]`, zero external crates, zero root `Cargo.lock` additions).
-   - Consumes arbitrary `&[u8]` bytes via a deterministic `ByteCursor` + SplitMix64 tail generator and emits complete, axiom-free Lean 4 (`3.1.0` and `3.2.0`) NDJSON environments with 1..=3 simultaneous mutations across `Eq`, `Bool`, `Nat`, `Decidable`, `Option`, `List`, `Array`, `Fin`, `BitVec`, `UInt8`, `ByteArray`, `ByteArray.IsValidUTF8`, `Char`, `String`, `Nat.{add,sub,mul,div,mod,gcd,beq,ble}`, `ByteArray.{size,getAsNat!}`, `UInt8.ofNat`, `Char.ofNat`, `List.utf8Encode`, `String.ofList`, `ite`, and `List.{length,get,get?,getLast}`.
-   - Appends realistic axiom-free `theorem exploit : False := ...` attack skeletons (using `Eq.rec` + `isZero`/`isTrueP` discriminators to convert any shortcut-vs-delta disagreement into a proof of `False`, plus bounded random CIC expression generation).
-   - Verifies every generated environment through **both** `GlobalArena` (`parse_ndjson` + `check_arena_v2`) and `DirectProgram` (`parse_ndjson_direct` + `check_direct_program`) at `-j 1` and `-j N`, asserting:
+   - 100% safe Rust (`#![forbid(unsafe_code)]` enforced directly on the module, zero external crates, zero root `Cargo.lock` additions).
+   - Consumes arbitrary `&[u8]` bytes via a deterministic `ByteCursor` + SplitMix64 tail generator and emits complete, axiom-free Lean 4 (`3.1.0` and `3.2.0`) NDJSON environments with 1..=3 simultaneous mutations across `Eq`, `Bool`, `Nat`, `Decidable`, `Option`, `List`, `Array`, `Fin`, `BitVec`, `UInt8`, `ByteArray`, `ByteArray.IsValidUTF8`, `Char`, `String`, `Nat.{add,sub,mul,pow,div,mod,gcd,beq,ble}`, `ByteArray.{size,getAsNat!}`, `UInt8.ofNat`, `Char.ofNat`, `List.utf8Encode`, `String.ofList`, `ite`, and `List.{length,get,get?,getLast}`.
+   - Appends realistic axiom-free `theorem exploit : False := ...` attack skeletons targeting the exact mutated builtin (using generalized `Eq.rec` + `natEqProp`/`isTrueP` discriminators supporting arbitrary `forged_val != native_val` plus open-lambda `hDelta` theorems that bypass closed-literal shortcuts on free variables, alongside bounded random CIC expression generation).
+   - Verifies every generated environment through **both** `GlobalArena` (`parse_ndjson` + `check_arena_v2`) and `DirectProgram` (`parse_ndjson_direct` + `check_direct_program`) at `-j 1` and `-j N`, forwarding `verify_cache_rate = active_verify_rate()` (`1` when compiled with `--features verify-caches`, `0` otherwise) and asserting:
      - zero panics / aborts;
+     - zero `CACHE_VERIFY_MISMATCH` errors between Ring 0 and Ring 1;
      - zero `KernelOutcome::Accepted` when `collect_all_axioms(&arena).is_empty()` and `exploit : False` is present;
      - exact `GlobalArena` vs `DirectProgram` and `-j 1` vs `-j N` outcome parity.
 
@@ -31,12 +32,14 @@ In high-performance Lean 4 proof checkers, the highest-severity soundness bugs (
      ```
 
 3. **Fast Deterministic Workspace Integration Suite (`tests/fuzz_differential_soundness.rs`)**:
-   - Executes in `< 2s` under `cargo test --offline --locked --workspace --release`:
-     - Positive canonical prelude checks across `3.1.0` and `3.2.0` (`String.mk`, `String.ofByteArray`, `FinStyle::ByteArrayCompat`, `FinStyle::ListGetStrict`);
-     - Exhaustive targeted matrix of `89` single-family builtin mutations × `{3.1.0, 3.2.0}` (`178` environments);
-     - `120`-seed deterministic multi-mutation & random-CIC fuzz corpus × `{3.1.0, 3.2.0}` (`240` environments; `418` total mutated environments across `GlobalArena` vs `DirectProgram` and `-j 1` vs `-j 4`);
+   - Runs in default workspace CI (`cargo test --offline --locked --workspace --release`) AND under a dedicated live Ring 0 vs Ring 1 CI gate in `.github/workflows/ci.yml`:
+     ```bash
+     cargo test --offline --locked --release --features verify-caches --test fuzz_differential_soundness
+     ```
+   - Covers:
+     - Positive canonical prelude & value checks across `3.1.0` and `3.2.0` (`String.mk`, `String.ofByteArray`, `FinStyle::ByteArrayCompat`, `FinStyle::ListGetStrict`, `Nat.*`, `ite` on both `isTrue` and `isFalse`, `List.{length,get,get?,getLast}`, `ByteArray.{size,getAsNat!}`);
+     - Exhaustive targeted matrix of `99` single-family builtin mutations × `{3.1.0, 3.2.0}` (`198` environments);
+     - Mechanical non-vacuity self-check (`targeted_builtin_mutation_non_vacuity_self_check`) verifying all `36` well-typed semantic forgeries × 2 versions (`72` envs) actually delta-reduce `target_expr ≡ forged_val != native_val` (with open-lambda `hDelta` passing), all `4` `opaque` mutations × 2 versions (`8` envs) accept as preludes while rejecting `op args = native_val`, and all `59` structural/literal-validation mutations reject either at prelude check or on literal reflexivity probes;
+     - `120`-seed deterministic multi-mutation & random-CIC fuzz corpus × `{3.1.0, 3.2.0}` (`240` environments; `438` total mutated environments with live `verify_cache_rate = 1` under `--features verify-caches`);
      - `verify_builtins` vs `verify_builtins_direct` differential audit parity;
-     - Live Ring 0 vs Ring 1 differential parity workloads saturating `PlanVm`, `CasesVm`, `TelePatNode`, `quick_ind`, and `compute` + `TemplateVm` with `verify_cache_rate = 1` under `--features verify-caches`:
-       ```bash
-       cargo test --offline --locked --features verify-caches --test fuzz_differential_soundness --release
-       ```
+     - Live Ring 0 vs Ring 1 differential parity workloads saturating `PlanVm` (`DEF_PLAN` + `RET_PLAN`), `CasesVm`, `TelePatNode`, `quick_ind`, and `compute` + `TemplateVm` self-recursion fusion (plus fail-closed `Declined` verification when built without `--features verify-caches`).

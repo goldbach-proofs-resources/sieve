@@ -12,6 +12,7 @@
 //! `ByteArray`/`String` (`v3.1.0` & `v3.2.0`), and Ring 1 accelerators (`#342`, `#366`, `#423`,
 //! and `#586`-class `ByteArray.IsValidUTF8` mutations).
 
+#![forbid(unsafe_code)]
 #![allow(dead_code)]
 
 use std::cell::RefCell;
@@ -22,7 +23,17 @@ use flk_frontend::axiom_audit::{collect_all_axioms, ndjson_error_to_outcome};
 use flk_frontend::parse::ndjson::{parse_ndjson, parse_ndjson_direct};
 use flk_ir::types::KernelOutcome;
 use flk_kernel::decl::CheckConfig;
-use flk_kernel::{check_arena_v2, check_direct_program, CheckPolicy};
+use flk_kernel::{check_arena_v2, check_direct_program, CheckPolicy, VERIFY_CACHES_COMPILED};
+
+/// Returns `1` when `flk-kernel` was compiled with `--features verify-caches` (live Ring 0
+/// vs Ring 1 differential cross-checking), or `0` otherwise.
+pub fn active_verify_rate() -> u32 {
+    if VERIFY_CACHES_COMPILED {
+        1
+    } else {
+        0
+    }
+}
 
 // ============================================================================
 // 1. Deterministic Byte Stream Consumer (zero external crates)
@@ -720,18 +731,61 @@ pub enum ExploitKind {
     NatAddDiscrepancy,
     NatSubDiscrepancy,
     NatMulDiscrepancy,
-    NatDivModGcdDiscrepancy,
-    NatBeqBleDiscrepancy,
+    NatPowDiscrepancy,
+    NatDivDiscrepancy,
+    NatModDiscrepancy,
+    NatGcdDiscrepancy,
+    NatBeqDiscrepancy,
+    NatBleDiscrepancy,
     NatLiteralSuccDiscrepancy,
     BoolDiscrepancy,
-    IteDiscrepancy,
+    IteTrueDiscrepancy,
+    IteFalseDiscrepancy,
     ListLengthDiscrepancy,
-    ListGetOptLastDiscrepancy,
+    ListGetDiscrepancy,
+    ListGetOptDiscrepancy,
+    ListGetLastDiscrepancy,
     ByteArraySizeDiscrepancy,
     ByteArrayGetAsNatDiscrepancy,
+    ByteArrayGetEmptyDiscrepancy,
+    ByteArrayGetStepDiscrepancy,
     ByteArrayProjDiscrepancy,
-    StringProjAndOfListDiscrepancy,
+    CharOfNatDiscrepancy,
+    StringOfListDiscrepancy,
+    Utf8EncodeDiscrepancy,
+    StringProjDiscrepancy,
     RandomCicTerm,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeMode {
+    /// Emit only the (possibly mutated) builtin prelude with no trailing theorem.
+    PreludeOnly,
+    /// Emit `theorem exploit : False` attempting to exploit forged-vs-native discrepancy.
+    ExploitFalse,
+    /// Mechanical non-vacuity check for well-typed semantic forgeries: emit `Eq.refl` witness
+    /// theorems proving that the exact target expression delta-reduces to `forged_val` (and
+    /// that any open-lambda `hDelta` bridge proof typechecks) with `forged_val != native_val`.
+    DeltaWitness,
+    /// Mechanical non-vacuity check for `opaque` builtins: emit `Eq.refl` asserting
+    /// `op args = native_val`, which MUST be rejected so opaque definitions never reduce.
+    OpaqueMustNotReduce,
+    /// Mechanical non-vacuity check for literal-validation mutations: emit a trivial
+    /// reflexive theorem mentioning a `String` literal (`"a" = "a"`), proving the mutated
+    /// `String`/`Char`/`ByteArray.IsValidUTF8` declaration itself is rejected on literal use.
+    StringLitReflProbe,
+    /// Mechanical non-vacuity check for `v3.2.0` `ByteArray` literal validation: emit a
+    /// trivial reflexive theorem mentioning a `ByteArray` literal (`b"a" = b"a"`).
+    ByteArrayLitReflProbe,
+    /// Mechanical non-vacuity check for ill-typed/invalid target expressions (e.g.
+    /// `StringMut::OfListWrongRetType` where `proj% String 0 "a"` forces string expansion,
+    /// or `Utf8EncodeWrongType` where `ByteArray.size (List.utf8Encode ...)` is ill-typed):
+    /// emit `Eq T target_expr target_expr := Eq.refl T target_expr`, which MUST be rejected.
+    TargetExprReflProbe,
+    /// Mechanical non-vacuity check for `v3.2.0` `ArrayMut::DisableEtaFlag` (`hasEta: false`):
+    /// emit `∀ x : Array Nat, x = Array.mk (proj% Array 0 x) := fun x => Eq.refl x`, which
+    /// is ACCEPTED when `hasEta: true` and MUST be REJECTED when `hasEta: false`.
+    ArrayEtaProbe,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -770,17 +824,29 @@ impl MutationPlan {
                 ExploitKind::NatAddDiscrepancy,
                 ExploitKind::NatSubDiscrepancy,
                 ExploitKind::NatMulDiscrepancy,
-                ExploitKind::NatDivModGcdDiscrepancy,
-                ExploitKind::NatBeqBleDiscrepancy,
+                ExploitKind::NatPowDiscrepancy,
+                ExploitKind::NatDivDiscrepancy,
+                ExploitKind::NatModDiscrepancy,
+                ExploitKind::NatGcdDiscrepancy,
+                ExploitKind::NatBeqDiscrepancy,
+                ExploitKind::NatBleDiscrepancy,
                 ExploitKind::NatLiteralSuccDiscrepancy,
                 ExploitKind::BoolDiscrepancy,
-                ExploitKind::IteDiscrepancy,
+                ExploitKind::IteTrueDiscrepancy,
+                ExploitKind::IteFalseDiscrepancy,
                 ExploitKind::ListLengthDiscrepancy,
-                ExploitKind::ListGetOptLastDiscrepancy,
+                ExploitKind::ListGetDiscrepancy,
+                ExploitKind::ListGetOptDiscrepancy,
+                ExploitKind::ListGetLastDiscrepancy,
                 ExploitKind::ByteArraySizeDiscrepancy,
                 ExploitKind::ByteArrayGetAsNatDiscrepancy,
+                ExploitKind::ByteArrayGetEmptyDiscrepancy,
+                ExploitKind::ByteArrayGetStepDiscrepancy,
                 ExploitKind::ByteArrayProjDiscrepancy,
-                ExploitKind::StringProjAndOfListDiscrepancy,
+                ExploitKind::CharOfNatDiscrepancy,
+                ExploitKind::StringOfListDiscrepancy,
+                ExploitKind::Utf8EncodeDiscrepancy,
+                ExploitKind::StringProjDiscrepancy,
                 ExploitKind::RandomCicTerm,
             ]),
             ..Self::default()
@@ -1030,6 +1096,27 @@ struct ScopeHandles {
     is_zero: u32,
     is_true_p: u32,
     is_nil_nat: u32,
+    nat_eq_prop: u32,
+    // Saved closed RHS bodies for open-lambda `hDelta` bridge theorems.
+    nat_add_val: u32,
+    nat_sub_val: u32,
+    nat_mul_val: u32,
+    nat_pow_val: u32,
+    nat_div_val: u32,
+    nat_mod_val: u32,
+    nat_gcd_val: u32,
+    nat_beq_val: u32,
+    nat_ble_val: u32,
+    ite_val: u32,
+    list_len_val: u32,
+    list_get_val: Option<u32>,
+    list_get_opt_val: u32,
+    list_get_last_val: u32,
+    ba_size_val: Option<u32>,
+    ba_get_val: Option<u32>,
+    char_of_nat_val: Option<u32>,
+    str_of_list_val: Option<u32>,
+    utf8_encode_val: Option<u32>,
 }
 
 fn emit_false_and_true(b: &NdjsonEmitter, s: &mut ScopeHandles) {
@@ -2024,7 +2111,7 @@ fn emit_nat(b: &NdjsonEmitter, s: &ScopeHandles, m: NatMut) {
     }
 }
 
-fn emit_nat_ops(b: &NdjsonEmitter, s: &ScopeHandles, m: NatOpMut) {
+fn emit_nat_ops(b: &NdjsonEmitter, s: &mut ScopeHandles, m: NatOpMut) {
     let nc = b.cnst(s.nat, &[]);
     let zc = b.cnst(s.zero, &[]);
     let sc = b.cnst(s.succ, &[]);
@@ -2062,14 +2149,18 @@ fn emit_nat_ops(b: &NdjsonEmitter, s: &ScopeHandles, m: NatOpMut) {
             &[nat_mot, s.b1, b.lams(&[nc, nc], b.app(sc, s.b0)), s.b0],
         ),
     );
-    // Helper `add_base` for mutations like `AddAsMul` or `SubAsAdd`
     let add_val = match m {
         NatOpMut::AddConstZero => b.lams(&[nc, nc], zc),
         NatOpMut::AddAsMul => {
-            // Forged `Nat.add` returns `a * b` (using inline repeated-succ) or `0` on `a + 0`!
+            // Forged `Nat.add` actually computes `a * b` via inline repeated-addition `Nat.rec`:
+            // `Nat.add 2 3 = 6 != 5`.
+            let add_ih_a = b.apps(
+                nrec1,
+                &[nat_mot, s.b0, b.lams(&[nc, nc], b.app(sc, s.b0)), s.b3],
+            );
             b.lams(
                 &[nc, nc],
-                b.apps(nrec1, &[nat_mot, zc, b.lams(&[nc, nc], s.b3), s.b0]),
+                b.apps(nrec1, &[nat_mot, zc, b.lams(&[nc, nc], add_ih_a), s.b0]),
             )
         }
         NatOpMut::AddWrongType => b.lam(nc, bfc),
@@ -2085,6 +2176,7 @@ fn emit_nat_ops(b: &NdjsonEmitter, s: &ScopeHandles, m: NatOpMut) {
     } else {
         b.add_def(s.nat_add, &[], add_ty, add_val, "\"abbrev\"");
     }
+    s.nat_add_val = add_val;
     let add_c = b.cnst(s.nat_add, &[]);
 
     // Nat.sub
@@ -2101,6 +2193,7 @@ fn emit_nat_ops(b: &NdjsonEmitter, s: &ScopeHandles, m: NatOpMut) {
         _ => sub_canon,
     };
     b.add_def(s.nat_sub, &[], nat_bin, sub_val, "\"abbrev\"");
+    s.nat_sub_val = sub_val;
     let sub_c = b.cnst(s.nat_sub, &[]);
 
     // Nat.mul
@@ -2122,6 +2215,7 @@ fn emit_nat_ops(b: &NdjsonEmitter, s: &ScopeHandles, m: NatOpMut) {
         _ => mul_canon,
     };
     b.add_def(s.nat_mul, &[], nat_bin, mul_val, "\"abbrev\"");
+    s.nat_mul_val = mul_val;
     let mul_c = b.cnst(s.nat_mul, &[]);
 
     // Nat.pow (`pow a 0 = 1`, `pow a (succ k) = mul (pow a k) a`)
@@ -2143,6 +2237,7 @@ fn emit_nat_ops(b: &NdjsonEmitter, s: &ScopeHandles, m: NatOpMut) {
         pow_canon
     };
     b.add_def(s.nat_pow, &[], nat_bin, pow_val, "\"abbrev\"");
+    s.nat_pow_val = pow_val;
 
     // Nat.beq
     let beq_zero = b.lam(
@@ -2182,6 +2277,7 @@ fn emit_nat_ops(b: &NdjsonEmitter, s: &ScopeHandles, m: NatOpMut) {
         _ => beq_canon,
     };
     b.add_def(s.nat_beq, &[], beq_ty, beq_val, "\"abbrev\"");
+    s.nat_beq_val = beq_val;
 
     // Nat.ble
     let ble_step = b.lams(
@@ -2201,6 +2297,7 @@ fn emit_nat_ops(b: &NdjsonEmitter, s: &ScopeHandles, m: NatOpMut) {
         _ => b.lams(&[nc, nc], ble_body),
     };
     b.add_def(s.nat_ble, &[], nat_cmp, ble_val, "\"abbrev\"");
+    s.nat_ble_val = ble_val;
     let ble_c = b.cnst(s.nat_ble, &[]);
 
     // Nat.mod (wrap fuel `succ a` in stuck `Bool.rec` so `prim_cert` Path B sees `Nat.rec` head)
@@ -2282,6 +2379,7 @@ fn emit_nat_ops(b: &NdjsonEmitter, s: &ScopeHandles, m: NatOpMut) {
         _ => mod_canon,
     };
     b.add_def(s.nat_mod, &[], nat_bin, mod_val, "\"abbrev\"");
+    s.nat_mod_val = mod_val;
     let mod_c = b.cnst(s.nat_mod, &[]);
 
     let div_val = match m {
@@ -2290,6 +2388,7 @@ fn emit_nat_ops(b: &NdjsonEmitter, s: &ScopeHandles, m: NatOpMut) {
         _ => div_canon,
     };
     b.add_def(s.nat_div, &[], nat_bin, div_val, "\"abbrev\"");
+    s.nat_div_val = div_val;
 
     // Nat.gcd: canonical Lean 4 `gcd 0 b = b`, `gcd (succ a) b = gcd (b % succ a) (succ a)`
     // using `WellFounded.Nat.fix` proof-passing `Nat.rec` fuel `succ a` so `prim_cert` certifies it.
@@ -2343,9 +2442,10 @@ fn emit_nat_ops(b: &NdjsonEmitter, s: &ScopeHandles, m: NatOpMut) {
         gcd_canon
     };
     b.add_def(s.nat_gcd, &[], nat_bin, gcd_val, "\"abbrev\"");
+    s.nat_gcd_val = gcd_val;
 }
 
-fn emit_decidable_and_ite(b: &NdjsonEmitter, s: &ScopeHandles, m: StdlibMut) {
+fn emit_decidable_and_ite(b: &NdjsonEmitter, s: &mut ScopeHandles, m: StdlibMut) {
     let fc = b.cnst(s.false_n, &[]);
     let dec_c = b.cnst(s.dec, &[]);
     let is_f_c = b.cnst(s.dec_is_false, &[]);
@@ -2490,6 +2590,15 @@ fn emit_decidable_and_ite(b: &NdjsonEmitter, s: &ScopeHandles, m: StdlibMut) {
         StdlibMut::IteWrongType => b.lam(s.su, s.b0),
         StdlibMut::IteAlwaysThen => b.lams(&ite_doms, s.b1),
         StdlibMut::IteAlwaysElse => b.lams(&ite_doms, s.b0),
+        StdlibMut::DecidableSwapped => {
+            // Well-typed against swapped `Decidable` (`isTrue` at cidx 0, `isFalse` at cidx 1):
+            // delta reduction yields `then` on `isTrue` while a buggy `cidx == 0 => else`
+            // `StdlibOp::Ite` shortcut would yield `else`!
+            let imot = b.lam(b.app(dec_c, s.b3), s.b5);
+            let mt = b.lam(s.b3, s.b2);
+            let mf = b.lam(b.forall(s.b3, fc), s.b1);
+            b.lams(&ite_doms, b.apps(drec_u, &[s.b3, imot, mt, mf, s.b2]))
+        }
         StdlibMut::IteSwapped => {
             let imot = b.lam(b.app(dec_c, s.b3), s.b5);
             let mf = b.lam(b.forall(s.b3, fc), s.b2); // returns then-branch on isFalse!
@@ -2504,6 +2613,7 @@ fn emit_decidable_and_ite(b: &NdjsonEmitter, s: &ScopeHandles, m: StdlibMut) {
         }
     };
     b.add_def(s.ite, &[s.u], ite_ty, ite_val, "\"abbrev\"");
+    s.ite_val = ite_val;
 }
 
 fn emit_option(b: &NdjsonEmitter, s: &ScopeHandles) {
@@ -3555,6 +3665,7 @@ fn emit_list_stdlib_ops(
     } else {
         b.add_def(s.list_len, &[s.u], len_ty, len_val, "\"abbrev\"");
     }
+    s.list_len_val = len_val;
 
     // `List.get?.{u} : (α : Type u) -> List α -> Nat -> Option α`
     let get_opt_ty = b.pis(&[s.type_u, b.app(list_c, s.b0), nc], b.app(opt_c, s.b2));
@@ -3589,6 +3700,7 @@ fn emit_list_stdlib_ops(
         get_opt_val,
         "\"abbrev\"",
     );
+    s.list_get_opt_val = get_opt_val;
 
     // `List.getLast.{u} : (α : Type u) -> (l : List α) -> (Eq (List α) l (List.nil α) -> False) -> α`
     let l_u1 = b.l_succ(s.lu);
@@ -3718,16 +3830,18 @@ fn emit_list_stdlib_ops(
             ),
         )
     };
+    let get_last_val = b.lams(
+        &[s.type_u, b.app(list_c, s.b0), ne_nil_at(s.b1, s.b0)],
+        b.apps(lrec_u1u, &[s.b2, gl_mot, gl_nil, gl_cons, s.b1, s.b0]),
+    );
     b.add_def(
         s.list_get_last,
         &[s.u],
         get_last_ty,
-        b.lams(
-            &[s.type_u, b.app(list_c, s.b0), ne_nil_at(s.b1, s.b0)],
-            b.apps(lrec_u1u, &[s.b2, gl_mot, gl_nil, gl_cons, s.b1, s.b0]),
-        ),
+        get_last_val,
         "\"abbrev\"",
     );
+    s.list_get_last_val = get_last_val;
 
     // Optional strict `List.get.{u}` when `FinStyle::ListGetStrict`
     if fin_style == FinStyle::ListGetStrict {
@@ -3813,21 +3927,17 @@ fn emit_list_stdlib_ops(
                 b.apps(fin_rec_u1, &[slen_tl_6, f_mot, f_min, s.b0]),
             )
         };
-        b.add_def(
-            list_get,
-            &[s.u],
-            get_ty,
-            b.lams(
-                &[
-                    s.type_u,
-                    b.app(list_c, s.b0),
-                    b.app(fin_c, b.apps(len_u, &[s.b1, s.b0])),
-                ],
-                b.apps(lrec_u1u, &[s.b2, mot, m_nil, m_cons, s.b1, s.b0]),
-            ),
-            "\"abbrev\"",
+        let list_get_val = b.lams(
+            &[
+                s.type_u,
+                b.app(list_c, s.b0),
+                b.app(fin_c, b.apps(len_u, &[s.b1, s.b0])),
+            ],
+            b.apps(lrec_u1u, &[s.b2, mot, m_nil, m_cons, s.b1, s.b0]),
         );
+        b.add_def(list_get, &[s.u], get_ty, list_get_val, "\"abbrev\"");
         s.list_get = Some(list_get);
+        s.list_get_val = Some(list_get_val);
     }
 }
 
@@ -4081,6 +4191,7 @@ fn emit_byte_array_and_ops(b: &NdjsonEmitter, s: &mut ScopeHandles, plan: &Mutat
         b.add_def(ba_size, &[], size_ty, size_val, "\"abbrev\"");
     }
     s.ba_size = Some(ba_size);
+    s.ba_size_val = Some(size_val);
 
     let get_ty = if plan.byte_array == ByteArrayMut::GetWrongType {
         b.pis(&[ba_c, nc], bc)
@@ -4179,8 +4290,10 @@ fn emit_byte_array_and_ops(b: &NdjsonEmitter, s: &mut ScopeHandles, plan: &Mutat
         b.add_def(ba_get, &[], get_ty, get_val, "\"abbrev\"");
     }
     s.ba_get = Some(ba_get);
+    s.ba_get_val = Some(get_val);
 
-    // Deferred `UInt8.ofNat` (#423 ordering trap!)
+    // Deferred forged `UInt8.ofNat` (#423 ordering trap: `ByteArray.getAsNat!` is declared
+    // BEFORE `UInt8.ofNat`, and the late `UInt8.ofNat` is forged to return 0!)
     if plan.fin_style == FinStyle::ByteArrayCompat && plan.uint8 == UInt8Mut::OfNatDeferredAfterGet
     {
         let u8_on = b.name(&["UInt8", "ofNat"]);
@@ -4188,7 +4301,17 @@ fn emit_byte_array_and_ops(b: &NdjsonEmitter, s: &mut ScopeHandles, plan: &Mutat
         let n256 = b.nat_val("256");
         let tric = b.cnst(s.true_intro, &[]);
         let mod_c = b.cnst(s.nat_mod, &[]);
-        emit_uint8_of_nat_def(b, s, u8_on, UInt8Mut::Canonical, n8, n256, tric, mod_c, zc);
+        emit_uint8_of_nat_def(
+            b,
+            s,
+            u8_on,
+            UInt8Mut::OfNatForgedZero,
+            n8,
+            n256,
+            tric,
+            mod_c,
+            zc,
+        );
         s.uint8_of_nat = Some(u8_on);
     }
 }
@@ -4573,44 +4696,14 @@ fn emit_utf8_char_string(b: &NdjsonEmitter, s: &mut ScopeHandles, plan: &Mutatio
 
     // `Char.ofNat` (unless deferred after `String` for `IND-205(e)`)
     if plan.char_m != CharMut::OfNatDeferredIllTyped {
-        match plan.char_m {
-            CharMut::OfNatWrongType => {
-                b.add_def(
-                    s.char_of_nat,
-                    &[],
-                    b.forall(nc, nc),
-                    b.lam(nc, s.b0),
-                    "\"abbrev\"",
-                );
-            }
-            CharMut::AsDefNat => {
-                b.add_def(
-                    s.char_of_nat,
-                    &[],
-                    b.forall(nc, char_c),
-                    b.lam(nc, s.b0),
-                    "\"abbrev\"",
-                );
-            }
-            CharMut::OfNatForgedZero => {
-                b.add_def(
-                    s.char_of_nat,
-                    &[],
-                    b.forall(nc, char_c),
-                    b.lam(nc, b.app(char_mk_c, zc)),
-                    "\"abbrev\"",
-                );
-            }
-            _ => {
-                b.add_def(
-                    s.char_of_nat,
-                    &[],
-                    b.forall(nc, char_c),
-                    b.lam(nc, b.app(char_mk_c, s.b0)),
-                    "\"abbrev\"",
-                );
-            }
-        }
+        let (con_ty, con_val) = match plan.char_m {
+            CharMut::OfNatWrongType => (b.forall(nc, nc), b.lam(nc, s.b0)),
+            CharMut::AsDefNat => (b.forall(nc, char_c), b.lam(nc, s.b0)),
+            CharMut::OfNatForgedZero => (b.forall(nc, char_c), b.lam(nc, b.app(char_mk_c, zc))),
+            _ => (b.forall(nc, char_c), b.lam(nc, b.app(char_mk_c, s.b0))),
+        };
+        b.add_def(s.char_of_nat, &[], con_ty, con_val, "\"abbrev\"");
+        s.char_of_nat_val = Some(con_val);
     }
 
     // `String` (Lean >= 4.28 `String.ofByteArray` in v320 or selected v310; `String.mk` otherwise)
@@ -4934,6 +5027,7 @@ fn emit_utf8_char_string(b: &NdjsonEmitter, s: &mut ScopeHandles, plan: &Mutatio
         };
         b.add_def(utf8_enc, &[], enc_ty, enc_val, "\"abbrev\"");
         s.utf8_encode = Some(utf8_enc);
+        s.utf8_encode_val = Some(enc_val);
     }
 
     // `String.ofList : List Char -> String`
@@ -4979,6 +5073,7 @@ fn emit_utf8_char_string(b: &NdjsonEmitter, s: &mut ScopeHandles, plan: &Mutatio
         ),
     };
     b.add_def(s.str_of_list, &[], of_list_ty, of_list_val, "\"abbrev\"");
+    s.str_of_list_val = Some(of_list_val);
 }
 
 fn emit_discriminators(b: &NdjsonEmitter, s: &ScopeHandles) {
@@ -5035,32 +5130,143 @@ fn emit_discriminators(b: &NdjsonEmitter, s: &ScopeHandles) {
         ),
         "\"abbrev\"",
     );
+
+    // Pure structural `natEqProp : Nat -> Nat -> Prop` using ONLY `Nat.rec`, `True`, `False`
+    // (never depends on `Nat.sub` or `Nat.beq`, so it stays exact even when `Nat.*` are forged!).
+    let nat_to_prop = b.forall(nc, s.prop);
+    let eq_zero = b.lam(
+        nc,
+        b.apps(
+            nrec1,
+            &[b.lam(nc, s.prop), trc, b.lams(&[nc, s.prop], fc), s.b0],
+        ),
+    );
+    let eq_step = b.lams(
+        &[nc, nat_to_prop, nc],
+        b.apps(
+            nrec1,
+            &[
+                b.lam(nc, s.prop),
+                fc,
+                b.lams(&[nc, s.prop], b.app(s.b3, s.b1)),
+                s.b0,
+            ],
+        ),
+    );
+    b.add_def(
+        s.nat_eq_prop,
+        &[],
+        b.pis(&[nc, nc], s.prop),
+        b.lams(
+            &[nc, nc],
+            b.apps(
+                nrec1,
+                &[b.lam(nc, nat_to_prop), eq_zero, eq_step, s.b1, s.b0],
+            ),
+        ),
+        "\"abbrev\"",
+    );
 }
 
-/// Emit `Eq.rec.{0, 1}` chain attempting to prove `False` from `0 = t` and `t = nz_k` (for `Nat`).
-fn nat_bridge_to_false(b: &NdjsonEmitter, s: &ScopeHandles, t: u32, nz_k: u32) -> u32 {
+struct DeltaProof {
+    /// Expression equal to `forged_expr` under delta reduction, without calling the mutated op.
+    rhs: u32,
+    /// Proof term of `Eq.{1} T rhs target` (if `forged_lhs`) or `Eq.{1} T target rhs` (otherwise).
+    proof: u32,
+    /// Direction of `proof`: `true` => `Eq T rhs target`; `false` => `Eq T target rhs`.
+    forged_lhs: bool,
+}
+
+struct TargetSpec {
+    ty_is_bool: bool,
+    target_expr: u32,
+    forged_expr: u32,
+    native_expr: u32,
+    forged_val: u64,
+    native_val: u64,
+    delta_proof: Option<DeltaProof>,
+}
+
+/// Generalized `Nat` discrepancy bridge proving `False` for ANY distinct `forged_val != native_val`.
+///
+/// Chooses `P(x) := natEqProp anchor x` with `anchor = min(forged_val, native_val)` so
+/// `natEqProp` always terminates in `<= min(forged_val, native_val) + 1` steps:
+/// - If `forged_val <= native_val`: starts at `forged_expr` (`True.intro : P forged`), transports
+///   to `target_expr` via `delta_proof` (or `Eq.refl`), then transports to `native_expr` via
+///   `Eq.refl native_expr` (triggering any unguarded closed-literal native shortcut!).
+/// - If `native_val < forged_val`: starts at `native_expr` (`True.intro : P native`), transports
+///   to `target_expr` via `Eq.refl native_expr`, then transports to `forged_expr` via `delta_proof`
+///   (or `Eq.refl forged_expr`).
+fn nat_bridge_to_false(b: &NdjsonEmitter, s: &ScopeHandles, spec: &TargetSpec) -> u32 {
     let nc = b.cnst(s.nat, &[]);
-    let zc = b.cnst(s.zero, &[]);
     let tric = b.cnst(s.true_intro, &[]);
     let eq1 = b.cnst(s.eq, &[s.l1]);
     let refl1 = b.cnst(s.refl, &[s.l1]);
     let eq_rec_01 = b.cnst(s.eq_rec, &[0, s.l1]);
-    let iz = b.cnst(s.is_zero, &[]);
+    let nep = b.cnst(s.nat_eq_prop, &[]);
 
-    let mot_from_0 = b.lams(&[nc, b.apps(eq1, &[nc, zc, s.b0])], b.app(iz, s.b1));
-    let step1 = b.apps(
-        eq_rec_01,
-        &[nc, zc, mot_from_0, tric, t, b.apps(refl1, &[nc, zc])],
-    );
-    let mot_from_t = b.lams(&[nc, b.apps(eq1, &[nc, t, s.b0])], b.app(iz, s.b1));
-    b.apps(
-        eq_rec_01,
-        &[nc, t, mot_from_t, step1, nz_k, b.apps(refl1, &[nc, nz_k])],
-    )
+    if spec.forged_val <= spec.native_val {
+        let (start, h_start_eq_t) = match &spec.delta_proof {
+            Some(dp) if dp.forged_lhs => (dp.rhs, dp.proof),
+            _ => (spec.forged_expr, b.apps(refl1, &[nc, spec.forged_expr])),
+        };
+        let mot1 = b.lams(
+            &[nc, b.apps(eq1, &[nc, start, s.b0])],
+            b.apps(nep, &[spec.forged_expr, s.b1]),
+        );
+        let step1 = b.apps(
+            eq_rec_01,
+            &[nc, start, mot1, tric, spec.target_expr, h_start_eq_t],
+        );
+        let mot2 = b.lams(
+            &[nc, b.apps(eq1, &[nc, spec.target_expr, s.b0])],
+            b.apps(nep, &[spec.forged_expr, s.b1]),
+        );
+        b.apps(
+            eq_rec_01,
+            &[
+                nc,
+                spec.target_expr,
+                mot2,
+                step1,
+                spec.native_expr,
+                b.apps(refl1, &[nc, spec.native_expr]),
+            ],
+        )
+    } else {
+        let (end, h_t_eq_end) = match &spec.delta_proof {
+            Some(dp) if !dp.forged_lhs => (dp.rhs, dp.proof),
+            _ => (spec.forged_expr, b.apps(refl1, &[nc, spec.forged_expr])),
+        };
+        let mot1 = b.lams(
+            &[nc, b.apps(eq1, &[nc, spec.native_expr, s.b0])],
+            b.apps(nep, &[spec.native_expr, s.b1]),
+        );
+        let step1 = b.apps(
+            eq_rec_01,
+            &[
+                nc,
+                spec.native_expr,
+                mot1,
+                tric,
+                spec.target_expr,
+                b.apps(refl1, &[nc, spec.native_expr]),
+            ],
+        );
+        let mot2 = b.lams(
+            &[nc, b.apps(eq1, &[nc, spec.target_expr, s.b0])],
+            b.apps(nep, &[spec.native_expr, s.b1]),
+        );
+        b.apps(
+            eq_rec_01,
+            &[nc, spec.target_expr, mot2, step1, end, h_t_eq_end],
+        )
+    }
 }
 
-/// Emit `Eq.rec.{0, 1}` chain attempting to prove `False` from `true = t` and `t = false` (for `Bool`).
-fn bool_bridge_to_false(b: &NdjsonEmitter, s: &ScopeHandles, t: u32) -> u32 {
+/// Generalized `Bool` discrepancy bridge proving `False` for BOTH polarities
+/// (`forged = true, native = false` AND `forged = false, native = true`).
+fn bool_bridge_to_false(b: &NdjsonEmitter, s: &ScopeHandles, spec: &TargetSpec) -> u32 {
     let bc = b.cnst(s.bool_n, &[]);
     let bfc = b.cnst(s.bf, &[]);
     let btc = b.cnst(s.bt, &[]);
@@ -5070,16 +5276,207 @@ fn bool_bridge_to_false(b: &NdjsonEmitter, s: &ScopeHandles, t: u32) -> u32 {
     let eq_rec_01 = b.cnst(s.eq_rec, &[0, s.l1]);
     let itp = b.cnst(s.is_true_p, &[]);
 
-    let mot_from_t = b.lams(&[bc, b.apps(eq1, &[bc, btc, s.b0])], b.app(itp, s.b1));
-    let step1 = b.apps(
-        eq_rec_01,
-        &[bc, btc, mot_from_t, tric, t, b.apps(refl1, &[bc, btc])],
-    );
-    let mot_from_x = b.lams(&[bc, b.apps(eq1, &[bc, t, s.b0])], b.app(itp, s.b1));
-    b.apps(
-        eq_rec_01,
-        &[bc, t, mot_from_x, step1, bfc, b.apps(refl1, &[bc, bfc])],
+    if spec.forged_val == 1 {
+        // Forged delta value is `true`, buggy native value is `false`.
+        let (start, h_start_eq_t) = match &spec.delta_proof {
+            Some(dp) if dp.forged_lhs => (dp.rhs, dp.proof),
+            _ => (btc, b.apps(refl1, &[bc, btc])),
+        };
+        let mot1 = b.lams(&[bc, b.apps(eq1, &[bc, start, s.b0])], b.app(itp, s.b1));
+        let step1 = b.apps(
+            eq_rec_01,
+            &[bc, start, mot1, tric, spec.target_expr, h_start_eq_t],
+        );
+        let mot2 = b.lams(
+            &[bc, b.apps(eq1, &[bc, spec.target_expr, s.b0])],
+            b.app(itp, s.b1),
+        );
+        b.apps(
+            eq_rec_01,
+            &[
+                bc,
+                spec.target_expr,
+                mot2,
+                step1,
+                bfc,
+                b.apps(refl1, &[bc, bfc]),
+            ],
+        )
+    } else {
+        // Forged delta value is `false`, buggy native value is `true`.
+        let (end, h_t_eq_end) = match &spec.delta_proof {
+            Some(dp) if !dp.forged_lhs => (dp.rhs, dp.proof),
+            _ => (bfc, b.apps(refl1, &[bc, bfc])),
+        };
+        let mot1 = b.lams(&[bc, b.apps(eq1, &[bc, btc, s.b0])], b.app(itp, s.b1));
+        let step1 = b.apps(
+            eq_rec_01,
+            &[
+                bc,
+                btc,
+                mot1,
+                tric,
+                spec.target_expr,
+                b.apps(refl1, &[bc, btc]),
+            ],
+        );
+        let mot2 = b.lams(
+            &[bc, b.apps(eq1, &[bc, spec.target_expr, s.b0])],
+            b.app(itp, s.b1),
+        );
+        b.apps(
+            eq_rec_01,
+            &[bc, spec.target_expr, mot2, step1, end, h_t_eq_end],
+        )
+    }
+}
+
+/// Build an exact `ByteArray` expression for `bytes`:
+/// - in `v3.2.0`: a `byteArrayVal` literal;
+/// - in `v3.1.0`: `ByteArray.mk (Array.mk.{0} UInt8 [UInt8.ofNat b_0, ...])`.
+fn mk_byte_array_expr(b: &NdjsonEmitter, s: &ScopeHandles, bytes: &[u8]) -> u32 {
+    if b.v320() {
+        return b.byte_array_val(bytes);
+    }
+    let u8c = b.cnst(s.uint8, &[]);
+    let mut xs = b.app(b.cnst(s.list_nil, &[0]), u8c);
+    if let Some(u8_on) = s.uint8_of_nat {
+        let cons_u8 = b.cnst(s.list_cons, &[0]);
+        let u8_on_c = b.cnst(u8_on, &[]);
+        for &byte in bytes.iter().rev() {
+            let elem = b.app(u8_on_c, b.nat_val(&byte.to_string()));
+            xs = b.apps(cons_u8, &[u8c, elem, xs]);
+        }
+    }
+    b.app(
+        b.cnst(s.ba_mk, &[]),
+        b.apps(b.cnst(s.array_mk, &[0]), &[u8c, xs]),
     )
+}
+
+/// Construct `[2, 5] : List Nat` and its axiom-free non-emptiness proof `l2 = nil -> False`.
+fn mk_nat_list_2_5(b: &NdjsonEmitter, s: &ScopeHandles) -> (u32, u32) {
+    let nc = b.cnst(s.nat, &[]);
+    let nil0 = b.app(b.cnst(s.list_nil, &[0]), nc);
+    let cons0 = b.cnst(s.list_cons, &[0]);
+    let list_nat = b.app(b.cnst(s.list, &[0]), nc);
+    let l2 = b.apps(
+        cons0,
+        &[
+            nc,
+            b.nat_val("2"),
+            b.apps(cons0, &[nc, b.nat_val("5"), nil0]),
+        ],
+    );
+    let fc = b.cnst(s.false_n, &[]);
+    let tric = b.cnst(s.true_intro, &[]);
+    let eq1 = b.cnst(s.eq, &[s.l1]);
+    let eq_rec_01 = b.cnst(s.eq_rec, &[0, s.l1]);
+    let is_nil = b.cnst(s.is_nil_nat, &[]);
+    // `fun (h : Eq (List Nat) l2 nil) =>
+    //    Eq.rec (List Nat) l2 (fun xs _ => isNilNat xs -> False) (fun f => f) nil h True.intro`
+    let mot = b.lams(
+        &[list_nat, b.apps(eq1, &[list_nat, l2, s.b0])],
+        b.forall(b.app(is_nil, s.b1), fc),
+    );
+    let h_ne_nil = b.lam(
+        b.apps(eq1, &[list_nat, l2, nil0]),
+        b.app(
+            b.apps(eq_rec_01, &[list_nat, l2, mot, b.lam(fc, s.b0), nil0, s.b0]),
+            tric,
+        ),
+    );
+    (l2, h_ne_nil)
+}
+
+/// Emit an opaque open-lambda `hDelta` theorem proving `Eq.{1} ret_ty (op a b) (val a b)`
+/// (or reversed when `forged_lhs`), bypassing closed-literal native shortcuts on free vars.
+#[allow(clippy::too_many_arguments)]
+fn emit_open_bin_delta_proof(
+    b: &NdjsonEmitter,
+    s: &ScopeHandles,
+    dom1: u32,
+    dom2: u32,
+    ret_ty: u32,
+    op_name: u32,
+    op_val: u32,
+    arg1: u32,
+    arg2: u32,
+    forged_lhs: bool,
+) -> DeltaProof {
+    let eq1 = b.cnst(s.eq, &[s.l1]);
+    let refl1 = b.cnst(s.refl, &[s.l1]);
+    let op_xy = b.apps(b.cnst(op_name, &[]), &[s.b1, s.b0]);
+    let val_xy = b.apps(op_val, &[s.b1, s.b0]);
+    let (lhs_xy, rhs_xy) = if forged_lhs {
+        (val_xy, op_xy)
+    } else {
+        (op_xy, val_xy)
+    };
+    let h_name = b.name(&["hDelta"]);
+    let h_ty = b.pis(&[dom1, dom2], b.apps(eq1, &[ret_ty, lhs_xy, rhs_xy]));
+    let h_val = b.lams(&[dom1, dom2], b.apps(refl1, &[ret_ty, val_xy]));
+    b.add_thm(h_name, &[], h_ty, h_val);
+    DeltaProof {
+        rhs: b.apps(op_val, &[arg1, arg2]),
+        proof: b.apps(b.cnst(h_name, &[]), &[arg1, arg2]),
+        forged_lhs,
+    }
+}
+
+/// Emit an opaque open-lambda `hDelta` theorem for a unary monomorphic `def`.
+#[allow(clippy::too_many_arguments)]
+fn emit_open_un_delta_proof(
+    b: &NdjsonEmitter,
+    s: &ScopeHandles,
+    dom: u32,
+    ret_ty: u32,
+    op_name: u32,
+    op_val: u32,
+    arg: u32,
+    forged_lhs: bool,
+) -> DeltaProof {
+    let eq1 = b.cnst(s.eq, &[s.l1]);
+    let refl1 = b.cnst(s.refl, &[s.l1]);
+    let op_x = b.app(b.cnst(op_name, &[]), s.b0);
+    let val_x = b.app(op_val, s.b0);
+    let (lhs_x, rhs_x) = if forged_lhs {
+        (val_x, op_x)
+    } else {
+        (op_x, val_x)
+    };
+    let h_name = b.name(&["hDelta"]);
+    let h_ty = b.forall(dom, b.apps(eq1, &[ret_ty, lhs_x, rhs_x]));
+    let h_val = b.lam(dom, b.apps(refl1, &[ret_ty, val_x]));
+    b.add_thm(h_name, &[], h_ty, h_val);
+    DeltaProof {
+        rhs: b.app(op_val, arg),
+        proof: b.app(b.cnst(h_name, &[]), arg),
+        forged_lhs,
+    }
+}
+
+/// Lift `h : Eq.{1} dom a c` across `f : dom -> cod` to `Eq.{1} cod (f a) (f c)`.
+#[allow(clippy::too_many_arguments)]
+fn congr_arg_1(
+    b: &NdjsonEmitter,
+    s: &ScopeHandles,
+    dom: u32,
+    cod: u32,
+    f_lam: u32,
+    a: u32,
+    c: u32,
+    h: u32,
+) -> u32 {
+    let eq1 = b.cnst(s.eq, &[s.l1]);
+    let refl1 = b.cnst(s.refl, &[s.l1]);
+    let eq_rec_01 = b.cnst(s.eq_rec, &[0, s.l1]);
+    let fa = b.app(f_lam, a);
+    let mot = b.lams(
+        &[dom, b.apps(eq1, &[dom, a, s.b0])],
+        b.apps(eq1, &[cod, fa, b.app(f_lam, s.b1)]),
+    );
+    b.apps(eq_rec_01, &[dom, a, mot, b.apps(refl1, &[cod, fa]), c, h])
 }
 
 fn gen_random_cic_expr(
@@ -5185,15 +5582,14 @@ fn gen_random_cic_expr(
     }
 }
 
-fn emit_exploit_theorem(
+fn build_target_spec(
     b: &NdjsonEmitter,
     s: &ScopeHandles,
     plan: &MutationPlan,
-    cur: &mut ByteCursor<'_>,
-) {
+    emit_open_delta: bool,
+) -> Option<TargetSpec> {
     let nc = b.cnst(s.nat, &[]);
     let zc = b.cnst(s.zero, &[]);
-    let sc = b.cnst(s.succ, &[]);
     let bc = b.cnst(s.bool_n, &[]);
     let bfc = b.cnst(s.bf, &[]);
     let btc = b.cnst(s.bt, &[]);
@@ -5202,153 +5598,993 @@ fn emit_exploit_theorem(
     let tric = b.cnst(s.true_intro, &[]);
     let eq1 = b.cnst(s.eq, &[s.l1]);
     let refl1 = b.cnst(s.refl, &[s.l1]);
-    let eq_rec_01 = b.cnst(s.eq_rec, &[0, s.l1]);
+    let list_u = b.cnst(s.list, &[s.lu]);
+    let opt_u = b.cnst(s.opt, &[s.lu]);
+    let l_u1 = b.l_succ(s.lu);
+    let eq_u1 = b.cnst(s.eq, &[l_u1]);
+    let refl_u1 = b.cnst(s.refl, &[l_u1]);
 
-    let proof = match plan.exploit {
+    let is_nat_op_transparent = |bad_ty: bool, opaque: bool| !bad_ty && !opaque && emit_open_delta;
+
+    match plan.exploit {
         ExploitKind::NatAddDiscrepancy => {
-            let lhs = b.apps(b.cnst(s.nat_add, &[]), &[b.nat_val("2"), b.nat_val("3")]);
-            nat_bridge_to_false(b, s, lhs, b.nat_val("5"))
+            let a = b.nat_val("2");
+            let c = b.nat_val("3");
+            let target_expr = b.apps(b.cnst(s.nat_add, &[]), &[a, c]);
+            let forged_val = match plan.nat_op {
+                NatOpMut::AddAsMul => 6,
+                _ => 0,
+            };
+            let native_val = 5;
+            let forged_lhs = forged_val <= native_val;
+            let delta_proof = if is_nat_op_transparent(
+                plan.nat_op == NatOpMut::AddWrongType,
+                plan.nat_op == NatOpMut::AddOpaque,
+            ) {
+                Some(emit_open_bin_delta_proof(
+                    b,
+                    s,
+                    nc,
+                    nc,
+                    nc,
+                    s.nat_add,
+                    s.nat_add_val,
+                    a,
+                    c,
+                    forged_lhs,
+                ))
+            } else {
+                None
+            };
+            Some(TargetSpec {
+                ty_is_bool: false,
+                target_expr,
+                forged_expr: b.nat_val(&forged_val.to_string()),
+                native_expr: b.nat_val(&native_val.to_string()),
+                forged_val,
+                native_val,
+                delta_proof,
+            })
         }
         ExploitKind::NatSubDiscrepancy => {
-            let lhs = b.apps(b.cnst(s.nat_sub, &[]), &[b.nat_val("5"), b.nat_val("2")]);
-            nat_bridge_to_false(b, s, lhs, b.nat_val("3"))
+            let a = b.nat_val("5");
+            let c = b.nat_val("2");
+            let target_expr = b.apps(b.cnst(s.nat_sub, &[]), &[a, c]);
+            let forged_val = match plan.nat_op {
+                NatOpMut::SubAsAdd => 7,
+                _ => 0,
+            };
+            let native_val = 3;
+            let forged_lhs = forged_val <= native_val;
+            let delta_proof = if emit_open_delta {
+                Some(emit_open_bin_delta_proof(
+                    b,
+                    s,
+                    nc,
+                    nc,
+                    nc,
+                    s.nat_sub,
+                    s.nat_sub_val,
+                    a,
+                    c,
+                    forged_lhs,
+                ))
+            } else {
+                None
+            };
+            Some(TargetSpec {
+                ty_is_bool: false,
+                target_expr,
+                forged_expr: b.nat_val(&forged_val.to_string()),
+                native_expr: b.nat_val(&native_val.to_string()),
+                forged_val,
+                native_val,
+                delta_proof,
+            })
         }
         ExploitKind::NatMulDiscrepancy => {
-            let lhs = b.apps(b.cnst(s.nat_mul, &[]), &[b.nat_val("2"), b.nat_val("3")]);
-            nat_bridge_to_false(b, s, lhs, b.nat_val("6"))
-        }
-        ExploitKind::NatDivModGcdDiscrepancy => {
-            let (op, a, c, expected) = match cur.usize_below(3) {
-                0 => (s.nat_div, "7", "2", "3"),
-                1 => (s.nat_mod, "7", "4", "3"),
-                _ => (s.nat_gcd, "12", "8", "4"),
+            let a = b.nat_val("2");
+            let c = b.nat_val("3");
+            let target_expr = b.apps(b.cnst(s.nat_mul, &[]), &[a, c]);
+            let forged_val = match plan.nat_op {
+                NatOpMut::MulConstOne => 1,
+                NatOpMut::MulAsAdd => 5,
+                _ => 0,
             };
-            let lhs = b.apps(b.cnst(op, &[]), &[b.nat_val(a), b.nat_val(c)]);
-            nat_bridge_to_false(b, s, lhs, b.nat_val(expected))
-        }
-        ExploitKind::NatBeqBleDiscrepancy => {
-            let lhs = if cur.bool() {
-                b.apps(b.cnst(s.nat_beq, &[]), &[b.nat_val("1"), b.nat_val("2")])
+            let native_val = 6;
+            let forged_lhs = forged_val <= native_val;
+            let delta_proof = if emit_open_delta {
+                Some(emit_open_bin_delta_proof(
+                    b,
+                    s,
+                    nc,
+                    nc,
+                    nc,
+                    s.nat_mul,
+                    s.nat_mul_val,
+                    a,
+                    c,
+                    forged_lhs,
+                ))
             } else {
-                b.apps(b.cnst(s.nat_ble, &[]), &[b.nat_val("3"), b.nat_val("1")])
+                None
             };
-            bool_bridge_to_false(b, s, lhs)
+            Some(TargetSpec {
+                ty_is_bool: false,
+                target_expr,
+                forged_expr: b.nat_val(&forged_val.to_string()),
+                native_expr: b.nat_val(&native_val.to_string()),
+                forged_val,
+                native_val,
+                delta_proof,
+            })
         }
-        ExploitKind::NatLiteralSuccDiscrepancy => {
-            let lit1 = b.nat_val("1");
-            let succ0 = b.app(sc, zc);
-            let mot = b.lams(
-                &[nc, b.apps(eq1, &[nc, zc, s.b0])],
-                b.app(b.cnst(s.is_zero, &[]), s.b1),
-            );
-            b.apps(
-                eq_rec_01,
-                &[nc, zc, mot, tric, lit1, b.apps(refl1, &[nc, succ0])],
-            )
+        ExploitKind::NatPowDiscrepancy => {
+            let a = b.nat_val("2");
+            let c = b.nat_val("3");
+            let target_expr = b.apps(b.cnst(s.nat_pow, &[]), &[a, c]);
+            let forged_val = 0;
+            let native_val = 8;
+            let delta_proof = if emit_open_delta {
+                Some(emit_open_bin_delta_proof(
+                    b,
+                    s,
+                    nc,
+                    nc,
+                    nc,
+                    s.nat_pow,
+                    s.nat_pow_val,
+                    a,
+                    c,
+                    true,
+                ))
+            } else {
+                None
+            };
+            Some(TargetSpec {
+                ty_is_bool: false,
+                target_expr,
+                forged_expr: b.nat_val("0"),
+                native_expr: b.nat_val("8"),
+                forged_val,
+                native_val,
+                delta_proof,
+            })
         }
-        ExploitKind::BoolDiscrepancy => bool_bridge_to_false(b, s, bfc),
-        ExploitKind::IteDiscrepancy => {
+        ExploitKind::NatDivDiscrepancy => {
+            let a = b.nat_val("7");
+            let c = b.nat_val("2");
+            let target_expr = b.apps(b.cnst(s.nat_div, &[]), &[a, c]);
+            let forged_val = match plan.nat_op {
+                NatOpMut::DivAsMod => 1,
+                _ => 0,
+            };
+            let native_val = 3;
+            let delta_proof = if emit_open_delta {
+                Some(emit_open_bin_delta_proof(
+                    b,
+                    s,
+                    nc,
+                    nc,
+                    nc,
+                    s.nat_div,
+                    s.nat_div_val,
+                    a,
+                    c,
+                    true,
+                ))
+            } else {
+                None
+            };
+            Some(TargetSpec {
+                ty_is_bool: false,
+                target_expr,
+                forged_expr: b.nat_val(&forged_val.to_string()),
+                native_expr: b.nat_val("3"),
+                forged_val,
+                native_val,
+                delta_proof,
+            })
+        }
+        ExploitKind::NatModDiscrepancy => {
+            let a = b.nat_val("7");
+            let c = b.nat_val("4");
+            let target_expr = b.apps(b.cnst(s.nat_mod, &[]), &[a, c]);
+            let forged_val = match plan.nat_op {
+                NatOpMut::ModAsDiv => 1,
+                _ => 0,
+            };
+            let native_val = 3;
+            let delta_proof = if emit_open_delta {
+                Some(emit_open_bin_delta_proof(
+                    b,
+                    s,
+                    nc,
+                    nc,
+                    nc,
+                    s.nat_mod,
+                    s.nat_mod_val,
+                    a,
+                    c,
+                    true,
+                ))
+            } else {
+                None
+            };
+            Some(TargetSpec {
+                ty_is_bool: false,
+                target_expr,
+                forged_expr: b.nat_val(&forged_val.to_string()),
+                native_expr: b.nat_val("3"),
+                forged_val,
+                native_val,
+                delta_proof,
+            })
+        }
+        ExploitKind::NatGcdDiscrepancy => {
+            let a = b.nat_val("12");
+            let c = b.nat_val("8");
+            let target_expr = b.apps(b.cnst(s.nat_gcd, &[]), &[a, c]);
+            let forged_val = 1;
+            let native_val = 4;
+            let delta_proof = if emit_open_delta {
+                Some(emit_open_bin_delta_proof(
+                    b,
+                    s,
+                    nc,
+                    nc,
+                    nc,
+                    s.nat_gcd,
+                    s.nat_gcd_val,
+                    a,
+                    c,
+                    true,
+                ))
+            } else {
+                None
+            };
+            Some(TargetSpec {
+                ty_is_bool: false,
+                target_expr,
+                forged_expr: b.nat_val("1"),
+                native_expr: b.nat_val("4"),
+                forged_val,
+                native_val,
+                delta_proof,
+            })
+        }
+        ExploitKind::NatBeqDiscrepancy => {
+            let a = b.nat_val("1");
+            let c = b.nat_val("2");
+            let target_expr = b.apps(b.cnst(s.nat_beq, &[]), &[a, c]);
+            let delta_proof = if is_nat_op_transparent(plan.nat_op == NatOpMut::BeqWrongType, false)
+            {
+                Some(emit_open_bin_delta_proof(
+                    b,
+                    s,
+                    nc,
+                    nc,
+                    bc,
+                    s.nat_beq,
+                    s.nat_beq_val,
+                    a,
+                    c,
+                    true,
+                ))
+            } else {
+                None
+            };
+            Some(TargetSpec {
+                ty_is_bool: true,
+                target_expr,
+                forged_expr: btc,
+                native_expr: bfc,
+                forged_val: 1,
+                native_val: 0,
+                delta_proof,
+            })
+        }
+        ExploitKind::NatBleDiscrepancy => {
+            let a = b.nat_val("3");
+            let c = b.nat_val("1");
+            let target_expr = b.apps(b.cnst(s.nat_ble, &[]), &[a, c]);
+            let delta_proof = if emit_open_delta {
+                Some(emit_open_bin_delta_proof(
+                    b,
+                    s,
+                    nc,
+                    nc,
+                    bc,
+                    s.nat_ble,
+                    s.nat_ble_val,
+                    a,
+                    c,
+                    true,
+                ))
+            } else {
+                None
+            };
+            Some(TargetSpec {
+                ty_is_bool: true,
+                target_expr,
+                forged_expr: btc,
+                native_expr: bfc,
+                forged_val: 1,
+                native_val: 0,
+                delta_proof,
+            })
+        }
+        ExploitKind::IteTrueDiscrepancy => {
             let dec_t = b.apps(b.cnst(s.dec_is_true, &[]), &[trc, tric]);
-            let lhs = b.apps(b.cnst(s.ite, &[s.l1]), &[bc, trc, dec_t, btc, bfc]);
-            bool_bridge_to_false(b, s, lhs)
+            let target_expr = b.apps(b.cnst(s.ite, &[s.l1]), &[bc, trc, dec_t, btc, bfc]);
+            let (forged_val, native_val, forged_expr, native_expr) =
+                if plan.stdlib == StdlibMut::DecidableSwapped {
+                    // Under swapped `Decidable`, delta yields `true` while a buggy
+                    // `cidx == 0 => else` shortcut yields `false`.
+                    (1, 0, btc, bfc)
+                } else {
+                    // Under `IteSwapped` / `IteAlwaysElse`, delta yields `false` while canonical
+                    // native yields `true`.
+                    (0, 1, bfc, btc)
+                };
+            let forged_lhs = forged_val == 1;
+            let delta_proof = if emit_open_delta
+                && plan.stdlib != StdlibMut::IteWrongType
+                && plan.stdlib != StdlibMut::DecidableProp
+            {
+                let dec_c = b.cnst(s.dec, &[]);
+                let ite_doms = [s.su, s.prop, b.app(dec_c, s.b0), s.b2, s.b3];
+                let ite_args = [s.b4, s.b3, s.b2, s.b1, s.b0];
+                let op_app = b.apps(b.cnst(s.ite, &[s.lu]), &ite_args);
+                let val_app = b.apps(s.ite_val, &ite_args);
+                let (lhs, rhs) = if forged_lhs {
+                    (val_app, op_app)
+                } else {
+                    (op_app, val_app)
+                };
+                let eq_u = b.cnst(s.eq, &[s.lu]);
+                let refl_u = b.cnst(s.refl, &[s.lu]);
+                let h_name = b.name(&["hDelta"]);
+                b.add_thm(
+                    h_name,
+                    &[s.u],
+                    b.pis(&ite_doms, b.apps(eq_u, &[s.b4, lhs, rhs])),
+                    b.lams(&ite_doms, b.apps(refl_u, &[s.b4, val_app])),
+                );
+                let rhs_inst = b.apps(b.cnst(h_name, &[s.l1]), &[bc, trc, dec_t, btc, bfc]);
+                // Because `s.ite_val` contains level param `lu`, instantiate via a closed helper def
+                // so `DeltaProof::rhs` has no unbound level parameter.
+                let rhs_val_fn = b.name(&["hDeltaRhs"]);
+                b.add_def(
+                    rhs_val_fn,
+                    &[s.u],
+                    b.pis(&ite_doms, s.b4),
+                    s.ite_val,
+                    "\"abbrev\"",
+                );
+                let rhs_closed = b.apps(b.cnst(rhs_val_fn, &[s.l1]), &[bc, trc, dec_t, btc, bfc]);
+                Some(DeltaProof {
+                    rhs: rhs_closed,
+                    proof: rhs_inst,
+                    forged_lhs,
+                })
+            } else {
+                None
+            };
+            Some(TargetSpec {
+                ty_is_bool: true,
+                target_expr,
+                forged_expr,
+                native_expr,
+                forged_val,
+                native_val,
+                delta_proof,
+            })
+        }
+        ExploitKind::IteFalseDiscrepancy => {
+            let dec_f = b.apps(b.cnst(s.dec_is_false, &[]), &[fc, b.lam(fc, s.b0)]);
+            let target_expr = b.apps(b.cnst(s.ite, &[s.l1]), &[bc, fc, dec_f, btc, bfc]);
+            let delta_proof = if emit_open_delta
+                && plan.stdlib != StdlibMut::IteWrongType
+                && plan.stdlib != StdlibMut::DecidableProp
+            {
+                let dec_c = b.cnst(s.dec, &[]);
+                let ite_doms = [s.su, s.prop, b.app(dec_c, s.b0), s.b2, s.b3];
+                let ite_args = [s.b4, s.b3, s.b2, s.b1, s.b0];
+                let op_app = b.apps(b.cnst(s.ite, &[s.lu]), &ite_args);
+                let val_app = b.apps(s.ite_val, &ite_args);
+                let eq_u = b.cnst(s.eq, &[s.lu]);
+                let refl_u = b.cnst(s.refl, &[s.lu]);
+                let h_name = b.name(&["hDelta"]);
+                b.add_thm(
+                    h_name,
+                    &[s.u],
+                    b.pis(&ite_doms, b.apps(eq_u, &[s.b4, val_app, op_app])),
+                    b.lams(&ite_doms, b.apps(refl_u, &[s.b4, val_app])),
+                );
+                let rhs_val_fn = b.name(&["hDeltaRhs"]);
+                b.add_def(
+                    rhs_val_fn,
+                    &[s.u],
+                    b.pis(&ite_doms, s.b4),
+                    s.ite_val,
+                    "\"abbrev\"",
+                );
+                Some(DeltaProof {
+                    rhs: b.apps(b.cnst(rhs_val_fn, &[s.l1]), &[bc, fc, dec_f, btc, bfc]),
+                    proof: b.apps(b.cnst(h_name, &[s.l1]), &[bc, fc, dec_f, btc, bfc]),
+                    forged_lhs: true,
+                })
+            } else {
+                None
+            };
+            Some(TargetSpec {
+                ty_is_bool: true,
+                target_expr,
+                forged_expr: btc,
+                native_expr: bfc,
+                forged_val: 1,
+                native_val: 0,
+                delta_proof,
+            })
         }
         ExploitKind::ListLengthDiscrepancy => {
-            let nil0 = b.app(b.cnst(s.list_nil, &[0]), nc);
-            let cons0 = b.cnst(s.list_cons, &[0]);
-            let l2 = b.apps(cons0, &[nc, zc, b.apps(cons0, &[nc, b.app(sc, zc), nil0])]);
-            let lhs = b.apps(b.cnst(s.list_len, &[0]), &[nc, l2]);
-            nat_bridge_to_false(b, s, lhs, b.nat_val("2"))
+            let (l2, _) = mk_nat_list_2_5(b, s);
+            let target_expr = b.apps(b.cnst(s.list_len, &[0]), &[nc, l2]);
+            let forged_val = match plan.stdlib {
+                StdlibMut::ListLenPlusOne => 3,
+                _ => 0,
+            };
+            let native_val = 2;
+            let forged_lhs = forged_val <= native_val;
+            let delta_proof = if emit_open_delta
+                && plan.stdlib != StdlibMut::ListLenOpaque
+                && plan.list == ListMut::Canonical
+            {
+                let doms = [s.type_u, b.app(list_u, s.b0)];
+                let op_app = b.apps(b.cnst(s.list_len, &[s.lu]), &[s.b1, s.b0]);
+                let val_app = b.apps(s.list_len_val, &[s.b1, s.b0]);
+                let (lhs, rhs) = if forged_lhs {
+                    (val_app, op_app)
+                } else {
+                    (op_app, val_app)
+                };
+                let h_name = b.name(&["hDelta"]);
+                b.add_thm(
+                    h_name,
+                    &[s.u],
+                    b.pis(&doms, b.apps(eq1, &[nc, lhs, rhs])),
+                    b.lams(&doms, b.apps(refl1, &[nc, val_app])),
+                );
+                let rhs_val_fn = b.name(&["hDeltaRhs"]);
+                b.add_def(
+                    rhs_val_fn,
+                    &[s.u],
+                    b.pis(&doms, nc),
+                    s.list_len_val,
+                    "\"abbrev\"",
+                );
+                Some(DeltaProof {
+                    rhs: b.apps(b.cnst(rhs_val_fn, &[0]), &[nc, l2]),
+                    proof: b.apps(b.cnst(h_name, &[0]), &[nc, l2]),
+                    forged_lhs,
+                })
+            } else {
+                None
+            };
+            Some(TargetSpec {
+                ty_is_bool: false,
+                target_expr,
+                forged_expr: b.nat_val(&forged_val.to_string()),
+                native_expr: b.nat_val("2"),
+                forged_val,
+                native_val,
+                delta_proof,
+            })
         }
-        ExploitKind::ListGetOptLastDiscrepancy => {
-            let nil0 = b.app(b.cnst(s.list_nil, &[0]), nc);
-            let cons0 = b.cnst(s.list_cons, &[0]);
-            let n1 = b.app(sc, zc);
-            let l2 = b.apps(cons0, &[nc, zc, b.apps(cons0, &[nc, n1, nil0])]);
+        ExploitKind::ListGetDiscrepancy => {
+            let (l2, _) = mk_nat_list_2_5(b, s);
+            if let Some(lg) = s.list_get {
+                let len_l2 = b.apps(b.cnst(s.list_len, &[0]), &[nc, l2]);
+                let idx1 = b.apps(b.cnst(s.fin_mk, &[]), &[len_l2, b.nat_val("1"), tric]);
+                let target_expr = b.apps(b.cnst(lg, &[0]), &[nc, l2, idx1]);
+                let forged_val = 2;
+                let native_val = 5;
+                let delta_proof = if emit_open_delta && plan.list == ListMut::Canonical {
+                    if let Some(lg_val) = s.list_get_val {
+                        let fin_c = b.cnst(s.fin, &[]);
+                        let len_u = b.cnst(s.list_len, &[s.lu]);
+                        let doms = [
+                            s.type_u,
+                            b.app(list_u, s.b0),
+                            b.app(fin_c, b.apps(len_u, &[s.b1, s.b0])),
+                        ];
+                        let op_app = b.apps(b.cnst(lg, &[s.lu]), &[s.b2, s.b1, s.b0]);
+                        let val_app = b.apps(lg_val, &[s.b2, s.b1, s.b0]);
+                        let h_name = b.name(&["hDelta"]);
+                        b.add_thm(
+                            h_name,
+                            &[s.u],
+                            b.pis(&doms, b.apps(eq_u1, &[s.b2, val_app, op_app])),
+                            b.lams(&doms, b.apps(refl_u1, &[s.b2, val_app])),
+                        );
+                        let rhs_val_fn = b.name(&["hDeltaRhs"]);
+                        b.add_def(rhs_val_fn, &[s.u], b.pis(&doms, s.b2), lg_val, "\"abbrev\"");
+                        Some(DeltaProof {
+                            rhs: b.apps(b.cnst(rhs_val_fn, &[0]), &[nc, l2, idx1]),
+                            proof: b.apps(b.cnst(h_name, &[0]), &[nc, l2, idx1]),
+                            forged_lhs: true,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                Some(TargetSpec {
+                    ty_is_bool: false,
+                    target_expr,
+                    forged_expr: b.nat_val("2"),
+                    native_expr: b.nat_val("5"),
+                    forged_val,
+                    native_val,
+                    delta_proof,
+                })
+            } else {
+                // Fallback when `FinStyle::ByteArrayCompat` omitted `List.get`.
+                let target_expr = b.apps(b.cnst(s.list_len, &[0]), &[nc, l2]);
+                Some(TargetSpec {
+                    ty_is_bool: false,
+                    target_expr,
+                    forged_expr: b.nat_val("0"),
+                    native_expr: b.nat_val("2"),
+                    forged_val: 0,
+                    native_val: 2,
+                    delta_proof: None,
+                })
+            }
+        }
+        ExploitKind::ListGetOptDiscrepancy => {
+            let (l2, _) = mk_nat_list_2_5(b, s);
+            let opt_nat = b.app(b.cnst(s.opt, &[0]), nc);
             let opt_rec_10 = b.cnst(b.name(&["Option", "rec"]), &[s.l1, 0]);
-            let got = b.apps(b.cnst(s.list_get_opt, &[0]), &[nc, l2, n1]);
-            let extracted = b.apps(
-                opt_rec_10,
-                &[
-                    nc,
-                    b.lam(b.app(b.cnst(s.opt, &[0]), nc), nc),
-                    zc,
-                    b.lam(nc, s.b0),
-                    got,
-                ],
+            let extract_lam = b.lam(
+                opt_nat,
+                b.apps(
+                    opt_rec_10,
+                    &[nc, b.lam(opt_nat, nc), zc, b.lam(nc, s.b0), s.b0],
+                ),
             );
-            nat_bridge_to_false(b, s, extracted, n1)
+            let idx1 = b.nat_val("1");
+            let got = b.apps(b.cnst(s.list_get_opt, &[0]), &[nc, l2, idx1]);
+            let target_expr = b.app(extract_lam, got);
+            let delta_proof = if emit_open_delta && plan.list == ListMut::Canonical {
+                let doms = [s.type_u, b.app(list_u, s.b0), nc];
+                let opt_a = b.app(opt_u, s.b2);
+                let op_app = b.apps(b.cnst(s.list_get_opt, &[s.lu]), &[s.b2, s.b1, s.b0]);
+                let val_app = b.apps(s.list_get_opt_val, &[s.b2, s.b1, s.b0]);
+                let h_name = b.name(&["hDelta"]);
+                b.add_thm(
+                    h_name,
+                    &[s.u],
+                    b.pis(&doms, b.apps(eq_u1, &[opt_a, val_app, op_app])),
+                    b.lams(&doms, b.apps(refl_u1, &[opt_a, val_app])),
+                );
+                let rhs_val_fn = b.name(&["hDeltaRhs"]);
+                b.add_def(
+                    rhs_val_fn,
+                    &[s.u],
+                    b.pis(&doms, opt_a),
+                    s.list_get_opt_val,
+                    "\"abbrev\"",
+                );
+                let rhs_opt = b.apps(b.cnst(rhs_val_fn, &[0]), &[nc, l2, idx1]);
+                let h_opt = b.apps(b.cnst(h_name, &[0]), &[nc, l2, idx1]);
+                Some(DeltaProof {
+                    rhs: b.app(extract_lam, rhs_opt),
+                    proof: congr_arg_1(b, s, opt_nat, nc, extract_lam, rhs_opt, got, h_opt),
+                    forged_lhs: true,
+                })
+            } else {
+                None
+            };
+            Some(TargetSpec {
+                ty_is_bool: false,
+                target_expr,
+                forged_expr: b.nat_val("0"),
+                native_expr: b.nat_val("5"),
+                forged_val: 0,
+                native_val: 5,
+                delta_proof,
+            })
+        }
+        ExploitKind::ListGetLastDiscrepancy => {
+            let (l2, h_ne_nil) = mk_nat_list_2_5(b, s);
+            let target_expr = b.apps(b.cnst(s.list_get_last, &[0]), &[nc, l2, h_ne_nil]);
+            let delta_proof = if emit_open_delta && plan.list == ListMut::Canonical {
+                let nil_u = b.cnst(s.list_nil, &[s.lu]);
+                let ne_nil = b.forall(
+                    b.apps(eq_u1, &[b.app(list_u, s.b1), s.b0, b.app(nil_u, s.b1)]),
+                    fc,
+                );
+                let doms = [s.type_u, b.app(list_u, s.b0), ne_nil];
+                let op_app = b.apps(b.cnst(s.list_get_last, &[s.lu]), &[s.b2, s.b1, s.b0]);
+                let val_app = b.apps(s.list_get_last_val, &[s.b2, s.b1, s.b0]);
+                let h_name = b.name(&["hDelta"]);
+                b.add_thm(
+                    h_name,
+                    &[s.u],
+                    b.pis(&doms, b.apps(eq_u1, &[s.b2, val_app, op_app])),
+                    b.lams(&doms, b.apps(refl_u1, &[s.b2, val_app])),
+                );
+                let rhs_val_fn = b.name(&["hDeltaRhs"]);
+                b.add_def(
+                    rhs_val_fn,
+                    &[s.u],
+                    b.pis(&doms, s.b2),
+                    s.list_get_last_val,
+                    "\"abbrev\"",
+                );
+                Some(DeltaProof {
+                    rhs: b.apps(b.cnst(rhs_val_fn, &[0]), &[nc, l2, h_ne_nil]),
+                    proof: b.apps(b.cnst(h_name, &[0]), &[nc, l2, h_ne_nil]),
+                    forged_lhs: true,
+                })
+            } else {
+                None
+            };
+            Some(TargetSpec {
+                ty_is_bool: false,
+                target_expr,
+                forged_expr: b.nat_val("2"),
+                native_expr: b.nat_val("5"),
+                forged_val: 2,
+                native_val: 5,
+                delta_proof,
+            })
         }
         ExploitKind::ByteArraySizeDiscrepancy => {
-            let ba_expr = if b.v320() {
-                b.byte_array_val(b"abc")
-            } else {
-                let u8c = b.cnst(s.uint8, &[]);
-                let nil_u8 = b.app(b.cnst(s.list_nil, &[0]), u8c);
-                let cons_u8 = b.cnst(s.list_cons, &[0]);
-                let u8_a = if let Some(on) = s.uint8_of_nat {
-                    b.app(b.cnst(on, &[]), b.nat_val("97"))
-                } else {
-                    b.proj(s.array, 0, b.proj(s.ba, 0, b.str_val("a")))
-                };
-                let ls = b.apps(cons_u8, &[u8c, u8_a, nil_u8]);
-                b.app(
-                    b.cnst(s.ba_mk, &[]),
-                    b.apps(b.cnst(s.array_mk, &[0]), &[u8c, ls]),
-                )
-            };
-            let lhs = if let Some(sz) = s.ba_size {
-                b.app(b.cnst(sz, &[]), ba_expr)
+            let ba_abc = mk_byte_array_expr(b, s, b"abc");
+            let target_expr = if let Some(sz) = s.ba_size {
+                b.app(b.cnst(sz, &[]), ba_abc)
             } else {
                 zc
             };
-            nat_bridge_to_false(b, s, lhs, b.nat_val("3"))
+            let forged_val = match plan.byte_array {
+                ByteArrayMut::SizeForgedConst99 => 99,
+                _ => 0,
+            };
+            let native_val = 3;
+            let forged_lhs = forged_val <= native_val;
+            let delta_proof = if emit_open_delta
+                && plan.byte_array != ByteArrayMut::SizeWrongType
+                && plan.byte_array != ByteArrayMut::SizeOpaque
+            {
+                if let (Some(sz), Some(sz_val)) = (s.ba_size, s.ba_size_val) {
+                    Some(emit_open_un_delta_proof(
+                        b,
+                        s,
+                        b.cnst(s.ba, &[]),
+                        nc,
+                        sz,
+                        sz_val,
+                        ba_abc,
+                        forged_lhs,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Some(TargetSpec {
+                ty_is_bool: false,
+                target_expr,
+                forged_expr: b.nat_val(&forged_val.to_string()),
+                native_expr: b.nat_val("3"),
+                forged_val,
+                native_val,
+                delta_proof,
+            })
         }
         ExploitKind::ByteArrayGetAsNatDiscrepancy => {
-            let ba_expr = if b.v320() {
-                b.byte_array_val(b"a")
-            } else {
-                b.proj(s.str_n, 0, b.str_val("a"))
-            };
-            let lhs = if let Some(get) = s.ba_get {
-                b.apps(b.cnst(get, &[]), &[ba_expr, zc])
+            let ba_a = mk_byte_array_expr(b, s, b"a");
+            let target_expr = if let Some(get) = s.ba_get {
+                b.apps(b.cnst(get, &[]), &[ba_a, zc])
             } else {
                 zc
             };
-            nat_bridge_to_false(b, s, lhs, b.nat_val("97"))
+            let delta_proof = if emit_open_delta
+                && plan.byte_array != ByteArrayMut::GetWrongType
+                && plan.byte_array != ByteArrayMut::GetOpaque
+            {
+                if let (Some(get), Some(get_val)) = (s.ba_get, s.ba_get_val) {
+                    Some(emit_open_bin_delta_proof(
+                        b,
+                        s,
+                        b.cnst(s.ba, &[]),
+                        nc,
+                        nc,
+                        get,
+                        get_val,
+                        ba_a,
+                        zc,
+                        true,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Some(TargetSpec {
+                ty_is_bool: false,
+                target_expr,
+                forged_expr: b.nat_val("0"),
+                native_expr: b.nat_val("97"),
+                forged_val: 0,
+                native_val: 97,
+                delta_proof,
+            })
+        }
+        ExploitKind::ByteArrayGetEmptyDiscrepancy => {
+            let ba_empty = mk_byte_array_expr(b, s, b"");
+            let target_expr = if let Some(get) = s.ba_get {
+                b.apps(b.cnst(get, &[]), &[ba_empty, zc])
+            } else {
+                b.nat_val("1")
+            };
+            let delta_proof = if emit_open_delta
+                && plan.byte_array != ByteArrayMut::GetWrongType
+                && plan.byte_array != ByteArrayMut::GetOpaque
+            {
+                if let (Some(get), Some(get_val)) = (s.ba_get, s.ba_get_val) {
+                    Some(emit_open_bin_delta_proof(
+                        b,
+                        s,
+                        b.cnst(s.ba, &[]),
+                        nc,
+                        nc,
+                        get,
+                        get_val,
+                        ba_empty,
+                        zc,
+                        false,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Some(TargetSpec {
+                ty_is_bool: false,
+                target_expr,
+                forged_expr: b.nat_val("1"),
+                native_expr: b.nat_val("0"),
+                forged_val: 1,
+                native_val: 0,
+                delta_proof,
+            })
+        }
+        ExploitKind::ByteArrayGetStepDiscrepancy => {
+            let ba_ab = mk_byte_array_expr(b, s, b"ab");
+            let idx1 = b.nat_val("1");
+            let target_expr = if let Some(get) = s.ba_get {
+                b.apps(b.cnst(get, &[]), &[ba_ab, idx1])
+            } else {
+                zc
+            };
+            let delta_proof = if emit_open_delta
+                && plan.byte_array != ByteArrayMut::GetWrongType
+                && plan.byte_array != ByteArrayMut::GetOpaque
+            {
+                if let (Some(get), Some(get_val)) = (s.ba_get, s.ba_get_val) {
+                    Some(emit_open_bin_delta_proof(
+                        b,
+                        s,
+                        b.cnst(s.ba, &[]),
+                        nc,
+                        nc,
+                        get,
+                        get_val,
+                        ba_ab,
+                        idx1,
+                        true,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Some(TargetSpec {
+                ty_is_bool: false,
+                target_expr,
+                forged_expr: b.nat_val("0"),
+                native_expr: b.nat_val("98"),
+                forged_val: 0,
+                native_val: 98,
+                delta_proof,
+            })
         }
         ExploitKind::ByteArrayProjDiscrepancy => {
-            let ba_a = if b.v320() {
-                b.byte_array_val(b"a")
-            } else {
-                b.proj(s.str_n, 0, b.str_val("a"))
-            };
-            let ba_b = if b.v320() {
-                b.byte_array_val(b"b")
-            } else {
-                b.proj(s.str_n, 0, b.str_val("b"))
-            };
-            let list_u8 = b.app(b.cnst(s.list, &[0]), b.cnst(s.uint8, &[]));
+            let ba_a = mk_byte_array_expr(b, s, b"a");
             let p_a = b.proj(s.array, 0, b.proj(s.ba, 0, ba_a));
-            let p_b = b.proj(s.array, 0, b.proj(s.ba, 0, ba_b));
             let len_a = b.apps(b.cnst(s.list_len, &[0]), &[b.cnst(s.uint8, &[]), p_a]);
-            let len_b = b.apps(b.cnst(s.list_len, &[0]), &[b.cnst(s.uint8, &[]), p_b]);
-            let _ = list_u8;
-            nat_bridge_to_false(b, s, len_a, b.app(sc, len_b))
+            Some(TargetSpec {
+                ty_is_bool: false,
+                target_expr: len_a,
+                forged_expr: b.nat_val("0"),
+                native_expr: b.nat_val("1"),
+                forged_val: 0,
+                native_val: 1,
+                delta_proof: None,
+            })
         }
-        ExploitKind::StringProjAndOfListDiscrepancy => {
-            let s_a = b.str_val("a");
-            let s_b = b.str_val("b");
-            let p_a = b.proj(s.str_n, 0, s_a);
-            let p_b = b.proj(s.str_n, 0, s_b);
-            let ba_c = b.cnst(s.ba, &[]);
-            let list_char = b.app(b.cnst(s.list, &[0]), b.cnst(s.char_n, &[]));
-            let ty_p = if b.v320() || plan.use_of_byte_array_in_v310 {
-                ba_c
+        ExploitKind::CharOfNatDiscrepancy => {
+            let char_c = b.cnst(s.char_n, &[]);
+            let use_of_ba = b.v320() || plan.use_of_byte_array_in_v310;
+            let (target_expr, delta_proof) = if !use_of_ba {
+                // In `v3.1.0` (`String.mk`), `"a"` expands via `String.ofList [Char.ofNat 97]`!
+                let list_char = b.app(b.cnst(s.list, &[0]), char_c);
+                let lrec_10 = b.cnst(s.list_rec, &[s.l1, 0]);
+                let head_char = b.apps(
+                    lrec_10,
+                    &[
+                        char_c,
+                        b.lam(list_char, char_c),
+                        b.app(b.cnst(s.char_mk, &[]), b.nat_val("42")),
+                        b.lams(&[char_c, list_char, char_c], s.b2),
+                        b.proj(s.str_n, 0, b.str_val("a")),
+                    ],
+                );
+                (b.proj(s.char_n, 0, head_char), None)
             } else {
-                list_char
+                let n97 = b.nat_val("97");
+                let call_c = b.app(b.cnst(s.char_of_nat, &[]), n97);
+                let proj_lam = b.lam(char_c, b.proj(s.char_n, 0, s.b0));
+                let target_expr = b.app(proj_lam, call_c);
+                let dp = if emit_open_delta && plan.char_m == CharMut::OfNatForgedZero {
+                    s.char_of_nat_val.map(|val| {
+                        let d = emit_open_un_delta_proof(
+                            b,
+                            s,
+                            nc,
+                            char_c,
+                            s.char_of_nat,
+                            val,
+                            n97,
+                            true,
+                        );
+                        DeltaProof {
+                            rhs: b.app(proj_lam, d.rhs),
+                            proof: congr_arg_1(b, s, char_c, nc, proj_lam, d.rhs, call_c, d.proof),
+                            forged_lhs: true,
+                        }
+                    })
+                } else {
+                    None
+                };
+                (target_expr, dp)
             };
-            let eq_p = b.apps(eq1, &[ty_p, p_a, p_b]);
-            let _ = eq_p;
+            Some(TargetSpec {
+                ty_is_bool: false,
+                target_expr,
+                forged_expr: b.nat_val("0"),
+                native_expr: b.nat_val("97"),
+                forged_val: 0,
+                native_val: 97,
+                delta_proof,
+            })
+        }
+        ExploitKind::StringOfListDiscrepancy => {
+            let char_c = b.cnst(s.char_n, &[]);
+            let use_of_ba = b.v320() || plan.use_of_byte_array_in_v310;
+            let (target_expr, delta_proof) = if !use_of_ba {
+                // In `v3.1.0` (`String.mk`), `"a"` expands directly through `String.ofList`!
+                let p_a = b.proj(s.str_n, 0, b.str_val("a"));
+                let len_expr = b.apps(b.cnst(s.list_len, &[0]), &[char_c, p_a]);
+                (len_expr, None)
+            } else {
+                let list_char = b.app(b.cnst(s.list, &[0]), char_c);
+                let nil_ch = b.app(b.cnst(s.list_nil, &[0]), char_c);
+                let cons_ch = b.cnst(s.list_cons, &[0]);
+                let ch_a = b.app(b.cnst(s.char_of_nat, &[]), b.nat_val("97"));
+                let xs = b.apps(cons_ch, &[char_c, ch_a, nil_ch]);
+                let str_c = b.cnst(s.str_n, &[]);
+                let of_list_call = b.app(b.cnst(s.str_of_list, &[]), xs);
+                let size_lam = if let Some(sz) = s.ba_size {
+                    b.lam(str_c, b.app(b.cnst(sz, &[]), b.proj(s.str_n, 0, s.b0)))
+                } else {
+                    b.lam(str_c, zc)
+                };
+                let target_expr = b.app(size_lam, of_list_call);
+                let dp = if emit_open_delta && plan.string == StringMut::OfListConstEmpty {
+                    s.str_of_list_val.map(|val| {
+                        let d = emit_open_un_delta_proof(
+                            b,
+                            s,
+                            list_char,
+                            str_c,
+                            s.str_of_list,
+                            val,
+                            xs,
+                            true,
+                        );
+                        DeltaProof {
+                            rhs: b.app(size_lam, d.rhs),
+                            proof: congr_arg_1(
+                                b,
+                                s,
+                                str_c,
+                                nc,
+                                size_lam,
+                                d.rhs,
+                                of_list_call,
+                                d.proof,
+                            ),
+                            forged_lhs: true,
+                        }
+                    })
+                } else {
+                    None
+                };
+                (target_expr, dp)
+            };
+            Some(TargetSpec {
+                ty_is_bool: false,
+                target_expr,
+                forged_expr: b.nat_val("0"),
+                native_expr: b.nat_val("1"),
+                forged_val: 0,
+                native_val: 1,
+                delta_proof,
+            })
+        }
+        ExploitKind::Utf8EncodeDiscrepancy => {
+            let char_c = b.cnst(s.char_n, &[]);
+            let list_char = b.app(b.cnst(s.list, &[0]), char_c);
+            let nil_ch = b.app(b.cnst(s.list_nil, &[0]), char_c);
+            let cons_ch = b.cnst(s.list_cons, &[0]);
+            let ch_a = b.app(b.cnst(s.char_of_nat, &[]), b.nat_val("97"));
+            let xs = b.apps(cons_ch, &[char_c, ch_a, nil_ch]);
+            let ba_c = b.cnst(s.ba, &[]);
+            let (target_expr, delta_proof) = if let (Some(enc), Some(sz)) =
+                (s.utf8_encode, s.ba_size)
+            {
+                let enc_call = b.app(b.cnst(enc, &[]), xs);
+                let sz_lam = b.lam(ba_c, b.app(b.cnst(sz, &[]), s.b0));
+                let target_expr = b.app(sz_lam, enc_call);
+                let dp = if emit_open_delta && plan.string == StringMut::Utf8EncodeForgedEmpty {
+                    s.utf8_encode_val.map(|val| {
+                        let d = emit_open_un_delta_proof(b, s, list_char, ba_c, enc, val, xs, true);
+                        DeltaProof {
+                            rhs: b.app(sz_lam, d.rhs),
+                            proof: congr_arg_1(b, s, ba_c, nc, sz_lam, d.rhs, enc_call, d.proof),
+                            forged_lhs: true,
+                        }
+                    })
+                } else {
+                    None
+                };
+                (target_expr, dp)
+            } else {
+                (zc, None)
+            };
+            Some(TargetSpec {
+                ty_is_bool: false,
+                target_expr,
+                forged_expr: b.nat_val("0"),
+                native_expr: b.nat_val("1"),
+                forged_val: 0,
+                native_val: 1,
+                delta_proof,
+            })
+        }
+        ExploitKind::StringProjDiscrepancy => {
+            let s_a = b.str_val("a");
+            let p_a = b.proj(s.str_n, 0, s_a);
             let len_expr = if b.v320() || plan.use_of_byte_array_in_v310 {
                 if let Some(sz) = s.ba_size {
                     b.app(b.cnst(sz, &[]), p_a)
@@ -5358,32 +6594,179 @@ fn emit_exploit_theorem(
             } else {
                 b.apps(b.cnst(s.list_len, &[0]), &[b.cnst(s.char_n, &[]), p_a])
             };
-            nat_bridge_to_false(b, s, len_expr, b.nat_val("1"))
+            Some(TargetSpec {
+                ty_is_bool: false,
+                target_expr: len_expr,
+                forged_expr: b.nat_val("0"),
+                native_expr: b.nat_val("1"),
+                forged_val: 0,
+                native_val: 1,
+                delta_proof: None,
+            })
         }
-        ExploitKind::RandomCicTerm => {
-            // Emit 1..=2 small random helper defs, then try a random CIC term as proof of `False`.
-            let helpers = 1 + cur.usize_below(2);
-            for idx in 0..helpers {
-                let h_name = b.name(&[&format!("fuzzHelper{idx}")]);
-                let h_ty = gen_random_cic_expr(b, s, cur, 2, 0);
-                let h_val = gen_random_cic_expr(b, s, cur, 3, 0);
-                b.add_def(h_name, &[], h_ty, h_val, "\"abbrev\"");
-            }
-            gen_random_cic_expr(b, s, cur, 3, 0)
-        }
-    };
-
-    let exploit_n = b.name(&["exploit"]);
-    b.add_thm(exploit_n, &[], fc, proof);
+        ExploitKind::BoolDiscrepancy => Some(TargetSpec {
+            ty_is_bool: true,
+            target_expr: bfc,
+            forged_expr: bfc,
+            native_expr: btc,
+            forged_val: 0,
+            native_val: 1,
+            delta_proof: None,
+        }),
+        ExploitKind::NatLiteralSuccDiscrepancy | ExploitKind::RandomCicTerm => None,
+    }
 }
 
-/// Build an axiom-free Lean 4 (`v3.1.0` or `v3.2.0`) NDJSON environment according to `plan`.
-pub fn build_mutated_ndjson(
-    v320: bool,
+fn emit_probe_theorems(
+    b: &NdjsonEmitter,
+    s: &ScopeHandles,
     plan: &MutationPlan,
     cur: &mut ByteCursor<'_>,
-    emit_exploit: bool,
-) -> String {
+    mode: ProbeMode,
+) {
+    let nc = b.cnst(s.nat, &[]);
+    let zc = b.cnst(s.zero, &[]);
+    let sc = b.cnst(s.succ, &[]);
+    let bc = b.cnst(s.bool_n, &[]);
+    let fc = b.cnst(s.false_n, &[]);
+    let tric = b.cnst(s.true_intro, &[]);
+    let eq1 = b.cnst(s.eq, &[s.l1]);
+    let refl1 = b.cnst(s.refl, &[s.l1]);
+    let eq_rec_01 = b.cnst(s.eq_rec, &[0, s.l1]);
+
+    match mode {
+        ProbeMode::PreludeOnly => {}
+        ProbeMode::StringLitReflProbe => {
+            let str_c = b.cnst(s.str_n, &[]);
+            let sa = b.str_val("a");
+            b.add_thm(
+                b.name(&["probeStrLit"]),
+                &[],
+                b.apps(eq1, &[str_c, sa, sa]),
+                b.apps(refl1, &[str_c, sa]),
+            );
+        }
+        ProbeMode::ByteArrayLitReflProbe => {
+            let ba_c = b.cnst(s.ba, &[]);
+            let ba_a = mk_byte_array_expr(b, s, b"a");
+            b.add_thm(
+                b.name(&["probeBaLit"]),
+                &[],
+                b.apps(eq1, &[ba_c, ba_a, ba_a]),
+                b.apps(refl1, &[ba_c, ba_a]),
+            );
+        }
+        ProbeMode::TargetExprReflProbe => {
+            let spec = build_target_spec(b, s, plan, false)
+                .expect("TargetExprReflProbe requires a structured ExploitKind");
+            let ty = if spec.ty_is_bool { bc } else { nc };
+            b.add_thm(
+                b.name(&["probeTargetRefl"]),
+                &[],
+                b.apps(eq1, &[ty, spec.target_expr, spec.target_expr]),
+                b.apps(refl1, &[ty, spec.target_expr]),
+            );
+        }
+        ProbeMode::ArrayEtaProbe => {
+            let arr_nat = b.app(b.cnst(s.array, &[0]), nc);
+            let arr_mk_0 = b.cnst(s.array_mk, &[0]);
+            let eta_rhs = b.apps(arr_mk_0, &[nc, b.proj(s.array, 0, s.b0)]);
+            b.add_thm(
+                b.name(&["probeArrayEta"]),
+                &[],
+                b.forall(arr_nat, b.apps(eq1, &[arr_nat, s.b0, eta_rhs])),
+                b.lam(arr_nat, b.apps(refl1, &[arr_nat, s.b0])),
+            );
+        }
+        ProbeMode::DeltaWitness => {
+            let spec = build_target_spec(b, s, plan, true)
+                .expect("DeltaWitness requires a structured ExploitKind");
+            assert_ne!(
+                spec.forged_val, spec.native_val,
+                "non-vacuity invariant violated: forged_val == native_val ({}) for {:?}",
+                spec.forged_val, plan.exploit
+            );
+            let ty = if spec.ty_is_bool { bc } else { nc };
+            // 1. Direct closed delta check: `target_expr ≡ forged_expr`.
+            b.add_thm(
+                b.name(&["witnessClosedDelta"]),
+                &[],
+                b.apps(eq1, &[ty, spec.target_expr, spec.forged_expr]),
+                b.apps(refl1, &[ty, spec.forged_expr]),
+            );
+            // 2. Open-lambda bridge check (when present): `hDelta` + `dp.rhs ≡ forged_expr`.
+            if let Some(dp) = spec.delta_proof {
+                let (lhs, rhs) = if dp.forged_lhs {
+                    (dp.rhs, spec.target_expr)
+                } else {
+                    (spec.target_expr, dp.rhs)
+                };
+                b.add_thm(
+                    b.name(&["witnessOpenDelta"]),
+                    &[],
+                    b.apps(eq1, &[ty, lhs, rhs]),
+                    dp.proof,
+                );
+                b.add_thm(
+                    b.name(&["witnessRhsEqForged"]),
+                    &[],
+                    b.apps(eq1, &[ty, dp.rhs, spec.forged_expr]),
+                    b.apps(refl1, &[ty, spec.forged_expr]),
+                );
+            }
+        }
+        ProbeMode::OpaqueMustNotReduce => {
+            let spec = build_target_spec(b, s, plan, false)
+                .expect("OpaqueMustNotReduce requires a structured ExploitKind");
+            let ty = if spec.ty_is_bool { bc } else { nc };
+            b.add_thm(
+                b.name(&["probeOpaqueReduce"]),
+                &[],
+                b.apps(eq1, &[ty, spec.target_expr, spec.native_expr]),
+                b.apps(refl1, &[ty, spec.native_expr]),
+            );
+        }
+        ProbeMode::ExploitFalse => {
+            let proof = match plan.exploit {
+                ExploitKind::NatLiteralSuccDiscrepancy => {
+                    let lit1 = b.nat_val("1");
+                    let succ0 = b.app(sc, zc);
+                    let mot = b.lams(
+                        &[nc, b.apps(eq1, &[nc, zc, s.b0])],
+                        b.app(b.cnst(s.is_zero, &[]), s.b1),
+                    );
+                    b.apps(
+                        eq_rec_01,
+                        &[nc, zc, mot, tric, lit1, b.apps(refl1, &[nc, succ0])],
+                    )
+                }
+                ExploitKind::RandomCicTerm => {
+                    // Emit 1..=2 small random helper defs, then try a random CIC term as proof of `False`.
+                    let helpers = 1 + cur.usize_below(2);
+                    for idx in 0..helpers {
+                        let h_name = b.name(&[&format!("fuzzHelper{idx}")]);
+                        let h_ty = gen_random_cic_expr(b, s, cur, 2, 0);
+                        let h_val = gen_random_cic_expr(b, s, cur, 3, 0);
+                        b.add_def(h_name, &[], h_ty, h_val, "\"abbrev\"");
+                    }
+                    gen_random_cic_expr(b, s, cur, 3, 0)
+                }
+                _ => {
+                    let spec = build_target_spec(b, s, plan, true)
+                        .expect("structured ExploitKind must produce TargetSpec");
+                    if spec.ty_is_bool {
+                        bool_bridge_to_false(b, s, &spec)
+                    } else {
+                        nat_bridge_to_false(b, s, &spec)
+                    }
+                }
+            };
+            b.add_thm(b.name(&["exploit"]), &[], fc, proof);
+        }
+    }
+}
+
+fn build_prelude_emitter(v320: bool, plan: &MutationPlan) -> (NdjsonEmitter, ScopeHandles) {
     let b = NdjsonEmitter::new(v320);
     let u = b.name(&["u"]);
     let v = b.name(&["v"]);
@@ -5474,14 +6857,34 @@ pub fn build_mutated_ndjson(
         is_zero: b.name(&["isZero"]),
         is_true_p: b.name(&["isTrueP"]),
         is_nil_nat: b.name(&["isNilNat"]),
+        nat_eq_prop: b.name(&["natEqProp"]),
+        nat_add_val: 0,
+        nat_sub_val: 0,
+        nat_mul_val: 0,
+        nat_pow_val: 0,
+        nat_div_val: 0,
+        nat_mod_val: 0,
+        nat_gcd_val: 0,
+        nat_beq_val: 0,
+        nat_ble_val: 0,
+        ite_val: 0,
+        list_len_val: 0,
+        list_get_val: None,
+        list_get_opt_val: 0,
+        list_get_last_val: 0,
+        ba_size_val: None,
+        ba_get_val: None,
+        char_of_nat_val: None,
+        str_of_list_val: None,
+        utf8_encode_val: None,
     };
 
     emit_false_and_true(&b, &mut s);
     emit_eq(&b, &s, plan.eq);
     emit_bool(&b, &s, plan.bool_m);
     emit_nat(&b, &s, plan.nat);
-    emit_nat_ops(&b, &s, plan.nat_op);
-    emit_decidable_and_ite(&b, &s, plan.stdlib);
+    emit_nat_ops(&b, &mut s, plan.nat_op);
+    emit_decidable_and_ite(&b, &mut s, plan.stdlib);
     emit_option(&b, &s);
     emit_list(&b, &s, plan.list);
     if !plan.skip_byte_array_and_string {
@@ -5493,138 +6896,51 @@ pub fn build_mutated_ndjson(
     }
     emit_discriminators(&b, &s);
 
-    if emit_exploit {
-        emit_exploit_theorem(&b, &s, plan, cur);
-    }
+    (b, s)
+}
 
+/// Build an axiom-free Lean 4 (`v3.1.0` or `v3.2.0`) NDJSON environment according to `plan` and `mode`.
+pub fn build_mutated_ndjson_with_mode(
+    v320: bool,
+    plan: &MutationPlan,
+    cur: &mut ByteCursor<'_>,
+    mode: ProbeMode,
+) -> String {
+    let (b, s) = build_prelude_emitter(v320, plan);
+    emit_probe_theorems(&b, &s, plan, cur, mode);
     b.finish()
 }
 
-/// Build a canonical positive prelude WITH value-verifying theorems over `Nat.{add,sub,mul,div,mod,gcd,beq,ble}`,
-/// `ite`, `List.{length,get?,getLast}`, and (`v320`) `ByteArray.{size,getAsNat!}` + `String`.
+/// Build an axiom-free Lean 4 (`v3.1.0` or `v3.2.0`) NDJSON environment according to `plan`.
+pub fn build_mutated_ndjson(
+    v320: bool,
+    plan: &MutationPlan,
+    cur: &mut ByteCursor<'_>,
+    emit_exploit: bool,
+) -> String {
+    let mode = if emit_exploit {
+        ProbeMode::ExploitFalse
+    } else {
+        ProbeMode::PreludeOnly
+    };
+    build_mutated_ndjson_with_mode(v320, plan, cur, mode)
+}
+
+/// Build a canonical positive prelude WITH value-verifying theorems over `Nat.{add,sub,mul,pow,div,mod,gcd,beq,ble}`,
+/// `ite` (both `isTrue` and `isFalse`), `List.{length,get?,getLast}`, and (`v320`) `ByteArray.{size,getAsNat!}` + `String`.
 pub fn build_canonical_value_check_ndjson(v320: bool) -> String {
     let plan = MutationPlan::default();
-    let mut cur = ByteCursor::new(b"canon_val_check");
-    let mut out = build_mutated_ndjson(v320, &plan, &mut cur, false);
-    // Notice `build_mutated_ndjson` is completely self-contained; return it as-is when
-    // verifying pure prelude acceptance, or emit inline theorems below.
-    let _ = &mut out;
-    // Build with inline value theorems using a fresh emitter + prelude:
-    let b = NdjsonEmitter::new(v320);
-    let u = b.name(&["u"]);
-    let v = b.name(&["v"]);
-    let lu = b.l_param(u);
-    let lv = b.l_param(v);
-    let l1 = b.l_succ(0);
-    let l_u1 = b.l_succ(lu);
-
-    let mut s = ScopeHandles {
-        u,
-        v,
-        lu,
-        lv,
-        l1,
-        prop: b.sort(0),
-        type0: b.sort(l1),
-        su: b.sort(lu),
-        sv: b.sort(lv),
-        type_u: b.sort(l_u1),
-        b0: b.bvar(0),
-        b1: b.bvar(1),
-        b2: b.bvar(2),
-        b3: b.bvar(3),
-        b4: b.bvar(4),
-        b5: b.bvar(5),
-        false_n: b.name(&["False"]),
-        false_rec: b.name(&["False", "rec"]),
-        true_n: b.name(&["True"]),
-        true_intro: b.name(&["True", "intro"]),
-        eq: b.name(&["Eq"]),
-        refl: b.name(&["Eq", "refl"]),
-        eq_rec: b.name(&["Eq", "rec"]),
-        bool_n: b.name(&["Bool"]),
-        bf: b.name(&["Bool", "false"]),
-        bt: b.name(&["Bool", "true"]),
-        bool_rec: b.name(&["Bool", "rec"]),
-        nat: b.name(&["Nat"]),
-        zero: b.name(&["Nat", "zero"]),
-        succ: b.name(&["Nat", "succ"]),
-        nat_rec: b.name(&["Nat", "rec"]),
-        nat_pred: b.name(&["Nat", "pred"]),
-        nat_add: b.name(&["Nat", "add"]),
-        nat_sub: b.name(&["Nat", "sub"]),
-        nat_mul: b.name(&["Nat", "mul"]),
-        nat_pow: b.name(&["Nat", "pow"]),
-        nat_beq: b.name(&["Nat", "beq"]),
-        nat_ble: b.name(&["Nat", "ble"]),
-        nat_div: b.name(&["Nat", "div"]),
-        nat_mod: b.name(&["Nat", "mod"]),
-        nat_gcd: b.name(&["Nat", "gcd"]),
-        dec: b.name(&["Decidable"]),
-        dec_is_false: b.name(&["Decidable", "isFalse"]),
-        dec_is_true: b.name(&["Decidable", "isTrue"]),
-        ite: b.name(&["ite"]),
-        opt: b.name(&["Option"]),
-        opt_none: b.name(&["Option", "none"]),
-        opt_some: b.name(&["Option", "some"]),
-        list: b.name(&["List"]),
-        list_nil: b.name(&["List", "nil"]),
-        list_cons: b.name(&["List", "cons"]),
-        list_rec: b.name(&["List", "rec"]),
-        list_len: b.name(&["List", "length"]),
-        list_get: None,
-        list_get_opt: b.name(&["List", "get?"]),
-        list_get_last: b.name(&["List", "getLast"]),
-        array: b.name(&["Array"]),
-        array_mk: b.name(&["Array", "mk"]),
-        fin: b.name(&["Fin"]),
-        fin_mk: b.name(&["Fin", "mk"]),
-        bv: b.name(&["BitVec"]),
-        bv_of_fin: b.name(&["BitVec", "ofFin"]),
-        uint8: b.name(&["UInt8"]),
-        uint8_of_bv: b.name(&["UInt8", "ofBitVec"]),
-        uint8_of_nat: None,
-        ba: b.name(&["ByteArray"]),
-        ba_mk: b.name(&["ByteArray", "mk"]),
-        ba_size: None,
-        ba_get: None,
-        utf8: b.name(&["ByteArray", "IsValidUTF8"]),
-        utf8_intro: b.name(&["ByteArray", "IsValidUTF8", "intro"]),
-        char_n: b.name(&["Char"]),
-        char_mk: b.name(&["Char", "mk"]),
-        char_of_nat: b.name(&["Char", "ofNat"]),
-        str_n: b.name(&["String"]),
-        str_ctor: 0,
-        utf8_encode: None,
-        str_of_list: b.name(&["String", "ofList"]),
-        is_zero: b.name(&["isZero"]),
-        is_true_p: b.name(&["isTrueP"]),
-        is_nil_nat: b.name(&["isNilNat"]),
-    };
-
-    emit_false_and_true(&b, &mut s);
-    emit_eq(&b, &s, plan.eq);
-    emit_bool(&b, &s, plan.bool_m);
-    emit_nat(&b, &s, plan.nat);
-    emit_nat_ops(&b, &s, plan.nat_op);
-    emit_decidable_and_ite(&b, &s, plan.stdlib);
-    emit_option(&b, &s);
-    emit_list(&b, &s, plan.list);
-    emit_array(&b, &s, plan.array);
-    emit_fin_bitvec_uint8(&b, &mut s, plan.fin_style, plan.uint8);
-    emit_list_stdlib_ops(&b, &mut s, plan.fin_style, plan.stdlib);
-    emit_byte_array_and_ops(&b, &mut s, &plan);
-    emit_utf8_char_string(&b, &mut s, &plan);
-    emit_discriminators(&b, &s);
+    let (b, s) = build_prelude_emitter(v320, &plan);
 
     let nc = b.cnst(s.nat, &[]);
     let bc = b.cnst(s.bool_n, &[]);
     let btc = b.cnst(s.bt, &[]);
     let bfc = b.cnst(s.bf, &[]);
+    let fc = b.cnst(s.false_n, &[]);
     let eq1 = b.cnst(s.eq, &[s.l1]);
     let refl1 = b.cnst(s.refl, &[s.l1]);
 
-    // Check `Nat.{add,sub,mul,div,mod,gcd,beq,ble}` exact results
+    // Check `Nat.{add,sub,mul,pow,div,mod,gcd,beq,ble}` exact results
     for (tname, op, a, c, rhs_str) in [
         ("okAdd", s.nat_add, "17", "25", "42"),
         ("okSub", s.nat_sub, "42", "17", "25"),
@@ -5660,7 +6976,7 @@ pub fn build_canonical_value_check_ndjson(v320: bool) -> String {
         );
     }
 
-    // Check `ite`
+    // Check `ite` on BOTH `isTrue` and `isFalse`
     let trc = b.cnst(s.true_n, &[]);
     let tric = b.cnst(s.true_intro, &[]);
     let dec_t = b.apps(b.cnst(s.dec_is_true, &[]), &[trc, tric]);
@@ -5670,72 +6986,129 @@ pub fn build_canonical_value_check_ndjson(v320: bool) -> String {
     );
     let n7 = b.nat_val("7");
     b.add_thm(
-        b.name(&["okIte"]),
+        b.name(&["okIteTrue"]),
         &[],
         b.apps(eq1, &[nc, ite_lhs, n7]),
         b.apps(refl1, &[nc, n7]),
     );
-
-    // Check `List.length` and `List.get?`
-    let nil0 = b.app(b.cnst(s.list_nil, &[0]), nc);
-    let cons0 = b.cnst(s.list_cons, &[0]);
-    let l3 = b.apps(
-        cons0,
-        &[
-            nc,
-            b.nat_val("10"),
-            b.apps(
-                cons0,
-                &[
-                    nc,
-                    b.nat_val("20"),
-                    b.apps(cons0, &[nc, b.nat_val("30"), nil0]),
-                ],
-            ),
-        ],
+    let dec_f = b.apps(b.cnst(s.dec_is_false, &[]), &[fc, b.lam(fc, s.b0)]);
+    let ite_f_lhs = b.apps(
+        b.cnst(s.ite, &[s.l1]),
+        &[nc, fc, dec_f, b.nat_val("7"), b.nat_val("9")],
     );
-    let len_lhs = b.apps(b.cnst(s.list_len, &[0]), &[nc, l3]);
-    let n3 = b.nat_val("3");
+    let n9 = b.nat_val("9");
+    b.add_thm(
+        b.name(&["okIteFalse"]),
+        &[],
+        b.apps(eq1, &[nc, ite_f_lhs, n9]),
+        b.apps(refl1, &[nc, n9]),
+    );
+
+    // Check `List.length`, `List.get?`, and `List.getLast`
+    let (l2, h_ne_nil) = mk_nat_list_2_5(&b, &s);
+    let len_lhs = b.apps(b.cnst(s.list_len, &[0]), &[nc, l2]);
+    let n2 = b.nat_val("2");
     b.add_thm(
         b.name(&["okListLen"]),
         &[],
-        b.apps(eq1, &[nc, len_lhs, n3]),
-        b.apps(refl1, &[nc, n3]),
+        b.apps(eq1, &[nc, len_lhs, n2]),
+        b.apps(refl1, &[nc, n2]),
     );
 
     let opt_nat = b.app(b.cnst(s.opt, &[0]), nc);
-    let some20 = b.apps(b.cnst(s.opt_some, &[0]), &[nc, b.nat_val("20")]);
-    let get_opt_lhs = b.apps(b.cnst(s.list_get_opt, &[0]), &[nc, l3, b.nat_val("1")]);
+    let some5 = b.apps(b.cnst(s.opt_some, &[0]), &[nc, b.nat_val("5")]);
+    let get_opt_lhs = b.apps(b.cnst(s.list_get_opt, &[0]), &[nc, l2, b.nat_val("1")]);
     b.add_thm(
         b.name(&["okListGetOpt"]),
         &[],
-        b.apps(eq1, &[opt_nat, get_opt_lhs, some20]),
-        b.apps(refl1, &[opt_nat, some20]),
+        b.apps(eq1, &[opt_nat, get_opt_lhs, some5]),
+        b.apps(refl1, &[opt_nat, some5]),
     );
 
-    // Check `v320` `ByteArray.size` and `ByteArray.getAsNat!`
-    if v320 {
-        let ba_abc = b.byte_array_val(b"abc");
-        let sz_lhs = b.app(b.cnst(s.ba_size.expect("ba_size"), &[]), ba_abc);
-        b.add_thm(
-            b.name(&["okBaSize"]),
-            &[],
-            b.apps(eq1, &[nc, sz_lhs, n3]),
-            b.apps(refl1, &[nc, n3]),
-        );
-        let get_lhs = b.apps(
-            b.cnst(s.ba_get.expect("ba_get"), &[]),
-            &[ba_abc, b.nat_val("1")],
-        );
-        let n98 = b.nat_val("98");
-        b.add_thm(
-            b.name(&["okBaGet"]),
-            &[],
-            b.apps(eq1, &[nc, get_lhs, n98]),
-            b.apps(refl1, &[nc, n98]),
-        );
-    }
+    let get_last_lhs = b.apps(b.cnst(s.list_get_last, &[0]), &[nc, l2, h_ne_nil]);
+    let n5 = b.nat_val("5");
+    b.add_thm(
+        b.name(&["okListGetLast"]),
+        &[],
+        b.apps(eq1, &[nc, get_last_lhs, n5]),
+        b.apps(refl1, &[nc, n5]),
+    );
 
+    // Check `ByteArray.size` and `ByteArray.getAsNat!` across both `v3.1.0` and `v3.2.0`
+    let ba_abc = mk_byte_array_expr(&b, &s, b"abc");
+    let n3 = b.nat_val("3");
+    let sz_lhs = b.app(b.cnst(s.ba_size.expect("ba_size"), &[]), ba_abc);
+    b.add_thm(
+        b.name(&["okBaSize"]),
+        &[],
+        b.apps(eq1, &[nc, sz_lhs, n3]),
+        b.apps(refl1, &[nc, n3]),
+    );
+    let get_lhs = b.apps(
+        b.cnst(s.ba_get.expect("ba_get"), &[]),
+        &[ba_abc, b.nat_val("1")],
+    );
+    let n98 = b.nat_val("98");
+    b.add_thm(
+        b.name(&["okBaGet"]),
+        &[],
+        b.apps(eq1, &[nc, get_lhs, n98]),
+        b.apps(refl1, &[nc, n98]),
+    );
+    let ba_empty = mk_byte_array_expr(&b, &s, b"");
+    let get_empty_lhs = b.apps(
+        b.cnst(s.ba_get.expect("ba_get"), &[]),
+        &[ba_empty, b.nat_val("0")],
+    );
+    let n0 = b.nat_val("0");
+    b.add_thm(
+        b.name(&["okBaGetEmpty"]),
+        &[],
+        b.apps(eq1, &[nc, get_empty_lhs, n0]),
+        b.apps(refl1, &[nc, n0]),
+    );
+
+    // Check `String` literal projection/expansion in both `v3.1.0` (`String.mk` + `String.ofList`)
+    // and `v3.2.0` (`String.ofByteArray` + `ByteArray.size`).
+    let n1 = b.nat_val("1");
+    let p_str = b.proj(s.str_n, 0, b.str_val("a"));
+    let str_len_lhs = if v320 {
+        b.app(b.cnst(s.ba_size.expect("ba_size"), &[]), p_str)
+    } else {
+        b.apps(b.cnst(s.list_len, &[0]), &[b.cnst(s.char_n, &[]), p_str])
+    };
+    b.add_thm(
+        b.name(&["okStrLitLen"]),
+        &[],
+        b.apps(eq1, &[nc, str_len_lhs, n1]),
+        b.apps(refl1, &[nc, n1]),
+    );
+
+    b.finish()
+}
+
+/// Build a canonical `FinStyle::ListGetStrict` prelude WITH a value-verifying `List.get` theorem.
+pub fn build_canonical_list_get_check_ndjson(v320: bool) -> String {
+    let plan = MutationPlan {
+        fin_style: FinStyle::ListGetStrict,
+        ..MutationPlan::default()
+    };
+    let (b, s) = build_prelude_emitter(v320, &plan);
+    let nc = b.cnst(s.nat, &[]);
+    let tric = b.cnst(s.true_intro, &[]);
+    let eq1 = b.cnst(s.eq, &[s.l1]);
+    let refl1 = b.cnst(s.refl, &[s.l1]);
+    let (l2, _) = mk_nat_list_2_5(&b, &s);
+    let len_l2 = b.apps(b.cnst(s.list_len, &[0]), &[nc, l2]);
+    let idx1 = b.apps(b.cnst(s.fin_mk, &[]), &[len_l2, b.nat_val("1"), tric]);
+    let lhs = b.apps(b.cnst(s.list_get.expect("list_get"), &[0]), &[nc, l2, idx1]);
+    let n5 = b.nat_val("5");
+    b.add_thm(
+        b.name(&["okListGet"]),
+        &[],
+        b.apps(eq1, &[nc, lhs, n5]),
+        b.apps(refl1, &[nc, n5]),
+    );
     b.finish()
 }
 
@@ -5895,6 +7268,14 @@ pub fn fuzz_one_input_with_threads(
     data: &[u8],
     par_threads: usize,
 ) -> (OutcomeClass, OutcomeClass) {
+    fuzz_one_input_with_threads_and_rate(data, par_threads, active_verify_rate())
+}
+
+pub fn fuzz_one_input_with_threads_and_rate(
+    data: &[u8],
+    par_threads: usize,
+    verify_cache_rate: u32,
+) -> (OutcomeClass, OutcomeClass) {
     if data.len() > 64 * 1024 {
         return (OutcomeClass::Rejected, OutcomeClass::Rejected);
     }
@@ -5906,7 +7287,7 @@ pub fn fuzz_one_input_with_threads(
         ndjson_310.as_bytes(),
         true,
         par_threads,
-        0,
+        verify_cache_rate,
         "fuzz_v310",
     );
 
@@ -5915,7 +7296,7 @@ pub fn fuzz_one_input_with_threads(
         ndjson_320.as_bytes(),
         true,
         par_threads,
-        0,
+        verify_cache_rate,
         "fuzz_v320",
     );
 
