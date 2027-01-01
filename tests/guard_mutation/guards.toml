@@ -2764,3 +2764,71 @@ replacement = '''                                                let in_scope_de
 target = "lib"
 positive_test = "accel_vm::compute::tests::template_try_dispatch_switch_fast_and_lam_fast_index"
 negative_test = "accel_vm::compute::tests::pr595_switch_rec_nat_op_respects_limit_and_decl_kind_def"
+
+[[guards]]
+id = "issue597_expr_uses_params_runtime_traverses_pi"
+category = "compute"
+file = "crates/flk-kernel/src/accel_vm/compute/template.rs"
+description = "expr_uses_params_runtime must traverse TAG_PI domain and body instead of skipping them"
+anchor = '''                TAG_PI => {
+                    stack.push((n.a(), depth));
+                    stack.push((n.b(), depth + 1));
+                }'''
+replacement = '''                TAG_PI => {}'''
+target = "lib"
+positive_test = "accel_vm::compute::tests::issue597_expr_uses_params_runtime_positive_prop_proof_self_rec_fuses"
+negative_test = "accel_vm::compute::tests::issue597_expr_uses_params_runtime_rejects_pi_nonprop_lam_domain_and_k_exploit"
+
+[[guards]]
+id = "issue597_expr_uses_params_runtime_rejects_nonprop_app"
+category = "compute"
+file = "crates/flk-kernel/src/accel_vm/compute/template.rs"
+description = "expr_uses_params_runtime must only skip ErasedKind::PropProof in TAG_APP, never NonProp Opaque/Axiom"
+anchor = '''                TAG_APP => {
+                    if self.classify_erased(e)? == ErasedKind::PropProof {
+                        continue;
+                    }
+                    stack.push((n.a(), depth));
+                    stack.push((n.b(), depth));
+                }'''
+replacement = '''                TAG_APP => {
+                    if self.check_erased(e)? {
+                        continue;
+                    }
+                    stack.push((n.a(), depth));
+                    stack.push((n.b(), depth));
+                }'''
+target = "lib"
+positive_test = "accel_vm::compute::tests::issue597_expr_uses_params_runtime_positive_prop_proof_self_rec_fuses"
+negative_test = "accel_vm::compute::tests::issue597_expr_uses_params_runtime_rejects_pi_nonprop_lam_domain_and_k_exploit"
+
+[[guards]]
+id = "issue597_expr_uses_params_runtime_traverses_lam_domain"
+category = "compute"
+file = "crates/flk-kernel/src/accel_vm/compute/template.rs"
+description = "expr_uses_params_runtime must traverse TAG_LAM binder domain n.a() in addition to body n.b()"
+anchor = '''                TAG_LAM => {
+                    stack.push((n.a(), depth));
+                    stack.push((n.b(), depth + 1));
+                }'''
+replacement = '''                TAG_LAM => stack.push((n.b(), depth + 1)),'''
+target = "lib"
+positive_test = "accel_vm::compute::tests::issue597_expr_uses_params_runtime_positive_prop_proof_self_rec_fuses"
+negative_test = "accel_vm::compute::tests::issue597_expr_uses_params_runtime_rejects_pi_nonprop_lam_domain_and_k_exploit"
+
+[[guards]]
+id = "issue597_try_compile_brec_on_checks_params_and_motive"
+category = "compute"
+file = "crates/flk-kernel/src/accel_vm/compute/template.rs"
+description = "try_compile_brec_on must verify inductive params and motive spine[..=np] do not depend on forbidden params"
+anchor = '''            for &se in &spine[..=np] {
+                if self.expr_uses_params_runtime(se, forbidden_bvar_mask)? {
+                    return None;
+                }
+            }
+            let f_expr = spine[f_pos_in_brec];'''
+replacement = '''            let _ = &spine[..=np];
+            let f_expr = spine[f_pos_in_brec];'''
+target = "lib"
+positive_test = "accel_vm::compute::tests::issue597_expr_uses_params_runtime_positive_prop_proof_self_rec_fuses"
+negative_test = "accel_vm::compute::tests::issue597_expr_uses_params_runtime_rejects_pi_nonprop_lam_domain_and_k_exploit"

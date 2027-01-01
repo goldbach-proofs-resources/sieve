@@ -2038,6 +2038,16 @@ impl<'a> Machine<'a> {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn test_expr_uses_params_runtime(
+        &mut self,
+        root: E,
+        forbidden_mask: u32,
+    ) -> Option<bool> {
+        let mut compiler = TemplateCompiler::new(self, 0, 0);
+        compiler.expr_uses_params_runtime(root, forbidden_mask)
+    }
+
     pub(super) fn compile_def_into_store(
         &mut self,
         name: Name,
@@ -2186,7 +2196,12 @@ pub(super) enum CompileBinding {
     InnerSelfRecCall(u16),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Erasure classification for expressions in the compute VM.
+///
+/// `PropProof` is strictly reserved for `Prop`-valued theorem proofs (subject to Lean 4 proof
+/// irrelevance), whereas `NonProp` covers compute-erased terms (`Sort`, `Pi`, `Opaque`, `Axiom`)
+/// that are NOT proof-irrelevant for definitional equality.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ErasedKind {
     None,
     NonProp,
@@ -5665,7 +5680,17 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         }
     }
 
-    /// True iff `root` has any runtime-reachable (non-erased) free `BVar` in `forbidden_mask`.
+    /// True iff `root` has any definitionally-relevant (non-`PropProof`) free `BVar` in
+    /// `forbidden_mask`.
+    ///
+    /// Soundness invariant (#597): recursive template fusion (`try_compile_self_rec`,
+    /// `try_compile_brec_on`, `try_compile_inner_self_rec_arm`) rewrites recursive calls to
+    /// re-enter `self.root_name` with updated `major_param` / `extra_param_slots`, which is
+    /// only definitionally sound when prefix arguments are invariant up to Lean 4 definitional
+    /// equality. Only strictly `Prop`-valued theorem proofs (`ErasedKind::PropProof`) may be
+    /// skipped by proof irrelevance; non-`Prop` compute-erased terms (`TAG_PI`, `TAG_LAM`
+    /// binder domains, `Opaque`, `Axiom`) MUST still be traversed so distinct calls never alias
+    /// the same `Cid` in `answers` / `same_endpoint`.
     fn expr_uses_params_runtime(&mut self, root: E, forbidden_mask: u32) -> Option<bool> {
         if (self.m.p.uses(root) & (forbidden_mask | HIGH_USE)) == 0 {
             return Some(false);
@@ -5680,7 +5705,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
             }
             let n = self.m.p.expr(e);
             match n.tag() {
-                TAG_SORT | TAG_PI | TAG_NAT | TAG_STR | TAG_BYTES | TAG_CONST => {}
+                TAG_SORT | TAG_NAT | TAG_STR | TAG_BYTES | TAG_CONST => {}
                 TAG_BVAR => {
                     let b = n.b();
                     if b >= depth {
@@ -5690,8 +5715,12 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                         }
                     }
                 }
+                TAG_PI => {
+                    stack.push((n.a(), depth));
+                    stack.push((n.b(), depth + 1));
+                }
                 TAG_APP => {
-                    if self.check_erased(e)? {
+                    if self.classify_erased(e)? == ErasedKind::PropProof {
                         continue;
                     }
                     stack.push((n.a(), depth));
@@ -5699,9 +5728,7 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                 }
                 TAG_PROJ => stack.push((n.b(), depth)),
                 TAG_LAM => {
-                    if self.check_erased(e)? {
-                        continue;
-                    }
+                    stack.push((n.a(), depth));
                     stack.push((n.b(), depth + 1));
                 }
                 TAG_LET => {
@@ -5952,6 +5979,11 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                 arm_extra_bindings.push(CompileBinding::Reg(slot));
             }
 
+            for &se in &spine[..=np] {
+                if self.expr_uses_params_runtime(se, forbidden_bvar_mask)? {
+                    return None;
+                }
+            }
             let f_expr = spine[f_pos_in_brec];
             if self.expr_uses_params_runtime(f_expr, forbidden_bvar_mask)? {
                 return None;

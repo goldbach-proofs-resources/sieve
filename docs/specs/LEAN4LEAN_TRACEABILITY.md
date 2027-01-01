@@ -116,7 +116,7 @@ cargo test --offline --locked --features force-iter -p flk-kernel --lib --releas
 # 4. Verify Ring 1 cache self-verification (`0` mismatches against Ring 0)
 cargo test --offline --locked --features verify-caches -p flk-kernel --lib --release
 
-# 5. Run full 145-guard mutation gate
+# 5. Run full 154-guard mutation gate
 python3 scripts/check_guard_mutation.py --jobs 4 --strict
 
 # 6. Run official Lean 4 C++ kernel .olean parity benchmark
