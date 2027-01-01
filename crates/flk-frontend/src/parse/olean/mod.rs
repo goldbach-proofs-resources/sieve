@@ -1,5 +1,7 @@
 //! Reader for Lean's little-endian, 64-bit compact-region module format.
 #[cfg(feature = "native-io")]
+pub mod cache;
+#[cfg(feature = "native-io")]
 pub mod discover;
 #[cfg(feature = "native-io")]
 pub mod fast;
@@ -1619,6 +1621,8 @@ struct Lower<'a, 'b> {
     pending_const_lvls: Vec<LevelId>,
     uncached_lvls: Vec<(u64, u32)>,
     sparse_ptrs: Vec<u64>,
+    skip_theorem_bodies: bool,
+    demoted_theorems: Vec<NameId>,
 }
 impl<'a, 'b> Lower<'a, 'b> {
     #[cfg(feature = "native-io")]
@@ -1641,6 +1645,8 @@ impl<'a, 'b> Lower<'a, 'b> {
             pending_const_lvls: Vec::with_capacity(8),
             uncached_lvls: Vec::with_capacity(8),
             sparse_ptrs: Vec::new(),
+            skip_theorem_bodies: false,
+            demoted_theorems: Vec::new(),
         }
     }
     fn new_with_scratch(
@@ -1673,6 +1679,8 @@ impl<'a, 'b> Lower<'a, 'b> {
             pending_const_lvls,
             uncached_lvls,
             sparse_ptrs,
+            skip_theorem_bodies: false,
+            demoted_theorems: Vec::new(),
         }
     }
     #[cfg(feature = "native-io")]
@@ -3286,13 +3294,25 @@ impl<'a, 'b> Lower<'a, 'b> {
                     all: self.names(f.at(3)?)?,
                 }
             }
-            2 => Decl::Theorem {
-                name,
-                level_params,
-                ty,
-                val: self.expr(f.at(1)?)?,
-                all: self.names(f.at(2)?)?,
-            },
+            2 => {
+                if self.skip_theorem_bodies {
+                    self.demoted_theorems.push(name);
+                    Decl::Axiom {
+                        name,
+                        level_params,
+                        ty,
+                        is_unsafe: false,
+                    }
+                } else {
+                    Decl::Theorem {
+                        name,
+                        level_params,
+                        ty,
+                        val: self.expr(f.at(1)?)?,
+                        all: self.names(f.at(2)?)?,
+                    }
+                }
+            }
             3 => Decl::Opaque {
                 name,
                 level_params,
@@ -3474,6 +3494,15 @@ pub(super) fn load_olean_into_arena_with_scratch(
     arena: &mut GlobalArena,
     scratch: &mut DecodeScratch,
 ) -> Result<OleanSummary> {
+    load_olean_into_arena_with_options(bytes, arena, scratch, false).map(|(sum, _)| sum)
+}
+
+pub(super) fn load_olean_into_arena_with_options(
+    bytes: &[u8],
+    arena: &mut GlobalArena,
+    scratch: &mut DecodeScratch,
+    skip_theorem_bodies: bool,
+) -> Result<(OleanSummary, Vec<NameId>)> {
     let mut regions = Regions::default();
     let root = regions.push_with_scratch(bytes, scratch)?;
     let regions = Arc::new(regions);
@@ -3495,14 +3524,15 @@ pub(super) fn load_olean_into_arena_with_scratch(
             );
             staged.copy_arena_id_from(arena);
             staged.format_version = arena.format_version.clone();
-            let summary = lower_module_with_scratch(&m, &mut staged, scratch)?;
+            let (summary, demoted) =
+                lower_module_with_options(&m, &mut staged, scratch, skip_theorem_bodies)?;
             *arena = staged;
-            return Ok(summary);
+            return Ok((summary, demoted));
         }
         let ckpt = arena.checkpoint();
         let saved_format_version = arena.format_version.clone();
-        match lower_module_with_scratch(&m, arena, scratch) {
-            Ok(summary) => Ok(summary),
+        match lower_module_with_options(&m, arena, scratch, skip_theorem_bodies) {
+            Ok(out) => Ok(out),
             Err(err) => {
                 arena.rollback(ckpt);
                 arena.format_version = saved_format_version;
@@ -3513,11 +3543,21 @@ pub(super) fn load_olean_into_arena_with_scratch(
     recycle_regions(regions, scratch);
     res
 }
+#[cfg(feature = "native-io")]
 fn lower_module_with_scratch(
     m: &OleanModule<'_>,
     arena: &mut GlobalArena,
     scratch: &mut DecodeScratch,
 ) -> Result<OleanSummary> {
+    lower_module_with_options(m, arena, scratch, false).map(|(sum, _)| sum)
+}
+
+fn lower_module_with_options(
+    m: &OleanModule<'_>,
+    arena: &mut GlobalArena,
+    scratch: &mut DecodeScratch,
+    skip_theorem_bodies: bool,
+) -> Result<(OleanSummary, Vec<NameId>)> {
     let mod_v320 = m.header.format_version >= 5;
     if arena.num_decls() > 0 || arena.format_version.is_some() {
         let arena_v320 = arena.format_version.as_deref() == Some("3.2.0");
@@ -3531,6 +3571,7 @@ fn lower_module_with_scratch(
     let before = arena.num_exprs();
     let ids = TypedIds::new_with_scratch(m, scratch);
     let mut l = Lower::new_with_scratch(m, arena, ids, m.budget, scratch);
+    l.skip_theorem_bodies = skip_theorem_bodies;
     let res = (|| {
         read_header(&mut l, m)?;
         let (decls, v320_flags) = decode_table(&mut l, m)?;
@@ -3538,11 +3579,15 @@ fn lower_module_with_scratch(
         if mod_v320 && l.arena.format_version.is_none() {
             l.arena.format_version = Some("3.2.0".into());
         }
-        Ok(OleanSummary {
-            constants: m.constants.len(),
-            expr_nodes: l.arena.num_exprs() - before,
-            imports: m.imports.len(),
-        })
+        let demoted = std::mem::take(&mut l.demoted_theorems);
+        Ok((
+            OleanSummary {
+                constants: m.constants.len(),
+                expr_nodes: l.arena.num_exprs() - before,
+                imports: m.imports.len(),
+            },
+            demoted,
+        ))
     })();
     l.recycle_into(scratch);
     res
@@ -3675,6 +3720,21 @@ pub(super) fn lower_private_parts_with_scratch(
     private: &[u8],
     scratch: &mut DecodeScratch,
 ) -> Result<(GlobalArena, usize, usize)> {
+    lower_private_parts_with_options(public, server, private, scratch, false)
+        .map(|(arena, constants, upgrades, _)| (arena, constants, upgrades))
+}
+
+#[cfg(feature = "native-io")]
+/// Like [`lower_private_parts_with_scratch`], optionally demoting `Decl::Theorem` proof
+/// bodies into safe `Decl::Axiom` stubs (returning their `NameId`s) for already-verified
+/// cached modules during incremental `.olean` checking.
+pub(super) fn lower_private_parts_with_options(
+    public: &[u8],
+    server: Option<&[u8]>,
+    private: &[u8],
+    scratch: &mut DecodeScratch,
+    skip_theorem_bodies: bool,
+) -> Result<(GlobalArena, usize, usize, Vec<NameId>)> {
     let mut regions = Regions::default();
     let public_root = regions.push_with_scratch(public, scratch)?;
     let server_root = if let Some(bytes) = server {
@@ -3708,7 +3768,11 @@ pub(super) fn lower_private_parts_with_scratch(
         let constants = public_mod.constants.len() + private_mod.constants.len();
         let mut arena = arena_for_module(
             public.len(),
-            private.len().saturating_sub(prefix),
+            if skip_theorem_bodies {
+                private.len().saturating_sub(prefix) / 3
+            } else {
+                private.len().saturating_sub(prefix)
+            },
             public_mod.constants.len().max(private_mod.constants.len()),
             public_mod.imports.len().max(private_mod.imports.len()),
             public_mod
@@ -3720,10 +3784,14 @@ pub(super) fn lower_private_parts_with_scratch(
         if public_mod.header.format_version >= 5 {
             arena.format_version = Some("3.2.0".into());
         }
-        if let Some(upgrades) =
-            lower_shared_with_scratch(&public_mod, &private_mod, &mut arena, scratch)?
-        {
-            return Ok((arena, constants, upgrades));
+        if let Some((upgrades, demoted)) = lower_shared_with_options(
+            &public_mod,
+            &private_mod,
+            &mut arena,
+            scratch,
+            skip_theorem_bodies,
+        )? {
+            return Ok((arena, constants, upgrades, demoted));
         }
         // Distinct wire objects may encode equivalent declarations, or a mutual inductive
         // block may be split/one-sided across public and private regions.
@@ -3748,7 +3816,7 @@ pub(super) fn lower_private_parts_with_scratch(
         );
         lower_module_with_scratch(&private_mod, &mut other, scratch)?;
         let upgrades = remap::reconcile(&mut arena, other)?;
-        Ok((arena, constants, upgrades))
+        Ok((arena, constants, upgrades, Vec::new()))
     })();
     recycle_regions(regions, scratch);
     res
@@ -3964,19 +4032,22 @@ fn lower_shared(
     arena: &mut GlobalArena,
 ) -> Result<Option<usize>> {
     let mut scratch = DecodeScratch::default();
-    lower_shared_with_scratch(public, full, arena, &mut scratch)
+    lower_shared_with_options(public, full, arena, &mut scratch, false)
+        .map(|opt| opt.map(|(u, _)| u))
 }
 
 #[cfg(feature = "native-io")]
-fn lower_shared_with_scratch(
+fn lower_shared_with_options(
     public: &OleanModule<'_>,
     full: &OleanModule<'_>,
     arena: &mut GlobalArena,
     scratch: &mut DecodeScratch,
-) -> Result<Option<usize>> {
+    skip_theorem_bodies: bool,
+) -> Result<Option<(usize, Vec<NameId>)>> {
     let ids = TypedIds::new_with_scratch(full, scratch);
     let mut l = Lower::new_with_scratch(public, arena, ids, public.budget, scratch);
-    let res = (|| -> Result<Option<usize>> {
+    l.skip_theorem_bodies = skip_theorem_bodies;
+    let res = (|| -> Result<Option<(usize, Vec<NameId>)>> {
         let _ = read_header(&mut l, public)?;
         let (decls, pub_v320) = decode_table(&mut l, public)?;
         let mut pointers: HashMap<_, _> = decls
@@ -4002,6 +4073,28 @@ fn lower_shared_with_scratch(
             let old = pointers.remove(&name);
             if old == Some(p) {
                 continue;
+            }
+            if old.is_some() && l.skip_theorem_bodies {
+                // Fast path for already-verified cached modules: public `Decl::Axiom` stub
+                // upgraded to `ConstantInfo::thmInfo` (tag 2) in `.olean.private`. Keep the
+                // public stub in place and mark it demoted without decoding its proof body.
+                if let Ok((2, outer, _)) = full.ctor(p) {
+                    if outer.iter().len() == 1 {
+                        if let Some(id) = l.arena.get_decl_id(name) {
+                            if matches!(
+                                l.arena.get_decl(id),
+                                Decl::Axiom {
+                                    is_unsafe: false,
+                                    ..
+                                }
+                            ) {
+                                l.demoted_theorems.push(name);
+                                upgraded += 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
             let (d, v320) = l.decl(p)?;
             if name != d.name() {
@@ -4078,7 +4171,8 @@ fn lower_shared_with_scratch(
             return Ok(None);
         }
         append_table(l.arena, additional, additional_v320)?;
-        Ok(Some(upgraded))
+        let demoted = std::mem::take(&mut l.demoted_theorems);
+        Ok(Some((upgraded, demoted)))
     })();
     l.recycle_into(scratch);
     res

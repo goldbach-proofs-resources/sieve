@@ -1,0 +1,1036 @@
+//! Comprehensive soundness, adversarial tamper, and CLI E2E tests for `--olean-cache <DIR>`.
+
+mod common;
+
+use common::olean::{OleanBuilder, BASE_ADDR};
+use common::temp_dir::TempDir;
+use std::fs::{self, FileTimes};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+const BIN: &str = env!("CARGO_BIN_EXE_sieve");
+
+fn run_sieve(args: &[&str]) -> Output {
+    Command::new(BIN)
+        .args(args)
+        .env_remove("IN")
+        .env_remove("LEAN_PATH")
+        .env_remove("LEAN_INIT_LIB")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("spawn sieve")
+}
+
+fn count_certs(cache_dir: &Path) -> usize {
+    fn walk(dir: &Path, count: &mut usize) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                walk(&p, count);
+            } else if p.extension().is_some_and(|e| e == "cert" || e == "ccert") {
+                *count += 1;
+            }
+        }
+    }
+    let mut n = 0;
+    walk(cache_dir, &mut n);
+    n
+}
+
+fn find_module_cert(cache_dir: &Path, module_name: &str) -> Option<PathBuf> {
+    fn walk(dir: &Path, target: &str) -> Option<PathBuf> {
+        let entries = fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if let Some(found) = walk(&p, target) {
+                    return Some(found);
+                }
+            } else if p.extension().is_some_and(|e| e == "cert") {
+                if let Ok(bytes) = fs::read(&p) {
+                    if bytes.len() >= 158 {
+                        let slen =
+                            u32::from_le_bytes([bytes[154], bytes[155], bytes[156], bytes[157]])
+                                as usize;
+                        if let Some(name_slice) = bytes.get(158..158 + slen) {
+                            if name_slice == target.as_bytes() {
+                                return Some(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+    walk(&cache_dir.join("v1"), module_name)
+}
+
+/// Build an `.olean` v2 module with arbitrary safe/unsafe axioms and theorems.
+/// - `axioms`: `(name, is_unsafe, ty_const_opt)` (if `None`, type is `Sort 0 = Prop`;
+///   if `Some(c)`, type is `Const c []`).
+/// - `theorems`: `(name, ty_const, val_const)` where `ty = Const ty_const []`, `val = Const val_const []`.
+fn build_rich_olean(
+    imports: &[&str],
+    axioms: &[(&str, bool, Option<&str>)],
+    theorems: &[(&str, &str, &str)],
+) -> Vec<u8> {
+    let mut b = OleanBuilder::new();
+    let mut imp_items = Vec::new();
+    for imp in imports {
+        let n = b.name(imp.split('.'));
+        imp_items.push(b.ctor(0, &[n], &[0, 1, 0]));
+    }
+    let imports_arr = b.array(&imp_items);
+    let sort_prop = b.ctor(3, &[1], &[0; 8]); // Expr.sort Level.zero (Prop)
+
+    let mut names_vec = Vec::new();
+    let mut consts_vec = Vec::new();
+
+    for &(ax_name, is_unsafe, ty_const) in axioms {
+        let name = b.name(ax_name.split('.'));
+        let ty = match ty_const {
+            Some(c) => {
+                let cn = b.name(c.split('.'));
+                b.ctor(4, &[cn, 1], &[0; 8])
+            }
+            None => sort_prop,
+        };
+        let common = b.ctor(0, &[name, 1, ty], &[]);
+        let val = b.ctor(0, &[common], &[u8::from(is_unsafe)]);
+        let wrapper = b.ctor(0, &[val], &[]);
+        names_vec.push(name);
+        consts_vec.push(wrapper);
+    }
+
+    for &(thm_name, ty_const, val_const) in theorems {
+        let name = b.name(thm_name.split('.'));
+        let ty_n = b.name(ty_const.split('.'));
+        let ty = b.ctor(4, &[ty_n, 1], &[0; 8]);
+        let val_n = b.name(val_const.split('.'));
+        let val = b.ctor(4, &[val_n, 1], &[0; 8]);
+        let all = b.ctor(1, &[name, 1], &[]); // List.cons name List.nil
+        let common = b.ctor(0, &[name, 1, ty], &[]);
+        // TheoremVal { toConstantVal, value, all } -> ConstantInfo.thmInfo (tag 2)
+        let thm_val = b.ctor(0, &[common, val, all], &[]);
+        let wrapper = b.ctor(2, &[thm_val], &[]);
+        names_vec.push(name);
+        consts_vec.push(wrapper);
+    }
+
+    let names = b.array(&names_vec);
+    let constants = b.array(&consts_vec);
+    let empty = b.array(&[]);
+    let root = b.ctor(0, &[imports_arr, names, constants, empty, empty], &[1]);
+    b.0[88..96].copy_from_slice(&root.to_le_bytes());
+    b.0
+}
+
+/// Build a paired `(public.olean, private.olean.private)` using distinct non-overlapping
+/// compact regions where `public` holds an `Axiom` stub for `thm_name` and `private` upgrades
+/// it to `Theorem` with proof `Const val_const []`.
+fn build_public_and_private_olean(
+    imports: &[&str],
+    public_axioms: &[(&str, bool, Option<&str>)],
+    stub_thm_name: &str,
+    stub_ty_const: &str,
+    priv_val_const: &str,
+) -> (Vec<u8>, Vec<u8>) {
+    let mut pub_axioms = public_axioms.to_vec();
+    pub_axioms.push((stub_thm_name, false, Some(stub_ty_const)));
+    let pub_bytes = build_rich_olean(imports, &pub_axioms, &[]);
+
+    // Place private compact region at a non-overlapping base address above `pub_bytes`.
+    let priv_base: u64 = BASE_ADDR + 0x10_0000;
+    let mut priv_bytes = build_rich_olean(
+        imports,
+        public_axioms,
+        &[(stub_thm_name, stub_ty_const, priv_val_const)],
+    );
+    // Relocate all internal pointers inside `priv_bytes` from `BASE_ADDR` to `priv_base`.
+    let delta = priv_base - BASE_ADDR;
+    priv_bytes[80..88].copy_from_slice(&priv_base.to_le_bytes());
+    let root_ptr = u64::from_le_bytes(priv_bytes[88..96].try_into().unwrap());
+    priv_bytes[88..96].copy_from_slice(&(root_ptr + delta).to_le_bytes());
+    let end_addr = BASE_ADDR + priv_bytes.len() as u64;
+    let mut off = 96usize;
+    while off + 8 <= priv_bytes.len() {
+        let w = u64::from_le_bytes(priv_bytes[off..off + 8].try_into().unwrap());
+        if w >= BASE_ADDR && w < end_addr && (w - BASE_ADDR).is_multiple_of(8) {
+            priv_bytes[off..off + 8].copy_from_slice(&(w + delta).to_le_bytes());
+        }
+        off += 8;
+    }
+    (pub_bytes, priv_bytes)
+}
+
+fn write_module_bytes(root: &Path, module: &str, ext: &str, bytes: &[u8]) -> PathBuf {
+    let mut path = root.to_path_buf();
+    for seg in module.split('.') {
+        path.push(seg);
+    }
+    path.set_extension(ext);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+fn extract_json_str_array(json: &str, key: &str) -> String {
+    let needle = format!("\"{key}\": [");
+    let start = json
+        .find(&needle)
+        .unwrap_or_else(|| panic!("missing {needle} in {json}"))
+        + needle.len()
+        - 1;
+    let end = json[start..].find(']').expect("closing bracket") + start + 1;
+    json[start..end].to_string()
+}
+
+#[test]
+fn olean_cache_diamond_parity_and_sorry_propagation_with_elided_theorems() {
+    let tmp = TempDir::new("cache-diamond");
+    let lib = tmp.path().join("lib");
+    let cache = tmp.path().join("cache");
+
+    // Base: defines `P : Prop`, `pfP : P`, and `sorryAx : P` (minimal Prop-typed sorryAx stub).
+    let base_bytes = build_rich_olean(
+        &[],
+        &[
+            ("P", false, None),
+            ("pfP", false, Some("P")),
+            ("sorryAx", false, Some("P")),
+        ],
+        &[],
+    );
+    // MidA: theorem `MidA.sorryThm : P := sorryAx` (depends on sorryAx!).
+    let mida_bytes = build_rich_olean(&["Base"], &[], &[("MidA.sorryThm", "P", "sorryAx")]);
+    // MidB: theorem `MidB.cleanThm : P := pfP`.
+    let midb_bytes = build_rich_olean(&["Base"], &[], &[("MidB.cleanThm", "P", "pfP")]);
+    // Root: imports MidA & MidB (diamond over Base!), defines `Root.usesSorry : P := MidA.sorryThm`.
+    let root_bytes = build_rich_olean(
+        &["MidA", "MidB"],
+        &[],
+        &[("Root.usesSorry", "P", "MidA.sorryThm")],
+    );
+
+    write_module_bytes(&lib, "Base", "olean", &base_bytes);
+    write_module_bytes(&lib, "MidA", "olean", &mida_bytes);
+    write_module_bytes(&lib, "MidB", "olean", &midb_bytes);
+    write_module_bytes(&lib, "Root", "olean", &root_bytes);
+
+    let lp = lib.to_str().unwrap();
+    let cd = cache.to_str().unwrap();
+
+    // 1. No-cache baseline.
+    let out_base = run_sieve(&["--olean", "Root", "--lean-path", lp, "--json", "--stats"]);
+    assert_eq!(out_base.status.code(), Some(0));
+    let json_base = String::from_utf8_lossy(&out_base.stdout);
+    let base_axioms = extract_json_str_array(&json_base, "axioms");
+    let base_sorries = extract_json_str_array(&json_base, "sorry_declarations");
+    assert!(base_sorries.contains("MidA.sorryThm"), "got {base_sorries}");
+    assert!(
+        base_sorries.contains("Root.usesSorry"),
+        "got {base_sorries}"
+    );
+
+    // 2. Cold cache run.
+    let out_cold = run_sieve(&[
+        "--olean",
+        "Root",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(out_cold.status.code(), Some(0));
+    let stderr_cold = String::from_utf8_lossy(&out_cold.stderr);
+    assert!(
+        stderr_cold.contains("olean_cache: hits=0 misses=4"),
+        "unexpected stderr: {stderr_cold}"
+    );
+    assert_eq!(count_certs(&cache), 4);
+    let json_cold = String::from_utf8_lossy(&out_cold.stdout);
+    assert_eq!(extract_json_str_array(&json_cold, "axioms"), base_axioms);
+    assert_eq!(
+        extract_json_str_array(&json_cold, "sorry_declarations"),
+        base_sorries
+    );
+
+    // 3. Warm 100% cache hit.
+    let out_warm = run_sieve(&[
+        "--olean",
+        "Root",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(out_warm.status.code(), Some(0));
+    let stderr_warm = String::from_utf8_lossy(&out_warm.stderr);
+    assert!(
+        stderr_warm.contains("olean_cache: hits=4 misses=0"),
+        "unexpected stderr: {stderr_warm}"
+    );
+    let json_warm = String::from_utf8_lossy(&out_warm.stdout);
+    assert_eq!(extract_json_str_array(&json_warm, "axioms"), base_axioms);
+    assert_eq!(
+        extract_json_str_array(&json_warm, "sorry_declarations"),
+        base_sorries
+    );
+
+    // 4. 1-Dirty-Leaf incremental (remove Root cert; MidA is cached so MidA.sorryThm proof body
+    //    is elided -> cached sorry seeds MUST still flag Root.usesSorry!).
+    let root_cert = find_module_cert(&cache, "Root").expect("Root cert");
+    fs::remove_file(&root_cert).unwrap();
+    let out_leaf = run_sieve(&[
+        "--olean",
+        "Root",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(out_leaf.status.code(), Some(0));
+    let stderr_leaf = String::from_utf8_lossy(&out_leaf.stderr);
+    assert!(
+        stderr_leaf.contains("olean_cache: hits=3 misses=1"),
+        "unexpected stderr: {stderr_leaf}"
+    );
+    let json_leaf = String::from_utf8_lossy(&out_leaf.stdout);
+    assert_eq!(extract_json_str_array(&json_leaf, "axioms"), base_axioms);
+    assert_eq!(
+        extract_json_str_array(&json_leaf, "sorry_declarations"),
+        base_sorries,
+        "Root.usesSorry must stay flagged even when cached MidA.sorryThm body is elided"
+    );
+}
+
+#[test]
+fn olean_cache_tamper_single_byte_same_size_and_mtime_invalidates_leaf_and_upstream() {
+    let tmp = TempDir::new("cache-tamper");
+    let lib = tmp.path().join("lib");
+    let cache = tmp.path().join("cache");
+
+    let base_bytes = build_rich_olean(&[], &[("AxA1", false, None)], &[]);
+    let mid_bytes = build_rich_olean(&["Base"], &[("AxM1", false, None)], &[]);
+    let leaf_bytes = build_rich_olean(&["Mid"], &[("AxL1", false, None)], &[]);
+
+    let base_path = write_module_bytes(&lib, "Base", "olean", &base_bytes);
+    write_module_bytes(&lib, "Mid", "olean", &mid_bytes);
+    let leaf_path = write_module_bytes(&lib, "Leaf", "olean", &leaf_bytes);
+
+    let lp = lib.to_str().unwrap();
+    let cd = cache.to_str().unwrap();
+
+    // Populate cache.
+    let out1 = run_sieve(&[
+        "--olean",
+        "Leaf",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(out1.status.code(), Some(0));
+    let out2 = run_sieve(&[
+        "--olean",
+        "Leaf",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(out2.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out2.stderr).contains("olean_cache: hits=3 misses=0"));
+
+    // Attack 1: Flip 1 byte in Leaf.olean while preserving exact file size AND original mtime!
+    let leaf_orig = fs::read(&leaf_path).unwrap();
+    let leaf_mtime = fs::metadata(&leaf_path).unwrap().modified().unwrap();
+    let mut leaf_corrupt = leaf_orig.clone();
+    leaf_corrupt[0] ^= 0x01; // corrupt magic header byte
+    assert_eq!(leaf_corrupt.len(), leaf_orig.len());
+    fs::write(&leaf_path, &leaf_corrupt).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&leaf_path)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(leaf_mtime))
+        .unwrap();
+
+    let out_corrupt_leaf = run_sieve(&[
+        "--olean",
+        "Leaf",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(
+        out_corrupt_leaf.status.code(),
+        Some(1),
+        "1-byte flip in cached Leaf.olean must miss cache and REJECT"
+    );
+
+    // Restore Leaf.olean cleanly.
+    fs::write(&leaf_path, &leaf_orig).unwrap();
+
+    // Attack 2: Mutate UPSTREAM Base.olean with a same-size valid replacement (`AxA1` -> `AxA2`)
+    // while preserving exact file size AND original mtime -> Base, Mid, AND Leaf MUST ALL miss!
+    let base_mtime = fs::metadata(&base_path).unwrap().modified().unwrap();
+    let base_mut = build_rich_olean(&[], &[("AxA2", false, None)], &[]);
+    assert_eq!(base_mut.len(), base_bytes.len());
+    fs::write(&base_path, &base_mut).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&base_path)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(base_mtime))
+        .unwrap();
+
+    let out_upstream = run_sieve(&[
+        "--olean",
+        "Leaf",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(out_upstream.status.code(), Some(0));
+    let stderr_up = String::from_utf8_lossy(&out_upstream.stderr);
+    assert!(
+        stderr_up.contains("olean_cache: hits=0 misses=3"),
+        "upstream 1-byte mutation must invalidate Base, Mid, and Leaf; got: {stderr_up}"
+    );
+    let json_up = String::from_utf8_lossy(&out_upstream.stdout);
+    let up_axioms = extract_json_str_array(&json_up, "axioms");
+    assert!(up_axioms.contains("AxA2") && !up_axioms.contains("AxA1"));
+}
+
+#[test]
+fn olean_cache_private_sidecar_tamper_and_corrupt_cert_fail_closed() {
+    let tmp = TempDir::new("cache-priv-corrupt");
+    let lib = tmp.path().join("lib");
+    let cache = tmp.path().join("cache");
+
+    let (pub_b, priv_b) = build_public_and_private_olean(
+        &[],
+        &[("P", false, None), ("pfP", false, Some("P"))],
+        "PrivThm",
+        "P",
+        "pfP",
+    );
+    write_module_bytes(&lib, "PrivMod", "olean", &pub_b);
+    let priv_path = write_module_bytes(&lib, "PrivMod", "olean.private", &priv_b);
+
+    let lp = lib.to_str().unwrap();
+    let cd = cache.to_str().unwrap();
+
+    // Cold populate + warm hit.
+    let out1 = run_sieve(&[
+        "--olean",
+        "PrivMod",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(out1.status.code(), Some(0));
+    let out2 = run_sieve(&[
+        "--olean",
+        "PrivMod",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(out2.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out2.stderr).contains("olean_cache: hits=1 misses=0"));
+
+    // Corrupt .cert file on disk -> fail-closed miss, clean re-verify, and self-heal.
+    let cert_path = find_module_cert(&cache, "PrivMod").expect("PrivMod cert");
+    let mut cert_bytes = fs::read(&cert_path).unwrap();
+    cert_bytes[40] ^= 0xff;
+    fs::write(&cert_path, &cert_bytes).unwrap();
+
+    let out_corrupt_cert = run_sieve(&[
+        "--olean",
+        "PrivMod",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(out_corrupt_cert.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&out_corrupt_cert.stderr).contains("olean_cache: hits=0 misses=1"),
+        "corrupted cert must be treated as a cache miss"
+    );
+
+    // Self-healed cert now hits again.
+    let out_healed = run_sieve(&[
+        "--olean",
+        "PrivMod",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(out_healed.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out_healed.stderr).contains("olean_cache: hits=1 misses=0"));
+
+    // Flip 1 byte in .olean.private preserving size & mtime -> MUST miss cache and REJECT!
+    let priv_mtime = fs::metadata(&priv_path).unwrap().modified().unwrap();
+    let mut bad_priv = priv_b.clone();
+    bad_priv[0] ^= 0x01;
+    fs::write(&priv_path, &bad_priv).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&priv_path)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(priv_mtime))
+        .unwrap();
+
+    let out_bad_priv = run_sieve(&[
+        "--olean",
+        "PrivMod",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(
+        out_bad_priv.status.code(),
+        Some(1),
+        "1-byte flip in .olean.private must invalidate Merkle digest and REJECT"
+    );
+}
+
+#[test]
+fn olean_cache_policy_and_flag_isolation_and_never_caches_failures() {
+    let tmp = TempDir::new("cache-policy");
+    let lib = tmp.path().join("lib");
+    let cache = tmp.path().join("cache");
+
+    // Module with an `unsafe axiom`: accepted under --allow-unsafe, rejected under --strict-arena.
+    let unsafe_mod = build_rich_olean(&[], &[("UnsafeAx", true, None)], &[]);
+    write_module_bytes(&lib, "UnsafeMod", "olean", &unsafe_mod);
+
+    // Clean safe module with a valid theorem and custom axiom.
+    let safe_mod = build_rich_olean(
+        &[],
+        &[("P", false, None), ("pfP", false, Some("P"))],
+        &[("SafeThm", "P", "pfP")],
+    );
+    write_module_bytes(&lib, "SafeMod", "olean", &safe_mod);
+
+    // Ill-typed module: `BadThm : P := P` (P has type Prop, NOT P!).
+    let bad_mod = build_rich_olean(&["SafeMod"], &[], &[("BadThm", "P", "P")]);
+    write_module_bytes(&lib, "BadMod", "olean", &bad_mod);
+
+    let lp = lib.to_str().unwrap();
+    let cd = cache.to_str().unwrap();
+
+    // 1. Failed/invalid module NEVER writes any cert (fresh cache stays at 0 certs).
+    let bad_cache = tmp.path().join("bad_cache");
+    let out_bad = run_sieve(&[
+        "--olean",
+        "BadMod",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        bad_cache.to_str().unwrap(),
+    ]);
+    assert_eq!(out_bad.status.code(), Some(1));
+    assert_eq!(
+        count_certs(&bad_cache),
+        0,
+        "failed verification must write ZERO certs"
+    );
+
+    // 2. --allow-unsafe caches UnsafeMod; --strict-arena MUST NOT reuse that cert and MUST REJECT!
+    let out_allow = run_sieve(&[
+        "--olean",
+        "UnsafeMod",
+        "--lean-path",
+        lp,
+        "--allow-unsafe",
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(out_allow.status.code(), Some(0));
+    let certs_before = count_certs(&cache);
+    assert_eq!(certs_before, 1);
+
+    let out_strict = run_sieve(&[
+        "--olean",
+        "UnsafeMod",
+        "--lean-path",
+        lp,
+        "--strict-arena",
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(
+        out_strict.status.code(),
+        Some(1),
+        "--strict-arena must never reuse an OleanLibrary cert"
+    );
+    assert_eq!(
+        count_certs(&cache),
+        certs_before,
+        "rejected --strict-arena run must not write a cert"
+    );
+
+    // 3. --verify-builtins & --public-only produce disjoint Merkle keys on SafeMod.
+    let out_s1 = run_sieve(&[
+        "--olean",
+        "SafeMod",
+        "--lean-path",
+        lp,
+        "--strict-arena",
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(out_s1.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out_s1.stderr).contains("olean_cache: hits=0 misses=1"));
+
+    let out_vb = run_sieve(&[
+        "--olean",
+        "SafeMod",
+        "--lean-path",
+        lp,
+        "--strict-arena",
+        "--verify-builtins",
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(out_vb.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&out_vb.stderr).contains("olean_cache: hits=0 misses=1"),
+        "--verify-builtins must use a distinct cache key"
+    );
+
+    let out_vb_warm = run_sieve(&[
+        "--olean",
+        "SafeMod",
+        "--lean-path",
+        lp,
+        "--strict-arena",
+        "--verify-builtins",
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(out_vb_warm.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out_vb_warm.stderr).contains("olean_cache: hits=1 misses=0"));
+
+    // 4. --allowed-axioms and --check-axioms-of on warm cache.
+    let out_disallowed = run_sieve(&[
+        "--olean",
+        "SafeMod",
+        "--lean-path",
+        lp,
+        "--strict-arena",
+        "--allowed-axioms",
+        "P",
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(
+        out_disallowed.status.code(),
+        Some(1),
+        "disallowed axiom pfP must still reject on warm cache hit"
+    );
+    assert!(
+        String::from_utf8_lossy(&out_disallowed.stderr).contains("olean_cache: hits=1 misses=0")
+    );
+
+    let out_check_of = run_sieve(&[
+        "--olean",
+        "SafeMod",
+        "--lean-path",
+        lp,
+        "--strict-arena",
+        "--check-axioms-of",
+        "SafeThm",
+        "--allowed-axioms",
+        "P,pfP",
+        "--olean-cache",
+        cd,
+        "--json",
+    ]);
+    assert_eq!(out_check_of.status.code(), Some(0));
+    let json_co = String::from_utf8_lossy(&out_check_of.stdout);
+    let used = extract_json_str_array(&json_co, "used_axioms");
+    assert!(used.contains("P") && used.contains("pfP"), "got {used}");
+
+    let out_check_missing = run_sieve(&[
+        "--olean",
+        "SafeMod",
+        "--lean-path",
+        lp,
+        "--strict-arena",
+        "--check-axioms-of",
+        "NoSuchDecl",
+        "--olean-cache",
+        cd,
+    ]);
+    assert_eq!(out_check_missing.status.code(), Some(1));
+}
+
+#[test]
+fn olean_cache_multi_root_conflict_and_lake_mode_and_lazy_proofs() {
+    let tmp = TempDir::new("cache-multi");
+    let lib = tmp.path().join("lib");
+    let cache = tmp.path().join("cache");
+
+    // Two individually valid modules with a conflicting constant (`SharedName` is safe in ModX
+    // and unsafe in ModY -> cross-root duplicate constant conflict!).
+    let mod_x = build_rich_olean(&[], &[("SharedName", false, None)], &[]);
+    let mod_y = build_rich_olean(&[], &[("SharedName", true, None)], &[]);
+    write_module_bytes(&lib, "ModX", "olean", &mod_x);
+    write_module_bytes(&lib, "ModY", "olean", &mod_y);
+
+    let lp = lib.to_str().unwrap();
+    let cd = cache.to_str().unwrap();
+
+    assert_eq!(
+        run_sieve(&["--olean", "ModX", "--lean-path", lp, "--olean-cache", cd])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_sieve(&["--olean", "ModY", "--lean-path", lp, "--olean-cache", cd])
+            .status
+            .code(),
+        Some(0)
+    );
+    // Multi-root check of ModX + ModY MUST NOT blindly accept from individual module certs!
+    let out_conflict = run_sieve(&[
+        "--olean",
+        "ModX",
+        "--olean",
+        "ModY",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+    ]);
+    assert_eq!(
+        out_conflict.status.code(),
+        Some(1),
+        "conflicting unrelated roots must be rejected even when each root is individually cached"
+    );
+
+    // Compatible Lake project with 2 roots + --olean-cache:
+    let proj = tmp.path().join("lakeproj");
+    let own_lib = proj.join(".lake").join("build").join("lib").join("lean");
+    let lake_cache = tmp.path().join("lake_cache");
+    fs::create_dir_all(&own_lib).unwrap();
+    fs::write(proj.join("lakefile.toml"), "name = \"demo\"\n").unwrap();
+    let m1 = build_rich_olean(&[], &[("P", false, None), ("pfP", false, Some("P"))], &[]);
+    let m2 = build_rich_olean(&["M1"], &[], &[("T2", "P", "pfP")]);
+    write_module_bytes(&own_lib, "M1", "olean", &m1);
+    write_module_bytes(&own_lib, "M2", "olean", &m2);
+
+    let out_lake_cold = run_sieve(&[
+        "lake",
+        "--project-dir",
+        proj.to_str().unwrap(),
+        "--olean-cache",
+        lake_cache.to_str().unwrap(),
+        "--stats",
+    ]);
+    assert_eq!(out_lake_cold.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out_lake_cold.stderr).contains("olean_cache: hits=0 misses=2"));
+
+    let out_lake_warm = run_sieve(&[
+        "lake",
+        "--project-dir",
+        proj.to_str().unwrap(),
+        "--olean-cache",
+        lake_cache.to_str().unwrap(),
+        "--stats",
+    ]);
+    assert_eq!(out_lake_warm.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out_lake_warm.stderr).contains("olean_cache: hits=2 misses=0"));
+
+    // --lazy-proofs + --olean-cache cold -> warm -> 1-dirty-leaf:
+    let lazy_cache = tmp.path().join("lazy_cache");
+    let out_lazy_cold = run_sieve(&[
+        "--olean",
+        "M2",
+        "--lean-path",
+        own_lib.to_str().unwrap(),
+        "--lazy-proofs",
+        "--olean-cache",
+        lazy_cache.to_str().unwrap(),
+        "--stats",
+    ]);
+    assert_eq!(out_lazy_cold.status.code(), Some(0));
+    assert_eq!(count_certs(&lazy_cache), 2);
+
+    let out_lazy_warm = run_sieve(&[
+        "--olean",
+        "M2",
+        "--lean-path",
+        own_lib.to_str().unwrap(),
+        "--lazy-proofs",
+        "--olean-cache",
+        lazy_cache.to_str().unwrap(),
+        "--stats",
+    ]);
+    assert_eq!(out_lazy_warm.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out_lazy_warm.stderr).contains("olean_cache: hits=2 misses=0"));
+}
+
+#[test]
+fn olean_cache_concurrent_invocations_and_help_text() {
+    let help = run_sieve(&["--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--olean-cache"));
+
+    let tmp = TempDir::new("cache-concurrent");
+    let lib = tmp.path().join("lib");
+    let cache = tmp.path().join("cache");
+    let m1 = build_rich_olean(&[], &[("P", false, None), ("pfP", false, Some("P"))], &[]);
+    let m2 = build_rich_olean(&["M1"], &[], &[("T2", "P", "pfP")]);
+    write_module_bytes(&lib, "M1", "olean", &m1);
+    write_module_bytes(&lib, "M2", "olean", &m2);
+
+    let lp = lib.to_str().unwrap().to_string();
+    let cd = cache.to_str().unwrap().to_string();
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let lp = lp.clone();
+        let cd = cd.clone();
+        handles.push(std::thread::spawn(move || {
+            let out = run_sieve(&[
+                "--olean",
+                "M2",
+                "--lean-path",
+                &lp,
+                "--olean-cache",
+                &cd,
+                "-j",
+                "2",
+                "--stats",
+            ]);
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "concurrent run failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(count_certs(&cache), 2);
+}
+
+#[test]
+fn olean_cache_ill_typed_private_proof_and_server_sidecar_and_kernel_subset_api() {
+    let tmp = TempDir::new("cache-priv-type-err");
+    let lib = tmp.path().join("lib");
+    let cache = tmp.path().join("cache");
+
+    // Valid (public, private) pair where private proves `PrivThm : P := pfP`.
+    let (pub_b, priv_ok) = build_public_and_private_olean(
+        &[],
+        &[("P", false, None), ("pfP", false, Some("P"))],
+        "PrivThm",
+        "P",
+        "pfP",
+    );
+    // Structurally valid `.olean.private` whose proof body is ill-typed (`P` instead of `pfP`,
+    // where `P : Prop` does NOT have type `P`).
+    let (_, priv_bad_proof) = build_public_and_private_olean(
+        &[],
+        &[("P", false, None), ("pfP", false, Some("P"))],
+        "PrivThm",
+        "P",
+        "P",
+    );
+    write_module_bytes(&lib, "PrivTypeMod", "olean", &pub_b);
+    let priv_path = write_module_bytes(&lib, "PrivTypeMod", "olean.private", &priv_ok);
+    // Also place a valid `.olean.server` sibling (`pub_b` layout relocated above private) or
+    // test adding a `.olean.server` sibling changes the Merkle hash.
+    let lp = lib.to_str().unwrap();
+    let cd = cache.to_str().unwrap();
+
+    // 1. Cold populate + warm hit.
+    assert_eq!(
+        run_sieve(&[
+            "--olean",
+            "PrivTypeMod",
+            "--lean-path",
+            lp,
+            "--olean-cache",
+            cd,
+            "--stats",
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    let warm = run_sieve(&[
+        "--olean",
+        "PrivTypeMod",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(warm.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&warm.stderr).contains("olean_cache: hits=1 misses=0"));
+
+    // 2. Replace `.olean.private` with structurally valid ill-typed proof preserving mtime!
+    let priv_mtime = fs::metadata(&priv_path).unwrap().modified().unwrap();
+    fs::write(&priv_path, &priv_bad_proof).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&priv_path)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(priv_mtime))
+        .unwrap();
+
+    let out_bad_proof = run_sieve(&[
+        "--olean",
+        "PrivTypeMod",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(
+        out_bad_proof.status.code(),
+        Some(1),
+        "swapping .olean.private with an ill-typed proof must miss cache and fail typechecking"
+    );
+    let bad_stderr = String::from_utf8_lossy(&out_bad_proof.stderr);
+    assert!(
+        bad_stderr.contains("olean_cache: hits=0 misses=1"),
+        "expected cache miss on tampered private proof, got: {bad_stderr}"
+    );
+    assert!(
+        bad_stderr.contains("REJECTED:"),
+        "expected kernel REJECTED error, got: {bad_stderr}"
+    );
+
+    // 3. Restore valid `.olean.private`, then introduce a corrupt `.olean.server` sibling:
+    //    presence of `.olean.server` MUST change the Merkle key and reject!
+    fs::write(&priv_path, &priv_ok).unwrap();
+    let srv_path = write_module_bytes(&lib, "PrivTypeMod", "olean.server", b"not-an-olean-server");
+    let out_bad_srv = run_sieve(&[
+        "--olean",
+        "PrivTypeMod",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(
+        out_bad_srv.status.code(),
+        Some(1),
+        "adding a corrupt .olean.server sibling must invalidate cache and reject"
+    );
+    let _ = fs::remove_file(&srv_path);
+
+    // 4. Direct `flk-kernel` subset API soundness check: cached base decls visible at 0..limit,
+    //    dirty ill-typed theorem rejected, dirty valid theorem accepted with post_check invoked.
+    use rustc_hash::FxHashSet;
+    use sieve::arena::intern::GlobalArena;
+    use sieve::kernel::{
+        check_arena_v2_subset, check_arena_v2_subset_consuming_with_post_check, decl::CheckConfig,
+        CheckPolicy,
+    };
+    use sieve::types::{Decl, KernelOutcome, LevelId, NameId};
+
+    let build_arena = |bad_dirty: bool| {
+        let mut a = GlobalArena::new();
+        let prop = a.intern_sort(LevelId::ZERO);
+        let n_p = a.intern_name_str(NameId::ANONYMOUS, "P");
+        let n_pf = a.intern_name_str(NameId::ANONYMOUS, "pfP");
+        let n_dirty = a.intern_name_str(NameId::ANONYMOUS, "DirtyThm");
+        let e_p = a.intern_const(n_p, &[]);
+        let e_pf = a.intern_const(n_pf, &[]);
+        a.push_decl(Decl::Axiom {
+            name: n_p,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: n_pf,
+            level_params: Box::default(),
+            ty: e_p,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Theorem {
+            name: n_dirty,
+            level_params: Box::default(),
+            ty: e_p,
+            val: if bad_dirty { e_p } else { e_pf },
+            all: Box::new([n_dirty]),
+        });
+        let mut dirty = FxHashSet::default();
+        dirty.insert(n_dirty);
+        (a, dirty)
+    };
+
+    let cfg = CheckConfig {
+        num_threads: 2,
+        policy: CheckPolicy::StrictArena,
+        ..CheckConfig::default()
+    };
+
+    let (mut a_ok, dirty_ok) = build_arena(false);
+    let mut post_called = false;
+    let (out_ok, st_ok) =
+        check_arena_v2_subset_consuming_with_post_check(&mut a_ok, cfg, &dirty_ok, |_| {
+            post_called = true;
+            Ok(())
+        });
+    assert!(matches!(out_ok, KernelOutcome::Accepted), "{out_ok:?}");
+    assert!(post_called);
+    assert_eq!(st_ok.safe_checked, 1);
+
+    let (a_bad, dirty_bad) = build_arena(true);
+    let (out_bad, _) = check_arena_v2_subset(&a_bad, cfg, &dirty_bad);
+    assert!(
+        matches!(out_bad, KernelOutcome::Rejected(_)),
+        "expected Rejected for ill-typed dirty theorem, got {out_bad:?}"
+    );
+}

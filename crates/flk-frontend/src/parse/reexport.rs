@@ -499,6 +499,9 @@ pub(super) fn merge_reexports_range(
     src_origins: &[(u32, usize)],
     deferred: &mut Vec<DeferredPropCheck>,
     upgraded_from_axiom: &mut Vec<DeferredPropCheck>,
+    demoted_theorems: &FxHashSet<NameId>,
+    is_dirty_module: Option<&[bool]>,
+    cached_slot_upgraded_by_dirty: &mut bool,
 ) -> std::result::Result<usize, (usize, KernelError)> {
     let end = a.num_decls();
     if (start..end).all(|i| a.get_decl_id(a.decls[i].name()) == Some(DeclId(i as u32))) {
@@ -523,22 +526,90 @@ pub(super) fn merge_reexports_range(
             a.decls.swap(read, write);
             a.decl_by_name.insert(name, DeclId(write as u32));
             write += 1;
+        } else if !demoted_theorems.is_empty() && demoted_theorems.contains(&name) {
+            // One or both entries come from a verified cached module whose `Decl::Theorem`
+            // proof body was elided to a safe `Decl::Axiom` stub.
+            match (&a.decls[first], &a.decls[read]) {
+                (
+                    Decl::Axiom {
+                        level_params: p,
+                        ty: first_ty,
+                        is_unsafe: false,
+                        ..
+                    },
+                    Decl::Theorem {
+                        level_params: q,
+                        ty: read_ty,
+                        ..
+                    },
+                ) if p == q && expr_eq(a, *first_ty, *read_ty) => {
+                    let extra = a.decls[read].clone();
+                    let mut extras = std::mem::take(&mut a.extra_theorems);
+                    push_extra_theorem_dedup(a, &mut extras, &extra);
+                    a.extra_theorems = extras;
+                }
+                (
+                    Decl::Axiom {
+                        level_params: p,
+                        ty: first_ty,
+                        is_unsafe: false,
+                        ..
+                    },
+                    Decl::Axiom {
+                        level_params: q,
+                        ty: read_ty,
+                        is_unsafe: false,
+                        ..
+                    },
+                ) if p == q && expr_eq(a, *first_ty, *read_ty) => {
+                    // Both stubs represent the same verified theorem signature.
+                }
+                (
+                    Decl::Theorem {
+                        level_params: p,
+                        ty: first_ty,
+                        ..
+                    },
+                    Decl::Axiom {
+                        level_params: q,
+                        ty: read_ty,
+                        is_unsafe: false,
+                        ..
+                    },
+                ) if p == q && expr_eq(a, *first_ty, *read_ty) => {
+                    // Already represented by the full theorem in `first`.
+                }
+                _ => {
+                    return Err((
+                        read_mod,
+                        KernelError::new("olean_duplicate_constant", a.format_name(name)),
+                    ));
+                }
+            }
         } else if subsumes(a, &a.decls[read], &a.decls[first], read) {
-            cross_module_upgrades += 1;
-            if !dst_is_global_prefix
-                && matches!(a.decls[first], Decl::Axiom { .. })
-                && matches!(a.decls[read], Decl::Theorem { .. })
-            {
+            let is_axiom_upgrade = matches!(a.decls[first], Decl::Axiom { .. })
+                && matches!(a.decls[read], Decl::Theorem { .. });
+            if is_axiom_upgrade {
+                cross_module_upgrades += 1;
                 let first_mod = if first < start {
                     origin_of(dst_origins, first)
                 } else {
                     origin_of(src_origins, first - start)
                 };
-                upgraded_from_axiom.push(DeferredPropCheck {
-                    name,
-                    ty: decl_type(&a.decls[first]),
-                    module: first_mod,
-                });
+                if let Some(dirty_flags) = is_dirty_module {
+                    if dirty_flags.get(read_mod).copied().unwrap_or(false)
+                        && !dirty_flags.get(first_mod).copied().unwrap_or(true)
+                    {
+                        *cached_slot_upgraded_by_dirty = true;
+                    }
+                }
+                if !dst_is_global_prefix {
+                    upgraded_from_axiom.push(DeferredPropCheck {
+                        name,
+                        ty: decl_type(&a.decls[first]),
+                        module: first_mod,
+                    });
+                }
             }
             a.decls.swap(first, read);
         } else if subsumes(a, &a.decls[first], &a.decls[read], read) {

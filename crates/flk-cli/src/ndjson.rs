@@ -466,6 +466,7 @@ pub(crate) fn run_ndjson_mode(cli: &CliArgs) -> ! {
         verifier_flags: &verifier_flags,
         load_summary: None,
         lazy_stats: None,
+        olean_cache_stats: None,
         stats: &stats,
         total_wall,
         rss_mib: peak_rss_mib(),

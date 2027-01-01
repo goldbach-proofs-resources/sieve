@@ -209,7 +209,7 @@ pub(super) struct SidecarExpectation {
 }
 
 impl SidecarExpectation {
-    fn total_bytes(&self) -> u64 {
+    pub(super) fn total_bytes(&self) -> u64 {
         self.public_bytes
             .saturating_add(self.private_bytes)
             .saturating_add(self.server_bytes)
@@ -416,6 +416,7 @@ fn load_parts(
             upgrades,
             has_private: true,
             bytes: total_bytes,
+            demoted_theorems: Vec::new(),
         })
     } else if let Some(server) = server {
         let (mut arena, constants, upgrades) =
@@ -430,6 +431,7 @@ fn load_parts(
             upgrades,
             has_private: false,
             bytes: total_bytes,
+            demoted_theorems: Vec::new(),
         })
     } else {
         // `load_olean_into_arena` immediately allocates an exact-sized staged arena for
@@ -445,11 +447,12 @@ fn load_parts(
             upgrades: 0,
             has_private: false,
             bytes: total_bytes,
+            demoted_theorems: Vec::new(),
         })
     }
 }
 
-fn available_prealloc_budget() -> u64 {
+pub(super) fn available_prealloc_budget() -> u64 {
     #[cfg(target_os = "linux")]
     if let Ok(info) = fs::read_to_string("/proc/meminfo") {
         let mut mem_available_kb: Option<u64> = None;
@@ -492,7 +495,7 @@ fn estimate_closure_capacities(
     )
 }
 
-fn estimate_closure_capacities_split(
+pub(super) fn estimate_closure_capacities_split(
     module_count: usize,
     with_private_pub_bytes: u64,
     with_private_priv_bytes: u64,

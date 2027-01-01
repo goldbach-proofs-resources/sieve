@@ -31,6 +31,7 @@ pub(crate) struct CliArgs {
     pub(crate) public_only: bool,
     pub(crate) lazy_proofs: bool,
     pub(crate) wave_budget_mib: Option<u64>,
+    pub(crate) olean_cache: Option<String>,
     pub(crate) receipt_out: Option<String>,
     pub(crate) timing_sidecar_out: Option<String>,
     pub(crate) snapshot_out: Option<String>,
@@ -89,6 +90,7 @@ pub(crate) fn print_usage() {
          \x20 --public-only            Load public .olean only (skip .olean.private proof bodies)\n\
          \x20 --lazy-proofs            Stream .olean waves, verify theorem proofs, and immediately reclaim proof terms\n\
          \x20 --wave-budget-mib <N>    Target byte budget per --lazy-proofs wave in MiB (default: 32, >= 1)\n\
+         \x20 --olean-cache <Dir>      Content-addressed Merkle verification cache directory for .olean closures\n\
          \x20 --strict-arena           Enforce strict Arena policy (reject unsafe/partial, decline trustCompiler)\n\
          \x20 --allow-unsafe           Use OleanLibrary policy (skip unsafe, typecheck partial & trust axioms)\n\
          \x20 --allowed-axioms <List>  Comma-separated axiom whitelist (repeatable; empty string forbids all axioms)\n\
@@ -343,6 +345,12 @@ pub(crate) fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<C
                 )?;
                 cli.wave_budget_mib = Some(parse_wave_budget_mib(&val)?);
             }
+            ("--olean-cache", inline) => {
+                if cli.olean_cache.is_some() {
+                    return Err("--olean-cache can only be specified once".to_string());
+                }
+                cli.olean_cache = Some(parse_non_empty_dir_path("--olean-cache", inline, &mut it)?);
+            }
             ("-j" | "--threads", inline) => {
                 let val = take_opt_val(
                     inline,
@@ -443,6 +451,7 @@ fn validate_cli_args(cli: &CliArgs) -> Result<(), String> {
             || cli.serve_kproof
             || cli.public_only
             || cli.lazy_proofs
+            || cli.olean_cache.is_some()
             || cli.policy.is_some()
             || cli.parse_threads.is_some()
             || cli.verify_builtins
@@ -485,6 +494,9 @@ fn validate_cli_args(cli: &CliArgs) -> Result<(), String> {
         }
         if cli.public_only {
             return Err("cannot combine --snapshot-in with --public-only".to_string());
+        }
+        if cli.olean_cache.is_some() {
+            return Err("cannot combine --snapshot-in with --olean-cache".to_string());
         }
         if cli.input_file.is_some() {
             return Err("cannot combine --snapshot-in with a positional NDJSON file".to_string());
@@ -544,10 +556,11 @@ fn validate_cli_args(cli: &CliArgs) -> Result<(), String> {
         && (cli.receipt_out.is_some()
             || cli.timing_sidecar_out.is_some()
             || cli.snapshot_out.is_some()
+            || cli.olean_cache.is_some()
             || cli.diff_receipt.is_some())
     {
         return Err(
-            "--sandbox-strict forbids post-load filesystem writes/opens; cannot combine with --receipt-out, --timing-sidecar-out, --snapshot-out, or --diff-receipt"
+            "--sandbox-strict forbids post-load filesystem writes/opens; cannot combine with --receipt-out, --timing-sidecar-out, --snapshot-out, --olean-cache, or --diff-receipt"
                 .to_string(),
         );
     }
@@ -565,6 +578,19 @@ fn validate_cli_args(cli: &CliArgs) -> Result<(), String> {
     }
     if !cli.help && cli.lazy_proofs && !cli.lake_mode && cli.olean_modules.is_empty() {
         return Err("--lazy-proofs requires at least one --olean module".to_string());
+    }
+    if cli.olean_cache.is_some() {
+        if cli.serve_kproof {
+            return Err("cannot combine --olean-cache with --serve-kproof".to_string());
+        }
+        if cli.input_file.is_some() {
+            return Err("cannot combine --olean-cache with a positional NDJSON file".to_string());
+        }
+        if !cli.help && !cli.lake_mode && cli.olean_modules.is_empty() {
+            return Err(
+                "--olean-cache requires at least one --olean module or `lake` mode".to_string(),
+            );
+        }
     }
     Ok(())
 }

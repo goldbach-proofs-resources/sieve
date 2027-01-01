@@ -110,52 +110,190 @@ impl Sha256 {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for (i, word) in w[..16].iter_mut().enumerate() {
-            let off = i * 4;
-            *word =
-                u32::from_be_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(SHA256_K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
+        Self::compress_blocks(state, std::slice::from_ref(block));
+    }
 
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
+    fn compress_blocks(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
+        let [mut h0, mut h1, mut h2, mut h3, mut h4, mut h5, mut h6, mut h7] = *state;
+
+        macro_rules! load_word {
+            ($block:expr, $i:expr) => {
+                u32::from_be_bytes([
+                    $block[$i * 4],
+                    $block[$i * 4 + 1],
+                    $block[$i * 4 + 2],
+                    $block[$i * 4 + 3],
+                ])
+            };
         }
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
+
+        macro_rules! round {
+            ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $k:expr, $w:expr) => {{
+                let kw = $w.wrapping_add($k);
+                let s1 = $e.rotate_right(6) ^ $e.rotate_right(11) ^ $e.rotate_right(25);
+                let ch = $g ^ ($e & ($f ^ $g));
+                let t1 = $h.wrapping_add(kw).wrapping_add(s1).wrapping_add(ch);
+                let s0 = $a.rotate_right(2) ^ $a.rotate_right(13) ^ $a.rotate_right(22);
+                let maj = ($a & $b) | ($c & ($a | $b));
+                $d = $d.wrapping_add(t1);
+                $h = t1.wrapping_add(s0.wrapping_add(maj));
+            }};
+        }
+
+        macro_rules! schedule {
+            ($w:ident, $i:expr) => {{
+                let w15 = $w[($i + 1) & 15];
+                let w2 = $w[($i + 14) & 15];
+                let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+                let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+                let next = $w[$i & 15]
+                    .wrapping_add(s0)
+                    .wrapping_add($w[($i + 9) & 15])
+                    .wrapping_add(s1);
+                $w[$i & 15] = next;
+                next
+            }};
+        }
+
+        macro_rules! schedule_no_store {
+            ($w:ident, $i:expr) => {{
+                let w15 = $w[($i + 1) & 15];
+                let w2 = $w[($i + 14) & 15];
+                let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+                let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+                $w[$i & 15]
+                    .wrapping_add(s0)
+                    .wrapping_add($w[($i + 9) & 15])
+                    .wrapping_add(s1)
+            }};
+        }
+
+        macro_rules! sched_round16 {
+            ($w:ident, $a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $base:expr, store_tail) => {{
+                let w0 = schedule!($w, 0);
+                round!($a, $b, $c, $d, $e, $f, $g, $h, SHA256_K[$base], w0);
+                let w1 = schedule!($w, 1);
+                round!($h, $a, $b, $c, $d, $e, $f, $g, SHA256_K[$base + 1], w1);
+                let w2 = schedule!($w, 2);
+                round!($g, $h, $a, $b, $c, $d, $e, $f, SHA256_K[$base + 2], w2);
+                let w3 = schedule!($w, 3);
+                round!($f, $g, $h, $a, $b, $c, $d, $e, SHA256_K[$base + 3], w3);
+                let w4 = schedule!($w, 4);
+                round!($e, $f, $g, $h, $a, $b, $c, $d, SHA256_K[$base + 4], w4);
+                let w5 = schedule!($w, 5);
+                round!($d, $e, $f, $g, $h, $a, $b, $c, SHA256_K[$base + 5], w5);
+                let w6 = schedule!($w, 6);
+                round!($c, $d, $e, $f, $g, $h, $a, $b, SHA256_K[$base + 6], w6);
+                let w7 = schedule!($w, 7);
+                round!($b, $c, $d, $e, $f, $g, $h, $a, SHA256_K[$base + 7], w7);
+                let w8 = schedule!($w, 8);
+                round!($a, $b, $c, $d, $e, $f, $g, $h, SHA256_K[$base + 8], w8);
+                let w9 = schedule!($w, 9);
+                round!($h, $a, $b, $c, $d, $e, $f, $g, SHA256_K[$base + 9], w9);
+                let w10 = schedule!($w, 10);
+                round!($g, $h, $a, $b, $c, $d, $e, $f, SHA256_K[$base + 10], w10);
+                let w11 = schedule!($w, 11);
+                round!($f, $g, $h, $a, $b, $c, $d, $e, SHA256_K[$base + 11], w11);
+                let w12 = schedule!($w, 12);
+                round!($e, $f, $g, $h, $a, $b, $c, $d, SHA256_K[$base + 12], w12);
+                let w13 = schedule!($w, 13);
+                round!($d, $e, $f, $g, $h, $a, $b, $c, SHA256_K[$base + 13], w13);
+                let w14 = schedule!($w, 14);
+                round!($c, $d, $e, $f, $g, $h, $a, $b, SHA256_K[$base + 14], w14);
+                let w15 = schedule!($w, 15);
+                round!($b, $c, $d, $e, $f, $g, $h, $a, SHA256_K[$base + 15], w15);
+            }};
+            ($w:ident, $a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $base:expr, final_tail) => {{
+                let w0 = schedule!($w, 0);
+                round!($a, $b, $c, $d, $e, $f, $g, $h, SHA256_K[$base], w0);
+                let w1 = schedule!($w, 1);
+                round!($h, $a, $b, $c, $d, $e, $f, $g, SHA256_K[$base + 1], w1);
+                let w2 = schedule!($w, 2);
+                round!($g, $h, $a, $b, $c, $d, $e, $f, SHA256_K[$base + 2], w2);
+                let w3 = schedule!($w, 3);
+                round!($f, $g, $h, $a, $b, $c, $d, $e, SHA256_K[$base + 3], w3);
+                let w4 = schedule!($w, 4);
+                round!($e, $f, $g, $h, $a, $b, $c, $d, SHA256_K[$base + 4], w4);
+                let w5 = schedule!($w, 5);
+                round!($d, $e, $f, $g, $h, $a, $b, $c, SHA256_K[$base + 5], w5);
+                let w6 = schedule!($w, 6);
+                round!($c, $d, $e, $f, $g, $h, $a, $b, SHA256_K[$base + 6], w6);
+                let w7 = schedule!($w, 7);
+                round!($b, $c, $d, $e, $f, $g, $h, $a, SHA256_K[$base + 7], w7);
+                let w8 = schedule!($w, 8);
+                round!($a, $b, $c, $d, $e, $f, $g, $h, SHA256_K[$base + 8], w8);
+                let w9 = schedule!($w, 9);
+                round!($h, $a, $b, $c, $d, $e, $f, $g, SHA256_K[$base + 9], w9);
+                let w10 = schedule!($w, 10);
+                round!($g, $h, $a, $b, $c, $d, $e, $f, SHA256_K[$base + 10], w10);
+                let w11 = schedule!($w, 11);
+                round!($f, $g, $h, $a, $b, $c, $d, $e, SHA256_K[$base + 11], w11);
+                let w12 = schedule!($w, 12);
+                round!($e, $f, $g, $h, $a, $b, $c, $d, SHA256_K[$base + 12], w12);
+                let w13 = schedule!($w, 13);
+                round!($d, $e, $f, $g, $h, $a, $b, $c, SHA256_K[$base + 13], w13);
+                let w14 = schedule_no_store!($w, 14);
+                round!($c, $d, $e, $f, $g, $h, $a, $b, SHA256_K[$base + 14], w14);
+                let w15 = schedule_no_store!($w, 15);
+                round!($b, $c, $d, $e, $f, $g, $h, $a, SHA256_K[$base + 15], w15);
+            }};
+        }
+
+        for block in blocks {
+            let mut w = [
+                load_word!(block, 0),
+                load_word!(block, 1),
+                load_word!(block, 2),
+                load_word!(block, 3),
+                load_word!(block, 4),
+                load_word!(block, 5),
+                load_word!(block, 6),
+                load_word!(block, 7),
+                load_word!(block, 8),
+                load_word!(block, 9),
+                load_word!(block, 10),
+                load_word!(block, 11),
+                load_word!(block, 12),
+                load_word!(block, 13),
+                load_word!(block, 14),
+                load_word!(block, 15),
+            ];
+            let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) =
+                (h0, h1, h2, h3, h4, h5, h6, h7);
+
+            round!(a, b, c, d, e, f, g, h, SHA256_K[0], w[0]);
+            round!(h, a, b, c, d, e, f, g, SHA256_K[1], w[1]);
+            round!(g, h, a, b, c, d, e, f, SHA256_K[2], w[2]);
+            round!(f, g, h, a, b, c, d, e, SHA256_K[3], w[3]);
+            round!(e, f, g, h, a, b, c, d, SHA256_K[4], w[4]);
+            round!(d, e, f, g, h, a, b, c, SHA256_K[5], w[5]);
+            round!(c, d, e, f, g, h, a, b, SHA256_K[6], w[6]);
+            round!(b, c, d, e, f, g, h, a, SHA256_K[7], w[7]);
+            round!(a, b, c, d, e, f, g, h, SHA256_K[8], w[8]);
+            round!(h, a, b, c, d, e, f, g, SHA256_K[9], w[9]);
+            round!(g, h, a, b, c, d, e, f, SHA256_K[10], w[10]);
+            round!(f, g, h, a, b, c, d, e, SHA256_K[11], w[11]);
+            round!(e, f, g, h, a, b, c, d, SHA256_K[12], w[12]);
+            round!(d, e, f, g, h, a, b, c, SHA256_K[13], w[13]);
+            round!(c, d, e, f, g, h, a, b, SHA256_K[14], w[14]);
+            round!(b, c, d, e, f, g, h, a, SHA256_K[15], w[15]);
+
+            sched_round16!(w, a, b, c, d, e, f, g, h, 16, store_tail);
+            sched_round16!(w, a, b, c, d, e, f, g, h, 32, store_tail);
+            sched_round16!(w, a, b, c, d, e, f, g, h, 48, final_tail);
+
+            h0 = h0.wrapping_add(a);
+            h1 = h1.wrapping_add(b);
+            h2 = h2.wrapping_add(c);
+            h3 = h3.wrapping_add(d);
+            h4 = h4.wrapping_add(e);
+            h5 = h5.wrapping_add(f);
+            h6 = h6.wrapping_add(g);
+            h7 = h7.wrapping_add(h);
+        }
+        *state = [h0, h1, h2, h3, h4, h5, h6, h7];
     }
 
     pub fn update(&mut self, mut data: &[u8]) {
@@ -172,8 +310,8 @@ impl Sha256 {
             }
         }
         let (blocks, rem) = data.as_chunks::<64>();
-        for block in blocks {
-            Self::compress_block(&mut self.state, block);
+        if !blocks.is_empty() {
+            Self::compress_blocks(&mut self.state, blocks);
         }
         data = rem;
         if !data.is_empty() {
@@ -261,4 +399,46 @@ pub fn hash_file_streaming(path: &Path) -> io::Result<(u64, String)> {
     let (file, _meta) = crate::fs_safe::open_regular_file_follow_symlinks(path, "receipt_io")
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.detail))?;
     hash_file_handle(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_fips180_4_standard_vectors_and_chunked_streaming() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            sha256_hex(
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+            ),
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+        );
+        let million_a = vec![b'a'; 1_000_000];
+        assert_eq!(
+            sha256_hex(&million_a),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+
+        // Verify incremental multi-chunk splits match single-shot hashing identically.
+        let mut h = Sha256::new();
+        for chunk in million_a.chunks(137) {
+            h.update(chunk);
+        }
+        assert_eq!(
+            bytes_to_hex(&h.finalize()),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
 }

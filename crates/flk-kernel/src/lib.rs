@@ -74,7 +74,7 @@ pub use self::session::{StreamingV2Session, V2Checkpoint, V2Session};
 pub use self::tx::{LocalCtx, LocalCtxCheckpoint, LocalDecl, V2Transaction};
 pub use self::verify_cache::{
     check_arena_v2, check_arena_v2_consuming, check_arena_v2_consuming_with_post_check,
-    VERIFY_CACHES_COMPILED,
+    check_arena_v2_subset, check_arena_v2_subset_consuming_with_post_check, VERIFY_CACHES_COMPILED,
 };
 
 pub(crate) use self::check::Check;

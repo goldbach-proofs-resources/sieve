@@ -13,8 +13,13 @@ use flk_frontend::parse::kproof::{
     load_kproof_overlay_bytes, load_kproof_overlay_daemon_with_demoted_bytes,
     read_kproof_file_bounded, DEFAULT_MAX_KPROOF_FILE_BYTES,
 };
+use flk_frontend::parse::olean_cache::{
+    build_certs_to_write, extract_per_module_cert_data, load_cached_closure_arena,
+    plan_cached_closure, populate_plan_hashes_from_digests, IncrementalArenaMeta,
+    OleanCacheKeyConfig, OleanCachePlan, OleanCacheStore, PendingCertBuildData,
+};
 use flk_frontend::parse::olean_lazy::{
-    load_closure_lazy_with_two_phase_hooks_and_digests, LazyLoadOptions, LazyWaveStage,
+    load_closure_lazy_with_two_phase_hooks_digests_and_origins, LazyLoadOptions, LazyWaveStage,
 };
 use flk_frontend::parse::olean_loader::{LoadOptions, LoadedInputDigest, ModuleClosureSummary};
 use flk_frontend::receipt::ReceiptInput;
@@ -24,12 +29,13 @@ use flk_frontend::snapshot::{
     SnapshotSaveOptions, SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS, SNAPSHOT_FLAG_PUBLIC_ONLY,
 };
 use flk_ir::arena::intern::GlobalArena;
-use flk_ir::types::{Decl, KernelError, KernelOutcome};
+use flk_ir::types::{Decl, KernelError, KernelOutcome, NameId};
 use flk_kernel::decl::{topo_sort_arena_range_with_upgrades, CheckConfig, CheckStats};
 use flk_kernel::{
-    check_arena_v2, check_arena_v2_consuming_with_post_check, CheckPolicy, StreamingV2Session,
-    V2Session,
+    check_arena_v2, check_arena_v2_consuming_with_post_check, check_arena_v2_subset,
+    check_arena_v2_subset_consuming_with_post_check, CheckPolicy, StreamingV2Session, V2Session,
 };
+use rustc_hash::FxHashMap;
 
 use crate::args::{
     build_search_path, effective_thread_count, CliArgs, RunMode, DEFAULT_LAZY_WAVE_BUDGET_MIB,
@@ -39,11 +45,12 @@ use crate::base_env::{
 };
 use crate::daemon::canonicalize_kproof_roots;
 use crate::report::{
-    append_olean_digests_to_receipt, audit_axioms, audit_axioms_with_lazy, build_name_to_decls,
-    build_run_label, build_verifier_flags, collect_receipt_data, empty_audit_report,
-    enforce_builtins_pin, enforce_kproof_compiler_axiom_gate, fail_loaded_arena,
-    finalize_audit_and_receipt, finish_run, peak_rss_mib, record_kproof_bytes_input,
-    snapshot_kproof_provenance_path, LazyRunStats, ReceiptCollectOpts, ReceiptData, RunReport,
+    append_olean_digests_to_receipt, audit_axioms_with_lazy, build_name_to_decls, build_run_label,
+    build_verifier_flags, collect_receipt_data, collect_receipt_data_with_sorry_seeds,
+    empty_audit_report, enforce_builtins_pin, enforce_kproof_compiler_axiom_gate,
+    fail_loaded_arena, finalize_audit_and_receipt, finalize_axiom_audit_report, finish_run,
+    peak_rss_mib, record_kproof_bytes_input, snapshot_kproof_provenance_path, LazyRunStats,
+    OleanCacheRunStats, ReceiptCollectOpts, ReceiptData, RunReport,
 };
 use crate::sandbox_linux;
 
@@ -91,6 +98,10 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
     let mut arena = GlobalArena::new();
     let mut load_summary: Option<ModuleClosureSummary> = None;
     let mut lazy_stats: Option<LazyRunStats> = None;
+    let olean_cache_store = cli.olean_cache.as_deref().map(OleanCacheStore::new);
+    let mut olean_cache_plan: Option<OleanCachePlan> = None;
+    let mut olean_cache_stats: Option<OleanCacheRunStats> = None;
+    let mut incremental_meta: Option<IncrementalArenaMeta> = None;
     let mut kproof_modules = Vec::with_capacity(cli.kproof_files.len());
     let mut kproof_parse_ms = 0.0f64;
     let mut receipt_inputs: Vec<ReceiptInput> = Vec::new();
@@ -249,8 +260,101 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             }
         }
 
-        if cli.lazy_proofs {
+        // Incremental cryptographic Merkle `.olean` cache discovery & lookup.
+        if let (Some(store), Some(search)) = (olean_cache_store.as_ref(), olean_search.as_ref()) {
+            let key_cfg = OleanCacheKeyConfig {
+                policy,
+                public_only: cli.public_only,
+                verify_builtins: cli.verify_builtins,
+                strict_toolchain: LoadOptions::default().strict_toolchain,
+                verify_cache_rate: cli.verify_cache_rate,
+            };
+            let plan = match plan_cached_closure(
+                search,
+                &cli.olean_modules,
+                LoadOptions::default(),
+                key_cfg,
+                store,
+                eff_threads,
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    return (
+                        loader_error_outcome(err),
+                        CheckStats::default(),
+                        empty_audit_report(cli.allowed_axioms.as_deref(), &cli.check_axioms_of),
+                        ReceiptData::default(),
+                        wall_start.elapsed(),
+                    );
+                }
+            };
+            olean_cache_stats = Some(OleanCacheRunStats {
+                hits: plan.hits,
+                misses: plan.misses,
+            });
+
+            // Case A — 100% Cache Hit zero-decode fast path (all modules + closure verified,
+            // and no per-decl target hashing / `--check-axioms-of` / `--snapshot-out` / `--kproof`).
+            let can_use_zero_decode_fast_path = cli.kproof_files.is_empty()
+                && cli.check_axioms_of.is_empty()
+                && cli.receipt_out.is_none()
+                && cli.snapshot_out.is_none();
+            if can_use_zero_decode_fast_path {
+                if let Some(cert) = plan.all_cached_fast_path().cloned() {
+                    load_summary = Some(ModuleClosureSummary {
+                        modules: plan.load_order.len(),
+                        load_order: plan.load_order.clone(),
+                        total_bytes: plan.total_bytes,
+                        constants: cert.closure_decls as usize,
+                        unique_constants: cert.closure_decls as usize,
+                        expr_nodes: 0,
+                        cross_module_upgrades: 0,
+                        pre_sorted: true,
+                        discovery_time: plan.discovery_time,
+                        loading_time: Duration::ZERO,
+                        elapsed: plan.discovery_time,
+                    });
+                    let stats = CheckStats {
+                        total_decls: cert.closure_decls as usize,
+                        safe_checked: cert.closure_safe_checked as usize,
+                        inductive_blocks: cert.closure_inductive_blocks as usize,
+                        unsafe_skipped: cert.closure_unsafe_skipped as usize,
+                        trust_axioms: cert.closure_trust_axioms as usize,
+                        ..CheckStats::default()
+                    };
+                    let mut outcome = KernelOutcome::Accepted;
+                    let audit = cli.allowed_axioms.as_deref().map(|allowed| {
+                        finalize_axiom_audit_report(
+                            cert.transitive_axioms.clone(),
+                            cert.closure_decls as usize,
+                            Vec::new(),
+                            Some(allowed),
+                            &mut outcome,
+                        )
+                    });
+                    let receipt_data = if receipt_summary_needed {
+                        ReceiptData {
+                            targets: Vec::new(),
+                            axioms: cert.transitive_axioms,
+                            sorry_declarations: cert.transitive_sorry_decls,
+                        }
+                    } else {
+                        ReceiptData::default()
+                    };
+                    return (outcome, stats, audit, receipt_data, wall_start.elapsed());
+                }
+            }
+            olean_cache_plan = Some(plan);
+        }
+
+        // Streaming `--lazy-proofs` mode: used whenever `--olean-cache` is absent, OR on a
+        // completely cold cache (`hits == 0`) so cold `--lazy-proofs --olean-cache` preserves
+        // low wave-streaming RSS while populating verified Merkle certs on `Accepted`.
+        // When partial cache hits exist (`hits > 0`), fall through to the incremental loader
+        // which already elides all cached theorem bodies and checks only dirty modules.
+        if cli.lazy_proofs && olean_cache_plan.as_ref().is_none_or(|p| p.hits == 0) {
             let search = olean_search.as_ref().expect("lazy_proofs requires --olean");
+            let caching_lazy = olean_cache_plan.is_some();
             let wave_budget_mib = cli.wave_budget_mib.unwrap_or(DEFAULT_LAZY_WAVE_BUDGET_MIB);
             let lazy_opts = LazyLoadOptions {
                 base: LoadOptions::default(),
@@ -270,8 +374,10 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             let mut axiom_tracker = (receipt_summary_needed
                 || audit_needed
                 || !cli.kproof_files.is_empty()
-                || cli.snapshot_out.is_some())
-            .then(|| LazyAxiomTracker::new(track_theorem_val_deps));
+                || cli.snapshot_out.is_some()
+                || caching_lazy)
+                .then(|| LazyAxiomTracker::new(track_theorem_val_deps || caching_lazy));
+            let mut lazy_decl_origins: FxHashMap<NameId, usize> = FxHashMap::default();
             let mut hook_outcome: Option<KernelOutcome> = None;
             let mut partial_waves = 0usize;
             let mut partial_modules = 0usize;
@@ -280,12 +386,13 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             let mut partial_retained_exprs = 0usize;
             let mut partial_reclaimed_exprs = 0usize;
 
-            let lazy_res = load_closure_lazy_with_two_phase_hooks_and_digests(
+            let lazy_res = load_closure_lazy_with_two_phase_hooks_digests_and_origins(
                 search,
                 &cli.olean_modules,
                 &lazy_opts,
                 eff_threads,
-                capture_olean_digests.then_some(&mut olean_digests),
+                (capture_olean_digests || caching_lazy).then_some(&mut olean_digests),
+                caching_lazy.then_some(&mut lazy_decl_origins),
                 |wave_arena, stage| match stage {
                     LazyWaveStage::Durable(dctx) => {
                         partial_waves = dctx.wave_index + 1;
@@ -496,10 +603,75 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                         Some(tracker.export_snapshot_meta(session.export_elided_proof_deps()));
                 }
             }
+            if matches!(outcome, KernelOutcome::Accepted) && cli.kproof_files.is_empty() {
+                if let (Some(store), Some(plan)) =
+                    (olean_cache_store.as_ref(), olean_cache_plan.as_mut())
+                {
+                    if populate_plan_hashes_from_digests(plan, &olean_digests) {
+                        let pending = extract_per_module_cert_data(
+                            &arena,
+                            &lazy_decl_origins,
+                            plan,
+                            axiom_tracker.as_ref(),
+                            None,
+                            0,
+                        );
+                        let certs = build_certs_to_write(plan, &pending);
+                        if let Err(err) = store.save_certs_parallel(&certs, eff_threads) {
+                            eprintln!("warning: olean-cache write failed: {err}");
+                        }
+                    }
+                }
+            }
             return (outcome, session.stats(), audit, receipt_data, total_wall);
         }
 
-        if let Some(search) = olean_search.as_ref() {
+        if let Some(plan) = olean_cache_plan.as_mut() {
+            let want_skip_theorems = cli.kproof_files.is_empty()
+                && cli.check_axioms_of.is_empty()
+                && cli.receipt_out.is_none()
+                && cli.snapshot_out.is_none()
+                && plan.hits > 0;
+            let load_res = load_cached_closure_arena(
+                plan,
+                want_skip_theorems,
+                eff_threads,
+                capture_olean_digests.then_some(&mut olean_digests),
+            )
+            .and_then(|(loaded, summary, inc_meta)| {
+                if want_skip_theorems && inc_meta.cached_slot_upgraded_by_dirty {
+                    // Fail-closed guard: a dirty module upgraded an earlier cached Axiom slot;
+                    // re-decode with all cached theorem bodies present for exact cycle detection.
+                    drop(loaded);
+                    olean_digests.clear();
+                    load_cached_closure_arena(
+                        plan,
+                        false,
+                        eff_threads,
+                        capture_olean_digests.then_some(&mut olean_digests),
+                    )
+                } else {
+                    Ok((loaded, summary, inc_meta))
+                }
+            });
+            match load_res {
+                Ok((loaded, summary, inc_meta)) => {
+                    arena = loaded;
+                    load_summary = Some(summary);
+                    incremental_meta = Some(inc_meta);
+                }
+                Err(err) => {
+                    let total_wall = wall_start.elapsed();
+                    return (
+                        loader_error_outcome(err),
+                        CheckStats::default(),
+                        empty_audit_report(cli.allowed_axioms.as_deref(), &cli.check_axioms_of),
+                        ReceiptData::default(),
+                        total_wall,
+                    );
+                }
+            }
+        } else if let Some(search) = olean_search.as_ref() {
             let load_res = load_olean_base(
                 search,
                 &cli.olean_modules,
@@ -562,6 +734,7 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             let loaded_lazy_tracker = lazy_snapshot_meta
                 .as_ref()
                 .map(LazyAxiomTracker::from_snapshot_meta);
+            let mut pending_base_certs: Option<PendingCertBuildData> = None;
             let mut session = if loaded_snapshot_policy.is_some() {
                 let elided_deps_slice: &[(u32, Vec<u32>)] = lazy_snapshot_meta
                     .as_ref()
@@ -616,36 +789,138 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     );
                     return (outcome, stats, audit, receipt_data, total_wall);
                 }
-                let mut v2 = StreamingV2Session::new(base_config);
-                let base_outcome = v2.verify_wave_with_extras_and_policy(
-                    &arena,
-                    0,
-                    &[],
-                    &arena.extra_theorems,
-                    policy,
-                );
-                let base_stats = v2.stats();
-                if !matches!(base_outcome, KernelOutcome::Accepted) {
-                    let mut base_outcome = base_outcome;
-                    let (audit, receipt_data, total_wall) = finalize_audit_and_receipt(
+                if let (Some(plan), Some(inc)) =
+                    (olean_cache_plan.as_ref(), incremental_meta.as_ref())
+                {
+                    pending_base_certs = Some(extract_per_module_cert_data(
                         &arena,
-                        mode,
-                        &kproof_root_names,
+                        &inc.decl_origin_by_name,
+                        plan,
                         None,
-                        &[],
-                        cli.allowed_axioms.as_deref(),
-                        &cli.check_axioms_of,
                         None,
-                        &[],
-                        None,
-                        receipt_summary_needed,
-                        receipt_opts,
-                        wall_start,
-                        &mut base_outcome,
-                    );
-                    return (base_outcome, base_stats, audit, receipt_data, total_wall);
+                        inc.cross_module_upgrades,
+                    ));
                 }
-                v2
+                if let (Some(plan), Some(inc)) =
+                    (olean_cache_plan.as_ref(), incremental_meta.as_ref())
+                {
+                    if plan.hits > 0 {
+                        let (mut base_outcome, base_stats) = if plan.misses == 0 {
+                            (
+                                KernelOutcome::Accepted,
+                                CheckStats {
+                                    total_decls: arena.decls.len(),
+                                    ..CheckStats::default()
+                                },
+                            )
+                        } else {
+                            check_arena_v2_subset(&arena, base_config, &inc.dirty_decl_names)
+                        };
+                        if !matches!(base_outcome, KernelOutcome::Accepted) {
+                            let (audit, receipt_data, total_wall) = finalize_audit_and_receipt(
+                                &arena,
+                                mode,
+                                &kproof_root_names,
+                                None,
+                                &[],
+                                cli.allowed_axioms.as_deref(),
+                                &cli.check_axioms_of,
+                                None,
+                                &[],
+                                None,
+                                receipt_summary_needed,
+                                receipt_opts,
+                                wall_start,
+                                &mut base_outcome,
+                            );
+                            return (base_outcome, base_stats, audit, receipt_data, total_wall);
+                        }
+                        match V2Session::from_verified_snapshot(&arena, base_config) {
+                            (Ok(v2), _) => v2,
+                            (Err(mut snap_outcome), snap_stats) => {
+                                let (audit, receipt_data, total_wall) = finalize_audit_and_receipt(
+                                    &arena,
+                                    mode,
+                                    &kproof_root_names,
+                                    None,
+                                    &[],
+                                    cli.allowed_axioms.as_deref(),
+                                    &cli.check_axioms_of,
+                                    None,
+                                    &[],
+                                    None,
+                                    receipt_summary_needed,
+                                    receipt_opts,
+                                    wall_start,
+                                    &mut snap_outcome,
+                                );
+                                return (snap_outcome, snap_stats, audit, receipt_data, total_wall);
+                            }
+                        }
+                    } else {
+                        let mut v2 = StreamingV2Session::new(base_config);
+                        let base_outcome = v2.verify_wave_with_extras_and_policy(
+                            &arena,
+                            0,
+                            &[],
+                            &arena.extra_theorems,
+                            policy,
+                        );
+                        let base_stats = v2.stats();
+                        if !matches!(base_outcome, KernelOutcome::Accepted) {
+                            let mut base_outcome = base_outcome;
+                            let (audit, receipt_data, total_wall) = finalize_audit_and_receipt(
+                                &arena,
+                                mode,
+                                &kproof_root_names,
+                                None,
+                                &[],
+                                cli.allowed_axioms.as_deref(),
+                                &cli.check_axioms_of,
+                                None,
+                                &[],
+                                None,
+                                receipt_summary_needed,
+                                receipt_opts,
+                                wall_start,
+                                &mut base_outcome,
+                            );
+                            return (base_outcome, base_stats, audit, receipt_data, total_wall);
+                        }
+                        v2
+                    }
+                } else {
+                    let mut v2 = StreamingV2Session::new(base_config);
+                    let base_outcome = v2.verify_wave_with_extras_and_policy(
+                        &arena,
+                        0,
+                        &[],
+                        &arena.extra_theorems,
+                        policy,
+                    );
+                    let base_stats = v2.stats();
+                    if !matches!(base_outcome, KernelOutcome::Accepted) {
+                        let mut base_outcome = base_outcome;
+                        let (audit, receipt_data, total_wall) = finalize_audit_and_receipt(
+                            &arena,
+                            mode,
+                            &kproof_root_names,
+                            None,
+                            &[],
+                            cli.allowed_axioms.as_deref(),
+                            &cli.check_axioms_of,
+                            None,
+                            &[],
+                            None,
+                            receipt_summary_needed,
+                            receipt_opts,
+                            wall_start,
+                            &mut base_outcome,
+                        );
+                        return (base_outcome, base_stats, audit, receipt_data, total_wall);
+                    }
+                    v2
+                }
             };
 
             let base_decl_len = arena.num_decls();
@@ -772,6 +1047,13 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 wall_start,
                 &mut outcome,
             );
+            save_olean_cache_certs_if_accepted(
+                &outcome,
+                olean_cache_store.as_ref(),
+                olean_cache_plan.as_ref(),
+                pending_base_certs.as_ref(),
+                eff_threads,
+            );
             if matches!(outcome, KernelOutcome::Accepted) && cli.snapshot_out.is_some() {
                 if !all_extra_theorems.is_empty() {
                     arena.extra_theorems.extend(all_extra_theorems);
@@ -872,33 +1154,134 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 &mut pre_kproof_outcome,
             );
         }
+        // Build demoted-theorem tracker and cached-sorry seeds for incremental `.olean` runs
+        // whose cached modules elided `Decl::Theorem` proof bodies.
+        let demoted_tracker: Option<LazyAxiomTracker> = incremental_meta.as_ref().and_then(|inc| {
+            if inc.demoted_theorems.is_empty() {
+                return None;
+            }
+            let mut tracker = LazyAxiomTracker::new(false);
+            for (idx, decl) in arena.decls.iter().enumerate() {
+                if inc.demoted_theorems.contains(&decl.name()) {
+                    tracker.demoted_theorem_slots.insert(idx);
+                }
+            }
+            Some(tracker)
+        });
+        let cached_sorry_seeds = olean_cache_plan
+            .as_ref()
+            .map(OleanCachePlan::cached_sorry_seeds)
+            .filter(|s| !s.is_empty());
+        let pending_certs: Option<PendingCertBuildData> = if let (Some(plan), Some(inc)) =
+            (olean_cache_plan.as_ref(), incremental_meta.as_ref())
+        {
+            Some(extract_per_module_cert_data(
+                &arena,
+                &inc.decl_origin_by_name,
+                plan,
+                demoted_tracker.as_ref(),
+                cached_sorry_seeds.as_ref(),
+                inc.cross_module_upgrades,
+            ))
+        } else {
+            None
+        };
+        let use_subset_check = olean_cache_plan.as_ref().is_some_and(|p| p.hits > 0);
+
         // When `--snapshot-out` is not requested, always verify in consuming mode and run
         // zero-copy `verify_builtins_view` strictly inside the post-check callback (after kernel
         // verification returns `Accepted` and `first_decline.is_none()`), so `AuditEval` never
         // touches an unverified arena and no temporary `GlobalArena` copy is allocated.
         let can_consume = cli.snapshot_out.is_none();
-        if can_consume {
+        if can_consume && use_subset_check {
             let mut pre_audit_outcome = pre_kproof_outcome;
-            let audit = audit_axioms(
+            let audit = audit_axioms_with_lazy(
                 &arena,
                 mode,
                 &kproof_root_names,
+                None,
+                &[],
                 cli.allowed_axioms.as_deref(),
                 &cli.check_axioms_of,
+                demoted_tracker.as_ref(),
+                &[],
+                None,
                 &mut pre_audit_outcome,
             );
             let receipt_data = if receipt_summary_needed {
-                collect_receipt_data(
+                collect_receipt_data_with_sorry_seeds(
                     &arena,
                     mode,
                     &kproof_root_names,
                     None,
                     &[],
                     &cli.check_axioms_of,
-                    None,
+                    demoted_tracker.as_ref(),
                     &[],
                     audit.as_ref(),
                     receipt_opts,
+                    cached_sorry_seeds.as_ref(),
+                )
+            } else {
+                ReceiptData::default()
+            };
+            let verify_builtins_flag = cli.verify_builtins;
+            let dirty_names = &incremental_meta
+                .as_ref()
+                .expect("incremental_meta present when olean_cache_plan hits > 0")
+                .dirty_decl_names;
+            let (mut outcome, stats) = check_arena_v2_subset_consuming_with_post_check(
+                &mut arena,
+                config,
+                dirty_names,
+                |view| {
+                    if verify_builtins_flag {
+                        verify_builtins_view(view).map(|_| ())
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            if matches!(outcome, KernelOutcome::Accepted) {
+                outcome = pre_audit_outcome;
+            }
+            save_olean_cache_certs_if_accepted(
+                &outcome,
+                olean_cache_store.as_ref(),
+                olean_cache_plan.as_ref(),
+                pending_certs.as_ref(),
+                eff_threads,
+            );
+            let total_wall = wall_start.elapsed();
+            (outcome, stats, audit, receipt_data, total_wall)
+        } else if can_consume {
+            let mut pre_audit_outcome = pre_kproof_outcome;
+            let audit = audit_axioms_with_lazy(
+                &arena,
+                mode,
+                &kproof_root_names,
+                None,
+                &[],
+                cli.allowed_axioms.as_deref(),
+                &cli.check_axioms_of,
+                demoted_tracker.as_ref(),
+                &[],
+                None,
+                &mut pre_audit_outcome,
+            );
+            let receipt_data = if receipt_summary_needed {
+                collect_receipt_data_with_sorry_seeds(
+                    &arena,
+                    mode,
+                    &kproof_root_names,
+                    None,
+                    &[],
+                    &cli.check_axioms_of,
+                    demoted_tracker.as_ref(),
+                    &[],
+                    audit.as_ref(),
+                    receipt_opts,
+                    cached_sorry_seeds.as_ref(),
                 )
             } else {
                 ReceiptData::default()
@@ -915,7 +1298,48 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             if matches!(outcome, KernelOutcome::Accepted) {
                 outcome = pre_audit_outcome;
             }
+            save_olean_cache_certs_if_accepted(
+                &outcome,
+                olean_cache_store.as_ref(),
+                olean_cache_plan.as_ref(),
+                pending_certs.as_ref(),
+                eff_threads,
+            );
             let total_wall = wall_start.elapsed();
+            (outcome, stats, audit, receipt_data, total_wall)
+        } else if use_subset_check {
+            let dirty_names = &incremental_meta
+                .as_ref()
+                .expect("incremental_meta present when olean_cache_plan hits > 0")
+                .dirty_decl_names;
+            let (mut outcome, stats) = check_arena_v2_subset(&arena, config, dirty_names);
+            enforce_builtins_pin(&arena, cli.verify_builtins, &mut outcome);
+            if matches!(outcome, KernelOutcome::Accepted) {
+                outcome = pre_kproof_outcome;
+            }
+            let (audit, receipt_data, total_wall) = finalize_audit_and_receipt(
+                &arena,
+                mode,
+                &kproof_root_names,
+                None,
+                &[],
+                cli.allowed_axioms.as_deref(),
+                &cli.check_axioms_of,
+                demoted_tracker.as_ref(),
+                &[],
+                None,
+                receipt_summary_needed,
+                receipt_opts,
+                wall_start,
+                &mut outcome,
+            );
+            save_olean_cache_certs_if_accepted(
+                &outcome,
+                olean_cache_store.as_ref(),
+                olean_cache_plan.as_ref(),
+                pending_certs.as_ref(),
+                eff_threads,
+            );
             (outcome, stats, audit, receipt_data, total_wall)
         } else {
             let (mut outcome, stats) = check_arena_v2(&arena, config);
@@ -931,13 +1355,20 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 &[],
                 cli.allowed_axioms.as_deref(),
                 &cli.check_axioms_of,
-                None,
+                demoted_tracker.as_ref(),
                 &[],
                 None,
                 receipt_summary_needed,
                 receipt_opts,
                 wall_start,
                 &mut outcome,
+            );
+            save_olean_cache_certs_if_accepted(
+                &outcome,
+                olean_cache_store.as_ref(),
+                olean_cache_plan.as_ref(),
+                pending_certs.as_ref(),
+                eff_threads,
             );
             (outcome, stats, audit, receipt_data, total_wall)
         }
@@ -1018,6 +1449,7 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
         verifier_flags: &verifier_flags,
         load_summary: load_summary.as_ref(),
         lazy_stats: lazy_stats.as_ref(),
+        olean_cache_stats,
         stats: &stats,
         total_wall,
         rss_mib: peak_rss_mib(),
@@ -1032,4 +1464,22 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
         receipt_sorry_declarations: &receipt_data.sorry_declarations,
     };
     finish_run(cli, &report);
+}
+
+fn save_olean_cache_certs_if_accepted(
+    outcome: &KernelOutcome,
+    store: Option<&OleanCacheStore>,
+    plan: Option<&OleanCachePlan>,
+    pending: Option<&PendingCertBuildData>,
+    threads: usize,
+) {
+    if !matches!(outcome, KernelOutcome::Accepted) {
+        return;
+    }
+    if let (Some(store), Some(plan), Some(pending)) = (store, plan, pending) {
+        let certs = build_certs_to_write(plan, pending);
+        if let Err(err) = store.save_certs_parallel(&certs, threads) {
+            eprintln!("warning: olean-cache write failed: {err}");
+        }
+    }
 }

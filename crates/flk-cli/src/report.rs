@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use crate::builtins_audit::verify_builtins;
 use flk_frontend::axiom_audit::{
     arena_mentions_sorry_ax, collect_all_arena_axioms, collect_sorry_declarations_view,
-    collect_sorry_declarations_with_lazy, collect_transitive_axioms_view,
+    collect_sorry_declarations_with_lazy_and_seeds, collect_transitive_axioms_view,
     collect_transitive_axioms_with_lazy, view_mentions_sorry_ax, LazyAxiomTracker,
 };
 use flk_frontend::fs_safe::write_atomic;
@@ -251,6 +251,12 @@ pub(crate) struct LazyRunStats {
     pub(crate) loading_time: Duration,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct OleanCacheRunStats {
+    pub(crate) hits: usize,
+    pub(crate) misses: usize,
+}
+
 pub(crate) struct RunReport<'a> {
     pub(crate) mode: RunMode,
     pub(crate) label: &'a str,
@@ -266,6 +272,7 @@ pub(crate) struct RunReport<'a> {
     pub(crate) verifier_flags: &'a [String],
     pub(crate) load_summary: Option<&'a ModuleClosureSummary>,
     pub(crate) lazy_stats: Option<&'a LazyRunStats>,
+    pub(crate) olean_cache_stats: Option<OleanCacheRunStats>,
     pub(crate) stats: &'a CheckStats,
     pub(crate) total_wall: Duration,
     pub(crate) rss_mib: f64,
@@ -313,6 +320,9 @@ pub(crate) fn build_verifier_flags(cli: &CliArgs, mode: RunMode) -> Vec<String> 
     }
     if cli.lazy_proofs {
         flags.push("--lazy-proofs".to_string());
+    }
+    if cli.olean_cache.is_some() {
+        flags.push("--olean-cache".to_string());
     }
     if cli.snapshot_in.is_some() {
         flags.push("--snapshot-in".to_string());
@@ -563,6 +573,9 @@ pub(crate) fn print_stats_stderr(r: &RunReport<'_>) {
             r.rss_mib,
         );
     }
+    if let Some(cache) = r.olean_cache_stats {
+        eprintln!("  olean_cache: hits={} misses={}", cache.hits, cache.misses,);
+    }
     if !r.kproof_files.is_empty() {
         eprintln!(
             "  kproof: files={} modules=[{}] parse_ms={:.3}",
@@ -648,6 +661,12 @@ pub(crate) fn format_json_report_with_receipt(r: &RunReport<'_>, receipt: &Recei
             lazy.peak_exprs,
             lazy.retained_exprs,
             lazy.reclaimed_exprs,
+        ));
+    }
+    if let Some(cache) = r.olean_cache_stats {
+        extra_fields.push_str(&format!(
+            ", \"olean_cache_hits\": {}, \"olean_cache_misses\": {}",
+            cache.hits, cache.misses,
         ));
     }
     if !r.kproof_files.is_empty() {
@@ -923,6 +942,35 @@ pub(crate) fn collect_receipt_data(
     audit: Option<&AxiomAuditReport>,
     opts: ReceiptCollectOpts,
 ) -> ReceiptData {
+    collect_receipt_data_with_sorry_seeds(
+        arena,
+        mode,
+        kproof_root_names,
+        delta_decl_start,
+        upgraded_indices,
+        check_axioms_of,
+        lazy_axioms,
+        extra_theorems,
+        audit,
+        opts,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_receipt_data_with_sorry_seeds(
+    arena: &GlobalArena,
+    mode: RunMode,
+    kproof_root_names: &[NameId],
+    delta_decl_start: Option<usize>,
+    upgraded_indices: &[usize],
+    check_axioms_of: &[String],
+    lazy_axioms: Option<&LazyAxiomTracker>,
+    extra_theorems: &[Decl],
+    audit: Option<&AxiomAuditReport>,
+    opts: ReceiptCollectOpts,
+    extra_sorry_seeds: Option<&HashSet<String>>,
+) -> ReceiptData {
     if arena.decls.is_empty() {
         return ReceiptData::default();
     }
@@ -936,20 +984,23 @@ pub(crate) fn collect_receipt_data(
         } else {
             collect_all_arena_axioms(arena, lazy_axioms)
         };
-        let sorry_declarations =
-            if opts.skip_sorry_scan || !arena_mentions_sorry_ax(arena, lazy_axioms) {
-                Vec::new()
-            } else {
-                let name_to_decls = build_name_to_decls(arena);
-                let scope_roots: Vec<usize> = (0..arena.decls.len()).collect();
-                collect_sorry_declarations_with_lazy(
-                    arena,
-                    &name_to_decls,
-                    &scope_roots,
-                    lazy_axioms,
-                    extra_theorems,
-                )
-            };
+        let has_seeds = extra_sorry_seeds.is_some_and(|s| !s.is_empty());
+        let sorry_declarations = if opts.skip_sorry_scan
+            || (!has_seeds && !arena_mentions_sorry_ax(arena, lazy_axioms))
+        {
+            Vec::new()
+        } else {
+            let name_to_decls = build_name_to_decls(arena);
+            let scope_roots: Vec<usize> = (0..arena.decls.len()).collect();
+            collect_sorry_declarations_with_lazy_and_seeds(
+                arena,
+                &name_to_decls,
+                &scope_roots,
+                lazy_axioms,
+                extra_theorems,
+                extra_sorry_seeds,
+            )
+        };
         return ReceiptData {
             targets: Vec::new(),
             axioms,
@@ -984,12 +1035,13 @@ pub(crate) fn collect_receipt_data(
     let sorry_declarations = if opts.skip_sorry_scan {
         Vec::new()
     } else {
-        collect_sorry_declarations_with_lazy(
+        collect_sorry_declarations_with_lazy_and_seeds(
             arena,
             &name_to_decls,
             &axiom_roots,
             lazy_axioms,
             extra_theorems,
+            extra_sorry_seeds,
         )
     };
 
@@ -1412,7 +1464,7 @@ pub(crate) fn enforce_builtins_pin(arena: &GlobalArena, verify: bool, outcome: &
     }
 }
 
-fn finalize_axiom_audit_report(
+pub(crate) fn finalize_axiom_audit_report(
     used_axioms: Vec<String>,
     checked_axiom_roots: usize,
     missing_roots: Vec<String>,
@@ -1462,6 +1514,7 @@ pub(crate) fn unknown_decl_roots_error(missing: &[String]) -> KernelOutcome {
     ))
 }
 
+#[cfg(test)]
 pub(crate) fn audit_axioms(
     arena: &GlobalArena,
     mode: RunMode,

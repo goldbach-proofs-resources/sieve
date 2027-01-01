@@ -582,6 +582,205 @@ pub fn check_arena_v2_consuming_with_post_check(
     (outcome, stats)
 }
 
+/// Execute verification phases strictly for declarations whose `NameId` is present in
+/// `only_check_names`, while exposing the full `ProgramView` (`0..limit`) and certified
+/// `Primitives` for every checked declaration. Delegates to [`run_program_phases`] when
+/// every group, partial, and extra theorem is selected.
+pub(crate) fn run_program_subset_phases(
+    program: &ProgramView<'_>,
+    prim: &Primitives,
+    naturals: &SharedNaturals,
+    workers: usize,
+    session_budget_mib: usize,
+    only_check_names: &rustc_hash::FxHashSet<NameId>,
+) -> R<usize> {
+    if only_check_names.is_empty() {
+        return Ok(0);
+    }
+    let dirty_groups: Vec<source::Group> = program
+        .groups
+        .iter()
+        .copied()
+        .filter(|g| {
+            (g.first as usize..g.end as usize)
+                .any(|i| only_check_names.contains(&NameId(program.decls[i].name)))
+        })
+        .collect();
+    let dirty_partials: Vec<DeclEntry> = if program.first_decline.is_none() {
+        program
+            .compiler_partials
+            .iter()
+            .copied()
+            .filter(|d| only_check_names.contains(&NameId(d.name)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let dirty_extras: Vec<DeclEntry> = if program.first_decline.is_none() {
+        program
+            .extra_theorems
+            .iter()
+            .copied()
+            .filter(|d| only_check_names.contains(&NameId(d.name)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if dirty_groups.len() == program.groups.len()
+        && dirty_partials.len() == program.compiler_partials.len()
+        && dirty_extras.len() == program.extra_theorems.len()
+    {
+        return run_program_phases(program, prim, naturals, workers, session_budget_mib);
+    }
+    let mut checked = 0usize;
+    checked += run_groups(program, &dirty_groups, prim, naturals, workers)?;
+    checked += run_compiler_partials(program, &dirty_partials, prim, naturals, workers)?;
+    checked += run_theorems(program, &dirty_extras, prim, naturals, workers)?;
+    Ok(checked)
+}
+
+/// Consuming incremental verification: builds the full `ProgramView` and certified `Primitives`
+/// over all declarations in `arena`, checks `first_decline` over the entire environment, and
+/// type-checks strictly the declarations whose `NameId` is in `only_check_names` (plus any
+/// inductive block containing a selected member). Runs `post_check` strictly after `Accepted`
+/// and `first_decline.is_none()`.
+pub fn check_arena_v2_subset_consuming_with_post_check(
+    arena: &mut GlobalArena,
+    config: CheckConfig,
+    only_check_names: &rustc_hash::FxHashSet<NameId>,
+    post_check: impl FnOnce(
+        &crate::audit_support::AuditProgramView<'_>,
+    ) -> Result<(), crate::types::KernelError>,
+) -> (KernelOutcome, CheckStats) {
+    let mut stats = CheckStats {
+        total_decls: arena.decls.len(),
+        ..CheckStats::default()
+    };
+    let setup_start = Timer::now();
+    let workers = resolve_threads(config.num_threads);
+    let owned = match OwnedProgram::from_arena_consuming(arena, config.policy, workers) {
+        Ok(p) => p,
+        Err(err) => {
+            stats.dag_time = setup_start.elapsed();
+            return (err.into_outcome(), stats);
+        }
+    };
+
+    let outcome = {
+        let program = owned.view(arena);
+        stats.unsafe_skipped = program.unsafe_skipped;
+        stats.trust_axioms = program.trust_axioms;
+        stats.inductive_blocks = program.inductive_block_count;
+        stats.dag_time = setup_start.elapsed();
+
+        let check_start = Timer::now();
+        let prim = Primitives::new(&program);
+        let naturals = SharedNaturals::default();
+
+        let checked_res: R<usize> = run_program_subset_phases(
+            &program,
+            &prim,
+            &naturals,
+            workers,
+            config.session_budget_mib,
+            only_check_names,
+        );
+
+        stats.check_time = check_start.elapsed();
+        match checked_res {
+            Ok(checked) => {
+                stats.safe_checked = checked;
+                if let Some(decline_name) = program.first_decline {
+                    KernelOutcome::Declined(format!(
+                        "unsupported compiler axiom: {}",
+                        format_name(arena, decline_name)
+                    ))
+                } else {
+                    let audit_view = crate::audit_support::AuditProgramView::new(&program);
+                    if let Err(err) = post_check(&audit_view) {
+                        KernelOutcome::Rejected(err)
+                    } else {
+                        KernelOutcome::Accepted
+                    }
+                }
+            }
+            Err(e) => e.into_outcome(),
+        }
+    };
+    arena.release_expr_hot_and_tables();
+    (outcome, stats)
+}
+
+/// Non-consuming twin of [`check_arena_v2_subset_consuming_with_post_check`] (retains `arena`
+/// intact for callers writing `.flksnap` snapshots).
+pub fn check_arena_v2_subset(
+    arena: &GlobalArena,
+    config: CheckConfig,
+    only_check_names: &rustc_hash::FxHashSet<NameId>,
+) -> (KernelOutcome, CheckStats) {
+    let mut stats = CheckStats {
+        total_decls: arena.decls.len(),
+        ..CheckStats::default()
+    };
+    let setup_start = Timer::now();
+    let workers = resolve_threads(config.num_threads);
+    let owned = match OwnedProgram::from_arena(arena, config.policy, workers) {
+        Ok(p) => p,
+        Err(err) => {
+            stats.dag_time = setup_start.elapsed();
+            return (err.into_outcome(), stats);
+        }
+    };
+    if owned.first_decline.is_none() && !arena.extra_theorems.is_empty() {
+        if let Err(outcome) =
+            validate_extra_theorems_against_arena(arena, &arena.extra_theorems, arena.decls.len())
+        {
+            stats.dag_time = setup_start.elapsed();
+            return (outcome, stats);
+        }
+        if let Err(outcome) = check_reexport_and_upgrade_cycles(arena, &[], &arena.extra_theorems) {
+            stats.dag_time = setup_start.elapsed();
+            return (outcome, stats);
+        }
+    }
+    let program = owned.view(arena);
+    stats.unsafe_skipped = program.unsafe_skipped;
+    stats.trust_axioms = program.trust_axioms;
+    stats.inductive_blocks = program.inductive_block_count;
+    stats.dag_time = setup_start.elapsed();
+
+    let check_start = Timer::now();
+    let prim = Primitives::new(&program);
+    let naturals = SharedNaturals::default();
+
+    let checked_res: R<usize> = run_program_subset_phases(
+        &program,
+        &prim,
+        &naturals,
+        workers,
+        config.session_budget_mib,
+        only_check_names,
+    );
+
+    stats.check_time = check_start.elapsed();
+    match checked_res {
+        Ok(checked) => {
+            stats.safe_checked = checked;
+            if let Some(decline_name) = program.first_decline {
+                return (
+                    KernelOutcome::Declined(format!(
+                        "unsupported compiler axiom: {}",
+                        format_name(arena, decline_name)
+                    )),
+                    stats,
+                );
+            }
+            (KernelOutcome::Accepted, stats)
+        }
+        Err(e) => (e.into_outcome(), stats),
+    }
+}
+
 pub fn check_arena_v2(arena: &GlobalArena, config: CheckConfig) -> (KernelOutcome, CheckStats) {
     let mut stats = CheckStats {
         total_decls: arena.decls.len(),

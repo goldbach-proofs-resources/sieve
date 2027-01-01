@@ -346,6 +346,7 @@ struct PersistShard {
     ind_v320_flags: Vec<(NameId, u8)>,
     format_version: Option<Box<str>>,
     decls: Vec<Decl>,
+    decl_origins: Vec<(u32, usize)>,
     inductive_blocks: Vec<InductiveBlockSpan>,
 }
 
@@ -768,6 +769,7 @@ struct LazyChunkBuilder {
     ind_v320_flags: Vec<(NameId, u8)>,
     format_version: Option<Box<str>>,
     decls: Vec<Decl>,
+    decl_origins: Vec<(u32, usize)>,
     inductive_blocks: Vec<InductiveBlockSpan>,
 
     // Proof-tail accumulation using temporary `TAIL_TAG` / `TAIL_LEVEL_TAG` encoding,
@@ -808,6 +810,7 @@ impl LazyChunkBuilder {
             ind_v320_flags: Vec::new(),
             format_version: None,
             decls: Vec::new(),
+            decl_origins: Vec::new(),
             inductive_blocks: Vec::new(),
             tail_name_nodes: Vec::new(),
             tail_name_bytes: String::new(),
@@ -1982,6 +1985,7 @@ impl LazyChunkBuilder {
             ind_v320_flags: self.ind_v320_flags,
             format_version: self.format_version,
             decls: self.decls,
+            decl_origins: self.decl_origins,
             inductive_blocks: self.inductive_blocks,
         };
 
@@ -2166,13 +2170,18 @@ fn decode_module_into_chunk(
 }
 
 fn decode_lazy_chunk(
+    base_mod_idx: usize,
     chunk_entries: &[LazyModuleEntry],
     include_private: bool,
     collect_digests: bool,
     scratch: &mut LazySplitScratch,
 ) -> Result<DecodedLazyModule> {
     let mut builder = LazyChunkBuilder::new();
-    for entry in chunk_entries {
+    for (offset, entry) in chunk_entries.iter().enumerate() {
+        let decl_start = builder.decls.len() as u32;
+        builder
+            .decl_origins
+            .push((decl_start, base_mod_idx + offset));
         decode_module_into_chunk(
             entry,
             include_private,
@@ -2480,6 +2489,7 @@ fn stage_wave_persistent(
     shards: &mut [DecodedLazyModule],
     arena: &mut GlobalArena,
     verified_theorem_all: &VerifiedTheoremAll,
+    mut decl_origin_by_name: Option<&mut FxHashMap<NameId, usize>>,
 ) -> Result<StageWaveOutcome> {
     let mut pending_theorem_all = VerifiedTheoremAll::default();
     let mut total_p_exprs = 0usize;
@@ -2630,7 +2640,20 @@ fn stage_wave_persistent(
         let name_map = &shard.name_map;
         let mut had_theorem = false;
         let mut boundaries = Vec::with_capacity(persist.decls.len() + 1);
-        for d in persist.decls {
+        let decl_origins = persist.decl_origins;
+        let mut origin_cursor = 0usize;
+        for (local_idx, d) in persist.decls.into_iter().enumerate() {
+            if let Some(origin_map) = decl_origin_by_name.as_deref_mut() {
+                while origin_cursor + 1 < decl_origins.len()
+                    && (decl_origins[origin_cursor + 1].0 as usize) <= local_idx
+                {
+                    origin_cursor += 1;
+                }
+                if let Some(&(_, mod_idx)) = decl_origins.get(origin_cursor) {
+                    let r_name = name_map[d.name().0 as usize];
+                    origin_map.entry(r_name).or_insert(mod_idx);
+                }
+            }
             boundaries.push(arena.num_decls() as u32);
             match d {
                 Decl::Theorem {
@@ -3159,6 +3182,7 @@ where
         options,
         num_threads,
         None,
+        None,
         false,
         |arena, stage| match stage {
             LazyWaveStage::Durable(_) => Ok(()),
@@ -3181,7 +3205,16 @@ pub fn load_closure_lazy_with_two_phase_hooks<F>(
 where
     F: FnMut(&GlobalArena, LazyWaveStage<'_>) -> Result<()>,
 {
-    load_closure_lazy_core(search, entries, options, num_threads, None, true, on_stage)
+    load_closure_lazy_core(
+        search,
+        entries,
+        options,
+        num_threads,
+        None,
+        None,
+        true,
+        on_stage,
+    )
 }
 
 /// Two-phase streaming wave loader that also optionally collects exact SHA-256 digests of every
@@ -3203,6 +3236,33 @@ where
         options,
         num_threads,
         digests,
+        None,
+        true,
+        on_stage,
+    )
+}
+
+/// Two-phase streaming wave loader additionally capturing exact `NameId -> load_order index`
+/// declaration ownership for cold `--lazy-proofs --olean-cache <DIR>` certificate generation.
+pub fn load_closure_lazy_with_two_phase_hooks_digests_and_origins<F>(
+    search: &OleanSearchPath,
+    entries: &[impl AsRef<str>],
+    options: &LazyLoadOptions,
+    num_threads: usize,
+    digests: Option<&mut Vec<LoadedInputDigest>>,
+    decl_origin_by_name: Option<&mut FxHashMap<NameId, usize>>,
+    on_stage: F,
+) -> Result<(GlobalArena, LazyClosureSummary)>
+where
+    F: FnMut(&GlobalArena, LazyWaveStage<'_>) -> Result<()>,
+{
+    load_closure_lazy_core(
+        search,
+        entries,
+        options,
+        num_threads,
+        digests,
+        decl_origin_by_name,
         true,
         on_stage,
     )
@@ -3220,12 +3280,14 @@ where
 ///   low-contention cap;
 /// - at wave boundaries, any remaining chunks of wave `i + 1` are finished cooperatively at full
 ///   parallelism by all workers + the main thread, eliminating single-core prefetch tails.
+#[allow(clippy::too_many_arguments)]
 fn load_closure_lazy_core<F>(
     search: &OleanSearchPath,
     entries: &[impl AsRef<str>],
     options: &LazyLoadOptions,
     num_threads: usize,
     mut digests: Option<&mut Vec<LoadedInputDigest>>,
+    mut decl_origin_by_name: Option<&mut FxHashMap<NameId, usize>>,
     two_phase: bool,
     mut on_stage: F,
 ) -> Result<(GlobalArena, LazyClosureSummary)>
@@ -3266,6 +3328,7 @@ where
         arena: &mut GlobalArena,
         verified_theorem_all: &mut VerifiedTheoremAll,
         digests: &mut Option<&mut Vec<LoadedInputDigest>>,
+        decl_origin_by_name: &mut Option<&mut FxHashMap<NameId, usize>>,
         summary: &mut LazyClosureSummary,
         hook_time: &mut Duration,
         on_stage: &mut F,
@@ -3289,7 +3352,12 @@ where
 
         // Phase A: Bulk-append pre-split persistent shards & drop them immediately BEFORE
         // `merge_reexports`, `topo_sort_arena_range`, and Phase A2 `verify_wave_durable`.
-        let staged = stage_wave_persistent(&mut shards, arena, verified_theorem_all)?;
+        let staged = stage_wave_persistent(
+            &mut shards,
+            arena,
+            verified_theorem_all,
+            decl_origin_by_name.as_deref_mut(),
+        )?;
         let pending_proofs = staged.pending_proofs;
 
         if staged.has_merge_dups {
@@ -3425,10 +3493,16 @@ where
     if threads <= 1 {
         let mut scratch = LazySplitScratch::default();
         for (wave_index, range) in waves.iter().cloned().enumerate() {
+            let base_mod_idx = range.start;
             let wave_entries = &plan.load_order[range];
             let wave_mod_names: Vec<String> = wave_entries.iter().map(|e| e.name.clone()).collect();
-            let chunk =
-                decode_lazy_chunk(wave_entries, include_private, collect_digests, &mut scratch)?;
+            let chunk = decode_lazy_chunk(
+                base_mod_idx,
+                wave_entries,
+                include_private,
+                collect_digests,
+                &mut scratch,
+            )?;
             execute_wave_body(
                 wave_index,
                 &wave_mod_names,
@@ -3437,6 +3511,7 @@ where
                 &mut arena,
                 &mut verified_theorem_all,
                 &mut digests,
+                &mut decl_origin_by_name,
                 &mut summary,
                 &mut hook_time,
                 &mut on_stage,
@@ -3556,17 +3631,23 @@ where
                         let cidx = p.next_chunk;
                         p.next_chunk += 1;
                         let rel = &p.chunk_ranges[cidx];
-                        let abs = (p.wave_offset + rel.start)..(p.wave_offset + rel.end);
-                        Some((cidx, &all_entries[abs]))
+                        let abs_start = p.wave_offset + rel.start;
+                        let abs = abs_start..(p.wave_offset + rel.end);
+                        Some((cidx, abs_start, &all_entries[abs]))
                     } else {
                         None
                     }
                 };
-                let Some((cidx, chunk_entries)) = claimed else {
+                let Some((cidx, abs_start, chunk_entries)) = claimed else {
                     return Ok(());
                 };
-                let res =
-                    decode_lazy_chunk(chunk_entries, include_private, collect_digests, scratch);
+                let res = decode_lazy_chunk(
+                    abs_start,
+                    chunk_entries,
+                    include_private,
+                    collect_digests,
+                    scratch,
+                );
                 let mut p = pool.lock().expect("lazy wave pool");
                 if res.is_err() && cidx < p.earliest_err_chunk {
                     p.earliest_err_chunk = cidx;
@@ -3686,19 +3767,20 @@ where
                                     p.next_chunk += 1;
                                     p.active_bg_workers += 1;
                                     let rel = &p.chunk_ranges[cidx];
-                                    let abs =
-                                        (p.wave_offset + rel.start)..(p.wave_offset + rel.end);
-                                    break Some((cidx, &all_entries[abs], p.wave_gen));
+                                    let abs_start = p.wave_offset + rel.start;
+                                    let abs = abs_start..(p.wave_offset + rel.end);
+                                    break Some((cidx, abs_start, &all_entries[abs], p.wave_gen));
                                 }
                                 p = cv_ref.wait(p).expect("lazy wave pool worker wait");
                             }
                         };
-                        let Some((cidx, chunk_entries, gen)) = task else {
+                        let Some((cidx, abs_start, chunk_entries, gen)) = task else {
                             guard.armed = false;
                             return;
                         };
                         guard.in_chunk = true;
                         let res = decode_lazy_chunk(
+                            abs_start,
                             chunk_entries,
                             include_private,
                             collect_digests,
@@ -3748,6 +3830,7 @@ where
                     &mut arena,
                     &mut verified_theorem_all,
                     &mut digests,
+                    &mut decl_origin_by_name,
                     &mut summary,
                     &mut hook_time,
                     &mut on_stage,
@@ -3979,7 +4062,7 @@ mod tests {
 
         let verified = VerifiedTheoremAll::default();
         let mut shards = vec![chunk];
-        let staged = stage_wave_persistent(&mut shards, &mut dst, &verified).unwrap();
+        let staged = stage_wave_persistent(&mut shards, &mut dst, &verified, None).unwrap();
         assert!(!staged.has_merge_dups);
         assert!(!staged.needs_wave_topo);
         assert_eq!(staged.pending_proofs.len(), 1);
@@ -4053,7 +4136,7 @@ mod tests {
         let mut dst = GlobalArena::new_uninterned();
         let verified = VerifiedTheoremAll::default();
         let mut shards = vec![chunk];
-        let staged = stage_wave_persistent(&mut shards, &mut dst, &verified).unwrap();
+        let staged = stage_wave_persistent(&mut shards, &mut dst, &verified, None).unwrap();
         assert!(
             staged.needs_wave_topo,
             "backward intra-chunk reference must force wave-level topo_sort_arena_range"
