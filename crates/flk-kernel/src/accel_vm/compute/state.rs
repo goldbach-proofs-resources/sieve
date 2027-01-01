@@ -27,10 +27,10 @@ pub(super) const RAMP_CELL_THRESHOLD: usize = 1 << 20;
 pub(super) const MAX_GC_GROWTH_STEP: usize = 4 << 20;
 pub(super) const MAX_LIVE_CELLS: usize = 8_000_000;
 pub(super) const MAX_CLOSED_CACHE: usize = 16_384;
-pub(super) const MAX_CAPTURED_CACHE: usize = 4_096;
+pub(super) const MAX_CAPTURED_CACHE: usize = 16_384;
 pub(super) const MAX_SHARE_YOUNG: usize = 2_048;
 pub(super) const MAX_SHARE_AGED: usize = 2_048;
-pub(super) const MAX_ANSWERS: usize = 16_384;
+pub(super) const MAX_ANSWERS: usize = 65_536;
 pub(super) const MAX_PENDING_ANSWERS: usize = 256;
 pub(super) const CAP_PROBE_WINDOW: u32 = 4_096;
 pub(super) const CAP_REPROBE_WINDOW: u32 = 512;
@@ -474,6 +474,7 @@ pub(super) const MAX_COMPILED_BLOCKS: usize = 8_192;
 pub(super) const MAX_COMPILED_ARMS: usize = 16_384;
 pub(super) const MAX_COMPILED_SWITCHES: usize = 4_096;
 pub(super) const TEMPLATE_FAST_SLOTS: usize = 2_048;
+pub(super) const TEMPLATE_LAM_FAST_SLOTS: usize = 512;
 pub(super) const TEMPLATE_UNCOMPILABLE: u32 = u32::MAX;
 
 /// Compact `<= 16`-byte DAG bytecode instruction executed inside a compiled `Def` template.
@@ -503,7 +504,10 @@ pub(super) enum TemplateOp {
     App(u16, u16),
     /// Lazy multi-arg application of `SYM_TAG | name` to `reg_args[start..+len]`.
     AppConst(Name, u32, u16),
-    /// Lambda closure `Cell::Lam(body_e, env)` with `env` built from `reg_args[start..+len]`.
+    /// Lambda closure `Cell::Lam(body_e, env)` with `env_meta = (idem_tag << 8) | env_len`.
+    /// When `idem_tag != 0`, `fn_reg = idem_tag - 1` is the sole runtime-live captured function
+    /// of an idempotent eta/proof-erasing wrapper: if `deref(regs[fn_reg])` is already
+    /// `Cell::Lam(body_e, _)`, reuse it in O(1) without growing an O(n) closure chain.
     Lam(E, u32, u16),
     /// Lazy thunk `Cell::Thunk(e, env)` with `env` built from `reg_args[start..+len]`.
     Thunk(E, u32, u16),
@@ -511,7 +515,7 @@ pub(super) enum TemplateOp {
     LetThunk(E, u32, u16),
 }
 
-const _: () = assert!(std::mem::size_of::<TemplateOp>() <= 16);
+const _: () = assert!(std::mem::size_of::<TemplateOp>() == 12);
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum TemplateTail {
@@ -602,6 +606,8 @@ pub(super) struct TemplateStore {
     /// Direct-mapped 2048-slot L1 index `(name, entry)` where `entry == 0` is empty,
     /// `TEMPLATE_UNCOMPILABLE` is permanently skipped, and `1..` indexes `defs[entry - 1]`.
     pub(super) fast_index: Box<[(Name, u32)]>,
+    /// Direct-mapped 512-slot L1 index `((body_e << 8) | env_len, entry)` for hot `Cell::Lam` calls.
+    pub(super) lam_fast_index: Box<[(u64, u32)]>,
     pub(super) by_name: Map<Name, u32>,
     /// Compiled hot anonymous `Cell::Lam(body_e, env)` closures keyed by `(body_e, env_len)`.
     pub(super) lam_by_body: Map<(E, u8), u32>,
@@ -618,6 +624,7 @@ impl Default for TemplateStore {
     fn default() -> Self {
         Self {
             fast_index: vec![(0u32, 0u32); TEMPLATE_FAST_SLOTS].into_boxed_slice(),
+            lam_fast_index: vec![(0u64, 0u32); TEMPLATE_LAM_FAST_SLOTS].into_boxed_slice(),
             by_name: Map::default(),
             lam_by_body: Map::default(),
             lam_hits: Map::default(),
@@ -635,6 +642,16 @@ impl TemplateStore {
     #[inline(always)]
     pub(super) fn fast_slot(name: Name) -> usize {
         (name.wrapping_mul(0x9e37_79b1) >> 21) as usize
+    }
+
+    #[inline(always)]
+    pub(super) fn lam_fast_key(body_e: E, env_len: u8) -> u64 {
+        (u64::from(body_e) << 8) | u64::from(env_len)
+    }
+
+    #[inline(always)]
+    pub(super) fn lam_fast_slot(body_e: E, env_len: u8) -> usize {
+        ((body_e ^ (u32::from(env_len) << 17)).wrapping_mul(0x9e37_79b1) >> 23) as usize
     }
 
     #[inline(always)]
@@ -656,6 +673,15 @@ impl TemplateStore {
 
     #[inline(always)]
     pub(super) fn lookup_lam(&self, body_e: E, env_len: u8) -> TemplateLookup {
+        let key = Self::lam_fast_key(body_e, env_len);
+        let (k, v) = self.lam_fast_index[Self::lam_fast_slot(body_e, env_len)];
+        if k == key && v != 0 {
+            return if v == TEMPLATE_UNCOMPILABLE {
+                TemplateLookup::Uncompilable
+            } else {
+                TemplateLookup::Compiled(v - 1)
+            };
+        }
         if self.lam_by_body.is_empty() {
             return TemplateLookup::Unknown;
         }
@@ -678,7 +704,10 @@ impl TemplateStore {
     pub(super) fn insert_compiled_lam(&mut self, body_e: E, env_len: u8, def: CompiledDef) -> u32 {
         let id = self.defs.len() as u32;
         self.defs.push(def);
-        self.lam_by_body.insert((body_e, env_len), id + 1);
+        let tag = id + 1;
+        self.lam_by_body.insert((body_e, env_len), tag);
+        self.lam_fast_index[Self::lam_fast_slot(body_e, env_len)] =
+            (Self::lam_fast_key(body_e, env_len), tag);
         id
     }
 
@@ -693,11 +722,14 @@ impl TemplateStore {
         if self.lam_by_body.len() < MAX_COMPILED_DEFS * 2 {
             self.lam_by_body
                 .insert((body_e, env_len), TEMPLATE_UNCOMPILABLE);
+            self.lam_fast_index[Self::lam_fast_slot(body_e, env_len)] =
+                (Self::lam_fast_key(body_e, env_len), TEMPLATE_UNCOMPILABLE);
         }
     }
 
     pub(super) fn clear(&mut self) {
         self.fast_index.fill((0, 0));
+        self.lam_fast_index.fill((0, 0));
         self.by_name.clear();
         self.lam_by_body.clear();
         self.lam_hits.clear();

@@ -3578,6 +3578,46 @@ impl<'a> Machine<'a> {
         }
     }
 
+    /// Fast inline cooldown check before calling out-of-line `probe_answer_args`.
+    #[inline(always)]
+    pub(super) fn try_probe_answer_args(&mut self, name: Name, raw_args: &[T]) -> Option<T> {
+        if !self.s.ans_fn_stats.is_empty() {
+            let slot = (name.wrapping_mul(0x9e37_79b1) >> 24) as usize;
+            let st = &mut self.s.ans_fn_stats[slot];
+            if st.name == name && st.cooldown > 0 {
+                st.cooldown -= 1;
+                return None;
+            }
+        }
+        self.probe_answer_args(name, raw_args)
+    }
+
+    #[inline(always)]
+    fn record_ans_uncacheable_miss(&mut self, slot: usize, name: Name) {
+        let st = &mut self.s.ans_fn_stats[slot];
+        if st.name != name {
+            *st = AnsFnStat {
+                name,
+                probes: 0,
+                hits: 0,
+                cooldown: 0,
+                backoff: ANS_FN_INITIAL_BACKOFF,
+            };
+            self.s.ans_fn_dirty = true;
+        }
+        st.probes = st.probes.saturating_add(1);
+        if st.probes >= ANS_FN_PROBE_WINDOW {
+            if u32::from(st.hits).saturating_mul(32) < u32::from(st.probes) {
+                st.cooldown = st.backoff;
+                st.backoff = st.backoff.saturating_mul(2).min(ANS_FN_MAX_BACKOFF);
+            } else {
+                st.backoff = ANS_FN_INITIAL_BACKOFF;
+            }
+            st.probes = 0;
+            st.hits = 0;
+        }
+    }
+
     /// Per-function adaptive `Answers` probe over ready arguments `raw_args[0..arity]`
     /// (in logical parameter order). Returns `Some(cached)` on hit; on miss, pushes
     /// `Need::Answer(pid)` onto the frame stack when the function is not on cooldown.
@@ -3616,6 +3656,7 @@ impl<'a> Machine<'a> {
                                 *slot_out = SYM_TAG | (f0d & ID_MASK);
                                 continue;
                             }
+                            self.record_ans_uncacheable_miss(slot, name);
                             return None;
                         }
                     }
@@ -3634,9 +3675,11 @@ impl<'a> Machine<'a> {
                     objs[n_objs] = ((k as u32) << 30) | arg;
                     n_objs += 1;
                 } else {
+                    self.record_ans_uncacheable_miss(slot, name);
                     return None;
                 }
             } else {
+                self.record_ans_uncacheable_miss(slot, name);
                 return None;
             }
         }
@@ -3670,10 +3713,11 @@ impl<'a> Machine<'a> {
         let mut allow_record = true;
         if st.probes >= ANS_FN_PROBE_WINDOW {
             if u32::from(st.hits).saturating_mul(32) < u32::from(st.probes) {
+                let first_cool = st.backoff == ANS_FN_INITIAL_BACKOFF;
                 st.cooldown = st.backoff;
                 st.backoff = st.backoff.saturating_mul(2).min(ANS_FN_MAX_BACKOFF);
                 allow_record = false;
-                if self.s.answers.len() >= MAX_ANSWERS / 2 {
+                if first_cool && self.s.answers.len() >= MAX_ANSWERS - 256 {
                     self.s.answers.retain(|k, _| k.name != name);
                 }
             } else {

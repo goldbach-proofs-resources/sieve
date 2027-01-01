@@ -2647,3 +2647,54 @@ replacement = '''fn check_def_lparams(
 target = "lib"
 positive_test = "tests::issue589_audit_utf8_chain_canonical_accepts"
 negative_test = "tests::issue589_audit_utf8_chain_rejects_forged_char_lparams_and_non_def"
+
+[[guards]]
+id = "pr595_idem_lam_rejects_non_prop_bvar_dep"
+category = "compute"
+file = "crates/flk-kernel/src/accel_vm/compute/template.rs"
+description = "detect_idem_lam_fn_reg must reject non-Prop erased args referencing non-pass-through bound variables"
+anchor = '''                ErasedKind::NonProp => {
+                    if (self.m.p.uses(ae) & (HIGH_USE | erased_bvars_mask)) != 0 {
+                        return None;
+                    }
+                }'''
+replacement = '''                ErasedKind::NonProp => {
+                    if false && (self.m.p.uses(ae) & (HIGH_USE | erased_bvars_mask)) != 0 {
+                        return None;
+                    }
+                }'''
+target = "lib"
+positive_test = "accel_vm::compute::tests::template_idem_lam_erased_lam_thunk_entry_and_uncacheable_cooldown"
+negative_test = "accel_vm::compute::tests::pr595_idem_lam_rejects_non_prop_bvar_dependent_args_and_k_soundness"
+
+[[guards]]
+id = "pr595_switch_rec_nat_op_in_scope_def"
+category = "compute"
+file = "crates/flk-kernel/src/accel_vm/compute/template.rs"
+description = "SwitchRec inline NatOp shortcut must verify op_name is declared below self.limit and has DeclKind::Def"
+anchor = '''                                                let in_scope_def = self
+                                                    .p
+                                                    .by_name
+                                                    .get(op_name as usize)
+                                                    .is_some_and(|&ix| {
+                                                        ix < self.limit
+                                                            && matches!(
+                                                                self.p.decls[ix as usize].kind,
+                                                                DeclKind::Def { .. }
+                                                            )
+                                                    });'''
+replacement = '''                                                let in_scope_def = true
+                                                    || self
+                                                        .p
+                                                        .by_name
+                                                        .get(op_name as usize)
+                                                        .is_some_and(|&ix| {
+                                                            ix < self.limit
+                                                                && matches!(
+                                                                    self.p.decls[ix as usize].kind,
+                                                                    DeclKind::Def { .. }
+                                                                )
+                                                        });'''
+target = "lib"
+positive_test = "accel_vm::compute::tests::template_try_dispatch_switch_fast_and_lam_fast_index"
+negative_test = "accel_vm::compute::tests::pr595_switch_rec_nat_op_respects_limit_and_decl_kind_def"

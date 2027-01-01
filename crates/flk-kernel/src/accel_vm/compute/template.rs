@@ -73,6 +73,216 @@ impl<'a> Machine<'a> {
     }
 
     #[inline(always)]
+    fn read_lam_env_fast(&self, cur: T) -> Option<(usize, T, T, T, T)> {
+        if cur == 0 {
+            return Some((0, 0, 0, 0, 0));
+        }
+        if (cur & KIND) != 0 {
+            return None;
+        }
+        let Cell::Slot(s0, p0) = self.s.cells[cur as usize] else {
+            return None;
+        };
+        if p0 == 0 {
+            return Some((1, s0, 0, 0, 0));
+        }
+        if (p0 & KIND) != 0 {
+            return None;
+        }
+        let Cell::Slot(s1, p1) = self.s.cells[p0 as usize] else {
+            return None;
+        };
+        if p1 == 0 {
+            return Some((2, s1, s0, 0, 0));
+        }
+        if (p1 & KIND) != 0 {
+            return None;
+        }
+        let Cell::Slot(s2, p2) = self.s.cells[p1 as usize] else {
+            return None;
+        };
+        if p2 == 0 {
+            return Some((3, s2, s1, s0, 0));
+        }
+        if (p2 & KIND) != 0 {
+            return None;
+        }
+        let Cell::Slot(s3, p3) = self.s.cells[p2 as usize] else {
+            return None;
+        };
+        if p3 == 0 {
+            return Some((4, s3, s2, s1, s0));
+        }
+        None
+    }
+
+    /// Allocate a lazy thunk for `TemplateOp::Thunk` (guaranteed non-erased, non-ctor, open)
+    /// while probing the 1-var `captured` cache BEFORE allocating `Cell::Slot`s on hit.
+    #[inline]
+    fn make_template_thunk(
+        &mut self,
+        e: E,
+        env_regs: &[u16],
+        regs: &[T; MAX_TCO_REGS],
+    ) -> Option<T> {
+        let uses_all = self.p.uses(e);
+        if self.cap_cooldown == 0 && (uses_all & (HIGH_USE | OPEN_LEVELS)) == 0 {
+            let uses = uses_all & BVAR_MASK;
+            if uses.is_power_of_two() {
+                let idx = uses.trailing_zeros() as usize;
+                // `env_regs` is stored outer-to-inner (`env_regs[env_len - 1 - idx]` holds `BVar(idx)`).
+                if let Some(pos) = env_regs.len().checked_sub(1 + idx) {
+                    let r = env_regs[pos];
+                    if r != UNUSED_REG {
+                        return self.make_template_captured_thunk(
+                            e,
+                            env_regs,
+                            regs,
+                            regs[r as usize],
+                        );
+                    }
+                }
+            }
+        }
+        let mut env = 0u32;
+        for &r in env_regs {
+            let v = if r == UNUSED_REG { 0 } else { regs[r as usize] };
+            env = self.alloc(Cell::Slot(v, env))?;
+        }
+        self.make_thunk::<false>(e, env)
+    }
+
+    /// Out-of-line 1-var `captured` lookup/insert for `TemplateOp::Thunk`: avoids allocating
+    /// `Cell::Slot` chain on cache hit and avoids walking `Cell::Slot`s to extract `key`.
+    #[inline(never)]
+    fn make_template_captured_thunk(
+        &mut self,
+        e: E,
+        env_regs: &[u16],
+        regs: &[T; MAX_TCO_REGS],
+        raw_val: T,
+    ) -> Option<T> {
+        self.cap_probes += 1;
+        let key = self.deref(raw_val);
+        if key != 0
+            && (key & KIND) == 0
+            && matches!(
+                self.s.cells[key as usize],
+                Cell::Data1(..)
+                    | Cell::Data2(..)
+                    | Cell::Data(..)
+                    | Cell::Quot(..)
+                    | Cell::Lam(..)
+                    | Cell::NatTrans(_)
+                    | Cell::Big(..)
+                    | Cell::Wide(..)
+                    | Cell::Bytes(_)
+            )
+        {
+            if let Some(&cached) = self.s.captured.get(&(e, key)) {
+                self.cap_hits += 1;
+                if self.cap_probes >= self.cap_window {
+                    self.cap_probes = 0;
+                    self.cap_hits = 0;
+                    self.cap_backoff = CAP_INITIAL_BACKOFF;
+                    self.cap_window = CAP_PROBE_WINDOW;
+                }
+                return Some(cached);
+            }
+            let mut env = 0u32;
+            for &r in env_regs {
+                let v = if r == UNUSED_REG { 0 } else { regs[r as usize] };
+                env = self.alloc(Cell::Slot(v, env))?;
+            }
+            let t = self.alloc(Cell::Thunk(e, env))?;
+            if self.s.captured.len() < MAX_CAPTURED_CACHE {
+                self.s.captured.insert((e, key), t);
+            }
+            self.finish_cap_probe();
+            return Some(t);
+        }
+        let mut env = 0u32;
+        for &r in env_regs {
+            let v = if r == UNUSED_REG { 0 } else { regs[r as usize] };
+            env = self.alloc(Cell::Slot(v, env))?;
+        }
+        self.finish_cap_probe();
+        self.alloc(Cell::Thunk(e, env))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_pending_answer(&mut self, pid: u32, val: T) {
+        if pid as usize + 1 == self.s.pending_answers.len() {
+            if let Some(key) = self.s.pending_answers.pop() {
+                if val != 0 && self.s.answers.len() < MAX_ANSWERS {
+                    self.s.answers.insert(key, val);
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn copy_call_args_wide(
+        regs: &mut [T; MAX_TCO_REGS],
+        arg_regs: &[u16],
+        ar: usize,
+        args_stack: &mut Vec<T>,
+    ) {
+        let mut next_args = [0u32; 24];
+        for k in 0..ar {
+            next_args[k] = regs[arg_regs[k] as usize];
+        }
+        for &r in arg_regs[ar..].iter().rev() {
+            args_stack.push(regs[r as usize]);
+        }
+        regs[..ar].copy_from_slice(&next_args[..ar]);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_call_lam_wide(
+        &mut self,
+        templates: &TemplateStore,
+        body_e: E,
+        lam_env: T,
+        arg_regs: &[u16],
+        regs: &mut [T; MAX_TCO_REGS],
+    ) -> Option<u32> {
+        let mut env_tmp = [0u32; 12];
+        let env_len = self.read_lam_env_slots(lam_env, &mut env_tmp)?;
+        let TemplateLookup::Compiled(callee_id) = templates.lookup_lam(body_e, env_len as u8)
+        else {
+            return None;
+        };
+        let callee = templates.defs[callee_id as usize];
+        let ar = callee.arity as usize;
+        if ar <= arg_regs.len()
+            && env_len + ar <= MAX_TCO_REGS
+            && self.limit >= callee.min_limit
+            && (!callee.need_can_nat || self.can_nat)
+            && (!callee.need_can_bool || self.can_bool)
+            && (!callee.need_string_canonical || self.string_canonical)
+            && (!callee.need_byte_array_valid || self.byte_array_valid)
+        {
+            let mut next_args = [0u32; 24];
+            for k in 0..ar {
+                next_args[k] = regs[arg_regs[k] as usize];
+            }
+            for &r in arg_regs[ar..].iter().rev() {
+                self.s.args.push(regs[r as usize]);
+            }
+            for k in 0..env_len {
+                regs[k] = env_tmp[env_len - 1 - k];
+            }
+            regs[env_len..env_len + ar].copy_from_slice(&next_args[..ar]);
+            return Some(callee.entry_block);
+        }
+        None
+    }
+
+    #[inline(always)]
     pub(super) fn read_lam_env_slots(&self, mut cur: T, out: &mut [T; 12]) -> Option<usize> {
         let mut n = 0usize;
         while cur != 0 {
@@ -207,14 +417,22 @@ impl<'a> Machine<'a> {
         };
         let mut regs = [0u32; MAX_TCO_REGS];
         let cap_slice = &templates.reg_args[sw.cap_start as usize..][..sw.cap_len as usize];
-        for &r in cap_slice.iter().rev() {
-            let Some(v) = self.s.args.pop() else {
-                self.s.templates = Some(templates);
-                return None;
-            };
-            regs[r as usize] = v;
+        let cap_n = cap_slice.len();
+        let args_len = self.s.args.len();
+        if args_len < cap_n {
+            self.s.templates = Some(templates);
+            return None;
         }
-        let Some(arm_block) = self.match_switch_arm(&templates, sw, val, &mut regs) else {
+        let args_base = args_len - cap_n;
+        for (k, &r) in cap_slice.iter().enumerate() {
+            regs[r as usize] = self.s.args[args_base + k];
+        }
+        self.s.args.truncate(args_base);
+        let val_d = self.deref(val);
+        let Some(arm_block) = self
+            .try_dispatch_switch_fast(&templates, sw, val_d, &mut regs)
+            .or_else(|| self.match_switch_arm(&templates, sw, val_d, &mut regs))
+        else {
             self.s.templates = Some(templates);
             return None;
         };
@@ -225,6 +443,110 @@ impl<'a> Machine<'a> {
             TemplateExit::DispatchConst(callee) => self.dispatch_const::<false>(callee),
             TemplateExit::Abort => None,
         }
+    }
+
+    #[inline(always)]
+    fn find_switch_arm(arms: &[SwitchArm], ctor: Name, fields: u16) -> Option<SwitchArm> {
+        if arms.len() == 2 {
+            let a0 = arms[0];
+            if a0.ctor == ctor && a0.fields == fields {
+                return Some(a0);
+            }
+            let a1 = arms[1];
+            if a1.ctor == ctor && a1.fields == fields {
+                return Some(a1);
+            }
+            return None;
+        }
+        arms.iter()
+            .find(|a| a.ctor == ctor && a.fields == fields)
+            .copied()
+    }
+
+    /// Inline fast switch dispatch for `DATA0_TAG`, `NUM_TAG`, `Cell::Data1`, `Cell::Data2`, and
+    /// `Cell::Data` (expecting `val` already `deref`'d). Returns `None` without mutating `regs`
+    /// for non-fast cells (`Wide`, `Big`, `Bytes`, `Power`, `Ones`, `Shifted`, thunks, etc.).
+    #[inline(always)]
+    pub(super) fn try_dispatch_switch_fast(
+        &self,
+        templates: &TemplateStore,
+        sw: TemplateSwitch,
+        val: T,
+        regs: &mut [T; MAX_TCO_REGS],
+    ) -> Option<u32> {
+        let kind = val & KIND;
+        if sw.arms_len == 0 {
+            if kind == NUM_TAG {
+                regs[sw.major_reg as usize] = val;
+                return Some(sw.arms_start);
+            }
+            return None;
+        }
+        let arms = &templates.arms[sw.arms_start as usize..][..sw.arms_len as usize];
+        if kind == DATA0_TAG {
+            let arm = Self::find_switch_arm(arms, val & ID_MASK, 0)?;
+            return Some(arm.block);
+        }
+        if kind == NUM_TAG {
+            let k = val & ID_MASK;
+            if k == 0 {
+                let arm = Self::find_switch_arm(arms, self.prim.zero, 0)?;
+                return Some(arm.block);
+            }
+            let arm = Self::find_switch_arm(arms, self.prim.succ, 1)?;
+            regs[arm.field_dst_reg as usize] = val - 1;
+            return Some(arm.block);
+        }
+        if kind == 0 && val != 0 {
+            match self.s.cells[val as usize] {
+                Cell::Data1(ctor, f0) => {
+                    let arm = Self::find_switch_arm(arms, ctor, 1)?;
+                    regs[arm.field_dst_reg as usize] = f0;
+                    return Some(arm.block);
+                }
+                Cell::Data2(ctor, f0, f1) => {
+                    let arm = Self::find_switch_arm(arms, ctor, 2)?;
+                    let dst = arm.field_dst_reg as usize;
+                    regs[dst] = f0;
+                    regs[dst + 1] = f1;
+                    return Some(arm.block);
+                }
+                Cell::Data(ctor, fields) => {
+                    let nf = u16::try_from(fields.len).ok()?;
+                    let arm = Self::find_switch_arm(arms, ctor, nf)?;
+                    let dst = arm.field_dst_reg as usize;
+                    let st = fields.start as usize;
+                    let ln = fields.len as usize;
+                    for k in 0..ln {
+                        regs[dst + k] = self.s.packed[st + ln - 1 - k];
+                    }
+                    return Some(arm.block);
+                }
+                Cell::Thunk(..)
+                | Cell::Lam(..)
+                | Cell::App(..)
+                | Cell::Proj(..)
+                | Cell::Quot(..)
+                | Cell::Family(..)
+                | Cell::TypeConst(_)
+                | Cell::Slot(..)
+                | Cell::Evacuated(..)
+                | Cell::Wide(_)
+                | Cell::Big(_)
+                | Cell::Bytes(_)
+                | Cell::Shifted(..)
+                | Cell::MaskedShift(..)
+                | Cell::Power(_)
+                | Cell::Ones(_)
+                | Cell::Inverted(..)
+                | Cell::NatTrans(_)
+                | Cell::Alias(_)
+                | Cell::Moved(_)
+                | Cell::Busy
+                | Cell::Empty => {}
+            }
+        }
+        None
     }
 
     #[inline]
@@ -329,6 +651,189 @@ impl<'a> Machine<'a> {
         Some(arm.block)
     }
 
+    /// Attempt to directly enter a compiled template for a non-WHNF `Cell::App` (1..=3 args)
+    /// or `Cell::Thunk(e, env)` (1..=3 `BVar`/`Nat` args) without exiting `run_template_inner`
+    /// to `drive::<false>` / `dispatch_const` / `try_run_compiled_def`.
+    /// Caller must guarantee `!need_gc` and `self.s.args.len() == self.base`.
+    #[inline(never)]
+    pub(super) fn try_enter_thunk_or_app(
+        &mut self,
+        templates: &TemplateStore,
+        target: T,
+        regs: &mut [T; MAX_TCO_REGS],
+    ) -> EnterTarget {
+        if (target & KIND) != 0 || target == 0 {
+            return EnterTarget::Fallback;
+        }
+        let mut callee_name = 0u32;
+        let mut app_args = [0u32; 3];
+        let mut n_app = 0usize;
+        match self.s.cells[target as usize] {
+            Cell::App(f1, a2) => {
+                if (f1 & KIND) == SYM_TAG {
+                    callee_name = f1 & ID_MASK;
+                    app_args[0] = a2;
+                    n_app = 1;
+                } else if (f1 & KIND) == 0 && f1 != 0 {
+                    if let Cell::App(f0, a1) = self.s.cells[f1 as usize] {
+                        if (f0 & KIND) == SYM_TAG {
+                            callee_name = f0 & ID_MASK;
+                            app_args[0] = a1;
+                            app_args[1] = a2;
+                            n_app = 2;
+                        } else if (f0 & KIND) == 0 && f0 != 0 {
+                            if let Cell::App(fh, a0) = self.s.cells[f0 as usize] {
+                                if (fh & KIND) == SYM_TAG {
+                                    callee_name = fh & ID_MASK;
+                                    app_args[0] = a0;
+                                    app_args[1] = a1;
+                                    app_args[2] = a2;
+                                    n_app = 3;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Cell::Thunk(e, env) => {
+                let mut cur = e;
+                let mut arg_es = [0u32; 3];
+                let mut k = 0usize;
+                while k < 3 {
+                    let n = self.p.expr(cur);
+                    if n.tag() != TAG_APP {
+                        break;
+                    }
+                    arg_es[k] = n.b();
+                    cur = n.a();
+                    k += 1;
+                }
+                if k == 0 {
+                    return EnterTarget::Fallback;
+                }
+                let hn = self.p.expr(cur);
+                if hn.tag() != TAG_CONST {
+                    return EnterTarget::Fallback;
+                }
+                callee_name = hn.a();
+                let TemplateLookup::Compiled(callee_id) = templates.lookup(callee_name) else {
+                    return EnterTarget::Fallback;
+                };
+                let callee = templates.defs[callee_id as usize];
+                if callee.arity as usize != k
+                    || self.limit < callee.min_limit
+                    || (callee.need_can_nat && !self.can_nat)
+                    || (callee.need_can_bool && !self.can_bool)
+                    || (callee.need_string_canonical && !self.string_canonical)
+                    || (callee.need_byte_array_valid && !self.byte_array_valid)
+                {
+                    return EnterTarget::Fallback;
+                }
+                let mut bvar_idx = [u32::MAX; 3];
+                let mut max_bvar = 0u32;
+                let mut need_env = false;
+                for i in 0..k {
+                    let ae = arg_es[k - 1 - i];
+                    let an = self.p.expr(ae);
+                    if an.tag() == TAG_BVAR {
+                        let b = an.b();
+                        if b >= 16 {
+                            return EnterTarget::Fallback;
+                        }
+                        bvar_idx[i] = b;
+                        if b > max_bvar {
+                            max_bvar = b;
+                        }
+                        need_env = true;
+                    } else if an.tag() == TAG_NAT
+                        && self.can_nat
+                        && an.a() == NAT_INLINE_U32
+                        && an.b() <= ID_MASK
+                    {
+                        app_args[i] = NUM_TAG | an.b();
+                    } else {
+                        return EnterTarget::Fallback;
+                    }
+                }
+                if need_env {
+                    let mut slots = [0u32; 16];
+                    let mut cur_env = env;
+                    let limit_idx = (max_bvar as usize) + 1;
+                    for slot in slots.iter_mut().take(limit_idx) {
+                        if cur_env == 0 || (cur_env & KIND) != 0 {
+                            return EnterTarget::Fallback;
+                        }
+                        let Cell::Slot(v, prev) = self.s.cells[cur_env as usize] else {
+                            return EnterTarget::Fallback;
+                        };
+                        *slot = v;
+                        cur_env = prev;
+                    }
+                    for i in 0..k {
+                        if bvar_idx[i] != u32::MAX {
+                            app_args[i] = slots[bvar_idx[i] as usize];
+                        }
+                    }
+                }
+                self.begin_value_update(target);
+                if callee.memoizable && self.fuel <= self.memo_warmup_fuel {
+                    if let Some(cached) = self.try_probe_answer_args(callee_name, &app_args[..k]) {
+                        return EnterTarget::Hit(cached);
+                    }
+                }
+                regs[..k].copy_from_slice(&app_args[..k]);
+                return EnterTarget::Jump(callee.entry_block);
+            }
+            Cell::Lam(..)
+            | Cell::Proj(..)
+            | Cell::Data1(..)
+            | Cell::Data2(..)
+            | Cell::Data(..)
+            | Cell::Quot(..)
+            | Cell::Family(..)
+            | Cell::TypeConst(_)
+            | Cell::Slot(..)
+            | Cell::Evacuated(..)
+            | Cell::Wide(_)
+            | Cell::Big(_)
+            | Cell::Bytes(_)
+            | Cell::Shifted(..)
+            | Cell::MaskedShift(..)
+            | Cell::Power(_)
+            | Cell::Ones(_)
+            | Cell::Inverted(..)
+            | Cell::NatTrans(_)
+            | Cell::Alias(_)
+            | Cell::Moved(_)
+            | Cell::Busy
+            | Cell::Empty => return EnterTarget::Fallback,
+        }
+        if n_app == 0 {
+            return EnterTarget::Fallback;
+        }
+        let TemplateLookup::Compiled(callee_id) = templates.lookup(callee_name) else {
+            return EnterTarget::Fallback;
+        };
+        let callee = templates.defs[callee_id as usize];
+        if callee.arity as usize != n_app
+            || self.limit < callee.min_limit
+            || (callee.need_can_nat && !self.can_nat)
+            || (callee.need_can_bool && !self.can_bool)
+            || (callee.need_string_canonical && !self.string_canonical)
+            || (callee.need_byte_array_valid && !self.byte_array_valid)
+        {
+            return EnterTarget::Fallback;
+        }
+        self.begin_value_update(target);
+        if callee.memoizable && self.fuel <= self.memo_warmup_fuel {
+            if let Some(cached) = self.try_probe_answer_args(callee_name, &app_args[..n_app]) {
+                return EnterTarget::Hit(cached);
+            }
+        }
+        regs[..n_app].copy_from_slice(&app_args[..n_app]);
+        EnterTarget::Jump(callee.entry_block)
+    }
+
     pub(super) fn run_template_inner(
         &mut self,
         templates: &TemplateStore,
@@ -347,10 +852,14 @@ impl<'a> Machine<'a> {
                 let val = match op {
                     TemplateOp::Imm(t) => t,
                     TemplateOp::Closed(e) => {
-                        let Some(v) = self.make_thunk::<false>(e, 0) else {
-                            return TemplateExit::Abort;
-                        };
-                        v
+                        if let Some(&cached) = self.s.closed.get(&e) {
+                            cached
+                        } else {
+                            let Some(v) = self.make_thunk::<false>(e, 0) else {
+                                return TemplateExit::Abort;
+                            };
+                            v
+                        }
                     }
                     TemplateOp::Data1(ctor, f0) => {
                         let Some(c) = self.alloc(Cell::Data1(ctor, regs[f0 as usize])) else {
@@ -406,7 +915,16 @@ impl<'a> Machine<'a> {
                     TemplateOp::NatBin(op_name, nat_op, ra, rb) => {
                         let a = self.deref(regs[ra as usize]);
                         let b = self.deref(regs[rb as usize]);
-                        if self.is_nat_whnf(a) && self.is_nat_whnf(b) {
+                        if (a & KIND) == NUM_TAG && (b & KIND) == NUM_TAG {
+                            if let Some(res) = self.eval_nat_op_num_fast(nat_op, a, b) {
+                                res
+                            } else {
+                                let Some(res) = self.eval_nat_op(nat_op, a, b) else {
+                                    return TemplateExit::Abort;
+                                };
+                                res
+                            }
+                        } else if self.is_nat_whnf(a) && self.is_nat_whnf(b) {
                             let Some(res) = self.eval_nat_op(nat_op, a, b) else {
                                 return TemplateExit::Abort;
                             };
@@ -455,10 +973,22 @@ impl<'a> Machine<'a> {
                         }
                         acc
                     }
-                    TemplateOp::Lam(body_e, env_start, env_len) => {
+                    TemplateOp::Lam(body_e, env_start, env_meta) => {
+                        let idem_tag = (env_meta >> 8) as usize;
+                        if idem_tag != 0 {
+                            let fv = self.deref(regs[idem_tag - 1]);
+                            if (fv & KIND) == 0 && fv != 0 {
+                                if let Cell::Lam(b, _) = self.s.cells[fv as usize] {
+                                    if b == body_e {
+                                        regs[dst] = fv;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        let env_len = (env_meta & 0xff) as usize;
                         let mut env = 0u32;
-                        let env_regs =
-                            &templates.reg_args[env_start as usize..][..env_len as usize];
+                        let env_regs = &templates.reg_args[env_start as usize..][..env_len];
                         for &r in env_regs {
                             let v = if r == UNUSED_REG { 0 } else { regs[r as usize] };
                             let Some(slot) = self.alloc(Cell::Slot(v, env)) else {
@@ -472,17 +1002,9 @@ impl<'a> Machine<'a> {
                         c
                     }
                     TemplateOp::Thunk(e, env_start, env_len) => {
-                        let mut env = 0u32;
                         let env_regs =
                             &templates.reg_args[env_start as usize..][..env_len as usize];
-                        for &r in env_regs {
-                            let v = if r == UNUSED_REG { 0 } else { regs[r as usize] };
-                            let Some(slot) = self.alloc(Cell::Slot(v, env)) else {
-                                return TemplateExit::Abort;
-                            };
-                            env = slot;
-                        }
-                        let Some(c) = self.make_thunk::<false>(e, env) else {
+                        let Some(c) = self.make_template_thunk(e, env_regs, regs) else {
                             return TemplateExit::Abort;
                         };
                         c
@@ -511,6 +1033,586 @@ impl<'a> Machine<'a> {
                 regs[dst] = val;
             }
 
+            let finish_raw: T = 'tail: {
+                match block.tail {
+                    TemplateTail::Return(r) => regs[r as usize],
+                    TemplateTail::TailProj { idx, src } => {
+                        let v = self.deref(regs[src as usize]);
+                        if (v & KIND) == 0
+                            && v != 0
+                            && matches!(
+                                self.s.cells[v as usize],
+                                Cell::Data1(..) | Cell::Data2(..) | Cell::Data(..) | Cell::Bytes(_)
+                            )
+                        {
+                            let Some(fv) = self.project_data_field_mut(v, idx) else {
+                                return TemplateExit::Abort;
+                            };
+                            fv
+                        } else {
+                            self.push_frame(Need::Project(idx));
+                            return TemplateExit::Control(Control::Atom(v));
+                        }
+                    }
+                    TemplateTail::TailNatSucc(ra) => {
+                        let a = self.deref(regs[ra as usize]);
+                        if (a & KIND) == NUM_TAG && (a & ID_MASK) < ID_MASK {
+                            a + 1
+                        } else if self.is_nat_whnf(a) {
+                            let Some(res) = self.eval_nat_op(NatOp::Add, a, NUM_TAG | 1) else {
+                                return TemplateExit::Abort;
+                            };
+                            res
+                        } else {
+                            self.push_frame(Need::Succ);
+                            return TemplateExit::Control(Control::Atom(a));
+                        }
+                    }
+                    TemplateTail::TailNatBin { op, a: ra, b: rb } => {
+                        let a = self.deref(regs[ra as usize]);
+                        let b = self.deref(regs[rb as usize]);
+                        if (a & KIND) == NUM_TAG && (b & KIND) == NUM_TAG {
+                            if let Some(res) = self.eval_nat_op_num_fast(op, a, b) {
+                                break 'tail res;
+                            }
+                            let Some(res) = self.eval_nat_op(op, a, b) else {
+                                return TemplateExit::Abort;
+                            };
+                            break 'tail res;
+                        }
+                        let need_gc = self.s.cells.len() + 256 >= self.threshold
+                            || self.s.packed.len() + 64 >= self.threshold
+                            || self.big_bytes >= self.byte_target;
+                        if self.is_nat_whnf(a) {
+                            if self.is_nat_whnf(b) {
+                                let Some(res) = self.eval_nat_op(op, a, b) else {
+                                    return TemplateExit::Abort;
+                                };
+                                break 'tail res;
+                            }
+                            self.push_frame(Need::Right(op, a));
+                            if !need_gc {
+                                match self.try_enter_thunk_or_app(templates, b, regs) {
+                                    EnterTarget::Jump(entry) => {
+                                        block_id = entry;
+                                        continue 'tco;
+                                    }
+                                    EnterTarget::Hit(cached) => break 'tail cached,
+                                    EnterTarget::Fallback => {}
+                                }
+                            }
+                            return TemplateExit::Control(Control::Atom(b));
+                        }
+                        self.s.args.push(b);
+                        self.push_frame(Need::Left(op));
+                        if !need_gc {
+                            match self.try_enter_thunk_or_app(templates, a, regs) {
+                                EnterTarget::Jump(entry) => {
+                                    block_id = entry;
+                                    continue 'tco;
+                                }
+                                EnterTarget::Hit(cached) => break 'tail cached,
+                                EnterTarget::Fallback => {}
+                            }
+                        }
+                        return TemplateExit::Control(Control::Atom(a));
+                    }
+                    TemplateTail::SwitchRec(switch_id) => {
+                        let sw = templates.switches[switch_id as usize];
+                        let major = self.deref(regs[sw.major_reg as usize]);
+                        let need_gc = self.s.cells.len() + 256 >= self.threshold
+                            || self.s.packed.len() + 64 >= self.threshold
+                            || self.big_bytes >= self.byte_target;
+                        if !need_gc {
+                            if let Some(arm_block) =
+                                self.try_dispatch_switch_fast(templates, sw, major, regs)
+                            {
+                                block_id = arm_block;
+                                continue 'tco;
+                            }
+                            if sw.arms_len == 0 {
+                                if self.is_nat_whnf(major) {
+                                    let Some(arm_block) =
+                                        self.match_switch_arm(templates, sw, major, regs)
+                                    else {
+                                        return TemplateExit::Abort;
+                                    };
+                                    block_id = arm_block;
+                                    continue 'tco;
+                                }
+                            } else if self.is_rec_major_whnf(major) {
+                                let Some(arm_block) =
+                                    self.match_switch_arm(templates, sw, major, regs)
+                                else {
+                                    return TemplateExit::Abort;
+                                };
+                                block_id = arm_block;
+                                continue 'tco;
+                            }
+                        }
+                        let cap_slice =
+                            &templates.reg_args[sw.cap_start as usize..][..sw.cap_len as usize];
+                        for &r in cap_slice {
+                            self.s.args.push(regs[r as usize]);
+                        }
+                        self.push_frame(Need::TemplateSwitch(switch_id));
+                        if !need_gc && (major & KIND) == 0 && major != 0 {
+                            if let Cell::App(f1, a1) = self.s.cells[major as usize] {
+                                if (f1 & KIND) == 0 && f1 != 0 && self.can_nat {
+                                    if let Cell::App(f0, a0) = self.s.cells[f1 as usize] {
+                                        if (f0 & KIND) == SYM_TAG {
+                                            let op_name = f0 & ID_MASK;
+                                            if let Some(op) = self.prim.nat_op(op_name) {
+                                                let in_scope_def = self
+                                                    .p
+                                                    .by_name
+                                                    .get(op_name as usize)
+                                                    .is_some_and(|&ix| {
+                                                        ix < self.limit
+                                                            && matches!(
+                                                                self.p.decls[ix as usize].kind,
+                                                                DeclKind::Def { .. }
+                                                            )
+                                                    });
+                                                if in_scope_def
+                                                    && (!matches!(op, NatOp::Beq | NatOp::Ble)
+                                                        || self.can_bool)
+                                                {
+                                                    self.begin_value_update(major);
+                                                    let a0d = self.deref(a0);
+                                                    let a1d = self.deref(a1);
+                                                    if self.is_nat_whnf(a0d) {
+                                                        self.push_frame(Need::Right(op, a0d));
+                                                        match self.try_enter_thunk_or_app(
+                                                            templates, a1d, regs,
+                                                        ) {
+                                                            EnterTarget::Jump(entry) => {
+                                                                block_id = entry;
+                                                                continue 'tco;
+                                                            }
+                                                            EnterTarget::Hit(cached) => {
+                                                                break 'tail cached;
+                                                            }
+                                                            EnterTarget::Fallback => {
+                                                                return TemplateExit::Control(
+                                                                    Control::Atom(a1d),
+                                                                );
+                                                            }
+                                                        }
+                                                    } else {
+                                                        self.s.args.push(a1d);
+                                                        self.push_frame(Need::Left(op));
+                                                        match self.try_enter_thunk_or_app(
+                                                            templates, a0d, regs,
+                                                        ) {
+                                                            EnterTarget::Jump(entry) => {
+                                                                block_id = entry;
+                                                                continue 'tco;
+                                                            }
+                                                            EnterTarget::Hit(cached) => {
+                                                                break 'tail cached;
+                                                            }
+                                                            EnterTarget::Fallback => {
+                                                                return TemplateExit::Control(
+                                                                    Control::Atom(a0d),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            match self.try_enter_thunk_or_app(templates, major, regs) {
+                                EnterTarget::Jump(entry) => {
+                                    block_id = entry;
+                                    continue 'tco;
+                                }
+                                EnterTarget::Hit(cached) => break 'tail cached,
+                                EnterTarget::Fallback => {}
+                            }
+                        }
+                        return TemplateExit::Control(Control::Atom(major));
+                    }
+                    TemplateTail::CallConst {
+                        name,
+                        args_start,
+                        args_len,
+                    }
+                    | TemplateTail::SwitchCallConst {
+                        name,
+                        args_start,
+                        args_len,
+                        ..
+                    } => {
+                        if let TemplateTail::SwitchCallConst { switch_id, .. } = block.tail {
+                            let sw = templates.switches[switch_id as usize];
+                            let cap_slice =
+                                &templates.reg_args[sw.cap_start as usize..][..sw.cap_len as usize];
+                            for &r in cap_slice {
+                                self.s.args.push(regs[r as usize]);
+                            }
+                            self.push_frame(Need::TemplateSwitch(switch_id));
+                        }
+                        let arg_regs =
+                            &templates.reg_args[args_start as usize..][..args_len as usize];
+                        if let TemplateLookup::Compiled(callee_id) = templates.lookup(name) {
+                            let callee = templates.defs[callee_id as usize];
+                            let ar = callee.arity as usize;
+                            if ar <= arg_regs.len()
+                                && self.limit >= callee.min_limit
+                                && (!callee.need_can_nat || self.can_nat)
+                                && (!callee.need_can_bool || self.can_bool)
+                                && (!callee.need_string_canonical || self.string_canonical)
+                                && (!callee.need_byte_array_valid || self.byte_array_valid)
+                            {
+                                // Yield to `drive()` for GC before jumping if approaching thresholds.
+                                if self.s.cells.len() + 256 >= self.threshold
+                                    || self.s.packed.len() + 64 >= self.threshold
+                                    || self.big_bytes >= self.byte_target
+                                {
+                                    for &r in arg_regs.iter().rev() {
+                                        self.s.args.push(regs[r as usize]);
+                                    }
+                                    return TemplateExit::Control(Control::Atom(SYM_TAG | name));
+                                }
+                                match ar {
+                                    1 => {
+                                        let a0 = regs[arg_regs[0] as usize];
+                                        if callee.memoizable
+                                            && arg_regs.len() == 1
+                                            && self.fuel <= self.memo_warmup_fuel
+                                            && self.s.args.len() == self.base
+                                        {
+                                            if let Some(cached) =
+                                                self.try_probe_answer_args(name, &[a0])
+                                            {
+                                                break 'tail cached;
+                                            }
+                                        }
+                                        if arg_regs.len() > 1 {
+                                            for &r in arg_regs[1..].iter().rev() {
+                                                self.s.args.push(regs[r as usize]);
+                                            }
+                                        }
+                                        regs[0] = a0;
+                                    }
+                                    2 => {
+                                        let a0 = regs[arg_regs[0] as usize];
+                                        let a1 = regs[arg_regs[1] as usize];
+                                        if callee.memoizable
+                                            && arg_regs.len() == 2
+                                            && self.fuel <= self.memo_warmup_fuel
+                                            && self.s.args.len() == self.base
+                                        {
+                                            if let Some(cached) =
+                                                self.try_probe_answer_args(name, &[a0, a1])
+                                            {
+                                                break 'tail cached;
+                                            }
+                                        }
+                                        if arg_regs.len() > 2 {
+                                            for &r in arg_regs[2..].iter().rev() {
+                                                self.s.args.push(regs[r as usize]);
+                                            }
+                                        }
+                                        regs[0] = a0;
+                                        regs[1] = a1;
+                                    }
+                                    3 => {
+                                        let a0 = regs[arg_regs[0] as usize];
+                                        let a1 = regs[arg_regs[1] as usize];
+                                        let a2 = regs[arg_regs[2] as usize];
+                                        if callee.memoizable
+                                            && arg_regs.len() == 3
+                                            && self.fuel <= self.memo_warmup_fuel
+                                            && self.s.args.len() == self.base
+                                        {
+                                            if let Some(cached) =
+                                                self.try_probe_answer_args(name, &[a0, a1, a2])
+                                            {
+                                                break 'tail cached;
+                                            }
+                                        }
+                                        if arg_regs.len() > 3 {
+                                            for &r in arg_regs[3..].iter().rev() {
+                                                self.s.args.push(regs[r as usize]);
+                                            }
+                                        }
+                                        regs[0] = a0;
+                                        regs[1] = a1;
+                                        regs[2] = a2;
+                                    }
+                                    4 => {
+                                        let a0 = regs[arg_regs[0] as usize];
+                                        let a1 = regs[arg_regs[1] as usize];
+                                        let a2 = regs[arg_regs[2] as usize];
+                                        let a3 = regs[arg_regs[3] as usize];
+                                        if callee.memoizable
+                                            && arg_regs.len() == 4
+                                            && self.fuel <= self.memo_warmup_fuel
+                                            && self.s.args.len() == self.base
+                                        {
+                                            if let Some(cached) =
+                                                self.try_probe_answer_args(name, &[a0, a1, a2, a3])
+                                            {
+                                                break 'tail cached;
+                                            }
+                                        }
+                                        if arg_regs.len() > 4 {
+                                            for &r in arg_regs[4..].iter().rev() {
+                                                self.s.args.push(regs[r as usize]);
+                                            }
+                                        }
+                                        regs[0] = a0;
+                                        regs[1] = a1;
+                                        regs[2] = a2;
+                                        regs[3] = a3;
+                                    }
+                                    _ => {
+                                        Self::copy_call_args_wide(
+                                            regs,
+                                            arg_regs,
+                                            ar,
+                                            &mut self.s.args,
+                                        );
+                                    }
+                                }
+                                block_id = callee.entry_block;
+                                continue 'tco;
+                            }
+                        }
+                        for &r in arg_regs.iter().rev() {
+                            self.s.args.push(regs[r as usize]);
+                        }
+                        return TemplateExit::DispatchConst(name);
+                    }
+                    TemplateTail::CallReg {
+                        fn_reg,
+                        args_start,
+                        args_len,
+                    }
+                    | TemplateTail::SwitchCallReg {
+                        fn_reg,
+                        args_start,
+                        args_len,
+                        ..
+                    } => {
+                        if let TemplateTail::SwitchCallReg { switch_id, .. } = block.tail {
+                            let sw = templates.switches[switch_id as usize];
+                            let cap_slice =
+                                &templates.reg_args[sw.cap_start as usize..][..sw.cap_len as usize];
+                            for &r in cap_slice {
+                                self.s.args.push(regs[r as usize]);
+                            }
+                            self.push_frame(Need::TemplateSwitch(switch_id));
+                        }
+                        let f = self.deref(regs[fn_reg as usize]);
+                        let arg_regs =
+                            &templates.reg_args[args_start as usize..][..args_len as usize];
+                        let need_gc = self.s.cells.len() + 256 >= self.threshold
+                            || self.s.packed.len() + 64 >= self.threshold
+                            || self.big_bytes >= self.byte_target;
+                        if (f & KIND) == SYM_TAG {
+                            let name = f & ID_MASK;
+                            if let TemplateLookup::Compiled(callee_id) = templates.lookup(name) {
+                                let callee = templates.defs[callee_id as usize];
+                                let ar = callee.arity as usize;
+                                if ar <= arg_regs.len()
+                                    && self.limit >= callee.min_limit
+                                    && (!callee.need_can_nat || self.can_nat)
+                                    && (!callee.need_can_bool || self.can_bool)
+                                    && (!callee.need_string_canonical || self.string_canonical)
+                                    && (!callee.need_byte_array_valid || self.byte_array_valid)
+                                {
+                                    if need_gc {
+                                        for &r in arg_regs.iter().rev() {
+                                            self.s.args.push(regs[r as usize]);
+                                        }
+                                        return TemplateExit::Control(Control::Atom(f));
+                                    }
+                                    match ar {
+                                        1 => {
+                                            let a0 = regs[arg_regs[0] as usize];
+                                            if arg_regs.len() > 1 {
+                                                for &r in arg_regs[1..].iter().rev() {
+                                                    self.s.args.push(regs[r as usize]);
+                                                }
+                                            }
+                                            regs[0] = a0;
+                                        }
+                                        2 => {
+                                            let a0 = regs[arg_regs[0] as usize];
+                                            let a1 = regs[arg_regs[1] as usize];
+                                            if arg_regs.len() > 2 {
+                                                for &r in arg_regs[2..].iter().rev() {
+                                                    self.s.args.push(regs[r as usize]);
+                                                }
+                                            }
+                                            regs[0] = a0;
+                                            regs[1] = a1;
+                                        }
+                                        3 => {
+                                            let a0 = regs[arg_regs[0] as usize];
+                                            let a1 = regs[arg_regs[1] as usize];
+                                            let a2 = regs[arg_regs[2] as usize];
+                                            if arg_regs.len() > 3 {
+                                                for &r in arg_regs[3..].iter().rev() {
+                                                    self.s.args.push(regs[r as usize]);
+                                                }
+                                            }
+                                            regs[0] = a0;
+                                            regs[1] = a1;
+                                            regs[2] = a2;
+                                        }
+                                        4 => {
+                                            let a0 = regs[arg_regs[0] as usize];
+                                            let a1 = regs[arg_regs[1] as usize];
+                                            let a2 = regs[arg_regs[2] as usize];
+                                            let a3 = regs[arg_regs[3] as usize];
+                                            if arg_regs.len() > 4 {
+                                                for &r in arg_regs[4..].iter().rev() {
+                                                    self.s.args.push(regs[r as usize]);
+                                                }
+                                            }
+                                            regs[0] = a0;
+                                            regs[1] = a1;
+                                            regs[2] = a2;
+                                            regs[3] = a3;
+                                        }
+                                        _ => {
+                                            Self::copy_call_args_wide(
+                                                regs,
+                                                arg_regs,
+                                                ar,
+                                                &mut self.s.args,
+                                            );
+                                        }
+                                    }
+                                    block_id = callee.entry_block;
+                                    continue 'tco;
+                                }
+                            }
+                            for &r in arg_regs.iter().rev() {
+                                self.s.args.push(regs[r as usize]);
+                            }
+                            return TemplateExit::DispatchConst(name);
+                        }
+                        if (f & KIND) == 0 && f != 0 && !need_gc {
+                            if let Cell::Lam(body_e, lam_env) = self.s.cells[f as usize] {
+                                if let Some((env_len, e0, e1, e2, e3)) =
+                                    self.read_lam_env_fast(lam_env)
+                                {
+                                    if let TemplateLookup::Compiled(callee_id) =
+                                        templates.lookup_lam(body_e, env_len as u8)
+                                    {
+                                        let callee = templates.defs[callee_id as usize];
+                                        let ar = callee.arity as usize;
+                                        if ar <= arg_regs.len()
+                                            && env_len + ar <= MAX_TCO_REGS
+                                            && self.limit >= callee.min_limit
+                                            && (!callee.need_can_nat || self.can_nat)
+                                            && (!callee.need_can_bool || self.can_bool)
+                                            && (!callee.need_string_canonical
+                                                || self.string_canonical)
+                                            && (!callee.need_byte_array_valid
+                                                || self.byte_array_valid)
+                                        {
+                                            if ar <= 4 {
+                                                let (a0, a1, a2, a3) = match ar {
+                                                    1 => (regs[arg_regs[0] as usize], 0, 0, 0),
+                                                    2 => (
+                                                        regs[arg_regs[0] as usize],
+                                                        regs[arg_regs[1] as usize],
+                                                        0,
+                                                        0,
+                                                    ),
+                                                    3 => (
+                                                        regs[arg_regs[0] as usize],
+                                                        regs[arg_regs[1] as usize],
+                                                        regs[arg_regs[2] as usize],
+                                                        0,
+                                                    ),
+                                                    _ => (
+                                                        regs[arg_regs[0] as usize],
+                                                        regs[arg_regs[1] as usize],
+                                                        regs[arg_regs[2] as usize],
+                                                        regs[arg_regs[3] as usize],
+                                                    ),
+                                                };
+                                                if arg_regs.len() > ar {
+                                                    for &r in arg_regs[ar..].iter().rev() {
+                                                        self.s.args.push(regs[r as usize]);
+                                                    }
+                                                }
+                                                match env_len {
+                                                    0 => {}
+                                                    1 => regs[0] = e0,
+                                                    2 => {
+                                                        regs[0] = e0;
+                                                        regs[1] = e1;
+                                                    }
+                                                    3 => {
+                                                        regs[0] = e0;
+                                                        regs[1] = e1;
+                                                        regs[2] = e2;
+                                                    }
+                                                    _ => {
+                                                        regs[0] = e0;
+                                                        regs[1] = e1;
+                                                        regs[2] = e2;
+                                                        regs[3] = e3;
+                                                    }
+                                                }
+                                                match ar {
+                                                    1 => regs[env_len] = a0,
+                                                    2 => {
+                                                        regs[env_len] = a0;
+                                                        regs[env_len + 1] = a1;
+                                                    }
+                                                    3 => {
+                                                        regs[env_len] = a0;
+                                                        regs[env_len + 1] = a1;
+                                                        regs[env_len + 2] = a2;
+                                                    }
+                                                    _ => {
+                                                        regs[env_len] = a0;
+                                                        regs[env_len + 1] = a1;
+                                                        regs[env_len + 2] = a2;
+                                                        regs[env_len + 3] = a3;
+                                                    }
+                                                }
+                                                block_id = callee.entry_block;
+                                                continue 'tco;
+                                            }
+                                            if let Some(entry_blk) = self.try_call_lam_wide(
+                                                templates, body_e, lam_env, arg_regs, regs,
+                                            ) {
+                                                block_id = entry_blk;
+                                                continue 'tco;
+                                            }
+                                        }
+                                    }
+                                } else if let Some(entry_blk) = self
+                                    .try_call_lam_wide(templates, body_e, lam_env, arg_regs, regs)
+                                {
+                                    block_id = entry_blk;
+                                    continue 'tco;
+                                }
+                            }
+                        }
+                        for &r in arg_regs.iter().rev() {
+                            self.s.args.push(regs[r as usize]);
+                        }
+                        return TemplateExit::Control(Control::Atom(f));
+                    }
+                }
+            };
+
+            // Unified `finish_val` continuation: shared across all tail return / cache-hit sites
+            // to keep `run_template_inner` L1I-resident (1 copy instead of 8).
             #[inline(always)]
             fn is_concrete_whnf(this: &Machine<'_>, v: T) -> bool {
                 let k = v & KIND;
@@ -531,634 +1633,286 @@ impl<'a> Machine<'a> {
                     )
             }
 
-            #[inline(always)]
-            fn finish_val(
-                this: &mut Machine<'_>,
-                templates: &TemplateStore,
-                raw_val: T,
-                regs: &mut [T; MAX_TCO_REGS],
-            ) -> Result<u32, TemplateExit> {
-                let mut val = this.deref(raw_val);
-                if !is_concrete_whnf(this, val) || this.s.args.len() != this.base {
-                    return Err(TemplateExit::Control(Control::Atom(val)));
-                }
-                loop {
-                    if this.fuel == 0 {
-                        return Err(TemplateExit::Abort);
-                    }
-                    this.fuel -= 1;
-                    if this.update != 0 {
-                        let u = this.update;
-                        this.update = 0;
-                        if u == val {
-                            return Err(TemplateExit::Abort);
-                        }
-                        this.s.cells[u as usize] = Cell::Alias(val);
-                    }
-                    let Some(top_need) = this.s.frames.last().map(|f| f.need) else {
-                        return Err(TemplateExit::Control(Control::Atom(val)));
-                    };
-                    match top_need {
-                        Need::Update => {
-                            let frame = this.s.frames.pop().unwrap();
-                            this.base = frame.base;
-                            this.update = frame.update;
-                            if this.s.args.len() != this.base {
-                                return Err(TemplateExit::Control(Control::Atom(val)));
-                            }
-                        }
-                        Need::Answer(pid) => {
-                            let frame = this.s.frames.pop().unwrap();
-                            this.base = frame.base;
-                            this.update = frame.update;
-                            if pid as usize + 1 == this.s.pending_answers.len() {
-                                if let Some(key) = this.s.pending_answers.pop() {
-                                    if val != 0 && this.s.answers.len() < MAX_ANSWERS {
-                                        this.s.answers.insert(key, val);
-                                    }
-                                }
-                            }
-                            if this.s.args.len() != this.base {
-                                return Err(TemplateExit::Control(Control::Atom(val)));
-                            }
-                        }
-                        Need::Succ => {
-                            if !this.is_nat_whnf(val) {
-                                return Err(TemplateExit::Control(Control::Atom(val)));
-                            }
-                            let may_alloc = (val & KIND) != NUM_TAG || (val & ID_MASK) == ID_MASK;
-                            if may_alloc
-                                && (this.s.cells.len() + 256 >= this.threshold
-                                    || this.big_bytes >= this.byte_target)
-                            {
-                                return Err(TemplateExit::Control(Control::Atom(val)));
-                            }
-                            let frame = this.s.frames.pop().unwrap();
-                            this.base = frame.base;
-                            this.update = frame.update;
-                            val = if (val & KIND) == NUM_TAG && (val & ID_MASK) < ID_MASK {
-                                val + 1
-                            } else {
-                                let Some(r) = this.eval_nat_op(NatOp::Add, val, NUM_TAG | 1) else {
-                                    return Err(TemplateExit::Abort);
-                                };
-                                r
-                            };
-                            if !is_concrete_whnf(this, val) || this.s.args.len() != this.base {
-                                return Err(TemplateExit::Control(Control::Atom(val)));
-                            }
-                        }
-                        Need::Right(op, lhs) => {
-                            if !this.is_nat_whnf(val) {
-                                return Err(TemplateExit::Control(Control::Atom(val)));
-                            }
-                            if this.s.cells.len() + 256 >= this.threshold
-                                || this.big_bytes >= this.byte_target
-                            {
-                                return Err(TemplateExit::Control(Control::Atom(val)));
-                            }
-                            let frame = this.s.frames.pop().unwrap();
-                            this.base = frame.base;
-                            this.update = frame.update;
-                            let Some(r) = this.eval_nat_op(op, lhs, val) else {
-                                return Err(TemplateExit::Abort);
-                            };
-                            val = r;
-                            if !is_concrete_whnf(this, val) || this.s.args.len() != this.base {
-                                return Err(TemplateExit::Control(Control::Atom(val)));
-                            }
-                        }
-                        Need::Left(op) => {
-                            if !this.is_nat_whnf(val) {
-                                return Err(TemplateExit::Control(Control::Atom(val)));
-                            }
-                            let Some(&raw_rhs) = this.s.args.last() else {
-                                return Err(TemplateExit::Abort);
-                            };
-                            let rhs = this.deref(raw_rhs);
-                            if !this.is_nat_whnf(rhs) {
-                                return Err(TemplateExit::Control(Control::Atom(val)));
-                            }
-                            if this.s.cells.len() + 256 >= this.threshold
-                                || this.big_bytes >= this.byte_target
-                            {
-                                return Err(TemplateExit::Control(Control::Atom(val)));
-                            }
-                            let frame = this.s.frames.pop().unwrap();
-                            this.s.args.pop();
-                            this.base = frame.base;
-                            this.update = frame.update;
-                            let Some(r) = this.eval_nat_op(op, val, rhs) else {
-                                return Err(TemplateExit::Abort);
-                            };
-                            val = r;
-                            if !is_concrete_whnf(this, val) || this.s.args.len() != this.base {
-                                return Err(TemplateExit::Control(Control::Atom(val)));
-                            }
-                        }
-                        Need::Project(idx) => {
-                            if (val & KIND) != 0
-                                || val == 0
-                                || !matches!(
-                                    this.s.cells[val as usize],
-                                    Cell::Data1(..) | Cell::Data2(..) | Cell::Data(..)
-                                )
-                            {
-                                return Err(TemplateExit::Control(Control::Atom(val)));
-                            }
-                            let frame = this.s.frames.pop().unwrap();
-                            this.base = frame.base;
-                            this.update = frame.update;
-                            let Some(fv) = this.project_data_field(val, idx) else {
-                                return Err(TemplateExit::Abort);
-                            };
-                            val = this.deref(fv);
-                            if !is_concrete_whnf(this, val) || this.s.args.len() != this.base {
-                                return Err(TemplateExit::Control(Control::Atom(val)));
-                            }
-                        }
-                        Need::TemplateSwitch(sw_id) => {
-                            let need_gc = this.s.cells.len() + 256 >= this.threshold
-                                || this.s.packed.len() + 64 >= this.threshold
-                                || this.big_bytes >= this.byte_target;
-                            if need_gc {
-                                return Err(TemplateExit::Control(Control::Atom(val)));
-                            }
-                            let sw = templates.switches[sw_id as usize];
-                            if sw.arms_len > 0 && (val & KIND) == DATA0_TAG {
-                                let ctor = val & ID_MASK;
-                                let arms = &templates.arms[sw.arms_start as usize..]
-                                    [..sw.arms_len as usize];
-                                if let Some(arm) =
-                                    arms.iter().find(|a| a.ctor == ctor && a.fields == 0)
-                                {
-                                    let frame = this.s.frames.pop().unwrap();
-                                    this.base = frame.base;
-                                    this.update = frame.update;
-                                    let cap_slice = &templates.reg_args[sw.cap_start as usize..]
-                                        [..sw.cap_len as usize];
-                                    for &cr in cap_slice.iter().rev() {
-                                        let Some(v) = this.s.args.pop() else {
-                                            return Err(TemplateExit::Abort);
-                                        };
-                                        regs[cr as usize] = v;
-                                    }
-                                    return Ok(arm.block);
-                                }
-                            }
-                            let ready = if sw.arms_len == 0 {
-                                this.is_nat_whnf(val)
-                            } else {
-                                this.is_rec_major_whnf(val)
-                            };
-                            if !ready {
-                                return Err(TemplateExit::Control(Control::Atom(val)));
-                            }
-                            let frame = this.s.frames.pop().unwrap();
-                            this.base = frame.base;
-                            this.update = frame.update;
-                            let cap_slice =
-                                &templates.reg_args[sw.cap_start as usize..][..sw.cap_len as usize];
-                            for &cr in cap_slice.iter().rev() {
-                                let Some(v) = this.s.args.pop() else {
-                                    return Err(TemplateExit::Abort);
-                                };
-                                regs[cr as usize] = v;
-                            }
-                            return match this.match_switch_arm(templates, sw, val, regs) {
-                                Some(arm_block) => Ok(arm_block),
-                                None => Err(TemplateExit::Abort),
-                            };
-                        }
-                        Need::Observe(_)
-                        | Need::Rec(_)
-                        | Need::Quot
-                        | Need::KLeft
-                        | Need::FieldLeft(_)
-                        | Need::KRight(_)
-                        | Need::StdlibIteTwoCtor
-                        | Need::StdlibIteStruct(_)
-                        | Need::StdlibIteBool
-                        | Need::StdlibDiteTwoCtor
-                        | Need::StdlibDiteStruct(_)
-                        | Need::StdlibDiteBool
-                        | Need::StdlibListLen(_)
-                        | Need::StdlibListGetOptIdx
-                        | Need::StdlibListGetOptWalk(_)
-                        | Need::StdlibListGetFin
-                        | Need::StdlibListGetIdx
-                        | Need::StdlibListGetWalk(_)
-                        | Need::StdlibListLast(_)
-                        | Need::StdlibNatLog2
-                        | Need::ByteArraySize(_)
-                        | Need::ByteArrayGetArr(_)
-                        | Need::ByteArrayGetIdx(_)
-                        | Need::NatTransScale(_) => {
-                            return Err(TemplateExit::Control(Control::Atom(val)));
-                        }
-                    }
-                }
+            let mut val = self.deref(finish_raw);
+            if !is_concrete_whnf(self, val) || self.s.args.len() != self.base {
+                return TemplateExit::Control(Control::Atom(val));
             }
-
-            match block.tail {
-                TemplateTail::Return(r) => {
-                    match finish_val(self, templates, regs[r as usize], regs) {
-                        Ok(arm_block) => {
-                            block_id = arm_block;
-                            continue 'tco;
-                        }
-                        Err(exit) => return exit,
-                    }
+            loop {
+                if self.fuel == 0 {
+                    return TemplateExit::Abort;
                 }
-                TemplateTail::TailProj { idx, src } => {
-                    let v = self.deref(regs[src as usize]);
-                    if (v & KIND) == 0
-                        && v != 0
-                        && matches!(
-                            self.s.cells[v as usize],
-                            Cell::Data1(..) | Cell::Data2(..) | Cell::Data(..) | Cell::Bytes(_)
-                        )
-                    {
-                        let Some(fv) = self.project_data_field_mut(v, idx) else {
-                            return TemplateExit::Abort;
-                        };
-                        match finish_val(self, templates, fv, regs) {
-                            Ok(arm_block) => {
-                                block_id = arm_block;
-                                continue 'tco;
-                            }
-                            Err(exit) => return exit,
-                        }
+                self.fuel -= 1;
+                if self.update != 0 {
+                    let u = self.update;
+                    self.update = 0;
+                    if u == val {
+                        return TemplateExit::Abort;
                     }
-                    self.push_frame(Need::Project(idx));
-                    return TemplateExit::Control(Control::Atom(v));
+                    self.s.cells[u as usize] = Cell::Alias(val);
                 }
-                TemplateTail::TailNatSucc(ra) => {
-                    let a = self.deref(regs[ra as usize]);
-                    if (a & KIND) == NUM_TAG && (a & ID_MASK) < ID_MASK {
-                        match finish_val(self, templates, a + 1, regs) {
-                            Ok(arm_block) => {
-                                block_id = arm_block;
-                                continue 'tco;
-                            }
-                            Err(exit) => return exit,
+                let Some(top_need) = self.s.frames.last().map(|f| f.need) else {
+                    return TemplateExit::Control(Control::Atom(val));
+                };
+                match top_need {
+                    Need::Update => {
+                        let frame = self.s.frames.pop().unwrap();
+                        self.base = frame.base;
+                        self.update = frame.update;
+                        if self.s.args.len() != self.base {
+                            return TemplateExit::Control(Control::Atom(val));
                         }
                     }
-                    if self.is_nat_whnf(a) {
-                        let Some(res) = self.eval_nat_op(NatOp::Add, a, NUM_TAG | 1) else {
-                            return TemplateExit::Abort;
-                        };
-                        match finish_val(self, templates, res, regs) {
-                            Ok(arm_block) => {
-                                block_id = arm_block;
-                                continue 'tco;
-                            }
-                            Err(exit) => return exit,
+                    Need::Answer(pid) => {
+                        let frame = self.s.frames.pop().unwrap();
+                        self.base = frame.base;
+                        self.update = frame.update;
+                        self.record_pending_answer(pid, val);
+                        if self.s.args.len() != self.base {
+                            return TemplateExit::Control(Control::Atom(val));
                         }
                     }
-                    self.push_frame(Need::Succ);
-                    return TemplateExit::Control(Control::Atom(a));
-                }
-                TemplateTail::TailNatBin { op, a: ra, b: rb } => {
-                    let a = self.deref(regs[ra as usize]);
-                    let b = self.deref(regs[rb as usize]);
-                    let need_gc = self.s.cells.len() + 256 >= self.threshold
-                        || self.s.packed.len() + 64 >= self.threshold
-                        || self.big_bytes >= self.byte_target;
-                    if self.is_nat_whnf(a) {
-                        if self.is_nat_whnf(b) {
-                            let Some(res) = self.eval_nat_op(op, a, b) else {
+                    Need::Succ => {
+                        if !self.is_nat_whnf(val) {
+                            return TemplateExit::Control(Control::Atom(val));
+                        }
+                        let may_alloc = (val & KIND) != NUM_TAG || (val & ID_MASK) == ID_MASK;
+                        if may_alloc
+                            && (self.s.cells.len() + 256 >= self.threshold
+                                || self.big_bytes >= self.byte_target)
+                        {
+                            return TemplateExit::Control(Control::Atom(val));
+                        }
+                        let frame = self.s.frames.pop().unwrap();
+                        self.base = frame.base;
+                        self.update = frame.update;
+                        val = if (val & KIND) == NUM_TAG && (val & ID_MASK) < ID_MASK {
+                            val + 1
+                        } else {
+                            let Some(r) = self.eval_nat_op(NatOp::Add, val, NUM_TAG | 1) else {
                                 return TemplateExit::Abort;
                             };
-                            match finish_val(self, templates, res, regs) {
-                                Ok(arm_block) => {
-                                    block_id = arm_block;
-                                    continue 'tco;
+                            r
+                        };
+                        if !is_concrete_whnf(self, val) || self.s.args.len() != self.base {
+                            return TemplateExit::Control(Control::Atom(val));
+                        }
+                    }
+                    Need::Right(op, lhs) => {
+                        if (lhs & KIND) == NUM_TAG && (val & KIND) == NUM_TAG {
+                            if let Some(r) = self.eval_nat_op_num_fast(op, lhs, val) {
+                                let frame = self.s.frames.pop().unwrap();
+                                self.base = frame.base;
+                                self.update = frame.update;
+                                val = r;
+                                if self.s.args.len() != self.base {
+                                    return TemplateExit::Control(Control::Atom(val));
                                 }
-                                Err(exit) => return exit,
+                                continue;
                             }
                         }
-                        if !need_gc && (b & KIND) == 0 && b != 0 {
-                            if let Cell::App(f, arg0) = self.s.cells[b as usize] {
-                                if (f & KIND) == SYM_TAG {
-                                    let name = f & ID_MASK;
-                                    if let TemplateLookup::Compiled(callee_id) =
-                                        templates.lookup(name)
-                                    {
-                                        let callee = templates.defs[callee_id as usize];
-                                        if callee.arity == 1
-                                            && self.limit >= callee.min_limit
-                                            && (!callee.need_can_nat || self.can_nat)
-                                            && (!callee.need_can_bool || self.can_bool)
-                                            && (!callee.need_string_canonical
-                                                || self.string_canonical)
-                                            && (!callee.need_byte_array_valid
-                                                || self.byte_array_valid)
+                        if !self.is_nat_whnf(val) {
+                            return TemplateExit::Control(Control::Atom(val));
+                        }
+                        if self.s.cells.len() + 256 >= self.threshold
+                            || self.big_bytes >= self.byte_target
+                        {
+                            return TemplateExit::Control(Control::Atom(val));
+                        }
+                        let frame = self.s.frames.pop().unwrap();
+                        self.base = frame.base;
+                        self.update = frame.update;
+                        let Some(r) = self.eval_nat_op(op, lhs, val) else {
+                            return TemplateExit::Abort;
+                        };
+                        val = r;
+                        if !is_concrete_whnf(self, val) || self.s.args.len() != self.base {
+                            return TemplateExit::Control(Control::Atom(val));
+                        }
+                    }
+                    Need::Left(op) => {
+                        if (val & KIND) == NUM_TAG {
+                            let Some(&raw_rhs) = self.s.args.last() else {
+                                return TemplateExit::Abort;
+                            };
+                            let rhs = self.deref(raw_rhs);
+                            if (rhs & KIND) == NUM_TAG {
+                                if let Some(r) = self.eval_nat_op_num_fast(op, val, rhs) {
+                                    let frame = self.s.frames.pop().unwrap();
+                                    self.s.args.pop();
+                                    self.base = frame.base;
+                                    self.update = frame.update;
+                                    val = r;
+                                    if self.s.args.len() != self.base {
+                                        return TemplateExit::Control(Control::Atom(val));
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        if !self.is_nat_whnf(val) {
+                            return TemplateExit::Control(Control::Atom(val));
+                        }
+                        let Some(&raw_rhs) = self.s.args.last() else {
+                            return TemplateExit::Abort;
+                        };
+                        let rhs = self.deref(raw_rhs);
+                        if !self.is_nat_whnf(rhs) {
+                            if self.s.cells.len() + 256 < self.threshold
+                                && self.s.packed.len() + 64 < self.threshold
+                                && self.big_bytes < self.byte_target
+                            {
+                                let frame = self.s.frames.pop().unwrap();
+                                self.s.args.pop();
+                                self.base = frame.base;
+                                self.update = frame.update;
+                                self.push_frame(Need::Right(op, val));
+                                match self.try_enter_thunk_or_app(templates, rhs, regs) {
+                                    EnterTarget::Jump(entry) => {
+                                        block_id = entry;
+                                        continue 'tco;
+                                    }
+                                    EnterTarget::Hit(cached) => {
+                                        val = self.deref(cached);
+                                        if !is_concrete_whnf(self, val)
+                                            || self.s.args.len() != self.base
                                         {
-                                            self.push_frame(Need::Right(op, a));
-                                            self.begin_value_update(b);
-                                            if callee.memoizable
-                                                && self.fuel <= self.memo_warmup_fuel
-                                            {
-                                                if let Some(cached) =
-                                                    self.probe_answer_args(name, &[arg0])
-                                                {
-                                                    match finish_val(self, templates, cached, regs)
-                                                    {
-                                                        Ok(arm_block) => {
-                                                            block_id = arm_block;
-                                                            continue 'tco;
-                                                        }
-                                                        Err(exit) => return exit,
-                                                    }
-                                                }
-                                            }
-                                            regs[0] = arg0;
-                                            block_id = callee.entry_block;
-                                            continue 'tco;
+                                            return TemplateExit::Control(Control::Atom(val));
                                         }
+                                        continue;
+                                    }
+                                    EnterTarget::Fallback => {
+                                        return TemplateExit::Control(Control::Atom(rhs));
                                     }
                                 }
                             }
+                            return TemplateExit::Control(Control::Atom(val));
                         }
-                        self.push_frame(Need::Right(op, a));
-                        return TemplateExit::Control(Control::Atom(b));
+                        if self.s.cells.len() + 256 >= self.threshold
+                            || self.big_bytes >= self.byte_target
+                        {
+                            return TemplateExit::Control(Control::Atom(val));
+                        }
+                        let frame = self.s.frames.pop().unwrap();
+                        self.s.args.pop();
+                        self.base = frame.base;
+                        self.update = frame.update;
+                        let Some(r) = self.eval_nat_op(op, val, rhs) else {
+                            return TemplateExit::Abort;
+                        };
+                        val = r;
+                        if !is_concrete_whnf(self, val) || self.s.args.len() != self.base {
+                            return TemplateExit::Control(Control::Atom(val));
+                        }
                     }
-                    self.s.args.push(b);
-                    self.push_frame(Need::Left(op));
-                    return TemplateExit::Control(Control::Atom(a));
-                }
-                TemplateTail::SwitchRec(switch_id) => {
-                    let sw = templates.switches[switch_id as usize];
-                    let major = self.deref(regs[sw.major_reg as usize]);
-                    let need_gc = self.s.cells.len() + 256 >= self.threshold
-                        || self.s.packed.len() + 64 >= self.threshold
-                        || self.big_bytes >= self.byte_target;
-                    if !need_gc {
-                        if sw.arms_len > 0 && (major & KIND) == DATA0_TAG {
-                            let ctor = major & ID_MASK;
+                    Need::Project(idx) => {
+                        if (val & KIND) != 0
+                            || val == 0
+                            || !matches!(
+                                self.s.cells[val as usize],
+                                Cell::Data1(..) | Cell::Data2(..) | Cell::Data(..)
+                            )
+                        {
+                            return TemplateExit::Control(Control::Atom(val));
+                        }
+                        let frame = self.s.frames.pop().unwrap();
+                        self.base = frame.base;
+                        self.update = frame.update;
+                        let Some(fv) = self.project_data_field(val, idx) else {
+                            return TemplateExit::Abort;
+                        };
+                        val = self.deref(fv);
+                        if !is_concrete_whnf(self, val) || self.s.args.len() != self.base {
+                            return TemplateExit::Control(Control::Atom(val));
+                        }
+                    }
+                    Need::TemplateSwitch(sw_id) => {
+                        let need_gc = self.s.cells.len() + 256 >= self.threshold
+                            || self.s.packed.len() + 64 >= self.threshold
+                            || self.big_bytes >= self.byte_target;
+                        if need_gc {
+                            return TemplateExit::Control(Control::Atom(val));
+                        }
+                        let sw = templates.switches[sw_id as usize];
+                        let cap_slice =
+                            &templates.reg_args[sw.cap_start as usize..][..sw.cap_len as usize];
+                        let cap_n = cap_slice.len();
+                        let args_len = self.s.args.len();
+                        if args_len < cap_n {
+                            return TemplateExit::Abort;
+                        }
+                        let args_base = args_len - cap_n;
+                        if cap_n > 0 {
+                            let src = &self.s.args[args_base..];
+                            for (k, &cr) in cap_slice.iter().enumerate() {
+                                regs[cr as usize] = src[k];
+                            }
+                        }
+                        debug_assert!(if sw.arms_len == 0 {
+                            !cap_slice.contains(&sw.major_reg)
+                        } else {
                             let arms =
                                 &templates.arms[sw.arms_start as usize..][..sw.arms_len as usize];
-                            if let Some(arm) = arms.iter().find(|a| a.ctor == ctor && a.fields == 0)
-                            {
-                                block_id = arm.block;
-                                continue 'tco;
-                            }
-                        }
-                        if sw.arms_len == 0 {
-                            if self.is_nat_whnf(major) {
-                                let Some(arm_block) =
-                                    self.match_switch_arm(templates, sw, major, regs)
-                                else {
-                                    return TemplateExit::Abort;
-                                };
-                                block_id = arm_block;
-                                continue 'tco;
-                            }
-                        } else if self.is_rec_major_whnf(major) {
-                            let Some(arm_block) = self.match_switch_arm(templates, sw, major, regs)
-                            else {
-                                return TemplateExit::Abort;
-                            };
+                            arms.iter().all(|a| {
+                                !cap_slice.iter().any(|&cr| {
+                                    cr >= a.field_dst_reg && cr < a.field_dst_reg + a.fields
+                                })
+                            })
+                        });
+                        if let Some(arm_block) =
+                            self.try_dispatch_switch_fast(templates, sw, val, regs)
+                        {
+                            let frame = self.s.frames.pop().unwrap();
+                            self.base = frame.base;
+                            self.update = frame.update;
+                            self.s.args.truncate(args_base);
                             block_id = arm_block;
                             continue 'tco;
                         }
-                    }
-                    let cap_slice =
-                        &templates.reg_args[sw.cap_start as usize..][..sw.cap_len as usize];
-                    for &r in cap_slice {
-                        self.s.args.push(regs[r as usize]);
-                    }
-                    self.push_frame(Need::TemplateSwitch(switch_id));
-                    if !need_gc && (major & KIND) == 0 && major != 0 {
-                        if let Cell::App(f1, a1) = self.s.cells[major as usize] {
-                            let mut callee_name = 0u32;
-                            let mut app_args = [0u32; 2];
-                            let mut n_app = 0usize;
-                            if (f1 & KIND) == SYM_TAG {
-                                callee_name = f1 & ID_MASK;
-                                app_args[0] = a1;
-                                n_app = 1;
-                            } else if (f1 & KIND) == 0 && f1 != 0 {
-                                if let Cell::App(f0, a0) = self.s.cells[f1 as usize] {
-                                    if (f0 & KIND) == SYM_TAG {
-                                        callee_name = f0 & ID_MASK;
-                                        app_args[0] = a0;
-                                        app_args[1] = a1;
-                                        n_app = 2;
-                                    }
-                                }
-                            }
-                            if n_app > 0 {
-                                if let TemplateLookup::Compiled(callee_id) =
-                                    templates.lookup(callee_name)
-                                {
-                                    let callee = templates.defs[callee_id as usize];
-                                    if callee.arity as usize == n_app
-                                        && self.limit >= callee.min_limit
-                                        && (!callee.need_can_nat || self.can_nat)
-                                        && (!callee.need_can_bool || self.can_bool)
-                                        && (!callee.need_string_canonical || self.string_canonical)
-                                        && (!callee.need_byte_array_valid || self.byte_array_valid)
-                                    {
-                                        self.begin_value_update(major);
-                                        if callee.memoizable && self.fuel <= self.memo_warmup_fuel {
-                                            if let Some(cached) = self
-                                                .probe_answer_args(callee_name, &app_args[..n_app])
-                                            {
-                                                match finish_val(self, templates, cached, regs) {
-                                                    Ok(arm_block) => {
-                                                        block_id = arm_block;
-                                                        continue 'tco;
-                                                    }
-                                                    Err(exit) => return exit,
-                                                }
-                                            }
-                                        }
-                                        regs[..n_app].copy_from_slice(&app_args[..n_app]);
-                                        block_id = callee.entry_block;
-                                        continue 'tco;
-                                    }
-                                }
-                            }
+                        let ready = if sw.arms_len == 0 {
+                            self.is_nat_whnf(val)
+                        } else {
+                            self.is_rec_major_whnf(val)
+                        };
+                        if !ready {
+                            return TemplateExit::Control(Control::Atom(val));
                         }
+                        let frame = self.s.frames.pop().unwrap();
+                        self.base = frame.base;
+                        self.update = frame.update;
+                        self.s.args.truncate(args_base);
+                        let Some(arm_block) = self.match_switch_arm(templates, sw, val, regs)
+                        else {
+                            return TemplateExit::Abort;
+                        };
+                        block_id = arm_block;
+                        continue 'tco;
                     }
-                    return TemplateExit::Control(Control::Atom(major));
-                }
-                TemplateTail::CallConst {
-                    name,
-                    args_start,
-                    args_len,
-                }
-                | TemplateTail::SwitchCallConst {
-                    name,
-                    args_start,
-                    args_len,
-                    ..
-                } => {
-                    if let TemplateTail::SwitchCallConst { switch_id, .. } = block.tail {
-                        let sw = templates.switches[switch_id as usize];
-                        let cap_slice =
-                            &templates.reg_args[sw.cap_start as usize..][..sw.cap_len as usize];
-                        for &r in cap_slice {
-                            self.s.args.push(regs[r as usize]);
-                        }
-                        self.push_frame(Need::TemplateSwitch(switch_id));
+                    Need::Observe(_)
+                    | Need::Rec(_)
+                    | Need::Quot
+                    | Need::KLeft
+                    | Need::FieldLeft(_)
+                    | Need::KRight(_)
+                    | Need::StdlibIteTwoCtor
+                    | Need::StdlibIteStruct(_)
+                    | Need::StdlibIteBool
+                    | Need::StdlibDiteTwoCtor
+                    | Need::StdlibDiteStruct(_)
+                    | Need::StdlibDiteBool
+                    | Need::StdlibListLen(_)
+                    | Need::StdlibListGetOptIdx
+                    | Need::StdlibListGetOptWalk(_)
+                    | Need::StdlibListGetFin
+                    | Need::StdlibListGetIdx
+                    | Need::StdlibListGetWalk(_)
+                    | Need::StdlibListLast(_)
+                    | Need::StdlibNatLog2
+                    | Need::ByteArraySize(_)
+                    | Need::ByteArrayGetArr(_)
+                    | Need::ByteArrayGetIdx(_)
+                    | Need::NatTransScale(_) => {
+                        return TemplateExit::Control(Control::Atom(val));
                     }
-                    let arg_regs = &templates.reg_args[args_start as usize..][..args_len as usize];
-                    if let TemplateLookup::Compiled(callee_id) = templates.lookup(name) {
-                        let callee = templates.defs[callee_id as usize];
-                        let ar = callee.arity as usize;
-                        if ar <= arg_regs.len()
-                            && self.limit >= callee.min_limit
-                            && (!callee.need_can_nat || self.can_nat)
-                            && (!callee.need_can_bool || self.can_bool)
-                            && (!callee.need_string_canonical || self.string_canonical)
-                            && (!callee.need_byte_array_valid || self.byte_array_valid)
-                        {
-                            // Yield to `drive()` for GC before jumping if approaching thresholds.
-                            if self.s.cells.len() + 256 >= self.threshold
-                                || self.s.packed.len() + 64 >= self.threshold
-                                || self.big_bytes >= self.byte_target
-                            {
-                                for &r in arg_regs.iter().rev() {
-                                    self.s.args.push(regs[r as usize]);
-                                }
-                                return TemplateExit::Control(Control::Atom(SYM_TAG | name));
-                            }
-                            let mut next_args = [0u32; 24];
-                            for k in 0..ar {
-                                next_args[k] = regs[arg_regs[k] as usize];
-                            }
-                            if callee.memoizable
-                                && ar == arg_regs.len()
-                                && self.fuel <= self.memo_warmup_fuel
-                                && self.s.args.len() == self.base
-                            {
-                                if let Some(cached) = self.probe_answer_args(name, &next_args[..ar])
-                                {
-                                    match finish_val(self, templates, cached, regs) {
-                                        Ok(arm_block) => {
-                                            block_id = arm_block;
-                                            continue 'tco;
-                                        }
-                                        Err(exit) => return exit,
-                                    }
-                                }
-                            }
-                            for &r in arg_regs[ar..].iter().rev() {
-                                self.s.args.push(regs[r as usize]);
-                            }
-                            regs[..ar].copy_from_slice(&next_args[..ar]);
-                            block_id = callee.entry_block;
-                            continue 'tco;
-                        }
-                    }
-                    for &r in arg_regs.iter().rev() {
-                        self.s.args.push(regs[r as usize]);
-                    }
-                    return TemplateExit::DispatchConst(name);
-                }
-                TemplateTail::CallReg {
-                    fn_reg,
-                    args_start,
-                    args_len,
-                }
-                | TemplateTail::SwitchCallReg {
-                    fn_reg,
-                    args_start,
-                    args_len,
-                    ..
-                } => {
-                    if let TemplateTail::SwitchCallReg { switch_id, .. } = block.tail {
-                        let sw = templates.switches[switch_id as usize];
-                        let cap_slice =
-                            &templates.reg_args[sw.cap_start as usize..][..sw.cap_len as usize];
-                        for &r in cap_slice {
-                            self.s.args.push(regs[r as usize]);
-                        }
-                        self.push_frame(Need::TemplateSwitch(switch_id));
-                    }
-                    let f = self.deref(regs[fn_reg as usize]);
-                    let arg_regs = &templates.reg_args[args_start as usize..][..args_len as usize];
-                    let need_gc = self.s.cells.len() + 256 >= self.threshold
-                        || self.s.packed.len() + 64 >= self.threshold
-                        || self.big_bytes >= self.byte_target;
-                    if (f & KIND) == SYM_TAG {
-                        let name = f & ID_MASK;
-                        if let TemplateLookup::Compiled(callee_id) = templates.lookup(name) {
-                            let callee = templates.defs[callee_id as usize];
-                            let ar = callee.arity as usize;
-                            if ar <= arg_regs.len()
-                                && self.limit >= callee.min_limit
-                                && (!callee.need_can_nat || self.can_nat)
-                                && (!callee.need_can_bool || self.can_bool)
-                                && (!callee.need_string_canonical || self.string_canonical)
-                                && (!callee.need_byte_array_valid || self.byte_array_valid)
-                            {
-                                if need_gc {
-                                    for &r in arg_regs.iter().rev() {
-                                        self.s.args.push(regs[r as usize]);
-                                    }
-                                    return TemplateExit::Control(Control::Atom(f));
-                                }
-                                let mut next_args = [0u32; 24];
-                                for k in 0..ar {
-                                    next_args[k] = regs[arg_regs[k] as usize];
-                                }
-                                for &r in arg_regs[ar..].iter().rev() {
-                                    self.s.args.push(regs[r as usize]);
-                                }
-                                regs[..ar].copy_from_slice(&next_args[..ar]);
-                                block_id = callee.entry_block;
-                                continue 'tco;
-                            }
-                        }
-                        for &r in arg_regs.iter().rev() {
-                            self.s.args.push(regs[r as usize]);
-                        }
-                        return TemplateExit::DispatchConst(name);
-                    }
-                    if (f & KIND) == 0 && f != 0 && !need_gc {
-                        if let Cell::Lam(body_e, lam_env) = self.s.cells[f as usize] {
-                            let mut env_tmp = [0u32; 12];
-                            if let Some(env_len) = self.read_lam_env_slots(lam_env, &mut env_tmp) {
-                                if let TemplateLookup::Compiled(callee_id) =
-                                    templates.lookup_lam(body_e, env_len as u8)
-                                {
-                                    let callee = templates.defs[callee_id as usize];
-                                    let ar = callee.arity as usize;
-                                    if ar <= arg_regs.len()
-                                        && env_len + ar <= MAX_TCO_REGS
-                                        && self.limit >= callee.min_limit
-                                        && (!callee.need_can_nat || self.can_nat)
-                                        && (!callee.need_can_bool || self.can_bool)
-                                        && (!callee.need_string_canonical || self.string_canonical)
-                                        && (!callee.need_byte_array_valid || self.byte_array_valid)
-                                    {
-                                        let mut next_args = [0u32; 24];
-                                        for k in 0..ar {
-                                            next_args[k] = regs[arg_regs[k] as usize];
-                                        }
-                                        for &r in arg_regs[ar..].iter().rev() {
-                                            self.s.args.push(regs[r as usize]);
-                                        }
-                                        for k in 0..env_len {
-                                            regs[k] = env_tmp[env_len - 1 - k];
-                                        }
-                                        regs[env_len..env_len + ar]
-                                            .copy_from_slice(&next_args[..ar]);
-                                        block_id = callee.entry_block;
-                                        continue 'tco;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    for &r in arg_regs.iter().rev() {
-                        self.s.args.push(regs[r as usize]);
-                    }
-                    return TemplateExit::Control(Control::Atom(f));
                 }
             }
         }
@@ -1272,7 +2026,25 @@ impl<'a> Machine<'a> {
             CompilerResult::OutOfScope => return CompileOutcome::OutOfScope,
         };
         let arity = staged.1;
-        let memoizable = (1..=4).contains(&arity)
+        let has_call_or_thunk = staged.7.iter().any(|b| {
+            matches!(
+                b.tail,
+                TemplateTail::CallConst { .. }
+                    | TemplateTail::CallReg { .. }
+                    | TemplateTail::SwitchCallConst { .. }
+                    | TemplateTail::SwitchCallReg { .. }
+            )
+        }) || staged.8.iter().any(|op| {
+            matches!(
+                op,
+                TemplateOp::Thunk(..)
+                    | TemplateOp::LetThunk(..)
+                    | TemplateOp::App(..)
+                    | TemplateOp::AppConst(..)
+            )
+        });
+        let memoizable = has_call_or_thunk
+            && (1..=4).contains(&arity)
             && self
                 .p
                 .decl_lists
@@ -1309,6 +2081,12 @@ pub(super) enum CompiledCall {
     Fallback,
     Control(Control),
     Abort,
+}
+
+pub(super) enum EnterTarget {
+    Jump(u32),
+    Hit(T),
+    Fallback,
 }
 
 pub(super) enum TemplateExit {
@@ -1381,6 +2159,13 @@ pub(super) enum CompileBinding {
     /// Direct inner self-recursive call handle inside a double-structural `T1.rec` -> `T2.rec`
     /// function (`Mon.revlex_k`, `Poly.combine_k`): calls `root_name regs[0..base_arity] rec_reg`.
     InnerSelfRecCall(u16),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ErasedKind {
+    None,
+    NonProp,
+    PropProof,
 }
 
 pub(super) struct TemplateCompiler<'m, 'a> {
@@ -1611,14 +2396,24 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         Some(id)
     }
 
-    /// Returns `Some(true)` if `e` is definitely erased (proof/type -> `0`), folding any
-    /// inspected declaration index into `min_limit`.
-    fn check_erased(&mut self, e: E) -> Option<bool> {
-        let node = self.m.p.expr(e);
-        if matches!(node.tag(), TAG_SORT | TAG_PI) {
-            return Some(true);
-        }
+    /// Classifies whether `e` is definitely erased in the compute VM, distinguishing
+    /// strictly `Prop`-valued theorem proofs (`PropProof`, subject to Lean 4 proof irrelevance)
+    /// from non-`Prop` compute-erased terms (`NonProp`: `Sort`, `Pi`, `Opaque`, `Axiom`).
+    /// Folds any inspected declaration index into `min_limit`.
+    fn classify_erased(&mut self, e: E) -> Option<ErasedKind> {
         let mut cur = e;
+        for _ in 0..8 {
+            let n = self.m.p.expr(cur);
+            if n.tag() == TAG_LAM {
+                cur = n.b();
+            } else {
+                break;
+            }
+        }
+        let node = self.m.p.expr(cur);
+        if matches!(node.tag(), TAG_SORT | TAG_PI) {
+            return Some(ErasedKind::NonProp);
+        }
         for _ in 0..16 {
             let n = self.m.p.expr(cur);
             match n.tag() {
@@ -1628,19 +2423,93 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                     let ix = self.lookup_decl_ix(name)?;
                     let d = self.m.p.decls[ix as usize];
                     return match d.kind {
-                        DeclKind::Opaque(_) | DeclKind::Axiom => Some(true),
-                        DeclKind::Thm(_) => Some(!self.m.thm_may_be_rec_major(d.ty)),
+                        DeclKind::Opaque(_) | DeclKind::Axiom => Some(ErasedKind::NonProp),
+                        DeclKind::Thm(_) => Some(if !self.m.thm_may_be_rec_major(d.ty) {
+                            ErasedKind::PropProof
+                        } else {
+                            ErasedKind::None
+                        }),
                         DeclKind::Def { .. }
                         | DeclKind::Ind(_)
                         | DeclKind::Ctor(_)
                         | DeclKind::Rec(_)
-                        | DeclKind::Quot(_) => Some(false),
+                        | DeclKind::Quot(_) => Some(ErasedKind::None),
                     };
                 }
-                _ => return Some(false),
+                _ => return Some(ErasedKind::None),
             }
         }
-        Some(false)
+        Some(ErasedKind::None)
+    }
+
+    /// Returns `Some(true)` if `e` is definitely erased (proof/type or lambda returning a
+    /// provably erased proof/type -> `0`), folding any inspected declaration index into `min_limit`.
+    fn check_erased(&mut self, e: E) -> Option<bool> {
+        Some(self.classify_erased(e)? != ErasedKind::None)
+    }
+
+    /// Detect an idempotent eta/proof-erasing wrapper lambda:
+    /// `λ x_0 .. x_{k-1} => (#(k + m) a_0 ... a_{k-1})` (`1 <= k <= 8 < 30`) where each `a_i` is:
+    /// - pass-through `BVar(k - 1 - i)`, OR
+    /// - a strictly `Prop`-valued theorem proof (`ErasedKind::PropProof`), which is definitionally
+    ///   equal under iterated wrapping by Lean 4 proof irrelevance (e.g. `Nat.lt_succ_of_lt h`), OR
+    /// - a non-`Prop` erased term (`ErasedKind::NonProp`: `Sort`/`Pi`/`Axiom`/`Opaque`) that does
+    ///   NOT depend on any non-pass-through bound variable (`(uses(a_i) & (HIGH_USE | erased_bvars_mask)) == 0`).
+    ///
+    /// Outer variable `m` must be bound to `CompileBinding::Reg(fn_reg)`.
+    ///
+    /// Note on outer captures: even if `a_i` captures another outer variable `c`, collapsing
+    /// `W(c_out, W(c_in, g))` to `fv = W(c_in, g)` is exact because the inner `W(c_in, g)`
+    /// discards every non-pass-through `x_j` (or only uses it in a `PropProof` position) while
+    /// preserving pass-through `x_j` and its own inner capture `c_in`.
+    fn detect_idem_lam_fn_reg(&mut self, e: E, env_id: u16) -> Option<u16> {
+        let mut cur = e;
+        let mut k = 0usize;
+        while k < 8 && self.m.p.expr(cur).tag() == TAG_LAM {
+            cur = self.m.p.expr(cur).b();
+            k += 1;
+        }
+        if k == 0 || self.m.p.expr(cur).tag() != TAG_APP {
+            return None;
+        }
+        let (head, args) = self.peel_app_spine(cur)?;
+        if args.len() != k {
+            return None;
+        }
+        let hn = self.m.p.expr(head);
+        if hn.tag() != TAG_BVAR {
+            return None;
+        }
+        let hb = hn.b();
+        let outer = hb.checked_sub(k as u32)?;
+        let CompileBinding::Reg(fn_reg) = self.resolve_bvar(env_id, outer)? else {
+            return None;
+        };
+        let mut passthrough = [false; 8];
+        let mut erased_bvars_mask = 0u32;
+        for (i, &ae) in args.iter().enumerate() {
+            let an = self.m.p.expr(ae);
+            if an.tag() == TAG_BVAR && an.b() == (k - 1 - i) as u32 {
+                passthrough[i] = true;
+            } else {
+                erased_bvars_mask |= 1u32 << (k - 1 - i);
+            }
+        }
+        for (i, &ae) in args.iter().enumerate() {
+            if passthrough[i] {
+                continue;
+            }
+            match self.classify_erased(ae)? {
+                ErasedKind::PropProof => continue,
+                ErasedKind::NonProp => {
+                    if (self.m.p.uses(ae) & (HIGH_USE | erased_bvars_mask)) != 0 {
+                        return None;
+                    }
+                }
+                ErasedKind::None => return None,
+            }
+        }
+        Some(fn_reg)
     }
 
     fn build_env_regs(&mut self, env_id: u16, mask: u32) -> Option<(u32, u16)> {
@@ -2054,7 +2923,10 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         };
         let a_spec = parse_arg(bargs[0])?;
         let b_spec = parse_arg(bargs[1])?;
-        self.lookup_decl_ix(op_name)?;
+        let op_ix = self.lookup_decl_ix(op_name)?;
+        if !matches!(self.m.p.decls[op_ix as usize].kind, DeclKind::Def { .. }) {
+            return None;
+        }
         if a_spec.1 || b_spec.1 {
             self.lookup_decl_ix(self.m.prim.succ)?;
         }
@@ -2256,7 +3128,12 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                     stack.push((n.b(), depth));
                 }
                 TAG_PROJ => stack.push((n.b(), depth)),
-                TAG_LAM => stack.push((n.b(), depth + 1)),
+                TAG_LAM => {
+                    if self.check_erased(e)? {
+                        continue;
+                    }
+                    stack.push((n.b(), depth + 1));
+                }
                 TAG_LET => {
                     let (_, val_e) = self.m.p.lets[n.a() as usize];
                     stack.push((val_e, depth));
@@ -2563,6 +3440,9 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                 self.compile_val_expr(body_e, next_env, block_ops, base_reg, depth - 1)
             }
             TAG_LAM => {
+                if self.check_erased(e)? {
+                    return self.emit_op(block_ops, base_reg, TemplateOp::Imm(0));
+                }
                 let uses_e = self.m.p.uses(e);
                 let free_e = uses_e & BVAR_MASK;
                 if free_e == 0 {
@@ -2589,10 +3469,18 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                 } else {
                     self.build_env_regs(env_id, (uses & BVAR_MASK) >> 1)?
                 };
+                let mut env_meta = env_len;
+                if (uses_e & OPEN_LEVELS) == 0 && env_len <= 0xff {
+                    if let Some(fn_reg) = self.detect_idem_lam_fn_reg(e, env_id) {
+                        if (fn_reg as usize) < MAX_TCO_REGS {
+                            env_meta = ((fn_reg + 1) << 8) | env_len;
+                        }
+                    }
+                }
                 self.emit_op(
                     block_ops,
                     base_reg,
-                    TemplateOp::Lam(body_e, env_start, env_len),
+                    TemplateOp::Lam(body_e, env_start, env_meta),
                 )
             }
             TAG_APP => {
@@ -2910,33 +3798,35 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                                     );
                                 }
                             }
-                            if let Some(op) = self.m.prim.nat_op(name) {
-                                let bool_ok =
-                                    !matches!(op, NatOp::Beq | NatOp::Ble) || self.m.can_bool;
-                                if self.m.can_nat && bool_ok {
-                                    self.need_can_nat = true;
-                                    if matches!(op, NatOp::Beq | NatOp::Ble) {
-                                        self.need_can_bool = true;
+                            if matches!(kind, DeclKind::Def { .. }) {
+                                if let Some(op) = self.m.prim.nat_op(name) {
+                                    let bool_ok =
+                                        !matches!(op, NatOp::Beq | NatOp::Ble) || self.m.can_bool;
+                                    if self.m.can_nat && bool_ok {
+                                        self.need_can_nat = true;
+                                        if matches!(op, NatOp::Beq | NatOp::Ble) {
+                                            self.need_can_bool = true;
+                                        }
+                                        let ra = self.compile_val_expr(
+                                            spine[0],
+                                            env_id,
+                                            block_ops,
+                                            base_reg,
+                                            depth - 1,
+                                        )?;
+                                        let rb = self.compile_val_expr(
+                                            spine[1],
+                                            env_id,
+                                            block_ops,
+                                            base_reg,
+                                            depth - 1,
+                                        )?;
+                                        return self.emit_op(
+                                            block_ops,
+                                            base_reg,
+                                            TemplateOp::NatBin(name, op, ra, rb),
+                                        );
                                     }
-                                    let ra = self.compile_val_expr(
-                                        spine[0],
-                                        env_id,
-                                        block_ops,
-                                        base_reg,
-                                        depth - 1,
-                                    )?;
-                                    let rb = self.compile_val_expr(
-                                        spine[1],
-                                        env_id,
-                                        block_ops,
-                                        base_reg,
-                                        depth - 1,
-                                    )?;
-                                    return self.emit_op(
-                                        block_ops,
-                                        base_reg,
-                                        TemplateOp::NatBin(name, op, ra, rb),
-                                    );
                                 }
                             }
                         }
@@ -3469,7 +4359,10 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                         let kind = self.m.p.decls[ix as usize].kind;
 
                         // Tail `NatOp`
-                        if extra.is_empty() && spine.len() == 2 {
+                        if extra.is_empty()
+                            && spine.len() == 2
+                            && matches!(kind, DeclKind::Def { .. })
+                        {
                             if let Some(op) = self.m.prim.nat_op(name) {
                                 let bool_ok =
                                     !matches!(op, NatOp::Beq | NatOp::Ble) || self.m.can_bool;
@@ -4317,6 +5210,36 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
             return None;
         }
         let (me, menv) = self.chase_deferred(major_e, env_id)?;
+        if let Some(sb) = self.resolve_special_binding(me, menv, 8) {
+            match sb {
+                CompileBinding::InnerSelfRecCall(rec_reg) => {
+                    let call_regs = self.build_inner_self_rec_call_regs(rec_reg, &[])?;
+                    let (st, ln) = self.push_reg_args(&call_regs)?;
+                    return Some(TemplateTail::SwitchCallConst {
+                        switch_id,
+                        name: self.root_name,
+                        args_start: st,
+                        args_len: ln,
+                    });
+                }
+                CompileBinding::BrecRecCall(rec_reg) => {
+                    if let Some((call_regs, _)) = self.build_brec_call_regs(rec_reg, &[]) {
+                        let (st, ln) = self.push_reg_args(&call_regs)?;
+                        return Some(TemplateTail::SwitchCallConst {
+                            switch_id,
+                            name: self.root_name,
+                            args_start: st,
+                            args_len: ln,
+                        });
+                    }
+                }
+                CompileBinding::Reg(_)
+                | CompileBinding::Unused
+                | CompileBinding::Deferred { .. }
+                | CompileBinding::KnownCtor { .. }
+                | CompileBinding::BrecBelow(_) => {}
+            }
+        }
         if self.m.p.expr(me).tag() != TAG_APP || self.check_erased(me)? {
             return None;
         }
@@ -4338,27 +5261,47 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
         let saved_ops = block_ops.len();
         let saved_args = self.reg_args.len();
         let res = (|| -> Option<TemplateTail> {
-            if let Some(CompileBinding::BrecRecCall(rec_reg)) =
-                self.resolve_special_binding(head, menv, 8)
-            {
-                let mut arg_regs = Vec::with_capacity(margs.len());
-                for &ae in &margs {
-                    arg_regs.push(self.compile_val_expr(
-                        ae,
-                        menv,
-                        block_ops,
-                        base_reg,
-                        depth - 1,
-                    )?);
+            if let Some(sb) = self.resolve_special_binding(head, menv, 8) {
+                if let CompileBinding::BrecRecCall(rec_reg) = sb {
+                    let mut arg_regs = Vec::with_capacity(margs.len());
+                    for &ae in &margs {
+                        arg_regs.push(self.compile_val_expr(
+                            ae,
+                            menv,
+                            block_ops,
+                            base_reg,
+                            depth - 1,
+                        )?);
+                    }
+                    let (call_regs, _) = self.build_brec_call_regs(rec_reg, &arg_regs)?;
+                    let (st, ln) = self.push_reg_args(&call_regs)?;
+                    return Some(TemplateTail::SwitchCallConst {
+                        switch_id,
+                        name: self.root_name,
+                        args_start: st,
+                        args_len: ln,
+                    });
                 }
-                let (call_regs, _) = self.build_brec_call_regs(rec_reg, &arg_regs)?;
-                let (st, ln) = self.push_reg_args(&call_regs)?;
-                return Some(TemplateTail::SwitchCallConst {
-                    switch_id,
-                    name: self.root_name,
-                    args_start: st,
-                    args_len: ln,
-                });
+                if let CompileBinding::InnerSelfRecCall(rec_reg) = sb {
+                    let mut arg_regs = Vec::with_capacity(margs.len());
+                    for &ae in &margs {
+                        arg_regs.push(self.compile_val_expr(
+                            ae,
+                            menv,
+                            block_ops,
+                            base_reg,
+                            depth - 1,
+                        )?);
+                    }
+                    let call_regs = self.build_inner_self_rec_call_regs(rec_reg, &arg_regs)?;
+                    let (st, ln) = self.push_reg_args(&call_regs)?;
+                    return Some(TemplateTail::SwitchCallConst {
+                        switch_id,
+                        name: self.root_name,
+                        args_start: st,
+                        args_len: ln,
+                    });
+                }
             }
             let (ch, ch_env) = self.chase_deferred(head, menv)?;
             let hn = self.m.p.expr(ch);
@@ -4730,7 +5673,12 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                     stack.push((n.b(), depth));
                 }
                 TAG_PROJ => stack.push((n.b(), depth)),
-                TAG_LAM => stack.push((n.b(), depth + 1)),
+                TAG_LAM => {
+                    if self.check_erased(e)? {
+                        continue;
+                    }
+                    stack.push((n.b(), depth + 1));
+                }
                 TAG_LET => {
                     let (_, val_e) = self.m.p.lets[n.a() as usize];
                     if (self.m.p.uses(n.b()) & 1) != 0 {
@@ -5660,10 +6608,19 @@ impl<'m, 'a> TemplateCompiler<'m, 'a> {
                     }
                     TemplateOp::Data(_, st, ln)
                     | TemplateOp::AppConst(_, st, ln)
-                    | TemplateOp::Lam(_, st, ln)
                     | TemplateOp::Thunk(_, st, ln)
                     | TemplateOp::LetThunk(_, st, ln) => {
                         for &r in &self.reg_args[st as usize..][..ln as usize] {
+                            mark(r);
+                        }
+                    }
+                    TemplateOp::Lam(_, st, meta) => {
+                        let idem_tag = meta >> 8;
+                        if idem_tag != 0 {
+                            mark(idem_tag - 1);
+                        }
+                        let ln = (meta & 0xff) as usize;
+                        for &r in &self.reg_args[st as usize..][..ln] {
                             mark(r);
                         }
                     }
