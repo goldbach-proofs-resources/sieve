@@ -621,6 +621,9 @@ pub(crate) const NAME_FLAG_CASES_CANDIDATE: u16 = 1 << 13;
 /// directly (`TAG_BVAR`, e.g. `id`/`outParam`/`Function.const`), so `can_speculate_app_from`
 /// unfolds in O(1) instead of speculating on unread arguments.
 pub(crate) const NAME_FLAG_DEF_TRIVIAL: u16 = 1 << 14;
+/// Set on `DeclKind::Def` classified as `DefFast::KIND_PROJ1 | DefFast::KIND_RET_ARG`,
+/// gating `reduce_accel.rs::peel_fast_proj_def` in O(1) without loading `by_name`/`decls`.
+pub(crate) const NAME_FLAG_FAST_PROJ: u16 = 1 << 15;
 
 /// Encoded per-declaration syntactic sort return classification (`OwnedProgram::decl_sort_arity`):
 /// - `SORT_ARITY_NONE` (`0xFF`): unknown / universe-polymorphic / `>= 127` binders / `Thm` / `Ctor` / `Rec`
@@ -1229,8 +1232,11 @@ pub(crate) fn decl_kind_flag(
     v320: bool,
 ) -> u16 {
     match kind {
-        DeclKind::Def { rhs, .. } => {
+        DeclKind::Def { rhs, fast, .. } => {
             let mut flags = NAME_FLAG_DEF | classify_def_rhs_flags(nodes, decls, by_name, rhs);
+            if matches!(fast.kind(), DefFast::KIND_PROJ1 | DefFast::KIND_RET_ARG) {
+                flags |= NAME_FLAG_FAST_PROJ;
+            }
             if ty_syntactically_not_proof(ty, nodes, decls, by_name, inds) {
                 flags |= NAME_FLAG_NOT_PROOF;
             }
