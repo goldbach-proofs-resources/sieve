@@ -76,14 +76,45 @@ impl<'a> Machine<'a> {
             };
             let vx = self.s.extra_roots.pop().unwrap();
 
-            let vx = self.deref(vx);
-            let vy = self.deref(vy);
+            let mut vx = self.deref(vx);
+            let mut vy = self.deref(vy);
             if vx == vy {
                 continue;
             }
             if vx == 0 || vy == 0 {
                 saw_unknown = true;
                 continue;
+            }
+
+            if (vx & KIND) == 0 && matches!(self.s.cells[vx as usize], Cell::ListSnoc(..)) {
+                self.s.extra_roots.push(vy);
+                self.base = self.s.args.len();
+                self.update = 0;
+                let Some(flat_x) = self.drive_flatten_list_snoc(vx) else {
+                    self.s.extra_roots.clear();
+                    return DisjointStatus::Unknown;
+                };
+                let popped_y = self.s.extra_roots.pop().unwrap();
+                vy = self.deref(popped_y);
+                vx = self.deref(flat_x);
+                if vx == vy {
+                    continue;
+                }
+            }
+            if (vy & KIND) == 0 && matches!(self.s.cells[vy as usize], Cell::ListSnoc(..)) {
+                self.s.extra_roots.push(vx);
+                self.base = self.s.args.len();
+                self.update = 0;
+                let Some(flat_y) = self.drive_flatten_list_snoc(vy) else {
+                    self.s.extra_roots.clear();
+                    return DisjointStatus::Unknown;
+                };
+                let popped_x = self.s.extra_roots.pop().unwrap();
+                vx = self.deref(popped_x);
+                vy = self.deref(flat_y);
+                if vx == vy {
+                    continue;
+                }
             }
 
             // 1. Concrete / symbolic `Nat` comparison.

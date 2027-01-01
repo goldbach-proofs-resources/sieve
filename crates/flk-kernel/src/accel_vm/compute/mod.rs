@@ -9,9 +9,9 @@
 //!   every wrapper is dynamically verified via symbolic probes against the registered definitions
 //!   strictly below `self.limit`.
 //! - Stdlib shortcuts (`ite`, `dite`, `List.length`, `List.get`, `List.get?` / `List.get?Internal`,
-//!   `List.getLast`, `Nat.log2`) NEVER trust names alone (#342): every shortcut is gated by strict
-//!   canonical inductive/constructor structural checks PLUS universal symbolic induction probes
-//!   over opaque cells strictly below `self.limit`.
+//!   `List.getLast`, `List.concat`, `List.set`, `Nat.log2`) NEVER trust names alone (#342): every
+//!   shortcut is gated by strict canonical inductive/constructor structural checks PLUS universal
+//!   symbolic induction probes over opaque cells strictly below `self.limit`.
 //! - Structural separation (`separated`) ONLY returns `true` (provably unequal) when both sides
 //!   reduce in one shared GC'd machine to distinct `Nat` literals, distinct `Bool` constructors,
 //!   or distinct constructors of a syntactically non-`Prop` inductive (`returns_type == true`).

@@ -2399,6 +2399,72 @@ positive_test = "accel_vm::compute::bignat_slab::tests::issue489_disjoint_sparse
 negative_test = "accel_vm::compute::bignat_slab::tests::issue489_disjoint_sparse_mul_overlap_and_all_ones_boundaries"
 
 [[guards]]
+id = "v2_compute_verify_list_concat_step_ih"
+category = "compute"
+file = "crates/flk-kernel/src/accel_vm/compute/stdlib_probe.rs"
+description = "verify_list_concat must verify minor_cons tail calls ih_val on the appended element"
+anchor = '''        let _ = m.drive::<true>(Control::Atom(cons_tl));
+        if m.stop_atom != ih_val || !m.s.frames.is_empty() || m.s.args.len() != 1 {
+            return None;
+        }
+        let ih_arg = m.s.args[0];
+        if !Self::probe_matches_opaque(&mut m, ih_arg, a3) {
+            return None;
+        }'''
+replacement = '''        let _ = m.drive::<true>(Control::Atom(cons_tl));
+        let _ = (ih_val, a3);'''
+target = "lib"
+positive_test = "accel_vm::compute::tests::stdlib_list_concat_and_set_canonical_and_snoc_runtime"
+negative_test = "accel_vm::compute::tests::stdlib_list_concat_rejects_forged_definitions"
+
+[[guards]]
+id = "v2_compute_verify_list_set_zero_step_val"
+category = "compute"
+file = "crates/flk-kernel/src/accel_vm/compute/stdlib_probe.rs"
+description = "verify_list_set must verify minor_cons at index 0 replaces head with the new value v3"
+anchor = '''        let Cell::Data2(c_zero, z_hd, z_tl) = m.s.cells[r_zero_d as usize] else {
+            return None;
+        };
+        if c_zero != cons_n
+            || !Self::probe_matches_opaque(&mut m, z_hd, v3)
+            || !Self::probe_matches_opaque(&mut m, z_tl, tl2)
+        {
+            return None;
+        }'''
+replacement = '''        let Cell::Data2(c_zero, _z_hd, z_tl) = m.s.cells[r_zero_d as usize] else {
+            return None;
+        };
+        let _ = v3;
+        if c_zero != cons_n || !Self::probe_matches_opaque(&mut m, z_tl, tl2) {
+            return None;
+        }'''
+target = "lib"
+positive_test = "accel_vm::compute::tests::stdlib_list_concat_and_set_canonical_and_snoc_runtime"
+negative_test = "accel_vm::compute::tests::stdlib_list_set_rejects_forged_definitions"
+
+[[guards]]
+id = "v2_compute_verify_list_set_succ_step_ih"
+category = "compute"
+file = "crates/flk-kernel/src/accel_vm/compute/stdlib_probe.rs"
+description = "verify_list_set must verify minor_cons at index succ k calls ih_val k v4"
+anchor = '''        let _ = m.drive::<true>(Control::Atom(s_tl));
+        if m.stop_atom != ih_val || !m.s.frames.is_empty() || m.s.args.len() != 2 {
+            return None;
+        }
+        let ih_arg_k = m.s.args[1];
+        let ih_arg_v = m.s.args[0];
+        if !Self::probe_matches_opaque(&mut m, ih_arg_k, k_op)
+            || !Self::probe_matches_opaque(&mut m, ih_arg_v, v4)
+        {
+            return None;
+        }'''
+replacement = '''        let _ = m.drive::<true>(Control::Atom(s_tl));
+        let _ = (ih_val, k_op, v4);'''
+target = "lib"
+positive_test = "accel_vm::compute::tests::stdlib_list_concat_and_set_canonical_and_snoc_runtime"
+negative_test = "accel_vm::compute::tests::stdlib_list_set_rejects_forged_definitions"
+
+[[guards]]
 id = "issue573_nat_rec_iterated_trans_requires_certified_add"
 category = "compute"
 file = "crates/flk-kernel/src/accel_vm/compute/machine.rs"
