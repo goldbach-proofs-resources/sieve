@@ -480,25 +480,39 @@ impl Levels {
         self.intern_list(&xs)
     }
 
-    pub fn max(&mut self, a: U, b: U) -> U {
-        if a == 0 || a == b {
-            return b;
-        }
-        if b == 0 {
-            return a;
-        }
-        if let KLevel::Succ(x) = self.nodes[a as usize] {
-            if x == b {
-                return a;
+    pub fn max(&mut self, mut a: U, mut b: U) -> U {
+        let mut k = 0u32;
+        let mut res = loop {
+            if a == 0 || a == b {
+                break b;
             }
-        }
-        if let KLevel::Succ(x) = self.nodes[b as usize] {
-            if x == a {
-                return b;
+            if b == 0 {
+                break a;
             }
+            if a == 1 && self.nonzero(b) {
+                break b;
+            }
+            if b == 1 && self.nonzero(a) {
+                break a;
+            }
+            match (self.nodes[a as usize], self.nodes[b as usize]) {
+                (KLevel::Succ(x), _) if x == b => break a,
+                (_, KLevel::Succ(y)) if y == a => break b,
+                (KLevel::Succ(x), KLevel::Succ(y)) => {
+                    a = x;
+                    b = y;
+                    k += 1;
+                }
+                _ => {
+                    let nz = self.nonzero(a) || self.nonzero(b);
+                    break self.intern(KLevel::Max(a.min(b), a.max(b)), nz);
+                }
+            }
+        };
+        for _ in 0..k {
+            res = self.succ(res);
         }
-        let nz = self.nonzero(a) || self.nonzero(b);
-        self.intern(KLevel::Max(a.min(b), a.max(b)), nz)
+        res
     }
 
     pub fn imax(&mut self, mut a: U, mut b: U) -> U {
@@ -2304,5 +2318,54 @@ mod tests {
                 .into_kernel_error();
             assert_eq!(err.code, "LEVEL_ARITY", "{label}: {err:?}");
         }
+    }
+
+    #[test]
+    fn max_normalizes_common_succ_and_one_with_nonzero_soundly() {
+        let mut lvls = Levels::new();
+        let u = lvls.param(1);
+        let v = lvls.param(2);
+        let su = lvls.succ(u);
+        let sv = lvls.succ(v);
+        let ssu = lvls.succ(su);
+        let ssv = lvls.succ(sv);
+
+        // `max(Succ(u), Succ(v))` canonically interns to the exact same ID as `Succ(max(u, v))`.
+        let m_uv = lvls.max(u, v);
+        let s_m_uv = lvls.succ(m_uv);
+        assert_eq!(lvls.max(su, sv), s_m_uv);
+        assert_eq!(lvls.max(sv, su), s_m_uv);
+
+        // Multi-layer peel: `max(Succ^2(u), Succ^2(v)) == Succ^2(max(u, v))`.
+        let ss_m_uv = lvls.succ(s_m_uv);
+        assert_eq!(lvls.max(ssu, ssv), ss_m_uv);
+
+        // `max(1, x) == x` whenever `nonzero(x)` (both direct `Succ` and nonzero `Max`),
+        // and `max(2, u + 2) == u + 2`.
+        assert_eq!(lvls.max(1, su), su);
+        assert_eq!(lvls.max(su, 1), su);
+        let nz_max = lvls.max(su, v);
+        assert!(lvls.nonzero(nz_max));
+        assert_eq!(lvls.max(1, nz_max), nz_max);
+        assert_eq!(lvls.max(nz_max, 1), nz_max);
+        let c2 = lvls.succ(1);
+        assert_eq!(lvls.max(c2, ssu), ssu);
+        assert_eq!(lvls.max(ssu, c2), ssu);
+
+        // Soundness: `max(1, u)` must NOT collapse to `u` because `u` may be `0`.
+        let m_1_u = lvls.max(1, u);
+        assert_ne!(m_1_u, u);
+        assert_eq!(lvls.max(u, 1), m_1_u);
+        assert!(lvls.nonzero(m_1_u));
+        assert!(!lvls.eq(m_1_u, u).unwrap());
+        assert!(lvls.leq(u, m_1_u).unwrap());
+        assert!(!lvls.leq(m_1_u, u).unwrap());
+
+        // `imax(u, v)` is NOT guaranteed nonzero, so `max(1, imax(u, v)) != imax(u, v)`.
+        let im_uv = lvls.imax(u, v);
+        assert!(!lvls.nonzero(im_uv));
+        let m_1_im = lvls.max(1, im_uv);
+        assert_ne!(m_1_im, im_uv);
+        assert!(!lvls.eq(m_1_im, im_uv).unwrap());
     }
 }

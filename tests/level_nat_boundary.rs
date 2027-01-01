@@ -690,7 +690,12 @@ fn guarded_succ_pair(p: &mut Levels, base_param: u32, count: u32, include_x: boo
         let sg = p.succ(g);
         rhs = p.max(rhs, sg);
     }
-    (p.succ(lhs_inner), rhs)
+    // Include a bare non-`Succ` parameter `z` on both sides so `Levels::max`
+    // normalization (`max(Succ(a), Succ(b)) -> Succ(max(a, b))`) does not peel
+    // the outer `Succ` and trivialize the `decide` branch/depth budget stress test.
+    let z = p.param(base_param + 1 + count);
+    let s_lhs = p.succ(lhs_inner);
+    (p.max(s_lhs, z), p.max(rhs, z))
 }
 
 #[test]
