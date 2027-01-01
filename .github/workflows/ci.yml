@@ -90,6 +90,9 @@ jobs:
             --test unit_quot_inductive \
             --test unit_session_incremental
 
+      - name: Ring 0 vs Ring 1 differential verify-caches gate (builtin mutation + Ring 1 parity)
+        run: cargo test --release --locked --features verify-caches --test fuzz_differential_soundness
+
       - name: Build release binary & CLI smoke gate
         run: |
           cargo build --release --locked
