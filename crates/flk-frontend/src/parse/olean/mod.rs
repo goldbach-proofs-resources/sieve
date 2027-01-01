@@ -505,7 +505,7 @@ struct Regions<'a> {
 }
 impl<'a> Regions<'a> {
     #[inline]
-    fn object(&self, p: u64) -> Result<Object<'a>> {
+    fn object_upto(&self, p: u64, max_part: usize) -> Result<Object<'a>> {
         if p & 1 != 0 {
             return Ok(Object::Scalar(p >> 1));
         }
@@ -514,7 +514,8 @@ impl<'a> Regions<'a> {
                 "pointer does not address an aligned object in a loaded region",
             ));
         }
-        for seg in self.parts.iter().rev() {
+        let end = max_part.saturating_add(1).min(self.parts.len());
+        for seg in self.parts[..end].iter().rev() {
             if let Some(i) = seg.index_aligned(p) {
                 if !seg.is_valid_obj(i) {
                     break;
@@ -525,6 +526,10 @@ impl<'a> Regions<'a> {
         Err(invalid(
             "pointer does not address an aligned object in a loaded region",
         ))
+    }
+    #[inline]
+    fn object(&self, p: u64) -> Result<Object<'a>> {
+        self.object_upto(p, self.parts.len().saturating_sub(1))
     }
     fn push_with_scratch(&mut self, bytes: &'a [u8], scratch: &mut DecodeScratch) -> Result<u64> {
         let (header, h) = OleanHeader::read(bytes)?;
@@ -574,12 +579,50 @@ pub struct OleanModule<'a> {
     pub constants: Fields<'a>,
     pub extra_const_names: Fields<'a>,
     regions: Arc<Regions<'a>>,
+    /// Highest `regions.parts` index visible to this module layer (`0` for `.olean`,
+    /// `1` for `.olean.server`, `parts.len() - 1` for `.olean.private`).
+    max_part: usize,
     budget: usize,
     import_flags: usize,
 }
 impl<'a> OleanModule<'a> {
+    #[inline(always)]
+    fn visible_parts(&self) -> &[Segment<'a>] {
+        let end = self
+            .max_part
+            .saturating_add(1)
+            .min(self.regions.parts.len());
+        &self.regions.parts[..end]
+    }
+    #[cfg(feature = "native-io")]
+    #[inline]
+    fn ptr_in_visible_parts(&self, p: u64) -> bool {
+        if p & 1 != 0 {
+            return true;
+        }
+        if p & 7 != 0 {
+            return false;
+        }
+        for seg in self.visible_parts().iter().rev() {
+            if let Some(i) = seg.index_aligned(p) {
+                return seg.is_valid_obj(i);
+            }
+        }
+        false
+    }
+    #[cfg(feature = "native-io")]
+    fn check_fields_visible(&self, fields: Fields<'a>) -> Result<()> {
+        for p in fields.iter() {
+            if !self.ptr_in_visible_parts(p) {
+                return Err(invalid(
+                    "pointer does not address an aligned object in a loaded region",
+                ));
+            }
+        }
+        Ok(())
+    }
     pub fn object(&self, p: u64) -> Result<Object<'a>> {
-        self.regions.object(p)
+        self.regions.object_upto(p, self.max_part)
     }
     #[inline]
     fn ctor(&self, p: u64) -> Result<(u8, Fields<'a>, &'a [u8])> {
@@ -590,7 +633,7 @@ impl<'a> OleanModule<'a> {
                 invalid("pointer does not address an aligned object in a loaded region")
             });
         }
-        for seg in self.regions.parts.iter().rev() {
+        for seg in self.visible_parts().iter().rev() {
             if let Some(i) = seg.index_aligned(p) {
                 if !seg.is_valid_obj(i) {
                     break;
@@ -631,7 +674,7 @@ impl<'a> OleanModule<'a> {
                 invalid("pointer does not address an aligned object in a loaded region")
             });
         }
-        for seg in self.regions.parts.iter().rev() {
+        for seg in self.visible_parts().iter().rev() {
             if let Some(i) = seg.index_aligned(p) {
                 if !seg.is_valid_obj(i) {
                     break;
@@ -683,7 +726,7 @@ impl<'a> OleanModule<'a> {
                 invalid("pointer does not address an aligned object in a loaded region")
             });
         }
-        for seg in self.regions.parts.iter().rev() {
+        for seg in self.visible_parts().iter().rev() {
             if let Some(i) = seg.index_aligned(p) {
                 if !seg.is_valid_obj(i) {
                     break;
@@ -729,7 +772,7 @@ impl<'a> OleanModule<'a> {
                 invalid("pointer does not address an aligned object in a loaded region")
             });
         }
-        for seg in self.regions.parts.iter().rev() {
+        for seg in self.visible_parts().iter().rev() {
             if let Some(i) = seg.index_aligned(p) {
                 if !seg.is_valid_obj(i) {
                     break;
@@ -790,13 +833,20 @@ impl<'a> OleanModule<'a> {
 pub fn parse_olean_bytes(bytes: &[u8]) -> Result<OleanModule<'_>> {
     let mut regions = Regions::default();
     let root = regions.push(bytes)?;
-    module_view(Arc::new(regions), root, bytes.len())
+    module_view(Arc::new(regions), root, bytes.len(), 0)
 }
-fn module_view<'a>(regions: Arc<Regions<'a>>, root: u64, len: usize) -> Result<OleanModule<'a>> {
+fn module_view<'a>(
+    regions: Arc<Regions<'a>>,
+    root: u64,
+    len: usize,
+    max_part: usize,
+) -> Result<OleanModule<'a>> {
     let empty = Fields(&[]);
+    let max_part = max_part.min(regions.parts.len().saturating_sub(1));
     let mut m = OleanModule {
         header: regions.parts[0].header,
         regions,
+        max_part,
         budget: len.saturating_mul(16),
         import_flags: 0,
         imports: empty,
@@ -1202,8 +1252,7 @@ struct TypedIds {
 impl TypedIds {
     fn new_with_scratch(m: &OleanModule<'_>, scratch: &mut DecodeScratch) -> Self {
         let mut ordered: Vec<(usize, u64, usize)> = m
-            .regions
-            .parts
+            .visible_parts()
             .iter()
             .enumerate()
             .map(|(part_idx, s)| (part_idx, s.header.base_addr, s.data_len >> 3))
@@ -1261,6 +1310,12 @@ impl TypedIds {
             overflow: HashMap::with_capacity_and_hasher(cap, Default::default()),
             active_sparse: HashSet::default(),
         }
+    }
+    #[cfg(feature = "native-io")]
+    fn clear_sparse(&mut self) {
+        debug_assert!(self.sparse_mode);
+        self.overflow.clear();
+        self.active_sparse.clear();
     }
     #[inline(always)]
     fn slot_mut(&mut self, loc: SlotLoc) -> &mut u32 {
@@ -1352,13 +1407,26 @@ impl TypedIds {
             return LocateOpt::Cached(slot >> 2);
         }
         if slot != 0 {
-            return self.locate_slot_nonzero_cold(role, ptr, slot, slot_seg, part_idx, idx);
+            return self.locate_slot_nonzero_cold(role, ptr, slot, slot_seg, part_idx, idx as u32);
         }
         if idx <= u32::MAX as usize {
             LocateOpt::Uncached(PackedLoc::new(slot_seg, part_idx, idx as u32))
         } else {
-            LocateOpt::UncachedLarge(SlotLoc::SPARSE, part_idx as usize, idx)
+            self.locate_large_cold(role, ptr, part_idx, idx)
         }
+    }
+    #[cold]
+    #[inline(never)]
+    fn locate_large_cold(&self, role: Role, ptr: u64, part_idx: u16, idx: usize) -> LocateOpt {
+        if !self.overflow.is_empty() {
+            if let Some(&cached) = self.overflow.get(&(role, ptr)) {
+                return LocateOpt::Cached(cached);
+            }
+        }
+        if !self.active_sparse.is_empty() && self.active_sparse.contains(&(role, ptr)) {
+            return LocateOpt::Cycle;
+        }
+        LocateOpt::UncachedLarge(SlotLoc::SPARSE, part_idx as usize, idx)
     }
     #[cold]
     #[inline(never)]
@@ -1369,7 +1437,7 @@ impl TypedIds {
         slot: u32,
         slot_seg: u16,
         part_idx: u16,
-        idx: usize,
+        idx: u32,
     ) -> LocateOpt {
         if slot & 3 == 0 && (slot & role_active_bit(role)) != 0 {
             return LocateOpt::Cycle;
@@ -1379,14 +1447,7 @@ impl TypedIds {
                 return LocateOpt::Cached(cached);
             }
         }
-        if idx <= u32::MAX as usize {
-            LocateOpt::Uncached(PackedLoc::new(slot_seg, part_idx, idx as u32))
-        } else {
-            if !self.active_sparse.is_empty() && self.active_sparse.contains(&(role, ptr)) {
-                return LocateOpt::Cycle;
-            }
-            LocateOpt::UncachedLarge(SlotLoc::SPARSE, part_idx as usize, idx)
-        }
+        LocateOpt::Uncached(PackedLoc::new(slot_seg, part_idx, idx))
     }
     #[inline(always)]
     fn locate_or_cached(&self, role: Role, ptr: u64) -> LocateOpt {
@@ -1433,13 +1494,7 @@ impl TypedIds {
                     SPARSE_SEG
                 };
                 if loc_seg == SPARSE_SEG {
-                    if let Some(&cached) = self.overflow.get(&(role, ptr)) {
-                        return LocateOpt::Cached(cached);
-                    }
-                    if self.active_sparse.contains(&(role, ptr)) {
-                        return LocateOpt::Cycle;
-                    }
-                    return LocateOpt::UncachedLarge(SlotLoc::SPARSE, seg.part_idx as usize, idx);
+                    return self.locate_large_cold(role, ptr, seg.part_idx, idx);
                 }
                 return self.locate_slot_check(
                     role,
@@ -1551,6 +1606,7 @@ impl TypedIds {
 struct Lower<'a, 'b> {
     m: &'b OleanModule<'a>,
     parts: &'b [Segment<'a>],
+    max_part: usize,
     arena: &'b mut GlobalArena,
     ids: TypedIds,
     // Shared tails in compact lists expand into owned slices in the arena.
@@ -1575,6 +1631,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         Self {
             m,
             parts: &m.regions.parts,
+            max_part: m.max_part,
             arena,
             ids,
             remaining: budget,
@@ -1606,6 +1663,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         Self {
             m,
             parts: &m.regions.parts,
+            max_part: m.max_part,
             arena,
             ids,
             remaining: budget,
@@ -1616,6 +1674,17 @@ impl<'a, 'b> Lower<'a, 'b> {
             uncached_lvls,
             sparse_ptrs,
         }
+    }
+    #[cfg(feature = "native-io")]
+    #[inline]
+    fn set_module(&mut self, m: &'b OleanModule<'a>, budget: usize) {
+        if m.max_part < self.max_part {
+            // Never let cached IDs from a higher layer satisfy a lower layer.
+            self.ids.clear_sparse();
+        }
+        self.m = m;
+        self.max_part = m.max_part;
+        self.remaining = budget;
     }
     #[cold]
     #[inline(never)]
@@ -1866,6 +1935,10 @@ impl<'a, 'b> Lower<'a, 'b> {
         match self.ids.locate_or_cached(Name, p) {
             LocateOpt::Cached(id) => Some(id),
             LocateOpt::Uncached(packed) => {
+                if packed.part_idx() > self.max_part {
+                    return self
+                        .fail_msg("pointer does not address an aligned object in a loaded region");
+                }
                 if depth > 0 {
                     self.lower_name_uncached_opt(packed, depth - 1)
                 } else {
@@ -1883,6 +1956,7 @@ impl<'a, 'b> Lower<'a, 'b> {
     }
     fn lower_name_uncached_opt(&mut self, packed: PackedLoc, depth: u32) -> Option<u32> {
         let part_idx = packed.part_idx();
+        debug_assert!(part_idx <= self.max_part);
         let word_idx = packed.word_idx();
         let seg = &self.parts[part_idx];
         if !seg.is_valid_obj(word_idx) {
@@ -1970,6 +2044,10 @@ impl<'a, 'b> Lower<'a, 'b> {
         match self.ids.locate_or_cached(Level, p) {
             LocateOpt::Cached(id) => Some(id),
             LocateOpt::Uncached(packed) => {
+                if packed.part_idx() > self.max_part {
+                    return self
+                        .fail_msg("pointer does not address an aligned object in a loaded region");
+                }
                 if depth > 0 {
                     self.lower_level_uncached_opt(packed, depth - 1)
                 } else {
@@ -1987,6 +2065,7 @@ impl<'a, 'b> Lower<'a, 'b> {
     }
     fn lower_level_uncached_opt(&mut self, packed: PackedLoc, depth: u32) -> Option<u32> {
         let part_idx = packed.part_idx();
+        debug_assert!(part_idx <= self.max_part);
         let word_idx = packed.word_idx();
         let seg = &self.parts[part_idx];
         if !seg.is_valid_obj(word_idx) {
@@ -2047,7 +2126,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         let mut len = 0usize;
         let mut spill = Vec::new();
         let mut q = lvls_ptr;
-        let mut tortoise = 0u64;
+        let mut tortoise = 1u64;
         let mut power = 16usize;
         let mut steps = 0usize;
         while q != 1 {
@@ -2130,6 +2209,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         depth: u32,
     ) -> Option<u32> {
         let part_idx = packed.part_idx();
+        debug_assert!(part_idx <= self.max_part);
         let word_idx = packed.word_idx();
         let seg = &self.parts[part_idx];
         if !seg.is_valid_obj(word_idx) {
@@ -2326,6 +2406,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                             ))
                         }
                     };
+                    if part_idx > self.max_part {
+                        return Err(invalid(
+                            "pointer does not address an aligned object in a loaded region",
+                        ));
+                    }
                     let seg = &self.m.regions.parts[part_idx];
                     if !seg.is_valid_obj(word_idx) {
                         return Err(invalid(
@@ -2426,7 +2511,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                             let lvls_start = self.pending_const_lvls.len();
                             self.uncached_lvls.clear();
                             let mut q = lvls_ptr;
-                            let mut tortoise = 0u64;
+                            let mut tortoise = 1u64;
                             let mut power = 16usize;
                             let mut steps = 0usize;
                             while q != 1 {
@@ -3091,6 +3176,11 @@ impl<'a, 'b> Lower<'a, 'b> {
         match self.ids.locate_or_cached(Expr, p) {
             LocateOpt::Cached(id) => Ok(ExprId(id)),
             LocateOpt::Uncached(packed) => {
+                if packed.part_idx() > self.max_part {
+                    return Err(invalid(
+                        "pointer does not address an aligned object in a loaded region",
+                    ));
+                }
                 let res = if self.arena.is_uninterned_exprs() {
                     self.lower_expr_uncached_opt::<true>(packed, MAX_LOWER_REC_DEPTH - 1)
                 } else {
@@ -3281,7 +3371,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                     (nat(2)?, nat(3)?, nat(4)?, nat(5)?);
                 let mut rules = Vec::new();
                 let mut rp = f.at(6)?;
-                let mut tortoise = 0u64;
+                let mut tortoise = 1u64;
                 let mut power = 16usize;
                 let mut steps = 0usize;
                 while rp != 1 {
@@ -3388,7 +3478,7 @@ pub(super) fn load_olean_into_arena_with_scratch(
     let root = regions.push_with_scratch(bytes, scratch)?;
     let regions = Arc::new(regions);
     let res = (|| {
-        let m = module_view(regions.clone(), root, bytes.len())?;
+        let m = module_view(regions.clone(), root, bytes.len(), 0)?;
         if arena.num_names() == 1
             && arena.num_levels() == 1
             && arena.num_exprs() == 0
@@ -3458,6 +3548,7 @@ fn lower_module_with_scratch(
     res
 }
 fn read_header(l: &mut Lower<'_, '_>, m: &OleanModule<'_>) -> Result<Vec<NameId>> {
+    debug_assert_eq!(l.max_part, m.max_part);
     let mut imports = Vec::with_capacity(m.imports.len());
     for import in m.imports.iter() {
         let (f, s) = m.record(import, 0, 1)?;
@@ -3474,6 +3565,7 @@ fn read_header(l: &mut Lower<'_, '_>, m: &OleanModule<'_>) -> Result<Vec<NameId>
 type DecodedTable = (Vec<Decl>, Vec<(NameId, u8)>);
 
 fn decode_table(l: &mut Lower<'_, '_>, m: &OleanModule<'_>) -> Result<DecodedTable> {
+    debug_assert_eq!(l.max_part, m.max_part);
     let n = m.constants.len();
     let mut decls = Vec::with_capacity(n);
     let mut v320_flags = Vec::new();
@@ -3603,13 +3695,14 @@ pub(super) fn lower_private_parts_with_scratch(
     let pub_ctors = regions.parts[0].ctors;
     let regions = Arc::new(regions);
     let res = (|| {
-        let public_mod = module_view(regions.clone(), public_root, public.len())?;
-        let private_mod = module_view(regions.clone(), root, len)?;
+        let public_mod = module_view(regions.clone(), public_root, public.len(), 0)?;
+        let priv_part = regions.parts.len() - 1;
+        let private_mod = module_view(regions.clone(), root, len, priv_part)?;
         if let Some((srv_root, srv_bytes_len)) = server_root {
             let srv_len = public
                 .len()
                 .saturating_add(srv_bytes_len.saturating_sub(prefix));
-            let server_mod = module_view(regions.clone(), srv_root, srv_len)?;
+            let server_mod = module_view(regions.clone(), srv_root, srv_len, 1)?;
             validate_server_layer(&public_mod, &server_mod, &private_mod)?;
         }
         let constants = public_mod.constants.len() + private_mod.constants.len();
@@ -3686,6 +3779,11 @@ fn validate_server_layer(
         && server.const_names.0 == private.const_names.0
         && server.constants.0 == private.constants.0
     {
+        // Even on the fast path, ensure `.olean.server` holds no forward pointers into `.olean.private`.
+        server.check_fields_visible(server.imports)?;
+        server.check_fields_visible(server.extra_const_names)?;
+        server.check_fields_visible(server.const_names)?;
+        server.check_fields_visible(server.constants)?;
         return Ok(());
     }
     let est_names = private
@@ -3696,26 +3794,51 @@ fn validate_server_layer(
         .saturating_add(server.extra_const_names.len())
         .min(1 << 18);
     let mut scratch = GlobalArena::with_capacity(est_names, 0, 0, 0);
+    // Lower server (`max_part = 1`) BEFORE private (`max_part = 2`) so no private-layer
+    // pointers can ever leak through the shared sparse cache into server-layer validation.
     let mut l = Lower::new(
-        private,
+        server,
         &mut scratch,
         TypedIds::sparse(est_names),
-        private.budget,
+        server.budget,
     );
-    if server.imports.len() > 0 || server.extra_const_names.len() > 0 {
+    let srv_imports = if server.imports.len() > 0 || server.extra_const_names.len() > 0 {
+        read_header(&mut l, server)?
+    } else {
+        Vec::new()
+    };
+    let mut srv_entries: Vec<(NameId, u64)> = Vec::with_capacity(server.const_names.len());
+    if server.const_names.len() > 0 {
+        let mut srv_seen: HashSet<NameId> = HashSet::default();
+        srv_seen.reserve(server.const_names.len());
+        l.remaining = server.budget;
+        for (n, srv_ptr) in server.const_names.iter().zip(server.constants.iter()) {
+            if !server.ptr_in_visible_parts(srv_ptr) {
+                return Err(invalid(
+                    "pointer does not address an aligned object in a loaded region",
+                ));
+            }
+            let name = l.name(n)?;
+            if !srv_seen.insert(name) {
+                return Err(invalid("duplicate server module constant name"));
+            }
+            srv_entries.push((name, srv_ptr));
+        }
+    }
+
+    // Advance monotonically from `server` (`max_part = 1`) to `private` (`max_part = 2`).
+    l.set_module(private, private.budget);
+    if !srv_imports.is_empty() {
         let mut priv_imports =
             HashSet::with_capacity_and_hasher(private.imports.len(), Default::default());
-        if server.imports.len() > 0 {
-            for import in private.imports.iter() {
-                let (f, s) = private.record(import, 0, 1)?;
-                priv_imports.insert(l.name(f.at(0)?)?);
-                for i in 0..private.import_flags {
-                    flag(s, i)?;
-                }
+        for import in private.imports.iter() {
+            let (f, s) = private.record(import, 0, 1)?;
+            priv_imports.insert(l.name(f.at(0)?)?);
+            for i in 0..private.import_flags {
+                flag(s, i)?;
             }
         }
-        l.remaining = server.budget;
-        for imp in read_header(&mut l, server)? {
+        for imp in srv_imports {
             if !priv_imports.contains(&imp) {
                 return Err(KernelError::new(
                     "olean_server_conflict",
@@ -3727,7 +3850,7 @@ fn validate_server_layer(
             }
         }
     }
-    if server.const_names.len() == 0 {
+    if srv_entries.is_empty() {
         return Ok(());
     }
 
@@ -3741,15 +3864,8 @@ fn validate_server_layer(
         }
     }
 
-    let mut pub_consts: Option<HashMap<NameId, u64>> = None;
-    let mut srv_seen: HashSet<NameId> = HashSet::default();
-    srv_seen.reserve(server.const_names.len());
-    l.remaining = private.budget.saturating_add(server.budget);
-    for (n, srv_ptr) in server.const_names.iter().zip(server.constants.iter()) {
-        let name = l.name(n)?;
-        if !srv_seen.insert(name) {
-            return Err(invalid("duplicate server module constant name"));
-        }
+    let mut mismatches: Vec<(NameId, u64, u64)> = Vec::new();
+    for (name, srv_ptr) in srv_entries {
         let Some(&priv_ptr) = priv_consts.get(&name) else {
             return Err(KernelError::new(
                 "olean_server_conflict",
@@ -3759,34 +3875,42 @@ fn validate_server_layer(
                 ),
             ));
         };
-        if srv_ptr == priv_ptr {
-            continue;
+        if srv_ptr != priv_ptr {
+            mismatches.push((name, srv_ptr, priv_ptr));
         }
-        let pub_map = match &mut pub_consts {
-            Some(map) => map,
-            None => {
-                let mut map: HashMap<NameId, u64> =
-                    HashMap::with_capacity_and_hasher(public.const_names.len(), Default::default());
-                let saved = l.remaining;
-                l.remaining = public.budget;
-                for (pn, pp) in public.const_names.iter().zip(public.constants.iter()) {
-                    let pname = l.name(pn)?;
-                    map.insert(pname, pp);
-                }
-                l.remaining = saved;
-                pub_consts.insert(map)
-            }
-        };
-        if pub_map.get(&name) == Some(&srv_ptr) {
-            continue;
-        }
-        // Slow path: server holds a distinct constant object from both public and private.
-        // Accept only if server is an Axiom stub matching private's upgraded signature, or
-        // semantically identical to private's declaration.
+    }
+    if mismatches.is_empty() {
+        return Ok(());
+    }
+
+    // Filter out server entries that directly reuse public's constant pointer (`max_part = 0`).
+    l.set_module(public, public.budget);
+    let mut pub_map: HashMap<NameId, u64> =
+        HashMap::with_capacity_and_hasher(public.const_names.len(), Default::default());
+    for (pn, pp) in public.const_names.iter().zip(public.constants.iter()) {
+        let pname = l.name(pn)?;
+        pub_map.insert(pname, pp);
+    }
+    mismatches.retain(|&(name, srv_ptr, _)| pub_map.get(&name) != Some(&srv_ptr));
+    if mismatches.is_empty() {
+        return Ok(());
+    }
+
+    // Slow path: server holds distinct constant object(s) from both public and private.
+    // Decode all server decls at `max_part = 1`, then advance monotonically to `private`
+    // (`max_part = 2`) to decode and compare against private decls.
+    l.set_module(server, server.budget);
+    let mut srv_decls = Vec::with_capacity(mismatches.len());
+    for &(name, srv_ptr, _) in &mismatches {
         let (srv_decl, srv_v320) = l.decl(srv_ptr)?;
         if srv_decl.name() != name {
             return Err(invalid("mismatched server module constant name"));
         }
+        srv_decls.push((srv_decl, srv_v320));
+    }
+
+    l.set_module(private, private.budget);
+    for ((name, _, priv_ptr), (srv_decl, srv_v320)) in mismatches.into_iter().zip(srv_decls) {
         let (priv_decl, priv_v320) = l.decl(priv_ptr)?;
         if priv_decl.name() != name {
             return Err(invalid("mismatched private module constant name"));
@@ -3851,7 +3975,7 @@ fn lower_shared_with_scratch(
     scratch: &mut DecodeScratch,
 ) -> Result<Option<usize>> {
     let ids = TypedIds::new_with_scratch(full, scratch);
-    let mut l = Lower::new_with_scratch(full, arena, ids, public.budget, scratch);
+    let mut l = Lower::new_with_scratch(public, arena, ids, public.budget, scratch);
     let res = (|| -> Result<Option<usize>> {
         let _ = read_header(&mut l, public)?;
         let (decls, pub_v320) = decode_table(&mut l, public)?;
@@ -3861,7 +3985,7 @@ fn lower_shared_with_scratch(
             .map(|(d, p)| (d.name(), p))
             .collect();
         append_table(l.arena, decls, pub_v320)?;
-        l.remaining = full.budget;
+        l.set_module(full, full.budget);
         // Validate private imports (including Lean 4.22+ `private import` additions) and
         // extra constant names without falling back to full double-decode when import lists differ.
         let _ = read_header(&mut l, full)?;
@@ -4119,8 +4243,8 @@ mod tests {
         let pub_root = regions.push(&pub_bytes).unwrap();
         let priv_root = regions.push(&priv_bytes).unwrap();
         let regions = Arc::new(regions);
-        let public_mod = module_view(Arc::clone(&regions), pub_root, pub_bytes.len()).unwrap();
-        let private_mod = module_view(regions, priv_root, priv_bytes.len()).unwrap();
+        let public_mod = module_view(Arc::clone(&regions), pub_root, pub_bytes.len(), 0).unwrap();
+        let private_mod = module_view(regions, priv_root, priv_bytes.len(), 1).unwrap();
 
         let mut arena = GlobalArena::new_uninterned();
         let res = lower_shared(&public_mod, &private_mod, &mut arena).unwrap();
@@ -4524,6 +4648,7 @@ mod tests {
                 constants: Fields(&[]),
                 extra_const_names: Fields(&[]),
                 regions: Arc::new(regions),
+                max_part: 0,
                 budget: 1 << 20,
                 import_flags: 0,
             }
@@ -4697,21 +4822,228 @@ mod tests {
             assert_eq!(err.code, "olean_format", "{err}");
         }
 
-        // 4. Cross-segment cycle (`private -> public -> private`) must be rejected cleanly.
+        // 4. Cross-segment cycle (`private -> unreferenced public obj -> private`) where `public`
+        //    itself is acyclic and causal, so lowering `private` (`max_part = 1`) exercises the
+        //    cross-segment cycle detector directly.
         {
-            let mut pub_cyc = pub_bytes.clone();
+            let mut pw_cyc = MultiSegWriter::new(0x10000);
+            let p_prop = pw_cyc.ctor(3, &[1], &[0; 8]);
+            let p_orphan = pw_cyc.ctor(5, &[p_prop, p_prop], &[0; 8]);
+            let p_name = pw_cyc.name("PubClean");
+            let p_ax = pw_cyc.axiom_decl(p_name, p_prop);
+            let mut pub_cyc = pw_cyc.finish(&[p_ax]);
+
             let mut qw = MultiSegWriter::new(0x40000);
-            let priv_app = qw.ctor(5, &[pub_app, pub_prop], &[0; 8]);
+            let priv_app = qw.ctor(5, &[p_orphan, p_prop], &[0; 8]);
             let priv_name = qw.name("PrivCyc");
             let priv_ax = qw.axiom_decl(priv_name, priv_app);
-            let priv_bytes = qw.finish(&[pub_ax, priv_ax]);
-            // Patch `pub_app` field 0 inside `public` to point forward into `priv_app` in `private`!
-            let off = (pub_app - 0x10000) as usize + 8;
+            let priv_bytes = qw.finish(&[p_ax, priv_ax]);
+            // Patch unreferenced `p_orphan` field 0 inside `public` to point back to `priv_app`!
+            let off = (p_orphan - 0x10000) as usize + 8;
             pub_cyc[off..off + 8].copy_from_slice(&priv_app.to_le_bytes());
             let mut scratch = DecodeScratch::default();
             let err = lower_private_parts_with_scratch(&pub_cyc, None, &priv_bytes, &mut scratch)
                 .unwrap_err();
             assert_eq!(err.code, "olean_format", "{err}");
+            assert!(
+                err.detail.contains("cycle in compact region"),
+                "expected cycle error, got: {err}"
+            );
         }
+
+        // 5. Acyclic forward pointer from `public` into `private` (Expr) must be rejected
+        //    by layer causality (`max_part = 0` for `public`), matching standalone `--public-only`.
+        {
+            let mut qw = MultiSegWriter::new(0x40000);
+            let priv_prop = qw.ctor(3, &[1], &[0; 8]);
+            let priv_name = qw.name("PrivOnly");
+            let priv_ax = qw.axiom_decl(priv_name, priv_prop);
+            let priv_bytes = qw.finish(&[pub_ax, priv_ax]);
+
+            let mut pub_fwd = pub_bytes.clone();
+            // Patch `pub_app` field 0 to point forward to `priv_prop` (acyclic!).
+            let off = (pub_app - 0x10000) as usize + 8;
+            pub_fwd[off..off + 8].copy_from_slice(&priv_prop.to_le_bytes());
+            let mut scratch = DecodeScratch::default();
+            let err = lower_private_parts_with_scratch(&pub_fwd, None, &priv_bytes, &mut scratch)
+                .unwrap_err();
+            assert_eq!(err.code, "olean_format", "{err}");
+            assert!(
+                err.detail.contains("pointer does not address"),
+                "expected invalid pointer error, got: {err}"
+            );
+        }
+
+        // 6. Acyclic forward pointer from `public` into `server` (`part 1`) when all 3 parts
+        //    (`public`, `server`, `private`) are loaded must be rejected cleanly.
+        {
+            let mut sw = MultiSegWriter::new(0x28000);
+            let srv_prop = sw.ctor(3, &[1], &[0; 8]);
+            let srv_name = sw.name("SrvOnly");
+            let srv_ax = sw.axiom_decl(srv_name, srv_prop);
+            let srv_bytes = sw.finish(&[pub_ax, srv_ax]);
+
+            let mut qw = MultiSegWriter::new(0x40000);
+            let priv_app = qw.ctor(5, &[srv_prop, pub_prop], &[0; 8]);
+            let priv_name = qw.name("Priv3");
+            let priv_ax = qw.axiom_decl(priv_name, priv_app);
+            let priv_bytes = qw.finish(&[pub_ax, srv_ax, priv_ax]);
+
+            // Valid 3-layer backward pointers (`private -> server -> public`) succeed.
+            let mut scratch = DecodeScratch::default();
+            let (arena, _, _) = lower_private_parts_with_scratch(
+                &pub_bytes,
+                Some(&srv_bytes),
+                &priv_bytes,
+                &mut scratch,
+            )
+            .unwrap();
+            assert_eq!(arena.num_decls(), 3);
+
+            // Patch `pub_app` field 0 to point forward into `srv_prop` (acyclic!).
+            let mut pub_fwd_srv = pub_bytes.clone();
+            let off = (pub_app - 0x10000) as usize + 8;
+            pub_fwd_srv[off..off + 8].copy_from_slice(&srv_prop.to_le_bytes());
+            let err = lower_private_parts_with_scratch(
+                &pub_fwd_srv,
+                Some(&srv_bytes),
+                &priv_bytes,
+                &mut scratch,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "olean_format", "{err}");
+            assert!(
+                err.detail.contains("pointer does not address"),
+                "expected invalid pointer error, got: {err}"
+            );
+        }
+
+        // 7. Acyclic forward pointer from `public` into `private` via a non-Expr String payload
+        //    (inside `Name.str`) must also be rejected (`OleanModule::visible_parts()`).
+        {
+            let mut qw = MultiSegWriter::new(0x40000);
+            let priv_str = qw.string("PubAx");
+            let priv_bytes = qw.finish(&[pub_ax]);
+
+            let mut pub_fwd_str = pub_bytes.clone();
+            // Patch `pub_name` (`Name.str(Anon, str_ptr)`) field 1 (offset +16) to `priv_str`.
+            let off = (pub_name - 0x10000) as usize + 16;
+            pub_fwd_str[off..off + 8].copy_from_slice(&priv_str.to_le_bytes());
+            let mut scratch = DecodeScratch::default();
+            let err =
+                lower_private_parts_with_scratch(&pub_fwd_str, None, &priv_bytes, &mut scratch)
+                    .unwrap_err();
+            assert_eq!(err.code, "olean_format", "{err}");
+        }
+
+        // 8. Acyclic forward pointer from `server` (`part 1`) into `private` (`part 2`) must be
+        //    rejected on BOTH the identical-array fast path and the slow validation path.
+        {
+            let mut qw = MultiSegWriter::new(0x40000);
+            let priv_prop = qw.ctor(3, &[1], &[0; 8]);
+            let priv_name = qw.name("PrivTarget");
+            let priv_ax = qw.axiom_decl(priv_name, priv_prop);
+            let priv_bytes = qw.finish(&[pub_ax, priv_ax]);
+
+            // Fast-path: `server` embeds the exact same `[pub_ax, priv_ax]` pointers (pointing
+            // directly into `private` at 0x40000), matching `private`'s arrays byte-for-byte.
+            let sw_fast = MultiSegWriter::new(0x28000);
+            let srv_fast_bytes = sw_fast.finish(&[pub_ax, priv_ax]);
+            let mut scratch = DecodeScratch::default();
+            let err_fast = lower_private_parts_with_scratch(
+                &pub_bytes,
+                Some(&srv_fast_bytes),
+                &priv_bytes,
+                &mut scratch,
+            )
+            .unwrap_err();
+            assert_eq!(err_fast.code, "olean_format", "{err_fast}");
+
+            // Slow-path: `server` defines its own `ConstantInfo` for `PrivTarget` whose `ty`
+            // points forward into `priv_prop` in `private` (`part 2`).
+            let mut sw_slow = MultiSegWriter::new(0x28000);
+            let srv_dup_name = sw_slow.name("PrivTarget");
+            let srv_fwd_ax = sw_slow.axiom_decl(srv_dup_name, priv_prop);
+            let srv_slow_bytes = sw_slow.finish(&[pub_ax, srv_fwd_ax]);
+            let err_slow = lower_private_parts_with_scratch(
+                &pub_bytes,
+                Some(&srv_slow_bytes),
+                &priv_bytes,
+                &mut scratch,
+            )
+            .unwrap_err();
+            assert_eq!(err_slow.code, "olean_format", "{err_slow}");
+        }
+    }
+
+    #[test]
+    fn typed_ids_sparse_large_index_cycle_cache_and_uncached() {
+        let mut ids = TypedIds {
+            seg0_base: 0,
+            seg0_part_idx: 0,
+            seg0_slots: Vec::new(),
+            seg1_base: 0,
+            seg1_part_idx: 0,
+            seg1_slots: Vec::new(),
+            extra: Vec::new(),
+            sparse_mode: false,
+            overflow: HashMap::default(),
+            active_sparse: HashSet::default(),
+        };
+        let ptr = 0x10_0000_0000u64;
+        let part_idx = 1u16;
+
+        // Helper exercising `locate_slot_check` directly when `idx > u32::MAX as usize` (64-bit),
+        // or `locate_large_cold` directly on 32-bit targets (where `usize::MAX == u32::MAX`).
+        let probe = |ids: &TypedIds, role: Role, idx: usize| -> LocateOpt {
+            #[cfg(target_pointer_width = "64")]
+            {
+                ids.locate_slot_check(role, ptr, 0, 0, part_idx, idx)
+            }
+            #[cfg(not(target_pointer_width = "64"))]
+            {
+                ids.locate_large_cold(role, ptr, part_idx, idx)
+            }
+        };
+        #[cfg(target_pointer_width = "64")]
+        let large_idx = (u32::MAX as usize) + 7;
+        #[cfg(not(target_pointer_width = "64"))]
+        let large_idx = usize::MAX;
+
+        // 1. Uncached large index returns `UncachedLarge(SlotLoc::SPARSE, part_idx, large_idx)`.
+        assert!(matches!(
+            probe(&ids, Expr, large_idx),
+            LocateOpt::UncachedLarge(loc, p, i)
+                if loc.seg == SPARSE_SEG && p == part_idx as usize && i == large_idx
+        ));
+
+        // 2. Marking active via `SlotLoc::SPARSE` makes subsequent probes return `Cycle` for the
+        //    same role, while leaving other roles uncached.
+        ids.mark_active_loc(SlotLoc::SPARSE, Expr, ptr);
+        assert!(matches!(probe(&ids, Expr, large_idx), LocateOpt::Cycle));
+        assert!(matches!(
+            probe(&ids, Name, large_idx),
+            LocateOpt::UncachedLarge(loc, p, i)
+                if loc.seg == SPARSE_SEG && p == part_idx as usize && i == large_idx
+        ));
+
+        // 3. Finishing the active node removes it from `active_sparse` and caches its ID in
+        //    `overflow`, so subsequent probes return `Cached(id)` even though `slot == 0`.
+        ids.finish_active_loc(SlotLoc::SPARSE, Expr, Some(ptr), 42);
+        assert!(matches!(
+            probe(&ids, Expr, large_idx),
+            LocateOpt::Cached(42)
+        ));
+
+        // 4. Leaf insertion via `SlotLoc::SPARSE` caches another role independently.
+        ids.insert_leaf_loc(SlotLoc::SPARSE, Level, ptr, 99);
+        assert!(matches!(
+            probe(&ids, Level, large_idx),
+            LocateOpt::Cached(99)
+        ));
+        assert!(matches!(
+            probe(&ids, Expr, large_idx),
+            LocateOpt::Cached(42)
+        ));
     }
 }

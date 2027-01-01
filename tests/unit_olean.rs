@@ -809,6 +809,86 @@ fn reachable_pointer_validation_mid_object_all_cycles_and_rec_iter_handoff() {
 }
 
 #[test]
+fn null_pointer_in_const_levels_and_recursor_rules_not_mislabeled_as_cycle() {
+    let assert_null_ptr_err = |bytes: &[u8], label: &str| {
+        let mut arena = GlobalArena::new();
+        let err = load_olean_into_arena(bytes, &mut arena)
+            .expect_err(&format!("{label}: expected olean_format error"));
+        assert_eq!(err.code, "olean_format", "{label}: {err}");
+        assert!(
+            !err.detail.contains("cycle"),
+            "{label}: null pointer must not be mislabeled as cycle: {err}"
+        );
+        assert!(
+            err.detail.contains("pointer does not address"),
+            "{label}: expected invalid pointer diagnostic, got: {err}"
+        );
+    };
+
+    // 1. Recursive `lower_const_lvls_opt`: `Expr::Const(n, 0)` (null head) & `cons(level0, 0)` (null tail).
+    {
+        let mut b = CompactBuilder::new(2, 1);
+        let n = b.name_str(1, "NullLvlHead");
+        let c = b.ctor(4, &[n, 0], &[0; 8]);
+        let ax = b.axiom_info(n, 1, c, 0);
+        assert_null_ptr_err(
+            &b.finish_with_consts(&[(n, ax)]),
+            "Expr::Const null level head",
+        );
+    }
+    {
+        let mut b = CompactBuilder::new(2, 1);
+        let n = b.name_str(1, "NullLvlTail");
+        let cell = b.cons(1, 0);
+        let c = b.ctor(4, &[n, cell], &[0; 8]);
+        let ax = b.axiom_info(n, 1, c, 0);
+        assert_null_ptr_err(
+            &b.finish_with_consts(&[(n, ax)]),
+            "Expr::Const null level tail",
+        );
+    }
+
+    // 2. Iterative `ensure_uncached_iter`: forward-edge `Expr::App` parent forces iterative
+    //    lowering of `Expr::Const(n, 0)`.
+    {
+        let mut b = CompactBuilder::new(2, 1);
+        let n = b.name_str(1, "IterNullLvl");
+        let leaf = b.expr_sort(1);
+        let app = b.ctor(5, &[leaf, leaf], &[0; 8]);
+        let c = b.ctor(4, &[n, 0], &[0; 8]);
+        // Forward pointer `app -> c` forces `ensure_uncached_iter` on `c`.
+        b.patch_word(app, 8, c);
+        let ax = b.axiom_info(n, 1, app, 0);
+        assert_null_ptr_err(
+            &b.finish_with_consts(&[(n, ax)]),
+            "iterative Expr::Const null level head",
+        );
+    }
+
+    // 3. `Recursor.rules`: null head (`rules = 0`) and null tail (`cons(rule, 0)`).
+    for (label, null_head) in [
+        ("Recursor.rules null head", true),
+        ("Recursor.rules null tail", false),
+    ] {
+        let mut b = CompactBuilder::new(2, 1);
+        let ind_n = b.name_str(1, "NullRuleInd");
+        let rec_n = b.name_str(ind_n, "rec");
+        let ty = b.expr_sort(1);
+        let common = b.ctor(0, &[rec_n, 1, ty], &[]);
+        let all = b.cons(ind_n, 1);
+        let rules = if null_head {
+            0
+        } else {
+            let rule = b.ctor(0, &[ind_n, 1, ty], &[]);
+            b.cons(rule, 0)
+        };
+        let rec_val = b.ctor(0, &[common, all, 1, 1, 1, 1, rules], &[0, 0]);
+        let rec_info = b.ctor(7, &[rec_val], &[]);
+        assert_null_ptr_err(&b.finish_with_consts(&[(rec_n, rec_info)]), label);
+    }
+}
+
+#[test]
 fn malformed_invalid_ctor_tags_and_layouts() {
     // 1. Unsupported runtime object tags (245, 247, 254, 255).
     for tag in [245u8, 247, 254, 255] {
