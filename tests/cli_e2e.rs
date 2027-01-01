@@ -3993,3 +3993,190 @@ fn e2e_issue586_forged_utf8_rejected_ndjson_kproof_and_daemon() {
         "daemon must reject with INVALID_STRING, got {resp:?}"
     );
 }
+
+#[test]
+fn e2e_issue590_strict_arena_requires_leading_meta_header() {
+    let dir = TempDir::new("issue590_strict_arena_meta");
+
+    // 1. Exact Issue #590 reproducer: 1-line NDJSON omitting line-1 `meta` header.
+    let no_meta_path = dir.write_file("no_meta.ndjson", b"{\"il\":1,\"succ\":0}\n");
+    let no_meta_str = no_meta_path.to_str().unwrap();
+
+    // Must reject with exit code 1 across serial, parallel, parse-threads=1, audited,
+    // verify-builtins, JSON, stdin, and `$IN` modes under `--strict-arena`.
+    for (label, args) in [
+        ("strict_j1", vec!["--strict-arena", "-j", "1", no_meta_str]),
+        ("strict_j2", vec!["--strict-arena", "-j", "2", no_meta_str]),
+        (
+            "strict_parse_threads_1",
+            vec!["--strict-arena", "--parse-threads", "1", no_meta_str],
+        ),
+        (
+            "strict_j2_parse_threads_1",
+            vec![
+                "--strict-arena",
+                "-j",
+                "2",
+                "--parse-threads",
+                "1",
+                no_meta_str,
+            ],
+        ),
+        (
+            "strict_verify_builtins",
+            vec!["--strict-arena", "--verify-builtins", no_meta_str],
+        ),
+        (
+            "strict_allowed_axioms",
+            vec!["--strict-arena", "--allowed-axioms", "", no_meta_str],
+        ),
+        (
+            "strict_check_axioms_of",
+            vec!["--strict-arena", "--check-axioms-of", "Foo", no_meta_str],
+        ),
+        ("strict_json", vec!["--strict-arena", "--json", no_meta_str]),
+        ("default_policy", vec![no_meta_str]),
+    ] {
+        let out = run_bin(&args, &[], None);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{label}: expected exit 1 (REJECTED), stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if label != "strict_json" {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("PARSE_ERROR") && stderr.contains("'meta'"),
+                "{label}: expected PARSE_ERROR mentioning 'meta', got {stderr:?}"
+            );
+        }
+    }
+
+    // Stdin & `$IN` env-var paths must identically reject with exit code 1.
+    let stdin_out = run_bin(
+        &["--strict-arena", "-j", "1"],
+        &[],
+        Some(b"{\"il\":1,\"succ\":0}\n"),
+    );
+    assert_eq!(
+        stdin_out.status.code(),
+        Some(1),
+        "stdin missing meta must exit 1, stderr={}",
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+    let env_out = run_bin(
+        &["--strict-arena", "-j", "2"],
+        &[("IN", Some(no_meta_str))],
+        None,
+    );
+    assert_eq!(
+        env_out.status.code(),
+        Some(1),
+        "$IN missing meta must exit 1, stderr={}",
+        String::from_utf8_lossy(&env_out.stderr)
+    );
+
+    // 2. `meta` appearing on line 2 after another record must reject with exit code 1.
+    let late_meta_path = dir.write_file(
+        "late_meta.ndjson",
+        b"{\"il\":1,\"succ\":0}\n{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+    );
+    let late_meta_str = late_meta_path.to_str().unwrap();
+    for args in [
+        vec!["--strict-arena", "-j", "1", late_meta_str],
+        vec!["--strict-arena", "-j", "2", late_meta_str],
+        vec!["--strict-arena", "--parse-threads", "1", late_meta_str],
+    ] {
+        let out = run_bin(&args, &[], None);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "late meta args={args:?} must exit 1, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 3. Duplicate `meta` on line 2 after valid line-1 `meta` must reject with exit code 1.
+    let dup_meta_path = dir.write_file(
+        "dup_meta.ndjson",
+        b"{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+    );
+    let dup_out = run_bin(
+        &["--strict-arena", "-j", "1", dup_meta_path.to_str().unwrap()],
+        &[],
+        None,
+    );
+    assert_eq!(
+        dup_out.status.code(),
+        Some(1),
+        "duplicate meta must exit 1, stderr={}",
+        String::from_utf8_lossy(&dup_out.stderr)
+    );
+
+    // 4. Empty and whitespace-only files under `--strict-arena` must reject with exit code 1.
+    let empty_path = dir.write_file("empty.ndjson", b"");
+    let ws_path = dir.write_file("ws.ndjson", b"  \t\r\n\n");
+    for path in [empty_path.to_str().unwrap(), ws_path.to_str().unwrap()] {
+        for args in [
+            vec!["--strict-arena", "-j", "1", path],
+            vec!["--strict-arena", "-j", "2", path],
+            vec!["--strict-arena", "--parse-threads", "1", path],
+        ] {
+            let out = run_bin(&args, &[], None);
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "empty file args={args:?} must exit 1, stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    // 5. Valid `meta` on line 1 under `--strict-arena` must accept with exit code 0.
+    let valid_meta_path = dir.write_file(
+        "valid_meta.ndjson",
+        b"{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n{\"il\":1,\"succ\":0}\n",
+    );
+    let valid_meta_str = valid_meta_path.to_str().unwrap();
+    for args in [
+        vec!["--strict-arena", "-j", "1", valid_meta_str],
+        vec!["--strict-arena", "-j", "2", valid_meta_str],
+        vec!["--strict-arena", "--parse-threads", "1", valid_meta_str],
+        vec!["--strict-arena", "--verify-builtins", valid_meta_str],
+    ] {
+        let out = run_bin(&args, &[], None);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "valid meta args={args:?} must exit 0, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 6. >2 MiB headerless file starting with a worker fast-path record (`in+str`) exercises
+    //    the parallel sliding-window parser (`-j 2`) and must still exit 1 under `--strict-arena`.
+    let mut big = String::with_capacity(2_200_000);
+    big.push_str("{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Alpha\"}}\n");
+    big.push_str("{\"ie\":0,\"sort\":0}\n");
+    let mut cur_ie = 1u32;
+    while big.len() < 2_150_000 {
+        use std::fmt::Write;
+        let _ = writeln!(big, "{{\"app\":{{\"arg\":0,\"fn\":0}},\"ie\":{cur_ie}}}");
+        cur_ie += 1;
+    }
+    let big_no_meta_path = dir.write_file("big_no_meta.ndjson", big.as_bytes());
+    let big_str = big_no_meta_path.to_str().unwrap();
+    for args in [
+        vec!["--strict-arena", "-j", "2", big_str],
+        vec!["--strict-arena", "-j", "2", "--parse-threads", "1", big_str],
+    ] {
+        let out = run_bin(&args, &[], None);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "large headerless file args={args:?} must exit 1, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

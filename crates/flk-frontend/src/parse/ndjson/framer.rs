@@ -22,6 +22,27 @@ pub(super) fn parse_complete_slice<S: NdjsonSink>(
     saw_non_ws: &mut bool,
 ) -> Result<(), KernelError> {
     let mut offset = 0usize;
+    // Cold path: executes at most once per file until the mandatory leading `meta` header is
+    // parsed (when `StrictArena` requires it), keeping the hot loop below branch-free.
+    while parser.awaiting_meta && offset < slice.len() {
+        let rest = &slice[offset..];
+        *line_no += 1;
+        let (raw_line, next_offset) = match memchr(b'\n', rest) {
+            Some(nl) => (&rest[..nl], offset + nl + 1),
+            None => (rest, slice.len()),
+        };
+        offset = next_offset;
+
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line
+            .iter()
+            .all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            continue;
+        }
+        *saw_non_ws = true;
+        parser.parse_line(line, *line_no)?;
+    }
     while offset < slice.len() {
         let rest = &slice[offset..];
         let (after, ran) = parser.fast_expr_run(rest);

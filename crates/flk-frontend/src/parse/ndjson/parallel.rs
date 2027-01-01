@@ -923,6 +923,38 @@ fn commit_slab(
 
     let res: Result<(), KernelError> = (|| {
         let mut i = 0usize;
+        // Cold path: executes at most once per file until the mandatory leading `meta` header is
+        // committed, adding zero per-record branches to the hot commit loop below.
+        while parser.awaiting_meta && i < recs.len() {
+            let rec = recs[i];
+            match rec.tag() {
+                REC_BLANKS => {
+                    lno += rec.a as usize;
+                    i += 1;
+                }
+                REC_RAW => {
+                    lno += 1;
+                    i += 1;
+                    let raw = &window[rec.a as usize..(rec.a as usize + rec.b as usize)];
+                    let stripped_nl = raw.strip_suffix(b"\n").unwrap_or(raw);
+                    let line = stripped_nl.strip_suffix(b"\r").unwrap_or(stripped_nl);
+                    if !line
+                        .iter()
+                        .all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                    {
+                        non_ws = true;
+                        parser.expr_map.direct_len = cur_expr;
+                        parser.parse_line(line, lno)?;
+                        cur_expr = parser.expr_map.direct_len;
+                    }
+                }
+                _ => {
+                    lno += 1;
+                    non_ws = true;
+                    return Err(parser.missing_meta_header_err(lno));
+                }
+            }
+        }
         while i < recs.len() {
             let rec = recs[i];
             let tag = rec.tag();

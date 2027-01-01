@@ -2385,6 +2385,7 @@ mod tests {
             false,
             0,
             0,
+            false,
         );
         parser.expr_map.direct_len = Some(99_999_998);
         let stream = concat!(
@@ -2573,6 +2574,7 @@ mod tests {
             false,
             0,
             0,
+            false,
         );
         parser.expr_map.direct_len = Some(100_000);
         for i in 1..10u32 {
@@ -2776,6 +2778,7 @@ mod tests {
                 false,
                 0,
                 0,
+                false,
             );
             parser.expr_map.direct_len = Some(start);
             let bad_ie = start + 5; // wrong leading digit / non-sequential
@@ -2843,7 +2846,7 @@ mod tests {
         while direct_builder.app_writer().unwrap().len() < 199_998 {
             let _ = direct_builder.push_bvar(0).unwrap();
         }
-        let mut dp = NdjsonParser::with_sink(direct_builder, false, 0, 0);
+        let mut dp = NdjsonParser::with_sink(direct_builder, false, 0, 0, false);
         dp.expr_map.direct_len = Some(199_998);
         let stream_carry = concat!(
             "{\"app\":{\"arg\":0,\"fn\":1},\"ie\":199998}\n",
@@ -2910,7 +2913,7 @@ mod tests {
 
         let builder = DirectProgramBuilder::with_input_len(4096, CheckPolicy::StrictArena);
         // Seed initial state (root name 0 is pre-interned as anonymous).
-        let mut p = NdjsonParser::with_sink(builder, false, 0, 0);
+        let mut p = NdjsonParser::with_sink(builder, false, 0, 0, false);
         // Contiguous `in+str` (short, 8B boundary, 16B, 32B) + `in+num`, followed by an
         // escaped string (`\"`) that MUST bail out cleanly to the slow JSON parser.
         let stream = concat!(

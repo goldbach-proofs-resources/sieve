@@ -404,7 +404,8 @@ fn issue491_expr_id_map_frozen_identity_prefix_o1_memory_and_boundary_parity() {
     // 3. End-to-end sequential, parallel, GlobalArena, and DirectProgram parity on a late-jump
     //    NDJSON stream (contiguous prefix, then high shifted ie + backfilled hole + u64::MAX).
     let mut ndjson = String::from(
-        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"P\"}}\n\
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n\
+         {\"in\":1,\"str\":{\"pre\":0,\"str\":\"P\"}}\n\
          {\"in\":2,\"str\":{\"pre\":0,\"str\":\"x\"}}\n\
          {\"ie\":0,\"sort\":0}\n",
     );
@@ -990,6 +991,7 @@ fn ndjson_fast_const_lam_forall_and_unescaped_str_parity() {
     assert!(long_name.len() > 32);
     let doc = format!(
         concat!(
+            "{{\"meta\":{{\"format\":{{\"version\":\"3.1.0\"}}}}}}\n",
             "{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"u\"}}}}\n",
             "{{\"in\":2,\"str\":{{\"pre\":0,\"str\":\"{long}\"}}}}\n",
             "{{\"in\":3,\"str\":{{\"pre\":0,\"str\":\"αβγ\"}}}}\n",
@@ -1123,6 +1125,7 @@ fn swar_number_u32_9digit_and_ascii_ie_boundaries() {
 
     // `const` with 2 universe args (`const2`) parity between GlobalArena and DirectProgram.
     let doc = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
         "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"u\"}}\n",
         "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"v\"}}\n",
         "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
@@ -1296,7 +1299,7 @@ fn issue424_template_fast_path_vs_strict_parser_parity() {
     assert_eq!(arena_big.num_names(), 4);
 
     // 3. Strictly reject malformed templates with ZERO relaxation of JSON validation.
-    let base_hdr = "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"x\"}}\n{\"ie\":0,\"sort\":0}\n";
+    let base_hdr = "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n{\"in\":1,\"str\":{\"pre\":0,\"str\":\"x\"}}\n{\"ie\":0,\"sort\":0}\n";
     for bad_tail in [
         "{\"app\":{\"arg\":0,\"fn\":0},\"ie\":1}garbage\n",
         "{\"app\":{\"arg\":00,\"fn\":0},\"ie\":1}\n",
@@ -1495,18 +1498,19 @@ fn issue424_parallel_sliding_window_seams_limits_and_earliest_error_parity() {
     }
 
     // 4. Earliest error line parity when multiple windows contain parse errors.
-    let mut multi_err = String::from("{\"ie\":0,\"sort\":0}\n");
+    let mut multi_err =
+        String::from("{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n{\"ie\":0,\"sort\":0}\n");
     for i in 1..10u32 {
         use std::fmt::Write;
         let _ = writeln!(multi_err, "{{\"app\":{{\"arg\":0,\"fn\":0}},\"ie\":{i}}}");
     }
-    // Line 11: undefined expr 999999
+    // Line 12: undefined expr 999999
     multi_err.push_str("{\"app\":{\"arg\":999999,\"fn\":0},\"ie\":10}\n");
     for i in 11..40u32 {
         use std::fmt::Write;
         let _ = writeln!(multi_err, "{{\"app\":{{\"arg\":0,\"fn\":0}},\"ie\":{i}}}");
     }
-    // Line 41: malformed JSON
+    // Line 42: malformed JSON
     multi_err.push_str("{broken json}\n");
 
     let err_bytes = multi_err.as_bytes();
@@ -1521,7 +1525,7 @@ fn issue424_parallel_sliding_window_seams_limits_and_earliest_error_parity() {
     )
     .unwrap();
     let e1 = r1.unwrap_err();
-    assert!(e1.detail.contains("line 11"), "got {}", e1.detail);
+    assert!(e1.detail.contains("line 12"), "got {}", e1.detail);
 
     for threads in [2usize, 4, 8] {
         let mut cp = std::io::Cursor::new(err_bytes);
@@ -2109,5 +2113,311 @@ fn compact_ascii_ie_24b_swar_name_64_and_const_many_edge_cases() {
         let (out_p, _) =
             check_direct_program(&prog_par, crate::kernel::decl::CheckConfig::default());
         assert!(matches!(out_p, KernelOutcome::Accepted));
+    }
+}
+
+#[test]
+fn issue590_strict_arena_requires_leading_meta_header_positive() {
+    // Valid line-1 `meta` headers (v3.1.0, v3.2.0, escaped `\u006deta` key, leading/trailing blank
+    // lines, header-only file, and followed by level/name/expr records) must all be Accepted under
+    // `CheckPolicy::StrictArena` across every serial, streaming, and parallel parser entry point.
+    for (label, doc) in [
+        (
+            "v310_only",
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        ),
+        (
+            "v310_with_level",
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n{\"il\":1,\"succ\":0}\n",
+        ),
+        (
+            "v320_with_level",
+            "{\"meta\":{\"format\":{\"version\":\"3.2.0\"}}}\n{\"il\":1,\"succ\":0}\n",
+        ),
+        (
+            "escaped_meta_key",
+            "{\"\\u006deta\":{\"format\":{\"version\":\"3.1.0\"}}}\n{\"il\":1,\"succ\":0}\n",
+        ),
+        (
+            "leading_blank_lines_before_meta",
+            "\n  \t\r\n{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n{\"il\":1,\"succ\":0}\n\n",
+        ),
+    ] {
+        let bytes = doc.as_bytes();
+        let prog = parse_ndjson_direct(bytes, CheckPolicy::StrictArena)
+            .unwrap_or_else(|e| panic!("{label}: direct parse failed: {e:?}"));
+        let (out, _) = check_direct_program(&prog, crate::kernel::decl::CheckConfig::default());
+        assert!(matches!(out, KernelOutcome::Accepted), "{label}: {out:?}");
+
+        assert!(
+            matches!(check_ndjson_bytes(bytes), KernelOutcome::Accepted),
+            "{label}: check_ndjson_bytes must accept"
+        );
+        parse_ndjson_with_policy(bytes, CheckPolicy::StrictArena)
+            .unwrap_or_else(|e| panic!("{label}: GlobalArena StrictArena parse failed: {e:?}"));
+
+        let mut stream = DirectNdjsonStream::new(CheckPolicy::StrictArena, bytes.len() as u64);
+        for chunk in bytes.chunks(5) {
+            stream
+                .push(chunk)
+                .unwrap_or_else(|e| panic!("{label}: stream push failed: {e:?}"));
+        }
+        let s_prog = stream
+            .finish()
+            .unwrap_or_else(|e| panic!("{label}: stream finish failed: {e:?}"));
+        let (s_out, _) = check_direct_program(&s_prog, crate::kernel::decl::CheckConfig::default());
+        assert!(
+            matches!(s_out, KernelOutcome::Accepted),
+            "{label}: {s_out:?}"
+        );
+
+        #[cfg(feature = "native-io")]
+        {
+            let mut cur = std::io::Cursor::new(bytes);
+            let (par_res, summary) =
+                super::parallel::parse_ndjson_reader_direct_parallel_with_window(
+                    &mut cur,
+                    bytes.len(),
+                    bytes.len() as u64,
+                    DEFAULT_MAX_NDJSON_LINE_BYTES,
+                    32,
+                    "<issue590-pos>",
+                    true,
+                    CheckPolicy::StrictArena,
+                    2,
+                )
+                .unwrap();
+            assert!(summary.has_records, "{label}");
+            let par_prog = par_res.unwrap_or_else(|e| panic!("{label}: parallel failed: {e:?}"));
+            let (p_out, _) =
+                check_direct_program(&par_prog, crate::kernel::decl::CheckConfig::default());
+            assert!(
+                matches!(p_out, KernelOutcome::Accepted),
+                "{label}: {p_out:?}"
+            );
+        }
+    }
+
+    // Non-strict `CheckPolicy::OleanLibrary` continues to accept headerless NDJSON fragments.
+    let headerless = b"{\"il\":1,\"succ\":0}\n";
+    parse_ndjson_direct(headerless, CheckPolicy::OleanLibrary)
+        .expect("OleanLibrary policy permits headerless fragment");
+    parse_ndjson(headerless).expect("legacy parse_ndjson permits headerless fragment");
+}
+
+#[test]
+fn issue590_strict_arena_rejects_missing_late_duplicate_meta_and_empty() {
+    // 1. Missing `meta` (including exact Issue #590 reproducer and fast-path first records),
+    //    late `meta` on line 2, duplicate `meta` on line 2, and malformed `meta` combinations
+    //    MUST all be rejected with `PARSE_ERROR` across serial, streaming, GlobalArena, and
+    //    parallel `StrictArena` entry points.
+    for (label, doc, expected_substr) in [
+        (
+            "issue590_repro_il",
+            "{\"il\":1,\"succ\":0}\n",
+            "line 1: the first line must be the 'meta' header",
+        ),
+        (
+            "issue590_repro_no_trailing_nl",
+            "{\"il\":1,\"succ\":0}",
+            "line 1: the first line must be the 'meta' header",
+        ),
+        (
+            "fast_name_str_first_no_meta",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Alpha\"}}\n{\"in\":2,\"str\":{\"pre\":1,\"str\":\"PaddingForSwarWindow64Bytes\"}}\n",
+            "line 1: the first line must be the 'meta' header",
+        ),
+        (
+            "fast_bvar_first_no_meta",
+            "{\"bvar\":0,\"ie\":0}\n",
+            "line 1: the first line must be the 'meta' header",
+        ),
+        (
+            "fast_sort_first_no_meta",
+            "{\"ie\":0,\"sort\":0}\n",
+            "line 1: the first line must be the 'meta' header",
+        ),
+        (
+            "fast_const_first_no_meta",
+            "{\"const\":{\"name\":0,\"us\":[]},\"ie\":0}\n",
+            "line 1: the first line must be the 'meta' header",
+        ),
+        (
+            "leading_blank_then_non_meta",
+            "\n{\"il\":1,\"succ\":0}\n",
+            "line 2: the first line must be the 'meta' header",
+        ),
+        (
+            "late_meta_on_line_2",
+            "{\"il\":1,\"succ\":0}\n{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "line 1: the first line must be the 'meta' header",
+        ),
+        (
+            "duplicate_meta_on_line_2",
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "unexpected 'meta' header after first record",
+        ),
+        (
+            "meta_with_extra_id_key",
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}},\"il\":1}\n",
+            "mismatched or incomplete top-level NDJSON record",
+        ),
+        (
+            "id_key_before_meta_on_line_1",
+            "{\"il\":1,\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "line 1: the first line must be the 'meta' header",
+        ),
+    ] {
+        let bytes = doc.as_bytes();
+        let expected_sha = crate::receipt::sha256_hex(bytes);
+
+        let err = parse_ndjson_direct(bytes, CheckPolicy::StrictArena)
+            .expect_err(&format!("{label}: parse_ndjson_direct must reject"));
+        assert_eq!(err.code, "PARSE_ERROR", "{label}: {err:?}");
+        assert!(
+            err.detail.contains(expected_substr),
+            "{label}: expected {expected_substr:?} in {:?}",
+            err.detail
+        );
+
+        let out = check_ndjson_bytes(bytes);
+        assert!(
+            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "PARSE_ERROR"),
+            "{label}: check_ndjson_bytes got {out:?}"
+        );
+
+        let g_err = parse_ndjson_with_policy(bytes, CheckPolicy::StrictArena)
+            .expect_err(&format!("{label}: parse_ndjson_with_policy must reject"));
+        assert_eq!(g_err.code, "PARSE_ERROR", "{label}: {g_err:?}");
+        assert_eq!(g_err.detail, err.detail, "{label}: GlobalArena parity");
+
+        // Push-based `DirectNdjsonStream` (chunked 3 bytes at a time).
+        let mut stream = DirectNdjsonStream::new(CheckPolicy::StrictArena, bytes.len() as u64);
+        let mut stream_err: Option<KernelError> = None;
+        for chunk in bytes.chunks(3) {
+            if let Err(e) = stream.push(chunk) {
+                stream_err = Some(e);
+                break;
+            }
+        }
+        let s_err = match stream_err {
+            Some(e) => e,
+            None => stream
+                .finish()
+                .expect_err(&format!("{label}: DirectNdjsonStream must reject")),
+        };
+        assert_eq!(s_err.code, "PARSE_ERROR", "{label}: {s_err:?}");
+        assert_eq!(s_err.detail, err.detail, "{label}: stream parity");
+
+        // Serial reader with `compute_sha256 = true` (verifies full digest drain on error).
+        let mut cur = std::io::Cursor::new(bytes);
+        let (r_res, r_sum) = parse_ndjson_reader_direct_with_summary(
+            &mut cur,
+            bytes.len(),
+            bytes.len() as u64,
+            "<issue590-serial>",
+            true,
+            CheckPolicy::StrictArena,
+        )
+        .unwrap();
+        let r_err = r_res.expect_err(&format!("{label}: serial reader must reject"));
+        assert_eq!(r_err.code, "PARSE_ERROR", "{label}: {r_err:?}");
+        assert_eq!(r_err.detail, err.detail, "{label}: serial reader parity");
+        assert!(r_sum.has_records, "{label}");
+        assert_eq!(r_sum.bytes_read, bytes.len() as u64, "{label}");
+        assert_eq!(r_sum.sha256.as_deref(), Some(expected_sha.as_str()), "{label}");
+
+        // Parallel sliding-window reader (`-j 2` and `-j 4`) must report exact same error & digest.
+        #[cfg(feature = "native-io")]
+        for threads in [2usize, 4] {
+            let mut pcur = std::io::Cursor::new(bytes);
+            let (p_res, p_sum) = super::parallel::parse_ndjson_reader_direct_parallel_with_window(
+                &mut pcur,
+                bytes.len(),
+                bytes.len() as u64,
+                DEFAULT_MAX_NDJSON_LINE_BYTES,
+                32,
+                "<issue590-par>",
+                true,
+                CheckPolicy::StrictArena,
+                threads,
+            )
+            .unwrap();
+            let p_err = p_res.expect_err(&format!("{label} ({threads}T): parallel must reject"));
+            assert_eq!(p_err.code, "PARSE_ERROR", "{label} ({threads}T): {p_err:?}");
+            assert_eq!(
+                p_err.detail, err.detail,
+                "{label} ({threads}T): parallel error parity"
+            );
+            assert!(p_sum.has_records, "{label} ({threads}T)");
+            assert_eq!(p_sum.bytes_read, bytes.len() as u64, "{label} ({threads}T)");
+            assert_eq!(
+                p_sum.sha256.as_deref(),
+                Some(expected_sha.as_str()),
+                "{label} ({threads}T)"
+            );
+        }
+    }
+
+    // 2. Empty and whitespace-only inputs reject with `EMPTY_INPUT` under `StrictArena`.
+    for empty in [b"".as_slice(), b"  \t\r\n\n".as_slice()] {
+        let e1 = parse_ndjson_direct(empty, CheckPolicy::StrictArena).unwrap_err();
+        assert_eq!(e1.code, "EMPTY_INPUT");
+        let e2 = parse_ndjson_with_policy(empty, CheckPolicy::StrictArena).unwrap_err();
+        assert_eq!(e2.code, "EMPTY_INPUT");
+        assert!(matches!(
+            check_ndjson_bytes(empty),
+            KernelOutcome::Rejected(ref e) if e.code == "EMPTY_INPUT"
+        ));
+        let mut s = DirectNdjsonStream::new(CheckPolicy::StrictArena, 1024);
+        s.push(empty).unwrap();
+        assert_eq!(s.finish().unwrap_err().code, "EMPTY_INPUT");
+    }
+
+    // 3. Unsupported future format version in line-1 `meta` still Declines (`UNSUPPORTED_FORMAT`).
+    let future = b"{\"meta\":{\"format\":{\"version\":\"3.3.0\"}}}\n{\"il\":1,\"succ\":0}\n";
+    let f_err = parse_ndjson_direct(future, CheckPolicy::StrictArena).unwrap_err();
+    assert_eq!(f_err.code, "UNSUPPORTED_FORMAT");
+    assert!(matches!(
+        check_ndjson_bytes(future),
+        KernelOutcome::Declined(_)
+    ));
+
+    // 4. Real >2 MiB headerless file via `parse_ndjson_file_direct_bounded_with_threads` exercises
+    //    both the serial (`num_threads = 1`) and `PARALLEL_MIN_FILE_BYTES` (`num_threads = 2`) paths.
+    #[cfg(feature = "native-io")]
+    {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "flk_issue590_large_no_meta_{}.ndjson",
+            std::process::id()
+        ));
+        let mut big = String::with_capacity(2_200_000);
+        big.push_str("{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Alpha\"}}\n");
+        big.push_str("{\"ie\":0,\"sort\":0}\n");
+        let mut cur_ie = 1u32;
+        while big.len() < 2_150_000 {
+            use std::fmt::Write;
+            let _ = writeln!(big, "{{\"app\":{{\"arg\":0,\"fn\":0}},\"ie\":{cur_ie}}}");
+            cur_ie += 1;
+        }
+        std::fs::write(&tmp_path, big.as_bytes()).expect("write large headerless ndjson");
+        for threads in [1usize, 2] {
+            let (res, _) = parse_ndjson_file_direct_bounded_with_threads(
+                &tmp_path,
+                big.len() as u64,
+                false,
+                CheckPolicy::StrictArena,
+                threads,
+            )
+            .unwrap();
+            let err = res.expect_err(&format!("large headerless file ({threads}T) must reject"));
+            assert_eq!(err.code, "PARSE_ERROR");
+            assert!(
+                err.detail
+                    .contains("line 1: the first line must be the 'meta' header"),
+                "threads={threads}: {err:?}"
+            );
+        }
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }
