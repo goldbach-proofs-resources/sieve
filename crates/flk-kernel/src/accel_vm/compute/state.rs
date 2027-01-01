@@ -1010,6 +1010,9 @@ impl ComputeScratch {
         }
         self.last_dense_slab_id = u32::MAX;
         self.list_scratch.clear();
+        if self.list_scratch.capacity() > 16_384 {
+            self.list_scratch = Vec::new();
+        }
         self.list_walk_cache = [(0, 0, 0); 8];
         self.list_len_cache = [(0, 0); 8];
         if self.mask_cache.len() > 4_096 {

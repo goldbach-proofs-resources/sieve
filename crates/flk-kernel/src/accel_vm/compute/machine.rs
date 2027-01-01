@@ -1909,7 +1909,7 @@ impl<'a> Machine<'a> {
         let mut deep_id = 0u32;
         while (cur & KIND) == 0 && cur != 0 {
             if let Cell::ListSnoc(xs, elem, _) = self.s.cells[cur as usize] {
-                if scratch.len() >= MAX_LIVE_CELLS {
+                if scratch.len() >= MAX_LIVE_CELLS || (scratch.len() as u64) >= self.fuel {
                     scratch.clear();
                     self.s.list_scratch = scratch;
                     return None;
@@ -1942,9 +1942,11 @@ impl<'a> Machine<'a> {
             scratch.clear();
             self.s.list_scratch = scratch;
             self.s.cells[orig as usize] = Cell::Alias(acc);
-            if snoc_count >= 8 && snoc_count <= u32::MAX as usize {
-                let slot = (acc.wrapping_mul(0x9e37_79b1) >> 29) as usize;
-                self.s.list_len_cache[slot] = (acc, snoc_count as u32);
+            if snoc_count >= 8 {
+                if let Ok(len_u32) = u32::try_from(snoc_count) {
+                    let slot = (acc.wrapping_mul(0x9e37_79b1) >> 29) as usize;
+                    self.s.list_len_cache[slot] = (acc, len_u32);
+                }
             }
             return Some(Ok(acc));
         }
@@ -1957,7 +1959,9 @@ impl<'a> Machine<'a> {
                     while (tail & KIND) == 0 && tail != 0 {
                         if let Cell::Data2(tc, hd, tl) = self.s.cells[tail as usize] {
                             if tc == cons_n {
-                                if scratch.len() >= MAX_LIVE_CELLS {
+                                if scratch.len() >= MAX_LIVE_CELLS
+                                    || ((scratch.len() - prefix_start) as u64) >= self.fuel
+                                {
                                     scratch.clear();
                                     self.s.list_scratch = scratch;
                                     return None;
@@ -2028,9 +2032,11 @@ impl<'a> Machine<'a> {
                     scratch.clear();
                     self.s.list_scratch = scratch;
                     self.s.cells[orig as usize] = Cell::Alias(acc);
-                    if tail == nil_t && total_len >= 8 && total_len <= u32::MAX as usize {
-                        let slot = (acc.wrapping_mul(0x9e37_79b1) >> 29) as usize;
-                        self.s.list_len_cache[slot] = (acc, total_len as u32);
+                    if tail == nil_t && total_len >= 8 {
+                        if let Ok(len_u32) = u32::try_from(total_len) {
+                            let slot = (acc.wrapping_mul(0x9e37_79b1) >> 29) as usize;
+                            self.s.list_len_cache[slot] = (acc, len_u32);
+                        }
                     }
                     return Some(Ok(acc));
                 }
@@ -2055,7 +2061,7 @@ impl<'a> Machine<'a> {
         let deep_id = self.deref(deep_id);
         let base_val = self.deref(base_val);
         let nil_t = DATA0_TAG | self.prim.list_nil;
-        if (deep_id & KIND) != 0 || deep_id == 0 {
+        if (deep_id & KIND) != 0 || deep_id == 0 || base_val == deep_id {
             return None;
         }
         if let Cell::ListSnoc(_, deep_elem, _) = self.s.cells[deep_id as usize] {
@@ -2483,13 +2489,11 @@ impl<'a> Machine<'a> {
                 if let Cell::Data2(c, hd, tl) = self.s.cells[cur as usize] {
                     if c == cons_n {
                         steps += 1;
+                        if steps > self.fuel || self.s.args.len() - prefix_start >= MAX_LIVE_CELLS {
+                            self.s.args.truncate(prefix_start);
+                            return None;
+                        }
                         if rem == 0 {
-                            if self.fuel < steps
-                                || self.s.args.len() - prefix_start >= MAX_LIVE_CELLS
-                            {
-                                self.s.args.truncate(prefix_start);
-                                return None;
-                            }
                             self.fuel -= steps;
                             let mut acc = self.alloc(Cell::Data2(cons_n, new_val, tl))?;
                             while self.s.args.len() > prefix_start {

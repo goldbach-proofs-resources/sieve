@@ -824,6 +824,7 @@ impl<'a> Machine<'a> {
             | Cell::Ones(_)
             | Cell::Inverted(..)
             | Cell::NatTrans(_)
+            | Cell::ListSnoc(..)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy

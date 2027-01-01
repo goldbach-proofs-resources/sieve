@@ -9622,6 +9622,33 @@ fn stdlib_list_snoc_alternating_stack_gc_fuel_stress() {
                     "continue_flatten_list_snoc must bail on fuel exhaustion"
                 );
                 assert!(m.s.list_scratch.is_empty());
+                assert!(
+                    m.continue_flatten_list_snoc(outer, outer).is_none(),
+                    "continue_flatten_list_snoc must reject direct self-loop"
+                );
+            }
+            // 7. Cyclic `Data2(cons)` & `ListSnoc` fuel/OOM bailout guards (`step_list_set_loop` & `flatten_list_snoc_step`).
+            {
+                let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+                let cyc = m.alloc(Cell::Data2(ncons.0, NUM_TAG | 1, 0)).unwrap();
+                m.s.cells[cyc as usize] = Cell::Data2(ncons.0, NUM_TAG | 1, cyc);
+                m.fuel = 50;
+                let base_args = m.s.args.len();
+                assert!(
+                    m.step_list_set_loop(cyc, u32::MAX, NUM_TAG | 9, cyc, base_args)
+                        .is_none(),
+                    "step_list_set_loop must bail on cyclic Data2(cons) within fuel without OOM"
+                );
+                assert_eq!(m.s.args.len(), base_args);
+
+                let cyc_snoc = m.alloc(Cell::ListSnoc(0, NUM_TAG | 2, 0)).unwrap();
+                m.s.cells[cyc_snoc as usize] = Cell::ListSnoc(cyc_snoc, NUM_TAG | 2, 0);
+                m.fuel = 40;
+                assert!(
+                    m.flatten_list_snoc_step(cyc_snoc).is_none(),
+                    "flatten_list_snoc_step must bail on cyclic ListSnoc within fuel"
+                );
+                assert!(m.s.list_scratch.is_empty());
             }
         })
         .expect("spawn 1 MiB stress thread");
