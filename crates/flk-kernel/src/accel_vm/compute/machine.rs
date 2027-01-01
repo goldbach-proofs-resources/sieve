@@ -4,9 +4,7 @@ use num_bigint::BigUint;
 use num_traits::{One, ToPrimitive, Zero};
 use rustc_hash::FxHashMap as Map;
 
-use super::bignat_slab::{
-    limbs_bit_len, limbs_shr, limbs_slice_bits, limbs_sub_small, limbs_to_biguint, SlabNat,
-};
+use super::bignat_slab::{limbs_bit_len, limbs_shr, limbs_slice_bits, limbs_to_biguint, SlabNat};
 use super::state::*;
 use super::template::CompiledCall;
 use crate::nat::{NatOp, Primitives, MAX_BITS};
@@ -1766,8 +1764,12 @@ impl<'a> Machine<'a> {
             Cell::Bytes(_) => None,
             Cell::Wide(k) => Some((self.prim.succ, RecFields::One(self.num(k - 1)?))),
             Cell::Big(i) => {
-                let pred_limbs = limbs_sub_small(self.s.bigs.limbs(i), 1);
-                let pred = self.big_limbs(&pred_limbs)?;
+                let (sn, bytes) = self.s.bigs.push_sub_small_id(i, 1)?;
+                self.big_bytes += bytes;
+                let pred = match sn {
+                    SlabNat::Small(k) => self.num(k)?,
+                    SlabNat::Slab(idx) => self.alloc(Cell::Big(idx))?,
+                };
                 Some((self.prim.succ, RecFields::One(pred)))
             }
             Cell::Power(k) => {
