@@ -760,6 +760,370 @@ impl DirectAppWriter<'_> {
     }
 }
 
+/// Slab-scoped direct expression & name writer hoisted once per parallel NDJSON slab
+/// (invariant: `!has_mdata` and `nodes.capacity() <= MAX_28BIT`), eliminating per-`REC_APP_RUN`
+/// `app_writer()` setup and redundant `has_mdata` / `capacity` / `len` checks across all fast
+/// record types while keeping ONE single commit loop.
+pub struct DirectSlabWriter<'a> {
+    nodes: &'a mut Vec<SrcNode>,
+    uses_hi: &'a mut PagedHighUses,
+    lists: &'a mut Lists,
+    lets: &'a mut Vec<(E, E)>,
+    projs: &'a mut Vec<(Name, u32)>,
+    nat64s: &'a mut Vec<u64>,
+    names: &'a mut CompactNames,
+    level_has_param: &'a [bool],
+    first_name_expr: &'a mut Vec<u32>,
+}
+
+impl DirectSlabWriter<'_> {
+    #[inline(always)]
+    fn record_name_expr(&mut self, name: u32, id: u32) {
+        let idx = name as usize;
+        if idx >= self.first_name_expr.len() {
+            let new_len = self.names.len();
+            if idx >= new_len {
+                return;
+            }
+            self.first_name_expr.resize(new_len, 0);
+        }
+        let slot = &mut self.first_name_expr[idx];
+        if *slot == 0 {
+            *slot = id + 1;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_app_grow(&mut self, id: usize, fun: u32, arg: u32, u: u32) -> bool {
+        if id >= MAX_28BIT {
+            return false;
+        }
+        let extra = id.clamp(1_024, MAX_28BIT - id);
+        if self.nodes.try_reserve_exact(extra).is_err() {
+            return false;
+        }
+        debug_assert!(self.nodes.capacity() <= MAX_28BIT);
+        self.nodes.push(SrcNode::new(TAG_APP, fun, arg, u));
+        if (u & HIGH_USE) != 0 {
+            self.push_app_high_use(id as E, fun, arg);
+        }
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_app_high_use(&mut self, id: E, fun: u32, arg: u32) {
+        let uf = self.nodes[fun as usize].uses;
+        let ua = self.nodes[arg as usize].uses;
+        DirectProgramBuilder::propagate_high_use_app(self.uses_hi, id, fun, arg, uf, ua);
+    }
+
+    #[inline(always)]
+    pub fn push_app_checked(&mut self, fun: u32, arg: u32) -> bool {
+        let id = self.nodes.len();
+        if (fun.max(arg) as usize) >= id {
+            return false;
+        }
+        let u = self.nodes[fun as usize].uses | self.nodes[arg as usize].uses;
+        if id == self.nodes.capacity() {
+            return self.push_app_grow(id, fun, arg, u);
+        }
+        self.nodes.push(SrcNode::new(TAG_APP, fun, arg, u));
+        if (u & HIGH_USE) != 0 {
+            self.push_app_high_use(id as E, fun, arg);
+        }
+        true
+    }
+
+    #[inline]
+    pub fn push_app_pairs_checked(&mut self, pairs: &[(u32, u32)]) -> usize {
+        let mut pushed = 0usize;
+        for &(fun, arg) in pairs {
+            if !self.push_app_checked(fun, arg) {
+                break;
+            }
+            pushed += 1;
+        }
+        pushed
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_binder_high_use(
+        &mut self,
+        tag: u32,
+        id: usize,
+        domain_ty: u32,
+        body: u32,
+        ud: u32,
+        ub: u32,
+    ) {
+        let hb = if (ub & HIGH_USE) != 0 {
+            self.uses_hi.get(body)
+        } else {
+            0
+        };
+        let (blo, bhi) = uses_under_binder(ub, hb);
+        let uses = ud | blo;
+        self.nodes.push(SrcNode::new(tag, domain_ty, body, uses));
+        if (uses & HIGH_USE) != 0 {
+            let hd = if (ud & HIGH_USE) != 0 {
+                self.uses_hi.get(domain_ty)
+            } else {
+                0
+            };
+            self.uses_hi.set(id as E, hd | bhi);
+        }
+    }
+
+    #[inline(always)]
+    pub fn push_lam_checked(&mut self, domain_ty: u32, body: u32) -> bool {
+        let id = self.nodes.len();
+        if (domain_ty.max(body) as usize) >= id || id == self.nodes.capacity() {
+            return false;
+        }
+        let ud = self.nodes[domain_ty as usize].uses;
+        let ub = self.nodes[body as usize].uses;
+        if ((ud | ub) & HIGH_USE) != 0 {
+            self.push_binder_high_use(TAG_LAM, id, domain_ty, body, ud, ub);
+            return true;
+        }
+        let uses = ud | ((ub & LOW_USE_MASK) >> 1) | (ub & OPEN_LEVELS);
+        self.nodes
+            .push(SrcNode::new(TAG_LAM, domain_ty, body, uses));
+        true
+    }
+
+    #[inline(always)]
+    pub fn push_forall_checked(&mut self, domain_ty: u32, body: u32) -> bool {
+        let id = self.nodes.len();
+        if (domain_ty.max(body) as usize) >= id || id == self.nodes.capacity() {
+            return false;
+        }
+        let ud = self.nodes[domain_ty as usize].uses;
+        let ub = self.nodes[body as usize].uses;
+        if ((ud | ub) & HIGH_USE) != 0 {
+            self.push_binder_high_use(TAG_PI, id, domain_ty, body, ud, ub);
+            return true;
+        }
+        let uses = ud | ((ub & LOW_USE_MASK) >> 1) | (ub & OPEN_LEVELS);
+        self.nodes.push(SrcNode::new(TAG_PI, domain_ty, body, uses));
+        true
+    }
+
+    #[inline(always)]
+    pub fn push_const_0_checked(&mut self, name: u32) -> bool {
+        let id = self.nodes.len();
+        if id == self.nodes.capacity() || (name as usize) >= self.names.len() {
+            return false;
+        }
+        self.record_name_expr(name, id as u32);
+        self.nodes.push(SrcNode::new(TAG_CONST, name, 0, 0));
+        true
+    }
+
+    #[inline(always)]
+    pub fn push_const_1_checked(&mut self, name: u32, l0: u32) -> bool {
+        let id = self.nodes.len();
+        if id == self.nodes.capacity()
+            || (name as usize) >= self.names.len()
+            || (l0 as usize) >= self.level_has_param.len()
+        {
+            return false;
+        }
+        let has_param = self.level_has_param[l0 as usize];
+        let list_id = self.lists.intern_singleton(l0);
+        let uses = if has_param { OPEN_LEVELS } else { 0 };
+        self.record_name_expr(name, id as u32);
+        self.nodes
+            .push(SrcNode::new(TAG_CONST, name, list_id, uses));
+        true
+    }
+
+    #[inline(always)]
+    pub fn push_const_2_checked(&mut self, name: u32, l0: u32, l1: u32) -> bool {
+        let id = self.nodes.len();
+        if id == self.nodes.capacity()
+            || (name as usize) >= self.names.len()
+            || (l0 as usize) >= self.level_has_param.len()
+            || (l1 as usize) >= self.level_has_param.len()
+        {
+            return false;
+        }
+        let has_param = self.level_has_param[l0 as usize] || self.level_has_param[l1 as usize];
+        let list_id = self.lists.intern_pair(l0, l1);
+        let uses = if has_param { OPEN_LEVELS } else { 0 };
+        self.record_name_expr(name, id as u32);
+        self.nodes
+            .push(SrcNode::new(TAG_CONST, name, list_id, uses));
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_proj_high_use(&mut self, id: E, struct_expr: u32) {
+        let hi = self.uses_hi.get(struct_expr);
+        if hi != 0 {
+            self.uses_hi.set(id, hi);
+        }
+    }
+
+    #[inline(always)]
+    pub fn push_proj_checked(
+        &mut self,
+        struct_name: u32,
+        field_idx: u32,
+        struct_expr: u32,
+    ) -> bool {
+        let id = self.nodes.len();
+        let proj_idx = self.projs.len();
+        if id == self.nodes.capacity()
+            || (struct_name as usize) >= self.names.len()
+            || (struct_expr as usize) >= id
+            || proj_idx >= MAX_28BIT
+        {
+            return false;
+        }
+        let uses = self.nodes[struct_expr as usize].uses;
+        self.nodes
+            .push(SrcNode::new(TAG_PROJ, proj_idx as u32, struct_expr, uses));
+        if (uses & HIGH_USE) != 0 {
+            self.push_proj_high_use(id as E, struct_expr);
+        }
+        self.record_name_expr(struct_name, id as u32);
+        self.projs.push((struct_name, field_idx));
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn push_let_high_use(
+        &mut self,
+        id: usize,
+        let_idx: u32,
+        ty: u32,
+        val: u32,
+        body: u32,
+        ut: u32,
+        uv: u32,
+        ub: u32,
+    ) {
+        let hb = if (ub & HIGH_USE) != 0 {
+            self.uses_hi.get(body)
+        } else {
+            0
+        };
+        let (blo, bhi) = uses_under_binder(ub, hb);
+        let uses = ut | uv | blo;
+        self.nodes.push(SrcNode::new(TAG_LET, let_idx, body, uses));
+        if (uses & HIGH_USE) != 0 {
+            let ht = if (ut & HIGH_USE) != 0 {
+                self.uses_hi.get(ty)
+            } else {
+                0
+            };
+            let hv = if (uv & HIGH_USE) != 0 {
+                self.uses_hi.get(val)
+            } else {
+                0
+            };
+            let hi = ht | hv | bhi;
+            if hi != 0 {
+                self.uses_hi.set(id as E, hi);
+            }
+        }
+        self.lets.push((ty, val));
+    }
+
+    #[inline(always)]
+    pub fn push_let_checked(&mut self, ty: u32, val: u32, body: u32) -> bool {
+        let id = self.nodes.len();
+        let let_idx = self.lets.len();
+        if id == self.nodes.capacity()
+            || (ty.max(val).max(body) as usize) >= id
+            || let_idx >= MAX_28BIT
+        {
+            return false;
+        }
+        let ut = self.nodes[ty as usize].uses;
+        let uv = self.nodes[val as usize].uses;
+        let ub = self.nodes[body as usize].uses;
+        if ((ut | uv | ub) & HIGH_USE) != 0 {
+            self.push_let_high_use(id, let_idx as u32, ty, val, body, ut, uv, ub);
+            return true;
+        }
+        let uses = ut | uv | ((ub & LOW_USE_MASK) >> 1) | (ub & OPEN_LEVELS);
+        self.nodes
+            .push(SrcNode::new(TAG_LET, let_idx as u32, body, uses));
+        self.lets.push((ty, val));
+        true
+    }
+
+    #[inline(always)]
+    pub fn push_nat_u64_checked(&mut self, v: u64) -> bool {
+        let id = self.nodes.len();
+        if id == self.nodes.capacity() {
+            return false;
+        }
+        if v <= u64::from(u32::MAX) {
+            self.nodes
+                .push(SrcNode::new(TAG_NAT, NAT_INLINE_U32, v as u32, 0));
+            return true;
+        }
+        let Ok(idx64) = u32::try_from(self.nat64s.len()) else {
+            return false;
+        };
+        self.nodes
+            .push(SrcNode::new(TAG_NAT, NAT_TABLE_U64, idx64, 0));
+        self.nat64s.push(v);
+        true
+    }
+
+    #[inline(always)]
+    pub fn push_bvar_checked(&mut self, idx: u32) -> bool {
+        let id = self.nodes.len();
+        if id == self.nodes.capacity() {
+            return false;
+        }
+        let (lo, hi) = uses_bvar(idx);
+        self.nodes.push(SrcNode::new(TAG_BVAR, 0, idx, lo));
+        if hi != 0 {
+            self.uses_hi.set(id as E, hi);
+        }
+        true
+    }
+
+    #[inline(always)]
+    pub fn push_sort_checked(&mut self, level: u32) -> bool {
+        let id = self.nodes.len();
+        if id == self.nodes.capacity() {
+            return false;
+        }
+        let Some(&has_param) = self.level_has_param.get(level as usize) else {
+            return false;
+        };
+        let uses = if has_param { OPEN_LEVELS } else { 0 };
+        self.nodes.push(SrcNode::new(TAG_SORT, 0, level, uses));
+        true
+    }
+
+    #[inline(always)]
+    pub fn intern_name_ascii(
+        &mut self,
+        parent: NameId,
+        s: crate::arena::names::AsciiNameBytes<'_>,
+    ) -> Result<NameId, KernelError> {
+        self.names.try_intern_ascii(parent, s, MAX_28BIT)
+    }
+
+    #[inline(always)]
+    pub fn intern_name_num(&mut self, parent: NameId, n: u64) -> Result<NameId, KernelError> {
+        self.names.try_intern_num(parent, n, MAX_28BIT)
+    }
+}
+
 /// Streaming builder populated directly by `flk-frontend::parse::ndjson` without
 /// materializing `GlobalArena`.
 pub struct DirectProgramBuilder {
@@ -1271,6 +1635,44 @@ impl DirectProgramBuilder {
             .nodes
             .push(SrcNode::new(TAG_CONST, name, list_id, uses));
         Some(id as u32)
+    }
+
+    /// Upfront per-slab `nodes` reservation strictly bounded to `MAX_28BIT` so
+    /// `DirectSlabWriter` preserves `nodes.capacity() <= MAX_28BIT` with zero mid-slab
+    /// reallocations and zero extra cost when `with_input_len` already fits the slab.
+    #[inline]
+    pub fn reserve_slab_exprs(&mut self, additional: usize) {
+        let len = self.exprs.nodes.len();
+        let rem_cap = self.exprs.nodes.capacity().saturating_sub(len);
+        if additional > rem_cap && len < MAX_28BIT {
+            let want = additional.min(MAX_28BIT - len);
+            let target_cap = len
+                .saturating_add(want)
+                .max(len.saturating_mul(2))
+                .min(MAX_28BIT);
+            let _ = self.exprs.nodes.try_reserve_exact(target_cap - len);
+        }
+    }
+
+    #[inline(always)]
+    pub fn slab_writer_at(&mut self, cur_len: u32) -> Option<DirectSlabWriter<'_>> {
+        if self.has_mdata
+            || self.exprs.nodes.capacity() > MAX_28BIT
+            || self.exprs.nodes.len() != cur_len as usize
+        {
+            return None;
+        }
+        Some(DirectSlabWriter {
+            nodes: &mut self.exprs.nodes,
+            uses_hi: &mut self.exprs.uses_hi,
+            lists: &mut self.exprs.lists,
+            lets: &mut self.exprs.lets,
+            projs: &mut self.exprs.projs,
+            nat64s: &mut self.exprs.nat64s,
+            names: &mut self.names,
+            level_has_param: &self.level_has_param,
+            first_name_expr: &mut self.first_name_expr,
+        })
     }
 
     #[inline(always)]

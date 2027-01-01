@@ -79,7 +79,7 @@ pub(crate) fn print_usage() {
          \n\
          Options:\n\
          \x20 -j, --threads <N>        Worker threads (0 = all cores; default 1 for NDJSON, 0 for --olean/--kproof)\n\
-         \x20 --parse-threads <N>      NDJSON parser threads (0 = match -j; 1 = zero-copy serial parse while checking runs with -j workers)\n\
+         \x20 --parse-threads <N>      NDJSON parser threads (default: min(-j, 4); 0 = match -j; 1 = zero-copy serial parse while checking runs with -j workers)\n\
          \x20 --project-dir <Dir>      Lake project root directory for `lake` / `--lake` mode (default: current directory)\n\
          \x20 --fresh                  lean4checker-compatible flag (independent full-closure checking; always enabled)\n\
          \x20 --lean-path <Dir>        Search path for .olean lookup (repeatable, ':'/';'-separated; fallback: LEAN_PATH, LEAN_INIT_LIB)\n\
@@ -624,7 +624,8 @@ pub(crate) fn effective_parse_thread_count(
     check_threads: usize,
 ) -> usize {
     match requested {
-        None | Some(0) => check_threads.clamp(1, MAX_CLI_THREADS),
+        None => check_threads.min(4).clamp(1, MAX_CLI_THREADS),
+        Some(0) => check_threads.clamp(1, MAX_CLI_THREADS),
         Some(n) => n.clamp(1, MAX_CLI_THREADS),
     }
 }

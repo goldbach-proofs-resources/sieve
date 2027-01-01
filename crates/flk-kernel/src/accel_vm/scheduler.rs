@@ -1912,7 +1912,7 @@ impl LocalityChunkPlan {
                 candidates.push((idx, score));
             }
         }
-        let max_outliers = (w.saturating_mul(2)).min(n / 4).min(16);
+        let max_outliers = (w.saturating_mul(8)).min(n / 4).min(64);
         if candidates.is_empty() || max_outliers == 0 {
             let raw_ordered: Vec<usize> = (0..n).collect();
             let (ordered, active) =
@@ -1985,7 +1985,7 @@ impl LocalityChunkPlan {
             return Self::build(program, groups, w);
         }
 
-        let max_outliers = (w.saturating_mul(2)).min(n / 4).min(16);
+        let max_outliers = (w.saturating_mul(8)).min(n / 4).min(64);
         let mut is_outlier = vec![false; n];
         let mut outliers = Vec::new();
         if !candidates.is_empty() && max_outliers > 0 {
@@ -2155,17 +2155,15 @@ fn run_locality_worker_core(
         return (checked, best_err);
     }
 
-    // Tapered contiguous chunk ceiling: up to 2,048 neighboring groups on large corpora
-    // (`mathlib`, `cslib`), scaling down cleanly on medium/small corpora while `claim_front`
-    // (`rem / 16`) tapers smoothly to 1 near each partition's tail.
+    // Tapered contiguous chunk ceiling: up to 256 neighboring groups on large corpora
+    // (`mathlib`, `cslib`) to prevent tail-straggler starvation at 8+ cores while keeping
+    // `RelatedOrder` locality intact and smoothly tapering `rem / 16` down to 1 near the tail.
     let max_owner_batch: usize = if ordered_len < 512 {
         16
     } else if ordered_len < 16_384 {
         64
-    } else if ordered_len < 128_000 {
-        512
     } else {
-        2_048
+        256
     };
 
     let mut run_batch = |checker: &mut Check<'_>, max_decl: &mut u32, s: usize, e: usize| {

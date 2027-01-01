@@ -554,8 +554,8 @@ impl<'a> Check<'a> {
         let f_s = f_start as usize;
         let f_n = f_len as usize;
         let total = f_n + xs.len();
-        if total <= 6 {
-            let mut buf = [0u32; 6];
+        if total <= 8 {
+            let mut buf = [0u32; 8];
             buf[..f_n].copy_from_slice(&self.h.args[f_s..f_s + f_n]);
             buf[f_n..total].copy_from_slice(xs);
             return match total {
@@ -563,7 +563,10 @@ impl<'a> Check<'a> {
                 3 => self.reg_fixed::<3>(g, &[buf[0], buf[1], buf[2]]),
                 4 => self.reg_fixed::<4>(g, &[buf[0], buf[1], buf[2], buf[3]]),
                 5 => self.reg_fixed::<5>(g, &[buf[0], buf[1], buf[2], buf[3], buf[4]]),
-                6 => self.reg_fixed::<6>(g, &buf),
+                6 => self.reg_fixed::<6>(g, &[buf[0], buf[1], buf[2], buf[3], buf[4], buf[5]]),
+                7 => self
+                    .reg_fixed::<7>(g, &[buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6]]),
+                8 => self.reg_fixed::<8>(g, &buf),
                 _ => unreachable!(),
             };
         }
@@ -664,7 +667,8 @@ impl<'a> Check<'a> {
     }
 
     /// Compile-time fixed-arity `Val::App` registration avoiding `bcmp` PLT calls on 3..=8-arg apps,
-    /// fronted by an L2/L3 direct-mapped 32B cache (`reg36_cache`) for hot arities `3..=6`.
+    /// fronted by L2/L3 direct-mapped caches (`reg36_cache` for arities `3..=6`, `reg78_cache` for
+    /// arities `7..=8`).
     #[inline]
     pub(crate) fn reg_fixed<const N: usize>(&mut self, f: V, xs: &[V; N]) -> V {
         debug_assert!(N >= 1 && f != 0 && xs.iter().all(|&x| x != 0));
@@ -688,6 +692,15 @@ impl<'a> Check<'a> {
             }
             return self.reg_fixed36_miss::<N>(f, xs, hash, idx);
         }
+        if (7..=8).contains(&N) {
+            let idx = (hash >> self.h.reg78_cache.shift()) as usize;
+            if let Some(s) = self.h.reg78_cache.get(idx) {
+                if s.f == f && s.xs[..N] == *xs && (N >= 8 || s.xs[7] == 0) {
+                    return s.v;
+                }
+            }
+            return self.reg_fixed78_miss::<N>(f, xs, hash, idx);
+        }
         self.reg_fixed_uncached::<N>(f, xs, hash)
     }
 
@@ -701,6 +714,16 @@ impl<'a> Check<'a> {
             .reg36_cache
             .get_or_insert_with(Heap::alloc_reg36_cache);
         cache[idx] = slot;
+        v
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reg_fixed78_miss<const N: usize>(&mut self, f: V, xs: &[V; N], hash: u32, idx: usize) -> V {
+        let v = self.reg_fixed_uncached::<N>(f, xs, hash);
+        let mut slot = crate::heap::Reg78Slot { f, v, xs: [0; 8] };
+        slot.xs[..N].copy_from_slice(xs);
+        self.h.reg78_cache.put(idx, slot);
         v
     }
 
@@ -988,7 +1011,72 @@ impl<'a> Check<'a> {
         v
     }
 
-    /// Zero-copy `Val::App` registration for `f` applied to `args[span_start..+span_len]` plus one extra arg.
+    /// Zero-copy fixed-arity `7..=8` `Val::App` registration aliasing `self.h.args[span_start..+N]`,
+    /// fronted by `reg78_cache`. Outlined so `apps_from_span` callers stay compact.
+    #[inline(never)]
+    fn reg_from_span_fixed78<const N: usize>(&mut self, f: V, span_start: usize) -> V {
+        debug_assert!((7..=8).contains(&N));
+        let xs: [V; N] = self.h.args[span_start..span_start + N].try_into().unwrap();
+        let mut h = app_hash_init(f, xs[0]);
+        let mut i = 1;
+        while i + 1 < N {
+            h = app_hash_pair(h, xs[i], xs[i + 1]);
+            i += 2;
+        }
+        if i < N {
+            h = app_hash_step(h, xs[i]);
+        }
+        let hash = app_hash_finish(h);
+        let idx = (hash >> self.h.reg78_cache.shift()) as usize;
+        if let Some(s) = self.h.reg78_cache.get(idx) {
+            if s.f == f && s.xs[..N] == xs && (N >= 8 || s.xs[7] == 0) {
+                return s.v;
+            }
+        }
+        self.reg_from_span_fixed78_miss::<N>(f, span_start, &xs, hash, idx)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reg_from_span_fixed78_miss<const N: usize>(
+        &mut self,
+        f: V,
+        span_start: usize,
+        xs: &[V; N],
+        hash: u32,
+        idx: usize,
+    ) -> V {
+        let n = N as u32;
+        let slots = &self.h.slots;
+        let args = &self.h.args;
+        let id = slots.len();
+        let v = if let Some(existing) = self.h.ids.register(id, hash, |j| {
+            matches!(slots[j].val, Val::App(g, start, k)
+                if f == g && n == k && args[start as usize..start as usize + N] == *xs)
+        }) {
+            existing
+        } else {
+            let mut top = self.top(f);
+            for &x in xs {
+                top = merge(top, self.top(x));
+            }
+            assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+            let start = u32::try_from(span_start).unwrap_or_else(|_| Self::args_offset_overflow());
+            self.h.slots.push(ValEntry {
+                val: Val::App(f, start, n),
+                memo: Memo {
+                    top,
+                    ..Default::default()
+                },
+            });
+            self.h.uf_parent.push(id as V);
+            id as V
+        };
+        let mut slot = crate::heap::Reg78Slot { f, v, xs: [0; 8] };
+        slot.xs[..N].copy_from_slice(xs);
+        self.h.reg78_cache.put(idx, slot);
+        v
+    }
     #[inline]
     #[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
     pub(crate) fn reg_from_span_plus_one(
@@ -1052,8 +1140,8 @@ impl<'a> Check<'a> {
         let f_s = f_start as usize;
         let f_n = f_len as usize;
         let total = f_n + span_len;
-        if total <= 6 {
-            let mut buf = [0u32; 6];
+        if total <= 8 {
+            let mut buf = [0u32; 8];
             buf[..f_n].copy_from_slice(&self.h.args[f_s..f_s + f_n]);
             buf[f_n..total].copy_from_slice(&self.h.args[span_start..span_start + span_len]);
             return match total {
@@ -1061,7 +1149,10 @@ impl<'a> Check<'a> {
                 3 => self.reg_fixed::<3>(g, &[buf[0], buf[1], buf[2]]),
                 4 => self.reg_fixed::<4>(g, &[buf[0], buf[1], buf[2], buf[3]]),
                 5 => self.reg_fixed::<5>(g, &[buf[0], buf[1], buf[2], buf[3], buf[4]]),
-                6 => self.reg_fixed::<6>(g, &buf),
+                6 => self.reg_fixed::<6>(g, &[buf[0], buf[1], buf[2], buf[3], buf[4], buf[5]]),
+                7 => self
+                    .reg_fixed::<7>(g, &[buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6]]),
+                8 => self.reg_fixed::<8>(g, &buf),
                 _ => unreachable!(),
             };
         }
@@ -1119,6 +1210,8 @@ impl<'a> Check<'a> {
             4 => self.reg_from_span_fixed::<4>(f, span_start),
             5 => self.reg_from_span_fixed::<5>(f, span_start),
             6 => self.reg_from_span_fixed::<6>(f, span_start),
+            7 => self.reg_from_span_fixed78::<7>(f, span_start),
+            8 => self.reg_from_span_fixed78::<8>(f, span_start),
             _ => self.reg_from_span(f, span_start, span_len),
         }
     }
@@ -1894,23 +1987,25 @@ mod span_cache_and_irred_memo_tests {
 
         let f = c.v_const(n_f.0, 0);
         let g = c.v_const(n_g.0, 0);
-        let xs: [V; 6] = [
+        let xs: [V; 8] = [
             c.v(Val::Small(10)),
             c.v(Val::Small(20)),
             c.v(Val::Small(30)),
             c.v(Val::Small(40)),
             c.v(Val::Small(50)),
             c.v(Val::Small(60)),
+            c.v(Val::Small(70)),
+            c.v(Val::Small(80)),
         ];
 
         // Create a source span via `apps(g, &xs)`.
         let src_app = c.apps(g, &xs);
         let (span_start, span_len) = c.arg_span(src_app);
-        assert_eq!(span_len, 6);
+        assert_eq!(span_len, 8);
 
-        // 1. `apps_from_span` for arities 1..=6 must alias `span_start` zero-copy on miss
-        //    AND match `apps(f, &xs[..k])` via `reg1`/`reg2`/`reg36` cache hits!
-        for k in 1..=6 {
+        // 1. `apps_from_span` for arities 1..=8 must alias `span_start` zero-copy on miss
+        //    AND match `apps(f, &xs[..k])` via `reg1`/`reg2`/`reg36`/`reg78` cache hits!
+        for k in 1..=8 {
             let args_len_before = c.h.args.len();
             let v_span = c.apps_from_span(f, span_start, k);
             assert_eq!(
@@ -1924,11 +2019,11 @@ mod span_cache_and_irred_memo_tests {
             assert_eq!(c.apps_from_span(f, span_start, k), v_direct);
         }
 
-        // 2. `apps_extend` and `apps_from_span_extend` for total arities 2..=6 must hit
+        // 2. `apps_extend` and `apps_from_span_extend` for total arities 2..=8 must hit
         //    the exact same `Val` IDs produced by `apps`.
-        for split in 1..6 {
+        for split in 1..8 {
             let prefix = c.apps(f, &xs[..split]);
-            for total in (split + 1)..=6 {
+            for total in (split + 1)..=8 {
                 let expected = c.apps(f, &xs[..total]);
                 let via_extend = c.apps(prefix, &xs[split..total]);
                 let via_span_extend = c.apps_from_span(prefix, span_start + split, total - split);

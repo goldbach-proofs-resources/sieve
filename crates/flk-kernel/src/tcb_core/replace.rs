@@ -597,20 +597,29 @@ mod tests {
         let a4 = c.v(Val::Small(4));
         let a5 = c.v(Val::Small(5));
         let a6 = c.v(Val::Small(6));
+        let a7 = c.v(Val::Small(7));
+        let a8 = c.v(Val::Small(8));
 
-        // 1. `Reg36Cache` non-aliasing across arities 3, 4, 5, 6 and clear invalidation.
+        // 1. `Reg36Cache` / `Reg78Cache` non-aliasing across arities 3..=8 and clear invalidation.
         let v3 = c.reg_fixed(f, &[a1, a2, a3]);
         let v4 = c.reg_fixed(f, &[a1, a2, a3, a4]);
         let v5 = c.reg_fixed(f, &[a1, a2, a3, a4, a5]);
         let v6 = c.reg_fixed(f, &[a1, a2, a3, a4, a5, a6]);
+        let v7 = c.reg_fixed(f, &[a1, a2, a3, a4, a5, a6, a7]);
+        let v8 = c.reg_fixed(f, &[a1, a2, a3, a4, a5, a6, a7, a8]);
         assert!(c.h.reg36_cache.is_some());
+        assert!(c.h.reg78_cache.is_allocated());
         assert_eq!(c.reg_fixed(f, &[a1, a2, a3]), v3);
         assert_eq!(c.reg_fixed(f, &[a1, a2, a3, a4]), v4);
         assert_eq!(c.reg_fixed(f, &[a1, a2, a3, a4, a5]), v5);
         assert_eq!(c.reg_fixed(f, &[a1, a2, a3, a4, a5, a6]), v6);
+        assert_eq!(c.reg_fixed(f, &[a1, a2, a3, a4, a5, a6, a7]), v7);
+        assert_eq!(c.reg_fixed(f, &[a1, a2, a3, a4, a5, a6, a7, a8]), v8);
         assert_ne!(v3, v4);
         assert_ne!(v4, v5);
         assert_ne!(v5, v6);
+        assert_ne!(v6, v7);
+        assert_ne!(v7, v8);
 
         // 2. `ReplaceTable` exact DAG memoization (`2^300` leaves, 300 nodes): completes in
         // linear time with zero evictions on both native and `force-iter` paths.
@@ -636,16 +645,45 @@ mod tests {
         c.h.clear();
         assert_eq!(c.h.replaced.len(), 0);
         assert!(c.h.reg36_cache.is_some());
+        assert!(c.h.reg78_cache.is_allocated());
         let f_after = c.v_const(nf.0, 0);
         let b1 = c.v(Val::Small(10));
         let b2 = c.v(Val::Small(20));
         let b3 = c.v(Val::Small(30));
+        let b4 = c.v(Val::Small(40));
+        let b5 = c.v(Val::Small(50));
+        let b6 = c.v(Val::Small(60));
+        let b7 = c.v(Val::Small(70));
+        let b8 = c.v(Val::Small(80));
         let nv3 = c.reg_fixed(f_after, &[b1, b2, b3]);
+        let nv7 = c.reg_fixed(f_after, &[b1, b2, b3, b4, b5, b6, b7]);
+        let nv8 = c.reg_fixed(f_after, &[b1, b2, b3, b4, b5, b6, b7, b8]);
         assert_eq!(c.reg_fixed(f_after, &[b1, b2, b3]), nv3);
+        assert_eq!(c.reg_fixed(f_after, &[b1, b2, b3, b4, b5, b6, b7]), nv7);
+        assert_eq!(c.reg_fixed(f_after, &[b1, b2, b3, b4, b5, b6, b7, b8]), nv8);
+        assert_ne!(nv7, nv8);
         c.h.clear_for_reuse();
         assert!(c.h.push_cache.is_none());
         assert!(c.h.reg36_cache.is_none());
+        assert!(!c.h.reg78_cache.is_allocated());
         assert_eq!(c.h.replaced.len(), 0);
+
+        // Verify worker-tiered `Reg78Cache` sizing (`16,384` for `-j 1..=4`, `4,096` for `-j 8`).
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut h4 = crate::heap::Heap::for_workers(4);
+            h4.reg78_cache.put(0, crate::heap::Reg78Slot::default());
+            assert_eq!(
+                h4.reg78_cache.len(),
+                1 << crate::heap::REG78_CACHE_BITS_LARGE
+            );
+            let mut h8 = crate::heap::Heap::for_workers(8);
+            h8.reg78_cache.put(0, crate::heap::Reg78Slot::default());
+            assert_eq!(
+                h8.reg78_cache.len(),
+                1 << crate::heap::REG78_CACHE_BITS_SMALL
+            );
+        }
 
         // 4. Direct `ReplaceTable` stress: live `rehash` growth past `MIN_CAP / 2 = 2048`,
         //    same-key overwrite without duplicating `len`, and `cap >= 65_536` 75% load switch.

@@ -241,6 +241,109 @@ pub(crate) struct Reg36Slot {
 }
 
 const _: () = assert!(std::mem::size_of::<Reg36Slot>() == 32);
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const REG78_CACHE_BITS_LARGE: u32 = 14;
+pub(crate) const REG78_CACHE_BITS_SMALL: u32 = 12;
+
+/// 40-byte direct-mapped 7..=8-argument application interning slot for `Check::reg_fixed::<7..=8>`.
+/// `f == 0` denotes an empty slot; unused `xs[7] == 0` for arity 7 (all valid `Val` IDs are `>= 1`),
+/// uniquely distinguishing arities 7 and 8 with zero tag bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Reg78Slot {
+    pub(crate) f: V,
+    pub(crate) v: V,
+    pub(crate) xs: [V; 8],
+}
+
+const _: () = assert!(std::mem::size_of::<Reg78Slot>() == 40);
+
+/// Tiered lazily-allocated direct-mapped cache for 7..=8-argument `Val::App` interning
+/// (`16,384` slots = `640 KiB` for `1..=4` workers on native; `4,096` slots = `160 KiB` for
+/// `workers >= 5`, tight session budgets, or `wasm32`).
+pub(crate) struct Reg78Cache {
+    slots: Box<[Reg78Slot]>,
+    shift: u32,
+    bits: u32,
+}
+
+impl Reg78Cache {
+    #[inline]
+    pub(crate) fn with_bits(bits: u32) -> Self {
+        debug_assert!((1..=31).contains(&bits));
+        Self {
+            slots: Box::new([]),
+            shift: 32 - bits,
+            bits,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn shift(&self) -> u32 {
+        self.shift
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self, idx: usize) -> Option<&Reg78Slot> {
+        self.slots.get(idx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_allocated(&self) -> bool {
+        !self.slots.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
+    pub(crate) fn put(&mut self, idx: usize, slot: Reg78Slot) {
+        if self.slots.is_empty() {
+            self.alloc();
+        }
+        self.slots[idx] = slot;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc(&mut self) {
+        self.slots = vec![Reg78Slot::default(); 1usize << self.bits].into_boxed_slice();
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        if !self.slots.is_empty() {
+            self.slots.fill(Reg78Slot::default());
+        }
+    }
+
+    #[inline]
+    pub(crate) fn drop_storage(&mut self) {
+        if !self.slots.is_empty() {
+            self.slots = Box::new([]);
+        }
+    }
+}
+
+#[inline]
+fn reg78_bits_for_tier(val_limit: usize) -> u32 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = val_limit;
+        REG78_CACHE_BITS_SMALL
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if val_limit >= MODERATE_PARALLEL_HEAP_VAL_LIMIT {
+            REG78_CACHE_BITS_LARGE
+        } else {
+            REG78_CACHE_BITS_SMALL
+        }
+    }
+}
 pub(crate) const PROJ_DEF_BITS: u32 = 14;
 pub(crate) const PROJ_DEF_LEN: usize = 1 << PROJ_DEF_BITS;
 #[cfg(not(target_arch = "wasm32"))]
@@ -637,6 +740,9 @@ pub(crate) struct Heap {
     /// L3-resident 2 MiB (128 KiB on wasm32) direct-mapped 3..=6-argument application cache
     /// for `Check::reg_fixed::<3..=6>`.
     pub(crate) reg36_cache: Option<Box<[Reg36Slot; REG36_CACHE_LEN]>>,
+    /// Tiered direct-mapped 7..=8-argument application cache for `Check::reg_fixed::<7..=8>`
+    /// (`640 KiB` at `-j 1..=4` native, `160 KiB` at `-j 5+` / compact / `wasm32`).
+    pub(crate) reg78_cache: Reg78Cache,
     /// L2-resident 384 KiB direct-mapped `(def_name, field_idx, args_len, sname)` cache for
     /// `try_lazy_proj_def_chain` (immutable per `ProgramView`; cleared on program invalidation).
     pub(crate) proj_def_cache: Option<Box<[ProjDefCacheSlot; PROJ_DEF_LEN]>>,
@@ -945,6 +1051,7 @@ impl Heap {
             reg1_cache: None,
             reg2_cache: None,
             reg36_cache: None,
+            reg78_cache: Reg78Cache::with_bits(reg78_bits_for_tier(val_limit)),
             proj_def_cache: None,
             fast_prefix_cache: None,
             slow_prefix_cache: None,
@@ -1143,6 +1250,7 @@ impl Heap {
         if let Some(cache) = self.reg36_cache.as_deref_mut() {
             cache.fill(Reg36Slot::default());
         }
+        self.reg78_cache.clear();
         if let Some(cache) = self.head_ret_cache.as_deref_mut() {
             cache.fill((0, 0));
         }
@@ -1279,6 +1387,7 @@ impl Heap {
         self.reg1_cache = None;
         self.reg2_cache = None;
         self.reg36_cache = None;
+        self.reg78_cache.drop_storage();
         self.clear_tables(self.table_cap, self.table_cap, true, true);
         if self.env.capacity() > 131_072 {
             self.env.shrink_to(65_536);
@@ -1374,6 +1483,7 @@ impl Heap {
         self.reg1_cache = None;
         self.reg2_cache = None;
         self.reg36_cache = None;
+        self.reg78_cache.drop_storage();
         self.clear_tables(131_072, 131_072, true, true);
         if self.slots.capacity() > 65_536 {
             self.slots.shrink_to(16_384);
