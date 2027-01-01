@@ -2410,3 +2410,240 @@ replacement = '''        let _ = is_add;'''
 target = "lib"
 positive_test = "accel_vm::compute::tests::issue573_nat_rec_iterated_trans_fold_positive"
 negative_test = "accel_vm::compute::tests::issue573_nat_rec_iterated_trans_rejects_forged_add"
+
+[[guards]]
+id = "issue586_validate_string_checks_utf8_ctor"
+category = "nat"
+file = "crates/flk-kernel/src/tcb_core/nat.rs"
+description = "validate_string must reject uninhabited/forged ByteArray.IsValidUTF8 inductive constructors"
+anchor = '''                                                } else {
+                                                    false
+                                                }
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                    }
+                                    DeclKind::Axiom => ud.params == 0 && ty_ok,'''
+replacement = '''                                                } else {
+                                                    true
+                                                }
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                    }
+                                    DeclKind::Axiom => ud.params == 0 && ty_ok,'''
+target = "unit_lean438_v320"
+positive_test = "v320_byte_array_literals_and_string_utf8"
+negative_test = "issue586_forged_is_valid_utf8_ctor_rejected"
+
+[[guards]]
+id = "issue586_validate_string_always_validates_byte_array"
+category = "nat"
+file = "crates/flk-kernel/src/tcb_core/nat.rs"
+description = "validate_string must unconditionally validate ByteArray even when !self.p.v320 (KPRF/daemon/3.1.0)"
+anchor = '''                        // Issue #586: ALWAYS validate `ByteArray` structurally (including
+                        // `Array.mk`, `List`, and `UInt8` inhabitation) regardless of `v320`,
+                        // covering NDJSON 3.1/3.2, `.olean`, `--kproof`, and `--serve-kproof`.
+                        let ba_ok = self.validate_byte_array().is_ok();'''
+replacement = '''                        let ba_ok = if self.p.v320 {
+                            self.validate_byte_array().is_ok()
+                        } else {
+                            true
+                        };'''
+target = "unit_lean438_v320"
+positive_test = "v320_byte_array_literals_and_string_utf8"
+negative_test = "issue586_non_v320_forged_byte_array_rejected"
+
+[[guards]]
+id = "issue586_validate_byte_array_checks_uint8_inhabitation"
+category = "nat"
+file = "crates/flk-kernel/src/tcb_core/nat.rs"
+description = "validate_byte_array must reject uninhabited UInt8 inductives"
+anchor = '''                    let u8_ok = match self.src_is_inhabited_type0_decl(
+                        u8_n,
+                        self.prim.uint8_of_nat,
+                        true,
+                    )? {
+                        Some(u8_ix) => {
+                            extra_max_ix = extra_max_ix.max(u8_ix);
+                            true
+                        }
+                        None => false,
+                    };'''
+replacement = '''                    let u8_ok = match self.src_is_inhabited_type0_decl(
+                        u8_n,
+                        self.prim.uint8_of_nat,
+                        true,
+                    )? {
+                        Some(u8_ix) => {
+                            extra_max_ix = extra_max_ix.max(u8_ix);
+                            true
+                        }
+                        None => true,
+                    };'''
+target = "unit_lean438_v320"
+positive_test = "v320_byte_array_literals_and_string_utf8"
+negative_test = "issue586_forged_array_and_uninhabited_uint8_rejected"
+
+[[guards]]
+id = "issue586_canonical_utf8_witness_rejects_forged_encode"
+category = "nat"
+file = "crates/flk-kernel/src/tcb_core/nat.rs"
+description = "validate_string_lit must run Ring 0 Tier-2 witness check when Tier-1 List.utf8Encode certification is absent"
+anchor = '''                                if self.verify_string_lit_utf8_witness(si)? {
+                                    return Ok(());
+                                }
+                                return Err(V2Error::invalid(
+                                    "INVALID_STRING",
+                                    "List.utf8Encode failed to witness ByteArray.IsValidUTF8 for string literal",
+                                ));'''
+replacement = '''                                let _ = self.verify_string_lit_utf8_witness(si)?;
+                                return Ok(());'''
+target = "unit_lean438_v320"
+positive_test = "v320_byte_array_literals_and_string_utf8"
+negative_test = "issue586_canonical_utf8_intro_tier2_witness_and_forged_encode"
+
+[[guards]]
+id = "issue589_level_instantiate_arity_bounds_guard"
+category = "level"
+file = "crates/flk-kernel/src/tcb_core/level.rs"
+description = "Levels::instantiate_inner must return LEVEL_ARITY instead of panicking or defaulting on short universe substitution lists"
+anchor = '''                self.lists
+                    .get(vs)
+                    .get(i)
+                    .copied()
+                    .ok_or_else(Self::level_arity_err)?'''
+replacement = '''                self.lists
+                    .get(vs)
+                    .get(i)
+                    .copied()
+                    .unwrap_or(0)'''
+target = "lib"
+positive_test = "tcb_core::level::tests::issue589_level_instantiate_and_apply_valid_arity_accepts"
+negative_test = "tcb_core::level::tests::issue589_level_instantiate_and_apply_reject_arity_mismatch_without_panic"
+
+[[guards]]
+id = "issue589_scheduler_pin_end_utf8_encode_valid_after_guard"
+category = "scheduler"
+file = "crates/flk-kernel/src/accel_vm/scheduler.rs"
+description = "compute_pin_end must advance pin_end past prim.utf8_encode_valid_after so AnyPlace memo.ty visibility cannot bypass certification boundary"
+anchor = '''        if utf8_valid_after != u32::MAX && g.first <= utf8_valid_after {
+            pin_end = pin_end.max(gi + 1);
+            continue;
+        }'''
+replacement = '''        if false && utf8_valid_after != u32::MAX && g.first <= utf8_valid_after {
+            pin_end = pin_end.max(gi + 1);
+            continue;
+        }'''
+target = "lib"
+positive_test = "accel_vm::scheduler::locality_scheduler_tests::issue548_smart_pin_end_excludes_late_stdlib_ops_and_preserves_soundness"
+negative_test = "accel_vm::scheduler::tests::issue589_compute_pin_end_advances_past_utf8_encode_valid_after"
+
+[[guards]]
+id = "issue589_prim_cert_utf8_encode_u8_type0_sort_guard"
+category = "nat"
+file = "crates/flk-kernel/src/accel_vm/prim_cert.rs"
+description = "certify_utf8_encode must verify UInt8 : Type 0 (rejecting Prop-typed UInt8)"
+anchor = '''            let u8_d = p.get(u8_n)?;
+            let u8_ind = p.ind(u8_n)?;
+            if u8_d.params != 0
+                || !is_type0_sort(p, u8_d.ty)'''
+replacement = '''            let u8_d = p.get(u8_n)?;
+            let u8_ind = p.ind(u8_n)?;
+            if u8_d.params != 0
+                || (false && !is_type0_sort(p, u8_d.ty))'''
+target = "lib"
+positive_test = "accel_vm::prim_cert::tests::issue589_certify_utf8_encode_canonical_and_without_nat_pow_accepts"
+negative_test = "accel_vm::prim_cert::tests::issue589_certify_utf8_encode_rejects_prop_types_and_non_def_helpers"
+
+[[guards]]
+id = "issue589_prim_cert_safe_def_n_def_kind_guard"
+category = "nat"
+file = "crates/flk-kernel/src/accel_vm/prim_cert.rs"
+description = "safe_def_n must require DeclKind::Def and reject Theorem/Axiom helpers in certify_utf8_encode"
+anchor = '''    match d.kind {
+        DeclKind::Def { rhs, .. } => Some((ix, d, rhs)),
+        DeclKind::Axiom
+        | DeclKind::Thm(_)
+        | DeclKind::Opaque(_)'''
+replacement = '''    match d.kind {
+        DeclKind::Def { rhs, .. } | DeclKind::Thm(rhs) => Some((ix, d, rhs)),
+        DeclKind::Axiom
+        | DeclKind::Opaque(_)'''
+target = "lib"
+positive_test = "accel_vm::prim_cert::tests::issue589_certify_utf8_encode_canonical_and_without_nat_pow_accepts"
+negative_test = "accel_vm::prim_cert::tests::issue589_certify_utf8_encode_rejects_prop_types_and_non_def_helpers"
+
+[[guards]]
+id = "issue589_verify_utf8_witness_char_of_nat_sig_guard"
+category = "nat"
+file = "crates/flk-kernel/src/tcb_core/nat.rs"
+description = "verify_string_lit_utf8_witness must verify Char.ofNat has 0 level params and canonical Nat -> Char signature"
+anchor = '''            let con_d = self.decl(char_of_nat_n)?;
+            let con_ty = self.p.expr(con_d.ty);
+            if con_d.params != 0
+                || con_ty.tag() != TAG_PI
+                || !self.src_is_const_no_levels(con_ty.a(), self.prim.nat)
+                || !self.src_is_const_no_levels(con_ty.b(), char_n)
+            {
+                return Ok(false);
+            }'''
+replacement = '''            let con_d = self.decl(char_of_nat_n)?;
+            let con_ty = self.p.expr(con_d.ty);
+            if false
+                && (con_d.params != 0
+                    || con_ty.tag() != TAG_PI
+                    || !self.src_is_const_no_levels(con_ty.a(), self.prim.nat)
+                    || !self.src_is_const_no_levels(con_ty.b(), char_n))
+            {
+                return Ok(false);
+            }'''
+target = "unit_lean438_v320"
+positive_test = "v320_byte_array_literals_and_string_utf8"
+negative_test = "issue589_verify_utf8_witness_char_of_nat_arity_and_empty_str"
+
+[[guards]]
+id = "issue589_verify_utf8_witness_reducible_transparency_guard"
+category = "nat"
+file = "crates/flk-kernel/src/tcb_core/nat.rs"
+description = "verify_string_lit_utf8_witness must run in isolated TransparencyMode::All when caller uses non-All transparency"
+anchor = '''        if self.transparency != crate::TransparencyMode::All {
+            let mut sub = Check::new(self.p, self.prim.clone(), self.naturals);'''
+replacement = '''        if false && self.transparency != crate::TransparencyMode::All {
+            let mut sub = Check::new(self.p, self.prim.clone(), self.naturals);'''
+target = "unit_lean438_v320"
+positive_test = "v320_byte_array_literals_and_string_utf8"
+negative_test = "issue589_reducible_transparency_string_lit_witness_and_no_cache_pollution"
+
+[[guards]]
+id = "issue589_audit_utf8_chain_def_lparams_guard"
+category = "builtins_pin"
+file = "crates/flk-builtins-audit/src/string_ops.rs"
+description = "verify_utf8_encode_chain must enforce exact level_params.len() and Def kind on all UTF-8 chain helpers"
+anchor = '''fn check_def_lparams(
+    decl: AuditDecl<'_>,
+    label: &str,
+    expected_lparams: usize,
+) -> Result<(), KernelError> {
+    if !matches!(decl.kind, AuditDeclKind::Def { .. })
+        || decl.level_params.len() != expected_lparams
+    {
+        return Err(pin_err(format!(
+            "`{label}` must be a safe definition with {expected_lparams} level param(s)"
+        )));
+    }
+    Ok(())
+}'''
+replacement = '''fn check_def_lparams(
+    decl: AuditDecl<'_>,
+    label: &str,
+    expected_lparams: usize,
+) -> Result<(), KernelError> {
+    let _ = (decl, label, expected_lparams);
+    Ok(())
+}'''
+target = "lib"
+positive_test = "tests::issue589_audit_utf8_chain_canonical_accepts"
+negative_test = "tests::issue589_audit_utf8_chain_rejects_forged_char_lparams_and_non_def"

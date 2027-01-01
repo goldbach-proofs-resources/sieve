@@ -4660,3 +4660,2598 @@ fn v320_issue423_forged_byte_array_and_uint8_of_nat_disabled_in_default_mode() {
         );
     }
 }
+
+/// Issue #586: Helper building `False : Prop` (0 constructors, large elimination).
+fn add_false_decl(b: &ExportBuilder) -> (u32, u32) {
+    let false_n = b.name(&["False"]);
+    let false_rec = b.name(&["False", "rec"]);
+    let u = b.name(&["u"]);
+    let lu = b.l_param(u);
+    let su = b.sort(lu);
+    let prop = b.sort(0);
+    let fc = b.cnst(false_n, &[]);
+    let b0 = b.bvar(0);
+    let b1 = b.bvar(1);
+    let motive_ty = b.forall(fc, su);
+    let rec_ty = b.pis(&[motive_ty, fc], b.app(b1, b0));
+    b.add_inductive(
+        &[IndTypeSpec {
+            name: false_n,
+            lparams: vec![],
+            ty: prop,
+            num_params: 0,
+            num_indices: 0,
+            all: vec![false_n],
+            ctors: vec![],
+            num_nested: 0,
+            flags: IndFlags {
+                has_large_elim: true,
+                ..Default::default()
+            },
+        }],
+        &[],
+        &[RecSpec {
+            name: false_rec,
+            lparams: vec![u],
+            ty: rec_ty,
+            all: vec![false_n],
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 0,
+            rules: vec![],
+            k: false,
+        }],
+    );
+    (false_n, false_rec)
+}
+
+#[test]
+fn issue586_forged_is_valid_utf8_ctor_rejected() {
+    // 1. Exact #586 exploit: `inductive ByteArray.IsValidUTF8 (b : ByteArray) : Prop | intro (h : False)`
+    //    with `String.ofByteArray` must be REJECTED (`INVALID_STRING`), preventing axiom-free `False`.
+    let b = ExportBuilder::new(true);
+    let (false_n, _) = add_false_decl(&b);
+    let fc = b.cnst(false_n, &[]);
+    let l1 = b.l_succ(0);
+    let type0 = b.sort(l1);
+    let prop = b.sort(0);
+    let u = b.name(&["u"]);
+    let v = b.name(&["v"]);
+    let lu = b.l_param(u);
+    let lv = b.l_param(v);
+    let su = b.sort(lu);
+    let sv = b.sort(lv);
+    let type_u = b.sort(b.l_succ(lu));
+    let b0 = b.bvar(0);
+    let b1 = b.bvar(1);
+    let b2 = b.bvar(2);
+    let b3 = b.bvar(3);
+    let b4 = b.bvar(4);
+    let b5 = b.bvar(5);
+
+    // Canonical `List`, `Array`, 0-field inhabited `UInt8`, `ByteArray`.
+    let list = b.name(&["List"]);
+    let nil = b.name(&["List", "nil"]);
+    let cons = b.name(&["List", "cons"]);
+    let list_rec = b.name(&["List", "rec"]);
+    let list_c = b.cnst(list, &[lu]);
+    let nil_c = b.cnst(nil, &[lu]);
+    let cons_c = b.cnst(cons, &[lu]);
+    let list_rec_c = b.cnst(list_rec, &[lv, lu]);
+    let list_a = b.app(list_c, b0);
+    let list_a1 = b.app(list_c, b1);
+    let list_a2 = b.app(list_c, b2);
+    let list_a3 = b.app(list_c, b3);
+    let lm_ty = b.forall(list_a, sv);
+    let lmn_ty = b.app(b0, b.app(nil_c, b1));
+    let lmc_ty = b.pis(
+        &[b2, list_a3, b.app(b3, b0)],
+        b.app(b4, b.apps(cons_c, &[b5, b2, b1])),
+    );
+    let lrec_ty = b.pis(&[type_u, lm_ty, lmn_ty, lmc_ty, list_a3], b.app(b3, b0));
+    let lrhs_nil = b.lams(&[type_u, lm_ty, lmn_ty, lmc_ty], b1);
+    let lrhs_cons = b.lams(
+        &[type_u, lm_ty, lmn_ty, lmc_ty, b3, b.app(list_c, b4)],
+        b.apps(b2, &[b1, b0, b.apps(list_rec_c, &[b5, b4, b3, b2, b0])]),
+    );
+    b.add_inductive(
+        &[IndTypeSpec {
+            name: list,
+            lparams: vec![u],
+            ty: b.forall(type_u, type_u),
+            num_params: 1,
+            num_indices: 0,
+            all: vec![list],
+            ctors: vec![nil, cons],
+            num_nested: 0,
+            flags: IndFlags {
+                is_rec: true,
+                has_large_elim: true,
+                ..Default::default()
+            },
+        }],
+        &[
+            CtorSpec {
+                name: nil,
+                lparams: vec![u],
+                ty: b.forall(type_u, list_a),
+                induct: list,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 0,
+            },
+            CtorSpec {
+                name: cons,
+                lparams: vec![u],
+                ty: b.pis(&[type_u, b0, list_a1], list_a2),
+                induct: list,
+                cidx: 1,
+                num_params: 1,
+                num_fields: 2,
+            },
+        ],
+        &[RecSpec {
+            name: list_rec,
+            lparams: vec![v, u],
+            ty: lrec_ty,
+            all: vec![list],
+            num_params: 1,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 2,
+            rules: vec![
+                RecRuleSpec {
+                    ctor: nil,
+                    nfields: 0,
+                    rhs: lrhs_nil,
+                },
+                RecRuleSpec {
+                    ctor: cons,
+                    nfields: 2,
+                    rhs: lrhs_cons,
+                },
+            ],
+            k: false,
+        }],
+    );
+
+    let array = b.name(&["Array"]);
+    let array_mk = b.name(&["Array", "mk"]);
+    let array_rec = b.name(&["Array", "rec"]);
+    let array_c = b.cnst(array, &[lu]);
+    let array_mk_c = b.cnst(array_mk, &[lu]);
+    let am_ty = b.forall(b.app(array_c, b0), sv);
+    let amin_ty = b.forall(list_a1, b.app(b1, b.apps(array_mk_c, &[b2, b0])));
+    let arec_ty = b.pis(&[type_u, am_ty, amin_ty, b.app(array_c, b2)], b.app(b2, b0));
+    let arhs = b.lams(&[type_u, am_ty, amin_ty, list_a2], b.app(b1, b0));
+    b.add_inductive(
+        &[IndTypeSpec {
+            name: array,
+            lparams: vec![u],
+            ty: b.forall(type_u, type_u),
+            num_params: 1,
+            num_indices: 0,
+            all: vec![array],
+            ctors: vec![array_mk],
+            num_nested: 0,
+            flags: IndFlags {
+                has_projections: true,
+                has_eta: true,
+                has_large_elim: true,
+                ..Default::default()
+            },
+        }],
+        &[CtorSpec {
+            name: array_mk,
+            lparams: vec![u],
+            ty: b.pis(&[type_u, list_a], b.app(array_c, b1)),
+            induct: array,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 1,
+        }],
+        &[RecSpec {
+            name: array_rec,
+            lparams: vec![v, u],
+            ty: arec_ty,
+            all: vec![array],
+            num_params: 1,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: vec![RecRuleSpec {
+                ctor: array_mk,
+                nfields: 1,
+                rhs: arhs,
+            }],
+            k: false,
+        }],
+    );
+
+    let (u8_n, _, _) = b.add_unit_type(
+        "UInt8",
+        IndFlags {
+            has_projections: true,
+            has_eta: true,
+            has_large_elim: true,
+            ..Default::default()
+        },
+    );
+    let u8_c = b.cnst(u8_n, &[]);
+    let ba = b.name(&["ByteArray"]);
+    let ba_mk = b.name(&["ByteArray", "mk"]);
+    let ba_rec = b.name(&["ByteArray", "rec"]);
+    let ba_c = b.cnst(ba, &[]);
+    let ba_mk_c = b.cnst(ba_mk, &[]);
+    let arr0_u8 = b.app(b.cnst(array, &[0]), u8_c);
+    let ba_m_ty = b.forall(ba_c, su);
+    let ba_min_ty = b.forall(arr0_u8, b.app(b1, b.app(ba_mk_c, b0)));
+    let ba_rec_ty = b.pis(&[ba_m_ty, ba_min_ty, ba_c], b.app(b2, b0));
+    let ba_rhs = b.lams(&[ba_m_ty, ba_min_ty, arr0_u8], b.app(b1, b0));
+    b.add_inductive(
+        &[IndTypeSpec {
+            name: ba,
+            lparams: vec![],
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: vec![ba],
+            ctors: vec![ba_mk],
+            num_nested: 0,
+            flags: IndFlags {
+                has_projections: true,
+                has_eta: true,
+                has_large_elim: true,
+                ..Default::default()
+            },
+        }],
+        &[CtorSpec {
+            name: ba_mk,
+            lparams: vec![],
+            ty: b.forall(arr0_u8, ba_c),
+            induct: ba,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+        }],
+        &[RecSpec {
+            name: ba_rec,
+            lparams: vec![u],
+            ty: ba_rec_ty,
+            all: vec![ba],
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: vec![RecRuleSpec {
+                ctor: ba_mk,
+                nfields: 1,
+                rhs: ba_rhs,
+            }],
+            k: false,
+        }],
+    );
+
+    // Forged `ByteArray.IsValidUTF8 (b : ByteArray) : Prop | intro (h : False)`
+    let utf8 = b.name(&["ByteArray", "IsValidUTF8"]);
+    let utf8_intro = b.name(&["ByteArray", "IsValidUTF8", "intro"]);
+    let utf8_rec = b.name(&["ByteArray", "IsValidUTF8", "rec"]);
+    let utf8_c = b.cnst(utf8, &[]);
+    let utf8_intro_c = b.cnst(utf8_intro, &[]);
+    let utf8_b0 = b.app(utf8_c, b0);
+    let utf8_b1 = b.app(utf8_c, b1);
+    let utf8_b2 = b.app(utf8_c, b2);
+    let um_ty = b.forall(utf8_b0, prop);
+    let umin_ty = b.forall(fc, b.app(b1, b.apps(utf8_intro_c, &[b2, b0])));
+    let urec_ty = b.pis(&[ba_c, um_ty, umin_ty, utf8_b2], b.app(b2, b0));
+    b.add_inductive(
+        &[IndTypeSpec {
+            name: utf8,
+            lparams: vec![],
+            ty: b.forall(ba_c, prop),
+            num_params: 1,
+            num_indices: 0,
+            all: vec![utf8],
+            ctors: vec![utf8_intro],
+            num_nested: 0,
+            flags: IndFlags::default(),
+        }],
+        &[CtorSpec {
+            name: utf8_intro,
+            lparams: vec![],
+            ty: b.pis(&[ba_c, fc], utf8_b1),
+            induct: utf8,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 1,
+        }],
+        &[RecSpec {
+            name: utf8_rec,
+            lparams: vec![],
+            ty: urec_ty,
+            all: vec![utf8],
+            num_params: 1,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: vec![],
+            k: false,
+        }],
+    );
+
+    let string = b.name(&["String"]);
+    let str_of_ba = b.name(&["String", "ofByteArray"]);
+    let str_rec = b.name(&["String", "rec"]);
+    let str_c = b.cnst(string, &[]);
+    let str_of_ba_c = b.cnst(str_of_ba, &[]);
+    let sm_ty = b.forall(str_c, su);
+    let smin_ty = b.pis(&[ba_c, utf8_b0], b.app(b2, b.apps(str_of_ba_c, &[b1, b0])));
+    let srec_ty = b.pis(&[sm_ty, smin_ty, str_c], b.app(b2, b0));
+    let srhs = b.lams(&[sm_ty, smin_ty, ba_c, utf8_b0], b.apps(b2, &[b1, b0]));
+    b.add_inductive(
+        &[IndTypeSpec {
+            name: string,
+            lparams: vec![],
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: vec![string],
+            ctors: vec![str_of_ba],
+            num_nested: 0,
+            flags: IndFlags {
+                has_projections: true,
+                has_eta: true,
+                has_large_elim: true,
+                ..Default::default()
+            },
+        }],
+        &[CtorSpec {
+            name: str_of_ba,
+            lparams: vec![],
+            ty: b.pis(&[ba_c, utf8_b0], str_c),
+            induct: string,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 2,
+        }],
+        &[RecSpec {
+            name: str_rec,
+            lparams: vec![u],
+            ty: srec_ty,
+            all: vec![string],
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: vec![RecRuleSpec {
+                ctor: str_of_ba,
+                nfields: 2,
+                rhs: srhs,
+            }],
+            k: false,
+        }],
+    );
+
+    let lit_a = b.str_val("a");
+    let ba_proj = b.proj(string, 0, lit_a);
+    let utf8_proj = b.proj(string, 1, lit_a);
+    let exploit = b.name(&["exploit"]);
+    let exploit_val = b.apps(
+        b.cnst(utf8_rec, &[]),
+        &[
+            ba_proj,
+            b.lam(b.app(utf8_c, ba_proj), fc),
+            b.lam(fc, b0),
+            utf8_proj,
+        ],
+    );
+    b.add_thm(exploit, &[], fc, exploit_val);
+    assert_rejected_all(
+        "issue586_forged_utf8_ctor",
+        &b.finish(),
+        Some("INVALID_STRING"),
+    );
+
+    // 2. Positive case: trivially inhabited 0-field `ByteArray.IsValidUTF8.intro (b : ByteArray)`
+    //    remains accepted.
+    let b_ok = ExportBuilder::new(true);
+    let p = b_ok.add_byte_array_and_string_prelude();
+    let _ = p;
+    let b_triv = ExportBuilder::new(true);
+    let l1 = b_triv.l_succ(0);
+    let type0 = b_triv.sort(l1);
+    let prop = b_triv.sort(0);
+    let u = b_triv.name(&["u"]);
+    let lu = b_triv.l_param(u);
+    let su = b_triv.sort(lu);
+    let b0 = b_triv.bvar(0);
+    let b1 = b_triv.bvar(1);
+    let b2 = b_triv.bvar(2);
+    let ba = b_triv.name(&["ByteArray"]);
+    b_triv.add_axiom(ba, &[], type0);
+    let ba_c = b_triv.cnst(ba, &[]);
+    let utf8 = b_triv.name(&["ByteArray", "IsValidUTF8"]);
+    let utf8_intro = b_triv.name(&["ByteArray", "IsValidUTF8", "intro"]);
+    let utf8_rec = b_triv.name(&["ByteArray", "IsValidUTF8", "rec"]);
+    let utf8_c = b_triv.cnst(utf8, &[]);
+    let utf8_intro_c = b_triv.cnst(utf8_intro, &[]);
+    let utf8_b0 = b_triv.app(utf8_c, b0);
+    let um_ty = b_triv.forall(utf8_b0, su);
+    let umin_ty = b_triv.app(b0, b_triv.app(utf8_intro_c, b1));
+    let urec_ty = b_triv.pis(
+        &[ba_c, um_ty, umin_ty, b_triv.app(utf8_c, b2)],
+        b_triv.app(b2, b0),
+    );
+    let urhs = b_triv.lams(&[ba_c, um_ty, umin_ty], b0);
+    b_triv.add_inductive(
+        &[IndTypeSpec {
+            name: utf8,
+            lparams: vec![],
+            ty: b_triv.forall(ba_c, prop),
+            num_params: 1,
+            num_indices: 0,
+            all: vec![utf8],
+            ctors: vec![utf8_intro],
+            num_nested: 0,
+            flags: IndFlags {
+                is_k: true,
+                has_projections: true,
+                has_eta: true,
+                has_large_elim: true,
+                ..Default::default()
+            },
+        }],
+        &[CtorSpec {
+            name: utf8_intro,
+            lparams: vec![],
+            ty: b_triv.forall(ba_c, utf8_b0),
+            induct: utf8,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 0,
+        }],
+        &[RecSpec {
+            name: utf8_rec,
+            lparams: vec![u],
+            ty: urec_ty,
+            all: vec![utf8],
+            num_params: 1,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: vec![RecRuleSpec {
+                ctor: utf8_intro,
+                nfields: 0,
+                rhs: urhs,
+            }],
+            k: true,
+        }],
+    );
+    let string = b_triv.name(&["String"]);
+    let str_of_ba = b_triv.name(&["String", "ofByteArray"]);
+    let str_rec = b_triv.name(&["String", "rec"]);
+    let str_c = b_triv.cnst(string, &[]);
+    let str_of_ba_c = b_triv.cnst(str_of_ba, &[]);
+    let sm_ty = b_triv.forall(str_c, su);
+    let smin_ty = b_triv.pis(
+        &[ba_c, utf8_b0],
+        b_triv.app(b2, b_triv.apps(str_of_ba_c, &[b1, b0])),
+    );
+    let srec_ty = b_triv.pis(&[sm_ty, smin_ty, str_c], b_triv.app(b2, b0));
+    let srhs = b_triv.lams(&[sm_ty, smin_ty, ba_c, utf8_b0], b_triv.apps(b2, &[b1, b0]));
+    b_triv.add_inductive(
+        &[IndTypeSpec {
+            name: string,
+            lparams: vec![],
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: vec![string],
+            ctors: vec![str_of_ba],
+            num_nested: 0,
+            flags: IndFlags {
+                has_projections: true,
+                has_eta: true,
+                has_large_elim: true,
+                ..Default::default()
+            },
+        }],
+        &[CtorSpec {
+            name: str_of_ba,
+            lparams: vec![],
+            ty: b_triv.pis(&[ba_c, utf8_b0], str_c),
+            induct: string,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 2,
+        }],
+        &[RecSpec {
+            name: str_rec,
+            lparams: vec![u],
+            ty: srec_ty,
+            all: vec![string],
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: vec![RecRuleSpec {
+                ctor: str_of_ba,
+                nfields: 2,
+                rhs: srhs,
+            }],
+            k: false,
+        }],
+    );
+    let ok_def = b_triv.name(&["okStr"]);
+    b_triv.add_def(ok_def, &[], str_c, b_triv.str_val("ok"), "\"abbrev\"");
+    assert_accepted_all("issue586_trivial_utf8_intro_accepted", &b_triv.finish());
+}
+
+#[test]
+fn issue586_non_v320_forged_byte_array_rejected() {
+    // Format 3.1.0 (`!self.p.v320`, same code path as `KPRF\x01` / `--serve-kproof`):
+    // `String.ofByteArray` with trivially inhabited `ByteArray.IsValidUTF8` but FORGED
+    // `inductive ByteArray : Type 0 | mk (h : False)` MUST be rejected (`INVALID_STRING`).
+    let b = ExportBuilder::new(false);
+    let (false_n, _) = add_false_decl(&b);
+    let fc = b.cnst(false_n, &[]);
+    let l1 = b.l_succ(0);
+    let type0 = b.sort(l1);
+    let prop = b.sort(0);
+    let u = b.name(&["u"]);
+    let lu = b.l_param(u);
+    let su = b.sort(lu);
+    let b0 = b.bvar(0);
+    let b1 = b.bvar(1);
+    let b2 = b.bvar(2);
+
+    let ba = b.name(&["ByteArray"]);
+    let ba_mk = b.name(&["ByteArray", "mk"]);
+    let ba_rec = b.name(&["ByteArray", "rec"]);
+    let ba_c = b.cnst(ba, &[]);
+    let ba_mk_c = b.cnst(ba_mk, &[]);
+    let ba_m_ty = b.forall(ba_c, su);
+    let ba_min_ty = b.forall(fc, b.app(b1, b.app(ba_mk_c, b0)));
+    let ba_rec_ty = b.pis(&[ba_m_ty, ba_min_ty, ba_c], b.app(b2, b0));
+    let ba_rhs = b.lams(&[ba_m_ty, ba_min_ty, fc], b.app(b1, b0));
+    b.add_inductive(
+        &[IndTypeSpec {
+            name: ba,
+            lparams: vec![],
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: vec![ba],
+            ctors: vec![ba_mk],
+            num_nested: 0,
+            flags: IndFlags::default(),
+        }],
+        &[CtorSpec {
+            name: ba_mk,
+            lparams: vec![],
+            ty: b.forall(fc, ba_c),
+            induct: ba,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+        }],
+        &[RecSpec {
+            name: ba_rec,
+            lparams: vec![u],
+            ty: ba_rec_ty,
+            all: vec![ba],
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: vec![RecRuleSpec {
+                ctor: ba_mk,
+                nfields: 1,
+                rhs: ba_rhs,
+            }],
+            k: false,
+        }],
+    );
+
+    let utf8 = b.name(&["ByteArray", "IsValidUTF8"]);
+    let utf8_intro = b.name(&["ByteArray", "IsValidUTF8", "intro"]);
+    let utf8_rec = b.name(&["ByteArray", "IsValidUTF8", "rec"]);
+    let utf8_c = b.cnst(utf8, &[]);
+    let utf8_intro_c = b.cnst(utf8_intro, &[]);
+    let utf8_b0 = b.app(utf8_c, b0);
+    let um_ty = b.forall(utf8_b0, su);
+    let umin_ty = b.app(b0, b.app(utf8_intro_c, b1));
+    let urec_ty = b.pis(&[ba_c, um_ty, umin_ty, b.app(utf8_c, b2)], b.app(b2, b0));
+    let urhs = b.lams(&[ba_c, um_ty, umin_ty], b0);
+    b.add_inductive(
+        &[IndTypeSpec {
+            name: utf8,
+            lparams: vec![],
+            ty: b.forall(ba_c, prop),
+            num_params: 1,
+            num_indices: 0,
+            all: vec![utf8],
+            ctors: vec![utf8_intro],
+            num_nested: 0,
+            flags: IndFlags::default(),
+        }],
+        &[CtorSpec {
+            name: utf8_intro,
+            lparams: vec![],
+            ty: b.forall(ba_c, utf8_b0),
+            induct: utf8,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 0,
+        }],
+        &[RecSpec {
+            name: utf8_rec,
+            lparams: vec![u],
+            ty: urec_ty,
+            all: vec![utf8],
+            num_params: 1,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: vec![RecRuleSpec {
+                ctor: utf8_intro,
+                nfields: 0,
+                rhs: urhs,
+            }],
+            k: true,
+        }],
+    );
+
+    let string = b.name(&["String"]);
+    let str_of_ba = b.name(&["String", "ofByteArray"]);
+    let str_rec = b.name(&["String", "rec"]);
+    let str_c = b.cnst(string, &[]);
+    let str_of_ba_c = b.cnst(str_of_ba, &[]);
+    let sm_ty = b.forall(str_c, su);
+    let smin_ty = b.pis(&[ba_c, utf8_b0], b.app(b2, b.apps(str_of_ba_c, &[b1, b0])));
+    let srec_ty = b.pis(&[sm_ty, smin_ty, str_c], b.app(b2, b0));
+    let srhs = b.lams(&[sm_ty, smin_ty, ba_c, utf8_b0], b.apps(b2, &[b1, b0]));
+    b.add_inductive(
+        &[IndTypeSpec {
+            name: string,
+            lparams: vec![],
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: vec![string],
+            ctors: vec![str_of_ba],
+            num_nested: 0,
+            flags: IndFlags::default(),
+        }],
+        &[CtorSpec {
+            name: str_of_ba,
+            lparams: vec![],
+            ty: b.pis(&[ba_c, utf8_b0], str_c),
+            induct: string,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 2,
+        }],
+        &[RecSpec {
+            name: str_rec,
+            lparams: vec![u],
+            ty: srec_ty,
+            all: vec![string],
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: vec![RecRuleSpec {
+                ctor: str_of_ba,
+                nfields: 2,
+                rhs: srhs,
+            }],
+            k: false,
+        }],
+    );
+
+    let lit = b.str_val("boom");
+    let ba_proj = b.proj(string, 0, lit);
+    let exploit = b.name(&["exploitNonV320ByteArray"]);
+    b.add_thm(exploit, &[], fc, b.proj(ba, 0, ba_proj));
+    assert_rejected_all(
+        "issue586_non_v320_forged_byte_array",
+        &b.finish(),
+        Some("INVALID_STRING"),
+    );
+}
+
+#[test]
+fn issue586_forged_array_and_uninhabited_uint8_rejected() {
+    // 1. Forged `inductive Array (α : Type u) | mk (h : False)` under `ByteArray.mk : Array UInt8 -> ByteArray`
+    //    must be rejected by `validate_byte_array`.
+    {
+        let b = ExportBuilder::new(true);
+        let (false_n, _) = add_false_decl(&b);
+        let fc = b.cnst(false_n, &[]);
+        let l1 = b.l_succ(0);
+        let type0 = b.sort(l1);
+        let u = b.name(&["u"]);
+        let v = b.name(&["v"]);
+        let lu = b.l_param(u);
+        let lv = b.l_param(v);
+        let su = b.sort(lu);
+        let sv = b.sort(lv);
+        let type_u = b.sort(b.l_succ(lu));
+        let b0 = b.bvar(0);
+        let b1 = b.bvar(1);
+        let b2 = b.bvar(2);
+
+        let array = b.name(&["Array"]);
+        let array_mk = b.name(&["Array", "mk"]);
+        let array_rec = b.name(&["Array", "rec"]);
+        let array_c = b.cnst(array, &[lu]);
+        let array_mk_c = b.cnst(array_mk, &[lu]);
+        let am_ty = b.forall(b.app(array_c, b0), sv);
+        let amin_ty = b.forall(fc, b.app(b1, b.apps(array_mk_c, &[b2, b0])));
+        let arec_ty = b.pis(&[type_u, am_ty, amin_ty, b.app(array_c, b2)], b.app(b2, b0));
+        let arhs = b.lams(&[type_u, am_ty, amin_ty, fc], b.app(b1, b0));
+        b.add_inductive(
+            &[IndTypeSpec {
+                name: array,
+                lparams: vec![u],
+                ty: b.forall(type_u, type_u),
+                num_params: 1,
+                num_indices: 0,
+                all: vec![array],
+                ctors: vec![array_mk],
+                num_nested: 0,
+                flags: IndFlags {
+                    has_projections: true,
+                    has_eta: true,
+                    has_large_elim: true,
+                    ..Default::default()
+                },
+            }],
+            &[CtorSpec {
+                name: array_mk,
+                lparams: vec![u],
+                ty: b.pis(&[type_u, fc], b.app(array_c, b1)),
+                induct: array,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 1,
+            }],
+            &[RecSpec {
+                name: array_rec,
+                lparams: vec![v, u],
+                ty: arec_ty,
+                all: vec![array],
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: vec![RecRuleSpec {
+                    ctor: array_mk,
+                    nfields: 1,
+                    rhs: arhs,
+                }],
+                k: false,
+            }],
+        );
+        let (u8_n, _, _) = b.add_unit_type(
+            "UInt8",
+            IndFlags {
+                has_projections: true,
+                has_eta: true,
+                has_large_elim: true,
+                ..Default::default()
+            },
+        );
+        let ba = b.name(&["ByteArray"]);
+        let ba_mk = b.name(&["ByteArray", "mk"]);
+        let ba_rec = b.name(&["ByteArray", "rec"]);
+        let ba_c = b.cnst(ba, &[]);
+        let ba_mk_c = b.cnst(ba_mk, &[]);
+        let arr0_u8 = b.app(b.cnst(array, &[0]), b.cnst(u8_n, &[]));
+        let ba_m_ty = b.forall(ba_c, su);
+        let ba_min_ty = b.forall(arr0_u8, b.app(b1, b.app(ba_mk_c, b0)));
+        let ba_rec_ty = b.pis(&[ba_m_ty, ba_min_ty, ba_c], b.app(b2, b0));
+        let ba_rhs = b.lams(&[ba_m_ty, ba_min_ty, arr0_u8], b.app(b1, b0));
+        b.add_inductive(
+            &[IndTypeSpec {
+                name: ba,
+                lparams: vec![],
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: vec![ba],
+                ctors: vec![ba_mk],
+                num_nested: 0,
+                flags: IndFlags {
+                    has_projections: true,
+                    has_eta: true,
+                    has_large_elim: true,
+                    ..Default::default()
+                },
+            }],
+            &[CtorSpec {
+                name: ba_mk,
+                lparams: vec![],
+                ty: b.forall(arr0_u8, ba_c),
+                induct: ba,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+            }],
+            &[RecSpec {
+                name: ba_rec,
+                lparams: vec![u],
+                ty: ba_rec_ty,
+                all: vec![ba],
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: vec![RecRuleSpec {
+                    ctor: ba_mk,
+                    nfields: 1,
+                    rhs: ba_rhs,
+                }],
+                k: false,
+            }],
+        );
+        let exploit = b.name(&["exploitForgedArray"]);
+        b.add_thm(
+            exploit,
+            &[],
+            fc,
+            b.proj(array, 0, b.proj(ba, 0, b.byte_array_val(b"a"))),
+        );
+        assert_rejected_all(
+            "issue586_forged_array_ctor",
+            &b.finish(),
+            Some("INVALID_BYTE_ARRAY"),
+        );
+    }
+
+    // 2. Canonical `List` & `Array`, but UNINHABITED `inductive UInt8 : Type 0 | mk (h : False)`
+    //    must be rejected by `validate_byte_array` (`src_is_inhabited_type0_decl`).
+    {
+        let b = ExportBuilder::new(true);
+        let (false_n, _) = add_false_decl(&b);
+        let fc = b.cnst(false_n, &[]);
+        let l1 = b.l_succ(0);
+        let type0 = b.sort(l1);
+        let u = b.name(&["u"]);
+        let v = b.name(&["v"]);
+        let lu = b.l_param(u);
+        let lv = b.l_param(v);
+        let su = b.sort(lu);
+        let sv = b.sort(lv);
+        let type_u = b.sort(b.l_succ(lu));
+        let b0 = b.bvar(0);
+        let b1 = b.bvar(1);
+        let b2 = b.bvar(2);
+        let b3 = b.bvar(3);
+        let b4 = b.bvar(4);
+        let b5 = b.bvar(5);
+
+        let list = b.name(&["List"]);
+        let nil = b.name(&["List", "nil"]);
+        let cons = b.name(&["List", "cons"]);
+        let list_rec = b.name(&["List", "rec"]);
+        let list_c = b.cnst(list, &[lu]);
+        let nil_c = b.cnst(nil, &[lu]);
+        let cons_c = b.cnst(cons, &[lu]);
+        let list_rec_c = b.cnst(list_rec, &[lv, lu]);
+        let list_a = b.app(list_c, b0);
+        let list_a1 = b.app(list_c, b1);
+        let list_a2 = b.app(list_c, b2);
+        let list_a3 = b.app(list_c, b3);
+        let lm_ty = b.forall(list_a, sv);
+        let lmn_ty = b.app(b0, b.app(nil_c, b1));
+        let lmc_ty = b.pis(
+            &[b2, list_a3, b.app(b3, b0)],
+            b.app(b4, b.apps(cons_c, &[b5, b2, b1])),
+        );
+        let lrec_ty = b.pis(&[type_u, lm_ty, lmn_ty, lmc_ty, list_a3], b.app(b3, b0));
+        let lrhs_nil = b.lams(&[type_u, lm_ty, lmn_ty, lmc_ty], b1);
+        let lrhs_cons = b.lams(
+            &[type_u, lm_ty, lmn_ty, lmc_ty, b3, b.app(list_c, b4)],
+            b.apps(b2, &[b1, b0, b.apps(list_rec_c, &[b5, b4, b3, b2, b0])]),
+        );
+        b.add_inductive(
+            &[IndTypeSpec {
+                name: list,
+                lparams: vec![u],
+                ty: b.forall(type_u, type_u),
+                num_params: 1,
+                num_indices: 0,
+                all: vec![list],
+                ctors: vec![nil, cons],
+                num_nested: 0,
+                flags: IndFlags {
+                    is_rec: true,
+                    has_large_elim: true,
+                    ..Default::default()
+                },
+            }],
+            &[
+                CtorSpec {
+                    name: nil,
+                    lparams: vec![u],
+                    ty: b.forall(type_u, list_a),
+                    induct: list,
+                    cidx: 0,
+                    num_params: 1,
+                    num_fields: 0,
+                },
+                CtorSpec {
+                    name: cons,
+                    lparams: vec![u],
+                    ty: b.pis(&[type_u, b0, list_a1], list_a2),
+                    induct: list,
+                    cidx: 1,
+                    num_params: 1,
+                    num_fields: 2,
+                },
+            ],
+            &[RecSpec {
+                name: list_rec,
+                lparams: vec![v, u],
+                ty: lrec_ty,
+                all: vec![list],
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: vec![
+                    RecRuleSpec {
+                        ctor: nil,
+                        nfields: 0,
+                        rhs: lrhs_nil,
+                    },
+                    RecRuleSpec {
+                        ctor: cons,
+                        nfields: 2,
+                        rhs: lrhs_cons,
+                    },
+                ],
+                k: false,
+            }],
+        );
+
+        let array = b.name(&["Array"]);
+        let array_mk = b.name(&["Array", "mk"]);
+        let array_rec = b.name(&["Array", "rec"]);
+        let array_c = b.cnst(array, &[lu]);
+        let array_mk_c = b.cnst(array_mk, &[lu]);
+        let am_ty = b.forall(b.app(array_c, b0), sv);
+        let amin_ty = b.forall(list_a1, b.app(b1, b.apps(array_mk_c, &[b2, b0])));
+        let arec_ty = b.pis(&[type_u, am_ty, amin_ty, b.app(array_c, b2)], b.app(b2, b0));
+        let arhs = b.lams(&[type_u, am_ty, amin_ty, list_a2], b.app(b1, b0));
+        b.add_inductive(
+            &[IndTypeSpec {
+                name: array,
+                lparams: vec![u],
+                ty: b.forall(type_u, type_u),
+                num_params: 1,
+                num_indices: 0,
+                all: vec![array],
+                ctors: vec![array_mk],
+                num_nested: 0,
+                flags: IndFlags {
+                    has_projections: true,
+                    has_eta: true,
+                    has_large_elim: true,
+                    ..Default::default()
+                },
+            }],
+            &[CtorSpec {
+                name: array_mk,
+                lparams: vec![u],
+                ty: b.pis(&[type_u, list_a], b.app(array_c, b1)),
+                induct: array,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 1,
+            }],
+            &[RecSpec {
+                name: array_rec,
+                lparams: vec![v, u],
+                ty: arec_ty,
+                all: vec![array],
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: vec![RecRuleSpec {
+                    ctor: array_mk,
+                    nfields: 1,
+                    rhs: arhs,
+                }],
+                k: false,
+            }],
+        );
+
+        let u8_n = b.name(&["UInt8"]);
+        let u8_mk = b.name(&["UInt8", "mk"]);
+        let u8_rec = b.name(&["UInt8", "rec"]);
+        let u8_c = b.cnst(u8_n, &[]);
+        let u8_mk_c = b.cnst(u8_mk, &[]);
+        let u8_m_ty = b.forall(u8_c, su);
+        let u8_min_ty = b.forall(fc, b.app(b1, b.app(u8_mk_c, b0)));
+        let u8_rec_ty = b.pis(&[u8_m_ty, u8_min_ty, u8_c], b.app(b2, b0));
+        let u8_rhs = b.lams(&[u8_m_ty, u8_min_ty, fc], b.app(b1, b0));
+        b.add_inductive(
+            &[IndTypeSpec {
+                name: u8_n,
+                lparams: vec![],
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: vec![u8_n],
+                ctors: vec![u8_mk],
+                num_nested: 0,
+                flags: IndFlags {
+                    has_projections: true,
+                    has_eta: true,
+                    has_large_elim: true,
+                    ..Default::default()
+                },
+            }],
+            &[CtorSpec {
+                name: u8_mk,
+                lparams: vec![],
+                ty: b.forall(fc, u8_c),
+                induct: u8_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+            }],
+            &[RecSpec {
+                name: u8_rec,
+                lparams: vec![u],
+                ty: u8_rec_ty,
+                all: vec![u8_n],
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: vec![RecRuleSpec {
+                    ctor: u8_mk,
+                    nfields: 1,
+                    rhs: u8_rhs,
+                }],
+                k: false,
+            }],
+        );
+
+        let ba = b.name(&["ByteArray"]);
+        let ba_mk = b.name(&["ByteArray", "mk"]);
+        let ba_rec = b.name(&["ByteArray", "rec"]);
+        let ba_c = b.cnst(ba, &[]);
+        let ba_mk_c = b.cnst(ba_mk, &[]);
+        let arr0_u8 = b.app(b.cnst(array, &[0]), u8_c);
+        let ba_m_ty = b.forall(ba_c, su);
+        let ba_min_ty = b.forall(arr0_u8, b.app(b1, b.app(ba_mk_c, b0)));
+        let ba_rec_ty = b.pis(&[ba_m_ty, ba_min_ty, ba_c], b.app(b2, b0));
+        let ba_rhs = b.lams(&[ba_m_ty, ba_min_ty, arr0_u8], b.app(b1, b0));
+        b.add_inductive(
+            &[IndTypeSpec {
+                name: ba,
+                lparams: vec![],
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: vec![ba],
+                ctors: vec![ba_mk],
+                num_nested: 0,
+                flags: IndFlags {
+                    has_projections: true,
+                    has_eta: true,
+                    has_large_elim: true,
+                    ..Default::default()
+                },
+            }],
+            &[CtorSpec {
+                name: ba_mk,
+                lparams: vec![],
+                ty: b.forall(arr0_u8, ba_c),
+                induct: ba,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+            }],
+            &[RecSpec {
+                name: ba_rec,
+                lparams: vec![u],
+                ty: ba_rec_ty,
+                all: vec![ba],
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: vec![RecRuleSpec {
+                    ctor: ba_mk,
+                    nfields: 1,
+                    rhs: ba_rhs,
+                }],
+                k: false,
+            }],
+        );
+        let bad_def = b.name(&["usesUninhabitedUInt8"]);
+        b.add_def(bad_def, &[], ba_c, b.byte_array_val(b"a"), "\"abbrev\"");
+        assert_rejected_all(
+            "issue586_uninhabited_uint8",
+            &b.finish(),
+            Some("INVALID_BYTE_ARRAY"),
+        );
+    }
+}
+
+#[test]
+fn issue586_canonical_utf8_intro_tier2_witness_and_forged_encode() {
+    // Helper building canonical 2-field `ByteArray.IsValidUTF8.intro` with a custom
+    // `List.utf8Encode : List Char -> ByteArray` (no `String.utf8EncodeChar`, so Tier-1
+    // `prim_cert` is absent and Ring 0 Tier-2 `verify_string_lit_utf8_witness` runs).
+    let build_tier2 = |encode_mode: &str, lit: &str| -> String {
+        let b = ExportBuilder::new(true);
+        let (eq, _, _) = b.add_eq();
+        let (nat, _, _, _) = b.add_nat();
+        let l1 = b.l_succ(0);
+        let type0 = b.sort(l1);
+        let prop = b.sort(0);
+        let u = b.name(&["u"]);
+        let v = b.name(&["v"]);
+        let lu = b.l_param(u);
+        let lv = b.l_param(v);
+        let su = b.sort(lu);
+        let sv = b.sort(lv);
+        let type_u = b.sort(b.l_succ(lu));
+        let nc = b.cnst(nat, &[]);
+        let b0 = b.bvar(0);
+        let b1 = b.bvar(1);
+        let b2 = b.bvar(2);
+        let b3 = b.bvar(3);
+        let b4 = b.bvar(4);
+        let b5 = b.bvar(5);
+
+        // `List.{u}`, `Array.{u}`
+        let list = b.name(&["List"]);
+        let nil = b.name(&["List", "nil"]);
+        let cons = b.name(&["List", "cons"]);
+        let list_rec = b.name(&["List", "rec"]);
+        let list_c = b.cnst(list, &[lu]);
+        let nil_c = b.cnst(nil, &[lu]);
+        let cons_c = b.cnst(cons, &[lu]);
+        let list_rec_c = b.cnst(list_rec, &[lv, lu]);
+        let list_a = b.app(list_c, b0);
+        let list_a1 = b.app(list_c, b1);
+        let list_a2 = b.app(list_c, b2);
+        let list_a3 = b.app(list_c, b3);
+        let lm_ty = b.forall(list_a, sv);
+        let lmn_ty = b.app(b0, b.app(nil_c, b1));
+        let lmc_ty = b.pis(
+            &[b2, list_a3, b.app(b3, b0)],
+            b.app(b4, b.apps(cons_c, &[b5, b2, b1])),
+        );
+        let lrec_ty = b.pis(&[type_u, lm_ty, lmn_ty, lmc_ty, list_a3], b.app(b3, b0));
+        let lrhs_nil = b.lams(&[type_u, lm_ty, lmn_ty, lmc_ty], b1);
+        let lrhs_cons = b.lams(
+            &[type_u, lm_ty, lmn_ty, lmc_ty, b3, b.app(list_c, b4)],
+            b.apps(b2, &[b1, b0, b.apps(list_rec_c, &[b5, b4, b3, b2, b0])]),
+        );
+        b.add_inductive(
+            &[IndTypeSpec {
+                name: list,
+                lparams: vec![u],
+                ty: b.forall(type_u, type_u),
+                num_params: 1,
+                num_indices: 0,
+                all: vec![list],
+                ctors: vec![nil, cons],
+                num_nested: 0,
+                flags: IndFlags {
+                    is_rec: true,
+                    has_large_elim: true,
+                    ..Default::default()
+                },
+            }],
+            &[
+                CtorSpec {
+                    name: nil,
+                    lparams: vec![u],
+                    ty: b.forall(type_u, list_a),
+                    induct: list,
+                    cidx: 0,
+                    num_params: 1,
+                    num_fields: 0,
+                },
+                CtorSpec {
+                    name: cons,
+                    lparams: vec![u],
+                    ty: b.pis(&[type_u, b0, list_a1], list_a2),
+                    induct: list,
+                    cidx: 1,
+                    num_params: 1,
+                    num_fields: 2,
+                },
+            ],
+            &[RecSpec {
+                name: list_rec,
+                lparams: vec![v, u],
+                ty: lrec_ty,
+                all: vec![list],
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: vec![
+                    RecRuleSpec {
+                        ctor: nil,
+                        nfields: 0,
+                        rhs: lrhs_nil,
+                    },
+                    RecRuleSpec {
+                        ctor: cons,
+                        nfields: 2,
+                        rhs: lrhs_cons,
+                    },
+                ],
+                k: false,
+            }],
+        );
+
+        let array = b.name(&["Array"]);
+        let array_mk = b.name(&["Array", "mk"]);
+        let array_rec = b.name(&["Array", "rec"]);
+        let array_c = b.cnst(array, &[lu]);
+        let array_mk_c = b.cnst(array_mk, &[lu]);
+        let am_ty = b.forall(b.app(array_c, b0), sv);
+        let amin_ty = b.forall(list_a1, b.app(b1, b.apps(array_mk_c, &[b2, b0])));
+        let arec_ty = b.pis(&[type_u, am_ty, amin_ty, b.app(array_c, b2)], b.app(b2, b0));
+        let arhs = b.lams(&[type_u, am_ty, amin_ty, list_a2], b.app(b1, b0));
+        b.add_inductive(
+            &[IndTypeSpec {
+                name: array,
+                lparams: vec![u],
+                ty: b.forall(type_u, type_u),
+                num_params: 1,
+                num_indices: 0,
+                all: vec![array],
+                ctors: vec![array_mk],
+                num_nested: 0,
+                flags: IndFlags {
+                    has_projections: true,
+                    has_eta: true,
+                    has_large_elim: true,
+                    ..Default::default()
+                },
+            }],
+            &[CtorSpec {
+                name: array_mk,
+                lparams: vec![u],
+                ty: b.pis(&[type_u, list_a], b.app(array_c, b1)),
+                induct: array,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 1,
+            }],
+            &[RecSpec {
+                name: array_rec,
+                lparams: vec![v, u],
+                ty: arec_ty,
+                all: vec![array],
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: vec![RecRuleSpec {
+                    ctor: array_mk,
+                    nfields: 1,
+                    rhs: arhs,
+                }],
+                k: false,
+            }],
+        );
+
+        // Simple `UInt8 | mk (val : Nat)` + `UInt8.ofNat` and `Char | mk (val : Nat)` + `Char.ofNat`
+        let make_nat_wrap = |nm_str: &str| -> (u32, u32, u32) {
+            let nm = b.name(&[nm_str]);
+            let mk = b.name(&[nm_str, "mk"]);
+            let rec = b.name(&[nm_str, "rec"]);
+            let of_nat = b.name(&[nm_str, "ofNat"]);
+            let nm_c = b.cnst(nm, &[]);
+            let mk_c = b.cnst(mk, &[]);
+            let m_ty = b.forall(nm_c, su);
+            let min_ty = b.forall(nc, b.app(b1, b.app(mk_c, b0)));
+            let rec_ty = b.pis(&[m_ty, min_ty, nm_c], b.app(b2, b0));
+            let rhs = b.lams(&[m_ty, min_ty, nc], b.app(b1, b0));
+            b.add_inductive(
+                &[IndTypeSpec {
+                    name: nm,
+                    lparams: vec![],
+                    ty: type0,
+                    num_params: 0,
+                    num_indices: 0,
+                    all: vec![nm],
+                    ctors: vec![mk],
+                    num_nested: 0,
+                    flags: IndFlags {
+                        has_projections: true,
+                        has_eta: true,
+                        has_large_elim: true,
+                        ..Default::default()
+                    },
+                }],
+                &[CtorSpec {
+                    name: mk,
+                    lparams: vec![],
+                    ty: b.forall(nc, nm_c),
+                    induct: nm,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 1,
+                }],
+                &[RecSpec {
+                    name: rec,
+                    lparams: vec![u],
+                    ty: rec_ty,
+                    all: vec![nm],
+                    num_params: 0,
+                    num_indices: 0,
+                    num_motives: 1,
+                    num_minors: 1,
+                    rules: vec![RecRuleSpec {
+                        ctor: mk,
+                        nfields: 1,
+                        rhs,
+                    }],
+                    k: false,
+                }],
+            );
+            b.add_def(
+                of_nat,
+                &[],
+                b.forall(nc, nm_c),
+                b.lam(nc, b.app(mk_c, b0)),
+                "\"abbrev\"",
+            );
+            (nm, mk, of_nat)
+        };
+        let (u8_n, _, u8_of_nat) = make_nat_wrap("UInt8");
+        let (char_n, _, _) = make_nat_wrap("Char");
+        let u8_c = b.cnst(u8_n, &[]);
+        let char_c = b.cnst(char_n, &[]);
+        let u8_of_nat_c = b.cnst(u8_of_nat, &[]);
+
+        let ba = b.name(&["ByteArray"]);
+        let ba_mk = b.name(&["ByteArray", "mk"]);
+        let ba_rec = b.name(&["ByteArray", "rec"]);
+        let ba_c = b.cnst(ba, &[]);
+        let ba_mk_c = b.cnst(ba_mk, &[]);
+        let arr0_u8 = b.app(b.cnst(array, &[0]), u8_c);
+        let ba_m_ty = b.forall(ba_c, su);
+        let ba_min_ty = b.forall(arr0_u8, b.app(b1, b.app(ba_mk_c, b0)));
+        let ba_rec_ty = b.pis(&[ba_m_ty, ba_min_ty, ba_c], b.app(b2, b0));
+        let ba_rhs = b.lams(&[ba_m_ty, ba_min_ty, arr0_u8], b.app(b1, b0));
+        b.add_inductive(
+            &[IndTypeSpec {
+                name: ba,
+                lparams: vec![],
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: vec![ba],
+                ctors: vec![ba_mk],
+                num_nested: 0,
+                flags: IndFlags {
+                    has_projections: true,
+                    has_eta: true,
+                    has_large_elim: true,
+                    ..Default::default()
+                },
+            }],
+            &[CtorSpec {
+                name: ba_mk,
+                lparams: vec![],
+                ty: b.forall(arr0_u8, ba_c),
+                induct: ba,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+            }],
+            &[RecSpec {
+                name: ba_rec,
+                lparams: vec![u],
+                ty: ba_rec_ty,
+                all: vec![ba],
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: vec![RecRuleSpec {
+                    ctor: ba_mk,
+                    nfields: 1,
+                    rhs: ba_rhs,
+                }],
+                k: false,
+            }],
+        );
+
+        let list0_char = b.app(b.cnst(list, &[0]), char_c);
+        let list0_u8 = b.app(b.cnst(list, &[0]), u8_c);
+        let nil0_u8 = b.app(b.cnst(nil, &[0]), u8_c);
+        let cons0_u8 = b.app(b.cnst(cons, &[0]), u8_c);
+        let arr0_mk_u8 = b.app(b.cnst(array_mk, &[0]), u8_c);
+        let ba_empty = b.app(ba_mk_c, b.app(arr0_mk_u8, nil0_u8));
+        let utf8_enc = b.name(&["List", "utf8Encode"]);
+        let utf8_enc_val = match encode_mode {
+            "forged_empty" => b.lam(list0_char, ba_empty),
+            "ascii_pass_through" => {
+                // `List.utf8Encode l := ByteArray.mk (Array.mk (l.map (fun c => UInt8.ofNat c.val)))`
+                let lrec10 = b.cnst(list_rec, &[l1, 0]);
+                let mapped = b.apps(
+                    lrec10,
+                    &[
+                        char_c,
+                        b.lam(list0_char, list0_u8),
+                        nil0_u8,
+                        b.lams(
+                            &[char_c, list0_char, list0_u8],
+                            b.apps(cons0_u8, &[b.app(u8_of_nat_c, b.proj(char_n, 0, b2)), b0]),
+                        ),
+                        b0,
+                    ],
+                );
+                b.lam(list0_char, b.app(ba_mk_c, b.app(arr0_mk_u8, mapped)))
+            }
+            "only_a" => {
+                let n97 = b.nat_val("97");
+                let list_a_only = b.apps(cons0_u8, &[b.app(u8_of_nat_c, n97), nil0_u8]);
+                b.lam(list0_char, b.app(ba_mk_c, b.app(arr0_mk_u8, list_a_only)))
+            }
+            other => panic!("unknown encode_mode {other}"),
+        };
+        b.add_def(
+            utf8_enc,
+            &[],
+            b.forall(list0_char, ba_c),
+            utf8_enc_val,
+            "\"abbrev\"",
+        );
+
+        // Canonical 2-field `ByteArray.IsValidUTF8`:
+        // `intro (b : ByteArray) (m : List Char) (hm : Eq.{1} ByteArray b (List.utf8Encode m)) : ByteArray.IsValidUTF8 b`
+        let utf8 = b.name(&["ByteArray", "IsValidUTF8"]);
+        let utf8_intro = b.name(&["ByteArray", "IsValidUTF8", "intro"]);
+        let utf8_rec = b.name(&["ByteArray", "IsValidUTF8", "rec"]);
+        let utf8_c = b.cnst(utf8, &[]);
+        let utf8_intro_c = b.cnst(utf8_intro, &[]);
+        let utf8_enc_c = b.cnst(utf8_enc, &[]);
+        let eq1 = b.cnst(eq, &[l1]);
+        let eq_b_enc = b.apps(eq1, &[ba_c, b1, b.app(utf8_enc_c, b0)]);
+        let utf8_b0 = b.app(utf8_c, b0);
+        let utf8_b2 = b.app(utf8_c, b2);
+        let um_ty = b.forall(utf8_b0, prop);
+        let umin_ty = b.pis(
+            &[list0_char, b.apps(eq1, &[ba_c, b2, b.app(utf8_enc_c, b0)])],
+            b.app(b2, b.apps(utf8_intro_c, &[b3, b1, b0])),
+        );
+        let urec_ty = b.pis(&[ba_c, um_ty, umin_ty, utf8_b2], b.app(b2, b0));
+        b.add_inductive(
+            &[IndTypeSpec {
+                name: utf8,
+                lparams: vec![],
+                ty: b.forall(ba_c, prop),
+                num_params: 1,
+                num_indices: 0,
+                all: vec![utf8],
+                ctors: vec![utf8_intro],
+                num_nested: 0,
+                flags: IndFlags {
+                    is_impredicative: true,
+                    ..Default::default()
+                },
+            }],
+            &[CtorSpec {
+                name: utf8_intro,
+                lparams: vec![],
+                ty: b.pis(&[ba_c, list0_char, eq_b_enc], utf8_b2),
+                induct: utf8,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 2,
+            }],
+            &[RecSpec {
+                name: utf8_rec,
+                lparams: vec![],
+                ty: urec_ty,
+                all: vec![utf8],
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: vec![],
+                k: false,
+            }],
+        );
+
+        let string = b.name(&["String"]);
+        let str_of_ba = b.name(&["String", "ofByteArray"]);
+        let str_rec = b.name(&["String", "rec"]);
+        let str_c = b.cnst(string, &[]);
+        let str_of_ba_c = b.cnst(str_of_ba, &[]);
+        let sm_ty = b.forall(str_c, su);
+        let smin_ty = b.pis(&[ba_c, utf8_b0], b.app(b2, b.apps(str_of_ba_c, &[b1, b0])));
+        let srec_ty = b.pis(&[sm_ty, smin_ty, str_c], b.app(b2, b0));
+        let srhs = b.lams(&[sm_ty, smin_ty, ba_c, utf8_b0], b.apps(b2, &[b1, b0]));
+        b.add_inductive(
+            &[IndTypeSpec {
+                name: string,
+                lparams: vec![],
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: vec![string],
+                ctors: vec![str_of_ba],
+                num_nested: 0,
+                flags: IndFlags {
+                    has_projections: true,
+                    has_eta: true,
+                    has_large_elim: true,
+                    ..Default::default()
+                },
+            }],
+            &[CtorSpec {
+                name: str_of_ba,
+                lparams: vec![],
+                ty: b.pis(&[ba_c, utf8_b0], str_c),
+                induct: string,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 2,
+            }],
+            &[RecSpec {
+                name: str_rec,
+                lparams: vec![u],
+                ty: srec_ty,
+                all: vec![string],
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: vec![RecRuleSpec {
+                    ctor: str_of_ba,
+                    nfields: 2,
+                    rhs: srhs,
+                }],
+                k: false,
+            }],
+        );
+        let use_s = b.name(&["useStr"]);
+        b.add_def(use_s, &[], str_c, b.str_val(lit), "\"abbrev\"");
+        b.finish()
+    };
+
+    // Forged `List.utf8Encode _ := b""` MUST reject `"a"` while accepting `""` (genuinely witnessed).
+    assert_rejected_all(
+        "issue586_forged_utf8_encode_nonempty",
+        &build_tier2("forged_empty", "a"),
+        Some("INVALID_STRING"),
+    );
+    assert_accepted_all(
+        "issue586_forged_utf8_encode_empty_genuinely_valid",
+        &build_tier2("forged_empty", ""),
+    );
+    // Constructive Tier-2 ASCII `List.utf8Encode` accepts `"hello"`!
+    assert_accepted_all(
+        "issue586_tier2_ascii_utf8_encode_accepted",
+        &build_tier2("ascii_pass_through", "hello"),
+    );
+    // Partial `List.utf8Encode _ := b"a"` accepts `"a"` and rejects `"b"`.
+    assert_accepted_all(
+        "issue586_tier2_only_a_accepts_a",
+        &build_tier2("only_a", "a"),
+    );
+    assert_rejected_all(
+        "issue586_tier2_only_a_rejects_b",
+        &build_tier2("only_a", "b"),
+        Some("INVALID_STRING"),
+    );
+}
+
+#[test]
+fn issue589_verify_utf8_witness_char_of_nat_arity_and_empty_str() {
+    // Regression test for P0-1 Ring 0 `verify_string_lit_utf8_witness`:
+    // When `Char` is a 0-field `Ind` (`inductive Char : Type 0 | mk : Char`),
+    // `src_is_inhabited_type0_decl` succeeds without touching `Char.ofNat`.
+    // 1. A universe-polymorphic `def Char.ofNat.{u} : Nat -> Char` MUST NOT panic at `level.rs:678`
+    //    and MUST cleanly reject non-empty string literals (`INVALID_STRING`).
+    // 2. An ill-typed `def Char.ofNat : Nat -> Nat` MUST cleanly reject non-empty string literals
+    //    even if `List.utf8Encode _ := b"a"` ignores its input list.
+    // 3. An empty string literal `""` MUST NOT require `Char.ofNat` at all (passes when absent).
+    let build = |char_of_nat_mode: &str, lit: &str| -> String {
+        let b = ExportBuilder::new(true);
+        let (nat, _zero, _succ, _nrec) = b.add_nat();
+        let (eq, _refl, _erec) = b.add_eq();
+        let l1 = b.l_succ(0);
+        let type0 = b.sort(l1);
+        let prop = b.sort(0);
+        let u = b.name(&["u"]);
+        let v = b.name(&["v"]);
+        let lu = b.l_param(u);
+        let lv = b.l_param(v);
+        let su = b.sort(lu);
+        let sv = b.sort(lv);
+        let type_u = b.sort(b.l_succ(lu));
+        let nc = b.cnst(nat, &[]);
+        let b0 = b.bvar(0);
+        let b1 = b.bvar(1);
+        let b2 = b.bvar(2);
+        let b3 = b.bvar(3);
+        let b4 = b.bvar(4);
+        let b5 = b.bvar(5);
+
+        let list = b.name(&["List"]);
+        let nil = b.name(&["List", "nil"]);
+        let cons = b.name(&["List", "cons"]);
+        let list_rec = b.name(&["List", "rec"]);
+        let list_c = b.cnst(list, &[lu]);
+        let nil_c = b.cnst(nil, &[lu]);
+        let cons_c = b.cnst(cons, &[lu]);
+        let list_rec_c = b.cnst(list_rec, &[lv, lu]);
+        let list_a = b.app(list_c, b0);
+        let list_a1 = b.app(list_c, b1);
+        let list_a2 = b.app(list_c, b2);
+        let list_a3 = b.app(list_c, b3);
+        let lm_ty = b.forall(list_a, sv);
+        let lmn_ty = b.app(b0, b.app(nil_c, b1));
+        let lmc_ty = b.pis(
+            &[b2, list_a3, b.app(b3, b0)],
+            b.app(b4, b.apps(cons_c, &[b5, b2, b1])),
+        );
+        let lrec_ty = b.pis(&[type_u, lm_ty, lmn_ty, lmc_ty, list_a3], b.app(b3, b0));
+        let lrhs_nil = b.lams(&[type_u, lm_ty, lmn_ty, lmc_ty], b1);
+        let lrhs_cons = b.lams(
+            &[type_u, lm_ty, lmn_ty, lmc_ty, b3, b.app(list_c, b4)],
+            b.apps(b2, &[b1, b0, b.apps(list_rec_c, &[b5, b4, b3, b2, b0])]),
+        );
+        b.add_inductive(
+            &[IndTypeSpec {
+                name: list,
+                lparams: vec![u],
+                ty: b.forall(type_u, type_u),
+                num_params: 1,
+                num_indices: 0,
+                all: vec![list],
+                ctors: vec![nil, cons],
+                num_nested: 0,
+                flags: IndFlags {
+                    is_rec: true,
+                    has_large_elim: true,
+                    ..Default::default()
+                },
+            }],
+            &[
+                CtorSpec {
+                    name: nil,
+                    lparams: vec![u],
+                    ty: b.forall(type_u, list_a),
+                    induct: list,
+                    cidx: 0,
+                    num_params: 1,
+                    num_fields: 0,
+                },
+                CtorSpec {
+                    name: cons,
+                    lparams: vec![u],
+                    ty: b.pis(&[type_u, b0, list_a1], list_a2),
+                    induct: list,
+                    cidx: 1,
+                    num_params: 1,
+                    num_fields: 2,
+                },
+            ],
+            &[RecSpec {
+                name: list_rec,
+                lparams: vec![v, u],
+                ty: lrec_ty,
+                all: vec![list],
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: vec![
+                    RecRuleSpec {
+                        ctor: nil,
+                        nfields: 0,
+                        rhs: lrhs_nil,
+                    },
+                    RecRuleSpec {
+                        ctor: cons,
+                        nfields: 2,
+                        rhs: lrhs_cons,
+                    },
+                ],
+                k: false,
+            }],
+        );
+
+        let array = b.name(&["Array"]);
+        let array_mk = b.name(&["Array", "mk"]);
+        let array_rec = b.name(&["Array", "rec"]);
+        let array_c = b.cnst(array, &[lu]);
+        let array_mk_c = b.cnst(array_mk, &[lu]);
+        let am_ty = b.forall(b.app(array_c, b0), sv);
+        let amin_ty = b.forall(list_a1, b.app(b1, b.apps(array_mk_c, &[b2, b0])));
+        let arec_ty = b.pis(&[type_u, am_ty, amin_ty, b.app(array_c, b2)], b.app(b2, b0));
+        let arhs = b.lams(&[type_u, am_ty, amin_ty, list_a2], b.app(b1, b0));
+        b.add_inductive(
+            &[IndTypeSpec {
+                name: array,
+                lparams: vec![u],
+                ty: b.forall(type_u, type_u),
+                num_params: 1,
+                num_indices: 0,
+                all: vec![array],
+                ctors: vec![array_mk],
+                num_nested: 0,
+                flags: IndFlags {
+                    has_projections: true,
+                    has_eta: true,
+                    has_large_elim: true,
+                    ..Default::default()
+                },
+            }],
+            &[CtorSpec {
+                name: array_mk,
+                lparams: vec![u],
+                ty: b.pis(&[type_u, list_a], b.app(array_c, b1)),
+                induct: array,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 1,
+            }],
+            &[RecSpec {
+                name: array_rec,
+                lparams: vec![v, u],
+                ty: arec_ty,
+                all: vec![array],
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: vec![RecRuleSpec {
+                    ctor: array_mk,
+                    nfields: 1,
+                    rhs: arhs,
+                }],
+                k: false,
+            }],
+        );
+
+        // `UInt8 | mk (val : Nat)` + `UInt8.ofNat`
+        let u8_n = b.name(&["UInt8"]);
+        let u8_mk = b.name(&["UInt8", "mk"]);
+        let u8_rec = b.name(&["UInt8", "rec"]);
+        let u8_of_nat = b.name(&["UInt8", "ofNat"]);
+        let u8_c = b.cnst(u8_n, &[]);
+        let u8_mk_c = b.cnst(u8_mk, &[]);
+        let u8_m = b.forall(u8_c, su);
+        let u8_min = b.forall(nc, b.app(b1, b.app(u8_mk_c, b0)));
+        b.add_inductive(
+            &[IndTypeSpec {
+                name: u8_n,
+                lparams: vec![],
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: vec![u8_n],
+                ctors: vec![u8_mk],
+                num_nested: 0,
+                flags: IndFlags {
+                    has_projections: true,
+                    has_eta: true,
+                    has_large_elim: true,
+                    ..Default::default()
+                },
+            }],
+            &[CtorSpec {
+                name: u8_mk,
+                lparams: vec![],
+                ty: b.forall(nc, u8_c),
+                induct: u8_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+            }],
+            &[RecSpec {
+                name: u8_rec,
+                lparams: vec![u],
+                ty: b.pis(&[u8_m, u8_min, u8_c], b.app(b2, b0)),
+                all: vec![u8_n],
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: vec![RecRuleSpec {
+                    ctor: u8_mk,
+                    nfields: 1,
+                    rhs: b.lams(&[u8_m, u8_min, nc], b.app(b1, b0)),
+                }],
+                k: false,
+            }],
+        );
+        b.add_def(
+            u8_of_nat,
+            &[],
+            b.forall(nc, u8_c),
+            b.lam(nc, b.app(u8_mk_c, b0)),
+            "\"abbrev\"",
+        );
+        let u8_on_c = b.cnst(u8_of_nat, &[]);
+
+        // 0-field `inductive Char : Type 0 | mk : Char` so `src_is_inhabited_type0_decl`
+        // accepts `Char` WITHOUT inspecting `Char.ofNat`.
+        let char_n = b.name(&["Char"]);
+        let char_mk = b.name(&["Char", "mk"]);
+        let char_rec = b.name(&["Char", "rec"]);
+        let char_c = b.cnst(char_n, &[]);
+        let char_mk_c = b.cnst(char_mk, &[]);
+        let ch_m = b.forall(char_c, su);
+        let ch_min = b.app(b0, char_mk_c);
+        b.add_inductive(
+            &[IndTypeSpec {
+                name: char_n,
+                lparams: vec![],
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: vec![char_n],
+                ctors: vec![char_mk],
+                num_nested: 0,
+                flags: IndFlags {
+                    has_projections: true,
+                    has_eta: true,
+                    has_large_elim: true,
+                    ..Default::default()
+                },
+            }],
+            &[CtorSpec {
+                name: char_mk,
+                lparams: vec![],
+                ty: char_c,
+                induct: char_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+            }],
+            &[RecSpec {
+                name: char_rec,
+                lparams: vec![u],
+                ty: b.pis(&[ch_m, ch_min, char_c], b.app(b2, b0)),
+                all: vec![char_n],
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: vec![RecRuleSpec {
+                    ctor: char_mk,
+                    nfields: 0,
+                    rhs: b.lams(&[ch_m, ch_min], b0),
+                }],
+                k: false,
+            }],
+        );
+        match char_of_nat_mode {
+            "absent" => {}
+            "poly_u" => {
+                let con = b.name(&["Char", "ofNat"]);
+                b.add_def(
+                    con,
+                    &[u],
+                    b.forall(nc, char_c),
+                    b.lam(nc, char_mk_c),
+                    "\"abbrev\"",
+                );
+            }
+            "wrong_ret_nat" => {
+                let con = b.name(&["Char", "ofNat"]);
+                b.add_def(con, &[], b.forall(nc, nc), b.lam(nc, b0), "\"abbrev\"");
+            }
+            other => panic!("unknown mode {other}"),
+        }
+
+        let ba = b.name(&["ByteArray"]);
+        let ba_mk = b.name(&["ByteArray", "mk"]);
+        let ba_rec = b.name(&["ByteArray", "rec"]);
+        let ba_c = b.cnst(ba, &[]);
+        let ba_mk_c = b.cnst(ba_mk, &[]);
+        let arr0_u8 = b.app(b.cnst(array, &[0]), u8_c);
+        let ba_m = b.forall(ba_c, su);
+        let ba_min = b.forall(arr0_u8, b.app(b1, b.app(ba_mk_c, b0)));
+        b.add_inductive(
+            &[IndTypeSpec {
+                name: ba,
+                lparams: vec![],
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: vec![ba],
+                ctors: vec![ba_mk],
+                num_nested: 0,
+                flags: IndFlags {
+                    has_projections: true,
+                    has_eta: true,
+                    has_large_elim: true,
+                    ..Default::default()
+                },
+            }],
+            &[CtorSpec {
+                name: ba_mk,
+                lparams: vec![],
+                ty: b.forall(arr0_u8, ba_c),
+                induct: ba,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+            }],
+            &[RecSpec {
+                name: ba_rec,
+                lparams: vec![u],
+                ty: b.pis(&[ba_m, ba_min, ba_c], b.app(b2, b0)),
+                all: vec![ba],
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: vec![RecRuleSpec {
+                    ctor: ba_mk,
+                    nfields: 1,
+                    rhs: b.lams(&[ba_m, ba_min, arr0_u8], b.app(b1, b0)),
+                }],
+                k: false,
+            }],
+        );
+
+        let list0_char = b.app(b.cnst(list, &[0]), char_c);
+        let nil0_u8 = b.app(b.cnst(nil, &[0]), u8_c);
+        let cons0_u8 = b.app(b.cnst(cons, &[0]), u8_c);
+        let arr0_mk_u8 = b.app(b.cnst(array_mk, &[0]), u8_c);
+        let utf8_enc = b.name(&["List", "utf8Encode"]);
+        let target_list = if lit.is_empty() {
+            nil0_u8
+        } else {
+            let n97 = b.nat_val("97");
+            b.apps(cons0_u8, &[b.app(u8_on_c, n97), nil0_u8])
+        };
+        let utf8_enc_val = b.lam(list0_char, b.app(ba_mk_c, b.app(arr0_mk_u8, target_list)));
+        b.add_def(
+            utf8_enc,
+            &[],
+            b.forall(list0_char, ba_c),
+            utf8_enc_val,
+            "\"abbrev\"",
+        );
+
+        let utf8 = b.name(&["ByteArray", "IsValidUTF8"]);
+        let utf8_intro = b.name(&["ByteArray", "IsValidUTF8", "intro"]);
+        let utf8_rec = b.name(&["ByteArray", "IsValidUTF8", "rec"]);
+        let utf8_c = b.cnst(utf8, &[]);
+        let utf8_intro_c = b.cnst(utf8_intro, &[]);
+        let utf8_enc_c = b.cnst(utf8_enc, &[]);
+        let eq1 = b.cnst(eq, &[l1]);
+        let eq_b_enc = b.apps(eq1, &[ba_c, b1, b.app(utf8_enc_c, b0)]);
+        let utf8_b0 = b.app(utf8_c, b0);
+        let utf8_b2 = b.app(utf8_c, b2);
+        let um_ty = b.forall(utf8_b0, prop);
+        let umin_ty = b.pis(
+            &[list0_char, b.apps(eq1, &[ba_c, b2, b.app(utf8_enc_c, b0)])],
+            b.app(b2, b.apps(utf8_intro_c, &[b3, b1, b0])),
+        );
+        b.add_inductive(
+            &[IndTypeSpec {
+                name: utf8,
+                lparams: vec![],
+                ty: b.forall(ba_c, prop),
+                num_params: 1,
+                num_indices: 0,
+                all: vec![utf8],
+                ctors: vec![utf8_intro],
+                num_nested: 0,
+                flags: IndFlags {
+                    is_impredicative: true,
+                    ..Default::default()
+                },
+            }],
+            &[CtorSpec {
+                name: utf8_intro,
+                lparams: vec![],
+                ty: b.pis(&[ba_c, list0_char, eq_b_enc], utf8_b2),
+                induct: utf8,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 2,
+            }],
+            &[RecSpec {
+                name: utf8_rec,
+                lparams: vec![],
+                ty: b.pis(&[ba_c, um_ty, umin_ty, utf8_b2], b.app(b2, b0)),
+                all: vec![utf8],
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: vec![],
+                k: false,
+            }],
+        );
+
+        let string = b.name(&["String"]);
+        let str_of_ba = b.name(&["String", "ofByteArray"]);
+        let str_rec = b.name(&["String", "rec"]);
+        let str_c = b.cnst(string, &[]);
+        let str_of_ba_c = b.cnst(str_of_ba, &[]);
+        let sm_ty = b.forall(str_c, su);
+        let smin_ty = b.pis(&[ba_c, utf8_b0], b.app(b2, b.apps(str_of_ba_c, &[b1, b0])));
+        b.add_inductive(
+            &[IndTypeSpec {
+                name: string,
+                lparams: vec![],
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: vec![string],
+                ctors: vec![str_of_ba],
+                num_nested: 0,
+                flags: IndFlags {
+                    has_projections: true,
+                    has_eta: true,
+                    has_large_elim: true,
+                    ..Default::default()
+                },
+            }],
+            &[CtorSpec {
+                name: str_of_ba,
+                lparams: vec![],
+                ty: b.pis(&[ba_c, utf8_b0], str_c),
+                induct: string,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 2,
+            }],
+            &[RecSpec {
+                name: str_rec,
+                lparams: vec![u],
+                ty: b.pis(&[sm_ty, smin_ty, str_c], b.app(b2, b0)),
+                all: vec![string],
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: vec![RecRuleSpec {
+                    ctor: str_of_ba,
+                    nfields: 2,
+                    rhs: b.lams(&[sm_ty, smin_ty, ba_c, utf8_b0], b.apps(b2, &[b1, b0])),
+                }],
+                k: false,
+            }],
+        );
+        let use_s = b.name(&["useStr"]);
+        b.add_def(use_s, &[], str_c, b.str_val(lit), "\"abbrev\"");
+        b.finish()
+    };
+
+    assert_rejected_all(
+        "issue589_poly_char_of_nat_nonempty_rejected_no_panic",
+        &build("poly_u", "a"),
+        Some("INVALID_STRING"),
+    );
+    assert_rejected_all(
+        "issue589_wrong_ret_char_of_nat_nonempty_rejected",
+        &build("wrong_ret_nat", "a"),
+        Some("INVALID_STRING"),
+    );
+    assert_accepted_all(
+        "issue589_absent_char_of_nat_empty_str_accepted",
+        &build("absent", ""),
+    );
+    assert_accepted_all(
+        "issue589_poly_char_of_nat_empty_str_skips_char_of_nat",
+        &build("poly_u", ""),
+    );
+}
+
+#[test]
+fn issue589_reducible_transparency_string_lit_witness_and_no_cache_pollution() {
+    use sieve::arena::intern::ExprInput;
+    use sieve::kernel::{LocalCtx, TransparencyMode, V2Session};
+    use sieve::types::{LevelId, NameId};
+
+    // Build a canonical 2-field `ByteArray.IsValidUTF8.intro` arena where `List.utf8Encode`
+    // is a `Regular(1)` definition (NOT `abbrev`) so under `TransparencyMode::Reducible` it
+    // does NOT unfold in user queries, while Ring 0 `verify_string_lit_utf8_witness` MUST
+    // still unfold it under isolated `TransparencyMode::All` without polluting the caller's
+    // warm `Memo`/`EqCache`.
+    let b = ExportBuilder::new(true);
+    let (nat, _zero, _succ, _nrec) = b.add_nat();
+    let (eq, _refl, _erec) = b.add_eq();
+    let l1 = b.l_succ(0);
+    let type0 = b.sort(l1);
+    let prop = b.sort(0);
+    let u = b.name(&["u"]);
+    let v = b.name(&["v"]);
+    let lu = b.l_param(u);
+    let lv = b.l_param(v);
+    let su = b.sort(lu);
+    let sv = b.sort(lv);
+    let type_u = b.sort(b.l_succ(lu));
+    let nc = b.cnst(nat, &[]);
+    let b0 = b.bvar(0);
+    let b1 = b.bvar(1);
+    let b2 = b.bvar(2);
+    let b3 = b.bvar(3);
+    let b4 = b.bvar(4);
+    let b5 = b.bvar(5);
+
+    let list = b.name(&["List"]);
+    let nil = b.name(&["List", "nil"]);
+    let cons = b.name(&["List", "cons"]);
+    let list_rec = b.name(&["List", "rec"]);
+    let list_c = b.cnst(list, &[lu]);
+    let nil_c = b.cnst(nil, &[lu]);
+    let cons_c = b.cnst(cons, &[lu]);
+    let list_rec_c = b.cnst(list_rec, &[lv, lu]);
+    let list_a = b.app(list_c, b0);
+    let list_a1 = b.app(list_c, b1);
+    let list_a2 = b.app(list_c, b2);
+    let list_a3 = b.app(list_c, b3);
+    let lm_ty = b.forall(list_a, sv);
+    let lmn_ty = b.app(b0, b.app(nil_c, b1));
+    let lmc_ty = b.pis(
+        &[b2, list_a3, b.app(b3, b0)],
+        b.app(b4, b.apps(cons_c, &[b5, b2, b1])),
+    );
+    b.add_inductive(
+        &[IndTypeSpec {
+            name: list,
+            lparams: vec![u],
+            ty: b.forall(type_u, type_u),
+            num_params: 1,
+            num_indices: 0,
+            all: vec![list],
+            ctors: vec![nil, cons],
+            num_nested: 0,
+            flags: IndFlags {
+                is_rec: true,
+                has_large_elim: true,
+                ..Default::default()
+            },
+        }],
+        &[
+            CtorSpec {
+                name: nil,
+                lparams: vec![u],
+                ty: b.forall(type_u, list_a),
+                induct: list,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 0,
+            },
+            CtorSpec {
+                name: cons,
+                lparams: vec![u],
+                ty: b.pis(&[type_u, b0, list_a1], list_a2),
+                induct: list,
+                cidx: 1,
+                num_params: 1,
+                num_fields: 2,
+            },
+        ],
+        &[RecSpec {
+            name: list_rec,
+            lparams: vec![v, u],
+            ty: b.pis(&[type_u, lm_ty, lmn_ty, lmc_ty, list_a3], b.app(b3, b0)),
+            all: vec![list],
+            num_params: 1,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 2,
+            rules: vec![
+                RecRuleSpec {
+                    ctor: nil,
+                    nfields: 0,
+                    rhs: b.lams(&[type_u, lm_ty, lmn_ty, lmc_ty], b1),
+                },
+                RecRuleSpec {
+                    ctor: cons,
+                    nfields: 2,
+                    rhs: b.lams(
+                        &[type_u, lm_ty, lmn_ty, lmc_ty, b3, b.app(list_c, b4)],
+                        b.apps(b2, &[b1, b0, b.apps(list_rec_c, &[b5, b4, b3, b2, b0])]),
+                    ),
+                },
+            ],
+            k: false,
+        }],
+    );
+
+    let array = b.name(&["Array"]);
+    let array_mk = b.name(&["Array", "mk"]);
+    let array_rec = b.name(&["Array", "rec"]);
+    let array_c = b.cnst(array, &[lu]);
+    let array_mk_c = b.cnst(array_mk, &[lu]);
+    let am_ty = b.forall(b.app(array_c, b0), sv);
+    let amin_ty = b.forall(list_a1, b.app(b1, b.apps(array_mk_c, &[b2, b0])));
+    b.add_inductive(
+        &[IndTypeSpec {
+            name: array,
+            lparams: vec![u],
+            ty: b.forall(type_u, type_u),
+            num_params: 1,
+            num_indices: 0,
+            all: vec![array],
+            ctors: vec![array_mk],
+            num_nested: 0,
+            flags: IndFlags {
+                has_projections: true,
+                has_eta: true,
+                has_large_elim: true,
+                ..Default::default()
+            },
+        }],
+        &[CtorSpec {
+            name: array_mk,
+            lparams: vec![u],
+            ty: b.pis(&[type_u, list_a], b.app(array_c, b1)),
+            induct: array,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 1,
+        }],
+        &[RecSpec {
+            name: array_rec,
+            lparams: vec![v, u],
+            ty: b.pis(&[type_u, am_ty, amin_ty, b.app(array_c, b2)], b.app(b2, b0)),
+            all: vec![array],
+            num_params: 1,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: vec![RecRuleSpec {
+                ctor: array_mk,
+                nfields: 1,
+                rhs: b.lams(&[type_u, am_ty, amin_ty, list_a2], b.app(b1, b0)),
+            }],
+            k: false,
+        }],
+    );
+
+    let make_nat_wrap = |nm_str: &str| -> (u32, u32) {
+        let nm = b.name(&[nm_str]);
+        let mk = b.name(&[nm_str, "mk"]);
+        let rec = b.name(&[nm_str, "rec"]);
+        let of_nat = b.name(&[nm_str, "ofNat"]);
+        let nm_c = b.cnst(nm, &[]);
+        let mk_c = b.cnst(mk, &[]);
+        let m_ty = b.forall(nm_c, su);
+        let min_ty = b.forall(nc, b.app(b1, b.app(mk_c, b0)));
+        b.add_inductive(
+            &[IndTypeSpec {
+                name: nm,
+                lparams: vec![],
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: vec![nm],
+                ctors: vec![mk],
+                num_nested: 0,
+                flags: IndFlags {
+                    has_projections: true,
+                    has_eta: true,
+                    has_large_elim: true,
+                    ..Default::default()
+                },
+            }],
+            &[CtorSpec {
+                name: mk,
+                lparams: vec![],
+                ty: b.forall(nc, nm_c),
+                induct: nm,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+            }],
+            &[RecSpec {
+                name: rec,
+                lparams: vec![u],
+                ty: b.pis(&[m_ty, min_ty, nm_c], b.app(b2, b0)),
+                all: vec![nm],
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: vec![RecRuleSpec {
+                    ctor: mk,
+                    nfields: 1,
+                    rhs: b.lams(&[m_ty, min_ty, nc], b.app(b1, b0)),
+                }],
+                k: false,
+            }],
+        );
+        b.add_def(
+            of_nat,
+            &[],
+            b.forall(nc, nm_c),
+            b.lam(nc, b.app(mk_c, b0)),
+            "\"abbrev\"",
+        );
+        (nm, of_nat)
+    };
+    let (u8_n, u8_of_nat) = make_nat_wrap("UInt8");
+    let (char_n, _char_of_nat) = make_nat_wrap("Char");
+    let u8_c = b.cnst(u8_n, &[]);
+    let char_c = b.cnst(char_n, &[]);
+    let u8_on_c = b.cnst(u8_of_nat, &[]);
+
+    let ba = b.name(&["ByteArray"]);
+    let ba_mk = b.name(&["ByteArray", "mk"]);
+    let ba_rec = b.name(&["ByteArray", "rec"]);
+    let ba_c = b.cnst(ba, &[]);
+    let ba_mk_c = b.cnst(ba_mk, &[]);
+    let arr0_u8 = b.app(b.cnst(array, &[0]), u8_c);
+    let ba_m = b.forall(ba_c, su);
+    let ba_min = b.forall(arr0_u8, b.app(b1, b.app(ba_mk_c, b0)));
+    b.add_inductive(
+        &[IndTypeSpec {
+            name: ba,
+            lparams: vec![],
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: vec![ba],
+            ctors: vec![ba_mk],
+            num_nested: 0,
+            flags: IndFlags {
+                has_projections: true,
+                has_eta: true,
+                has_large_elim: true,
+                ..Default::default()
+            },
+        }],
+        &[CtorSpec {
+            name: ba_mk,
+            lparams: vec![],
+            ty: b.forall(arr0_u8, ba_c),
+            induct: ba,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+        }],
+        &[RecSpec {
+            name: ba_rec,
+            lparams: vec![u],
+            ty: b.pis(&[ba_m, ba_min, ba_c], b.app(b2, b0)),
+            all: vec![ba],
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: vec![RecRuleSpec {
+                ctor: ba_mk,
+                nfields: 1,
+                rhs: b.lams(&[ba_m, ba_min, arr0_u8], b.app(b1, b0)),
+            }],
+            k: false,
+        }],
+    );
+
+    let list0_char = b.app(b.cnst(list, &[0]), char_c);
+    let nil0_u8 = b.app(b.cnst(nil, &[0]), u8_c);
+    let cons0_u8 = b.app(b.cnst(cons, &[0]), u8_c);
+    let arr0_mk_u8 = b.app(b.cnst(array_mk, &[0]), u8_c);
+    let n97 = b.nat_val("97");
+    let list_a_only = b.apps(cons0_u8, &[b.app(u8_on_c, n97), nil0_u8]);
+    let utf8_enc = b.name(&["List", "utf8Encode"]);
+    // `Regular(1)` hints: MUST NOT unfold under `TransparencyMode::Reducible`!
+    b.add_def(
+        utf8_enc,
+        &[],
+        b.forall(list0_char, ba_c),
+        b.lam(list0_char, b.app(ba_mk_c, b.app(arr0_mk_u8, list_a_only))),
+        "{\"regular\":1}",
+    );
+
+    let utf8 = b.name(&["ByteArray", "IsValidUTF8"]);
+    let utf8_intro = b.name(&["ByteArray", "IsValidUTF8", "intro"]);
+    let utf8_rec = b.name(&["ByteArray", "IsValidUTF8", "rec"]);
+    let utf8_c = b.cnst(utf8, &[]);
+    let utf8_intro_c = b.cnst(utf8_intro, &[]);
+    let utf8_enc_c = b.cnst(utf8_enc, &[]);
+    let eq1 = b.cnst(eq, &[l1]);
+    let eq_b_enc = b.apps(eq1, &[ba_c, b1, b.app(utf8_enc_c, b0)]);
+    let utf8_b0 = b.app(utf8_c, b0);
+    let utf8_b2 = b.app(utf8_c, b2);
+    let um_ty = b.forall(utf8_b0, prop);
+    let umin_ty = b.pis(
+        &[list0_char, b.apps(eq1, &[ba_c, b2, b.app(utf8_enc_c, b0)])],
+        b.app(b2, b.apps(utf8_intro_c, &[b3, b1, b0])),
+    );
+    b.add_inductive(
+        &[IndTypeSpec {
+            name: utf8,
+            lparams: vec![],
+            ty: b.forall(ba_c, prop),
+            num_params: 1,
+            num_indices: 0,
+            all: vec![utf8],
+            ctors: vec![utf8_intro],
+            num_nested: 0,
+            flags: IndFlags {
+                is_impredicative: true,
+                ..Default::default()
+            },
+        }],
+        &[CtorSpec {
+            name: utf8_intro,
+            lparams: vec![],
+            ty: b.pis(&[ba_c, list0_char, eq_b_enc], utf8_b2),
+            induct: utf8,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 2,
+        }],
+        &[RecSpec {
+            name: utf8_rec,
+            lparams: vec![],
+            ty: b.pis(&[ba_c, um_ty, umin_ty, utf8_b2], b.app(b2, b0)),
+            all: vec![utf8],
+            num_params: 1,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: vec![],
+            k: false,
+        }],
+    );
+
+    let string = b.name(&["String"]);
+    let str_of_ba = b.name(&["String", "ofByteArray"]);
+    let str_rec = b.name(&["String", "rec"]);
+    let str_c = b.cnst(string, &[]);
+    let str_of_ba_c = b.cnst(str_of_ba, &[]);
+    let sm_ty = b.forall(str_c, su);
+    let smin_ty = b.pis(&[ba_c, utf8_b0], b.app(b2, b.apps(str_of_ba_c, &[b1, b0])));
+    b.add_inductive(
+        &[IndTypeSpec {
+            name: string,
+            lparams: vec![],
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: vec![string],
+            ctors: vec![str_of_ba],
+            num_nested: 0,
+            flags: IndFlags {
+                has_projections: true,
+                has_eta: true,
+                has_large_elim: true,
+                ..Default::default()
+            },
+        }],
+        &[CtorSpec {
+            name: str_of_ba,
+            lparams: vec![],
+            ty: b.pis(&[ba_c, utf8_b0], str_c),
+            induct: string,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 2,
+        }],
+        &[RecSpec {
+            name: str_rec,
+            lparams: vec![u],
+            ty: b.pis(&[sm_ty, smin_ty, str_c], b.app(b2, b0)),
+            all: vec![string],
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: vec![RecRuleSpec {
+                ctor: str_of_ba,
+                nfields: 2,
+                rhs: b.lams(&[sm_ty, smin_ty, ba_c, utf8_b0], b.apps(b2, &[b1, b0])),
+            }],
+            k: false,
+        }],
+    );
+
+    let ndjson = b.finish();
+    let mut arena = parse_ndjson(ndjson.as_bytes()).expect("parse reducible witness arena");
+    let (sess_res, _) = V2Session::from_arena(&arena, CheckConfig::default());
+    let mut session = sess_res.expect("base arena must verify");
+    let mut tx = session.begin_tx(&mut arena);
+
+    let intern_path = |a: &mut sieve::arena::intern::GlobalArena, segs: &[&str]| -> NameId {
+        let mut cur = NameId::ANONYMOUS;
+        for &s in segs {
+            cur = a.intern_name_str(cur, s);
+        }
+        cur
+    };
+    let n_str = intern_path(tx.arena_mut(), &["String"]);
+    let n_char = intern_path(tx.arena_mut(), &["Char"]);
+    let n_char_on = intern_path(tx.arena_mut(), &["Char", "ofNat"]);
+    let n_u8 = intern_path(tx.arena_mut(), &["UInt8"]);
+    let n_u8_on = intern_path(tx.arena_mut(), &["UInt8", "ofNat"]);
+    let n_nil = intern_path(tx.arena_mut(), &["List", "nil"]);
+    let n_cons = intern_path(tx.arena_mut(), &["List", "cons"]);
+    let n_arr_mk = intern_path(tx.arena_mut(), &["Array", "mk"]);
+    let n_ba_mk = intern_path(tx.arena_mut(), &["ByteArray", "mk"]);
+    let n_enc = intern_path(tx.arena_mut(), &["List", "utf8Encode"]);
+
+    let e_str_ty = tx.arena_mut().intern_const(n_str, &[]);
+    let e_lit_a = tx.arena_mut().intern_expr(ExprInput::LitStr("a"));
+    let e_char = tx.arena_mut().intern_const(n_char, &[]);
+    let e_char_on = tx.arena_mut().intern_const(n_char_on, &[]);
+    let e_u8 = tx.arena_mut().intern_const(n_u8, &[]);
+    let e_u8_on = tx.arena_mut().intern_const(n_u8_on, &[]);
+    let e_nil0 = tx.arena_mut().intern_const(n_nil, &[LevelId::ZERO]);
+    let e_cons0 = tx.arena_mut().intern_const(n_cons, &[LevelId::ZERO]);
+    let e_arr_mk0 = tx.arena_mut().intern_const(n_arr_mk, &[LevelId::ZERO]);
+    let e_ba_mk = tx.arena_mut().intern_const(n_ba_mk, &[]);
+    let e_enc = tx.arena_mut().intern_const(n_enc, &[]);
+    let e_97 = tx.arena_mut().intern_nat_u64(97);
+
+    let e_ch97 = tx.arena_mut().intern_app(e_char_on, e_97);
+    let e_nil_ch = tx.arena_mut().intern_app(e_nil0, e_char);
+    let e_cons_ch = tx.arena_mut().intern_app(e_cons0, e_char);
+    let e_cons_ch_a = tx.arena_mut().intern_app(e_cons_ch, e_ch97);
+    let e_chars = tx.arena_mut().intern_app(e_cons_ch_a, e_nil_ch);
+    let e_lhs = tx.arena_mut().intern_app(e_enc, e_chars);
+
+    let e_b97 = tx.arena_mut().intern_app(e_u8_on, e_97);
+    let e_nil_u8 = tx.arena_mut().intern_app(e_nil0, e_u8);
+    let e_cons_u8 = tx.arena_mut().intern_app(e_cons0, e_u8);
+    let e_cons_u8_a = tx.arena_mut().intern_app(e_cons_u8, e_b97);
+    let e_bytes = tx.arena_mut().intern_app(e_cons_u8_a, e_nil_u8);
+    let e_arr_u8 = tx.arena_mut().intern_app(e_arr_mk0, e_u8);
+    let e_arr_bytes = tx.arena_mut().intern_app(e_arr_u8, e_bytes);
+    let e_rhs = tx.arena_mut().intern_app(e_ba_mk, e_arr_bytes);
+
+    let empty_ctx = LocalCtx::new();
+    tx.set_transparency(TransparencyMode::Reducible);
+
+    // 1. Typing `"a"` under `TransparencyMode::Reducible` MUST succeed by running the Ring 0
+    //    witness check in isolated `TransparencyMode::All`.
+    let got_ty = tx
+        .infer_expr(&empty_ctx, e_lit_a, &[])
+        .expect("infer_expr on string literal must succeed under TransparencyMode::Reducible");
+    assert!(
+        tx.is_def_eq(&empty_ctx, got_ty, e_str_ty, &[]).unwrap(),
+        "inferred type of \"a\" must be String"
+    );
+
+    // 2. Immediately afterwards on the SAME warm `V2Transaction` Heap under `Reducible`,
+    //    `List.utf8Encode [Char.ofNat 97]` MUST NOT unfold (zero `Memo`/`EqCache` pollution!).
+    assert!(
+        !tx.is_def_eq(&empty_ctx, e_lhs, e_rhs, &[]).unwrap(),
+        "Regular(1) List.utf8Encode must remain opaque under TransparencyMode::Reducible after string literal check"
+    );
+    let wh = tx.whnf(&empty_ctx, e_lhs, &[]).unwrap();
+    let mut wh_head = wh;
+    while tx.arena().get_expr(wh_head).tag == sieve::types::ExprTag::App {
+        wh_head = sieve::types::ExprId(tx.arena().get_expr(wh_head).a);
+    }
+    let head_node = tx.arena().get_expr(wh_head);
+    assert!(
+        head_node.tag == sieve::types::ExprTag::Const && head_node.a == n_enc.0,
+        "whnf under TransparencyMode::Reducible must keep head List.utf8Encode (not polluted All-transparency memo)"
+    );
+
+    // 3. Switching to `TransparencyMode::All` unfolds `List.utf8Encode` and proves `e_lhs ≡ e_rhs`.
+    tx.set_transparency(TransparencyMode::All);
+    assert!(
+        tx.is_def_eq(&empty_ctx, e_lhs, e_rhs, &[]).unwrap(),
+        "List.utf8Encode must unfold under TransparencyMode::All"
+    );
+}

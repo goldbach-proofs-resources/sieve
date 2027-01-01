@@ -3380,3 +3380,616 @@ fn pr551_ndjson_audit_receipt_parity_unsafe_sorry_and_post_error_decls() {
         "post-decline targets must appear in receipt: {targets3:?}"
     );
 }
+
+#[test]
+fn e2e_issue586_forged_utf8_rejected_ndjson_kproof_and_daemon() {
+    use sieve::arena::intern::GlobalArena;
+    use sieve::arena::names::NameRef;
+    use sieve::parse::ndjson::parse_ndjson;
+    use sieve::types::{BinderInfo, Decl, ExprId, ExprTag, LevelNode};
+
+    fn encode_var_u64(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    // Exact Issue #586 NDJSON PoC: axiom-free `exploit : False` via forged
+    // `inductive ByteArray.IsValidUTF8 (b : ByteArray) : Prop | intro (h : False)` + `"a"`.
+    let poc_ndjson = concat!(
+        "{\"meta\":{\"exporter\":{\"name\":\"lean4export\",\"version\":\"3.2.0\"},\"format\":{\"version\":\"3.2.0\"}}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"u\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"u_1\"}}\n",
+        "{\"il\":1,\"succ\":0}\n",
+        "{\"il\":2,\"param\":1}\n",
+        "{\"il\":3,\"param\":2}\n",
+        "{\"il\":4,\"succ\":2}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"ie\":1,\"sort\":1}\n",
+        "{\"ie\":2,\"sort\":2}\n",
+        "{\"ie\":3,\"sort\":3}\n",
+        "{\"ie\":4,\"sort\":4}\n",
+        "{\"ie\":5,\"bvar\":0}\n",
+        "{\"ie\":6,\"bvar\":1}\n",
+        "{\"ie\":7,\"bvar\":2}\n",
+        "{\"ie\":8,\"bvar\":3}\n",
+        "{\"ie\":9,\"bvar\":4}\n",
+        "{\"ie\":10,\"bvar\":5}\n",
+        "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"motive\"}}\n",
+        "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"t\"}}\n",
+        "{\"in\":5,\"str\":{\"pre\":0,\"str\":\"a\"}}\n",
+        "{\"in\":6,\"str\":{\"pre\":0,\"str\":\"x\"}}\n",
+        "{\"in\":7,\"str\":{\"pre\":0,\"str\":\"False\"}}\n",
+        "{\"in\":8,\"str\":{\"pre\":7,\"str\":\"rec\"}}\n",
+        "{\"ie\":11,\"const\":{\"name\":7,\"us\":[]}}\n",
+        "{\"ie\":12,\"forallE\":{\"name\":4,\"type\":11,\"body\":2,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":13,\"app\":{\"fn\":6,\"arg\":5}}\n",
+        "{\"ie\":14,\"forallE\":{\"name\":4,\"type\":11,\"body\":13,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":15,\"forallE\":{\"name\":3,\"type\":12,\"body\":14,\"binderInfo\":\"implicit\"}}\n",
+        "{\"inductive\":{\"types\":[{\"name\":7,\"levelParams\":[],\"type\":0,\"numParams\":0,\"numIndices\":0,\"all\":[7],\"ctors\":[],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isImpredicative\":false,\"isK\":false,\"hasProjections\":false,\"hasEta\":false,\"hasLargeElim\":true}],\"ctors\":[],\"recs\":[{\"name\":8,\"levelParams\":[1],\"type\":15,\"all\":[7],\"numParams\":0,\"numIndices\":0,\"numMotives\":1,\"numMinors\":0,\"rules\":[],\"k\":false,\"isUnsafe\":false}]}}\n",
+        "{\"in\":9,\"str\":{\"pre\":0,\"str\":\"List\"}}\n",
+        "{\"in\":10,\"str\":{\"pre\":9,\"str\":\"nil\"}}\n",
+        "{\"in\":11,\"str\":{\"pre\":9,\"str\":\"cons\"}}\n",
+        "{\"in\":12,\"str\":{\"pre\":9,\"str\":\"rec\"}}\n",
+        "{\"in\":13,\"str\":{\"pre\":0,\"str\":\"head\"}}\n",
+        "{\"in\":14,\"str\":{\"pre\":0,\"str\":\"tail\"}}\n",
+        "{\"in\":15,\"str\":{\"pre\":0,\"str\":\"tail_ih\"}}\n",
+        "{\"ie\":16,\"forallE\":{\"name\":5,\"type\":4,\"body\":4,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":17,\"const\":{\"name\":9,\"us\":[2]}}\n",
+        "{\"ie\":18,\"app\":{\"fn\":17,\"arg\":5}}\n",
+        "{\"ie\":19,\"app\":{\"fn\":17,\"arg\":6}}\n",
+        "{\"ie\":20,\"app\":{\"fn\":17,\"arg\":7}}\n",
+        "{\"ie\":21,\"app\":{\"fn\":17,\"arg\":8}}\n",
+        "{\"ie\":22,\"app\":{\"fn\":17,\"arg\":9}}\n",
+        "{\"ie\":23,\"forallE\":{\"name\":5,\"type\":4,\"body\":18,\"binderInfo\":\"implicit\"}}\n",
+        "{\"ie\":24,\"forallE\":{\"name\":14,\"type\":19,\"body\":20,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":25,\"forallE\":{\"name\":13,\"type\":5,\"body\":24,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":26,\"forallE\":{\"name\":5,\"type\":4,\"body\":25,\"binderInfo\":\"implicit\"}}\n",
+        "{\"ie\":27,\"const\":{\"name\":10,\"us\":[2]}}\n",
+        "{\"ie\":28,\"const\":{\"name\":11,\"us\":[2]}}\n",
+        "{\"ie\":29,\"forallE\":{\"name\":4,\"type\":18,\"body\":3,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":30,\"app\":{\"fn\":27,\"arg\":6}}\n",
+        "{\"ie\":31,\"app\":{\"fn\":5,\"arg\":30}}\n",
+        "{\"ie\":32,\"app\":{\"fn\":28,\"arg\":10}}\n",
+        "{\"ie\":33,\"app\":{\"fn\":32,\"arg\":7}}\n",
+        "{\"ie\":34,\"app\":{\"fn\":33,\"arg\":6}}\n",
+        "{\"ie\":35,\"app\":{\"fn\":9,\"arg\":34}}\n",
+        "{\"ie\":36,\"app\":{\"fn\":8,\"arg\":5}}\n",
+        "{\"ie\":37,\"forallE\":{\"name\":15,\"type\":36,\"body\":35,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":38,\"forallE\":{\"name\":14,\"type\":21,\"body\":37,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":39,\"forallE\":{\"name\":13,\"type\":7,\"body\":38,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":40,\"app\":{\"fn\":8,\"arg\":5}}\n",
+        "{\"ie\":41,\"forallE\":{\"name\":4,\"type\":21,\"body\":40,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":42,\"forallE\":{\"name\":11,\"type\":39,\"body\":41,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":43,\"forallE\":{\"name\":10,\"type\":31,\"body\":42,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":44,\"forallE\":{\"name\":3,\"type\":29,\"body\":43,\"binderInfo\":\"implicit\"}}\n",
+        "{\"ie\":45,\"forallE\":{\"name\":5,\"type\":4,\"body\":44,\"binderInfo\":\"implicit\"}}\n",
+        "{\"ie\":46,\"lam\":{\"name\":11,\"type\":39,\"body\":6,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":47,\"lam\":{\"name\":10,\"type\":31,\"body\":46,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":48,\"lam\":{\"name\":3,\"type\":29,\"body\":47,\"binderInfo\":\"implicit\"}}\n",
+        "{\"ie\":49,\"lam\":{\"name\":5,\"type\":4,\"body\":48,\"binderInfo\":\"implicit\"}}\n",
+        "{\"ie\":50,\"const\":{\"name\":12,\"us\":[3,2]}}\n",
+        "{\"ie\":51,\"app\":{\"fn\":50,\"arg\":10}}\n",
+        "{\"ie\":52,\"app\":{\"fn\":51,\"arg\":9}}\n",
+        "{\"ie\":53,\"app\":{\"fn\":52,\"arg\":8}}\n",
+        "{\"ie\":54,\"app\":{\"fn\":53,\"arg\":7}}\n",
+        "{\"ie\":55,\"app\":{\"fn\":54,\"arg\":5}}\n",
+        "{\"ie\":56,\"app\":{\"fn\":7,\"arg\":6}}\n",
+        "{\"ie\":57,\"app\":{\"fn\":56,\"arg\":5}}\n",
+        "{\"ie\":58,\"app\":{\"fn\":57,\"arg\":55}}\n",
+        "{\"ie\":59,\"lam\":{\"name\":14,\"type\":22,\"body\":58,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":60,\"lam\":{\"name\":13,\"type\":8,\"body\":59,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":61,\"lam\":{\"name\":11,\"type\":39,\"body\":60,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":62,\"lam\":{\"name\":10,\"type\":31,\"body\":61,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":63,\"lam\":{\"name\":3,\"type\":29,\"body\":62,\"binderInfo\":\"implicit\"}}\n",
+        "{\"ie\":64,\"lam\":{\"name\":5,\"type\":4,\"body\":63,\"binderInfo\":\"implicit\"}}\n",
+        "{\"inductive\":{\"types\":[{\"name\":9,\"levelParams\":[1],\"type\":16,\"numParams\":1,\"numIndices\":0,\"all\":[9],\"ctors\":[10,11],\"numNested\":0,\"isRec\":true,\"isUnsafe\":false,\"isImpredicative\":false,\"isK\":false,\"hasProjections\":false,\"hasEta\":false,\"hasLargeElim\":true}],\"ctors\":[{\"name\":10,\"levelParams\":[1],\"type\":23,\"induct\":9,\"cidx\":0,\"numParams\":1,\"numFields\":0,\"isUnsafe\":false},{\"name\":11,\"levelParams\":[1],\"type\":26,\"induct\":9,\"cidx\":1,\"numParams\":1,\"numFields\":2,\"isUnsafe\":false}],\"recs\":[{\"name\":12,\"levelParams\":[2,1],\"type\":45,\"all\":[9],\"numParams\":1,\"numIndices\":0,\"numMotives\":1,\"numMinors\":2,\"rules\":[{\"ctor\":10,\"nfields\":0,\"rhs\":49},{\"ctor\":11,\"nfields\":2,\"rhs\":64}],\"k\":false,\"isUnsafe\":false}]}}\n",
+        "{\"in\":16,\"str\":{\"pre\":0,\"str\":\"Array\"}}\n",
+        "{\"in\":17,\"str\":{\"pre\":16,\"str\":\"mk\"}}\n",
+        "{\"in\":18,\"str\":{\"pre\":16,\"str\":\"rec\"}}\n",
+        "{\"in\":19,\"str\":{\"pre\":0,\"str\":\"toList\"}}\n",
+        "{\"ie\":65,\"const\":{\"name\":16,\"us\":[2]}}\n",
+        "{\"ie\":66,\"app\":{\"fn\":65,\"arg\":5}}\n",
+        "{\"ie\":67,\"app\":{\"fn\":65,\"arg\":6}}\n",
+        "{\"ie\":68,\"app\":{\"fn\":65,\"arg\":7}}\n",
+        "{\"ie\":69,\"forallE\":{\"name\":19,\"type\":18,\"body\":67,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":70,\"forallE\":{\"name\":5,\"type\":4,\"body\":69,\"binderInfo\":\"implicit\"}}\n",
+        "{\"ie\":71,\"const\":{\"name\":17,\"us\":[2]}}\n",
+        "{\"ie\":72,\"forallE\":{\"name\":4,\"type\":66,\"body\":3,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":73,\"app\":{\"fn\":71,\"arg\":7}}\n",
+        "{\"ie\":74,\"app\":{\"fn\":73,\"arg\":5}}\n",
+        "{\"ie\":75,\"app\":{\"fn\":6,\"arg\":74}}\n",
+        "{\"ie\":76,\"forallE\":{\"name\":19,\"type\":19,\"body\":75,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":77,\"app\":{\"fn\":7,\"arg\":5}}\n",
+        "{\"ie\":78,\"forallE\":{\"name\":4,\"type\":68,\"body\":77,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":79,\"forallE\":{\"name\":6,\"type\":76,\"body\":78,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":80,\"forallE\":{\"name\":3,\"type\":72,\"body\":79,\"binderInfo\":\"implicit\"}}\n",
+        "{\"ie\":81,\"forallE\":{\"name\":5,\"type\":4,\"body\":80,\"binderInfo\":\"implicit\"}}\n",
+        "{\"ie\":82,\"app\":{\"fn\":6,\"arg\":5}}\n",
+        "{\"ie\":83,\"lam\":{\"name\":19,\"type\":20,\"body\":82,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":84,\"lam\":{\"name\":6,\"type\":76,\"body\":83,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":85,\"lam\":{\"name\":3,\"type\":72,\"body\":84,\"binderInfo\":\"implicit\"}}\n",
+        "{\"ie\":86,\"lam\":{\"name\":5,\"type\":4,\"body\":85,\"binderInfo\":\"implicit\"}}\n",
+        "{\"inductive\":{\"types\":[{\"name\":16,\"levelParams\":[1],\"type\":16,\"numParams\":1,\"numIndices\":0,\"all\":[16],\"ctors\":[17],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isImpredicative\":false,\"isK\":false,\"hasProjections\":true,\"hasEta\":true,\"hasLargeElim\":true}],\"ctors\":[{\"name\":17,\"levelParams\":[1],\"type\":70,\"induct\":16,\"cidx\":0,\"numParams\":1,\"numFields\":1,\"isUnsafe\":false}],\"recs\":[{\"name\":18,\"levelParams\":[2,1],\"type\":81,\"all\":[16],\"numParams\":1,\"numIndices\":0,\"numMotives\":1,\"numMinors\":1,\"rules\":[{\"ctor\":17,\"nfields\":1,\"rhs\":86}],\"k\":false,\"isUnsafe\":false}]}}\n",
+        "{\"in\":20,\"str\":{\"pre\":0,\"str\":\"UInt8\"}}\n",
+        "{\"in\":21,\"str\":{\"pre\":20,\"str\":\"mk\"}}\n",
+        "{\"in\":22,\"str\":{\"pre\":20,\"str\":\"rec\"}}\n",
+        "{\"ie\":87,\"const\":{\"name\":20,\"us\":[]}}\n",
+        "{\"ie\":88,\"const\":{\"name\":21,\"us\":[]}}\n",
+        "{\"ie\":89,\"forallE\":{\"name\":4,\"type\":87,\"body\":2,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":90,\"app\":{\"fn\":5,\"arg\":88}}\n",
+        "{\"ie\":91,\"app\":{\"fn\":7,\"arg\":5}}\n",
+        "{\"ie\":92,\"forallE\":{\"name\":4,\"type\":87,\"body\":91,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":93,\"forallE\":{\"name\":6,\"type\":90,\"body\":92,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":94,\"forallE\":{\"name\":3,\"type\":89,\"body\":93,\"binderInfo\":\"implicit\"}}\n",
+        "{\"ie\":95,\"lam\":{\"name\":6,\"type\":90,\"body\":5,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":96,\"lam\":{\"name\":3,\"type\":89,\"body\":95,\"binderInfo\":\"implicit\"}}\n",
+        "{\"inductive\":{\"types\":[{\"name\":20,\"levelParams\":[],\"type\":1,\"numParams\":0,\"numIndices\":0,\"all\":[20],\"ctors\":[21],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isImpredicative\":false,\"isK\":false,\"hasProjections\":true,\"hasEta\":true,\"hasLargeElim\":true}],\"ctors\":[{\"name\":21,\"levelParams\":[],\"type\":87,\"induct\":20,\"cidx\":0,\"numParams\":0,\"numFields\":0,\"isUnsafe\":false}],\"recs\":[{\"name\":22,\"levelParams\":[1],\"type\":94,\"all\":[20],\"numParams\":0,\"numIndices\":0,\"numMotives\":1,\"numMinors\":1,\"rules\":[{\"ctor\":21,\"nfields\":0,\"rhs\":96}],\"k\":false,\"isUnsafe\":false}]}}\n",
+        "{\"in\":23,\"str\":{\"pre\":0,\"str\":\"ByteArray\"}}\n",
+        "{\"in\":24,\"str\":{\"pre\":23,\"str\":\"mk\"}}\n",
+        "{\"in\":25,\"str\":{\"pre\":23,\"str\":\"rec\"}}\n",
+        "{\"in\":26,\"str\":{\"pre\":0,\"str\":\"data\"}}\n",
+        "{\"ie\":97,\"const\":{\"name\":16,\"us\":[0]}}\n",
+        "{\"ie\":98,\"app\":{\"fn\":97,\"arg\":87}}\n",
+        "{\"ie\":99,\"const\":{\"name\":23,\"us\":[]}}\n",
+        "{\"ie\":100,\"const\":{\"name\":24,\"us\":[]}}\n",
+        "{\"ie\":101,\"forallE\":{\"name\":26,\"type\":98,\"body\":99,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":102,\"forallE\":{\"name\":4,\"type\":99,\"body\":2,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":103,\"app\":{\"fn\":100,\"arg\":5}}\n",
+        "{\"ie\":104,\"app\":{\"fn\":6,\"arg\":103}}\n",
+        "{\"ie\":105,\"forallE\":{\"name\":26,\"type\":98,\"body\":104,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":106,\"app\":{\"fn\":7,\"arg\":5}}\n",
+        "{\"ie\":107,\"forallE\":{\"name\":4,\"type\":99,\"body\":106,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":108,\"forallE\":{\"name\":6,\"type\":105,\"body\":107,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":109,\"forallE\":{\"name\":3,\"type\":102,\"body\":108,\"binderInfo\":\"implicit\"}}\n",
+        "{\"ie\":110,\"app\":{\"fn\":6,\"arg\":5}}\n",
+        "{\"ie\":111,\"lam\":{\"name\":26,\"type\":98,\"body\":110,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":112,\"lam\":{\"name\":6,\"type\":105,\"body\":111,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":113,\"lam\":{\"name\":3,\"type\":102,\"body\":112,\"binderInfo\":\"implicit\"}}\n",
+        "{\"inductive\":{\"types\":[{\"name\":23,\"levelParams\":[],\"type\":1,\"numParams\":0,\"numIndices\":0,\"all\":[23],\"ctors\":[24],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isImpredicative\":false,\"isK\":false,\"hasProjections\":true,\"hasEta\":true,\"hasLargeElim\":true}],\"ctors\":[{\"name\":24,\"levelParams\":[],\"type\":101,\"induct\":23,\"cidx\":0,\"numParams\":0,\"numFields\":1,\"isUnsafe\":false}],\"recs\":[{\"name\":25,\"levelParams\":[1],\"type\":109,\"all\":[23],\"numParams\":0,\"numIndices\":0,\"numMotives\":1,\"numMinors\":1,\"rules\":[{\"ctor\":24,\"nfields\":1,\"rhs\":113}],\"k\":false,\"isUnsafe\":false}]}}\n",
+        "{\"in\":27,\"str\":{\"pre\":23,\"str\":\"IsValidUTF8\"}}\n",
+        "{\"in\":28,\"str\":{\"pre\":27,\"str\":\"intro\"}}\n",
+        "{\"in\":29,\"str\":{\"pre\":27,\"str\":\"rec\"}}\n",
+        "{\"in\":30,\"str\":{\"pre\":0,\"str\":\"b\"}}\n",
+        "{\"in\":31,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
+        "{\"ie\":114,\"forallE\":{\"name\":30,\"type\":99,\"body\":0,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":115,\"const\":{\"name\":27,\"us\":[]}}\n",
+        "{\"ie\":116,\"app\":{\"fn\":115,\"arg\":5}}\n",
+        "{\"ie\":117,\"app\":{\"fn\":115,\"arg\":6}}\n",
+        "{\"ie\":118,\"forallE\":{\"name\":31,\"type\":11,\"body\":117,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":119,\"forallE\":{\"name\":30,\"type\":99,\"body\":118,\"binderInfo\":\"implicit\"}}\n",
+        "{\"ie\":120,\"const\":{\"name\":28,\"us\":[]}}\n",
+        "{\"ie\":121,\"forallE\":{\"name\":4,\"type\":116,\"body\":0,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":122,\"app\":{\"fn\":120,\"arg\":7}}\n",
+        "{\"ie\":123,\"app\":{\"fn\":122,\"arg\":5}}\n",
+        "{\"ie\":124,\"app\":{\"fn\":6,\"arg\":123}}\n",
+        "{\"ie\":125,\"forallE\":{\"name\":31,\"type\":11,\"body\":124,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":126,\"app\":{\"fn\":7,\"arg\":5}}\n",
+        "{\"ie\":127,\"app\":{\"fn\":115,\"arg\":7}}\n",
+        "{\"ie\":128,\"forallE\":{\"name\":4,\"type\":127,\"body\":126,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":129,\"forallE\":{\"name\":28,\"type\":125,\"body\":128,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":130,\"forallE\":{\"name\":3,\"type\":121,\"body\":129,\"binderInfo\":\"implicit\"}}\n",
+        "{\"ie\":131,\"forallE\":{\"name\":30,\"type\":99,\"body\":130,\"binderInfo\":\"implicit\"}}\n",
+        "{\"inductive\":{\"types\":[{\"name\":27,\"levelParams\":[],\"type\":114,\"numParams\":1,\"numIndices\":0,\"all\":[27],\"ctors\":[28],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isImpredicative\":false,\"isK\":false,\"hasProjections\":false,\"hasEta\":false,\"hasLargeElim\":false}],\"ctors\":[{\"name\":28,\"levelParams\":[],\"type\":119,\"induct\":27,\"cidx\":0,\"numParams\":1,\"numFields\":1,\"isUnsafe\":false}],\"recs\":[{\"name\":29,\"levelParams\":[],\"type\":131,\"all\":[27],\"numParams\":1,\"numIndices\":0,\"numMotives\":1,\"numMinors\":1,\"rules\":[],\"k\":false,\"isUnsafe\":false}]}}\n",
+        "{\"in\":32,\"str\":{\"pre\":0,\"str\":\"String\"}}\n",
+        "{\"in\":33,\"str\":{\"pre\":32,\"str\":\"ofByteArray\"}}\n",
+        "{\"in\":34,\"str\":{\"pre\":32,\"str\":\"rec\"}}\n",
+        "{\"in\":35,\"str\":{\"pre\":0,\"str\":\"toByteArray\"}}\n",
+        "{\"in\":36,\"str\":{\"pre\":0,\"str\":\"isValidUTF8\"}}\n",
+        "{\"ie\":132,\"const\":{\"name\":32,\"us\":[]}}\n",
+        "{\"ie\":133,\"const\":{\"name\":33,\"us\":[]}}\n",
+        "{\"ie\":134,\"forallE\":{\"name\":36,\"type\":116,\"body\":132,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":135,\"forallE\":{\"name\":35,\"type\":99,\"body\":134,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":136,\"forallE\":{\"name\":4,\"type\":132,\"body\":2,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":137,\"app\":{\"fn\":133,\"arg\":6}}\n",
+        "{\"ie\":138,\"app\":{\"fn\":137,\"arg\":5}}\n",
+        "{\"ie\":139,\"app\":{\"fn\":7,\"arg\":138}}\n",
+        "{\"ie\":140,\"forallE\":{\"name\":36,\"type\":116,\"body\":139,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":141,\"forallE\":{\"name\":35,\"type\":99,\"body\":140,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":142,\"app\":{\"fn\":7,\"arg\":5}}\n",
+        "{\"ie\":143,\"forallE\":{\"name\":4,\"type\":132,\"body\":142,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":144,\"forallE\":{\"name\":6,\"type\":141,\"body\":143,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":145,\"forallE\":{\"name\":3,\"type\":136,\"body\":144,\"binderInfo\":\"implicit\"}}\n",
+        "{\"ie\":146,\"app\":{\"fn\":7,\"arg\":6}}\n",
+        "{\"ie\":147,\"app\":{\"fn\":146,\"arg\":5}}\n",
+        "{\"ie\":148,\"lam\":{\"name\":36,\"type\":116,\"body\":147,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":149,\"lam\":{\"name\":35,\"type\":99,\"body\":148,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":150,\"lam\":{\"name\":6,\"type\":141,\"body\":149,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":151,\"lam\":{\"name\":3,\"type\":136,\"body\":150,\"binderInfo\":\"implicit\"}}\n",
+        "{\"inductive\":{\"types\":[{\"name\":32,\"levelParams\":[],\"type\":1,\"numParams\":0,\"numIndices\":0,\"all\":[32],\"ctors\":[33],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isImpredicative\":false,\"isK\":false,\"hasProjections\":true,\"hasEta\":true,\"hasLargeElim\":true}],\"ctors\":[{\"name\":33,\"levelParams\":[],\"type\":135,\"induct\":32,\"cidx\":0,\"numParams\":0,\"numFields\":2,\"isUnsafe\":false}],\"recs\":[{\"name\":34,\"levelParams\":[1],\"type\":145,\"all\":[32],\"numParams\":0,\"numIndices\":0,\"numMotives\":1,\"numMinors\":1,\"rules\":[{\"ctor\":33,\"nfields\":2,\"rhs\":151}],\"k\":false,\"isUnsafe\":false}]}}\n",
+        "{\"in\":37,\"str\":{\"pre\":0,\"str\":\"exploit\"}}\n",
+        "{\"ie\":152,\"strVal\":\"a\"}\n",
+        "{\"ie\":153,\"proj\":{\"typeName\":32,\"idx\":0,\"struct\":152}}\n",
+        "{\"ie\":154,\"proj\":{\"typeName\":32,\"idx\":1,\"struct\":152}}\n",
+        "{\"ie\":155,\"app\":{\"fn\":115,\"arg\":153}}\n",
+        "{\"ie\":156,\"lam\":{\"name\":4,\"type\":155,\"body\":11,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":157,\"lam\":{\"name\":31,\"type\":11,\"body\":5,\"binderInfo\":\"default\"}}\n",
+        "{\"ie\":158,\"const\":{\"name\":29,\"us\":[]}}\n",
+        "{\"ie\":159,\"app\":{\"fn\":158,\"arg\":153}}\n",
+        "{\"ie\":160,\"app\":{\"fn\":159,\"arg\":156}}\n",
+        "{\"ie\":161,\"app\":{\"fn\":160,\"arg\":157}}\n",
+        "{\"ie\":162,\"app\":{\"fn\":161,\"arg\":154}}\n",
+        "{\"thm\":{\"name\":37,\"levelParams\":[],\"type\":11,\"value\":162,\"all\":[37]}}\n",
+    );
+
+    fn encode_bi(bi: BinderInfo) -> u8 {
+        match bi {
+            BinderInfo::Default => 0,
+            BinderInfo::Implicit => 1,
+            BinderInfo::StrictImplicit => 2,
+            BinderInfo::InstImplicit => 3,
+        }
+    }
+
+    fn arena_to_kproof(arena: &GlobalArena, mod_name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"KPRF\x01");
+        let n_names = arena.num_names() + 1;
+        let mod_idx = arena.num_names() as u64;
+        encode_var_u64(&mut out, n_names as u64);
+        for i in 1..arena.num_names() {
+            match arena.get_name(sieve::types::NameId(i as u32)) {
+                NameRef::Str { parent, s } => {
+                    out.push(1);
+                    encode_var_u64(&mut out, u64::from(parent.0));
+                    let bytes = s.as_bytes();
+                    encode_var_u64(&mut out, bytes.len() as u64);
+                    out.extend_from_slice(bytes);
+                }
+                NameRef::Num { parent, n } => {
+                    out.push(2);
+                    encode_var_u64(&mut out, u64::from(parent.0));
+                    encode_var_u64(&mut out, n);
+                }
+                NameRef::Anonymous => unreachable!(),
+            }
+        }
+        out.push(1);
+        encode_var_u64(&mut out, 0);
+        encode_var_u64(&mut out, mod_name.len() as u64);
+        out.extend_from_slice(mod_name.as_bytes());
+
+        encode_var_u64(&mut out, arena.num_levels() as u64);
+        for i in 1..arena.num_levels() {
+            match arena.get_level(sieve::types::LevelId(i as u32)) {
+                LevelNode::Succ(l) => {
+                    out.push(1);
+                    encode_var_u64(&mut out, u64::from(l.0));
+                }
+                LevelNode::Max(a, b) => {
+                    out.push(2);
+                    encode_var_u64(&mut out, u64::from(a.0));
+                    encode_var_u64(&mut out, u64::from(b.0));
+                }
+                LevelNode::IMax(a, b) => {
+                    out.push(3);
+                    encode_var_u64(&mut out, u64::from(a.0));
+                    encode_var_u64(&mut out, u64::from(b.0));
+                }
+                LevelNode::Param(p) => {
+                    out.push(4);
+                    encode_var_u64(&mut out, u64::from(p.0));
+                }
+                LevelNode::Zero => unreachable!(),
+            }
+        }
+
+        encode_var_u64(&mut out, arena.num_exprs() as u64);
+        for i in 0..arena.num_exprs() {
+            let eid = ExprId(i as u32);
+            let e = arena.get_expr(eid);
+            match e.tag {
+                ExprTag::BVar => {
+                    out.push(0);
+                    encode_var_u64(&mut out, u64::from(e.a));
+                }
+                ExprTag::Sort => {
+                    out.push(1);
+                    encode_var_u64(&mut out, u64::from(e.a));
+                }
+                ExprTag::Const => {
+                    out.push(2);
+                    encode_var_u64(&mut out, u64::from(e.a));
+                    let lvls = arena.get_const_levels(eid);
+                    encode_var_u64(&mut out, lvls.len() as u64);
+                    for l in lvls.iter() {
+                        encode_var_u64(&mut out, u64::from(l.0));
+                    }
+                }
+                ExprTag::App => {
+                    out.push(3);
+                    encode_var_u64(&mut out, u64::from(e.a));
+                    encode_var_u64(&mut out, u64::from(e.b));
+                }
+                ExprTag::Lam => {
+                    out.push(4);
+                    let cold = arena.get_binder(e.c);
+                    encode_var_u64(&mut out, u64::from(cold.name.0));
+                    encode_var_u64(&mut out, u64::from(e.a));
+                    encode_var_u64(&mut out, u64::from(e.b));
+                    out.push(encode_bi(cold.info));
+                }
+                ExprTag::ForallE => {
+                    out.push(5);
+                    let cold = arena.get_binder(e.c);
+                    encode_var_u64(&mut out, u64::from(cold.name.0));
+                    encode_var_u64(&mut out, u64::from(e.a));
+                    encode_var_u64(&mut out, u64::from(e.b));
+                    out.push(encode_bi(cold.info));
+                }
+                ExprTag::LitStr => {
+                    out.push(8);
+                    let s = arena.get_lit_str(eid).as_bytes();
+                    encode_var_u64(&mut out, s.len() as u64);
+                    out.extend_from_slice(s);
+                }
+                ExprTag::Proj => {
+                    out.push(9);
+                    encode_var_u64(&mut out, u64::from(e.a));
+                    encode_var_u64(&mut out, u64::from(e.b));
+                    encode_var_u64(&mut out, u64::from(e.c));
+                }
+                other => panic!("unexpected expr tag in poc586: {other:?}"),
+            }
+        }
+
+        encode_var_u64(&mut out, mod_idx);
+        encode_var_u64(&mut out, 0);
+        encode_var_u64(&mut out, arena.decls.len() as u64);
+        let write_names = |buf: &mut Vec<u8>, xs: &[sieve::types::NameId]| {
+            encode_var_u64(buf, xs.len() as u64);
+            for n in xs {
+                encode_var_u64(buf, u64::from(n.0));
+            }
+        };
+        for d in &arena.decls {
+            match d {
+                Decl::Theorem {
+                    name,
+                    level_params,
+                    ty,
+                    val,
+                    all,
+                } => {
+                    out.push(0);
+                    encode_var_u64(&mut out, u64::from(name.0));
+                    write_names(&mut out, level_params);
+                    encode_var_u64(&mut out, u64::from(ty.0));
+                    encode_var_u64(&mut out, u64::from(val.0));
+                    write_names(&mut out, all);
+                }
+                Decl::Inductive(ind) => {
+                    out.push(4);
+                    encode_var_u64(&mut out, u64::from(ind.name.0));
+                    write_names(&mut out, &ind.level_params);
+                    encode_var_u64(&mut out, u64::from(ind.ty.0));
+                    encode_var_u64(&mut out, u64::from(ind.num_params));
+                    encode_var_u64(&mut out, u64::from(ind.num_indices));
+                    write_names(&mut out, &ind.all);
+                    write_names(&mut out, &ind.ctors);
+                    encode_var_u64(&mut out, u64::from(ind.num_nested));
+                    out.push(u8::from(ind.is_rec));
+                    out.push(u8::from(ind.is_unsafe));
+                    out.push(u8::from(ind.is_reflexive));
+                }
+                Decl::Constructor(c) => {
+                    out.push(5);
+                    encode_var_u64(&mut out, u64::from(c.name.0));
+                    write_names(&mut out, &c.level_params);
+                    encode_var_u64(&mut out, u64::from(c.ty.0));
+                    encode_var_u64(&mut out, u64::from(c.indep_ind.0));
+                    encode_var_u64(&mut out, u64::from(c.cidx));
+                    encode_var_u64(&mut out, u64::from(c.num_params));
+                    encode_var_u64(&mut out, u64::from(c.num_fields));
+                    out.push(u8::from(c.is_unsafe));
+                }
+                Decl::Recursor(r) => {
+                    out.push(6);
+                    encode_var_u64(&mut out, u64::from(r.name.0));
+                    write_names(&mut out, &r.level_params);
+                    encode_var_u64(&mut out, u64::from(r.ty.0));
+                    write_names(&mut out, &r.all);
+                    encode_var_u64(&mut out, u64::from(r.num_params));
+                    encode_var_u64(&mut out, u64::from(r.num_indices));
+                    encode_var_u64(&mut out, u64::from(r.num_motives));
+                    encode_var_u64(&mut out, u64::from(r.num_minors));
+                    encode_var_u64(&mut out, r.rules.len() as u64);
+                    for rule in &r.rules {
+                        encode_var_u64(&mut out, u64::from(rule.ctor.0));
+                        encode_var_u64(&mut out, u64::from(rule.nfields));
+                        encode_var_u64(&mut out, u64::from(rule.rhs.0));
+                    }
+                    out.push(u8::from(r.k));
+                    out.push(u8::from(r.is_unsafe));
+                }
+                other => panic!("unexpected decl in poc586: {other:?}"),
+            }
+        }
+        out
+    }
+
+    let dir = TempDir::new("issue586_e2e");
+    let ndjson_path = dir.write_file("poc586.ndjson", poc_ndjson.as_bytes());
+    // Convert the exact #586 PoC to `KPRF\x01` (pre-3.2.0 rules where a 1-ctor `Prop` inductive
+    // with 1 `Prop` field `h : False` has large elimination `rec.{u}` with 1 iota rule).
+    let mut arena = parse_ndjson(poc_ndjson.as_bytes()).expect("parse poc586 ndjson");
+    {
+        use sieve::types::{LevelId, NameId, RecursorRule};
+        let u_name = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = arena.intern_level(LevelNode::Param(u_name));
+        let sort_u = arena.push_uninterned_sort(lu);
+        let b0 = arena.push_uninterned_bvar(0);
+        let b1 = arena.push_uninterned_bvar(1);
+        let (rec_name, rec_ty_old) = arena
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                Decl::Recursor(r) if arena.format_name(r.name) == "ByteArray.IsValidUTF8.rec" => {
+                    Some((r.name, r.ty))
+                }
+                _ => None,
+            })
+            .expect("find ByteArray.IsValidUTF8.rec");
+        let intro_name = arena
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                Decl::Constructor(c)
+                    if arena.format_name(c.name) == "ByteArray.IsValidUTF8.intro" =>
+                {
+                    Some(c.name)
+                }
+                _ => None,
+            })
+            .expect("find ByteArray.IsValidUTF8.intro");
+        let (exploit_name, false_c, exploit_val_old) = arena
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                Decl::Theorem { name, ty, val, .. } if arena.format_name(*name) == "exploit" => {
+                    Some((*name, *ty, *val))
+                }
+                _ => None,
+            })
+            .expect("find exploit theorem");
+        // Peel `r.ty = ∀ (b : ba_c) (motive : ∀ (t : utf8_b0), Prop) (intro : minor_ty), ret_ty`
+        let f0 = arena.get_expr(rec_ty_old);
+        let ba_c = ExprId(f0.a);
+        let f1 = arena.get_expr(ExprId(f0.b));
+        let m_old = arena.get_expr(ExprId(f1.a));
+        let utf8_b0 = ExprId(m_old.a);
+        let f2 = arena.get_expr(ExprId(f1.b));
+        let minor_ty = ExprId(f2.a);
+        let ret_ty = ExprId(f2.b);
+        let m_ty =
+            arena.push_uninterned_forall(NameId::ANONYMOUS, utf8_b0, sort_u, BinderInfo::Default);
+        let rec_ty_2 =
+            arena.push_uninterned_forall(NameId::ANONYMOUS, minor_ty, ret_ty, BinderInfo::Default);
+        let rec_ty_1 =
+            arena.push_uninterned_forall(NameId::ANONYMOUS, m_ty, rec_ty_2, BinderInfo::Implicit);
+        let rec_ty =
+            arena.push_uninterned_forall(NameId::ANONYMOUS, ba_c, rec_ty_1, BinderInfo::Implicit);
+        let rhs_body = arena.push_uninterned_app(b1, b0);
+        let rhs_3 =
+            arena.push_uninterned_lam(NameId::ANONYMOUS, false_c, rhs_body, BinderInfo::Default);
+        let rhs_2 =
+            arena.push_uninterned_lam(NameId::ANONYMOUS, minor_ty, rhs_3, BinderInfo::Default);
+        let rhs_1 = arena.push_uninterned_lam(NameId::ANONYMOUS, m_ty, rhs_2, BinderInfo::Implicit);
+        let rhs = arena.push_uninterned_lam(NameId::ANONYMOUS, ba_c, rhs_1, BinderInfo::Implicit);
+        // Peel 4 apps of `exploit_val_old = (((rec ba_proj) motive) minor) utf8_proj`
+        let e4 = arena.get_expr(exploit_val_old);
+        let e3 = arena.get_expr(ExprId(e4.a));
+        let e2 = arena.get_expr(ExprId(e3.a));
+        let e1 = arena.get_expr(ExprId(e2.a));
+        let rec_c_0 = arena.push_uninterned_const(rec_name, &[LevelId::ZERO]);
+        let app1 = arena.push_uninterned_app(rec_c_0, ExprId(e1.b));
+        let app2 = arena.push_uninterned_app(app1, ExprId(e2.b));
+        let app3 = arena.push_uninterned_app(app2, ExprId(e3.b));
+        let exploit_val = arena.push_uninterned_app(app3, ExprId(e4.b));
+        for d in &mut arena.decls {
+            match d {
+                Decl::Recursor(r) if r.name == rec_name => {
+                    r.level_params = Box::new([u_name]);
+                    r.ty = rec_ty;
+                    r.rules = Box::new([RecursorRule {
+                        ctor: intro_name,
+                        nfields: 1,
+                        rhs,
+                    }]);
+                }
+                Decl::Theorem { name, val, .. } if *name == exploit_name => {
+                    *val = exploit_val;
+                }
+                _ => {}
+            }
+        }
+    }
+    let kproof_bytes = arena_to_kproof(&arena, "Poc586");
+    let kproof_path = dir.write_file("poc586.kproof", &kproof_bytes);
+
+    // 1. Direct NDJSON (`--strict-arena`): REJECTED (`exit 1`, `INVALID_STRING`).
+    let nd_out = run_bin(
+        &["--strict-arena", ndjson_path.to_str().unwrap()],
+        &[],
+        None,
+    );
+    assert_eq!(
+        nd_out.status.code(),
+        Some(1),
+        "NDJSON PoC must reject: stdout={} stderr={}",
+        String::from_utf8_lossy(&nd_out.stdout),
+        String::from_utf8_lossy(&nd_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&nd_out.stderr).contains("INVALID_STRING"),
+        "stderr={}",
+        String::from_utf8_lossy(&nd_out.stderr)
+    );
+
+    // 2. Standalone `--kproof` (`KPRF\x01`, `!v320`): REJECTED (`exit 1`, `INVALID_STRING`).
+    let kp_out = run_bin(
+        &["--strict-arena", "--kproof", kproof_path.to_str().unwrap()],
+        &[],
+        None,
+    );
+    assert_eq!(
+        kp_out.status.code(),
+        Some(1),
+        "kproof PoC must reject: stdout={} stderr={}",
+        String::from_utf8_lossy(&kp_out.stdout),
+        String::from_utf8_lossy(&kp_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&kp_out.stderr).contains("INVALID_STRING"),
+        "stderr={}",
+        String::from_utf8_lossy(&kp_out.stderr)
+    );
+
+    // 3. `--serve-kproof` daemon (`KPRF\x01` overlay over clean base): REJECTED (`ok: false`, `INVALID_STRING`).
+    let base_root = dir.path().join("lib");
+    write_olean(&base_root, "BaseMod", &[], "BaseMod.ax");
+    let req = format!(
+        "{{\"cmd\":\"check\",\"kproof\":\"{}\"}}\n{{\"cmd\":\"shutdown\"}}\n",
+        kproof_path.to_str().unwrap().replace('\\', "\\\\")
+    );
+    let daemon_out = run_bin(
+        &[
+            "--olean",
+            "BaseMod",
+            "--lean-path",
+            base_root.to_str().unwrap(),
+            "--strict-arena",
+            "--serve-kproof",
+        ],
+        &[],
+        Some(req.as_bytes()),
+    );
+    assert_eq!(
+        daemon_out.status.code(),
+        Some(0),
+        "daemon shutdown cleanly: stderr={}",
+        String::from_utf8_lossy(&daemon_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&daemon_out.stdout);
+    let first_line = stdout.lines().next().expect("daemon response line");
+    let resp = JsonParser::parse(first_line).expect("parse daemon json");
+    assert_eq!(
+        resp.get("ok").and_then(JsonVal::as_bool),
+        Some(false),
+        "{resp:?}"
+    );
+    assert!(
+        resp.get("error")
+            .and_then(JsonVal::as_str)
+            .is_some_and(|e| e.contains("INVALID_STRING")),
+        "daemon must reject with INVALID_STRING, got {resp:?}"
+    );
+}

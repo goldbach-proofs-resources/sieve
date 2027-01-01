@@ -196,7 +196,7 @@ impl Check<'_> {
         if self.p.v320 {
             if let Val::Str(si) = self.node(a) {
                 if sname == self.prim.string && i == 0 {
-                    if let Err(err) = self.validate_string() {
+                    if let Err(err) = self.validate_string_lit(si) {
                         self.fail_v(err);
                         return CoreRes::ERR;
                     }
@@ -1827,7 +1827,7 @@ impl Check<'_> {
                         if self.p.v320 {
                             if let Val::Str(si) = self.node(result) {
                                 if sname == self.prim.string && idx == 0 {
-                                    self.validate_string()?;
+                                    self.validate_string_lit(si)?;
                                     let next = self.v(Val::Bytes(si | ABS));
                                     self.charge_step()?;
                                     goal = Goal::Core {
