@@ -1,8 +1,31 @@
 # `Sieve` (formerly `fast-lean-kernel`) Benchmark History (SSOT Ledger)
 
 > **Canonical data source**: `bench_data/history.jsonl` and `bench_data/baselines/*.json`.  
-> **Evidence status (`2026-12-17`)**: `bench_data/` now includes the canonical **Phase 1 v2 post-Phase-0 baseline (`80751db`, Rust/Cargo identical to `3edc106` & `34c9629`)** measured uncontended on `48c-goldbach-ci-xupt-linux-x86_64` (Arena-238/266 + all 10 large NDJSON corpora + 2 `eta-struct` cases vs `leck-kernel v0.5.5`, fulfilling `IND-101`–`IND-103` in [`docs/INDUSTRIALIZATION_DISPATCH.md`](./INDUSTRIALIZATION_DISPATCH.md)). The historical v2 `.olean` table below (`583bdca`–`c0d8b88`, plus the `3edc106` post-Phase-0 smoke) remains recorded in Markdown only; the `.olean` same-thread comparison against official C++ `leanchecker --fresh` was not re-run in this batch.  
+> **Evidence status (`2027-01-02`, `origin/main @ fa87785`)**: The top section records the latest verified **Sieve v3 Tuned `Init + Std` PGO** Markdown snapshot on `origin/main @ fa87785` (Lean `v4.38.0-rc1`, `Ryzen 7 9800X3D`, hardware `instructions:u`), paired with the verified `3b3cb8f` `.olean` parity report against the official Lean 4 C++ kernel in [`docs/benchmarks/OLEAN_LEAN4CHECKER_PARITY.md`](./benchmarks/OLEAN_LEAN4CHECKER_PARITY.md). Canonical JSON artifacts under `bench_data/baselines/` remain pinned to the historical `48c-goldbach-ci-xupt-linux-x86_64` Phase 1 v2 baseline (`80751db`, `2026-12-17`) and 32C M5 baselines (`174fbb2`, `2026-12-09`) preserved in full below.  
 > **Terminology & comparability**: Never compare cross-machine rows directly, never compare **`.olean` `-j 16` wall time** against **Arena NDJSON `-j 4` virtual CPU time (`instructions:u / 6e9`)**, never compare **generic x86-64 builds** against **`-Ctarget-cpu=native` + PGO builds**, and distinguish **`leanchecker`** (official C++ checker) from **`leck-kernel`** ([`Goldbach-Proofs/leck`](https://github.com/Goldbach-Proofs/leck), independent Rust checker). Historical tables below preserve their original labels.
+
+---
+
+## Sieve v3 Tuned `Init + Std` PGO Snapshot (`origin/main @ fa87785`, Lean `v4.38.0-rc1`, `2027-01-02`)
+
+- **Host & build**: Linux x86_64 (`AMD Ryzen 7 9800X3D`), `scripts/arena_build.sh --train-init` (`-C target-cpu=native -Cllvm-args=-pgo-instr-select=false` + Stage 3 Tuned `Init + Std` LLVM PGO `#584`), hardware `instructions:u` (`Arena s = instructions:u / 6e9`, calibration factor `~0.996` vs live `arena.lean-lang.org`), incorporating `--parse-threads 1` (`#585`), wide-parallel `-j 5..=8` Heap (`#579`), `TemplateVM` (`#595`/`#598`), zero-memset SLP `BigNatSlab` (`#578`/`#594`), and `#342`-verified `ListSnoc`/`ListSet` (`#591`).
+- **Evidence form**: Markdown ledger snapshot (`bench_data/baselines/*.json` retains the canonical `80751db`/`174fbb2` JSON artifacts).
+- **Correctness gates on `fa87785`**:
+  - **Guard-Mutation**: `154/154 KILLED` (`tests/guard_mutation/guards.toml`, `0` survived / `0` errors).
+  - **Arena-238 (`round-2026-12`)**: `98/98 BAD` (`0` unsound) + `140/140 GOOD`.
+  - **Arena-494 + `either-12` (Lean `v4.38.0-rc1`)**: `234/234 BAD` + `260/260 GOOD` + `12/12 EITHER` (`0` declines).
+  - **Archived Leck Suite (`--with-magma`)**: `11/11` fixtures, `78` mutation tests (`0` unexpected failures; `4/4` forged prims rejected under `--verify-builtins`), `7/7` corner-cases, `6/6 magma-*`.
+  - **All 9 cached large NDJSON corpora**: `init-prelude`, `init`, `std`, `reachability`, `cedar`, `con-leche`, `navier-stokes-euler`, `cslib`, `mathlib` — **`9/9 ACCEPTED`**.
+
+| Benchmark Suite (`v4.38.0-rc1`) | Verdict | `-j 1` Tuned PGO (`Arena s` / Peak RSS) | `-j 4 --parse-threads 1` (`Arena s` / Peak RSS) | `-j 8 --parse-threads 1` (`Arena s` / Wall / Peak RSS) | Delta vs `3b3cb8f` Base PGO |
+| :--- | :---: | ---: | ---: | ---: | :--- |
+| **`mathlib`** (`6.3 GB` NDJSON) | **ACCEPTED** | **`138.54B`** (`23.09s` / `2,999 MiB`) | **`142.40B`** (`23.73s` / `3,449 MiB`) | **`144.98B`** (`24.16s` / `13.40s` / `3,627 MiB`) | `-j 1` `-1.4%` / `-j 4` `-3.6%` / `-j 8` `-6.1%` |
+| **`good/perf` (46/46)** | **46/46** | **`5.55B`** (`0.92s` / `298 MiB`) | — | **`6.27B`** (`1.04s` / `487 MiB`) | **`-30.3%`** (**#1**, ahead of `pluplu 6.72B`) |
+| **`bad/perf` (8/8)** | **8/8** | **`0.56B`** (`0.09s` / `84 MiB`) | — | **`0.58B`** (`0.10s` / `383 MiB`) | **`-90.6%` (`10.6×`)** (**#1**, ahead of `pluplu 0.74B`) |
+
+- **Real-world `.olean` parity vs official Lean 4 C++ kernel (`Kernel.Environment.replay`)**:
+  - Full verified `-j 4` parity report on `origin/main @ 3b3cb8f` (`#582`) is recorded verbatim in [`docs/benchmarks/OLEAN_LEAN4CHECKER_PARITY.md`](./benchmarks/OLEAN_LEAN4CHECKER_PARITY.md): **100%** declaration-count & transitive-axiom parity across `Init.Prelude`, `Init` (`1.53s` vs `43.26s`, **`28.34×`**), `Std` (`2.21s` vs `61.42s`, **`27.84×`**), and `Lean` (`3.10s` vs `67.21s`, **`21.65×`**; `--lazy-proofs` `943.4 MiB` vs `5,078.7 MiB`, **`5.38×` lower Peak RSS**).
+  - Follow-up PR `#592` (`ad2ff69`, framing-only 1-bit bitmap scan + zero-double-decode monotonic lowerer) measured an additional isolated **`-19.4%`** speedup on `Lean.olean` (reported separately without extrapolating into the `3b3cb8f` parity table).
 
 ---
 

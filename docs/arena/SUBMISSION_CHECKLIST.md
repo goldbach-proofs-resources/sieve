@@ -307,7 +307,7 @@ python3 scripts/render_lazy_rss_report.py \
 - **同线程 1T vs 1T 外部进程墙钟基线（`issue238_ed31908_win_1t_flk.json` vs `issue238_ed31908_win_1t_leck.json`，Windows `ed31908`）**：4 模块（`Init.Prelude`/`Init.Core`/`Init.Data.Nat.Basic`/`Init.Data.List.Basic`，我方闭包 `18,290` 声明）总墙钟 **`1.293s` vs `4.102s`（`3.17×`）**，最大单模块峰值 RSS **`21.7 MiB` vs `62.8 MiB`（`0.35×`）**。
 - **历史 48C 多线程参考（`bench_data/baselines/m4_infra_48c_olean_suite.json` vs `m4_infra_48c_leck_fresh.json`，注：非 1T 同线程口径）**：
 
-| 模块 | 常量数 | `fast-lean-kernel` 4T | `fast-lean-kernel` 8T | 官方 `leanchecker --fresh` |
+| 模块 | 常量数 | `sieve` 4T | `sieve` 8T | 官方 `leanchecker --fresh` |
 | :--- | ---: | ---: | ---: | ---: |
 | `Init.Prelude` | 2,352 | `0.097s` / `12.87 MiB` | `0.090s` / `14.79 MiB` | `0.715s` / `101.52 MiB` |
 | `Init.Core` | 4,487 | `0.241s` / `21.12 MiB` | `0.137s` / `24.72 MiB` | `1.064s` / `108.23 MiB` |

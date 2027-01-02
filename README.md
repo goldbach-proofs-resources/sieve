@@ -9,7 +9,7 @@
 ## 定位与差异化
 
 - **生产验证底座（Goldbach / AI4S / Lean 生态）**：脱离 Lean 进程的纯安全 Rust `.olean`（支持 Lean `v4.36` / `v4.37` `.olean` v4 / `v4.38-rc1` `.olean` v5 + `.olean.private`/`.olean.server`；framing-only 1-bit bitmap 扫描与零二次解码降级 `#592`）校验闭环、开箱即用的 `sieve lake` / `lean4checker` 兼容 CLI 与人类可读 Lean 表达错误诊断（`#580`）、默认 OS 小栈与 `wasm32` `cdylib` 兼容（附零依赖 JS/TS `@sieve-lean/wasm` 与 Python `sieve-lean` 绑定 `#581`）、`--lazy-proofs` 两阶段证明剥离（`Lean` 完整编译器闭包峰值内存 `943 MiB`，较 Lean 4 C++ 降低 **`5.4×`**）、零 `Vec<ExprHot>` 单遍流式 `FLKSNAP` v2 状态快照、`KPRF\x01`（`.kproof`）增量与 `--serve-kproof` 常驻守护（含 `--max-request-mib` 请求级内存配额 `#580`）、Linux Landlock/seccomp 自沙箱（含 `--sandbox-strict`）、确定性 `ReceiptV1` 污点跟踪、独立非 TCB `flk-builtins-audit` 原语校验，以及 `cargo-fuzz` + Ring 0 vs Ring 1 原语变异差分 Fuzzer（`#581`, `#593`）。
-- **公开 Arena（`arena.lean-lang.org` / `sieve`）**：严格遵守 `0` 误放行、`0` 误拒收与退出码契约（`0` accept / `1` reject / `2` decline），基于同机同口径硬件 `instructions:u` 与 Peak RSS 实测持续演进；在 Lean `v4.38.0-rc1` 上达成 `good/perf`（`5.55 B` / `6.27 B`）与 `bad/perf`（`0.56 B` / `0.58 B`）**双榜全球第一**（双双领先 `pluplu`），`mathlib` 压至 **`23.09 s` (`-j 1`) / `24.16 s` (`-j 8 --parse-threads 1`)**，相比官方 Lean 4 C++ 内核指令数减少 **~50×**、真实 `.olean` 校验加速 **`26.9×–28.3×`**。
+- **公开 Arena（`arena.lean-lang.org` / `sieve`）**：严格遵守 `0` 误放行、`0` 误拒收与退出码契约（`0` accept / `1` reject / `2` decline），基于同机同口径硬件 `instructions:u` 与 Peak RSS 实测持续演进；在 Lean `v4.38.0-rc1` 上达成 `good/perf`（`5.55 B` / `6.27 B`）与 `bad/perf`（`0.56 B` / `0.58 B`）**双榜全球第一**（双双领先 `pluplu`），`mathlib` 压至 **`23.09 s` (`-j 1`) / `24.16 s` (`-j 8 --parse-threads 1`)**，相比官方 Lean 4 C++ 内核指令数减少 **~50×**、真实 `.olean` 校验加速 **`21.6×–28.3×`**（`3b3cb8f` 官方 C++ 内核对拍实测；后续 `#592` 独立再降 `Lean.olean` **`-19.4%`**）。
 - **来源与致谢（Apache-2.0）**：`crates/flk-kernel` 的统一值域 `Val` 核心内核派生并改编自 **[`Goldbach-Proofs/leck`](https://github.com/Goldbach-Proofs/leck)（`leck-kernel`）**（Apache-2.0）。完整归属与修改说明见根级 [`NOTICE`](./NOTICE) 与 [`docs/ARCHITECTURE_AND_METHODS.md`](./docs/ARCHITECTURE_AND_METHODS.md)。本项目在人工监督下结合 AI 辅助开发。
 
 ---
@@ -19,10 +19,10 @@
 | Crate / 目录 | 文件数 | 总 LOC | 安全属性 | 职责 |
 | :--- | ---: | ---: | :--- | :--- |
 | `crates/flk-ir` | 11 | 9,157 | `#![forbid(unsafe_code)]` | 规范统一 `ExprStore`（12B `SrcNode` + `PagedHighUses` + 有界 `Lists`）、`GlobalArena`、`SnapshotExprStoreBuilder`、零 `from_utf8` 纯安全 SWAR `AsciiNameBytes` |
-| `crates/flk-kernel` | 58 | 116,145 | `#![forbid(unsafe_code)]` | 物理双环内核：**Ring 0 `tcb_core/`**（17 文件 / `23,984` 生产 LOC，`22,328` SLOC，权威 CIC 核，独立通过 `--no-default-features --features minimal-tcb` 门禁）与 **Ring 1 `accel_vm/`**（23 文件 / `38,431` 生产 LOC，含 `SharedCodeStore`/`PlanVm`/`CasesVm`/`quick_ind`/`telescope`/`compute/` `TemplateVM` + 零 memset SLP `BigNatSlab` + `#342` `ListSnoc`/`ListSet` + `nat_fast`/`prim_cert`/`scheduler`），通过 `wasm32`、`force-iter` 与 `--features verify-caches` 交叉审计 |
+| `crates/flk-kernel` | 58 | 116,145 | `#![forbid(unsafe_code)]` | 物理双环内核（全 crate 生产代码 `79,389` LOC / `73,510` SLOC，按 Rust `cfg(not(test))` 精确剔除全部 `#[cfg(test)]`、`#[cfg(all(test, ...))]` 及外部测试文件）：**Ring 0 `tcb_core/`**（17 文件 / `23,984` 生产 LOC，`22,333` SLOC，权威 CIC 核，独立通过 `--no-default-features --features minimal-tcb` 门禁）与 **Ring 1 `accel_vm/`**（23 文件 / `38,422` 生产 LOC，`35,612` SLOC，含 `SharedCodeStore`/`PlanVm`/`CasesVm`/`quick_ind`/`telescope`/`compute/` `TemplateVM` + 零 memset SLP `BigNatSlab` + `#342` `ListSnoc`/`ListSet` + `nat_fast`/`prim_cert`/`scheduler`），通过 `wasm32`、`force-iter` 与 `--features verify-caches` 交叉审计 |
 | `crates/flk-builtins-audit` | 7 | 5,148 | `#![forbid(unsafe_code)]` | 独立非 TCB 声明式符号原语校验器（`--verify-builtins`，受 `builtins-audit` 特性门隔离） |
 | `crates/flk-frontend` | 36 | 42,219 | `#![forbid(unsafe_code)]` | 零 `mmap`/零 `serde` NDJSON（Lean `v4.38` `3.2.0` + 窗口并行 SWAR）、`.olean` v2–v5（含 framing-only 1-bit bitmap 扫描、`--lazy-proofs`）、`.kproof`、单遍流式 `FLKSNAP` v1/v2 快照（*无密钥完整性校验，非加密认证*）、`ReceiptV1`、守护协议与统一 `verify` 会话接口 |
-| `crates/flk-cli` | 10 | 10,392 | `#![deny(unsafe_code)]` | `sieve` CLI 编排、`sieve lake` / `lean4checker` 自动发现（`lake.rs`）、可读 Lean 表达错误诊断、`--parse-threads`、`--max-request-mib` 与受控 Linux Landlock v1–v6 / `seccomp(TSYNC)` 自沙箱（`sandbox_linux.rs`，白名单审计） |
+| `crates/flk-cli` | 10 | 10,392 | `#![deny(unsafe_code)]` | `sieve` CLI 编排、`sieve lake` / `lean4checker` 自动发现（`lake.rs`）、可读 Lean 表达错误诊断、`--parse-threads`、`--max-request-mib` 与受控 Linux Landlock v1–v6 / `seccomp(TSYNC)` 自沙箱；受控 `unsafe` 仅存于 `crates/flk-cli/src/sandbox_linux.rs`（原始 syscall）与 `crates/flk-cli/src/report.rs`（RSS 遥测 FFI），均受白名单审计 |
 | `crates/flk-ffi` | 1 | 2,242 | `#![deny(unsafe_op_in_unsafe_fn)]` | 有状态/一次性 C ABI 绑定（`crates/flk-ffi/include/flk.h`，与 `flk-wasm` 解耦，配套 `bindings/python/` `sieve-lean`） |
 | `crates/flk-wasm` | 2 | 1,395 | `#![deny(unsafe_code)]` | 纯零 I/O `wasm32` 会话与线性内存 ABI（`rlib` + `cdylib`，零 `unsafe` 块，仅 `#[no_mangle]` 导出符号窄域放行；配套 `bindings/js/` `@sieve-lean/wasm`） |
 | `src/` | 2 | 24 | `#![forbid(unsafe_code)]` | 根 crate 重导出与 `sieve` 二进制入口 |
@@ -53,15 +53,17 @@
 | **`good/perf` (46/46)** | **46/46** | **`5.55B` (`0.92s` / `298 MiB`)** | — | **`6.27B` (`1.04s` / `487 MiB`)** | **#1 全球第一**（领先 `pluplu 6.72B`） |
 | **`bad/perf` (8/8)** | **8/8** | **`0.56B` (`0.09s` / `84 MiB`)** | — | **`0.58B` (`0.10s` / `383 MiB`)** | **#1 全球第一**（领先 `pluplu 0.74B`） |
 
-### 3. 真实 `.olean` 对拍官方 Lean 4 C++ 内核（Lean `v4.38.0-rc1`，`-j 4`，`#582` + `#592`）
+### 3. 真实 `.olean` 对拍官方 Lean 4 C++ 内核（Lean `v4.38.0-rc1`，`-j 4`，`3b3cb8f` 基线，`#582`）
 
 | 根模块 | 模块数 / 唯一声明数 | 声明 & 传递公理一致率 | 官方 Lean 4 C++ Replay | Sieve Eager `-j 4`（加速比） | Sieve `--lazy-proofs` Peak RSS（对比 C++） |
 | :--- | ---: | :---: | ---: | ---: | ---: |
-| **`Init`** | `687` / `70,738` | **100%** (`16/16`) | `43.26s` / `2,114 MiB` | **`1.53s`** (**`28.3×`**) | `584 MiB` (`3.6×` 更低) |
-| **`Std`** | `1,019` / `118,862` | **100%** (`16/16`) | `61.42s` / `2,663 MiB` | **`2.21s`** (**`27.8×`**) | `778 MiB` (`3.4×` 更低) |
-| **`Lean`** | `2,701` / `237,565` | **100%** (`16/16`) | `67.21s` / `5,079 MiB` | **`2.50s`** (**`~26.9×`**, `#592` `-19.4%`) | **`943 MiB`** (**`5.4×` 更低**) |
+| **`Init`** | `687` / `70,738` | **100%** (`16/16`) | `43.26s` / `2,114 MiB` | **`1.53s`** (**`28.34×`**) | `584 MiB` (`3.62×` 更低) |
+| **`Std`** | `1,019` / `118,862` | **100%** (`16/16`) | `61.42s` / `2,663 MiB` | **`2.21s`** (**`27.84×`**) | `778 MiB` (`3.42×` 更低) |
+| **`Lean`** | `2,701` / `237,565` | **100%** (`16/16`) | `67.21s` / `5,079 MiB` | **`3.10s`** (**`21.65×`**) | **`943 MiB`** (**`5.38×` 更低**) |
 
-详细历史演进、9 大语料分项与上游榜单对比见 [`docs/BENCHMARK_HISTORY.md`](./docs/BENCHMARK_HISTORY.md) 与 [`docs/benchmarks/OLEAN_LEAN4CHECKER_PARITY.md`](./docs/benchmarks/OLEAN_LEAN4CHECKER_PARITY.md)。
+> **后续优化说明**：PR `#592`（`ad2ff69`，framing-only 1-bit bitmap 扫描与零二次解码单调降级）在同机独立 A/B 中将 `Lean.olean` 额外加速 **`-19.4%`**；为保证单基线可复现口径，该独立测量不拼接推算回上表 `3b3cb8f` 对拍数据。
+
+详细历史演进、`fa87785` Tuned PGO 快照、历史多语料同机 A/B 与上游榜单对比见 [`docs/BENCHMARK_HISTORY.md`](./docs/BENCHMARK_HISTORY.md)，`.olean` 完整对拍明细见 [`docs/benchmarks/OLEAN_LEAN4CHECKER_PARITY.md`](./docs/benchmarks/OLEAN_LEAN4CHECKER_PARITY.md)。
 
 ---
 
