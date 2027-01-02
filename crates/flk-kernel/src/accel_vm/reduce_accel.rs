@@ -6,9 +6,9 @@
 //! Strictly compiled out under `--no-default-features --features minimal-tcb`; Ring 0 uses
 //! direct textbook `eval` + `apps` + `whnf` projection rules.
 
-use crate::heap::{
-    ProjDefCacheSlot, ProjStepSlot, PROJ_DEF_BF_BIT, PROJ_DEF_BF_KNOWN_BIT, PROJ_DEF_EXTRA_BIT,
-    PROJ_DEF_PEELED_MASK, PROJ_STEP_BITS,
+use crate::accel_vm::{
+    ProjDefCacheSlot, ProjStepSlot, WorkerAccelCache, PROJ_DEF_BF_BIT, PROJ_DEF_BF_KNOWN_BIT,
+    PROJ_DEF_BITS, PROJ_DEF_EXTRA_BIT, PROJ_DEF_PEELED_MASK, PROJ_STEP_BITS,
 };
 use crate::reduce::{CoreRes, CoreStep};
 use crate::source::{
@@ -1167,9 +1167,9 @@ impl Check<'_> {
             0
         };
         let cache_idx = ((cache_key ^ u64::from(sname)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-            >> (64 - crate::heap::PROJ_DEF_BITS)) as usize;
+            >> (64 - PROJ_DEF_BITS)) as usize;
         if can_cache {
-            if let Some(cache) = self.h.proj_def_cache.as_deref() {
+            if let Some(cache) = self.h.accel_l1.proj_def_cache.as_deref() {
                 let slot = cache[cache_idx];
                 if slot.key == cache_key && slot.sname == sname && slot.ctor_name != 0 {
                     if slot.target == u32::MAX {
@@ -1229,8 +1229,9 @@ impl Check<'_> {
             if can_cache {
                 let cache = self
                     .h
+                    .accel_l1
                     .proj_def_cache
-                    .get_or_insert_with(crate::Heap::alloc_proj_def_cache);
+                    .get_or_insert_with(WorkerAccelCache::alloc_proj_def_cache);
                 cache[cache_idx] = ProjDefCacheSlot {
                     key: cache_key,
                     sname,
@@ -1249,8 +1250,9 @@ impl Check<'_> {
                 if can_cache && ctor_name != 0 && peeled <= PROJ_DEF_PEELED_MASK as usize {
                     let cache = self
                         .h
+                        .accel_l1
                         .proj_def_cache
-                        .get_or_insert_with(crate::Heap::alloc_proj_def_cache);
+                        .get_or_insert_with(WorkerAccelCache::alloc_proj_def_cache);
                     cache[cache_idx] = ProjDefCacheSlot {
                         key: cache_key,
                         sname,
@@ -1283,8 +1285,9 @@ impl Check<'_> {
                 let is_bf = is_def_body_binder_free(self.p.nodes, cur_e, peeled, 10, &mut fuel);
                 let cache = self
                     .h
+                    .accel_l1
                     .proj_def_cache
-                    .get_or_insert_with(crate::Heap::alloc_proj_def_cache);
+                    .get_or_insert_with(WorkerAccelCache::alloc_proj_def_cache);
                 cache[cache_idx] = ProjDefCacheSlot {
                     key: cache_key,
                     sname,
@@ -1298,8 +1301,9 @@ impl Check<'_> {
             } else {
                 let cache = self
                     .h
+                    .accel_l1
                     .proj_def_cache
-                    .get_or_insert_with(crate::Heap::alloc_proj_def_cache);
+                    .get_or_insert_with(WorkerAccelCache::alloc_proj_def_cache);
                 cache[cache_idx] = ProjDefCacheSlot {
                     key: cache_key,
                     sname,
@@ -1435,7 +1439,8 @@ impl Check<'_> {
                     && !self.allow_partials
                     && !self.verify_bypass_v9_caches()
                     && cur_i < 65_536;
-                let step_fidx_gen = (u32::from(self.h.prefix_gen) << 16) | (cur_i & 0xFFFF);
+                let step_fidx_gen =
+                    (u32::from(self.h.accel_l1.prefix_gen) << 16) | (cur_i & 0xFFFF);
                 let step_idx = if can_step_cache {
                     let h = (u64::from(base) ^ (u64::from(cur_i) << 24))
                         .wrapping_mul(0x9e37_79b9_7f4a_7c15)
@@ -1445,7 +1450,7 @@ impl Check<'_> {
                     0
                 };
                 if can_step_cache {
-                    if let Some(cache) = self.h.proj_step_cache.as_deref() {
+                    if let Some(cache) = self.h.accel_l1.proj_step_cache.as_deref() {
                         let slot = cache[step_idx];
                         if slot.base == base
                             && slot.sname == cur_sname
@@ -1478,8 +1483,9 @@ impl Check<'_> {
                         if can_step_cache && chain_len + 1 == prev_chain_len {
                             let cache = self
                                 .h
+                                .accel_l1
                                 .proj_step_cache
-                                .get_or_insert_with(crate::Heap::alloc_proj_step_cache);
+                                .get_or_insert_with(WorkerAccelCache::alloc_proj_step_cache);
                             cache[step_idx] = ProjStepSlot {
                                 base: prev_base,
                                 sname: cur_sname,

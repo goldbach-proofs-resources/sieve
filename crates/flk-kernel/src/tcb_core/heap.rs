@@ -3,9 +3,10 @@
 use num_bigint::BigUint;
 use rustc_hash::{FxHashMap as Map, FxHashSet as Set};
 
+use crate::accel_vm::WorkerAccelCache;
 use crate::capture::Captures;
 use crate::copies::CopyCache;
-use crate::index::{DenseIndex, EqCache, EvpCache, SparseIndex, ValueCache};
+use crate::index::{DenseIndex, EqCache, SparseIndex, ValueCache};
 use crate::level::{Levels, U};
 use crate::source::{List, Name, E};
 use crate::telescope::TelescopeTable;
@@ -344,28 +345,6 @@ fn reg78_bits_for_tier(val_limit: usize) -> u32 {
         }
     }
 }
-pub(crate) const PROJ_DEF_BITS: u32 = 14;
-pub(crate) const PROJ_DEF_LEN: usize = 1 << PROJ_DEF_BITS;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) const FAST_PREFIX_BITS: u32 = 16;
-#[cfg(target_arch = "wasm32")]
-pub(crate) const FAST_PREFIX_BITS: u32 = 13;
-pub(crate) const FAST_PREFIX_LEN: usize = 1 << FAST_PREFIX_BITS;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) const SLOW_PREFIX_BITS: u32 = 15;
-#[cfg(target_arch = "wasm32")]
-pub(crate) const SLOW_PREFIX_BITS: u32 = 12;
-pub(crate) const SLOW_PREFIX_LEN: usize = 1 << SLOW_PREFIX_BITS;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) const PROJ_STEP_BITS: u32 = 14;
-#[cfg(target_arch = "wasm32")]
-pub(crate) const PROJ_STEP_BITS: u32 = 12;
-pub(crate) const PROJ_STEP_LEN: usize = 1 << PROJ_STEP_BITS;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) const HEAD_RET_BITS: u32 = 13;
-#[cfg(target_arch = "wasm32")]
-pub(crate) const HEAD_RET_BITS: u32 = 11;
-pub(crate) const HEAD_RET_LEN: usize = 1 << HEAD_RET_BITS;
 /// 16-byte exact open-addressing substitution memo slot `(v, local, arg) -> res`.
 /// `v == 0` denotes an empty slot (all valid `Val` IDs are `>= 1`).
 #[repr(C)]
@@ -510,78 +489,6 @@ impl ReplaceTable {
         }
     }
 }
-
-/// 16-byte direct-mapped value-level projection step cache for `reduce_proj_chain_step`
-/// (`(base, sname, field_idx) -> result` under `TransparencyMode::All && !allow_partials`,
-/// pure `!whnf_used_k`). Generation-tagged via `Heap::prefix_gen` (high 16 bits of `fidx_gen`)
-/// for O(1) invalidation on `Heap::clear()`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ProjStepSlot {
-    pub(crate) base: V,
-    pub(crate) sname: Name,
-    pub(crate) fidx_gen: u32,
-    pub(crate) result: V,
-}
-
-const _: () = assert!(std::mem::size_of::<ProjStepSlot>() == 16);
-
-/// 16-byte direct-mapped checked leading-prefix entry for `infer_app_tele_fast_verify`
-/// (`all_binders_fast == 1`). References immutable `Heap::args[prev_start..+prev_steps]`
-/// within the current `Heap` session (`gen` bumped O(1) on `Heap::clear()`).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct FastPrefixSlot {
-    pub(crate) f: V,
-    pub(crate) prev_start: u32,
-    pub(crate) arg0: V,
-    pub(crate) prev_steps: u16,
-    pub(crate) gen: u16,
-}
-
-const _: () = assert!(std::mem::size_of::<FastPrefixSlot>() == 16);
-
-/// 64-byte (1 cache line) direct-mapped checked leading-prefix entry for `infer_app_v::<true>`
-/// (`all_binders_fast == 0`), caching the exact incremental `Env` after each of the first
-/// `saved_len <= 12` verified binders so sibling calls skip domain `eval`, `check_ok`, and `push`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct SlowPrefixSlot {
-    pub(crate) f: V,
-    pub(crate) prev_start: u32,
-    pub(crate) arg0: V,
-    pub(crate) gen: u16,
-    pub(crate) saved_len: u8,
-    pub(crate) _pad: u8,
-    pub(crate) envs: [Env; 12],
-}
-
-const _: () = assert!(std::mem::size_of::<SlowPrefixSlot>() == 64);
-
-/// Cached syntactic single-field extraction for `try_lazy_proj_def_chain`.
-/// Keyed by `(def_name, sname, field_idx, args_len)`; immutable per `ProgramView`.
-#[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ProjDefCacheSlot {
-    pub(crate) key: u64,
-    pub(crate) sname: Name,
-    pub(crate) ctor_name: Name,
-    /// `u32::MAX` denotes a cached negative (non-matching) result; otherwise `field_e`
-    /// (when `(peeled_flags & PROJ_DEF_EXTRA_BIT) == 0`) or `extra_off` (when set).
-    pub(crate) target: u32,
-    /// Low 24 bits: `peeled`, bit 29: `is_binder_free` known, bit 30: `is_binder_free`,
-    /// bit 31: `extra_off` mode.
-    pub(crate) peeled_flags: u32,
-}
-
-#[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
-pub(crate) const PROJ_DEF_BF_KNOWN_BIT: u32 = 1 << 29;
-#[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
-pub(crate) const PROJ_DEF_BF_BIT: u32 = 1 << 30;
-#[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
-pub(crate) const PROJ_DEF_EXTRA_BIT: u32 = 1 << 31;
-#[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
-pub(crate) const PROJ_DEF_PEELED_MASK: u32 = (1 << 24) - 1;
 
 pub(crate) enum EvalFrame {
     App {
@@ -743,24 +650,7 @@ pub(crate) struct Heap {
     /// Tiered direct-mapped 7..=8-argument application cache for `Check::reg_fixed::<7..=8>`
     /// (`640 KiB` at `-j 1..=4` native, `160 KiB` at `-j 5+` / compact / `wasm32`).
     pub(crate) reg78_cache: Reg78Cache,
-    /// L2-resident 384 KiB direct-mapped `(def_name, field_idx, args_len, sname)` cache for
-    /// `try_lazy_proj_def_chain` (immutable per `ProgramView`; cleared on program invalidation).
-    pub(crate) proj_def_cache: Option<Box<[ProjDefCacheSlot; PROJ_DEF_LEN]>>,
-    /// Lazily allocated 1 MiB (128 KiB on wasm32) direct-mapped checked leading-prefix cache
-    /// for `all_binders_fast`.
-    pub(crate) fast_prefix_cache: Option<Box<[FastPrefixSlot; FAST_PREFIX_LEN]>>,
-    /// Lazily allocated 2 MiB (256 KiB on wasm32) direct-mapped checked leading-prefix cache
-    /// for `!all_binders_fast`.
-    pub(crate) slow_prefix_cache: Option<Box<[SlowPrefixSlot; SLOW_PREFIX_LEN]>>,
-    /// Lazily allocated 256 KiB (64 KiB on wasm32) direct-mapped value-level projection-step
-    /// cache (`reduce_proj_chain_step`).
-    pub(crate) proj_step_cache: Option<Box<[ProjStepSlot; PROJ_STEP_LEN]>>,
-    /// Lazily allocated 64 KiB (16 KiB on wasm32) direct-mapped `f -> ret_ty` cache for
-    /// argument-independent telescope return types (`Sort(u)` / polymorphic `Const`).
-    pub(crate) head_ret_cache: Option<Box<[(V, V); HEAD_RET_LEN]>>,
-    pub(crate) prefix_gen: u16,
     pub(crate) eval: ValueCache,
-    pub(crate) evp: EvpCache,
     pub(crate) copies: CopyCache,
     pub(crate) replaced: ReplaceTable,
     /// Cold deep-binder `replace` negative memoization: tracks up to 16 hot local variables
@@ -929,7 +819,7 @@ impl Heap {
                         DEFAULT_HEAP_TABLE_CAP,
                         EqCache::DEFAULT_BITS,
                         ValueCache::DEFAULT_BITS,
-                        EvpCache::DEFAULT_BITS,
+                        WorkerAccelCache::DEFAULT_EVP_BITS,
                         CopyCache::DEFAULT_MEMO_BITS,
                         CopyCache::DEFAULT_DEDUP_BITS,
                     )
@@ -978,7 +868,7 @@ impl Heap {
             table_cap,
             EqCache::DEFAULT_BITS,
             ValueCache::DEFAULT_BITS,
-            EvpCache::DEFAULT_BITS,
+            WorkerAccelCache::DEFAULT_EVP_BITS,
             CopyCache::DEFAULT_MEMO_BITS,
             CopyCache::DEFAULT_DEDUP_BITS,
         )
@@ -1052,14 +942,7 @@ impl Heap {
             reg2_cache: None,
             reg36_cache: None,
             reg78_cache: Reg78Cache::with_bits(reg78_bits_for_tier(val_limit)),
-            proj_def_cache: None,
-            fast_prefix_cache: None,
-            slow_prefix_cache: None,
-            proj_step_cache: None,
-            head_ret_cache: None,
-            prefix_gen: 1,
             eval: ValueCache::default(),
-            evp: EvpCache::with_bits(evp_target_bits),
             copies: CopyCache::with_bits(copy_memo_bits, copy_dedup_bits),
             replaced: ReplaceTable::default(),
             replace_lacks_locals: [0; 16],
@@ -1073,7 +956,7 @@ impl Heap {
             verified_str_lits: Map::default(),
             levels: Levels::new(),
             telescopes: TelescopeTable::new(),
-            accel_l1: crate::accel_vm::WorkerAccelCache::new(),
+            accel_l1: WorkerAccelCache::with_evp_bits(evp_target_bits),
             unique: 0,
             memo_src: Vec::new(),
             k_impure_core: Set::default(),
@@ -1251,12 +1134,8 @@ impl Heap {
             cache.fill(Reg36Slot::default());
         }
         self.reg78_cache.clear();
-        if let Some(cache) = self.head_ret_cache.as_deref_mut() {
-            cache.fill((0, 0));
-        }
-        self.invalidate_prefix_caches();
+        self.accel_l1.clear_ephemeral();
         self.eval.clear();
-        self.evp.clear();
         self.roots.clear();
         if self.roots.capacity() > 1_024 {
             self.roots.shrink_to(64);
@@ -1296,7 +1175,7 @@ impl Heap {
         }
         if clear_telescopes {
             self.telescopes.clear();
-            self.accel_l1.clear();
+            self.accel_l1.clear_plans();
         }
         self.eq_path_spill.clear();
         if self.eq_path_spill.capacity() > 1_024 {
@@ -1337,7 +1216,8 @@ impl Heap {
                 std::mem::take(&mut self.levels)
             });
             let saved_telescopes = std::mem::take(&mut self.telescopes);
-            let saved_accel_l1 = std::mem::take(&mut self.accel_l1);
+            let mut saved_accel_l1 = std::mem::take(&mut self.accel_l1);
+            saved_accel_l1.drop_caches_keep_plans(self.evp_target_bits);
             *self = Self::with_tuning(
                 self.val_limit,
                 self.env_limit,
@@ -1392,12 +1272,7 @@ impl Heap {
         if self.env.capacity() > 131_072 {
             self.env.shrink_to(65_536);
         }
-        self.proj_def_cache = None;
-        self.fast_prefix_cache = None;
-        self.slow_prefix_cache = None;
-        self.proj_step_cache = None;
-        self.head_ret_cache = None;
-        self.evp.drop_storage();
+        self.accel_l1.drop_storage();
         self.copies.drop_storage();
         self.captures.clear_all();
         self.clear_count = next_clear;
@@ -1407,13 +1282,13 @@ impl Heap {
     /// Monotonic cross-wave reset for `--lazy-proofs` `WorkerSlot` reuse: clears all
     /// `ExprId`/`LevelId`/`NameId`-bearing heap tables (protecting against post-wave
     /// proof-tail rollback) while retaining durable declaration-keyed `accel_l1` (`PlanVm` /
-    /// `CasesVm`), `proj_def_cache`, and warm fixed-size cache allocations so consecutive waves
+    /// `CasesVm` / `proj_def_cache`) and warm fixed-size cache allocations so consecutive waves
     /// avoid repeated multi-MiB `calloc`/page-fault churn and plan recompilation.
     pub(crate) fn clear_for_wave_reuse(&mut self) {
         let next_clear = self.clear_count.wrapping_add(1);
         if self.slots.len() > self.table_cap || self.env.len() > self.table_cap {
-            let saved_accel_l1 = std::mem::take(&mut self.accel_l1);
-            let saved_proj_def = self.proj_def_cache.take();
+            let mut saved_accel_l1 = std::mem::take(&mut self.accel_l1);
+            saved_accel_l1.drop_ephemeral_keep_durable(self.evp_target_bits);
             *self = Self::with_tuning(
                 self.val_limit,
                 self.env_limit,
@@ -1425,11 +1300,10 @@ impl Heap {
                 self.copy_dedup_bits,
             );
             self.accel_l1 = saved_accel_l1;
-            self.proj_def_cache = saved_proj_def;
             self.clear_count = next_clear;
             return;
         }
-        // Clear all `ExprId`/`LevelId`/`Val`-bearing tables, retaining `accel_l1` and
+        // Clear all `ExprId`/`LevelId`/`Val`-bearing tables, retaining `accel_l1` plans and
         // `proj_def_cache` (which are keyed strictly by monotonic durable `DeclEntry`s) plus
         // warm fixed-size cache buffers (`push`/`const`/`reg*`/`prefix`/`head_ret`) in place.
         self.clear_tables(131_072, 131_072, true, false);
@@ -1452,7 +1326,6 @@ impl Heap {
         if self.checked_binders.capacity() > 16_384 {
             self.checked_binders = Vec::new();
         }
-        self.evp.clear();
         self.copies.clear();
         self.captures.clear_all();
         self.clear_count = next_clear;
@@ -1503,12 +1376,7 @@ impl Heap {
         if self.checked_binders.capacity() > 16_384 {
             self.checked_binders = Vec::new();
         }
-        self.proj_def_cache = None;
-        self.fast_prefix_cache = None;
-        self.slow_prefix_cache = None;
-        self.proj_step_cache = None;
-        self.head_ret_cache = None;
-        self.evp.drop_storage();
+        self.accel_l1.drop_storage();
         self.copies.drop_storage();
         self.captures.clear_all();
         self.clear_count = next_clear;
@@ -1594,84 +1462,15 @@ impl Heap {
             .expect("fixed reg36_cache size")
     }
 
-    #[cfg(feature = "accel-vm")]
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn alloc_proj_def_cache() -> Box<[ProjDefCacheSlot; PROJ_DEF_LEN]> {
-        vec![ProjDefCacheSlot::default(); PROJ_DEF_LEN]
-            .into_boxed_slice()
-            .try_into()
-            .expect("fixed proj_def_cache size")
-    }
-
-    /// O(1) generation bump invalidating `fast_prefix_cache`, `slow_prefix_cache`, and
-    /// `proj_step_cache` (clearing slots only on `u16::MAX` wraparound). Must be called
-    /// whenever `Check::limit` decreases or a warm heap crosses a transactional boundary
-    /// without a full `Heap::clear()`.
+    /// O(1) generation bump invalidating Ring 1 prefix/proj-step caches and `verified_str_lits`.
+    /// Must be called whenever `Check::limit` decreases or a warm heap crosses a transactional
+    /// boundary without a full `Heap::clear()`.
     #[inline]
     pub(crate) fn invalidate_prefix_caches(&mut self) {
         if !self.verified_str_lits.is_empty() {
             self.verified_str_lits.clear();
         }
-        if self.fast_prefix_cache.is_some()
-            || self.slow_prefix_cache.is_some()
-            || self.proj_step_cache.is_some()
-        {
-            if self.prefix_gen == u16::MAX {
-                if let Some(c) = self.fast_prefix_cache.as_deref_mut() {
-                    c.fill(FastPrefixSlot::default());
-                }
-                if let Some(c) = self.slow_prefix_cache.as_deref_mut() {
-                    c.fill(SlowPrefixSlot::default());
-                }
-                if let Some(c) = self.proj_step_cache.as_deref_mut() {
-                    c.fill(ProjStepSlot::default());
-                }
-                self.prefix_gen = 1;
-            } else {
-                self.prefix_gen += 1;
-            }
-        }
-    }
-
-    #[cfg(feature = "accel-vm")]
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn alloc_fast_prefix_cache() -> Box<[FastPrefixSlot; FAST_PREFIX_LEN]> {
-        vec![FastPrefixSlot::default(); FAST_PREFIX_LEN]
-            .into_boxed_slice()
-            .try_into()
-            .expect("fixed fast_prefix_cache size")
-    }
-
-    #[cfg(feature = "accel-vm")]
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn alloc_slow_prefix_cache() -> Box<[SlowPrefixSlot; SLOW_PREFIX_LEN]> {
-        vec![SlowPrefixSlot::default(); SLOW_PREFIX_LEN]
-            .into_boxed_slice()
-            .try_into()
-            .expect("fixed slow_prefix_cache size")
-    }
-
-    #[cfg(feature = "accel-vm")]
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn alloc_head_ret_cache() -> Box<[(V, V); HEAD_RET_LEN]> {
-        vec![(0, 0); HEAD_RET_LEN]
-            .into_boxed_slice()
-            .try_into()
-            .expect("fixed head_ret_cache size")
-    }
-
-    #[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn alloc_proj_step_cache() -> Box<[ProjStepSlot; PROJ_STEP_LEN]> {
-        vec![ProjStepSlot::default(); PROJ_STEP_LEN]
-            .into_boxed_slice()
-            .try_into()
-            .expect("fixed proj_step_cache size")
+        self.accel_l1.invalidate_prefix_caches();
     }
 
     #[inline]
@@ -1768,7 +1567,7 @@ mod v7_tests {
         });
         h.accel_l1.by_def.resize(43, 0);
         h.accel_l1.by_def[42] = 7;
-        h.proj_def_cache = Some(Heap::alloc_proj_def_cache());
+        h.accel_l1.proj_def_cache = Some(WorkerAccelCache::alloc_proj_def_cache());
         let before_clear = h.clear_count;
 
         h.clear_for_wave_reuse();
@@ -1777,7 +1576,7 @@ mod v7_tests {
         assert_eq!(h.telescopes.headers.len(), 1);
         // Monotonic declaration-keyed durable caches retained across waves.
         assert_eq!(h.accel_l1.by_def.get(42).copied(), Some(7));
-        assert!(h.proj_def_cache.is_some());
+        assert!(h.accel_l1.proj_def_cache.is_some());
     }
 
     #[test]

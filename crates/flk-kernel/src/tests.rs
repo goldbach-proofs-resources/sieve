@@ -2767,9 +2767,9 @@ fn issue446_verify_caches_passes_and_catches_poisoned_entries() {
 #[cfg(feature = "accel-vm")]
 #[test]
 fn v9_verify_caches_catches_poisoned_prefix_and_proj_step_slots() {
-    use crate::heap::{
-        FastPrefixSlot, ProjStepSlot, SlowPrefixSlot, FAST_PREFIX_BITS, PROJ_STEP_BITS,
-        SLOW_PREFIX_BITS,
+    use crate::accel_vm::{
+        FastPrefixSlot, ProjStepSlot, SlowPrefixSlot, FAST_PREFIX_BITS, HEAD_RET_BITS,
+        PROJ_STEP_BITS, SLOW_PREFIX_BITS,
     };
     use crate::types::{
         BinderInfo, ConstructorInfo, DefinitionSafety, InductiveInfo, LevelId, LevelNode,
@@ -2921,7 +2921,7 @@ fn v9_verify_caches_catches_poisoned_prefix_and_proj_step_slots() {
         let app_ok2 = app3(&mut c, v_f, v_a1, v_a2, v_a2);
         assert!(c.infer(app_ok1).is_ok());
         assert!(
-            c.h.fast_prefix_cache.is_some(),
+            c.h.accel_l1.fast_prefix_cache.is_some(),
             "fast_prefix_cache should be populated"
         );
         assert!(
@@ -2937,8 +2937,8 @@ fn v9_verify_caches_catches_poisoned_prefix_and_proj_step_slots() {
             ^ u64::from(v_a2))
         .wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let pfx_idx = (h >> (64 - FAST_PREFIX_BITS)) as usize;
-        let gen = c.h.prefix_gen;
-        c.h.fast_prefix_cache.as_deref_mut().unwrap()[pfx_idx] = FastPrefixSlot {
+        let gen = c.h.accel_l1.prefix_gen;
+        c.h.accel_l1.fast_prefix_cache.as_deref_mut().unwrap()[pfx_idx] = FastPrefixSlot {
             f: v_f,
             prev_start: bad_start,
             arg0: v_b1,
@@ -2972,7 +2972,7 @@ fn v9_verify_caches_catches_poisoned_prefix_and_proj_step_slots() {
         let app_ok2 = app3(&mut c, v_f, v_t, v_a1, v_a2);
         assert!(c.infer(app_ok1).is_ok());
         assert!(
-            c.h.slow_prefix_cache.is_some(),
+            c.h.accel_l1.slow_prefix_cache.is_some(),
             "slow_prefix_cache should be populated"
         );
         assert!(
@@ -2984,13 +2984,13 @@ fn v9_verify_caches_catches_poisoned_prefix_and_proj_step_slots() {
             ^ u64::from(v_a1))
         .wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let idx_ok = (h_ok >> (64 - SLOW_PREFIX_BITS)) as usize;
-        let good_slot = c.h.slow_prefix_cache.as_deref().unwrap()[idx_ok];
+        let good_slot = c.h.accel_l1.slow_prefix_cache.as_deref().unwrap()[idx_ok];
         assert_ne!(good_slot.envs[0], 0);
         assert_ne!(good_slot.envs[1], 0);
 
         // 2a. Poison `envs[0]` while keeping `envs[1]` valid.
         c.h.slots[app_ok2 as usize].memo.ty = 0;
-        c.h.slow_prefix_cache.as_deref_mut().unwrap()[idx_ok].envs[0] = 0;
+        c.h.accel_l1.slow_prefix_cache.as_deref_mut().unwrap()[idx_ok].envs[0] = 0;
         let err_e0 = c
             .infer(app_ok2)
             .expect_err("poisoned slow_prefix_cache envs[0] must fail closed");
@@ -3000,8 +3000,8 @@ fn v9_verify_caches_catches_poisoned_prefix_and_proj_step_slots() {
 
         // 2b. Restore `envs[0]`, poison `envs[1]`.
         c.h.slots[app_ok2 as usize].memo.ty = 0;
-        c.h.slow_prefix_cache.as_deref_mut().unwrap()[idx_ok] = good_slot;
-        c.h.slow_prefix_cache.as_deref_mut().unwrap()[idx_ok].envs[1] = 0;
+        c.h.accel_l1.slow_prefix_cache.as_deref_mut().unwrap()[idx_ok] = good_slot;
+        c.h.accel_l1.slow_prefix_cache.as_deref_mut().unwrap()[idx_ok].envs[1] = 0;
         let err_e1 = c
             .infer(app_ok2)
             .expect_err("poisoned slow_prefix_cache envs[1] must fail closed");
@@ -3018,8 +3018,8 @@ fn v9_verify_caches_catches_poisoned_prefix_and_proj_step_slots() {
             ^ u64::from(v_b1))
         .wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let idx_bad = (h_bad >> (64 - SLOW_PREFIX_BITS)) as usize;
-        let gen = c.h.prefix_gen;
-        c.h.slow_prefix_cache.as_deref_mut().unwrap()[idx_bad] = SlowPrefixSlot {
+        let gen = c.h.accel_l1.prefix_gen;
+        c.h.accel_l1.slow_prefix_cache.as_deref_mut().unwrap()[idx_bad] = SlowPrefixSlot {
             f: v_f,
             prev_start: bad_start,
             arg0: v_t,
@@ -3049,7 +3049,7 @@ fn v9_verify_caches_catches_poisoned_prefix_and_proj_step_slots() {
         let w1 = c.whnf(v_proj0).expect("first projection succeeds");
         assert_eq!(w1, v_a1);
         assert!(
-            c.h.proj_step_cache.is_some(),
+            c.h.accel_l1.proj_step_cache.is_some(),
             "proj_step_cache should be populated by lazy proj-def chain"
         );
         assert_eq!(
@@ -3075,8 +3075,8 @@ fn v9_verify_caches_catches_poisoned_prefix_and_proj_step_slots() {
         let h = u64::from(v_base).wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ u64::from(n_pair.0).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         let step_idx = (h >> (64 - PROJ_STEP_BITS)) as usize;
-        let step_fidx_gen = u32::from(c.h.prefix_gen) << 16;
-        c.h.proj_step_cache.as_deref_mut().unwrap()[step_idx] = ProjStepSlot {
+        let step_fidx_gen = u32::from(c.h.accel_l1.prefix_gen) << 16;
+        c.h.accel_l1.proj_step_cache.as_deref_mut().unwrap()[step_idx] = ProjStepSlot {
             base: v_base,
             sname: n_pair.0,
             fidx_gen: step_fidx_gen,
@@ -3174,7 +3174,7 @@ fn v9_verify_caches_catches_poisoned_prefix_and_proj_step_slots() {
             expected_box
         );
         assert!(
-            c.h.head_ret_cache.is_some(),
+            c.h.accel_l1.head_ret_cache.is_some(),
             "head_ret_cache should be populated by RET_POLY_CONST"
         );
         // Clear `app_fv`'s inferred memo so the second `infer` hits `head_ret_cache` legitimately.
@@ -3200,9 +3200,8 @@ fn v9_verify_caches_catches_poisoned_prefix_and_proj_step_slots() {
         );
 
         // Poison `v_f_v`'s `head_ret_cache` entry to claim return type `Prop` (`1`) instead of `Box.{v}`.
-        let slot_idx =
-            (v_f_v.wrapping_mul(0x9e37_79b9) >> (32 - crate::heap::HEAD_RET_BITS)) as usize;
-        c.h.head_ret_cache.as_deref_mut().unwrap()[slot_idx] = (v_f_v, 1);
+        let slot_idx = (v_f_v.wrapping_mul(0x9e37_79b9) >> (32 - HEAD_RET_BITS)) as usize;
+        c.h.accel_l1.head_ret_cache.as_deref_mut().unwrap()[slot_idx] = (v_f_v, 1);
         c.h.slots[app_fv as usize].memo.ty = 0;
         let err = c
             .infer(app_fv)
@@ -3215,7 +3214,10 @@ fn v9_verify_caches_catches_poisoned_prefix_and_proj_step_slots() {
         c.h.clear();
         assert_eq!(c.h.slots.len(), 3);
         assert_eq!(c.h.slots[1].memo.ty, 2);
-        assert_eq!(c.h.head_ret_cache.as_deref().unwrap()[slot_idx], (0, 0));
+        assert_eq!(
+            c.h.accel_l1.head_ret_cache.as_deref().unwrap()[slot_idx],
+            (0, 0)
+        );
     }
 }
 
@@ -3296,14 +3298,16 @@ fn issue450_v2_tx_preserves_verify_cache_rate_across_queries_and_add_decl_refres
         // without spurious `*old != fresh` mismatch.
         let n_other = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "OtherQ");
         let clears_before = tx.query_cache.heap.as_ref().map_or(0, |h| h.clear_count);
+        #[cfg(feature = "accel-vm")]
         let prefix_gen_before = tx
             .query_cache
             .heap
             .as_mut()
             .map(|h| {
-                h.proj_step_cache
-                    .get_or_insert_with(crate::Heap::alloc_proj_step_cache);
-                h.prefix_gen
+                h.accel_l1
+                    .proj_step_cache
+                    .get_or_insert_with(crate::accel_vm::WorkerAccelCache::alloc_proj_step_cache);
+                h.accel_l1.prefix_gen
             })
             .unwrap_or(0);
         tx.add_decl(Decl::Axiom {
@@ -3327,11 +3331,18 @@ fn issue450_v2_tx_preserves_verify_cache_rate_across_queries_and_add_decl_refres
             clears_before, clears_after,
             "non-primitive add_decl must not spuriously wipe warm heap"
         );
-        let prefix_gen_after = tx.query_cache.heap.as_ref().map_or(0, |h| h.prefix_gen);
-        assert_ne!(
-            prefix_gen_before, prefix_gen_after,
-            "add_decl reusing warm heap must bump prefix_gen to invalidate v9 prefix/proj caches"
-        );
+        #[cfg(feature = "accel-vm")]
+        {
+            let prefix_gen_after = tx
+                .query_cache
+                .heap
+                .as_ref()
+                .map_or(0, |h| h.accel_l1.prefix_gen);
+            assert_ne!(
+                prefix_gen_before, prefix_gen_after,
+                "add_decl reusing warm heap must bump prefix_gen to invalidate v9 prefix/proj caches"
+            );
+        }
 
         // 3. Prove verification is genuinely active on subsequent queries after primitive refresh:
         // warm `e_base` in `tx.query_cache.heap`, poison its `memo[v].ty`, and confirm fail-closed.
@@ -3627,14 +3638,15 @@ fn issue447_lazy_ctor_proj_chain_transparency_and_v320_projection_guards() {
             vb,
             "nested lazy ctor + KIND_PROJ1 chain must resolve to b0 (force_iter={force_iter})"
         );
-        if cfg!(feature = "accel-vm") && !force_iter && NATIVE_DEPTH_LIMIT > 0 {
+        #[cfg(feature = "accel-vm")]
+        if !force_iter && NATIVE_DEPTH_LIMIT > 0 {
             assert_eq!(
                 c.h.slots[call as usize].memo.wh_raw(),
                 0,
                 "lazy ctor chain must bypass full whnf materialization of buildOuter"
             );
             assert!(
-                c.h.proj_def_cache.is_some(),
+                c.h.accel_l1.proj_def_cache.is_some(),
                 "multi-hop lazy ctor chain must populate proj_def_cache"
             );
             // Second nested projection hits multi-hop `proj_def_cache` and resolves `Inner.0 -> a0`.
@@ -3645,7 +3657,7 @@ fn issue447_lazy_ctor_proj_chain_transparency_and_v320_projection_guards() {
             let vc = c.v(Val::Const(n_c.0, 0));
             let p_out1 = c.v(Val::Proj(n_out.0, 1, call));
             assert_eq!(c.whnf(p_out1).unwrap(), vc);
-            assert!(c.h.proj_step_cache.is_some());
+            assert!(c.h.accel_l1.proj_step_cache.is_some());
             let call2 = c.app2(v_build, vb, va);
             let p_out1_all = c.v(Val::Proj(n_out.0, 1, call2));
             assert_eq!(c.whnf(p_out1_all).unwrap(), vc);
@@ -3658,10 +3670,10 @@ fn issue447_lazy_ctor_proj_chain_transparency_and_v320_projection_guards() {
                 "Reducible transparency must bypass warm proj_step_cache / proj_def_cache"
             );
             c.transparency = TransparencyMode::All;
-            let prev_gen = c.h.prefix_gen;
+            let prev_gen = c.h.accel_l1.prefix_gen;
             c.h.clear();
             assert_ne!(
-                c.h.prefix_gen, prev_gen,
+                c.h.accel_l1.prefix_gen, prev_gen,
                 "Heap::clear must bump prefix_gen to invalidate proj_step_cache in O(1)"
             );
         }

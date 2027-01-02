@@ -12,13 +12,19 @@
 //!   domains stay on `infer_app_v`'s tight canonical `extend_with_uses` loop (eliminating
 //!   `catch_up_env` overhead completely).
 
+use crate::accel_vm::{
+    FastPrefixSlot, SlowPrefixSlot, WorkerAccelCache, FAST_PREFIX_BITS, HEAD_RET_BITS,
+    SLOW_PREFIX_BITS,
+};
 use crate::level::{LevelView, U};
 use crate::source::{
-    is_def_body_binder_free, DeclKind, DefFast, List, Name, ProgramView, SrcNodeExt as _,
-    BVAR_MASK, E, HIGH_USE, OPEN_LEVELS, PARTIAL_BIT, TAG_APP, TAG_BVAR, TAG_CONST, TAG_FVAR,
-    TAG_PI, TAG_PROJ, TAG_SORT,
+    is_def_body_binder_free, DeclEntry, DeclKind, DefFast, List, Name, ProgramView,
+    SrcNodeExt as _, BVAR_MASK, E, HIGH_USE, OPEN_LEVELS, PARTIAL_BIT, TAG_APP, TAG_BVAR,
+    TAG_CONST, TAG_FVAR, TAG_PI, TAG_PROJ, TAG_SORT,
 };
 use crate::types::LevelNode;
+#[cfg(any(test, feature = "verify-caches"))]
+use crate::R;
 use crate::{Check, Env, TransparencyMode, V2Error, Val, ABS, NATIVE_DEPTH_LIMIT, V};
 
 /// Maximum leading `TAG_PI` binders compiled per constant telescope.
@@ -1249,8 +1255,9 @@ impl Check<'_> {
         if ty != 0 && !self.verify_bypass_v9_caches() {
             let cache = self
                 .h
+                .accel_l1
                 .head_ret_cache
-                .get_or_insert_with(crate::Heap::alloc_head_ret_cache);
+                .get_or_insert_with(WorkerAccelCache::alloc_head_ret_cache);
             cache[slot_idx] = (f, ty);
         }
         ty
@@ -1265,9 +1272,9 @@ impl Check<'_> {
         us: List,
         sub: &mut u32,
     ) -> V {
-        let slot_idx = (f.wrapping_mul(0x9e37_79b9) >> (32 - crate::heap::HEAD_RET_BITS)) as usize;
+        let slot_idx = (f.wrapping_mul(0x9e37_79b9) >> (32 - HEAD_RET_BITS)) as usize;
         if !self.verify_bypass_v9_caches() {
-            if let Some(cache) = self.h.head_ret_cache.as_deref() {
+            if let Some(cache) = self.h.accel_l1.head_ret_cache.as_deref() {
                 let entry = cache[slot_idx];
                 if entry.0 == f {
                     if self.verify_active() {
@@ -1398,10 +1405,10 @@ impl Check<'_> {
                 .wrapping_mul(0x9e37_79b9_7f4a_7c15)
                 ^ u64::from(arg1))
             .wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            pfx_idx = (h >> (64 - crate::heap::FAST_PREFIX_BITS)) as usize;
-            if let Some(cache) = self.h.fast_prefix_cache.as_deref() {
+            pfx_idx = (h >> (64 - FAST_PREFIX_BITS)) as usize;
+            if let Some(cache) = self.h.accel_l1.fast_prefix_cache.as_deref() {
                 let slot = cache[pfx_idx];
-                if slot.gen == self.h.prefix_gen && slot.f == f && slot.arg0 == pfx_arg0 {
+                if slot.gen == self.h.accel_l1.prefix_gen && slot.f == f && slot.arg0 == pfx_arg0 {
                     let ps = slot.prev_start as usize;
                     if self.h.args[ps + 1] == arg1 {
                         let lim = steps.min(slot.prev_steps as usize);
@@ -1542,12 +1549,13 @@ impl Check<'_> {
         }
 
         if use_prefix && start_k < steps {
-            let gen = self.h.prefix_gen;
+            let gen = self.h.accel_l1.prefix_gen;
             let cache = self
                 .h
+                .accel_l1
                 .fast_prefix_cache
-                .get_or_insert_with(crate::Heap::alloc_fast_prefix_cache);
-            cache[pfx_idx] = crate::heap::FastPrefixSlot {
+                .get_or_insert_with(WorkerAccelCache::alloc_fast_prefix_cache);
+            cache[pfx_idx] = FastPrefixSlot {
                 f,
                 prev_start: start as u32,
                 arg0: pfx_arg0,
@@ -1558,6 +1566,220 @@ impl Check<'_> {
 
         let ty = self.eval_tele_return(f, decl_ix, hdr, steps, start, params, us, &mut sub);
         (start + steps, ty)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn infer_app_slow_verify(
+        &mut self,
+        f: V,
+        d: &DeclEntry,
+        us: List,
+        arity: u16,
+        start: usize,
+        end: usize,
+    ) -> (usize, V) {
+        // `if k < steps_cap && k < 12` relies on `MAX_TELE_ARITY >= 12` so `k == steps_cap < 12`
+        // implies either `i == end` or `cur_expr.tag() != TAG_PI` (never re-entering the loop).
+        const _: () = assert!(MAX_TELE_ARITY >= 12);
+        let n = end - start;
+        let steps_cap = n.min(arity as usize);
+        let use_prefix = steps_cap >= 3
+            && self.transparency == TransparencyMode::All
+            && !self.allow_partials
+            && !self.verify_bypass_v9_caches();
+        let mut pfx_idx = 0usize;
+        let mut pfx_arg0 = 0u32;
+        let mut start_k = 0usize;
+        let mut local_envs = [0u32; 12];
+        let mut e = d.ty;
+        let mut env: Env = 0;
+
+        if use_prefix {
+            pfx_arg0 = self.h.args[start];
+            let arg1 = self.h.args[start + 1];
+            let h = ((u64::from(f) | (u64::from(pfx_arg0) << 32))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ u64::from(arg1))
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            pfx_idx = (h >> (64 - SLOW_PREFIX_BITS)) as usize;
+            if let Some(cache) = self.h.accel_l1.slow_prefix_cache.as_deref() {
+                let slot = &cache[pfx_idx];
+                if slot.gen == self.h.accel_l1.prefix_gen && slot.f == f && slot.arg0 == pfx_arg0 {
+                    let ps = slot.prev_start as usize;
+                    if self.h.args[ps + 1] == arg1 {
+                        let lim = steps_cap.min(slot.saved_len as usize);
+                        let cur_args = &self.h.args[start..start + lim];
+                        let prev_args = &self.h.args[ps..ps + lim];
+                        let mut k = 2usize;
+                        while k < lim && cur_args[k] == prev_args[k] {
+                            k += 1;
+                        }
+                        start_k = k;
+                        if k < steps_cap && k < 12 {
+                            local_envs = slot.envs;
+                        }
+                        env = slot.envs[k - 1];
+                        for _ in 0..k {
+                            e = self.p.node(e).expr().b();
+                        }
+                    }
+                }
+            }
+            if start_k > 0 && self.verify_active() {
+                if let Err(err) = self.verify_slow_prefix_hit(d, us, start, start_k, pfx_idx, env) {
+                    return (start, self.fail_v(err));
+                }
+            }
+        }
+
+        let first_node = self.p.node(e);
+        let mut cur_expr = first_node.expr();
+        let mut cur_uses = first_node.uses;
+        if start_k == 0 {
+            env = if (cur_uses & OPEN_LEVELS) != 0 {
+                self.root(d.params, us)
+            } else {
+                0
+            };
+        }
+        let mut peeled = start_k;
+        let mut i = start + start_k;
+        while i < end && cur_expr.tag() == TAG_PI {
+            let x = self.h.args[i];
+            let dom_e = cur_expr.a();
+            let dn = self.p.node(dom_e);
+            let dexpr = dn.expr();
+            let dom = if dexpr.tag() == TAG_BVAR {
+                let idx = dexpr.b() as usize;
+                if idx < peeled {
+                    self.h.args[start + peeled - 1 - idx]
+                } else {
+                    self.slot_v(env, dexpr.b())
+                }
+            } else {
+                self.eval_loaded_non_bvar_v(dom_e, dexpr, dn.uses, env)
+            };
+            if dom == 0 || !self.check_ok(x, dom) {
+                return (i, 0);
+            }
+            e = cur_expr.b();
+            peeled += 1;
+            i += 1;
+            let en = self.p.node(e);
+            cur_expr = en.expr();
+            cur_uses = en.uses;
+            if (cur_uses & (BVAR_MASK | OPEN_LEVELS)) == 0 {
+                env = 0;
+            } else {
+                if peeled == 1 && (cur_uses & OPEN_LEVELS) == 0 {
+                    env = 0;
+                }
+                env = self.extend_with_uses(env, x, cur_uses);
+            }
+            if use_prefix && peeled <= 12 {
+                local_envs[peeled - 1] = env;
+            }
+        }
+        if use_prefix && peeled >= 2 && peeled > start_k && start_k < 12 {
+            let gen = self.h.accel_l1.prefix_gen;
+            let saved = peeled.min(12) as u8;
+            let cache = self
+                .h
+                .accel_l1
+                .slow_prefix_cache
+                .get_or_insert_with(WorkerAccelCache::alloc_slow_prefix_cache);
+            cache[pfx_idx] = SlowPrefixSlot {
+                f,
+                prev_start: start as u32,
+                arg0: pfx_arg0,
+                gen,
+                saved_len: saved,
+                _pad: 0,
+                envs: local_envs,
+            };
+        }
+        let ty = if cur_expr.tag() == TAG_BVAR {
+            let idx = cur_expr.b() as usize;
+            if idx < peeled {
+                self.h.args[start + peeled - 1 - idx]
+            } else {
+                self.slot_v(env, cur_expr.b())
+            }
+        } else {
+            self.eval_loaded_non_bvar_v(e, cur_expr, cur_uses, env)
+        };
+        (i, ty)
+    }
+
+    /// Cold replay helper for `--features verify-caches` auditing of `slow_prefix_cache` hits:
+    /// re-verifies `args[start..start + count]` from scratch and returns all `count` per-step
+    /// `Env`s (`envs[0..count]`).
+    #[cfg(any(test, feature = "verify-caches"))]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn replay_slow_prefix_envs(
+        &mut self,
+        d: &DeclEntry,
+        us: List,
+        start: usize,
+        count: usize,
+    ) -> R<[Env; 12]> {
+        if count == 0 || count > 12 {
+            return Err(V2Error::invalid(
+                "CACHE_VERIFY_MISMATCH",
+                format!("slow_prefix_cache hit has invalid prefix length {count}"),
+            ));
+        }
+        let mut envs = [0u32; 12];
+        let mut e = d.ty;
+        let first_node = self.p.node(e);
+        let mut cur_expr = first_node.expr();
+        let mut cur_uses = first_node.uses;
+        let mut env = if (cur_uses & OPEN_LEVELS) != 0 {
+            self.root(d.params, us)
+        } else {
+            0
+        };
+        for peeled in 0..count {
+            if cur_expr.tag() != TAG_PI {
+                return Err(V2Error::invalid(
+                    "CACHE_VERIFY_MISMATCH",
+                    "slow_prefix_cache hit exceeded Pi arity during replay",
+                ));
+            }
+            let x = self.h.args[start + peeled];
+            let dom_e = cur_expr.a();
+            let dn = self.p.node(dom_e);
+            let dexpr = dn.expr();
+            let dom = if dexpr.tag() == TAG_BVAR {
+                let idx = dexpr.b() as usize;
+                if idx < peeled {
+                    self.h.args[start + peeled - 1 - idx]
+                } else {
+                    self.slot_v(env, dexpr.b())
+                }
+            } else {
+                self.eval_loaded_non_bvar_v(dom_e, dexpr, dn.uses, env)
+            };
+            if dom == 0 || !self.check_ok(x, dom) {
+                return Err(self.take_err());
+            }
+            e = cur_expr.b();
+            let en = self.p.node(e);
+            cur_expr = en.expr();
+            cur_uses = en.uses;
+            if (cur_uses & (BVAR_MASK | OPEN_LEVELS)) == 0 {
+                env = 0;
+            } else {
+                if peeled == 0 && (cur_uses & OPEN_LEVELS) == 0 {
+                    env = 0;
+                }
+                env = self.extend_with_uses(env, x, cur_uses);
+            }
+            envs[peeled] = env;
+        }
+        Ok(envs)
     }
 
     /// Compiled-telescope return-type synthesis for `infer_app_v::<false>` (`known_type_v`).

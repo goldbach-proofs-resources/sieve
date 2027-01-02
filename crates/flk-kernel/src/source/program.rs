@@ -633,6 +633,7 @@ impl<'a> ProgramView<'a> {
         self.nodes[e as usize].uses
     }
 
+    #[cfg(feature = "accel-vm")]
     #[inline(always)]
     pub(crate) fn exact_mask61(&self, e: E) -> Option<u64> {
         crate::copies::exact_mask61(self.nodes, self.uses_hi, e)

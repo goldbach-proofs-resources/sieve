@@ -2614,24 +2614,6 @@ impl Check<'_> {
 
     #[cfg(not(feature = "accel-vm"))]
     #[inline(always)]
-    pub(crate) fn is_nat_pow_app(&self, _v: V) -> bool {
-        false
-    }
-
-    #[cfg(not(feature = "accel-vm"))]
-    #[inline(always)]
-    pub(crate) fn disprove_nat_pow_eq(&mut self, _pow_term: V, _other: V) -> R<bool> {
-        Ok(false)
-    }
-
-    #[cfg(not(feature = "accel-vm"))]
-    #[inline(always)]
-    pub(crate) fn step_nat_sub_against_pred(&mut self, _sub_term: V, _other: V) -> R<Option<V>> {
-        Ok(None)
-    }
-
-    #[cfg(not(feature = "accel-vm"))]
-    #[inline(always)]
     pub(crate) fn masked_shift(&mut self, _a: V, _b: V) -> R<Option<V>> {
         Ok(None)
     }
