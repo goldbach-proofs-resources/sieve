@@ -1752,26 +1752,14 @@ id = "v2_eval_app_checks_heap_capacity"
 category = "mod"
 file = "crates/flk-kernel/src/tcb_core/eval.rs"
 description = "Check::eval_app_v must call tick_step_ok() (including check_heap_capacity) so native shallow App trees cannot bypass heap soft limits"
-anchor = '''    pub(crate) fn eval_app_v(
-        &mut self,
-        env: Env,
-        cache_key: u64,
-        slot_idx: u32,
-        node: source::SrcExpr,
-    ) -> V {
+anchor = '''    pub(crate) fn eval_app_v(&mut self, env: Env, cache_key: u64, node: source::SrcExpr) -> V {
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return self.eval_iter_v(crate::index::ValueCache::expr_from_key(cache_key), env);
         }
         if !self.tick_step_ok() {
             return 0;
         }'''
-replacement = '''    pub(crate) fn eval_app_v(
-        &mut self,
-        env: Env,
-        cache_key: u64,
-        slot_idx: u32,
-        node: source::SrcExpr,
-    ) -> V {
+replacement = '''    pub(crate) fn eval_app_v(&mut self, env: Env, cache_key: u64, node: source::SrcExpr) -> V {
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return self.eval_iter_v(crate::index::ValueCache::expr_from_key(cache_key), env);
         }

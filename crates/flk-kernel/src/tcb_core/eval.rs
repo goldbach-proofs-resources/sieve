@@ -93,7 +93,7 @@ impl Check<'_> {
             return 1;
         }
         let key = self.eval_cache_key_uses(uses, env);
-        let (cache_key, slot_idx, cached) = self.h.eval.probe_slot(e, key);
+        let (cache_key, cached) = self.h.eval.probe_key(e, key);
         if let Some(cached) = cached {
             if self.verify_active() {
                 if let Err(err) = self.verify_eval_hit(e, env, cached) {
@@ -105,12 +105,12 @@ impl Check<'_> {
         let child_env = if uses == 0 { 0 } else { env };
         if node.tag() == TAG_APP {
             if child_env == 0 {
-                self.eval_app_closed_v(cache_key, slot_idx, node)
+                self.eval_app_closed_v(cache_key, node)
             } else {
-                self.eval_app_v(child_env, cache_key, slot_idx, node)
+                self.eval_app_v(child_env, cache_key, node)
             }
         } else {
-            self.evaluate_v(e, child_env, cache_key, slot_idx, node, uses)
+            self.evaluate_v(e, child_env, cache_key, node, uses)
         }
     }
 
@@ -132,7 +132,7 @@ impl Check<'_> {
         } else {
             self.eval_cache_key_uses_nz(slot.uses, env)
         };
-        let (cache_key, slot_idx, cached) = self.h.eval.probe_slot(e, key);
+        let (cache_key, cached) = self.h.eval.probe_key(e, key);
         if let Some(cached) = cached {
             if self.verify_active() {
                 if let Err(err) = self.verify_eval_hit(e, env, cached) {
@@ -144,12 +144,12 @@ impl Check<'_> {
         let child_env = if slot.uses == 0 { 0 } else { env };
         if node.tag() == TAG_APP {
             if child_env == 0 {
-                self.eval_app_closed_v(cache_key, slot_idx, node)
+                self.eval_app_closed_v(cache_key, node)
             } else {
-                self.eval_app_v(child_env, cache_key, slot_idx, node)
+                self.eval_app_v(child_env, cache_key, node)
             }
         } else {
-            self.evaluate_v(e, child_env, cache_key, slot_idx, node, slot.uses)
+            self.evaluate_v(e, child_env, cache_key, node, slot.uses)
         }
     }
 
@@ -165,7 +165,7 @@ impl Check<'_> {
             return 1;
         }
         if CLOSED {
-            let (cache_key, slot_idx, cached) = self.h.eval.probe_slot(e, 0);
+            let (cache_key, cached) = self.h.eval.probe_key(e, 0);
             if let Some(cached) = cached {
                 if self.verify_active() {
                     if let Err(err) = self.verify_eval_hit(e, 0, cached) {
@@ -175,14 +175,14 @@ impl Check<'_> {
                 return cached;
             }
             if node.tag() == TAG_APP {
-                self.eval_app_closed_v(cache_key, slot_idx, node)
+                self.eval_app_closed_v(cache_key, node)
             } else {
-                self.evaluate_v(e, 0, cache_key, slot_idx, node, slot.uses)
+                self.evaluate_v(e, 0, cache_key, node, slot.uses)
             }
         } else {
             let uses = slot.uses;
             let key = self.eval_cache_key_uses_nz(uses, env);
-            let (cache_key, slot_idx, cached) = self.h.eval.probe_slot(e, key);
+            let (cache_key, cached) = self.h.eval.probe_key(e, key);
             if let Some(cached) = cached {
                 if self.verify_active() {
                     if let Err(err) = self.verify_eval_hit(e, env, cached) {
@@ -191,10 +191,15 @@ impl Check<'_> {
                 }
                 return cached;
             }
+            let child_env = if uses == 0 { 0 } else { env };
             if node.tag() == TAG_APP {
-                self.eval_app_v(env, cache_key, slot_idx, node)
+                if child_env == 0 {
+                    self.eval_app_closed_v(cache_key, node)
+                } else {
+                    self.eval_app_v(child_env, cache_key, node)
+                }
             } else {
-                self.evaluate_v(e, env, cache_key, slot_idx, node, uses)
+                self.evaluate_v(e, child_env, cache_key, node, uses)
             }
         }
     }
@@ -284,19 +289,13 @@ impl Check<'_> {
 
     #[cfg(test)]
     pub(crate) fn eval_app(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> R<V> {
-        let (cache_key, slot_idx, _) = self.h.eval.probe_slot(e, key);
-        let v = self.eval_app_v(env, cache_key, slot_idx, node);
+        let (cache_key, _) = self.h.eval.probe_key(e, key);
+        let v = self.eval_app_v(env, cache_key, node);
         self.ok_v(v)
     }
 
     #[inline(never)]
-    pub(crate) fn eval_app_v(
-        &mut self,
-        env: Env,
-        cache_key: u64,
-        slot_idx: u32,
-        node: source::SrcExpr,
-    ) -> V {
+    pub(crate) fn eval_app_v(&mut self, env: Env, cache_key: u64, node: source::SrcExpr) -> V {
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return self.eval_iter_v(crate::index::ValueCache::expr_from_key(cache_key), env);
         }
@@ -309,17 +308,12 @@ impl Check<'_> {
         if v == 0 {
             return 0;
         }
-        self.h.eval.put_slot(slot_idx, cache_key, v);
+        self.h.eval.put_key(cache_key, v);
         v
     }
 
     #[inline(never)]
-    pub(crate) fn eval_app_closed_v(
-        &mut self,
-        cache_key: u64,
-        slot_idx: u32,
-        node: source::SrcExpr,
-    ) -> V {
+    pub(crate) fn eval_app_closed_v(&mut self, cache_key: u64, node: source::SrcExpr) -> V {
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return self.eval_iter_v(crate::index::ValueCache::expr_from_key(cache_key), 0);
         }
@@ -332,7 +326,7 @@ impl Check<'_> {
         if v == 0 {
             return 0;
         }
-        self.h.eval.put_slot(slot_idx, cache_key, v);
+        self.h.eval.put_key(cache_key, v);
         v
     }
 
@@ -464,7 +458,7 @@ impl Check<'_> {
 
     /// Evaluate a pre-loaded non-`TAG_APP` expression node without re-fetching `self.p.nodes[e]`
     /// or testing `TAG_APP`. Outlined as cold so `eval_call_v` does not inline 5 extra copies of
-    /// `eval_cache_key_uses` and `ValueCache::probe_slot` into the hot `TAG_CONST`-head path.
+    /// `eval_cache_key_uses` and `ValueCache::probe_key` into the hot `TAG_CONST`-head path.
     #[cold]
     #[inline(never)]
     fn eval_non_app_v(&mut self, e: E, node: source::SrcExpr, uses: u32, env: Env) -> V {
@@ -477,7 +471,7 @@ impl Check<'_> {
             return 1;
         }
         let key = self.eval_cache_key_uses(uses, env);
-        let (cache_key, slot_idx, cached) = self.h.eval.probe_slot(e, key);
+        let (cache_key, cached) = self.h.eval.probe_key(e, key);
         if let Some(cached) = cached {
             if self.verify_active() {
                 if let Err(err) = self.verify_eval_hit(e, env, cached) {
@@ -486,7 +480,7 @@ impl Check<'_> {
             }
             return cached;
         }
-        self.evaluate_v(e, env, cache_key, slot_idx, node, uses)
+        self.evaluate_v(e, if uses == 0 { 0 } else { env }, cache_key, node, uses)
     }
 
     /// Outlined `arity >= 7` tail for `eval_call_v`, keeping `[0u32; 16]` zero-init
@@ -688,8 +682,8 @@ impl Check<'_> {
     #[cfg(test)]
     pub(crate) fn evaluate(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> R<V> {
         let uses = self.p.uses(e);
-        let (cache_key, slot_idx, _) = self.h.eval.probe_slot(e, key);
-        let v = self.evaluate_v(e, env, cache_key, slot_idx, node, uses);
+        let (cache_key, _) = self.h.eval.probe_key(e, key);
+        let v = self.evaluate_v(e, env, cache_key, node, uses);
         self.ok_v(v)
     }
 
@@ -699,7 +693,6 @@ impl Check<'_> {
         e: E,
         env: Env,
         cache_key: u64,
-        slot_idx: u32,
         node: source::SrcExpr,
         uses: u32,
     ) -> V {
@@ -716,7 +709,7 @@ impl Check<'_> {
         }
         if node.tag() == TAG_FVAR {
             if let Some(v) = self.fvar_vals.as_ref().and_then(|m| m.get(&b).copied()) {
-                self.h.eval.put_slot(slot_idx, cache_key, v);
+                self.h.eval.put_key(cache_key, v);
                 return v;
             }
             return self.fail_v(V2Error::invalid("LOOSE_FVAR", "unexpected FVar in source"));
@@ -724,7 +717,7 @@ impl Check<'_> {
         if matches!(node.tag(), TAG_LAM | TAG_PI) && env != 0 && !self.verify_bypass_evp() {
             let u = uses;
             if (u & BVAR_MASK) != 0 && (u & LOW_USE_MASK).count_ones() <= 4 {
-                let v = self.eval_open_binder_v(e, env, cache_key, slot_idx, node, u);
+                let v = self.eval_open_binder_v(e, env, cache_key, node, u);
                 if v != u32::MAX {
                     return v;
                 }
@@ -817,7 +810,7 @@ impl Check<'_> {
         if matches!(node.tag(), TAG_LAM | TAG_PI) {
             self.record_memo_src(v, e);
         }
-        self.h.eval.put_slot(slot_idx, cache_key, v);
+        self.h.eval.put_key(cache_key, v);
         v
     }
 
@@ -857,7 +850,6 @@ impl Check<'_> {
         e: E,
         env: Env,
         cache_key: u64,
-        eval_slot_idx: u32,
         node: source::SrcExpr,
         u: u32,
     ) -> V {
@@ -898,7 +890,7 @@ impl Check<'_> {
                     return self.fail_v(err);
                 }
             }
-            self.h.eval.put_slot(eval_slot_idx, cache_key, cached);
+            self.h.eval.put_key(cache_key, cached);
             return cached;
         }
 
@@ -949,7 +941,7 @@ impl Check<'_> {
         }
         self.record_memo_src(v, target_e);
         self.h.evp.put_at(evp_slot_idx, fc, sub, vals, v);
-        self.h.eval.put_slot(eval_slot_idx, cache_key, v);
+        self.h.eval.put_key(cache_key, v);
         v
     }
 
