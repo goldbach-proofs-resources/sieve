@@ -1893,8 +1893,11 @@ fn cli_parse_threads_parsing_validation_and_ndjson_parity() {
     assert_eq!(cli_default.parse_threads, None);
     assert_eq!(
         effective_parse_thread_count(cli_default.parse_threads, 8),
-        8
+        4
     );
+    assert_eq!(effective_parse_thread_count(None, 4), 4);
+    assert_eq!(effective_parse_thread_count(None, 2), 2);
+    assert_eq!(effective_parse_thread_count(None, 1), 1);
 
     let cli_zero = parse_args_from(
         [
