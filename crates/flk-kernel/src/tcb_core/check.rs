@@ -150,7 +150,6 @@ impl<'a> Check<'a> {
     }
 
     #[cfg(feature = "native-io")]
-    #[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn set_cancel(
         &mut self,

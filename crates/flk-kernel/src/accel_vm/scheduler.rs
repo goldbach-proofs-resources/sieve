@@ -4435,13 +4435,17 @@ mod tests {
         assert_eq!(pin_end, 51);
         assert_eq!(&ord[..51], &(0..51).collect::<Vec<_>>()[..]);
 
-        let plan = LocalityChunkPlan::build_with_related(&view, &view.groups, &prim, 4);
-        assert_eq!(
-            plan.any_place_from_decl, view.groups[51].first,
-            "AnyPlace boundary must sit strictly after prim.utf8_encode_valid_after"
-        );
+        #[cfg(feature = "native-io")]
+        {
+            let plan = LocalityChunkPlan::build_with_related(&view, &view.groups, &prim, 4);
+            assert_eq!(
+                plan.any_place_from_decl, view.groups[51].first,
+                "AnyPlace boundary must sit strictly after prim.utf8_encode_valid_after"
+            );
+        }
     }
 
+    #[cfg(feature = "native-io")]
     fn build_issue596_nat_rec_arena(
         include_bad_early_proj: bool,
         include_heavy_tail_thm: bool,
@@ -4851,6 +4855,7 @@ mod tests {
         (a, slow_iter, slow_exp, nat)
     }
 
+    #[cfg(feature = "native-io")]
     #[test]
     fn issue596_check_cancels_via_check_heap_capacity_slow_and_respects_bound() {
         let (arena, slow_iter, _, _) = build_issue596_nat_rec_arena(false, false);
@@ -4892,6 +4897,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "native-io")]
     #[test]
     fn issue596_compute_machine_cancels_promptly_only_for_later_decls() {
         let (arena, slow_iter, _, _) = build_issue596_nat_rec_arena(false, false);
@@ -4936,6 +4942,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "native-io")]
     #[test]
     fn issue596_parallel_worker_cancels_spinning_sibling_and_preserves_earliest_error() {
         let (arena, _, _, _) = build_issue596_nat_rec_arena(true, true);
@@ -5061,6 +5068,7 @@ mod tests {
         base_arena.rollback(base_ckpt);
     }
 
+    #[cfg(feature = "native-io")]
     #[test]
     fn issue600_run_scoped_workers_panic_takes_precedence_over_later_best_err() {
         for panic_worker in [0usize, 1usize] {
@@ -5109,6 +5117,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "native-io")]
     #[test]
     fn issue600_slot_runners_mark_all_used_slots_dirty_on_failure() {
         let (arena, _, _, _) = build_issue596_nat_rec_arena(true, false);

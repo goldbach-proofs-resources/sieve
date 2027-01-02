@@ -1360,7 +1360,10 @@ mod tests {
         let h_large = Heap::for_program_workers_with_budget(1_000_000, 10_000, 1, 0);
         assert_eq!(h_small.ids.capacity(), 2048);
         assert_eq!(h_dead_ast.ids.capacity(), 2048);
+        #[cfg(feature = "native-io")]
         assert!(h_large.ids.capacity() > h_small.ids.capacity());
+        #[cfg(not(feature = "native-io"))]
+        assert_eq!(h_large.ids.capacity(), 2048);
         assert_eq!(h_large.val_limit, h_small.val_limit);
 
         // 2. SharedCodeStore allocates lazily and preserves `sharing_enabled` across `reset_all`.

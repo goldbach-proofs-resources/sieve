@@ -225,7 +225,6 @@ impl V2Error {
     /// Zero-lock, zero-slab-allocation sentinel for cooperative parallel worker cancellation.
     /// Disjoint from `BudgetExhausted` so speculative `eq()` frames never swallow cancellation,
     /// while preserving `size_of::<V2Error>() == 4`.
-    #[cfg_attr(not(feature = "native-io"), allow(dead_code))]
     pub(crate) const CANCELLED: Self =
         Self::Diagnostic(NonZeroU32::new(ERR_CANCELLED_RAW).expect("nonzero cancel sentinel"));
 
