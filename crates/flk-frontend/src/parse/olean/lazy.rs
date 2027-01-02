@@ -387,6 +387,7 @@ struct DecodedLazyModule {
     private_files_loaded: usize,
     total_bytes: u64,
     digests: Vec<LoadedInputDigest>,
+    blake3_parts: Vec<(String, super::cache::ModulePartHashes)>,
     /// `true` when this chunk contains an out-of-order/cyclic module or defines a `Quot` or
     /// well-known literal/nat-cmp type, requiring wave-level `topo_sort_arena_range`.
     needs_wave_topo: bool,
@@ -800,6 +801,7 @@ struct LazyChunkBuilder {
     private_files_loaded: usize,
     total_bytes: u64,
     digests: Vec<LoadedInputDigest>,
+    blake3_parts: Vec<(String, super::cache::ModulePartHashes)>,
     needs_wave_topo: bool,
     chunk_defined: Vec<bool>,
     ext_ref_seen: Vec<bool>,
@@ -837,6 +839,7 @@ impl LazyChunkBuilder {
             private_files_loaded: 0,
             total_bytes: 0,
             digests: Vec::new(),
+            blake3_parts: Vec::new(),
             needs_wave_topo: false,
             chunk_defined: Vec::new(),
             ext_ref_seen: Vec::new(),
@@ -2039,6 +2042,7 @@ impl LazyChunkBuilder {
             private_files_loaded: self.private_files_loaded,
             total_bytes: self.total_bytes,
             digests: self.digests,
+            blake3_parts: self.blake3_parts,
             needs_wave_topo: self.needs_wave_topo,
             external_persist_refs: self.external_persist_refs,
         })
@@ -2065,6 +2069,7 @@ fn decode_module_into_chunk(
     entry: &LazyModuleEntry,
     include_private: bool,
     collect_digests: bool,
+    collect_blake3: bool,
     builder: &mut LazyChunkBuilder,
     scratch: &mut LazySplitScratch,
 ) -> Result<()> {
@@ -2165,6 +2170,25 @@ fn decode_module_into_chunk(
             });
         }
     }
+    if collect_blake3 {
+        let ph = super::cache::ModulePartHashes {
+            pub_bytes: pub_bytes.len() as u64,
+            pub_hash: crate::blake3::blake3_bytes(&pub_bytes),
+            has_server: server.is_some(),
+            srv_bytes: server.as_ref().map_or(0, |b| b.len() as u64),
+            srv_hash: server
+                .as_deref()
+                .map(crate::blake3::blake3_bytes)
+                .unwrap_or([0u8; 32]),
+            has_private: private.is_some(),
+            priv_bytes: private.as_ref().map_or(0, |b| b.len() as u64),
+            priv_hash: private
+                .as_deref()
+                .map(crate::blake3::blake3_bytes)
+                .unwrap_or([0u8; 32]),
+        };
+        builder.blake3_parts.push((entry.name.clone(), ph));
+    }
     let (mut arena, mod_bytes, has_private) = if let Some(priv_bytes) = private {
         let srv_bytes = server;
         let (arena, _constants, _upgrades) = lower_private_parts_with_scratch(
@@ -2214,6 +2238,7 @@ fn decode_lazy_chunk(
     chunk_entries: &[LazyModuleEntry],
     include_private: bool,
     collect_digests: bool,
+    collect_blake3: bool,
     scratch: &mut LazySplitScratch,
 ) -> Result<DecodedLazyModule> {
     let mut builder = LazyChunkBuilder::new();
@@ -2226,6 +2251,7 @@ fn decode_lazy_chunk(
             entry,
             include_private,
             collect_digests,
+            collect_blake3,
             &mut builder,
             scratch,
         )
@@ -3373,6 +3399,7 @@ where
         num_threads,
         None,
         None,
+        None,
         false,
         |arena, stage| match stage {
             LazyWaveStage::Durable(_) => Ok(()),
@@ -3402,6 +3429,7 @@ where
         num_threads,
         None,
         None,
+        None,
         true,
         on_stage,
     )
@@ -3427,19 +3455,22 @@ where
         num_threads,
         digests,
         None,
+        None,
         true,
         on_stage,
     )
 }
 
-/// Two-phase streaming wave loader additionally capturing exact `NameId -> load_order index`
-/// declaration ownership for cold `--lazy-proofs --olean-cache <DIR>` certificate generation.
+/// Two-phase streaming wave loader additionally capturing per-module BLAKE3 part hashes and
+/// exact `NameId -> load_order index` declaration ownership for cold `--lazy-proofs --olean-cache <DIR>`.
+#[allow(clippy::too_many_arguments)]
 pub fn load_closure_lazy_with_two_phase_hooks_digests_and_origins<F>(
     search: &OleanSearchPath,
     entries: &[impl AsRef<str>],
     options: &LazyLoadOptions,
     num_threads: usize,
     digests: Option<&mut Vec<LoadedInputDigest>>,
+    blake3_parts: Option<&mut Vec<(String, super::cache::ModulePartHashes)>>,
     decl_origin_by_name: Option<&mut FxHashMap<NameId, usize>>,
     on_stage: F,
 ) -> Result<(GlobalArena, LazyClosureSummary)>
@@ -3452,6 +3483,7 @@ where
         options,
         num_threads,
         digests,
+        blake3_parts,
         decl_origin_by_name,
         true,
         on_stage,
@@ -3477,6 +3509,7 @@ fn load_closure_lazy_core<F>(
     options: &LazyLoadOptions,
     num_threads: usize,
     mut digests: Option<&mut Vec<LoadedInputDigest>>,
+    mut blake3_parts: Option<&mut Vec<(String, super::cache::ModulePartHashes)>>,
     mut decl_origin_by_name: Option<&mut FxHashMap<NameId, usize>>,
     two_phase: bool,
     mut on_stage: F,
@@ -3514,6 +3547,7 @@ where
     }
 
     let collect_digests = digests.is_some();
+    let collect_blake3 = blake3_parts.is_some();
     let include_private = options.include_private;
 
     #[allow(clippy::too_many_arguments)]
@@ -3525,6 +3559,7 @@ where
         arena: &mut GlobalArena,
         verified_theorem_all: &mut VerifiedTheoremAll,
         digests: &mut Option<&mut Vec<LoadedInputDigest>>,
+        blake3_parts: &mut Option<&mut Vec<(String, super::cache::ModulePartHashes)>>,
         decl_origin_by_name: &mut Option<&mut FxHashMap<NameId, usize>>,
         decl_extra_owners: &mut FxHashMap<NameId, Vec<usize>>,
         module_ancestors: Option<&ModuleAncestors>,
@@ -3541,6 +3576,9 @@ where
             summary.private_files_loaded += m.private_files_loaded;
             if let Some(out) = digests.as_deref_mut() {
                 out.append(&mut m.digests);
+            }
+            if let Some(out) = blake3_parts.as_deref_mut() {
+                out.append(&mut m.blake3_parts);
             }
         }
         summary.total_bytes = summary.total_bytes.saturating_add(wave_bytes);
@@ -3788,6 +3826,7 @@ where
                 wave_entries,
                 include_private,
                 collect_digests,
+                collect_blake3,
                 &mut scratch,
             )?;
             execute_wave_body(
@@ -3798,6 +3837,7 @@ where
                 &mut arena,
                 &mut verified_theorem_all,
                 &mut digests,
+                &mut blake3_parts,
                 &mut decl_origin_by_name,
                 &mut decl_extra_owners,
                 module_ancestors.as_ref(),
@@ -3861,14 +3901,14 @@ where
         let all_entries: &[LazyModuleEntry] = &plan.load_order;
         let use_prefetch = options.prefetch_next_wave && waves.len() >= 2;
         // Keep only a low-contention persistent prefetch worker count alive during verification
-        // (`1` in standard `--lazy-proofs`, `<= 2` when also hashing SHA-256 digests) so extra
+        // (`1` in standard `--lazy-proofs`, `<= 2` when also hashing SHA-256 or BLAKE3 digests) so extra
         // sleeping decode threads never pin idle allocator heaps alongside verification workers.
         // At wave boundaries, any remaining chunks are burst-finished cooperatively across all
         // `threads` cores by the main thread + short-lived scoped helpers that exit before the
         // next verification phase begins.
         let prefetch_bg_workers = if !use_prefetch {
             0
-        } else if collect_digests {
+        } else if collect_digests || collect_blake3 {
             (threads / 2).clamp(1, 2)
         } else {
             1
@@ -3942,6 +3982,7 @@ where
                     chunk_entries,
                     include_private,
                     collect_digests,
+                    collect_blake3,
                     scratch,
                 );
                 let mut p = pool.lock().map_err(|_| {
@@ -4106,6 +4147,7 @@ where
                             chunk_entries,
                             include_private,
                             collect_digests,
+                            collect_blake3,
                             &mut scratch,
                         );
                         {
@@ -4155,6 +4197,7 @@ where
                         &mut arena,
                         &mut verified_theorem_all,
                         &mut digests,
+                        &mut blake3_parts,
                         &mut decl_origin_by_name,
                         &mut decl_extra_owners,
                         module_ancestors.as_ref(),

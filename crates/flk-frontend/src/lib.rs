@@ -6,6 +6,7 @@ pub(crate) use flk_ir::types;
 pub(crate) use flk_kernel as kernel;
 
 pub mod axiom_audit;
+pub mod blake3;
 #[cfg(feature = "native-io")]
 pub mod daemon;
 #[cfg(feature = "native-io")]

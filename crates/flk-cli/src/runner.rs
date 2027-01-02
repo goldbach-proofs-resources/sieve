@@ -15,7 +15,7 @@ use flk_frontend::parse::kproof::{
 };
 use flk_frontend::parse::olean_cache::{
     build_certs_to_write, extract_per_module_cert_data, load_cached_closure_arena,
-    plan_cached_closure, populate_plan_hashes_from_digests, IncrementalArenaMeta,
+    plan_cached_closure, populate_plan_part_hashes, IncrementalArenaMeta, ModulePartHashes,
     OleanCacheKeyConfig, OleanCachePlan, OleanCacheStore, PendingCertBuildData,
 };
 use flk_frontend::parse::olean_lazy::{
@@ -407,6 +407,7 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 .then(|| LazyAxiomTracker::new(track_theorem_val_deps || caching_lazy));
             let mut lazy_decl_origins: FxHashMap<NameId, usize> = FxHashMap::default();
             let mut lazy_extra_had_sorry = false;
+            let mut lazy_blake3_parts: Vec<(String, ModulePartHashes)> = Vec::new();
             let mut hook_outcome: Option<KernelOutcome> = None;
             let mut partial_waves = 0usize;
             let mut partial_modules = 0usize;
@@ -420,7 +421,8 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 &cli.olean_modules,
                 &lazy_opts,
                 eff_threads,
-                (capture_olean_digests || caching_lazy).then_some(&mut olean_digests),
+                capture_olean_digests.then_some(&mut olean_digests),
+                caching_lazy.then_some(&mut lazy_blake3_parts),
                 caching_lazy.then_some(&mut lazy_decl_origins),
                 |wave_arena, stage| match stage {
                     LazyWaveStage::Durable(dctx) => {
@@ -665,9 +667,9 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 if let (Some(store), Some(plan)) =
                     (olean_cache_store.as_ref(), olean_cache_plan.as_mut())
                 {
-                    if populate_plan_hashes_from_digests(
+                    if populate_plan_part_hashes(
                         plan,
-                        &olean_digests,
+                        &lazy_blake3_parts,
                         &lazy_summary.load_order,
                         &lazy_summary.module_imports,
                     ) {
