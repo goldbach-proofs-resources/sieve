@@ -1938,20 +1938,23 @@ pub fn extract_per_module_cert_data(
     let mut closure_extra_safe_checked = 0u64;
     let mut extra_thm_names: FxHashSet<NameId> =
         FxHashSet::with_capacity_and_hasher(arena.extra_theorems.len(), Default::default());
+    let prims = crate::parse::reexport::ImplicitPrimNames::from_arena(arena);
     let empty_extra_owners = FxHashMap::default();
     let extra_owners_ref = decl_extra_owners.unwrap_or(&empty_extra_owners);
     if !arena.extra_theorems.is_empty() {
-        let wk = WellKnownNames::from_arena(arena);
         if extra_theorem_origins.len() != arena.extra_theorems.len() {
             has_unsafe_extras = true;
         }
+        // Note: `own_decls` counts unique primary slots in `arena.decls` so closure `total`
+        // matches `arena.decls.len()` exactly, whereas `own_safe_checked` counts every checked
+        // `Decl` plus each attributed `extra_theorem` so closure `safe_checked` matches cold.
         for (ex_idx, ex) in arena.extra_theorems.iter().enumerate() {
             extra_thm_names.insert(ex.name());
             if let Some(orig) = extra_theorem_origins.get(ex_idx) {
                 let safe_attribution = orig.read_mod < n
                     && crate::parse::reexport::decl_refs_within_ancestors(
                         arena,
-                        &wk,
+                        &prims,
                         ex,
                         decl_origin_by_name,
                         extra_owners_ref,
@@ -2056,20 +2059,39 @@ pub fn extract_per_module_cert_data(
             let mut attributed_sorry: HashSet<String> = HashSet::with_capacity(all_sorries.len());
             let mut sorry_extra_mods: Vec<usize> = Vec::new();
             if extra_intersects_sorry {
-                let wk = WellKnownNames::from_arena(arena);
-                let mut sorry_name_ids: FxHashSet<NameId> = FxHashSet::default();
+                let wk = &prims.wk;
+                // Two-pass attribution prevents upstream `extra_theorem` sorry pollution
+                // (e.g. `Base(A, B) -> Mid(B := A) -> Top(A := sorryAx)`):
+                // - Pass 1 only matches `primary_sorry_name_ids` (`primary_sorry_set ∪ {sorryAx}`),
+                //   identifying the exact modules (`sorry_extra_mods`) that genuinely introduce
+                //   sorry via an ancestor `extra_theorem`.
+                // - Pass 2 handles remaining sorry ancestor `extra_theorem`s that only depend
+                //   transitively on another `extra_theorem`'s sorry (`all_sorry_name_ids`),
+                //   attributing directly to `orig.read_mod` ONLY if `orig.read_mod` transitively
+                //   imports EVERY module in `sorry_extra_mods`; otherwise routing to
+                //   `closure_extra_sorry` (which forces `emit_all_dirty = false`).
+                let mut primary_sorry_name_ids: FxHashSet<NameId> = FxHashSet::default();
+                let mut all_sorry_name_ids: FxHashSet<NameId> = FxHashSet::default();
                 for (idx, d) in arena.decls.iter().enumerate() {
                     let is_demoted =
                         lazy_axioms.is_some_and(|la| la.demoted_theorem_slots.contains(&idx));
                     let formatted = arena.format_name(d.name());
-                    if sorry_set.contains(formatted.as_str())
-                        || (!is_demoted
-                            && matches!(d, Decl::Axiom { .. })
-                            && formatted == "sorryAx")
-                    {
-                        sorry_name_ids.insert(d.name());
+                    let is_sorry_ax =
+                        !is_demoted && matches!(d, Decl::Axiom { .. }) && formatted == "sorryAx";
+                    let is_primary_sorry = is_sorry_ax
+                        || primary_sorry_set.as_ref().map_or_else(
+                            || sorry_set.contains(formatted.as_str()),
+                            |ps| ps.contains(&formatted),
+                        );
+                    if is_primary_sorry {
+                        primary_sorry_name_ids.insert(d.name());
+                        all_sorry_name_ids.insert(d.name());
+                    } else if sorry_set.contains(formatted.as_str()) {
+                        all_sorry_name_ids.insert(d.name());
                     }
                 }
+                let mut handled_extra = vec![false; arena.extra_theorems.len()];
+                // Pass 1: Direct primary / `sorryAx`-introducing `extra_theorems`.
                 for (ex_idx, ex) in arena.extra_theorems.iter().enumerate() {
                     let formatted = arena.format_name(ex.name());
                     if !sorry_set.contains(formatted.as_str()) {
@@ -2083,16 +2105,61 @@ pub fn extract_per_module_cert_data(
                     {
                         has_unsafe_extras = true;
                         closure_extra_sorry.insert(formatted);
+                        handled_extra[ex_idx] = true;
                         continue;
                     }
-                    if !extra_theorem_mentions_sorry(arena, &wk, ex, &sorry_name_ids) {
+                    if !extra_theorem_mentions_sorry(arena, wk, ex, &primary_sorry_name_ids) {
                         continue;
                     }
+                    handled_extra[ex_idx] = true;
                     if let Some(orig) = extra_theorem_origins.get(ex_idx) {
                         if orig.is_ancestor && orig.read_mod < n {
                             if !sorry_extra_mods.contains(&orig.read_mod) {
                                 sorry_extra_mods.push(orig.read_mod);
                             }
+                            if plan.is_cached[orig.read_mod] {
+                                let already_cached =
+                                    plan.cached_certs[orig.read_mod].as_ref().is_some_and(|c| {
+                                        c.transitive_sorry_decls.binary_search(&formatted).is_ok()
+                                            || c.transitive_sorry_decls
+                                                .iter()
+                                                .any(|s| s == &formatted)
+                                    });
+                                if already_cached {
+                                    attributed_sorry.insert(formatted);
+                                } else {
+                                    closure_extra_sorry.insert(formatted);
+                                }
+                            } else {
+                                direct_sorry[orig.read_mod].insert(formatted.clone());
+                                attributed_sorry.insert(formatted);
+                            }
+                            continue;
+                        }
+                    }
+                    closure_extra_sorry.insert(formatted);
+                }
+                // Pass 2: Ancestor `extra_theorems` transitively tainted by another
+                // `extra_theorem`'s sorry.
+                for (ex_idx, ex) in arena.extra_theorems.iter().enumerate() {
+                    if handled_extra[ex_idx] {
+                        continue;
+                    }
+                    let formatted = arena.format_name(ex.name());
+                    if !sorry_set.contains(formatted.as_str()) {
+                        continue;
+                    }
+                    if !extra_theorem_mentions_sorry(arena, wk, ex, &all_sorry_name_ids) {
+                        continue;
+                    }
+                    if let Some(orig) = extra_theorem_origins.get(ex_idx) {
+                        let imports_all_sorry_extras = orig.is_ancestor
+                            && orig.read_mod < n
+                            && !sorry_extra_mods.is_empty()
+                            && sorry_extra_mods
+                                .iter()
+                                .all(|&m| ancestors.is_ancestor(m, orig.read_mod));
+                        if imports_all_sorry_extras {
                             if plan.is_cached[orig.read_mod] {
                                 let already_cached =
                                     plan.cached_certs[orig.read_mod].as_ref().is_some_and(|c| {
@@ -2236,7 +2303,6 @@ pub fn extract_per_module_cert_data(
         if missing_owner {
             has_unsafe_extras = true;
         } else {
-            let wk = WellKnownNames::from_arena(arena);
             let mut visited = crate::parse::reexport::SparseExprVisited::default();
             'dirty_owner_loop: for (owner_mod, slots) in dirty_decls_by_owner.iter().enumerate() {
                 if slots.is_empty() {
@@ -2246,7 +2312,7 @@ pub fn extract_per_module_cert_data(
                 for &slot in slots {
                     if !crate::parse::reexport::decl_refs_within_ancestors_with_visited(
                         arena,
-                        &wk,
+                        &prims,
                         &arena.decls[slot],
                         decl_origin_by_name,
                         extra_owners_ref,

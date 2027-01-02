@@ -3182,10 +3182,10 @@ fn materialize_wave_proofs(
                     decl_extra_owners,
                     module_ancestors,
                 ) {
-                    let wk = crate::arena::intern::WellKnownNames::from_arena(arena);
+                    let prims = crate::parse::reexport::ImplicitPrimNames::from_arena(arena);
                     if !crate::parse::reexport::decl_refs_within_ancestors(
                         arena,
-                        &wk,
+                        &prims,
                         &arena.decls[slot],
                         origins,
                         extra_owners,
@@ -3233,11 +3233,13 @@ fn materialize_wave_proofs(
                                 module_ancestors,
                             ) {
                                 (Some(rm), Some(origins), Some(extra_owners), Some(anc)) => {
-                                    let wk =
-                                        crate::arena::intern::WellKnownNames::from_arena(arena);
+                                    let prims =
+                                        crate::parse::reexport::ImplicitPrimNames::from_arena(
+                                            arena,
+                                        );
                                     crate::parse::reexport::decl_refs_within_ancestors(
                                         arena,
-                                        &wk,
+                                        &prims,
                                         &extra_decl,
                                         origins,
                                         extra_owners,
@@ -3284,10 +3286,11 @@ fn materialize_wave_proofs(
                                 Some(extra_owners),
                                 Some(anc),
                             ) => {
-                                let wk = crate::arena::intern::WellKnownNames::from_arena(arena);
+                                let prims =
+                                    crate::parse::reexport::ImplicitPrimNames::from_arena(arena);
                                 crate::parse::reexport::decl_refs_within_ancestors(
                                     arena,
-                                    &wk,
+                                    &prims,
                                     ex_decl,
                                     origins,
                                     extra_owners,
@@ -3643,7 +3646,7 @@ where
         // laundering into standalone intermediate `.cert`s under cold `--lazy-proofs`.
         if verify_res.is_ok() && summary.modules > 1 && !summary.has_non_ancestor_extra_theorems {
             if let (Some(origins), Some(anc)) = (decl_origin_by_name.as_deref(), module_ancestors) {
-                let wk = crate::arena::intern::WellKnownNames::from_arena(arena);
+                let prims = crate::parse::reexport::ImplicitPrimNames::from_arena(arena);
                 let mut visited = crate::parse::reexport::SparseExprVisited::default();
                 let mut all_within_anc = true;
                 for u in &undo_slots {
@@ -3655,7 +3658,7 @@ where
                     visited.clear();
                     if !crate::parse::reexport::decl_refs_within_ancestors_with_visited(
                         arena,
-                        &wk,
+                        &prims,
                         decl,
                         origins,
                         decl_extra_owners,
@@ -3676,7 +3679,7 @@ where
                             visited.clear();
                             if !crate::parse::reexport::decl_refs_within_ancestors_with_visited(
                                 arena,
-                                &wk,
+                                &prims,
                                 ex,
                                 origins,
                                 decl_extra_owners,
@@ -4130,7 +4133,7 @@ where
             if missing_owner {
                 summary.has_non_ancestor_extra_theorems = true;
             } else {
-                let wk = crate::arena::intern::WellKnownNames::from_arena(&arena);
+                let prims = crate::parse::reexport::ImplicitPrimNames::from_arena(&arena);
                 let mut visited = crate::parse::reexport::SparseExprVisited::default();
                 'owner_loop: for (owner_mod, slots) in decls_by_owner.iter().enumerate() {
                     if slots.is_empty() {
@@ -4140,7 +4143,7 @@ where
                     for &slot in slots {
                         if !crate::parse::reexport::decl_refs_within_ancestors_with_visited(
                             &arena,
-                            &wk,
+                            &prims,
                             &arena.decls[slot],
                             origins,
                             &decl_extra_owners,

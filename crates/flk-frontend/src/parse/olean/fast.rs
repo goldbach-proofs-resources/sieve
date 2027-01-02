@@ -323,6 +323,7 @@ struct RangeArena {
     decl_is_demoted: Vec<bool>,
     dirty_decl_names: FxHashSet<NameId>,
     extra_theorem_origins: Vec<ExtraTheoremOrigin>,
+    common_cached_witness: Option<Vec<u64>>,
     needs_full_cached_theorems: bool,
     has_cross_module_axiom_collision: bool,
     has_non_ancestor_extra_theorems: bool,
@@ -393,6 +394,7 @@ impl RangeArena {
             decl_is_demoted,
             dirty_decl_names,
             extra_theorem_origins,
+            common_cached_witness: None,
             needs_full_cached_theorems: false,
             has_cross_module_axiom_collision: false,
             has_non_ancestor_extra_theorems: false,
@@ -415,6 +417,7 @@ impl RangeArena {
             decl_is_demoted: Vec::new(),
             dirty_decl_names: FxHashSet::default(),
             extra_theorem_origins: Vec::new(),
+            common_cached_witness: None,
             needs_full_cached_theorems: false,
             has_cross_module_axiom_collision: false,
             has_non_ancestor_extra_theorems: false,
@@ -457,6 +460,28 @@ impl RangeArena {
         self.needs_full_cached_theorems |= src.needs_full_cached_theorems;
         self.has_cross_module_axiom_collision |= src.has_cross_module_axiom_collision;
         self.has_non_ancestor_extra_theorems |= src.has_non_ancestor_extra_theorems;
+        if let Some(src_witness) = src.common_cached_witness {
+            match &mut self.common_cached_witness {
+                None => {
+                    self.common_cached_witness = Some(src_witness);
+                }
+                Some(dst_witness) => {
+                    if dst_witness.len() != src_witness.len() {
+                        dst_witness.clear();
+                        self.needs_full_cached_theorems = true;
+                    } else {
+                        let mut any = false;
+                        for (d, &s) in dst_witness.iter_mut().zip(src_witness.iter()) {
+                            *d &= s;
+                            any |= *d != 0;
+                        }
+                        if !any {
+                            self.needs_full_cached_theorems = true;
+                        }
+                    }
+                }
+            }
+        }
 
         if src.arena.num_names() == 1
             && src.arena.num_levels() == 1
@@ -583,6 +608,7 @@ impl RangeArena {
                 &mut self.decl_extra_owners,
                 is_dirty,
                 module_ancestors,
+                &mut self.common_cached_witness,
                 &mut self.needs_full_cached_theorems,
                 &mut self.has_cross_module_axiom_collision,
                 &mut self.has_non_ancestor_extra_theorems,

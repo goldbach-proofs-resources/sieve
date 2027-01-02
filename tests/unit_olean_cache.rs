@@ -3773,3 +3773,1230 @@ fn olean_cache_round3_p1_1_ancestor_extra_theorem_sorry_does_not_pollute_upstrea
         "standalone Base MUST be 100% sorry-free (unpolluted!), got: {base_sorries}"
     );
 }
+
+#[test]
+fn olean_cache_round4_p0_1_multi_collision_cycle_global_witness_rejected() {
+    let tmp = TempDir::new("cache-r4-p0-1");
+    let lib = tmp.path().join("lib");
+
+    // 4-module multi-collision cycle:
+    // - Base: `T1 := pfP`, `T2 := pfP` (valid standalone)
+    // - Mid1 (imports Base): overrides `T2 := T1` (valid standalone; pairwise witness {Mid1} for (Base, Mid1))
+    // - Mid2 (imports Base): overrides `T1 := T2` (valid standalone; pairwise witness {Mid2} for (Base, Mid2))
+    // - Top (imports Mid1, Mid2): `top_thm := T1` — combines BOTH overrides into a T1 <-> T2 cycle!
+    // Even though each individual collision has a pairwise cached descendant ({Mid1}, {Mid2}),
+    // their global intersection {Mid1} ∩ {Mid2} is EMPTY, so `Top` MUST fail closed to full
+    // re-decode and REJECT (`exit 1`)!
+    let base = build_rich_olean(
+        &[],
+        &[("P", false, None), ("pfP", false, Some("P"))],
+        &[("T1", "P", "pfP"), ("T2", "P", "pfP")],
+    );
+    let mid1 = build_rich_olean(&["Base"], &[], &[("T2", "P", "T1")]);
+    let mid2 = build_rich_olean(&["Base"], &[], &[("T1", "P", "T2")]);
+    let top = build_rich_olean(&["Mid1", "Mid2"], &[], &[("top_thm", "P", "T1")]);
+
+    write_module_bytes(&lib, "Base", "olean", &base);
+    write_module_bytes(&lib, "Mid1", "olean", &mid1);
+    write_module_bytes(&lib, "Mid2", "olean", &mid2);
+    write_module_bytes(&lib, "Top", "olean", &top);
+
+    let lp = lib.to_str().unwrap();
+
+    // Baseline: cold uncached Top MUST reject (`olean_reexport_cycle`).
+    assert_eq!(
+        run_sieve(&["--olean", "Top", "--lean-path", lp])
+            .status
+            .code(),
+        Some(1),
+        "cold uncached Top must reject multi-collision cycle"
+    );
+
+    for jobs in ["1", "4"] {
+        let cache = tmp.path().join(format!("cache_j{jobs}"));
+        let cd = cache.to_str().unwrap();
+
+        // Pre-cache Mid1 and Mid2 individually (both valid standalone!).
+        assert_eq!(
+            run_sieve(&[
+                "--olean",
+                "Mid1",
+                "--lean-path",
+                lp,
+                "--olean-cache",
+                cd,
+                "-j",
+                jobs,
+            ])
+            .status
+            .code(),
+            Some(0)
+        );
+        assert_eq!(
+            run_sieve(&[
+                "--olean",
+                "Mid2",
+                "--lean-path",
+                lp,
+                "--olean-cache",
+                cd,
+                "-j",
+                jobs,
+            ])
+            .status
+            .code(),
+            Some(0)
+        );
+        assert_eq!(count_certs(&cache), 3, "expected Base, Mid1, Mid2 certs");
+
+        // Single-root dirty Top over cached Mid1 + Mid2 MUST REJECT (`exit 1`) and emit 0 Top.cert!
+        let out_top = run_sieve(&[
+            "--olean",
+            "Top",
+            "--lean-path",
+            lp,
+            "--olean-cache",
+            cd,
+            "-j",
+            jobs,
+            "--stats",
+        ]);
+        assert_eq!(
+            out_top.status.code(),
+            Some(1),
+            "[-j {jobs}] Top over Mid1+Mid2 multi-collision cycle MUST REJECT; stderr: {}",
+            String::from_utf8_lossy(&out_top.stderr)
+        );
+        assert_eq!(
+            count_certs(&cache),
+            3,
+            "[-j {jobs}] rejected Top must NOT write Top.cert"
+        );
+    }
+}
+
+/// Emit canonical `Eq`, `Eq.refl`, `Eq.rec` into `b` / `(names_vec, consts_vec)`.
+fn push_canonical_eq(b: &mut OleanBuilder, names_vec: &mut Vec<u64>, consts_vec: &mut Vec<u64>) {
+    let small = |k: u64| (k << 1) | 1;
+    let list_nil = 1u64;
+    let cons = |b: &mut OleanBuilder, h: u64, t: u64| b.ctor(1, &[h, t], &[]);
+    let anon = 1u64;
+    let lvl0 = 1u64;
+    let prop = b.ctor(3, &[lvl0], &[0; 8]);
+    let n_u = b.name(["u"]);
+    let n_u1 = b.name(["u_1"]);
+    let lv_u = b.ctor(4, &[n_u], &[0; 8]);
+    let lv_u1 = b.ctor(4, &[n_u1], &[0; 8]);
+    let sort_u = b.ctor(3, &[lv_u], &[0; 8]);
+    let sort_u1 = b.ctor(3, &[lv_u1], &[0; 8]);
+    let lps_u = cons(b, n_u, list_nil);
+    let lps_u1_u = {
+        let t = cons(b, n_u, list_nil);
+        cons(b, n_u1, t)
+    };
+    let lv_u_list = cons(b, lv_u, list_nil);
+
+    let e_bvar = |b: &mut OleanBuilder, k: u64| b.ctor(0, &[small(k)], &[0; 8]);
+    let e_const = |b: &mut OleanBuilder, nm: u64, lvls: u64| b.ctor(4, &[nm, lvls], &[0; 8]);
+    let e_app = |b: &mut OleanBuilder, f: u64, a: u64| b.ctor(5, &[f, a], &[0; 8]);
+    let e_lam = |b: &mut OleanBuilder, nm: u64, ty: u64, bd: u64| {
+        b.ctor(6, &[nm, ty, bd], &[0, 0, 0, 0, 0, 0, 0, 0, 0])
+    };
+    let e_pi = |b: &mut OleanBuilder, nm: u64, ty: u64, bd: u64| {
+        b.ctor(7, &[nm, ty, bd], &[0, 0, 0, 0, 0, 0, 0, 0, 0])
+    };
+
+    let b0 = e_bvar(b, 0);
+    let b1 = e_bvar(b, 1);
+    let b2 = e_bvar(b, 2);
+    let b3 = e_bvar(b, 3);
+    let b4 = e_bvar(b, 4);
+
+    let n_eq = b.name(["Eq"]);
+    let n_refl = b.name(["Eq", "refl"]);
+    let n_rec = b.name(["Eq", "rec"]);
+    let c_eq_u = e_const(b, n_eq, lv_u_list);
+    let c_refl_u = e_const(b, n_refl, lv_u_list);
+
+    let eq_ty = {
+        let t2 = e_pi(b, anon, b1, prop);
+        let t1 = e_pi(b, anon, b0, t2);
+        e_pi(b, anon, sort_u, t1)
+    };
+    let refl_ret = {
+        let t1 = e_app(b, c_eq_u, b1);
+        let t2 = e_app(b, t1, b0);
+        e_app(b, t2, b0)
+    };
+    let refl_ty = {
+        let t1 = e_pi(b, anon, b0, refl_ret);
+        e_pi(b, anon, sort_u, t1)
+    };
+    let mot_eq = {
+        let t1 = e_app(b, c_eq_u, b2);
+        let t2 = e_app(b, t1, b1);
+        e_app(b, t2, b0)
+    };
+    let mot_ty = {
+        let t1 = e_pi(b, anon, mot_eq, sort_u1);
+        e_pi(b, anon, b1, t1)
+    };
+    let min_refl = {
+        let t1 = e_app(b, c_refl_u, b2);
+        e_app(b, t1, b1)
+    };
+    let min_ty = {
+        let t1 = e_app(b, b0, b1);
+        e_app(b, t1, min_refl)
+    };
+    let maj = {
+        let t1 = e_app(b, c_eq_u, b4);
+        let t2 = e_app(b, t1, b3);
+        e_app(b, t2, b0)
+    };
+    let ret = {
+        let t1 = e_app(b, b3, b1);
+        e_app(b, t1, b0)
+    };
+    let rec_ty = {
+        let t5 = e_pi(b, anon, maj, ret);
+        let t4 = e_pi(b, anon, b3, t5);
+        let t3 = e_pi(b, anon, min_ty, t4);
+        let t2 = e_pi(b, anon, mot_ty, t3);
+        let t1 = e_pi(b, anon, b0, t2);
+        e_pi(b, anon, sort_u, t1)
+    };
+    let rhs = {
+        let l3 = e_lam(b, anon, min_ty, b0);
+        let l2 = e_lam(b, anon, mot_ty, l3);
+        let l1 = e_lam(b, anon, b0, l2);
+        e_lam(b, anon, sort_u, l1)
+    };
+
+    let eq_all = cons(b, n_eq, list_nil);
+    let eq_ctors = cons(b, n_refl, list_nil);
+    let ind_common = b.ctor(0, &[n_eq, lps_u, eq_ty], &[]);
+    let ind_val = b.ctor(
+        0,
+        &[ind_common, small(2), small(1), eq_all, eq_ctors, small(0)],
+        &[0, 0, 0],
+    );
+    names_vec.push(n_eq);
+    consts_vec.push(b.ctor(5, &[ind_val], &[]));
+
+    let refl_common = b.ctor(0, &[n_refl, lps_u, refl_ty], &[]);
+    let refl_val = b.ctor(0, &[refl_common, n_eq, small(0), small(2), small(0)], &[0]);
+    names_vec.push(n_refl);
+    consts_vec.push(b.ctor(6, &[refl_val], &[]));
+
+    let rule = b.ctor(0, &[n_refl, small(0), rhs], &[]);
+    let rules = cons(b, rule, list_nil);
+    let rec_common = b.ctor(0, &[n_rec, lps_u1_u, rec_ty], &[]);
+    let rec_val = b.ctor(
+        0,
+        &[
+            rec_common,
+            eq_all,
+            small(2),
+            small(1),
+            small(1),
+            small(1),
+            rules,
+        ],
+        &[1, 0],
+    );
+    names_vec.push(n_rec);
+    consts_vec.push(b.ctor(7, &[rec_val], &[]));
+}
+
+/// Emit canonical `Nat`, `Nat.zero`, `Nat.succ`, `Nat.rec` into `b` / `(names_vec, consts_vec)`.
+fn push_canonical_nat(b: &mut OleanBuilder, names_vec: &mut Vec<u64>, consts_vec: &mut Vec<u64>) {
+    let small = |k: u64| (k << 1) | 1;
+    let list_nil = 1u64;
+    let cons = |b: &mut OleanBuilder, h: u64, t: u64| b.ctor(1, &[h, t], &[]);
+    let anon = 1u64;
+    let lvl0 = 1u64;
+    let lvl1 = b.ctor(1, &[lvl0], &[0; 8]);
+    let type0 = b.ctor(3, &[lvl1], &[0; 8]);
+    let n_u = b.name(["u"]);
+    let lv_u = b.ctor(4, &[n_u], &[0; 8]);
+    let sort_u = b.ctor(3, &[lv_u], &[0; 8]);
+    let lps_u = cons(b, n_u, list_nil);
+    let lv_u_list = cons(b, lv_u, list_nil);
+
+    let e_bvar = |b: &mut OleanBuilder, k: u64| b.ctor(0, &[small(k)], &[0; 8]);
+    let e_const = |b: &mut OleanBuilder, nm: u64, lvls: u64| b.ctor(4, &[nm, lvls], &[0; 8]);
+    let e_app = |b: &mut OleanBuilder, f: u64, a: u64| b.ctor(5, &[f, a], &[0; 8]);
+    let e_lam = |b: &mut OleanBuilder, nm: u64, ty: u64, bd: u64| {
+        b.ctor(6, &[nm, ty, bd], &[0, 0, 0, 0, 0, 0, 0, 0, 0])
+    };
+    let e_pi = |b: &mut OleanBuilder, nm: u64, ty: u64, bd: u64| {
+        b.ctor(7, &[nm, ty, bd], &[0, 0, 0, 0, 0, 0, 0, 0, 0])
+    };
+
+    let b0 = e_bvar(b, 0);
+    let b1 = e_bvar(b, 1);
+    let b2 = e_bvar(b, 2);
+    let b3 = e_bvar(b, 3);
+
+    let n_nat = b.name(["Nat"]);
+    let n_zero = b.name(["Nat", "zero"]);
+    let n_succ = b.name(["Nat", "succ"]);
+    let n_rec = b.name(["Nat", "rec"]);
+    let c_nat = e_const(b, n_nat, list_nil);
+    let c_zero = e_const(b, n_zero, list_nil);
+    let c_succ = e_const(b, n_succ, list_nil);
+    let succ_ty = e_pi(b, anon, c_nat, c_nat);
+
+    let motive_ty = e_pi(b, anon, c_nat, sort_u);
+    let zero_minor_ty = e_app(b, b0, c_zero);
+    let succ_n = e_app(b, c_succ, b1);
+    let motive_succ_n = e_app(b, b3, succ_n);
+    let motive_n = e_app(b, b2, b0);
+    let succ_minor_inner = e_pi(b, anon, motive_n, motive_succ_n);
+    let succ_minor_ty = e_pi(b, anon, c_nat, succ_minor_inner);
+    let motive_t = e_app(b, b3, b0);
+    let rec_ty = {
+        let t3 = e_pi(b, anon, c_nat, motive_t);
+        let t2 = e_pi(b, anon, succ_minor_ty, t3);
+        let t1 = e_pi(b, anon, zero_minor_ty, t2);
+        e_pi(b, anon, motive_ty, t1)
+    };
+    let rule_zero_rhs = {
+        let l2 = e_lam(b, anon, succ_minor_ty, b1);
+        let l1 = e_lam(b, anon, zero_minor_ty, l2);
+        e_lam(b, anon, motive_ty, l1)
+    };
+    let rule_succ_rhs = {
+        let c_rec_u = e_const(b, n_rec, lv_u_list);
+        let r1 = e_app(b, c_rec_u, b3);
+        let r2 = e_app(b, r1, b2);
+        let r3 = e_app(b, r2, b1);
+        let ih = e_app(b, r3, b0);
+        let ms_n = e_app(b, b1, b0);
+        let body = e_app(b, ms_n, ih);
+        let l3 = e_lam(b, anon, c_nat, body);
+        let l2 = e_lam(b, anon, succ_minor_ty, l3);
+        let l1 = e_lam(b, anon, zero_minor_ty, l2);
+        e_lam(b, anon, motive_ty, l1)
+    };
+
+    let nat_all = cons(b, n_nat, list_nil);
+    let nat_ctors = {
+        let t = cons(b, n_succ, list_nil);
+        cons(b, n_zero, t)
+    };
+    let ind_common = b.ctor(0, &[n_nat, list_nil, type0], &[]);
+    let ind_val = b.ctor(
+        0,
+        &[ind_common, small(0), small(0), nat_all, nat_ctors, small(0)],
+        &[1, 0, 0],
+    );
+    names_vec.push(n_nat);
+    consts_vec.push(b.ctor(5, &[ind_val], &[]));
+
+    let zero_common = b.ctor(0, &[n_zero, list_nil, c_nat], &[]);
+    let zero_val = b.ctor(0, &[zero_common, n_nat, small(0), small(0), small(0)], &[0]);
+    names_vec.push(n_zero);
+    consts_vec.push(b.ctor(6, &[zero_val], &[]));
+
+    let succ_common = b.ctor(0, &[n_succ, list_nil, succ_ty], &[]);
+    let succ_val = b.ctor(0, &[succ_common, n_nat, small(1), small(0), small(1)], &[0]);
+    names_vec.push(n_succ);
+    consts_vec.push(b.ctor(6, &[succ_val], &[]));
+
+    let r0 = b.ctor(0, &[n_zero, small(0), rule_zero_rhs], &[]);
+    let r1 = b.ctor(0, &[n_succ, small(1), rule_succ_rhs], &[]);
+    let rules = {
+        let t = cons(b, r1, list_nil);
+        cons(b, r0, t)
+    };
+    let rec_common = b.ctor(0, &[n_rec, lps_u, rec_ty], &[]);
+    let rec_val = b.ctor(
+        0,
+        &[
+            rec_common,
+            nat_all,
+            small(0),
+            small(0),
+            small(1),
+            small(2),
+            rules,
+        ],
+        &[0, 0],
+    );
+    names_vec.push(n_rec);
+    consts_vec.push(b.ctor(7, &[rec_val], &[]));
+}
+
+fn finish_olean(
+    mut b: OleanBuilder,
+    imports: &[&str],
+    names_vec: &[u64],
+    consts_vec: &[u64],
+) -> Vec<u8> {
+    let mut imp_items = Vec::new();
+    for imp in imports {
+        let n = b.name(imp.split('.'));
+        imp_items.push(b.ctor(0, &[n], &[0, 1, 0]));
+    }
+    let imports_arr = b.array(&imp_items);
+    let names = b.array(names_vec);
+    let constants = b.array(consts_vec);
+    let empty = b.array(&[]);
+    let root = b.ctor(0, &[imports_arr, names, constants, empty, empty], &[1]);
+    b.0[88..96].copy_from_slice(&root.to_le_bytes());
+    b.0
+}
+
+#[test]
+fn olean_cache_round4_p0_2a_quot_implicit_eq_laundering_blocked_eager_and_lazy() {
+    let tmp = TempDir::new("cache-r4-p0-2a");
+    let lib = tmp.path().join("lib");
+
+    // Base: empty module.
+    let base = finish_olean(OleanBuilder::new(), &[], &[], &[]);
+
+    // SibA (imports Base): declares canonical `Eq`, `Eq.refl`, `Eq.rec`.
+    let sib_a = {
+        let mut b = OleanBuilder::new();
+        let (mut ns, mut cs) = (Vec::new(), Vec::new());
+        push_canonical_eq(&mut b, &mut ns, &mut cs);
+        finish_olean(b, &["Base"], &ns, &cs)
+    };
+
+    // SibB (imports Base ONLY — ZERO import of SibA, ZERO syntactic mention of `Eq`!):
+    // declares `Decl::Quot(Type)` (`Quot.{u} : (α : Sort u) -> (α -> α -> Prop) -> Sort u`).
+    let sib_b = {
+        let mut b = OleanBuilder::new();
+        let small = |k: u64| (k << 1) | 1;
+        let list_nil = 1u64;
+        let anon = 1u64;
+        let lvl0 = 1u64;
+        let prop = b.ctor(3, &[lvl0], &[0; 8]);
+        let n_u = b.name(["u"]);
+        let lv_u = b.ctor(4, &[n_u], &[0; 8]);
+        let sort_u = b.ctor(3, &[lv_u], &[0; 8]);
+        let lps_u = b.ctor(1, &[n_u, list_nil], &[]);
+        let b0 = b.ctor(0, &[small(0)], &[0; 8]);
+        let b1 = b.ctor(0, &[small(1)], &[0; 8]);
+        let e_pi = |b: &mut OleanBuilder, ty: u64, bd: u64| {
+            b.ctor(7, &[anon, ty, bd], &[0, 0, 0, 0, 0, 0, 0, 0, 0])
+        };
+        let rel_ty = {
+            let t1 = e_pi(&mut b, b1, prop);
+            e_pi(&mut b, b0, t1)
+        };
+        let quot_ty = {
+            let t1 = e_pi(&mut b, rel_ty, sort_u);
+            e_pi(&mut b, sort_u, t1)
+        };
+        let n_quot = b.name(["Quot"]);
+        let common = b.ctor(0, &[n_quot, lps_u, quot_ty], &[]);
+        let quot_val = b.ctor(0, &[common], &[0]); // QuotKind::Type = 0
+        let wrapper = b.ctor(4, &[quot_val], &[]); // ConstantInfo.quotInfo = 4
+        finish_olean(b, &["Base"], &[n_quot], &[wrapper])
+    };
+
+    // Root (imports SibA, SibB).
+    let root = finish_olean(OleanBuilder::new(), &["SibA", "SibB"], &[], &[]);
+
+    write_module_bytes(&lib, "Base", "olean", &base);
+    write_module_bytes(&lib, "SibA", "olean", &sib_a);
+    write_module_bytes(&lib, "SibB", "olean", &sib_b);
+    write_module_bytes(&lib, "Root", "olean", &root);
+
+    let lp = lib.to_str().unwrap();
+    for (label, extra) in [("eager", &[][..]), ("lazy", &["--lazy-proofs"][..])] {
+        let cache = tmp.path().join(format!("cache_{label}"));
+        let cd = cache.to_str().unwrap();
+
+        let mut args = vec!["--olean", "Root", "--lean-path", lp, "--olean-cache", cd];
+        args.extend_from_slice(extra);
+        let out_root = run_sieve(&args);
+        assert_eq!(
+            out_root.status.code(),
+            Some(0),
+            "[{label}] Root should accept Quot with SibA's Eq; stderr: {}",
+            String::from_utf8_lossy(&out_root.stderr)
+        );
+        assert_eq!(
+            count_certs(&cache),
+            1,
+            "[{label}] Decl::Quot(Type) depending on unimported SibA.Eq MUST disable emit_all_dirty"
+        );
+        assert!(
+            find_module_cert(&cache, "SibB").is_none(),
+            "[{label}] SibB.cert MUST NEVER be emitted (would launder Eq into standalone Quot!)"
+        );
+
+        let out_sibb = run_sieve(&["--olean", "SibB", "--lean-path", lp, "--olean-cache", cd]);
+        assert_eq!(
+            out_sibb.status.code(),
+            Some(1),
+            "[{label}] standalone SibB MUST be REJECTED (`QUOT_MISSING_EQ`)"
+        );
+    }
+}
+
+#[test]
+fn olean_cache_round4_p0_2b_litstr_implicit_string_of_list_laundering_blocked_eager_and_lazy() {
+    let tmp = TempDir::new("cache-r4-p0-2b");
+    let lib = tmp.path().join("lib");
+
+    // Base: canonical `Nat`, `Eq`, `List` (Axiom + List.nil + List.cons), `Char` (Axiom),
+    // and canonical pre-4.28 `String` (`inductive String | mk : List.{0} Char -> String` + `String.rec`).
+    // Notice Base does NOT define `Char.ofNat` or `String.ofList`!
+    let base = {
+        let mut b = OleanBuilder::new();
+        let (mut ns, mut cs) = (Vec::new(), Vec::new());
+        push_canonical_nat(&mut b, &mut ns, &mut cs);
+        push_canonical_eq(&mut b, &mut ns, &mut cs);
+
+        let small = |k: u64| (k << 1) | 1;
+        let list_nil = 1u64;
+        let cons = |b: &mut OleanBuilder, h: u64, t: u64| b.ctor(1, &[h, t], &[]);
+        let anon = 1u64;
+        let lvl0 = 1u64;
+        let lvl1 = b.ctor(1, &[lvl0], &[0; 8]);
+        let type0 = b.ctor(3, &[lvl1], &[0; 8]);
+        let n_u = b.name(["u"]);
+        let lv_u = b.ctor(4, &[n_u], &[0; 8]);
+        let lv_u_succ = b.ctor(1, &[lv_u], &[0; 8]);
+        let sort_u = b.ctor(3, &[lv_u], &[0; 8]);
+        let type_u = b.ctor(3, &[lv_u_succ], &[0; 8]);
+        let lps_u = cons(&mut b, n_u, list_nil);
+        let lv_u_list = cons(&mut b, lv_u, list_nil);
+        let lv_0_list = cons(&mut b, lvl0, list_nil);
+
+        let e_bvar = |b: &mut OleanBuilder, k: u64| b.ctor(0, &[small(k)], &[0; 8]);
+        let e_const = |b: &mut OleanBuilder, nm: u64, lvls: u64| b.ctor(4, &[nm, lvls], &[0; 8]);
+        let e_app = |b: &mut OleanBuilder, f: u64, a: u64| b.ctor(5, &[f, a], &[0; 8]);
+        let e_lam = |b: &mut OleanBuilder, ty: u64, bd: u64| {
+            b.ctor(6, &[anon, ty, bd], &[0, 0, 0, 0, 0, 0, 0, 0, 0])
+        };
+        let e_pi = |b: &mut OleanBuilder, ty: u64, bd: u64| {
+            b.ctor(7, &[anon, ty, bd], &[0, 0, 0, 0, 0, 0, 0, 0, 0])
+        };
+        let push_ax = |b: &mut OleanBuilder,
+                       ns: &mut Vec<u64>,
+                       cs: &mut Vec<u64>,
+                       nm: u64,
+                       lps: u64,
+                       ty: u64| {
+            let common = b.ctor(0, &[nm, lps, ty], &[]);
+            let val = b.ctor(0, &[common], &[0]);
+            ns.push(nm);
+            cs.push(b.ctor(0, &[val], &[]));
+        };
+
+        let b0 = e_bvar(&mut b, 0);
+        let b1 = e_bvar(&mut b, 1);
+        let b2 = e_bvar(&mut b, 2);
+
+        let n_list = b.name(["List"]);
+        let n_list_nil = b.name(["List", "nil"]);
+        let n_list_cons = b.name(["List", "cons"]);
+        let c_list_u = e_const(&mut b, n_list, lv_u_list);
+        let c_list_0 = e_const(&mut b, n_list, lv_0_list);
+
+        // axiom List.{u} : Type u -> Type u
+        let list_ty = e_pi(&mut b, type_u, type_u);
+        push_ax(&mut b, &mut ns, &mut cs, n_list, lps_u, list_ty);
+        // axiom List.nil.{u} : (α : Type u) -> List.{u} α
+        let list_nil_ty = {
+            let ret = e_app(&mut b, c_list_u, b0);
+            e_pi(&mut b, type_u, ret)
+        };
+        push_ax(&mut b, &mut ns, &mut cs, n_list_nil, lps_u, list_nil_ty);
+        // axiom List.cons.{u} : (α : Type u) -> α -> List.{u} α -> List.{u} α
+        let list_cons_ty = {
+            let list_a_1 = e_app(&mut b, c_list_u, b1);
+            let list_a_2 = e_app(&mut b, c_list_u, b2);
+            let p2 = e_pi(&mut b, list_a_1, list_a_2);
+            let p1 = e_pi(&mut b, b0, p2);
+            e_pi(&mut b, type_u, p1)
+        };
+        push_ax(&mut b, &mut ns, &mut cs, n_list_cons, lps_u, list_cons_ty);
+
+        // axiom Char : Type 0
+        let n_char = b.name(["Char"]);
+        push_ax(&mut b, &mut ns, &mut cs, n_char, list_nil, type0);
+        let c_char = e_const(&mut b, n_char, list_nil);
+
+        // inductive String : Type 0 | mk : List.{0} Char -> String
+        let n_str = b.name(["String"]);
+        let n_str_mk = b.name(["String", "mk"]);
+        let n_str_rec = b.name(["String", "rec"]);
+        let c_str = e_const(&mut b, n_str, list_nil);
+        let c_str_mk = e_const(&mut b, n_str_mk, list_nil);
+        let list_char = e_app(&mut b, c_list_0, c_char);
+        let str_mk_ty = e_pi(&mut b, list_char, c_str);
+
+        let str_all = cons(&mut b, n_str, list_nil);
+        let str_ctors = cons(&mut b, n_str_mk, list_nil);
+        let ind_common = b.ctor(0, &[n_str, list_nil, type0], &[]);
+        let ind_val = b.ctor(
+            0,
+            &[ind_common, small(0), small(0), str_all, str_ctors, small(0)],
+            &[0, 0, 0],
+        );
+        ns.push(n_str);
+        cs.push(b.ctor(5, &[ind_val], &[]));
+
+        let mk_common = b.ctor(0, &[n_str_mk, list_nil, str_mk_ty], &[]);
+        let mk_val = b.ctor(0, &[mk_common, n_str, small(0), small(0), small(1)], &[0]);
+        ns.push(n_str_mk);
+        cs.push(b.ctor(6, &[mk_val], &[]));
+
+        // String.rec.{u} : (motive : String -> Sort u) -> ((cs : List Char) -> motive (String.mk cs)) -> (t : String) -> motive t
+        let mot_ty = e_pi(&mut b, c_str, sort_u);
+        let mk_minor_ty = {
+            let mk_cs = e_app(&mut b, c_str_mk, b0);
+            let m_mk = e_app(&mut b, b1, mk_cs);
+            e_pi(&mut b, list_char, m_mk)
+        };
+        let rec_ty = {
+            let m_t = e_app(&mut b, b2, b0);
+            let p2 = e_pi(&mut b, c_str, m_t);
+            let p1 = e_pi(&mut b, mk_minor_ty, p2);
+            e_pi(&mut b, mot_ty, p1)
+        };
+        let rule_rhs = {
+            let body = e_app(&mut b, b1, b0);
+            let l2 = e_lam(&mut b, list_char, body);
+            let l1 = e_lam(&mut b, mk_minor_ty, l2);
+            e_lam(&mut b, mot_ty, l1)
+        };
+        let rule = b.ctor(0, &[n_str_mk, small(1), rule_rhs], &[]);
+        let rules = cons(&mut b, rule, list_nil);
+        let rec_common = b.ctor(0, &[n_str_rec, lps_u, rec_ty], &[]);
+        let rec_val = b.ctor(
+            0,
+            &[
+                rec_common,
+                str_all,
+                small(0),
+                small(0),
+                small(1),
+                small(1),
+                rules,
+            ],
+            &[0, 0],
+        );
+        ns.push(n_str_rec);
+        cs.push(b.ctor(7, &[rec_val], &[]));
+
+        finish_olean(b, &[], &ns, &cs)
+    };
+
+    // SibA (imports Base): defines `axiom Char.ofNat : Nat -> Char` and
+    // `def String.ofList : List.{0} Char -> String := String.mk`.
+    let sib_a = {
+        let mut b = OleanBuilder::new();
+        let (mut ns, mut cs) = (Vec::new(), Vec::new());
+        let list_nil = 1u64;
+        let cons = |b: &mut OleanBuilder, h: u64, t: u64| b.ctor(1, &[h, t], &[]);
+        let anon = 1u64;
+        let lvl0 = 1u64;
+        let lv_0_list = cons(&mut b, lvl0, list_nil);
+        let e_const = |b: &mut OleanBuilder, nm: u64, lvls: u64| b.ctor(4, &[nm, lvls], &[0; 8]);
+        let e_app = |b: &mut OleanBuilder, f: u64, a: u64| b.ctor(5, &[f, a], &[0; 8]);
+        let e_pi = |b: &mut OleanBuilder, ty: u64, bd: u64| {
+            b.ctor(7, &[anon, ty, bd], &[0, 0, 0, 0, 0, 0, 0, 0, 0])
+        };
+
+        let n_nat = b.name(["Nat"]);
+        let n_char = b.name(["Char"]);
+        let n_char_of_nat = b.name(["Char", "ofNat"]);
+        let n_list = b.name(["List"]);
+        let n_str = b.name(["String"]);
+        let n_str_mk = b.name(["String", "mk"]);
+        let n_str_of_list = b.name(["String", "ofList"]);
+
+        let c_nat = e_const(&mut b, n_nat, list_nil);
+        let c_char = e_const(&mut b, n_char, list_nil);
+        let c_list_0 = e_const(&mut b, n_list, lv_0_list);
+        let c_str = e_const(&mut b, n_str, list_nil);
+        let c_str_mk = e_const(&mut b, n_str_mk, list_nil);
+
+        let con_ty = e_pi(&mut b, c_nat, c_char);
+        let con_common = b.ctor(0, &[n_char_of_nat, list_nil, con_ty], &[]);
+        let con_val = b.ctor(0, &[con_common], &[0]);
+        ns.push(n_char_of_nat);
+        cs.push(b.ctor(0, &[con_val], &[]));
+
+        let list_char = e_app(&mut b, c_list_0, c_char);
+        let of_list_ty = e_pi(&mut b, list_char, c_str);
+        let of_list_all = cons(&mut b, n_str_of_list, list_nil);
+        let of_list_common = b.ctor(0, &[n_str_of_list, list_nil, of_list_ty], &[]);
+        let of_list_def = b.ctor(
+            0,
+            &[
+                of_list_common,
+                c_str_mk,
+                3u64, /* Abbrev */
+                of_list_all,
+            ],
+            &[1 /* Safe */],
+        );
+        ns.push(n_str_of_list);
+        cs.push(b.ctor(1, &[of_list_def], &[]));
+
+        finish_olean(b, &["Base"], &ns, &cs)
+    };
+
+    // SibB (imports Base ONLY — ZERO import of SibA, ZERO mention of `String.ofList`/`Char.ofNat`!):
+    // `theorem empty_str_eq : Eq.{1} String "" (String.mk (List.nil.{0} Char)) := Eq.refl.{1} String ""`
+    let sib_b = {
+        let mut b = OleanBuilder::new();
+        let list_nil = 1u64;
+        let cons = |b: &mut OleanBuilder, h: u64, t: u64| b.ctor(1, &[h, t], &[]);
+        let lvl0 = 1u64;
+        let lvl1 = b.ctor(1, &[lvl0], &[0; 8]);
+        let lv_0_list = cons(&mut b, lvl0, list_nil);
+        let lv_1_list = cons(&mut b, lvl1, list_nil);
+        let e_const = |b: &mut OleanBuilder, nm: u64, lvls: u64| b.ctor(4, &[nm, lvls], &[0; 8]);
+        let e_app = |b: &mut OleanBuilder, f: u64, a: u64| b.ctor(5, &[f, a], &[0; 8]);
+
+        let n_eq = b.name(["Eq"]);
+        let n_eq_refl = b.name(["Eq", "refl"]);
+        let n_str = b.name(["String"]);
+        let n_str_mk = b.name(["String", "mk"]);
+        let n_list_nil = b.name(["List", "nil"]);
+        let n_char = b.name(["Char"]);
+        let n_thm = b.name(["empty_str_eq"]);
+
+        let c_eq_1 = e_const(&mut b, n_eq, lv_1_list);
+        let c_refl_1 = e_const(&mut b, n_eq_refl, lv_1_list);
+        let c_str = e_const(&mut b, n_str, list_nil);
+        let c_str_mk = e_const(&mut b, n_str_mk, list_nil);
+        let c_list_nil_0 = e_const(&mut b, n_list_nil, lv_0_list);
+        let c_char = e_const(&mut b, n_char, list_nil);
+
+        let empty_s = b.string("");
+        let lit_str_val = b.ctor(1, &[empty_s], &[]); // Literal.strVal
+        let e_empty_str = b.ctor(9, &[lit_str_val], &[0; 8]); // Expr.lit
+        let nil_char = e_app(&mut b, c_list_nil_0, c_char);
+        let mk_nil = e_app(&mut b, c_str_mk, nil_char);
+
+        let thm_ty = {
+            let t1 = e_app(&mut b, c_eq_1, c_str);
+            let t2 = e_app(&mut b, t1, e_empty_str);
+            e_app(&mut b, t2, mk_nil)
+        };
+        let thm_val = {
+            let t1 = e_app(&mut b, c_refl_1, c_str);
+            e_app(&mut b, t1, e_empty_str)
+        };
+        let all = cons(&mut b, n_thm, list_nil);
+        let common = b.ctor(0, &[n_thm, list_nil, thm_ty], &[]);
+        let tv = b.ctor(0, &[common, thm_val, all], &[]);
+        let wrapper = b.ctor(2, &[tv], &[]);
+        finish_olean(b, &["Base"], &[n_thm], &[wrapper])
+    };
+
+    let root = finish_olean(OleanBuilder::new(), &["SibA", "SibB"], &[], &[]);
+
+    write_module_bytes(&lib, "Base", "olean", &base);
+    write_module_bytes(&lib, "SibA", "olean", &sib_a);
+    write_module_bytes(&lib, "SibB", "olean", &sib_b);
+    write_module_bytes(&lib, "Root", "olean", &root);
+
+    let lp = lib.to_str().unwrap();
+    for (label, extra) in [("eager", &[][..]), ("lazy", &["--lazy-proofs"][..])] {
+        let cache = tmp.path().join(format!("cache_{label}"));
+        let cd = cache.to_str().unwrap();
+
+        let mut args = vec!["--olean", "Root", "--lean-path", lp, "--olean-cache", cd];
+        args.extend_from_slice(extra);
+        let out_root = run_sieve(&args);
+        assert_eq!(
+            out_root.status.code(),
+            Some(0),
+            "[{label}] Root should accept LitStr expansion via SibA.String.ofList; stderr: {}",
+            String::from_utf8_lossy(&out_root.stderr)
+        );
+        assert_eq!(
+            count_certs(&cache),
+            1,
+            "[{label}] LitStr in SibB depending on unimported SibA.String.ofList MUST disable emit_all_dirty"
+        );
+        assert!(
+            find_module_cert(&cache, "SibB").is_none(),
+            "[{label}] SibB.cert MUST NEVER be emitted (would launder String.ofList!)"
+        );
+
+        let out_sibb = run_sieve(&["--olean", "SibB", "--lean-path", lp, "--olean-cache", cd]);
+        assert_eq!(
+            out_sibb.status.code(),
+            Some(1),
+            "[{label}] standalone SibB MUST be REJECTED (missing String.ofList / Char.ofNat)"
+        );
+    }
+}
+
+#[test]
+fn olean_cache_round4_p0_2c_nat_beq_unimported_bool_laundering_blocked_eager_and_lazy() {
+    let tmp = TempDir::new("cache-r4-p0-2c");
+    let lib = tmp.path().join("lib");
+
+    // Base: canonical `Nat` and `Eq`.
+    let base = {
+        let mut b = OleanBuilder::new();
+        let (mut ns, mut cs) = (Vec::new(), Vec::new());
+        push_canonical_nat(&mut b, &mut ns, &mut cs);
+        push_canonical_eq(&mut b, &mut ns, &mut cs);
+        finish_olean(b, &[], &ns, &cs)
+    };
+
+    // SibA (imports Base): canonical `Bool` (`false`, `true`, `rec`) + canonical `def Nat.beq`.
+    let sib_a = {
+        let mut b = OleanBuilder::new();
+        let (mut ns, mut cs) = (Vec::new(), Vec::new());
+        let small = |k: u64| (k << 1) | 1;
+        let list_nil = 1u64;
+        let cons = |b: &mut OleanBuilder, h: u64, t: u64| b.ctor(1, &[h, t], &[]);
+        let anon = 1u64;
+        let lvl0 = 1u64;
+        let lvl1 = b.ctor(1, &[lvl0], &[0; 8]);
+        let type0 = b.ctor(3, &[lvl1], &[0; 8]);
+        let n_u = b.name(["u"]);
+        let lv_u = b.ctor(4, &[n_u], &[0; 8]);
+        let sort_u = b.ctor(3, &[lv_u], &[0; 8]);
+        let lps_u = cons(&mut b, n_u, list_nil);
+        let lv_1_list = cons(&mut b, lvl1, list_nil);
+
+        let e_bvar = |b: &mut OleanBuilder, k: u64| b.ctor(0, &[small(k)], &[0; 8]);
+        let e_const = |b: &mut OleanBuilder, nm: u64, lvls: u64| b.ctor(4, &[nm, lvls], &[0; 8]);
+        let e_app = |b: &mut OleanBuilder, f: u64, a: u64| b.ctor(5, &[f, a], &[0; 8]);
+        let e_lam = |b: &mut OleanBuilder, ty: u64, bd: u64| {
+            b.ctor(6, &[anon, ty, bd], &[0, 0, 0, 0, 0, 0, 0, 0, 0])
+        };
+        let e_pi = |b: &mut OleanBuilder, ty: u64, bd: u64| {
+            b.ctor(7, &[anon, ty, bd], &[0, 0, 0, 0, 0, 0, 0, 0, 0])
+        };
+
+        let b0 = e_bvar(&mut b, 0);
+        let b1 = e_bvar(&mut b, 1);
+        let b2 = e_bvar(&mut b, 2);
+        let b3 = e_bvar(&mut b, 3);
+
+        let n_nat = b.name(["Nat"]);
+        let n_nat_rec = b.name(["Nat", "rec"]);
+        let n_bool = b.name(["Bool"]);
+        let n_false = b.name(["Bool", "false"]);
+        let n_true = b.name(["Bool", "true"]);
+        let n_bool_rec = b.name(["Bool", "rec"]);
+        let n_nat_beq = b.name(["Nat", "beq"]);
+
+        let c_nat = e_const(&mut b, n_nat, list_nil);
+        let c_nat_rec_1 = e_const(&mut b, n_nat_rec, lv_1_list);
+        let c_bool = e_const(&mut b, n_bool, list_nil);
+        let c_false = e_const(&mut b, n_false, list_nil);
+        let c_true = e_const(&mut b, n_true, list_nil);
+
+        // inductive Bool : Type 0 | false | true
+        let bool_all = cons(&mut b, n_bool, list_nil);
+        let bool_ctors = {
+            let t = cons(&mut b, n_true, list_nil);
+            cons(&mut b, n_false, t)
+        };
+        let ind_common = b.ctor(0, &[n_bool, list_nil, type0], &[]);
+        let ind_val = b.ctor(
+            0,
+            &[
+                ind_common,
+                small(0),
+                small(0),
+                bool_all,
+                bool_ctors,
+                small(0),
+            ],
+            &[0, 0, 0],
+        );
+        ns.push(n_bool);
+        cs.push(b.ctor(5, &[ind_val], &[]));
+
+        let f_common = b.ctor(0, &[n_false, list_nil, c_bool], &[]);
+        let f_val = b.ctor(0, &[f_common, n_bool, small(0), small(0), small(0)], &[0]);
+        ns.push(n_false);
+        cs.push(b.ctor(6, &[f_val], &[]));
+
+        let t_common = b.ctor(0, &[n_true, list_nil, c_bool], &[]);
+        let t_val = b.ctor(0, &[t_common, n_bool, small(1), small(0), small(0)], &[0]);
+        ns.push(n_true);
+        cs.push(b.ctor(6, &[t_val], &[]));
+
+        let mot_ty = e_pi(&mut b, c_bool, sort_u);
+        let f_min_ty = e_app(&mut b, b0, c_false);
+        let t_min_ty = e_app(&mut b, b1, c_true);
+        let rec_ty = {
+            let m_t = e_app(&mut b, b3, b0);
+            let p3 = e_pi(&mut b, c_bool, m_t);
+            let p2 = e_pi(&mut b, t_min_ty, p3);
+            let p1 = e_pi(&mut b, f_min_ty, p2);
+            e_pi(&mut b, mot_ty, p1)
+        };
+        let rf_rhs = {
+            let l2 = e_lam(&mut b, t_min_ty, b1);
+            let l1 = e_lam(&mut b, f_min_ty, l2);
+            e_lam(&mut b, mot_ty, l1)
+        };
+        let rt_rhs = {
+            let l2 = e_lam(&mut b, t_min_ty, b0);
+            let l1 = e_lam(&mut b, f_min_ty, l2);
+            e_lam(&mut b, mot_ty, l1)
+        };
+        let rf = b.ctor(0, &[n_false, small(0), rf_rhs], &[]);
+        let rt = b.ctor(0, &[n_true, small(0), rt_rhs], &[]);
+        let rules = {
+            let t = cons(&mut b, rt, list_nil);
+            cons(&mut b, rf, t)
+        };
+        let rec_common = b.ctor(0, &[n_bool_rec, lps_u, rec_ty], &[]);
+        let rec_val = b.ctor(
+            0,
+            &[
+                rec_common,
+                bool_all,
+                small(0),
+                small(0),
+                small(1),
+                small(2),
+                rules,
+            ],
+            &[0, 0],
+        );
+        ns.push(n_bool_rec);
+        cs.push(b.ctor(7, &[rec_val], &[]));
+
+        // def Nat.beq : Nat -> Nat -> Bool :=
+        //   Nat.rec.{1} (fun _ => Nat -> Bool)
+        //     (Nat.rec.{1} (fun _ => Bool) Bool.true (fun _ _ => Bool.false))
+        //     (fun _ ih => Nat.rec.{1} (fun _ => Bool) Bool.false (fun b' _ => ih b'))
+        let nat_to_bool = e_pi(&mut b, c_nat, c_bool);
+        let beq_ty = e_pi(&mut b, c_nat, nat_to_bool);
+        let mot_outer = e_lam(&mut b, c_nat, nat_to_bool);
+        let mot_inner = e_lam(&mut b, c_nat, c_bool);
+        let zero_case = {
+            let succ_inner = {
+                let l1 = e_lam(&mut b, c_bool, c_false);
+                e_lam(&mut b, c_nat, l1)
+            };
+            let r1 = e_app(&mut b, c_nat_rec_1, mot_inner);
+            let r2 = e_app(&mut b, r1, c_true);
+            e_app(&mut b, r2, succ_inner)
+        };
+        let succ_case = {
+            // Inside (a'=b1, ih=b0):
+            // succ_inner = fun b' _ => ih b'  (inside b'=b1, _=b0 -> ih=b2, b'=b1 -> App(b2, b1))
+            let succ_inner = {
+                let ih_b = e_app(&mut b, b2, b1);
+                let l1 = e_lam(&mut b, c_bool, ih_b);
+                e_lam(&mut b, c_nat, l1)
+            };
+            let r1 = e_app(&mut b, c_nat_rec_1, mot_inner);
+            let r2 = e_app(&mut b, r1, c_false);
+            let body = e_app(&mut b, r2, succ_inner);
+            let l1 = e_lam(&mut b, nat_to_bool, body);
+            e_lam(&mut b, c_nat, l1)
+        };
+        let beq_val = {
+            let r1 = e_app(&mut b, c_nat_rec_1, mot_outer);
+            let r2 = e_app(&mut b, r1, zero_case);
+            e_app(&mut b, r2, succ_case)
+        };
+        let beq_all = cons(&mut b, n_nat_beq, list_nil);
+        let beq_common = b.ctor(0, &[n_nat_beq, list_nil, beq_ty], &[]);
+        let beq_def = b.ctor(
+            0,
+            &[beq_common, beq_val, 3u64 /* Abbrev */, beq_all],
+            &[1 /* Safe */],
+        );
+        ns.push(n_nat_beq);
+        cs.push(b.ctor(1, &[beq_def], &[]));
+
+        finish_olean(b, &["Base"], &ns, &cs)
+    };
+
+    // SibB (imports Base ONLY — does NOT import SibA!):
+    // `theorem beq_eq : Eq.{1} Bool (Nat.beq 0 0) (Nat.beq 1 1) := Eq.refl.{1} Bool (Nat.beq 0 0)`
+    let sib_b = {
+        let mut b = OleanBuilder::new();
+        let small = |k: u64| (k << 1) | 1;
+        let list_nil = 1u64;
+        let cons = |b: &mut OleanBuilder, h: u64, t: u64| b.ctor(1, &[h, t], &[]);
+        let lvl0 = 1u64;
+        let lvl1 = b.ctor(1, &[lvl0], &[0; 8]);
+        let lv_1_list = cons(&mut b, lvl1, list_nil);
+        let e_const = |b: &mut OleanBuilder, nm: u64, lvls: u64| b.ctor(4, &[nm, lvls], &[0; 8]);
+        let e_app = |b: &mut OleanBuilder, f: u64, a: u64| b.ctor(5, &[f, a], &[0; 8]);
+
+        let n_eq = b.name(["Eq"]);
+        let n_eq_refl = b.name(["Eq", "refl"]);
+        let n_bool = b.name(["Bool"]);
+        let n_nat_beq = b.name(["Nat", "beq"]);
+        let n_thm = b.name(["beq_eq"]);
+
+        let c_eq_1 = e_const(&mut b, n_eq, lv_1_list);
+        let c_refl_1 = e_const(&mut b, n_eq_refl, lv_1_list);
+        let c_bool = e_const(&mut b, n_bool, list_nil);
+        let c_beq = e_const(&mut b, n_nat_beq, list_nil);
+
+        let lit0 = {
+            let lv = b.ctor(0, &[small(0)], &[]);
+            b.ctor(9, &[lv], &[0; 8])
+        };
+        let lit1 = {
+            let lv = b.ctor(0, &[small(1)], &[]);
+            b.ctor(9, &[lv], &[0; 8])
+        };
+        let beq00 = {
+            let a1 = e_app(&mut b, c_beq, lit0);
+            e_app(&mut b, a1, lit0)
+        };
+        let beq11 = {
+            let a1 = e_app(&mut b, c_beq, lit1);
+            e_app(&mut b, a1, lit1)
+        };
+        let thm_ty = {
+            let t1 = e_app(&mut b, c_eq_1, c_bool);
+            let t2 = e_app(&mut b, t1, beq00);
+            e_app(&mut b, t2, beq11)
+        };
+        let thm_val = {
+            let t1 = e_app(&mut b, c_refl_1, c_bool);
+            e_app(&mut b, t1, beq00)
+        };
+        let all = cons(&mut b, n_thm, list_nil);
+        let common = b.ctor(0, &[n_thm, list_nil, thm_ty], &[]);
+        let tv = b.ctor(0, &[common, thm_val, all], &[]);
+        let wrapper = b.ctor(2, &[tv], &[]);
+        finish_olean(b, &["Base"], &[n_thm], &[wrapper])
+    };
+
+    let root = finish_olean(OleanBuilder::new(), &["SibA", "SibB"], &[], &[]);
+
+    write_module_bytes(&lib, "Base", "olean", &base);
+    write_module_bytes(&lib, "SibA", "olean", &sib_a);
+    write_module_bytes(&lib, "SibB", "olean", &sib_b);
+    write_module_bytes(&lib, "Root", "olean", &root);
+
+    let lp = lib.to_str().unwrap();
+    for (label, extra) in [("eager", &[][..]), ("lazy", &["--lazy-proofs"][..])] {
+        let cache = tmp.path().join(format!("cache_{label}"));
+        let cd = cache.to_str().unwrap();
+
+        let mut args = vec!["--olean", "Root", "--lean-path", lp, "--olean-cache", cd];
+        args.extend_from_slice(extra);
+        let out_root = run_sieve(&args);
+        assert_eq!(
+            out_root.status.code(),
+            Some(0),
+            "[{label}] Root should accept Nat.beq 0 0 = Nat.beq 1 1; stderr: {}",
+            String::from_utf8_lossy(&out_root.stderr)
+        );
+        assert_eq!(
+            count_certs(&cache),
+            1,
+            "[{label}] Nat.beq depending on unimported SibA.Bool MUST disable emit_all_dirty"
+        );
+        assert!(
+            find_module_cert(&cache, "SibB").is_none(),
+            "[{label}] SibB.cert MUST NEVER be emitted"
+        );
+
+        let out_sibb = run_sieve(&["--olean", "SibB", "--lean-path", lp, "--olean-cache", cd]);
+        assert_eq!(
+            out_sibb.status.code(),
+            Some(1),
+            "[{label}] standalone SibB MUST be REJECTED"
+        );
+    }
+}
+
+#[test]
+fn olean_cache_round4_p1_1_upstream_extra_theorem_sorry_no_pollution() {
+    let tmp = TempDir::new("cache-r4-p1-1");
+    let lib = tmp.path().join("lib");
+    let cache = tmp.path().join("cache");
+
+    // 3-module chain:
+    // - Base: `A := pfP`, `B := pfP2` (both sorry-free!)
+    // - Mid (imports Base): re-declares `B := A` (distinct proof term -> ancestor `extra_theorem`,
+    //   100% sorry-free standalone!)
+    // - Top (imports Mid): re-declares `A := sorryAx` (distinct proof term -> ancestor `extra_theorem`
+    //   directly introducing sorry, which transitively taints Mid's `B := A`!)
+    let base = build_rich_olean(
+        &[],
+        &[
+            ("P", false, None),
+            ("pfP", false, Some("P")),
+            ("pfP2", false, Some("P")),
+            ("sorryAx", false, Some("P")),
+        ],
+        &[("A", "P", "pfP"), ("B", "P", "pfP2")],
+    );
+    let mid = build_rich_olean(&["Base"], &[], &[("B", "P", "A")]);
+    let top = build_rich_olean(&["Mid"], &[], &[("A", "P", "sorryAx")]);
+
+    write_module_bytes(&lib, "Base", "olean", &base);
+    write_module_bytes(&lib, "Mid", "olean", &mid);
+    write_module_bytes(&lib, "Top", "olean", &top);
+
+    let lp = lib.to_str().unwrap();
+    let cd = cache.to_str().unwrap();
+
+    // 1. Cold Top MUST report ["A", "B"] and MUST NOT emit a polluted Mid.cert or Base.cert!
+    let out_top_cold = run_sieve(&[
+        "--olean",
+        "Top",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(out_top_cold.status.code(), Some(0));
+    let top_cold_sorries = extract_json_str_array(
+        &String::from_utf8_lossy(&out_top_cold.stdout),
+        "sorry_declarations",
+    );
+    assert!(
+        top_cold_sorries.contains("\"A\"") && top_cold_sorries.contains("\"B\""),
+        "cold Top must report both A and B, got: {top_cold_sorries}"
+    );
+    assert!(
+        find_module_cert(&cache, "Mid").is_none(),
+        "Mid.cert MUST NOT be emitted polluted with B!"
+    );
+    assert!(
+        find_module_cert(&cache, "Base").is_none(),
+        "Base.cert MUST NOT be emitted when upstream extra_theorem sorry is unattributable!"
+    );
+
+    // 2. Warm Case A Top hits 3/0 (0.000s) and preserves exact ["A", "B"]!
+    let out_top_warm = run_sieve(&[
+        "--olean",
+        "Top",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(out_top_warm.status.code(), Some(0));
+    let top_warm_err = String::from_utf8_lossy(&out_top_warm.stderr);
+    assert!(
+        top_warm_err.contains("olean_cache: hits=3 misses=0")
+            && top_warm_err.contains("check_time=0.000s"),
+        "expected Warm-100% Case A hit on Top, got:\n{top_warm_err}"
+    );
+    let top_warm_sorries = extract_json_str_array(
+        &String::from_utf8_lossy(&out_top_warm.stdout),
+        "sorry_declarations",
+    );
+    assert_eq!(
+        top_warm_sorries, top_cold_sorries,
+        "warm Top sorry_declarations must match cold exactly"
+    );
+
+    // 3. Standalone Mid MUST report `sorry_declarations: []` (100% unpolluted!) both cold and warm!
+    let out_mid_cold = run_sieve(&[
+        "--olean",
+        "Mid",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(out_mid_cold.status.code(), Some(0));
+    assert_eq!(
+        extract_json_str_array(
+            &String::from_utf8_lossy(&out_mid_cold.stdout),
+            "sorry_declarations"
+        ),
+        "[]",
+        "standalone Mid MUST be 100% sorry-free (unpolluted!)"
+    );
+    let out_mid_warm = run_sieve(&[
+        "--olean",
+        "Mid",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(out_mid_warm.status.code(), Some(0));
+    assert_eq!(
+        extract_json_str_array(
+            &String::from_utf8_lossy(&out_mid_warm.stdout),
+            "sorry_declarations"
+        ),
+        "[]",
+        "warm Mid MUST remain 100% sorry-free!"
+    );
+
+    // 4. Reverse order (pre-cached clean Mid, then dirty Top over cached Mid):
+    //    Top MUST still report ["A", "B"] both cold and warm, while Mid stays []!
+    let cache2 = tmp.path().join("cache_precached_mid");
+    let cd2 = cache2.to_str().unwrap();
+    let out_mid2 = run_sieve(&[
+        "--olean",
+        "Mid",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd2,
+        "--json",
+    ]);
+    assert_eq!(out_mid2.status.code(), Some(0));
+    assert_eq!(
+        extract_json_str_array(
+            &String::from_utf8_lossy(&out_mid2.stdout),
+            "sorry_declarations"
+        ),
+        "[]"
+    );
+    let out_top2_cold = run_sieve(&[
+        "--olean",
+        "Top",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd2,
+        "--json",
+    ]);
+    assert_eq!(out_top2_cold.status.code(), Some(0));
+    assert_eq!(
+        extract_json_str_array(
+            &String::from_utf8_lossy(&out_top2_cold.stdout),
+            "sorry_declarations"
+        ),
+        top_cold_sorries
+    );
+    let out_top2_warm = run_sieve(&[
+        "--olean",
+        "Top",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd2,
+        "--json",
+    ]);
+    assert_eq!(out_top2_warm.status.code(), Some(0));
+    assert_eq!(
+        extract_json_str_array(
+            &String::from_utf8_lossy(&out_top2_warm.stdout),
+            "sorry_declarations"
+        ),
+        top_cold_sorries
+    );
+}
