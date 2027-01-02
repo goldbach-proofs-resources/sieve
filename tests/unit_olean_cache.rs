@@ -69,7 +69,7 @@ fn find_module_cert(cache_dir: &Path, module_name: &str) -> Option<PathBuf> {
         }
         None
     }
-    walk(&cache_dir.join("v1"), module_name)
+    walk(&cache_dir.join("v2"), module_name)
 }
 
 /// Build an `.olean` v2 module with arbitrary safe/unsafe axioms and theorems.
@@ -1377,14 +1377,15 @@ fn olean_cache_p0_3_cold_lazy_proofs_cross_module_upgrade_never_emits_standalone
         String::from_utf8_lossy(&out_a.stderr)
     );
 
-    // 3. Direct check that `populate_plan_hashes_from_digests` fails closed on load_order or
-    //    imports mismatch!
+    // 3. Direct check that `populate_plan_part_hashes` fails closed on load_order,
+    //    imports, duplicate module entries, module count, file size, or sidecar mismatch!
+    use flk_frontend::blake3::blake3_bytes;
     use sieve::kernel::{CheckPolicy, KERNEL_FEATURE_PROFILE};
     use sieve::parse::olean_cache::{
-        plan_cached_closure, populate_plan_hashes_from_digests, OleanCacheKeyConfig,
+        plan_cached_closure, populate_plan_part_hashes, ModulePartHashes, OleanCacheKeyConfig,
         OleanCacheStore,
     };
-    use sieve::parse::olean_loader::{LoadOptions, LoadedInputDigest, OleanSearchPath};
+    use sieve::parse::olean_loader::{LoadOptions, OleanSearchPath};
 
     let fresh_store = OleanCacheStore::new(tmp.path().join("fresh_cache"));
     let search = OleanSearchPath::new(vec![lib.clone()]);
@@ -1406,40 +1407,62 @@ fn olean_cache_p0_3_cold_lazy_proofs_cross_module_upgrade_never_emits_standalone
         1,
     )
     .expect("plan ModB");
-    let digests = vec![
-        LoadedInputDigest {
-            module: "ModA".to_string(),
-            kind: "olean",
-            ext: "olean",
-            bytes: mod_a.len() as u64,
-            sha256: sieve::receipt::sha256_hex(&mod_a),
-        },
-        LoadedInputDigest {
-            module: "ModB".to_string(),
-            kind: "olean",
-            ext: "olean",
-            bytes: mod_b.len() as u64,
-            sha256: sieve::receipt::sha256_hex(&mod_b),
-        },
-    ];
+    let ph_a = ModulePartHashes {
+        pub_bytes: mod_a.len() as u64,
+        pub_hash: blake3_bytes(&mod_a),
+        ..ModulePartHashes::default()
+    };
+    let ph_b = ModulePartHashes {
+        pub_bytes: mod_b.len() as u64,
+        pub_hash: blake3_bytes(&mod_b),
+        ..ModulePartHashes::default()
+    };
+    let parts = vec![("ModA".to_string(), ph_a), ("ModB".to_string(), ph_b)];
     // Wrong load_order -> fails closed (false).
-    assert!(!populate_plan_hashes_from_digests(
+    assert!(!populate_plan_part_hashes(
         &mut plan,
-        &digests,
+        &parts,
         &["ModB".to_string(), "ModA".to_string()],
         &[vec![], vec!["ModA".to_string()]],
     ));
     // Wrong direct imports -> fails closed (false).
-    assert!(!populate_plan_hashes_from_digests(
+    assert!(!populate_plan_part_hashes(
         &mut plan,
-        &digests,
+        &parts,
         &["ModA".to_string(), "ModB".to_string()],
         &[vec![], vec![]],
     ));
-    // Exact match -> succeeds (true).
-    assert!(populate_plan_hashes_from_digests(
+    // Duplicate module entry with matching total length -> fails closed (false).
+    let dup_parts = vec![("ModA".to_string(), ph_a), ("ModA".to_string(), ph_a)];
+    assert!(!populate_plan_part_hashes(
         &mut plan,
-        &digests,
+        &dup_parts,
+        &["ModA".to_string(), "ModB".to_string()],
+        &[vec![], vec!["ModA".to_string()]],
+    ));
+    // Extra bogus module entry in list -> fails closed (false).
+    let mut extra_parts = parts.clone();
+    extra_parts.push(("Bogus".to_string(), ModulePartHashes::default()));
+    assert!(!populate_plan_part_hashes(
+        &mut plan,
+        &extra_parts,
+        &["ModA".to_string(), "ModB".to_string()],
+        &[vec![], vec!["ModA".to_string()]],
+    ));
+    // Wrong file size -> fails closed (false) and does not partially mutate `plan`.
+    let mut bad_size = parts.clone();
+    bad_size[1].1.pub_bytes += 1;
+    assert!(!populate_plan_part_hashes(
+        &mut plan,
+        &bad_size,
+        &["ModA".to_string(), "ModB".to_string()],
+        &[vec![], vec!["ModA".to_string()]],
+    ));
+    assert!(plan.modules[0].part_hashes.is_none());
+    // Exact match -> succeeds (true).
+    assert!(populate_plan_part_hashes(
+        &mut plan,
+        &parts,
         &["ModA".to_string(), "ModB".to_string()],
         &[vec![], vec!["ModA".to_string()]],
     ));
@@ -1448,12 +1471,12 @@ fn olean_cache_p0_3_cold_lazy_proofs_cross_module_upgrade_never_emits_standalone
 #[test]
 fn olean_cache_p0_4_verify_caches_declines_on_warm_cache_and_profile_folded() {
     use sieve::kernel::{KERNEL_FEATURE_PROFILE, VERIFY_CACHES_COMPILED};
-    use sieve::parse::olean_cache::cache_binary_fingerprint_sha256;
+    use sieve::parse::olean_cache::cache_binary_fingerprint_blake3;
 
     assert!(KERNEL_FEATURE_PROFILE.contains("minimal-tcb="));
     assert!(KERNEL_FEATURE_PROFILE.contains("accel-vm="));
     assert!(KERNEL_FEATURE_PROFILE.contains("verify-caches="));
-    let fp = cache_binary_fingerprint_sha256().expect("binary fingerprint available");
+    let fp = cache_binary_fingerprint_blake3().expect("binary fingerprint available");
     assert_ne!(fp, [0u8; 32]);
 
     let tmp = TempDir::new("cache-p0-4");
@@ -4999,4 +5022,126 @@ fn olean_cache_round4_p1_1_upstream_extra_theorem_sorry_no_pollution() {
         ),
         top_cold_sorries
     );
+}
+
+#[test]
+fn olean_cache_v2_ignores_legacy_v1_and_receipt_retains_real_sha256() {
+    let tmp = TempDir::new("cache-v2-receipt");
+    let lib = tmp.path().join("lib");
+    let cache = tmp.path().join("cache");
+    let receipt_path = tmp.path().join("receipt.json");
+
+    let mod_bytes = build_rich_olean(
+        &[],
+        &[("P", false, None), ("pfP", false, Some("P"))],
+        &[("Thm", "P", "pfP")],
+    );
+    write_module_bytes(&lib, "DemoMod", "olean", &mod_bytes);
+
+    // Seed a bogus legacy v1 cert directory to verify v2 completely ignores v1.
+    let v1_dir = cache.join("v1").join("00");
+    fs::create_dir_all(&v1_dir).unwrap();
+    fs::write(v1_dir.join("legacy.cert"), b"SIEVE_OCERT_V1\0\0garbage").unwrap();
+
+    let lp = lib.to_str().unwrap();
+    let cd = cache.to_str().unwrap();
+    let rp = receipt_path.to_str().unwrap();
+
+    // Run with --olean-cache AND --receipt-out: must miss v1, write v2 cert with SIEVE_OCERT_V2
+    // magic, AND record genuine FIPS 180-4 SHA-256 (NOT BLAKE3) in the receipt!
+    let out = run_sieve(&[
+        "--olean",
+        "DemoMod",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--receipt-out",
+        rp,
+        "--stats",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("olean_cache: hits=0 misses=1"),
+        "legacy v1 certs must not be trusted under v2"
+    );
+
+    let v2_cert = find_module_cert(&cache, "DemoMod").expect("v2 cert written under v2/");
+    let cert_bytes = fs::read(&v2_cert).unwrap();
+    assert!(
+        cert_bytes.starts_with(b"SIEVE_OCERT_V2\0\0"),
+        "expected SIEVE_OCERT_V2 magic"
+    );
+
+    let expected_sha256 = sieve::receipt::sha256_hex(&mod_bytes);
+    let receipt_text = fs::read_to_string(&receipt_path).unwrap();
+    assert!(
+        receipt_text.contains(&expected_sha256),
+        "receipt must contain real SHA-256 {expected_sha256}, got:\n{receipt_text}"
+    );
+
+    // Warm hit on v2 cache without --receipt-out:
+    let out_warm = run_sieve(&[
+        "--olean",
+        "DemoMod",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(out_warm.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out_warm.stderr).contains("olean_cache: hits=1 misses=0"));
+
+    // Warm hit on v2 cache WITH --receipt-out must ALSO record genuine SHA-256!
+    let warm_receipt = tmp.path().join("warm_v2_receipt.json");
+    let out_warm_rc = run_sieve(&[
+        "--olean",
+        "DemoMod",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--receipt-out",
+        warm_receipt.to_str().unwrap(),
+        "--stats",
+    ]);
+    assert_eq!(out_warm_rc.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out_warm_rc.stderr).contains("olean_cache: hits=1 misses=0"));
+    assert!(fs::read_to_string(&warm_receipt)
+        .unwrap()
+        .contains(&expected_sha256));
+
+    // Cold --lazy-proofs + --olean-cache + --receipt-out must also record real SHA-256 AND
+    // write valid v2 BLAKE3 certs that warm-hit on the subsequent run.
+    let lazy_cache = tmp.path().join("lazy_v2_cache");
+    let lazy_receipt = tmp.path().join("lazy_receipt.json");
+    let out_lazy = run_sieve(&[
+        "--olean",
+        "DemoMod",
+        "--lean-path",
+        lp,
+        "--lazy-proofs",
+        "--olean-cache",
+        lazy_cache.to_str().unwrap(),
+        "--receipt-out",
+        lazy_receipt.to_str().unwrap(),
+        "--stats",
+    ]);
+    assert_eq!(out_lazy.status.code(), Some(0));
+    assert!(fs::read_to_string(&lazy_receipt)
+        .unwrap()
+        .contains(&expected_sha256));
+    let out_lazy_warm = run_sieve(&[
+        "--olean",
+        "DemoMod",
+        "--lean-path",
+        lp,
+        "--lazy-proofs",
+        "--olean-cache",
+        lazy_cache.to_str().unwrap(),
+        "--stats",
+    ]);
+    assert_eq!(out_lazy_warm.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out_lazy_warm.stderr).contains("olean_cache: hits=1 misses=0"));
 }

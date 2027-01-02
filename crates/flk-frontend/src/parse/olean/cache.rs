@@ -5,12 +5,12 @@
 //! (`--olean-cache <DIR>`).
 //!
 //! Trust & soundness invariants:
-//! - **Zero mtime / path trust**: every module `M` is addressed by a canonical Merkle SHA-256
+//! - **Zero mtime / path trust**: every module `M` is addressed by a canonical Merkle BLAKE3
 //!   digest over `sieve`'s schema/version/policy/flags, `M`'s name, the exact byte digests of
 //!   EVERY loaded `.olean*` part (`M.olean`, plus `M.olean.server` and `M.olean.private` unless
 //!   `--public-only`), and the sorted `(imp_name, merkle(imp))` pairs of all direct imports.
-//! - **Fail-closed certificates (`SIEVE_OCERT_V1`)**: stored atomically at
-//!   `<cache_dir>/v1/<hex[0..2]>/<merkle_hex>.cert` with an internal SHA-256 integrity checksum
+//! - **Fail-closed certificates (`SIEVE_OCERT_V2`)**: stored atomically at
+//!   `<cache_dir>/v2/<hex[0..2]>/<merkle_hex>.cert` with an internal BLAKE3 integrity checksum
 //!   and explicit self-verification of `merkle_digest`, `module_name`, and policy/mode flags.
 //!   Any missing, truncated, corrupt, or mismatched cert is silently treated as a cache MISS.
 //! - **Never caches failures**: certificates are written strictly AFTER a run finishes `ACCEPTED`.
@@ -24,7 +24,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs;
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -32,9 +32,9 @@ use std::time::{Duration, Instant};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::discover::{
-    clamp_loader_threads, metadata, metadata_with_private, open_regular_contained_file,
-    read_exact_file, LoadOptions, LoadedInputDigest, Metadata, ModuleClosureSummary,
-    OleanSearchPath, ResolveCache, DEFAULT_MAX_OLEAN_FILE_BYTES,
+    clamp_loader_threads, metadata, metadata_with_private, metadata_with_private_reader,
+    open_regular_contained_file, read_exact_file, LoadOptions, LoadedInputDigest, Metadata,
+    ModuleClosureSummary, OleanSearchPath, ResolveCache, DEFAULT_MAX_OLEAN_FILE_BYTES,
 };
 use super::fast::{
     discover_generic, load_and_merge_ranges_with_dirty, postorder_generic, DecodedShard,
@@ -51,6 +51,7 @@ use crate::axiom_audit::{
     collect_sorry_declarations_with_lazy_and_seeds_opt_extras, drain_expr_stack, ImplicitDepFlags,
     LazyAxiomTracker,
 };
+use crate::blake3::{blake3_bytes, blake3_reader_with_buf, Blake3};
 use crate::fs_safe::{
     create_atomic_temp_file, open_regular_file_follow_symlinks, open_regular_file_nofollow,
     read_open_regular_file_bounded,
@@ -58,23 +59,24 @@ use crate::fs_safe::{
 use crate::kernel::CheckPolicy;
 use crate::parse::reexport::{ExtraTheoremOrigin, ModuleAncestors};
 use crate::receipt::is_compiler_trust_axiom;
-use crate::sha256::{bytes_to_hex, sha256_bytes, Sha256};
+use crate::sha256::{bytes_to_hex, sha256_hex};
 use crate::types::{Decl, DefinitionSafety, ExprId, KernelError, NameId};
 
 type Result<T> = std::result::Result<T, KernelError>;
 
-pub const OLEAN_CACHE_SCHEMA_VERSION: u32 = 1;
-const CERT_MAGIC_MODULE: &[u8; 16] = b"SIEVE_OCERT_V1\0\0";
-const CERT_MAGIC_CLOSURE: &[u8; 16] = b"SIEVE_OCCRT_V1\0\0";
-const MERKLE_DOMAIN_MODULE_V1: &[u8] = b"sieve-olean-cache-v1\0";
-const MERKLE_DOMAIN_CLOSURE_V1: &[u8] = b"sieve-olean-closure-v1\0";
-const CERT_CHECKSUM_DOMAIN_V1: &[u8] = b"sieve-ocert-checksum-v1\0";
+pub const OLEAN_CACHE_SCHEMA_VERSION: u32 = 2;
+const CACHE_SUBDIR: &str = "v2";
+const CERT_MAGIC_MODULE: &[u8; 16] = b"SIEVE_OCERT_V2\0\0";
+const CERT_MAGIC_CLOSURE: &[u8; 16] = b"SIEVE_OCCRT_V2\0\0";
+const MERKLE_DOMAIN_MODULE_V2: &[u8] = b"sieve-olean-cache-blake3-v2\0";
+const MERKLE_DOMAIN_CLOSURE_V2: &[u8] = b"sieve-olean-closure-blake3-v2\0";
+const CERT_CHECKSUM_DOMAIN_V2: &[u8] = b"sieve-ocert-checksum-blake3-v2\0";
 const MAX_CERT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CERT_LIST_ITEMS: usize = 262_144;
 const MAX_CERT_STRING_BYTES: usize = 65_536;
 const CERT_FIXED_HEADER_LEN: usize = 154;
 const CERT_TRAILER_LEN: usize = 32;
-const MAX_RETAINED_HASH_BUF_BYTES: usize = 4 * 1024 * 1024;
+const STREAM_HASH_BUF_BYTES: usize = 64 * 1024;
 const MAX_SELF_EXE_HASH_BYTES: u64 = 512 * 1024 * 1024;
 
 const FLAG_PUBLIC_ONLY: u8 = 1 << 0;
@@ -98,28 +100,14 @@ fn cache_build_fingerprint() -> (&'static str, &'static str) {
 }
 
 fn hash_exe_path(path: &Path) -> Option<[u8; 32]> {
-    let (mut file, meta) = open_regular_file_follow_symlinks(path, "cache_io").ok()?;
+    let (file, meta) = open_regular_file_follow_symlinks(path, "cache_io").ok()?;
     if meta.len() == 0 || meta.len() > MAX_SELF_EXE_HASH_BYTES {
         return None;
     }
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 65_536];
-    let mut total = 0u64;
-    loop {
-        match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                total = total.saturating_add(n as u64);
-                if total > MAX_SELF_EXE_HASH_BYTES {
-                    return None;
-                }
-                hasher.update(&buf[..n]);
-            }
-            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
-        }
-    }
-    (total > 0).then(|| hasher.finalize())
+    let mut buf = vec![0u8; STREAM_HASH_BUF_BYTES];
+    let (total, digest) =
+        blake3_reader_with_buf(file.take(MAX_SELF_EXE_HASH_BYTES + 1), &mut buf).ok()?;
+    (total > 0 && total <= MAX_SELF_EXE_HASH_BYTES).then_some(digest)
 }
 
 fn compute_binary_build_fingerprint() -> (bool, [u8; 32]) {
@@ -136,8 +124,8 @@ fn compute_binary_build_fingerprint() -> (bool, [u8; 32]) {
     }
     // Fail-closed ephemeral nonce if the running binary cannot be read/hashed: prevents
     // trusting stale certs across unknown binary versions and skips persisting un-reusable certs.
-    let mut h = Sha256::new();
-    h.update(b"sieve-ephemeral-exe-fallback-v1\0");
+    let mut h = Blake3::new();
+    h.update(b"sieve-ephemeral-exe-fallback-v2\0");
     h.update(&std::process::id().to_le_bytes());
     if let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
         h.update(&dur.as_nanos().to_le_bytes());
@@ -150,9 +138,9 @@ fn binary_build_fingerprint() -> (bool, [u8; 32]) {
     *FINGERPRINT.get_or_init(compute_binary_build_fingerprint)
 }
 
-/// Cryptographic SHA-256 digest of the currently executing binary (zero `build.rs`, zero
+/// Cryptographic BLAKE3 digest of the currently executing binary (zero `build.rs`, zero
 /// external dependencies), or `None` if the executable could not be read (fail-closed mode).
-pub fn cache_binary_fingerprint_sha256() -> Option<[u8; 32]> {
+pub fn cache_binary_fingerprint_blake3() -> Option<[u8; 32]> {
     let (stable, digest) = binary_build_fingerprint();
     stable.then_some(digest)
 }
@@ -234,20 +222,20 @@ impl OleanCacheKeyConfig {
     }
 }
 
-/// Cryptographic byte hashes of all loaded `.olean*` part files for one module.
+/// Cryptographic BLAKE3 byte hashes of all loaded `.olean*` part files for one module.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ModulePartHashes {
     pub pub_bytes: u64,
-    pub pub_sha256: [u8; 32],
+    pub pub_hash: [u8; 32],
     pub has_server: bool,
     pub srv_bytes: u64,
-    pub srv_sha256: [u8; 32],
+    pub srv_hash: [u8; 32],
     pub has_private: bool,
     pub priv_bytes: u64,
-    pub priv_sha256: [u8; 32],
+    pub priv_hash: [u8; 32],
 }
 
-fn hash_len_prefixed_str(h: &mut Sha256, s: &str) {
+fn hash_len_prefixed_str(h: &mut Blake3, s: &str) {
     let b = s.as_bytes();
     h.update(&(b.len() as u32).to_le_bytes());
     h.update(b);
@@ -261,13 +249,13 @@ pub fn compute_module_merkle(
     direct_imports: &[(&str, [u8; 32])],
 ) -> [u8; 32] {
     let (pkg_version, git_rev) = cache_build_fingerprint();
-    let (_stable, exe_sha256) = binary_build_fingerprint();
-    let mut h = Sha256::new();
-    h.update(MERKLE_DOMAIN_MODULE_V1);
+    let (_stable, exe_blake3) = binary_build_fingerprint();
+    let mut h = Blake3::new();
+    h.update(MERKLE_DOMAIN_MODULE_V2);
     h.update(&OLEAN_CACHE_SCHEMA_VERSION.to_le_bytes());
     hash_len_prefixed_str(&mut h, pkg_version);
     hash_len_prefixed_str(&mut h, git_rev);
-    h.update(&exe_sha256);
+    h.update(&exe_blake3);
     hash_len_prefixed_str(&mut h, key_cfg.kernel_feature_profile);
     h.update(&[u8::from(key_cfg.builtins_audit_compiled)]);
     h.update(&[key_cfg.policy_tag(), key_cfg.flags_byte()]);
@@ -276,17 +264,17 @@ pub fn compute_module_merkle(
 
     h.update(b"olean\0");
     h.update(&parts.pub_bytes.to_le_bytes());
-    h.update(&parts.pub_sha256);
+    h.update(&parts.pub_hash);
 
     h.update(b"olean.server\0");
     h.update(&[u8::from(parts.has_server)]);
     h.update(&parts.srv_bytes.to_le_bytes());
-    h.update(&parts.srv_sha256);
+    h.update(&parts.srv_hash);
 
     h.update(b"olean.private\0");
     h.update(&[u8::from(parts.has_private)]);
     h.update(&parts.priv_bytes.to_le_bytes());
-    h.update(&parts.priv_sha256);
+    h.update(&parts.priv_hash);
 
     let mut sorted: Vec<(&str, [u8; 32])> = direct_imports.to_vec();
     sorted.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
@@ -305,13 +293,13 @@ pub fn compute_closure_merkle(
     roots: &[(&str, [u8; 32])],
 ) -> [u8; 32] {
     let (pkg_version, git_rev) = cache_build_fingerprint();
-    let (_stable, exe_sha256) = binary_build_fingerprint();
-    let mut h = Sha256::new();
-    h.update(MERKLE_DOMAIN_CLOSURE_V1);
+    let (_stable, exe_blake3) = binary_build_fingerprint();
+    let mut h = Blake3::new();
+    h.update(MERKLE_DOMAIN_CLOSURE_V2);
     h.update(&OLEAN_CACHE_SCHEMA_VERSION.to_le_bytes());
     hash_len_prefixed_str(&mut h, pkg_version);
     hash_len_prefixed_str(&mut h, git_rev);
-    h.update(&exe_sha256);
+    h.update(&exe_blake3);
     hash_len_prefixed_str(&mut h, key_cfg.kernel_feature_profile);
     h.update(&[u8::from(key_cfg.builtins_audit_compiled)]);
     h.update(&[key_cfg.policy_tag(), key_cfg.flags_byte()]);
@@ -412,13 +400,13 @@ fn read_str_list_encoded(data: &[u8], pos: &mut usize) -> Option<Vec<String>> {
 }
 
 fn compute_cert_checksum(payload: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(CERT_CHECKSUM_DOMAIN_V1);
+    let mut h = Blake3::new();
+    h.update(CERT_CHECKSUM_DOMAIN_V2);
     h.update(payload);
     h.finalize()
 }
 
-/// Encode an `OleanModuleCert` into the self-checksummed binary `SIEVE_OCERT_V1` format.
+/// Encode an `OleanModuleCert` into the self-checksummed binary `SIEVE_OCERT_V2` format.
 pub fn encode_cert(cert: &OleanModuleCert) -> Vec<u8> {
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(if cert.is_closure {
@@ -585,10 +573,10 @@ impl OleanCacheStore {
         &self.root_dir
     }
 
-    /// Returns `true` iff `<cache_dir>/v1` already exists and contains at least one shard entry.
+    /// Returns `true` iff `<cache_dir>/v2` already exists and contains at least one shard entry.
     pub fn is_populated(&self) -> bool {
-        let v1 = self.root_dir.join("v1");
-        let Ok(mut entries) = fs::read_dir(&v1) else {
+        let dir = self.root_dir.join(CACHE_SUBDIR);
+        let Ok(mut entries) = fs::read_dir(&dir) else {
             return false;
         };
         entries.next().is_some()
@@ -599,7 +587,7 @@ impl OleanCacheStore {
         let shard = &hex[..2];
         let ext = if is_closure { "ccert" } else { "cert" };
         self.root_dir
-            .join("v1")
+            .join(CACHE_SUBDIR)
             .join(shard)
             .join(format!("{hex}.{ext}"))
     }
@@ -660,14 +648,14 @@ impl OleanCacheStore {
         }
         // Pre-create distinct shard directories once to avoid redundant mkdir contention.
         let mut shards_created = [false; 256];
-        let v1 = self.root_dir.join("v1");
-        fs::create_dir_all(&v1)
-            .map_err(|e| format!("failed to create cache dir {}: {e}", v1.display()))?;
+        let version_dir = self.root_dir.join(CACHE_SUBDIR);
+        fs::create_dir_all(&version_dir)
+            .map_err(|e| format!("failed to create cache dir {}: {e}", version_dir.display()))?;
         for cert in certs {
             let b = cert.merkle_digest[0] as usize;
             if !shards_created[b] {
                 shards_created[b] = true;
-                let shard_dir = v1.join(format!("{:02x}", cert.merkle_digest[0]));
+                let shard_dir = version_dir.join(format!("{:02x}", cert.merkle_digest[0]));
                 fs::create_dir_all(&shard_dir).map_err(|e| {
                     format!("failed to create cache shard {}: {e}", shard_dir.display())
                 })?;
@@ -774,64 +762,184 @@ fn write_cache_file_atomic(path: &Path, bytes: &[u8]) -> std::result::Result<(),
     Ok(())
 }
 
-thread_local! {
-    static HASH_SCRATCH_PUB: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    static HASH_SCRATCH_PRIV: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    static HASH_SCRATCH_SRV: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+struct StreamHashScratch {
+    pub_buf: Box<[u8]>,
+    priv_buf: Box<[u8]>,
+    srv_buf: Box<[u8]>,
 }
 
-fn read_exact_into_buf(
+impl StreamHashScratch {
+    fn new() -> Self {
+        Self {
+            pub_buf: vec![0u8; STREAM_HASH_BUF_BYTES].into_boxed_slice(),
+            priv_buf: vec![0u8; STREAM_HASH_BUF_BYTES].into_boxed_slice(),
+            srv_buf: vec![0u8; STREAM_HASH_BUF_BYTES].into_boxed_slice(),
+        }
+    }
+}
+
+thread_local! {
+    static STREAM_HASH_SCRATCH: RefCell<Option<StreamHashScratch>> = const { RefCell::new(None) };
+}
+
+fn clear_thread_local_hash_scratch() {
+    STREAM_HASH_SCRATCH.with(|c| {
+        *c.borrow_mut() = None;
+    });
+}
+
+enum SmallOrFile<'a> {
+    Slice(Cursor<&'a [u8]>),
+    File(BufReader<fs::File>),
+}
+
+impl Read for SmallOrFile<'_> {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Slice(c) => c.read(buf),
+            Self::File(r) => r.read(buf),
+        }
+    }
+
+    #[inline]
+    fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        match self {
+            Self::Slice(c) => c.read_exact(buf),
+            Self::File(r) => r.read_exact(buf),
+        }
+    }
+}
+
+impl Seek for SmallOrFile<'_> {
+    #[inline]
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match self {
+            Self::Slice(c) => c.seek(pos),
+            Self::File(r) => r.seek(pos),
+        }
+    }
+
+    #[inline]
+    fn seek_relative(&mut self, offset: i64) -> io::Result<()> {
+        match self {
+            Self::Slice(c) => c.seek_relative(offset),
+            Self::File(r) => r.seek_relative(offset),
+        }
+    }
+
+    #[inline]
+    fn stream_position(&mut self) -> io::Result<u64> {
+        match self {
+            Self::Slice(c) => c.stream_position(),
+            Self::File(r) => r.stream_position(),
+        }
+    }
+}
+
+enum StreamedSource<'a> {
+    InMem(&'a [u8]),
+    OnDisk(fs::File),
+}
+
+impl<'a> StreamedSource<'a> {
+    fn into_reader(self) -> Result<SmallOrFile<'a>> {
+        match self {
+            Self::InMem(slice) => Ok(SmallOrFile::Slice(Cursor::new(slice))),
+            Self::OnDisk(mut file) => {
+                file.seek(SeekFrom::Start(0)).map_err(io_error)?;
+                Ok(SmallOrFile::File(BufReader::with_capacity(8192, file)))
+            }
+        }
+    }
+}
+
+/// Stream-hash `file` using fixed reusable `buf` (zero heap allocation, zero per-file zero-fill):
+/// - Files `<= buf.len()` (64 KiB) are read once into `buf`, hashed in-place from L1/L2 cache,
+///   and returned as `StreamedSource::InMem` so metadata parsing performs zero extra syscalls.
+/// - Files `> buf.len()` are streamed in L2-hot 64 KiB chunks directly into `Blake3::update`
+///   without allocating a multi-MiB `Vec<u8>`, and returned as `StreamedSource::OnDisk` so
+///   metadata parsing rewinds and reads only header/import bytes on demand.
+fn stream_hash_exact_file<'a>(
     mut file: fs::File,
     file_len: u64,
     what: &str,
-    buf: &mut Vec<u8>,
-) -> Result<()> {
+    buf: &'a mut [u8],
+) -> Result<([u8; 32], StreamedSource<'a>)> {
     if file_len > DEFAULT_MAX_OLEAN_FILE_BYTES {
         return Err(format_error(&format!(
             "{what} size {file_len} exceeds limit {DEFAULT_MAX_OLEAN_FILE_BYTES} bytes"
         )));
     }
-    let len =
-        usize::try_from(file_len).map_err(|_| format_error(&format!("{what} length overflow")))?;
-    buf.clear();
-    if buf.capacity() < len {
-        buf.try_reserve_exact(len)
-            .map_err(|_| format_error(&format!("{what} too large")))?;
+    if file_len <= buf.len() as u64 {
+        let len = file_len as usize;
+        let mut filled = 0usize;
+        while filled < len {
+            match file.read(&mut buf[filled..len]) {
+                Ok(0) => {
+                    return Err(io_error(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!("{what} truncated during read"),
+                    )));
+                }
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(io_error(e)),
+            }
+        }
+        loop {
+            match file.read(&mut [0u8; 1]) {
+                Ok(0) => break,
+                Ok(_) => {
+                    return Err(KernelError::new(
+                        "olean_io",
+                        format!("{what} grew during read"),
+                    ));
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(io_error(e)),
+            }
+        }
+        let digest = blake3_bytes(&buf[..len]);
+        return Ok((digest, StreamedSource::InMem(&buf[..len])));
     }
-    buf.resize(len, 0);
-    file.read_exact(buf).map_err(io_error)?;
-    if file.read(&mut [0]).map_err(io_error)? != 0 {
-        return Err(KernelError::new(
-            "olean_io",
-            format!("{what} grew during read"),
-        ));
-    }
-    Ok(())
-}
 
-fn maybe_trim_scratch(buf: &mut Vec<u8>) {
-    buf.clear();
-    if buf.capacity() > MAX_RETAINED_HASH_BUF_BYTES {
-        buf.shrink_to(MAX_RETAINED_HASH_BUF_BYTES);
+    let mut hasher = Blake3::new();
+    let mut total = 0u64;
+    loop {
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match file.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    filled += n;
+                    total = total.saturating_add(n as u64);
+                    if total > file_len {
+                        return Err(KernelError::new(
+                            "olean_io",
+                            format!("{what} grew during read"),
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(io_error(e)),
+            }
+        }
+        if filled == 0 {
+            break;
+        }
+        hasher.update(&buf[..filled]);
+        if filled < buf.len() {
+            break;
+        }
     }
-}
-
-fn clear_thread_local_hash_scratch() {
-    HASH_SCRATCH_PUB.with(|c| {
-        let mut v = c.borrow_mut();
-        v.clear();
-        v.shrink_to_fit();
-    });
-    HASH_SCRATCH_PRIV.with(|c| {
-        let mut v = c.borrow_mut();
-        v.clear();
-        v.shrink_to_fit();
-    });
-    HASH_SCRATCH_SRV.with(|c| {
-        let mut v = c.borrow_mut();
-        v.clear();
-        v.shrink_to_fit();
-    });
+    if total != file_len {
+        return Err(io_error(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("{what} truncated during read"),
+        )));
+    }
+    Ok((hasher.finalize(), StreamedSource::OnDisk(file)))
 }
 
 fn inspect_and_hash_module(
@@ -844,126 +952,115 @@ fn inspect_and_hash_module(
         &pub_file.metadata().map_err(io_error)?,
     ));
 
-    HASH_SCRATCH_PUB.with(|pub_cell| {
-        HASH_SCRATCH_PRIV.with(|priv_cell| {
-            HASH_SCRATCH_SRV.with(|srv_cell| {
-                let mut pub_buf = pub_cell.borrow_mut();
-                let mut priv_buf = priv_cell.borrow_mut();
-                let mut srv_buf = srv_cell.borrow_mut();
+    STREAM_HASH_SCRATCH.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let scratch = slot.get_or_insert_with(StreamHashScratch::new);
 
-                let res = (|| -> Result<(Metadata, SidecarExpectation, ModulePartHashes)> {
-                    read_exact_into_buf(pub_file, public_bytes, "module", &mut pub_buf)?;
-                    let pub_sha256 = sha256_bytes(&pub_buf);
+        let (pub_hash, pub_src) =
+            stream_hash_exact_file(pub_file, public_bytes, "module", &mut scratch.pub_buf)?;
 
-                    if !include_private {
-                        let meta = metadata(Cursor::new(pub_buf.as_slice()), public_bytes)?;
-                        let sidecar = SidecarExpectation {
-                            canonical_root,
-                            public_bytes,
-                            public_id,
-                            has_private: false,
-                            has_server: false,
-                            private_bytes: 0,
-                            server_bytes: 0,
-                            private_id: None,
-                            server_id: None,
-                        };
-                        let hashes = ModulePartHashes {
-                            pub_bytes: public_bytes,
-                            pub_sha256,
-                            has_server: false,
-                            srv_bytes: 0,
-                            srv_sha256: [0u8; 32],
-                            has_private: false,
-                            priv_bytes: 0,
-                            priv_sha256: [0u8; 32],
-                        };
-                        return Ok((meta, sidecar, hashes));
-                    }
+        if !include_private {
+            let meta = metadata(pub_src.into_reader()?, public_bytes)?;
+            let sidecar = SidecarExpectation {
+                canonical_root,
+                public_bytes,
+                public_id,
+                has_private: false,
+                has_server: false,
+                private_bytes: 0,
+                server_bytes: 0,
+                private_id: None,
+                server_id: None,
+            };
+            let hashes = ModulePartHashes {
+                pub_bytes: public_bytes,
+                pub_hash,
+                has_server: false,
+                srv_bytes: 0,
+                srv_hash: [0u8; 32],
+                has_private: false,
+                priv_bytes: 0,
+                priv_hash: [0u8; 32],
+            };
+            return Ok((path, meta, sidecar, hashes));
+        }
 
-                    let priv_sidecar = open_sibling(&path, "olean.private")?;
-                    let has_private = priv_sidecar.is_some();
-                    let private_bytes = priv_sidecar.as_ref().map_or(0, |&(_, len)| len);
-                    let private_id = priv_sidecar
-                        .as_ref()
-                        .map(|(f, _)| f.metadata().map(|m| FileIdentity::from_metadata(&m)))
-                        .transpose()
-                        .map_err(io_error)?;
+        let priv_sidecar = open_sibling(&path, "olean.private")?;
+        let has_private = priv_sidecar.is_some();
+        let private_bytes = priv_sidecar.as_ref().map_or(0, |&(_, len)| len);
+        let private_id = priv_sidecar
+            .as_ref()
+            .map(|(f, _)| f.metadata().map(|m| FileIdentity::from_metadata(&m)))
+            .transpose()
+            .map_err(io_error)?;
 
-                    let srv_sidecar = open_sibling(&path, "olean.server")?;
-                    let has_server = srv_sidecar.is_some();
-                    let server_bytes = srv_sidecar.as_ref().map_or(0, |&(_, len)| len);
-                    let server_id = srv_sidecar
-                        .as_ref()
-                        .map(|(f, _)| f.metadata().map(|m| FileIdentity::from_metadata(&m)))
-                        .transpose()
-                        .map_err(io_error)?;
+        let srv_sidecar = open_sibling(&path, "olean.server")?;
+        let has_server = srv_sidecar.is_some();
+        let server_bytes = srv_sidecar.as_ref().map_or(0, |&(_, len)| len);
+        let server_id = srv_sidecar
+            .as_ref()
+            .map(|(f, _)| f.metadata().map(|m| FileIdentity::from_metadata(&m)))
+            .transpose()
+            .map_err(io_error)?;
 
-                    let priv_sha256 = if let Some((priv_f, priv_len)) = priv_sidecar {
-                        read_exact_into_buf(priv_f, priv_len, "olean.private", &mut priv_buf)?;
-                        sha256_bytes(&priv_buf)
-                    } else {
-                        priv_buf.clear();
-                        [0u8; 32]
-                    };
+        let (priv_hash, priv_src) = if let Some((priv_f, priv_len)) = priv_sidecar {
+            let (h, s) =
+                stream_hash_exact_file(priv_f, priv_len, "olean.private", &mut scratch.priv_buf)?;
+            (h, Some(s))
+        } else {
+            ([0u8; 32], None)
+        };
 
-                    let srv_sha256 = if let Some((srv_f, srv_len)) = srv_sidecar {
-                        read_exact_into_buf(srv_f, srv_len, "olean.server", &mut srv_buf)?;
-                        sha256_bytes(&srv_buf)
-                    } else {
-                        srv_buf.clear();
-                        [0u8; 32]
-                    };
+        let (srv_hash, mut srv_src) = if let Some((srv_f, srv_len)) = srv_sidecar {
+            let (h, s) =
+                stream_hash_exact_file(srv_f, srv_len, "olean.server", &mut scratch.srv_buf)?;
+            (h, Some(s))
+        } else {
+            ([0u8; 32], None)
+        };
 
-                    let meta = if has_private {
-                        metadata_with_private(
-                            &pub_buf,
-                            Some((Cursor::new(priv_buf.as_slice()), private_bytes)),
-                            || {
-                                Ok(has_server
-                                    .then_some((Cursor::new(srv_buf.as_slice()), server_bytes)))
-                            },
-                        )?
-                    } else if has_server {
-                        metadata_with_private(
-                            &pub_buf,
-                            Some((Cursor::new(srv_buf.as_slice()), server_bytes)),
-                            || Ok(None),
-                        )?
-                    } else {
-                        metadata_with_private::<Cursor<&[u8]>>(&pub_buf, None, || Ok(None))?
-                    };
+        let pub_reader = (pub_src.into_reader()?, public_bytes);
+        let meta = if let Some(ps) = priv_src {
+            metadata_with_private_reader(
+                pub_reader,
+                Some((ps.into_reader()?, private_bytes)),
+                || match srv_src.take() {
+                    Some(ss) => Ok(Some((ss.into_reader()?, server_bytes))),
+                    None => Ok(None),
+                },
+            )?
+        } else if let Some(ss) = srv_src.take() {
+            metadata_with_private_reader(
+                pub_reader,
+                Some((ss.into_reader()?, server_bytes)),
+                || Ok(None),
+            )?
+        } else {
+            metadata_with_private_reader::<SmallOrFile<'_>>(pub_reader, None, || Ok(None))?
+        };
 
-                    let sidecar = SidecarExpectation {
-                        canonical_root,
-                        public_bytes,
-                        public_id,
-                        has_private,
-                        has_server,
-                        private_bytes,
-                        server_bytes,
-                        private_id,
-                        server_id,
-                    };
-                    let hashes = ModulePartHashes {
-                        pub_bytes: public_bytes,
-                        pub_sha256,
-                        has_server,
-                        srv_bytes: server_bytes,
-                        srv_sha256,
-                        has_private,
-                        priv_bytes: private_bytes,
-                        priv_sha256,
-                    };
-                    Ok((meta, sidecar, hashes))
-                })();
-
-                maybe_trim_scratch(&mut pub_buf);
-                maybe_trim_scratch(&mut priv_buf);
-                maybe_trim_scratch(&mut srv_buf);
-                res.map(|(meta, sidecar, hashes)| (path, meta, sidecar, hashes))
-            })
-        })
+        let sidecar = SidecarExpectation {
+            canonical_root,
+            public_bytes,
+            public_id,
+            has_private,
+            has_server,
+            private_bytes,
+            server_bytes,
+            private_id,
+            server_id,
+        };
+        let hashes = ModulePartHashes {
+            pub_bytes: public_bytes,
+            pub_hash,
+            has_server,
+            srv_bytes: server_bytes,
+            srv_hash,
+            has_private,
+            priv_bytes: private_bytes,
+            priv_hash,
+        };
+        Ok((path, meta, sidecar, hashes))
     })
 }
 
@@ -1066,44 +1163,6 @@ impl OleanCachePlan {
         seeds
     }
 
-    /// Collect exact `LoadedInputDigest` provenance records for all modules whose part hashes
-    /// are available (always populated after `plan_cached_closure` when `was_populated`, or after
-    /// `load_cached_closure_arena` on cold cache).
-    pub fn collect_input_digests(&self) -> Vec<LoadedInputDigest> {
-        let mut out = Vec::with_capacity(self.modules.len() * 2);
-        for m in &self.modules {
-            let Some(ph) = m.part_hashes else {
-                continue;
-            };
-            out.push(LoadedInputDigest {
-                module: m.name.clone(),
-                kind: "olean",
-                ext: "olean",
-                bytes: ph.pub_bytes,
-                sha256: bytes_to_hex(&ph.pub_sha256),
-            });
-            if ph.has_private {
-                out.push(LoadedInputDigest {
-                    module: m.name.clone(),
-                    kind: "olean_private",
-                    ext: "olean.private",
-                    bytes: ph.priv_bytes,
-                    sha256: bytes_to_hex(&ph.priv_sha256),
-                });
-            }
-            if ph.has_server {
-                out.push(LoadedInputDigest {
-                    module: m.name.clone(),
-                    kind: "olean_server",
-                    ext: "olean.server",
-                    bytes: ph.srv_bytes,
-                    sha256: bytes_to_hex(&ph.srv_sha256),
-                });
-            }
-        }
-        out
-    }
-
     /// Compute topological Merkle digests once `part_hashes` are populated for every module.
     pub fn finalize_merkles(&mut self) {
         let n = self.modules.len();
@@ -1151,7 +1210,7 @@ impl OleanCachePlan {
 /// and look up verified certificates in `store`.
 ///
 /// When `store` is empty/uninitialized (`!store.is_populated()`), performs fast header-only
-/// discovery and defers SHA-256 hashing to inline decoding so cold runs read every file ONCE.
+/// discovery and defers BLAKE3 hashing to inline decoding so cold runs read every file ONCE.
 pub fn plan_cached_closure(
     search: &OleanSearchPath,
     entries: &[impl AsRef<str>],
@@ -1357,11 +1416,13 @@ pub struct IncrementalArenaMeta {
 /// - Cached modules (`plan.is_cached[i]`) optionally elide `Decl::Theorem` proof bodies into
 ///   tracked safe stubs (`skip_theorem_bodies_for_cached = true`), cutting decode time & RSS;
 /// - Dirty modules (`!plan.is_cached[i]`) always decode 100% of declarations and proof bodies;
-/// - On completely cold caches (`!plan.was_populated`), computes exact SHA-256 part hashes
+/// - On completely cold caches (`!plan.was_populated`), computes exact BLAKE3 part hashes
 ///   inline during decode (zero second file read!) and finalizes `plan.merkles`;
 /// - On populated caches (`part_hashes` already recorded during discovery), ALWAYS verifies
-///   exact SHA-256 content equality of every re-read `.olean`/`.olean.server`/`.olean.private`
-///   buffer against `plan.modules[idx].part_hashes` to defeat same-size/same-mtime TOCTOU races.
+///   exact BLAKE3 content equality of every re-read `.olean`/`.olean.server`/`.olean.private`
+///   buffer against `plan.modules[idx].part_hashes` to defeat same-size/same-mtime TOCTOU races;
+/// - When `digests_out.is_some()` (`--receipt-out` / `--snapshot-out`), also records real
+///   FIPS 180-4 SHA-256 provenance digests from the decoded buffers.
 pub fn load_cached_closure_arena(
     plan: &mut OleanCachePlan,
     skip_theorem_bodies_for_cached: bool,
@@ -1420,6 +1481,9 @@ pub fn load_cached_closure_arena(
     }
 
     let inline_hashes = need_inline_hash.then(|| Mutex::new(vec![None::<ModulePartHashes>; n]));
+    let sha256_digest_slots = digests_out
+        .is_some()
+        .then(|| Mutex::new(vec![Vec::<LoadedInputDigest>::new(); n]));
     let prealloc_budget = available_prealloc_budget();
     let module_ancestors = plan.build_ancestors_with_cached();
     let load_order_ref = &plan.load_order;
@@ -1476,13 +1540,13 @@ pub fn load_cached_closure_arena(
                 }
                 let actual_ph = ModulePartHashes {
                     pub_bytes: pub_bytes.len() as u64,
-                    pub_sha256: sha256_bytes(&pub_bytes),
+                    pub_hash: blake3_bytes(&pub_bytes),
                     has_server: false,
                     srv_bytes: 0,
-                    srv_sha256: [0u8; 32],
+                    srv_hash: [0u8; 32],
                     has_private: false,
                     priv_bytes: 0,
-                    priv_sha256: [0u8; 32],
+                    priv_hash: [0u8; 32],
                 };
                 if let Some(expected) = job.expected_hashes {
                     if actual_ph != expected {
@@ -1493,6 +1557,16 @@ pub fn load_cached_closure_arena(
                     }
                 } else if let Some(ref sink) = inline_hashes {
                     sink.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(actual_ph);
+                }
+                if let Some(ref sha_sink) = sha256_digest_slots {
+                    let batch = vec![LoadedInputDigest {
+                        module: load_order_ref[idx].clone(),
+                        kind: "olean",
+                        ext: "olean",
+                        bytes: pub_bytes.len() as u64,
+                        sha256: sha256_hex(&pub_bytes),
+                    }];
+                    sha_sink.lock().unwrap_or_else(|e| e.into_inner())[idx] = batch;
                 }
                 let len = pub_bytes.len() as u64;
                 let mut local = GlobalArena::new_uninterned();
@@ -1567,13 +1641,13 @@ pub fn load_cached_closure_arena(
 
             let actual_ph = ModulePartHashes {
                 pub_bytes: pub_bytes.len() as u64,
-                pub_sha256: sha256_bytes(&pub_bytes),
+                pub_hash: blake3_bytes(&pub_bytes),
                 has_server: server.is_some(),
                 srv_bytes: server.as_ref().map_or(0, |b| b.len() as u64),
-                srv_sha256: server.as_deref().map(sha256_bytes).unwrap_or([0u8; 32]),
+                srv_hash: server.as_deref().map(blake3_bytes).unwrap_or([0u8; 32]),
                 has_private: private.is_some(),
                 priv_bytes: private.as_ref().map_or(0, |b| b.len() as u64),
-                priv_sha256: private.as_deref().map(sha256_bytes).unwrap_or([0u8; 32]),
+                priv_hash: private.as_deref().map(blake3_bytes).unwrap_or([0u8; 32]),
             };
             if let Some(expected) = job.expected_hashes {
                 if actual_ph != expected {
@@ -1584,6 +1658,35 @@ pub fn load_cached_closure_arena(
                 }
             } else if let Some(ref sink) = inline_hashes {
                 sink.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(actual_ph);
+            }
+            if let Some(ref sha_sink) = sha256_digest_slots {
+                let mut batch = Vec::with_capacity(3);
+                batch.push(LoadedInputDigest {
+                    module: load_order_ref[idx].clone(),
+                    kind: "olean",
+                    ext: "olean",
+                    bytes: pub_bytes.len() as u64,
+                    sha256: sha256_hex(&pub_bytes),
+                });
+                if let Some(ref priv_bytes) = private {
+                    batch.push(LoadedInputDigest {
+                        module: load_order_ref[idx].clone(),
+                        kind: "olean_private",
+                        ext: "olean.private",
+                        bytes: priv_bytes.len() as u64,
+                        sha256: sha256_hex(priv_bytes),
+                    });
+                }
+                if let Some(ref srv_bytes) = server {
+                    batch.push(LoadedInputDigest {
+                        module: load_order_ref[idx].clone(),
+                        kind: "olean_server",
+                        ext: "olean.server",
+                        bytes: srv_bytes.len() as u64,
+                        sha256: sha256_hex(srv_bytes),
+                    });
+                }
+                sha_sink.lock().unwrap_or_else(|e| e.into_inner())[idx] = batch;
             }
 
             if let Some(private) = private {
@@ -1680,8 +1783,11 @@ pub fn load_cached_closure_arena(
         }
         plan.finalize_merkles();
     }
-    if let Some(out) = digests_out {
-        out.extend(plan.collect_input_digests());
+    if let (Some(out), Some(sha_sink)) = (digests_out, sha256_digest_slots) {
+        let slots = sha_sink.into_inner().unwrap_or_else(|e| e.into_inner());
+        for mut batch in slots {
+            out.append(&mut batch);
+        }
     }
 
     let loading_time = start.elapsed();
@@ -2678,18 +2784,20 @@ pub fn build_certs_to_write(
     certs
 }
 
-/// Populate `plan.modules[i].part_hashes` from collected `LoadedInputDigest`s (used by cold
-/// `--lazy-proofs --olean-cache <DIR>` so streaming wave runs can emit verified Merkle certs).
+/// Populate `plan.modules[i].part_hashes` from collected per-module BLAKE3 part hashes (used by
+/// cold `--lazy-proofs --olean-cache <DIR>` so streaming wave runs emit verified v2 Merkle certs).
 /// Strictly verifies that `lazy_load_order`, per-module `lazy_module_imports`, exact file sizes,
-/// and sidecar presence all match `plan`; fails closed (`false`) on any discrepancy.
-pub fn populate_plan_hashes_from_digests(
+/// sidecar presence, and module uniqueness (rejecting duplicate module entries fail-closed) all
+/// match `plan` without partially mutating `plan`.
+pub fn populate_plan_part_hashes(
     plan: &mut OleanCachePlan,
-    digests: &[LoadedInputDigest],
+    parts: &[(String, ModulePartHashes)],
     lazy_load_order: &[String],
     lazy_module_imports: &[Vec<String>],
 ) -> bool {
     if lazy_load_order != plan.load_order.as_slice()
         || lazy_module_imports.len() != plan.modules.len()
+        || parts.len() != plan.modules.len()
     {
         return false;
     }
@@ -2698,85 +2806,36 @@ pub fn populate_plan_hashes_from_digests(
             return false;
         }
     }
-    let mut by_mod: FxHashMap<&str, (ModulePartHashes, u8)> =
-        FxHashMap::with_capacity_and_hasher(plan.modules.len(), Default::default());
-    for d in digests {
-        let Some(raw_hash) = parse_sha256_hex(&d.sha256) else {
+    let mut by_mod: FxHashMap<&str, ModulePartHashes> =
+        FxHashMap::with_capacity_and_hasher(parts.len(), Default::default());
+    for (name, ph) in parts {
+        if by_mod.insert(name.as_str(), *ph).is_some() {
             return false;
-        };
-        let (entry, seen_mask) = by_mod.entry(d.module.as_str()).or_default();
-        match d.ext {
-            "olean" => {
-                if (*seen_mask & 1) != 0 {
-                    return false;
-                }
-                *seen_mask |= 1;
-                entry.pub_bytes = d.bytes;
-                entry.pub_sha256 = raw_hash;
-            }
-            "olean.server" => {
-                if (*seen_mask & 2) != 0 {
-                    return false;
-                }
-                *seen_mask |= 2;
-                entry.has_server = true;
-                entry.srv_bytes = d.bytes;
-                entry.srv_sha256 = raw_hash;
-            }
-            "olean.private" => {
-                if (*seen_mask & 4) != 0 {
-                    return false;
-                }
-                *seen_mask |= 4;
-                entry.has_private = true;
-                entry.priv_bytes = d.bytes;
-                entry.priv_sha256 = raw_hash;
-            }
-            _ => return false,
         }
     }
     if by_mod.len() != plan.modules.len() {
         return false;
     }
-    for m in &mut plan.modules {
-        let Some(&(ph, seen_mask)) = by_mod.get(m.name.as_str()) else {
+    for m in &plan.modules {
+        let Some(&ph) = by_mod.get(m.name.as_str()) else {
             return false;
         };
-        if (seen_mask & 1) == 0
-            || ph.pub_bytes != m.sidecar.public_bytes
+        if ph.pub_bytes != m.sidecar.public_bytes
             || ph.has_private != m.sidecar.has_private
             || ph.has_server != m.sidecar.has_server
             || ph.priv_bytes != m.sidecar.private_bytes
             || ph.srv_bytes != m.sidecar.server_bytes
+            || (!ph.has_private && ph.priv_hash != [0u8; 32])
+            || (!ph.has_server && ph.srv_hash != [0u8; 32])
         {
             return false;
         }
-        m.part_hashes = Some(ph);
+    }
+    for m in &mut plan.modules {
+        m.part_hashes = by_mod.get(m.name.as_str()).copied();
     }
     plan.finalize_merkles();
     true
-}
-
-fn parse_sha256_hex(hex: &str) -> Option<[u8; 32]> {
-    let b = hex.as_bytes();
-    if b.len() != 64 {
-        return None;
-    }
-    let hex_val = |c: u8| -> Option<u8> {
-        match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            b'A'..=b'F' => Some(c - b'A' + 10),
-            _ => None,
-        }
-    };
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        let hi = hex_val(b[i * 2])?;
-        let lo = hex_val(b[i * 2 + 1])?;
-        out[i] = (hi << 4) | lo;
-    }
-    Some(out)
 }
 
 #[cfg(test)]
@@ -2798,13 +2857,13 @@ mod tests {
     fn sample_parts() -> ModulePartHashes {
         ModulePartHashes {
             pub_bytes: 1234,
-            pub_sha256: sha256_bytes(b"public olean"),
+            pub_hash: blake3_bytes(b"public olean"),
             has_server: true,
             srv_bytes: 56,
-            srv_sha256: sha256_bytes(b"server olean"),
+            srv_hash: blake3_bytes(b"server olean"),
             has_private: true,
             priv_bytes: 789,
-            priv_sha256: sha256_bytes(b"private olean"),
+            priv_hash: blake3_bytes(b"private olean"),
         }
     }
 
@@ -2812,8 +2871,8 @@ mod tests {
     fn merkle_changes_on_any_policy_part_or_upstream_bit_flip() {
         let cfg = sample_cfg();
         let p = sample_parts();
-        let imp_a = sha256_bytes(b"impA");
-        let imp_b = sha256_bytes(b"impB");
+        let imp_a = blake3_bytes(b"impA");
+        let imp_b = blake3_bytes(b"impB");
 
         let base = compute_module_merkle(cfg, "My.Mod", &p, &[("A", imp_a), ("B", imp_b)]);
         // Import order canonicalization:
@@ -2846,7 +2905,7 @@ mod tests {
 
         // 1-bit flip in private sidecar:
         let mut p2 = p;
-        p2.priv_sha256[0] ^= 1;
+        p2.priv_hash[0] ^= 1;
         assert_ne!(
             base,
             compute_module_merkle(cfg, "My.Mod", &p2, &[("A", imp_a), ("B", imp_b)])
@@ -2854,7 +2913,7 @@ mod tests {
 
         // 1-bit flip in server sidecar:
         let mut p3 = p;
-        p3.srv_sha256[31] ^= 0x80;
+        p3.srv_hash[31] ^= 0x80;
         assert_ne!(
             base,
             compute_module_merkle(cfg, "My.Mod", &p3, &[("A", imp_a), ("B", imp_b)])
@@ -2876,8 +2935,8 @@ mod tests {
 
         // P0-4: Binary fingerprint is non-zero & deterministic, and changing compiled feature
         // profile (e.g. minimal-tcb vs Ring 1 or builtins-audit) changes BOTH module & closure keys!
-        let fp1 = cache_binary_fingerprint_sha256().expect("running test binary must hash cleanly");
-        let fp2 = cache_binary_fingerprint_sha256().expect("cached binary fingerprint");
+        let fp1 = cache_binary_fingerprint_blake3().expect("running test binary must hash cleanly");
+        let fp2 = cache_binary_fingerprint_blake3().expect("cached binary fingerprint");
         assert_eq!(fp1, fp2);
         assert_ne!(fp1, [0u8; 32]);
 
@@ -3140,24 +3199,61 @@ mod tests {
         fs::write(&mod_path, &olean).unwrap();
 
         // Populate store with a dummy shard dir so `was_populated == true` and discovery hashes files.
-        fs::create_dir_all(store.root_dir().join("v1").join("00")).unwrap();
+        fs::create_dir_all(store.root_dir().join(CACHE_SUBDIR).join("00")).unwrap();
         let search = OleanSearchPath::new(vec![lib_dir.clone()]);
         let mut toctou_plan =
             plan_cached_closure(&search, &["Solo"], LoadOptions::default(), cfg, &store, 1)
                 .expect("plan Solo");
         assert!(toctou_plan.modules[0].part_hashes.is_some());
         // Simulate same-size/same-inode/same-mtime/same-metadata content change between discovery
-        // and decode by perturbing the expected SHA-256 digest in `part_hashes`!
+        // and decode by perturbing the expected BLAKE3 digest in `part_hashes`!
         toctou_plan.modules[0]
             .part_hashes
             .as_mut()
             .unwrap()
-            .pub_sha256[0] ^= 0x5a;
+            .pub_hash[0] ^= 0x5a;
         let err = load_cached_closure_arena(&mut toctou_plan, false, 1, None)
             .err()
             .expect("TOCTOU hash mismatch must fail closed");
         assert_eq!(err.code, "olean_changed_since_discovery", "{err}");
 
         let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn stream_hash_exact_file_handles_small_boundary_and_large_streaming_files() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "sieve_stream_hash_test_{}_{:?}.bin",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let mut buf = vec![0u8; STREAM_HASH_BUF_BYTES].into_boxed_slice();
+        for &len in &[
+            0usize,
+            1024,
+            STREAM_HASH_BUF_BYTES - 1,
+            STREAM_HASH_BUF_BYTES,
+            STREAM_HASH_BUF_BYTES + 1,
+            STREAM_HASH_BUF_BYTES * 2,
+            STREAM_HASH_BUF_BYTES * 2 + 13_579,
+        ] {
+            let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            fs::write(&path, &data).unwrap();
+            let file = fs::File::open(&path).unwrap();
+            let (digest, src) =
+                stream_hash_exact_file(file, len as u64, "test_file", &mut buf).unwrap();
+            assert_eq!(digest, blake3_bytes(&data), "digest mismatch for len={len}");
+            if len <= STREAM_HASH_BUF_BYTES {
+                assert!(matches!(src, StreamedSource::InMem(_)));
+            } else {
+                assert!(matches!(src, StreamedSource::OnDisk(_)));
+            }
+            let mut reader = src.into_reader().unwrap();
+            let mut read_back = Vec::new();
+            reader.read_to_end(&mut read_back).unwrap();
+            assert_eq!(read_back, data, "reader rewind mismatch for len={len}");
+        }
+        let _ = fs::remove_file(&path);
     }
 }
