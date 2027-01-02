@@ -23,39 +23,43 @@ description: |
   - **Two-Ring unified `Val`-domain NbE engine**: Ring 0 `tcb_core/` authoritative
     CIC checker (`check`/`infer`/`core`/`whnf`/`iota`/`Quot`/`eq`/inductive) paired
     with Ring 1 `accel_vm/` optional accelerators (`SharedCodeStore`, `PlanVm`,
-    `CasesVm`, `quick_ind`, compiled telescopes, Cheney-GC demand `compute/` VM, and
-    `prim_cert`), with live `--features verify-caches` cross-audit and hybrid
-    inline/heap-backed iteration (`force-iter`) so checks run on default OS thread
-    stacks and WASM32 without a 192 MiB worker stack.
+    `CasesVm`, `quick_ind`, compiled telescopes, `prim_cert`, and a Cheney-GC demand
+    `compute/` VM featuring `TemplateVM`, zero-memset SLP `BigNatSlab`, and
+    symbolically verified `List.concat` (`ListSnoc`) / `List.set` shortcuts), with
+    live `--features verify-caches` cross-audit, differential builtin-mutation
+    fuzzing, and hybrid inline/heap-backed iteration (`force-iter`) so checks run on
+    default OS thread stacks and WASM32 without a 192 MiB worker stack.
   - **Unified rollback-capable `ExprStore`**: canonical 12-byte `SrcNode` storage
     shared zero-copy by `GlobalArena` and `DirectProgram`, zero-`from_utf8` SWAR
     `AsciiNameBytes`, and dense `by_name` lookup.
   - **Group-parallel scheduler & production tooling**: `RelatedOrder` name-tree and
-    first-instance grouping across worker threads (`-j 8`) over immutable
-    `ProgramView` with declaration-order prefix visibility, standalone `.olean`
-    (v2–v5 covering Lean `v4.36`–`v4.38-rc1`) + `--lazy-proofs` verification,
-    `KPRF\x01` daemon mode, single-pass streaming `FLKSNAP` v1/v2 snapshots, and
-    Linux Landlock/seccomp containment.
+    first-instance grouping across worker threads (`-j 8 --parse-threads 1`) over
+    immutable `ProgramView` with declaration-order prefix visibility, standalone
+    `.olean` (v2–v5 covering Lean `v4.36`–`v4.38-rc1`, framing-only 1-bit bitmap
+    decoding, and `--lazy-proofs`), `sieve lake` / `lean4checker`-compatible CLI,
+    `KPRF\x01` daemon mode, single-pass streaming `FLKSNAP` v1/v2 snapshots, WASM
+    `cdylib` + JS/TS & Python bindings, and Linux Landlock/seccomp containment.
 
   It parses raw `lean4export` v3.1.0/v3.2.0 NDJSON directly via a bounded streaming
   regular-file reader (zero `mmap`, recursive duplicate-key rejection, no `serde`,
   no external preprocessor, and no subprocesses), uses `mimalloc` in the CLI binary,
-  and builds with `-C target-cpu=native` + optional standard-library `Init`/`Std` PGO
-  (falling back to native release when `lean4export` or `llvm-profdata` is absent).
-  Under `--strict-arena`, exit codes conform to the Arena contract: `0` accept,
-  `1` reject (including `unsafe` and `partial` declarations), and `2` decline
-  (`Lean.trustCompiler`, `Lean.ofReduceBool`, `Lean.ofReduceNat`). Release builds
-  compile with `panic = "abort"` so allocation failure or fatal abort exits via
-  `SIGABRT` rather than colliding with exit code `1` (reject).
+  and builds with `-C target-cpu=native` + Stage 3 Tuned standard-library `Init`/`Std`
+  PGO (`scripts/arena_build.sh --train-init`, falling back cleanly to native release
+  when `lean4export` or `llvm-profdata` is absent). Under `--strict-arena`, exit codes
+  conform to the Arena contract: `0` accept, `1` reject (including `unsafe` and
+  `partial` declarations), and `2` decline (`Lean.trustCompiler`, `Lean.ofReduceBool`,
+  `Lean.ofReduceNat`). Release builds compile with `panic = "abort"` so allocation
+  failure or fatal abort exits via `SIGABRT` rather than colliding with exit code `1`
+  (reject).
 language: rust
 url: https://github.com/goldbach-proofs-resources/sieve
 ref: main
-# Pending release rev (intentionally NOT bumped to an unmerged feature-branch SHA;
-# update to the merged `main` commit SHA when opening an upstream Arena bump PR).
-rev: e8b76eac47234ec0837f8d41c4fe235b60acfdb3
+# Merged `origin/main` SHA (`fa87785`); update to the target release SHA when
+# opening an upstream lean-kernel-arena bump PR.
+rev: fa8778596d3f3f75b608aaed09769791794245fe
 # Reserve 8 CPU slots in the Arena parallel runner to match `-j 8` in `run`.
 threads: 8
-# Native CPU target + standard-library Init/Std PGO trained on Lean v4.38.0-rc1
+# Native CPU target + Stage 3 Tuned standard-library Init/Std PGO trained on Lean v4.38.0-rc1
 # (falls back cleanly to native cargo release if `lean4export`/`leanexport`,
 # matching `llvm-profdata`, or any PGO stage fails).
 build: |
