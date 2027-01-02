@@ -1764,6 +1764,172 @@ impl Levels {
     }
 }
 
+const SRC_LEVEL_EVAL_STEP_CAP: usize = 65_536;
+
+/// Bounded iterative evaluator for a source `LevelNode` DAG into a fresh `Levels` pool.
+/// Returns `None` on out-of-bounds indices, cycles, undeclared level parameters (when not in
+/// `allowed_params`), or DAGs exceeding `SRC_LEVEL_EVAL_STEP_CAP` visits.
+#[cold]
+#[inline(never)]
+fn eval_src_level_in_scratch(
+    levels: &[LevelNode],
+    allowed_params: &[Name],
+    root: u32,
+    scratch: &mut Levels,
+) -> Option<U> {
+    if (root as usize) >= levels.len() {
+        return None;
+    }
+    let mut vals: Map<u32, U> = Map::default();
+    let mut visiting: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
+    let mut stack: Vec<(u32, bool)> = vec![(root, false)];
+    let mut steps = 0usize;
+    while let Some((cur, post)) = stack.pop() {
+        steps += 1;
+        if steps > SRC_LEVEL_EVAL_STEP_CAP {
+            return None;
+        }
+        if vals.contains_key(&cur) {
+            continue;
+        }
+        let node = *levels.get(cur as usize)?;
+        if !post {
+            if !visiting.insert(cur) {
+                return None;
+            }
+            match node {
+                LevelNode::Zero => {
+                    visiting.remove(&cur);
+                    vals.insert(cur, 0);
+                }
+                LevelNode::Param(nm) => {
+                    if !allowed_params.contains(&nm.0) {
+                        return None;
+                    }
+                    visiting.remove(&cur);
+                    let u = scratch.param(nm.0);
+                    vals.insert(cur, u);
+                }
+                LevelNode::Succ(a) => {
+                    stack.push((cur, true));
+                    stack.push((a.0, false));
+                }
+                LevelNode::Max(a, b) | LevelNode::IMax(a, b) => {
+                    stack.push((cur, true));
+                    stack.push((b.0, false));
+                    stack.push((a.0, false));
+                }
+            }
+        } else {
+            visiting.remove(&cur);
+            let u = match node {
+                LevelNode::Succ(a) => scratch.succ(*vals.get(&a.0)?),
+                LevelNode::Max(a, b) => scratch.max(*vals.get(&a.0)?, *vals.get(&b.0)?),
+                LevelNode::IMax(a, b) => scratch.imax(*vals.get(&a.0)?, *vals.get(&b.0)?),
+                LevelNode::Zero | LevelNode::Param(_) => unreachable!(),
+            };
+            vals.insert(cur, u);
+        }
+    }
+    vals.get(&root).copied()
+}
+
+/// True iff source universe level `l` is semantically equal (under Ring 0 `Levels::eq`)
+/// to constant level `expected` (`0` = `Prop`, `1` = `Type 0`, ...) over `allowed_params`.
+#[inline]
+pub(crate) fn src_level_eq_const(
+    levels: &[LevelNode],
+    allowed_params: &[Name],
+    l: u32,
+    expected: u32,
+) -> bool {
+    match (expected, levels.get(l as usize).copied()) {
+        (0, Some(LevelNode::Zero)) => return true,
+        (0, Some(LevelNode::Succ(_) | LevelNode::Param(_)) | None) => return false,
+        (1, Some(LevelNode::Succ(inner)))
+            if matches!(levels.get(inner.0 as usize), Some(LevelNode::Zero)) =>
+        {
+            return true;
+        }
+        (1, Some(LevelNode::Zero | LevelNode::Param(_)) | None) => return false,
+        (_, None) => return false,
+        _ => {}
+    }
+    src_level_eq_const_slow(levels, allowed_params, l, expected)
+}
+
+#[cold]
+#[inline(never)]
+fn src_level_eq_const_slow(
+    levels: &[LevelNode],
+    allowed_params: &[Name],
+    l: u32,
+    expected: u32,
+) -> bool {
+    let mut scratch = Levels::new();
+    let Some(lv) = eval_src_level_in_scratch(levels, allowed_params, l, &mut scratch) else {
+        return false;
+    };
+    let mut target = 0u32;
+    for _ in 0..expected {
+        target = scratch.succ(target);
+    }
+    scratch.eq(lv, target).unwrap_or(false)
+}
+
+/// True iff source universe level `l` is semantically equal (under Ring 0 `Levels::eq`)
+/// to `Param(param_name) + offset` over `allowed_params`.
+#[cfg_attr(not(feature = "prim-cert"), allow(dead_code))]
+#[inline]
+pub(crate) fn src_level_eq_param_plus(
+    levels: &[LevelNode],
+    allowed_params: &[Name],
+    l: u32,
+    param_name: Name,
+    offset: u32,
+) -> bool {
+    match (offset, levels.get(l as usize).copied()) {
+        (0, Some(LevelNode::Param(p))) if p.0 == param_name => {
+            return allowed_params.contains(&param_name);
+        }
+        (1, Some(LevelNode::Succ(inner)))
+            if matches!(
+                levels.get(inner.0 as usize),
+                Some(LevelNode::Param(p)) if p.0 == param_name
+            ) =>
+        {
+            return allowed_params.contains(&param_name);
+        }
+        (_, Some(LevelNode::Zero) | None) => return false,
+        _ => {}
+    }
+    src_level_eq_param_plus_slow(levels, allowed_params, l, param_name, offset)
+}
+
+#[cfg_attr(not(feature = "prim-cert"), allow(dead_code))]
+#[cold]
+#[inline(never)]
+fn src_level_eq_param_plus_slow(
+    levels: &[LevelNode],
+    allowed_params: &[Name],
+    l: u32,
+    param_name: Name,
+    offset: u32,
+) -> bool {
+    if !allowed_params.contains(&param_name) {
+        return false;
+    }
+    let mut scratch = Levels::new();
+    let Some(lv) = eval_src_level_in_scratch(levels, allowed_params, l, &mut scratch) else {
+        return false;
+    };
+    let mut target = scratch.param(param_name);
+    for _ in 0..offset {
+        target = scratch.succ(target);
+    }
+    scratch.eq(lv, target).unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2320,6 +2486,119 @@ mod tests {
                 .into_kernel_error();
             assert_eq!(err.code, "LEVEL_ARITY", "{label}: {err:?}");
         }
+    }
+
+    #[test]
+    fn issue596_src_level_eq_const_and_param_plus_semantics() {
+        use crate::types::LevelId;
+
+        let u_name: Name = 10;
+        let v_name: Name = 11;
+        // Build level DAG:
+        // 0: Zero
+        // 1: Succ(0) = 1
+        // 2: Succ(1) = 2
+        // 3: Param(u)
+        // 4: Param(v)
+        // 5: Max(1, 0)         == 1
+        // 6: Max(0, 1)         == 1
+        // 7: Max(1, 1)         == 1
+        // 8: IMax(0, 1)        == 1
+        // 9: IMax(1, 1)        == 1
+        // 10: Max(0, 0)        == 0
+        // 11: Succ(Max(0, 0))  == 1
+        // 12: IMax(u, 0)       == 0
+        // 13: Succ(IMax(u, 0)) == 1 (only when u is declared)
+        // 14: Max(u, 1)        != 1
+        // 15: IMax(u, 1)       == Max(u, 1) != 1 (for u >= 2)
+        // 16: IMax(1, u)       != 1 (0 when u = 0, 2 when u = 2)
+        // 17: Max(1, 2)        == 2 != 1
+        // 18: Succ(u)          == u + 1
+        // 19: Max(Succ(u), 0)  == u + 1
+        // 20: Max(Succ(u), 1)  == u + 1
+        // 21: IMax(u, Succ(u)) == u + 1
+        // 22: Max(Succ(u), v)  != u + 1
+        // 23: IMax(0, u)       == u != 0
+        // 24: IMax(1, 0)       == 0
+        let levels = vec![
+            LevelNode::Zero,                                // 0
+            LevelNode::Succ(LevelId(0)),                    // 1
+            LevelNode::Succ(LevelId(1)),                    // 2
+            LevelNode::Param(crate::types::NameId(u_name)), // 3
+            LevelNode::Param(crate::types::NameId(v_name)), // 4
+            LevelNode::Max(LevelId(1), LevelId(0)),         // 5
+            LevelNode::Max(LevelId(0), LevelId(1)),         // 6
+            LevelNode::Max(LevelId(1), LevelId(1)),         // 7
+            LevelNode::IMax(LevelId(0), LevelId(1)),        // 8
+            LevelNode::IMax(LevelId(1), LevelId(1)),        // 9
+            LevelNode::Max(LevelId(0), LevelId(0)),         // 10
+            LevelNode::Succ(LevelId(10)),                   // 11
+            LevelNode::IMax(LevelId(3), LevelId(0)),        // 12
+            LevelNode::Succ(LevelId(12)),                   // 13
+            LevelNode::Max(LevelId(3), LevelId(1)),         // 14
+            LevelNode::IMax(LevelId(3), LevelId(1)),        // 15
+            LevelNode::IMax(LevelId(1), LevelId(3)),        // 16
+            LevelNode::Max(LevelId(1), LevelId(2)),         // 17
+            LevelNode::Succ(LevelId(3)),                    // 18
+            LevelNode::Max(LevelId(18), LevelId(0)),        // 19
+            LevelNode::Max(LevelId(18), LevelId(1)),        // 20
+            LevelNode::IMax(LevelId(3), LevelId(18)),       // 21
+            LevelNode::Max(LevelId(18), LevelId(4)),        // 22
+            LevelNode::IMax(LevelId(0), LevelId(3)),        // 23
+            LevelNode::IMax(LevelId(1), LevelId(0)),        // 24
+        ];
+
+        // Type 0 (Level 1) positive closed forms:
+        for id in [1u32, 5, 6, 7, 8, 9, 11] {
+            assert!(
+                src_level_eq_const(&levels, &[], id, 1),
+                "level id {id} must semantically equal Type 0 (Sort 1)"
+            );
+        }
+        // `succ (imax u 0)` equals 1 ONLY when `u` is in `allowed_params`:
+        assert!(!src_level_eq_const(&levels, &[], 13, 1));
+        assert!(src_level_eq_const(&levels, &[u_name], 13, 1));
+
+        // Non-Type-0 forms must NEVER falsely match Level 1:
+        for id in [0u32, 2, 3, 4, 10, 12, 14, 15, 16, 17, 18, 23, 24, 999] {
+            assert!(
+                !src_level_eq_const(&levels, &[], id, 1),
+                "level id {id} must NOT equal Sort 1 (closed)"
+            );
+            assert!(
+                !src_level_eq_const(&levels, &[u_name, v_name], id, 1),
+                "level id {id} must NOT equal Sort 1 (with params u, v)"
+            );
+        }
+
+        // Prop (Level 0) semantics:
+        for id in [0u32, 10, 24] {
+            assert!(src_level_eq_const(&levels, &[], id, 0));
+        }
+        assert!(!src_level_eq_const(&levels, &[], 12, 0));
+        assert!(src_level_eq_const(&levels, &[u_name], 12, 0));
+        for id in [1u32, 2, 3, 5, 14, 15, 23] {
+            assert!(!src_level_eq_const(&levels, &[u_name], id, 0));
+        }
+
+        // `Type u` (`Param(u) + 1`) semantics:
+        for id in [18u32, 19, 20, 21] {
+            assert!(src_level_eq_param_plus(&levels, &[u_name], id, u_name, 1));
+            assert!(!src_level_eq_param_plus(&levels, &[], id, u_name, 1));
+        }
+        for id in [0u32, 1, 3, 4, 5, 14, 15, 22] {
+            assert!(!src_level_eq_param_plus(
+                &levels,
+                &[u_name, v_name],
+                id,
+                u_name,
+                1
+            ));
+        }
+
+        // Cyclic malformed level table must return false without hanging or overflowing stack.
+        let cyclic = vec![LevelNode::Zero, LevelNode::Max(LevelId(1), LevelId(0))];
+        assert!(!src_level_eq_const(&cyclic, &[], 1, 1));
     }
 
     #[test]

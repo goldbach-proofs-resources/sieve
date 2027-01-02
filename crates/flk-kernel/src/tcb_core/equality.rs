@@ -38,10 +38,7 @@ impl Check<'_> {
                         if a == b || seen.contains(&(a, b)) {
                             break;
                         }
-                        self.steps += 1;
-                        if self.steps >= self.budget {
-                            return Err(V2Error::BudgetExhausted);
-                        }
+                        self.tick_step()?;
                         match (self.node(a), self.node(b)) {
                             (Val::Const(l, u), Val::Const(r, v)) => {
                                 if l != r || !self.h.levels.same_args(u, v)? {
@@ -1260,9 +1257,14 @@ impl Check<'_> {
                         let a0 = self.h.args[sa as usize];
                         let b0 = self.h.args[sb as usize];
                         let (na, nb, peeled) = self.peel_unary_type_ctor_chain(f, a0, b0);
+                        let prev_steps = self.steps;
                         self.steps = self.steps.saturating_add(1 + (peeled >> 8));
                         if self.steps >= self.budget {
                             return self.fail_opt(V2Error::BudgetExhausted);
+                        }
+                        if (prev_steps >> 14) != (self.steps >> 14) {
+                            let hc = self.check_heap_capacity_slow();
+                            self.try_opt(hc)?;
                         }
                         a = na;
                         b = nb;
@@ -2051,10 +2053,7 @@ impl Check<'_> {
         if stack.len() as u32 + self.depth >= MAX_SEMANTIC_DEPTH {
             return Err(self.semantic_depth_exceeded());
         }
-        self.steps += 1;
-        if self.steps >= self.budget {
-            return Err(V2Error::BudgetExhausted);
-        }
+        self.tick_step()?;
         if cur_a == cur_b {
             return Ok(EqDrive::Deliver(true));
         }
@@ -2096,7 +2095,7 @@ impl Check<'_> {
             if let Val::Const(k, _) = self.node(self.head(t)) {
                 if self.structure(k).is_some()
                     && self.known_type(cur_b)? == t
-                    && self.separated(cur_a, cur_b)
+                    && self.separated(cur_a, cur_b)?
                 {
                     return Ok(EqDrive::Deliver(false));
                 }
@@ -2228,9 +2227,13 @@ impl Check<'_> {
                         let a0 = self.h.args[sa as usize];
                         let b0 = self.h.args[sb as usize];
                         let (na, nb, peeled) = self.peel_unary_type_ctor_chain(f, a0, b0);
+                        let prev_steps = self.steps;
                         self.steps = self.steps.saturating_add(1 + (peeled >> 8));
                         if self.steps >= self.budget {
                             return Err(V2Error::BudgetExhausted);
+                        }
+                        if (prev_steps >> 14) != (self.steps >> 14) {
+                            self.check_heap_capacity_slow()?;
                         }
                         a = na;
                         b = nb;

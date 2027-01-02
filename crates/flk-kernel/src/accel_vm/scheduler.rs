@@ -211,13 +211,14 @@ impl WorkerSlot {
 }
 
 /// Execute a scoped pool of worker threads with an 8 MiB stack per worker,
-/// unified spawn-error / barrier-abort handling, deterministic earliest-error
-/// aggregation, and panic detection.
+/// unified spawn-error / barrier-abort / cooperative-cancel handling, deterministic
+/// earliest-error aggregation, and panic detection.
 #[cfg(feature = "native-io")]
 fn run_scoped_workers<W, F>(
     name_prefix: &str,
     workers: W,
     abort_barrier: Option<&PhaseBarrier>,
+    abort_cancels: &[&AtomicU32],
     work: F,
 ) -> R<usize>
 where
@@ -228,22 +229,30 @@ where
     const WORKER_STACK: usize = 8 * 1024 * 1024;
     let work = &work;
     std::thread::scope(|scope| {
-        let mut spawn_guard = abort_barrier.map(|barrier| BarrierAbortGuard {
-            barrier,
+        let mut spawn_guard = WorkerAbortGuard {
+            barrier: abort_barrier,
+            cancels: abort_cancels,
             armed: true,
-        });
+        };
         let mut joins = Vec::with_capacity(workers.len());
         for (worker_id, item) in workers.enumerate() {
             let join = std::thread::Builder::new()
                 .name(format!("{name_prefix}-{worker_id}"))
                 .stack_size(WORKER_STACK)
-                .spawn_scoped(scope, move || work(worker_id, item))
+                .spawn_scoped(scope, move || {
+                    let mut worker_guard = WorkerAbortGuard {
+                        barrier: abort_barrier,
+                        cancels: abort_cancels,
+                        armed: true,
+                    };
+                    let out = work(worker_id, item);
+                    worker_guard.armed = false;
+                    out
+                })
                 .map_err(|e| V2Error::declined(format!("failed to spawn worker thread: {e}")))?;
             joins.push(join);
         }
-        if let Some(guard) = spawn_guard.as_mut() {
-            guard.armed = false;
-        }
+        spawn_guard.armed = false;
 
         let mut best_err: Option<(u32, V2Error)> = None;
         let mut total_checked = 0usize;
@@ -261,11 +270,11 @@ where
                 }
             }
         }
-        if let Some((_, err)) = best_err {
-            return Err(err);
-        }
         if panicked {
             return Err(V2Error::declined("kernel_v2 worker thread panicked"));
+        }
+        if let Some((_, err)) = best_err {
+            return Err(err);
         }
         Ok(total_checked)
     })
@@ -330,15 +339,14 @@ pub(crate) fn run_durable_wave_with_slots(
         let p2b_earliest_err = AtomicU32::new(u32::MAX);
 
         let barrier = PhaseBarrier::new(eff);
-        let mut total_checked = run_scoped_workers(
+        let cancel_phases: [&AtomicU32; 3] =
+            [&g_earliest_err, &p2a_earliest_err, &p2b_earliest_err];
+        let res = run_scoped_workers(
             "kernel-v2-w",
             slots[..eff].iter_mut(),
             Some(&barrier),
+            &cancel_phases,
             |worker_id, slot| {
-                let mut guard = BarrierAbortGuard {
-                    barrier: &barrier,
-                    armed: true,
-                };
                 let (heap, compute) = slot.take_clean();
                 let mut checker = Check::with_heap(program, prim.clone(), naturals, heap, compute);
 
@@ -355,19 +363,18 @@ pub(crate) fn run_durable_wave_with_slots(
                     (0, None)
                 };
                 if !has_partials {
-                    slot.put_back(checker.h, checker.compute, err_g.is_some());
-                    guard.armed = false;
+                    let dirty =
+                        err_g.is_some() || g_earliest_err.load(Ordering::Acquire) != u32::MAX;
+                    slot.put_back(checker.h, checker.compute, dirty);
                     return (checked_g, err_g);
                 }
                 if has_groups {
                     if !barrier.wait() {
                         slot.put_back(checker.h, checker.compute, true);
-                        guard.armed = false;
                         return (checked_g, err_g);
                     }
                     if g_earliest_err.load(Ordering::Acquire) != u32::MAX {
                         slot.put_back(checker.h, checker.compute, true);
-                        guard.armed = false;
                         return (checked_g, err_g);
                     }
                 }
@@ -382,12 +389,10 @@ pub(crate) fn run_durable_wave_with_slots(
                 );
                 if !barrier.wait() {
                     slot.put_back(checker.h, checker.compute, true);
-                    guard.armed = false;
                     return (checked_g, err_2a);
                 }
                 if p2a_earliest_err.load(Ordering::Acquire) != u32::MAX {
                     slot.put_back(checker.h, checker.compute, true);
-                    guard.armed = false;
                     return (checked_g, err_2a);
                 }
 
@@ -405,11 +410,21 @@ pub(crate) fn run_durable_wave_with_slots(
                 if let Some(c) = checker.compute.as_mut() {
                     c.clear_for_new_program();
                 }
-                slot.put_back(checker.h, checker.compute, err_2b.is_some());
-                guard.armed = false;
+                let dirty =
+                    err_2b.is_some() || p2b_earliest_err.load(Ordering::Acquire) != u32::MAX;
+                slot.put_back(checker.h, checker.compute, dirty);
                 (checked_g, err_2b)
             },
-        )?;
+        );
+        let mut total_checked = match res {
+            Ok(n) => n,
+            Err(e) => {
+                for s in &mut slots[..eff] {
+                    s.dirty = true;
+                }
+                return Err(e);
+            }
+        };
         if has_partials {
             total_checked += partials.len();
         }
@@ -468,10 +483,11 @@ pub(crate) fn run_theorems_with_slots(
     {
         let next = AtomicUsize::new(0);
         let earliest_err = AtomicU32::new(u32::MAX);
-        run_scoped_workers(
+        let res = run_scoped_workers(
             "kernel-v2-t",
             slots[..eff].iter_mut(),
             None,
+            &[&earliest_err],
             |_worker_id, slot| {
                 let (heap, compute) = slot.take_clean();
                 let mut checker = Check::with_heap(program, prim.clone(), naturals, heap, compute);
@@ -483,7 +499,8 @@ pub(crate) fn run_theorems_with_slots(
                     &earliest_err,
                     &|c, d| c.check_extra_theorem(d),
                 );
-                if err_opt.is_none() {
+                let any_err = err_opt.is_some() || earliest_err.load(Ordering::Acquire) != u32::MAX;
+                if !any_err {
                     checker.h.clear_for_wave_reuse();
                 } else {
                     checker.h.clear_for_reuse();
@@ -491,10 +508,16 @@ pub(crate) fn run_theorems_with_slots(
                 if let Some(c) = checker.compute.as_mut() {
                     c.clear_for_new_program();
                 }
-                slot.put_back(checker.h, checker.compute, err_opt.is_some());
+                slot.put_back(checker.h, checker.compute, any_err);
                 (0, err_opt)
             },
-        )?;
+        );
+        if let Err(e) = res {
+            for s in &mut slots[..eff] {
+                s.dirty = true;
+            }
+            return Err(e);
+        }
         Ok(entries.len())
     }
     #[cfg(not(feature = "native-io"))]
@@ -821,16 +844,22 @@ impl PhaseBarrier {
 }
 
 #[cfg(feature = "native-io")]
-struct BarrierAbortGuard<'a> {
-    barrier: &'a PhaseBarrier,
+struct WorkerAbortGuard<'a> {
+    barrier: Option<&'a PhaseBarrier>,
+    cancels: &'a [&'a AtomicU32],
     armed: bool,
 }
 
 #[cfg(feature = "native-io")]
-impl Drop for BarrierAbortGuard<'_> {
+impl Drop for WorkerAbortGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.barrier.abort();
+            for c in self.cancels {
+                c.store(0, Ordering::Release);
+            }
+            if let Some(barrier) = self.barrier {
+                barrier.abort();
+            }
         }
     }
 }
@@ -2067,13 +2096,13 @@ enum LocalityTestEvent {
 /// 3. End-of-corpus upper-half work-stealing across remaining active partitions (preferring
 ///    forward steals, and guarding any backward steal with `Heap::clear()` for soundness).
 #[cfg(feature = "native-io")]
-pub(crate) fn run_locality_worker(
-    checker: &mut Check<'_>,
+pub(crate) fn run_locality_worker<'a>(
+    checker: &mut Check<'a>,
     groups: &[source::Group],
     plan: &LocalityChunkPlan,
     worker_id: usize,
     outlier_next: &AtomicUsize,
-    earliest_err: &AtomicU32,
+    earliest_err: &'a AtomicU32,
 ) -> (usize, Option<(u32, V2Error)>) {
     run_locality_worker_core(
         checker,
@@ -2089,13 +2118,13 @@ pub(crate) fn run_locality_worker(
 
 #[cfg(feature = "native-io")]
 #[inline(always)]
-fn run_locality_worker_core(
-    checker: &mut Check<'_>,
+fn run_locality_worker_core<'a>(
+    checker: &mut Check<'a>,
     groups: &[source::Group],
     plan: &LocalityChunkPlan,
     worker_id: usize,
     outlier_next: &AtomicUsize,
-    earliest_err: &AtomicU32,
+    earliest_err: &'a AtomicU32,
     #[cfg(test)] hook: Option<&dyn Fn(usize, LocalityTestEvent)>,
 ) -> (usize, Option<(u32, V2Error)>) {
     let mut checked = 0usize;
@@ -2129,6 +2158,10 @@ fn run_locality_worker_core(
             if let Some(h) = hook {
                 h(worker_id, LocalityTestEvent::EnterGroup { gi });
             }
+            checker.set_cancel(
+                Some(earliest_err),
+                if any_place { u32::MAX - 1 } else { g.first },
+            );
             match checker.check_group(g) {
                 Ok(n) => {
                     checked += n;
@@ -2138,8 +2171,12 @@ fn run_locality_worker_core(
                     }
                 }
                 Err(e) => {
-                    earliest_err.fetch_min(g.first, Ordering::AcqRel);
-                    record_earliest_err(&mut best_err, g.first, e);
+                    if e.is_cancelled() {
+                        checker.h.clear();
+                    } else {
+                        earliest_err.fetch_min(g.first, Ordering::AcqRel);
+                        record_earliest_err(&mut best_err, g.first, e);
+                    }
                     #[cfg(test)]
                     if let Some(h) = hook {
                         h(worker_id, LocalityTestEvent::FinishGroup { gi, ok: false });
@@ -2152,6 +2189,7 @@ fn run_locality_worker_core(
 
     let ordered_len = plan.ordered.len();
     if ordered_len == 0 {
+        checker.set_cancel(None, u32::MAX);
         return (checked, best_err);
     }
 
@@ -2168,7 +2206,7 @@ fn run_locality_worker_core(
         2_048
     };
 
-    let mut run_batch = |checker: &mut Check<'_>, max_decl: &mut u32, s: usize, e: usize| {
+    let mut run_batch = |checker: &mut Check<'a>, max_decl: &mut u32, s: usize, e: usize| {
         if s >= e {
             return;
         }
@@ -2206,6 +2244,10 @@ fn run_locality_worker_core(
             if let Some(h) = hook {
                 h(worker_id, LocalityTestEvent::EnterGroup { gi });
             }
+            checker.set_cancel(
+                Some(earliest_err),
+                if any_place { u32::MAX - 1 } else { g.first },
+            );
             match checker.check_group(g) {
                 Ok(n) => {
                     checked += n;
@@ -2215,8 +2257,12 @@ fn run_locality_worker_core(
                     }
                 }
                 Err(e) => {
-                    earliest_err.fetch_min(g.first, Ordering::AcqRel);
-                    record_earliest_err(&mut best_err, g.first, e);
+                    if e.is_cancelled() {
+                        checker.h.clear();
+                    } else {
+                        earliest_err.fetch_min(g.first, Ordering::AcqRel);
+                        record_earliest_err(&mut best_err, g.first, e);
+                    }
                     #[cfg(test)]
                     if let Some(h) = hook {
                         h(worker_id, LocalityTestEvent::FinishGroup { gi, ok: false });
@@ -2368,6 +2414,7 @@ fn run_locality_worker_core(
         }
     }
 
+    checker.set_cancel(None, u32::MAX);
     (checked, best_err)
 }
 
@@ -2539,16 +2586,16 @@ pub(crate) fn run_dual_queue_worker(
 }
 
 #[cfg(feature = "native-io")]
-fn run_tapered_entries_worker<F>(
-    checker: &mut Check<'_>,
+fn run_tapered_entries_worker<'a, F>(
+    checker: &mut Check<'a>,
     entries: &[DeclEntry],
     workers: usize,
     next: &AtomicUsize,
-    earliest_err: &AtomicU32,
+    earliest_err: &'a AtomicU32,
     check_one: &F,
 ) -> Option<(u32, V2Error)>
 where
-    F: Fn(&mut Check<'_>, DeclEntry) -> R<()>,
+    F: Fn(&mut Check<'a>, DeclEntry) -> R<()>,
 {
     let count = entries.len();
     if count == 0 {
@@ -2583,14 +2630,20 @@ where
                 if idx_u32 >= earliest_err.load(Ordering::Acquire) {
                     break;
                 }
+                checker.set_cancel(Some(earliest_err), idx_u32);
                 if let Err(e) = check_one(checker, entry) {
-                    earliest_err.fetch_min(idx_u32, Ordering::AcqRel);
-                    record_earliest_err(&mut best_err, idx_u32, e);
+                    if e.is_cancelled() {
+                        checker.h.clear();
+                    } else {
+                        earliest_err.fetch_min(idx_u32, Ordering::AcqRel);
+                        record_earliest_err(&mut best_err, idx_u32, e);
+                    }
                     break;
                 }
             }
         }
     }
+    checker.set_cancel(None, u32::MAX);
     best_err
 }
 
@@ -2656,13 +2709,19 @@ fn run_parallel_program_phases_with_plan(
 
     let need_barrier = has_partials || has_extras;
     let barrier = PhaseBarrier::new(workers);
+    let cancel_phases: [&AtomicU32; 4] = [
+        &g_earliest_err,
+        &p2a_earliest_err,
+        &p2b_earliest_err,
+        &p3_earliest_err,
+    ];
 
-    let mut total_checked =
-        run_scoped_workers("kernel-v2", 0..workers, Some(&barrier), |worker_id, _| {
-            let mut guard = BarrierAbortGuard {
-                barrier: &barrier,
-                armed: true,
-            };
+    let mut total_checked = run_scoped_workers(
+        "kernel-v2",
+        0..workers,
+        Some(&barrier),
+        &cancel_phases,
+        |worker_id, _| {
             let mut checker = Check::with_heap(
                 program,
                 prim.clone(),
@@ -2686,15 +2745,12 @@ fn run_parallel_program_phases_with_plan(
                 &g_earliest_err,
             );
             if !need_barrier {
-                guard.armed = false;
                 return (checked_g, err_g);
             }
             if !barrier.wait() {
-                guard.armed = false;
                 return (checked_g, err_g);
             }
             if g_earliest_err.load(Ordering::Acquire) != u32::MAX {
-                guard.armed = false;
                 return (checked_g, err_g);
             }
 
@@ -2709,11 +2765,9 @@ fn run_parallel_program_phases_with_plan(
                     &|c, d| c.check_partial_type(d),
                 );
                 if !barrier.wait() {
-                    guard.armed = false;
                     return (checked_g, err_2a);
                 }
                 if p2a_earliest_err.load(Ordering::Acquire) != u32::MAX {
-                    guard.armed = false;
                     return (checked_g, err_2a);
                 }
 
@@ -2726,15 +2780,12 @@ fn run_parallel_program_phases_with_plan(
                     &|c, d| c.check_partial_body(d),
                 );
                 if !has_extras {
-                    guard.armed = false;
                     return (checked_g, err_2b);
                 }
                 if !barrier.wait() {
-                    guard.armed = false;
                     return (checked_g, err_2b);
                 }
                 if p2b_earliest_err.load(Ordering::Acquire) != u32::MAX {
-                    guard.armed = false;
                     return (checked_g, err_2b);
                 }
                 // Phase 2b ran with `allow_partials = true`; clear cached partial
@@ -2755,9 +2806,9 @@ fn run_parallel_program_phases_with_plan(
             } else {
                 None
             };
-            guard.armed = false;
             (checked_g, err_3)
-        })?;
+        },
+    )?;
     if has_partials {
         total_checked += program.compiler_partials.len();
     }
@@ -2778,23 +2829,29 @@ pub(crate) fn run_parallel_groups(
     let plan = LocalityChunkPlan::build(program, groups, workers);
     let outlier_next = AtomicUsize::new(0);
     let earliest_err = AtomicU32::new(u32::MAX);
-    run_scoped_workers("kernel-v2", 0..workers, None, |worker_id, _| {
-        let mut checker = Check::with_heap(
-            program,
-            prim.clone(),
-            naturals,
-            Heap::for_workers(workers),
-            None,
-        );
-        run_locality_worker(
-            &mut checker,
-            groups,
-            &plan,
-            worker_id,
-            &outlier_next,
-            &earliest_err,
-        )
-    })
+    run_scoped_workers(
+        "kernel-v2",
+        0..workers,
+        None,
+        &[&earliest_err],
+        |worker_id, _| {
+            let mut checker = Check::with_heap(
+                program,
+                prim.clone(),
+                naturals,
+                Heap::for_workers(workers),
+                None,
+            );
+            run_locality_worker(
+                &mut checker,
+                groups,
+                &plan,
+                worker_id,
+                &outlier_next,
+                &earliest_err,
+            )
+        },
+    )
 }
 
 #[cfg(feature = "native-io")]
@@ -2812,24 +2869,30 @@ where
     let next = AtomicUsize::new(0);
     let earliest_err = AtomicU32::new(u32::MAX);
     let check_one = &check_one;
-    run_scoped_workers("kernel-v2-e", 0..workers, None, |_worker_id, _| {
-        let mut checker = Check::with_heap(
-            program,
-            prim.clone(),
-            naturals,
-            Heap::for_workers(workers),
-            None,
-        );
-        let err = run_tapered_entries_worker(
-            &mut checker,
-            entries,
-            workers,
-            &next,
-            &earliest_err,
-            check_one,
-        );
-        (0, err)
-    })?;
+    run_scoped_workers(
+        "kernel-v2-e",
+        0..workers,
+        None,
+        &[&earliest_err],
+        |_worker_id, _| {
+            let mut checker = Check::with_heap(
+                program,
+                prim.clone(),
+                naturals,
+                Heap::for_workers(workers),
+                None,
+            );
+            let err = run_tapered_entries_worker(
+                &mut checker,
+                entries,
+                workers,
+                &next,
+                &earliest_err,
+                check_one,
+            );
+            (0, err)
+        },
+    )?;
     Ok(())
 }
 
@@ -4372,10 +4435,748 @@ mod tests {
         assert_eq!(pin_end, 51);
         assert_eq!(&ord[..51], &(0..51).collect::<Vec<_>>()[..]);
 
-        let plan = LocalityChunkPlan::build_with_related(&view, &view.groups, &prim, 4);
-        assert_eq!(
-            plan.any_place_from_decl, view.groups[51].first,
-            "AnyPlace boundary must sit strictly after prim.utf8_encode_valid_after"
+        #[cfg(feature = "native-io")]
+        {
+            let plan = LocalityChunkPlan::build_with_related(&view, &view.groups, &prim, 4);
+            assert_eq!(
+                plan.any_place_from_decl, view.groups[51].first,
+                "AnyPlace boundary must sit strictly after prim.utf8_encode_valid_after"
+            );
+        }
+    }
+
+    #[cfg(feature = "native-io")]
+    fn build_issue596_nat_rec_arena(
+        include_bad_early_proj: bool,
+        include_heavy_tail_thm: bool,
+    ) -> (GlobalArena, NameId, NameId, NameId) {
+        use crate::types::{
+            BinderInfo, ConstructorInfo, DefinitionSafety, InductiveInfo, LevelNode, RecursorInfo,
+            RecursorRule, ReducibilityHints,
+        };
+        let mut a = GlobalArena::new_uninterned();
+        let u = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let v = a.intern_name_str(NameId::ANONYMOUS, "v");
+        let lu = a.intern_level(LevelNode::Param(u));
+        let lv = a.intern_level(LevelNode::Param(v));
+        let l0 = LevelId::ZERO;
+        let l1 = a.intern_level(LevelNode::Succ(l0));
+        let prop = a.intern_sort(l0);
+        let type0 = a.intern_sort(l1);
+        let su = a.intern_sort(lu);
+        let sv = a.intern_sort(lv);
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+        let b2 = a.intern_bvar(2);
+        let b3 = a.intern_bvar(3);
+        let b4 = a.intern_bvar(4);
+
+        // Eq.{u}
+        let eq = a.intern_name_str(NameId::ANONYMOUS, "Eq");
+        let eq_refl = a.intern_name_str(eq, "refl");
+        let eq_rec = a.intern_name_str(eq, "rec");
+        let eq_u = a.intern_const(eq, &[lu]);
+        let eq_refl_u = a.intern_const(eq_refl, &[lu]);
+        let eq_ty = {
+            let t = a.intern_forall(NameId::ANONYMOUS, b1, prop, BinderInfo::Default);
+            let t = a.intern_forall(NameId::ANONYMOUS, b0, t, BinderInfo::Default);
+            a.intern_forall(NameId::ANONYMOUS, su, t, BinderInfo::Implicit)
+        };
+        let eq_refl_ty = {
+            let app = a.intern_app(eq_u, b1);
+            let app = a.intern_app(app, b0);
+            let app = a.intern_app(app, b0);
+            let t = a.intern_forall(NameId::ANONYMOUS, b0, app, BinderInfo::Default);
+            a.intern_forall(NameId::ANONYMOUS, su, t, BinderInfo::Implicit)
+        };
+        let motive_eq_ty = {
+            let eq_axy = a.intern_app(eq_u, b2);
+            let eq_axy = a.intern_app(eq_axy, b1);
+            let eq_axy = a.intern_app(eq_axy, b0);
+            let t = a.intern_forall(NameId::ANONYMOUS, eq_axy, sv, BinderInfo::Default);
+            a.intern_forall(NameId::ANONYMOUS, b1, t, BinderInfo::Default)
+        };
+        let minor_eq_ty = {
+            let r = a.intern_app(eq_refl_u, b2);
+            let r = a.intern_app(r, b1);
+            let m = a.intern_app(b0, b1);
+            a.intern_app(m, r)
+        };
+        let eq_rec_ty = {
+            let tgt = a.intern_app(b3, b1);
+            let tgt = a.intern_app(tgt, b0);
+            let eq_h = a.intern_app(eq_u, b4);
+            let eq_h = a.intern_app(eq_h, b3);
+            let eq_h = a.intern_app(eq_h, b0);
+            let t = a.intern_forall(NameId::ANONYMOUS, eq_h, tgt, BinderInfo::Default);
+            let t = a.intern_forall(NameId::ANONYMOUS, b3, t, BinderInfo::Default);
+            let t = a.intern_forall(NameId::ANONYMOUS, minor_eq_ty, t, BinderInfo::Default);
+            let t = a.intern_forall(NameId::ANONYMOUS, motive_eq_ty, t, BinderInfo::Default);
+            let t = a.intern_forall(NameId::ANONYMOUS, b0, t, BinderInfo::Default);
+            a.intern_forall(NameId::ANONYMOUS, su, t, BinderInfo::Implicit)
+        };
+        let eq_rec_rhs = {
+            let t = a.intern_lam(NameId::ANONYMOUS, minor_eq_ty, b0, BinderInfo::Default);
+            let t = a.intern_lam(NameId::ANONYMOUS, motive_eq_ty, t, BinderInfo::Default);
+            let t = a.intern_lam(NameId::ANONYMOUS, b0, t, BinderInfo::Default);
+            a.intern_lam(NameId::ANONYMOUS, su, t, BinderInfo::Implicit)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: eq,
+                level_params: vec![u].into_boxed_slice(),
+                ty: eq_ty,
+                num_params: 2,
+                num_indices: 1,
+                all: vec![eq].into_boxed_slice(),
+                ctors: vec![eq_refl].into_boxed_slice(),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: eq_refl,
+                level_params: vec![u].into_boxed_slice(),
+                ty: eq_refl_ty,
+                indep_ind: eq,
+                cidx: 0,
+                num_params: 2,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: eq_rec,
+                level_params: vec![v, u].into_boxed_slice(),
+                ty: eq_rec_ty,
+                all: vec![eq].into_boxed_slice(),
+                num_params: 2,
+                num_indices: 1,
+                num_motives: 1,
+                num_minors: 1,
+                rules: vec![RecursorRule {
+                    ctor: eq_refl,
+                    nfields: 0,
+                    rhs: eq_rec_rhs,
+                }]
+                .into_boxed_slice(),
+                k: true,
+                is_unsafe: false,
+            }],
         );
+
+        // Nat : Type 0
+        let nat = a.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let zero = a.intern_name_str(nat, "zero");
+        let succ = a.intern_name_str(nat, "succ");
+        let rec = a.intern_name_str(nat, "rec");
+        let nc = a.intern_const(nat, &[]);
+        let zc = a.intern_const(zero, &[]);
+        let sc = a.intern_const(succ, &[]);
+        let rc = a.intern_const(rec, &[lu]);
+        let nat_to_nat = a.intern_forall(NameId::ANONYMOUS, nc, nc, BinderInfo::Default);
+        let motive_ty = a.intern_forall(NameId::ANONYMOUS, nc, su, BinderInfo::Default);
+        let z_ty = a.intern_app(b0, zc);
+        let s_motive_n = a.intern_app(b2, b0);
+        let s_succ_n = a.intern_app(sc, b1);
+        let s_motive_sn = a.intern_app(b3, s_succ_n);
+        let s_inner = a.intern_forall(
+            NameId::ANONYMOUS,
+            s_motive_n,
+            s_motive_sn,
+            BinderInfo::Default,
+        );
+        let s_ty = a.intern_forall(NameId::ANONYMOUS, nc, s_inner, BinderInfo::Default);
+        let t_ret = a.intern_app(b3, b0);
+        let rec_ty = a.intern_forall(NameId::ANONYMOUS, nc, t_ret, BinderInfo::Default);
+        let rec_ty = a.intern_forall(NameId::ANONYMOUS, s_ty, rec_ty, BinderInfo::Default);
+        let rec_ty = a.intern_forall(NameId::ANONYMOUS, z_ty, rec_ty, BinderInfo::Default);
+        let rec_ty = a.intern_forall(NameId::ANONYMOUS, motive_ty, rec_ty, BinderInfo::Default);
+        let rhs0 = a.intern_lam(NameId::ANONYMOUS, s_ty, b1, BinderInfo::Default);
+        let rhs0 = a.intern_lam(NameId::ANONYMOUS, z_ty, rhs0, BinderInfo::Default);
+        let rhs0 = a.intern_lam(NameId::ANONYMOUS, motive_ty, rhs0, BinderInfo::Default);
+        let rec_call = a.intern_app(rc, b3);
+        let rec_call = a.intern_app(rec_call, b2);
+        let rec_call = a.intern_app(rec_call, b1);
+        let rec_call = a.intern_app(rec_call, b0);
+        let s_call = a.intern_app(b1, b0);
+        let s_call = a.intern_app(s_call, rec_call);
+        let rhs1 = a.intern_lam(NameId::ANONYMOUS, nc, s_call, BinderInfo::Default);
+        let rhs1 = a.intern_lam(NameId::ANONYMOUS, s_ty, rhs1, BinderInfo::Default);
+        let rhs1 = a.intern_lam(NameId::ANONYMOUS, z_ty, rhs1, BinderInfo::Default);
+        let rhs1 = a.intern_lam(NameId::ANONYMOUS, motive_ty, rhs1, BinderInfo::Default);
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: nat,
+                level_params: Box::default(),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: vec![nat].into_boxed_slice(),
+                ctors: vec![zero, succ].into_boxed_slice(),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: zero,
+                    level_params: Box::default(),
+                    ty: nc,
+                    indep_ind: nat,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: succ,
+                    level_params: Box::default(),
+                    ty: nat_to_nat,
+                    indep_ind: nat,
+                    cidx: 1,
+                    num_params: 0,
+                    num_fields: 1,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: rec,
+                level_params: vec![u].into_boxed_slice(),
+                ty: rec_ty,
+                all: vec![nat].into_boxed_slice(),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: vec![
+                    RecursorRule {
+                        ctor: zero,
+                        nfields: 0,
+                        rhs: rhs0,
+                    },
+                    RecursorRule {
+                        ctor: succ,
+                        nfields: 1,
+                        rhs: rhs1,
+                    },
+                ]
+                .into_boxed_slice(),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // Simple 1-field structure `BoxNat` so we can form a genuine `PROJ_NAME_MISMATCH`.
+        let box_n = a.intern_name_str(NameId::ANONYMOUS, "BoxNat");
+        let box_mk = a.intern_name_str(box_n, "mk");
+        let box_rec = a.intern_name_str(box_n, "rec");
+        let box_c = a.intern_const(box_n, &[]);
+        let box_mk_c = a.intern_const(box_mk, &[]);
+        let box_mk_ty = a.intern_forall(NameId::ANONYMOUS, nc, box_c, BinderInfo::Default);
+        let box_mot_ty = a.intern_forall(NameId::ANONYMOUS, box_c, su, BinderInfo::Default);
+        let box_mk_b0 = a.intern_app(box_mk_c, b0);
+        let box_min_ret = a.intern_app(b1, box_mk_b0);
+        let box_min_ty = a.intern_forall(NameId::ANONYMOUS, nc, box_min_ret, BinderInfo::Default);
+        let box_rec_ty = {
+            let ret = a.intern_app(b2, b0);
+            let t = a.intern_forall(NameId::ANONYMOUS, box_c, ret, BinderInfo::Default);
+            let t = a.intern_forall(NameId::ANONYMOUS, box_min_ty, t, BinderInfo::Default);
+            a.intern_forall(NameId::ANONYMOUS, box_mot_ty, t, BinderInfo::Default)
+        };
+        let box_rec_rhs = {
+            let call = a.intern_app(b1, b0);
+            let t = a.intern_lam(NameId::ANONYMOUS, nc, call, BinderInfo::Default);
+            let t = a.intern_lam(NameId::ANONYMOUS, box_min_ty, t, BinderInfo::Default);
+            a.intern_lam(NameId::ANONYMOUS, box_mot_ty, t, BinderInfo::Default)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: box_n,
+                level_params: Box::default(),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: vec![box_n].into_boxed_slice(),
+                ctors: vec![box_mk].into_boxed_slice(),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: box_mk,
+                level_params: Box::default(),
+                ty: box_mk_ty,
+                indep_ind: box_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: box_rec,
+                level_params: vec![u].into_boxed_slice(),
+                ty: box_rec_ty,
+                all: vec![box_n].into_boxed_slice(),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: vec![RecursorRule {
+                    ctor: box_mk,
+                    nfields: 1,
+                    rhs: box_rec_rhs,
+                }]
+                .into_boxed_slice(),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // Unaccelerated linear Nat iterator `MySlow.iter : Nat -> Nat -> Nat`
+        // (`MySlow.iter n x = x + n` via `Nat.rec`, taking O(n) steps in both NbE and Compute).
+        let slow_iter = intern_path(&mut a, &["MySlow", "iter"]);
+        let slow_iter_ty = a.intern_forall(NameId::ANONYMOUS, nc, nat_to_nat, BinderInfo::Default);
+        let rec1 = a.intern_const(rec, &[l1]);
+        let mot_const_nat = a.intern_lam(NameId::ANONYMOUS, nc, nc, BinderInfo::Default);
+        let succ_ih = a.intern_app(sc, b0);
+        let step_lam = a.intern_lam(NameId::ANONYMOUS, nc, succ_ih, BinderInfo::Default);
+        let step_lam = a.intern_lam(NameId::ANONYMOUS, nc, step_lam, BinderInfo::Default);
+        let iter_body = a.intern_app(rec1, mot_const_nat);
+        let iter_body = a.intern_app(iter_body, b0); // base = x
+        let iter_body = a.intern_app(iter_body, step_lam);
+        let iter_body = a.intern_app(iter_body, b1); // major = n
+        let iter_val = a.intern_lam(NameId::ANONYMOUS, nc, iter_body, BinderInfo::Default);
+        let iter_val = a.intern_lam(NameId::ANONYMOUS, nc, iter_val, BinderInfo::Default);
+        a.push_decl(Decl::Definition {
+            name: slow_iter,
+            level_params: Box::default(),
+            ty: slow_iter_ty,
+            val: iter_val,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: vec![slow_iter].into_boxed_slice(),
+        });
+
+        // Exponential blowup def `MySlow.exp : Nat -> Nat` (`exp 0 = 1`, `exp (n+1) = iter (exp n) (exp n)`)
+        // so `exp 30` takes >2^30 steps if uncancelled!
+        let slow_exp = intern_path(&mut a, &["MySlow", "exp"]);
+        let slow_iter_c = a.intern_const(slow_iter, &[]);
+        let exp_step_body = a.intern_app(slow_iter_c, b0);
+        let exp_step_body = a.intern_app(exp_step_body, b0);
+        let exp_step = a.intern_lam(NameId::ANONYMOUS, nc, exp_step_body, BinderInfo::Default);
+        let exp_step = a.intern_lam(NameId::ANONYMOUS, nc, exp_step, BinderInfo::Default);
+        let n1 = a.intern_nat_u64(1);
+        let exp_body = a.intern_app(rec1, mot_const_nat);
+        let exp_body = a.intern_app(exp_body, n1);
+        let exp_body = a.intern_app(exp_body, exp_step);
+        let exp_body = a.intern_app(exp_body, b0);
+        let exp_val = a.intern_lam(NameId::ANONYMOUS, nc, exp_body, BinderInfo::Default);
+        a.push_decl(Decl::Definition {
+            name: slow_exp,
+            level_params: Box::default(),
+            ty: nat_to_nat,
+            val: exp_val,
+            hints: ReducibilityHints::Regular(2),
+            safety: DefinitionSafety::Safe,
+            all: vec![slow_exp].into_boxed_slice(),
+        });
+
+        if include_bad_early_proj {
+            // Early invalid declaration with `PROJ_NAME_MISMATCH`: projects `Eq` off `BoxNat.mk 0`.
+            let bad_n = intern_path(&mut a, &["BadEarly", "projMismatch"]);
+            let box0 = a.intern_app(box_mk_c, zc);
+            let bad_proj = a.intern_proj(eq, 0, box0);
+            a.push_decl(Decl::Definition {
+                name: bad_n,
+                level_params: Box::default(),
+                ty: nc,
+                val: bad_proj,
+                hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe,
+                all: vec![bad_n].into_boxed_slice(),
+            });
+        }
+
+        // Pad with filler decls so `LocalityChunkPlan::build` splits across multiple workers.
+        let p_ax = intern_path(&mut a, &["Pad", "P"]);
+        let p_c = a.intern_const(p_ax, &[]);
+        let hp_ax = intern_path(&mut a, &["Pad", "hp"]);
+        let hp_c = a.intern_const(hp_ax, &[]);
+        a.push_decl(Decl::Axiom {
+            name: p_ax,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: hp_ax,
+            level_params: Box::default(),
+            ty: p_c,
+            is_unsafe: false,
+        });
+        for i in 0..48usize {
+            let nm = intern_path(&mut a, &["Pad", &format!("ok_{i}")]);
+            a.push_decl(Decl::Theorem {
+                name: nm,
+                level_params: Box::default(),
+                ty: p_c,
+                val: hp_c,
+                all: vec![nm].into_boxed_slice(),
+            });
+        }
+
+        if include_heavy_tail_thm {
+            // Tail outlier `Eq.refl` theorem invoking `MySlow.exp 30`: without cancellation a
+            // sibling worker promoted into `plan.outliers` spins for tens of seconds!
+            let slow_exp_c = a.intern_const(slow_exp, &[]);
+            let n30 = a.intern_nat_u64(30);
+            let lhs = a.intern_app(slow_exp_c, n30);
+            let eq1 = a.intern_const(eq, &[l1]);
+            let thm_ty = a.intern_app(eq1, nc);
+            let thm_ty = a.intern_app(thm_ty, lhs);
+            let thm_ty = a.intern_app(thm_ty, zc);
+            let refl1 = a.intern_const(eq_refl, &[l1]);
+            let thm_val = a.intern_app(refl1, nc);
+            let thm_val = a.intern_app(thm_val, zc);
+            let tail_n = intern_path(&mut a, &["Tail", "heavySpin"]);
+            a.push_decl(Decl::Theorem {
+                name: tail_n,
+                level_params: Box::default(),
+                ty: thm_ty,
+                val: thm_val,
+                all: vec![tail_n].into_boxed_slice(),
+            });
+        }
+
+        a.finalize_readonly();
+        (a, slow_iter, slow_exp, nat)
+    }
+
+    #[cfg(feature = "native-io")]
+    #[test]
+    fn issue596_check_cancels_via_check_heap_capacity_slow_and_respects_bound() {
+        let (arena, slow_iter, _, _) = build_issue596_nat_rec_arena(false, false);
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&arena);
+        let prim = Primitives::new(&view);
+        let naturals = SharedNaturals::default();
+
+        // `MySlow.iter 8000 0` crosses the 16,384-step `check_heap_capacity_slow` boundary
+        // while finishing cleanly in ~3 ms when uncancelled.
+        let earliest = AtomicU32::new(50);
+        let mut checker = Check::new(&view, prim.clone(), &naturals);
+        checker.limit = view.decls.len() as u32;
+        let iter_v = checker.v(crate::Val::Const(slow_iter.0, 0));
+        let n8000 = checker.v(crate::Val::Small(8_000));
+        let z0 = checker.v(crate::Val::Small(0));
+        let call = checker.apps(iter_v, &[n8000, z0]);
+
+        // Later declaration (`cancel_bound = 100 >= earliest 50`) MUST cancel promptly.
+        checker.set_cancel(Some(&earliest), 100);
+        let res = checker.whnf(call);
+        assert_eq!(
+            res,
+            Err(V2Error::CANCELLED),
+            "later worker (bound 100 >= earliest 50) must cancel via check_heap_capacity_slow"
+        );
+
+        // Earlier declaration (`cancel_bound = 10 < earliest 50`) MUST NOT cancel!
+        let mut checker_early = Check::new(&view, prim, &naturals);
+        checker_early.limit = view.decls.len() as u32;
+        let iter_v2 = checker_early.v(crate::Val::Const(slow_iter.0, 0));
+        let n8000_2 = checker_early.v(crate::Val::Small(8_000));
+        let z0_2 = checker_early.v(crate::Val::Small(0));
+        let call2 = checker_early.apps(iter_v2, &[n8000_2, z0_2]);
+        checker_early.set_cancel(Some(&earliest), 10);
+        assert!(
+            checker_early.whnf(call2).is_ok(),
+            "earlier worker (bound 10 < earliest 50) must NOT be cancelled"
+        );
+    }
+
+    #[cfg(feature = "native-io")]
+    #[test]
+    fn issue596_compute_machine_cancels_promptly_only_for_later_decls() {
+        let (arena, slow_iter, _, _) = build_issue596_nat_rec_arena(false, false);
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&arena);
+        let prim = Primitives::new(&view);
+        let naturals = SharedNaturals::default();
+
+        // `MySlow.iter 30_000 0` crosses the 65,536-fuel `check_fuel_or_cancel` boundary
+        // while finishing cleanly in a few milliseconds when uncancelled.
+        let earliest = AtomicU32::new(50);
+        let mut checker = Check::new(&view, prim.clone(), &naturals);
+        checker.limit = view.decls.len() as u32;
+        let iter_v = checker.v(crate::Val::Const(slow_iter.0, 0));
+        let n30k = checker.v(crate::Val::Small(30_000));
+        let z0 = checker.v(crate::Val::Small(0));
+        let call = checker.apps(iter_v, &[n30k, z0]);
+
+        // Later declaration (`cancel_bound = 100 >= earliest 50`) MUST cancel inside compute::Machine.
+        checker.set_cancel(Some(&earliest), 100);
+        let res = checker.compute(call);
+        assert_eq!(
+            res,
+            Err(V2Error::CANCELLED),
+            "compute::Machine must cancel when earliest <= cancel_bound"
+        );
+
+        // Earlier declaration (`cancel_bound = 10 < earliest 50`) MUST NOT cancel and must return 30_000!
+        let mut checker_early = Check::new(&view, prim, &naturals);
+        checker_early.limit = view.decls.len() as u32;
+        let iter_v2 = checker_early.v(crate::Val::Const(slow_iter.0, 0));
+        let n30k_2 = checker_early.v(crate::Val::Small(30_000));
+        let z0_2 = checker_early.v(crate::Val::Small(0));
+        let call2 = checker_early.apps(iter_v2, &[n30k_2, z0_2]);
+        checker_early.set_cancel(Some(&earliest), 10);
+        let got = checker_early
+            .compute(call2)
+            .expect("earlier worker must not cancel in compute");
+        assert_eq!(
+            got.map(|v| checker_early.node(v)),
+            Some(crate::Val::Small(30_000))
+        );
+    }
+
+    #[cfg(feature = "native-io")]
+    #[test]
+    fn issue596_parallel_worker_cancels_spinning_sibling_and_preserves_earliest_error() {
+        let (arena, _, _, _) = build_issue596_nat_rec_arena(true, true);
+
+        // 1. CLI parallel path (`check_arena_v2`) across -j 1, 2, 4 must reject promptly with
+        //    `PROJ_NAME_MISMATCH` on `BadEarly.projMismatch` (never hang, never report CANCELLED).
+        for threads in [1usize, 2, 4] {
+            let start = Instant::now();
+            let cfg = CheckConfig {
+                num_threads: threads,
+                ..CheckConfig::default()
+            };
+            let (outcome, _) = check_arena_v2(&arena, cfg);
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(3),
+                "threads={threads}: parallel verification hung for {elapsed:?}"
+            );
+            match outcome {
+                KernelOutcome::Rejected(err) => {
+                    assert_eq!(err.code, "PROJ_NAME_MISMATCH", "threads={threads}: {err:?}");
+                    assert!(
+                        err.detail.contains("BadEarly.projMismatch"),
+                        "threads={threads}: expected BadEarly.projMismatch, got {}",
+                        err.detail
+                    );
+                }
+                other => panic!("threads={threads}: expected PROJ_NAME_MISMATCH, got {other:?}"),
+            }
+        }
+
+        // 2. `V2Session` multi-worker `--serve-kproof` ephemeral delta path must also reject
+        //    promptly and cleanly roll back!
+        let (mut base_arena, _, slow_exp, _) = build_issue596_nat_rec_arena(false, false);
+        let base_cfg = CheckConfig {
+            num_threads: 2,
+            ..CheckConfig::default()
+        };
+        let (sess_res, _) = crate::V2Session::from_arena(&base_arena, base_cfg);
+        let mut session = sess_res.expect("valid base arena must create V2Session");
+        let base_ckpt = base_arena.checkpoint();
+
+        // Append an invalid early delta decl + padding + spinning heavy tail theorem to base_arena.
+        let eq = base_arena.lookup_name_path(&["Eq"]).unwrap();
+        let eq_refl = base_arena.lookup_name_path(&["Eq", "refl"]).unwrap();
+        let nat = base_arena.lookup_name_path(&["Nat"]).unwrap();
+        let zero = base_arena.lookup_name_path(&["Nat", "zero"]).unwrap();
+        let box_mk = base_arena.lookup_name_path(&["BoxNat", "mk"]).unwrap();
+        let pad_p = base_arena.lookup_name_path(&["Pad", "P"]).unwrap();
+        let pad_hp = base_arena.lookup_name_path(&["Pad", "hp"]).unwrap();
+        let l1 = base_arena.intern_level(crate::types::LevelNode::Succ(LevelId::ZERO));
+        let nc = base_arena.intern_const(nat, &[]);
+        let zc = base_arena.intern_const(zero, &[]);
+        let box_mk_c = base_arena.intern_const(box_mk, &[]);
+        let box0 = base_arena.intern_app(box_mk_c, zc);
+        let bad_proj = base_arena.intern_proj(eq, 0, box0);
+        let bad_delta = intern_path(&mut base_arena, &["DeltaBad", "projMismatch"]);
+        base_arena.push_decl(Decl::Definition {
+            name: bad_delta,
+            level_params: Box::default(),
+            ty: nc,
+            val: bad_proj,
+            hints: crate::types::ReducibilityHints::Regular(1),
+            safety: crate::types::DefinitionSafety::Safe,
+            all: vec![bad_delta].into_boxed_slice(),
+        });
+        let p_c = base_arena.intern_const(pad_p, &[]);
+        let hp_c = base_arena.intern_const(pad_hp, &[]);
+        for i in 0..24usize {
+            let nm = intern_path(&mut base_arena, &["DeltaPad", &format!("ok_{i}")]);
+            base_arena.push_decl(Decl::Theorem {
+                name: nm,
+                level_params: Box::default(),
+                ty: p_c,
+                val: hp_c,
+                all: vec![nm].into_boxed_slice(),
+            });
+        }
+        let slow_exp_c = base_arena.intern_const(slow_exp, &[]);
+        let n30 = base_arena.intern_nat_u64(30);
+        let lhs = base_arena.intern_app(slow_exp_c, n30);
+        let eq1 = base_arena.intern_const(eq, &[l1]);
+        let thm_ty = base_arena.intern_app(eq1, nc);
+        let thm_ty = base_arena.intern_app(thm_ty, lhs);
+        let thm_ty = base_arena.intern_app(thm_ty, zc);
+        let refl1 = base_arena.intern_const(eq_refl, &[l1]);
+        let thm_val = base_arena.intern_app(refl1, nc);
+        let thm_val = base_arena.intern_app(thm_val, zc);
+        let delta_tail = intern_path(&mut base_arena, &["DeltaTail", "heavySpin"]);
+        base_arena.push_decl(Decl::Theorem {
+            name: delta_tail,
+            level_params: Box::default(),
+            ty: thm_ty,
+            val: thm_val,
+            all: vec![delta_tail].into_boxed_slice(),
+        });
+
+        for threads in [2usize, 4] {
+            let start = Instant::now();
+            let (outcome, _) = session.check_delta_ephemeral_with_policy(
+                &base_arena,
+                threads,
+                &[],
+                &[],
+                CheckPolicy::StrictArena,
+            );
+            let elapsed = start.elapsed();
+            session.rollback_delta();
+            assert!(
+                elapsed < Duration::from_secs(3),
+                "V2Session threads={threads}: hung for {elapsed:?}"
+            );
+            match outcome {
+                KernelOutcome::Rejected(err) => {
+                    assert_eq!(err.code, "PROJ_NAME_MISMATCH");
+                    assert!(err.detail.contains("DeltaBad.projMismatch"));
+                }
+                other => panic!(
+                    "V2Session threads={threads}: expected PROJ_NAME_MISMATCH, got {other:?}"
+                ),
+            }
+        }
+        base_arena.rollback(base_ckpt);
+    }
+
+    #[cfg(feature = "native-io")]
+    #[test]
+    fn issue600_run_scoped_workers_panic_takes_precedence_over_later_best_err() {
+        for panic_worker in [0usize, 1usize] {
+            let cancel = AtomicU32::new(u32::MAX);
+            let barrier = PhaseBarrier::new(2);
+            let res = run_scoped_workers(
+                "issue600-panic-test",
+                0..2usize,
+                Some(&barrier),
+                &[&cancel],
+                |wid, _| {
+                    if wid == panic_worker {
+                        panic!("simulated worker panic");
+                    } else {
+                        (
+                            1,
+                            Some((
+                                100,
+                                V2Error::invalid("LATER_ERR", "later decl must not mask panic"),
+                            )),
+                        )
+                    }
+                },
+            );
+            let err = res.expect_err("worker panic must return Err");
+            match err.into_outcome() {
+                KernelOutcome::Declined(msg) => {
+                    assert!(
+                        msg.contains("kernel_v2 worker thread panicked"),
+                        "panic_worker={panic_worker}: unexpected declined msg: {msg}"
+                    );
+                }
+                other => panic!(
+                    "panic_worker={panic_worker}: expected Declined(panicked), got {other:?}"
+                ),
+            }
+            assert_eq!(
+                cancel.load(Ordering::Acquire),
+                0,
+                "panic_worker={panic_worker}: WorkerAbortGuard must cancel siblings"
+            );
+            assert!(
+                !barrier.wait(),
+                "panic_worker={panic_worker}: WorkerAbortGuard must abort barrier"
+            );
+        }
+    }
+
+    #[cfg(feature = "native-io")]
+    #[test]
+    fn issue600_slot_runners_mark_all_used_slots_dirty_on_failure() {
+        let (arena, _, _, _) = build_issue596_nat_rec_arena(true, false);
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 4).unwrap();
+        let view = owned.view(&arena);
+        let prim = Primitives::new(&view);
+        let naturals = SharedNaturals::default();
+        let mut slots: Vec<WorkerSlot> = (0..4).map(|_| WorkerSlot::new()).collect();
+        let res =
+            run_durable_wave_with_slots(&view, &view.groups, &[], &prim, &naturals, &mut slots, 4);
+        assert!(res.is_err(), "arena with BadEarly.projMismatch must fail");
+        for (i, slot) in slots.iter().enumerate() {
+            assert!(
+                slot.dirty,
+                "slot {i} must be marked dirty when run_durable_wave_with_slots returns Err"
+            );
+        }
+
+        // Also verify `run_theorems_with_slots` marks all `slots[..eff]` dirty on partial failure.
+        let mut thm_arena = build_issue596_nat_rec_arena(false, false).0;
+        let pad_p = thm_arena.lookup_name_path(&["Pad", "P"]).unwrap();
+        let pad_hp = thm_arena.lookup_name_path(&["Pad", "hp"]).unwrap();
+        let zero = thm_arena.lookup_name_path(&["Nat", "zero"]).unwrap();
+        let p_c = thm_arena.intern_const(pad_p, &[]);
+        let hp_c = thm_arena.intern_const(pad_hp, &[]);
+        let zc = thm_arena.intern_const(zero, &[]);
+        let mut extras = Vec::new();
+        for i in 0..16usize {
+            let nm = intern_path(&mut thm_arena, &["WaveThm", &format!("t_{i}")]);
+            // Make one late theorem ill-typed (`0 : Pad.P`) while all others pass fast.
+            let val = if i == 12 { zc } else { hp_c };
+            extras.push(Decl::Theorem {
+                name: nm,
+                level_params: Box::default(),
+                ty: p_c,
+                val,
+                all: vec![nm].into_boxed_slice(),
+            });
+        }
+        thm_arena.extra_theorems = extras;
+        thm_arena.finalize_readonly();
+        let owned_t = OwnedProgram::from_arena(&thm_arena, CheckPolicy::StrictArena, 4).unwrap();
+        let view_t = owned_t.view(&thm_arena);
+        let prim_t = Primitives::new(&view_t);
+        let mut slots_t: Vec<WorkerSlot> = (0..4).map(|_| WorkerSlot::new()).collect();
+        let res_t = run_theorems_with_slots(
+            &view_t,
+            &view_t.extra_theorems,
+            &prim_t,
+            &naturals,
+            &mut slots_t,
+            4,
+        );
+        assert!(res_t.is_err(), "bad extra theorem must fail");
+        for (i, slot) in slots_t.iter().enumerate() {
+            assert!(
+                slot.dirty,
+                "slot {i} must be marked dirty when run_theorems_with_slots returns Err"
+            );
+        }
     }
 }

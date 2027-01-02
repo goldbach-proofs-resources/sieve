@@ -256,6 +256,10 @@ impl<'a> Machine<'a> {
     /// `update`, and (on non-bigint GC) `closed`.
     #[cold]
     pub(super) fn gc(&mut self, ctrl: Control) -> Option<Control> {
+        if self.is_cancelled() {
+            self.cancelled = true;
+            return None;
+        }
         self.sparse_factors.invalidate();
         self.s.slab_sparse_cache.clear();
         self.s.last_dense_slab_id = u32::MAX;

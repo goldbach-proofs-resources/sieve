@@ -2146,10 +2146,7 @@ impl Check<'_> {
             if stack.len() as u32 + self.depth >= MAX_SEMANTIC_DEPTH {
                 return Err(self.semantic_depth_exceeded());
             }
-            self.steps += 1;
-            if self.steps >= self.budget {
-                return Err(V2Error::BudgetExhausted);
-            }
+            self.tick_step()?;
             let orig = cur;
             while let Val::Let(_, _, b) = self.node(cur) {
                 let m = self.h.slots[cur as usize].memo.ty;
@@ -2453,10 +2450,7 @@ impl Check<'_> {
             if stack.len() as u32 + self.depth >= MAX_SEMANTIC_DEPTH {
                 return Err(self.semantic_depth_exceeded());
             }
-            self.steps += 1;
-            if self.steps >= self.budget {
-                return Err(V2Error::BudgetExhausted);
-            }
+            self.tick_step()?;
 
             match goal {
                 IterGoal::Check(v, t) => {
@@ -2628,11 +2622,16 @@ impl Check<'_> {
                                                         }
                                                         let chain_len =
                                                             endo_nodes.len() - endo_start;
+                                                        let prev_steps = self.steps;
                                                         self.steps = self
                                                             .steps
                                                             .saturating_add(chain_len as u64);
                                                         if self.steps >= self.budget {
                                                             return Err(V2Error::BudgetExhausted);
+                                                        }
+                                                        if (prev_steps >> 14) != (self.steps >> 14)
+                                                        {
+                                                            self.check_heap_capacity_slow()?;
                                                         }
                                                         stack.push(Frame::EndoChain {
                                                             start: endo_start,

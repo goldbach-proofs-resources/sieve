@@ -497,13 +497,7 @@ impl Primitives {
         };
         let is_type0_sort = |e: E| {
             let node = p.expr(e);
-            if node.tag() != TAG_SORT {
-                return false;
-            }
-            matches!(
-                p.levels.get(node.b() as usize),
-                Some(crate::types::LevelNode::Succ(inner)) if inner.0 == 0
-            )
+            node.tag() == TAG_SORT && crate::level::src_level_eq_const(p.levels, &[], node.b(), 1)
         };
         let nat_canonical = (|| -> Option<()> {
             if nat == 0 || zero == 0 || succ == 0 {
@@ -678,7 +672,8 @@ impl Primitives {
             if head.tag() != TAG_CONST {
                 return None;
             }
-            let mut cur = p.get(head.a())?.ty;
+            let head_decl = p.get(head.a())?;
+            let mut cur = head_decl.ty;
             for _ in 0..args {
                 let h = p.expr(cur);
                 if h.tag() != TAG_PI {
@@ -687,7 +682,14 @@ impl Primitives {
                 cur = h.b();
             }
             let end = p.expr(cur);
-            (end.tag() == TAG_SORT && end.b() == 0).then_some(())
+            (end.tag() == TAG_SORT
+                && crate::level::src_level_eq_const(
+                    p.levels,
+                    p.decl_lists.get(head_decl.params),
+                    end.b(),
+                    0,
+                ))
+            .then_some(())
         })()
         .is_some();
 
@@ -1020,7 +1022,16 @@ impl Check<'_> {
         let ty2 = self.p.expr(ty1.b());
         if ty2.tag() != TAG_PI
             || self.p.expr(ty2.a()) != SrcExpr::new(TAG_BVAR, 0, 1)
-            || !self.src_is_sort_level(ty2.b(), 0)
+            || !{
+                let ret = self.p.expr(ty2.b());
+                ret.tag() == TAG_SORT
+                    && crate::level::src_level_eq_const(
+                        self.p.levels,
+                        self.p.decl_lists.get(ed.params),
+                        ret.b(),
+                        0,
+                    )
+            }
         {
             return None;
         }
@@ -1294,6 +1305,8 @@ impl Check<'_> {
             sub.in_speculate = self.in_speculate;
             sub.heap_cap = self.heap_cap;
             sub.budget = self.budget.saturating_sub(self.steps);
+            #[cfg(feature = "native-io")]
+            sub.set_cancel(self.cancel, self.cancel_bound);
             #[cfg(test)]
             {
                 sub.heap_cap_override = self.heap_cap_override;
@@ -3035,10 +3048,7 @@ impl Check<'_> {
             if frames.len() >= 1_048_576 {
                 return Err(V2Error::declined("nat reduction depth limit"));
             }
-            self.steps += 1;
-            if self.steps >= self.budget {
-                return Err(V2Error::BudgetExhausted);
-            }
+            self.tick_step()?;
 
             match work {
                 Work::ReduceNat { orig, nat_v } => {

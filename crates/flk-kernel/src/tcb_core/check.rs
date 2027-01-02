@@ -72,6 +72,16 @@ pub(crate) struct Check<'a> {
     /// Cold error side-channel populated ONLY on error paths (`V == 0` sentinel returns),
     /// allowing hot single-register `V` returns without `Result<V, V2Error>` tag shuffling.
     pub(crate) last_err: Option<V2Error>,
+    /// Cooperative parallel-worker cancellation signal: points to the scheduler's shared
+    /// `earliest_err: AtomicU32` and is polled ONLY on coarse periodic boundaries
+    /// (`check_heap_capacity_slow`, compute fuel chunks/GC) for zero hot-path overhead.
+    #[cfg(feature = "native-io")]
+    pub(crate) cancel: Option<&'a std::sync::atomic::AtomicU32>,
+    /// Declaration/entry index bound for this worker's current item: cancellation fires iff
+    /// `*cancel <= cancel_bound`, so an earlier failing declaration immediately cancels
+    /// dependent later workers without ever cancelling an earlier declaration.
+    #[cfg(feature = "native-io")]
+    pub(crate) cancel_bound: u32,
     #[cfg(test)]
     pub(crate) heap_cap_override: Option<usize>,
 }
@@ -130,9 +140,33 @@ impl<'a> Check<'a> {
             fvar_vals: None,
             heap_cap: usize::MAX,
             last_err: None,
+            #[cfg(feature = "native-io")]
+            cancel: None,
+            #[cfg(feature = "native-io")]
+            cancel_bound: u32::MAX,
             #[cfg(test)]
             heap_cap_override: None,
         }
+    }
+
+    #[cfg(feature = "native-io")]
+    #[inline(always)]
+    pub(crate) fn set_cancel(
+        &mut self,
+        earliest: Option<&'a std::sync::atomic::AtomicU32>,
+        bound: u32,
+    ) {
+        self.cancel = earliest;
+        self.cancel_bound = bound;
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        #[cfg(feature = "native-io")]
+        if let Some(earliest) = self.cancel {
+            return earliest.load(std::sync::atomic::Ordering::Relaxed) <= self.cancel_bound;
+        }
+        false
     }
 
     #[inline(always)]
@@ -1459,7 +1493,10 @@ impl<'a> Check<'a> {
 
     #[cold]
     #[inline(never)]
-    fn check_heap_capacity_slow(&self) -> R<()> {
+    pub(crate) fn check_heap_capacity_slow(&self) -> R<()> {
+        if self.is_cancelled() {
+            return Err(V2Error::CANCELLED);
+        }
         #[cfg(test)]
         if let Some(cap) = self.heap_cap_override {
             if self.h.slots.len() >= cap || self.h.args.len() >= cap || self.h.env.len() >= cap {
@@ -1811,6 +1848,9 @@ impl<'a> Check<'a> {
             | DeclKind::Rec(_) => self.declaration(first_decl),
         };
         if let Err(err) = res {
+            if err.is_cancelled() {
+                return Err(err);
+            }
             let name = self.p.display_name(first_decl.name);
             return Err(err.at(&name));
         }
@@ -1828,6 +1868,9 @@ impl<'a> Check<'a> {
         self.limit = self.p.decls.len() as u32;
         self.allow_partials = true;
         if let Err(err) = self.declaration_type_only(d) {
+            if err.is_cancelled() {
+                return Err(err);
+            }
             let name = self.p.display_name(d.name);
             return Err(err.at(&name));
         }
@@ -1845,6 +1888,9 @@ impl<'a> Check<'a> {
         self.limit = self.p.decls.len() as u32;
         self.allow_partials = true;
         if let Err(err) = self.declaration_body_only(d) {
+            if err.is_cancelled() {
+                return Err(err);
+            }
             let name = self.p.display_name(d.name);
             return Err(err.at(&name));
         }
@@ -1862,6 +1908,9 @@ impl<'a> Check<'a> {
         self.limit = self.p.decls.len() as u32;
         self.allow_partials = false;
         if let Err(err) = self.declaration(d) {
+            if err.is_cancelled() {
+                return Err(err);
+            }
             let name = self.p.display_name(d.name);
             return Err(err.at(&name));
         }
