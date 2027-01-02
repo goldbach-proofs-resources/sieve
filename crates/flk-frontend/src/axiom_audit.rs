@@ -725,32 +725,97 @@ pub fn collect_sorry_declarations_with_lazy(
     lazy_axioms: Option<&LazyAxiomTracker>,
     extra_theorems: &[Decl],
 ) -> Vec<String> {
+    collect_sorry_declarations_with_lazy_and_seeds(
+        arena,
+        name_to_decls,
+        scope_roots,
+        lazy_axioms,
+        extra_theorems,
+        None,
+    )
+}
+
+/// Like [`collect_sorry_declarations_with_lazy`], additionally seeding reverse reachability
+/// with pre-computed `sorry_declarations` names from cached modules whose theorem bodies were
+/// elided during incremental `.olean` verification, ensuring dirty dependents of cached sorry
+/// theorems remain 100% accurately flagged.
+pub fn collect_sorry_declarations_with_lazy_and_seeds(
+    arena: &GlobalArena,
+    name_to_decls: &FxHashMap<NameId, Vec<usize>>,
+    scope_roots: &[usize],
+    lazy_axioms: Option<&LazyAxiomTracker>,
+    extra_theorems: &[Decl],
+    extra_sorry_seeds: Option<&HashSet<String>>,
+) -> Vec<String> {
+    collect_sorry_declarations_with_lazy_and_seeds_opt_extras(
+        arena,
+        name_to_decls,
+        scope_roots,
+        lazy_axioms,
+        extra_theorems,
+        extra_sorry_seeds,
+        true,
+    )
+}
+
+/// Like [`collect_sorry_declarations_with_lazy_and_seeds`], additionally controlling whether
+/// `arena.extra_theorems` edges are included (used to distinguish primary-module sorry taint
+/// from re-exported `extra_theorem` sorry taint when attributing per-module cache certs).
+pub fn collect_sorry_declarations_with_lazy_and_seeds_opt_extras(
+    arena: &GlobalArena,
+    name_to_decls: &FxHashMap<NameId, Vec<usize>>,
+    scope_roots: &[usize],
+    lazy_axioms: Option<&LazyAxiomTracker>,
+    extra_theorems: &[Decl],
+    extra_sorry_seeds: Option<&HashSet<String>>,
+    include_arena_extras: bool,
+) -> Vec<String> {
+    let has_seeds = extra_sorry_seeds.is_some_and(|s| !s.is_empty());
     if arena.decls.is_empty()
         || scope_roots.is_empty()
-        || !arena_mentions_sorry_ax(arena, lazy_axioms)
+        || (!has_seeds && !arena_mentions_sorry_ax(arena, lazy_axioms))
     {
         return Vec::new();
     }
 
-    let mut sorry_ax_indices = Vec::new();
+    let mut sorry_seed_indices = Vec::new();
     let mut is_sorry_ax = vec![false; arena.decls.len()];
     for (idx, decl) in arena.decls.iter().enumerate() {
         let is_demoted = lazy_axioms.is_some_and(|la| la.demoted_theorem_slots.contains(&idx));
+        let mut is_root_sorry_ax = false;
         if !is_demoted {
             if let Decl::Axiom { name, .. } = decl {
                 if arena.format_name(*name) == "sorryAx" {
                     is_sorry_ax[idx] = true;
-                    sorry_ax_indices.push(idx);
+                    is_root_sorry_ax = true;
+                    sorry_seed_indices.push(idx);
+                }
+            }
+        }
+        if !is_root_sorry_ax {
+            if let Some(seeds) = extra_sorry_seeds {
+                if seeds.contains(&arena.format_name(decl.name())) {
+                    sorry_seed_indices.push(idx);
                 }
             }
         }
     }
-    if sorry_ax_indices.is_empty() {
+    if sorry_seed_indices.is_empty() {
         return Vec::new();
     }
 
     let mut extra_theorems_by_name: FxHashMap<NameId, Vec<(ExprId, ExprId)>> = FxHashMap::default();
-    for extra in arena.extra_theorems.iter().chain(extra_theorems.iter()) {
+    if include_arena_extras {
+        for extra in &arena.extra_theorems {
+            if let Decl::Theorem { name, ty, val, .. } = extra {
+                extra_theorems_by_name
+                    .entry(*name)
+                    .or_default()
+                    .push((*ty, *val));
+            }
+        }
+    }
+    for extra in extra_theorems {
         if let Decl::Theorem { name, ty, val, .. } = extra {
             extra_theorems_by_name
                 .entry(*name)
@@ -885,7 +950,7 @@ pub fn collect_sorry_declarations_with_lazy(
 
     let mut reaches_sorry = vec![false; arena.decls.len()];
     let mut queue = Vec::new();
-    for &s_idx in &sorry_ax_indices {
+    for &s_idx in &sorry_seed_indices {
         reaches_sorry[s_idx] = true;
         queue.push(s_idx);
     }

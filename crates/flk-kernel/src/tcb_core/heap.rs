@@ -714,8 +714,7 @@ impl Heap {
         )
     }
 
-    #[cfg(any(test, feature = "native-io"))]
-    #[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn for_workers(workers: usize) -> Self {
         Self::for_program_workers_with_budget(0, 0, workers, 0)
     }

@@ -35,7 +35,6 @@ pub(super) struct RemapResult {
     pub(super) start: usize,
     pub(super) first_block: usize,
     pub(super) has_duplicates: bool,
-    pub(super) axiom_upgrades: usize,
 }
 
 #[inline]
@@ -394,19 +393,15 @@ impl RemapBuf {
         let src_decls = std::mem::take(&mut src.decls);
         reserve_tight(&mut dst.decls, src_decls.len(), 65_536);
         let mut has_duplicates = false;
-        let mut axiom_upgrades = 0usize;
         for mut d in src_decls {
             self.remap_decl(&mut d);
             let id = DeclId(dst.decls.len() as u32);
-            if let Some(&existing_id) = dst.decl_by_name.get(&d.name()) {
-                has_duplicates = true;
-                if matches!(dst.decls[existing_id.0 as usize], Decl::Axiom { .. })
-                    && matches!(d, Decl::Theorem { .. })
-                {
-                    axiom_upgrades += 1;
-                }
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                dst.decl_by_name.entry(d.name())
+            {
+                entry.insert(id);
             } else {
-                dst.decl_by_name.insert(d.name(), id);
+                has_duplicates = true;
             }
             dst.decls.push(d);
         }
@@ -436,7 +431,6 @@ impl RemapBuf {
             start,
             first_block,
             has_duplicates,
-            axiom_upgrades,
         })
     }
 

@@ -241,6 +241,7 @@ fn format_json_report_includes_policy_modules_and_safe_floats() {
         verifier_flags: &[],
         load_summary: None,
         lazy_stats: None,
+        olean_cache_stats: None,
         stats: &stats,
         total_wall: Duration::from_millis(25),
         rss_mib: f64::NEG_INFINITY,
@@ -294,6 +295,7 @@ fn format_json_report_includes_policy_modules_and_safe_floats() {
         verifier_flags: &[],
         load_summary: None,
         lazy_stats: None,
+        olean_cache_stats: None,
         stats: &stats,
         total_wall: Duration::ZERO,
         rss_mib: -1.0,
@@ -350,6 +352,7 @@ fn format_json_report_includes_policy_modules_and_safe_floats() {
         verifier_flags: &[],
         load_summary: None,
         lazy_stats: Some(&lazy_meta),
+        olean_cache_stats: None,
         stats: &stats,
         total_wall: Duration::from_millis(50),
         rss_mib: 128.5,
@@ -752,6 +755,7 @@ fn build_receipt_taint_rules_cover_all_sources_and_clean_verified() {
         verifier_flags: &[],
         load_summary: None,
         lazy_stats: None,
+        olean_cache_stats: None,
         stats: &clean_stats,
         total_wall: Duration::from_millis(12),
         rss_mib: 4.0,
@@ -2343,4 +2347,74 @@ fn issue574_serve_kproof_per_request_memory_quota_declines_and_rolls_back() {
     let resp_ok = ok_backend.check_kproof(&req_ok);
     ok_backend.rollback_after_check();
     assert_eq!(resp_ok.outcome, CheckOutcome::Accepted, "{resp_ok:?}");
+}
+
+#[test]
+fn parse_args_olean_cache_validation_and_conflicts() {
+    let ok = parse_args_from(
+        ["--olean", "Init.Core", "--olean-cache", "/tmp/cache"]
+            .into_iter()
+            .map(String::from),
+    )
+    .expect("valid --olean-cache");
+    assert_eq!(ok.olean_cache.as_deref(), Some("/tmp/cache"));
+
+    let ok_inline = parse_args_from(
+        ["lake", "--olean-cache=/tmp/lake-cache"]
+            .into_iter()
+            .map(String::from),
+    )
+    .expect("valid lake --olean-cache=");
+    assert!(ok_inline.lake_mode);
+    assert_eq!(ok_inline.olean_cache.as_deref(), Some("/tmp/lake-cache"));
+
+    // Duplicate --olean-cache
+    assert!(parse_args_from(
+        [
+            "--olean",
+            "Init",
+            "--olean-cache",
+            "/tmp/a",
+            "--olean-cache",
+            "/tmp/b",
+        ]
+        .into_iter()
+        .map(String::from),
+    )
+    .is_err());
+
+    // Missing --olean / lake
+    assert!(parse_args_from(["--olean-cache", "/tmp/c"].into_iter().map(String::from)).is_err());
+
+    // Conflicts with NDJSON, --snapshot-in, --sandbox-strict, --serve-kproof, --diff-receipt
+    for bad in [
+        vec!["--olean-cache", "/tmp/c", "in.ndjson"],
+        vec!["--snapshot-in", "a.flksnap", "--olean-cache", "/tmp/c"],
+        vec![
+            "--olean",
+            "Init",
+            "--sandbox-strict",
+            "--olean-cache",
+            "/tmp/c",
+        ],
+        vec![
+            "--olean",
+            "Init",
+            "--serve-kproof",
+            "--olean-cache",
+            "/tmp/c",
+        ],
+        vec![
+            "--diff-receipt",
+            "a.json",
+            "b.json",
+            "--olean-cache",
+            "/tmp/c",
+        ],
+    ] {
+        assert!(
+            parse_args_from(bad.into_iter().map(String::from)).is_err(),
+            "expected parse error"
+        );
+    }
 }

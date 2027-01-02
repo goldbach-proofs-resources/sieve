@@ -28,6 +28,7 @@ use super::{
 };
 use crate::arena::intern::{GlobalArena, InductiveBlockSpan};
 use crate::arena::names::{CompactNames, NameRef};
+use crate::parse::reexport::{ExtraTheoremOrigin, ModuleAncestors};
 use crate::types::*;
 use flk_ir::src_ir::{
     ExprStore, SrcNode, HIGH_USE, MAX_28BIT, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64,
@@ -135,6 +136,13 @@ pub struct LazyClosureSummary {
     pub peak_expr_nodes: usize,
     pub retained_expr_nodes: usize,
     pub total_exprs_reclaimed: usize,
+    pub cross_module_upgrades: usize,
+    pub extra_theorems_count: usize,
+    pub extra_theorem_origins: Vec<ExtraTheoremOrigin>,
+    pub has_cross_module_axiom_collision: bool,
+    pub has_non_ancestor_extra_theorems: bool,
+    pub load_order: Vec<String>,
+    pub module_imports: Vec<Vec<String>>,
     pub discovery_time: Duration,
     pub loading_time: Duration,
     pub elapsed: Duration,
@@ -351,6 +359,7 @@ struct PersistShard {
     ind_v320_flags: Vec<(NameId, u8)>,
     format_version: Option<Box<str>>,
     decls: Vec<Decl>,
+    decl_origins: Vec<(u32, usize)>,
     inductive_blocks: Vec<InductiveBlockSpan>,
 }
 
@@ -773,6 +782,7 @@ struct LazyChunkBuilder {
     ind_v320_flags: Vec<(NameId, u8)>,
     format_version: Option<Box<str>>,
     decls: Vec<Decl>,
+    decl_origins: Vec<(u32, usize)>,
     inductive_blocks: Vec<InductiveBlockSpan>,
 
     // Proof-tail accumulation using temporary `TAIL_TAG` / `TAIL_LEVEL_TAG` encoding,
@@ -813,6 +823,7 @@ impl LazyChunkBuilder {
             ind_v320_flags: Vec::new(),
             format_version: None,
             decls: Vec::new(),
+            decl_origins: Vec::new(),
             inductive_blocks: Vec::new(),
             tail_name_nodes: Vec::new(),
             tail_name_bytes: String::new(),
@@ -2014,6 +2025,7 @@ impl LazyChunkBuilder {
             ind_v320_flags: self.ind_v320_flags,
             format_version: self.format_version,
             decls: self.decls,
+            decl_origins: self.decl_origins,
             inductive_blocks: self.inductive_blocks,
         };
 
@@ -2198,13 +2210,18 @@ fn decode_module_into_chunk(
 }
 
 fn decode_lazy_chunk(
+    base_mod_idx: usize,
     chunk_entries: &[LazyModuleEntry],
     include_private: bool,
     collect_digests: bool,
     scratch: &mut LazySplitScratch,
 ) -> Result<DecodedLazyModule> {
     let mut builder = LazyChunkBuilder::new();
-    for entry in chunk_entries {
+    for (offset, entry) in chunk_entries.iter().enumerate() {
+        let decl_start = builder.decls.len() as u32;
+        builder
+            .decl_origins
+            .push((decl_start, base_mod_idx + offset));
         decode_module_into_chunk(
             entry,
             include_private,
@@ -2373,6 +2390,7 @@ fn lazy_expr_eq(arena: &GlobalArena, a: ExprId, b: ExprId) -> bool {
 
 struct PendingTheoremProof {
     shard_idx: usize,
+    read_mod: Option<usize>,
     name: NameId,
     level_params: Box<[NameId]>,
     ty: ExprId,
@@ -2499,6 +2517,8 @@ struct StageWaveOutcome {
     pending_proofs: Vec<PendingTheoremProof>,
     has_merge_dups: bool,
     needs_wave_topo: bool,
+    cross_module_upgrades: usize,
+    has_cross_module_axiom_collision: bool,
 }
 
 /// Phase A shared by single-phase and two-phase lazy loaders:
@@ -2512,6 +2532,8 @@ fn stage_wave_persistent(
     shards: &mut [DecodedLazyModule],
     arena: &mut GlobalArena,
     verified_theorem_all: &VerifiedTheoremAll,
+    mut decl_origin_by_name: Option<&mut FxHashMap<NameId, usize>>,
+    mut decl_extra_owners: Option<&mut FxHashMap<NameId, Vec<usize>>>,
 ) -> Result<StageWaveOutcome> {
     let mut pending_theorem_all = VerifiedTheoremAll::default();
     let mut total_p_exprs = 0usize;
@@ -2610,6 +2632,8 @@ fn stage_wave_persistent(
     let mut wave_theorem_origin: FxHashSet<NameId> = FxHashSet::default();
     let mut has_merge_dups = false;
     let mut needs_wave_topo = false;
+    let mut cross_module_upgrades = 0usize;
+    let mut has_cross_module_axiom_collision = false;
 
     for (shard_idx, shard) in shards.iter_mut().enumerate() {
         let mut persist = shard.persist.take().ok_or_else(|| {
@@ -2672,7 +2696,35 @@ fn stage_wave_persistent(
         let name_map = &shard.name_map;
         let mut had_theorem = false;
         let mut boundaries = Vec::with_capacity(persist.decls.len() + 1);
-        for d in persist.decls {
+        let decl_origins = persist.decl_origins;
+        let mut origin_cursor = 0usize;
+        for (local_idx, d) in persist.decls.into_iter().enumerate() {
+            while origin_cursor + 1 < decl_origins.len()
+                && (decl_origins[origin_cursor + 1].0 as usize) <= local_idx
+            {
+                origin_cursor += 1;
+            }
+            let cur_mod_idx = decl_origins.get(origin_cursor).map(|&(_, m)| m);
+            if let (Some(origin_map), Some(mod_idx)) =
+                (decl_origin_by_name.as_deref_mut(), cur_mod_idx)
+            {
+                let r_name = name_map[d.name().0 as usize];
+                match origin_map.entry(r_name) {
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert(mod_idx);
+                    }
+                    std::collections::hash_map::Entry::Occupied(o) => {
+                        if *o.get() != mod_idx && matches!(d, Decl::Theorem { .. }) {
+                            if let Some(extra_map) = decl_extra_owners.as_deref_mut() {
+                                let owners = extra_map.entry(r_name).or_default();
+                                if !owners.contains(&mod_idx) {
+                                    owners.push(mod_idx);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             boundaries.push(arena.num_decls() as u32);
             match d {
                 Decl::Theorem {
@@ -2713,12 +2765,16 @@ fn stage_wave_persistent(
                                     arena.format_name(r_name),
                                 ));
                             }
-                        } else if !wave_theorem_origin.contains(&r_name) && r_all.is_some() {
-                            // Upgrading a real public Axiom requires `all == [name]`.
-                            return Err(KernelError::new(
-                                "olean_duplicate_constant",
-                                arena.format_name(r_name),
-                            ));
+                        } else if !wave_theorem_origin.contains(&r_name) {
+                            if r_all.is_some() {
+                                // Upgrading a real public Axiom requires `all == [name]`.
+                                return Err(KernelError::new(
+                                    "olean_duplicate_constant",
+                                    arena.format_name(r_name),
+                                ));
+                            }
+                            cross_module_upgrades += 1;
+                            has_cross_module_axiom_collision = true;
                         }
                     } else {
                         // Push proof-stripped persistent stub before checkpoint!
@@ -2732,6 +2788,7 @@ fn stage_wave_persistent(
                     }
                     pending_proofs.push(PendingTheoremProof {
                         shard_idx,
+                        read_mod: cur_mod_idx,
                         name: r_name,
                         level_params,
                         ty: r_ty,
@@ -2775,6 +2832,7 @@ fn stage_wave_persistent(
                                     arena.format_name(r_name),
                                 ));
                             }
+                            has_cross_module_axiom_collision = true;
                         } else {
                             arena.push_decl(Decl::Axiom {
                                 name: r_name,
@@ -2786,6 +2844,7 @@ fn stage_wave_persistent(
                     } else {
                         if let Some(existing) = arena.get_decl_id(r_name) {
                             has_merge_dups = true;
+                            has_cross_module_axiom_collision = true;
                             if matches!(arena.get_decl(existing), Decl::Axiom { .. }) {
                                 needs_wave_topo = true;
                             }
@@ -2944,6 +3003,8 @@ fn stage_wave_persistent(
         pending_proofs,
         has_merge_dups,
         needs_wave_topo,
+        cross_module_upgrades,
+        has_cross_module_axiom_collision,
     })
 }
 
@@ -2960,6 +3021,11 @@ fn materialize_wave_proofs(
     materialized_slots: Option<&mut Vec<usize>>,
     upgraded_base_slots: Option<&mut Vec<usize>>,
     extra_theorems: &mut Vec<Decl>,
+    decl_origin_by_name: Option<&FxHashMap<NameId, usize>>,
+    decl_extra_owners: Option<&FxHashMap<NameId, Vec<usize>>>,
+    module_ancestors: Option<&ModuleAncestors>,
+    extra_theorem_origins: &mut Vec<ExtraTheoremOrigin>,
+    has_non_ancestor_extra_theorems: &mut bool,
 ) -> Result<()> {
     let mut materialized_slots = materialized_slots;
     let mut upgraded_base_slots = upgraded_base_slots;
@@ -3146,8 +3212,33 @@ fn materialize_wave_proofs(
                         None => cur_all.as_ref() == [pt.name],
                     }
             );
-            if !same_as_materialized {
-                let already_queued = extra_theorems.iter().any(|ex| {
+            let first_mod_opt = decl_origin_by_name.and_then(|m| m.get(&pt.name).copied());
+            let is_ancestor = match (first_mod_opt, pt.read_mod, module_ancestors) {
+                (Some(fm), Some(rm), Some(anc)) => anc.is_ancestor(fm, rm),
+                _ => false,
+            };
+            if same_as_materialized {
+                if let (Some(rm), Some(origins), Some(extra_owners), Some(anc)) = (
+                    pt.read_mod,
+                    decl_origin_by_name,
+                    decl_extra_owners,
+                    module_ancestors,
+                ) {
+                    let prims = crate::parse::reexport::ImplicitPrimNames::from_arena(arena);
+                    if !crate::parse::reexport::decl_refs_within_ancestors(
+                        arena,
+                        &prims,
+                        &arena.decls[slot],
+                        origins,
+                        extra_owners,
+                        anc,
+                        rm,
+                    ) {
+                        *has_non_ancestor_extra_theorems = true;
+                    }
+                }
+            } else {
+                let existing_pos = extra_theorems.iter().position(|ex| {
                     matches!(
                         ex,
                         Decl::Theorem {
@@ -3166,15 +3257,95 @@ fn materialize_wave_proofs(
                             }
                     )
                 });
-                if !already_queued {
-                    let thm_all = pt.all.unwrap_or_else(|| Box::new([pt.name]));
-                    extra_theorems.push(Decl::Theorem {
-                        name: pt.name,
-                        level_params: pt.level_params,
-                        ty: pt.ty,
-                        val: r_val,
-                        all: thm_all,
-                    });
+                match existing_pos {
+                    None => {
+                        let thm_all = pt.all.unwrap_or_else(|| Box::new([pt.name]));
+                        let extra_decl = Decl::Theorem {
+                            name: pt.name,
+                            level_params: pt.level_params,
+                            ty: pt.ty,
+                            val: r_val,
+                            all: thm_all,
+                        };
+                        if !is_ancestor {
+                            let safe_sibling = match (
+                                pt.read_mod,
+                                decl_origin_by_name,
+                                decl_extra_owners,
+                                module_ancestors,
+                            ) {
+                                (Some(rm), Some(origins), Some(extra_owners), Some(anc)) => {
+                                    let prims =
+                                        crate::parse::reexport::ImplicitPrimNames::from_arena(
+                                            arena,
+                                        );
+                                    crate::parse::reexport::decl_refs_within_ancestors(
+                                        arena,
+                                        &prims,
+                                        &extra_decl,
+                                        origins,
+                                        extra_owners,
+                                        anc,
+                                        rm,
+                                    )
+                                }
+                                _ => false,
+                            };
+                            if !safe_sibling {
+                                *has_non_ancestor_extra_theorems = true;
+                            }
+                        }
+                        extra_theorems.push(extra_decl);
+                        if let (Some(rm), Some(fm)) = (pt.read_mod, first_mod_opt) {
+                            extra_theorem_origins.push(ExtraTheoremOrigin {
+                                read_mod: rm,
+                                first_mod: fm,
+                                is_ancestor,
+                            });
+                        } else {
+                            *has_non_ancestor_extra_theorems = true;
+                        }
+                    }
+                    Some(pos) => {
+                        let safe_dedup = match (
+                            extra_theorem_origins.get(pos),
+                            extra_theorems.get(pos),
+                            pt.read_mod,
+                            decl_origin_by_name,
+                            decl_extra_owners,
+                            module_ancestors,
+                        ) {
+                            (Some(prev), _, Some(rm), _, _, Some(anc))
+                                if anc.is_ancestor(prev.read_mod, rm) =>
+                            {
+                                true
+                            }
+                            (
+                                _,
+                                Some(ex_decl),
+                                Some(rm),
+                                Some(origins),
+                                Some(extra_owners),
+                                Some(anc),
+                            ) => {
+                                let prims =
+                                    crate::parse::reexport::ImplicitPrimNames::from_arena(arena);
+                                crate::parse::reexport::decl_refs_within_ancestors(
+                                    arena,
+                                    &prims,
+                                    ex_decl,
+                                    origins,
+                                    extra_owners,
+                                    anc,
+                                    rm,
+                                )
+                            }
+                            _ => false,
+                        };
+                        if !safe_dedup {
+                            *has_non_ancestor_extra_theorems = true;
+                        }
+                    }
                 }
             }
         }
@@ -3201,6 +3372,7 @@ where
         options,
         num_threads,
         None,
+        None,
         false,
         |arena, stage| match stage {
             LazyWaveStage::Durable(_) => Ok(()),
@@ -3223,7 +3395,16 @@ pub fn load_closure_lazy_with_two_phase_hooks<F>(
 where
     F: FnMut(&GlobalArena, LazyWaveStage<'_>) -> Result<()>,
 {
-    load_closure_lazy_core(search, entries, options, num_threads, None, true, on_stage)
+    load_closure_lazy_core(
+        search,
+        entries,
+        options,
+        num_threads,
+        None,
+        None,
+        true,
+        on_stage,
+    )
 }
 
 /// Two-phase streaming wave loader that also optionally collects exact SHA-256 digests of every
@@ -3245,6 +3426,33 @@ where
         options,
         num_threads,
         digests,
+        None,
+        true,
+        on_stage,
+    )
+}
+
+/// Two-phase streaming wave loader additionally capturing exact `NameId -> load_order index`
+/// declaration ownership for cold `--lazy-proofs --olean-cache <DIR>` certificate generation.
+pub fn load_closure_lazy_with_two_phase_hooks_digests_and_origins<F>(
+    search: &OleanSearchPath,
+    entries: &[impl AsRef<str>],
+    options: &LazyLoadOptions,
+    num_threads: usize,
+    digests: Option<&mut Vec<LoadedInputDigest>>,
+    decl_origin_by_name: Option<&mut FxHashMap<NameId, usize>>,
+    on_stage: F,
+) -> Result<(GlobalArena, LazyClosureSummary)>
+where
+    F: FnMut(&GlobalArena, LazyWaveStage<'_>) -> Result<()>,
+{
+    load_closure_lazy_core(
+        search,
+        entries,
+        options,
+        num_threads,
+        digests,
+        decl_origin_by_name,
         true,
         on_stage,
     )
@@ -3262,12 +3470,14 @@ where
 ///   low-contention cap;
 /// - at wave boundaries, any remaining chunks of wave `i + 1` are finished cooperatively at full
 ///   parallelism by all workers + the main thread, eliminating single-core prefetch tails.
+#[allow(clippy::too_many_arguments)]
 fn load_closure_lazy_core<F>(
     search: &OleanSearchPath,
     entries: &[impl AsRef<str>],
     options: &LazyLoadOptions,
     num_threads: usize,
     mut digests: Option<&mut Vec<LoadedInputDigest>>,
+    mut decl_origin_by_name: Option<&mut FxHashMap<NameId, usize>>,
     two_phase: bool,
     mut on_stage: F,
 ) -> Result<(GlobalArena, LazyClosureSummary)>
@@ -3286,9 +3496,16 @@ where
     let mut summary = LazyClosureSummary {
         modules: plan.load_order.len(),
         waves: waves.len(),
+        load_order: plan.load_order.iter().map(|e| e.name.clone()).collect(),
+        module_imports: plan.load_order.iter().map(|e| e.imports.clone()).collect(),
         discovery_time: plan.discovery_time,
         ..LazyClosureSummary::default()
     };
+
+    let module_ancestors = decl_origin_by_name
+        .as_ref()
+        .map(|_| ModuleAncestors::build(&summary.load_order, |i| &summary.module_imports[i]));
+    let mut decl_extra_owners: FxHashMap<NameId, Vec<usize>> = FxHashMap::default();
 
     if waves.is_empty() {
         summary.elapsed = total_start.elapsed();
@@ -3308,6 +3525,9 @@ where
         arena: &mut GlobalArena,
         verified_theorem_all: &mut VerifiedTheoremAll,
         digests: &mut Option<&mut Vec<LoadedInputDigest>>,
+        decl_origin_by_name: &mut Option<&mut FxHashMap<NameId, usize>>,
+        decl_extra_owners: &mut FxHashMap<NameId, Vec<usize>>,
+        module_ancestors: Option<&ModuleAncestors>,
         summary: &mut LazyClosureSummary,
         hook_time: &mut Duration,
         on_stage: &mut F,
@@ -3331,11 +3551,26 @@ where
 
         // Phase A: Bulk-append pre-split persistent shards & drop them immediately BEFORE
         // `merge_reexports`, `topo_sort_arena_range`, and Phase A2 `verify_wave_durable`.
-        let staged = stage_wave_persistent(&mut shards, arena, verified_theorem_all)?;
+        let track_origins = decl_origin_by_name.is_some();
+        let staged = stage_wave_persistent(
+            &mut shards,
+            arena,
+            verified_theorem_all,
+            decl_origin_by_name.as_deref_mut(),
+            track_origins.then_some(decl_extra_owners),
+        )?;
+        summary.cross_module_upgrades += staged.cross_module_upgrades;
+        summary.has_cross_module_axiom_collision |= staged.has_cross_module_axiom_collision;
         let pending_proofs = staged.pending_proofs;
 
         if staged.has_merge_dups {
+            let extras_before = arena.extra_theorems.len();
             merge_reexports(arena, wave_decl_start, wave_block_start)?;
+            let added_merge_extras = arena.extra_theorems.len().saturating_sub(extras_before);
+            if added_merge_extras > 0 {
+                summary.extra_theorems_count += added_merge_extras;
+                summary.has_non_ancestor_extra_theorems = true;
+            }
         }
         if two_phase {
             if staged.needs_wave_topo {
@@ -3365,6 +3600,8 @@ where
         let mut undo_slots: Vec<UndoTheoremSlot> = Vec::with_capacity(pending_proofs.len());
         let mut materialized_slots: Vec<usize> = Vec::with_capacity(pending_proofs.len());
         let mut extra_theorems: Vec<Decl> = Vec::new();
+        let mut wave_extra_origins: Vec<ExtraTheoremOrigin> = Vec::new();
+        let mut wave_has_non_ancestor_extras = false;
         let mut upgraded_base_slots: Vec<usize> = Vec::new();
         materialize_wave_proofs(
             pending_proofs,
@@ -3376,10 +3613,22 @@ where
             two_phase.then_some(&mut materialized_slots),
             (!two_phase).then_some(&mut upgraded_base_slots),
             &mut extra_theorems,
+            decl_origin_by_name.as_deref(),
+            decl_origin_by_name.is_some().then_some(&*decl_extra_owners),
+            module_ancestors,
+            &mut wave_extra_origins,
+            &mut wave_has_non_ancestor_extras,
         )?;
 
         // Release all decoded wave shards BEFORE theorem verification runs!
         drop(shards);
+        summary.extra_theorems_count += extra_theorems.len();
+        summary.has_non_ancestor_extra_theorems |= wave_has_non_ancestor_extras;
+        if module_ancestors.is_some() {
+            summary
+                .extra_theorem_origins
+                .extend_from_slice(&wave_extra_origins);
+        }
 
         let exprs_peak_in_wave = arena.num_exprs();
         if exprs_peak_in_wave > summary.peak_expr_nodes {
@@ -3438,6 +3687,65 @@ where
             }
         };
 
+        // Before Phase-D rollback discards wave theorem bodies, verify that every materialized
+        // theorem body and every wave `extra_theorem` only references constants within its owning
+        // module's transitive imports (`ancestors[owner]`), defeating cross-sibling axiom/constant
+        // laundering into standalone intermediate `.cert`s under cold `--lazy-proofs`.
+        if verify_res.is_ok() && summary.modules > 1 && !summary.has_non_ancestor_extra_theorems {
+            if let (Some(origins), Some(anc)) = (decl_origin_by_name.as_deref(), module_ancestors) {
+                let prims = crate::parse::reexport::ImplicitPrimNames::from_arena(arena);
+                let mut visited = crate::parse::reexport::SparseExprVisited::default();
+                let mut all_within_anc = true;
+                for u in &undo_slots {
+                    let decl = &arena.decls[u.slot];
+                    let Some(&primary_owner) = origins.get(&decl.name()) else {
+                        all_within_anc = false;
+                        break;
+                    };
+                    visited.clear();
+                    if !crate::parse::reexport::decl_refs_within_ancestors_with_visited(
+                        arena,
+                        &prims,
+                        decl,
+                        origins,
+                        decl_extra_owners,
+                        anc,
+                        primary_owner,
+                        &mut visited,
+                    ) {
+                        all_within_anc = false;
+                        break;
+                    }
+                }
+                if all_within_anc {
+                    if wave_extra_origins.len() != extra_theorems.len() {
+                        all_within_anc = false;
+                    } else {
+                        for (ex_idx, ex) in extra_theorems.iter().enumerate() {
+                            let orig = wave_extra_origins[ex_idx];
+                            visited.clear();
+                            if !crate::parse::reexport::decl_refs_within_ancestors_with_visited(
+                                arena,
+                                &prims,
+                                ex,
+                                origins,
+                                decl_extra_owners,
+                                anc,
+                                orig.read_mod,
+                                &mut visited,
+                            ) {
+                                all_within_anc = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !all_within_anc {
+                    summary.has_non_ancestor_extra_theorems = true;
+                }
+            }
+        }
+
         // Phase D: Unconditionally demote verified theorems back to proof-stripped stubs & reclaim!
         drop(extra_theorems);
         let theorems_materialized = undo_slots.len();
@@ -3472,10 +3780,16 @@ where
     if threads <= 1 {
         let mut scratch = LazySplitScratch::default();
         for (wave_index, range) in waves.iter().cloned().enumerate() {
+            let base_mod_idx = range.start;
             let wave_entries = &plan.load_order[range];
             let wave_mod_names: Vec<String> = wave_entries.iter().map(|e| e.name.clone()).collect();
-            let chunk =
-                decode_lazy_chunk(wave_entries, include_private, collect_digests, &mut scratch)?;
+            let chunk = decode_lazy_chunk(
+                base_mod_idx,
+                wave_entries,
+                include_private,
+                collect_digests,
+                &mut scratch,
+            )?;
             execute_wave_body(
                 wave_index,
                 &wave_mod_names,
@@ -3484,6 +3798,9 @@ where
                 &mut arena,
                 &mut verified_theorem_all,
                 &mut digests,
+                &mut decl_origin_by_name,
+                &mut decl_extra_owners,
+                module_ancestors.as_ref(),
                 &mut summary,
                 &mut hook_time,
                 &mut on_stage,
@@ -3610,17 +3927,23 @@ where
                         let cidx = p.next_chunk;
                         p.next_chunk += 1;
                         let rel = &p.chunk_ranges[cidx];
-                        let abs = (p.wave_offset + rel.start)..(p.wave_offset + rel.end);
-                        Some((cidx, &all_entries[abs]))
+                        let abs_start = p.wave_offset + rel.start;
+                        let abs = abs_start..(p.wave_offset + rel.end);
+                        Some((cidx, abs_start, &all_entries[abs]))
                     } else {
                         None
                     }
                 };
-                let Some((cidx, chunk_entries)) = claimed else {
+                let Some((cidx, abs_start, chunk_entries)) = claimed else {
                     return Ok(());
                 };
-                let res =
-                    decode_lazy_chunk(chunk_entries, include_private, collect_digests, scratch);
+                let res = decode_lazy_chunk(
+                    abs_start,
+                    chunk_entries,
+                    include_private,
+                    collect_digests,
+                    scratch,
+                );
                 let mut p = pool.lock().map_err(|_| {
                     KernelError::new("olean_io", "lazy wave decode pool lock poisoned")
                 })?;
@@ -3763,9 +4086,9 @@ where
                                     p.next_chunk += 1;
                                     p.active_bg_workers += 1;
                                     let rel = &p.chunk_ranges[cidx];
-                                    let abs =
-                                        (p.wave_offset + rel.start)..(p.wave_offset + rel.end);
-                                    break Some((cidx, &all_entries[abs], p.wave_gen));
+                                    let abs_start = p.wave_offset + rel.start;
+                                    let abs = abs_start..(p.wave_offset + rel.end);
+                                    break Some((cidx, abs_start, &all_entries[abs], p.wave_gen));
                                 }
                                 p = match cv_ref.wait(p) {
                                     Ok(g) => g,
@@ -3773,12 +4096,13 @@ where
                                 };
                             }
                         };
-                        let Some((cidx, chunk_entries, gen)) = task else {
+                        let Some((cidx, abs_start, chunk_entries, gen)) = task else {
                             guard.armed = false;
                             return;
                         };
                         guard.in_chunk = true;
                         let res = decode_lazy_chunk(
+                            abs_start,
                             chunk_entries,
                             include_private,
                             collect_digests,
@@ -3831,6 +4155,9 @@ where
                         &mut arena,
                         &mut verified_theorem_all,
                         &mut digests,
+                        &mut decl_origin_by_name,
+                        &mut decl_extra_owners,
+                        module_ancestors.as_ref(),
                         &mut summary,
                         &mut hook_time,
                         &mut on_stage,
@@ -3860,6 +4187,72 @@ where
             Ok(())
         });
         loop_res?;
+    }
+
+    // Verify all surviving durable declarations (Axiom, Def, Opaque, Quot, Inductive,
+    // Constructor, Recursor, and stripped theorem types) only reference constants within
+    // their owning module's transitive imports before returning.
+    if summary.modules > 1 && !summary.has_non_ancestor_extra_theorems {
+        if let (Some(origins), Some(anc)) =
+            (decl_origin_by_name.as_deref(), module_ancestors.as_ref())
+        {
+            let n = summary.modules;
+            let mut decls_by_owner: Vec<Vec<usize>> = vec![Vec::new(); n];
+            let mut missing_owner = false;
+            for (idx, decl) in arena.decls.iter().enumerate() {
+                if let Some(&owner) = origins.get(&decl.name()) {
+                    if owner < n {
+                        decls_by_owner[owner].push(idx);
+                    } else {
+                        missing_owner = true;
+                        break;
+                    }
+                } else {
+                    missing_owner = true;
+                    break;
+                }
+                if let Some(extra_mods) = decl_extra_owners.get(&decl.name()) {
+                    for &em in extra_mods {
+                        if em < n {
+                            decls_by_owner[em].push(idx);
+                        } else {
+                            missing_owner = true;
+                            break;
+                        }
+                    }
+                    if missing_owner {
+                        break;
+                    }
+                }
+            }
+            if missing_owner {
+                summary.has_non_ancestor_extra_theorems = true;
+            } else {
+                let prims = crate::parse::reexport::ImplicitPrimNames::from_arena(&arena);
+                let mut visited = crate::parse::reexport::SparseExprVisited::default();
+                'owner_loop: for (owner_mod, slots) in decls_by_owner.iter().enumerate() {
+                    if slots.is_empty() {
+                        continue;
+                    }
+                    visited.clear();
+                    for &slot in slots {
+                        if !crate::parse::reexport::decl_refs_within_ancestors_with_visited(
+                            &arena,
+                            &prims,
+                            &arena.decls[slot],
+                            origins,
+                            &decl_extra_owners,
+                            anc,
+                            owner_mod,
+                            &mut visited,
+                        ) {
+                            summary.has_non_ancestor_extra_theorems = true;
+                            break 'owner_loop;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     summary.total_decls = arena.num_decls();
@@ -4074,7 +4467,7 @@ mod tests {
 
         let verified = VerifiedTheoremAll::default();
         let mut shards = vec![chunk];
-        let staged = stage_wave_persistent(&mut shards, &mut dst, &verified).unwrap();
+        let staged = stage_wave_persistent(&mut shards, &mut dst, &verified, None, None).unwrap();
         assert!(!staged.has_merge_dups);
         assert!(!staged.needs_wave_topo);
         assert_eq!(staged.pending_proofs.len(), 1);
@@ -4084,6 +4477,8 @@ mod tests {
         let mut undo = Vec::new();
         let mut mat = Vec::new();
         let mut extra = Vec::new();
+        let mut extra_origins = Vec::new();
+        let mut non_anc = false;
         materialize_wave_proofs(
             staged.pending_proofs,
             &mut shards,
@@ -4094,6 +4489,11 @@ mod tests {
             Some(&mut mat),
             None,
             &mut extra,
+            None,
+            None,
+            None,
+            &mut extra_origins,
+            &mut non_anc,
         )
         .unwrap();
         assert_eq!(mat.len(), 1);
@@ -4148,7 +4548,7 @@ mod tests {
         let mut dst = GlobalArena::new_uninterned();
         let verified = VerifiedTheoremAll::default();
         let mut shards = vec![chunk];
-        let staged = stage_wave_persistent(&mut shards, &mut dst, &verified).unwrap();
+        let staged = stage_wave_persistent(&mut shards, &mut dst, &verified, None, None).unwrap();
         assert!(
             staged.needs_wave_topo,
             "backward intra-chunk reference must force wave-level topo_sort_arena_range"

@@ -28,7 +28,7 @@ use crate::{V2Error, MAX_NATIVE_OS_DEPTH, NATIVE_DEPTH_LIMIT};
 /// compiled into this binary (always true in `#[cfg(test)]` and `--features verify-caches`).
 pub const VERIFY_CACHES_COMPILED: bool = cfg!(any(test, feature = "verify-caches"));
 
-pub(crate) const VERIFY_CACHES_UNAVAILABLE_MSG: &str =
+pub const VERIFY_CACHES_UNAVAILABLE_MSG: &str =
     "cache verification (--verify-caches / --verify-sample) requires rebuilding with `--features verify-caches`";
 
 /// Heap-boxed cold verification state, allocated only when `--verify-caches` or
@@ -132,6 +132,48 @@ pub fn check_arena_v2_consuming_with_post_check(
     }
     let _guard = VerifyRateScope::enter(config.verify_cache_rate);
     crate::scheduler::check_arena_v2_consuming_with_post_check(arena, config, post_check)
+}
+
+/// Consuming incremental verification wrapper verifying strictly `only_check_names` with
+/// post-check callback, scoping `config.verify_cache_rate`.
+pub fn check_arena_v2_subset_consuming_with_post_check(
+    arena: &mut GlobalArena,
+    config: CheckConfig,
+    only_check_names: &rustc_hash::FxHashSet<crate::types::NameId>,
+    post_check: impl FnOnce(
+        &crate::audit_support::AuditProgramView<'_>,
+    ) -> Result<(), crate::types::KernelError>,
+) -> (KernelOutcome, CheckStats) {
+    if config.verify_cache_rate != 0 && !VERIFY_CACHES_COMPILED {
+        return (
+            KernelOutcome::Declined(VERIFY_CACHES_UNAVAILABLE_MSG.to_string()),
+            CheckStats::default(),
+        );
+    }
+    let _guard = VerifyRateScope::enter(config.verify_cache_rate);
+    crate::scheduler::check_arena_v2_subset_consuming_with_post_check(
+        arena,
+        config,
+        only_check_names,
+        post_check,
+    )
+}
+
+/// Non-consuming incremental verification wrapper verifying strictly `only_check_names`,
+/// scoping `config.verify_cache_rate`.
+pub fn check_arena_v2_subset(
+    arena: &GlobalArena,
+    config: CheckConfig,
+    only_check_names: &rustc_hash::FxHashSet<crate::types::NameId>,
+) -> (KernelOutcome, CheckStats) {
+    if config.verify_cache_rate != 0 && !VERIFY_CACHES_COMPILED {
+        return (
+            KernelOutcome::Declined(VERIFY_CACHES_UNAVAILABLE_MSG.to_string()),
+            CheckStats::default(),
+        );
+    }
+    let _guard = VerifyRateScope::enter(config.verify_cache_rate);
+    crate::scheduler::check_arena_v2_subset(arena, config, only_check_names)
 }
 
 impl Check<'_> {

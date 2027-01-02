@@ -74,8 +74,30 @@ pub use self::session::{StreamingV2Session, V2Checkpoint, V2Session};
 pub use self::tx::{LocalCtx, LocalCtxCheckpoint, LocalDecl, V2Transaction};
 pub use self::verify_cache::{
     check_arena_v2, check_arena_v2_consuming, check_arena_v2_consuming_with_post_check,
-    VERIFY_CACHES_COMPILED,
+    check_arena_v2_subset, check_arena_v2_subset_consuming_with_post_check, VERIFY_CACHES_COMPILED,
+    VERIFY_CACHES_UNAVAILABLE_MSG,
 };
+
+/// Canonical compile-time feature profile string encoding every Ring 0 / Ring 1 feature flag
+/// compiled into `flk-kernel`. Folded into `.olean` Merkle cache keys so binaries with different
+/// verification configurations (e.g. `minimal-tcb` vs Ring 1 `accel-vm`, or `verify-caches`)
+/// never share cache certificates.
+pub const KERNEL_FEATURE_PROFILE: &str = concat!(
+    "minimal-tcb=",
+    cfg!(feature = "minimal-tcb"),
+    ";accel-vm=",
+    cfg!(feature = "accel-vm"),
+    ";compute-accel=",
+    cfg!(feature = "compute-accel"),
+    ";prim-cert=",
+    cfg!(feature = "prim-cert"),
+    ";verify-caches=",
+    cfg!(feature = "verify-caches"),
+    ";force-iter=",
+    cfg!(feature = "force-iter"),
+    ";native-io=",
+    cfg!(feature = "native-io"),
+);
 
 pub(crate) use self::check::Check;
 #[cfg(test)]

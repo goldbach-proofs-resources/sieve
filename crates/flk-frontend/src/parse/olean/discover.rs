@@ -636,7 +636,7 @@ impl Toolchain {
         self.format_version
     }
 }
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Metadata {
     pub(super) toolchain: Toolchain,
     pub(super) imports: Vec<String>,
