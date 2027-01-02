@@ -251,7 +251,12 @@ pub fn plan_lazy_closure(
     let mut total_private_bytes = 0u64;
     let mut load_order = Vec::with_capacity(order_names.len());
     for name in order_names {
-        let dm = discovered.remove(&name).expect("ordered module present")?;
+        let dm = discovered.remove(&name).ok_or_else(|| {
+            KernelError::new(
+                "olean_internal",
+                format!("ordered module `{name}` missing from discovery table"),
+            )
+        })??;
         total_public_bytes = total_public_bytes.saturating_add(dm.entry.public_bytes);
         total_private_bytes = total_private_bytes
             .saturating_add(dm.entry.private_bytes)
@@ -1216,11 +1221,35 @@ impl LazyChunkBuilder {
                     NameRef::Anonymous => NameId::ANONYMOUS.0,
                     NameRef::Num { parent, n } => {
                         let p = NameId(scratch.name_remap[parent.0 as usize]);
-                        self.persist_names.intern_num(p, n).0
+                        self.persist_names
+                            .try_intern_num(p, n, TAIL_NAME_MAX_ID)
+                            .map_err(|err| {
+                                if err.code == "DECLINED_LIMIT" {
+                                    KernelError::new(
+                                        "olean_format",
+                                        "lazy wave chunk persistent name space exhausted",
+                                    )
+                                } else {
+                                    err
+                                }
+                            })?
+                            .0
                     }
                     NameRef::Str { parent, s } => {
                         let p = NameId(scratch.name_remap[parent.0 as usize]);
-                        self.persist_names.intern_str(p, s).0
+                        self.persist_names
+                            .try_intern_str(p, s, TAIL_NAME_MAX_ID)
+                            .map_err(|err| {
+                                if err.code == "DECLINED_LIMIT" {
+                                    KernelError::new(
+                                        "olean_format",
+                                        "lazy wave chunk persistent name space exhausted",
+                                    )
+                                } else {
+                                    err
+                                }
+                            })?
+                            .0
                     }
                 };
                 if (id as usize) >= TAIL_NAME_MAX_ID {
@@ -1546,7 +1575,10 @@ impl LazyChunkBuilder {
                         for &u in raw.exprs.lists.get(b) {
                             lvl_buf.push(level_remap[u as usize]);
                         }
-                        dst_exprs.lists.intern(&lvl_buf)
+                        dst_exprs
+                            .lists
+                            .try_intern_bounded(&lvl_buf, u32::MAX as usize)
+                            .map_err(|msg| KernelError::new("olean_format", msg))?
                     };
                     SrcNode::new(TAG_CONST, nm, new_b, uses)
                 }
@@ -2496,7 +2528,12 @@ fn stage_wave_persistent(
     let mut total_t_strings = 0usize;
 
     for shard in shards.iter_mut() {
-        let persist = shard.persist.as_mut().expect("persist shard present");
+        let persist = shard.persist.as_mut().ok_or_else(|| {
+            KernelError::new(
+                "olean_internal",
+                "missing persistent shard during lazy wave staging",
+            )
+        })?;
         total_p_exprs = total_p_exprs.saturating_add(persist.exprs.nodes.len());
         total_p_binder_entries =
             total_p_binder_entries.saturating_add(persist.expr_wide.binder_entries.len());
@@ -2575,7 +2612,12 @@ fn stage_wave_persistent(
     let mut needs_wave_topo = false;
 
     for (shard_idx, shard) in shards.iter_mut().enumerate() {
-        let mut persist = shard.persist.take().expect("persist shard present");
+        let mut persist = shard.persist.take().ok_or_else(|| {
+            KernelError::new(
+                "olean_internal",
+                "missing persistent shard during lazy wave staging",
+            )
+        })?;
         let ext_refs = std::mem::take(&mut shard.external_persist_refs);
         if !needs_wave_topo {
             if shard.needs_wave_topo {
@@ -3368,7 +3410,12 @@ where
                     for u in &mut undo_slots {
                         let post_topo_slot = arena
                             .get_decl_id(u.name)
-                            .expect("materialized theorem remains indexed after wave topo-sort")
+                            .ok_or_else(|| {
+                                KernelError::new(
+                                    "olean_internal",
+                                    "materialized theorem missing after wave topo-sort",
+                                )
+                            })?
                             .0 as usize;
                         u.slot = post_topo_slot;
                         materialized_slots.push(post_topo_slot);
@@ -3524,11 +3571,15 @@ where
         });
         let cv = Condvar::new();
 
-        let publish_wave = |wave_range: std::ops::Range<usize>, initial_bg_limit: usize| {
+        let publish_wave = |wave_range: std::ops::Range<usize>,
+                            initial_bg_limit: usize|
+         -> Result<()> {
             let offset = wave_range.start;
             let ranges = partition_wave_chunks(&all_entries[wave_range], target_chunks_per_wave);
             let n = ranges.len();
-            let mut p = pool.lock().expect("lazy wave pool");
+            let mut p = pool
+                .lock()
+                .map_err(|_| KernelError::new("olean_io", "lazy wave decode pool lock poisoned"))?;
             debug_assert_eq!(p.active_bg_workers, 0);
             p.wave_offset = offset;
             p.chunk_ranges = ranges;
@@ -3540,12 +3591,15 @@ where
             if initial_bg_limit > 0 {
                 cv.notify_all();
             }
+            Ok(())
         };
 
         let claim_and_run_chunks = |scratch: &mut LazySplitScratch| -> Result<()> {
             loop {
                 let claimed = {
-                    let mut p = pool.lock().expect("lazy wave pool");
+                    let mut p = pool.lock().map_err(|_| {
+                        KernelError::new("olean_io", "lazy wave decode pool lock poisoned")
+                    })?;
                     if p.shutdown {
                         return Err(KernelError::new(
                             "olean_io",
@@ -3567,7 +3621,9 @@ where
                 };
                 let res =
                     decode_lazy_chunk(chunk_entries, include_private, collect_digests, scratch);
-                let mut p = pool.lock().expect("lazy wave pool");
+                let mut p = pool.lock().map_err(|_| {
+                    KernelError::new("olean_io", "lazy wave decode pool lock poisoned")
+                })?;
                 if res.is_err() && cidx < p.earliest_err_chunk {
                     p.earliest_err_chunk = cidx;
                 }
@@ -3579,7 +3635,9 @@ where
         let finish_active_wave =
             |main_scratch: &mut LazySplitScratch| -> Result<Vec<DecodedLazyModule>> {
                 let remaining = {
-                    let mut p = pool.lock().expect("lazy wave pool");
+                    let mut p = pool.lock().map_err(|_| {
+                        KernelError::new("olean_io", "lazy wave decode pool lock poisoned")
+                    })?;
                     if p.shutdown {
                         return Err(KernelError::new(
                             "olean_io",
@@ -3618,18 +3676,32 @@ where
                             }
                         }
                         let main_res = claim_and_run_chunks(main_scratch);
+                        let mut burst_panicked = false;
                         for h in burst_handles {
-                            h.join().expect("lazy wave burst decode worker panicked");
+                            if h.join().is_err() {
+                                burst_panicked = true;
+                            }
                         }
-                        main_res
+                        main_res?;
+                        if burst_panicked {
+                            return Err(KernelError::new(
+                                "olean_io",
+                                "lazy wave burst decode worker panicked",
+                            ));
+                        }
+                        Ok(())
                     })?;
                 } else if remaining > 0 {
                     claim_and_run_chunks(main_scratch)?;
                 }
 
-                let mut p = pool.lock().expect("lazy wave pool");
+                let mut p = pool.lock().map_err(|_| {
+                    KernelError::new("olean_io", "lazy wave decode pool lock poisoned")
+                })?;
                 while !p.shutdown && p.active_bg_workers > 0 {
-                    p = cv.wait(p).expect("lazy wave pool finish wait");
+                    p = cv.wait(p).map_err(|_| {
+                        KernelError::new("olean_io", "lazy wave decode pool condvar poisoned")
+                    })?;
                 }
                 if p.shutdown {
                     return Err(KernelError::new(
@@ -3653,7 +3725,10 @@ where
                 }
                 let mut shards = Vec::with_capacity(total);
                 for slot in raw_results {
-                    shards.push(slot.expect("decoded lazy chunk")?);
+                    let decoded = slot.ok_or_else(|| {
+                        KernelError::new("olean_io", "lazy wave decode chunk missing result")
+                    })??;
+                    shards.push(decoded);
                 }
                 Ok(shards)
             };
@@ -3674,7 +3749,9 @@ where
                     let mut scratch = LazySplitScratch::default();
                     loop {
                         let task = {
-                            let mut p = pool_ref.lock().expect("lazy wave pool");
+                            let Ok(mut p) = pool_ref.lock() else {
+                                return;
+                            };
                             loop {
                                 if p.shutdown {
                                     break None;
@@ -3690,7 +3767,10 @@ where
                                         (p.wave_offset + rel.start)..(p.wave_offset + rel.end);
                                     break Some((cidx, &all_entries[abs], p.wave_gen));
                                 }
-                                p = cv_ref.wait(p).expect("lazy wave pool worker wait");
+                                p = match cv_ref.wait(p) {
+                                    Ok(g) => g,
+                                    Err(_) => return,
+                                };
                             }
                         };
                         let Some((cidx, chunk_entries, gen)) = task else {
@@ -3705,7 +3785,9 @@ where
                             &mut scratch,
                         );
                         {
-                            let mut p = pool_ref.lock().expect("lazy wave pool");
+                            let Ok(mut p) = pool_ref.lock() else {
+                                return;
+                            };
                             p.active_bg_workers -= 1;
                             guard.in_chunk = false;
                             if p.wave_gen == gen && !p.shutdown {
@@ -3723,44 +3805,57 @@ where
                 }
             }
 
-            let _shutdown_guard = MainShutdownGuard {
+            let shutdown_guard = MainShutdownGuard {
                 pool: &pool,
                 cv: &cv,
             };
 
-            publish_wave(waves[0].clone(), usize::MAX);
+            let wave_res: Result<()> = (|| {
+                publish_wave(waves[0].clone(), usize::MAX)?;
 
-            for (wave_index, range) in waves.iter().cloned().enumerate() {
-                let wave_entries = &all_entries[range];
-                let wave_mod_names: Vec<String> =
-                    wave_entries.iter().map(|e| e.name.clone()).collect();
-                let shards = finish_active_wave(&mut main_scratch)?;
+                for (wave_index, range) in waves.iter().cloned().enumerate() {
+                    let wave_entries = &all_entries[range];
+                    let wave_mod_names: Vec<String> =
+                        wave_entries.iter().map(|e| e.name.clone()).collect();
+                    let shards = finish_active_wave(&mut main_scratch)?;
 
-                if use_prefetch && wave_index + 1 < waves.len() {
-                    publish_wave(waves[wave_index + 1].clone(), prefetch_bg_workers);
+                    if use_prefetch && wave_index + 1 < waves.len() {
+                        publish_wave(waves[wave_index + 1].clone(), prefetch_bg_workers)?;
+                    }
+
+                    execute_wave_body(
+                        wave_index,
+                        &wave_mod_names,
+                        shards,
+                        two_phase,
+                        &mut arena,
+                        &mut verified_theorem_all,
+                        &mut digests,
+                        &mut summary,
+                        &mut hook_time,
+                        &mut on_stage,
+                    )?;
+
+                    if !use_prefetch && wave_index + 1 < waves.len() {
+                        publish_wave(waves[wave_index + 1].clone(), usize::MAX)?;
+                    }
                 }
+                Ok(())
+            })();
 
-                execute_wave_body(
-                    wave_index,
-                    &wave_mod_names,
-                    shards,
-                    two_phase,
-                    &mut arena,
-                    &mut verified_theorem_all,
-                    &mut digests,
-                    &mut summary,
-                    &mut hook_time,
-                    &mut on_stage,
-                )?;
-
-                if !use_prefetch && wave_index + 1 < waves.len() {
-                    publish_wave(waves[wave_index + 1].clone(), usize::MAX);
+            drop(shutdown_guard);
+            let mut bg_panicked = false;
+            for h in handles {
+                if h.join().is_err() {
+                    bg_panicked = true;
                 }
             }
-
-            drop(_shutdown_guard);
-            for h in handles {
-                h.join().expect("lazy wave decode worker panicked");
+            wave_res?;
+            if bg_panicked {
+                return Err(KernelError::new(
+                    "olean_io",
+                    "lazy wave decode worker panicked",
+                ));
             }
             Ok(())
         });

@@ -45,6 +45,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Verify release tag matches Cargo.toml
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_ver="$(awk '
+            /^\[workspace\.package\]/ { in_ws = 1; next }
+            /^\[/ { in_ws = 0 }
+            in_ws && /^version[[:space:]]*=/ {
+              sub(/^[^"]*"/, ""); sub(/".*$/, ""); print; exit
+            }
+          ' Cargo.toml)"
+          expected_ver="${GITHUB_REF_NAME#v}"
+          if [[ -z "$cargo_ver" || "$cargo_ver" != "$expected_ver" ]]; then
+            echo "Release tag ${GITHUB_REF_NAME} does not match Cargo.toml workspace.package.version (${cargo_ver:-<missing>})" >&2
+            exit 1
+          fi
+          echo "Verified tag ${GITHUB_REF_NAME} matches Cargo.toml version ${cargo_ver}"
+
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -55,7 +74,28 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --locked --target "${{ matrix.target }}" --bin sieve
-          "target/${{ matrix.target }}/release/sieve${{ matrix.ext }}" --help >/dev/null
+          bin="target/${{ matrix.target }}/release/sieve${{ matrix.ext }}"
+          "$bin" --help >/dev/null
+          ver_out="$("$bin" --version | tr -d '\r')"
+          echo "Built: ${ver_out}"
+          cargo_ver="$(awk '
+            /^\[workspace\.package\]/ { in_ws = 1; next }
+            /^\[/ { in_ws = 0 }
+            in_ws && /^version[[:space:]]*=/ {
+              sub(/^[^"]*"/, ""); sub(/".*$/, ""); print; exit
+            }
+          ' Cargo.toml)"
+          if [[ "$ver_out" != "sieve ${cargo_ver}" ]]; then
+            echo "Unexpected --version output: got '${ver_out}', expected 'sieve ${cargo_ver}'" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_EVENT_NAME:-}" == "push" && "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            expected_ver="${GITHUB_REF_NAME#v}"
+            if [[ "$ver_out" != "sieve ${expected_ver}" ]]; then
+              echo "--version output '${ver_out}' does not match release tag '${GITHUB_REF_NAME}'" >&2
+              exit 1
+            fi
+          fi
 
       - name: Package release archive
         shell: bash
@@ -122,7 +162,15 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          gh release create "$GITHUB_REF_NAME" release-assets/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "Sieve $GITHUB_REF_NAME" \
-            --generate-notes
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            gh release create "$GITHUB_REF_NAME" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Sieve $GITHUB_REF_NAME" \
+              --generate-notes \
+              --prerelease
+          else
+            gh release create "$GITHUB_REF_NAME" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Sieve $GITHUB_REF_NAME" \
+              --generate-notes
+          fi

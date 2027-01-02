@@ -14,8 +14,8 @@ use crate::reduce::{CoreRes, CoreStep};
 use crate::source::{
     is_def_body_binder_free, DeclEntry, DeclKind, DefFast, List, Name, RecRuleEntry,
     SrcNodeExt as _, BVAR_MASK, E, HIGH_USE, NAME_FLAG_CTOR, NAME_FLAG_CTOR_DEF, NAME_FLAG_DEF,
-    NAME_FLAG_QUOT_ELIM, NAME_FLAG_REC, NAME_FLAG_THM, OPEN_LEVELS, TAG_APP, TAG_BVAR, TAG_CONST,
-    TAG_LAM, TAG_PROJ,
+    NAME_FLAG_FAST_PROJ, NAME_FLAG_QUOT_ELIM, NAME_FLAG_REC, NAME_FLAG_THM, OPEN_LEVELS, TAG_APP,
+    TAG_BVAR, TAG_CONST, TAG_LAM, TAG_PROJ,
 };
 use crate::{Check, Env, SmallArgs, V2Error, Val, ABS, NATIVE_DEPTH_LIMIT, R, V};
 
@@ -1331,7 +1331,7 @@ impl Check<'_> {
         let Val::Const(n, us) = self.node(head) else {
             return Ok(None);
         };
-        if (self.p.name_flag(n) & NAME_FLAG_DEF) == 0 {
+        if (self.p.name_flag(n) & NAME_FLAG_FAST_PROJ) == 0 {
             return Ok(None);
         }
         let Ok(d) = self.decl(n) else {

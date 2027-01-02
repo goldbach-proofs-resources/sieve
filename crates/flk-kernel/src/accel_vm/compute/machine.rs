@@ -68,6 +68,8 @@ enum ListSnocStep {
 
 const SHORT_PROBE_FUEL: u64 = 131_072;
 const FULL_COMPUTE_FUEL: u64 = 2_000_000_000;
+#[cfg(feature = "native-io")]
+const CANCEL_FUEL_CHUNK: u64 = 65_536;
 
 impl<'a> Machine<'a> {
     #[inline]
@@ -113,7 +115,8 @@ impl<'a> Machine<'a> {
         if ix >= limit {
             return false;
         }
-        let mut cur = p.decls[ix as usize].ty;
+        let decl = &p.decls[ix as usize];
+        let mut cur = decl.ty;
         for _ in 0..args {
             let h = p.expr(cur);
             if h.tag() != TAG_PI {
@@ -122,7 +125,8 @@ impl<'a> Machine<'a> {
             cur = h.b();
         }
         let end = p.expr(cur);
-        end.tag() == TAG_SORT && end.b() == 0
+        end.tag() == TAG_SORT
+            && crate::level::src_level_eq_const(p.levels, p.decl_lists.get(decl.params), end.b(), 0)
     }
 
     /// Structurally verify canonical `Fin` (`Fin : Nat -> Type 0`, 1 ctor `Fin.mk` with `params = 1`,
@@ -240,6 +244,8 @@ impl<'a> Machine<'a> {
             base: 0,
             update: 0,
             fuel,
+            fuel_limit: 0,
+            cancelled: false,
             short_probe,
             string_canonical,
             byte_array_valid,
@@ -270,6 +276,10 @@ impl<'a> Machine<'a> {
             captured_minors: None,
             sym_ble_two: None,
             sym_div_two: None,
+            #[cfg(feature = "native-io")]
+            cancel: None,
+            #[cfg(feature = "native-io")]
+            cancel_bound: u32::MAX,
         }
     }
 
@@ -302,6 +312,8 @@ impl<'a> Machine<'a> {
             } else {
                 FULL_COMPUTE_FUEL
             },
+            fuel_limit: 0,
+            cancelled: false,
             short_probe,
             string_canonical: false,
             byte_array_valid: false,
@@ -330,7 +342,65 @@ impl<'a> Machine<'a> {
             captured_minors: None,
             sym_ble_two: None,
             sym_div_two: None,
+            #[cfg(feature = "native-io")]
+            cancel: None,
+            #[cfg(feature = "native-io")]
+            cancel_bound: u32::MAX,
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn refresh_fuel_limit(&mut self) {
+        #[cfg(feature = "native-io")]
+        {
+            self.fuel_limit = if self.cancel.is_some() {
+                self.fuel.saturating_sub(CANCEL_FUEL_CHUNK)
+            } else {
+                0
+            };
+        }
+        #[cfg(not(feature = "native-io"))]
+        {
+            self.fuel_limit = 0;
+        }
+    }
+
+    #[cfg(feature = "native-io")]
+    #[inline(always)]
+    pub(super) fn set_cancel(
+        &mut self,
+        earliest: Option<&'a std::sync::atomic::AtomicU32>,
+        bound: u32,
+    ) {
+        self.cancel = earliest;
+        self.cancel_bound = bound;
+        self.refresh_fuel_limit();
+    }
+
+    #[inline(always)]
+    pub(super) fn is_cancelled(&self) -> bool {
+        #[cfg(feature = "native-io")]
+        if let Some(earliest) = self.cancel {
+            return earliest.load(std::sync::atomic::Ordering::Relaxed) <= self.cancel_bound;
+        }
+        false
+    }
+
+    /// Cold periodic cancellation & fuel-exhaustion check reached once every `CANCEL_FUEL_CHUNK`
+    /// steps (or only at `fuel == 0` when running single-threaded) so the hot compute loops pay
+    /// zero additional instructions per step.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn check_fuel_or_cancel(&mut self) -> bool {
+        if self.fuel == 0 {
+            return false;
+        }
+        if self.is_cancelled() {
+            self.cancelled = true;
+            return false;
+        }
+        self.refresh_fuel_limit();
+        true
     }
 
     /// Update `fuel` and recompute `memo_warmup_fuel` relative to the actual budget so short
@@ -338,6 +408,7 @@ impl<'a> Machine<'a> {
     #[inline(always)]
     pub(super) fn set_fuel(&mut self, fuel: u64) {
         self.fuel = fuel;
+        self.refresh_fuel_limit();
         self.memo_warmup_fuel = if self.short_probe {
             0
         } else {
@@ -371,6 +442,8 @@ impl<'a> Machine<'a> {
             base: 0,
             update: 0,
             fuel,
+            fuel_limit: 0,
+            cancelled: false,
             short_probe: true,
             string_canonical: false,
             byte_array_valid: false,
@@ -395,6 +468,10 @@ impl<'a> Machine<'a> {
             captured_minors: None,
             sym_ble_two: None,
             sym_div_two: None,
+            #[cfg(feature = "native-io")]
+            cancel: None,
+            #[cfg(feature = "native-io")]
+            cancel_bound: u32::MAX,
         }
     }
 
@@ -1236,6 +1313,13 @@ impl<'a> Machine<'a> {
             } else {
                 // Include unfinished parents in the existing translation budget.
                 if self.s.val_memo.len() + stack.len() > MAX_VALUES {
+                    return None;
+                }
+                if !self.s.val_memo.is_empty()
+                    && (self.s.val_memo.len() & 0x3fff) == 0
+                    && self.is_cancelled()
+                {
+                    self.cancelled = true;
                     return None;
                 }
                 let t = match c.node(root) {
@@ -2860,7 +2944,8 @@ impl<'a> Machine<'a> {
         if ix >= self.limit {
             return false;
         }
-        let mut cur = self.p.decls[ix as usize].ty;
+        let decl = &self.p.decls[ix as usize];
+        let mut cur = decl.ty;
         for _ in 0..args {
             let h = self.p.expr(cur);
             if h.tag() != TAG_PI {
@@ -2869,7 +2954,13 @@ impl<'a> Machine<'a> {
             cur = h.b();
         }
         let end = self.p.expr(cur);
-        end.tag() == TAG_SORT && end.b() == 0
+        end.tag() == TAG_SORT
+            && crate::level::src_level_eq_const(
+                self.p.levels,
+                self.p.decl_lists.get(decl.params),
+                end.b(),
+                0,
+            )
     }
 
     /// Extracts the single non-`Prop` data field pair from two equal-head wrapper constructors
@@ -3027,7 +3118,7 @@ impl<'a> Machine<'a> {
 
     pub(super) fn drive<const SYMBOLIC: bool>(&mut self, mut ctrl: Control) -> Option<T> {
         'run: loop {
-            if self.fuel == 0 {
+            if self.fuel <= self.fuel_limit && !self.check_fuel_or_cancel() {
                 return None;
             }
             self.fuel -= 1;

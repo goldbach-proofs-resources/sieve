@@ -409,10 +409,10 @@ file = "crates/flk-kernel/src/tcb_core/infer.rs"
 description = "Prop-structure projection must reject dependence on any prior non-Prop field"
 anchor = '''            let body = self.inst(s, p)?;
             if proof && !self.prop(field)? {
-                let fresh = self.local(field);'''
+                let fresh = self.try_local(field)?;'''
 replacement = '''            let body = self.inst(s, p)?;
             if false && proof && !self.prop(field)? {
-                let fresh = self.local(field);'''
+                let fresh = self.try_local(field)?;'''
 target = "redteam_soundness_m4"
 positive_test = "m4_proj_matrix_089_091_valid_prop_projs_accepted"
 negative_test = "m4_proj_matrix_090_092_093_094_invalid_prop_projs_rejected"
@@ -1406,7 +1406,7 @@ replacement = '''                                let x = if (s.0 & crate::ABS) !
                                 } else if (t.0 & crate::ABS) != 0 {
                                     t.0 & !crate::ABS
                                 } else {
-                                    self.local(d)
+                                    self.try_local(d)?
                                 };'''
 target = "lib"
 positive_test = "tcb_core::equality::tests::same_syntax_accepts_equal_const_levels"
@@ -1417,14 +1417,14 @@ id = "v2_mod_replace_scope_capture_uses_authoritative_domain"
 category = "mod"
 file = "crates/flk-kernel/src/tcb_core/replace.rs"
 description = "Check::replace_scope capture-avoidance must mint renamed binder from authoritative substituted domain nd, not stale y.ty"
-anchor = '''            let z = self.local(nd);
+anchor = '''            let z = self.try_local(nd)?;
             let t = self.replace(s.1, y, z)?;'''
 replacement = '''            let Val::Local(_, ty) = self.node(y) else {
                 unreachable!("Scope ABS must hold Local")
             };
             let _ = nd;
             let d = self.replace(ty, x, a)?;
-            let z = self.local(d);
+            let z = self.try_local(d)?;
             let t = self.replace(s.1, y, z)?;'''
 target = "lib"
 positive_test = "tests::replace_scope_non_capturing_substitutes"
@@ -1752,26 +1752,14 @@ id = "v2_eval_app_checks_heap_capacity"
 category = "mod"
 file = "crates/flk-kernel/src/tcb_core/eval.rs"
 description = "Check::eval_app_v must call tick_step_ok() (including check_heap_capacity) so native shallow App trees cannot bypass heap soft limits"
-anchor = '''    pub(crate) fn eval_app_v(
-        &mut self,
-        env: Env,
-        cache_key: u64,
-        slot_idx: u32,
-        node: source::SrcExpr,
-    ) -> V {
+anchor = '''    pub(crate) fn eval_app_v(&mut self, env: Env, cache_key: u64, node: source::SrcExpr) -> V {
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return self.eval_iter_v(crate::index::ValueCache::expr_from_key(cache_key), env);
         }
         if !self.tick_step_ok() {
             return 0;
         }'''
-replacement = '''    pub(crate) fn eval_app_v(
-        &mut self,
-        env: Env,
-        cache_key: u64,
-        slot_idx: u32,
-        node: source::SrcExpr,
-    ) -> V {
+replacement = '''    pub(crate) fn eval_app_v(&mut self, env: Env, cache_key: u64, node: source::SrcExpr) -> V {
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return self.eval_iter_v(crate::index::ValueCache::expr_from_key(cache_key), env);
         }
@@ -2832,3 +2820,129 @@ replacement = '''            let _ = &spine[..=np];
 target = "lib"
 positive_test = "accel_vm::compute::tests::issue597_expr_uses_params_runtime_positive_prop_proof_self_rec_fuses"
 negative_test = "accel_vm::compute::tests::issue597_expr_uses_params_runtime_rejects_pi_nonprop_lam_domain_and_k_exploit"
+
+[[guards]]
+id = "issue590_strict_arena_require_meta_header"
+category = "parse"
+file = "crates/flk-frontend/src/parse/ndjson/schema.rs"
+description = "StrictArena NDJSON parsing must require a leading top-level meta header record and reject missing, late, or duplicate meta headers"
+anchor = '''        let builder = DirectProgramBuilder::with_input_len(byte_len, policy);
+        let prealloc_failed = builder.prealloc_failed();
+        let (id_names, id_levels) = if prealloc_failed {
+            (0, 0)
+        } else {
+            (est_names, est_levels)
+        };
+        let require_meta_first = policy == CheckPolicy::StrictArena;'''
+replacement = '''        let builder = DirectProgramBuilder::with_input_len(byte_len, policy);
+        let prealloc_failed = builder.prealloc_failed();
+        let (id_names, id_levels) = if prealloc_failed {
+            (0, 0)
+        } else {
+            (est_names, est_levels)
+        };
+        let require_meta_first = false;'''
+target = "lib"
+positive_test = "parse::ndjson::tests::issue590_strict_arena_requires_leading_meta_header_positive"
+negative_test = "parse::ndjson::tests::issue590_strict_arena_rejects_missing_late_duplicate_meta_and_empty"
+
+# ============================================================================
+# 17. Issue #596: Semantic Type 0 Sort & Cooperative Parallel Cancellation
+# ============================================================================
+
+[[guards]]
+id = "issue596_nat_canonical_semantic_type0_sort"
+category = "nat"
+file = "crates/flk-kernel/src/tcb_core/nat.rs"
+description = "Primitives::new_uncertified is_type0_sort must use semantic level equality (Levels::eq) so Nat : Sort (max 1 0) certifies for native Nat acceleration"
+anchor = '''        let is_type0_sort = |e: E| {
+            let node = p.expr(e);
+            node.tag() == TAG_SORT && crate::level::src_level_eq_const(p.levels, &[], node.b(), 1)
+        };'''
+replacement = '''        let is_type0_sort = |e: E| {
+            let node = p.expr(e);
+            node.tag() == TAG_SORT
+                && matches!(
+                    p.levels.get(node.b() as usize),
+                    Some(crate::types::LevelNode::Succ(inner)) if inner.0 == 0
+                )
+        };'''
+target = "lib"
+positive_test = "accel_vm::prim_cert::tests::issue596_non_type0_nat_sorts_never_certify_as_type0"
+negative_test = "accel_vm::prim_cert::tests::issue596_nat_sort_max_1_0_certifies_and_accelerates_large_nat_add"
+
+[[guards]]
+id = "issue596_prim_cert_is_type0_sort_semantic"
+category = "nat"
+file = "crates/flk-kernel/src/accel_vm/prim_cert.rs"
+description = "prim_cert::is_type0_sort must use semantic level equality (Levels::eq) rather than syntactic LevelNode::Succ(0)"
+anchor = '''fn is_type0_sort(p: &ProgramView<'_>, e: E) -> bool {
+    let node = p.expr(e);
+    node.tag() == TAG_SORT && crate::level::src_level_eq_const(p.levels, &[], node.b(), 1)
+}'''
+replacement = '''fn is_type0_sort(p: &ProgramView<'_>, e: E) -> bool {
+    let node = p.expr(e);
+    node.tag() == TAG_SORT
+        && matches!(
+            p.levels.get(node.b() as usize),
+            Some(crate::types::LevelNode::Succ(inner)) if inner.0 == 0
+        )
+}'''
+target = "lib"
+positive_test = "accel_vm::prim_cert::tests::issue596_non_type0_nat_sorts_never_certify_as_type0"
+negative_test = "accel_vm::prim_cert::tests::issue596_nat_sort_max_1_0_certifies_and_accelerates_large_nat_add"
+
+[[guards]]
+id = "issue596_src_level_eq_const_rejects_non_equal_and_undeclared"
+category = "level"
+file = "crates/flk-kernel/src/tcb_core/level.rs"
+description = "src_level_eq_const_slow must require full level equality (not one-sided target <= lv) so Sort (max u 1) and Sort 2 never falsely match Type 0"
+anchor = '''    scratch.eq(lv, target).unwrap_or(false)
+}
+
+/// True iff source universe level `l` is semantically equal (under Ring 0 `Levels::eq`)
+/// to `Param(param_name) + offset` over `allowed_params`.'''
+replacement = '''    scratch.leq(target, lv).unwrap_or(false)
+}
+
+/// True iff source universe level `l` is semantically equal (under Ring 0 `Levels::eq`)
+/// to `Param(param_name) + offset` over `allowed_params`.'''
+target = "lib"
+positive_test = "accel_vm::prim_cert::tests::issue596_nat_sort_max_1_0_certifies_and_accelerates_large_nat_add"
+negative_test = "tcb_core::level::tests::issue596_src_level_eq_const_and_param_plus_semantics"
+
+[[guards]]
+id = "issue596_check_heap_capacity_slow_polls_cancel"
+category = "scheduler"
+file = "crates/flk-kernel/src/tcb_core/check.rs"
+description = "Check::check_heap_capacity_slow must poll cooperative worker cancellation so spinning sibling workers abort promptly when an earlier decl fails"
+anchor = '''    pub(crate) fn check_heap_capacity_slow(&self) -> R<()> {
+        if self.is_cancelled() {
+            return Err(V2Error::CANCELLED);
+        }'''
+replacement = '''    pub(crate) fn check_heap_capacity_slow(&self) -> R<()> {
+        if false && self.is_cancelled() {
+            return Err(V2Error::CANCELLED);
+        }'''
+target = "lib"
+positive_test = "accel_vm::scheduler::locality_scheduler_tests::issue424_deterministic_earliest_reject_seq_across_thread_counts"
+negative_test = "accel_vm::scheduler::tests::issue596_check_cancels_via_check_heap_capacity_slow_and_respects_bound"
+
+[[guards]]
+id = "issue596_compute_machine_polls_cancel_on_fuel_chunk"
+category = "compute"
+file = "crates/flk-kernel/src/accel_vm/compute/machine.rs"
+description = "Machine::check_fuel_or_cancel must poll cooperative worker cancellation on each fuel chunk so compute-bound sibling workers abort promptly"
+anchor = '''        if self.is_cancelled() {
+            self.cancelled = true;
+            return false;
+        }
+        self.refresh_fuel_limit();'''
+replacement = '''        if false && self.is_cancelled() {
+            self.cancelled = true;
+            return false;
+        }
+        self.refresh_fuel_limit();'''
+target = "lib"
+positive_test = "accel_vm::scheduler::locality_scheduler_tests::issue424_deterministic_earliest_reject_seq_across_thread_counts"
+negative_test = "accel_vm::scheduler::tests::issue596_compute_machine_cancels_promptly_only_for_later_decls"

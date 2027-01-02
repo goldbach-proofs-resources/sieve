@@ -155,7 +155,8 @@ fn issue367_ndjson_exact_64mib_line_accepted_and_64mib_plus_one_rejected() {
 /// clamped to `max_bytes` before heuristic preallocation, preventing wasted allocations.
 #[test]
 fn issue367_ndjson_size_hint_clamped_to_max_bytes() {
-    let tiny = br#"{"in":1,"str":{"pre":0,"str":"A"}}
+    let tiny = br#"{"meta":{"format":{"version":"3.1.0"}}}
+{"in":1,"str":{"pre":0,"str":"A"}}
 {"ie":0,"bvar":0}
 "#;
     let mut cursor = std::io::Cursor::new(&tiny[..]);

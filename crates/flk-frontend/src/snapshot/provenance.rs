@@ -322,7 +322,7 @@ pub fn verify_snapshot_inputs_with_roots(
 
     let next = AtomicUsize::new(0);
     let first_err: Mutex<Option<(usize, KernelError)>> = Mutex::new(None);
-    std::thread::scope(|scope| {
+    let worker_panicked = std::thread::scope(|scope| {
         let mut joins = Vec::with_capacity(eff);
         for _ in 0..eff {
             let next = &next;
@@ -335,11 +335,15 @@ pub fn verify_snapshot_inputs_with_roots(
                     if idx >= provenance.len() {
                         break;
                     }
-                    if first_err.lock().expect("err lock").is_some() {
+                    if first_err
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_some()
+                    {
                         break;
                     }
                     if let Err(err) = check_one(&provenance[idx], &mut buf) {
-                        let mut guard = first_err.lock().expect("err lock");
+                        let mut guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
                         if guard.as_ref().is_none_or(|(prev, _)| idx < *prev) {
                             *guard = Some((idx, err));
                         }
@@ -348,20 +352,22 @@ pub fn verify_snapshot_inputs_with_roots(
                 }
             }));
         }
-        let mut panic_payload = None;
+        let mut panicked = false;
         for j in joins {
-            if let Err(payload) = j.join() {
-                if panic_payload.is_none() {
-                    panic_payload = Some(payload);
-                }
+            if j.join().is_err() {
+                panicked = true;
             }
         }
-        if let Some(payload) = panic_payload {
-            std::panic::resume_unwind(payload);
-        }
+        panicked
     });
-    if let Some((_, err)) = first_err.into_inner().expect("err lock") {
+    if let Some((_, err)) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
         return Err(err);
+    }
+    if worker_panicked {
+        return Err(KernelError::new(
+            "SNAPSHOT_IO",
+            "snapshot provenance verification worker panicked",
+        ));
     }
     Ok(provenance.len())
 }

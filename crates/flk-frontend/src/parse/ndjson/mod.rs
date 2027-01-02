@@ -163,6 +163,9 @@ pub fn parse_ndjson_direct(
     let mut line_no = 0usize;
     let mut saw_non_ws = false;
     parse_complete_slice(&mut parser, bytes, &mut line_no, &mut saw_non_ws)?;
+    if parser.awaiting_meta {
+        return Err(KernelError::new("EMPTY_INPUT", "empty ndjson input"));
+    }
     let (sink, _) = parser.into_sink();
     Ok(sink.finish())
 }
@@ -257,10 +260,24 @@ pub fn parse_ndjson_file(path: &std::path::Path) -> Result<GlobalArena, KernelEr
 /// Names and universe levels are globally interned, while expression nodes are appended
 /// uninterned (`NdjsonParser::with_input_len` skips expr hash-consing caches for throughput).
 pub fn parse_ndjson(bytes: &[u8]) -> Result<GlobalArena, KernelError> {
-    let mut parser = NdjsonParser::with_input_len(bytes.len());
+    parse_ndjson_with_policy(bytes, CheckPolicy::OleanLibrary)
+}
+
+/// Parse raw `lean4export` NDJSON bytes into a `GlobalArena` under an explicit [`CheckPolicy`].
+///
+/// Under [`CheckPolicy::StrictArena`], enforces the mandatory leading `meta` header (rejecting
+/// missing, late, or duplicate `meta` records with `PARSE_ERROR`, and empty inputs with `EMPTY_INPUT`).
+pub fn parse_ndjson_with_policy(
+    bytes: &[u8],
+    policy: CheckPolicy,
+) -> Result<GlobalArena, KernelError> {
+    let mut parser = NdjsonParser::with_input_len_and_policy(bytes.len(), policy);
     let mut line_no = 0usize;
     let mut saw_non_ws = false;
     parse_complete_slice(&mut parser, bytes, &mut line_no, &mut saw_non_ws)?;
+    if parser.awaiting_meta {
+        return Err(KernelError::new("EMPTY_INPUT", "empty ndjson input"));
+    }
     let (mut sink, _) = parser.into_sink();
     sink.shrink_excess_capacity();
     Ok(sink)

@@ -238,7 +238,6 @@ fn verify_pair(a: &BigUint, b: &BigUint, check_pow_and_shl: bool) {
                 .checked_pow(&nb)
                 .expect("bounded checked_pow must return Some");
             assert_canonical_eq(&actual_pow, &exp_pow, "checked_pow");
-            assert_eq!(na.pow(&nb), actual_pow, "pow == checked_pow.unwrap()");
         }
 
         let shl_safe =
@@ -253,11 +252,6 @@ fn verify_pair(a: &BigUint, b: &BigUint, check_pow_and_shl: bool) {
                 .checked_shift_left(&nb)
                 .expect("bounded checked_shift_left must return Some");
             assert_canonical_eq(&actual_shl, &exp_shl, "checked_shift_left");
-            assert_eq!(
-                na.shift_left(&nb),
-                actual_shl,
-                "shift_left == checked_shift_left.unwrap()"
-            );
         }
     }
 }
@@ -708,8 +702,12 @@ fn hash_eq_ord_and_bitwise_identities_across_demotion_edges() {
 
     let via_succ = max.succ();
     let via_add = max.add(&NatVal::ONE);
-    let via_pow = NatVal::from_u64(2).pow(&NatVal::from_u64(64));
-    let via_shl = NatVal::ONE.shift_left(&NatVal::from_u64(64));
+    let via_pow = NatVal::from_u64(2)
+        .checked_pow(&NatVal::from_u64(64))
+        .unwrap();
+    let via_shl = NatVal::ONE
+        .checked_shift_left(&NatVal::from_u64(64))
+        .unwrap();
     let via_dec2 = NatVal::from_decimal_str("18446744073709551616").unwrap();
     for v in [&via_succ, &via_add, &via_pow, &via_shl, &via_dec2] {
         assert!(!v.is_small());
@@ -1182,7 +1180,9 @@ fn differential_ltr_pow_and_large_decimal_stack_boundaries() {
         (u64::MAX - 1, 20),
     ];
     for &(base, exp) in small_cases {
-        let actual = NatVal::from_u64(base).pow(&NatVal::from_u64(exp as u64));
+        let actual = NatVal::from_u64(base)
+            .checked_pow(&NatVal::from_u64(exp as u64))
+            .unwrap();
         let expected = BigUint::from(base).pow(exp);
         assert_canonical_eq(&actual, &expected, &format!("ltr pow {base}^{exp}"));
     }
@@ -1207,7 +1207,7 @@ fn differential_ltr_pow_and_large_decimal_stack_boundaries() {
             );
             let na = NatVal::from_biguint(odd_big.clone());
             assert_canonical_eq(
-                &na.pow(&NatVal::from_u64(e as u64)),
+                &na.checked_pow(&NatVal::from_u64(e as u64)).unwrap(),
                 &odd_big.pow(e),
                 "NatVal Big^e",
             );
@@ -1411,7 +1411,8 @@ fn bench_nat_bigint_u64_mul_ab() {
             for k in 0..7u64 {
                 s = s.wrapping_add(
                     NatVal::from_u64(1_000_003 + k)
-                        .pow(&NatVal::from_u64(32_000))
+                        .checked_pow(&NatVal::from_u64(32_000))
+                        .unwrap()
                         .bit_len(),
                 );
             }

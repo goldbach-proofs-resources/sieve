@@ -928,7 +928,6 @@ impl Check<'_> {
         e: E,
         env: Env,
         cache_key: u64,
-        eval_slot_idx: u32,
         node: SrcExpr,
         u: u32,
     ) -> V {
@@ -969,7 +968,7 @@ impl Check<'_> {
                     return self.fail_v(err);
                 }
             }
-            self.h.eval.put_slot(eval_slot_idx, cache_key, cached);
+            self.h.eval.put_key(cache_key, cached);
             return cached;
         }
 
@@ -1020,7 +1019,7 @@ impl Check<'_> {
         }
         self.record_memo_src(v, target_e);
         self.h.accel_l1.evp.put_at(evp_slot_idx, fc, sub, vals, v);
-        self.h.eval.put_slot(eval_slot_idx, cache_key, v);
+        self.h.eval.put_key(cache_key, v);
         v
     }
 }

@@ -1202,6 +1202,8 @@ pub(super) struct Machine<'a> {
     pub(super) base: usize,
     pub(super) update: T,
     pub(super) fuel: u64,
+    pub(super) fuel_limit: u64,
+    pub(super) cancelled: bool,
     pub(super) short_probe: bool,
     pub(super) string_canonical: bool,
     pub(super) byte_array_valid: bool,
@@ -1230,6 +1232,10 @@ pub(super) struct Machine<'a> {
     pub(super) captured_minors: Option<(T, T)>,
     pub(super) sym_ble_two: Option<(T, T, bool)>,
     pub(super) sym_div_two: Option<(T, T, bool)>,
+    #[cfg(feature = "native-io")]
+    pub(super) cancel: Option<&'a std::sync::atomic::AtomicU32>,
+    #[cfg(feature = "native-io")]
+    pub(super) cancel_bound: u32,
 }
 
 #[inline]
@@ -1346,6 +1352,7 @@ impl Check<'_> {
         let mut scratch = self.compute.take().unwrap_or_default();
         let (
             scalar_opt,
+            cancelled,
             end_big_bytes,
             end_threshold,
             end_can_nat,
@@ -1364,6 +1371,8 @@ impl Check<'_> {
                 &mut scratch,
                 short_probe,
             );
+            #[cfg(feature = "native-io")]
+            machine.set_cancel(self.cancel, self.cancel_bound);
             // Only full, closed scalar evaluation needs long constructor chains.
             // Short probes and disjointness keep their original depth bound.
             let depth_limit = if short_probe {
@@ -1377,6 +1386,7 @@ impl Check<'_> {
                 .and_then(|final_t| machine.extract_scalar(final_t));
             (
                 res,
+                machine.cancelled,
                 machine.big_bytes,
                 machine.threshold,
                 machine.can_nat,
@@ -1386,7 +1396,8 @@ impl Check<'_> {
         };
         const MAX_SESSION_CELLS: usize = 1_048_576;
         const MAX_SESSION_BIG_BYTES: usize = 16 << 20;
-        if !short_probe
+        if !cancelled
+            && !short_probe
             && scalar_opt.is_some()
             && scratch.cells.len() <= MAX_SESSION_CELLS
             && scratch.packed.len() <= MAX_SESSION_CELLS
@@ -1408,6 +1419,9 @@ impl Check<'_> {
             scratch.reset_and_shrink();
         }
         self.compute = Some(scratch);
+        if cancelled {
+            return Err(crate::V2Error::CANCELLED);
+        }
 
         let Some(scalar) = scalar_opt else {
             return Ok(None);
@@ -1521,14 +1535,15 @@ impl Check<'_> {
     ///   tests up to 2 concrete closed substitutions (small distinct values, then high-bit
     ///   symbolic `Power(65536 + i)` if Probe 1 evaluates equal), sound by CIC substitution
     ///   congruence.
-    pub(crate) fn separated(&mut self, a: V, b: V) -> bool {
+    pub(crate) fn separated(&mut self, a: V, b: V) -> R<bool> {
         if self.transparency != crate::TransparencyMode::All {
-            return false;
+            return Ok(false);
         }
         let is_closed = self.top(a) == 0 && self.top(b) == 0;
         let string_canonical = self.has_canonical_string_for_compute();
         let (byte_array_valid, byte_array_expand_ok) = self.has_canonical_byte_array_for_compute();
         let mut scratch = self.compute.take().unwrap_or_default();
+        let mut cancelled = false;
         let separated = if is_closed {
             let mut m = Machine::new(
                 self.p,
@@ -1542,91 +1557,106 @@ impl Check<'_> {
             m.byte_array_valid = byte_array_valid;
             m.byte_array_expand_ok = byte_array_expand_ok;
             m.set_fuel(12_000_000);
-            if let (Some(ta), Some(tb)) = (
+            #[cfg(feature = "native-io")]
+            m.set_cancel(self.cancel, self.cancel_bound);
+            let out = if let (Some(ta), Some(tb)) = (
                 m.translate_val(self, a, None),
                 m.translate_val(self, b, None),
             ) {
                 m.disjoint(ta, tb, 8_192) == DisjointStatus::Disjoint
             } else {
                 false
-            }
+            };
+            cancelled = m.cancelled;
+            out
         } else if let Some(locals) = self.collect_closed_scalar_locals(a, b) {
             if locals.is_empty() {
                 false
             } else {
                 let n_nat = locals.iter().filter(|&&(_, is_bool)| !is_bool).count();
-                let run_probe = |scratch: &mut ComputeScratch, high_bit: bool| -> DisjointStatus {
-                    let mut m = Machine::new(
-                        self.p,
-                        &self.prim,
-                        self.naturals,
-                        self.limit,
-                        scratch,
-                        false,
-                    );
-                    m.string_canonical = string_canonical;
-                    m.byte_array_valid = byte_array_valid;
-                    m.byte_array_expand_ok = byte_array_expand_ok;
-                    m.set_fuel(30_000_000);
-                    let mut subst: Vec<(V, T)> = Vec::with_capacity(locals.len());
-                    let mut nat_idx = 0u32;
-                    let mut bool_idx = 0usize;
-                    let mut ok = true;
-                    for &(lv, is_bool) in &locals {
-                        let tv = if is_bool {
-                            let val = if high_bit {
-                                (bool_idx & 1) == 0
+                let run_probe =
+                    |scratch: &mut ComputeScratch, high_bit: bool| -> (DisjointStatus, bool) {
+                        let mut m = Machine::new(
+                            self.p,
+                            &self.prim,
+                            self.naturals,
+                            self.limit,
+                            scratch,
+                            false,
+                        );
+                        m.string_canonical = string_canonical;
+                        m.byte_array_valid = byte_array_valid;
+                        m.byte_array_expand_ok = byte_array_expand_ok;
+                        m.set_fuel(30_000_000);
+                        #[cfg(feature = "native-io")]
+                        m.set_cancel(self.cancel, self.cancel_bound);
+                        let mut subst: Vec<(V, T)> = Vec::with_capacity(locals.len());
+                        let mut nat_idx = 0u32;
+                        let mut bool_idx = 0usize;
+                        let mut ok = true;
+                        for &(lv, is_bool) in &locals {
+                            let tv = if is_bool {
+                                let val = if high_bit {
+                                    (bool_idx & 1) == 0
+                                } else {
+                                    (bool_idx & 1) != 0
+                                };
+                                bool_idx += 1;
+                                m.boolean(val)
+                            } else if high_bit {
+                                let tv = if n_nat >= 2 && nat_idx == 0 {
+                                    m.num(0)
+                                } else {
+                                    m.alloc(Cell::Power(65_536 + nat_idx))
+                                };
+                                nat_idx += 1;
+                                tv
                             } else {
-                                (bool_idx & 1) != 0
+                                let val = u64::from(nat_idx);
+                                nat_idx += 1;
+                                m.num(val)
                             };
-                            bool_idx += 1;
-                            m.boolean(val)
-                        } else if high_bit {
-                            let tv = if n_nat >= 2 && nat_idx == 0 {
-                                m.num(0)
+                            if let Some(t) = tv {
+                                subst.push((lv, t));
                             } else {
-                                m.alloc(Cell::Power(65_536 + nat_idx))
-                            };
-                            nat_idx += 1;
-                            tv
-                        } else {
-                            let val = u64::from(nat_idx);
-                            nat_idx += 1;
-                            m.num(val)
-                        };
-                        if let Some(t) = tv {
-                            subst.push((lv, t));
-                        } else {
-                            ok = false;
-                            break;
+                                ok = false;
+                                break;
+                            }
                         }
-                    }
-                    if ok {
-                        if let (Some(ta), Some(tb)) = (
-                            m.translate_val(self, a, Some(&subst)),
-                            m.translate_val(self, b, Some(&subst)),
-                        ) {
-                            m.disjoint(ta, tb, 4_096)
+                        let status = if ok {
+                            if let (Some(ta), Some(tb)) = (
+                                m.translate_val(self, a, Some(&subst)),
+                                m.translate_val(self, b, Some(&subst)),
+                            ) {
+                                m.disjoint(ta, tb, 4_096)
+                            } else {
+                                DisjointStatus::Unknown
+                            }
                         } else {
                             DisjointStatus::Unknown
-                        }
-                    } else {
-                        DisjointStatus::Unknown
-                    }
-                };
+                        };
+                        (status, m.cancelled)
+                    };
                 if n_nat > 0 {
                     // Try high-bit symbolic `Power(65536 + i)` FIRST: O(1) bit arithmetic refutes
                     // finite-width bit-packing bugs in 1 probe (e.g. `short-circuit-and-bad`),
                     // while `Nat.rec` on `Power(65536)` bails out in O(1) (`Unknown`) and falls
                     // through immediately to the small-value probe `(0, 1, 2, ...)`.
-                    let status_hi = run_probe(&mut scratch, true);
+                    let (status_hi, cancel_hi) = run_probe(&mut scratch, true);
                     if status_hi == DisjointStatus::Disjoint {
                         true
+                    } else if cancel_hi {
+                        cancelled = true;
+                        false
                     } else {
-                        run_probe(&mut scratch, false) == DisjointStatus::Disjoint
+                        let (status_lo, cancel_lo) = run_probe(&mut scratch, false);
+                        cancelled = cancel_lo;
+                        status_lo == DisjointStatus::Disjoint
                     }
                 } else {
-                    run_probe(&mut scratch, false) == DisjointStatus::Disjoint
+                    let (status_lo, cancel_lo) = run_probe(&mut scratch, false);
+                    cancelled = cancel_lo;
+                    status_lo == DisjointStatus::Disjoint
                 }
             }
         } else {
@@ -1634,6 +1664,9 @@ impl Check<'_> {
         };
         scratch.reset_and_shrink();
         self.compute = Some(scratch);
-        separated
+        if cancelled {
+            return Err(crate::V2Error::CANCELLED);
+        }
+        Ok(separated)
     }
 }

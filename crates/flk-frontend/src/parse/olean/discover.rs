@@ -405,7 +405,9 @@ impl<'a> ResolveCache<'a> {
         let mut base_dir = canonical_root.to_path_buf();
         let mut remaining_start = 0usize;
         {
-            let cache = self.dirs[root_idx].read().expect("directory cache");
+            let cache = self.dirs[root_idx]
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = cache.get(parent_rel) {
                 return hit.clone();
             }
@@ -447,7 +449,7 @@ impl<'a> ResolveCache<'a> {
             };
             self.dirs[root_idx]
                 .write()
-                .expect("directory cache")
+                .unwrap_or_else(|e| e.into_inner())
                 .entry(cur_rel.clone())
                 .or_insert_with(|| state.clone());
             match state {
@@ -1116,10 +1118,11 @@ fn plan(
                 *next += 1;
                 child.as_str()
             } else {
-                let (module, _) = stack.pop().expect("active frame");
-                active.remove(&module.name);
-                finished.insert(module.name.clone());
-                order.push(module);
+                if let Some((module, _)) = stack.pop() {
+                    active.remove(&module.name);
+                    finished.insert(module.name.clone());
+                    order.push(module);
+                }
                 continue;
             }
         } else if let Some(entry) = entries.next() {

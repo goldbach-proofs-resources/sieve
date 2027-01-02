@@ -35,9 +35,9 @@ impl Check<'_> {
         }
         let (us, env) = self.fresh(*d);
         let alpha = self.v(Val::Sort(self.h.levels.lists.get(us)[0]));
-        let a = self.local(alpha);
-        let x = self.local(a);
-        let y = self.local(a);
+        let a = self.try_local(alpha)?;
+        let x = self.try_local(a)?;
+        let y = self.try_local(a)?;
         let prop = self.v(Val::Sort(0));
         let expected = self.pis(&[a, x, y], prop);
         let ty = self.eval(d.ty, env)?;
@@ -77,12 +77,12 @@ impl Check<'_> {
         }
         let u = self.h.levels.param(ps[0]);
         let su = self.v(Val::Sort(u));
-        let a = self.local(su);
-        let x = self.local(a);
-        let y = self.local(a);
+        let a = self.try_local(su)?;
+        let x = self.try_local(a)?;
+        let y = self.try_local(a)?;
         let prop = self.v(Val::Sort(0));
         let rel = self.pis(&[x, y], prop);
-        let r = self.local(rel);
+        let r = self.try_local(rel)?;
 
         let expected = match kind {
             QuotKind::Type => {
@@ -108,22 +108,22 @@ impl Check<'_> {
                 let us = self.h.levels.lists.intern(&[u]);
                 let c = self.v(Val::Const(q, us));
                 let cls = self.apps(c, &[a, r]);
-                let obj = self.local(cls);
+                let obj = self.try_local(cls)?;
                 let eq = self.quotient_eq()?;
                 let v = self.h.levels.param(ps[1]);
                 let vs = self.h.levels.lists.intern(&[v]);
                 let sv = self.v(Val::Sort(v));
-                let b = self.local(sv);
+                let b = self.try_local(sv)?;
                 let arr = self.abstract_pi(x, b);
-                let f = self.local(arr);
+                let f = self.try_local(arr)?;
                 let fx = self.app(f, x);
                 let fy = self.app(f, y);
                 let e = self.v(Val::Const(eq, vs));
                 let same = self.apps(e, &[b, fx, fy]);
                 let related = self.apps(r, &[x, y]);
-                let proof = self.local(related);
+                let proof = self.try_local(related)?;
                 let respects = self.pis(&[x, y, proof], same);
-                let h = self.local(respects);
+                let h = self.try_local(respects)?;
                 self.pis(&[a, r, b, f, h, obj], b)
             }
             QuotKind::Ind => {
@@ -132,14 +132,14 @@ impl Check<'_> {
                 let us = self.h.levels.lists.intern(&[u]);
                 let c = self.v(Val::Const(q, us));
                 let cls = self.apps(c, &[a, r]);
-                let obj = self.local(cls);
+                let obj = self.try_local(cls)?;
                 let ctor = self.v(Val::Const(mk, us));
                 let image = self.apps(ctor, &[a, r, x]);
                 let pred = self.abstract_pi(obj, prop);
-                let b = self.local(pred);
+                let b = self.try_local(pred)?;
                 let holds = self.app(b, image);
                 let all = self.abstract_pi(x, holds);
-                let h = self.local(all);
+                let h = self.try_local(all)?;
                 let result = self.app(b, obj);
                 self.pis(&[a, r, b, h, obj], result)
             }

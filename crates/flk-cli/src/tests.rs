@@ -90,6 +90,17 @@ fn parse_args_supports_kproof_allowed_axioms_and_conflicts() {
     .expect("empty allowed axioms");
     assert_eq!(empty_allow.allowed_axioms, Some(Vec::new()));
 
+    for flag in ["-V", "--version"] {
+        let ver =
+            parse_args_from([flag].into_iter().map(String::from)).expect("valid version flag");
+        assert!(ver.version, "flag={flag}");
+        assert!(!ver.help, "flag={flag}");
+    }
+    assert!(
+        parse_args_from(["--version=1"].into_iter().map(String::from)).is_err(),
+        "--version must not accept an inline value"
+    );
+
     let conflict = parse_args_from(
         ["--kproof", "a.kproof", "file.ndjson"]
             .into_iter()
@@ -1882,8 +1893,11 @@ fn cli_parse_threads_parsing_validation_and_ndjson_parity() {
     assert_eq!(cli_default.parse_threads, None);
     assert_eq!(
         effective_parse_thread_count(cli_default.parse_threads, 8),
-        8
+        4
     );
+    assert_eq!(effective_parse_thread_count(None, 4), 4);
+    assert_eq!(effective_parse_thread_count(None, 2), 2);
+    assert_eq!(effective_parse_thread_count(None, 1), 1);
 
     let cli_zero = parse_args_from(
         [

@@ -151,6 +151,9 @@ impl Check<'_> {
         if self.depth >= MAX_NATIVE_OS_DEPTH.saturating_sub(32) {
             return Ok(false);
         }
+        let nat_ty = self.v(Val::Const(self.prim.nat, 0));
+        let va = self.try_local(nat_ty)?;
+        let vb = self.try_local(nat_ty)?;
         // Guard against re-entering `step_nat_sub_against_pred` during the probe itself.
         self.nat_sub_pred_cache = Some((sub_n, pred_n, min_limit, false));
 
@@ -169,9 +172,6 @@ impl Check<'_> {
         self.eq_impure = false;
         self.whnf_used_k = false;
 
-        let nat_ty = self.v(Val::Const(self.prim.nat, 0));
-        let va = self.local(nat_ty);
-        let vb = self.local(nat_ty);
         let sub_fn = self.v(Val::Const(sub_n, 0));
         let pred_fn = self.v(Val::Const(pred_n, 0));
         let succ_fn = self.v(Val::Const(self.prim.succ, 0));
@@ -179,7 +179,7 @@ impl Check<'_> {
         let lhs = self.app2(sub_fn, va, succ_vb);
         let sub_ab = self.app2(sub_fn, va, vb);
         let rhs = self.app(pred_fn, sub_ab);
-        let ok = self.eq(lhs, rhs).unwrap_or(false);
+        let eq_res = self.eq(lhs, rhs);
 
         self.steps = saved_steps;
         self.budget = saved_budget;
@@ -188,6 +188,15 @@ impl Check<'_> {
         self.eq_impure = saved_eq_impure;
         self.whnf_used_k = saved_whnf_used_k;
         self.set_verify_active(saved_verify_active);
+
+        let ok = match eq_res {
+            Ok(v) => v,
+            Err(err) if err.is_cancelled() => {
+                self.nat_sub_pred_cache = None;
+                return Err(err);
+            }
+            Err(_) => false,
+        };
 
         self.nat_sub_pred_cache = Some((sub_n, pred_n, min_limit, ok));
         Ok(ok)

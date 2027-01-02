@@ -27,7 +27,7 @@ pub(crate) mod copies;
 pub(crate) mod eq_accel;
 #[cfg(feature = "accel-vm")]
 pub(crate) mod nat_accel;
-#[cfg(feature = "accel-vm")]
+#[cfg(any(feature = "accel-vm", feature = "compute-accel"))]
 pub mod nat_fast;
 #[cfg(feature = "accel-vm")]
 pub(crate) mod plan_vm;
@@ -51,8 +51,9 @@ pub(crate) use self::code_store::{
     PROJ_DEF_PEELED_MASK, PROJ_STEP_BITS, PROJ_STEP_LEN, SLOW_PREFIX_BITS, SLOW_PREFIX_LEN,
 };
 
-/// Pure-`num_bigint` Ring 0 fallback for `nat_fast` when `accel-vm` is compiled out.
-#[cfg(not(feature = "accel-vm"))]
+/// Pure-`num_bigint` Ring 0 fallback for `nat_fast` when neither `accel-vm` nor
+/// `compute-accel` is enabled.
+#[cfg(not(any(feature = "accel-vm", feature = "compute-accel")))]
 pub mod nat_fast {
     use num_bigint::BigUint;
     use num_traits::{One, ToPrimitive, Zero};
@@ -1371,7 +1372,10 @@ mod tests {
         let h_large = Heap::for_program_workers_with_budget(1_000_000, 10_000, 1, 0);
         assert_eq!(h_small.ids.capacity(), 2048);
         assert_eq!(h_dead_ast.ids.capacity(), 2048);
+        #[cfg(feature = "native-io")]
         assert!(h_large.ids.capacity() > h_small.ids.capacity());
+        #[cfg(not(feature = "native-io"))]
+        assert_eq!(h_large.ids.capacity(), 2048);
         assert_eq!(h_large.val_limit, h_small.val_limit);
 
         // 2. SharedCodeStore allocates lazily and preserves `sharing_enabled` across `reset_all`.

@@ -67,7 +67,7 @@ mod eval_workspace_tests;
 mod tests;
 
 pub use self::direct::{
-    check_direct_program, DirectAppWriter, DirectProgram, DirectProgramBuilder,
+    check_direct_program, DirectAppWriter, DirectProgram, DirectProgramBuilder, DirectSlabWriter,
 };
 pub use self::readback::{format_level, pretty_print_expr, PrettyPrinter};
 pub use self::session::{StreamingV2Session, V2Checkpoint, V2Session};

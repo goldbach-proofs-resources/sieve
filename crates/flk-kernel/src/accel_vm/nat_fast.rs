@@ -3238,9 +3238,8 @@ impl NatVal {
         }
     }
 
-    /// `Nat.pow self exp`.
-    ///
-    /// Panics if `self >= 2` and `exp > u32::MAX` (use [`Self::checked_pow`] in kernel WHNF).
+    /// `Nat.pow self exp` (test-only helper; production code MUST use [`Self::checked_pow`]).
+    #[cfg(test)]
     #[inline]
     pub fn pow(&self, exp: &Self) -> Self {
         self.checked_pow(exp)
@@ -3374,9 +3373,8 @@ impl NatVal {
         }
     }
 
-    /// `Nat.shiftLeft self rhs`.
-    ///
-    /// Panics if `self > 0` and `rhs > u32::MAX` (use [`Self::checked_shift_left`] in kernel WHNF).
+    /// `Nat.shiftLeft self rhs` (test-only helper; production code MUST use [`Self::checked_shift_left`]).
+    #[cfg(test)]
     #[inline]
     pub fn shift_left(&self, rhs: &Self) -> Self {
         self.checked_shift_left(rhs)
