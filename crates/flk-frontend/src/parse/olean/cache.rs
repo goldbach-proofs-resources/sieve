@@ -45,16 +45,21 @@ use super::private::{
     FileIdentity, SidecarExpectation,
 };
 use super::{load_olean_into_arena_with_options, lower_private_parts_with_options};
-use crate::arena::intern::GlobalArena;
-use crate::axiom_audit::{collect_sorry_declarations_with_lazy_and_seeds, LazyAxiomTracker};
+use crate::arena::intern::{GlobalArena, WellKnownNames};
+use crate::axiom_audit::{
+    collect_sorry_declarations_with_lazy_and_seeds,
+    collect_sorry_declarations_with_lazy_and_seeds_opt_extras, drain_expr_stack, ImplicitDepFlags,
+    LazyAxiomTracker,
+};
 use crate::fs_safe::{
     create_atomic_temp_file, open_regular_file_follow_symlinks, open_regular_file_nofollow,
     read_open_regular_file_bounded,
 };
 use crate::kernel::CheckPolicy;
+use crate::parse::reexport::{ExtraTheoremOrigin, ModuleAncestors};
 use crate::receipt::is_compiler_trust_axiom;
 use crate::sha256::{bytes_to_hex, sha256_bytes, Sha256};
-use crate::types::{Decl, DefinitionSafety, KernelError, NameId};
+use crate::types::{Decl, DefinitionSafety, ExprId, KernelError, NameId};
 
 type Result<T> = std::result::Result<T, KernelError>;
 
@@ -999,11 +1004,15 @@ impl OleanCachePlan {
         sorted.join(",")
     }
 
-    /// If every module in the closure (plus the multi-root closure cert when `roots.len() > 1`)
-    /// is verified cached, returns the authoritative root/closure certificate for zero-decode
-    /// fast-path completion.
+    /// If the entire closure is verified cached, returns the authoritative root/closure
+    /// certificate for zero-decode fast-path completion:
+    /// - Single root: `cached_certs[root_idx]` cryptographically commits to every transitive
+    ///   module in the closure via Merkle hashing, even if intermediate standalone certs were
+    ///   withheld (`emit_all_dirty == false`).
+    /// - Multi-root: requires all modules downward-closed cached (`misses == 0`) AND a valid
+    ///   combined `.ccert` (`closure_cert`).
     pub fn all_cached_fast_path(&self) -> Option<&OleanModuleCert> {
-        if self.misses != 0 || self.load_order.is_empty() {
+        if self.load_order.is_empty() {
             return None;
         }
         let mut unique_roots = self.root_modules.clone();
@@ -1013,9 +1022,16 @@ impl OleanCachePlan {
             let root = &unique_roots[0];
             let idx = self.load_order.iter().position(|n| n == root)?;
             self.cached_certs[idx].as_ref()
-        } else {
+        } else if self.misses == 0 {
             self.closure_cert.as_ref()
+        } else {
+            None
         }
+    }
+
+    /// Build exact transitive module ancestor bitsets for this plan's topological import DAG.
+    pub(crate) fn build_ancestors(&self) -> ModuleAncestors {
+        ModuleAncestors::build(&self.load_order, |i| &self.modules[i].meta.imports)
     }
 
     /// Collect the union of `transitive_sorry_decls` from all cached modules so partial-hit
@@ -1281,6 +1297,21 @@ pub fn plan_cached_closure(
         plan.hits = hits;
         plan.misses = n - hits;
 
+        // Single-root cryptographic closure fast path: if the sole root's own `.cert` is verified
+        // on disk, its Merkle digest already cryptographically commits to every transitive module
+        // in the closure (even when intermediate standalone certs were withheld).
+        let mut unique_roots = plan.root_modules.clone();
+        unique_roots.sort();
+        unique_roots.dedup();
+        if unique_roots.len() == 1 {
+            if let Some(&root_idx) = idx_by_name.get(unique_roots[0].as_str()) {
+                if plan.cached_certs[root_idx].is_some() {
+                    plan.hits = n;
+                    plan.misses = 0;
+                }
+            }
+        }
+
         if plan.misses == 0 {
             if let Some(c_merkle) = plan.closure_merkle {
                 let cname = plan.canonical_closure_name();
@@ -1296,10 +1327,14 @@ pub fn plan_cached_closure(
 /// Ownership, demotion, and dirty-set metadata produced by [`load_cached_closure_arena`].
 pub struct IncrementalArenaMeta {
     pub decl_origin_by_name: FxHashMap<NameId, usize>,
+    pub decl_extra_owners: FxHashMap<NameId, Vec<usize>>,
     pub demoted_theorems: FxHashSet<NameId>,
     pub dirty_decl_names: FxHashSet<NameId>,
+    pub extra_theorem_origins: Vec<ExtraTheoremOrigin>,
     pub needs_full_cached_theorems: bool,
     pub has_cross_module_axiom_collision: bool,
+    pub has_non_ancestor_extra_theorems: bool,
+    pub has_unverified_extra_theorems: bool,
     pub cross_module_upgrades: usize,
 }
 
@@ -1371,6 +1406,7 @@ pub fn load_cached_closure_arena(
 
     let inline_hashes = need_inline_hash.then(|| Mutex::new(vec![None::<ModulePartHashes>; n]));
     let prealloc_budget = available_prealloc_budget();
+    let module_ancestors = plan.build_ancestors();
     let load_order_ref = &plan.load_order;
 
     let merged = load_and_merge_ranges_with_dirty(
@@ -1378,6 +1414,7 @@ pub fn load_cached_closure_arena(
         jobs,
         threads,
         Some(&is_dirty),
+        Some(&module_ancestors),
         |job| job.total_bytes.min(usize::MAX as u64).max(4096) as usize,
         |idx, job, scratch| {
             let (resolved, pub_file, pub_len) =
@@ -1661,12 +1698,22 @@ pub fn load_cached_closure_arena(
         loading_time,
         elapsed: plan.discovery_time + loading_time,
     };
+    let has_unverified_extra_theorems = merged.has_non_ancestor_extra_theorems
+        || merged.extra_theorem_origins.len() != merged.arena.extra_theorems.len()
+        || merged
+            .extra_theorem_origins
+            .iter()
+            .any(|orig| !orig.is_ancestor || is_dirty.get(orig.read_mod).copied().unwrap_or(true));
     let meta = IncrementalArenaMeta {
         decl_origin_by_name,
+        decl_extra_owners: merged.decl_extra_owners,
         demoted_theorems: merged.demoted_theorems,
         dirty_decl_names: merged.dirty_decl_names,
+        extra_theorem_origins: merged.extra_theorem_origins,
         needs_full_cached_theorems: merged.needs_full_cached_theorems,
         has_cross_module_axiom_collision: merged.has_cross_module_axiom_collision,
+        has_non_ancestor_extra_theorems: merged.has_non_ancestor_extra_theorems,
+        has_unverified_extra_theorems,
         cross_module_upgrades: merged.cross_module_upgrades,
     };
     Ok((merged.arena, summary, meta))
@@ -1685,7 +1732,7 @@ pub struct PendingCertBuildData {
     closure_extra_safe_checked: u64,
     closure_extra_sorry_decls: Vec<String>,
     cross_module_upgrades: usize,
-    extra_theorems_count: usize,
+    has_non_ancestor_extra_theorems: bool,
     has_cross_module_axiom_collision: bool,
 }
 
@@ -1699,17 +1746,53 @@ impl PendingCertBuildData {
     }
 }
 
+fn extra_theorem_mentions_sorry(
+    arena: &GlobalArena,
+    wk: &WellKnownNames,
+    decl: &Decl,
+    sorry_names: &FxHashSet<NameId>,
+) -> bool {
+    let Decl::Theorem { ty, val, .. } = decl else {
+        return false;
+    };
+    let mut visited = FxHashSet::default();
+    let mut stack = Vec::with_capacity(16);
+    if visited.insert(*ty) {
+        stack.push(*ty);
+    }
+    if visited.insert(*val) {
+        stack.push(*val);
+    }
+    let mut implicit_seen = ImplicitDepFlags::default();
+    let mut hits_sorry = false;
+    drain_expr_stack(
+        arena,
+        wk,
+        &mut stack,
+        &mut implicit_seen,
+        |eid: ExprId| visited.insert(eid),
+        |cname| {
+            if sorry_names.contains(&cname) {
+                hits_sorry = true;
+            }
+        },
+    );
+    hits_sorry
+}
+
 /// Extract per-module own declaration counts, axioms, and sorry declarations from `arena`
 /// BEFORE consuming verification releases `arena` tables.
 #[allow(clippy::too_many_arguments)]
 pub fn extract_per_module_cert_data(
     arena: &GlobalArena,
     decl_origin_by_name: &FxHashMap<NameId, usize>,
+    decl_extra_owners: Option<&FxHashMap<NameId, Vec<usize>>>,
     plan: &OleanCachePlan,
     lazy_axioms: Option<&LazyAxiomTracker>,
     extra_sorry_seeds: Option<&HashSet<String>>,
     cross_module_upgrades: usize,
-    lazy_extra_theorems_count: usize,
+    extra_theorem_origins: &[ExtraTheoremOrigin],
+    has_non_ancestor_extra_theorems: bool,
     has_cross_module_axiom_collision: bool,
 ) -> PendingCertBuildData {
     let n = plan.modules.len();
@@ -1834,19 +1917,60 @@ pub fn extract_per_module_cert_data(
         }
     }
 
+    let mut has_unsafe_extras = has_non_ancestor_extra_theorems;
     let mut closure_extra_safe_checked = 0u64;
     let mut extra_thm_names: FxHashSet<NameId> =
         FxHashSet::with_capacity_and_hasher(arena.extra_theorems.len(), Default::default());
-    for ex in &arena.extra_theorems {
-        extra_thm_names.insert(ex.name());
-        if let Some(&owner) = decl_origin_by_name.get(&ex.name()) {
-            if owner < n && !plan.is_cached[owner] {
-                own_safe_checked[owner] = own_safe_checked[owner].saturating_add(1);
+    if !arena.extra_theorems.is_empty() {
+        let ancestors = plan.build_ancestors();
+        let wk = WellKnownNames::from_arena(arena);
+        let empty_extra_owners = FxHashMap::default();
+        let extra_owners = decl_extra_owners.unwrap_or(&empty_extra_owners);
+        if extra_theorem_origins.len() != arena.extra_theorems.len() {
+            has_unsafe_extras = true;
+        }
+        for (ex_idx, ex) in arena.extra_theorems.iter().enumerate() {
+            extra_thm_names.insert(ex.name());
+            if let Some(orig) = extra_theorem_origins.get(ex_idx) {
+                let safe_attribution = orig.read_mod < n
+                    && (orig.is_ancestor
+                        || crate::parse::reexport::decl_refs_within_ancestors(
+                            arena,
+                            &wk,
+                            ex,
+                            decl_origin_by_name,
+                            extra_owners,
+                            &ancestors,
+                            orig.read_mod,
+                        ));
+                if safe_attribution {
+                    if !plan.is_cached[orig.read_mod] {
+                        own_safe_checked[orig.read_mod] =
+                            own_safe_checked[orig.read_mod].saturating_add(1);
+                    }
+                } else {
+                    has_unsafe_extras = true;
+                    closure_extra_safe_checked = closure_extra_safe_checked.saturating_add(1);
+                }
             } else {
+                has_unsafe_extras = true;
                 closure_extra_safe_checked = closure_extra_safe_checked.saturating_add(1);
             }
-        } else {
-            closure_extra_safe_checked = closure_extra_safe_checked.saturating_add(1);
+        }
+    } else if !extra_theorem_origins.is_empty() {
+        // Cold `--lazy-proofs`: ephemeral wave `extra_theorems` were already rolled back, and
+        // `lazy.rs` already checked `decl_refs_within_ancestors` for every sibling extra theorem
+        // while materialized (setting `has_non_ancestor_extra_theorems` on any violation).
+        for orig in extra_theorem_origins {
+            if orig.read_mod < n {
+                if !plan.is_cached[orig.read_mod] {
+                    own_safe_checked[orig.read_mod] =
+                        own_safe_checked[orig.read_mod].saturating_add(1);
+                }
+            } else {
+                has_unsafe_extras = true;
+                closure_extra_safe_checked = closure_extra_safe_checked.saturating_add(1);
+            }
         }
     }
 
@@ -1870,14 +1994,116 @@ pub fn extract_per_module_cert_data(
             extra_sorry_seeds,
         );
         if !all_sorries.is_empty() {
+            if arena.extra_theorems.is_empty() && !extra_theorem_origins.is_empty() {
+                // Cold `--lazy-proofs` with rolled-back `extra_theorems` AND active sorries:
+                // fail closed so no sorry from a rolled-back extra theorem can pollute an
+                // innocent upstream module cert.
+                has_unsafe_extras = true;
+            }
             let mut sorry_set: HashSet<&str> = HashSet::with_capacity(all_sorries.len());
             for s in &all_sorries {
                 sorry_set.insert(s.as_str());
             }
+
+            // When `arena.extra_theorems` intersects `all_sorries`, compute `primary_sorries`
+            // without `arena.extra_theorems` so any sorry introduced ONLY by a descendant's
+            // re-exported `extra_theorem` is attributed strictly to `orig.read_mod` and NEVER
+            // pollutes the innocent upstream `first_mod`!
+            let extra_intersects_sorry = !extra_thm_names.is_empty()
+                && extra_thm_names
+                    .iter()
+                    .any(|&nm| sorry_set.contains(arena.format_name(nm).as_str()));
+            let primary_sorry_set: Option<HashSet<String>> = if extra_intersects_sorry {
+                Some(
+                    collect_sorry_declarations_with_lazy_and_seeds_opt_extras(
+                        arena,
+                        &map,
+                        &all_roots,
+                        lazy_axioms,
+                        &[],
+                        extra_sorry_seeds,
+                        false,
+                    )
+                    .into_iter()
+                    .collect(),
+                )
+            } else {
+                None
+            };
+
             let mut attributed_sorry: HashSet<String> = HashSet::with_capacity(all_sorries.len());
+            if extra_intersects_sorry {
+                let wk = WellKnownNames::from_arena(arena);
+                let mut sorry_name_ids: FxHashSet<NameId> = FxHashSet::default();
+                for (idx, d) in arena.decls.iter().enumerate() {
+                    let is_demoted =
+                        lazy_axioms.is_some_and(|la| la.demoted_theorem_slots.contains(&idx));
+                    let formatted = arena.format_name(d.name());
+                    if sorry_set.contains(formatted.as_str())
+                        || (!is_demoted
+                            && matches!(d, Decl::Axiom { .. })
+                            && formatted == "sorryAx")
+                    {
+                        sorry_name_ids.insert(d.name());
+                    }
+                }
+                for (ex_idx, ex) in arena.extra_theorems.iter().enumerate() {
+                    let formatted = arena.format_name(ex.name());
+                    if !sorry_set.contains(formatted.as_str()) {
+                        continue;
+                    }
+                    // Any non-ancestor (sibling) extra theorem whose name is sorry-tainted
+                    // on EITHER side disables per-module intermediate certs (P1-3 soundness).
+                    if extra_theorem_origins
+                        .get(ex_idx)
+                        .is_none_or(|orig| !orig.is_ancestor)
+                    {
+                        has_unsafe_extras = true;
+                        closure_extra_sorry.insert(formatted);
+                        continue;
+                    }
+                    if !extra_theorem_mentions_sorry(arena, &wk, ex, &sorry_name_ids) {
+                        continue;
+                    }
+                    if let Some(orig) = extra_theorem_origins.get(ex_idx) {
+                        if orig.is_ancestor && orig.read_mod < n {
+                            if plan.is_cached[orig.read_mod] {
+                                let already_cached =
+                                    plan.cached_certs[orig.read_mod].as_ref().is_some_and(|c| {
+                                        c.transitive_sorry_decls.binary_search(&formatted).is_ok()
+                                            || c.transitive_sorry_decls
+                                                .iter()
+                                                .any(|s| s == &formatted)
+                                    });
+                                if already_cached {
+                                    attributed_sorry.insert(formatted);
+                                } else {
+                                    closure_extra_sorry.insert(formatted);
+                                }
+                            } else {
+                                direct_sorry[orig.read_mod].insert(formatted.clone());
+                                attributed_sorry.insert(formatted);
+                            }
+                            continue;
+                        }
+                    }
+                    closure_extra_sorry.insert(formatted);
+                }
+            }
+
             for decl in &arena.decls {
                 let formatted = arena.format_name(decl.name());
                 if !sorry_set.contains(formatted.as_str()) {
+                    continue;
+                }
+                if extra_thm_names.contains(&decl.name())
+                    && primary_sorry_set
+                        .as_ref()
+                        .is_some_and(|ps| !ps.contains(&formatted))
+                {
+                    // Sorry originated strictly in a re-exported `extra_theorem` (already
+                    // attributed to `orig.read_mod` or `closure_extra_sorry` above); do NOT
+                    // pollute innocent upstream `first_mod`.
                     continue;
                 }
                 let Some(&owner) = decl_origin_by_name.get(&decl.name()) else {
@@ -1894,9 +2120,7 @@ pub fn extract_per_module_cert_data(
                     attributed_sorry.insert(formatted);
                     continue;
                 }
-                if owner >= n || plan.is_cached[owner] || extra_thm_names.contains(&decl.name()) {
-                    // Never drop sorry taint introduced via `extra_theorems` on a cached/upstream
-                    // declaration, and never misattribute it to an innocent upstream module!
+                if owner >= n || plan.is_cached[owner] {
                     closure_extra_sorry.insert(formatted);
                     continue;
                 }
@@ -1910,11 +2134,6 @@ pub fn extract_per_module_cert_data(
             }
         }
     }
-
-    let extra_theorems_count = arena
-        .extra_theorems
-        .len()
-        .saturating_add(lazy_extra_theorems_count);
 
     PendingCertBuildData {
         own_decls,
@@ -1933,7 +2152,7 @@ pub fn extract_per_module_cert_data(
         closure_extra_safe_checked,
         closure_extra_sorry_decls: closure_extra_sorry.into_iter().collect(),
         cross_module_upgrades,
-        extra_theorems_count,
+        has_non_ancestor_extra_theorems: has_unsafe_extras,
         has_cross_module_axiom_collision,
     }
 }
@@ -1994,15 +2213,13 @@ pub fn build_certs_to_write(
         sd_to_id.insert(sd.as_str(), id);
     }
 
-    let words = n.div_ceil(64);
+    let ancestors = plan.build_ancestors();
     let ax_words = ax_pool.len().div_ceil(64);
     let sd_words = sd_pool.len().div_ceil(64);
-    let mut ancestors: Vec<Vec<u64>> = vec![vec![0u64; words]; n];
     let mut ax_bits: Vec<Vec<u64>> = vec![vec![0u64; ax_words]; n];
     let mut sd_bits: Vec<Vec<u64>> = vec![vec![0u64; sd_words]; n];
 
     for i in 0..n {
-        ancestors[i][i >> 6] |= 1u64 << (i & 63);
         for ax in &data.direct_axioms[i] {
             if let Some(&id) = ax_to_id.get(ax.as_str()) {
                 ax_bits[i][id >> 6] |= 1u64 << (id & 63);
@@ -2020,12 +2237,6 @@ pub fn build_certs_to_write(
             debug_assert!(j < i, "load_order must be topological postorder");
             if j >= i {
                 continue;
-            }
-            {
-                let (left, right) = ancestors.split_at_mut(i);
-                for w in 0..words {
-                    right[0][w] |= left[j][w];
-                }
             }
             if ax_words > 0 {
                 let (left, right) = ax_bits.split_at_mut(i);
@@ -2068,12 +2279,16 @@ pub fn build_certs_to_write(
     };
 
     let mut certs = Vec::new();
-    // Soundness guard: if any cross-module axiom-to-theorem upgrade, extra re-exported theorem,
-    // or cross-module axiom collision occurred, earlier modules' standalone axiom/sorry sets
-    // may differ from the merged arena, so only emit certs for the exact root(s) / closure.
+    // Soundness guard: if any cross-module axiom-to-theorem upgrade, non-ancestor/sibling
+    // extra theorem, or cross-module axiom collision occurred, earlier modules' standalone
+    // axiom/sorry sets may differ from the merged arena, so only emit certs for the root(s).
+    // Pure ancestor theorem re-exports (e.g. Lean 4 equation lemmas `List.map.eq_def` where
+    // `first_mod ∈ ancestors[read_mod]`) have exact per-module attribution on `read_mod` and
+    // safely allow emitting all dirty module certs.
     let emit_all_dirty = data.cross_module_upgrades == 0
-        && data.extra_theorems_count == 0
-        && !data.has_cross_module_axiom_collision;
+        && !data.has_non_ancestor_extra_theorems
+        && !data.has_cross_module_axiom_collision
+        && data.closure_extra_sorry_decls.is_empty();
 
     for i in 0..n {
         if plan.is_cached[i] {
@@ -2089,7 +2304,7 @@ pub fn build_certs_to_write(
         let mut c_trust = 0u64;
         let mut c_bytes = 0u64;
         let mut c_mods = 0u64;
-        for (w, &bits) in ancestors[i].iter().enumerate() {
+        for (w, &bits) in ancestors.row(i).iter().enumerate() {
             let mut m = bits;
             while m != 0 {
                 let tz = m.trailing_zeros() as usize;
@@ -2577,7 +2792,7 @@ mod tests {
             closure_extra_safe_checked: 7,
             closure_extra_sorry_decls: vec![],
             cross_module_upgrades: 0,
-            extra_theorems_count: 0,
+            has_non_ancestor_extra_theorems: false,
             has_cross_module_axiom_collision: false,
         };
         let built = build_certs_to_write(&plan, &huge_data);

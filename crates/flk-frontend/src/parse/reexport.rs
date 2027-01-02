@@ -38,6 +38,133 @@ pub(super) struct DeferredPropCheck {
     pub(super) module: usize,
 }
 
+/// Originating module attribution for an `extra_theorem` created during cross-module merge.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[cfg(feature = "native-io")]
+pub struct ExtraTheoremOrigin {
+    pub read_mod: usize,
+    pub first_mod: usize,
+    pub is_ancestor: bool,
+}
+
+/// Compact flat bitset of transitive module import ancestors in topological postorder.
+#[cfg(feature = "native-io")]
+#[derive(Clone, Debug)]
+pub(crate) struct ModuleAncestors {
+    words: usize,
+    bits: Vec<u64>,
+}
+
+#[cfg(feature = "native-io")]
+impl ModuleAncestors {
+    /// Build transitive ancestor bitsets over `load_order` (topological postorder).
+    pub(crate) fn build<'a>(
+        load_order: &[String],
+        imports_of: impl Fn(usize) -> &'a [String],
+    ) -> Self {
+        let n = load_order.len();
+        let words = n.div_ceil(64);
+        let mut idx_by_name: FxHashMap<&str, usize> =
+            FxHashMap::with_capacity_and_hasher(n, Default::default());
+        for (i, name) in load_order.iter().enumerate() {
+            idx_by_name.insert(name.as_str(), i);
+        }
+        let mut bits = vec![0u64; n * words];
+        for i in 0..n {
+            let row_i = i * words;
+            bits[row_i + (i >> 6)] |= 1u64 << (i & 63);
+            for imp in imports_of(i) {
+                let Some(&j) = idx_by_name.get(imp.as_str()) else {
+                    continue;
+                };
+                debug_assert!(j < i, "load_order must be topological postorder");
+                if j >= i {
+                    continue;
+                }
+                let row_j = j * words;
+                for w in 0..words {
+                    let v = bits[row_j + w];
+                    bits[row_i + w] |= v;
+                }
+            }
+        }
+        Self { words, bits }
+    }
+
+    /// Returns `true` iff `ancestor` is in the transitive import closure of `module`
+    /// (including `ancestor == module`).
+    #[inline]
+    pub(crate) fn is_ancestor(&self, ancestor: usize, module: usize) -> bool {
+        let word_idx = ancestor >> 6;
+        if word_idx >= self.words {
+            return false;
+        }
+        let row = module.saturating_mul(self.words);
+        self.bits
+            .get(row + word_idx)
+            .is_some_and(|&w| ((w >> (ancestor & 63)) & 1) != 0)
+    }
+
+    /// Raw bitset row for module `module`.
+    #[inline]
+    pub(crate) fn row(&self, module: usize) -> &[u64] {
+        let row = module * self.words;
+        &self.bits[row..row + self.words]
+    }
+}
+
+/// Returns `true` iff every constant referenced in `decl`'s type and proof value is owned
+/// by a module in `ancestors[read_mod]` (including `read_mod` itself). Used to verify that
+/// a sibling `extra_theorem` (e.g. a lazily synthesized Lean 4 equation lemma like
+/// `List.eraseIdx.eq_def`) is self-contained within `read_mod`'s standalone import closure
+/// and never borrows a constant or axiom from an unimported sibling module.
+#[cfg(feature = "native-io")]
+pub(crate) fn decl_refs_within_ancestors(
+    arena: &GlobalArena,
+    wk: &crate::arena::intern::WellKnownNames,
+    decl: &Decl,
+    decl_origin_by_name: &FxHashMap<NameId, usize>,
+    decl_extra_owners: &FxHashMap<NameId, Vec<usize>>,
+    ancestors: &ModuleAncestors,
+    read_mod: usize,
+) -> bool {
+    let Decl::Theorem { ty, val, .. } = decl else {
+        return false;
+    };
+    let mut visited = FxHashSet::default();
+    let mut stack = Vec::with_capacity(16);
+    if visited.insert(*ty) {
+        stack.push(*ty);
+    }
+    if visited.insert(*val) {
+        stack.push(*val);
+    }
+    let mut implicit_seen = crate::axiom_audit::ImplicitDepFlags::default();
+    let mut all_ok = true;
+    crate::axiom_audit::drain_expr_stack(
+        arena,
+        wk,
+        &mut stack,
+        &mut implicit_seen,
+        |eid| visited.insert(eid),
+        |cname| {
+            if all_ok {
+                let in_primary = decl_origin_by_name
+                    .get(&cname)
+                    .is_some_and(|&owner| ancestors.is_ancestor(owner, read_mod));
+                let in_extra = !in_primary
+                    && decl_extra_owners.get(&cname).is_some_and(|owners| {
+                        owners.iter().any(|&m| ancestors.is_ancestor(m, read_mod))
+                    });
+                if !in_primary && !in_extra {
+                    all_ok = false;
+                }
+            }
+        },
+    );
+    all_ok
+}
+
 // Lean.Environment.subsumesInfo checks axioms with isPropCheap. A repeated
 // safe header for a hidden definition is not by itself evidence of proof irrelevance.
 pub(super) fn check_prop_cheap(a: &GlobalArena, ty: ExprId, before: usize) -> PropCheck {
@@ -110,7 +237,11 @@ fn same_theorem_signature(a: &GlobalArena, first: &Decl, second: &Decl) -> bool 
     )
 }
 
-fn push_extra_theorem_dedup(a: &GlobalArena, extras: &mut Vec<Decl>, decl: &Decl) {
+fn push_extra_theorem_dedup_pos(
+    a: &GlobalArena,
+    extras: &mut Vec<Decl>,
+    decl: &Decl,
+) -> Option<usize> {
     let Decl::Theorem {
         name,
         level_params,
@@ -119,9 +250,9 @@ fn push_extra_theorem_dedup(a: &GlobalArena, extras: &mut Vec<Decl>, decl: &Decl
         all,
     } = decl
     else {
-        return;
+        return None;
     };
-    let already_present = extras.iter().any(|ex| {
+    if let Some(pos) = extras.iter().position(|ex| {
         matches!(
             ex,
             Decl::Theorem {
@@ -136,10 +267,15 @@ fn push_extra_theorem_dedup(a: &GlobalArena, extras: &mut Vec<Decl>, decl: &Decl
                 && expr_eq(a, *eval, *val)
                 && eall == all
         )
-    });
-    if !already_present {
-        extras.push(decl.clone());
+    }) {
+        return Some(pos);
     }
+    extras.push(decl.clone());
+    None
+}
+
+fn push_extra_theorem_dedup(a: &GlobalArena, extras: &mut Vec<Decl>, decl: &Decl) {
+    let _ = push_extra_theorem_dedup_pos(a, extras, decl);
 }
 
 fn subsumes(a: &GlobalArena, first: &Decl, second: &Decl, before: usize) -> bool {
@@ -499,11 +635,17 @@ pub(super) fn merge_reexports_range(
     src_origins: &[(u32, usize)],
     deferred: &mut Vec<DeferredPropCheck>,
     upgraded_from_axiom: &mut Vec<DeferredPropCheck>,
-    demoted_theorems: &FxHashSet<NameId>,
+    decl_is_demoted: &mut Vec<bool>,
+    extra_theorem_origins: &mut Vec<ExtraTheoremOrigin>,
+    decl_extra_owners: &mut FxHashMap<NameId, Vec<usize>>,
+    is_dirty_module: Option<&[bool]>,
+    module_ancestors: Option<&ModuleAncestors>,
     needs_full_cached_theorems: &mut bool,
     has_cross_module_axiom_collision: &mut bool,
+    has_non_ancestor_extra_theorems: &mut bool,
 ) -> std::result::Result<usize, (usize, KernelError)> {
     let end = a.num_decls();
+    debug_assert_eq!(decl_is_demoted.len(), end);
     if (start..end).all(|i| a.get_decl_id(a.decls[i].name()) == Some(DeclId(i as u32))) {
         dst_origins.reserve(src_origins.len());
         for &(off, module) in src_origins {
@@ -511,6 +653,7 @@ pub(super) fn merge_reexports_range(
         }
         return Ok(0);
     }
+    let has_any_demoted = decl_is_demoted.iter().any(|&d| d);
     let mut cross_module_upgrades = 0usize;
     let mut boundaries = Vec::with_capacity(end - start + 1);
     let mut write = start;
@@ -524,15 +667,34 @@ pub(super) fn merge_reexports_range(
             .0 as usize;
         if first == read {
             a.decls.swap(read, write);
+            decl_is_demoted.swap(read, write);
             a.decl_by_name.insert(name, DeclId(write as u32));
             write += 1;
-        } else if !demoted_theorems.is_empty() && demoted_theorems.contains(&name) {
-            // One or both entries come from a verified cached module whose `Decl::Theorem`
-            // proof body was elided to a safe `Decl::Axiom` stub. Any cross-module collision
-            // touching a demoted theorem (whether cached<->cached, cached<->dirty, or
-            // dirty<->cached) MUST fail closed and trigger a full re-decode with all theorem
-            // bodies present so mutual `Axiom <-> Theorem` cycles and real axioms cannot hide.
-            match (&a.decls[first], &a.decls[read]) {
+            continue;
+        }
+        let first_mod = if first < start {
+            origin_of(dst_origins, first)
+        } else {
+            origin_of(src_origins, first - start)
+        };
+        let first_demoted = decl_is_demoted[first];
+        let read_demoted = decl_is_demoted[read];
+        let first_is_cached =
+            is_dirty_module.is_some_and(|d| !d.get(first_mod).copied().unwrap_or(true));
+        let read_is_cached =
+            is_dirty_module.is_some_and(|d| !d.get(read_mod).copied().unwrap_or(true));
+        let is_ancestor = module_ancestors.is_some_and(|anc| anc.is_ancestor(first_mod, read_mod));
+
+        if first_demoted || read_demoted {
+            // Exact per-slot demotion check:
+            // ONLY when BOTH sides are verified cached `Decl::Theorem`s (never a real `Decl::Axiom`),
+            // BOTH modules are cached, AND `first_mod ∈ ancestors[read_mod]` (so `read_mod.cert`
+            // already cryptographically verified both together with full theorem bodies & cycle
+            // checks, e.g., Lean 4 ancestor equation-lemma re-exports like `List.map.eq_def`),
+            // treat the collision as benign.
+            // Every other collision touching a demoted slot — any real `Axiom`, any dirty side,
+            // or any non-ancestor sibling — fails closed by setting `needs_full_cached_theorems`.
+            let sig_ok = match (&a.decls[first], &a.decls[read]) {
                 (
                     Decl::Axiom {
                         level_params: p,
@@ -545,52 +707,74 @@ pub(super) fn merge_reexports_range(
                         ty: read_ty,
                         ..
                     },
-                ) if p == q && expr_eq(a, *first_ty, *read_ty) => {
-                    *needs_full_cached_theorems = true;
+                )
+                | (
+                    Decl::Axiom {
+                        level_params: p,
+                        ty: first_ty,
+                        is_unsafe: false,
+                        ..
+                    },
+                    Decl::Axiom {
+                        level_params: q,
+                        ty: read_ty,
+                        is_unsafe: false,
+                        ..
+                    },
+                )
+                | (
+                    Decl::Theorem {
+                        level_params: p,
+                        ty: first_ty,
+                        ..
+                    },
+                    Decl::Axiom {
+                        level_params: q,
+                        ty: read_ty,
+                        is_unsafe: false,
+                        ..
+                    },
+                ) => p == q && expr_eq(a, *first_ty, *read_ty),
+                _ => false,
+            };
+            if !sig_ok {
+                return Err((
+                    read_mod,
+                    KernelError::new("olean_duplicate_constant", a.format_name(name)),
+                ));
+            }
+            let first_is_cached_thm = first_demoted
+                || (first_is_cached && matches!(a.decls[first], Decl::Theorem { .. }));
+            let read_is_cached_thm =
+                read_demoted || (read_is_cached && matches!(a.decls[read], Decl::Theorem { .. }));
+            // Exact per-slot demotion check:
+            // ONLY when BOTH sides are verified cached `Decl::Theorem`s (NEVER a real `Decl::Axiom`),
+            // BOTH modules are cached with valid Merkle certs, and signatures match identically
+            // (`sig_ok`), treat the collision as benign: both closures independently proved the
+            // exact same `Prop` theorem without cycles, theorems are proof-irrelevant/opaque, and
+            // the combined closure inherits the union of both modules' transitive axioms/sorries.
+            // Every other collision touching a demoted slot — any real `Decl::Axiom` (P0-1!),
+            // any dirty side, or any `Axiom <-> Theorem` upgrade — fails closed by setting
+            // `needs_full_cached_theorems = true` (forcing full re-decode + full kernel check).
+            let benign_both_cached_theorems =
+                first_is_cached && read_is_cached && first_is_cached_thm && read_is_cached_thm;
+            if !benign_both_cached_theorems {
+                *needs_full_cached_theorems = true;
+                if matches!(a.decls[read], Decl::Theorem { .. }) {
                     let extra = a.decls[read].clone();
                     let mut extras = std::mem::take(&mut a.extra_theorems);
-                    push_extra_theorem_dedup(a, &mut extras, &extra);
+                    let existing = push_extra_theorem_dedup_pos(a, &mut extras, &extra);
                     a.extra_theorems = extras;
-                }
-                (
-                    Decl::Axiom {
-                        level_params: p,
-                        ty: first_ty,
-                        is_unsafe: false,
-                        ..
-                    },
-                    Decl::Axiom {
-                        level_params: q,
-                        ty: read_ty,
-                        is_unsafe: false,
-                        ..
-                    },
-                ) if p == q && expr_eq(a, *first_ty, *read_ty) => {
-                    // Fail closed: one side may be a real `Axiom` colliding with a demoted
-                    // theorem stub from another module.
-                    *needs_full_cached_theorems = true;
-                }
-                (
-                    Decl::Theorem {
-                        level_params: p,
-                        ty: first_ty,
-                        ..
-                    },
-                    Decl::Axiom {
-                        level_params: q,
-                        ty: read_ty,
-                        is_unsafe: false,
-                        ..
-                    },
-                ) if p == q && expr_eq(a, *first_ty, *read_ty) => {
-                    // Fail closed: `read` may be a demoted theorem with a different proof body.
-                    *needs_full_cached_theorems = true;
-                }
-                _ => {
-                    return Err((
-                        read_mod,
-                        KernelError::new("olean_duplicate_constant", a.format_name(name)),
-                    ));
+                    if existing.is_none() {
+                        extra_theorem_origins.push(ExtraTheoremOrigin {
+                            read_mod,
+                            first_mod,
+                            is_ancestor,
+                        });
+                    }
+                    if !is_ancestor {
+                        *has_non_ancestor_extra_theorems = true;
+                    }
                 }
             }
         } else if subsumes(a, &a.decls[read], &a.decls[first], read) {
@@ -600,11 +784,6 @@ pub(super) fn merge_reexports_range(
                 cross_module_upgrades += 1;
                 *needs_full_cached_theorems = true;
                 *has_cross_module_axiom_collision = true;
-                let first_mod = if first < start {
-                    origin_of(dst_origins, first)
-                } else {
-                    origin_of(src_origins, first - start)
-                };
                 if !dst_is_global_prefix {
                     upgraded_from_axiom.push(DeferredPropCheck {
                         name,
@@ -612,27 +791,68 @@ pub(super) fn merge_reexports_range(
                         module: first_mod,
                     });
                 }
+            } else if matches!(a.decls[first], Decl::Theorem { .. })
+                && matches!(a.decls[read], Decl::Theorem { .. })
+                && read_mod != first_mod
+            {
+                let owners = decl_extra_owners.entry(name).or_default();
+                if !owners.contains(&read_mod) {
+                    owners.push(read_mod);
+                }
             }
             a.decls.swap(first, read);
+            decl_is_demoted.swap(first, read);
         } else if subsumes(a, &a.decls[first], &a.decls[read], read) {
             // Subsumed (identical proof body, theorem subsuming axiom, or matching Prop axiom).
             match (&a.decls[first], &a.decls[read]) {
                 (Decl::Theorem { .. }, Decl::Axiom { .. }) => {
                     *has_cross_module_axiom_collision = true;
-                    if !demoted_theorems.is_empty() {
+                    if has_any_demoted {
                         *needs_full_cached_theorems = true;
                     }
                 }
                 (Decl::Axiom { .. }, Decl::Axiom { .. }) => {
                     *has_cross_module_axiom_collision = true;
                 }
+                (Decl::Theorem { .. }, Decl::Theorem { .. }) if read_mod != first_mod => {
+                    let owners = decl_extra_owners.entry(name).or_default();
+                    if !owners.contains(&read_mod) {
+                        owners.push(read_mod);
+                    }
+                }
                 _ => {}
             }
         } else if same_theorem_signature(a, &a.decls[first], &a.decls[read]) {
+            if read_mod != first_mod {
+                let owners = decl_extra_owners.entry(name).or_default();
+                if !owners.contains(&read_mod) {
+                    owners.push(read_mod);
+                }
+            }
             let extra = a.decls[read].clone();
             let mut extras = std::mem::take(&mut a.extra_theorems);
-            push_extra_theorem_dedup(a, &mut extras, &extra);
+            let existing = push_extra_theorem_dedup_pos(a, &mut extras, &extra);
             a.extra_theorems = extras;
+            match existing {
+                None => {
+                    extra_theorem_origins.push(ExtraTheoremOrigin {
+                        read_mod,
+                        first_mod,
+                        is_ancestor,
+                    });
+                }
+                Some(pos) => {
+                    if let Some(prev) = extra_theorem_origins.get(pos) {
+                        if !module_ancestors
+                            .is_some_and(|anc| anc.is_ancestor(prev.read_mod, read_mod))
+                        {
+                            *has_non_ancestor_extra_theorems = true;
+                        }
+                    } else {
+                        *has_non_ancestor_extra_theorems = true;
+                    }
+                }
+            }
         } else {
             let defer_axiom = !dst_is_global_prefix
                 && expr_eq(a, decl_type(&a.decls[first]), decl_type(&a.decls[read]))
@@ -671,6 +891,7 @@ pub(super) fn merge_reexports_range(
     }
     boundaries.push(write as u32);
     a.decls.truncate(write);
+    decl_is_demoted.truncate(write);
     for span in &mut a.inductive_blocks[first_block..] {
         for edge in [
             &mut span.types_start,

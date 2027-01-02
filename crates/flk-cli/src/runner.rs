@@ -396,6 +396,7 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 || caching_lazy)
                 .then(|| LazyAxiomTracker::new(track_theorem_val_deps || caching_lazy));
             let mut lazy_decl_origins: FxHashMap<NameId, usize> = FxHashMap::default();
+            let mut lazy_extra_had_sorry = false;
             let mut hook_outcome: Option<KernelOutcome> = None;
             let mut partial_waves = 0usize;
             let mut partial_modules = 0usize;
@@ -454,6 +455,34 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                             ));
                         }
                         partial_thms_stripped += ctx.materialized_theorem_slots.len();
+                        if caching_lazy && !ctx.extra_theorems.is_empty() && !lazy_extra_had_sorry {
+                            let mut sorry_slots: Vec<usize> = Vec::new();
+                            for (idx, d) in wave_arena.decls.iter().enumerate() {
+                                let is_demoted = axiom_tracker
+                                    .as_ref()
+                                    .is_some_and(|la| la.demoted_theorem_slots.contains(&idx));
+                                if !is_demoted
+                                    && matches!(d, Decl::Axiom { .. })
+                                    && wave_arena.format_name(d.name()) == "sorryAx"
+                                {
+                                    sorry_slots.push(idx);
+                                }
+                            }
+                            if !sorry_slots.is_empty() {
+                                for ex in ctx.extra_theorems {
+                                    if let Some(did) = wave_arena.get_decl_id(ex.name()) {
+                                        let slot = did.0 as usize;
+                                        if wave_exact_deps.iter().any(|(s, deps)| {
+                                            *s == slot
+                                                && deps.iter().any(|d| sorry_slots.contains(d))
+                                        }) {
+                                            lazy_extra_had_sorry = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if let Some(tracker) = axiom_tracker.as_mut() {
                             tracker.record_wave_precomputed(wave_arena, &ctx, wave_exact_deps);
                         }
@@ -635,11 +664,13 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                         let pending = extract_per_module_cert_data(
                             &arena,
                             &lazy_decl_origins,
+                            None,
                             plan,
                             axiom_tracker.as_ref(),
                             None,
                             lazy_summary.cross_module_upgrades,
-                            lazy_summary.extra_theorems_count,
+                            &lazy_summary.extra_theorem_origins,
+                            lazy_summary.has_non_ancestor_extra_theorems || lazy_extra_had_sorry,
                             lazy_summary.has_cross_module_axiom_collision,
                         );
                         let certs = build_certs_to_write(plan, &pending);
@@ -657,7 +688,9 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 && cli.check_axioms_of.is_empty()
                 && cli.receipt_out.is_none()
                 && cli.snapshot_out.is_none()
-                && plan.hits > 0;
+                && plan.hits > 0
+                && plan.misses > 0
+                && plan.root_modules.len() == 1;
             let load_res = load_cached_closure_arena(
                 plan,
                 want_skip_theorems,
@@ -826,11 +859,13 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     pending_base_certs = Some(extract_per_module_cert_data(
                         &arena,
                         &inc.decl_origin_by_name,
+                        Some(&inc.decl_extra_owners),
                         plan,
                         None,
                         None,
                         inc.cross_module_upgrades,
-                        0,
+                        &inc.extra_theorem_origins,
+                        inc.has_non_ancestor_extra_theorems,
                         inc.has_cross_module_axiom_collision,
                     ));
                 }
@@ -838,11 +873,11 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     (olean_cache_plan.as_ref(), incremental_meta.as_ref())
                 {
                     let base_already_verified = plan.all_cached_fast_path().is_some()
-                        && arena.extra_theorems.is_empty()
+                        && !inc.has_unverified_extra_theorems
                         && inc.cross_module_upgrades == 0
                         && !inc.needs_full_cached_theorems;
                     let can_use_subset = plan.hits > 0
-                        && arena.extra_theorems.is_empty()
+                        && !inc.has_unverified_extra_theorems
                         && inc.cross_module_upgrades == 0
                         && !inc.needs_full_cached_theorems;
                     if base_already_verified {
@@ -1234,11 +1269,13 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             Some(extract_per_module_cert_data(
                 &arena,
                 &inc.decl_origin_by_name,
+                Some(&inc.decl_extra_owners),
                 plan,
                 demoted_tracker.as_ref(),
                 cached_sorry_seeds.as_ref(),
                 inc.cross_module_upgrades,
-                0,
+                &inc.extra_theorem_origins,
+                inc.has_non_ancestor_extra_theorems,
                 inc.has_cross_module_axiom_collision,
             ))
         } else {
@@ -1246,9 +1283,10 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
         };
         let use_subset_check = olean_cache_plan.as_ref().is_some_and(|p| p.hits > 0)
             && incremental_meta.as_ref().is_some_and(|inc| {
-                !inc.needs_full_cached_theorems && inc.cross_module_upgrades == 0
-            })
-            && arena.extra_theorems.is_empty();
+                !inc.needs_full_cached_theorems
+                    && inc.cross_module_upgrades == 0
+                    && !inc.has_unverified_extra_theorems
+            });
 
         // When `--snapshot-out` is not requested, always verify in consuming mode and run
         // zero-copy `verify_builtins_view` strictly inside the post-check callback (after kernel
@@ -1460,8 +1498,10 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
 
     let effective_public_only =
         cli.public_only || (loaded_snapshot_flags & SNAPSHOT_FLAG_PUBLIC_ONLY) != 0;
-    let effective_lazy_proofs =
+    let snapshot_lazy_elided =
         actually_ran_lazy_proofs || (loaded_snapshot_flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0;
+    let effective_lazy_proofs =
+        cli.lazy_proofs || (loaded_snapshot_flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0;
 
     if let Some(out_path) = cli.snapshot_out.as_deref() {
         if matches!(outcome, KernelOutcome::Accepted) {
@@ -1481,7 +1521,7 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             };
             let mut snap_flags = loaded_snapshot_flags
                 & (SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS | SNAPSHOT_FLAG_PUBLIC_ONLY);
-            if effective_lazy_proofs {
+            if snapshot_lazy_elided {
                 snap_flags |= SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS;
             }
             if effective_public_only {

@@ -1292,6 +1292,31 @@ fn olean_cache_p0_2_multi_root_kproof_circular_extra_theorem_rejected() {
         3,
         "rejected multi-root base must NOT emit a .ccert"
     );
+
+    // Multi-root `--olean RootA --olean RootB --olean-cache` (even WITHOUT `--kproof`)
+    // MUST ALSO decode full bodies and REJECT the circular extra_theorem cycle!
+    let out_no_kp = run_sieve(&[
+        "--olean",
+        "RootA",
+        "--olean",
+        "RootB",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(
+        out_no_kp.status.code(),
+        Some(1),
+        "multi-root circular extra_theorem WITHOUT --kproof MUST also be REJECTED; stderr: {}",
+        String::from_utf8_lossy(&out_no_kp.stderr)
+    );
+    assert_eq!(
+        count_certs(&cache),
+        3,
+        "rejected multi-root without --kproof must NOT emit a .ccert"
+    );
 }
 
 #[test]
@@ -1739,5 +1764,446 @@ fn olean_cache_p1_p2_extra_theorem_sorry_warm_lazy_snapshot_and_safe_checked() {
     assert!(
         rc_json.contains("\"safe_checked\": 3"),
         "expected safe_checked: 3 on warm --receipt-out, got: {rc_json}"
+    );
+}
+
+#[test]
+fn olean_cache_ancestor_eq_lemma_reexport_all_certs_warm_hit_subset_and_sorry_isolation() {
+    // Models real Lean 4 ancestor equation-lemma re-exports (e.g., `List.map.eq_def` in
+    // `Init`/`Std`/`Lean`):
+    // - `Base`: defines `P`, `pfP`, `pfP2`, `sorryAx`, and `theorem eq_def : P := pfP` (clean!).
+    // - `Mid`: imports `Base`, re-declares `theorem eq_def : P := pfP2` (distinct clean proof ->
+    //   ancestor `extra_theorem`), plus `theorem mid_thm : P := eq_def`.
+    // - `Leaf`: imports `Mid`, declares `theorem leaf_thm : P := mid_thm`.
+    let tmp = TempDir::new("cache-ancestor-reexp");
+    let lib = tmp.path().join("lib");
+    let cache = tmp.path().join("cache");
+
+    let base_b = build_rich_olean(
+        &[],
+        &[
+            ("P", false, None),
+            ("pfP", false, Some("P")),
+            ("pfP2", false, Some("P")),
+            ("sorryAx", false, Some("P")),
+        ],
+        &[("eq_def", "P", "pfP")],
+    );
+    let mid_clean = build_rich_olean(
+        &["Base"],
+        &[],
+        &[("eq_def", "P", "pfP2"), ("mid_thm", "P", "eq_def")],
+    );
+    let leaf_b = build_rich_olean(&["Mid"], &[], &[("leaf_thm", "P", "mid_thm")]);
+
+    write_module_bytes(&lib, "Base", "olean", &base_b);
+    write_module_bytes(&lib, "Mid", "olean", &mid_clean);
+    write_module_bytes(&lib, "Leaf", "olean", &leaf_b);
+
+    let lp = lib.to_str().unwrap();
+    let cd = cache.to_str().unwrap();
+
+    // 1. Cold run MUST write ALL 3 certs (Base, Mid, Leaf), NOT just 1 root cert!
+    let out_cold = run_sieve(&[
+        "--olean",
+        "Leaf",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(out_cold.status.code(), Some(0));
+    assert_eq!(
+        count_certs(&cache),
+        3,
+        "ancestor equation-lemma re-export must emit all 3 certs (Base, Mid, Leaf)"
+    );
+    assert!(find_module_cert(&cache, "Base").is_some());
+    assert!(find_module_cert(&cache, "Mid").is_some());
+    assert!(find_module_cert(&cache, "Leaf").is_some());
+    assert_eq!(
+        extract_json_str_array(
+            &String::from_utf8_lossy(&out_cold.stdout),
+            "sorry_declarations"
+        ),
+        "[]"
+    );
+
+    // 2. Warm 100% hit: hits=3 misses=0!
+    let out_warm = run_sieve(&[
+        "--olean",
+        "Leaf",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(out_warm.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&out_warm.stderr).contains("olean_cache: hits=3 misses=0"),
+        "expected 3/3 warm hit, got: {}",
+        String::from_utf8_lossy(&out_warm.stderr)
+    );
+
+    // 3. 1-DirtyLeaf (delete Leaf.cert): hits=2 misses=1 AND subset checking checks ONLY Leaf's
+    //    1 declaration (`safe_checked: 1`, NOT full re-decode of all 8 decls)!
+    fs::remove_file(find_module_cert(&cache, "Leaf").expect("Leaf cert")).unwrap();
+    let out_1dirty = run_sieve(&[
+        "--olean",
+        "Leaf",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(out_1dirty.status.code(), Some(0));
+    let stderr_1dirty = String::from_utf8_lossy(&out_1dirty.stderr);
+    assert!(
+        stderr_1dirty.contains("olean_cache: hits=2 misses=1"),
+        "expected hits=2 misses=1, got: {stderr_1dirty}"
+    );
+    let json_1dirty = String::from_utf8_lossy(&out_1dirty.stdout);
+    assert!(
+        json_1dirty.contains("\"safe_checked\": 1"),
+        "1-DirtyLeaf must run subset checking on ONLY Leaf (safe_checked=1), got: {json_1dirty}"
+    );
+
+    // 4. Cold `--lazy-proofs --olean-cache` MUST ALSO emit all 3 certs and warm-hit 3/3!
+    let lazy_cache = tmp.path().join("lazy_cache");
+    let lcd = lazy_cache.to_str().unwrap();
+    let out_lazy_cold = run_sieve(&[
+        "--olean",
+        "Leaf",
+        "--lean-path",
+        lp,
+        "--lazy-proofs",
+        "--olean-cache",
+        lcd,
+        "--stats",
+    ]);
+    assert_eq!(out_lazy_cold.status.code(), Some(0));
+    assert_eq!(
+        count_certs(&lazy_cache),
+        3,
+        "cold --lazy-proofs with ancestor re-export must emit all 3 certs"
+    );
+    let out_lazy_warm = run_sieve(&[
+        "--olean",
+        "Leaf",
+        "--lean-path",
+        lp,
+        "--lazy-proofs",
+        "--olean-cache",
+        lcd,
+        "--stats",
+    ]);
+    assert_eq!(out_lazy_warm.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out_lazy_warm.stderr).contains("olean_cache: hits=3 misses=0"));
+
+    // 5. Sorry isolation when Mid's re-declared `eq_def` contains `sorryAx`:
+    //    `Base`'s cert MUST stay sorry-free (`[]`), while `Mid` & `Leaf` MUST carry `eq_def`!
+    let sorry_cache = tmp.path().join("sorry_cache");
+    let scd = sorry_cache.to_str().unwrap();
+    let mid_sorry = build_rich_olean(
+        &["Base"],
+        &[],
+        &[("eq_def", "P", "sorryAx"), ("mid_thm", "P", "eq_def")],
+    );
+    write_module_bytes(&lib, "Mid", "olean", &mid_sorry);
+
+    let out_scold = run_sieve(&[
+        "--olean",
+        "Leaf",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        scd,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(out_scold.status.code(), Some(0));
+    assert_eq!(count_certs(&sorry_cache), 3);
+    let scold_sorries = extract_json_str_array(
+        &String::from_utf8_lossy(&out_scold.stdout),
+        "sorry_declarations",
+    );
+    assert!(
+        scold_sorries.contains("eq_def")
+            && scold_sorries.contains("mid_thm")
+            && scold_sorries.contains("leaf_thm"),
+        "expected eq_def + mid_thm + leaf_thm in sorry_declarations, got: {scold_sorries}"
+    );
+
+    // Standalone `Base` hits Base.cert and MUST be 100% sorry-free!
+    let out_base_clean = run_sieve(&[
+        "--olean",
+        "Base",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        scd,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(out_base_clean.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&out_base_clean.stderr).contains("olean_cache: hits=1 misses=0")
+    );
+    assert_eq!(
+        extract_json_str_array(
+            &String::from_utf8_lossy(&out_base_clean.stdout),
+            "sorry_declarations"
+        ),
+        "[]",
+        "innocent Base.cert must stay 100% sorry-free!"
+    );
+
+    // Standalone `Mid` hits Mid.cert and carries `eq_def` + `mid_thm`!
+    let out_mid_sorry = run_sieve(&[
+        "--olean",
+        "Mid",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        scd,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(out_mid_sorry.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out_mid_sorry.stderr).contains("olean_cache: hits=2 misses=0"));
+    let mid_sorries = extract_json_str_array(
+        &String::from_utf8_lossy(&out_mid_sorry.stdout),
+        "sorry_declarations",
+    );
+    assert!(
+        mid_sorries.contains("eq_def") && mid_sorries.contains("mid_thm"),
+        "Mid.cert must carry eq_def + mid_thm sorries, got: {mid_sorries}"
+    );
+
+    // 1-DirtyLeaf on sorry Leaf (delete Leaf.cert): subset check runs ONLY Leaf (`safe_checked=1`)
+    // AND cached Mid.cert seeds `eq_def` + `mid_thm` so `leaf_thm` is STILL flagged as sorry!
+    fs::remove_file(find_module_cert(&sorry_cache, "Leaf").expect("Leaf cert")).unwrap();
+    let out_sleaf = run_sieve(&[
+        "--olean",
+        "Leaf",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        scd,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(out_sleaf.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out_sleaf.stderr).contains("olean_cache: hits=2 misses=1"));
+    let sleaf_json = String::from_utf8_lossy(&out_sleaf.stdout);
+    assert!(
+        sleaf_json.contains("\"safe_checked\": 1"),
+        "1-DirtyLeaf on sorry Leaf must still subset-check only Leaf, got: {sleaf_json}"
+    );
+    let sleaf_sorries = extract_json_str_array(&sleaf_json, "sorry_declarations");
+    assert!(
+        sleaf_sorries.contains("leaf_thm") && sleaf_sorries.contains("eq_def"),
+        "1-DirtyLeaf on sorry Leaf must still propagate eq_def -> leaf_thm sorry, got: {sleaf_sorries}"
+    );
+}
+
+#[test]
+fn olean_cache_sibling_eq_lemma_reexport_certs_subset_and_sorry_fail_closed() {
+    let tmp = TempDir::new("cache-sibling-eq");
+    let lib = tmp.path().join("lib");
+    let cache = tmp.path().join("cache");
+
+    // Mirrors Lean 4.38 `Init`/`Std`/`Lean` sibling equation-lemma synthesis (e.g.,
+    // `String.Slice.Pos.skipWhile._unary.induct_unfolding`):
+    // - `Base` defines `P : Prop`, `pf1 : P`, `pf2 : P`, `sorryAx : P`.
+    // - `SibA` and `SibB` are SIBLINGS (neither imports the other!), BOTH synthesize an
+    //   identical helper theorem `shared_congr : P := pf1` AND a distinct-proof `eq_def : P`
+    //   referencing their own private helper + `shared_congr`.
+    // - `Root` imports both `SibA` and `SibB` and proves `root_thm : P := eq_def`.
+    let base = build_rich_olean(
+        &[],
+        &[
+            ("P", false, None),
+            ("pf1", false, Some("P")),
+            ("pf2", false, Some("P")),
+            ("sorryAx", false, Some("P")),
+        ],
+        &[],
+    );
+    let sib_a = build_rich_olean(
+        &["Base"],
+        &[],
+        &[
+            ("shared_congr", "P", "pf1"),
+            ("priv_a", "P", "shared_congr"),
+            ("eq_def", "P", "priv_a"),
+        ],
+    );
+    let sib_b = build_rich_olean(
+        &["Base"],
+        &[],
+        &[
+            ("shared_congr", "P", "pf1"),
+            ("priv_b", "P", "shared_congr"),
+            ("eq_def", "P", "priv_b"),
+        ],
+    );
+    let root = build_rich_olean(&["SibA", "SibB"], &[], &[("root_thm", "P", "eq_def")]);
+
+    write_module_bytes(&lib, "Base", "olean", &base);
+    write_module_bytes(&lib, "SibA", "olean", &sib_a);
+    write_module_bytes(&lib, "SibB", "olean", &sib_b);
+    write_module_bytes(&lib, "Root", "olean", &root);
+
+    let lp = lib.to_str().unwrap();
+    let cd = cache.to_str().unwrap();
+
+    // 1. Cold run MUST emit ALL 4 certs (Base, SibA, SibB, Root)!
+    let out_cold = run_sieve(&[
+        "--olean",
+        "Root",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(
+        out_cold.status.code(),
+        Some(0),
+        "cold Root failed: {}",
+        String::from_utf8_lossy(&out_cold.stderr)
+    );
+    assert_eq!(
+        count_certs(&cache),
+        4,
+        "cold run with self-contained sibling eq_def re-exports must emit all 4 certs"
+    );
+
+    // 2. Warm-100% hits 4/4 with check_time=0.000s!
+    let out_warm = run_sieve(&[
+        "--olean",
+        "Root",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(out_warm.status.code(), Some(0));
+    let warm_err = String::from_utf8_lossy(&out_warm.stderr);
+    assert!(
+        warm_err.contains("olean_cache: hits=4 misses=0") && warm_err.contains("check_time=0.000s"),
+        "expected Warm-100% 4/0 hit, got:\n{warm_err}"
+    );
+
+    // 3. 1-DirtyLeaf (delete Root.cert): hits=3 misses=1, subset check runs ONLY `root_thm`!
+    fs::remove_file(find_module_cert(&cache, "Root").expect("Root cert")).unwrap();
+    let out_dirty = run_sieve(&[
+        "--olean",
+        "Root",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(out_dirty.status.code(), Some(0));
+    let dirty_err = String::from_utf8_lossy(&out_dirty.stderr);
+    let dirty_json = String::from_utf8_lossy(&out_dirty.stdout);
+    assert!(
+        dirty_err.contains("olean_cache: hits=3 misses=1"),
+        "expected 3/1 hit on 1-DirtyLeaf, got:\n{dirty_err}"
+    );
+    assert!(
+        dirty_json.contains("\"safe_checked\": 1"),
+        "expected subset check safe_checked==1 (root_thm only), got:\n{dirty_json}"
+    );
+
+    // 4. Cold `--lazy-proofs` MUST ALSO emit all 4 certs and warm-hit 4/4!
+    let lazy_cache = tmp.path().join("lazy_cache");
+    let lcd = lazy_cache.to_str().unwrap();
+    let out_lazy = run_sieve(&[
+        "--olean",
+        "Root",
+        "--lean-path",
+        lp,
+        "--lazy-proofs",
+        "--olean-cache",
+        lcd,
+        "--stats",
+    ]);
+    assert_eq!(out_lazy.status.code(), Some(0));
+    assert_eq!(
+        count_certs(&lazy_cache),
+        4,
+        "cold --lazy-proofs with sibling eq_def must emit all 4 certs"
+    );
+
+    // 5. Sorry fail-closed on sibling extra_theorem: if SibB's `eq_def` uses `sorryAx`,
+    //    `emit_all_dirty` MUST fail closed (only Root.cert written, innocent SibA.cert NOT
+    //    emitted/polluted), AND Root's cert MUST carry `eq_def` + `root_thm` sorries!
+    let sorry_cache = tmp.path().join("sorry_cache");
+    let scd = sorry_cache.to_str().unwrap();
+    let sib_b_sorry = build_rich_olean(
+        &["Base"],
+        &[],
+        &[
+            ("shared_congr", "P", "pf1"),
+            ("priv_b", "P", "sorryAx"),
+            ("eq_def", "P", "priv_b"),
+        ],
+    );
+    write_module_bytes(&lib, "SibB", "olean", &sib_b_sorry);
+
+    let out_scold = run_sieve(&[
+        "--olean",
+        "Root",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        scd,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(out_scold.status.code(), Some(0));
+    assert_eq!(
+        count_certs(&sorry_cache),
+        1,
+        "sorry-tainted sibling extra_theorem must fail closed and emit only Root.cert"
+    );
+    assert!(
+        find_module_cert(&sorry_cache, "SibA").is_none(),
+        "SibA.cert must not be emitted when sibling extra_theorem is sorry-tainted"
+    );
+    let out_swarm = run_sieve(&[
+        "--olean",
+        "Root",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        scd,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(out_swarm.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&out_swarm.stderr).contains("olean_cache: hits=4 misses=0"),
+        "Warm-100% single-root Root.cert must still hit 4/0 even when intermediate certs suppressed"
+    );
+    let swarm_sorries = extract_json_str_array(
+        &String::from_utf8_lossy(&out_swarm.stdout),
+        "sorry_declarations",
+    );
+    assert!(
+        swarm_sorries.contains("eq_def") && swarm_sorries.contains("root_thm"),
+        "warm Root.cert must preserve eq_def + root_thm sorries, got: {swarm_sorries}"
     );
 }

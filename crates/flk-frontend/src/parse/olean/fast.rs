@@ -11,8 +11,9 @@ use super::{
     remap::RemapBuf,
     DecodeScratch,
 };
+use crate::parse::reexport::{ExtraTheoremOrigin, ModuleAncestors};
 use crate::{arena::intern::GlobalArena, types::*};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::Cursor,
@@ -303,22 +304,28 @@ pub(super) struct MergedClosure {
     pub(super) cross_module_upgrades: usize,
     pub(super) private_files: usize,
     pub(super) decl_origins: Vec<(u32, usize)>,
+    pub(super) decl_extra_owners: FxHashMap<NameId, Vec<usize>>,
     pub(super) demoted_theorems: FxHashSet<NameId>,
     pub(super) dirty_decl_names: FxHashSet<NameId>,
+    pub(super) extra_theorem_origins: Vec<ExtraTheoremOrigin>,
     pub(super) needs_full_cached_theorems: bool,
     pub(super) has_cross_module_axiom_collision: bool,
+    pub(super) has_non_ancestor_extra_theorems: bool,
 }
 
 struct RangeArena {
     arena: GlobalArena,
     first_module: usize,
     decl_origins: Vec<(u32, usize)>,
+    decl_extra_owners: FxHashMap<NameId, Vec<usize>>,
     deferred_prop_checks: Vec<DeferredPropCheck>,
     upgraded_from_axiom: Vec<DeferredPropCheck>,
-    demoted_theorems: FxHashSet<NameId>,
+    decl_is_demoted: Vec<bool>,
     dirty_decl_names: FxHashSet<NameId>,
+    extra_theorem_origins: Vec<ExtraTheoremOrigin>,
     needs_full_cached_theorems: bool,
     has_cross_module_axiom_collision: bool,
+    has_non_ancestor_extra_theorems: bool,
     bytes: u64,
     constants: usize,
     upgrades: usize,
@@ -333,7 +340,33 @@ impl RangeArena {
         } else {
             Vec::new()
         };
-        let demoted_theorems: FxHashSet<NameId> = shard.demoted_theorems.into_iter().collect();
+        let decl_is_demoted = if shard.demoted_theorems.is_empty() {
+            vec![false; shard.arena.decls.len()]
+        } else {
+            let demoted_set: FxHashSet<NameId> = shard.demoted_theorems.into_iter().collect();
+            shard
+                .arena
+                .decls
+                .iter()
+                .map(|d| {
+                    matches!(
+                        d,
+                        Decl::Axiom {
+                            is_unsafe: false,
+                            ..
+                        }
+                    ) && demoted_set.contains(&d.name())
+                })
+                .collect()
+        };
+        let extra_theorem_origins = vec![
+            ExtraTheoremOrigin {
+                read_mod: module,
+                first_mod: module,
+                is_ancestor: true,
+            };
+            shard.arena.extra_theorems.len()
+        ];
         let dirty_decl_names =
             if is_dirty.is_some_and(|flags| flags.get(module).copied().unwrap_or(true)) {
                 let mut set = FxHashSet::with_capacity_and_hasher(
@@ -354,12 +387,15 @@ impl RangeArena {
             arena: shard.arena,
             first_module: module,
             decl_origins,
+            decl_extra_owners: FxHashMap::default(),
             deferred_prop_checks: Vec::new(),
             upgraded_from_axiom: Vec::new(),
-            demoted_theorems,
+            decl_is_demoted,
             dirty_decl_names,
+            extra_theorem_origins,
             needs_full_cached_theorems: false,
             has_cross_module_axiom_collision: false,
+            has_non_ancestor_extra_theorems: false,
             bytes: shard.bytes,
             constants: shard.constants,
             upgrades: shard.upgrades,
@@ -373,12 +409,15 @@ impl RangeArena {
             arena: GlobalArena::with_capacity_uninterned_exprs(caps.0, caps.1, caps.2, caps.3),
             first_module,
             decl_origins: Vec::new(),
+            decl_extra_owners: FxHashMap::default(),
             deferred_prop_checks: Vec::new(),
             upgraded_from_axiom: Vec::new(),
-            demoted_theorems: FxHashSet::default(),
+            decl_is_demoted: Vec::new(),
             dirty_decl_names: FxHashSet::default(),
+            extra_theorem_origins: Vec::new(),
             needs_full_cached_theorems: false,
             has_cross_module_axiom_collision: false,
+            has_non_ancestor_extra_theorems: false,
             bytes: 0,
             constants: 0,
             upgrades: 0,
@@ -387,11 +426,23 @@ impl RangeArena {
         }
     }
 
+    fn demoted_name_set(&self) -> FxHashSet<NameId> {
+        let mut set = FxHashSet::default();
+        for (i, &is_dem) in self.decl_is_demoted.iter().enumerate() {
+            if is_dem {
+                set.insert(self.arena.decls[i].name());
+            }
+        }
+        set
+    }
+
     fn merge_range(
         &mut self,
         dst_is_global_prefix: bool,
         mut src: RangeArena,
         buf: &mut RemapBuf,
+        is_dirty: Option<&[bool]>,
+        module_ancestors: Option<&ModuleAncestors>,
     ) -> std::result::Result<(), (usize, KernelError)> {
         self.bytes = self.bytes.checked_add(src.bytes).ok_or_else(|| {
             (
@@ -405,6 +456,7 @@ impl RangeArena {
         self.private_files += src.private_files;
         self.needs_full_cached_theorems |= src.needs_full_cached_theorems;
         self.has_cross_module_axiom_collision |= src.has_cross_module_axiom_collision;
+        self.has_non_ancestor_extra_theorems |= src.has_non_ancestor_extra_theorems;
 
         if src.arena.num_names() == 1
             && src.arena.num_levels() == 1
@@ -421,16 +473,23 @@ impl RangeArena {
         let first_block = remapped.first_block;
         buf.remap_checks(&mut src.deferred_prop_checks);
         buf.remap_checks(&mut src.upgraded_from_axiom);
-        if !src.demoted_theorems.is_empty() {
-            self.demoted_theorems.reserve(src.demoted_theorems.len());
-            for n in src.demoted_theorems {
-                self.demoted_theorems.insert(buf.name(n));
-            }
-        }
+        self.decl_is_demoted.extend_from_slice(&src.decl_is_demoted);
+        self.extra_theorem_origins
+            .extend_from_slice(&src.extra_theorem_origins);
         if !src.dirty_decl_names.is_empty() {
             self.dirty_decl_names.reserve(src.dirty_decl_names.len());
             for n in src.dirty_decl_names {
                 self.dirty_decl_names.insert(buf.name(n));
+            }
+        }
+        if !src.decl_extra_owners.is_empty() {
+            for (n, mods) in src.decl_extra_owners {
+                let dst = self.decl_extra_owners.entry(buf.name(n)).or_default();
+                for m in mods {
+                    if !dst.contains(&m) {
+                        dst.push(m);
+                    }
+                }
             }
         }
 
@@ -519,9 +578,14 @@ impl RangeArena {
                 &src.decl_origins,
                 &mut self.deferred_prop_checks,
                 &mut self.upgraded_from_axiom,
-                &self.demoted_theorems,
+                &mut self.decl_is_demoted,
+                &mut self.extra_theorem_origins,
+                &mut self.decl_extra_owners,
+                is_dirty,
+                module_ancestors,
                 &mut self.needs_full_cached_theorems,
                 &mut self.has_cross_module_axiom_collision,
+                &mut self.has_non_ancestor_extra_theorems,
             ) {
                 Ok(upgrades) => {
                     self.cross_module_upgrades += upgrades;
@@ -588,11 +652,13 @@ fn partition_weighted<J>(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_chunk<J>(
     first_module: usize,
     jobs: Vec<J>,
     is_global_prefix: bool,
     is_dirty: Option<&[bool]>,
+    module_ancestors: Option<&ModuleAncestors>,
     decode: &(impl Fn(usize, J, &mut DecodeScratch) -> Result<DecodedShard> + Sync),
     buf: &mut RemapBuf,
     scratch: &mut DecodeScratch,
@@ -613,6 +679,8 @@ fn build_chunk<J>(
             is_global_prefix,
             RangeArena::from_single(mod_idx, shard, is_dirty),
             buf,
+            is_dirty,
+            module_ancestors,
         )?;
     }
     Ok(range)
@@ -631,6 +699,7 @@ pub(super) fn load_and_merge_ranges<J: Send>(
         jobs,
         threads,
         None,
+        None,
         weight,
         decode,
         final_capacity,
@@ -643,11 +712,13 @@ pub(super) fn load_and_merge_ranges<J: Send>(
 /// while also performing bounded adjacent-pair tree reductions on waiting chunks;
 /// the merger thread absorbs completed ranges into one pre-sized `GlobalArena` in exact
 /// topological order and drops each consumed range immediately to keep peak RSS low.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn load_and_merge_ranges_with_dirty<J: Send>(
     load_order: &[String],
     jobs: Vec<J>,
     threads: usize,
     is_dirty: Option<&[bool]>,
+    module_ancestors: Option<&ModuleAncestors>,
     weight: impl Fn(&J) -> usize,
     decode: impl Fn(usize, J, &mut DecodeScratch) -> Result<DecodedShard> + Sync,
     final_capacity: impl Fn(bool) -> (usize, usize, usize, usize),
@@ -662,10 +733,13 @@ pub(super) fn load_and_merge_ranges_with_dirty<J: Send>(
             cross_module_upgrades: 0,
             private_files: 0,
             decl_origins: Vec::new(),
+            decl_extra_owners: FxHashMap::default(),
             demoted_theorems: FxHashSet::default(),
             dirty_decl_names: FxHashSet::default(),
+            extra_theorem_origins: Vec::new(),
             needs_full_cached_theorems: false,
             has_cross_module_axiom_collision: false,
+            has_non_ancestor_extra_theorems: false,
         });
     }
     if n == 1 {
@@ -675,6 +749,7 @@ pub(super) fn load_and_merge_ranges_with_dirty<J: Send>(
         };
         let shard = decode(0, job, &mut scratch).map_err(|e| context(&load_order[0], e))?;
         let single = RangeArena::from_single(0, shard, is_dirty);
+        let demoted_theorems = single.demoted_name_set();
         return Ok(MergedClosure {
             arena: single.arena,
             total_bytes: single.bytes,
@@ -683,10 +758,13 @@ pub(super) fn load_and_merge_ranges_with_dirty<J: Send>(
             cross_module_upgrades: 0,
             private_files: single.private_files,
             decl_origins: single.decl_origins,
-            demoted_theorems: single.demoted_theorems,
+            decl_extra_owners: single.decl_extra_owners,
+            demoted_theorems,
             dirty_decl_names: single.dirty_decl_names,
+            extra_theorem_origins: single.extra_theorem_origins,
             needs_full_cached_theorems: false,
             has_cross_module_axiom_collision: false,
+            has_non_ancestor_extra_theorems: false,
         });
     }
     if threads <= 1 {
@@ -698,17 +776,26 @@ pub(super) fn load_and_merge_ranges_with_dirty<J: Send>(
         };
         let first = decode(0, first_job, &mut scratch).map_err(|e| context(&load_order[0], e))?;
         let mut acc = RangeArena::with_capacity(0, final_capacity(first.has_private));
-        acc.merge_range(true, RangeArena::from_single(0, first, is_dirty), &mut buf)
-            .map_err(|(m, e)| context(&load_order[m], e))?;
+        acc.merge_range(
+            true,
+            RangeArena::from_single(0, first, is_dirty),
+            &mut buf,
+            is_dirty,
+            module_ancestors,
+        )
+        .map_err(|(m, e)| context(&load_order[m], e))?;
         for (idx, job) in iter {
             let shard = decode(idx, job, &mut scratch).map_err(|e| context(&load_order[idx], e))?;
             acc.merge_range(
                 true,
                 RangeArena::from_single(idx, shard, is_dirty),
                 &mut buf,
+                is_dirty,
+                module_ancestors,
             )
             .map_err(|(m, e)| context(&load_order[m], e))?;
         }
+        let demoted_theorems = acc.demoted_name_set();
         return Ok(MergedClosure {
             arena: acc.arena,
             total_bytes: acc.bytes,
@@ -717,10 +804,13 @@ pub(super) fn load_and_merge_ranges_with_dirty<J: Send>(
             cross_module_upgrades: acc.cross_module_upgrades,
             private_files: acc.private_files,
             decl_origins: acc.decl_origins,
-            demoted_theorems: acc.demoted_theorems,
+            decl_extra_owners: acc.decl_extra_owners,
+            demoted_theorems,
             dirty_decl_names: acc.dirty_decl_names,
+            extra_theorem_origins: acc.extra_theorem_origins,
             needs_full_cached_theorems: acc.needs_full_cached_theorems,
             has_cross_module_axiom_collision: acc.has_cross_module_axiom_collision,
+            has_non_ancestor_extra_theorems: acc.has_non_ancestor_extra_theorems,
         });
     }
 
@@ -909,6 +999,7 @@ pub(super) fn load_and_merge_ranges_with_dirty<J: Send>(
                     jobs,
                     chunk_idx == 0,
                     is_dirty,
+                    module_ancestors,
                     &decode,
                     buf,
                     scratch,
@@ -922,7 +1013,9 @@ pub(super) fn load_and_merge_ranges_with_dirty<J: Send>(
                 mut left,
                 right,
             } => {
-                let res = left.merge_range(false, *right, buf).map(|()| left);
+                let res = left
+                    .merge_range(false, *right, buf, is_dirty, module_ancestors)
+                    .map(|()| left);
                 finish_task(left_idx, end_idx, res, &mut task_guard);
             }
         }
@@ -1025,7 +1118,9 @@ pub(super) fn load_and_merge_ranges_with_dirty<J: Send>(
                                 final_acc.insert(RangeArena::with_capacity(0, caps))
                             }
                         };
-                        if let Err((mod_idx, err)) = acc.merge_range(true, *range, &mut main_buf) {
+                        if let Err((mod_idx, err)) =
+                            acc.merge_range(true, *range, &mut main_buf, is_dirty, module_ancestors)
+                        {
                             let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
                             p.aborted = true;
                             cv.notify_all();
@@ -1072,6 +1167,7 @@ pub(super) fn load_and_merge_ranges_with_dirty<J: Send>(
             "olean merge completed without producing closure arena",
         ));
     };
+    let demoted_theorems = acc.demoted_name_set();
     Ok(MergedClosure {
         arena: acc.arena,
         total_bytes: acc.bytes,
@@ -1080,10 +1176,13 @@ pub(super) fn load_and_merge_ranges_with_dirty<J: Send>(
         cross_module_upgrades: acc.cross_module_upgrades,
         private_files: acc.private_files,
         decl_origins: acc.decl_origins,
-        demoted_theorems: acc.demoted_theorems,
+        decl_extra_owners: acc.decl_extra_owners,
+        demoted_theorems,
         dirty_decl_names: acc.dirty_decl_names,
+        extra_theorem_origins: acc.extra_theorem_origins,
         needs_full_cached_theorems: acc.needs_full_cached_theorems,
         has_cross_module_axiom_collision: acc.has_cross_module_axiom_collision,
+        has_non_ancestor_extra_theorems: acc.has_non_ancestor_extra_theorems,
     })
 }
 
