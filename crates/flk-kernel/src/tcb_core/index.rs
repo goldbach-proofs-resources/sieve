@@ -2,7 +2,6 @@
 //!
 //! All hash fingerprints are lookup hints only; every hit checks full key equality.
 
-use crate::source::E;
 use crate::{Val, V};
 
 pub(crate) trait Fingerprint: Eq {
@@ -915,81 +914,55 @@ impl ValueCache {
         (key & ((Self::MAX_B - 1) as u64)) as u32
     }
 
-    /// Single-hash lookup returning `(full_key, slot_idx, Option<V>)` so evaluation miss
-    /// paths can write directly via `put_slot` without rebuilding `key` or re-multiplying.
+    /// Single-hash lookup returning `(full_key, Option<V>)` so evaluation miss paths carry
+    /// only `key` (avoiding `slot_idx` spills and keeping `evaluate_v` in 6 register args),
+    /// while `put_key` recomputes the power-of-two slot index with `imul + shrx` (zero RODATA
+    /// mask-table lookups).
     #[inline(always)]
-    pub(crate) fn probe_slot(&self, a: u32, b: u32) -> (u64, u32, Option<V>) {
+    pub(crate) fn probe_key(&self, a: u32, b: u32) -> (u64, Option<V>) {
         debug_assert!(a < Self::MAX_A && b < Self::MAX_B);
         let key = self.gen_tag | ((a as u64) << 31) | (b as u64);
         let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         #[cfg(not(target_arch = "wasm32"))]
-        let (idx, slot) = match &self.storage {
-            ValueStorage::B18(arr) => {
-                let idx = (h >> (64 - 18)) as usize;
-                (idx, &arr[idx])
-            }
-            ValueStorage::B19(arr) => {
-                let idx = (h >> (64 - 19)) as usize;
-                (idx, &arr[idx])
-            }
-            ValueStorage::B20(arr) => {
-                let idx = (h >> (64 - 20)) as usize;
-                (idx, &arr[idx])
-            }
-            ValueStorage::B21(arr) => {
-                let idx = (h >> (64 - 21)) as usize;
-                (idx, &arr[idx])
-            }
-            ValueStorage::B22(arr) => {
-                let idx = (h >> (64 - 22)) as usize;
-                (idx, &arr[idx])
-            }
-            ValueStorage::B23(arr) => {
-                let idx = (h >> (64 - 23)) as usize;
-                (idx, &arr[idx])
-            }
-            ValueStorage::B24(arr) => {
-                let idx = (h >> (64 - 24)) as usize;
-                (idx, &arr[idx])
-            }
-            ValueStorage::B25(arr) => {
-                let idx = (h >> (64 - 25)) as usize;
-                (idx, &arr[idx])
-            }
+        let slot = match &self.storage {
+            ValueStorage::B18(arr) => &arr[(h >> (64 - 18)) as usize],
+            ValueStorage::B19(arr) => &arr[(h >> (64 - 19)) as usize],
+            ValueStorage::B20(arr) => &arr[(h >> (64 - 20)) as usize],
+            ValueStorage::B21(arr) => &arr[(h >> (64 - 21)) as usize],
+            ValueStorage::B22(arr) => &arr[(h >> (64 - 22)) as usize],
+            ValueStorage::B23(arr) => &arr[(h >> (64 - 23)) as usize],
+            ValueStorage::B24(arr) => &arr[(h >> (64 - 24)) as usize],
+            ValueStorage::B25(arr) => &arr[(h >> (64 - 25)) as usize],
         };
         #[cfg(target_arch = "wasm32")]
-        let (idx, slot) = match &self.storage {
-            ValueStorage::B18(arr) => {
-                let idx = (h >> (64 - 18)) as usize;
-                (idx, &arr[idx])
-            }
+        let slot = match &self.storage {
+            ValueStorage::B18(arr) => &arr[(h >> (64 - 18)) as usize],
         };
         let hit = if slot.k == key { Some(slot.v) } else { None };
-        (key, idx as u32, hit)
+        (key, hit)
     }
 
-    /// Write `v` directly to a slot precomputed by `probe_slot` within the same `ValueCache`
-    /// epoch (no `clear()` or `upgrade()` in between).
+    /// Write `v` directly using the full `key` returned by `probe_key` within the same
+    /// `ValueCache` epoch (no `clear()` or `upgrade()` in between).
     #[inline(always)]
-    pub(crate) fn put_slot(&mut self, slot_idx: u32, key: u64, v: V) {
+    pub(crate) fn put_key(&mut self, key: u64, v: V) {
         debug_assert_eq!(key >> Self::GEN_SHIFT, self.gen_tag >> Self::GEN_SHIFT);
-        debug_assert!((slot_idx as usize) < (1usize << self.storage.bits()));
         self.dirty = true;
-        let idx = slot_idx as usize;
+        let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         #[cfg(not(target_arch = "wasm32"))]
         let slot = match &mut self.storage {
-            ValueStorage::B18(arr) => &mut arr[idx & ((1 << 18) - 1)],
-            ValueStorage::B19(arr) => &mut arr[idx & ((1 << 19) - 1)],
-            ValueStorage::B20(arr) => &mut arr[idx & ((1 << 20) - 1)],
-            ValueStorage::B21(arr) => &mut arr[idx & ((1 << 21) - 1)],
-            ValueStorage::B22(arr) => &mut arr[idx & ((1 << 22) - 1)],
-            ValueStorage::B23(arr) => &mut arr[idx & ((1 << 23) - 1)],
-            ValueStorage::B24(arr) => &mut arr[idx & ((1 << 24) - 1)],
-            ValueStorage::B25(arr) => &mut arr[idx & ((1 << 25) - 1)],
+            ValueStorage::B18(arr) => &mut arr[(h >> (64 - 18)) as usize],
+            ValueStorage::B19(arr) => &mut arr[(h >> (64 - 19)) as usize],
+            ValueStorage::B20(arr) => &mut arr[(h >> (64 - 20)) as usize],
+            ValueStorage::B21(arr) => &mut arr[(h >> (64 - 21)) as usize],
+            ValueStorage::B22(arr) => &mut arr[(h >> (64 - 22)) as usize],
+            ValueStorage::B23(arr) => &mut arr[(h >> (64 - 23)) as usize],
+            ValueStorage::B24(arr) => &mut arr[(h >> (64 - 24)) as usize],
+            ValueStorage::B25(arr) => &mut arr[(h >> (64 - 25)) as usize],
         };
         #[cfg(target_arch = "wasm32")]
         let slot = match &mut self.storage {
-            ValueStorage::B18(arr) => &mut arr[idx & ((1 << 18) - 1)],
+            ValueStorage::B18(arr) => &mut arr[(h >> (64 - 18)) as usize],
         };
         slot.k = key;
         slot.v = v;
@@ -1275,130 +1248,6 @@ impl EqCache {
     #[cfg(test)]
     pub(crate) fn capacity_slots(&self) -> usize {
         self.slots.capacity()
-    }
-}
-
-/// Direct-mapped 32-byte `EvpCache` slot (2 slots per 64B cache line) storing
-/// `(fc, sub, vals[0..4]) -> V` for compact `<= 4`-var open binders canonicalized
-/// by `CopyCache`. Uses a 32-bit generation counter for O(1) instant `clear()`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct EvpSlot {
-    pub(crate) vals: [V; 4],
-    pub(crate) fc: E,
-    pub(crate) sub: u32,
-    pub(crate) val: V,
-    pub(crate) gen: u32,
-}
-
-const _: () = assert!(std::mem::size_of::<EvpSlot>() == 32);
-
-/// Lazily allocated, direct-mapped value-keyed cross-copy binder evaluation cache (`evp`).
-pub(crate) struct EvpCache {
-    slots: Vec<EvpSlot>,
-    mask: usize,
-    gen: u32,
-    target_bits: u32,
-}
-
-impl Default for EvpCache {
-    fn default() -> Self {
-        Self::with_bits(Self::DEFAULT_BITS)
-    }
-}
-
-impl EvpCache {
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) const DEFAULT_BITS: u32 = 16;
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) const DEFAULT_BITS: u32 = 14;
-
-    pub(crate) fn with_bits(target_bits: u32) -> Self {
-        Self {
-            slots: Vec::new(),
-            mask: 0,
-            gen: 1,
-            target_bits,
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn ensure_alloc(&mut self, exprs_len: usize) {
-        let cap_bits = (exprs_len / 8)
-            .max(1)
-            .next_power_of_two()
-            .trailing_zeros()
-            .max(13);
-        let len = 1usize << self.target_bits.min(cap_bits);
-        self.slots = vec![EvpSlot::default(); len];
-        self.mask = len - 1;
-        self.gen = 1;
-    }
-
-    #[inline(always)]
-    fn hash_small(fc: E, sub: u32, vals: [V; 4]) -> usize {
-        let k0 = u64::from(fc) | (u64::from(sub) << 32);
-        let k1 = u64::from(vals[0]) | (u64::from(vals[1]) << 32);
-        let k2 = u64::from(vals[2]) | (u64::from(vals[3]) << 32);
-        let mut h = k0.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        h ^= k1.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        h ^= k2.wrapping_mul(0x94d0_49bb_1331_11eb);
-        h ^= h >> 31;
-        h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        (h >> 32) as usize
-    }
-
-    /// Probe the `<= 4`-variable value-keyed slot. Returns `(slot_idx, cached_val_or_0)`.
-    #[inline(always)]
-    pub(crate) fn probe_small(
-        &mut self,
-        fc: E,
-        sub: u32,
-        vals: [V; 4],
-        exprs_len: usize,
-    ) -> (usize, V) {
-        if self.slots.is_empty() {
-            self.ensure_alloc(exprs_len);
-        }
-        let idx = Self::hash_small(fc, sub, vals) & self.mask;
-        let s = &self.slots[idx];
-        if s.gen == self.gen && s.fc == fc && s.sub == sub && s.vals == vals {
-            (idx, s.val)
-        } else {
-            (idx, 0)
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn put_at(&mut self, idx: usize, fc: E, sub: u32, vals: [V; 4], val: V) {
-        debug_assert!(idx < self.slots.len());
-        self.slots[idx] = EvpSlot {
-            vals,
-            fc,
-            sub,
-            val,
-            gen: self.gen,
-        };
-    }
-
-    #[inline]
-    pub(crate) fn clear(&mut self) {
-        if self.slots.is_empty() {
-            return;
-        }
-        if self.gen == u32::MAX {
-            self.slots.fill(EvpSlot::default());
-            self.gen = 1;
-        } else {
-            self.gen += 1;
-        }
-    }
-
-    pub(crate) fn drop_storage(&mut self) {
-        self.slots = Vec::new();
-        self.mask = 0;
-        self.gen = 1;
     }
 }
 
@@ -1717,39 +1566,6 @@ mod tests {
             cache.upgrade(20);
             assert_eq!(cache.bits(), 22);
         }
-    }
-
-    #[test]
-    fn evp_cache_o1_clear_generation_wraparound_and_exact_key_match() {
-        let mut evp = EvpCache::with_bits(8);
-        // Empty clear is a no-op and stays lazily unallocated.
-        evp.clear();
-        assert!(evp.slots.is_empty());
-
-        let vals = [11, 22, 0, 0];
-        let (idx, hit) = evp.probe_small(7, 3, vals, 1024);
-        assert_eq!(hit, 0);
-        evp.put_at(idx, 7, 3, vals, 99);
-        assert_eq!(evp.probe_small(7, 3, vals, 1024).1, 99);
-        // Distinct sub, fc, or vals must miss.
-        assert_eq!(evp.probe_small(7, 4, vals, 1024).1, 0);
-        assert_eq!(evp.probe_small(8, 3, vals, 1024).1, 0);
-        assert_eq!(evp.probe_small(7, 3, [11, 23, 0, 0], 1024).1, 0);
-
-        // O(1) clear invalidates prior generation without zeroing slots.
-        evp.clear();
-        assert_eq!(evp.probe_small(7, 3, vals, 1024).1, 0);
-
-        // Generation wraparound at `u32::MAX` zeroes storage and resets generation to 1.
-        let (idx2, _) = evp.probe_small(7, 3, vals, 1024);
-        evp.put_at(idx2, 7, 3, vals, 123);
-        evp.gen = u32::MAX;
-        evp.clear();
-        assert_eq!(evp.gen, 1);
-        assert_eq!(evp.probe_small(7, 3, vals, 1024).1, 0);
-
-        evp.drop_storage();
-        assert!(evp.slots.is_empty());
     }
 
     #[test]

@@ -3539,6 +3539,8 @@ fn direct_ndjson_adversarial_dedup_bvar_level_policy_parity() {
 
     // 1. Adversarial duplicate external `in` IDs spelling the same Str name -> DUP_DECL.
     let dup_str_name = concat!(
+        r#"{"meta":{"format":{"version":"3.1.0"}}}"#,
+        "\n",
         r#"{"in":1,"str":{"pre":0,"str":"Dup"}}"#,
         "\n",
         r#"{"in":2,"str":{"pre":0,"str":"Dup"}}"#,
@@ -3555,6 +3557,8 @@ fn direct_ndjson_adversarial_dedup_bvar_level_policy_parity() {
 
     // 2. Adversarial duplicate external `in` IDs spelling the same Num name -> DUP_DECL.
     let dup_num_name = concat!(
+        r#"{"meta":{"format":{"version":"3.1.0"}}}"#,
+        "\n",
         r#"{"in":1,"num":{"i":99,"pre":0}}"#,
         "\n",
         r#"{"in":2,"num":{"i":99,"pre":0}}"#,
@@ -3571,6 +3575,7 @@ fn direct_ndjson_adversarial_dedup_bvar_level_policy_parity() {
 
     // 3. Loose BVar >= 14 escaping 16 binders (`#16` under 16 binders) -> LOOSE_BVAR.
     let mut loose_high_lines = vec![
+        r#"{"meta":{"format":{"version":"3.1.0"}}}"#.to_string(),
         r#"{"in":1,"str":{"pre":0,"str":"P"}}"#.to_string(),
         r#"{"in":2,"str":{"pre":0,"str":"x"}}"#.to_string(),
         r#"{"in":3,"str":{"pre":0,"str":"BadHigh"}}"#.to_string(),
@@ -3596,6 +3601,7 @@ fn direct_ndjson_adversarial_dedup_bvar_level_policy_parity() {
     // 3b. Pre-check precedence parity: loose BVar >= 14 on decl #2 must fail during header
     //     validation BEFORE decl #1's checking-phase `TYPE_MISMATCH`.
     let mut loose_high_prec_lines = vec![
+        r#"{"meta":{"format":{"version":"3.1.0"}}}"#.to_string(),
         r#"{"in":1,"str":{"pre":0,"str":"P"}}"#.to_string(),
         r#"{"in":2,"str":{"pre":0,"str":"x"}}"#.to_string(),
         r#"{"in":3,"str":{"pre":0,"str":"BadHigh"}}"#.to_string(),
@@ -3624,6 +3630,7 @@ fn direct_ndjson_adversarial_dedup_bvar_level_policy_parity() {
     //     precedence over decl #1's checking-phase `TYPE_MISMATCH` -> LOOSE_BVAR via
     //     `pending_high_roots` (also kills `v2_direct_loose_bvar_exact` guard mutation).
     let mut loose_sat_lines = vec![
+        r#"{"meta":{"format":{"version":"3.1.0"}}}"#.to_string(),
         r#"{"in":1,"str":{"pre":0,"str":"P"}}"#.to_string(),
         r#"{"in":2,"str":{"pre":0,"str":"x"}}"#.to_string(),
         r#"{"in":3,"str":{"pre":0,"str":"BadSat"}}"#.to_string(),
@@ -3651,6 +3658,7 @@ fn direct_ndjson_adversarial_dedup_bvar_level_policy_parity() {
     // 3d. Saturated `max_loose == 255` closed valid deep binder (`#259` bound under 260
     //     `forallE (x : Prop)` binders) -> Accepted via exact `verify_pending_high_roots`.
     let mut closed_sat_lines = vec![
+        r#"{"meta":{"format":{"version":"3.1.0"}}}"#.to_string(),
         r#"{"in":1,"str":{"pre":0,"str":"x"}}"#.to_string(),
         r#"{"in":2,"str":{"pre":0,"str":"OkSat"}}"#.to_string(),
         r#"{"ie":0,"sort":0}"#.to_string(),
@@ -3673,6 +3681,8 @@ fn direct_ndjson_adversarial_dedup_bvar_level_policy_parity() {
     // 4. Undeclared level parameter with empty `levelParams` -> UNDECLARED_LEVEL_PARAM
     //    (also verified to precede an earlier decl's checking-phase `TYPE_MISMATCH`).
     let undecl_lvl = concat!(
+        r#"{"meta":{"format":{"version":"3.1.0"}}}"#,
+        "\n",
         r#"{"in":1,"str":{"pre":0,"str":"u"}}"#,
         "\n",
         r#"{"in":2,"str":{"pre":0,"str":"BadLvl"}}"#,
@@ -3701,6 +3711,8 @@ fn direct_ndjson_adversarial_dedup_bvar_level_policy_parity() {
 
     // 5. Duplicate level parameter -> DUP_LEVEL_PARAM.
     let dup_lvl = concat!(
+        r#"{"meta":{"format":{"version":"3.1.0"}}}"#,
+        "\n",
         r#"{"in":1,"str":{"pre":0,"str":"u"}}"#,
         "\n",
         r#"{"in":2,"str":{"pre":0,"str":"DupLvl"}}"#,
@@ -3717,6 +3729,8 @@ fn direct_ndjson_adversarial_dedup_bvar_level_policy_parity() {
     //    - StrictArena with valid prefix + bad suffix -> Declined
     //    - OleanLibrary -> Accepted (trust_axioms == 1)
     let trust_doc = concat!(
+        r#"{"meta":{"format":{"version":"3.1.0"}}}"#,
+        "\n",
         r#"{"in":1,"str":{"pre":0,"str":"Lean"}}"#,
         "\n",
         r#"{"in":2,"str":{"pre":1,"str":"trustCompiler"}}"#,
@@ -3738,6 +3752,8 @@ fn direct_ndjson_adversarial_dedup_bvar_level_policy_parity() {
 
     // 7. Invalid declaration BEFORE `Lean.trustCompiler` -> Rejected (never Declined).
     let bad_before_trust = concat!(
+        r#"{"meta":{"format":{"version":"3.1.0"}}}"#,
+        "\n",
         r#"{"in":1,"str":{"pre":0,"str":"Lean"}}"#,
         "\n",
         r#"{"in":2,"str":{"pre":1,"str":"trustCompiler"}}"#,
@@ -3760,6 +3776,8 @@ fn direct_ndjson_adversarial_dedup_bvar_level_policy_parity() {
 
     // 8. Empty inductive block even after `Lean.trustCompiler` -> INVALID_IND_BLOCK_SPAN.
     let empty_ind_after_trust = concat!(
+        r#"{"meta":{"format":{"version":"3.1.0"}}}"#,
+        "\n",
         r#"{"in":1,"str":{"pre":0,"str":"Lean"}}"#,
         "\n",
         r#"{"in":2,"str":{"pre":1,"str":"trustCompiler"}}"#,
@@ -3776,6 +3794,8 @@ fn direct_ndjson_adversarial_dedup_bvar_level_policy_parity() {
 
     // 9. Unsafe axiom: StrictArena -> UNSAFE_AXIOM; OleanLibrary -> skipped (unsafe_skipped == 1).
     let unsafe_ax = concat!(
+        r#"{"meta":{"format":{"version":"3.1.0"}}}"#,
+        "\n",
         r#"{"in":1,"str":{"pre":0,"str":"U"}}"#,
         "\n",
         r#"{"ie":0,"sort":0}"#,
@@ -3791,6 +3811,8 @@ fn direct_ndjson_adversarial_dedup_bvar_level_policy_parity() {
 
     // 10. Compiler-recursive partial def under OleanLibrary: hidden from later safe decls.
     let partial_hidden = concat!(
+        r#"{"meta":{"format":{"version":"3.1.0"}}}"#,
+        "\n",
         r#"{"in":1,"str":{"pre":0,"str":"P"}}"#,
         "\n",
         r#"{"in":2,"str":{"pre":0,"str":"x"}}"#,
@@ -3827,6 +3849,8 @@ fn direct_ndjson_adversarial_dedup_bvar_level_policy_parity() {
 
     // 11. Syntax error after earlier semantic error still reports PARSE_ERROR.
     let syntax_after_dup = concat!(
+        r#"{"meta":{"format":{"version":"3.1.0"}}}"#,
+        "\n",
         r#"{"in":1,"str":{"pre":0,"str":"Dup"}}"#,
         "\n",
         r#"{"ie":0,"sort":0}"#,

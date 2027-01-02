@@ -98,7 +98,7 @@ This document maps every typing, definitional-equality, universe-level, inductiv
 | Unique constant names, closed expressions (no loose BVars), valid `Const` & `all`-group NameId bounds, acyclic expression DAG, worker panic propagation | `source/lower.rs`, `source/subset.rs`, `direct.rs`, `tx.rs` | `source_dup_decl_reject`, `v2_src_decl_all_oob_name_rejected`, `v2_src_const_name_bounds_unified`, `v2_src_subset_cycle_detection`, `v2_direct_const_name_bounds`, `v2_direct_loose_bvar_exact`, `v2_direct_high_root_worker_panic_propagate`, `v2_tx_validate_expr_u16_max_exact_fallback`, `v2_direct_compact_name_dedup` |
 | `StrictArena` policy: reject `unsafe`/`partial`, decline compiler axioms (`Lean.trustCompiler`, `ofReduceBool`, `ofReduceNat`) | `source/sync.rs`, `crates/flk-cli/src/runner.rs` | `source_strict_arena_unsafe_partial_def`, `source_strict_arena_unsafe_axiom`, `source_strict_arena_unsafe_inductive`, `source_strict_arena_decline_axiom`, `main_standalone_kproof_compiler_axiom_gate` |
 | Built-in canonical pinning (`--verify-builtins`) & transitive axiom auditing (`--allowed-axioms`, `--check-axioms-of`) | `crates/flk-builtins-audit/`, `crates/flk-frontend/src/axiom_audit.rs`, `crates/flk-cli/src/report.rs` | `v2_builtins_pin_def_eq_gate`, `v2_builtins_spec_ind_meta_gate`, `v320_audit_pins_byte_array_size_step`, `v320_audit_pins_byte_array_get_as_nat_head`, `issue589_audit_utf8_chain_def_lparams_guard`, `main_allowed_axioms_whitelist`, `main_check_axioms_missing_root`, `main_transitive_axiom_closure_let`, `main_non_consuming_verify_builtins_pin_gate`, `main_consuming_verify_builtins_pin_gate`, `main_ndjson_consuming_verify_builtins_pin_gate` |
-| Frontend binary integrity (`.olean` header flags, `.kproof` magic/no-FVar, lazy `.olean` TOCTOU `FileIdentity`, Format 3.2.0 hex case) | `crates/flk-frontend/src/parse/` | `olean_header_flags`, `kproof_magic_check`, `kproof_reject_fvar_mvar_expr_tags`, `olean_lazy_file_identity_toctou_gate`, `olean_lazy_sidecar_file_identity_toctou_gate`, `v320_byte_array_reject_uppercase_hex` |
+| Frontend binary integrity (`.olean` header flags, `.kproof` magic/no-FVar, lazy `.olean` TOCTOU `FileIdentity`, NDJSON leading `meta` header & Format 3.2.0 hex case) | `crates/flk-frontend/src/parse/` | `olean_header_flags`, `kproof_magic_check`, `kproof_reject_fvar_mvar_expr_tags`, `olean_lazy_file_identity_toctou_gate`, `olean_lazy_sidecar_file_identity_toctou_gate`, `v320_byte_array_reject_uppercase_hex`, `issue590_strict_arena_require_meta_header` |
 | Differential & builtin-declaration mutation fuzzing (`#593`: Ring 0 vs Ring 1 parity under `--features verify-caches`, `GlobalArena` vs `DirectProgram`, `-j 1` vs `-j 2`, zero axiom-free `False` accepts) | `tests/fuzz_differential_soundness.rs`, `tests/common/builtin_fuzzer.rs`, `fuzz/fuzz_targets/fuzz_builtin_soundness.rs` | Enforced continuously across `v3.1.0`/`v3.2.0` mutated builtin environments (non-vacuous canonical prelude controls + exploit targets) |
 
 ---
@@ -119,7 +119,7 @@ cargo test --offline --locked --features force-iter -p flk-kernel --lib --releas
 cargo test --offline --locked --features verify-caches -p flk-kernel --lib --release
 cargo test --offline --locked --features verify-caches --test fuzz_differential_soundness --release
 
-# 5. Run full 154-guard mutation gate (`origin/main @ fa87785`)
+# 5. Run full 160-guard mutation gate
 python3 scripts/check_guard_mutation.py --jobs 4 --strict
 
 # 6. Run official Lean 4 C++ kernel .olean parity benchmark

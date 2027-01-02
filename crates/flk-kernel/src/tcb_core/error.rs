@@ -118,6 +118,9 @@ const ERR_IDX_MASK: u32 = (ERR_SLAB_CAP as u32) - 1;
 const ERR_DECLINED_BIT: u32 = 1u32 << 31;
 const ERR_GEN_MASK: u32 = !(ERR_DECLINED_BIT | ERR_IDX_MASK);
 const ERR_GEN_MAX: u32 = ERR_GEN_MASK >> ERR_SLAB_BITS;
+/// Reserved `generation == 0` token (never produced by `ErrSlab::alloc`, which uses
+/// `1..=ERR_GEN_MAX`) representing cooperative parallel-worker cancellation.
+const ERR_CANCELLED_RAW: u32 = ERR_DECLINED_BIT;
 
 struct ErrSlot {
     generation: u32,
@@ -178,6 +181,9 @@ impl ErrSlab {
     }
 
     fn decode_outcome(&self, err: V2Error) -> KernelOutcome {
+        if err.is_cancelled() {
+            return KernelOutcome::Declined("verification cancelled".into());
+        }
         match err {
             V2Error::Diagnostic(id) => match self.lookup(id) {
                 Some(V2ErrorKind::Invalid(d)) => {
@@ -216,6 +222,17 @@ pub(crate) enum V2Error {
 }
 
 impl V2Error {
+    /// Zero-lock, zero-slab-allocation sentinel for cooperative parallel worker cancellation.
+    /// Disjoint from `BudgetExhausted` so speculative `eq()` frames never swallow cancellation,
+    /// while preserving `size_of::<V2Error>() == 4`.
+    pub(crate) const CANCELLED: Self =
+        Self::Diagnostic(NonZeroU32::new(ERR_CANCELLED_RAW).expect("nonzero cancel sentinel"));
+
+    #[inline(always)]
+    pub(crate) fn is_cancelled(self) -> bool {
+        self == Self::CANCELLED
+    }
+
     #[cold]
     #[inline(never)]
     fn alloc_slab(kind: V2ErrorKind) -> Self {
@@ -257,6 +274,9 @@ impl V2Error {
     #[cold]
     #[inline(never)]
     pub(crate) fn at(self, decl_name: &str) -> Self {
+        if self.is_cancelled() {
+            return Self::CANCELLED;
+        }
         match self {
             Self::Diagnostic(id) => match Self::lookup_slab(id) {
                 Some(V2ErrorKind::Invalid(mut d)) => {
@@ -298,6 +318,9 @@ impl V2Error {
     #[cold]
     #[inline(never)]
     pub(crate) fn into_outcome(self) -> KernelOutcome {
+        if self.is_cancelled() {
+            return KernelOutcome::Declined("verification cancelled".into());
+        }
         let slab = ERR_SLAB.lock().unwrap_or_else(|e| e.into_inner());
         slab.decode_outcome(self)
     }
@@ -305,6 +328,9 @@ impl V2Error {
     #[cold]
     #[inline(never)]
     pub(crate) fn into_kernel_error(self) -> KernelError {
+        if self.is_cancelled() {
+            return KernelError::new("CANCELLED", "verification cancelled");
+        }
         match self {
             Self::Diagnostic(id) => match Self::lookup_slab(id) {
                 Some(V2ErrorKind::Invalid(d)) => KernelError::new(d.code, d.detail),
@@ -398,5 +424,22 @@ mod tests {
                 assert!(matches!(args, SmallArgs::Heap(_)));
             }
         }
+    }
+
+    #[test]
+    fn issue596_v2_error_cancelled_sentinel_disjoint_and_zero_lock() {
+        assert_eq!(std::mem::size_of::<V2Error>(), 4);
+        assert!(V2Error::CANCELLED.is_cancelled());
+        assert!(!V2Error::BudgetExhausted.is_cancelled());
+        let rej = V2Error::invalid("TEST_ERR", "detail");
+        assert!(!rej.is_cancelled());
+        let dec = V2Error::declined("declined");
+        assert!(!dec.is_cancelled());
+        assert_eq!(V2Error::CANCELLED.at("Some.Decl"), V2Error::CANCELLED);
+        assert!(matches!(
+            V2Error::CANCELLED.into_outcome(),
+            KernelOutcome::Declined(_)
+        ));
+        assert_eq!(V2Error::CANCELLED.into_kernel_error().code, "CANCELLED");
     }
 }

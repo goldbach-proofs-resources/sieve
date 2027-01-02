@@ -1248,21 +1248,25 @@ impl Check<'_> {
                 } else {
                     ("_".to_string(), "(", ")")
                 };
-                let x = self.local(dom);
-                let Val::Local(x_id, _) = self.node(x) else {
-                    unreachable!("local returns Val::Local")
-                };
-                let body_str = match self.inst(scope, x) {
-                    Ok(body) => {
-                        let display = if bname == "_" {
-                            format!("_x{}", local_names.len())
-                        } else {
-                            bname.clone()
+                let body_str = match self.try_local(dom) {
+                    Ok(x) => {
+                        let Val::Local(x_id, _) = self.node(x) else {
+                            unreachable!("local returns Val::Local")
                         };
-                        local_names.push((x_id, display));
-                        let s = self.pretty_val_inner(body, depth - 1, local_names);
-                        local_names.pop();
-                        s
+                        match self.inst(scope, x) {
+                            Ok(body) => {
+                                let display = if bname == "_" {
+                                    format!("_x{}", local_names.len())
+                                } else {
+                                    bname.clone()
+                                };
+                                local_names.push((x_id, display));
+                                let s = self.pretty_val_inner(body, depth - 1, local_names);
+                                local_names.pop();
+                                s
+                            }
+                            Err(_) => "...".to_string(),
+                        }
                     }
                     Err(_) => "...".to_string(),
                 };
@@ -1278,21 +1282,25 @@ impl Check<'_> {
                 } else {
                     ("_".to_string(), "(", ")")
                 };
-                let x = self.local(dom);
-                let Val::Local(x_id, _) = self.node(x) else {
-                    unreachable!("local returns Val::Local")
-                };
-                let body_str = match self.inst(scope, x) {
-                    Ok(body) => {
-                        let display = if bname == "_" {
-                            format!("_x{}", local_names.len())
-                        } else {
-                            bname.clone()
+                let body_str = match self.try_local(dom) {
+                    Ok(x) => {
+                        let Val::Local(x_id, _) = self.node(x) else {
+                            unreachable!("local returns Val::Local")
                         };
-                        local_names.push((x_id, display));
-                        let s = self.pretty_val_inner(body, depth - 1, local_names);
-                        local_names.pop();
-                        s
+                        match self.inst(scope, x) {
+                            Ok(body) => {
+                                let display = if bname == "_" {
+                                    format!("_x{}", local_names.len())
+                                } else {
+                                    bname.clone()
+                                };
+                                local_names.push((x_id, display));
+                                let s = self.pretty_val_inner(body, depth - 1, local_names);
+                                local_names.pop();
+                                s
+                            }
+                            Err(_) => "...".to_string(),
+                        }
                     }
                     Err(_) => "...".to_string(),
                 };

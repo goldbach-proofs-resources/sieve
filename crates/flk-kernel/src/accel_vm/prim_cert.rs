@@ -23,7 +23,7 @@ use crate::source::{
     DeclEntry, DeclKind, Name, ProgramView, BVAR_MASK, E, HIGH_USE, TAG_APP, TAG_BVAR, TAG_BYTES,
     TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
 };
-use crate::types::{LevelNode, NameId};
+use crate::types::NameId;
 use crate::{Check, Scope, Val, ABS, V};
 
 /// Default per-check step budget when certifying untrusted programs in `Primitives::new`.
@@ -141,25 +141,14 @@ fn is_bin_sig(p: &ProgramView<'_>, ty: E, a: Name, b: Name, ret: Name) -> bool {
 #[inline]
 fn is_type0_sort(p: &ProgramView<'_>, e: E) -> bool {
     let node = p.expr(e);
-    node.tag() == TAG_SORT
-        && matches!(
-            p.levels.get(node.b() as usize),
-            Some(LevelNode::Succ(inner)) if inner.0 == 0
-        )
+    node.tag() == TAG_SORT && crate::level::src_level_eq_const(p.levels, &[], node.b(), 1)
 }
 
 #[inline]
 fn is_type_u_sort(p: &ProgramView<'_>, e: E, u_name: Name) -> bool {
     let node = p.expr(e);
     node.tag() == TAG_SORT
-        && matches!(
-            p.levels.get(node.b() as usize),
-            Some(LevelNode::Succ(inner))
-                if matches!(
-                    p.levels.get(inner.0 as usize),
-                    Some(LevelNode::Param(nm)) if nm.0 == u_name
-                )
-        )
+        && crate::level::src_level_eq_param_plus(p.levels, &[u_name], node.b(), u_name, 1)
 }
 
 #[inline]
@@ -303,7 +292,7 @@ impl<'a> CertTc<'a> {
             self.c.h.equal.clear();
             if limit < self.c.limit {
                 self.c.h.eval.clear();
-                self.c.h.evp.clear();
+                self.c.h.accel_l1.clear_evp();
                 self.c.h.clear_const_eval_cache();
                 self.c.h.invalidate_prefix_caches();
             }
@@ -2840,7 +2829,7 @@ mod tests {
     use crate::source::OwnedProgram;
     use crate::types::{
         BinderInfo, ConstructorInfo, Decl, DefinitionSafety, ExprId, InductiveInfo, LevelId,
-        NameId, RecursorInfo, RecursorRule, ReducibilityHints,
+        LevelNode, NameId, RecursorInfo, RecursorRule, ReducibilityHints,
     };
     use crate::CheckPolicy;
     use flk_ir::arena::intern::GlobalArena;
@@ -3377,11 +3366,15 @@ mod tests {
         let nat_v = tc.mk_const(nat.0, &[]);
         tc.c.h.equal.put(zero_v, nat_v, false);
         assert_eq!(tc.c.h.equal.get(zero_v, nat_v), Some(false));
-        let _ =
-            tc.c.h
-                .proj_step_cache
-                .get_or_insert_with(crate::Heap::alloc_proj_step_cache);
-        let gen_before = tc.c.h.prefix_gen;
+        #[cfg(feature = "accel-vm")]
+        let gen_before = {
+            let _ =
+                tc.c.h
+                    .accel_l1
+                    .proj_step_cache
+                    .get_or_insert_with(crate::accel_vm::WorkerAccelCache::alloc_proj_step_cache);
+            tc.c.h.accel_l1.prefix_gen
+        };
 
         assert_eq!(
             tc.certified_acc_rec(99),
@@ -3400,8 +3393,9 @@ mod tests {
         // Lowering `limit` via `set_limit` must bump `prefix_gen` so higher-limit
         // `proj_step_cache` / `GroupFact` entries cannot leak across visibility boundaries.
         tc.set_limit(10);
+        #[cfg(feature = "accel-vm")]
         assert_ne!(
-            tc.c.h.prefix_gen, gen_before,
+            tc.c.h.accel_l1.prefix_gen, gen_before,
             "lowering limit in set_limit must invalidate prefix/proj_step caches"
         );
     }
@@ -4520,6 +4514,391 @@ mod tests {
                 run_utf8_cert_fixture(cfg),
                 u32::MAX,
                 "{label}: non-canonical sort or non-Def helper must be rejected by certify_utf8_encode"
+            );
+        }
+    }
+
+    fn build_nat_add_arena_with_nat_sort(
+        nat_sort_kind: &str,
+        include_big_add_thm: bool,
+    ) -> (GlobalArena, NameId) {
+        let mut a = GlobalArena::new_uninterned();
+        let u = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let v = a.intern_name_str(NameId::ANONYMOUS, "v");
+        let lu = a.intern_level(LevelNode::Param(u));
+        let lv = a.intern_level(LevelNode::Param(v));
+        let l0 = LevelId::ZERO;
+        let l1 = a.intern_level(LevelNode::Succ(l0));
+        let l2 = a.intern_level(LevelNode::Succ(l1));
+        let l_max_1_0 = a.intern_level(LevelNode::Max(l1, l0));
+        let l_imax_0_1 = a.intern_level(LevelNode::IMax(l0, l1));
+        let l_max_u_1 = a.intern_level(LevelNode::Max(lu, l1));
+        let l_imax_u_1 = a.intern_level(LevelNode::IMax(lu, l1));
+
+        let (nat_lvl, nat_lparams): (LevelId, Vec<NameId>) = match nat_sort_kind {
+            "sort1" => (l1, vec![]),
+            "max_1_0" => (l_max_1_0, vec![]),
+            "imax_0_1" => (l_imax_0_1, vec![]),
+            "max_u_1_poly" => (l_max_u_1, vec![u]),
+            "max_u_1_closed" => (l_max_u_1, vec![]),
+            "imax_u_1_poly" => (l_imax_u_1, vec![u]),
+            "sort0" => (l0, vec![]),
+            "sort2" => (l2, vec![]),
+            other => panic!("unknown sort kind {other}"),
+        };
+
+        let prop = a.intern_sort(l0);
+        let su = a.intern_sort(lu);
+        let sv = a.intern_sort(lv);
+        let nat_sort = a.intern_sort(nat_lvl);
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+        let b2 = a.intern_bvar(2);
+        let b3 = a.intern_bvar(3);
+        let b4 = a.intern_bvar(4);
+
+        // Eq.{u}
+        let eq = a.intern_name_str(NameId::ANONYMOUS, "Eq");
+        let eq_refl = a.intern_name_str(eq, "refl");
+        let eq_rec = a.intern_name_str(eq, "rec");
+        let eq_u = a.intern_const(eq, &[lu]);
+        let eq_refl_u = a.intern_const(eq_refl, &[lu]);
+        let eq_ty = {
+            let t = a.intern_forall(NameId::ANONYMOUS, b1, prop, BinderInfo::Default);
+            let t = a.intern_forall(NameId::ANONYMOUS, b0, t, BinderInfo::Default);
+            a.intern_forall(NameId::ANONYMOUS, su, t, BinderInfo::Implicit)
+        };
+        let eq_refl_ty = {
+            let app = a.intern_app(eq_u, b1);
+            let app = a.intern_app(app, b0);
+            let app = a.intern_app(app, b0);
+            let t = a.intern_forall(NameId::ANONYMOUS, b0, app, BinderInfo::Default);
+            a.intern_forall(NameId::ANONYMOUS, su, t, BinderInfo::Implicit)
+        };
+        let motive_eq_ty = {
+            let eq_axy = a.intern_app(eq_u, b2);
+            let eq_axy = a.intern_app(eq_axy, b1);
+            let eq_axy = a.intern_app(eq_axy, b0);
+            let t = a.intern_forall(NameId::ANONYMOUS, eq_axy, sv, BinderInfo::Default);
+            a.intern_forall(NameId::ANONYMOUS, b1, t, BinderInfo::Default)
+        };
+        let minor_eq_ty = {
+            let r = a.intern_app(eq_refl_u, b2);
+            let r = a.intern_app(r, b1);
+            let m = a.intern_app(b0, b1);
+            a.intern_app(m, r)
+        };
+        let eq_rec_ty = {
+            let tgt = a.intern_app(b3, b1);
+            let tgt = a.intern_app(tgt, b0);
+            let eq_h = a.intern_app(eq_u, b4);
+            let eq_h = a.intern_app(eq_h, b3);
+            let eq_h = a.intern_app(eq_h, b0);
+            let t = a.intern_forall(NameId::ANONYMOUS, eq_h, tgt, BinderInfo::Default);
+            let t = a.intern_forall(NameId::ANONYMOUS, b3, t, BinderInfo::Default);
+            let t = a.intern_forall(NameId::ANONYMOUS, minor_eq_ty, t, BinderInfo::Default);
+            let t = a.intern_forall(NameId::ANONYMOUS, motive_eq_ty, t, BinderInfo::Default);
+            let t = a.intern_forall(NameId::ANONYMOUS, b0, t, BinderInfo::Default);
+            a.intern_forall(NameId::ANONYMOUS, su, t, BinderInfo::Implicit)
+        };
+        let eq_rec_rhs = {
+            let t = a.intern_lam(NameId::ANONYMOUS, minor_eq_ty, b0, BinderInfo::Default);
+            let t = a.intern_lam(NameId::ANONYMOUS, motive_eq_ty, t, BinderInfo::Default);
+            let t = a.intern_lam(NameId::ANONYMOUS, b0, t, BinderInfo::Default);
+            a.intern_lam(NameId::ANONYMOUS, su, t, BinderInfo::Implicit)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: eq,
+                level_params: vec![u].into_boxed_slice(),
+                ty: eq_ty,
+                num_params: 2,
+                num_indices: 1,
+                all: vec![eq].into_boxed_slice(),
+                ctors: vec![eq_refl].into_boxed_slice(),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: eq_refl,
+                level_params: vec![u].into_boxed_slice(),
+                ty: eq_refl_ty,
+                indep_ind: eq,
+                cidx: 0,
+                num_params: 2,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: eq_rec,
+                level_params: vec![v, u].into_boxed_slice(),
+                ty: eq_rec_ty,
+                all: vec![eq].into_boxed_slice(),
+                num_params: 2,
+                num_indices: 1,
+                num_motives: 1,
+                num_minors: 1,
+                rules: vec![RecursorRule {
+                    ctor: eq_refl,
+                    nfields: 0,
+                    rhs: eq_rec_rhs,
+                }]
+                .into_boxed_slice(),
+                k: true,
+                is_unsafe: false,
+            }],
+        );
+
+        // Nat with configurable sort (`Sort (max 1 0)`, `Sort (imax 0 1)`, `Sort (max u 1)`, ...)
+        let nat = a.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let zero = a.intern_name_str(nat, "zero");
+        let succ = a.intern_name_str(nat, "succ");
+        let rec = a.intern_name_str(nat, "rec");
+        let nc = if nat_lparams.is_empty() {
+            a.intern_const(nat, &[])
+        } else {
+            a.intern_const(nat, &[lu])
+        };
+        let zc = if nat_lparams.is_empty() {
+            a.intern_const(zero, &[])
+        } else {
+            a.intern_const(zero, &[lu])
+        };
+        let sc = if nat_lparams.is_empty() {
+            a.intern_const(succ, &[])
+        } else {
+            a.intern_const(succ, &[lu])
+        };
+        let rec_lparams: Vec<NameId> = if nat_lparams.is_empty() {
+            vec![u]
+        } else {
+            vec![v, u]
+        };
+        let rc = if nat_lparams.is_empty() {
+            a.intern_const(rec, &[lu])
+        } else {
+            a.intern_const(rec, &[lv, lu])
+        };
+        let mot_sort = if nat_lparams.is_empty() { su } else { sv };
+        let nat_to_nat = a.intern_forall(NameId::ANONYMOUS, nc, nc, BinderInfo::Default);
+        let motive_ty = a.intern_forall(NameId::ANONYMOUS, nc, mot_sort, BinderInfo::Default);
+        let z_ty = a.intern_app(b0, zc);
+        let s_motive_n = a.intern_app(b2, b0);
+        let s_succ_n = a.intern_app(sc, b1);
+        let s_motive_sn = a.intern_app(b3, s_succ_n);
+        let s_inner = a.intern_forall(
+            NameId::ANONYMOUS,
+            s_motive_n,
+            s_motive_sn,
+            BinderInfo::Default,
+        );
+        let s_ty = a.intern_forall(NameId::ANONYMOUS, nc, s_inner, BinderInfo::Default);
+        let t_ret = a.intern_app(b3, b0);
+        let rec_ty = a.intern_forall(NameId::ANONYMOUS, nc, t_ret, BinderInfo::Default);
+        let rec_ty = a.intern_forall(NameId::ANONYMOUS, s_ty, rec_ty, BinderInfo::Default);
+        let rec_ty = a.intern_forall(NameId::ANONYMOUS, z_ty, rec_ty, BinderInfo::Default);
+        let rec_ty = a.intern_forall(NameId::ANONYMOUS, motive_ty, rec_ty, BinderInfo::Default);
+        let rhs0 = a.intern_lam(NameId::ANONYMOUS, s_ty, b1, BinderInfo::Default);
+        let rhs0 = a.intern_lam(NameId::ANONYMOUS, z_ty, rhs0, BinderInfo::Default);
+        let rhs0 = a.intern_lam(NameId::ANONYMOUS, motive_ty, rhs0, BinderInfo::Default);
+        let rec_call = a.intern_app(rc, b3);
+        let rec_call = a.intern_app(rec_call, b2);
+        let rec_call = a.intern_app(rec_call, b1);
+        let rec_call = a.intern_app(rec_call, b0);
+        let s_call = a.intern_app(b1, b0);
+        let s_call = a.intern_app(s_call, rec_call);
+        let rhs1 = a.intern_lam(NameId::ANONYMOUS, nc, s_call, BinderInfo::Default);
+        let rhs1 = a.intern_lam(NameId::ANONYMOUS, s_ty, rhs1, BinderInfo::Default);
+        let rhs1 = a.intern_lam(NameId::ANONYMOUS, z_ty, rhs1, BinderInfo::Default);
+        let rhs1 = a.intern_lam(NameId::ANONYMOUS, motive_ty, rhs1, BinderInfo::Default);
+
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: nat,
+                level_params: nat_lparams.clone().into_boxed_slice(),
+                ty: nat_sort,
+                num_params: 0,
+                num_indices: 0,
+                all: vec![nat].into_boxed_slice(),
+                ctors: vec![zero, succ].into_boxed_slice(),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: zero,
+                    level_params: nat_lparams.clone().into_boxed_slice(),
+                    ty: nc,
+                    indep_ind: nat,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: succ,
+                    level_params: nat_lparams.clone().into_boxed_slice(),
+                    ty: nat_to_nat,
+                    indep_ind: nat,
+                    cidx: 1,
+                    num_params: 0,
+                    num_fields: 1,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: rec,
+                level_params: rec_lparams.into_boxed_slice(),
+                ty: rec_ty,
+                all: vec![nat].into_boxed_slice(),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: vec![
+                    RecursorRule {
+                        ctor: zero,
+                        nfields: 0,
+                        rhs: rhs0,
+                    },
+                    RecursorRule {
+                        ctor: succ,
+                        nfields: 1,
+                        rhs: rhs1,
+                    },
+                ]
+                .into_boxed_slice(),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let add = a.intern_name_str(nat, "add");
+        let add_ty = a.intern_forall(NameId::ANONYMOUS, nc, nat_to_nat, BinderInfo::Default);
+        let rec1 = if nat_lparams.is_empty() {
+            a.intern_const(rec, &[l1])
+        } else {
+            a.intern_const(rec, &[l1, lu])
+        };
+        let mot_const_nat = a.intern_lam(NameId::ANONYMOUS, nc, nc, BinderInfo::Default);
+        let succ_ih = a.intern_app(sc, b0);
+        let step_lam = a.intern_lam(NameId::ANONYMOUS, nc, succ_ih, BinderInfo::Default);
+        let step_lam = a.intern_lam(NameId::ANONYMOUS, nc, step_lam, BinderInfo::Default);
+        let body = a.intern_app(rec1, mot_const_nat);
+        let body = a.intern_app(body, b1);
+        let body = a.intern_app(body, step_lam);
+        let body = a.intern_app(body, b0);
+        let add_val = a.intern_lam(NameId::ANONYMOUS, nc, body, BinderInfo::Default);
+        let add_val = a.intern_lam(NameId::ANONYMOUS, nc, add_val, BinderInfo::Default);
+        a.push_decl(Decl::Definition {
+            name: add,
+            level_params: nat_lparams.into_boxed_slice(),
+            ty: add_ty,
+            val: add_val,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: vec![add].into_boxed_slice(),
+        });
+
+        if include_big_add_thm {
+            let add_c = a.intern_const(add, &[]);
+            let n1 = a.intern_nat_u64(1);
+            let n50m = a.intern_nat_u64(50_000_000);
+            let n50m1 = a.intern_nat_u64(50_000_001);
+            let lhs = a.intern_app(add_c, n1);
+            let lhs = a.intern_app(lhs, n50m);
+            let eq1 = a.intern_const(eq, &[l1]);
+            let thm_ty = a.intern_app(eq1, nc);
+            let thm_ty = a.intern_app(thm_ty, lhs);
+            let thm_ty = a.intern_app(thm_ty, n50m1);
+            let refl1 = a.intern_const(eq_refl, &[l1]);
+            let thm_val = a.intern_app(refl1, nc);
+            let thm_val = a.intern_app(thm_val, n50m1);
+            let thm_n = a.intern_name_str(NameId::ANONYMOUS, "big_add_thm");
+            a.push_decl(Decl::Theorem {
+                name: thm_n,
+                level_params: Box::default(),
+                ty: thm_ty,
+                val: thm_val,
+                all: vec![thm_n].into_boxed_slice(),
+            });
+        }
+        a.finalize_readonly();
+        (a, add)
+    }
+
+    #[test]
+    fn issue596_nat_sort_max_1_0_certifies_and_accelerates_large_nat_add() {
+        for kind in ["max_1_0", "imax_0_1"] {
+            let (arena, add) = build_nat_add_arena_with_nat_sort(kind, true);
+            let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+            let view = owned.view(&arena);
+            let nat_d = view.get(view.well_known.nat.unwrap().0).unwrap();
+            assert!(
+                is_type0_sort(&view, nat_d.ty),
+                "{kind}: prim_cert::is_type0_sort must accept semantically equal Type 0 sort"
+            );
+            let prim = Primitives::new(&view);
+            assert!(
+                prim.nat_canonical,
+                "{kind}: Nat : Sort ({kind}) must be recognized as canonical Type 0"
+            );
+            assert_eq!(
+                prim.nat_op(add.0),
+                Some(NatOp::Add),
+                "{kind}: Nat.add must pass primitive certification"
+            );
+            let (outcome, _) = crate::check_arena_v2(&arena, crate::decl::CheckConfig::default());
+            assert!(
+                matches!(outcome, crate::types::KernelOutcome::Accepted),
+                "{kind}: Nat.add 1 50000000 = 50000001 must accept via native Nat acceleration, got {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn issue596_non_type0_nat_sorts_never_certify_as_type0() {
+        // `Nat : Sort (max u 1)` with `levelParams = []` is rejected even earlier at header
+        // validation (`UNDECLARED_LEVEL_PARAM`).
+        let (closed_bad, _) = build_nat_add_arena_with_nat_sort("max_u_1_closed", false);
+        match OwnedProgram::from_arena(&closed_bad, CheckPolicy::StrictArena, 1) {
+            Err(e) => {
+                assert_eq!(e.into_kernel_error().code, "UNDECLARED_LEVEL_PARAM");
+            }
+            Ok(owned) => {
+                let view = owned.view(&closed_bad);
+                let nat_d = view.get(view.well_known.nat.unwrap().0).unwrap();
+                assert!(!is_type0_sort(&view, nat_d.ty));
+                let prim = Primitives::new(&view);
+                assert!(!prim.nat_canonical);
+            }
+        }
+
+        for kind in ["max_u_1_poly", "imax_u_1_poly", "sort0", "sort2"] {
+            let (arena, add) = build_nat_add_arena_with_nat_sort(kind, false);
+            let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1)
+                .unwrap_or_else(|e| {
+                    panic!("{kind}: from_arena failed: {:?}", e.into_kernel_error())
+                });
+            let view = owned.view(&arena);
+            let nat_d = view.get(view.well_known.nat.unwrap().0).unwrap();
+            assert!(
+                !is_type0_sort(&view, nat_d.ty),
+                "{kind}: is_type0_sort must reject non-Type-0 sort"
+            );
+            let prim = Primitives::new(&view);
+            assert!(
+                !prim.nat_canonical,
+                "{kind}: non-Type-0 Nat must NOT set nat_canonical"
+            );
+            assert_eq!(
+                prim.nat_op(add.0),
+                None,
+                "{kind}: non-Type-0 Nat must NOT certify Nat.add"
             );
         }
     }

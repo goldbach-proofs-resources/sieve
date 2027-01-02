@@ -13,8 +13,101 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::OnceLock;
 
 use super::cases_vm::{CasesHeader, CasesRule};
+use super::copies::EvpCache;
 use super::plan_vm::{PlanHeader, PlanOp, PLAN_CANNOT};
+use crate::source::Name;
 use crate::telescope::{TeleApp, TeleBinder, TeleHeader, TelePatNode};
+use crate::{Env, V};
+
+pub(crate) const PROJ_DEF_BITS: u32 = 14;
+pub(crate) const PROJ_DEF_LEN: usize = 1 << PROJ_DEF_BITS;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const FAST_PREFIX_BITS: u32 = 16;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const FAST_PREFIX_BITS: u32 = 13;
+pub(crate) const FAST_PREFIX_LEN: usize = 1 << FAST_PREFIX_BITS;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const SLOW_PREFIX_BITS: u32 = 15;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const SLOW_PREFIX_BITS: u32 = 12;
+pub(crate) const SLOW_PREFIX_LEN: usize = 1 << SLOW_PREFIX_BITS;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const PROJ_STEP_BITS: u32 = 14;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const PROJ_STEP_BITS: u32 = 12;
+pub(crate) const PROJ_STEP_LEN: usize = 1 << PROJ_STEP_BITS;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const HEAD_RET_BITS: u32 = 13;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const HEAD_RET_BITS: u32 = 11;
+pub(crate) const HEAD_RET_LEN: usize = 1 << HEAD_RET_BITS;
+
+/// 16-byte direct-mapped value-level projection step cache for `reduce_proj_chain_step`
+/// (`(base, sname, field_idx) -> result` under `TransparencyMode::All && !allow_partials`,
+/// pure `!whnf_used_k`). Generation-tagged via `WorkerAccelCache::prefix_gen` (high 16 bits
+/// of `fidx_gen`) for O(1) invalidation on `Heap::clear()`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ProjStepSlot {
+    pub(crate) base: V,
+    pub(crate) sname: Name,
+    pub(crate) fidx_gen: u32,
+    pub(crate) result: V,
+}
+
+const _: () = assert!(std::mem::size_of::<ProjStepSlot>() == 16);
+
+/// 16-byte direct-mapped checked leading-prefix entry for `infer_app_tele_fast_verify`
+/// (`all_binders_fast == 1`). References immutable `Heap::args[prev_start..+prev_steps]`
+/// within the current `Heap` session (`gen` bumped O(1) on `Heap::clear()`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FastPrefixSlot {
+    pub(crate) f: V,
+    pub(crate) prev_start: u32,
+    pub(crate) arg0: V,
+    pub(crate) prev_steps: u16,
+    pub(crate) gen: u16,
+}
+
+const _: () = assert!(std::mem::size_of::<FastPrefixSlot>() == 16);
+
+/// 64-byte (1 cache line) direct-mapped checked leading-prefix entry for `infer_app_slow_verify`
+/// (`all_binders_fast == 0`), caching the exact incremental `Env` after each of the first
+/// `saved_len <= 12` verified binders so sibling calls skip domain `eval`, `check_ok`, and `push`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SlowPrefixSlot {
+    pub(crate) f: V,
+    pub(crate) prev_start: u32,
+    pub(crate) arg0: V,
+    pub(crate) gen: u16,
+    pub(crate) saved_len: u8,
+    pub(crate) _pad: u8,
+    pub(crate) envs: [Env; 12],
+}
+
+const _: () = assert!(std::mem::size_of::<SlowPrefixSlot>() == 64);
+
+/// Cached syntactic single-field extraction for `try_lazy_proj_def_chain`.
+/// Keyed by `(def_name, sname, field_idx, args_len)`; immutable per `ProgramView`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ProjDefCacheSlot {
+    pub(crate) key: u64,
+    pub(crate) sname: Name,
+    pub(crate) ctor_name: Name,
+    /// `u32::MAX` denotes a cached negative (non-matching) result; otherwise `field_e`
+    /// (when `(peeled_flags & PROJ_DEF_EXTRA_BIT) == 0`) or `extra_off` (when set).
+    pub(crate) target: u32,
+    /// Low 24 bits: `peeled`, bit 29: `is_binder_free` known, bit 30: `is_binder_free`,
+    /// bit 31: `extra_off` mode.
+    pub(crate) peeled_flags: u32,
+}
+
+pub(crate) const PROJ_DEF_BF_KNOWN_BIT: u32 = 1 << 29;
+pub(crate) const PROJ_DEF_BF_BIT: u32 = 1 << 30;
+pub(crate) const PROJ_DEF_EXTRA_BIT: u32 = 1 << 31;
+pub(crate) const PROJ_DEF_PEELED_MASK: u32 = (1 << 24) - 1;
 
 pub(crate) const DECL_PAGE_BITS: u32 = 9;
 pub(crate) const DECL_PAGE_LEN: usize = 1 << DECL_PAGE_BITS; // 512 decls / page (8 KiB LockPage)
@@ -304,9 +397,28 @@ impl SharedCodeStore {
     }
 }
 
-/// Worker-local L1 flat contiguous bytecode mirror (`0` atomics, `0` `OnceLock` on hot hits;
-/// persists across `Heap::clear()` alongside `TelescopeTable`).
+/// Worker-local L1 flat contiguous bytecode mirror & Ring 1 direct-mapped caches
+/// (`0` atomics, `0` `OnceLock` on hot hits; stored inline inside `Heap`, zero-sized under
+/// `--no-default-features --features minimal-tcb`).
 pub(crate) struct WorkerAccelCache {
+    /// L2-resident 384 KiB direct-mapped `(def_name, field_idx, args_len, sname)` cache for
+    /// `try_lazy_proj_def_chain` (immutable per `ProgramView`; cleared on program invalidation).
+    pub(crate) proj_def_cache: Option<Box<[ProjDefCacheSlot; PROJ_DEF_LEN]>>,
+    /// Lazily allocated 1 MiB (128 KiB on wasm32) direct-mapped checked leading-prefix cache
+    /// for `all_binders_fast`.
+    pub(crate) fast_prefix_cache: Option<Box<[FastPrefixSlot; FAST_PREFIX_LEN]>>,
+    /// Lazily allocated 2 MiB (256 KiB on wasm32) direct-mapped checked leading-prefix cache
+    /// for `!all_binders_fast`.
+    pub(crate) slow_prefix_cache: Option<Box<[SlowPrefixSlot; SLOW_PREFIX_LEN]>>,
+    /// Lazily allocated 256 KiB (64 KiB on wasm32) direct-mapped value-level projection-step
+    /// cache (`reduce_proj_chain_step`).
+    pub(crate) proj_step_cache: Option<Box<[ProjStepSlot; PROJ_STEP_LEN]>>,
+    /// Lazily allocated 64 KiB (16 KiB on wasm32) direct-mapped `f -> ret_ty` cache for
+    /// argument-independent telescope return types (`Sort(u)` / polymorphic `Const`).
+    pub(crate) head_ret_cache: Option<Box<[(V, V); HEAD_RET_LEN]>>,
+    pub(crate) evp: EvpCache,
+    pub(crate) prefix_gen: u16,
+
     pub(crate) by_def: Vec<u16>,
     pub(crate) def_hits_local: Vec<u8>,
     pub(crate) by_ret: Vec<u16>,
@@ -314,16 +426,16 @@ pub(crate) struct WorkerAccelCache {
     pub(crate) plan_hdrs: Vec<PlanHeader>,
     pub(crate) plan_ops: Vec<PlanOp>,
     pub(crate) plan_operands: Vec<u8>,
-    /// Reusable unified register file for non-reentrant `exec_plan_args`:
-    /// `plan_regs[0..arity]` holds call arguments and `plan_regs[arity..arity + op_count]`
-    /// holds op outputs (power-of-two length `128 >= MAX_PLAN_ARITY + MAX_PLAN_OPS` enables
-    /// branchless `& 127` zero-bounds-check reads with zero stack zero-init / `vzeroupper`).
-    pub(crate) plan_regs: [crate::V; 128],
 
     pub(crate) by_cases: Vec<u16>,
     pub(crate) cases_hits_local: Vec<u8>,
     pub(crate) cases_hdrs: Vec<CasesHeader>,
     pub(crate) cases_rules: Vec<CasesRule>,
+    /// Reusable unified register file for non-reentrant `exec_plan_args`:
+    /// `plan_regs[0..arity]` holds call arguments and `plan_regs[arity..arity + op_count]`
+    /// holds op outputs (power-of-two length `128 >= MAX_PLAN_ARITY + MAX_PLAN_OPS` enables
+    /// branchless `& 127` zero-bounds-check reads with zero stack zero-init / `vzeroupper`).
+    pub(crate) plan_regs: [crate::V; 128],
 }
 
 impl Default for WorkerAccelCache {
@@ -333,8 +445,21 @@ impl Default for WorkerAccelCache {
 }
 
 impl WorkerAccelCache {
+    pub(crate) const DEFAULT_EVP_BITS: u32 = EvpCache::DEFAULT_BITS;
+
     pub(crate) fn new() -> Self {
+        Self::with_evp_bits(Self::DEFAULT_EVP_BITS)
+    }
+
+    pub(crate) fn with_evp_bits(evp_target_bits: u32) -> Self {
         Self {
+            proj_def_cache: None,
+            fast_prefix_cache: None,
+            slow_prefix_cache: None,
+            proj_step_cache: None,
+            head_ret_cache: None,
+            evp: EvpCache::with_bits(evp_target_bits),
+            prefix_gen: 1,
             by_def: Vec::new(),
             def_hits_local: Vec::new(),
             by_ret: Vec::new(),
@@ -342,15 +467,137 @@ impl WorkerAccelCache {
             plan_hdrs: vec![PlanHeader::default()],
             plan_ops: Vec::new(),
             plan_operands: Vec::new(),
-            plan_regs: [0; 128],
             by_cases: Vec::new(),
             cases_hits_local: Vec::new(),
             cases_hdrs: vec![CasesHeader::default()],
             cases_rules: Vec::new(),
+            plan_regs: [0; 128],
         }
     }
 
-    pub(crate) fn clear(&mut self) {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_proj_def_cache() -> Box<[ProjDefCacheSlot; PROJ_DEF_LEN]> {
+        vec![ProjDefCacheSlot::default(); PROJ_DEF_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed proj_def_cache size")
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_fast_prefix_cache() -> Box<[FastPrefixSlot; FAST_PREFIX_LEN]> {
+        vec![FastPrefixSlot::default(); FAST_PREFIX_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed fast_prefix_cache size")
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_slow_prefix_cache() -> Box<[SlowPrefixSlot; SLOW_PREFIX_LEN]> {
+        vec![SlowPrefixSlot::default(); SLOW_PREFIX_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed slow_prefix_cache size")
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_head_ret_cache() -> Box<[(V, V); HEAD_RET_LEN]> {
+        vec![(0, 0); HEAD_RET_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed head_ret_cache size")
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn alloc_proj_step_cache() -> Box<[ProjStepSlot; PROJ_STEP_LEN]> {
+        vec![ProjStepSlot::default(); PROJ_STEP_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed proj_step_cache size")
+    }
+
+    /// O(1) generation bump invalidating `fast_prefix_cache`, `slow_prefix_cache`, and
+    /// `proj_step_cache` (clearing slots only on `u16::MAX` wraparound).
+    #[inline]
+    pub(crate) fn invalidate_prefix_caches(&mut self) {
+        if self.fast_prefix_cache.is_some()
+            || self.slow_prefix_cache.is_some()
+            || self.proj_step_cache.is_some()
+        {
+            if self.prefix_gen == u16::MAX {
+                if let Some(c) = self.fast_prefix_cache.as_deref_mut() {
+                    c.fill(FastPrefixSlot::default());
+                }
+                if let Some(c) = self.slow_prefix_cache.as_deref_mut() {
+                    c.fill(SlowPrefixSlot::default());
+                }
+                if let Some(c) = self.proj_step_cache.as_deref_mut() {
+                    c.fill(ProjStepSlot::default());
+                }
+                self.prefix_gen = 1;
+            } else {
+                self.prefix_gen += 1;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_evp(&mut self) {
+        self.evp.clear();
+    }
+
+    /// Invalidate all `Val`-session-scoped caches (`head_ret_cache`, prefix/proj-step caches,
+    /// and `evp`) while keeping warm backing storage and program-immutable `proj_def_cache`
+    /// and `PlanVm`/`CasesVm` tables intact.
+    #[inline]
+    pub(crate) fn clear_ephemeral(&mut self) {
+        if let Some(cache) = self.head_ret_cache.as_deref_mut() {
+            cache.fill((0, 0));
+        }
+        self.invalidate_prefix_caches();
+        self.evp.clear();
+    }
+
+    /// Release all 5 direct-mapped cache allocations and `evp` storage on program invalidation
+    /// or daemon reuse reset (`prefix_gen` reset to `1`).
+    pub(crate) fn drop_storage(&mut self) {
+        self.proj_def_cache = None;
+        self.fast_prefix_cache = None;
+        self.slow_prefix_cache = None;
+        self.proj_step_cache = None;
+        self.head_ret_cache = None;
+        self.prefix_gen = 1;
+        self.evp.drop_storage();
+    }
+
+    /// Spike reset during `Heap::clear()`: drops all 5 direct-mapped caches + `evp` storage
+    /// (preserving `evp_target_bits`) while retaining compiled `PlanVm`/`CasesVm` tables.
+    pub(crate) fn drop_caches_keep_plans(&mut self, evp_target_bits: u32) {
+        self.proj_def_cache = None;
+        self.fast_prefix_cache = None;
+        self.slow_prefix_cache = None;
+        self.proj_step_cache = None;
+        self.head_ret_cache = None;
+        self.prefix_gen = 1;
+        self.evp = EvpCache::with_bits(evp_target_bits);
+    }
+
+    /// Spike reset during `Heap::clear_for_wave_reuse()`: drops ephemeral `Val`-keyed caches
+    /// while retaining durable declaration-keyed `proj_def_cache` and `PlanVm`/`CasesVm` tables.
+    pub(crate) fn drop_ephemeral_keep_durable(&mut self, evp_target_bits: u32) {
+        self.fast_prefix_cache = None;
+        self.slow_prefix_cache = None;
+        self.proj_step_cache = None;
+        self.head_ret_cache = None;
+        self.prefix_gen = 1;
+        self.evp = EvpCache::with_bits(evp_target_bits);
+    }
+
+    pub(crate) fn clear_plans(&mut self) {
         self.by_def.clear();
         if self.by_def.capacity() > 8_192 {
             self.by_def.shrink_to(256);

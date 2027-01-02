@@ -5,6 +5,7 @@
 //! Strictly compiled out under `--no-default-features --features minimal-tcb`; Ring 0 runs
 //! pure authoritative CIC WHNF + delta/iota/eta/proof-irrelevance rules.
 
+use crate::nat::{NatOp, NatStep};
 use crate::source::{
     DeclKind, NAME_FLAG_CTOR, NAME_FLAG_DEF, NAME_FLAG_HAS_PROP_DOM, NAME_FLAG_IND,
     NAME_FLAG_NOT_PROOF, NAME_FLAG_QUOT_ELIM, NAME_FLAG_REC, NAME_FLAG_REC_TYPE_FAM,
@@ -780,8 +781,196 @@ impl Check<'_> {
         };
         if trigger {
             *sep_tested = true;
-            if self.separated(a, b) {
+            let rs = self.separated(a, b);
+            if self.try_opt(rs)? {
                 return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    /// Ring 1 speculative projection alignment: while `self.in_speculate` holds, unfold
+    /// `original` along delta steps until it hits a matching `Val::Proj(name, index, _)`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn matching_projection(&mut self, field: V, original: V) -> R<Option<V>> {
+        let Val::Proj(name, index, _) = self.node(field) else {
+            return Ok(None);
+        };
+        let mut v = original;
+        while self.steps < self.budget {
+            if self.delta_height(v).is_none() || self.numeric(v) {
+                return Ok(None);
+            }
+            self.tick_step()?;
+            let next = self.delta(v)?;
+            if next == v {
+                return Ok(None);
+            }
+            v = next;
+            if let Val::Proj(n, i, _) = self.node(v) {
+                return Ok((n == name && i == index).then_some(v));
+            }
+        }
+        Err(V2Error::BudgetExhausted)
+    }
+
+    /// Ring 1 pre-delta syntactic structure-eta shortcut (strictly subsumed by Ring 0
+    /// post-delta `struct_eta`). Recognizes `S.mk params (S.0 x) ... (S.{k-1} x) =?= x`
+    /// before unfolding `x` when `x` is a delta-reducible head.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn literal_eta(&mut self, v: V, x: V) -> R<bool> {
+        let Val::Const(n, _) = self.node(self.head(v)) else {
+            return Ok(false);
+        };
+        let Some(c) = self.p.ctor(n) else {
+            return Ok(false);
+        };
+        let owner = c.induct;
+        let Some(num_ctor_args) = (c.params as usize).checked_add(c.fields as usize) else {
+            return Ok(false);
+        };
+        if c.fields == 0 || self.structure(owner).is_none() || self.slice(v).len() != num_ctor_args
+        {
+            return Ok(false);
+        }
+        let ctor_prop_mask = if (self.p.name_flag(n) & NAME_FLAG_HAS_PROP_DOM) != 0 {
+            self.p.prop_dom(n)
+        } else {
+            0
+        };
+        for i in 0..c.fields {
+            let arg_idx = c.params as usize + i as usize;
+            if arg_idx < 64 && (ctor_prop_mask & (1u64 << arg_idx)) != 0 {
+                continue;
+            }
+            let field = self.slice(v)[arg_idx];
+            let r = if matches!(self.node(field), Val::Proj(..)) {
+                field
+            } else if self.slice(field).last() == Some(&x) {
+                self.delta(field)?
+            } else {
+                return Ok(false);
+            };
+            if !matches!(self.node(r), Val::Proj(k, j, t) if k == owner && j == i && t == x) {
+                return Ok(false);
+            }
+        }
+        let t = self.known_type(v)?;
+        let s = self.known_type(x)?;
+        self.same_syntax(t, s)
+    }
+
+    /// Ring 1 numeric pre-checks (`compute` scalar collapse + open `Nat.sub`/`Nat.pred` alignment).
+    /// Returns `Some(true)` if `a` or `b` stepped, `Some(false)` to continue, or `None` on error.
+    #[inline(always)]
+    pub(crate) fn compare_numeric_pre_accel_opt(
+        &mut self,
+        a: &mut V,
+        b: &mut V,
+        na: bool,
+        nb: bool,
+        observed: &mut bool,
+    ) -> Option<bool> {
+        if !*observed
+            && self.steps >= 3072
+            && !self.in_speculate
+            && self.has_compute_budget()
+            && self.top(*a) == 0
+            && self.top(*b) == 0
+        {
+            *observed = true;
+            let rx = self.compute(*a);
+            if let Some(x) = self.try_opt(rx)? {
+                if self.is_scalar(x) {
+                    let ry = self.compute(*b);
+                    if let Some(y) = self.try_opt(ry)? {
+                        if self.is_scalar(y) {
+                            self.eq_impure = true;
+                            *a = x;
+                            *b = y;
+                            return Some(true);
+                        }
+                    }
+                }
+            }
+        }
+
+        if na && self.prim.nat_pred != 0 && matches!(self.node(*b), Val::App(_, _, 1)) {
+            let rs = self.step_nat_sub_against_pred(*a, *b);
+            if let Some(stepped) = self.try_opt(rs)? {
+                if !self.tick_step_ok() {
+                    return None;
+                }
+                *a = stepped;
+                return Some(true);
+            }
+        }
+        if nb && self.prim.nat_pred != 0 && matches!(self.node(*a), Val::App(_, _, 1)) {
+            let rs = self.step_nat_sub_against_pred(*b, *a);
+            if let Some(stepped) = self.try_opt(rs)? {
+                if !self.tick_step_ok() {
+                    return None;
+                }
+                *b = stepped;
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    /// Ring 1 fast `Nat.pow` disproval shortcut (`disprove_nat_pow_eq`).
+    /// Returns `Some(true)` if disproved (`a != b`), `Some(false)` otherwise, `None` on error.
+    #[inline(always)]
+    pub(crate) fn compare_numeric_disprove_pow_opt(
+        &mut self,
+        a: V,
+        b: V,
+        na: bool,
+        nb: bool,
+    ) -> Option<bool> {
+        if na && self.is_nat_pow_app(a) {
+            let rd = self.disprove_nat_pow_eq(a, b);
+            if self.try_opt(rd)? {
+                return Some(true);
+            }
+        }
+        if nb && self.is_nat_pow_app(b) {
+            let rd = self.disprove_nat_pow_eq(b, a);
+            if self.try_opt(rd)? {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    /// Ring 1 `Nat.pow` deferral: when `a` is an unreduced `Nat.pow` and `b` is a non-`pow`
+    /// numeric term, reduce `b` first so `disprove_nat_pow_eq` can fire before evaluating `a`.
+    #[inline(always)]
+    pub(crate) fn compare_numeric_pow_early_b_opt(
+        &mut self,
+        a: V,
+        b: &mut V,
+        nb: bool,
+        hb: &mut Option<u32>,
+        closed: bool,
+    ) -> Option<bool> {
+        if nb && self.is_nat_pow_app(a) && !self.is_nat_pow_app(*b) {
+            let try_nat_b_early = (closed && self.allow_reduce_nat(*b, a))
+                || matches!(self.node(self.head(*b)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub) || (self.p.v320 && k != 0 && (k == self.prim.byte_array_size || k == self.prim.byte_array_get_as_nat)));
+            if try_nat_b_early {
+                let rn = self.reduce_nat(*b);
+                match self.try_opt(rn)? {
+                    NatStep::Reduced(v) if v != *b => {
+                        *b = v;
+                        return Some(true);
+                    }
+                    NatStep::DeferDelta => {
+                        *hb = None;
+                    }
+                    NatStep::Reduced(_) | NatStep::Fallback => {}
+                }
             }
         }
         Some(false)

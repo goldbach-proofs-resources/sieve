@@ -863,7 +863,7 @@ impl<'a> Machine<'a> {
         regs: &mut [T; MAX_TCO_REGS],
     ) -> TemplateExit {
         'tco: loop {
-            if self.fuel == 0 {
+            if self.fuel <= self.fuel_limit && !self.check_fuel_or_cancel() {
                 return TemplateExit::Abort;
             }
             self.fuel -= 1;
@@ -1660,7 +1660,7 @@ impl<'a> Machine<'a> {
                 return TemplateExit::Control(Control::Atom(val));
             }
             loop {
-                if self.fuel == 0 {
+                if self.fuel <= self.fuel_limit && !self.check_fuel_or_cancel() {
                     return TemplateExit::Abort;
                 }
                 self.fuel -= 1;

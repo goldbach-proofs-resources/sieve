@@ -12,13 +12,19 @@
 //!   domains stay on `infer_app_v`'s tight canonical `extend_with_uses` loop (eliminating
 //!   `catch_up_env` overhead completely).
 
+use crate::accel_vm::{
+    FastPrefixSlot, SlowPrefixSlot, WorkerAccelCache, FAST_PREFIX_BITS, HEAD_RET_BITS,
+    SLOW_PREFIX_BITS,
+};
 use crate::level::{LevelView, U};
 use crate::source::{
-    is_def_body_binder_free, DeclKind, DefFast, List, Name, ProgramView, SrcNodeExt as _,
-    BVAR_MASK, E, HIGH_USE, OPEN_LEVELS, PARTIAL_BIT, TAG_APP, TAG_BVAR, TAG_CONST, TAG_FVAR,
-    TAG_PI, TAG_PROJ, TAG_SORT,
+    is_def_body_binder_free, DeclEntry, DeclKind, DefFast, List, Name, ProgramView,
+    SrcNodeExt as _, BVAR_MASK, E, HIGH_USE, OPEN_LEVELS, PARTIAL_BIT, TAG_APP, TAG_BVAR,
+    TAG_CONST, TAG_FVAR, TAG_PI, TAG_PROJ, TAG_SORT,
 };
 use crate::types::LevelNode;
+#[cfg(any(test, feature = "verify-caches"))]
+use crate::R;
 use crate::{Check, Env, TransparencyMode, V2Error, Val, ABS, NATIVE_DEPTH_LIMIT, V};
 
 /// Maximum leading `TAG_PI` binders compiled per constant telescope.
@@ -726,27 +732,125 @@ impl Check<'_> {
     }
 
     #[inline(always)]
-    fn match_tele_arrow_prop(&self, actual: V, exp_dom: V) -> bool {
+    fn unwrap_tele_pi(&self, actual: V) -> Option<(V, crate::Scope)> {
         if let Val::Pi(act_d, act_s) = self.node(actual) {
-            if act_d == exp_dom && (act_s.0 & ABS) == 0 {
-                let bn = self.p.node(act_s.0).expr();
-                return bn.tag() == TAG_SORT && bn.b() == 0;
+            return Some((act_d, act_s));
+        }
+        if self.transparency == TransparencyMode::All && !self.verify_active() {
+            let wh = self.h.slots[actual as usize].memo.wh;
+            if wh != 0 && (wh & ABS) == 0 {
+                if let Val::Pi(act_d, act_s) = self.node(wh) {
+                    return Some((act_d, act_s));
+                }
             }
         }
-        false
+        None
+    }
+
+    #[inline(always)]
+    fn abs_scope_non_dep(&self, act_s: crate::Scope) -> bool {
+        let local_v = act_s.0 & !ABS;
+        let body = act_s.1;
+        body < local_v
+            || matches!(
+                self.node(local_v),
+                Val::Local(i, _) if crate::locals::absent(self.top(body), i)
+            )
+    }
+
+    #[inline(always)]
+    fn match_tele_arrow_prop(&self, actual: V, exp_dom: V) -> bool {
+        let Some((act_d, act_s)) = self.unwrap_tele_pi(actual) else {
+            return false;
+        };
+        if act_d != exp_dom {
+            return false;
+        }
+        if (act_s.0 & ABS) == 0 {
+            let bn = self.p.node(act_s.0).expr();
+            bn.tag() == TAG_SORT && bn.b() == 0
+        } else {
+            act_s.1 == 1
+        }
     }
 
     #[inline(always)]
     fn match_tele_arrow_bvar(&self, actual: V, exp_dom: V, exp_cod: V) -> bool {
-        if let Val::Pi(act_d, act_s) = self.node(actual) {
-            if act_d == exp_dom && (act_s.0 & ABS) == 0 {
-                let bn = self.p.node(act_s.0).expr();
-                if bn.tag() == TAG_BVAR && bn.b() >= 1 {
-                    return self.slot_non_failing(act_s.1, bn.b() - 1) == Some(exp_cod);
-                }
-            }
+        let Some((act_d, act_s)) = self.unwrap_tele_pi(actual) else {
+            return false;
+        };
+        if act_d != exp_dom {
+            return false;
         }
-        false
+        if (act_s.0 & ABS) == 0 {
+            let bn = self.p.node(act_s.0).expr();
+            if bn.tag() == TAG_BVAR && bn.b() >= 1 {
+                return self.slot_non_failing(act_s.1, bn.b() - 1) == Some(exp_cod);
+            }
+            false
+        } else {
+            act_s.1 == exp_cod && self.abs_scope_non_dep(act_s)
+        }
+    }
+
+    /// Out-of-line rescue for `ARROW_PROP` / `ARROW_BVAR` misses involving `uf_same` on domain or
+    /// codomain, `ABS` scopes with `uf_same`, or non-`BVar` non-dependent codomains
+    /// (`(bslot.uses & 1) == 0`) evaluated via `inst_v(act_s, 1)`.
+    fn rescue_tele_arrow_miss(
+        &mut self,
+        op: u32,
+        actual: V,
+        start: usize,
+        k: usize,
+    ) -> Option<bool> {
+        let Some((act_d, act_s)) = self.unwrap_tele_pi(actual) else {
+            return Some(false);
+        };
+        let pure_uf = self.transparency == TransparencyMode::All && !self.verify_bypass_eq();
+        let (exp_dom, exp_cod) = if op >= ARROW_PROP_BASE {
+            (
+                self.h.args[start + k - 1 - (op - ARROW_PROP_BASE) as usize],
+                1,
+            )
+        } else {
+            let code = op - ARROW_BVAR_BASE;
+            (
+                self.h.args[start + k - 1 - (code >> 5) as usize],
+                self.h.args[start + k - 1 - (code & 31) as usize],
+            )
+        };
+        if act_d != exp_dom && !(pure_uf && self.h.uf_same(act_d, exp_dom)) {
+            return Some(false);
+        }
+        if (act_s.0 & ABS) == 0 {
+            let bslot = self.p.node(act_s.0);
+            let bn = bslot.expr();
+            if op >= ARROW_PROP_BASE && bn.tag() == TAG_SORT && bn.b() == 0 {
+                return Some(true);
+            }
+            if bn.tag() == TAG_BVAR && bn.b() >= 1 {
+                return Some(
+                    self.slot_non_failing(act_s.1, bn.b() - 1)
+                        .is_some_and(|act_cod| {
+                            act_cod == exp_cod || (pure_uf && self.h.uf_same(act_cod, exp_cod))
+                        }),
+                );
+            }
+            if (bslot.uses & 1) == 0 {
+                let cod = self.inst_v(act_s, 1);
+                if cod == 0 {
+                    return None;
+                }
+                return Some(cod == exp_cod || (pure_uf && self.h.uf_same(cod, exp_cod)));
+            }
+            Some(false)
+        } else {
+            let body = act_s.1;
+            if body == exp_cod || (pure_uf && self.h.uf_same(body, exp_cod)) {
+                return Some(self.abs_scope_non_dep(act_s));
+            }
+            Some(false)
+        }
     }
 
     /// Check `actual` against flat `TeleApp`: fast exact/E-graph match first, then zero-allocation
@@ -999,8 +1103,67 @@ impl Check<'_> {
                     }
                 }
             };
+            let act_sort_u = if let Val::Sort(act_u) = self.node(actual) {
+                Some(act_u)
+            } else if self.transparency == TransparencyMode::All && !self.verify_active() {
+                let wh = self.h.slots[actual as usize].memo.wh;
+                if wh != 0 && (wh & ABS) == 0 {
+                    if let Val::Sort(act_u) = self.node(wh) {
+                        Some(act_u)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(act_u) = act_sort_u {
+                let eq = if act_u == exp_u {
+                    true
+                } else {
+                    match self.h.levels.eq(act_u, exp_u) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            self.fail_v(err);
+                            return false;
+                        }
+                    }
+                };
+                if eq {
+                    if self.verify_active() {
+                        if let Err(err) =
+                            self.verify_tele_pat_hit(binder.dom_e, actual, start, k, params, us)
+                        {
+                            self.fail_v(err);
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                let dom = self.v(Val::Sort(exp_u));
+                return self.fail_type_mismatch(x, actual, dom);
+            }
             self.v(Val::Sort(exp_u))
         } else {
+            if op >= ARROW_BVAR_BASE {
+                match self.rescue_tele_arrow_miss(op, actual, start, k) {
+                    Some(true) => {
+                        if self.verify_active() {
+                            if let Err(err) =
+                                self.verify_tele_pat_hit(binder.dom_e, actual, start, k, params, us)
+                            {
+                                self.fail_v(err);
+                                return false;
+                            }
+                        }
+                        return true;
+                    }
+                    None => return false,
+                    Some(false) => {}
+                }
+            }
             let slot = self.p.node(binder.dom_e);
             let env = self.build_sparse_ret_env(slot.uses, start, k, params, us);
             self.eval_loaded_non_bvar_v(binder.dom_e, slot.expr(), slot.uses, env)
@@ -1092,8 +1255,9 @@ impl Check<'_> {
         if ty != 0 && !self.verify_bypass_v9_caches() {
             let cache = self
                 .h
+                .accel_l1
                 .head_ret_cache
-                .get_or_insert_with(crate::Heap::alloc_head_ret_cache);
+                .get_or_insert_with(WorkerAccelCache::alloc_head_ret_cache);
             cache[slot_idx] = (f, ty);
         }
         ty
@@ -1108,9 +1272,9 @@ impl Check<'_> {
         us: List,
         sub: &mut u32,
     ) -> V {
-        let slot_idx = (f.wrapping_mul(0x9e37_79b9) >> (32 - crate::heap::HEAD_RET_BITS)) as usize;
+        let slot_idx = (f.wrapping_mul(0x9e37_79b9) >> (32 - HEAD_RET_BITS)) as usize;
         if !self.verify_bypass_v9_caches() {
-            if let Some(cache) = self.h.head_ret_cache.as_deref() {
+            if let Some(cache) = self.h.accel_l1.head_ret_cache.as_deref() {
                 let entry = cache[slot_idx];
                 if entry.0 == f {
                     if self.verify_active() {
@@ -1241,10 +1405,10 @@ impl Check<'_> {
                 .wrapping_mul(0x9e37_79b9_7f4a_7c15)
                 ^ u64::from(arg1))
             .wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            pfx_idx = (h >> (64 - crate::heap::FAST_PREFIX_BITS)) as usize;
-            if let Some(cache) = self.h.fast_prefix_cache.as_deref() {
+            pfx_idx = (h >> (64 - FAST_PREFIX_BITS)) as usize;
+            if let Some(cache) = self.h.accel_l1.fast_prefix_cache.as_deref() {
                 let slot = cache[pfx_idx];
-                if slot.gen == self.h.prefix_gen && slot.f == f && slot.arg0 == pfx_arg0 {
+                if slot.gen == self.h.accel_l1.prefix_gen && slot.f == f && slot.arg0 == pfx_arg0 {
                     let ps = slot.prev_start as usize;
                     if self.h.args[ps + 1] == arg1 {
                         let lim = steps.min(slot.prev_steps as usize);
@@ -1343,9 +1507,17 @@ impl Check<'_> {
                 } else {
                     false
                 };
-                if !matched
-                    && !self
-                        .check_binder_leaf_miss(binder, x, actual, start, k, params, us, &mut sub)
+                if matched {
+                    if self.verify_active() {
+                        if let Err(err) =
+                            self.verify_tele_pat_hit(binder.dom_e, actual, start, k, params, us)
+                        {
+                            self.fail_v(err);
+                            return (start + k, 0);
+                        }
+                    }
+                } else if !self
+                    .check_binder_leaf_miss(binder, x, actual, start, k, params, us, &mut sub)
                 {
                     return (start + k, 0);
                 }
@@ -1359,9 +1531,17 @@ impl Check<'_> {
                     let exp_cod = self.h.args[start + k - 1 - (code & 31) as usize];
                     self.match_tele_arrow_bvar(actual, exp_dom, exp_cod)
                 };
-                if !matched
-                    && !self
-                        .check_binder_leaf_miss(binder, x, actual, start, k, params, us, &mut sub)
+                if matched {
+                    if self.verify_active() {
+                        if let Err(err) =
+                            self.verify_tele_pat_hit(binder.dom_e, actual, start, k, params, us)
+                        {
+                            self.fail_v(err);
+                            return (start + k, 0);
+                        }
+                    }
+                } else if !self
+                    .check_binder_leaf_miss(binder, x, actual, start, k, params, us, &mut sub)
                 {
                     return (start + k, 0);
                 }
@@ -1369,12 +1549,13 @@ impl Check<'_> {
         }
 
         if use_prefix && start_k < steps {
-            let gen = self.h.prefix_gen;
+            let gen = self.h.accel_l1.prefix_gen;
             let cache = self
                 .h
+                .accel_l1
                 .fast_prefix_cache
-                .get_or_insert_with(crate::Heap::alloc_fast_prefix_cache);
-            cache[pfx_idx] = crate::heap::FastPrefixSlot {
+                .get_or_insert_with(WorkerAccelCache::alloc_fast_prefix_cache);
+            cache[pfx_idx] = FastPrefixSlot {
                 f,
                 prev_start: start as u32,
                 arg0: pfx_arg0,
@@ -1385,6 +1566,220 @@ impl Check<'_> {
 
         let ty = self.eval_tele_return(f, decl_ix, hdr, steps, start, params, us, &mut sub);
         (start + steps, ty)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn infer_app_slow_verify(
+        &mut self,
+        f: V,
+        d: &DeclEntry,
+        us: List,
+        arity: u16,
+        start: usize,
+        end: usize,
+    ) -> (usize, V) {
+        // `if k < steps_cap && k < 12` relies on `MAX_TELE_ARITY >= 12` so `k == steps_cap < 12`
+        // implies either `i == end` or `cur_expr.tag() != TAG_PI` (never re-entering the loop).
+        const _: () = assert!(MAX_TELE_ARITY >= 12);
+        let n = end - start;
+        let steps_cap = n.min(arity as usize);
+        let use_prefix = steps_cap >= 3
+            && self.transparency == TransparencyMode::All
+            && !self.allow_partials
+            && !self.verify_bypass_v9_caches();
+        let mut pfx_idx = 0usize;
+        let mut pfx_arg0 = 0u32;
+        let mut start_k = 0usize;
+        let mut local_envs = [0u32; 12];
+        let mut e = d.ty;
+        let mut env: Env = 0;
+
+        if use_prefix {
+            pfx_arg0 = self.h.args[start];
+            let arg1 = self.h.args[start + 1];
+            let h = ((u64::from(f) | (u64::from(pfx_arg0) << 32))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ u64::from(arg1))
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            pfx_idx = (h >> (64 - SLOW_PREFIX_BITS)) as usize;
+            if let Some(cache) = self.h.accel_l1.slow_prefix_cache.as_deref() {
+                let slot = &cache[pfx_idx];
+                if slot.gen == self.h.accel_l1.prefix_gen && slot.f == f && slot.arg0 == pfx_arg0 {
+                    let ps = slot.prev_start as usize;
+                    if self.h.args[ps + 1] == arg1 {
+                        let lim = steps_cap.min(slot.saved_len as usize);
+                        let cur_args = &self.h.args[start..start + lim];
+                        let prev_args = &self.h.args[ps..ps + lim];
+                        let mut k = 2usize;
+                        while k < lim && cur_args[k] == prev_args[k] {
+                            k += 1;
+                        }
+                        start_k = k;
+                        if k < steps_cap && k < 12 {
+                            local_envs = slot.envs;
+                        }
+                        env = slot.envs[k - 1];
+                        for _ in 0..k {
+                            e = self.p.node(e).expr().b();
+                        }
+                    }
+                }
+            }
+            if start_k > 0 && self.verify_active() {
+                if let Err(err) = self.verify_slow_prefix_hit(d, us, start, start_k, pfx_idx, env) {
+                    return (start, self.fail_v(err));
+                }
+            }
+        }
+
+        let first_node = self.p.node(e);
+        let mut cur_expr = first_node.expr();
+        let mut cur_uses = first_node.uses;
+        if start_k == 0 {
+            env = if (cur_uses & OPEN_LEVELS) != 0 {
+                self.root(d.params, us)
+            } else {
+                0
+            };
+        }
+        let mut peeled = start_k;
+        let mut i = start + start_k;
+        while i < end && cur_expr.tag() == TAG_PI {
+            let x = self.h.args[i];
+            let dom_e = cur_expr.a();
+            let dn = self.p.node(dom_e);
+            let dexpr = dn.expr();
+            let dom = if dexpr.tag() == TAG_BVAR {
+                let idx = dexpr.b() as usize;
+                if idx < peeled {
+                    self.h.args[start + peeled - 1 - idx]
+                } else {
+                    self.slot_v(env, dexpr.b())
+                }
+            } else {
+                self.eval_loaded_non_bvar_v(dom_e, dexpr, dn.uses, env)
+            };
+            if dom == 0 || !self.check_ok(x, dom) {
+                return (i, 0);
+            }
+            e = cur_expr.b();
+            peeled += 1;
+            i += 1;
+            let en = self.p.node(e);
+            cur_expr = en.expr();
+            cur_uses = en.uses;
+            if (cur_uses & (BVAR_MASK | OPEN_LEVELS)) == 0 {
+                env = 0;
+            } else {
+                if peeled == 1 && (cur_uses & OPEN_LEVELS) == 0 {
+                    env = 0;
+                }
+                env = self.extend_with_uses(env, x, cur_uses);
+            }
+            if use_prefix && peeled <= 12 {
+                local_envs[peeled - 1] = env;
+            }
+        }
+        if use_prefix && peeled >= 2 && peeled > start_k && start_k < 12 {
+            let gen = self.h.accel_l1.prefix_gen;
+            let saved = peeled.min(12) as u8;
+            let cache = self
+                .h
+                .accel_l1
+                .slow_prefix_cache
+                .get_or_insert_with(WorkerAccelCache::alloc_slow_prefix_cache);
+            cache[pfx_idx] = SlowPrefixSlot {
+                f,
+                prev_start: start as u32,
+                arg0: pfx_arg0,
+                gen,
+                saved_len: saved,
+                _pad: 0,
+                envs: local_envs,
+            };
+        }
+        let ty = if cur_expr.tag() == TAG_BVAR {
+            let idx = cur_expr.b() as usize;
+            if idx < peeled {
+                self.h.args[start + peeled - 1 - idx]
+            } else {
+                self.slot_v(env, cur_expr.b())
+            }
+        } else {
+            self.eval_loaded_non_bvar_v(e, cur_expr, cur_uses, env)
+        };
+        (i, ty)
+    }
+
+    /// Cold replay helper for `--features verify-caches` auditing of `slow_prefix_cache` hits:
+    /// re-verifies `args[start..start + count]` from scratch and returns all `count` per-step
+    /// `Env`s (`envs[0..count]`).
+    #[cfg(any(test, feature = "verify-caches"))]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn replay_slow_prefix_envs(
+        &mut self,
+        d: &DeclEntry,
+        us: List,
+        start: usize,
+        count: usize,
+    ) -> R<[Env; 12]> {
+        if count == 0 || count > 12 {
+            return Err(V2Error::invalid(
+                "CACHE_VERIFY_MISMATCH",
+                format!("slow_prefix_cache hit has invalid prefix length {count}"),
+            ));
+        }
+        let mut envs = [0u32; 12];
+        let mut e = d.ty;
+        let first_node = self.p.node(e);
+        let mut cur_expr = first_node.expr();
+        let mut cur_uses = first_node.uses;
+        let mut env = if (cur_uses & OPEN_LEVELS) != 0 {
+            self.root(d.params, us)
+        } else {
+            0
+        };
+        for peeled in 0..count {
+            if cur_expr.tag() != TAG_PI {
+                return Err(V2Error::invalid(
+                    "CACHE_VERIFY_MISMATCH",
+                    "slow_prefix_cache hit exceeded Pi arity during replay",
+                ));
+            }
+            let x = self.h.args[start + peeled];
+            let dom_e = cur_expr.a();
+            let dn = self.p.node(dom_e);
+            let dexpr = dn.expr();
+            let dom = if dexpr.tag() == TAG_BVAR {
+                let idx = dexpr.b() as usize;
+                if idx < peeled {
+                    self.h.args[start + peeled - 1 - idx]
+                } else {
+                    self.slot_v(env, dexpr.b())
+                }
+            } else {
+                self.eval_loaded_non_bvar_v(dom_e, dexpr, dn.uses, env)
+            };
+            if dom == 0 || !self.check_ok(x, dom) {
+                return Err(self.take_err());
+            }
+            e = cur_expr.b();
+            let en = self.p.node(e);
+            cur_expr = en.expr();
+            cur_uses = en.uses;
+            if (cur_uses & (BVAR_MASK | OPEN_LEVELS)) == 0 {
+                env = 0;
+            } else {
+                if peeled == 0 && (cur_uses & OPEN_LEVELS) == 0 {
+                    env = 0;
+                }
+                env = self.extend_with_uses(env, x, cur_uses);
+            }
+            envs[peeled] = env;
+        }
+        Ok(envs)
     }
 
     /// Compiled-telescope return-type synthesis for `infer_app_v::<false>` (`known_type_v`).
@@ -3028,5 +3423,322 @@ mod tests {
         assert!(matches!(run_case(0), KernelOutcome::Accepted));
         assert!(matches!(run_case(1), KernelOutcome::Rejected(ref d) if d.code == "TYPE_MISMATCH"));
         assert!(matches!(run_case(2), KernelOutcome::Rejected(ref d) if d.code == "TYPE_MISMATCH"));
+    }
+
+    #[test]
+    fn tele_arrow_abs_scope_non_bvar_cached_whnf_and_sort_general_soundness() {
+        let mut a = GlobalArena::new_uninterned();
+        let u = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let v = a.intern_name_str(NameId::ANONYMOUS, "v");
+        let lu = a.intern_level(LevelNode::Param(u));
+        let lv = a.intern_level(LevelNode::Param(v));
+        let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let l_max_uv = a.intern_level(LevelNode::Max(lu, lv));
+        let prop = a.intern_expr(ExprInput::Sort(LevelId::ZERO));
+        let type0 = a.intern_expr(ExprInput::Sort(l1));
+        let sort_max_uv = a.intern_expr(ExprInput::Sort(l_max_uv));
+        let x_nm = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let bv0 = a.intern_expr(ExprInput::BVar(0));
+        let bv1 = a.intern_expr(ExprInput::BVar(1));
+
+        // Base types `A`, `B` and alias `Set α := α → Prop`, `PropAlias := Prop`, `BAlias := B`.
+        let n_a = a.intern_name_str(NameId::ANONYMOUS, "A");
+        let c_a = a.intern_expr(ExprInput::Const {
+            name: n_a,
+            levels: &[],
+        });
+        let n_b = a.intern_name_str(NameId::ANONYMOUS, "B");
+        let c_b = a.intern_expr(ExprInput::Const {
+            name: n_b,
+            levels: &[],
+        });
+        let n_set = a.intern_name_str(NameId::ANONYMOUS, "Set");
+        let c_set = a.intern_expr(ExprInput::Const {
+            name: n_set,
+            levels: &[],
+        });
+        let n_balias = a.intern_name_str(NameId::ANONYMOUS, "BAlias");
+        let c_balias = a.intern_expr(ExprInput::Const {
+            name: n_balias,
+            levels: &[],
+        });
+        let n_aalias = a.intern_name_str(NameId::ANONYMOUS, "AAlias");
+        let c_aalias = a.intern_expr(ExprInput::Const {
+            name: n_aalias,
+            levels: &[],
+        });
+        let n_take_arrow_prop = a.intern_name_str(NameId::ANONYMOUS, "TakeArrowProp");
+        let n_take_arrow_bvar = a.intern_name_str(NameId::ANONYMOUS, "TakeArrowBVar");
+        let n_take_sort_gen = a.intern_name_str(NameId::ANONYMOUS, "TakeSortGen");
+
+        a.push_decl(Decl::Axiom {
+            name: n_a,
+            level_params: Box::default(),
+            ty: type0,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: n_b,
+            level_params: Box::default(),
+            ty: type0,
+            is_unsafe: false,
+        });
+        let set_ty = mk_pi(&mut a, x_nm, type0, type0);
+        let set_body = mk_pi(&mut a, x_nm, bv0, prop);
+        let set_val = a.intern_expr(ExprInput::Lam {
+            binder_name: x_nm,
+            binder_info: crate::types::BinderInfo::Default,
+            domain_ty: type0,
+            body: set_body,
+        });
+        a.push_decl(Decl::Definition {
+            name: n_set,
+            level_params: Box::default(),
+            ty: set_ty,
+            val: set_val,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_set]),
+        });
+        a.push_decl(Decl::Definition {
+            name: n_balias,
+            level_params: Box::default(),
+            ty: type0,
+            val: c_b,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_balias]),
+        });
+        a.push_decl(Decl::Definition {
+            name: n_aalias,
+            level_params: Box::default(),
+            ty: type0,
+            val: c_a,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_aalias]),
+        });
+
+        // `TakeArrowProp : (α : Type) -> (α -> Prop) -> Prop`
+        let ap_inner = mk_pi(&mut a, x_nm, bv0, prop);
+        let ap_t1 = mk_pi(&mut a, x_nm, ap_inner, prop);
+        let ap_ty = mk_pi(&mut a, x_nm, type0, ap_t1);
+        a.push_decl(Decl::Axiom {
+            name: n_take_arrow_prop,
+            level_params: Box::default(),
+            ty: ap_ty,
+            is_unsafe: false,
+        });
+
+        // `TakeArrowBVar : (α β : Type) -> (α -> β) -> Prop`
+        let ab_inner = mk_pi(&mut a, x_nm, bv1, bv1);
+        let ab_t2 = mk_pi(&mut a, x_nm, ab_inner, prop);
+        let ab_t1 = mk_pi(&mut a, x_nm, type0, ab_t2);
+        let ab_ty = mk_pi(&mut a, x_nm, type0, ab_t1);
+        a.push_decl(Decl::Axiom {
+            name: n_take_arrow_bvar,
+            level_params: Box::default(),
+            ty: ab_ty,
+            is_unsafe: false,
+        });
+
+        // `TakeSortGen.{u, v} : Sort (max u v) -> Prop`
+        let sg_ty = mk_pi(&mut a, x_nm, sort_max_uv, prop);
+        a.push_decl(Decl::Axiom {
+            name: n_take_sort_gen,
+            level_params: Box::new([u, v]),
+            ty: sg_ty,
+            is_unsafe: false,
+        });
+
+        // Helper source expressions for non-BVar codomain `A -> BAlias` and `Set A`.
+        let e_a_to_balias = mk_pi(&mut a, x_nm, c_a, c_balias);
+        let e_set_a = mk_app(&mut a, c_set, c_a);
+        let e_aalias_to_b = mk_pi(&mut a, x_nm, c_aalias, c_b);
+
+        a.finalize_readonly();
+        let owned =
+            crate::source::OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let ns = crate::compute::SharedNaturals::default();
+        let mut c = Check::new(&view, crate::nat::Primitives::new(&view), &ns);
+        c.limit = view.decls.len() as u32;
+
+        let va = c.eval_v(c_a.0, 0);
+        let vb = c.eval_v(c_b.0, 0);
+        let va_alias = c.eval_v(c_aalias.0, 0);
+        let vb_alias = c.eval_v(c_balias.0, 0);
+        let v_a_to_balias = c.eval_v(e_a_to_balias.0, 0);
+        let v_aalias_to_b = c.eval_v(e_aalias_to_b.0, 0);
+        let v_set_a = c.eval_v(e_set_a.0, 0);
+
+        // Populate pure E-graph / cached WHNF via normal `whnf_v`.
+        assert_eq!(c.whnf_v(va_alias), va);
+        assert_eq!(c.whnf_v(vb_alias), vb);
+        let v_set_a_wh = c.whnf_v(v_set_a);
+        assert!(matches!(c.node(v_set_a_wh), Val::Pi(..)));
+
+        // 1. Cached-WHNF arrow alias (`Set A` -> `A -> Prop`): matches under `All`, declined under `Reducible`.
+        assert!(c.match_tele_arrow_prop(v_set_a, va));
+        c.transparency = TransparencyMode::Reducible;
+        assert!(!c.match_tele_arrow_prop(v_set_a, va));
+        c.transparency = TransparencyMode::All;
+
+        // 2. `ABS`-scope non-dependent arrows (`abstract_pi(x : A, Prop)` and `abstract_pi(x : A, B)`).
+        let x_loc = c.local(va);
+        let abs_a_to_prop = c.abstract_pi(x_loc, 1);
+        let abs_a_to_b = c.abstract_pi(x_loc, vb);
+        assert!(c.match_tele_arrow_prop(abs_a_to_prop, va));
+        assert!(c.match_tele_arrow_bvar(abs_a_to_b, va, vb));
+
+        // Soundness: dependent `ABS`-scope `Π (x : A), x` must NEVER match `A -> x`!
+        let abs_dep = c.abstract_pi(x_loc, x_loc);
+        assert!(!c.match_tele_arrow_bvar(abs_dep, va, x_loc));
+        let start = c.h.args.len();
+        c.h.args.push(va);
+        c.h.args.push(x_loc);
+        let op_ab = ARROW_BVAR_BASE | (1 << 5); // exp_dom = BVar(1) = va, exp_cod = BVar(0) = x_loc
+        assert_eq!(
+            c.rescue_tele_arrow_miss(op_ab, abs_dep, start, 2),
+            Some(false)
+        );
+        c.h.args.truncate(start);
+
+        // 3. Rescue non-`BVar` non-dependent codomain (`A -> BAlias`) and `uf_same` domain (`AAlias -> B`).
+        let start2 = c.h.args.len();
+        c.h.args.push(va);
+        c.h.args.push(vb);
+        assert_eq!(
+            c.rescue_tele_arrow_miss(op_ab, v_a_to_balias, start2, 2),
+            Some(true)
+        );
+        assert_eq!(
+            c.rescue_tele_arrow_miss(op_ab, v_aalias_to_b, start2, 2),
+            Some(true)
+        );
+        // Mismatched codomain (`A -> B` vs expected `A -> A`) must NOT match.
+        let op_aa = ARROW_BVAR_BASE | (1 << 5) | 1;
+        assert_eq!(
+            c.rescue_tele_arrow_miss(op_aa, v_a_to_balias, start2, 2),
+            Some(false)
+        );
+        c.h.args.truncate(start2);
+
+        // 4. `SORT_GENERAL_BASE` leaf-miss rescue in `check_binder_leaf_miss`:
+        //    `TakeSortGen.{v, u}` expects `Sort (max v u)` which equals `Sort (max u v)` via `Levels::eq`,
+        //    and rejects `Sort u` with `TYPE_MISMATCH`.
+        let sg_ix = view.by_name[n_take_sort_gen.0 as usize] as usize;
+        let sg_d = view.decls[sg_ix];
+        let sg_tid = c.get_or_compile_telescope(sg_ix, sg_d.ty, sg_d.params);
+        let sg_hdr = c.h.telescopes.headers[sg_tid as usize];
+        let sg_binder = c.h.telescopes.binders[sg_hdr.binder_start as usize];
+        assert!(sg_binder.operand >= SORT_GENERAL_BASE && sg_binder.operand < MONO_BASE);
+        let ku = c.h.levels.param(50);
+        let kv = c.h.levels.param(51);
+        let us_vu = c.h.levels.intern_pair(kv, ku);
+        let l_max = c.h.levels.max(ku, kv);
+        let v_sort_max = c.v(Val::Sort(l_max));
+        let v_sort_u = c.v(Val::Sort(ku));
+        let mut sub = u32::MAX;
+        assert!(c.check_binder_leaf_miss(
+            sg_binder,
+            v_sort_max,
+            v_sort_max,
+            0,
+            0,
+            sg_d.params,
+            us_vu,
+            &mut sub,
+        ));
+        assert!(!c.check_binder_leaf_miss(
+            sg_binder,
+            v_sort_u,
+            v_sort_u,
+            0,
+            0,
+            sg_d.params,
+            us_vu,
+            &mut sub,
+        ));
+        assert_eq!(c.take_err().into_kernel_error().code, "TYPE_MISMATCH");
+
+        // 5. Under `verify_active() == true` (live `--verify-caches` sampling), direct `memo.wh`
+        //    shortcuts in `unwrap_tele_pi` and `check_binder_leaf_miss` are bypassed so poisoned
+        //    `memo.wh` fails closed with `CACHE_VERIFY_MISMATCH` on BOTH accept and reject paths.
+        {
+            let _verify_guard = crate::verify_cache::VerifyRateScope::enter(1);
+            let mut cv = Check::new(&view, crate::nat::Primitives::new(&view), &ns);
+            cv.limit = view.decls.len() as u32;
+            assert!(cv.verify_active());
+
+            let cva = cv.eval_v(c_a.0, 0);
+            let cv_set_a = cv.eval_v(e_set_a.0, 0);
+            let cv_set_a_wh = cv.whnf_v(cv_set_a);
+            assert!(matches!(cv.node(cv_set_a_wh), Val::Pi(..)));
+
+            // `unwrap_tele_pi` must bypass direct `memo.wh` reads while `verify_active` is set.
+            assert!(!cv.match_tele_arrow_prop(cv_set_a, cva));
+            let start3 = cv.h.args.len();
+            cv.h.args.push(cva);
+            assert_eq!(
+                cv.rescue_tele_arrow_miss(ARROW_PROP_BASE, cv_set_a, start3, 1),
+                Some(false)
+            );
+            cv.h.args.truncate(start3);
+
+            // Prepare `TakeSortGen.{v, u}` binder (`Sort (max v u)`).
+            let c_tid = cv.get_or_compile_telescope(sg_ix, sg_d.ty, sg_d.params);
+            let c_hdr = cv.h.telescopes.headers[c_tid as usize];
+            let c_binder = cv.h.telescopes.binders[c_hdr.binder_start as usize];
+            let c_ku = cv.h.levels.param(50);
+            let c_kv = cv.h.levels.param(51);
+            let c_us_vu = cv.h.levels.intern_pair(c_kv, c_ku);
+            let c_l_max = cv.h.levels.max(c_ku, c_kv);
+            let cv_sort_max = cv.v(Val::Sort(c_l_max));
+            let cv_sort_u = cv.v(Val::Sort(c_ku));
+
+            // Poison reducible definition `AAlias`'s `memo.wh` to a WRONG Sort (`Sort u`): without
+            // `!self.verify_active()`, `check_binder_leaf_miss` would reject directly with
+            // `TYPE_MISMATCH` without auditing `memo.wh`. With `!self.verify_active()`, it falls
+            // through to `eq_opt`/`whnf` and fails closed with `CACHE_VERIFY_MISMATCH`.
+            let cv_aalias = cv.eval_v(c_aalias.0, 0);
+            let saved_wh = cv.h.slots[cv_aalias as usize].memo.wh;
+            cv.h.slots[cv_aalias as usize].memo.wh = cv_sort_u;
+            let mut sub_rej = u32::MAX;
+            assert!(!cv.check_binder_leaf_miss(
+                c_binder,
+                cv_aalias,
+                cv_aalias,
+                0,
+                0,
+                sg_d.params,
+                c_us_vu,
+                &mut sub_rej,
+            ));
+            assert_eq!(
+                cv.take_err().into_kernel_error().code,
+                "CACHE_VERIFY_MISMATCH"
+            );
+
+            // Poison `AAlias`'s `memo.wh` to a matching Sort (`Sort (max u v)`): must also fail
+            // closed with `CACHE_VERIFY_MISMATCH`.
+            cv.h.slots[cv_aalias as usize].memo.wh = cv_sort_max;
+            let mut sub_acc = u32::MAX;
+            assert!(!cv.check_binder_leaf_miss(
+                c_binder,
+                cv_aalias,
+                cv_aalias,
+                0,
+                0,
+                sg_d.params,
+                c_us_vu,
+                &mut sub_acc,
+            ));
+            assert_eq!(
+                cv.take_err().into_kernel_error().code,
+                "CACHE_VERIFY_MISMATCH"
+            );
+            cv.h.slots[cv_aalias as usize].memo.wh = saved_wh;
+        }
     }
 }

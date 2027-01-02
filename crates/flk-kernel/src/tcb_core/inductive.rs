@@ -91,7 +91,7 @@ impl Check<'_> {
             }
             ty = inner;
         }
-        Ok(self.local(ty))
+        self.try_local(ty)
     }
 
     fn open_params(&mut self, mut t: V, params: &[V], check: bool) -> R<V> {
@@ -271,7 +271,7 @@ impl Check<'_> {
                     }
                 }
                 Val::Pi(d, s) | Val::Lam(d, s) => {
-                    let x = self.local(d);
+                    let x = self.try_local(d)?;
                     todo.push(d);
                     todo.push(self.inst(s, x)?);
                 }
@@ -535,7 +535,7 @@ impl Check<'_> {
                         body_e,
                         is_pi,
                     } => {
-                        let x = self.local(result);
+                        let x = self.try_local(result)?;
                         let next = self.push(env, x);
                         stack.push(MarkFrame::BinderFinish { e, env, x, is_pi });
                         cur_e = body_e;
@@ -567,7 +567,7 @@ impl Check<'_> {
                         continue 'dispatch;
                     }
                     MarkFrame::LetBody { e, env, d, body_e } => {
-                        let x = self.local(d);
+                        let x = self.try_local(d)?;
                         let next = self.push(env, x);
                         stack.push(MarkFrame::LetFinish {
                             e,
@@ -657,7 +657,7 @@ impl Check<'_> {
             let head = self.head(target);
             let prefix = self.apps(head, params);
             let ty = self.known_type(prefix)?;
-            let marker = self.local(ty);
+            let marker = self.try_local(ty)?;
             b.syntax.seen.clear();
             let marked = self.mark_nested(source.0, source.1, prefix, marker, &mut b.syntax)?;
             let (_, reduced) = self.telescope(marked)?;
@@ -872,15 +872,15 @@ impl Check<'_> {
         Ok(true)
     }
 
-    fn motive(&mut self, f: &Family, sort: V) -> V {
+    fn motive(&mut self, f: &Family, sort: V) -> R<V> {
         let ty = self.apps(f.prefix, &f.indices);
-        let target = self.local(ty);
+        let target = self.try_local(ty)?;
         let body = self.abstract_pi(target, sort);
         let motive = self.pis(&f.indices, body);
-        self.local(motive)
+        self.try_local(motive)
     }
 
-    fn branch(&mut self, f: &Family, i: usize, c: &Constructor, motives: &[V]) -> V {
+    fn branch(&mut self, f: &Family, i: usize, c: &Constructor, motives: &[V]) -> R<V> {
         let h = self.v(Val::Const(c.name, f.levels));
         let k = self.apps(h, &f.params);
         let value = self.apps(k, &c.fields);
@@ -891,11 +891,11 @@ impl Check<'_> {
             let arg = self.apps(child.field, &child.binders);
             let ih = self.app(m, arg);
             let ih = self.pis(&child.binders, ih);
-            let ih = self.local(ih);
+            let ih = self.try_local(ih)?;
             out = self.abstract_pi(ih, out);
         }
         let ty = self.pis(&c.fields, out);
-        self.local(ty)
+        self.try_local(ty)
     }
 
     fn rule_rhs(&mut self, c: &Constructor, minor: V, binders: &[V], recursors: &[V]) -> V {
@@ -955,11 +955,11 @@ impl Check<'_> {
             .families
             .iter()
             .map(|f| self.motive(f, codomain))
-            .collect();
+            .collect::<R<Vec<V>>>()?;
         let mut minors = Vec::new();
         for (i, f) in b.families.iter().enumerate() {
             for c in &f.constructors {
-                minors.push(self.branch(f, i, c, &motives));
+                minors.push(self.branch(f, i, c, &motives)?);
             }
         }
 
@@ -1017,7 +1017,7 @@ impl Check<'_> {
                 ));
             }
             let ty = self.apps(f.prefix, &f.indices);
-            let major = self.local(ty);
+            let major = self.try_local(ty)?;
             let m = self.apps(motives[i], &f.indices);
             let body = self.app(m, major);
             let result = self.abstract_pi(major, body);

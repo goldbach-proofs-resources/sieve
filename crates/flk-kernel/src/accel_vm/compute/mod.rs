@@ -79,8 +79,8 @@ mod stub {
         }
 
         #[inline]
-        pub(crate) fn separated(&mut self, _a: V, _b: V) -> bool {
-            false
+        pub(crate) fn separated(&mut self, _a: V, _b: V) -> R<bool> {
+            Ok(false)
         }
     }
 }
@@ -107,6 +107,6 @@ mod minimal_tcb_tests {
         let a = check.v(Val::Small(1));
         let b = check.v(Val::Small(2));
         assert_eq!(check.compute(a).unwrap(), None);
-        assert!(!check.separated(a, b));
+        assert!(!check.separated(a, b).unwrap());
     }
 }

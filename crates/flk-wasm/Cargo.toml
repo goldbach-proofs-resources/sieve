@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Zero-I/O WebAssembly (cdylib + rlib) verification entrypoints for fast-lean-kernel on wasm32-unknown-unknown"
+description = "Zero-I/O WebAssembly (cdylib + rlib) verification entrypoints for sieve on wasm32-unknown-unknown"
 
 [lib]
 crate-type = ["rlib", "cdylib"]

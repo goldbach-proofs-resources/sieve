@@ -286,7 +286,38 @@ impl Check<'_> {
     #[inline(never)]
     fn core_miss_v(&mut self, root: V) -> V {
         match self.node(root) {
-            Val::Let(..) | Val::Proj(..) | Val::App(..) => {
+            Val::App(f, ..) => {
+                let stuck = match self.node(f) {
+                    Val::Const(n, _) => {
+                        matches!(self.p.by_name.get(n as usize), Some(&ix) if ix < self.limit)
+                            && (self.p.name_flag(n) & (NAME_FLAG_REC | NAME_FLAG_QUOT_ELIM)) == 0
+                    }
+                    Val::Local(..)
+                    | Val::Sort(_)
+                    | Val::Pi(..)
+                    | Val::Small(_)
+                    | Val::Big(_)
+                    | Val::Str(_)
+                    | Val::Bytes(_) => true,
+                    Val::Lam(..) | Val::Let(..) | Val::Proj(..) | Val::App(..) => false,
+                };
+                if stuck {
+                    debug_assert_eq!(self.h.slots[root as usize].memo.step, 0);
+                    self.h.slots[root as usize].memo.step = root;
+                    return root;
+                }
+                if self.depth >= NATIVE_DEPTH_LIMIT {
+                    let r = self.reduce_iter(root, false);
+                    return self.try_v(r);
+                }
+                if !self.start_ok() {
+                    return 0;
+                }
+                let v = self.core_inner_v(root);
+                self.depth -= 1;
+                v
+            }
+            Val::Let(..) | Val::Proj(..) => {
                 if self.depth >= NATIVE_DEPTH_LIMIT {
                     let r = self.reduce_iter(root, false);
                     return self.try_v(r);
@@ -307,7 +338,8 @@ impl Check<'_> {
             | Val::Big(_)
             | Val::Str(_)
             | Val::Bytes(_) => {
-                self.h.slots[root as usize].memo.set_core(root);
+                debug_assert_eq!(self.h.slots[root as usize].memo.step, 0);
+                self.h.slots[root as usize].memo.step = root;
                 root
             }
         }
@@ -366,6 +398,7 @@ impl Check<'_> {
         self.check_heap_capacity()
     }
 
+    #[inline(never)]
     fn core_inner_v(&mut self, root: V) -> V {
         let saved_k = self.whnf_used_k;
         self.whnf_used_k = false;
@@ -380,10 +413,9 @@ impl Check<'_> {
             }
             match self.node(t) {
                 Val::Let(_, _, b) => {
-                    self.steps += 1;
-                    if self.steps >= self.budget {
+                    if !self.tick_step_ok() {
                         self.whnf_used_k |= saved_k;
-                        return self.fail_v(V2Error::BudgetExhausted);
+                        return 0;
                     }
                     t = b;
                     continue;
@@ -399,10 +431,9 @@ impl Check<'_> {
                                         "constructor field missing",
                                     ));
                                 };
-                                self.steps += 1;
-                                if self.steps >= self.budget {
+                                if !self.tick_step_ok() {
                                     self.whnf_used_k |= saved_k;
-                                    return self.fail_v(V2Error::BudgetExhausted);
+                                    return 0;
                                 }
                                 t = field;
                                 continue;
@@ -432,10 +463,9 @@ impl Check<'_> {
                     if !step.is_cont() {
                         break step.val();
                     }
-                    self.steps += 1;
-                    if self.steps >= self.budget {
+                    if !self.tick_step_ok() {
                         self.whnf_used_k |= saved_k;
-                        return self.fail_v(V2Error::BudgetExhausted);
+                        return 0;
                     }
                     t = step.val();
                     continue;
@@ -1419,10 +1449,7 @@ impl Check<'_> {
                         }
                         match self.node(cur) {
                             Val::Let(_, _, b) => {
-                                self.steps += 1;
-                                if self.steps >= self.budget {
-                                    return Err(V2Error::BudgetExhausted);
-                                }
+                                self.charge_step()?;
                                 cur = b;
                                 continue;
                             }
@@ -1546,12 +1573,7 @@ impl Check<'_> {
                                                                             CoreStep::Continue(
                                                                                 next,
                                                                             ) => {
-                                                                                self.steps += 1;
-                                                                                if self.steps
-                                                                                    >= self.budget
-                                                                                {
-                                                                                    return Err(V2Error::BudgetExhausted);
-                                                                                }
+                                                                                self.charge_step()?;
                                                                                 cur = next;
                                                                                 continue;
                                                                             }
@@ -2472,6 +2494,10 @@ mod tests {
         assert_eq!(f_ret.kind(), DefFast::KIND_RET_ARG);
         assert_eq!(f_ret.arity(), 2);
         assert_eq!(f_ret.arg_idx(), 0);
+        assert_ne!(
+            view.name_flag(n_ret.0) & crate::source::NAME_FLAG_FAST_PROJ,
+            0
+        );
 
         let DeclKind::Def { fast: f_proj, .. } = view.get(n_proj.0).unwrap().kind else {
             panic!("expected Def");
@@ -2479,6 +2505,10 @@ mod tests {
         assert_eq!(f_proj.kind(), DefFast::KIND_PROJ1);
         assert_eq!(f_proj.arity(), 2);
         assert_eq!(f_proj.arg_idx(), 1);
+        assert_ne!(
+            view.name_flag(n_proj.0) & crate::source::NAME_FLAG_FAST_PROJ,
+            0
+        );
 
         let DeclKind::Def {
             rhs: bf_rhs_e,
@@ -2491,6 +2521,10 @@ mod tests {
         assert_eq!(f_bf.kind(), DefFast::KIND_BINDER_FREE);
         assert_eq!(f_bf.arity(), 3);
         assert!(f_bf.open_levels());
+        assert_eq!(
+            view.name_flag(n_bf.0) & crate::source::NAME_FLAG_FAST_PROJ,
+            0
+        );
 
         // Construct local arguments and compare `delta()` vs generic `apply_source_span()`.
         let v_prop = c.v(Val::Sort(0));
@@ -2505,6 +2539,12 @@ mod tests {
         let env_before = c.h.env.len();
         let v_ret = c.v(Val::Const(n_ret.0, 0));
         let app_ret = c.apps(v_ret, &[vx, vy, vz]);
+        // Stuck `Val::App` with non-Rec/Quot Const or Local head takes `core_miss_v` leaf fast path.
+        assert_eq!(c.core_v(app_ret), app_ret);
+        assert_eq!(c.h.slots[app_ret as usize].memo.step, app_ret);
+        let app_loc = c.app(vf, vx);
+        assert_eq!(c.core_v(app_loc), app_loc);
+        assert_eq!(c.h.slots[app_loc as usize].memo.step, app_loc);
         assert_eq!(c.delta(app_ret).unwrap(), c.app(vx, vz));
         assert_eq!(c.h.env.len(), env_before);
 

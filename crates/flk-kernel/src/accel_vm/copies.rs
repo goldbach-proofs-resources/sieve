@@ -16,9 +16,10 @@
 //! - **O(1) OS stack**: recursion depth is strictly bounded by the small node budget (`<= 64`).
 
 use crate::source::{
-    PagedHighUses, ProgramView, SrcNode, BVAR_MASK, E, HIGH_USE, HIGH_USE_HI_OVERFLOW,
-    LOW_USE_MASK, TAG_APP, TAG_BVAR, TAG_LAM, TAG_PI, TAG_PROJ,
+    PagedHighUses, ProgramView, SrcExpr, SrcNode, BVAR_MASK, E, HIGH_USE, HIGH_USE_HI_OVERFLOW,
+    LOW_USE_MASK, OPEN_LEVELS, TAG_APP, TAG_BVAR, TAG_LAM, TAG_PI, TAG_PROJ,
 };
+use crate::{Check, Env, V};
 
 /// Maximum distinct free variables tracked by `CopyCache` (`rel_a` and `rel_b` each
 /// fit in 30 bits, leaving bits 30..32 of `ra_kind` for the 2-bit node kind and bit 30
@@ -702,6 +703,327 @@ impl CopyCache {
     }
 }
 
+/// Direct-mapped 32-byte `EvpCache` slot (2 slots per 64B cache line) storing
+/// `(fc, sub, vals[0..4]) -> V` for compact `<= 4`-var open binders canonicalized
+/// by `CopyCache`. Uses a 32-bit generation counter for O(1) instant `clear()`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct EvpSlot {
+    pub(crate) vals: [V; 4],
+    pub(crate) fc: E,
+    pub(crate) sub: u32,
+    pub(crate) val: V,
+    pub(crate) gen: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<EvpSlot>() == 32);
+
+/// Lazily allocated, direct-mapped value-keyed cross-copy binder evaluation cache (`evp`).
+pub(crate) struct EvpCache {
+    slots: Vec<EvpSlot>,
+    mask: usize,
+    gen: u32,
+    target_bits: u32,
+}
+
+impl Default for EvpCache {
+    fn default() -> Self {
+        Self::with_bits(Self::DEFAULT_BITS)
+    }
+}
+
+impl EvpCache {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) const DEFAULT_BITS: u32 = 16;
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) const DEFAULT_BITS: u32 = 14;
+
+    pub(crate) fn with_bits(target_bits: u32) -> Self {
+        Self {
+            slots: Vec::new(),
+            mask: 0,
+            gen: 1,
+            target_bits,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_alloc(&mut self, exprs_len: usize) {
+        let cap_bits = (exprs_len / 8)
+            .max(1)
+            .next_power_of_two()
+            .trailing_zeros()
+            .max(13);
+        let len = 1usize << self.target_bits.min(cap_bits);
+        self.slots = vec![EvpSlot::default(); len];
+        self.mask = len - 1;
+        self.gen = 1;
+    }
+
+    #[inline(always)]
+    fn hash_small(fc: E, sub: u32, vals: [V; 4]) -> usize {
+        let k0 = u64::from(fc) | (u64::from(sub) << 32);
+        let k1 = u64::from(vals[0]) | (u64::from(vals[1]) << 32);
+        let k2 = u64::from(vals[2]) | (u64::from(vals[3]) << 32);
+        let mut h = k0.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^= k1.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= k2.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 31;
+        h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (h >> 32) as usize
+    }
+
+    /// Probe the `<= 4`-variable value-keyed slot. Returns `(slot_idx, cached_val_or_0)`.
+    #[inline(always)]
+    pub(crate) fn probe_small(
+        &mut self,
+        fc: E,
+        sub: u32,
+        vals: [V; 4],
+        exprs_len: usize,
+    ) -> (usize, V) {
+        if self.slots.is_empty() {
+            self.ensure_alloc(exprs_len);
+        }
+        let idx = Self::hash_small(fc, sub, vals) & self.mask;
+        let s = &self.slots[idx];
+        if s.gen == self.gen && s.fc == fc && s.sub == sub && s.vals == vals {
+            (idx, s.val)
+        } else {
+            (idx, 0)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn put_at(&mut self, idx: usize, fc: E, sub: u32, vals: [V; 4], val: V) {
+        debug_assert!(idx < self.slots.len());
+        self.slots[idx] = EvpSlot {
+            vals,
+            fc,
+            sub,
+            val,
+            gen: self.gen,
+        };
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        if self.slots.is_empty() {
+            return;
+        }
+        if self.gen == u32::MAX {
+            self.slots.fill(EvpSlot::default());
+            self.gen = 1;
+        } else {
+            self.gen += 1;
+        }
+    }
+
+    pub(crate) fn drop_storage(&mut self) {
+        self.slots = Vec::new();
+        self.mask = 0;
+        self.gen = 1;
+    }
+}
+
+impl Check<'_> {
+    /// Extract up to 4 free-variable values from `env` according to `m` (where
+    /// `0 < m.count_ones() <= 4` and `m < (1 << 61)`), in ascending de Bruijn order.
+    /// Returns `None` if any referenced slot is unbound (`0`, i.e., loose BVar).
+    #[inline(always)]
+    fn extract_reads_4(&self, env: Env, m: u64) -> Option<[V; 4]> {
+        let mut out = [0u32; 4];
+        let mut k = 0usize;
+        if m < 256 {
+            let slots = &self.h.env[env as usize].slots;
+            let mut rem = m as u32;
+            while rem != 0 {
+                let v = slots[rem.trailing_zeros() as usize];
+                if v == 0 {
+                    return None;
+                }
+                out[k] = v;
+                k += 1;
+                rem &= rem - 1;
+            }
+            return Some(out);
+        }
+        let mut cur = env;
+        let mut rem = m;
+        loop {
+            let low = (rem as u32) & 0xFF;
+            if low != 0 {
+                let slots = &self.h.env[cur as usize].slots;
+                let mut b = low;
+                while b != 0 {
+                    let v = slots[b.trailing_zeros() as usize];
+                    if v == 0 {
+                        return None;
+                    }
+                    out[k] = v;
+                    k += 1;
+                    b &= b - 1;
+                }
+            }
+            rem >>= 8;
+            if rem == 0 {
+                break;
+            }
+            cur = self.h.env[cur as usize].out8;
+        }
+        Some(out)
+    }
+
+    /// Fast 1..=4-variable environment builder from already-extracted values `vals[..n_vars]`
+    /// using `Binding::pad` for zero-hash placeholder slots.
+    #[inline]
+    fn env_of_small(&mut self, m: u64, vals: &[V; 4], n_vars: usize, sub: u32) -> Env {
+        debug_assert!((1..=4).contains(&n_vars) && m.count_ones() as usize == n_vars);
+        let hi_bit = 63 - m.leading_zeros();
+        let mut out = self.h.roots[sub as usize];
+        let mut idx = n_vars;
+        for pos in (0..=hi_bit).rev() {
+            if (m & (1u64 << pos)) != 0 {
+                idx -= 1;
+                out = self.push(out, vals[idx]);
+            } else {
+                let p = self.h.env[out as usize].pad;
+                out = if p != 0 { p } else { self.push_pad_miss(out) };
+            }
+        }
+        debug_assert_eq!(idx, 0);
+        out
+    }
+
+    /// For a closed binder (whose body depends ONLY on `BVar(0)`), canonicalize nested
+    /// binder bodies differing only in inner binder names/`BinderInfo` so `Scope(fc_b, root)`
+    /// hash-conses to the exact same `Val::Lam`/`Val::Pi` with zero environment remapping.
+    #[inline]
+    pub(crate) fn canonical_closed_binder_body(&mut self, b: E) -> E {
+        if self.verify_bypass_evp() {
+            return b;
+        }
+        let bnode = self.p.node(b);
+        if (bnode.uses & BVAR_MASK) != 1 {
+            return b;
+        }
+        if !matches!(bnode.tag(), TAG_LAM | TAG_PI) {
+            return b;
+        }
+        if let Some(fc_b) = self.h.copies.resolve(self.p, b, DEFAULT_COPY_BUDGET) {
+            if fc_b != b && (self.p.uses(fc_b) & BVAR_MASK) == 1 {
+                return fc_b;
+            }
+        }
+        b
+    }
+
+    /// Canonicalize a compact open `TAG_LAM` or `TAG_PI` expression via bounded `CopyCache`
+    /// paired with value-keyed `EvpCache` (`<= 4` free vars). Returns `u32::MAX` when bypassed
+    /// (giant one-off proof lambdas), `0` on error (stored in `self.last_err`), or valid `V >= 1`.
+    #[inline(never)]
+    pub(crate) fn eval_open_binder_v(
+        &mut self,
+        e: E,
+        env: Env,
+        cache_key: u64,
+        node: SrcExpr,
+        u: u32,
+    ) -> V {
+        let m_e = if (u & HIGH_USE) == 0 {
+            u64::from(u & LOW_USE_MASK)
+        } else {
+            match self.p.exact_mask61(e) {
+                Some(m) => m,
+                None => return u32::MAX,
+            }
+        };
+        if m_e == 0 {
+            return u32::MAX;
+        }
+        let n_vars = m_e.count_ones();
+        if n_vars > 4 {
+            return u32::MAX;
+        }
+        let Some(fc) = self.h.copies.resolve(self.p, e, DEFAULT_COPY_BUDGET) else {
+            return u32::MAX;
+        };
+        let sub = if (u & OPEN_LEVELS) != 0 {
+            self.h.env[env as usize].sub
+        } else {
+            0
+        };
+        let Some(vals) = self.extract_reads_4(env, m_e) else {
+            return u32::MAX;
+        };
+        let (evp_slot_idx, cached) =
+            self.h
+                .accel_l1
+                .evp
+                .probe_small(fc, sub, vals, self.p.nodes.len());
+        if cached != 0 {
+            if self.verify_active() {
+                if let Err(err) = self.verify_eval_hit(e, env, cached) {
+                    return self.fail_v(err);
+                }
+            }
+            self.h.eval.put_key(cache_key, cached);
+            return cached;
+        }
+
+        let (target_e, target_node, target_env) = if fc == e {
+            (e, node, env)
+        } else if let Some(m_fc) = self.p.exact_mask61(fc) {
+            if m_fc.count_ones() != n_vars {
+                return u32::MAX;
+            }
+            let env_fc = if m_e == m_fc {
+                env
+            } else if m_e > m_fc && {
+                let by = m_e.trailing_zeros().wrapping_sub(m_fc.trailing_zeros());
+                by < 64 && (m_e >> by) == m_fc
+            } {
+                let by = m_e.trailing_zeros() - m_fc.trailing_zeros();
+                self.outer(env, by)
+            } else {
+                self.env_of_small(m_fc, &vals, n_vars as usize, sub)
+            };
+            (fc, self.p.expr(fc), env_fc)
+        } else {
+            (e, node, env)
+        };
+
+        if !self.tick_step_ok() {
+            return 0;
+        }
+        self.depth += 1;
+        let dom = self.eval_v(target_node.a(), target_env);
+        let v = if dom == 0 {
+            0
+        } else {
+            match self.capture(target_node.b(), target_env) {
+                Ok(scope) => {
+                    if node.tag() == TAG_LAM {
+                        self.v_lam(dom, scope)
+                    } else {
+                        self.v_pi(dom, scope)
+                    }
+                }
+                Err(err) => self.fail_v(err),
+            }
+        };
+        self.depth -= 1;
+        if v == 0 {
+            return 0;
+        }
+        self.record_memo_src(v, target_e);
+        self.h.accel_l1.evp.put_at(evp_slot_idx, fc, sub, vals, v);
+        self.h.eval.put_key(cache_key, v);
+        v
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::CopyCache;
@@ -900,5 +1222,40 @@ mod tests {
         let p = owned.view(&a);
         let mut cache = CopyCache::default();
         assert_eq!(cache.resolve(&p, e.0, DEFAULT_COPY_BUDGET), None);
+    }
+
+    #[test]
+    fn evp_cache_o1_clear_generation_wraparound_and_exact_key_match() {
+        use super::EvpCache;
+
+        let mut evp = EvpCache::with_bits(8);
+        // Empty clear is a no-op and stays lazily unallocated.
+        evp.clear();
+        assert!(evp.slots.is_empty());
+
+        let vals = [11, 22, 0, 0];
+        let (idx, hit) = evp.probe_small(7, 3, vals, 1024);
+        assert_eq!(hit, 0);
+        evp.put_at(idx, 7, 3, vals, 99);
+        assert_eq!(evp.probe_small(7, 3, vals, 1024).1, 99);
+        // Distinct sub, fc, or vals must miss.
+        assert_eq!(evp.probe_small(7, 4, vals, 1024).1, 0);
+        assert_eq!(evp.probe_small(8, 3, vals, 1024).1, 0);
+        assert_eq!(evp.probe_small(7, 3, [11, 23, 0, 0], 1024).1, 0);
+
+        // O(1) clear invalidates prior generation without zeroing slots.
+        evp.clear();
+        assert_eq!(evp.probe_small(7, 3, vals, 1024).1, 0);
+
+        // Generation wraparound at `u32::MAX` zeroes storage and resets generation to 1.
+        let (idx2, _) = evp.probe_small(7, 3, vals, 1024);
+        evp.put_at(idx2, 7, 3, vals, 123);
+        evp.gen = u32::MAX;
+        evp.clear();
+        assert_eq!(evp.gen, 1);
+        assert_eq!(evp.probe_small(7, 3, vals, 1024).1, 0);
+
+        evp.drop_storage();
+        assert!(evp.slots.is_empty());
     }
 }

@@ -531,17 +531,17 @@ fn disjoint_never_separates_prop_inductive_ctors_and_separates_type_ctors() {
     let p1 = c.v(Val::Const(np1.0, 0));
     let p2 = c.v(Val::Const(np2.0, 0));
     assert!(
-        !c.separated(p1, p2),
+        !c.separated(p1, p2).unwrap(),
         "Prop-valued inductive constructors must NEVER be declared disjoint (proof irrelevance!)"
     );
 
     let t1 = c.v(Val::Const(nt1.0, 0));
     let t2 = c.v(Val::Const(nt2.0, 0));
     assert!(
-        c.separated(t1, t2),
+        c.separated(t1, t2).unwrap(),
         "Distinct constructors of a Type-valued inductive must be separated"
     );
-    assert!(!c.separated(t1, t1));
+    assert!(!c.separated(t1, t1).unwrap());
 }
 
 #[test]
