@@ -27,7 +27,7 @@ pub(crate) mod copies;
 pub(crate) mod eq_accel;
 #[cfg(feature = "accel-vm")]
 pub(crate) mod nat_accel;
-#[cfg(feature = "accel-vm")]
+#[cfg(any(feature = "accel-vm", feature = "compute-accel"))]
 pub mod nat_fast;
 #[cfg(feature = "accel-vm")]
 pub(crate) mod plan_vm;
@@ -45,8 +45,9 @@ pub(crate) mod telescope;
 #[cfg(feature = "accel-vm")]
 pub(crate) use self::code_store::{SharedCodeStore, WorkerAccelCache};
 
-/// Pure-`num_bigint` Ring 0 fallback for `nat_fast` when `accel-vm` is compiled out.
-#[cfg(not(feature = "accel-vm"))]
+/// Pure-`num_bigint` Ring 0 fallback for `nat_fast` when neither `accel-vm` nor
+/// `compute-accel` is enabled.
+#[cfg(not(any(feature = "accel-vm", feature = "compute-accel")))]
 pub mod nat_fast {
     use num_bigint::BigUint;
     use num_traits::{One, ToPrimitive, Zero};

@@ -68,6 +68,7 @@ enum ListSnocStep {
 
 const SHORT_PROBE_FUEL: u64 = 131_072;
 const FULL_COMPUTE_FUEL: u64 = 2_000_000_000;
+#[cfg(feature = "native-io")]
 const CANCEL_FUEL_CHUNK: u64 = 65_536;
 
 impl<'a> Machine<'a> {

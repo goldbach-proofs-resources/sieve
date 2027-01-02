@@ -319,6 +319,9 @@ impl V2Error {
     #[cold]
     #[inline(never)]
     pub(crate) fn into_outcome(self) -> KernelOutcome {
+        if self.is_cancelled() {
+            return KernelOutcome::Declined("verification cancelled".into());
+        }
         let slab = ERR_SLAB.lock().unwrap_or_else(|e| e.into_inner());
         slab.decode_outcome(self)
     }

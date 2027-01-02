@@ -179,7 +179,7 @@ impl Check<'_> {
         let lhs = self.app2(sub_fn, va, succ_vb);
         let sub_ab = self.app2(sub_fn, va, vb);
         let rhs = self.app(pred_fn, sub_ab);
-        let ok = self.eq(lhs, rhs).unwrap_or(false);
+        let eq_res = self.eq(lhs, rhs);
 
         self.steps = saved_steps;
         self.budget = saved_budget;
@@ -188,6 +188,15 @@ impl Check<'_> {
         self.eq_impure = saved_eq_impure;
         self.whnf_used_k = saved_whnf_used_k;
         self.set_verify_active(saved_verify_active);
+
+        let ok = match eq_res {
+            Ok(v) => v,
+            Err(err) if err.is_cancelled() => {
+                self.nat_sub_pred_cache = None;
+                return Err(err);
+            }
+            Err(_) => false,
+        };
 
         self.nat_sub_pred_cache = Some((sub_n, pred_n, min_limit, ok));
         Ok(ok)

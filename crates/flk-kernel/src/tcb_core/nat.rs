@@ -1305,6 +1305,8 @@ impl Check<'_> {
             sub.in_speculate = self.in_speculate;
             sub.heap_cap = self.heap_cap;
             sub.budget = self.budget.saturating_sub(self.steps);
+            #[cfg(feature = "native-io")]
+            sub.set_cancel(self.cancel, self.cancel_bound);
             #[cfg(test)]
             {
                 sub.heap_cap_override = self.heap_cap_override;

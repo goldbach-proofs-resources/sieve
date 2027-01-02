@@ -2216,9 +2216,13 @@ impl Check<'_> {
                         let a0 = self.h.args[sa as usize];
                         let b0 = self.h.args[sb as usize];
                         let (na, nb, peeled) = self.peel_unary_type_ctor_chain(f, a0, b0);
+                        let prev_steps = self.steps;
                         self.steps = self.steps.saturating_add(1 + (peeled >> 8));
                         if self.steps >= self.budget {
                             return Err(V2Error::BudgetExhausted);
+                        }
+                        if (prev_steps >> 14) != (self.steps >> 14) {
+                            self.check_heap_capacity_slow()?;
                         }
                         a = na;
                         b = nb;

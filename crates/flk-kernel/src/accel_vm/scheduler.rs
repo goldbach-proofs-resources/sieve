@@ -270,11 +270,11 @@ where
                 }
             }
         }
-        if let Some((_, err)) = best_err {
-            return Err(err);
-        }
         if panicked {
             return Err(V2Error::declined("kernel_v2 worker thread panicked"));
+        }
+        if let Some((_, err)) = best_err {
+            return Err(err);
         }
         Ok(total_checked)
     })
@@ -341,7 +341,7 @@ pub(crate) fn run_durable_wave_with_slots(
         let barrier = PhaseBarrier::new(eff);
         let cancel_phases: [&AtomicU32; 3] =
             [&g_earliest_err, &p2a_earliest_err, &p2b_earliest_err];
-        let mut total_checked = run_scoped_workers(
+        let res = run_scoped_workers(
             "kernel-v2-w",
             slots[..eff].iter_mut(),
             Some(&barrier),
@@ -415,7 +415,16 @@ pub(crate) fn run_durable_wave_with_slots(
                 slot.put_back(checker.h, checker.compute, dirty);
                 (checked_g, err_2b)
             },
-        )?;
+        );
+        let mut total_checked = match res {
+            Ok(n) => n,
+            Err(e) => {
+                for s in &mut slots[..eff] {
+                    s.dirty = true;
+                }
+                return Err(e);
+            }
+        };
         if has_partials {
             total_checked += partials.len();
         }
@@ -474,7 +483,7 @@ pub(crate) fn run_theorems_with_slots(
     {
         let next = AtomicUsize::new(0);
         let earliest_err = AtomicU32::new(u32::MAX);
-        run_scoped_workers(
+        let res = run_scoped_workers(
             "kernel-v2-t",
             slots[..eff].iter_mut(),
             None,
@@ -502,7 +511,13 @@ pub(crate) fn run_theorems_with_slots(
                 slot.put_back(checker.h, checker.compute, any_err);
                 (0, err_opt)
             },
-        )?;
+        );
+        if let Err(e) = res {
+            for s in &mut slots[..eff] {
+                s.dirty = true;
+            }
+            return Err(e);
+        }
         Ok(entries.len())
     }
     #[cfg(not(feature = "native-io"))]
@@ -5044,5 +5059,115 @@ mod tests {
             }
         }
         base_arena.rollback(base_ckpt);
+    }
+
+    #[test]
+    fn issue600_run_scoped_workers_panic_takes_precedence_over_later_best_err() {
+        for panic_worker in [0usize, 1usize] {
+            let cancel = AtomicU32::new(u32::MAX);
+            let barrier = PhaseBarrier::new(2);
+            let res = run_scoped_workers(
+                "issue600-panic-test",
+                0..2usize,
+                Some(&barrier),
+                &[&cancel],
+                |wid, _| {
+                    if wid == panic_worker {
+                        panic!("simulated worker panic");
+                    } else {
+                        (
+                            1,
+                            Some((
+                                100,
+                                V2Error::invalid("LATER_ERR", "later decl must not mask panic"),
+                            )),
+                        )
+                    }
+                },
+            );
+            let err = res.expect_err("worker panic must return Err");
+            match err.into_outcome() {
+                KernelOutcome::Declined(msg) => {
+                    assert!(
+                        msg.contains("kernel_v2 worker thread panicked"),
+                        "panic_worker={panic_worker}: unexpected declined msg: {msg}"
+                    );
+                }
+                other => panic!(
+                    "panic_worker={panic_worker}: expected Declined(panicked), got {other:?}"
+                ),
+            }
+            assert_eq!(
+                cancel.load(Ordering::Acquire),
+                0,
+                "panic_worker={panic_worker}: WorkerAbortGuard must cancel siblings"
+            );
+            assert!(
+                !barrier.wait(),
+                "panic_worker={panic_worker}: WorkerAbortGuard must abort barrier"
+            );
+        }
+    }
+
+    #[test]
+    fn issue600_slot_runners_mark_all_used_slots_dirty_on_failure() {
+        let (arena, _, _, _) = build_issue596_nat_rec_arena(true, false);
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 4).unwrap();
+        let view = owned.view(&arena);
+        let prim = Primitives::new(&view);
+        let naturals = SharedNaturals::default();
+        let mut slots: Vec<WorkerSlot> = (0..4).map(|_| WorkerSlot::new()).collect();
+        let res =
+            run_durable_wave_with_slots(&view, &view.groups, &[], &prim, &naturals, &mut slots, 4);
+        assert!(res.is_err(), "arena with BadEarly.projMismatch must fail");
+        for (i, slot) in slots.iter().enumerate() {
+            assert!(
+                slot.dirty,
+                "slot {i} must be marked dirty when run_durable_wave_with_slots returns Err"
+            );
+        }
+
+        // Also verify `run_theorems_with_slots` marks all `slots[..eff]` dirty on partial failure.
+        let mut thm_arena = build_issue596_nat_rec_arena(false, false).0;
+        let pad_p = thm_arena.lookup_name_path(&["Pad", "P"]).unwrap();
+        let pad_hp = thm_arena.lookup_name_path(&["Pad", "hp"]).unwrap();
+        let zero = thm_arena.lookup_name_path(&["Nat", "zero"]).unwrap();
+        let p_c = thm_arena.intern_const(pad_p, &[]);
+        let hp_c = thm_arena.intern_const(pad_hp, &[]);
+        let zc = thm_arena.intern_const(zero, &[]);
+        let mut extras = Vec::new();
+        for i in 0..16usize {
+            let nm = intern_path(&mut thm_arena, &["WaveThm", &format!("t_{i}")]);
+            // Make one late theorem ill-typed (`0 : Pad.P`) while all others pass fast.
+            let val = if i == 12 { zc } else { hp_c };
+            extras.push(Decl::Theorem {
+                name: nm,
+                level_params: Box::default(),
+                ty: p_c,
+                val,
+                all: vec![nm].into_boxed_slice(),
+            });
+        }
+        thm_arena.extra_theorems = extras;
+        thm_arena.finalize_readonly();
+        let owned_t = OwnedProgram::from_arena(&thm_arena, CheckPolicy::StrictArena, 4).unwrap();
+        let view_t = owned_t.view(&thm_arena);
+        let prim_t = Primitives::new(&view_t);
+        let mut slots_t: Vec<WorkerSlot> = (0..4).map(|_| WorkerSlot::new()).collect();
+        let res_t = run_theorems_with_slots(
+            &view_t,
+            &view_t.extra_theorems,
+            &prim_t,
+            &naturals,
+            &mut slots_t,
+            4,
+        );
+        assert!(res_t.is_err(), "bad extra theorem must fail");
+        for (i, slot) in slots_t.iter().enumerate() {
+            assert!(
+                slot.dirty,
+                "slot {i} must be marked dirty when run_theorems_with_slots returns Err"
+            );
+        }
     }
 }
