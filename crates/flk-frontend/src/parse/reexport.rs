@@ -47,12 +47,15 @@ pub struct ExtraTheoremOrigin {
     pub is_ancestor: bool,
 }
 
-/// Compact flat bitset of transitive module import ancestors in topological postorder.
+/// Compact flat bitset of transitive module import ancestors in topological postorder,
+/// optionally paired with a `cached_desc_bits` witness table recording which verified cached
+/// modules transitively import each module.
 #[cfg(feature = "native-io")]
 #[derive(Clone, Debug)]
 pub(crate) struct ModuleAncestors {
     words: usize,
     bits: Vec<u64>,
+    cached_desc_bits: Vec<u64>,
 }
 
 #[cfg(feature = "native-io")]
@@ -88,7 +91,45 @@ impl ModuleAncestors {
                 }
             }
         }
-        Self { words, bits }
+        Self {
+            words,
+            bits,
+            cached_desc_bits: Vec::new(),
+        }
+    }
+
+    /// Build transitive ancestor bitsets plus a `cached_desc_bits` witness table for every
+    /// genuinely cached module (`is_cached[c] == true`).
+    pub(crate) fn build_with_cached<'a>(
+        load_order: &[String],
+        imports_of: impl Fn(usize) -> &'a [String],
+        is_cached: &[bool],
+    ) -> Self {
+        let mut me = Self::build(load_order, imports_of);
+        let n = load_order.len();
+        let words = me.words;
+        let mut desc_bits = vec![0u64; n * words];
+        for (c, &cached) in is_cached.iter().enumerate().take(n) {
+            if !cached {
+                continue;
+            }
+            let c_word = c >> 6;
+            let c_mask = 1u64 << (c & 63);
+            let row_c = c * words;
+            for w in 0..words {
+                let mut m_bits = me.bits[row_c + w];
+                while m_bits != 0 {
+                    let tz = m_bits.trailing_zeros() as usize;
+                    let m = (w << 6) + tz;
+                    if m < n {
+                        desc_bits[m * words + c_word] |= c_mask;
+                    }
+                    m_bits &= m_bits - 1;
+                }
+            }
+        }
+        me.cached_desc_bits = desc_bits;
+        me
     }
 
     /// Returns `true` iff `ancestor` is in the transitive import closure of `module`
@@ -99,10 +140,42 @@ impl ModuleAncestors {
         if word_idx >= self.words {
             return false;
         }
-        let row = module.saturating_mul(self.words);
+        let Some(idx) = module
+            .checked_mul(self.words)
+            .and_then(|row| row.checked_add(word_idx))
+        else {
+            return false;
+        };
         self.bits
-            .get(row + word_idx)
+            .get(idx)
             .is_some_and(|&w| ((w >> (ancestor & 63)) & 1) != 0)
+    }
+
+    /// Returns `true` iff there exists at least one genuinely cached module `c` (`is_cached[c]`)
+    /// that transitively imports BOTH `a` and `b` (meaning `c.cert` already cryptographically
+    /// verified `a` and `b` together with full theorem bodies, exact `Theorem.all` parity, and
+    /// `check_reexport_and_upgrade_cycles`).
+    #[inline]
+    pub(crate) fn has_common_cached_descendant(&self, a: usize, b: usize) -> bool {
+        if self.cached_desc_bits.is_empty() || self.words == 0 {
+            return false;
+        }
+        let Some(row_a) = a.checked_mul(self.words) else {
+            return false;
+        };
+        let Some(row_b) = b.checked_mul(self.words) else {
+            return false;
+        };
+        let Some(slice_a) = self.cached_desc_bits.get(row_a..row_a + self.words) else {
+            return false;
+        };
+        let Some(slice_b) = self.cached_desc_bits.get(row_b..row_b + self.words) else {
+            return false;
+        };
+        slice_a
+            .iter()
+            .zip(slice_b.iter())
+            .any(|(&x, &y)| (x & y) != 0)
     }
 
     /// Raw bitset row for module `module`.
@@ -113,11 +186,225 @@ impl ModuleAncestors {
     }
 }
 
-/// Returns `true` iff every constant referenced in `decl`'s type and proof value is owned
-/// by a module in `ancestors[read_mod]` (including `read_mod` itself). Used to verify that
-/// a sibling `extra_theorem` (e.g. a lazily synthesized Lean 4 equation lemma like
-/// `List.eraseIdx.eq_def`) is self-contained within `read_mod`'s standalone import closure
-/// and never borrows a constant or axiom from an unimported sibling module.
+/// Reusable sparse-reset bitset over `ExprId`s (`O(touched_words)` reset between owners,
+/// 1 bit per `ExprId` in memory, exact even across shared interned expressions).
+#[cfg(feature = "native-io")]
+#[derive(Default)]
+pub(crate) struct SparseExprVisited {
+    bits: Vec<u64>,
+    touched: Vec<usize>,
+    stack: Vec<ExprId>,
+}
+
+#[cfg(feature = "native-io")]
+impl SparseExprVisited {
+    pub(crate) fn ensure_expr_len(&mut self, expr_len: usize) {
+        let needed = expr_len.div_ceil(64);
+        if self.bits.len() < needed {
+            self.bits.resize(needed, 0);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark(&mut self, eid: ExprId) -> bool {
+        let idx = eid.0 as usize;
+        let w = idx >> 6;
+        if w >= self.bits.len() {
+            return false;
+        }
+        let mask = 1u64 << (idx & 63);
+        let prev = self.bits[w];
+        if prev == 0 {
+            self.touched.push(w);
+        }
+        self.bits[w] = prev | mask;
+        (prev & mask) == 0
+    }
+
+    pub(crate) fn clear(&mut self) {
+        for w in self.touched.drain(..) {
+            self.bits[w] = 0;
+        }
+        self.stack.clear();
+    }
+}
+
+#[cfg(feature = "native-io")]
+#[inline]
+fn name_owned_within_ancestors(
+    cname: NameId,
+    decl_origin_by_name: &FxHashMap<NameId, usize>,
+    decl_extra_owners: &FxHashMap<NameId, Vec<usize>>,
+    ancestors: &ModuleAncestors,
+    owner_mod: usize,
+) -> bool {
+    if decl_origin_by_name
+        .get(&cname)
+        .is_some_and(|&owner| ancestors.is_ancestor(owner, owner_mod))
+    {
+        return true;
+    }
+    decl_extra_owners
+        .get(&cname)
+        .is_some_and(|owners| owners.iter().any(|&m| ancestors.is_ancestor(m, owner_mod)))
+}
+
+/// Returns `true` iff every constant referenced in `decl` (across ALL `Decl` variants:
+/// `ty`, `val`, `Inductive.{all,ctors}`, `Constructor.indep_ind`, `Recursor.{all,rules}`,
+/// `ExprTag::Const`, `ExprTag::Proj`, and core literal types `Nat`/`String`/`ByteArray`)
+/// is owned by a module in `ancestors[owner_mod]` (including `owner_mod` itself).
+///
+/// Uses caller-supplied `visited` (caller owns resetting between distinct `owner_mod`s so
+/// shared subexpressions within one owner are traversed at most once while distinct owners
+/// never alias visited bits).
+#[cfg(feature = "native-io")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decl_refs_within_ancestors_with_visited(
+    arena: &GlobalArena,
+    wk: &crate::arena::intern::WellKnownNames,
+    decl: &Decl,
+    decl_origin_by_name: &FxHashMap<NameId, usize>,
+    decl_extra_owners: &FxHashMap<NameId, Vec<usize>>,
+    ancestors: &ModuleAncestors,
+    owner_mod: usize,
+    visited: &mut SparseExprVisited,
+) -> bool {
+    let expr_len = arena.num_exprs();
+    visited.ensure_expr_len(expr_len);
+    visited.stack.clear();
+
+    let push_expr = |eid: ExprId, v: &mut SparseExprVisited| {
+        if (eid.0 as usize) < expr_len && v.mark(eid) {
+            v.stack.push(eid);
+        }
+    };
+
+    let check_nm = |cname: NameId| {
+        name_owned_within_ancestors(
+            cname,
+            decl_origin_by_name,
+            decl_extra_owners,
+            ancestors,
+            owner_mod,
+        )
+    };
+
+    // Check direct `NameId` references embedded in declaration headers and seed root `ExprId`s.
+    match decl {
+        Decl::Axiom { ty, .. } | Decl::Quot { ty, .. } => {
+            push_expr(*ty, visited);
+        }
+        Decl::Definition { ty, val, all, .. }
+        | Decl::Theorem { ty, val, all, .. }
+        | Decl::Opaque { ty, val, all, .. } => {
+            for &n in all.iter() {
+                if !check_nm(n) {
+                    return false;
+                }
+            }
+            push_expr(*ty, visited);
+            push_expr(*val, visited);
+        }
+        Decl::Inductive(info) => {
+            for &n in info.all.iter().chain(info.ctors.iter()) {
+                if !check_nm(n) {
+                    return false;
+                }
+            }
+            push_expr(info.ty, visited);
+        }
+        Decl::Constructor(info) => {
+            if !check_nm(info.indep_ind) {
+                return false;
+            }
+            push_expr(info.ty, visited);
+        }
+        Decl::Recursor(info) => {
+            for &n in info.all.iter() {
+                if !check_nm(n) {
+                    return false;
+                }
+            }
+            push_expr(info.ty, visited);
+            for rule in info.rules.iter() {
+                if !check_nm(rule.ctor) {
+                    return false;
+                }
+                push_expr(rule.rhs, visited);
+            }
+        }
+    }
+
+    let mut checked_lit_nat = false;
+    let mut checked_lit_str = false;
+    let mut checked_lit_bytes = false;
+
+    while let Some(eid) = visited.stack.pop() {
+        if (eid.0 as usize) >= expr_len {
+            continue;
+        }
+        let hot = arena.get_expr(eid);
+        match hot.tag {
+            ExprTag::Const => {
+                if !check_nm(NameId(hot.a)) {
+                    return false;
+                }
+            }
+            ExprTag::Proj => {
+                if !check_nm(NameId(hot.a)) {
+                    return false;
+                }
+                push_expr(ExprId(hot.c), visited);
+            }
+            ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                push_expr(ExprId(hot.a), visited);
+                push_expr(ExprId(hot.b), visited);
+            }
+            ExprTag::LetE => {
+                push_expr(ExprId(hot.a), visited);
+                push_expr(ExprId(hot.b), visited);
+                push_expr(ExprId(hot.c), visited);
+            }
+            ExprTag::MData => {
+                push_expr(ExprId(hot.a), visited);
+            }
+            ExprTag::LitNat => {
+                if !checked_lit_nat {
+                    checked_lit_nat = true;
+                    for n in [wk.nat, wk.nat_zero, wk.nat_succ].into_iter().flatten() {
+                        if !check_nm(n) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            ExprTag::LitStr => {
+                if !checked_lit_str {
+                    checked_lit_str = true;
+                    if let Some(n) = wk.string {
+                        if !check_nm(n) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            ExprTag::LitBytes => {
+                if !checked_lit_bytes {
+                    checked_lit_bytes = true;
+                    if let Some(n) = wk.byte_array {
+                        if !check_nm(n) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            ExprTag::BVar | ExprTag::Sort | ExprTag::FVar => {}
+        }
+    }
+    true
+}
+
+/// Convenience wrapper for checking a single declaration with a fresh visited buffer.
 #[cfg(feature = "native-io")]
 pub(crate) fn decl_refs_within_ancestors(
     arena: &GlobalArena,
@@ -128,41 +415,17 @@ pub(crate) fn decl_refs_within_ancestors(
     ancestors: &ModuleAncestors,
     read_mod: usize,
 ) -> bool {
-    let Decl::Theorem { ty, val, .. } = decl else {
-        return false;
-    };
-    let mut visited = FxHashSet::default();
-    let mut stack = Vec::with_capacity(16);
-    if visited.insert(*ty) {
-        stack.push(*ty);
-    }
-    if visited.insert(*val) {
-        stack.push(*val);
-    }
-    let mut implicit_seen = crate::axiom_audit::ImplicitDepFlags::default();
-    let mut all_ok = true;
-    crate::axiom_audit::drain_expr_stack(
+    let mut visited = SparseExprVisited::default();
+    decl_refs_within_ancestors_with_visited(
         arena,
         wk,
-        &mut stack,
-        &mut implicit_seen,
-        |eid| visited.insert(eid),
-        |cname| {
-            if all_ok {
-                let in_primary = decl_origin_by_name
-                    .get(&cname)
-                    .is_some_and(|&owner| ancestors.is_ancestor(owner, read_mod));
-                let in_extra = !in_primary
-                    && decl_extra_owners.get(&cname).is_some_and(|owners| {
-                        owners.iter().any(|&m| ancestors.is_ancestor(m, read_mod))
-                    });
-                if !in_primary && !in_extra {
-                    all_ok = false;
-                }
-            }
-        },
-    );
-    all_ok
+        decl,
+        decl_origin_by_name,
+        decl_extra_owners,
+        ancestors,
+        read_mod,
+        &mut visited,
+    )
 }
 
 // Lean.Environment.subsumesInfo checks axioms with isPropCheap. A repeated
@@ -686,14 +949,6 @@ pub(super) fn merge_reexports_range(
         let is_ancestor = module_ancestors.is_some_and(|anc| anc.is_ancestor(first_mod, read_mod));
 
         if first_demoted || read_demoted {
-            // Exact per-slot demotion check:
-            // ONLY when BOTH sides are verified cached `Decl::Theorem`s (never a real `Decl::Axiom`),
-            // BOTH modules are cached, AND `first_mod ∈ ancestors[read_mod]` (so `read_mod.cert`
-            // already cryptographically verified both together with full theorem bodies & cycle
-            // checks, e.g., Lean 4 ancestor equation-lemma re-exports like `List.map.eq_def`),
-            // treat the collision as benign.
-            // Every other collision touching a demoted slot — any real `Axiom`, any dirty side,
-            // or any non-ancestor sibling — fails closed by setting `needs_full_cached_theorems`.
             let sig_ok = match (&a.decls[first], &a.decls[read]) {
                 (
                     Decl::Axiom {
@@ -747,17 +1002,25 @@ pub(super) fn merge_reexports_range(
                 || (first_is_cached && matches!(a.decls[first], Decl::Theorem { .. }));
             let read_is_cached_thm =
                 read_demoted || (read_is_cached && matches!(a.decls[read], Decl::Theorem { .. }));
-            // Exact per-slot demotion check:
+            let has_common_cached_descendant = module_ancestors
+                .is_some_and(|anc| anc.has_common_cached_descendant(first_mod, read_mod));
+            // Exact per-slot demotion + cached-witness check:
             // ONLY when BOTH sides are verified cached `Decl::Theorem`s (NEVER a real `Decl::Axiom`),
-            // BOTH modules are cached with valid Merkle certs, and signatures match identically
-            // (`sig_ok`), treat the collision as benign: both closures independently proved the
-            // exact same `Prop` theorem without cycles, theorems are proof-irrelevant/opaque, and
-            // the combined closure inherits the union of both modules' transitive axioms/sorries.
-            // Every other collision touching a demoted slot — any real `Decl::Axiom` (P0-1!),
-            // any dirty side, or any `Axiom <-> Theorem` upgrade — fails closed by setting
-            // `needs_full_cached_theorems = true` (forcing full re-decode + full kernel check).
-            let benign_both_cached_theorems =
-                first_is_cached && read_is_cached && first_is_cached_thm && read_is_cached_thm;
+            // BOTH modules are cached with valid Merkle certs, signatures match identically
+            // (`sig_ok`), AND there exists at least one genuinely cached module `c` that
+            // transitively imports BOTH `first_mod` and `read_mod` (so `c.cert` ALREADY
+            // cryptographically verified `first_mod` and `read_mod` together with full theorem
+            // bodies, exact `Theorem.all` parity, and `check_reexport_and_upgrade_cycles`), treat
+            // the collision as benign.
+            // Every other collision touching a demoted slot — any real `Decl::Axiom` (P0-1),
+            // any dirty side, any `Axiom <-> Theorem` upgrade, or any cached sibling pair with
+            // no common cached descendant witness (P0-2a cycles / P0-2b `Theorem.all` mismatch) —
+            // fails closed via `needs_full_cached_theorems = true` (full re-decode + full check).
+            let benign_both_cached_theorems = first_is_cached
+                && read_is_cached
+                && first_is_cached_thm
+                && read_is_cached_thm
+                && has_common_cached_descendant;
             if !benign_both_cached_theorems {
                 *needs_full_cached_theorems = true;
                 if matches!(a.decls[read], Decl::Theorem { .. }) {

@@ -3175,7 +3175,27 @@ fn materialize_wave_proofs(
                 (Some(fm), Some(rm), Some(anc)) => anc.is_ancestor(fm, rm),
                 _ => false,
             };
-            if !same_as_materialized {
+            if same_as_materialized {
+                if let (Some(rm), Some(origins), Some(extra_owners), Some(anc)) = (
+                    pt.read_mod,
+                    decl_origin_by_name,
+                    decl_extra_owners,
+                    module_ancestors,
+                ) {
+                    let wk = crate::arena::intern::WellKnownNames::from_arena(arena);
+                    if !crate::parse::reexport::decl_refs_within_ancestors(
+                        arena,
+                        &wk,
+                        &arena.decls[slot],
+                        origins,
+                        extra_owners,
+                        anc,
+                        rm,
+                    ) {
+                        *has_non_ancestor_extra_theorems = true;
+                    }
+                }
+            } else {
                 let existing_pos = extra_theorems.iter().position(|ex| {
                     matches!(
                         ex,
@@ -3560,7 +3580,9 @@ where
         summary.extra_theorems_count += extra_theorems.len();
         summary.has_non_ancestor_extra_theorems |= wave_has_non_ancestor_extras;
         if module_ancestors.is_some() {
-            summary.extra_theorem_origins.extend(wave_extra_origins);
+            summary
+                .extra_theorem_origins
+                .extend_from_slice(&wave_extra_origins);
         }
 
         let exprs_peak_in_wave = arena.num_exprs();
@@ -3614,6 +3636,65 @@ where
                 Err(err) => Err(err),
             }
         };
+
+        // Before Phase-D rollback discards wave theorem bodies, verify that every materialized
+        // theorem body and every wave `extra_theorem` only references constants within its owning
+        // module's transitive imports (`ancestors[owner]`), defeating cross-sibling axiom/constant
+        // laundering into standalone intermediate `.cert`s under cold `--lazy-proofs`.
+        if verify_res.is_ok() && summary.modules > 1 && !summary.has_non_ancestor_extra_theorems {
+            if let (Some(origins), Some(anc)) = (decl_origin_by_name.as_deref(), module_ancestors) {
+                let wk = crate::arena::intern::WellKnownNames::from_arena(arena);
+                let mut visited = crate::parse::reexport::SparseExprVisited::default();
+                let mut all_within_anc = true;
+                for u in &undo_slots {
+                    let decl = &arena.decls[u.slot];
+                    let Some(&primary_owner) = origins.get(&decl.name()) else {
+                        all_within_anc = false;
+                        break;
+                    };
+                    visited.clear();
+                    if !crate::parse::reexport::decl_refs_within_ancestors_with_visited(
+                        arena,
+                        &wk,
+                        decl,
+                        origins,
+                        decl_extra_owners,
+                        anc,
+                        primary_owner,
+                        &mut visited,
+                    ) {
+                        all_within_anc = false;
+                        break;
+                    }
+                }
+                if all_within_anc {
+                    if wave_extra_origins.len() != extra_theorems.len() {
+                        all_within_anc = false;
+                    } else {
+                        for (ex_idx, ex) in extra_theorems.iter().enumerate() {
+                            let orig = wave_extra_origins[ex_idx];
+                            visited.clear();
+                            if !crate::parse::reexport::decl_refs_within_ancestors_with_visited(
+                                arena,
+                                &wk,
+                                ex,
+                                origins,
+                                decl_extra_owners,
+                                anc,
+                                orig.read_mod,
+                                &mut visited,
+                            ) {
+                                all_within_anc = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !all_within_anc {
+                    summary.has_non_ancestor_extra_theorems = true;
+                }
+            }
+        }
 
         // Phase D: Unconditionally demote verified theorems back to proof-stripped stubs & reclaim!
         drop(extra_theorems);
@@ -4008,6 +4089,72 @@ where
             Ok(())
         });
         loop_res?;
+    }
+
+    // Verify all surviving durable declarations (Axiom, Def, Opaque, Quot, Inductive,
+    // Constructor, Recursor, and stripped theorem types) only reference constants within
+    // their owning module's transitive imports before returning.
+    if summary.modules > 1 && !summary.has_non_ancestor_extra_theorems {
+        if let (Some(origins), Some(anc)) =
+            (decl_origin_by_name.as_deref(), module_ancestors.as_ref())
+        {
+            let n = summary.modules;
+            let mut decls_by_owner: Vec<Vec<usize>> = vec![Vec::new(); n];
+            let mut missing_owner = false;
+            for (idx, decl) in arena.decls.iter().enumerate() {
+                if let Some(&owner) = origins.get(&decl.name()) {
+                    if owner < n {
+                        decls_by_owner[owner].push(idx);
+                    } else {
+                        missing_owner = true;
+                        break;
+                    }
+                } else {
+                    missing_owner = true;
+                    break;
+                }
+                if let Some(extra_mods) = decl_extra_owners.get(&decl.name()) {
+                    for &em in extra_mods {
+                        if em < n {
+                            decls_by_owner[em].push(idx);
+                        } else {
+                            missing_owner = true;
+                            break;
+                        }
+                    }
+                    if missing_owner {
+                        break;
+                    }
+                }
+            }
+            if missing_owner {
+                summary.has_non_ancestor_extra_theorems = true;
+            } else {
+                let wk = crate::arena::intern::WellKnownNames::from_arena(&arena);
+                let mut visited = crate::parse::reexport::SparseExprVisited::default();
+                'owner_loop: for (owner_mod, slots) in decls_by_owner.iter().enumerate() {
+                    if slots.is_empty() {
+                        continue;
+                    }
+                    visited.clear();
+                    for &slot in slots {
+                        if !crate::parse::reexport::decl_refs_within_ancestors_with_visited(
+                            &arena,
+                            &wk,
+                            &arena.decls[slot],
+                            origins,
+                            &decl_extra_owners,
+                            anc,
+                            owner_mod,
+                            &mut visited,
+                        ) {
+                            summary.has_non_ancestor_extra_theorems = true;
+                            break 'owner_loop;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     summary.total_decls = arena.num_decls();

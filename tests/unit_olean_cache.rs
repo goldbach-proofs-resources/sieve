@@ -2103,11 +2103,14 @@ fn olean_cache_sibling_eq_lemma_reexport_certs_subset_and_sorry_fail_closed() {
         "expected Warm-100% 4/0 hit, got:\n{warm_err}"
     );
 
-    // 3. 1-DirtyLeaf (delete Root.cert): hits=3 misses=1, subset check runs ONLY `root_thm`!
-    fs::remove_file(find_module_cert(&cache, "Root").expect("Root cert")).unwrap();
+    // 3. 1-DirtyLeaf with a verified common cached descendant witness (`UserLeaf` importing
+    //    cached `Root`, where `Root.cert` already cryptographically verified `SibA` and `SibB`
+    //    together): hits=4 misses=1, subset check runs ONLY `user_thm` (`safe_checked == 1`)!
+    let user_leaf = build_rich_olean(&["Root"], &[], &[("user_thm", "P", "root_thm")]);
+    write_module_bytes(&lib, "UserLeaf", "olean", &user_leaf);
     let out_dirty = run_sieve(&[
         "--olean",
-        "Root",
+        "UserLeaf",
         "--lean-path",
         lp,
         "--olean-cache",
@@ -2119,12 +2122,12 @@ fn olean_cache_sibling_eq_lemma_reexport_certs_subset_and_sorry_fail_closed() {
     let dirty_err = String::from_utf8_lossy(&out_dirty.stderr);
     let dirty_json = String::from_utf8_lossy(&out_dirty.stdout);
     assert!(
-        dirty_err.contains("olean_cache: hits=3 misses=1"),
-        "expected 3/1 hit on 1-DirtyLeaf, got:\n{dirty_err}"
+        dirty_err.contains("olean_cache: hits=4 misses=1"),
+        "expected 4/1 hit on dirty UserLeaf over cached Root witness, got:\n{dirty_err}"
     );
     assert!(
         dirty_json.contains("\"safe_checked\": 1"),
-        "expected subset check safe_checked==1 (root_thm only), got:\n{dirty_json}"
+        "expected subset check safe_checked==1 (user_thm only), got:\n{dirty_json}"
     );
 
     // 4. Cold `--lazy-proofs` MUST ALSO emit all 4 certs and warm-hit 4/4!
@@ -3387,5 +3390,386 @@ fn olean_cache_round2_p1_3_three_module_cached_sorry_chain_never_drops_sorry() {
     assert!(
         m2_warm_sorries.contains("X") && m2_warm_json.contains("\"sorry_axioms_present\""),
         "warm M2.cert MUST NOT silently drop transitive sorry X! got: {m2_warm_json}"
+    );
+}
+
+/// Build an `.olean` v2 module declaring theorems with explicit custom `all` lists (for testing
+/// `Theorem.all` mutual-group mismatch detection across cached siblings).
+fn build_theorems_with_all_olean(
+    imports: &[&str],
+    theorems: &[(&str, &str, &str, &[&str])],
+) -> Vec<u8> {
+    let mut b = OleanBuilder::new();
+    let mut imp_items = Vec::new();
+    for imp in imports {
+        let n = b.name(imp.split('.'));
+        imp_items.push(b.ctor(0, &[n], &[0, 1, 0]));
+    }
+    let imports_arr = b.array(&imp_items);
+    let mut names_vec = Vec::new();
+    let mut consts_vec = Vec::new();
+    for &(thm_name, ty_const, val_const, all_names) in theorems {
+        let name = b.name(thm_name.split('.'));
+        let ty_n = b.name(ty_const.split('.'));
+        let ty = b.ctor(4, &[ty_n, 1], &[0; 8]);
+        let val_n = b.name(val_const.split('.'));
+        let val = b.ctor(4, &[val_n, 1], &[0; 8]);
+        let mut all_list = 1u64;
+        for &an in all_names.iter().rev() {
+            let an_ptr = b.name(an.split('.'));
+            all_list = b.ctor(1, &[an_ptr, all_list], &[]);
+        }
+        let common = b.ctor(0, &[name, 1, ty], &[]);
+        let thm_val = b.ctor(0, &[common, val, all_list], &[]);
+        let wrapper = b.ctor(2, &[thm_val], &[]);
+        names_vec.push(name);
+        consts_vec.push(wrapper);
+    }
+    let names = b.array(&names_vec);
+    let constants = b.array(&consts_vec);
+    let empty = b.array(&[]);
+    let root = b.ctor(0, &[imports_arr, names, constants, empty, empty], &[1]);
+    b.0[88..96].copy_from_slice(&root.to_le_bytes());
+    b.0
+}
+
+#[test]
+fn olean_cache_round3_p0_1_cross_sibling_axiom_laundering_blocked_eager_and_lazy() {
+    let tmp = TempDir::new("cache-r3-p0-1");
+    let lib = tmp.path().join("lib");
+
+    // Base: empty (0 axioms; Church-encoded False = ∀ p : Prop, p).
+    // SibA: imports [Base], declares `axiom secretFalse : ∀ p : Prop, p`.
+    // SibB: imports [Base] ONLY (does NOT import SibA!), declares `theorem launderedFalse := secretFalse`.
+    // Root: imports [SibA, SibB], declares `theorem root_thm := launderedFalse`.
+    // Victim: imports [SibB] ONLY, declares `theorem victim_boom := launderedFalse`.
+    let base = build_church_false_olean(&[], &[], &[]);
+    let sib_a = build_church_false_olean(&["Base"], &["secretFalse"], &[]);
+    let sib_b = build_church_false_olean(&["Base"], &[], &[("launderedFalse", "secretFalse")]);
+    let root = build_church_false_olean(&["SibA", "SibB"], &[], &[("root_thm", "launderedFalse")]);
+    let victim = build_church_false_olean(&["SibB"], &[], &[("victim_boom", "launderedFalse")]);
+
+    write_module_bytes(&lib, "Base", "olean", &base);
+    write_module_bytes(&lib, "SibA", "olean", &sib_a);
+    write_module_bytes(&lib, "SibB", "olean", &sib_b);
+    write_module_bytes(&lib, "Root", "olean", &root);
+    write_module_bytes(&lib, "Victim", "olean", &victim);
+
+    let lp = lib.to_str().unwrap();
+
+    for (mode_label, extra_flags) in [("eager", &[][..]), ("lazy", &["--lazy-proofs"][..])] {
+        let cache = tmp.path().join(format!("cache_{mode_label}"));
+        let cd = cache.to_str().unwrap();
+
+        let mut args = vec![
+            "--olean",
+            "Root",
+            "--lean-path",
+            lp,
+            "--olean-cache",
+            cd,
+            "--json",
+            "--stats",
+        ];
+        args.extend_from_slice(extra_flags);
+        let out_root = run_sieve(&args);
+        assert_eq!(
+            out_root.status.code(),
+            Some(0),
+            "[{mode_label}] Root cold should accept with secretFalse; stderr: {}",
+            String::from_utf8_lossy(&out_root.stderr)
+        );
+        let root_ax = extract_json_str_array(&String::from_utf8_lossy(&out_root.stdout), "axioms");
+        assert!(
+            root_ax.contains("secretFalse"),
+            "[{mode_label}] Root must record secretFalse axiom, got: {root_ax}"
+        );
+        assert_eq!(
+            count_certs(&cache),
+            1,
+            "[{mode_label}] cross-sibling reference MUST disable emit_all_dirty (only Root.cert)"
+        );
+        assert!(
+            find_module_cert(&cache, "SibB").is_none(),
+            "[{mode_label}] SibB.cert MUST NEVER be emitted (would launder secretFalse!)"
+        );
+
+        // Standalone SibB under `--strict-arena --allowed-axioms ""` MUST REJECT!
+        let out_sibb = run_sieve(&[
+            "--olean",
+            "SibB",
+            "--lean-path",
+            lp,
+            "--strict-arena",
+            "--allowed-axioms",
+            "",
+            "--olean-cache",
+            cd,
+        ]);
+        assert_eq!(
+            out_sibb.status.code(),
+            Some(1),
+            "[{mode_label}] standalone SibB MUST be REJECTED (unknown constant secretFalse)"
+        );
+
+        // Downstream Victim importing SibB under `--strict-arena --allowed-axioms ""` MUST REJECT!
+        let out_victim = run_sieve(&[
+            "--olean",
+            "Victim",
+            "--lean-path",
+            lp,
+            "--strict-arena",
+            "--allowed-axioms",
+            "",
+            "--olean-cache",
+            cd,
+        ]);
+        assert_eq!(
+            out_victim.status.code(),
+            Some(1),
+            "[{mode_label}] downstream Victim importing SibB MUST be REJECTED"
+        );
+    }
+}
+
+#[test]
+fn olean_cache_round3_p0_2a_single_root_dirty_top_circular_cached_siblings_rejected() {
+    let tmp = TempDir::new("cache-r3-p0-2a");
+    let lib = tmp.path().join("lib");
+    let cache = tmp.path().join("cache");
+
+    let base_b = build_rich_olean(&[], &[("P", false, None), ("pfP", false, Some("P"))], &[]);
+    let root_a = build_rich_olean(&["Base"], &[], &[("T1", "P", "pfP"), ("T2", "P", "T1")]);
+    let root_b = build_rich_olean(&["Base"], &[], &[("T2", "P", "pfP"), ("T1", "P", "T2")]);
+    let top = build_rich_olean(&["RootA", "RootB"], &[], &[("top_thm", "P", "T1")]);
+
+    write_module_bytes(&lib, "Base", "olean", &base_b);
+    write_module_bytes(&lib, "RootA", "olean", &root_a);
+    write_module_bytes(&lib, "RootB", "olean", &root_b);
+    write_module_bytes(&lib, "Top", "olean", &top);
+
+    let lp = lib.to_str().unwrap();
+    let cd = cache.to_str().unwrap();
+
+    // Baseline: cold uncached Top MUST reject (`olean_reexport_cycle`).
+    assert_eq!(
+        run_sieve(&["--olean", "Top", "--lean-path", lp])
+            .status
+            .code(),
+        Some(1),
+        "cold uncached Top must reject circular extra_theorems"
+    );
+
+    // Pre-cache RootA and RootB individually (both valid standalone).
+    assert_eq!(
+        run_sieve(&["--olean", "RootA", "--lean-path", lp, "--olean-cache", cd])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_sieve(&["--olean", "RootB", "--lean-path", lp, "--olean-cache", cd])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(count_certs(&cache), 3);
+
+    // Single-root dirty Top importing cached RootA + cached RootB (NO common cached descendant!)
+    // MUST fail closed to full re-decode and REJECT (`exit 1`), never caching Top.cert!
+    let out_top = run_sieve(&[
+        "--olean",
+        "Top",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(
+        out_top.status.code(),
+        Some(1),
+        "single-root dirty Top over circular cached siblings MUST REJECT; stderr: {}",
+        String::from_utf8_lossy(&out_top.stderr)
+    );
+    assert_eq!(
+        count_certs(&cache),
+        3,
+        "rejected Top must NOT emit Top.cert"
+    );
+}
+
+#[test]
+fn olean_cache_round3_p0_2b_single_root_dirty_top_mismatched_theorem_all_rejected() {
+    let tmp = TempDir::new("cache-r3-p0-2b");
+    let lib = tmp.path().join("lib");
+    let cache = tmp.path().join("cache");
+
+    let base_b = build_rich_olean(&[], &[("P", false, None), ("pfP", false, Some("P"))], &[]);
+    // RootA declares `Theorem T { all: [T] }` (valid standalone).
+    let root_a = build_theorems_with_all_olean(&["Base"], &[("T", "P", "pfP", &["T"])]);
+    // RootB declares `Theorem T { all: [T, U] }` and `Theorem U { all: [T, U] }` (valid standalone).
+    let root_b = build_theorems_with_all_olean(
+        &["Base"],
+        &[
+            ("T", "P", "pfP", &["T", "U"]),
+            ("U", "P", "pfP", &["T", "U"]),
+        ],
+    );
+    let top = build_rich_olean(&["RootA", "RootB"], &[], &[("top_thm", "P", "T")]);
+
+    write_module_bytes(&lib, "Base", "olean", &base_b);
+    write_module_bytes(&lib, "RootA", "olean", &root_a);
+    write_module_bytes(&lib, "RootB", "olean", &root_b);
+    write_module_bytes(&lib, "Top", "olean", &top);
+
+    let lp = lib.to_str().unwrap();
+    let cd = cache.to_str().unwrap();
+
+    // Baseline: cold uncached Top MUST reject (`olean_duplicate_constant: T` due to `all` mismatch).
+    assert_eq!(
+        run_sieve(&["--olean", "Top", "--lean-path", lp])
+            .status
+            .code(),
+        Some(1),
+        "cold uncached Top must reject mismatched Theorem.all"
+    );
+
+    // Pre-cache RootA and RootB individually.
+    assert_eq!(
+        run_sieve(&["--olean", "RootA", "--lean-path", lp, "--olean-cache", cd])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_sieve(&["--olean", "RootB", "--lean-path", lp, "--olean-cache", cd])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(count_certs(&cache), 3);
+
+    // Single-root dirty Top over cached RootA + cached RootB (NO common cached descendant!)
+    // MUST fail closed to full re-decode and REJECT (`exit 1`), never caching Top.cert!
+    let out_top = run_sieve(&[
+        "--olean",
+        "Top",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(
+        out_top.status.code(),
+        Some(1),
+        "single-root dirty Top with mismatched Theorem.all MUST REJECT; stderr: {}",
+        String::from_utf8_lossy(&out_top.stderr)
+    );
+    assert_eq!(
+        count_certs(&cache),
+        3,
+        "rejected Top with Theorem.all mismatch must NOT emit Top.cert"
+    );
+}
+
+#[test]
+fn olean_cache_round3_p1_1_ancestor_extra_theorem_sorry_does_not_pollute_upstream_caller() {
+    let tmp = TempDir::new("cache-r3-p1-1");
+    let lib = tmp.path().join("lib");
+    let cache = tmp.path().join("cache");
+
+    // Base has sorry-free `eq_def := pf1` AND sorry-free `base_uses_eq := eq_def`.
+    let base = build_rich_olean(
+        &[],
+        &[
+            ("P", false, None),
+            ("pf1", false, Some("P")),
+            ("sorryAx", false, Some("P")),
+        ],
+        &[("eq_def", "P", "pf1"), ("base_uses_eq", "P", "eq_def")],
+    );
+    // Mid imports Base and overrides `eq_def := sorryAx`.
+    let mid = build_rich_olean(&["Base"], &[], &[("eq_def", "P", "sorryAx")]);
+
+    write_module_bytes(&lib, "Base", "olean", &base);
+    write_module_bytes(&lib, "Mid", "olean", &mid);
+
+    let lp = lib.to_str().unwrap();
+    let cd = cache.to_str().unwrap();
+
+    // 1. Cold Mid reports both `eq_def` and `base_uses_eq` in `sorry_declarations`, and MUST NOT
+    //    emit a polluted `Base.cert`!
+    let out_mid_cold = run_sieve(&[
+        "--olean",
+        "Mid",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(out_mid_cold.status.code(), Some(0));
+    let cold_sorries = extract_json_str_array(
+        &String::from_utf8_lossy(&out_mid_cold.stdout),
+        "sorry_declarations",
+    );
+    assert!(
+        cold_sorries.contains("eq_def") && cold_sorries.contains("base_uses_eq"),
+        "cold Mid must report eq_def and base_uses_eq, got: {cold_sorries}"
+    );
+    assert!(
+        find_module_cert(&cache, "Base").is_none(),
+        "innocent Base.cert MUST NOT be written with polluted base_uses_eq sorry!"
+    );
+
+    // 2. Warm Case A Mid hits Mid.cert (2/0, 0.000s) and preserves exact sorry_declarations!
+    let out_mid_warm = run_sieve(&[
+        "--olean",
+        "Mid",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(out_mid_warm.status.code(), Some(0));
+    let mid_warm_err = String::from_utf8_lossy(&out_mid_warm.stderr);
+    assert!(
+        mid_warm_err.contains("olean_cache: hits=2 misses=0")
+            && mid_warm_err.contains("check_time=0.000s"),
+        "expected Warm-100% hit on Mid, got:\n{mid_warm_err}"
+    );
+    let warm_sorries = extract_json_str_array(
+        &String::from_utf8_lossy(&out_mid_warm.stdout),
+        "sorry_declarations",
+    );
+    assert_eq!(
+        warm_sorries, cold_sorries,
+        "warm Mid sorry_declarations must match cold exactly"
+    );
+
+    // 3. Standalone Base MUST report `sorry_declarations: []` (100% unpolluted)!
+    let out_base = run_sieve(&[
+        "--olean",
+        "Base",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(out_base.status.code(), Some(0));
+    let base_sorries = extract_json_str_array(
+        &String::from_utf8_lossy(&out_base.stdout),
+        "sorry_declarations",
+    );
+    assert_eq!(
+        base_sorries, "[]",
+        "standalone Base MUST be 100% sorry-free (unpolluted!), got: {base_sorries}"
     );
 }

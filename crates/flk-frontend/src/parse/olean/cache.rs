@@ -1039,6 +1039,16 @@ impl OleanCachePlan {
         ModuleAncestors::build(&self.load_order, |i| &self.modules[i].meta.imports)
     }
 
+    /// Build exact transitive module ancestor bitsets plus cached-descendant witnesses for
+    /// genuinely cached modules (`self.is_cached[c] == true`).
+    pub(crate) fn build_ancestors_with_cached(&self) -> ModuleAncestors {
+        ModuleAncestors::build_with_cached(
+            &self.load_order,
+            |i| &self.modules[i].meta.imports,
+            &self.is_cached,
+        )
+    }
+
     /// Collect the union of `transitive_sorry_decls` from all cached modules so partial-hit
     /// incremental runs with elided cached theorem bodies still propagate `sorryAx` taint
     /// into dirty downstream declarations with 100% exactness.
@@ -1411,7 +1421,7 @@ pub fn load_cached_closure_arena(
 
     let inline_hashes = need_inline_hash.then(|| Mutex::new(vec![None::<ModulePartHashes>; n]));
     let prealloc_budget = available_prealloc_budget();
-    let module_ancestors = plan.build_ancestors();
+    let module_ancestors = plan.build_ancestors_with_cached();
     let load_order_ref = &plan.load_order;
 
     let merged = load_and_merge_ranges_with_dirty(
@@ -1892,14 +1902,12 @@ pub fn extract_per_module_cert_data(
                 } else {
                     let formatted = arena.format_name(*name);
                     direct_axioms[owner].insert(formatted.clone());
+                    if policy == CheckPolicy::OleanLibrary && is_compiler_trust_axiom(&formatted) {
+                        own_trust_axioms[owner] = own_trust_axioms[owner].saturating_add(1);
+                    }
                     if *is_unsafe && policy == CheckPolicy::OleanLibrary {
                         own_unsafe_skipped[owner] = own_unsafe_skipped[owner].saturating_add(1);
                     } else {
-                        if policy == CheckPolicy::OleanLibrary
-                            && is_compiler_trust_axiom(&formatted)
-                        {
-                            own_trust_axioms[owner] = own_trust_axioms[owner].saturating_add(1);
-                        }
                         own_safe_checked[owner] = own_safe_checked[owner].saturating_add(1);
                     }
                 }
@@ -1925,15 +1933,15 @@ pub fn extract_per_module_cert_data(
         }
     }
 
+    let ancestors = plan.build_ancestors();
     let mut has_unsafe_extras = has_non_ancestor_extra_theorems;
     let mut closure_extra_safe_checked = 0u64;
     let mut extra_thm_names: FxHashSet<NameId> =
         FxHashSet::with_capacity_and_hasher(arena.extra_theorems.len(), Default::default());
+    let empty_extra_owners = FxHashMap::default();
+    let extra_owners_ref = decl_extra_owners.unwrap_or(&empty_extra_owners);
     if !arena.extra_theorems.is_empty() {
-        let ancestors = plan.build_ancestors();
         let wk = WellKnownNames::from_arena(arena);
-        let empty_extra_owners = FxHashMap::default();
-        let extra_owners = decl_extra_owners.unwrap_or(&empty_extra_owners);
         if extra_theorem_origins.len() != arena.extra_theorems.len() {
             has_unsafe_extras = true;
         }
@@ -1941,16 +1949,15 @@ pub fn extract_per_module_cert_data(
             extra_thm_names.insert(ex.name());
             if let Some(orig) = extra_theorem_origins.get(ex_idx) {
                 let safe_attribution = orig.read_mod < n
-                    && (orig.is_ancestor
-                        || crate::parse::reexport::decl_refs_within_ancestors(
-                            arena,
-                            &wk,
-                            ex,
-                            decl_origin_by_name,
-                            extra_owners,
-                            &ancestors,
-                            orig.read_mod,
-                        ));
+                    && crate::parse::reexport::decl_refs_within_ancestors(
+                        arena,
+                        &wk,
+                        ex,
+                        decl_origin_by_name,
+                        extra_owners_ref,
+                        &ancestors,
+                        orig.read_mod,
+                    );
                 if safe_attribution {
                     if !plan.is_cached[orig.read_mod] {
                         own_safe_checked[orig.read_mod] =
@@ -2047,6 +2054,7 @@ pub fn extract_per_module_cert_data(
             };
 
             let mut attributed_sorry: HashSet<String> = HashSet::with_capacity(all_sorries.len());
+            let mut sorry_extra_mods: Vec<usize> = Vec::new();
             if extra_intersects_sorry {
                 let wk = WellKnownNames::from_arena(arena);
                 let mut sorry_name_ids: FxHashSet<NameId> = FxHashSet::default();
@@ -2082,6 +2090,9 @@ pub fn extract_per_module_cert_data(
                     }
                     if let Some(orig) = extra_theorem_origins.get(ex_idx) {
                         if orig.is_ancestor && orig.read_mod < n {
+                            if !sorry_extra_mods.contains(&orig.read_mod) {
+                                sorry_extra_mods.push(orig.read_mod);
+                            }
                             if plan.is_cached[orig.read_mod] {
                                 let already_cached =
                                     plan.cached_certs[orig.read_mod].as_ref().is_some_and(|c| {
@@ -2111,11 +2122,10 @@ pub fn extract_per_module_cert_data(
                 if !sorry_set.contains(formatted.as_str()) {
                     continue;
                 }
-                if extra_thm_names.contains(&decl.name())
-                    && primary_sorry_set
-                        .as_ref()
-                        .is_some_and(|ps| !ps.contains(&formatted))
-                {
+                let extra_only_sorry = primary_sorry_set
+                    .as_ref()
+                    .is_some_and(|ps| !ps.contains(&formatted));
+                if extra_only_sorry && extra_thm_names.contains(&decl.name()) {
                     // Sorry originated strictly in a re-exported `extra_theorem` (already
                     // attributed to `orig.read_mod` or `closure_extra_sorry` above); do NOT
                     // pollute innocent upstream `first_mod`.
@@ -2125,6 +2135,23 @@ pub fn extract_per_module_cert_data(
                     closure_extra_sorry.insert(formatted);
                     continue;
                 };
+                if extra_only_sorry {
+                    // Any transitive dependent tainted ONLY because a downstream/sibling
+                    // `extra_theorem` introduced `sorryAx` MUST NOT pollute an innocent
+                    // upstream or sibling module cert (e.g., `Base.base_uses_eq := eq_def`).
+                    // Only attribute directly to `owner` when `owner` transitively imports
+                    // EVERY module that introduced a sorry `extra_theorem`; otherwise route
+                    // to `closure_extra_sorry` (which forces `emit_all_dirty = false`).
+                    let owner_imports_all_sorry_extras = owner < n
+                        && !sorry_extra_mods.is_empty()
+                        && sorry_extra_mods
+                            .iter()
+                            .all(|&m| ancestors.is_ancestor(m, owner));
+                    if !owner_imports_all_sorry_extras {
+                        closure_extra_sorry.insert(formatted);
+                        continue;
+                    }
+                }
                 let already_cached_sorry = owner < n
                     && plan.is_cached[owner]
                     && plan.cached_certs[owner].as_ref().is_some_and(|c| {
@@ -2150,6 +2177,91 @@ pub fn extract_per_module_cert_data(
         }
     }
 
+    // Soundness guard (P0-1): before allowing standalone intermediate `.cert` emission
+    // (`emit_all_dirty = true`) on a multi-module non-lazy closure, verify that EVERY dirty
+    // module's declarations only reference constants owned within `ancestors[owner]` (defeating
+    // cross-sibling / backward axiom & constant laundering into standalone intermediate certs).
+    // Cold `--lazy-proofs` (`decl_extra_owners.is_none()`) performs this full check over both
+    // materialized wave theorem bodies (before rollback) and surviving durable decls in `lazy.rs`.
+    if n > 1
+        && decl_extra_owners.is_some()
+        && !has_unsafe_extras
+        && !plan.key_cfg.verify_builtins
+        && cross_module_upgrades == 0
+        && !has_cross_module_axiom_collision
+        && closure_extra_sorry.is_empty()
+    {
+        let mut distinct_extra_body_owners: FxHashSet<(NameId, usize)> =
+            FxHashSet::with_capacity_and_hasher(arena.extra_theorems.len(), Default::default());
+        for (ex_idx, ex) in arena.extra_theorems.iter().enumerate() {
+            if let Some(orig) = extra_theorem_origins.get(ex_idx) {
+                distinct_extra_body_owners.insert((ex.name(), orig.read_mod));
+            }
+        }
+        let mut dirty_decls_by_owner: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut missing_owner = false;
+        for (idx, decl) in arena.decls.iter().enumerate() {
+            if let Some(&owner) = decl_origin_by_name.get(&decl.name()) {
+                if owner >= n {
+                    missing_owner = true;
+                    break;
+                }
+                if !plan.is_cached[owner] {
+                    dirty_decls_by_owner[owner].push(idx);
+                }
+            } else {
+                missing_owner = true;
+                break;
+            }
+            if let Some(extra_mods) = extra_owners_ref.get(&decl.name()) {
+                for &em in extra_mods {
+                    if em >= n {
+                        missing_owner = true;
+                        break;
+                    }
+                    // Skip modules whose distinct proof body lives in `arena.extra_theorems`
+                    // (already verified against `ancestors[em]` above); check `arena.decls[idx]`
+                    // against `em` iff `em` declared an identical (`subsumes`) proof body.
+                    if !plan.is_cached[em]
+                        && !distinct_extra_body_owners.contains(&(decl.name(), em))
+                    {
+                        dirty_decls_by_owner[em].push(idx);
+                    }
+                }
+                if missing_owner {
+                    break;
+                }
+            }
+        }
+        if missing_owner {
+            has_unsafe_extras = true;
+        } else {
+            let wk = WellKnownNames::from_arena(arena);
+            let mut visited = crate::parse::reexport::SparseExprVisited::default();
+            'dirty_owner_loop: for (owner_mod, slots) in dirty_decls_by_owner.iter().enumerate() {
+                if slots.is_empty() {
+                    continue;
+                }
+                visited.clear();
+                for &slot in slots {
+                    if !crate::parse::reexport::decl_refs_within_ancestors_with_visited(
+                        arena,
+                        &wk,
+                        &arena.decls[slot],
+                        decl_origin_by_name,
+                        extra_owners_ref,
+                        &ancestors,
+                        owner_mod,
+                        &mut visited,
+                    ) {
+                        has_unsafe_extras = true;
+                        break 'dirty_owner_loop;
+                    }
+                }
+            }
+        }
+    }
+
     // When cross-module axiom upgrades or axiom collisions occurred, cached modules'
     // pre-seeded `direct_axioms` / `own_trust_axioms` may retain axioms that were upgraded
     // to theorems in the merged closure. Compute the root/closure's exact transitive axiom
@@ -2165,16 +2277,10 @@ pub fn extract_per_module_cert_data(
             if is_demoted {
                 continue;
             }
-            if let Decl::Axiom {
-                name, is_unsafe, ..
-            } = decl
-            {
+            if let Decl::Axiom { name, .. } = decl {
                 let formatted = arena.format_name(*name);
                 merged_ax.insert(formatted.clone());
-                if !*is_unsafe
-                    && policy == CheckPolicy::OleanLibrary
-                    && is_compiler_trust_axiom(&formatted)
-                {
+                if policy == CheckPolicy::OleanLibrary && is_compiler_trust_axiom(&formatted) {
                     merged_trust = merged_trust.saturating_add(1);
                 }
             }

@@ -857,23 +857,6 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 if let (Some(plan), Some(inc)) =
                     (olean_cache_plan.as_ref(), incremental_meta.as_ref())
                 {
-                    pending_base_certs = Some(extract_per_module_cert_data(
-                        &arena,
-                        &inc.decl_origin_by_name,
-                        Some(&inc.decl_extra_owners),
-                        plan,
-                        None,
-                        None,
-                        inc.cross_module_upgrades,
-                        &inc.extra_theorem_origins,
-                        0,
-                        inc.has_non_ancestor_extra_theorems,
-                        inc.has_cross_module_axiom_collision,
-                    ));
-                }
-                if let (Some(plan), Some(inc)) =
-                    (olean_cache_plan.as_ref(), incremental_meta.as_ref())
-                {
                     let base_already_verified = plan.all_cached_fast_path().is_some()
                         && !inc.has_unverified_extra_theorems
                         && inc.cross_module_upgrades == 0
@@ -883,6 +866,21 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                         && !inc.has_unverified_extra_theorems
                         && inc.cross_module_upgrades == 0
                         && !inc.needs_full_cached_theorems;
+                    if !base_already_verified {
+                        pending_base_certs = Some(extract_per_module_cert_data(
+                            &arena,
+                            &inc.decl_origin_by_name,
+                            Some(&inc.decl_extra_owners),
+                            plan,
+                            None,
+                            None,
+                            inc.cross_module_upgrades,
+                            &inc.extra_theorem_origins,
+                            0,
+                            inc.has_non_ancestor_extra_theorems,
+                            inc.has_cross_module_axiom_collision,
+                        ));
+                    }
                     if base_already_verified {
                         match V2Session::from_verified_snapshot(&arena, base_config) {
                             (Ok(v2), _) => v2,
