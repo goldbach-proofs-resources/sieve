@@ -135,6 +135,11 @@ pub struct LazyClosureSummary {
     pub peak_expr_nodes: usize,
     pub retained_expr_nodes: usize,
     pub total_exprs_reclaimed: usize,
+    pub cross_module_upgrades: usize,
+    pub extra_theorems_count: usize,
+    pub has_cross_module_axiom_collision: bool,
+    pub load_order: Vec<String>,
+    pub module_imports: Vec<Vec<String>>,
     pub discovery_time: Duration,
     pub loading_time: Duration,
     pub elapsed: Duration,
@@ -2476,6 +2481,8 @@ struct StageWaveOutcome {
     pending_proofs: Vec<PendingTheoremProof>,
     has_merge_dups: bool,
     needs_wave_topo: bool,
+    cross_module_upgrades: usize,
+    has_cross_module_axiom_collision: bool,
 }
 
 /// Phase A shared by single-phase and two-phase lazy loaders:
@@ -2583,6 +2590,8 @@ fn stage_wave_persistent(
     let mut wave_theorem_origin: FxHashSet<NameId> = FxHashSet::default();
     let mut has_merge_dups = false;
     let mut needs_wave_topo = false;
+    let mut cross_module_upgrades = 0usize;
+    let mut has_cross_module_axiom_collision = false;
 
     for (shard_idx, shard) in shards.iter_mut().enumerate() {
         let mut persist = shard.persist.take().expect("persist shard present");
@@ -2694,12 +2703,16 @@ fn stage_wave_persistent(
                                     arena.format_name(r_name),
                                 ));
                             }
-                        } else if !wave_theorem_origin.contains(&r_name) && r_all.is_some() {
-                            // Upgrading a real public Axiom requires `all == [name]`.
-                            return Err(KernelError::new(
-                                "olean_duplicate_constant",
-                                arena.format_name(r_name),
-                            ));
+                        } else if !wave_theorem_origin.contains(&r_name) {
+                            if r_all.is_some() {
+                                // Upgrading a real public Axiom requires `all == [name]`.
+                                return Err(KernelError::new(
+                                    "olean_duplicate_constant",
+                                    arena.format_name(r_name),
+                                ));
+                            }
+                            cross_module_upgrades += 1;
+                            has_cross_module_axiom_collision = true;
                         }
                     } else {
                         // Push proof-stripped persistent stub before checkpoint!
@@ -2756,6 +2769,7 @@ fn stage_wave_persistent(
                                     arena.format_name(r_name),
                                 ));
                             }
+                            has_cross_module_axiom_collision = true;
                         } else {
                             arena.push_decl(Decl::Axiom {
                                 name: r_name,
@@ -2767,6 +2781,7 @@ fn stage_wave_persistent(
                     } else {
                         if let Some(existing) = arena.get_decl_id(r_name) {
                             has_merge_dups = true;
+                            has_cross_module_axiom_collision = true;
                             if matches!(arena.get_decl(existing), Decl::Axiom { .. }) {
                                 needs_wave_topo = true;
                             }
@@ -2925,6 +2940,8 @@ fn stage_wave_persistent(
         pending_proofs,
         has_merge_dups,
         needs_wave_topo,
+        cross_module_upgrades,
+        has_cross_module_axiom_collision,
     })
 }
 
@@ -3306,6 +3323,8 @@ where
     let mut summary = LazyClosureSummary {
         modules: plan.load_order.len(),
         waves: waves.len(),
+        load_order: plan.load_order.iter().map(|e| e.name.clone()).collect(),
+        module_imports: plan.load_order.iter().map(|e| e.imports.clone()).collect(),
         discovery_time: plan.discovery_time,
         ..LazyClosureSummary::default()
     };
@@ -3358,10 +3377,15 @@ where
             verified_theorem_all,
             decl_origin_by_name.as_deref_mut(),
         )?;
+        summary.cross_module_upgrades += staged.cross_module_upgrades;
+        summary.has_cross_module_axiom_collision |= staged.has_cross_module_axiom_collision;
         let pending_proofs = staged.pending_proofs;
 
         if staged.has_merge_dups {
+            let extras_before = arena.extra_theorems.len();
             merge_reexports(arena, wave_decl_start, wave_block_start)?;
+            summary.extra_theorems_count +=
+                arena.extra_theorems.len().saturating_sub(extras_before);
         }
         if two_phase {
             if staged.needs_wave_topo {
@@ -3406,6 +3430,7 @@ where
 
         // Release all decoded wave shards BEFORE theorem verification runs!
         drop(shards);
+        summary.extra_theorems_count += extra_theorems.len();
 
         let exprs_peak_in_wave = arena.num_exprs();
         if exprs_peak_in_wave > summary.peak_expr_nodes {

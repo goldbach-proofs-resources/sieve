@@ -711,7 +711,7 @@ pub(crate) mod scheduler {
         prim: &Primitives,
         naturals: &SharedNaturals,
         _workers: usize,
-        _session_budget_mib: usize,
+        session_budget_mib: usize,
         only_check_names: &rustc_hash::FxHashSet<crate::types::NameId>,
     ) -> R<usize> {
         if only_check_names.is_empty() {
@@ -747,10 +747,38 @@ pub(crate) mod scheduler {
         } else {
             Vec::new()
         };
+        if dirty_groups.is_empty() && dirty_partials.is_empty() && dirty_extras.is_empty() {
+            return Ok(0);
+        }
+        let mut checker = Check::with_heap(
+            program,
+            prim.clone(),
+            naturals,
+            Heap::for_workers_with_budget(1, session_budget_mib),
+            None,
+        );
         let mut checked = 0usize;
-        checked += run_groups(program, &dirty_groups, prim, naturals, 1)?;
-        checked += run_compiler_partials(program, &dirty_partials, prim, naturals, 1)?;
-        checked += run_theorems(program, &dirty_extras, prim, naturals, 1)?;
+        for &g in &dirty_groups {
+            checked += checker.check_group(g)?;
+        }
+        if !dirty_partials.is_empty() {
+            for &d in &dirty_partials {
+                checker.check_partial_type(d)?;
+            }
+            for &d in &dirty_partials {
+                checker.check_partial_body(d)?;
+            }
+            checked += dirty_partials.len();
+            if !dirty_extras.is_empty() {
+                checker.h.clear();
+            }
+        }
+        if !dirty_extras.is_empty() {
+            for &d in &dirty_extras {
+                checker.check_extra_theorem(d)?;
+            }
+            checked += dirty_extras.len();
+        }
         Ok(checked)
     }
 

@@ -28,7 +28,7 @@ use crate::{V2Error, MAX_NATIVE_OS_DEPTH, NATIVE_DEPTH_LIMIT};
 /// compiled into this binary (always true in `#[cfg(test)]` and `--features verify-caches`).
 pub const VERIFY_CACHES_COMPILED: bool = cfg!(any(test, feature = "verify-caches"));
 
-pub(crate) const VERIFY_CACHES_UNAVAILABLE_MSG: &str =
+pub const VERIFY_CACHES_UNAVAILABLE_MSG: &str =
     "cache verification (--verify-caches / --verify-sample) requires rebuilding with `--features verify-caches`";
 
 /// Heap-boxed cold verification state, allocated only when `--verify-caches` or

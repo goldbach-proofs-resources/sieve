@@ -82,12 +82,34 @@ pub(crate) fn run_groups(
     naturals: &SharedNaturals,
     workers: usize,
 ) -> R<usize> {
+    run_groups_with_budget(program, groups, prim, naturals, workers, 0)
+}
+
+pub(crate) fn run_groups_with_budget(
+    program: &ProgramView<'_>,
+    groups: &[source::Group],
+    prim: &Primitives,
+    naturals: &SharedNaturals,
+    workers: usize,
+    session_budget_mib: usize,
+) -> R<usize> {
     if groups.is_empty() {
         return Ok(0);
     }
     let eff = workers.min(groups.len());
     if eff <= 1 {
-        let mut checker = Check::new(program, prim.clone(), naturals);
+        let mut checker = Check::with_heap(
+            program,
+            prim.clone(),
+            naturals,
+            Heap::for_program_workers_with_budget(
+                program.nodes.len(),
+                program.decls.len(),
+                1,
+                session_budget_mib,
+            ),
+            None,
+        );
         let mut checked = 0usize;
         for &g in groups {
             checked += checker.check_group(g)?;
@@ -96,7 +118,7 @@ pub(crate) fn run_groups(
     }
     #[cfg(feature = "native-io")]
     {
-        run_parallel_groups(program, groups, prim, naturals, eff)
+        run_parallel_groups(program, groups, prim, naturals, eff, session_budget_mib)
     }
     #[cfg(not(feature = "native-io"))]
     {
@@ -111,6 +133,17 @@ pub(crate) fn run_compiler_partials(
     naturals: &SharedNaturals,
     workers: usize,
 ) -> R<usize> {
+    run_compiler_partials_with_budget(program, partials, prim, naturals, workers, 0)
+}
+
+pub(crate) fn run_compiler_partials_with_budget(
+    program: &ProgramView<'_>,
+    partials: &[DeclEntry],
+    prim: &Primitives,
+    naturals: &SharedNaturals,
+    workers: usize,
+    session_budget_mib: usize,
+) -> R<usize> {
     if partials.is_empty() {
         return Ok(0);
     }
@@ -118,7 +151,18 @@ pub(crate) fn run_compiler_partials(
     // references (`csimp` signatures) only observe validated `Sort` types.
     let eff = workers.min(partials.len());
     if eff <= 1 || partials.len() < 16 {
-        let mut checker = Check::new(program, prim.clone(), naturals);
+        let mut checker = Check::with_heap(
+            program,
+            prim.clone(),
+            naturals,
+            Heap::for_program_workers_with_budget(
+                program.nodes.len(),
+                program.decls.len(),
+                1,
+                session_budget_mib,
+            ),
+            None,
+        );
         for &d in partials {
             checker.check_partial_type(d)?;
         }
@@ -129,12 +173,24 @@ pub(crate) fn run_compiler_partials(
     }
     #[cfg(feature = "native-io")]
     {
-        run_parallel_entries(program, partials, prim, naturals, eff, |c, d| {
-            c.check_partial_type(d)
-        })?;
-        run_parallel_entries(program, partials, prim, naturals, eff, |c, d| {
-            c.check_partial_body(d)
-        })?;
+        run_parallel_entries(
+            program,
+            partials,
+            prim,
+            naturals,
+            eff,
+            session_budget_mib,
+            |c, d| c.check_partial_type(d),
+        )?;
+        run_parallel_entries(
+            program,
+            partials,
+            prim,
+            naturals,
+            eff,
+            session_budget_mib,
+            |c, d| c.check_partial_body(d),
+        )?;
         Ok(partials.len())
     }
     #[cfg(not(feature = "native-io"))]
@@ -150,12 +206,34 @@ pub(crate) fn run_theorems(
     naturals: &SharedNaturals,
     workers: usize,
 ) -> R<usize> {
+    run_theorems_with_budget(program, entries, prim, naturals, workers, 0)
+}
+
+pub(crate) fn run_theorems_with_budget(
+    program: &ProgramView<'_>,
+    entries: &[DeclEntry],
+    prim: &Primitives,
+    naturals: &SharedNaturals,
+    workers: usize,
+    session_budget_mib: usize,
+) -> R<usize> {
     if entries.is_empty() {
         return Ok(0);
     }
     let eff = workers.min(entries.len());
     if eff <= 1 || entries.len() < 8 {
-        let mut checker = Check::new(program, prim.clone(), naturals);
+        let mut checker = Check::with_heap(
+            program,
+            prim.clone(),
+            naturals,
+            Heap::for_program_workers_with_budget(
+                program.nodes.len(),
+                program.decls.len(),
+                1,
+                session_budget_mib,
+            ),
+            None,
+        );
         for &d in entries {
             checker.check_extra_theorem(d)?;
         }
@@ -163,9 +241,15 @@ pub(crate) fn run_theorems(
     }
     #[cfg(feature = "native-io")]
     {
-        run_parallel_entries(program, entries, prim, naturals, eff, |c, d| {
-            c.check_extra_theorem(d)
-        })?;
+        run_parallel_entries(
+            program,
+            entries,
+            prim,
+            naturals,
+            eff,
+            session_budget_mib,
+            |c, d| c.check_extra_theorem(d),
+        )?;
         Ok(entries.len())
     }
     #[cfg(not(feature = "native-io"))]
@@ -633,9 +717,30 @@ pub(crate) fn run_program_subset_phases(
         return run_program_phases(program, prim, naturals, workers, session_budget_mib);
     }
     let mut checked = 0usize;
-    checked += run_groups(program, &dirty_groups, prim, naturals, workers)?;
-    checked += run_compiler_partials(program, &dirty_partials, prim, naturals, workers)?;
-    checked += run_theorems(program, &dirty_extras, prim, naturals, workers)?;
+    checked += run_groups_with_budget(
+        program,
+        &dirty_groups,
+        prim,
+        naturals,
+        workers,
+        session_budget_mib,
+    )?;
+    checked += run_compiler_partials_with_budget(
+        program,
+        &dirty_partials,
+        prim,
+        naturals,
+        workers,
+        session_budget_mib,
+    )?;
+    checked += run_theorems_with_budget(
+        program,
+        &dirty_extras,
+        prim,
+        naturals,
+        workers,
+        session_budget_mib,
+    )?;
     Ok(checked)
 }
 
@@ -2973,6 +3078,7 @@ pub(crate) fn run_parallel_groups(
     prim: &Primitives,
     naturals: &SharedNaturals,
     workers: usize,
+    session_budget_mib: usize,
 ) -> R<usize> {
     let plan = LocalityChunkPlan::build(program, groups, workers);
     let outlier_next = AtomicUsize::new(0);
@@ -2982,7 +3088,12 @@ pub(crate) fn run_parallel_groups(
             program,
             prim.clone(),
             naturals,
-            Heap::for_workers(workers),
+            Heap::for_program_workers_with_budget(
+                program.nodes.len(),
+                program.decls.len(),
+                workers,
+                session_budget_mib,
+            ),
             None,
         );
         run_locality_worker(
@@ -3003,6 +3114,7 @@ pub(crate) fn run_parallel_entries<F>(
     prim: &Primitives,
     naturals: &SharedNaturals,
     workers: usize,
+    session_budget_mib: usize,
     check_one: F,
 ) -> R<()>
 where
@@ -3016,7 +3128,12 @@ where
             program,
             prim.clone(),
             naturals,
-            Heap::for_workers(workers),
+            Heap::for_program_workers_with_budget(
+                program.nodes.len(),
+                program.decls.len(),
+                workers,
+                session_budget_mib,
+            ),
             None,
         );
         let err = run_tapered_entries_worker(

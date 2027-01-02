@@ -305,7 +305,8 @@ pub(super) struct MergedClosure {
     pub(super) decl_origins: Vec<(u32, usize)>,
     pub(super) demoted_theorems: FxHashSet<NameId>,
     pub(super) dirty_decl_names: FxHashSet<NameId>,
-    pub(super) cached_slot_upgraded_by_dirty: bool,
+    pub(super) needs_full_cached_theorems: bool,
+    pub(super) has_cross_module_axiom_collision: bool,
 }
 
 struct RangeArena {
@@ -316,7 +317,8 @@ struct RangeArena {
     upgraded_from_axiom: Vec<DeferredPropCheck>,
     demoted_theorems: FxHashSet<NameId>,
     dirty_decl_names: FxHashSet<NameId>,
-    cached_slot_upgraded_by_dirty: bool,
+    needs_full_cached_theorems: bool,
+    has_cross_module_axiom_collision: bool,
     bytes: u64,
     constants: usize,
     upgrades: usize,
@@ -356,7 +358,8 @@ impl RangeArena {
             upgraded_from_axiom: Vec::new(),
             demoted_theorems,
             dirty_decl_names,
-            cached_slot_upgraded_by_dirty: false,
+            needs_full_cached_theorems: false,
+            has_cross_module_axiom_collision: false,
             bytes: shard.bytes,
             constants: shard.constants,
             upgrades: shard.upgrades,
@@ -374,7 +377,8 @@ impl RangeArena {
             upgraded_from_axiom: Vec::new(),
             demoted_theorems: FxHashSet::default(),
             dirty_decl_names: FxHashSet::default(),
-            cached_slot_upgraded_by_dirty: false,
+            needs_full_cached_theorems: false,
+            has_cross_module_axiom_collision: false,
             bytes: 0,
             constants: 0,
             upgrades: 0,
@@ -388,7 +392,6 @@ impl RangeArena {
         dst_is_global_prefix: bool,
         mut src: RangeArena,
         buf: &mut RemapBuf,
-        is_dirty: Option<&[bool]>,
     ) -> std::result::Result<(), (usize, KernelError)> {
         self.bytes = self.bytes.checked_add(src.bytes).ok_or_else(|| {
             (
@@ -400,7 +403,8 @@ impl RangeArena {
         self.upgrades += src.upgrades;
         self.cross_module_upgrades += src.cross_module_upgrades;
         self.private_files += src.private_files;
-        self.cached_slot_upgraded_by_dirty |= src.cached_slot_upgraded_by_dirty;
+        self.needs_full_cached_theorems |= src.needs_full_cached_theorems;
+        self.has_cross_module_axiom_collision |= src.has_cross_module_axiom_collision;
 
         if src.arena.num_names() == 1
             && src.arena.num_levels() == 1
@@ -516,8 +520,8 @@ impl RangeArena {
                 &mut self.deferred_prop_checks,
                 &mut self.upgraded_from_axiom,
                 &self.demoted_theorems,
-                is_dirty,
-                &mut self.cached_slot_upgraded_by_dirty,
+                &mut self.needs_full_cached_theorems,
+                &mut self.has_cross_module_axiom_collision,
             ) {
                 Ok(upgrades) => {
                     self.cross_module_upgrades += upgrades;
@@ -609,7 +613,6 @@ fn build_chunk<J>(
             is_global_prefix,
             RangeArena::from_single(mod_idx, shard, is_dirty),
             buf,
-            is_dirty,
         )?;
     }
     Ok(range)
@@ -661,7 +664,8 @@ pub(super) fn load_and_merge_ranges_with_dirty<J: Send>(
             decl_origins: Vec::new(),
             demoted_theorems: FxHashSet::default(),
             dirty_decl_names: FxHashSet::default(),
-            cached_slot_upgraded_by_dirty: false,
+            needs_full_cached_theorems: false,
+            has_cross_module_axiom_collision: false,
         });
     }
     if n == 1 {
@@ -681,7 +685,8 @@ pub(super) fn load_and_merge_ranges_with_dirty<J: Send>(
             decl_origins: single.decl_origins,
             demoted_theorems: single.demoted_theorems,
             dirty_decl_names: single.dirty_decl_names,
-            cached_slot_upgraded_by_dirty: false,
+            needs_full_cached_theorems: false,
+            has_cross_module_axiom_collision: false,
         });
     }
     if threads <= 1 {
@@ -693,20 +698,14 @@ pub(super) fn load_and_merge_ranges_with_dirty<J: Send>(
         };
         let first = decode(0, first_job, &mut scratch).map_err(|e| context(&load_order[0], e))?;
         let mut acc = RangeArena::with_capacity(0, final_capacity(first.has_private));
-        acc.merge_range(
-            true,
-            RangeArena::from_single(0, first, is_dirty),
-            &mut buf,
-            is_dirty,
-        )
-        .map_err(|(m, e)| context(&load_order[m], e))?;
+        acc.merge_range(true, RangeArena::from_single(0, first, is_dirty), &mut buf)
+            .map_err(|(m, e)| context(&load_order[m], e))?;
         for (idx, job) in iter {
             let shard = decode(idx, job, &mut scratch).map_err(|e| context(&load_order[idx], e))?;
             acc.merge_range(
                 true,
                 RangeArena::from_single(idx, shard, is_dirty),
                 &mut buf,
-                is_dirty,
             )
             .map_err(|(m, e)| context(&load_order[m], e))?;
         }
@@ -720,7 +719,8 @@ pub(super) fn load_and_merge_ranges_with_dirty<J: Send>(
             decl_origins: acc.decl_origins,
             demoted_theorems: acc.demoted_theorems,
             dirty_decl_names: acc.dirty_decl_names,
-            cached_slot_upgraded_by_dirty: acc.cached_slot_upgraded_by_dirty,
+            needs_full_cached_theorems: acc.needs_full_cached_theorems,
+            has_cross_module_axiom_collision: acc.has_cross_module_axiom_collision,
         });
     }
 
@@ -922,9 +922,7 @@ pub(super) fn load_and_merge_ranges_with_dirty<J: Send>(
                 mut left,
                 right,
             } => {
-                let res = left
-                    .merge_range(false, *right, buf, is_dirty)
-                    .map(|()| left);
+                let res = left.merge_range(false, *right, buf).map(|()| left);
                 finish_task(left_idx, end_idx, res, &mut task_guard);
             }
         }
@@ -1027,9 +1025,7 @@ pub(super) fn load_and_merge_ranges_with_dirty<J: Send>(
                                 final_acc.insert(RangeArena::with_capacity(0, caps))
                             }
                         };
-                        if let Err((mod_idx, err)) =
-                            acc.merge_range(true, *range, &mut main_buf, is_dirty)
-                        {
+                        if let Err((mod_idx, err)) = acc.merge_range(true, *range, &mut main_buf) {
                             let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
                             p.aborted = true;
                             cv.notify_all();
@@ -1086,7 +1082,8 @@ pub(super) fn load_and_merge_ranges_with_dirty<J: Send>(
         decl_origins: acc.decl_origins,
         demoted_theorems: acc.demoted_theorems,
         dirty_decl_names: acc.dirty_decl_names,
-        cached_slot_upgraded_by_dirty: acc.cached_slot_upgraded_by_dirty,
+        needs_full_cached_theorems: acc.needs_full_cached_theorems,
+        has_cross_module_axiom_collision: acc.has_cross_module_axiom_collision,
     })
 }
 

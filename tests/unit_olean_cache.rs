@@ -2,6 +2,7 @@
 
 mod common;
 
+use common::kproof::KProofBuilder;
 use common::olean::{OleanBuilder, BASE_ADDR};
 use common::temp_dir::TempDir;
 use std::fs::{self, FileTimes};
@@ -1032,5 +1033,711 @@ fn olean_cache_ill_typed_private_proof_and_server_sidecar_and_kernel_subset_api(
     assert!(
         matches!(out_bad, KernelOutcome::Rejected(_)),
         "expected Rejected for ill-typed dirty theorem, got {out_bad:?}"
+    );
+}
+
+/// Build an `.olean` v2 module where axioms and theorems have type `MyFalse := ∀ (p : Prop), p`
+/// (zero-axiom Church `False : Prop`).
+/// - `axioms`: names of `axiom <name> : ∀ (p : Prop), p`.
+/// - `theorems`: `(name, val_const)` declaring `theorem <name> : (∀ (p : Prop), p) := <val_const>`.
+fn build_church_false_olean(
+    imports: &[&str],
+    axioms: &[&str],
+    theorems: &[(&str, &str)],
+) -> Vec<u8> {
+    let mut b = OleanBuilder::new();
+    let mut imp_items = Vec::new();
+    for imp in imports {
+        let n = b.name(imp.split('.'));
+        imp_items.push(b.ctor(0, &[n], &[0, 1, 0]));
+    }
+    let imports_arr = b.array(&imp_items);
+    let sort_prop = b.ctor(3, &[1], &[0; 8]); // Sort 0 (Prop)
+    let bvar0 = b.ctor(0, &[1], &[0; 8]); // BVar 0
+    let binder_p = b.name(["p"]);
+    let church_false = b.ctor(7, &[binder_p, sort_prop, bvar0], &[0; 9]); // ∀ p : Prop, p
+
+    let mut names_vec = Vec::new();
+    let mut consts_vec = Vec::new();
+
+    for &ax_name in axioms {
+        let name = b.name(ax_name.split('.'));
+        let common = b.ctor(0, &[name, 1, church_false], &[]);
+        let val = b.ctor(0, &[common], &[0]);
+        let wrapper = b.ctor(0, &[val], &[]);
+        names_vec.push(name);
+        consts_vec.push(wrapper);
+    }
+
+    for &(thm_name, val_const) in theorems {
+        let name = b.name(thm_name.split('.'));
+        let val_n = b.name(val_const.split('.'));
+        let val = b.ctor(4, &[val_n, 1], &[0; 8]);
+        let all = b.ctor(1, &[name, 1], &[]);
+        let common = b.ctor(0, &[name, 1, church_false], &[]);
+        let thm_val = b.ctor(0, &[common, val, all], &[]);
+        let wrapper = b.ctor(2, &[thm_val], &[]);
+        names_vec.push(name);
+        consts_vec.push(wrapper);
+    }
+
+    let names = b.array(&names_vec);
+    let constants = b.array(&consts_vec);
+    let empty = b.array(&[]);
+    let root = b.ctor(0, &[imports_arr, names, constants, empty, empty], &[1]);
+    b.0[88..96].copy_from_slice(&root.to_le_bytes());
+    b.0
+}
+
+#[test]
+fn olean_cache_p0_1_circular_false_via_demoted_theorems_rejected() {
+    let tmp = TempDir::new("cache-p0-1");
+    let lib = tmp.path().join("lib");
+    let cache = tmp.path().join("cache");
+
+    // ModA: `axiom T : False`, `theorem U : False := T` (valid standalone).
+    let mod_a = build_church_false_olean(&[], &["T"], &[("U", "T")]);
+    // ModB: `axiom U : False`, `theorem T : False := U` (valid standalone).
+    let mod_b = build_church_false_olean(&[], &["U"], &[("T", "U")]);
+    // ModC: imports ModA & ModB and claims `theorem boom : False := U` (circular False!).
+    let mod_c = build_church_false_olean(&["ModA", "ModB"], &[], &[("boom", "U")]);
+
+    write_module_bytes(&lib, "ModA", "olean", &mod_a);
+    write_module_bytes(&lib, "ModB", "olean", &mod_b);
+    write_module_bytes(&lib, "ModC", "olean", &mod_c);
+
+    let lp = lib.to_str().unwrap();
+    let cd = cache.to_str().unwrap();
+
+    // 1. Independently verify and cache ModA and ModB under --strict-arena.
+    let out_a = run_sieve(&[
+        "--olean",
+        "ModA",
+        "--lean-path",
+        lp,
+        "--strict-arena",
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(
+        out_a.status.code(),
+        Some(0),
+        "ModA failed: {}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+    let out_b = run_sieve(&[
+        "--olean",
+        "ModB",
+        "--lean-path",
+        lp,
+        "--strict-arena",
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(
+        out_b.status.code(),
+        Some(0),
+        "ModB failed: {}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    assert_eq!(count_certs(&cache), 2);
+
+    // 2. Dirty ModC importing BOTH cached ModA and cached ModB MUST REJECT (exit 1) and
+    //    write ZERO new certs — never bypass cycle detection or hide real axioms!
+    let out_c = run_sieve(&[
+        "--olean",
+        "ModC",
+        "--lean-path",
+        lp,
+        "--strict-arena",
+        "--allowed-axioms",
+        "",
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(
+        out_c.status.code(),
+        Some(1),
+        "circular False proof via cached ModA + cached ModB + dirty ModC MUST be REJECTED; stderr: {}",
+        String::from_utf8_lossy(&out_c.stderr)
+    );
+    assert_eq!(
+        count_certs(&cache),
+        2,
+        "rejected ModC must NOT write any cert"
+    );
+    assert!(
+        find_module_cert(&cache, "ModC").is_none(),
+        "ModC cert must not exist"
+    );
+
+    // 3. Multi-root `--olean ModA --olean ModB` with both cached MUST also REJECT and write 0 ccerts!
+    let out_ab = run_sieve(&[
+        "--olean",
+        "ModA",
+        "--olean",
+        "ModB",
+        "--lean-path",
+        lp,
+        "--strict-arena",
+        "--allowed-axioms",
+        "",
+        "--olean-cache",
+        cd,
+    ]);
+    assert_eq!(
+        out_ab.status.code(),
+        Some(1),
+        "multi-root cached ModA + ModB cycle MUST be REJECTED"
+    );
+    assert_eq!(count_certs(&cache), 2);
+
+    // 4. Cached ModA + dirty ModB + dirty ModC (remove ModB cert) MUST also REJECT!
+    fs::remove_file(find_module_cert(&cache, "ModB").expect("ModB cert")).unwrap();
+    let out_c_mixed = run_sieve(&[
+        "--olean",
+        "ModC",
+        "--lean-path",
+        lp,
+        "--strict-arena",
+        "--allowed-axioms",
+        "",
+        "--olean-cache",
+        cd,
+    ]);
+    assert_eq!(
+        out_c_mixed.status.code(),
+        Some(1),
+        "cached ModA + dirty ModB + dirty ModC cycle MUST be REJECTED"
+    );
+    assert_eq!(count_certs(&cache), 1);
+}
+
+#[test]
+fn olean_cache_p0_2_multi_root_kproof_circular_extra_theorem_rejected() {
+    let tmp = TempDir::new("cache-p0-2");
+    let lib = tmp.path().join("lib");
+    let cache = tmp.path().join("cache");
+
+    // Base defines `P : Prop` and `pfP : P`.
+    let base_b = build_rich_olean(&[], &[("P", false, None), ("pfP", false, Some("P"))], &[]);
+    // RootA: `T1 := pfP`, `T2 := T1` (valid acyclic standalone).
+    let root_a = build_rich_olean(&["Base"], &[], &[("T1", "P", "pfP"), ("T2", "P", "T1")]);
+    // RootB: `T2 := pfP`, `T1 := T2` (valid acyclic standalone; combined with RootA forms a
+    // circular extra_theorem cycle `T1 <-> T2`!).
+    let root_b = build_rich_olean(&["Base"], &[], &[("T2", "P", "pfP"), ("T1", "P", "T2")]);
+
+    write_module_bytes(&lib, "Base", "olean", &base_b);
+    write_module_bytes(&lib, "RootA", "olean", &root_a);
+    write_module_bytes(&lib, "RootB", "olean", &root_b);
+
+    // Build a valid `.kproof` overlay declaring `KThm : P := pfP`.
+    let mut kb = KProofBuilder::new();
+    let nm_mod = kb.name_path(&["KMod"]);
+    let nm_p = kb.name_path(&["P"]);
+    let nm_pf = kb.name_path(&["pfP"]);
+    let nm_kthm = kb.name_path(&["KThm"]);
+    let e_p = kb.expr_const(nm_p, &[]);
+    let e_pf = kb.expr_const(nm_pf, &[]);
+    kb.decl_thm(nm_kthm, &[], e_p, e_pf, &[nm_kthm]);
+    let kproof_path = tmp.path().join("overlay.kproof");
+    fs::write(&kproof_path, kb.finish(nm_mod, &[])).unwrap();
+
+    let lp = lib.to_str().unwrap();
+    let cd = cache.to_str().unwrap();
+    let kp = kproof_path.to_str().unwrap();
+
+    // Cache RootA and RootB individually (both valid on their own).
+    assert_eq!(
+        run_sieve(&["--olean", "RootA", "--lean-path", lp, "--olean-cache", cd])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_sieve(&["--olean", "RootB", "--lean-path", lp, "--olean-cache", cd])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(count_certs(&cache), 3);
+
+    // Multi-root `--olean RootA --olean RootB --kproof overlay.kproof --olean-cache` MUST
+    // NOT bypass `validate_extra_theorems_against_arena` & `check_reexport_and_upgrade_cycles`,
+    // MUST REJECT (exit 1), and MUST NOT emit `.ccert`!
+    let out = run_sieve(&[
+        "--olean",
+        "RootA",
+        "--olean",
+        "RootB",
+        "--kproof",
+        kp,
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "multi-root circular extra_theorem with --kproof MUST be REJECTED; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        count_certs(&cache),
+        3,
+        "rejected multi-root base must NOT emit a .ccert"
+    );
+}
+
+#[test]
+fn olean_cache_p0_3_cold_lazy_proofs_cross_module_upgrade_never_emits_standalone_cert() {
+    let tmp = TempDir::new("cache-p0-3");
+    let lib = tmp.path().join("lib");
+    let cache = tmp.path().join("cache");
+
+    // ModA declares `axiom X : False`.
+    let mod_a = build_church_false_olean(&[], &["X"], &[]);
+    // ModB imports ModA, declares `axiom pfB : False`, and upgrades `X` to `theorem X := pfB`.
+    let mod_b = build_church_false_olean(&["ModA"], &["pfB"], &[("X", "pfB")]);
+
+    write_module_bytes(&lib, "ModA", "olean", &mod_a);
+    write_module_bytes(&lib, "ModB", "olean", &mod_b);
+
+    let lp = lib.to_str().unwrap();
+    let cd = cache.to_str().unwrap();
+
+    // 1. Cold `--lazy-proofs --olean-cache` on ModB succeeds, but MUST NOT emit standalone ModA.cert!
+    let out_lazy = run_sieve(&[
+        "--olean",
+        "ModB",
+        "--lean-path",
+        lp,
+        "--lazy-proofs",
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(
+        out_lazy.status.code(),
+        Some(0),
+        "ModB lazy failed: {}",
+        String::from_utf8_lossy(&out_lazy.stderr)
+    );
+    assert!(
+        find_module_cert(&cache, "ModA").is_none(),
+        "cold --lazy-proofs with cross-module Axiom->Theorem upgrade must NEVER emit standalone ModA.cert"
+    );
+
+    // 2. Subsequent standalone `--olean ModA --allowed-axioms "" --olean-cache` MUST REJECT ModA!
+    let out_a = run_sieve(&[
+        "--olean",
+        "ModA",
+        "--lean-path",
+        lp,
+        "--allowed-axioms",
+        "",
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(
+        out_a.status.code(),
+        Some(1),
+        "standalone ModA MUST be REJECTED under --allowed-axioms \"\" (uses axiom X); stderr: {}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+
+    // 3. Direct check that `populate_plan_hashes_from_digests` fails closed on load_order or
+    //    imports mismatch!
+    use sieve::kernel::{CheckPolicy, KERNEL_FEATURE_PROFILE};
+    use sieve::parse::olean_cache::{
+        plan_cached_closure, populate_plan_hashes_from_digests, OleanCacheKeyConfig,
+        OleanCacheStore,
+    };
+    use sieve::parse::olean_loader::{LoadOptions, LoadedInputDigest, OleanSearchPath};
+
+    let fresh_store = OleanCacheStore::new(tmp.path().join("fresh_cache"));
+    let search = OleanSearchPath::new(vec![lib.clone()]);
+    let key_cfg = OleanCacheKeyConfig {
+        policy: CheckPolicy::OleanLibrary,
+        public_only: false,
+        verify_builtins: false,
+        strict_toolchain: true,
+        verify_cache_rate: 0,
+        kernel_feature_profile: KERNEL_FEATURE_PROFILE,
+        builtins_audit_compiled: true,
+    };
+    let mut plan = plan_cached_closure(
+        &search,
+        &["ModB"],
+        LoadOptions::default(),
+        key_cfg,
+        &fresh_store,
+        1,
+    )
+    .expect("plan ModB");
+    let digests = vec![
+        LoadedInputDigest {
+            module: "ModA".to_string(),
+            kind: "olean",
+            ext: "olean",
+            bytes: mod_a.len() as u64,
+            sha256: sieve::receipt::sha256_hex(&mod_a),
+        },
+        LoadedInputDigest {
+            module: "ModB".to_string(),
+            kind: "olean",
+            ext: "olean",
+            bytes: mod_b.len() as u64,
+            sha256: sieve::receipt::sha256_hex(&mod_b),
+        },
+    ];
+    // Wrong load_order -> fails closed (false).
+    assert!(!populate_plan_hashes_from_digests(
+        &mut plan,
+        &digests,
+        &["ModB".to_string(), "ModA".to_string()],
+        &[vec![], vec!["ModA".to_string()]],
+    ));
+    // Wrong direct imports -> fails closed (false).
+    assert!(!populate_plan_hashes_from_digests(
+        &mut plan,
+        &digests,
+        &["ModA".to_string(), "ModB".to_string()],
+        &[vec![], vec![]],
+    ));
+    // Exact match -> succeeds (true).
+    assert!(populate_plan_hashes_from_digests(
+        &mut plan,
+        &digests,
+        &["ModA".to_string(), "ModB".to_string()],
+        &[vec![], vec!["ModA".to_string()]],
+    ));
+}
+
+#[test]
+fn olean_cache_p0_4_verify_caches_declines_on_warm_cache_and_profile_folded() {
+    use sieve::kernel::{KERNEL_FEATURE_PROFILE, VERIFY_CACHES_COMPILED};
+    use sieve::parse::olean_cache::cache_binary_fingerprint_sha256;
+
+    assert!(KERNEL_FEATURE_PROFILE.contains("minimal-tcb="));
+    assert!(KERNEL_FEATURE_PROFILE.contains("accel-vm="));
+    assert!(KERNEL_FEATURE_PROFILE.contains("verify-caches="));
+    let fp = cache_binary_fingerprint_sha256().expect("binary fingerprint available");
+    assert_ne!(fp, [0u8; 32]);
+
+    let tmp = TempDir::new("cache-p0-4");
+    let lib = tmp.path().join("lib");
+    let cache = tmp.path().join("cache");
+    let m = build_rich_olean(
+        &[],
+        &[("P", false, None), ("pfP", false, Some("P"))],
+        &[("SafeThm", "P", "pfP")],
+    );
+    write_module_bytes(&lib, "SafeMod", "olean", &m);
+    let lp = lib.to_str().unwrap();
+    let cd = cache.to_str().unwrap();
+
+    // Warm the cache cleanly.
+    assert_eq!(
+        run_sieve(&["--olean", "SafeMod", "--lean-path", lp, "--olean-cache", cd])
+            .status
+            .code(),
+        Some(0)
+    );
+    let warm = run_sieve(&[
+        "--olean",
+        "SafeMod",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--stats",
+    ]);
+    assert_eq!(warm.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&warm.stderr).contains("olean_cache: hits=1 misses=0"));
+
+    // On a non-`verify-caches` build, `--verify-caches` and `--verify-sample` MUST return
+    // DECLINED (exit 2) even on a 100% warm cache!
+    if !VERIFY_CACHES_COMPILED {
+        let out_vc = run_sieve(&[
+            "--olean",
+            "SafeMod",
+            "--lean-path",
+            lp,
+            "--olean-cache",
+            cd,
+            "--verify-caches",
+        ]);
+        assert_eq!(
+            out_vc.status.code(),
+            Some(2),
+            "--verify-caches on warm cache must DECLINE (exit 2) without --features verify-caches"
+        );
+        let out_vs = run_sieve(&[
+            "--olean",
+            "SafeMod",
+            "--lean-path",
+            lp,
+            "--olean-cache",
+            cd,
+            "--verify-sample",
+            "10",
+        ]);
+        assert_eq!(
+            out_vs.status.code(),
+            Some(2),
+            "--verify-sample on warm cache must DECLINE (exit 2) without --features verify-caches"
+        );
+    }
+}
+
+#[test]
+fn olean_cache_p1_p2_extra_theorem_sorry_warm_lazy_snapshot_and_safe_checked() {
+    let tmp = TempDir::new("cache-p1-p2");
+    let lib = tmp.path().join("lib");
+    let cache = tmp.path().join("cache");
+
+    // 1. P1-3: `sorry_declarations` on `extra_theorems` targeting a CLEAN cached module.
+    //    Base proves `CleanT : P := pfP` (zero sorry!).
+    //    DirtyReexp imports Base and re-exports `CleanT : P := sorryAx` (extra_theorem with sorry!).
+    let base_b = build_rich_olean(
+        &[],
+        &[
+            ("P", false, None),
+            ("pfP", false, Some("P")),
+            ("sorryAx", false, Some("P")),
+        ],
+        &[("CleanT", "P", "pfP")],
+    );
+    let dirty_reexp = build_rich_olean(&["Base"], &[], &[("CleanT", "P", "sorryAx")]);
+    write_module_bytes(&lib, "Base", "olean", &base_b);
+    write_module_bytes(&lib, "DirtyReexp", "olean", &dirty_reexp);
+
+    let lp = lib.to_str().unwrap();
+    let cd = cache.to_str().unwrap();
+
+    // Populate clean Base.cert first.
+    let out_base = run_sieve(&[
+        "--olean",
+        "Base",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--json",
+    ]);
+    assert_eq!(out_base.status.code(), Some(0));
+    assert_eq!(
+        extract_json_str_array(
+            &String::from_utf8_lossy(&out_base.stdout),
+            "sorry_declarations"
+        ),
+        "[]"
+    );
+
+    // Partial hit on DirtyReexp (Base cached, DirtyReexp dirty) -> MUST report CleanT in sorry_declarations!
+    let out_reexp_partial = run_sieve(&[
+        "--olean",
+        "DirtyReexp",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(out_reexp_partial.status.code(), Some(0));
+    let sorries_partial = extract_json_str_array(
+        &String::from_utf8_lossy(&out_reexp_partial.stdout),
+        "sorry_declarations",
+    );
+    assert!(
+        sorries_partial.contains("CleanT"),
+        "partial hit extra_theorem sorry must be reported, got {sorries_partial}"
+    );
+
+    // Warm hit on DirtyReexp -> MUST STILL report CleanT in sorry_declarations (not dropped)!
+    let out_reexp_warm = run_sieve(&[
+        "--olean",
+        "DirtyReexp",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(out_reexp_warm.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&out_reexp_warm.stderr).contains("olean_cache: hits=2 misses=0")
+    );
+    let sorries_warm = extract_json_str_array(
+        &String::from_utf8_lossy(&out_reexp_warm.stdout),
+        "sorry_declarations",
+    );
+    assert!(
+        sorries_warm.contains("CleanT"),
+        "warm hit extra_theorem sorry must NOT be dropped, got {sorries_warm}"
+    );
+
+    // Innocent Base.cert MUST remain clean (`sorry_declarations == []`).
+    let out_base_again = run_sieve(&[
+        "--olean",
+        "Base",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--json",
+    ]);
+    assert_eq!(out_base_again.status.code(), Some(0));
+    assert_eq!(
+        extract_json_str_array(
+            &String::from_utf8_lossy(&out_base_again.stdout),
+            "sorry_declarations"
+        ),
+        "[]"
+    );
+
+    // 2. P1-5: Warm `--lazy-proofs --olean-cache --snapshot-out` MUST write a valid full v2
+    //    snapshot (NOT a broken legacy v1 lazy snapshot refusing `--allowed-axioms` / `--kproof`)!
+    let clean_mod = build_rich_olean(
+        &[],
+        &[("P", false, None), ("pfP", false, Some("P"))],
+        &[("RootThm", "P", "pfP")],
+    );
+    write_module_bytes(&lib, "CleanRoot", "olean", &clean_mod);
+    let lazy_cache = tmp.path().join("lazy_snap_cache");
+    let lcd = lazy_cache.to_str().unwrap();
+
+    // Cold populate via --lazy-proofs.
+    assert_eq!(
+        run_sieve(&[
+            "--olean",
+            "CleanRoot",
+            "--lean-path",
+            lp,
+            "--lazy-proofs",
+            "--olean-cache",
+            lcd,
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+
+    // Warm run with --lazy-proofs --olean-cache --snapshot-out.
+    let snap_path = tmp.path().join("warm_lazy.flksnap");
+    let out_snap = run_sieve(&[
+        "--olean",
+        "CleanRoot",
+        "--lean-path",
+        lp,
+        "--lazy-proofs",
+        "--olean-cache",
+        lcd,
+        "--snapshot-out",
+        snap_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        out_snap.status.code(),
+        Some(0),
+        "warm lazy snapshot failed: {}",
+        String::from_utf8_lossy(&out_snap.stderr)
+    );
+    // P2-3: safe_checked must be 3 (not 0) even though --snapshot-out disabled Case A!
+    let snap_json = String::from_utf8_lossy(&out_snap.stdout);
+    assert!(
+        snap_json.contains("\"safe_checked\": 3"),
+        "expected safe_checked: 3 on warm --snapshot-out, got: {snap_json}"
+    );
+
+    // Re-load warm snapshot with `--allowed-axioms` AND `--check-axioms-of` -> MUST succeed (not
+    // fail with SNAPSHOT_LAZY_UNSUPPORTED_WITH_AXIOM_AUDIT)!
+    let out_snap_audit = run_sieve(&[
+        "--snapshot-in",
+        snap_path.to_str().unwrap(),
+        "--allowed-axioms",
+        "P,pfP",
+        "--check-axioms-of",
+        "RootThm",
+    ]);
+    assert_eq!(
+        out_snap_audit.status.code(),
+        Some(0),
+        "warm lazy snapshot must support --allowed-axioms / --check-axioms-of; stderr: {}",
+        String::from_utf8_lossy(&out_snap_audit.stderr)
+    );
+
+    // Re-load warm snapshot with a valid `--kproof` overlay -> MUST succeed (not fail with
+    // SNAPSHOT_LAZY_UNSUPPORTED_WITH_KPROOF)!
+    let mut kb = KProofBuilder::new();
+    let nm_mod = kb.name_path(&["SnapK"]);
+    let nm_p = kb.name_path(&["P"]);
+    let nm_pf = kb.name_path(&["pfP"]);
+    let nm_kt = kb.name_path(&["K2"]);
+    let e_p = kb.expr_const(nm_p, &[]);
+    let e_pf = kb.expr_const(nm_pf, &[]);
+    kb.decl_thm(nm_kt, &[], e_p, e_pf, &[nm_kt]);
+    let kp2 = tmp.path().join("snap_overlay.kproof");
+    fs::write(&kp2, kb.finish(nm_mod, &[])).unwrap();
+
+    let out_snap_kp = run_sieve(&[
+        "--snapshot-in",
+        snap_path.to_str().unwrap(),
+        "--kproof",
+        kp2.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        out_snap_kp.status.code(),
+        Some(0),
+        "warm lazy snapshot must support --kproof; stderr: {}",
+        String::from_utf8_lossy(&out_snap_kp.stderr)
+    );
+
+    // 3. P2-3: Accurate `safe_checked` (3, not 0) on warm cache when `--check-axioms-of` or
+    //    `--receipt-out` disables Case A!
+    let out_check_of = run_sieve(&[
+        "--olean",
+        "CleanRoot",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        lcd,
+        "--check-axioms-of",
+        "RootThm",
+        "--json",
+    ]);
+    assert_eq!(out_check_of.status.code(), Some(0));
+    let co_json = String::from_utf8_lossy(&out_check_of.stdout);
+    assert!(
+        co_json.contains("\"safe_checked\": 3"),
+        "expected safe_checked: 3 on warm --check-axioms-of, got: {co_json}"
+    );
+
+    let receipt_path = tmp.path().join("warm_receipt.json");
+    let out_receipt = run_sieve(&[
+        "--olean",
+        "CleanRoot",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        lcd,
+        "--receipt-out",
+        receipt_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(out_receipt.status.code(), Some(0));
+    let rc_json = String::from_utf8_lossy(&out_receipt.stdout);
+    assert!(
+        rc_json.contains("\"safe_checked\": 3"),
+        "expected safe_checked: 3 on warm --receipt-out, got: {rc_json}"
     );
 }

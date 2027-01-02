@@ -500,8 +500,8 @@ pub(super) fn merge_reexports_range(
     deferred: &mut Vec<DeferredPropCheck>,
     upgraded_from_axiom: &mut Vec<DeferredPropCheck>,
     demoted_theorems: &FxHashSet<NameId>,
-    is_dirty_module: Option<&[bool]>,
-    cached_slot_upgraded_by_dirty: &mut bool,
+    needs_full_cached_theorems: &mut bool,
+    has_cross_module_axiom_collision: &mut bool,
 ) -> std::result::Result<usize, (usize, KernelError)> {
     let end = a.num_decls();
     if (start..end).all(|i| a.get_decl_id(a.decls[i].name()) == Some(DeclId(i as u32))) {
@@ -528,7 +528,10 @@ pub(super) fn merge_reexports_range(
             write += 1;
         } else if !demoted_theorems.is_empty() && demoted_theorems.contains(&name) {
             // One or both entries come from a verified cached module whose `Decl::Theorem`
-            // proof body was elided to a safe `Decl::Axiom` stub.
+            // proof body was elided to a safe `Decl::Axiom` stub. Any cross-module collision
+            // touching a demoted theorem (whether cached<->cached, cached<->dirty, or
+            // dirty<->cached) MUST fail closed and trigger a full re-decode with all theorem
+            // bodies present so mutual `Axiom <-> Theorem` cycles and real axioms cannot hide.
             match (&a.decls[first], &a.decls[read]) {
                 (
                     Decl::Axiom {
@@ -543,6 +546,7 @@ pub(super) fn merge_reexports_range(
                         ..
                     },
                 ) if p == q && expr_eq(a, *first_ty, *read_ty) => {
+                    *needs_full_cached_theorems = true;
                     let extra = a.decls[read].clone();
                     let mut extras = std::mem::take(&mut a.extra_theorems);
                     push_extra_theorem_dedup(a, &mut extras, &extra);
@@ -562,7 +566,9 @@ pub(super) fn merge_reexports_range(
                         ..
                     },
                 ) if p == q && expr_eq(a, *first_ty, *read_ty) => {
-                    // Both stubs represent the same verified theorem signature.
+                    // Fail closed: one side may be a real `Axiom` colliding with a demoted
+                    // theorem stub from another module.
+                    *needs_full_cached_theorems = true;
                 }
                 (
                     Decl::Theorem {
@@ -577,7 +583,8 @@ pub(super) fn merge_reexports_range(
                         ..
                     },
                 ) if p == q && expr_eq(a, *first_ty, *read_ty) => {
-                    // Already represented by the full theorem in `first`.
+                    // Fail closed: `read` may be a demoted theorem with a different proof body.
+                    *needs_full_cached_theorems = true;
                 }
                 _ => {
                     return Err((
@@ -591,18 +598,13 @@ pub(super) fn merge_reexports_range(
                 && matches!(a.decls[read], Decl::Theorem { .. });
             if is_axiom_upgrade {
                 cross_module_upgrades += 1;
+                *needs_full_cached_theorems = true;
+                *has_cross_module_axiom_collision = true;
                 let first_mod = if first < start {
                     origin_of(dst_origins, first)
                 } else {
                     origin_of(src_origins, first - start)
                 };
-                if let Some(dirty_flags) = is_dirty_module {
-                    if dirty_flags.get(read_mod).copied().unwrap_or(false)
-                        && !dirty_flags.get(first_mod).copied().unwrap_or(true)
-                    {
-                        *cached_slot_upgraded_by_dirty = true;
-                    }
-                }
                 if !dst_is_global_prefix {
                     upgraded_from_axiom.push(DeferredPropCheck {
                         name,
@@ -614,6 +616,18 @@ pub(super) fn merge_reexports_range(
             a.decls.swap(first, read);
         } else if subsumes(a, &a.decls[first], &a.decls[read], read) {
             // Subsumed (identical proof body, theorem subsuming axiom, or matching Prop axiom).
+            match (&a.decls[first], &a.decls[read]) {
+                (Decl::Theorem { .. }, Decl::Axiom { .. }) => {
+                    *has_cross_module_axiom_collision = true;
+                    if !demoted_theorems.is_empty() {
+                        *needs_full_cached_theorems = true;
+                    }
+                }
+                (Decl::Axiom { .. }, Decl::Axiom { .. }) => {
+                    *has_cross_module_axiom_collision = true;
+                }
+                _ => {}
+            }
         } else if same_theorem_signature(a, &a.decls[first], &a.decls[read]) {
             let extra = a.decls[read].clone();
             let mut extras = std::mem::take(&mut a.extra_theorems);
@@ -641,6 +655,7 @@ pub(super) fn merge_reexports_range(
                         && check_prop_cheap(a, *ty, read) == PropCheck::UnknownHead
                 );
             if defer_axiom {
+                *has_cross_module_axiom_collision = true;
                 deferred.push(DeferredPropCheck {
                     name,
                     ty: decl_type(&a.decls[read]),

@@ -22,11 +22,11 @@
 //!   preventing cross-root duplicate-constant conflicts from bypassing merge reconciliation.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -48,7 +48,8 @@ use super::{load_olean_into_arena_with_options, lower_private_parts_with_options
 use crate::arena::intern::GlobalArena;
 use crate::axiom_audit::{collect_sorry_declarations_with_lazy_and_seeds, LazyAxiomTracker};
 use crate::fs_safe::{
-    create_atomic_temp_file, open_regular_file_nofollow, read_open_regular_file_bounded,
+    create_atomic_temp_file, open_regular_file_follow_symlinks, open_regular_file_nofollow,
+    read_open_regular_file_bounded,
 };
 use crate::kernel::CheckPolicy;
 use crate::receipt::is_compiler_trust_axiom;
@@ -69,6 +70,7 @@ const MAX_CERT_STRING_BYTES: usize = 65_536;
 const CERT_FIXED_HEADER_LEN: usize = 154;
 const CERT_TRAILER_LEN: usize = 32;
 const MAX_RETAINED_HASH_BUF_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SELF_EXE_HASH_BYTES: u64 = 512 * 1024 * 1024;
 
 const FLAG_PUBLIC_ONLY: u8 = 1 << 0;
 const FLAG_VERIFY_BUILTINS: u8 = 1 << 1;
@@ -90,6 +92,61 @@ fn cache_build_fingerprint() -> (&'static str, &'static str) {
     (version, git_rev)
 }
 
+fn compute_binary_build_fingerprint() -> (bool, [u8; 32]) {
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Ok((mut file, meta)) = open_regular_file_follow_symlinks(&exe_path, "cache_io") {
+            if meta.len() > 0 && meta.len() <= MAX_SELF_EXE_HASH_BYTES {
+                let mut hasher = Sha256::new();
+                let mut buf = vec![0u8; 65_536];
+                let mut total = 0u64;
+                let mut ok = true;
+                loop {
+                    match file.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            total = total.saturating_add(n as u64);
+                            if total > MAX_SELF_EXE_HASH_BYTES {
+                                ok = false;
+                                break;
+                            }
+                            hasher.update(&buf[..n]);
+                        }
+                        Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && total > 0 {
+                    return (true, hasher.finalize());
+                }
+            }
+        }
+    }
+    // Fail-closed ephemeral nonce if the running binary cannot be read/hashed: prevents
+    // trusting stale certs across unknown binary versions and skips persisting un-reusable certs.
+    let mut h = Sha256::new();
+    h.update(b"sieve-ephemeral-exe-fallback-v1\0");
+    h.update(&std::process::id().to_le_bytes());
+    if let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        h.update(&dur.as_nanos().to_le_bytes());
+    }
+    (false, h.finalize())
+}
+
+fn binary_build_fingerprint() -> (bool, [u8; 32]) {
+    static FINGERPRINT: OnceLock<(bool, [u8; 32])> = OnceLock::new();
+    *FINGERPRINT.get_or_init(compute_binary_build_fingerprint)
+}
+
+/// Cryptographic SHA-256 digest of the currently executing binary (zero `build.rs`, zero
+/// external dependencies), or `None` if the executable could not be read (fail-closed mode).
+pub fn cache_binary_fingerprint_sha256() -> Option<[u8; 32]> {
+    let (stable, digest) = binary_build_fingerprint();
+    stable.then_some(digest)
+}
+
 /// Policy and mode bits folded into every `.olean` cache Merkle digest.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OleanCacheKeyConfig {
@@ -98,9 +155,19 @@ pub struct OleanCacheKeyConfig {
     pub verify_builtins: bool,
     pub strict_toolchain: bool,
     pub verify_cache_rate: u32,
+    pub kernel_feature_profile: &'static str,
+    pub builtins_audit_compiled: bool,
 }
 
 impl OleanCacheKeyConfig {
+    /// Canonical combined feature profile string folded into Merkle keys and verified on cert decode.
+    pub fn canonical_feature_profile(self) -> String {
+        format!(
+            "{};builtins-audit={}",
+            self.kernel_feature_profile, self.builtins_audit_compiled
+        )
+    }
+
     #[inline]
     fn policy_tag(self) -> u8 {
         match self.policy {
@@ -134,7 +201,13 @@ impl OleanCacheKeyConfig {
     }
 
     #[inline]
-    fn from_tags(policy_tag: u8, flags: u8, verify_cache_rate: u32) -> Option<Self> {
+    fn from_tags(
+        policy_tag: u8,
+        flags: u8,
+        verify_cache_rate: u32,
+        kernel_feature_profile: &'static str,
+        builtins_audit_compiled: bool,
+    ) -> Option<Self> {
         if (flags & !(FLAG_PUBLIC_ONLY | FLAG_VERIFY_BUILTINS | FLAG_STRICT_TOOLCHAIN)) != 0 {
             return None;
         }
@@ -145,6 +218,8 @@ impl OleanCacheKeyConfig {
             verify_builtins: (flags & FLAG_VERIFY_BUILTINS) != 0,
             strict_toolchain: (flags & FLAG_STRICT_TOOLCHAIN) != 0,
             verify_cache_rate,
+            kernel_feature_profile,
+            builtins_audit_compiled,
         })
     }
 }
@@ -176,11 +251,15 @@ pub fn compute_module_merkle(
     direct_imports: &[(&str, [u8; 32])],
 ) -> [u8; 32] {
     let (pkg_version, git_rev) = cache_build_fingerprint();
+    let (_stable, exe_sha256) = binary_build_fingerprint();
     let mut h = Sha256::new();
     h.update(MERKLE_DOMAIN_MODULE_V1);
     h.update(&OLEAN_CACHE_SCHEMA_VERSION.to_le_bytes());
     hash_len_prefixed_str(&mut h, pkg_version);
     hash_len_prefixed_str(&mut h, git_rev);
+    h.update(&exe_sha256);
+    hash_len_prefixed_str(&mut h, key_cfg.kernel_feature_profile);
+    h.update(&[u8::from(key_cfg.builtins_audit_compiled)]);
     h.update(&[key_cfg.policy_tag(), key_cfg.flags_byte()]);
     h.update(&key_cfg.verify_cache_rate.to_le_bytes());
     hash_len_prefixed_str(&mut h, module_name);
@@ -216,11 +295,15 @@ pub fn compute_closure_merkle(
     roots: &[(&str, [u8; 32])],
 ) -> [u8; 32] {
     let (pkg_version, git_rev) = cache_build_fingerprint();
+    let (_stable, exe_sha256) = binary_build_fingerprint();
     let mut h = Sha256::new();
     h.update(MERKLE_DOMAIN_CLOSURE_V1);
     h.update(&OLEAN_CACHE_SCHEMA_VERSION.to_le_bytes());
     hash_len_prefixed_str(&mut h, pkg_version);
     hash_len_prefixed_str(&mut h, git_rev);
+    h.update(&exe_sha256);
+    hash_len_prefixed_str(&mut h, key_cfg.kernel_feature_profile);
+    h.update(&[u8::from(key_cfg.builtins_audit_compiled)]);
     h.update(&[key_cfg.policy_tag(), key_cfg.flags_byte()]);
     h.update(&key_cfg.verify_cache_rate.to_le_bytes());
 
@@ -357,6 +440,7 @@ pub fn encode_cert(cert: &OleanModuleCert) -> Vec<u8> {
     push_str_list_encoded(&mut out, &cert.transitive_axioms);
     push_str_list_encoded(&mut out, &cert.direct_sorry_decls);
     push_str_list_encoded(&mut out, &cert.transitive_sorry_decls);
+    push_str_encoded(&mut out, &cert.key_cfg.canonical_feature_profile());
 
     let checksum = compute_cert_checksum(&out);
     out.extend_from_slice(&checksum);
@@ -409,7 +493,13 @@ pub fn decode_and_verify_cert(
     let flags = *payload.get(pos)?;
     pos += 1;
     let verify_cache_rate = read_u32_le(payload, &mut pos)?;
-    let key_cfg = OleanCacheKeyConfig::from_tags(policy_tag, flags, verify_cache_rate)?;
+    let key_cfg = OleanCacheKeyConfig::from_tags(
+        policy_tag,
+        flags,
+        verify_cache_rate,
+        expected_cfg.kernel_feature_profile,
+        expected_cfg.builtins_audit_compiled,
+    )?;
     if key_cfg != expected_cfg {
         return None;
     }
@@ -436,6 +526,10 @@ pub fn decode_and_verify_cert(
     let transitive_axioms = read_str_list_encoded(payload, &mut pos)?;
     let direct_sorry_decls = read_str_list_encoded(payload, &mut pos)?;
     let transitive_sorry_decls = read_str_list_encoded(payload, &mut pos)?;
+    let stored_profile = read_str_encoded(payload, &mut pos)?;
+    if stored_profile != expected_cfg.canonical_feature_profile() {
+        return None;
+    }
     if pos != payload.len() {
         return None;
     }
@@ -533,6 +627,9 @@ impl OleanCacheStore {
     /// (safe under concurrent `sieve` processes; self-checksum protects against crash/power loss
     /// without paying multi-second per-file `fsync` stalls across thousands of modules).
     pub fn save_cert_atomic(&self, cert: &OleanModuleCert) -> std::result::Result<(), String> {
+        if !binary_build_fingerprint().0 {
+            return Ok(());
+        }
         let path = self.cert_path(&cert.merkle_digest, cert.is_closure);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
@@ -548,7 +645,7 @@ impl OleanCacheStore {
         certs: &[OleanModuleCert],
         threads: usize,
     ) -> std::result::Result<(), String> {
-        if certs.is_empty() {
+        if certs.is_empty() || !binary_build_fingerprint().0 {
             return Ok(());
         }
         // Pre-create distinct shard directories once to avoid redundant mkdir contention.
@@ -578,28 +675,55 @@ impl OleanCacheStore {
         }
 
         let chunk_len = certs.len().div_ceil(eff);
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(eff);
-            for chunk in certs.chunks(chunk_len) {
-                let store = self;
-                handles.push(scope.spawn(move || -> std::result::Result<(), String> {
-                    for cert in chunk {
-                        let path = store.cert_path(&cert.merkle_digest, cert.is_closure);
-                        let encoded = encode_cert(cert);
-                        write_cache_file_atomic(&path, &encoded)?;
-                    }
-                    Ok(())
-                }));
+        let queue: Mutex<VecDeque<&[OleanModuleCert]>> =
+            Mutex::new(certs.chunks(chunk_len).collect());
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        let run_worker = || loop {
+            if first_err
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+            {
+                break;
             }
-            for h in handles {
-                match h.join() {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => return Err(e),
-                    Err(_) => return Err("cache writer worker thread panicked".to_string()),
+            let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+            let Some(chunk) = next else {
+                break;
+            };
+            for cert in chunk {
+                let path = self.cert_path(&cert.merkle_digest, cert.is_closure);
+                let encoded = encode_cert(cert);
+                if let Err(e) = write_cache_file_atomic(&path, &encoded) {
+                    let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.is_none() {
+                        *slot = Some(e);
+                    }
+                    return;
                 }
             }
-            Ok(())
-        })
+        };
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(eff.saturating_sub(1));
+            for _ in 1..eff {
+                match std::thread::Builder::new().spawn_scoped(scope, run_worker) {
+                    Ok(h) => handles.push(h),
+                    Err(_) => break,
+                }
+            }
+            run_worker();
+            for h in handles {
+                if h.join().is_err() {
+                    let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.is_none() {
+                        *slot = Some("cache writer worker thread panicked".to_string());
+                    }
+                }
+            }
+        });
+        match first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
@@ -616,13 +740,21 @@ fn write_cache_file_atomic(path: &Path, bytes: &[u8]) -> std::result::Result<(),
         ));
     }
     if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        // On Windows, concurrent writers renaming onto an already-present content-addressed cert
-        // may return AlreadyExists/PermissionDenied; tolerate only if target already exists.
+        // On Windows, `fs::rename` does not overwrite an existing file. Only remove and replace
+        // after verifying via `symlink_metadata` (never following symlinks!) that `path` is a
+        // regular file, so corrupted certs still self-heal and symlinks are never followed.
         #[cfg(windows)]
-        if path.is_file() {
-            return Ok(());
+        {
+            if let Ok(meta) = fs::symlink_metadata(path) {
+                if !meta.file_type().is_symlink() && meta.is_file() {
+                    let _ = fs::remove_file(path);
+                    if fs::rename(&tmp_path, path).is_ok() {
+                        return Ok(());
+                    }
+                }
+            }
         }
+        let _ = fs::remove_file(&tmp_path);
         return Err(format!(
             "failed to rename cache cert {} -> {}: {e}",
             tmp_path.display(),
@@ -653,7 +785,7 @@ fn read_exact_into_buf(
         usize::try_from(file_len).map_err(|_| format_error(&format!("{what} length overflow")))?;
     buf.clear();
     if buf.capacity() < len {
-        buf.try_reserve_exact(len - buf.capacity())
+        buf.try_reserve_exact(len)
             .map_err(|_| format_error(&format!("{what} too large")))?;
     }
     buf.resize(len, 0);
@@ -1089,23 +1221,40 @@ pub fn plan_cached_closure(
         } else {
             let chunk_len = n.div_ceil(lookup_threads);
             let mut out: Vec<Option<OleanModuleCert>> = vec![None; n];
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(lookup_threads);
-                for (ci, slice) in out.chunks_mut(chunk_len).enumerate() {
-                    let base = ci * chunk_len;
-                    let merkles = &plan.merkles;
-                    let load_order = &plan.load_order;
-                    handles.push(scope.spawn(move || {
-                        for (off, slot) in slice.iter_mut().enumerate() {
-                            let i = base + off;
-                            *slot = store.load_cert(false, &merkles[i], &load_order[i], key_cfg);
+            {
+                type CertLookupChunk<'a> = (usize, &'a mut [Option<OleanModuleCert>]);
+                let queue: Mutex<VecDeque<CertLookupChunk<'_>>> = Mutex::new(
+                    out.chunks_mut(chunk_len)
+                        .enumerate()
+                        .map(|(ci, slice)| (ci * chunk_len, slice))
+                        .collect(),
+                );
+                let merkles = &plan.merkles;
+                let load_order = &plan.load_order;
+                let run_worker = || loop {
+                    let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                    let Some((base, slice)) = next else {
+                        break;
+                    };
+                    for (off, slot) in slice.iter_mut().enumerate() {
+                        let i = base + off;
+                        *slot = store.load_cert(false, &merkles[i], &load_order[i], key_cfg);
+                    }
+                };
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(lookup_threads.saturating_sub(1));
+                    for _ in 1..lookup_threads {
+                        match std::thread::Builder::new().spawn_scoped(scope, run_worker) {
+                            Ok(h) => handles.push(h),
+                            Err(_) => break,
                         }
-                    }));
-                }
-                for h in handles {
-                    let _ = h.join();
-                }
-            });
+                    }
+                    run_worker();
+                    for h in handles {
+                        let _ = h.join();
+                    }
+                });
+            }
             out
         };
         plan.cached_certs = certs;
@@ -1149,7 +1298,8 @@ pub struct IncrementalArenaMeta {
     pub decl_origin_by_name: FxHashMap<NameId, usize>,
     pub demoted_theorems: FxHashSet<NameId>,
     pub dirty_decl_names: FxHashSet<NameId>,
-    pub cached_slot_upgraded_by_dirty: bool,
+    pub needs_full_cached_theorems: bool,
+    pub has_cross_module_axiom_collision: bool,
     pub cross_module_upgrades: usize,
 }
 
@@ -1158,7 +1308,10 @@ pub struct IncrementalArenaMeta {
 ///   tracked safe stubs (`skip_theorem_bodies_for_cached = true`), cutting decode time & RSS;
 /// - Dirty modules (`!plan.is_cached[i]`) always decode 100% of declarations and proof bodies;
 /// - On completely cold caches (`!plan.was_populated`), computes exact SHA-256 part hashes
-///   inline during decode (zero second file read!) and finalizes `plan.merkles`.
+///   inline during decode (zero second file read!) and finalizes `plan.merkles`;
+/// - On populated caches (`part_hashes` already recorded during discovery), ALWAYS verifies
+///   exact SHA-256 content equality of every re-read `.olean`/`.olean.server`/`.olean.private`
+///   buffer against `plan.modules[idx].part_hashes` to defeat same-size/same-mtime TOCTOU races.
 pub fn load_cached_closure_arena(
     plan: &mut OleanCachePlan,
     skip_theorem_bodies_for_cached: bool,
@@ -1169,13 +1322,15 @@ pub fn load_cached_closure_arena(
     let threads = clamp_loader_threads(num_threads);
     let n = plan.modules.len();
     let public_only = plan.key_cfg.public_only;
-    let need_inline_hash = !plan.was_populated;
+    let need_inline_hash =
+        !plan.was_populated || plan.modules.iter().any(|m| m.part_hashes.is_none());
     let is_dirty: Vec<bool> = plan.is_cached.iter().map(|&c| !c).collect();
 
     struct LoadJob {
         path: PathBuf,
         meta: Metadata,
         sidecar: SidecarExpectation,
+        expected_hashes: Option<ModulePartHashes>,
         total_bytes: u64,
         skip_theorems: bool,
     }
@@ -1208,6 +1363,7 @@ pub fn load_cached_closure_arena(
                 import_flags: m.meta.import_flags,
             },
             sidecar: m.sidecar.clone(),
+            expected_hashes: m.part_hashes,
             total_bytes: m.total_bytes,
             skip_theorems,
         });
@@ -1266,18 +1422,25 @@ pub fn load_cached_closure_arena(
                         "public module metadata changed between discovery and decode",
                     ));
                 }
-                if let Some(ref sink) = inline_hashes {
-                    let ph = ModulePartHashes {
-                        pub_bytes: pub_bytes.len() as u64,
-                        pub_sha256: sha256_bytes(&pub_bytes),
-                        has_server: false,
-                        srv_bytes: 0,
-                        srv_sha256: [0u8; 32],
-                        has_private: false,
-                        priv_bytes: 0,
-                        priv_sha256: [0u8; 32],
-                    };
-                    sink.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(ph);
+                let actual_ph = ModulePartHashes {
+                    pub_bytes: pub_bytes.len() as u64,
+                    pub_sha256: sha256_bytes(&pub_bytes),
+                    has_server: false,
+                    srv_bytes: 0,
+                    srv_sha256: [0u8; 32],
+                    has_private: false,
+                    priv_bytes: 0,
+                    priv_sha256: [0u8; 32],
+                };
+                if let Some(expected) = job.expected_hashes {
+                    if actual_ph != expected {
+                        return Err(KernelError::new(
+                            "olean_changed_since_discovery",
+                            "public module content hash changed between discovery and decode",
+                        ));
+                    }
+                } else if let Some(ref sink) = inline_hashes {
+                    sink.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(actual_ph);
                 }
                 let len = pub_bytes.len() as u64;
                 let mut local = GlobalArena::new_uninterned();
@@ -1350,18 +1513,25 @@ pub fn load_cached_closure_arena(
                 ));
             }
 
-            if let Some(ref sink) = inline_hashes {
-                let ph = ModulePartHashes {
-                    pub_bytes: pub_bytes.len() as u64,
-                    pub_sha256: sha256_bytes(&pub_bytes),
-                    has_server: server.is_some(),
-                    srv_bytes: server.as_ref().map_or(0, |b| b.len() as u64),
-                    srv_sha256: server.as_deref().map(sha256_bytes).unwrap_or([0u8; 32]),
-                    has_private: private.is_some(),
-                    priv_bytes: private.as_ref().map_or(0, |b| b.len() as u64),
-                    priv_sha256: private.as_deref().map(sha256_bytes).unwrap_or([0u8; 32]),
-                };
-                sink.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(ph);
+            let actual_ph = ModulePartHashes {
+                pub_bytes: pub_bytes.len() as u64,
+                pub_sha256: sha256_bytes(&pub_bytes),
+                has_server: server.is_some(),
+                srv_bytes: server.as_ref().map_or(0, |b| b.len() as u64),
+                srv_sha256: server.as_deref().map(sha256_bytes).unwrap_or([0u8; 32]),
+                has_private: private.is_some(),
+                priv_bytes: private.as_ref().map_or(0, |b| b.len() as u64),
+                priv_sha256: private.as_deref().map(sha256_bytes).unwrap_or([0u8; 32]),
+            };
+            if let Some(expected) = job.expected_hashes {
+                if actual_ph != expected {
+                    return Err(KernelError::new(
+                        "olean_changed_since_discovery",
+                        "module or sidecar content hash changed between discovery and decode",
+                    ));
+                }
+            } else if let Some(ref sink) = inline_hashes {
+                sink.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(actual_ph);
             }
 
             if let Some(private) = private {
@@ -1452,7 +1622,9 @@ pub fn load_cached_closure_arena(
     if let Some(sink) = inline_hashes {
         let hashes = sink.into_inner().unwrap_or_else(|e| e.into_inner());
         for (i, h_opt) in hashes.into_iter().enumerate() {
-            plan.modules[i].part_hashes = h_opt;
+            if plan.modules[i].part_hashes.is_none() {
+                plan.modules[i].part_hashes = h_opt;
+            }
         }
         plan.finalize_merkles();
     }
@@ -1493,7 +1665,8 @@ pub fn load_cached_closure_arena(
         decl_origin_by_name,
         demoted_theorems: merged.demoted_theorems,
         dirty_decl_names: merged.dirty_decl_names,
-        cached_slot_upgraded_by_dirty: merged.cached_slot_upgraded_by_dirty,
+        needs_full_cached_theorems: merged.needs_full_cached_theorems,
+        has_cross_module_axiom_collision: merged.has_cross_module_axiom_collision,
         cross_module_upgrades: merged.cross_module_upgrades,
     };
     Ok((merged.arena, summary, meta))
@@ -1509,7 +1682,21 @@ pub struct PendingCertBuildData {
     own_trust_axioms: Vec<u64>,
     direct_axioms: Vec<Vec<String>>,
     direct_sorry_decls: Vec<Vec<String>>,
+    closure_extra_safe_checked: u64,
+    closure_extra_sorry_decls: Vec<String>,
     cross_module_upgrades: usize,
+    extra_theorems_count: usize,
+    has_cross_module_axiom_collision: bool,
+}
+
+impl PendingCertBuildData {
+    /// Total verified safe-checked declarations across the entire planned closure.
+    pub fn total_safe_checked(&self) -> u64 {
+        self.own_safe_checked
+            .iter()
+            .copied()
+            .fold(self.closure_extra_safe_checked, u64::saturating_add)
+    }
 }
 
 /// Extract per-module own declaration counts, axioms, and sorry declarations from `arena`
@@ -1522,6 +1709,8 @@ pub fn extract_per_module_cert_data(
     lazy_axioms: Option<&LazyAxiomTracker>,
     extra_sorry_seeds: Option<&HashSet<String>>,
     cross_module_upgrades: usize,
+    lazy_extra_theorems_count: usize,
+    has_cross_module_axiom_collision: bool,
 ) -> PendingCertBuildData {
     let n = plan.modules.len();
     let policy = plan.key_cfg.policy;
@@ -1572,7 +1761,7 @@ pub fn extract_per_module_cert_data(
             continue;
         }
         let block_len = (end - start) as u64;
-        own_decls[owner] += block_len;
+        own_decls[owner] = own_decls[owner].saturating_add(block_len);
         let is_unsafe = arena.decls[start..end].iter().any(|d| match d {
             Decl::Inductive(i) => i.is_unsafe,
             Decl::Constructor(c) => c.is_unsafe,
@@ -1584,10 +1773,10 @@ pub fn extract_per_module_cert_data(
             | Decl::Quot { .. } => false,
         });
         if is_unsafe && policy == CheckPolicy::OleanLibrary {
-            own_unsafe_skipped[owner] += block_len;
+            own_unsafe_skipped[owner] = own_unsafe_skipped[owner].saturating_add(block_len);
         } else {
-            own_inductive_blocks[owner] += 1;
-            own_safe_checked[owner] += block_len;
+            own_inductive_blocks[owner] = own_inductive_blocks[owner].saturating_add(1);
+            own_safe_checked[owner] = own_safe_checked[owner].saturating_add(block_len);
         }
     }
 
@@ -1601,61 +1790,69 @@ pub fn extract_per_module_cert_data(
         if owner >= n || plan.is_cached[owner] {
             continue;
         }
-        own_decls[owner] += 1;
+        own_decls[owner] = own_decls[owner].saturating_add(1);
         let is_demoted = lazy_axioms.is_some_and(|la| la.demoted_theorem_slots.contains(&idx));
         match decl {
             Decl::Axiom {
                 name, is_unsafe, ..
             } => {
                 if is_demoted {
-                    own_safe_checked[owner] += 1;
+                    own_safe_checked[owner] = own_safe_checked[owner].saturating_add(1);
                 } else {
                     let formatted = arena.format_name(*name);
                     direct_axioms[owner].insert(formatted.clone());
                     if *is_unsafe && policy == CheckPolicy::OleanLibrary {
-                        own_unsafe_skipped[owner] += 1;
+                        own_unsafe_skipped[owner] = own_unsafe_skipped[owner].saturating_add(1);
                     } else {
                         if policy == CheckPolicy::OleanLibrary
                             && is_compiler_trust_axiom(&formatted)
                         {
-                            own_trust_axioms[owner] += 1;
+                            own_trust_axioms[owner] = own_trust_axioms[owner].saturating_add(1);
                         }
-                        own_safe_checked[owner] += 1;
+                        own_safe_checked[owner] = own_safe_checked[owner].saturating_add(1);
                     }
                 }
             }
             Decl::Definition { safety, .. } => {
                 if *safety == DefinitionSafety::Unsafe && policy == CheckPolicy::OleanLibrary {
-                    own_unsafe_skipped[owner] += 1;
+                    own_unsafe_skipped[owner] = own_unsafe_skipped[owner].saturating_add(1);
                 } else {
-                    own_safe_checked[owner] += 1;
+                    own_safe_checked[owner] = own_safe_checked[owner].saturating_add(1);
                 }
             }
             Decl::Opaque { is_unsafe, .. } => {
                 if *is_unsafe && policy == CheckPolicy::OleanLibrary {
-                    own_unsafe_skipped[owner] += 1;
+                    own_unsafe_skipped[owner] = own_unsafe_skipped[owner].saturating_add(1);
                 } else {
-                    own_safe_checked[owner] += 1;
+                    own_safe_checked[owner] = own_safe_checked[owner].saturating_add(1);
                 }
             }
             Decl::Theorem { .. } | Decl::Quot { .. } => {
-                own_safe_checked[owner] += 1;
+                own_safe_checked[owner] = own_safe_checked[owner].saturating_add(1);
             }
             Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => {}
         }
     }
 
+    let mut closure_extra_safe_checked = 0u64;
+    let mut extra_thm_names: FxHashSet<NameId> =
+        FxHashSet::with_capacity_and_hasher(arena.extra_theorems.len(), Default::default());
     for ex in &arena.extra_theorems {
+        extra_thm_names.insert(ex.name());
         if let Some(&owner) = decl_origin_by_name.get(&ex.name()) {
             if owner < n && !plan.is_cached[owner] {
-                own_safe_checked[owner] += 1;
+                own_safe_checked[owner] = own_safe_checked[owner].saturating_add(1);
+            } else {
+                closure_extra_safe_checked = closure_extra_safe_checked.saturating_add(1);
             }
+        } else {
+            closure_extra_safe_checked = closure_extra_safe_checked.saturating_add(1);
         }
     }
 
     // Compute exact sorry declarations across the entire arena (with cached sorry seeds) so
     // dirty modules' certs ALWAYS hold exact `sorry_declarations`, even when `--json` wasn't passed.
-    let mut name_to_decls: Option<FxHashMap<NameId, Vec<usize>>> = None;
+    let mut closure_extra_sorry: BTreeSet<String> = BTreeSet::new();
     let has_seeds = extra_sorry_seeds.is_some_and(|s| !s.is_empty());
     if has_seeds || crate::axiom_audit::arena_mentions_sorry_ax(arena, lazy_axioms) {
         let mut map: FxHashMap<NameId, Vec<usize>> =
@@ -1672,27 +1869,52 @@ pub fn extract_per_module_cert_data(
             &[],
             extra_sorry_seeds,
         );
-        name_to_decls = Some(map);
         if !all_sorries.is_empty() {
             let mut sorry_set: HashSet<&str> = HashSet::with_capacity(all_sorries.len());
             for s in &all_sorries {
                 sorry_set.insert(s.as_str());
             }
+            let mut attributed_sorry: HashSet<String> = HashSet::with_capacity(all_sorries.len());
             for decl in &arena.decls {
-                let Some(&owner) = decl_origin_by_name.get(&decl.name()) else {
-                    continue;
-                };
-                if owner >= n || plan.is_cached[owner] {
+                let formatted = arena.format_name(decl.name());
+                if !sorry_set.contains(formatted.as_str()) {
                     continue;
                 }
-                let formatted = arena.format_name(decl.name());
-                if sorry_set.contains(formatted.as_str()) {
-                    direct_sorry[owner].insert(formatted);
+                let Some(&owner) = decl_origin_by_name.get(&decl.name()) else {
+                    closure_extra_sorry.insert(formatted);
+                    continue;
+                };
+                let already_cached_sorry = owner < n
+                    && plan.is_cached[owner]
+                    && plan.cached_certs[owner].as_ref().is_some_and(|c| {
+                        c.transitive_sorry_decls.binary_search(&formatted).is_ok()
+                            || c.transitive_sorry_decls.iter().any(|s| s == &formatted)
+                    });
+                if already_cached_sorry {
+                    attributed_sorry.insert(formatted);
+                    continue;
+                }
+                if owner >= n || plan.is_cached[owner] || extra_thm_names.contains(&decl.name()) {
+                    // Never drop sorry taint introduced via `extra_theorems` on a cached/upstream
+                    // declaration, and never misattribute it to an innocent upstream module!
+                    closure_extra_sorry.insert(formatted);
+                    continue;
+                }
+                direct_sorry[owner].insert(formatted.clone());
+                attributed_sorry.insert(formatted);
+            }
+            for s in all_sorries {
+                if !attributed_sorry.contains(&s) {
+                    closure_extra_sorry.insert(s);
                 }
             }
         }
     }
-    let _ = name_to_decls;
+
+    let extra_theorems_count = arena
+        .extra_theorems
+        .len()
+        .saturating_add(lazy_extra_theorems_count);
 
     PendingCertBuildData {
         own_decls,
@@ -1708,7 +1930,11 @@ pub fn extract_per_module_cert_data(
             .into_iter()
             .map(|s| s.into_iter().collect())
             .collect(),
+        closure_extra_safe_checked,
+        closure_extra_sorry_decls: closure_extra_sorry.into_iter().collect(),
         cross_module_upgrades,
+        extra_theorems_count,
+        has_cross_module_axiom_collision,
     }
 }
 
@@ -1792,6 +2018,9 @@ pub fn build_certs_to_write(
                 continue;
             };
             debug_assert!(j < i, "load_order must be topological postorder");
+            if j >= i {
+                continue;
+            }
             {
                 let (left, right) = ancestors.split_at_mut(i);
                 for w in 0..words {
@@ -1839,10 +2068,12 @@ pub fn build_certs_to_write(
     };
 
     let mut certs = Vec::new();
-    // Soundness guard: if a downstream module performed cross-module axiom-to-theorem upgrades
-    // on earlier modules (`cross_module_upgrades > 0`), earlier modules' standalone axiom sets
-    // differ from the merged arena's upgraded state, so only emit certs for the exact root(s).
-    let emit_all_dirty = data.cross_module_upgrades == 0;
+    // Soundness guard: if any cross-module axiom-to-theorem upgrade, extra re-exported theorem,
+    // or cross-module axiom collision occurred, earlier modules' standalone axiom/sorry sets
+    // may differ from the merged arena, so only emit certs for the exact root(s) / closure.
+    let emit_all_dirty = data.cross_module_upgrades == 0
+        && data.extra_theorems_count == 0
+        && !data.has_cross_module_axiom_collision;
 
     for i in 0..n {
         if plan.is_cached[i] {
@@ -1863,14 +2094,25 @@ pub fn build_certs_to_write(
             while m != 0 {
                 let tz = m.trailing_zeros() as usize;
                 let k = (w << 6) + tz;
-                c_decls += data.own_decls[k];
-                c_safe += data.own_safe_checked[k];
-                c_inds += data.own_inductive_blocks[k];
-                c_unsafe += data.own_unsafe_skipped[k];
-                c_trust += data.own_trust_axioms[k];
+                c_decls = c_decls.saturating_add(data.own_decls[k]);
+                c_safe = c_safe.saturating_add(data.own_safe_checked[k]);
+                c_inds = c_inds.saturating_add(data.own_inductive_blocks[k]);
+                c_unsafe = c_unsafe.saturating_add(data.own_unsafe_skipped[k]);
+                c_trust = c_trust.saturating_add(data.own_trust_axioms[k]);
                 c_bytes = c_bytes.saturating_add(plan.modules[k].total_bytes);
-                c_mods += 1;
+                c_mods = c_mods.saturating_add(1);
                 m &= m - 1;
+            }
+        }
+        let mut trans_sorry = materialize_bits(&sd_bits[i], &sd_pool);
+        if Some(i) == single_root_idx {
+            c_safe = c_safe.saturating_add(data.closure_extra_safe_checked);
+            if !data.closure_extra_sorry_decls.is_empty() {
+                let mut merged_sd: BTreeSet<String> = trans_sorry.into_iter().collect();
+                for sd in &data.closure_extra_sorry_decls {
+                    merged_sd.insert(sd.clone());
+                }
+                trans_sorry = merged_sd.into_iter().collect();
             }
         }
         certs.push(OleanModuleCert {
@@ -1893,7 +2135,7 @@ pub fn build_certs_to_write(
             direct_axioms: data.direct_axioms[i].clone(),
             transitive_axioms: materialize_bits(&ax_bits[i], &ax_pool),
             direct_sorry_decls: data.direct_sorry_decls[i].clone(),
-            transitive_sorry_decls: materialize_bits(&sd_bits[i], &sd_pool),
+            transitive_sorry_decls: trans_sorry,
         });
     }
 
@@ -1902,22 +2144,25 @@ pub fn build_certs_to_write(
             let mut all_ax = BTreeSet::new();
             let mut all_sd = BTreeSet::new();
             let mut c_decls = 0u64;
-            let mut c_safe = 0u64;
+            let mut c_safe = data.closure_extra_safe_checked;
             let mut c_inds = 0u64;
             let mut c_unsafe = 0u64;
             let mut c_trust = 0u64;
             for k in 0..n {
-                c_decls += data.own_decls[k];
-                c_safe += data.own_safe_checked[k];
-                c_inds += data.own_inductive_blocks[k];
-                c_unsafe += data.own_unsafe_skipped[k];
-                c_trust += data.own_trust_axioms[k];
+                c_decls = c_decls.saturating_add(data.own_decls[k]);
+                c_safe = c_safe.saturating_add(data.own_safe_checked[k]);
+                c_inds = c_inds.saturating_add(data.own_inductive_blocks[k]);
+                c_unsafe = c_unsafe.saturating_add(data.own_unsafe_skipped[k]);
+                c_trust = c_trust.saturating_add(data.own_trust_axioms[k]);
                 for ax in &data.direct_axioms[k] {
                     all_ax.insert(ax.clone());
                 }
                 for sd in &data.direct_sorry_decls[k] {
                     all_sd.insert(sd.clone());
                 }
+            }
+            for sd in &data.closure_extra_sorry_decls {
+                all_sd.insert(sd.clone());
             }
             certs.push(OleanModuleCert {
                 is_closure: true,
@@ -1949,40 +2194,70 @@ pub fn build_certs_to_write(
 
 /// Populate `plan.modules[i].part_hashes` from collected `LoadedInputDigest`s (used by cold
 /// `--lazy-proofs --olean-cache <DIR>` so streaming wave runs can emit verified Merkle certs).
+/// Strictly verifies that `lazy_load_order`, per-module `lazy_module_imports`, exact file sizes,
+/// and sidecar presence all match `plan`; fails closed (`false`) on any discrepancy.
 pub fn populate_plan_hashes_from_digests(
     plan: &mut OleanCachePlan,
     digests: &[LoadedInputDigest],
+    lazy_load_order: &[String],
+    lazy_module_imports: &[Vec<String>],
 ) -> bool {
-    let mut by_mod: FxHashMap<&str, ModulePartHashes> =
+    if lazy_load_order != plan.load_order.as_slice()
+        || lazy_module_imports.len() != plan.modules.len()
+    {
+        return false;
+    }
+    for (m, lazy_imps) in plan.modules.iter().zip(lazy_module_imports.iter()) {
+        if m.meta.imports.as_slice() != lazy_imps.as_slice() {
+            return false;
+        }
+    }
+    let mut by_mod: FxHashMap<&str, (ModulePartHashes, u8)> =
         FxHashMap::with_capacity_and_hasher(plan.modules.len(), Default::default());
     for d in digests {
         let Some(raw_hash) = parse_sha256_hex(&d.sha256) else {
             return false;
         };
-        let entry = by_mod.entry(d.module.as_str()).or_default();
+        let (entry, seen_mask) = by_mod.entry(d.module.as_str()).or_default();
         match d.ext {
             "olean" => {
+                if (*seen_mask & 1) != 0 {
+                    return false;
+                }
+                *seen_mask |= 1;
                 entry.pub_bytes = d.bytes;
                 entry.pub_sha256 = raw_hash;
             }
             "olean.server" => {
+                if (*seen_mask & 2) != 0 {
+                    return false;
+                }
+                *seen_mask |= 2;
                 entry.has_server = true;
                 entry.srv_bytes = d.bytes;
                 entry.srv_sha256 = raw_hash;
             }
             "olean.private" => {
+                if (*seen_mask & 4) != 0 {
+                    return false;
+                }
+                *seen_mask |= 4;
                 entry.has_private = true;
                 entry.priv_bytes = d.bytes;
                 entry.priv_sha256 = raw_hash;
             }
-            _ => {}
+            _ => return false,
         }
     }
+    if by_mod.len() != plan.modules.len() {
+        return false;
+    }
     for m in &mut plan.modules {
-        let Some(ph) = by_mod.get(m.name.as_str()).copied() else {
+        let Some(&(ph, seen_mask)) = by_mod.get(m.name.as_str()) else {
             return false;
         };
-        if ph.pub_bytes != m.sidecar.public_bytes
+        if (seen_mask & 1) == 0
+            || ph.pub_bytes != m.sidecar.public_bytes
             || ph.has_private != m.sidecar.has_private
             || ph.has_server != m.sidecar.has_server
             || ph.priv_bytes != m.sidecar.private_bytes
@@ -2029,6 +2304,8 @@ mod tests {
             verify_builtins: false,
             strict_toolchain: true,
             verify_cache_rate: 0,
+            kernel_feature_profile: crate::kernel::KERNEL_FEATURE_PROFILE,
+            builtins_audit_compiled: cfg!(feature = "builtins-audit"),
         }
     }
 
@@ -2110,6 +2387,31 @@ mod tests {
             base,
             compute_module_merkle(cfg, "My.Mod2", &p, &[("A", imp_a), ("B", imp_b)])
         );
+
+        // P0-4: Binary fingerprint is non-zero & deterministic, and changing compiled feature
+        // profile (e.g. minimal-tcb vs Ring 1 or builtins-audit) changes BOTH module & closure keys!
+        let fp1 = cache_binary_fingerprint_sha256().expect("running test binary must hash cleanly");
+        let fp2 = cache_binary_fingerprint_sha256().expect("cached binary fingerprint");
+        assert_eq!(fp1, fp2);
+        assert_ne!(fp1, [0u8; 32]);
+
+        let mut min_tcb_cfg = cfg;
+        min_tcb_cfg.kernel_feature_profile =
+            "minimal-tcb=true;accel-vm=false;compute-accel=false;prim-cert=false;verify-caches=false;force-iter=false;native-io=true";
+        assert_ne!(
+            base,
+            compute_module_merkle(min_tcb_cfg, "My.Mod", &p, &[("A", imp_a), ("B", imp_b)])
+        );
+        assert_ne!(
+            compute_closure_merkle(cfg, &[("A", imp_a), ("B", imp_b)]),
+            compute_closure_merkle(min_tcb_cfg, &[("A", imp_a), ("B", imp_b)])
+        );
+        let mut ba_cfg = cfg;
+        ba_cfg.builtins_audit_compiled = !cfg.builtins_audit_compiled;
+        assert_ne!(
+            base,
+            compute_module_merkle(ba_cfg, "My.Mod", &p, &[("A", imp_a), ("B", imp_b)])
+        );
     }
 
     #[test]
@@ -2180,5 +2482,194 @@ mod tests {
         let mut extended = encoded.clone();
         extended.push(0);
         assert!(decode_and_verify_cert(&extended, false, &digest, "Init.Core", cfg).is_none());
+
+        // Different kernel feature profile -> fail closed even if merkle matches were checked:
+        let mut other_prof = cfg;
+        other_prof.kernel_feature_profile = "minimal-tcb=true;other";
+        assert!(
+            decode_and_verify_cert(&encoded, false, &digest, "Init.Core", other_prof).is_none()
+        );
+    }
+
+    #[test]
+    fn cert_counter_saturation_and_oversized_and_symlink_and_toctou_rejection() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let cfg = sample_cfg();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_root =
+            std::env::temp_dir().join(format!("sieve_cache_unit_{}_{}", std::process::id(), nonce));
+        fs::create_dir_all(&tmp_root).unwrap();
+        let store = OleanCacheStore::new(tmp_root.join("cache"));
+
+        // Build a minimal valid v2 .olean (0 imports, 0 constants) via header + compact region.
+        let mut olean = vec![0u8; 176];
+        olean[0..5].copy_from_slice(b"olean");
+        olean[5] = 2;
+        olean[6] = 0;
+        olean[7..13].copy_from_slice(b"4.18.0");
+        let base_addr: u64 = 0x10_0000;
+        olean[80..88].copy_from_slice(&base_addr.to_le_bytes());
+        let empty_arr_addr = base_addr + 96;
+        olean[96..104].copy_from_slice(&((246u64 << 56) | (1u64 << 32)).to_le_bytes());
+        let root_addr = base_addr + 120;
+        olean[88..96].copy_from_slice(&root_addr.to_le_bytes());
+        let ctor_head: u64 = (56u64 << 32) | (5u64 << 48);
+        olean[120..128].copy_from_slice(&ctor_head.to_le_bytes());
+        for f in 0..5 {
+            let off = 128 + f * 8;
+            olean[off..off + 8].copy_from_slice(&empty_arr_addr.to_le_bytes());
+        }
+        olean[168] = 1; // is_module = true
+        let base_meta = metadata(Cursor::new(olean.as_slice()), olean.len() as u64).unwrap();
+
+        // 1. P1-4: u64::MAX cert counters saturate cleanly instead of overflowing in build_certs_to_write.
+        let m0_parts = sample_parts();
+        let m1_parts = sample_parts();
+        let m0_merkle = compute_module_merkle(cfg, "M0", &m0_parts, &[]);
+        let m1_merkle = compute_module_merkle(cfg, "M1", &m1_parts, &[("M0", m0_merkle)]);
+        let mk_node = |name: &str, imports: Vec<String>, ph: ModulePartHashes| CachedModuleNode {
+            name: name.to_string(),
+            path: tmp_root.join(format!("{name}.olean")),
+            meta: Metadata {
+                toolchain: base_meta.toolchain.clone(),
+                imports,
+                is_module: false,
+                import_flags: 0,
+            },
+            sidecar: SidecarExpectation::default(),
+            part_hashes: Some(ph),
+            total_bytes: u64::MAX - 1,
+        };
+        let plan = OleanCachePlan {
+            root_modules: vec!["M0".to_string(), "M1".to_string()],
+            key_cfg: cfg,
+            load_order: vec!["M0".to_string(), "M1".to_string()],
+            modules: vec![
+                mk_node("M0", vec![], m0_parts),
+                mk_node("M1", vec!["M0".to_string()], m1_parts),
+            ],
+            merkles: vec![m0_merkle, m1_merkle],
+            closure_merkle: Some(compute_closure_merkle(
+                cfg,
+                &[("M0", m0_merkle), ("M1", m1_merkle)],
+            )),
+            cached_certs: vec![None, None],
+            is_cached: vec![false, false],
+            closure_cert: None,
+            hits: 0,
+            misses: 2,
+            discovery_time: Duration::ZERO,
+            total_bytes: u64::MAX,
+            was_populated: true,
+        };
+        let huge_data = PendingCertBuildData {
+            own_decls: vec![u64::MAX, 10],
+            own_safe_checked: vec![u64::MAX, 5],
+            own_inductive_blocks: vec![u64::MAX, 2],
+            own_unsafe_skipped: vec![u64::MAX, 3],
+            own_trust_axioms: vec![u64::MAX, 4],
+            direct_axioms: vec![vec![], vec![]],
+            direct_sorry_decls: vec![vec![], vec![]],
+            closure_extra_safe_checked: 7,
+            closure_extra_sorry_decls: vec![],
+            cross_module_upgrades: 0,
+            extra_theorems_count: 0,
+            has_cross_module_axiom_collision: false,
+        };
+        let built = build_certs_to_write(&plan, &huge_data);
+        assert_eq!(built.len(), 3);
+        let m1_cert = built
+            .iter()
+            .find(|c| !c.is_closure && c.module_name == "M1")
+            .unwrap();
+        assert_eq!(m1_cert.closure_decls, u64::MAX);
+        assert_eq!(m1_cert.closure_safe_checked, u64::MAX);
+        assert_eq!(m1_cert.closure_inductive_blocks, u64::MAX);
+        assert_eq!(m1_cert.closure_unsafe_skipped, u64::MAX);
+        assert_eq!(m1_cert.closure_trust_axioms, u64::MAX);
+        assert_eq!(m1_cert.closure_total_bytes, u64::MAX);
+        let ccert = built.iter().find(|c| c.is_closure).unwrap();
+        assert_eq!(ccert.closure_decls, u64::MAX);
+        assert_eq!(ccert.closure_safe_checked, u64::MAX);
+
+        // 2. Oversized (>16 MiB) cert file rejected fail-closed by `OleanCacheStore::load_cert`.
+        let oversize_cert = OleanModuleCert {
+            is_closure: false,
+            merkle_digest: m0_merkle,
+            module_name: "M0".to_string(),
+            key_cfg: cfg,
+            own_decls: 1,
+            own_safe_checked: 1,
+            own_inductive_blocks: 0,
+            own_unsafe_skipped: 0,
+            own_trust_axioms: 0,
+            closure_decls: 1,
+            closure_safe_checked: 1,
+            closure_inductive_blocks: 0,
+            closure_unsafe_skipped: 0,
+            closure_trust_axioms: 0,
+            closure_total_bytes: 100,
+            closure_modules: 1,
+            direct_axioms: vec![],
+            transitive_axioms: vec![],
+            direct_sorry_decls: vec![],
+            transitive_sorry_decls: vec![],
+        };
+        let cert_path = store.cert_path(&m0_merkle, false);
+        fs::create_dir_all(cert_path.parent().unwrap()).unwrap();
+        let big_file = fs::File::create(&cert_path).unwrap();
+        big_file.set_len(MAX_CERT_FILE_BYTES + 1).unwrap();
+        drop(big_file);
+        assert!(
+            store.load_cert(false, &m0_merkle, "M0", cfg).is_none(),
+            "oversized (>16 MiB) cert file must fail closed"
+        );
+        let _ = fs::remove_file(&cert_path);
+
+        // 3. Symlink cert path rejected fail-closed on Unix (`O_NOFOLLOW`).
+        #[cfg(unix)]
+        {
+            let real_cert = tmp_root.join("real.cert");
+            fs::write(&real_cert, encode_cert(&oversize_cert)).unwrap();
+            std::os::unix::fs::symlink(&real_cert, &cert_path).unwrap();
+            assert!(
+                store.load_cert(false, &m0_merkle, "M0", cfg).is_none(),
+                "symlink cert path must be rejected fail-closed"
+            );
+            let _ = fs::remove_file(&cert_path);
+        }
+
+        // 4. P0-5 TOCTOU test: if `plan.modules[0].part_hashes` disagrees with the on-disk bytes
+        //    even when `FileIdentity` (inode/mtime/ctime/len) and `Metadata` match 100%,
+        //    `load_cached_closure_arena` MUST fail closed with `olean_changed_since_discovery`!
+        let lib_dir = tmp_root.join("lib");
+        fs::create_dir_all(&lib_dir).unwrap();
+        let mod_path = lib_dir.join("Solo.olean");
+        fs::write(&mod_path, &olean).unwrap();
+
+        // Populate store with a dummy shard dir so `was_populated == true` and discovery hashes files.
+        fs::create_dir_all(store.root_dir().join("v1").join("00")).unwrap();
+        let search = OleanSearchPath::new(vec![lib_dir.clone()]);
+        let mut toctou_plan =
+            plan_cached_closure(&search, &["Solo"], LoadOptions::default(), cfg, &store, 1)
+                .expect("plan Solo");
+        assert!(toctou_plan.modules[0].part_hashes.is_some());
+        // Simulate same-size/same-inode/same-mtime/same-metadata content change between discovery
+        // and decode by perturbing the expected SHA-256 digest in `part_hashes`!
+        toctou_plan.modules[0]
+            .part_hashes
+            .as_mut()
+            .unwrap()
+            .pub_sha256[0] ^= 0x5a;
+        let err = load_cached_closure_arena(&mut toctou_plan, false, 1, None)
+            .err()
+            .expect("TOCTOU hash mismatch must fail closed");
+        assert_eq!(err.code, "olean_changed_since_discovery", "{err}");
+
+        let _ = fs::remove_dir_all(&tmp_root);
     }
 }
