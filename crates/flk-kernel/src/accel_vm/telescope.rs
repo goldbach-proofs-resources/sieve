@@ -726,11 +726,11 @@ impl Check<'_> {
     }
 
     #[inline(always)]
-    fn unwrap_tele_pi(&self, actual: V, pure_uf: bool) -> Option<(V, crate::Scope)> {
+    fn unwrap_tele_pi(&self, actual: V) -> Option<(V, crate::Scope)> {
         if let Val::Pi(act_d, act_s) = self.node(actual) {
             return Some((act_d, act_s));
         }
-        if pure_uf {
+        if self.transparency == TransparencyMode::All && !self.verify_active() {
             let wh = self.h.slots[actual as usize].memo.wh;
             if wh != 0 && (wh & ABS) == 0 {
                 if let Val::Pi(act_d, act_s) = self.node(wh) {
@@ -754,8 +754,7 @@ impl Check<'_> {
 
     #[inline(always)]
     fn match_tele_arrow_prop(&self, actual: V, exp_dom: V) -> bool {
-        let pure_uf = self.transparency == TransparencyMode::All && !self.verify_bypass_eq();
-        let Some((act_d, act_s)) = self.unwrap_tele_pi(actual, pure_uf) else {
+        let Some((act_d, act_s)) = self.unwrap_tele_pi(actual) else {
             return false;
         };
         if act_d != exp_dom {
@@ -771,8 +770,7 @@ impl Check<'_> {
 
     #[inline(always)]
     fn match_tele_arrow_bvar(&self, actual: V, exp_dom: V, exp_cod: V) -> bool {
-        let pure_uf = self.transparency == TransparencyMode::All && !self.verify_bypass_eq();
-        let Some((act_d, act_s)) = self.unwrap_tele_pi(actual, pure_uf) else {
+        let Some((act_d, act_s)) = self.unwrap_tele_pi(actual) else {
             return false;
         };
         if act_d != exp_dom {
@@ -799,10 +797,10 @@ impl Check<'_> {
         start: usize,
         k: usize,
     ) -> Option<bool> {
-        let pure_uf = self.transparency == TransparencyMode::All && !self.verify_bypass_eq();
-        let Some((act_d, act_s)) = self.unwrap_tele_pi(actual, pure_uf) else {
+        let Some((act_d, act_s)) = self.unwrap_tele_pi(actual) else {
             return Some(false);
         };
+        let pure_uf = self.transparency == TransparencyMode::All && !self.verify_bypass_eq();
         let (exp_dom, exp_cod) = if op >= ARROW_PROP_BASE {
             (
                 self.h.args[start + k - 1 - (op - ARROW_PROP_BASE) as usize],
@@ -1101,7 +1099,7 @@ impl Check<'_> {
             };
             let act_sort_u = if let Val::Sort(act_u) = self.node(actual) {
                 Some(act_u)
-            } else if self.transparency == TransparencyMode::All && !self.verify_bypass_eq() {
+            } else if self.transparency == TransparencyMode::All && !self.verify_active() {
                 let wh = self.h.slots[actual as usize].memo.wh;
                 if wh != 0 && (wh & ABS) == 0 {
                     if let Val::Sort(act_u) = self.node(wh) {
@@ -3441,5 +3439,84 @@ mod tests {
             &mut sub,
         ));
         assert_eq!(c.take_err().into_kernel_error().code, "TYPE_MISMATCH");
+
+        // 5. Under `verify_active() == true` (live `--verify-caches` sampling), direct `memo.wh`
+        //    shortcuts in `unwrap_tele_pi` and `check_binder_leaf_miss` are bypassed so poisoned
+        //    `memo.wh` fails closed with `CACHE_VERIFY_MISMATCH` on BOTH accept and reject paths.
+        {
+            let _verify_guard = crate::verify_cache::VerifyRateScope::enter(1);
+            let mut cv = Check::new(&view, crate::nat::Primitives::new(&view), &ns);
+            cv.limit = view.decls.len() as u32;
+            assert!(cv.verify_active());
+
+            let cva = cv.eval_v(c_a.0, 0);
+            let cv_set_a = cv.eval_v(e_set_a.0, 0);
+            let cv_set_a_wh = cv.whnf_v(cv_set_a);
+            assert!(matches!(cv.node(cv_set_a_wh), Val::Pi(..)));
+
+            // `unwrap_tele_pi` must bypass direct `memo.wh` reads while `verify_active` is set.
+            assert!(!cv.match_tele_arrow_prop(cv_set_a, cva));
+            let start3 = cv.h.args.len();
+            cv.h.args.push(cva);
+            assert_eq!(
+                cv.rescue_tele_arrow_miss(ARROW_PROP_BASE, cv_set_a, start3, 1),
+                Some(false)
+            );
+            cv.h.args.truncate(start3);
+
+            // Prepare `TakeSortGen.{v, u}` binder (`Sort (max v u)`).
+            let c_tid = cv.get_or_compile_telescope(sg_ix, sg_d.ty, sg_d.params);
+            let c_hdr = cv.h.telescopes.headers[c_tid as usize];
+            let c_binder = cv.h.telescopes.binders[c_hdr.binder_start as usize];
+            let c_ku = cv.h.levels.param(50);
+            let c_kv = cv.h.levels.param(51);
+            let c_us_vu = cv.h.levels.intern_pair(c_kv, c_ku);
+            let c_l_max = cv.h.levels.max(c_ku, c_kv);
+            let cv_sort_max = cv.v(Val::Sort(c_l_max));
+            let cv_sort_u = cv.v(Val::Sort(c_ku));
+
+            // Poison reducible definition `AAlias`'s `memo.wh` to a WRONG Sort (`Sort u`): without
+            // `!self.verify_active()`, `check_binder_leaf_miss` would reject directly with
+            // `TYPE_MISMATCH` without auditing `memo.wh`. With `!self.verify_active()`, it falls
+            // through to `eq_opt`/`whnf` and fails closed with `CACHE_VERIFY_MISMATCH`.
+            let cv_aalias = cv.eval_v(c_aalias.0, 0);
+            let saved_wh = cv.h.slots[cv_aalias as usize].memo.wh;
+            cv.h.slots[cv_aalias as usize].memo.wh = cv_sort_u;
+            let mut sub_rej = u32::MAX;
+            assert!(!cv.check_binder_leaf_miss(
+                c_binder,
+                cv_aalias,
+                cv_aalias,
+                0,
+                0,
+                sg_d.params,
+                c_us_vu,
+                &mut sub_rej,
+            ));
+            assert_eq!(
+                cv.take_err().into_kernel_error().code,
+                "CACHE_VERIFY_MISMATCH"
+            );
+
+            // Poison `AAlias`'s `memo.wh` to a matching Sort (`Sort (max u v)`): must also fail
+            // closed with `CACHE_VERIFY_MISMATCH`.
+            cv.h.slots[cv_aalias as usize].memo.wh = cv_sort_max;
+            let mut sub_acc = u32::MAX;
+            assert!(!cv.check_binder_leaf_miss(
+                c_binder,
+                cv_aalias,
+                cv_aalias,
+                0,
+                0,
+                sg_d.params,
+                c_us_vu,
+                &mut sub_acc,
+            ));
+            assert_eq!(
+                cv.take_err().into_kernel_error().code,
+                "CACHE_VERIFY_MISMATCH"
+            );
+            cv.h.slots[cv_aalias as usize].memo.wh = saved_wh;
+        }
     }
 }
