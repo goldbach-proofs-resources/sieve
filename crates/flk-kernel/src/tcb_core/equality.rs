@@ -1716,7 +1716,7 @@ impl Check<'_> {
             let Val::Pi(dom, body) = self.node(s_type) else {
                 return Ok(None);
             };
-            let x = self.local(dom);
+            let x = self.try_local(dom)?;
             fvars.push(x);
             let next_ty = self.inst(body, x)?;
             s_type = self.whnf(next_ty)?;
@@ -1908,7 +1908,7 @@ impl Check<'_> {
                 let Val::Pi(dom, body) = self.node(t) else {
                     return Ok(false);
                 };
-                let fv = self.local(dom);
+                let fv = self.try_local(dom)?;
                 fvars.push(fv);
                 let next = self.inst(body, fv)?;
                 t = self.whnf(next)?;
@@ -3202,7 +3202,7 @@ impl Check<'_> {
                 let Val::Pi(dom, body) = self.node(cur_t) else {
                     return Ok(None);
                 };
-                let fv = self.local(dom);
+                let fv = self.try_local(dom)?;
                 fvars.push(fv);
                 let next = self.inst(body, fv)?;
                 cur_t = self.whnf(next)?;

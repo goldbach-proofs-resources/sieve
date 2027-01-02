@@ -409,10 +409,10 @@ file = "crates/flk-kernel/src/tcb_core/infer.rs"
 description = "Prop-structure projection must reject dependence on any prior non-Prop field"
 anchor = '''            let body = self.inst(s, p)?;
             if proof && !self.prop(field)? {
-                let fresh = self.local(field);'''
+                let fresh = self.try_local(field)?;'''
 replacement = '''            let body = self.inst(s, p)?;
             if false && proof && !self.prop(field)? {
-                let fresh = self.local(field);'''
+                let fresh = self.try_local(field)?;'''
 target = "redteam_soundness_m4"
 positive_test = "m4_proj_matrix_089_091_valid_prop_projs_accepted"
 negative_test = "m4_proj_matrix_090_092_093_094_invalid_prop_projs_rejected"
@@ -1406,7 +1406,7 @@ replacement = '''                                let x = if (s.0 & crate::ABS) !
                                 } else if (t.0 & crate::ABS) != 0 {
                                     t.0 & !crate::ABS
                                 } else {
-                                    self.local(d)
+                                    self.try_local(d)?
                                 };'''
 target = "lib"
 positive_test = "tcb_core::equality::tests::same_syntax_accepts_equal_const_levels"
@@ -1417,14 +1417,14 @@ id = "v2_mod_replace_scope_capture_uses_authoritative_domain"
 category = "mod"
 file = "crates/flk-kernel/src/tcb_core/replace.rs"
 description = "Check::replace_scope capture-avoidance must mint renamed binder from authoritative substituted domain nd, not stale y.ty"
-anchor = '''            let z = self.local(nd);
+anchor = '''            let z = self.try_local(nd)?;
             let t = self.replace(s.1, y, z)?;'''
 replacement = '''            let Val::Local(_, ty) = self.node(y) else {
                 unreachable!("Scope ABS must hold Local")
             };
             let _ = nd;
             let d = self.replace(ty, x, a)?;
-            let z = self.local(d);
+            let z = self.try_local(d)?;
             let t = self.replace(s.1, y, z)?;'''
 target = "lib"
 positive_test = "tests::replace_scope_non_capturing_substitutes"
