@@ -303,7 +303,7 @@ impl<'a> CertTc<'a> {
             self.c.h.equal.clear();
             if limit < self.c.limit {
                 self.c.h.eval.clear();
-                self.c.h.evp.clear();
+                self.c.h.accel_l1.clear_evp();
                 self.c.h.clear_const_eval_cache();
                 self.c.h.invalidate_prefix_caches();
             }
@@ -3377,11 +3377,15 @@ mod tests {
         let nat_v = tc.mk_const(nat.0, &[]);
         tc.c.h.equal.put(zero_v, nat_v, false);
         assert_eq!(tc.c.h.equal.get(zero_v, nat_v), Some(false));
-        let _ =
-            tc.c.h
-                .proj_step_cache
-                .get_or_insert_with(crate::Heap::alloc_proj_step_cache);
-        let gen_before = tc.c.h.prefix_gen;
+        #[cfg(feature = "accel-vm")]
+        let gen_before = {
+            let _ =
+                tc.c.h
+                    .accel_l1
+                    .proj_step_cache
+                    .get_or_insert_with(crate::accel_vm::WorkerAccelCache::alloc_proj_step_cache);
+            tc.c.h.accel_l1.prefix_gen
+        };
 
         assert_eq!(
             tc.certified_acc_rec(99),
@@ -3400,8 +3404,9 @@ mod tests {
         // Lowering `limit` via `set_limit` must bump `prefix_gen` so higher-limit
         // `proj_step_cache` / `GroupFact` entries cannot leak across visibility boundaries.
         tc.set_limit(10);
+        #[cfg(feature = "accel-vm")]
         assert_ne!(
-            tc.c.h.prefix_gen, gen_before,
+            tc.c.h.accel_l1.prefix_gen, gen_before,
             "lowering limit in set_limit must invalidate prefix/proj_step caches"
         );
     }

@@ -1,10 +1,12 @@
 //! Hybrid shallow-recursive / heap-iterative source-expression evaluator into `Val`.
 
 use crate::heap::{EvalFrame, EvalScratch};
+#[cfg(feature = "accel-vm")]
+use crate::source::LOW_USE_MASK;
 use crate::source::{
-    self, SrcNodeExt as _, BVAR_MASK, E, HIGH_USE, LOW_USE_MASK, NAT_COLD_BIG, NAT_INLINE_U32,
-    NAT_TABLE_U64, OPEN_LEVELS, TAG_APP, TAG_BVAR, TAG_BYTES, TAG_CONST, TAG_FVAR, TAG_LAM,
-    TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
+    self, SrcNodeExt as _, BVAR_MASK, E, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64, OPEN_LEVELS,
+    TAG_APP, TAG_BVAR, TAG_BYTES, TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ,
+    TAG_SORT, TAG_STR,
 };
 use crate::{
     Check, Env, SmallArgs, V2Error, Val, ABS, MAX_CALL_ARITY, MAX_SEMANTIC_DEPTH,
@@ -203,74 +205,6 @@ impl Check<'_> {
     pub(crate) fn eval(&mut self, e: E, env: Env) -> R<V> {
         let v = self.eval_v(e, env);
         self.ok_v(v)
-    }
-
-    /// Extract up to 4 free-variable values from `env` according to `m` (where
-    /// `0 < m.count_ones() <= 4` and `m < (1 << 61)`), in ascending de Bruijn order.
-    /// Returns `None` if any referenced slot is unbound (`0`, i.e., loose BVar).
-    #[inline(always)]
-    fn extract_reads_4(&self, env: Env, m: u64) -> Option<[V; 4]> {
-        let mut out = [0u32; 4];
-        let mut k = 0usize;
-        if m < 256 {
-            let slots = &self.h.env[env as usize].slots;
-            let mut rem = m as u32;
-            while rem != 0 {
-                let v = slots[rem.trailing_zeros() as usize];
-                if v == 0 {
-                    return None;
-                }
-                out[k] = v;
-                k += 1;
-                rem &= rem - 1;
-            }
-            return Some(out);
-        }
-        let mut cur = env;
-        let mut rem = m;
-        loop {
-            let low = (rem as u32) & 0xFF;
-            if low != 0 {
-                let slots = &self.h.env[cur as usize].slots;
-                let mut b = low;
-                while b != 0 {
-                    let v = slots[b.trailing_zeros() as usize];
-                    if v == 0 {
-                        return None;
-                    }
-                    out[k] = v;
-                    k += 1;
-                    b &= b - 1;
-                }
-            }
-            rem >>= 8;
-            if rem == 0 {
-                break;
-            }
-            cur = self.h.env[cur as usize].out8;
-        }
-        Some(out)
-    }
-
-    /// Fast 1..=4-variable environment builder from already-extracted values `vals[..n_vars]`
-    /// using `Binding::pad` for zero-hash placeholder slots.
-    #[inline]
-    fn env_of_small(&mut self, m: u64, vals: &[V; 4], n_vars: usize, sub: u32) -> Env {
-        debug_assert!((1..=4).contains(&n_vars) && m.count_ones() as usize == n_vars);
-        let hi_bit = 63 - m.leading_zeros();
-        let mut out = self.h.roots[sub as usize];
-        let mut idx = n_vars;
-        for pos in (0..=hi_bit).rev() {
-            if (m & (1u64 << pos)) != 0 {
-                idx -= 1;
-                out = self.push(out, vals[idx]);
-            } else {
-                let p = self.h.env[out as usize].pad;
-                out = if p != 0 { p } else { self.push_pad_miss(out) };
-            }
-        }
-        debug_assert_eq!(idx, 0);
-        out
     }
 
     #[cold]
@@ -721,6 +655,7 @@ impl Check<'_> {
             }
             return self.fail_v(V2Error::invalid("LOOSE_FVAR", "unexpected FVar in source"));
         }
+        #[cfg(feature = "accel-vm")]
         if matches!(node.tag(), TAG_LAM | TAG_PI) && env != 0 && !self.verify_bypass_evp() {
             let u = uses;
             if (u & BVAR_MASK) != 0 && (u & LOW_USE_MASK).count_ones() <= 4 {
@@ -752,7 +687,10 @@ impl Check<'_> {
                 if dom == 0 {
                     0
                 } else {
+                    #[cfg(feature = "accel-vm")]
                     let body = self.canonical_closed_binder_body(b);
+                    #[cfg(not(feature = "accel-vm"))]
+                    let body = b;
                     match self.capture(body, env) {
                         Ok(scope) => self.v_lam(dom, scope),
                         Err(err) => self.fail_v(err),
@@ -764,7 +702,10 @@ impl Check<'_> {
                 if dom == 0 {
                     0
                 } else {
+                    #[cfg(feature = "accel-vm")]
                     let body = self.canonical_closed_binder_body(b);
+                    #[cfg(not(feature = "accel-vm"))]
+                    let body = b;
                     match self.capture(body, env) {
                         Ok(scope) => self.v_pi(dom, scope),
                         Err(err) => self.fail_v(err),
@@ -818,138 +759,6 @@ impl Check<'_> {
             self.record_memo_src(v, e);
         }
         self.h.eval.put_slot(slot_idx, cache_key, v);
-        v
-    }
-
-    /// For a closed binder (whose body depends ONLY on `BVar(0)`), canonicalize nested
-    /// binder bodies differing only in inner binder names/`BinderInfo` so `Scope(fc_b, root)`
-    /// hash-conses to the exact same `Val::Lam`/`Val::Pi` with zero environment remapping.
-    #[inline]
-    fn canonical_closed_binder_body(&mut self, b: E) -> E {
-        if self.verify_bypass_evp() {
-            return b;
-        }
-        let bnode = self.p.node(b);
-        if (bnode.uses & BVAR_MASK) != 1 {
-            return b;
-        }
-        if !matches!(bnode.tag(), TAG_LAM | TAG_PI) {
-            return b;
-        }
-        if let Some(fc_b) = self
-            .h
-            .copies
-            .resolve(self.p, b, crate::copies::DEFAULT_COPY_BUDGET)
-        {
-            if fc_b != b && (self.p.uses(fc_b) & BVAR_MASK) == 1 {
-                return fc_b;
-            }
-        }
-        b
-    }
-
-    /// Canonicalize a compact open `TAG_LAM` or `TAG_PI` expression via bounded `CopyCache`
-    /// paired with value-keyed `EvpCache` (`<= 4` free vars). Returns `u32::MAX` when bypassed
-    /// (giant one-off proof lambdas), `0` on error (stored in `self.last_err`), or valid `V >= 1`.
-    #[inline(never)]
-    fn eval_open_binder_v(
-        &mut self,
-        e: E,
-        env: Env,
-        cache_key: u64,
-        eval_slot_idx: u32,
-        node: source::SrcExpr,
-        u: u32,
-    ) -> V {
-        let m_e = if (u & HIGH_USE) == 0 {
-            u64::from(u & LOW_USE_MASK)
-        } else {
-            match self.p.exact_mask61(e) {
-                Some(m) => m,
-                None => return u32::MAX,
-            }
-        };
-        if m_e == 0 {
-            return u32::MAX;
-        }
-        let n_vars = m_e.count_ones();
-        if n_vars > 4 {
-            return u32::MAX;
-        }
-        let Some(fc) = self
-            .h
-            .copies
-            .resolve(self.p, e, crate::copies::DEFAULT_COPY_BUDGET)
-        else {
-            return u32::MAX;
-        };
-        let sub = if (u & OPEN_LEVELS) != 0 {
-            self.h.env[env as usize].sub
-        } else {
-            0
-        };
-        let Some(vals) = self.extract_reads_4(env, m_e) else {
-            return u32::MAX;
-        };
-        let (evp_slot_idx, cached) = self.h.evp.probe_small(fc, sub, vals, self.p.nodes.len());
-        if cached != 0 {
-            if self.verify_active() {
-                if let Err(err) = self.verify_eval_hit(e, env, cached) {
-                    return self.fail_v(err);
-                }
-            }
-            self.h.eval.put_slot(eval_slot_idx, cache_key, cached);
-            return cached;
-        }
-
-        let (target_e, target_node, target_env) = if fc == e {
-            (e, node, env)
-        } else if let Some(m_fc) = self.p.exact_mask61(fc) {
-            if m_fc.count_ones() != n_vars {
-                return u32::MAX;
-            }
-            let env_fc = if m_e == m_fc {
-                env
-            } else if m_e > m_fc && {
-                let by = m_e.trailing_zeros().wrapping_sub(m_fc.trailing_zeros());
-                by < 64 && (m_e >> by) == m_fc
-            } {
-                let by = m_e.trailing_zeros() - m_fc.trailing_zeros();
-                self.outer(env, by)
-            } else {
-                self.env_of_small(m_fc, &vals, n_vars as usize, sub)
-            };
-            (fc, self.p.expr(fc), env_fc)
-        } else {
-            (e, node, env)
-        };
-
-        if !self.tick_step_ok() {
-            return 0;
-        }
-        self.depth += 1;
-        let dom = self.eval_v(target_node.a(), target_env);
-        let v = if dom == 0 {
-            0
-        } else {
-            match self.capture(target_node.b(), target_env) {
-                Ok(scope) => {
-                    if node.tag() == TAG_LAM {
-                        self.v_lam(dom, scope)
-                    } else {
-                        self.v_pi(dom, scope)
-                    }
-                }
-                Err(err) => self.fail_v(err),
-            }
-        };
-        self.depth -= 1;
-        if v == 0 {
-            return 0;
-        }
-        self.record_memo_src(v, target_e);
-        self.h.evp.put_at(evp_slot_idx, fc, sub, vals, v);
-        self.h.eval.put_slot(eval_slot_idx, cache_key, v);
         v
     }
 

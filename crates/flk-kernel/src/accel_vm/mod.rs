@@ -43,7 +43,13 @@ pub(crate) mod scheduler;
 pub(crate) mod telescope;
 
 #[cfg(feature = "accel-vm")]
-pub(crate) use self::code_store::{SharedCodeStore, WorkerAccelCache};
+#[allow(unused_imports)]
+pub(crate) use self::code_store::{
+    FastPrefixSlot, ProjDefCacheSlot, ProjStepSlot, SharedCodeStore, SlowPrefixSlot,
+    WorkerAccelCache, FAST_PREFIX_BITS, FAST_PREFIX_LEN, HEAD_RET_BITS, HEAD_RET_LEN,
+    PROJ_DEF_BF_BIT, PROJ_DEF_BF_KNOWN_BIT, PROJ_DEF_BITS, PROJ_DEF_EXTRA_BIT, PROJ_DEF_LEN,
+    PROJ_DEF_PEELED_MASK, PROJ_STEP_BITS, PROJ_STEP_LEN, SLOW_PREFIX_BITS, SLOW_PREFIX_LEN,
+};
 
 /// Pure-`num_bigint` Ring 0 fallback for `nat_fast` when `accel-vm` is compiled out.
 #[cfg(not(feature = "accel-vm"))]
@@ -255,10 +261,6 @@ pub mod nat_fast {
 /// Zero-size Ring 0 stub for `copies` when `accel-vm` is compiled out.
 #[cfg(not(feature = "accel-vm"))]
 pub(crate) mod copies {
-    use crate::source::{PagedHighUses, ProgramView, SrcNode, E};
-
-    pub(crate) const DEFAULT_COPY_BUDGET: u32 = 0;
-
     #[derive(Default)]
     pub(crate) struct CopyCache;
 
@@ -275,16 +277,6 @@ pub(crate) mod copies {
 
         #[inline(always)]
         pub(crate) fn drop_storage(&mut self) {}
-
-        #[inline(always)]
-        pub(crate) fn resolve(&mut self, _p: &ProgramView<'_>, _e: E, _budget: u32) -> Option<E> {
-            None
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn exact_mask61(_nodes: &[SrcNode], _uses_hi: &PagedHighUses, _e: E) -> Option<u64> {
-        None
     }
 }
 
@@ -329,13 +321,33 @@ mod ring0_vm_stubs {
     pub(crate) struct WorkerAccelCache;
 
     impl WorkerAccelCache {
+        pub(crate) const DEFAULT_EVP_BITS: u32 = 0;
+
         #[inline(always)]
-        pub(crate) const fn new() -> Self {
+        pub(crate) const fn with_evp_bits(_evp_target_bits: u32) -> Self {
             Self
         }
 
         #[inline(always)]
-        pub(crate) fn clear(&mut self) {}
+        pub(crate) fn invalidate_prefix_caches(&mut self) {}
+
+        #[inline(always)]
+        pub(crate) fn clear_evp(&mut self) {}
+
+        #[inline(always)]
+        pub(crate) fn clear_ephemeral(&mut self) {}
+
+        #[inline(always)]
+        pub(crate) fn drop_storage(&mut self) {}
+
+        #[inline(always)]
+        pub(crate) fn drop_caches_keep_plans(&mut self, _evp_target_bits: u32) {}
+
+        #[inline(always)]
+        pub(crate) fn drop_ephemeral_keep_durable(&mut self, _evp_target_bits: u32) {}
+
+        #[inline(always)]
+        pub(crate) fn clear_plans(&mut self) {}
     }
 
     impl Check<'_> {

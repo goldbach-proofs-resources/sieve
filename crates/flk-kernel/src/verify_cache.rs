@@ -163,6 +163,7 @@ impl Check<'_> {
         }
     }
 
+    #[cfg_attr(not(feature = "accel-vm"), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn verify_bypass_evp(&self) -> bool {
         #[cfg(any(test, feature = "verify-caches"))]
@@ -649,6 +650,7 @@ impl Check<'_> {
         }
         let cached_envs = self
             .h
+            .accel_l1
             .slow_prefix_cache
             .as_deref()
             .map(|c| c[pfx_idx].envs)
