@@ -2207,3 +2207,1185 @@ fn olean_cache_sibling_eq_lemma_reexport_certs_subset_and_sorry_fail_closed() {
         "warm Root.cert must preserve eq_def + root_thm sorries, got: {swarm_sorries}"
     );
 }
+
+/// Helper to build a small `.olean` v2 module for P1-1 `--verify-builtins` split-module tests:
+/// - `include_partial_uint32 = true`: emits canonical `Nat`, `Nat.le`, `Fin`, `myAdd`, `myMul`,
+///   `myPow`, `BitVec` (using `myPow`), and `UInt32` (`UInt32.ofBitVec : BitVec 32 -> UInt32`).
+///   This passes kernel checking 100% standalone, but FAILS `--verify-builtins` standalone
+///   because `Nat.pow` is not yet defined (`UInt32.ofBitVec requires verified Nat.pow`).
+/// - `include_nat_pow_aliases = true`: emits `def Nat.add := myAdd`, `def Nat.mul := myMul`,
+///   `def Nat.pow := myPow`, completing `--verify-builtins`!
+fn build_split_uint32_olean(
+    imports: &[&str],
+    include_partial_uint32: bool,
+    include_nat_pow_aliases: bool,
+) -> Vec<u8> {
+    let mut b = OleanBuilder::new();
+    let small = |k: u64| (k << 1) | 1;
+    let list_nil = 1u64;
+    let cons = |b: &mut OleanBuilder, h: u64, t: u64| b.ctor(1, &[h, t], &[]);
+    let list_of = |b: &mut OleanBuilder, items: &[u64]| {
+        let mut cur = list_nil;
+        for &it in items.iter().rev() {
+            cur = b.ctor(1, &[it, cur], &[]);
+        }
+        cur
+    };
+
+    let mut imp_items = Vec::new();
+    for imp in imports {
+        let n = b.name(imp.split('.'));
+        imp_items.push(b.ctor(0, &[n], &[0, 1, 0]));
+    }
+    let imports_arr = b.array(&imp_items);
+
+    let lvl0 = 1u64; // Level.zero
+    let lvl1 = b.ctor(1, &[lvl0], &[0; 8]); // Level.succ 0
+    let prop = b.ctor(3, &[lvl0], &[0; 8]); // Sort 0
+    let type0 = b.ctor(3, &[lvl1], &[0; 8]); // Sort 1
+    let anon = 1u64; // Name.anonymous
+
+    let e_bvar = |b: &mut OleanBuilder, k: u64| b.ctor(0, &[small(k)], &[0; 8]);
+    let e_const = |b: &mut OleanBuilder, nm: u64, lvls: u64| b.ctor(4, &[nm, lvls], &[0; 8]);
+    let e_app = |b: &mut OleanBuilder, f: u64, a: u64| b.ctor(5, &[f, a], &[0; 8]);
+    let e_lam = |b: &mut OleanBuilder, nm: u64, ty: u64, bd: u64, bi: u8| {
+        b.ctor(6, &[nm, ty, bd], &[0, 0, 0, 0, 0, 0, 0, 0, bi])
+    };
+    let e_pi = |b: &mut OleanBuilder, nm: u64, ty: u64, bd: u64, bi: u8| {
+        b.ctor(7, &[nm, ty, bd], &[0, 0, 0, 0, 0, 0, 0, 0, bi])
+    };
+
+    let n_nat = b.name(["Nat"]);
+    let n_zero = b.name(["Nat", "zero"]);
+    let n_succ = b.name(["Nat", "succ"]);
+    let n_nat_rec = b.name(["Nat", "rec"]);
+    let n_my_add = b.name(["myAdd"]);
+    let n_my_mul = b.name(["myMul"]);
+    let n_my_pow = b.name(["myPow"]);
+
+    let c_nat = e_const(&mut b, n_nat, list_nil);
+    let c_zero = e_const(&mut b, n_zero, list_nil);
+    let c_succ = e_const(&mut b, n_succ, list_nil);
+    let c_my_add = e_const(&mut b, n_my_add, list_nil);
+    let c_my_mul = e_const(&mut b, n_my_mul, list_nil);
+    let c_my_pow = e_const(&mut b, n_my_pow, list_nil);
+
+    let nat_bin_ty = {
+        let t1 = e_pi(&mut b, anon, c_nat, c_nat, 0);
+        e_pi(&mut b, anon, c_nat, t1, 0)
+    };
+
+    let mut names_vec = Vec::new();
+    let mut consts_vec = Vec::new();
+
+    if include_partial_uint32 {
+        // 1. Canonical `Nat` inductive + `Nat.zero` + `Nat.succ` + `Nat.rec`.
+        let succ_ty = e_pi(&mut b, anon, c_nat, c_nat, 0);
+        let n_u = b.name(["u"]);
+        let lv_u = b.ctor(4, &[n_u], &[0; 8]);
+        let sort_u = b.ctor(3, &[lv_u], &[0; 8]);
+        let lv_u_list = cons(&mut b, n_u, list_nil);
+        let b0 = e_bvar(&mut b, 0);
+        let b1 = e_bvar(&mut b, 1);
+        let b2 = e_bvar(&mut b, 2);
+        let b3 = e_bvar(&mut b, 3);
+
+        let motive_ty = e_pi(&mut b, anon, c_nat, sort_u, 0);
+        let zero_minor_ty = e_app(&mut b, b0, c_zero);
+        let succ_n = e_app(&mut b, c_succ, b1);
+        let motive_succ_n = e_app(&mut b, b3, succ_n);
+        let motive_n = e_app(&mut b, b2, b0);
+        let succ_minor_inner = e_pi(&mut b, anon, motive_n, motive_succ_n, 0);
+        let succ_minor_ty = e_pi(&mut b, anon, c_nat, succ_minor_inner, 0);
+        let motive_t = e_app(&mut b, b3, b0);
+        let rec_ty_3 = e_pi(&mut b, anon, c_nat, motive_t, 0);
+        let rec_ty_2 = e_pi(&mut b, anon, succ_minor_ty, rec_ty_3, 0);
+        let rec_ty_1 = e_pi(&mut b, anon, zero_minor_ty, rec_ty_2, 0);
+        let rec_ty = e_pi(&mut b, anon, motive_ty, rec_ty_1, 0);
+
+        // Recursor rules for Nat.zero and Nat.succ
+        let rule_zero_rhs = {
+            let l2 = e_lam(&mut b, anon, succ_minor_ty, b1, 0);
+            let l1 = e_lam(&mut b, anon, zero_minor_ty, l2, 0);
+            e_lam(&mut b, anon, motive_ty, l1, 0)
+        };
+        let rule_succ_rhs = {
+            let lv_u_expr_list = cons(&mut b, lv_u, list_nil);
+            let c_rec_u = e_const(&mut b, n_nat_rec, lv_u_expr_list);
+            let r1 = e_app(&mut b, c_rec_u, b3);
+            let r2 = e_app(&mut b, r1, b2);
+            let r3 = e_app(&mut b, r2, b1);
+            let ih = e_app(&mut b, r3, b0);
+            let ms_n = e_app(&mut b, b1, b0);
+            let body = e_app(&mut b, ms_n, ih);
+            let l3 = e_lam(&mut b, anon, c_nat, body, 0);
+            let l2 = e_lam(&mut b, anon, succ_minor_ty, l3, 0);
+            let l1 = e_lam(&mut b, anon, zero_minor_ty, l2, 0);
+            e_lam(&mut b, anon, motive_ty, l1, 0)
+        };
+        let rule_zero = b.ctor(0, &[n_zero, small(0), rule_zero_rhs], &[]);
+        let rule_succ = b.ctor(0, &[n_succ, small(1), rule_succ_rhs], &[]);
+        let nat_rules = list_of(&mut b, &[rule_zero, rule_succ]);
+        let nat_all = cons(&mut b, n_nat, list_nil);
+        let nat_ctors = list_of(&mut b, &[n_zero, n_succ]);
+
+        let c_nat_common = b.ctor(0, &[n_nat, list_nil, type0], &[]);
+        let nat_ind_val = b.ctor(
+            0,
+            &[
+                c_nat_common,
+                small(0),
+                small(0),
+                nat_all,
+                nat_ctors,
+                small(0),
+            ],
+            &[1, 0, 0],
+        );
+        names_vec.push(n_nat);
+        consts_vec.push(b.ctor(5, &[nat_ind_val], &[]));
+
+        let c_zero_common = b.ctor(0, &[n_zero, list_nil, c_nat], &[]);
+        let zero_val = b.ctor(
+            0,
+            &[c_zero_common, n_nat, small(0), small(0), small(0)],
+            &[0],
+        );
+        names_vec.push(n_zero);
+        consts_vec.push(b.ctor(6, &[zero_val], &[]));
+
+        let c_succ_common = b.ctor(0, &[n_succ, list_nil, succ_ty], &[]);
+        let succ_val = b.ctor(
+            0,
+            &[c_succ_common, n_nat, small(1), small(0), small(1)],
+            &[0],
+        );
+        names_vec.push(n_succ);
+        consts_vec.push(b.ctor(6, &[succ_val], &[]));
+
+        let c_rec_common = b.ctor(0, &[n_nat_rec, lv_u_list, rec_ty], &[]);
+        let rec_val = b.ctor(
+            0,
+            &[
+                c_rec_common,
+                nat_all,
+                small(0),
+                small(0),
+                small(1),
+                small(2),
+                nat_rules,
+            ],
+            &[0, 0],
+        );
+        names_vec.push(n_nat_rec);
+        consts_vec.push(b.ctor(7, &[rec_val], &[]));
+
+        // 2. Canonical `Nat.le` (num_params=1, num_indices=1, Prop) with `refl`, `step`.
+        let n_le = b.name(["Nat", "le"]);
+        let n_le_refl = b.name(["Nat", "le", "refl"]);
+        let n_le_step = b.name(["Nat", "le", "step"]);
+        let c_le = e_const(&mut b, n_le, list_nil);
+        let le_ty = {
+            let t1 = e_pi(&mut b, anon, c_nat, prop, 0);
+            e_pi(&mut b, anon, c_nat, t1, 0)
+        };
+        let le_refl_ty = {
+            let a1 = e_app(&mut b, c_le, b0);
+            let a2 = e_app(&mut b, a1, b0);
+            e_pi(&mut b, anon, c_nat, a2, 0)
+        };
+        let le_step_ty = {
+            let le_nm = {
+                let a1 = e_app(&mut b, c_le, b1);
+                e_app(&mut b, a1, b0)
+            };
+            let succ_m = e_app(&mut b, c_succ, b1);
+            let le_n_sm = {
+                let a1 = e_app(&mut b, c_le, b2);
+                e_app(&mut b, a1, succ_m)
+            };
+            let p2 = e_pi(&mut b, anon, le_nm, le_n_sm, 0);
+            let p1 = e_pi(&mut b, anon, c_nat, p2, 0);
+            e_pi(&mut b, anon, c_nat, p1, 0)
+        };
+        let le_all = cons(&mut b, n_le, list_nil);
+        let le_ctors = list_of(&mut b, &[n_le_refl, n_le_step]);
+        let le_ind_common = b.ctor(0, &[n_le, list_nil, le_ty], &[]);
+        let le_ind_val = b.ctor(
+            0,
+            &[
+                le_ind_common,
+                small(1),
+                small(1),
+                le_all,
+                le_ctors,
+                small(0),
+            ],
+            &[1, 0, 0],
+        );
+        names_vec.push(n_le);
+        consts_vec.push(b.ctor(5, &[le_ind_val], &[]));
+
+        let le_refl_common = b.ctor(0, &[n_le_refl, list_nil, le_refl_ty], &[]);
+        let le_refl_val = b.ctor(
+            0,
+            &[le_refl_common, n_le, small(0), small(1), small(0)],
+            &[0],
+        );
+        names_vec.push(n_le_refl);
+        consts_vec.push(b.ctor(6, &[le_refl_val], &[]));
+
+        let le_step_common = b.ctor(0, &[n_le_step, list_nil, le_step_ty], &[]);
+        let le_step_val = b.ctor(
+            0,
+            &[le_step_common, n_le, small(1), small(1), small(2)],
+            &[0],
+        );
+        names_vec.push(n_le_step);
+        consts_vec.push(b.ctor(6, &[le_step_val], &[]));
+
+        // Canonical `Nat.le.rec` (Prop elimination, 0 level params).
+        let n_le_rec = b.name(["Nat", "le", "rec"]);
+        let c_le_rec = e_const(&mut b, n_le_rec, list_nil);
+        let c_le_refl = e_const(&mut b, n_le_refl, list_nil);
+        let c_le_step = e_const(&mut b, n_le_step, list_nil);
+        let b4 = e_bvar(&mut b, 4);
+        let b5 = e_bvar(&mut b, 5);
+        // Under (n=b0): motive : (a : Nat) -> Nat.le n a -> Prop
+        let le_motive_ty = {
+            let le_n_a = {
+                let a1 = e_app(&mut b, c_le, b1);
+                e_app(&mut b, a1, b0)
+            };
+            let p1 = e_pi(&mut b, anon, le_n_a, prop, 0);
+            e_pi(&mut b, anon, c_nat, p1, 0)
+        };
+        // Under (n=b1, motive=b0): h_refl : motive n (Nat.le.refl n)
+        let le_refl_minor_ty = {
+            let r_n = e_app(&mut b, c_le_refl, b1);
+            let m_n = e_app(&mut b, b0, b1);
+            e_app(&mut b, m_n, r_n)
+        };
+        // Under (n=b2, motive=b1, h_refl=b0):
+        // h_step : (m : Nat) -> (h : Nat.le n m) -> motive m h -> motive (succ m) (Nat.le.step n m h)
+        let le_step_minor_ty = {
+            // (n=b3, motive=b2, h_refl=b1, m=b0): Nat.le b3 b0
+            let le_n_m = {
+                let a1 = e_app(&mut b, c_le, b3);
+                e_app(&mut b, a1, b0)
+            };
+            // (n=b4, motive=b3, h_refl=b2, m=b1, h=b0): motive b1 b0
+            let m_m_h = {
+                let a1 = e_app(&mut b, b3, b1);
+                e_app(&mut b, a1, b0)
+            };
+            // (n=b5, motive=b4, h_refl=b3, m=b2, h=b1, ih=b0): motive (succ b2) (Nat.le.step b5 b2 b1)
+            let succ_m = e_app(&mut b, c_succ, b2);
+            let step_nmh = {
+                let a1 = e_app(&mut b, c_le_step, b5);
+                let a2 = e_app(&mut b, a1, b2);
+                e_app(&mut b, a2, b1)
+            };
+            let m_sm = {
+                let a1 = e_app(&mut b, b4, succ_m);
+                e_app(&mut b, a1, step_nmh)
+            };
+            let p2 = e_pi(&mut b, anon, m_m_h, m_sm, 0);
+            let p1 = e_pi(&mut b, anon, le_n_m, p2, 0);
+            e_pi(&mut b, anon, c_nat, p1, 0)
+        };
+        let le_rec_ty = {
+            // (n=b4, motive=b3, h_refl=b2, h_step=b1, a=b0): Nat.le b4 b0
+            let le_n_a = {
+                let a1 = e_app(&mut b, c_le, b4);
+                e_app(&mut b, a1, b0)
+            };
+            // (n=b5, motive=b4, h_refl=b3, h_step=b2, a=b1, t=b0): motive b1 b0
+            let m_a_t = {
+                let a1 = e_app(&mut b, b4, b1);
+                e_app(&mut b, a1, b0)
+            };
+            let p5 = e_pi(&mut b, anon, le_n_a, m_a_t, 0);
+            let p4 = e_pi(&mut b, anon, c_nat, p5, 0);
+            let p3 = e_pi(&mut b, anon, le_step_minor_ty, p4, 0);
+            let p2 = e_pi(&mut b, anon, le_refl_minor_ty, p3, 0);
+            let p1 = e_pi(&mut b, anon, le_motive_ty, p2, 0);
+            e_pi(&mut b, anon, c_nat, p1, 0)
+        };
+        let le_rule_refl_rhs = {
+            let l3 = e_lam(&mut b, anon, le_step_minor_ty, b1, 0);
+            let l2 = e_lam(&mut b, anon, le_refl_minor_ty, l3, 0);
+            let l1 = e_lam(&mut b, anon, le_motive_ty, l2, 0);
+            e_lam(&mut b, anon, c_nat, l1, 0)
+        };
+        let le_rule_step_rhs = {
+            // (n=b4, motive=b3, h_refl=b2, h_step=b1, m=b0): Nat.le b4 b0
+            let le_n_m_lam = {
+                let a1 = e_app(&mut b, c_le, b4);
+                e_app(&mut b, a1, b0)
+            };
+            // (n=b5, motive=b4, h_refl=b3, h_step=b2, m=b1, h=b0):
+            // h_step m h (Nat.le.rec n motive h_refl h_step m h)
+            let ih = {
+                let r1 = e_app(&mut b, c_le_rec, b5);
+                let r2 = e_app(&mut b, r1, b4);
+                let r3 = e_app(&mut b, r2, b3);
+                let r4 = e_app(&mut b, r3, b2);
+                let r5 = e_app(&mut b, r4, b1);
+                e_app(&mut b, r5, b0)
+            };
+            let body = {
+                let a1 = e_app(&mut b, b2, b1);
+                let a2 = e_app(&mut b, a1, b0);
+                e_app(&mut b, a2, ih)
+            };
+            let l5 = e_lam(&mut b, anon, le_n_m_lam, body, 0);
+            let l4 = e_lam(&mut b, anon, c_nat, l5, 0);
+            let l3 = e_lam(&mut b, anon, le_step_minor_ty, l4, 0);
+            let l2 = e_lam(&mut b, anon, le_refl_minor_ty, l3, 0);
+            let l1 = e_lam(&mut b, anon, le_motive_ty, l2, 0);
+            e_lam(&mut b, anon, c_nat, l1, 0)
+        };
+        let le_r0 = b.ctor(0, &[n_le_refl, small(0), le_rule_refl_rhs], &[]);
+        let le_r1 = b.ctor(0, &[n_le_step, small(2), le_rule_step_rhs], &[]);
+        let le_rules = list_of(&mut b, &[le_r0, le_r1]);
+        let le_rec_common = b.ctor(0, &[n_le_rec, list_nil, le_rec_ty], &[]);
+        let le_rec_val = b.ctor(
+            0,
+            &[
+                le_rec_common,
+                le_all,
+                small(1),
+                small(1),
+                small(1),
+                small(2),
+                le_rules,
+            ],
+            &[0, 0],
+        );
+        names_vec.push(n_le_rec);
+        consts_vec.push(b.ctor(7, &[le_rec_val], &[]));
+
+        // 3. Canonical `Fin` (num_params=1, num_indices=0, Type) with `Fin.mk`.
+        let n_fin = b.name(["Fin"]);
+        let n_fin_mk = b.name(["Fin", "mk"]);
+        let c_fin = e_const(&mut b, n_fin, list_nil);
+        let fin_ty = e_pi(&mut b, anon, c_nat, type0, 0);
+        let fin_mk_ty = {
+            let succ_v = e_app(&mut b, c_succ, b0);
+            let lt_v_n = {
+                let a1 = e_app(&mut b, c_le, succ_v);
+                e_app(&mut b, a1, b1)
+            };
+            let fin_n = e_app(&mut b, c_fin, b2);
+            let p2 = e_pi(&mut b, anon, lt_v_n, fin_n, 0);
+            let p1 = e_pi(&mut b, anon, c_nat, p2, 0);
+            e_pi(&mut b, anon, c_nat, p1, 0)
+        };
+        let fin_all = cons(&mut b, n_fin, list_nil);
+        let fin_ctors = cons(&mut b, n_fin_mk, list_nil);
+        let fin_ind_common = b.ctor(0, &[n_fin, list_nil, fin_ty], &[]);
+        let fin_ind_val = b.ctor(
+            0,
+            &[
+                fin_ind_common,
+                small(1),
+                small(0),
+                fin_all,
+                fin_ctors,
+                small(0),
+            ],
+            &[0, 0, 0],
+        );
+        names_vec.push(n_fin);
+        consts_vec.push(b.ctor(5, &[fin_ind_val], &[]));
+
+        let fin_mk_common = b.ctor(0, &[n_fin_mk, list_nil, fin_mk_ty], &[]);
+        let fin_mk_val = b.ctor(
+            0,
+            &[fin_mk_common, n_fin, small(0), small(1), small(2)],
+            &[0],
+        );
+        names_vec.push(n_fin_mk);
+        consts_vec.push(b.ctor(6, &[fin_mk_val], &[]));
+
+        // Canonical `Fin.rec.{u}`.
+        let n_fin_rec = b.name(["Fin", "rec"]);
+        let c_fin_mk = e_const(&mut b, n_fin_mk, list_nil);
+        // Under (n=b0): motive : Fin n -> Sort u
+        let fin_motive_ty = {
+            let fin_n = e_app(&mut b, c_fin, b0);
+            e_pi(&mut b, anon, fin_n, sort_u, 0)
+        };
+        // Under (n=b1, motive=b0): mk : (val : Nat) -> (isLt : Nat.le (succ val) n) -> motive (Fin.mk n val isLt)
+        let fin_mk_minor_ty = {
+            // (n=b2, motive=b1, val=b0): Nat.le (succ b0) b2
+            let succ_v = e_app(&mut b, c_succ, b0);
+            let lt_v_n = {
+                let a1 = e_app(&mut b, c_le, succ_v);
+                e_app(&mut b, a1, b2)
+            };
+            // (n=b3, motive=b2, val=b1, isLt=b0): motive (Fin.mk b3 b1 b0)
+            let mk_app = {
+                let a1 = e_app(&mut b, c_fin_mk, b3);
+                let a2 = e_app(&mut b, a1, b1);
+                e_app(&mut b, a2, b0)
+            };
+            let m_mk = e_app(&mut b, b2, mk_app);
+            let p1 = e_pi(&mut b, anon, lt_v_n, m_mk, 0);
+            e_pi(&mut b, anon, c_nat, p1, 0)
+        };
+        let fin_rec_ty = {
+            // (n=b2, motive=b1, h_mk=b0): (t : Fin b2) -> b1 t
+            let fin_n = e_app(&mut b, c_fin, b2);
+            let m_t = e_app(&mut b, b2, b0);
+            let p3 = e_pi(&mut b, anon, fin_n, m_t, 0);
+            let p2 = e_pi(&mut b, anon, fin_mk_minor_ty, p3, 0);
+            let p1 = e_pi(&mut b, anon, fin_motive_ty, p2, 0);
+            e_pi(&mut b, anon, c_nat, p1, 0)
+        };
+        let fin_rule_rhs = {
+            // (n=b3, motive=b2, h_mk=b1, val=b0): Nat.le (succ b0) b3
+            let succ_v = e_app(&mut b, c_succ, b0);
+            let lt_v_n = {
+                let a1 = e_app(&mut b, c_le, succ_v);
+                e_app(&mut b, a1, b3)
+            };
+            // (n=b4, motive=b3, h_mk=b2, val=b1, isLt=b0): h_mk val isLt
+            let body = {
+                let a1 = e_app(&mut b, b2, b1);
+                e_app(&mut b, a1, b0)
+            };
+            let l4 = e_lam(&mut b, anon, lt_v_n, body, 0);
+            let l3 = e_lam(&mut b, anon, c_nat, l4, 0);
+            let l2 = e_lam(&mut b, anon, fin_mk_minor_ty, l3, 0);
+            let l1 = e_lam(&mut b, anon, fin_motive_ty, l2, 0);
+            e_lam(&mut b, anon, c_nat, l1, 0)
+        };
+        let fin_r0 = b.ctor(0, &[n_fin_mk, small(2), fin_rule_rhs], &[]);
+        let fin_rules = cons(&mut b, fin_r0, list_nil);
+        let fin_rec_common = b.ctor(0, &[n_fin_rec, lv_u_list, fin_rec_ty], &[]);
+        let fin_rec_val = b.ctor(
+            0,
+            &[
+                fin_rec_common,
+                fin_all,
+                small(1),
+                small(0),
+                small(1),
+                small(1),
+                fin_rules,
+            ],
+            &[0, 0],
+        );
+        names_vec.push(n_fin_rec);
+        consts_vec.push(b.ctor(7, &[fin_rec_val], &[]));
+
+        // 4. Non-builtin helpers `myAdd`, `myMul`, `myPow` via `Nat.rec.{1}`.
+        let lv1_list = cons(&mut b, lvl1, list_nil);
+        let c_rec1 = e_const(&mut b, n_nat_rec, lv1_list);
+        let const_nat_motive = e_lam(&mut b, anon, c_nat, c_nat, 0);
+        let one_e = e_app(&mut b, c_succ, c_zero);
+        let two_e = e_app(&mut b, c_succ, one_e);
+
+        // myAdd a b := Nat.rec.{1} (fun _ => Nat) a (fun _ ih => Nat.succ ih) b
+        let my_add_val = {
+            let step_body = e_app(&mut b, c_succ, b0);
+            let step_l1 = e_lam(&mut b, anon, c_nat, step_body, 0);
+            let step_l = e_lam(&mut b, anon, c_nat, step_l1, 0);
+            let r1 = e_app(&mut b, c_rec1, const_nat_motive);
+            let r2 = e_app(&mut b, r1, b1);
+            let r3 = e_app(&mut b, r2, step_l);
+            let r4 = e_app(&mut b, r3, b0);
+            let l1 = e_lam(&mut b, anon, c_nat, r4, 0);
+            e_lam(&mut b, anon, c_nat, l1, 0)
+        };
+        let my_add_common = b.ctor(0, &[n_my_add, list_nil, nat_bin_ty], &[]);
+        let my_add_all = cons(&mut b, n_my_add, list_nil);
+        let my_add_def = b.ctor(0, &[my_add_common, my_add_val, 3, my_add_all], &[1]);
+        names_vec.push(n_my_add);
+        consts_vec.push(b.ctor(1, &[my_add_def], &[]));
+
+        // myMul a b := Nat.rec.{1} (fun _ => Nat) 0 (fun _ ih => myAdd ih a) b
+        let my_mul_val = {
+            let add_ih = e_app(&mut b, c_my_add, b0);
+            let step_body = e_app(&mut b, add_ih, b3);
+            let step_l1 = e_lam(&mut b, anon, c_nat, step_body, 0);
+            let step_l = e_lam(&mut b, anon, c_nat, step_l1, 0);
+            let r1 = e_app(&mut b, c_rec1, const_nat_motive);
+            let r2 = e_app(&mut b, r1, c_zero);
+            let r3 = e_app(&mut b, r2, step_l);
+            let r4 = e_app(&mut b, r3, b0);
+            let l1 = e_lam(&mut b, anon, c_nat, r4, 0);
+            e_lam(&mut b, anon, c_nat, l1, 0)
+        };
+        let my_mul_common = b.ctor(0, &[n_my_mul, list_nil, nat_bin_ty], &[]);
+        let my_mul_all = cons(&mut b, n_my_mul, list_nil);
+        let my_mul_def = b.ctor(0, &[my_mul_common, my_mul_val, 3, my_mul_all], &[1]);
+        names_vec.push(n_my_mul);
+        consts_vec.push(b.ctor(1, &[my_mul_def], &[]));
+
+        // myPow a b := Nat.rec.{1} (fun _ => Nat) 1 (fun _ ih => myMul ih a) b
+        let my_pow_val = {
+            let mul_ih = e_app(&mut b, c_my_mul, b0);
+            let step_body = e_app(&mut b, mul_ih, b3);
+            let step_l1 = e_lam(&mut b, anon, c_nat, step_body, 0);
+            let step_l = e_lam(&mut b, anon, c_nat, step_l1, 0);
+            let r1 = e_app(&mut b, c_rec1, const_nat_motive);
+            let r2 = e_app(&mut b, r1, one_e);
+            let r3 = e_app(&mut b, r2, step_l);
+            let r4 = e_app(&mut b, r3, b0);
+            let l1 = e_lam(&mut b, anon, c_nat, r4, 0);
+            e_lam(&mut b, anon, c_nat, l1, 0)
+        };
+        let my_pow_common = b.ctor(0, &[n_my_pow, list_nil, nat_bin_ty], &[]);
+        let my_pow_all = cons(&mut b, n_my_pow, list_nil);
+        let my_pow_def = b.ctor(0, &[my_pow_common, my_pow_val, 3, my_pow_all], &[1]);
+        names_vec.push(n_my_pow);
+        consts_vec.push(b.ctor(1, &[my_pow_def], &[]));
+
+        // 5. Canonical `BitVec` using `myPow 2 w` (zero reference to `Nat.pow`!).
+        let n_bv = b.name(["BitVec"]);
+        let n_bv_of_fin = b.name(["BitVec", "ofFin"]);
+        let c_bv = e_const(&mut b, n_bv, list_nil);
+        let bv_ty = e_pi(&mut b, anon, c_nat, type0, 0);
+        let bv_of_fin_ty = {
+            let pow2 = e_app(&mut b, c_my_pow, two_e);
+            let pow2_w = e_app(&mut b, pow2, b0);
+            let fin_pow = e_app(&mut b, c_fin, pow2_w);
+            let bv_w = e_app(&mut b, c_bv, b1);
+            let p1 = e_pi(&mut b, anon, fin_pow, bv_w, 0);
+            e_pi(&mut b, anon, c_nat, p1, 0)
+        };
+        let bv_all = cons(&mut b, n_bv, list_nil);
+        let bv_ctors = cons(&mut b, n_bv_of_fin, list_nil);
+        let bv_ind_common = b.ctor(0, &[n_bv, list_nil, bv_ty], &[]);
+        let bv_ind_val = b.ctor(
+            0,
+            &[
+                bv_ind_common,
+                small(1),
+                small(0),
+                bv_all,
+                bv_ctors,
+                small(0),
+            ],
+            &[0, 0, 0],
+        );
+        names_vec.push(n_bv);
+        consts_vec.push(b.ctor(5, &[bv_ind_val], &[]));
+
+        let bv_ctor_common = b.ctor(0, &[n_bv_of_fin, list_nil, bv_of_fin_ty], &[]);
+        let bv_ctor_val = b.ctor(
+            0,
+            &[bv_ctor_common, n_bv, small(0), small(1), small(1)],
+            &[0],
+        );
+        names_vec.push(n_bv_of_fin);
+        consts_vec.push(b.ctor(6, &[bv_ctor_val], &[]));
+
+        // Canonical `BitVec.rec.{u}`.
+        let n_bv_rec = b.name(["BitVec", "rec"]);
+        let c_bv_of_fin = e_const(&mut b, n_bv_of_fin, list_nil);
+        // Under (w=b0): motive : BitVec w -> Sort u
+        let bv_motive_ty = {
+            let bv_w = e_app(&mut b, c_bv, b0);
+            e_pi(&mut b, anon, bv_w, sort_u, 0)
+        };
+        // Under (w=b1, motive=b0): ofFin : (toFin : Fin (myPow 2 w)) -> motive (BitVec.ofFin w toFin)
+        let bv_minor_ty = {
+            let pow2 = e_app(&mut b, c_my_pow, two_e);
+            let pow2_w = e_app(&mut b, pow2, b1);
+            let fin_pow = e_app(&mut b, c_fin, pow2_w);
+            // (w=b2, motive=b1, toFin=b0): motive (BitVec.ofFin b2 b0)
+            let of_app = {
+                let a1 = e_app(&mut b, c_bv_of_fin, b2);
+                e_app(&mut b, a1, b0)
+            };
+            let m_of = e_app(&mut b, b1, of_app);
+            e_pi(&mut b, anon, fin_pow, m_of, 0)
+        };
+        let bv_rec_ty = {
+            let bv_w = e_app(&mut b, c_bv, b2);
+            let m_t = e_app(&mut b, b2, b0);
+            let p3 = e_pi(&mut b, anon, bv_w, m_t, 0);
+            let p2 = e_pi(&mut b, anon, bv_minor_ty, p3, 0);
+            let p1 = e_pi(&mut b, anon, bv_motive_ty, p2, 0);
+            e_pi(&mut b, anon, c_nat, p1, 0)
+        };
+        let bv_rule_rhs = {
+            // (w=b2, motive=b1, h_of=b0): Fin (myPow 2 w)
+            let pow2 = e_app(&mut b, c_my_pow, two_e);
+            let pow2_w = e_app(&mut b, pow2, b2);
+            let fin_pow = e_app(&mut b, c_fin, pow2_w);
+            // (w=b3, motive=b2, h_of=b1, toFin=b0): h_of toFin
+            let body = e_app(&mut b, b1, b0);
+            let l3 = e_lam(&mut b, anon, fin_pow, body, 0);
+            let l2 = e_lam(&mut b, anon, bv_minor_ty, l3, 0);
+            let l1 = e_lam(&mut b, anon, bv_motive_ty, l2, 0);
+            e_lam(&mut b, anon, c_nat, l1, 0)
+        };
+        let bv_r0 = b.ctor(0, &[n_bv_of_fin, small(1), bv_rule_rhs], &[]);
+        let bv_rules = cons(&mut b, bv_r0, list_nil);
+        let bv_rec_common = b.ctor(0, &[n_bv_rec, lv_u_list, bv_rec_ty], &[]);
+        let bv_rec_val = b.ctor(
+            0,
+            &[
+                bv_rec_common,
+                bv_all,
+                small(1),
+                small(0),
+                small(1),
+                small(1),
+                bv_rules,
+            ],
+            &[0, 0],
+        );
+        names_vec.push(n_bv_rec);
+        consts_vec.push(b.ctor(7, &[bv_rec_val], &[]));
+
+        // 6. Canonical `UInt32` (`UInt32.ofBitVec : BitVec 32 -> UInt32`).
+        let n_u32 = b.name(["UInt32"]);
+        let n_u32_ctor = b.name(["UInt32", "ofBitVec"]);
+        let c_u32 = e_const(&mut b, n_u32, list_nil);
+        let mut n32 = c_zero;
+        for _ in 0..32 {
+            n32 = e_app(&mut b, c_succ, n32);
+        }
+        let bv32 = e_app(&mut b, c_bv, n32);
+        let u32_ctor_ty = e_pi(&mut b, anon, bv32, c_u32, 0);
+        let u32_all = cons(&mut b, n_u32, list_nil);
+        let u32_ctors = cons(&mut b, n_u32_ctor, list_nil);
+        let u32_ind_common = b.ctor(0, &[n_u32, list_nil, type0], &[]);
+        let u32_ind_val = b.ctor(
+            0,
+            &[
+                u32_ind_common,
+                small(0),
+                small(0),
+                u32_all,
+                u32_ctors,
+                small(0),
+            ],
+            &[0, 0, 0],
+        );
+        names_vec.push(n_u32);
+        consts_vec.push(b.ctor(5, &[u32_ind_val], &[]));
+
+        let u32_ctor_common = b.ctor(0, &[n_u32_ctor, list_nil, u32_ctor_ty], &[]);
+        let u32_ctor_val = b.ctor(
+            0,
+            &[u32_ctor_common, n_u32, small(0), small(0), small(1)],
+            &[0],
+        );
+        names_vec.push(n_u32_ctor);
+        consts_vec.push(b.ctor(6, &[u32_ctor_val], &[]));
+
+        // Canonical `UInt32.rec.{u}`.
+        let n_u32_rec = b.name(["UInt32", "rec"]);
+        let c_u32_ctor = e_const(&mut b, n_u32_ctor, list_nil);
+        let u32_motive_ty = e_pi(&mut b, anon, c_u32, sort_u, 0);
+        // Under (motive=b0): ofBitVec : (toBitVec : BitVec 32) -> motive (UInt32.ofBitVec toBitVec)
+        let u32_minor_ty = {
+            let of_app = e_app(&mut b, c_u32_ctor, b0);
+            let m_of = e_app(&mut b, b1, of_app);
+            e_pi(&mut b, anon, bv32, m_of, 0)
+        };
+        let u32_rec_ty = {
+            // (motive=b1, h_of=b0): (t : UInt32) -> motive t
+            let m_t = e_app(&mut b, b2, b0);
+            let p2 = e_pi(&mut b, anon, c_u32, m_t, 0);
+            let p1 = e_pi(&mut b, anon, u32_minor_ty, p2, 0);
+            e_pi(&mut b, anon, u32_motive_ty, p1, 0)
+        };
+        let u32_rule_rhs = {
+            let body = e_app(&mut b, b1, b0);
+            let l2 = e_lam(&mut b, anon, bv32, body, 0);
+            let l1 = e_lam(&mut b, anon, u32_minor_ty, l2, 0);
+            e_lam(&mut b, anon, u32_motive_ty, l1, 0)
+        };
+        let u32_r0 = b.ctor(0, &[n_u32_ctor, small(1), u32_rule_rhs], &[]);
+        let u32_rules = cons(&mut b, u32_r0, list_nil);
+        let u32_rec_common = b.ctor(0, &[n_u32_rec, lv_u_list, u32_rec_ty], &[]);
+        let u32_rec_val = b.ctor(
+            0,
+            &[
+                u32_rec_common,
+                u32_all,
+                small(0),
+                small(0),
+                small(1),
+                small(1),
+                u32_rules,
+            ],
+            &[0, 0],
+        );
+        names_vec.push(n_u32_rec);
+        consts_vec.push(b.ctor(7, &[u32_rec_val], &[]));
+    }
+
+    if include_nat_pow_aliases {
+        for (seg, target) in [("add", c_my_add), ("mul", c_my_mul), ("pow", c_my_pow)] {
+            let nm = b.name(["Nat", seg]);
+            let common = b.ctor(0, &[nm, list_nil, nat_bin_ty], &[]);
+            let all = cons(&mut b, nm, list_nil);
+            let def_val = b.ctor(0, &[common, target, 3, all], &[1]);
+            names_vec.push(nm);
+            consts_vec.push(b.ctor(1, &[def_val], &[]));
+        }
+    }
+
+    let names = b.array(&names_vec);
+    let constants = b.array(&consts_vec);
+    let empty = b.array(&[]);
+    let root = b.ctor(0, &[imports_arr, names, constants, empty, empty], &[1]);
+    b.0[88..96].copy_from_slice(&root.to_le_bytes());
+    b.0
+}
+
+#[test]
+fn olean_cache_round2_p1_1_verify_builtins_kproof_and_split_module_poisoning_blocked() {
+    let tmp = TempDir::new("cache-r2-p1-1");
+    let lib = tmp.path().join("lib");
+    let cache_a = tmp.path().join("cache_a");
+    let cache_b = tmp.path().join("cache_b");
+
+    // PartialUInt32 passes the kernel standalone, but FAILS `--verify-builtins` standalone
+    // because `UInt32.ofBitVec` requires verified `Nat.pow` (`BUILTIN_PIN_VIOLATION`).
+    let partial_u32 = build_split_uint32_olean(&[], true, false);
+    let complete_mod_b = build_split_uint32_olean(&["PartialUInt32"], false, true);
+    write_module_bytes(&lib, "PartialUInt32", "olean", &partial_u32);
+    write_module_bytes(&lib, "CompleteModB", "olean", &complete_mod_b);
+
+    // Build CompleteNatPow.kproof supplying `Nat.add := myAdd`, `Nat.mul := myMul`, `Nat.pow := myPow`.
+    let mut kb = KProofBuilder::new();
+    let nm_mod = kb.name_path(&["CompleteNatPow"]);
+    let nm_nat = kb.name_path(&["Nat"]);
+    let nm_my_add = kb.name_path(&["myAdd"]);
+    let nm_my_mul = kb.name_path(&["myMul"]);
+    let nm_my_pow = kb.name_path(&["myPow"]);
+    let nm_nat_add = kb.name_path(&["Nat", "add"]);
+    let nm_nat_mul = kb.name_path(&["Nat", "mul"]);
+    let nm_nat_pow = kb.name_path(&["Nat", "pow"]);
+    let e_nat = kb.expr_const(nm_nat, &[]);
+    let e_bin1 = kb.expr_forall(0, e_nat, e_nat, 0);
+    let e_bin = kb.expr_forall(0, e_nat, e_bin1, 0);
+    let e_my_add = kb.expr_const(nm_my_add, &[]);
+    let e_my_mul = kb.expr_const(nm_my_mul, &[]);
+    let e_my_pow = kb.expr_const(nm_my_pow, &[]);
+    kb.decl_defn_abbrev(nm_nat_add, &[], e_bin, e_my_add);
+    kb.decl_defn_abbrev(nm_nat_mul, &[], e_bin, e_my_mul);
+    kb.decl_defn_abbrev(nm_nat_pow, &[], e_bin, e_my_pow);
+    let kproof_path = tmp.path().join("CompleteNatPow.kproof");
+    fs::write(&kproof_path, kb.finish(nm_mod, &[])).unwrap();
+
+    let lp = lib.to_str().unwrap();
+    let kp = kproof_path.to_str().unwrap();
+    let cda = cache_a.to_str().unwrap();
+    let cdb = cache_b.to_str().unwrap();
+
+    // Baseline sanity: PartialUInt32 passes without `--verify-builtins`, rejects with `--verify-builtins`.
+    let base_no_pin = run_sieve(&["--olean", "PartialUInt32", "--lean-path", lp]);
+    assert_eq!(
+        base_no_pin.status.code(),
+        Some(0),
+        "PartialUInt32 must pass kernel checking without --verify-builtins; stderr: {}",
+        String::from_utf8_lossy(&base_no_pin.stderr)
+    );
+    let base_pin = run_sieve(&[
+        "--olean",
+        "PartialUInt32",
+        "--lean-path",
+        lp,
+        "--verify-builtins",
+    ]);
+    assert_eq!(
+        base_pin.status.code(),
+        Some(1),
+        "PartialUInt32 standalone MUST reject under --verify-builtins; stderr: {}",
+        String::from_utf8_lossy(&base_pin.stderr)
+    );
+
+    // Exploit A (`OleanAndKProof`): `--olean PartialUInt32 --kproof CompleteNatPow.kproof --verify-builtins --olean-cache`
+    // MUST ACCEPT combined run, write 0 certs (base-only failed builtins pin), and NEVER poison standalone PartialUInt32!
+    let out_a = run_sieve(&[
+        "--olean",
+        "PartialUInt32",
+        "--kproof",
+        kp,
+        "--lean-path",
+        lp,
+        "--verify-builtins",
+        "--olean-cache",
+        cda,
+        "--stats",
+    ]);
+    assert_eq!(
+        out_a.status.code(),
+        Some(0),
+        "combined PartialUInt32 + CompleteNatPow.kproof --verify-builtins must accept; stderr: {}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+    assert_eq!(
+        count_certs(&cache_a),
+        0,
+        "OleanAndKProof with base failing --verify-builtins must write 0 base certs"
+    );
+    let out_a_standalone = run_sieve(&[
+        "--olean",
+        "PartialUInt32",
+        "--lean-path",
+        lp,
+        "--verify-builtins",
+        "--olean-cache",
+        cda,
+    ]);
+    assert_eq!(
+        out_a_standalone.status.code(),
+        Some(1),
+        "standalone PartialUInt32 --verify-builtins MUST STILL REJECT after OleanAndKProof run"
+    );
+
+    // Exploit B (Split-module): `--olean CompleteModB --verify-builtins --olean-cache`
+    // MUST ACCEPT, write ONLY CompleteModB.cert (count == 1, NO PartialUInt32.cert), warm-hit
+    // CompleteModB 2/0, and STILL REJECT standalone PartialUInt32!
+    let out_b = run_sieve(&[
+        "--olean",
+        "CompleteModB",
+        "--lean-path",
+        lp,
+        "--verify-builtins",
+        "--olean-cache",
+        cdb,
+        "--stats",
+    ]);
+    assert_eq!(
+        out_b.status.code(),
+        Some(0),
+        "CompleteModB --verify-builtins must accept; stderr: {}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    assert_eq!(
+        count_certs(&cache_b),
+        1,
+        "--verify-builtins must emit ONLY root CompleteModB.cert (never intermediate PartialUInt32.cert)"
+    );
+    assert!(
+        find_module_cert(&cache_b, "PartialUInt32").is_none(),
+        "PartialUInt32.cert must NEVER be written under --verify-builtins"
+    );
+
+    let out_b_warm = run_sieve(&[
+        "--olean",
+        "CompleteModB",
+        "--lean-path",
+        lp,
+        "--verify-builtins",
+        "--olean-cache",
+        cdb,
+        "--stats",
+    ]);
+    assert_eq!(out_b_warm.status.code(), Some(0));
+    let b_warm_err = String::from_utf8_lossy(&out_b_warm.stderr);
+    assert!(
+        b_warm_err.contains("olean_cache: hits=2 misses=0")
+            && b_warm_err.contains("check_time=0.000s"),
+        "Warm CompleteModB --verify-builtins must still hit root cert 2/0; stderr:\n{b_warm_err}"
+    );
+
+    let out_b_standalone = run_sieve(&[
+        "--olean",
+        "PartialUInt32",
+        "--lean-path",
+        lp,
+        "--verify-builtins",
+        "--olean-cache",
+        cdb,
+    ]);
+    assert_eq!(
+        out_b_standalone.status.code(),
+        Some(1),
+        "standalone PartialUInt32 --verify-builtins MUST STILL REJECT after CompleteModB cached"
+    );
+}
+
+#[test]
+fn olean_cache_round2_p1_2_no_phantom_axioms_on_upgrade_or_multi_root_subsumption() {
+    let tmp = TempDir::new("cache-r2-p1-2");
+    let lib = tmp.path().join("lib");
+    let cache1 = tmp.path().join("cache1");
+    let cache2 = tmp.path().join("cache2");
+
+    // 1. Single-root cross-module Axiom -> Theorem upgrade:
+    //    Base (cached): `axiom P, pfP, Foo`; Mid (dirty): imports Base, upgrades `theorem Foo := pfP`.
+    let base = build_rich_olean(
+        &[],
+        &[
+            ("P", false, None),
+            ("pfP", false, Some("P")),
+            ("Foo", false, Some("P")),
+        ],
+        &[],
+    );
+    let mid = build_rich_olean(&["Base"], &[], &[("Foo", "P", "pfP")]);
+    write_module_bytes(&lib, "Base", "olean", &base);
+    write_module_bytes(&lib, "Mid", "olean", &mid);
+
+    let lp = lib.to_str().unwrap();
+    let cd1 = cache1.to_str().unwrap();
+
+    // Cache Base standalone first (so Base.cert holds direct_axioms = ["Foo", "P", "pfP"]).
+    assert_eq!(
+        run_sieve(&["--olean", "Base", "--lean-path", lp, "--olean-cache", cd1])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(count_certs(&cache1), 1);
+
+    // Cold Mid under `--allowed-axioms P,pfP`: Foo is upgraded to a theorem -> ACCEPTED!
+    let out_mid_cold = run_sieve(&[
+        "--olean",
+        "Mid",
+        "--lean-path",
+        lp,
+        "--allowed-axioms",
+        "P,pfP",
+        "--olean-cache",
+        cd1,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(
+        out_mid_cold.status.code(),
+        Some(0),
+        "cold Mid with upgraded Foo must accept under --allowed-axioms P,pfP; stderr: {}",
+        String::from_utf8_lossy(&out_mid_cold.stderr)
+    );
+    let cold_ax = extract_json_str_array(&String::from_utf8_lossy(&out_mid_cold.stdout), "axioms");
+    assert!(
+        !cold_ax.contains("Foo"),
+        "cold Mid must not list upgraded Foo as an axiom, got: {cold_ax}"
+    );
+
+    // Warm Case A Mid under `--allowed-axioms P,pfP`: MUST NOT false-reject with phantom "Foo"!
+    let out_mid_warm = run_sieve(&[
+        "--olean",
+        "Mid",
+        "--lean-path",
+        lp,
+        "--allowed-axioms",
+        "P,pfP",
+        "--olean-cache",
+        cd1,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(
+        out_mid_warm.status.code(),
+        Some(0),
+        "warm Case A Mid MUST accept (no phantom axiom Foo); stderr: {}",
+        String::from_utf8_lossy(&out_mid_warm.stderr)
+    );
+    let mid_warm_err = String::from_utf8_lossy(&out_mid_warm.stderr);
+    assert!(
+        mid_warm_err.contains("olean_cache: hits=2 misses=0")
+            && mid_warm_err.contains("check_time=0.000s"),
+        "expected Warm-100% Case A hit on Mid, got:\n{mid_warm_err}"
+    );
+    let warm_ax = extract_json_str_array(&String::from_utf8_lossy(&out_mid_warm.stdout), "axioms");
+    assert_eq!(warm_ax, cold_ax, "warm Mid axioms must match cold exactly");
+
+    // 2. Multi-root peer subsumption (`.ccert`):
+    //    RootA has `theorem Foo := pfP`, RootB has `axiom Foo` (cached standalone first!).
+    let base2 = build_rich_olean(&[], &[("P", false, None), ("pfP", false, Some("P"))], &[]);
+    let root_a = build_rich_olean(&["Base2"], &[], &[("Foo", "P", "pfP")]);
+    let root_b = build_rich_olean(&["Base2"], &[("Foo", false, Some("P"))], &[]);
+    write_module_bytes(&lib, "Base2", "olean", &base2);
+    write_module_bytes(&lib, "RootA", "olean", &root_a);
+    write_module_bytes(&lib, "RootB", "olean", &root_b);
+    let cd2 = cache2.to_str().unwrap();
+
+    assert_eq!(
+        run_sieve(&["--olean", "RootA", "--lean-path", lp, "--olean-cache", cd2])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_sieve(&["--olean", "RootB", "--lean-path", lp, "--olean-cache", cd2])
+            .status
+            .code(),
+        Some(0)
+    );
+
+    let out_mr_cold = run_sieve(&[
+        "--olean",
+        "RootA",
+        "--olean",
+        "RootB",
+        "--lean-path",
+        lp,
+        "--allowed-axioms",
+        "P,pfP",
+        "--olean-cache",
+        cd2,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(
+        out_mr_cold.status.code(),
+        Some(0),
+        "cold multi-root RootA+RootB must accept under --allowed-axioms P,pfP; stderr: {}",
+        String::from_utf8_lossy(&out_mr_cold.stderr)
+    );
+    let mr_cold_ax =
+        extract_json_str_array(&String::from_utf8_lossy(&out_mr_cold.stdout), "axioms");
+    assert!(
+        !mr_cold_ax.contains("Foo"),
+        "cold multi-root must not list subsumed Foo as axiom, got: {mr_cold_ax}"
+    );
+
+    let out_mr_warm = run_sieve(&[
+        "--olean",
+        "RootA",
+        "--olean",
+        "RootB",
+        "--lean-path",
+        lp,
+        "--allowed-axioms",
+        "P,pfP",
+        "--olean-cache",
+        cd2,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(
+        out_mr_warm.status.code(),
+        Some(0),
+        "warm .ccert multi-root RootA+RootB MUST accept (no phantom axiom Foo); stderr: {}",
+        String::from_utf8_lossy(&out_mr_warm.stderr)
+    );
+    let mr_warm_err = String::from_utf8_lossy(&out_mr_warm.stderr);
+    assert!(
+        mr_warm_err.contains("olean_cache: hits=3 misses=0")
+            && mr_warm_err.contains("check_time=0.000s"),
+        "expected Warm-100% .ccert hit on RootA+RootB, got:\n{mr_warm_err}"
+    );
+    let mr_warm_ax =
+        extract_json_str_array(&String::from_utf8_lossy(&out_mr_warm.stdout), "axioms");
+    assert_eq!(
+        mr_warm_ax, mr_cold_ax,
+        "warm .ccert axioms must match cold exactly"
+    );
+}
+
+#[test]
+fn olean_cache_round2_p1_3_three_module_cached_sorry_chain_never_drops_sorry() {
+    let tmp = TempDir::new("cache-r2-p1-3");
+    let lib = tmp.path().join("lib");
+    let cache = tmp.path().join("cache");
+
+    // M0 defines clean `X : P := pf1`.
+    let m0 = build_rich_olean(
+        &[],
+        &[
+            ("P", false, None),
+            ("pf1", false, Some("P")),
+            ("sorryAx", false, Some("P")),
+        ],
+        &[("X", "P", "pf1")],
+    );
+    // M1 imports M0 and re-declares `X : P := sorryAx` (extra_theorem sorry!).
+    let m1 = build_rich_olean(&["M0"], &[], &[("X", "P", "sorryAx")]);
+    // M2 imports M1 and declares only a clean theorem `m2_clean : P := pf1` (no direct ref to X).
+    let m2 = build_rich_olean(&["M1"], &[], &[("m2_clean", "P", "pf1")]);
+
+    write_module_bytes(&lib, "M0", "olean", &m0);
+    write_module_bytes(&lib, "M1", "olean", &m1);
+    write_module_bytes(&lib, "M2", "olean", &m2);
+
+    let lp = lib.to_str().unwrap();
+    let cd = cache.to_str().unwrap();
+
+    // 1. Cold `--lazy-proofs` on M1 puts `X` in `M1.cert`'s `transitive_sorry_decls` via
+    //    `closure_extra_sorry_decls` while `M1.cert.direct_sorry_decls` stays `[]` (and withholds
+    //    M0.cert).
+    let out_m1 = run_sieve(&[
+        "--olean",
+        "M1",
+        "--lean-path",
+        lp,
+        "--lazy-proofs",
+        "--olean-cache",
+        cd,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(out_m1.status.code(), Some(0));
+    assert_eq!(count_certs(&cache), 1);
+
+    // 2. Cache M0 standalone (`M0.cert`: direct_sorry=[], transitive_sorry=[]).
+    //    Now BOTH M0 and M1 are cached, with `X` present ONLY in `M1.cert.transitive_sorry_decls`!
+    assert_eq!(
+        run_sieve(&["--olean", "M0", "--lean-path", lp, "--olean-cache", cd])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(count_certs(&cache), 2);
+
+    // 3. Verify dirty M2 importing cached M1 (`hits=2 misses=1`): MUST NOT drop `X` from M2.cert!
+    let out_m2_cold = run_sieve(&[
+        "--olean",
+        "M2",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(
+        out_m2_cold.status.code(),
+        Some(0),
+        "M2 cold failed: {}",
+        String::from_utf8_lossy(&out_m2_cold.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_m2_cold.stderr).contains("olean_cache: hits=2 misses=1"),
+        "expected hits=2 misses=1 for dirty M2 over cached M0+M1; stderr: {}",
+        String::from_utf8_lossy(&out_m2_cold.stderr)
+    );
+    let m2_cold_json = String::from_utf8_lossy(&out_m2_cold.stdout);
+    let m2_cold_sorries = extract_json_str_array(&m2_cold_json, "sorry_declarations");
+    assert!(
+        m2_cold_sorries.contains("X") && m2_cold_json.contains("\"sorry_axioms_present\""),
+        "dirty M2 must preserve transitive sorry X, got: {m2_cold_json}"
+    );
+
+    // 4. Warm Case A hit on M2 (`hits=3 misses=0`): MUST STILL report `X` and `sorry_axioms_present`!
+    let out_m2_warm = run_sieve(&[
+        "--olean",
+        "M2",
+        "--lean-path",
+        lp,
+        "--olean-cache",
+        cd,
+        "--json",
+        "--stats",
+    ]);
+    assert_eq!(out_m2_warm.status.code(), Some(0));
+    let m2_warm_err = String::from_utf8_lossy(&out_m2_warm.stderr);
+    assert!(
+        m2_warm_err.contains("olean_cache: hits=3 misses=0")
+            && m2_warm_err.contains("check_time=0.000s"),
+        "expected Warm-100% Case A hit on M2, got:\n{m2_warm_err}"
+    );
+    let m2_warm_json = String::from_utf8_lossy(&out_m2_warm.stdout);
+    let m2_warm_sorries = extract_json_str_array(&m2_warm_json, "sorry_declarations");
+    assert!(
+        m2_warm_sorries.contains("X") && m2_warm_json.contains("\"sorry_axioms_present\""),
+        "warm M2.cert MUST NOT silently drop transitive sorry X! got: {m2_warm_json}"
+    );
+}

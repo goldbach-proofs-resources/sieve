@@ -97,36 +97,41 @@ fn cache_build_fingerprint() -> (&'static str, &'static str) {
     (version, git_rev)
 }
 
-fn compute_binary_build_fingerprint() -> (bool, [u8; 32]) {
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Ok((mut file, meta)) = open_regular_file_follow_symlinks(&exe_path, "cache_io") {
-            if meta.len() > 0 && meta.len() <= MAX_SELF_EXE_HASH_BYTES {
-                let mut hasher = Sha256::new();
-                let mut buf = vec![0u8; 65_536];
-                let mut total = 0u64;
-                let mut ok = true;
-                loop {
-                    match file.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            total = total.saturating_add(n as u64);
-                            if total > MAX_SELF_EXE_HASH_BYTES {
-                                ok = false;
-                                break;
-                            }
-                            hasher.update(&buf[..n]);
-                        }
-                        Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => {
-                            ok = false;
-                            break;
-                        }
-                    }
+fn hash_exe_path(path: &Path) -> Option<[u8; 32]> {
+    let (mut file, meta) = open_regular_file_follow_symlinks(path, "cache_io").ok()?;
+    if meta.len() == 0 || meta.len() > MAX_SELF_EXE_HASH_BYTES {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 65_536];
+    let mut total = 0u64;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total.saturating_add(n as u64);
+                if total > MAX_SELF_EXE_HASH_BYTES {
+                    return None;
                 }
-                if ok && total > 0 {
-                    return (true, hasher.finalize());
-                }
+                hasher.update(&buf[..n]);
             }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    (total > 0).then(|| hasher.finalize())
+}
+
+fn compute_binary_build_fingerprint() -> (bool, [u8; 32]) {
+    // On Linux, prefer opening `/proc/self/exe` directly so the kernel binds to the running
+    // binary's actual inode even if the executable path was replaced or unlinked after launch.
+    #[cfg(target_os = "linux")]
+    if let Some(digest) = hash_exe_path(Path::new("/proc/self/exe")) {
+        return (true, digest);
+    }
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(digest) = hash_exe_path(&exe_path) {
+            return (true, digest);
         }
     }
     // Fail-closed ephemeral nonce if the running binary cannot be read/hashed: prevents
@@ -1731,6 +1736,8 @@ pub struct PendingCertBuildData {
     direct_sorry_decls: Vec<Vec<String>>,
     closure_extra_safe_checked: u64,
     closure_extra_sorry_decls: Vec<String>,
+    exact_closure_axioms: Option<Vec<String>>,
+    exact_closure_trust_axioms: Option<u64>,
     cross_module_upgrades: usize,
     has_non_ancestor_extra_theorems: bool,
     has_cross_module_axiom_collision: bool,
@@ -1792,6 +1799,7 @@ pub fn extract_per_module_cert_data(
     extra_sorry_seeds: Option<&HashSet<String>>,
     cross_module_upgrades: usize,
     extra_theorem_origins: &[ExtraTheoremOrigin],
+    lazy_extra_theorems_count: usize,
     has_non_ancestor_extra_theorems: bool,
     has_cross_module_axiom_collision: bool,
 ) -> PendingCertBuildData {
@@ -1957,7 +1965,7 @@ pub fn extract_per_module_cert_data(
                 closure_extra_safe_checked = closure_extra_safe_checked.saturating_add(1);
             }
         }
-    } else if !extra_theorem_origins.is_empty() {
+    } else if !extra_theorem_origins.is_empty() || lazy_extra_theorems_count > 0 {
         // Cold `--lazy-proofs`: ephemeral wave `extra_theorems` were already rolled back, and
         // `lazy.rs` already checked `decl_refs_within_ancestors` for every sibling extra theorem
         // while materialized (setting `has_non_ancestor_extra_theorems` on any violation).
@@ -1971,6 +1979,13 @@ pub fn extract_per_module_cert_data(
                 has_unsafe_extras = true;
                 closure_extra_safe_checked = closure_extra_safe_checked.saturating_add(1);
             }
+        }
+        // Account for any rolled-back lazy extra theorems without per-module origins so
+        // warm-hit `safe_checked` matches cold `--lazy-proofs` with zero drift.
+        if lazy_extra_theorems_count > extra_theorem_origins.len() {
+            has_unsafe_extras = true;
+            closure_extra_safe_checked = closure_extra_safe_checked
+                .saturating_add((lazy_extra_theorems_count - extra_theorem_origins.len()) as u64);
         }
     }
 
@@ -2135,6 +2150,40 @@ pub fn extract_per_module_cert_data(
         }
     }
 
+    // When cross-module axiom upgrades or axiom collisions occurred, cached modules'
+    // pre-seeded `direct_axioms` / `own_trust_axioms` may retain axioms that were upgraded
+    // to theorems in the merged closure. Compute the root/closure's exact transitive axiom
+    // set and trust-axiom count directly from the merged `arena` (respecting `lazy_axioms`)
+    // so warm hits never falsely reject due to phantom upgraded axioms.
+    let (exact_closure_axioms, exact_closure_trust_axioms) = if cross_module_upgrades > 0
+        || has_cross_module_axiom_collision
+    {
+        let mut merged_ax: BTreeSet<String> = BTreeSet::new();
+        let mut merged_trust = 0u64;
+        for (idx, decl) in arena.decls.iter().enumerate() {
+            let is_demoted = lazy_axioms.is_some_and(|la| la.demoted_theorem_slots.contains(&idx));
+            if is_demoted {
+                continue;
+            }
+            if let Decl::Axiom {
+                name, is_unsafe, ..
+            } = decl
+            {
+                let formatted = arena.format_name(*name);
+                merged_ax.insert(formatted.clone());
+                if !*is_unsafe
+                    && policy == CheckPolicy::OleanLibrary
+                    && is_compiler_trust_axiom(&formatted)
+                {
+                    merged_trust = merged_trust.saturating_add(1);
+                }
+            }
+        }
+        (Some(merged_ax.into_iter().collect()), Some(merged_trust))
+    } else {
+        (None, None)
+    };
+
     PendingCertBuildData {
         own_decls,
         own_safe_checked,
@@ -2151,6 +2200,8 @@ pub fn extract_per_module_cert_data(
             .collect(),
         closure_extra_safe_checked,
         closure_extra_sorry_decls: closure_extra_sorry.into_iter().collect(),
+        exact_closure_axioms,
+        exact_closure_trust_axioms,
         cross_module_upgrades,
         has_non_ancestor_extra_theorems: has_unsafe_extras,
         has_cross_module_axiom_collision,
@@ -2207,6 +2258,22 @@ pub fn build_certs_to_write(
             }
         }
     }
+    // Include cached modules' full `transitive_sorry_decls` so sorries carried only in a
+    // cached module's `transitive_sorry_decls` (e.g. from `closure_extra_sorry_decls` with
+    // empty `direct_sorry_decls`) propagate monotonically across arbitrarily deep chains.
+    for (i, cert_opt) in plan.cached_certs.iter().enumerate() {
+        if plan.is_cached[i] {
+            if let Some(c) = cert_opt {
+                for sd in &c.transitive_sorry_decls {
+                    if !sd_to_id.contains_key(sd.as_str()) {
+                        let id = sd_pool.len();
+                        sd_pool.push(sd.clone());
+                        sd_to_id.insert(sd.as_str(), id);
+                    }
+                }
+            }
+        }
+    }
     sd_pool.sort();
     sd_to_id.clear();
     for (id, sd) in sd_pool.iter().enumerate() {
@@ -2228,6 +2295,15 @@ pub fn build_certs_to_write(
         for sd in &data.direct_sorry_decls[i] {
             if let Some(&id) = sd_to_id.get(sd.as_str()) {
                 sd_bits[i][id >> 6] |= 1u64 << (id & 63);
+            }
+        }
+        if plan.is_cached[i] {
+            if let Some(c) = &plan.cached_certs[i] {
+                for sd in &c.transitive_sorry_decls {
+                    if let Some(&id) = sd_to_id.get(sd.as_str()) {
+                        sd_bits[i][id >> 6] |= 1u64 << (id & 63);
+                    }
+                }
             }
         }
         for imp in &plan.modules[i].meta.imports {
@@ -2279,13 +2355,15 @@ pub fn build_certs_to_write(
     };
 
     let mut certs = Vec::new();
-    // Soundness guard: if any cross-module axiom-to-theorem upgrade, non-ancestor/sibling
-    // extra theorem, or cross-module axiom collision occurred, earlier modules' standalone
-    // axiom/sorry sets may differ from the merged arena, so only emit certs for the root(s).
-    // Pure ancestor theorem re-exports (e.g. Lean 4 equation lemmas `List.map.eq_def` where
-    // `first_mod ∈ ancestors[read_mod]`) have exact per-module attribution on `read_mod` and
-    // safely allow emitting all dirty module certs.
-    let emit_all_dirty = data.cross_module_upgrades == 0
+    // Soundness guards:
+    // - Under `--verify-builtins`, builtin completeness (e.g. `Quot` paired with `Eq` /
+    //   `Quot.{mk,lift,ind}`) is checked only on the full root closure, never on individual
+    //   intermediate modules, so never emit standalone intermediate certs that could accept a
+    //   partial split-module closure later!
+    // - If any cross-module axiom-to-theorem upgrade, unsafe extra theorem, cross-module axiom
+    //   collision, or unattributed sorry occurred, only emit certs for the verified root(s).
+    let emit_all_dirty = !plan.key_cfg.verify_builtins
+        && data.cross_module_upgrades == 0
         && !data.has_non_ancestor_extra_theorems
         && !data.has_cross_module_axiom_collision
         && data.closure_extra_sorry_decls.is_empty();
@@ -2320,8 +2398,15 @@ pub fn build_certs_to_write(
             }
         }
         let mut trans_sorry = materialize_bits(&sd_bits[i], &sd_pool);
+        let mut trans_axioms = materialize_bits(&ax_bits[i], &ax_pool);
         if Some(i) == single_root_idx {
             c_safe = c_safe.saturating_add(data.closure_extra_safe_checked);
+            if let Some(ref exact_ax) = data.exact_closure_axioms {
+                trans_axioms = exact_ax.clone();
+            }
+            if let Some(exact_trust) = data.exact_closure_trust_axioms {
+                c_trust = exact_trust;
+            }
             if !data.closure_extra_sorry_decls.is_empty() {
                 let mut merged_sd: BTreeSet<String> = trans_sorry.into_iter().collect();
                 for sd in &data.closure_extra_sorry_decls {
@@ -2348,7 +2433,7 @@ pub fn build_certs_to_write(
             closure_total_bytes: c_bytes,
             closure_modules: c_mods,
             direct_axioms: data.direct_axioms[i].clone(),
-            transitive_axioms: materialize_bits(&ax_bits[i], &ax_pool),
+            transitive_axioms: trans_axioms,
             direct_sorry_decls: data.direct_sorry_decls[i].clone(),
             transitive_sorry_decls: trans_sorry,
         });
@@ -2375,9 +2460,23 @@ pub fn build_certs_to_write(
                 for sd in &data.direct_sorry_decls[k] {
                     all_sd.insert(sd.clone());
                 }
+                if plan.is_cached[k] {
+                    if let Some(c) = &plan.cached_certs[k] {
+                        for sd in &c.transitive_sorry_decls {
+                            all_sd.insert(sd.clone());
+                        }
+                    }
+                }
             }
             for sd in &data.closure_extra_sorry_decls {
                 all_sd.insert(sd.clone());
+            }
+            let closure_axioms = match data.exact_closure_axioms {
+                Some(ref exact_ax) => exact_ax.clone(),
+                None => all_ax.into_iter().collect(),
+            };
+            if let Some(exact_trust) = data.exact_closure_trust_axioms {
+                c_trust = exact_trust;
             }
             certs.push(OleanModuleCert {
                 is_closure: true,
@@ -2397,7 +2496,7 @@ pub fn build_certs_to_write(
                 closure_total_bytes: plan.total_bytes,
                 closure_modules: n as u64,
                 direct_axioms: Vec::new(),
-                transitive_axioms: all_ax.into_iter().collect(),
+                transitive_axioms: closure_axioms,
                 direct_sorry_decls: Vec::new(),
                 transitive_sorry_decls: all_sd.into_iter().collect(),
             });
@@ -2791,6 +2890,8 @@ mod tests {
             direct_sorry_decls: vec![vec![], vec![]],
             closure_extra_safe_checked: 7,
             closure_extra_sorry_decls: vec![],
+            exact_closure_axioms: None,
+            exact_closure_trust_axioms: None,
             cross_module_upgrades: 0,
             has_non_ancestor_extra_theorems: false,
             has_cross_module_axiom_collision: false,

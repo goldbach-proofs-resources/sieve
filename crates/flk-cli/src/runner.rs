@@ -670,6 +670,7 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                             None,
                             lazy_summary.cross_module_upgrades,
                             &lazy_summary.extra_theorem_origins,
+                            lazy_summary.extra_theorems_count,
                             lazy_summary.has_non_ancestor_extra_theorems || lazy_extra_had_sorry,
                             lazy_summary.has_cross_module_axiom_collision,
                         );
@@ -865,6 +866,7 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                         None,
                         inc.cross_module_upgrades,
                         &inc.extra_theorem_origins,
+                        0,
                         inc.has_non_ancestor_extra_theorems,
                         inc.has_cross_module_axiom_collision,
                     ));
@@ -877,6 +879,7 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                         && inc.cross_module_upgrades == 0
                         && !inc.needs_full_cached_theorems;
                     let can_use_subset = plan.hits > 0
+                        && plan.misses > 0
                         && !inc.has_unverified_extra_theorems
                         && inc.cross_module_upgrades == 0
                         && !inc.needs_full_cached_theorems;
@@ -1012,6 +1015,24 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     v2
                 }
             };
+
+            // Soundness guard (P1-1): under `--verify-builtins`, never persist base `.olean`
+            // certs stamped `verify_builtins=true` unless the base-only `.olean` closure
+            // independently passes `enforce_builtins_pin` BEFORE `.kproof` overlay declarations
+            // are appended (otherwise a partial base like `Quot`-only would be poisoned into
+            // falsely accepting standalone). The combined `OleanAndKProof` run still proceeds
+            // so `.kproof` overlays supplying companion builtin declarations behave identically
+            // to uncached mode.
+            let would_write_base_certs = olean_cache_plan.as_ref().is_some_and(|p| {
+                p.misses > 0 || (p.closure_merkle.is_some() && p.closure_cert.is_none())
+            });
+            if cli.verify_builtins && pending_base_certs.is_some() && would_write_base_certs {
+                let mut base_pin_outcome = KernelOutcome::Accepted;
+                enforce_builtins_pin(&arena, true, &mut base_pin_outcome);
+                if !matches!(base_pin_outcome, KernelOutcome::Accepted) {
+                    pending_base_certs = None;
+                }
+            }
 
             let base_decl_len = arena.num_decls();
             let mut all_upgraded_indices: Vec<usize> = Vec::new();
@@ -1275,6 +1296,7 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 cached_sorry_seeds.as_ref(),
                 inc.cross_module_upgrades,
                 &inc.extra_theorem_origins,
+                0,
                 inc.has_non_ancestor_extra_theorems,
                 inc.has_cross_module_axiom_collision,
             ))
