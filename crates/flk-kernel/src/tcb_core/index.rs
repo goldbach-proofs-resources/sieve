@@ -915,81 +915,55 @@ impl ValueCache {
         (key & ((Self::MAX_B - 1) as u64)) as u32
     }
 
-    /// Single-hash lookup returning `(full_key, slot_idx, Option<V>)` so evaluation miss
-    /// paths can write directly via `put_slot` without rebuilding `key` or re-multiplying.
+    /// Single-hash lookup returning `(full_key, Option<V>)` so evaluation miss paths carry
+    /// only `key` (avoiding `slot_idx` spills and keeping `evaluate_v` in 6 register args),
+    /// while `put_key` recomputes the power-of-two slot index with `imul + shrx` (zero RODATA
+    /// mask-table lookups).
     #[inline(always)]
-    pub(crate) fn probe_slot(&self, a: u32, b: u32) -> (u64, u32, Option<V>) {
+    pub(crate) fn probe_key(&self, a: u32, b: u32) -> (u64, Option<V>) {
         debug_assert!(a < Self::MAX_A && b < Self::MAX_B);
         let key = self.gen_tag | ((a as u64) << 31) | (b as u64);
         let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         #[cfg(not(target_arch = "wasm32"))]
-        let (idx, slot) = match &self.storage {
-            ValueStorage::B18(arr) => {
-                let idx = (h >> (64 - 18)) as usize;
-                (idx, &arr[idx])
-            }
-            ValueStorage::B19(arr) => {
-                let idx = (h >> (64 - 19)) as usize;
-                (idx, &arr[idx])
-            }
-            ValueStorage::B20(arr) => {
-                let idx = (h >> (64 - 20)) as usize;
-                (idx, &arr[idx])
-            }
-            ValueStorage::B21(arr) => {
-                let idx = (h >> (64 - 21)) as usize;
-                (idx, &arr[idx])
-            }
-            ValueStorage::B22(arr) => {
-                let idx = (h >> (64 - 22)) as usize;
-                (idx, &arr[idx])
-            }
-            ValueStorage::B23(arr) => {
-                let idx = (h >> (64 - 23)) as usize;
-                (idx, &arr[idx])
-            }
-            ValueStorage::B24(arr) => {
-                let idx = (h >> (64 - 24)) as usize;
-                (idx, &arr[idx])
-            }
-            ValueStorage::B25(arr) => {
-                let idx = (h >> (64 - 25)) as usize;
-                (idx, &arr[idx])
-            }
+        let slot = match &self.storage {
+            ValueStorage::B18(arr) => &arr[(h >> (64 - 18)) as usize],
+            ValueStorage::B19(arr) => &arr[(h >> (64 - 19)) as usize],
+            ValueStorage::B20(arr) => &arr[(h >> (64 - 20)) as usize],
+            ValueStorage::B21(arr) => &arr[(h >> (64 - 21)) as usize],
+            ValueStorage::B22(arr) => &arr[(h >> (64 - 22)) as usize],
+            ValueStorage::B23(arr) => &arr[(h >> (64 - 23)) as usize],
+            ValueStorage::B24(arr) => &arr[(h >> (64 - 24)) as usize],
+            ValueStorage::B25(arr) => &arr[(h >> (64 - 25)) as usize],
         };
         #[cfg(target_arch = "wasm32")]
-        let (idx, slot) = match &self.storage {
-            ValueStorage::B18(arr) => {
-                let idx = (h >> (64 - 18)) as usize;
-                (idx, &arr[idx])
-            }
+        let slot = match &self.storage {
+            ValueStorage::B18(arr) => &arr[(h >> (64 - 18)) as usize],
         };
         let hit = if slot.k == key { Some(slot.v) } else { None };
-        (key, idx as u32, hit)
+        (key, hit)
     }
 
-    /// Write `v` directly to a slot precomputed by `probe_slot` within the same `ValueCache`
-    /// epoch (no `clear()` or `upgrade()` in between).
+    /// Write `v` directly using the full `key` returned by `probe_key` within the same
+    /// `ValueCache` epoch (no `clear()` or `upgrade()` in between).
     #[inline(always)]
-    pub(crate) fn put_slot(&mut self, slot_idx: u32, key: u64, v: V) {
+    pub(crate) fn put_key(&mut self, key: u64, v: V) {
         debug_assert_eq!(key >> Self::GEN_SHIFT, self.gen_tag >> Self::GEN_SHIFT);
-        debug_assert!((slot_idx as usize) < (1usize << self.storage.bits()));
         self.dirty = true;
-        let idx = slot_idx as usize;
+        let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         #[cfg(not(target_arch = "wasm32"))]
         let slot = match &mut self.storage {
-            ValueStorage::B18(arr) => &mut arr[idx & ((1 << 18) - 1)],
-            ValueStorage::B19(arr) => &mut arr[idx & ((1 << 19) - 1)],
-            ValueStorage::B20(arr) => &mut arr[idx & ((1 << 20) - 1)],
-            ValueStorage::B21(arr) => &mut arr[idx & ((1 << 21) - 1)],
-            ValueStorage::B22(arr) => &mut arr[idx & ((1 << 22) - 1)],
-            ValueStorage::B23(arr) => &mut arr[idx & ((1 << 23) - 1)],
-            ValueStorage::B24(arr) => &mut arr[idx & ((1 << 24) - 1)],
-            ValueStorage::B25(arr) => &mut arr[idx & ((1 << 25) - 1)],
+            ValueStorage::B18(arr) => &mut arr[(h >> (64 - 18)) as usize],
+            ValueStorage::B19(arr) => &mut arr[(h >> (64 - 19)) as usize],
+            ValueStorage::B20(arr) => &mut arr[(h >> (64 - 20)) as usize],
+            ValueStorage::B21(arr) => &mut arr[(h >> (64 - 21)) as usize],
+            ValueStorage::B22(arr) => &mut arr[(h >> (64 - 22)) as usize],
+            ValueStorage::B23(arr) => &mut arr[(h >> (64 - 23)) as usize],
+            ValueStorage::B24(arr) => &mut arr[(h >> (64 - 24)) as usize],
+            ValueStorage::B25(arr) => &mut arr[(h >> (64 - 25)) as usize],
         };
         #[cfg(target_arch = "wasm32")]
         let slot = match &mut self.storage {
-            ValueStorage::B18(arr) => &mut arr[idx & ((1 << 18) - 1)],
+            ValueStorage::B18(arr) => &mut arr[(h >> (64 - 18)) as usize],
         };
         slot.k = key;
         slot.v = v;

@@ -2385,6 +2385,7 @@ mod tests {
             false,
             0,
             0,
+            false,
         );
         parser.expr_map.direct_len = Some(99_999_998);
         let stream = concat!(
@@ -2573,6 +2574,7 @@ mod tests {
             false,
             0,
             0,
+            false,
         );
         parser.expr_map.direct_len = Some(100_000);
         for i in 1..10u32 {
@@ -2776,6 +2778,7 @@ mod tests {
                 false,
                 0,
                 0,
+                false,
             );
             parser.expr_map.direct_len = Some(start);
             let bad_ie = start + 5; // wrong leading digit / non-sequential
@@ -2843,7 +2846,7 @@ mod tests {
         while direct_builder.app_writer().unwrap().len() < 199_998 {
             let _ = direct_builder.push_bvar(0).unwrap();
         }
-        let mut dp = NdjsonParser::with_sink(direct_builder, false, 0, 0);
+        let mut dp = NdjsonParser::with_sink(direct_builder, false, 0, 0, false);
         dp.expr_map.direct_len = Some(199_998);
         let stream_carry = concat!(
             "{\"app\":{\"arg\":0,\"fn\":1},\"ie\":199998}\n",
@@ -2910,7 +2913,7 @@ mod tests {
 
         let builder = DirectProgramBuilder::with_input_len(4096, CheckPolicy::StrictArena);
         // Seed initial state (root name 0 is pre-interned as anonymous).
-        let mut p = NdjsonParser::with_sink(builder, false, 0, 0);
+        let mut p = NdjsonParser::with_sink(builder, false, 0, 0, false);
         // Contiguous `in+str` (short, 8B boundary, 16B, 32B) + `in+num`, followed by an
         // escaped string (`\"`) that MUST bail out cleanly to the slow JSON parser.
         let stream = concat!(
@@ -2960,7 +2963,7 @@ mod tests {
         // Full end-to-end single-thread `GlobalArena` + `DirectProgram` (and parallel when `native-io`)
         // parity on the same stream, including escaped quote & UTF-8 names after the SWAR run.
         let full_ndjson = format!(
-            "{{\"meta\":{{\"formatVersion\":\"3.1.0\"}}}}\n{stream}{{\"in\":9,\"str\":{{\"pre\":0,\"str\":\"αβγ\"}}}}\n"
+            "{{\"meta\":{{\"format\":{{\"version\":\"3.1.0\"}}}}}}\n{stream}{{\"in\":9,\"str\":{{\"pre\":0,\"str\":\"αβγ\"}}}}\n"
         );
         let arena = crate::parse::ndjson::parse_ndjson(full_ndjson.as_bytes()).unwrap();
         assert_eq!(arena.names.len(), 10);
@@ -3132,7 +3135,7 @@ mod tests {
     #[test]
     fn ascii_name_fast_path_handles_ascii_unicode_escaped_and_rejects_bad_utf8() {
         use flk_kernel::CheckPolicy;
-        let mut ndjson = String::from("{\"meta\":{\"formatVersion\":\"3.2.0\"}}\n");
+        let mut ndjson = String::from("{\"meta\":{\"format\":{\"version\":\"3.2.0\"}}}\n");
         ndjson.push_str("{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Alpha\"}}\n");
         ndjson.push_str("{\"in\":2,\"str\":{\"pre\":1,\"str\":\"β_unicode\"}}\n");
         ndjson.push_str("{\"in\":3,\"str\":{\"pre\":1,\"str\":\"escaped\\\"quote\"}}\n");
@@ -3171,7 +3174,7 @@ mod tests {
 
         // Invalid UTF-8 bytes inside a name string must be cleanly rejected in both serial & parallel parsers,
         // including when padded >= 64 bytes so `decode_name_64` / `AsciiNameBytes::scan_json_str_64` runs.
-        let mut bad = Vec::from(b"{\"meta\":{\"formatVersion\":\"3.2.0\"}}\n".as_slice());
+        let mut bad = Vec::from(b"{\"meta\":{\"format\":{\"version\":\"3.2.0\"}}}\n".as_slice());
         bad.extend_from_slice(b"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"bad\xff\xfe\"}}\n");
         bad.extend_from_slice(b"{\"in\":2,\"str\":{\"pre\":0,\"str\":\"TrailingPadRecord\"}}\n");
         let mut rb1 = std::io::Cursor::new(bad.as_slice());
@@ -3210,7 +3213,7 @@ mod tests {
         // Case 1: duplicate ASCII name followed by child referencing the deduplicated external ID
         // (both >= 64-byte SWAR path and < 64-byte tail path).
         let dedup_child = concat!(
-            "{\"meta\":{\"formatVersion\":\"3.2.0\"}}\n",
+            "{\"meta\":{\"format\":{\"version\":\"3.2.0\"}}}\n",
             "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Alpha\"}}\n",
             "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"Alpha\"}}\n",
             "{\"in\":3,\"str\":{\"pre\":2,\"str\":\"Child\"}}\n",
@@ -3254,7 +3257,7 @@ mod tests {
         // Case 2: duplicate "Lean" followed by "Other" and child "trustCompiler" under ext id 2.
         // Must still resolve to `Lean.trustCompiler` and trigger `Declined` under `StrictArena`.
         let trust_compiler = concat!(
-            "{\"meta\":{\"formatVersion\":\"3.2.0\"}}\n",
+            "{\"meta\":{\"format\":{\"version\":\"3.2.0\"}}}\n",
             "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Lean\"}}\n",
             "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"Lean\"}}\n",
             "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"Other\"}}\n",

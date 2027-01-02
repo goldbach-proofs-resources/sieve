@@ -1055,15 +1055,24 @@ impl DirectProgramBuilder {
         let list_id = if levels.is_empty() {
             0
         } else if levels.len() == 1 {
-            self.exprs.lists.intern_singleton(levels[0].0)
+            self.exprs
+                .lists
+                .try_intern_singleton_bounded(levels[0].0, u32::MAX as usize)
+                .map_err(|msg| KernelError::new("DECLINED_LIMIT", msg))?
         } else if levels.len() == 2 {
-            self.exprs.lists.intern_pair(levels[0].0, levels[1].0)
+            self.exprs
+                .lists
+                .try_intern_pair_bounded(levels[0].0, levels[1].0, u32::MAX as usize)
+                .map_err(|msg| KernelError::new("DECLINED_LIMIT", msg))?
         } else {
             self.lvl_buf.clear();
             for &l in levels {
                 self.lvl_buf.push(l.0);
             }
-            self.exprs.lists.intern(&self.lvl_buf)
+            self.exprs
+                .lists
+                .try_intern_bounded(&self.lvl_buf, u32::MAX as usize)
+                .map_err(|msg| KernelError::new("DECLINED_LIMIT", msg))?
         };
         let uses = if has_param { OPEN_LEVELS } else { 0 };
         let id = self.push_expr_raw(SrcExpr::new(TAG_CONST, name.0, list_id), uses, 0)?;
@@ -1244,7 +1253,11 @@ impl DirectProgramBuilder {
             return None;
         }
         let has_param = self.level_has_param[l0 as usize];
-        let list_id = self.exprs.lists.intern_singleton(l0);
+        let list_id = self
+            .exprs
+            .lists
+            .try_intern_singleton_bounded(l0, u32::MAX as usize)
+            .ok()?;
         let uses = if has_param { OPEN_LEVELS } else { 0 };
         self.record_name_expr(name, id as u32);
         self.exprs
@@ -1264,7 +1277,11 @@ impl DirectProgramBuilder {
             return None;
         }
         let has_param = self.level_has_param[l0 as usize] || self.level_has_param[l1 as usize];
-        let list_id = self.exprs.lists.intern_pair(l0, l1);
+        let list_id = self
+            .exprs
+            .lists
+            .try_intern_pair_bounded(l0, l1, u32::MAX as usize)
+            .ok()?;
         let uses = if has_param { OPEN_LEVELS } else { 0 };
         self.record_name_expr(name, id as u32);
         self.exprs

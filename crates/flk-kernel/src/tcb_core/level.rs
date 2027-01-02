@@ -480,25 +480,41 @@ impl Levels {
         self.intern_list(&xs)
     }
 
-    pub fn max(&mut self, a: U, b: U) -> U {
-        if a == 0 || a == b {
-            return b;
-        }
-        if b == 0 {
-            return a;
-        }
-        if let KLevel::Succ(x) = self.nodes[a as usize] {
-            if x == b {
-                return a;
+    pub fn max(&mut self, mut a: U, mut b: U) -> U {
+        const MAX_SUCC_PEEL: u32 = 32;
+        let (a0, b0) = (a, b);
+        let mut k = 0u32;
+        let mut res = loop {
+            if a == 0 || a == b {
+                return b0;
             }
-        }
-        if let KLevel::Succ(x) = self.nodes[b as usize] {
-            if x == a {
-                return b;
+            if b == 0 {
+                return a0;
             }
+            if a == 1 && self.nonzero(b) {
+                return b0;
+            }
+            if b == 1 && self.nonzero(a) {
+                return a0;
+            }
+            match (self.nodes[a as usize], self.nodes[b as usize]) {
+                (KLevel::Succ(x), _) if x == b => return a0,
+                (_, KLevel::Succ(y)) if y == a => return b0,
+                (KLevel::Succ(x), KLevel::Succ(y)) if k < MAX_SUCC_PEEL => {
+                    a = x;
+                    b = y;
+                    k += 1;
+                }
+                _ => {
+                    let nz = self.nonzero(a) || self.nonzero(b);
+                    break self.intern(KLevel::Max(a.min(b), a.max(b)), nz);
+                }
+            }
+        };
+        for _ in 0..k {
+            res = self.succ(res);
         }
-        let nz = self.nonzero(a) || self.nonzero(b);
-        self.intern(KLevel::Max(a.min(b), a.max(b)), nz)
+        res
     }
 
     pub fn imax(&mut self, mut a: U, mut b: U) -> U {
@@ -2583,5 +2599,133 @@ mod tests {
         // Cyclic malformed level table must return false without hanging or overflowing stack.
         let cyclic = vec![LevelNode::Zero, LevelNode::Max(LevelId(1), LevelId(0))];
         assert!(!src_level_eq_const(&cyclic, &[], 1, 1));
+    }
+
+    #[test]
+    fn max_normalizes_common_succ_and_one_with_nonzero_soundly() {
+        let mut lvls = Levels::new();
+        let u = lvls.param(1);
+        let v = lvls.param(2);
+        let su = lvls.succ(u);
+        let sv = lvls.succ(v);
+        let ssu = lvls.succ(su);
+        let ssv = lvls.succ(sv);
+
+        // `max(Succ(u), Succ(v))` canonically interns to the exact same ID as `Succ(max(u, v))`.
+        let m_uv = lvls.max(u, v);
+        let s_m_uv = lvls.succ(m_uv);
+        assert_eq!(lvls.max(su, sv), s_m_uv);
+        assert_eq!(lvls.max(sv, su), s_m_uv);
+
+        // Multi-layer peel: `max(Succ^2(u), Succ^2(v)) == Succ^2(max(u, v))`.
+        let ss_m_uv = lvls.succ(s_m_uv);
+        assert_eq!(lvls.max(ssu, ssv), ss_m_uv);
+
+        // `max(1, x) == x` whenever `nonzero(x)` (both direct `Succ` and nonzero `Max`),
+        // and `max(2, u + 2) == u + 2`.
+        assert_eq!(lvls.max(1, su), su);
+        assert_eq!(lvls.max(su, 1), su);
+        let nz_max = lvls.max(su, v);
+        assert!(lvls.nonzero(nz_max));
+        assert_eq!(lvls.max(1, nz_max), nz_max);
+        assert_eq!(lvls.max(nz_max, 1), nz_max);
+        let c2 = lvls.succ(1);
+        assert_eq!(lvls.max(c2, ssu), ssu);
+        assert_eq!(lvls.max(ssu, c2), ssu);
+
+        // Soundness: `max(1, u)` must NOT collapse to `u` because `u` may be `0`.
+        let m_1_u = lvls.max(1, u);
+        assert_ne!(m_1_u, u);
+        assert_eq!(lvls.max(u, 1), m_1_u);
+        assert!(lvls.nonzero(m_1_u));
+        assert!(!lvls.eq(m_1_u, u).unwrap());
+        assert!(lvls.leq(u, m_1_u).unwrap());
+        assert!(!lvls.leq(m_1_u, u).unwrap());
+
+        // `imax(u, v)` is NOT guaranteed nonzero, so `max(1, imax(u, v)) != imax(u, v)`.
+        let im_uv = lvls.imax(u, v);
+        assert!(!lvls.nonzero(im_uv));
+        let m_1_im = lvls.max(1, im_uv);
+        assert_ne!(m_1_im, im_uv);
+        assert!(!lvls.eq(m_1_im, im_uv).unwrap());
+    }
+
+    #[test]
+    fn max_succ_peel_bounded_prevents_quadratic_dag_blowup() {
+        let mut lvls = Levels::new();
+        let u = lvls.param(1);
+        let v = lvls.param(2);
+
+        // 1. Common `Succ` peeling still normalizes `k <= 32` canonically:
+        //    `max(Succ^k(u), Succ^k(v)) == Succ^k(max(u, v))`.
+        let m_uv = lvls.max(u, v);
+        let (mut uk, mut vk, mut mk) = (u, v, m_uv);
+        for k in 1..=32u32 {
+            uk = lvls.succ(uk);
+            vk = lvls.succ(vk);
+            mk = lvls.succ(mk);
+            if k == 1 || k == 16 || k == 32 {
+                assert_eq!(lvls.max(uk, vk), mk, "k={k} must normalize canonically");
+            }
+        }
+
+        // 2. Simplifications returning `a0`/`b0` allocate ZERO extra nodes, even past `k = 32`.
+        let (mut u50, mut v50, mut m50) = (u, v, m_uv);
+        let mut c20 = 0u32;
+        let mut u20 = u;
+        for i in 1..=50u32 {
+            u50 = lvls.succ(u50);
+            v50 = lvls.succ(v50);
+            m50 = lvls.succ(m50);
+            if i <= 20 {
+                c20 = lvls.succ(c20);
+                u20 = lvls.succ(u20);
+            }
+        }
+        let u51 = lvls.succ(u50);
+        let c21 = lvls.succ(c20);
+        let u21 = lvls.succ(u20);
+        let before_zero_alloc = lvls.nodes.len();
+        assert_eq!(lvls.max(u50, u50), u50);
+        assert_eq!(lvls.max(u50, u51), u51);
+        assert_eq!(lvls.max(u51, u50), u51);
+        assert_eq!(lvls.max(c20, u20), u20);
+        assert_eq!(lvls.max(u20, c20), u20);
+        assert_eq!(lvls.max(c21, u21), u21);
+        assert_eq!(lvls.max(u21, c21), u21);
+        assert_eq!(
+            lvls.nodes.len(),
+            before_zero_alloc,
+            "direct a0/b0 simplifications must allocate zero extra nodes"
+        );
+        // Past the 32-step peel cap, `max(Succ^50(u), Succ^50(v))` remains semantically equal.
+        let m_u50_v50 = lvls.max(u50, v50);
+        assert!(lvls.eq(m_u50_v50, m50).unwrap());
+
+        // 3. Adversarial 3N-node DAG (`N = 8,000`):
+        //    `a_0 = u, a_{i+1} = Succ(a_i)`; `b_0 = v, b_{i+1} = Succ(b_i)`;
+        //    `m_j = Max(a_N, b_j)` for `j = 1..=N`.
+        //    Unbounded peeling allocates ~N^2 / 2 = 32,000,000 nodes; capped peeling stays linear.
+        let mut dag = Levels::new();
+        let du = dag.param(1);
+        let dv = dag.param(2);
+        const N: usize = 8_000;
+        let mut a_cur = du;
+        let mut bs = Vec::with_capacity(N + 1);
+        bs.push(dv);
+        for _ in 0..N {
+            a_cur = dag.succ(a_cur);
+            let next_b = dag.succ(*bs.last().unwrap());
+            bs.push(next_b);
+        }
+        let a_n = a_cur;
+        for &bj in &bs[1..] {
+            let _ = dag.max(a_n, bj);
+        }
+        assert!(
+            dag.nodes.len() < 300_000,
+            "3N-node Succ-Max DAG blew up to {} nodes (expected < 300_000)",
+            dag.nodes.len()
+        );
     }
 }

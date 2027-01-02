@@ -151,6 +151,9 @@ impl Check<'_> {
         if self.depth >= MAX_NATIVE_OS_DEPTH.saturating_sub(32) {
             return Ok(false);
         }
+        let nat_ty = self.v(Val::Const(self.prim.nat, 0));
+        let va = self.try_local(nat_ty)?;
+        let vb = self.try_local(nat_ty)?;
         // Guard against re-entering `step_nat_sub_against_pred` during the probe itself.
         self.nat_sub_pred_cache = Some((sub_n, pred_n, min_limit, false));
 
@@ -169,9 +172,6 @@ impl Check<'_> {
         self.eq_impure = false;
         self.whnf_used_k = false;
 
-        let nat_ty = self.v(Val::Const(self.prim.nat, 0));
-        let va = self.local(nat_ty);
-        let vb = self.local(nat_ty);
         let sub_fn = self.v(Val::Const(sub_n, 0));
         let pred_fn = self.v(Val::Const(pred_n, 0));
         let succ_fn = self.v(Val::Const(self.prim.succ, 0));

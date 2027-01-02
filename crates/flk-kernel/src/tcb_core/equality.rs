@@ -704,32 +704,43 @@ impl Check<'_> {
                 _ => return Some(false),
             }
         }
-        let prop_mask = self.head_prop_dom(f);
+        let (const_k, head_flags, prop_mask) = if let Val::Const(k, _) = self.node(f) {
+            let fl = self.p.name_flag(k);
+            #[cfg(feature = "accel-vm")]
+            let pm = if (fl & crate::source::NAME_FLAG_HAS_PROP_DOM) != 0 {
+                self.p.prop_dom(k)
+            } else {
+                0
+            };
+            #[cfg(not(feature = "accel-vm"))]
+            let pm = 0u64;
+            (k, fl, pm)
+        } else {
+            (0, 0u16, 0u64)
+        };
         let use_uf = self.transparency == crate::TransparencyMode::All && !self.verify_bypass_eq();
         let mut checked_idx = usize::MAX;
         // On stuck recursors (`NAME_FLAG_REC`, e.g. `Bool.rec` / `Nat.rec`), compare the major
         // premise BEFORE earlier minor branches so mismatches in the scrutinee refute in O(1)
         // instead of traversing nested recursive minor premises (e.g. `loop-unfolded-once-bad`).
         if n >= 2 && start_i + 1 < n {
-            if let Val::Const(k, _) = self.node(f) {
-                if (self.p.name_flag(k) & NAME_FLAG_REC) != 0 {
-                    if let Some(DeclKind::Rec(ri)) = self.p.get(k).map(|d| d.kind) {
-                        if let Some(major_pos) = self.p.recs[ri as usize].checked_major() {
-                            if major_pos > start_i
-                                && major_pos < n
-                                && (major_pos >= 64 || (prop_mask & (1u64 << major_pos)) == 0)
-                            {
-                                let x = self.h.args[sa + major_pos];
-                                let y = self.h.args[sb + major_pos];
-                                if x != y && !(use_uf && self.h.uf_same(x, y)) {
-                                    if self.proof_argument_opt(x)? {
-                                        self.eq_impure = true;
-                                    } else if !self.eq_opt(x, y)? {
-                                        return Some(false);
-                                    }
+            if (head_flags & NAME_FLAG_REC) != 0 {
+                if let Some(DeclKind::Rec(ri)) = self.p.get(const_k).map(|d| d.kind) {
+                    if let Some(major_pos) = self.p.recs[ri as usize].checked_major() {
+                        if major_pos > start_i
+                            && major_pos < n
+                            && (major_pos >= 64 || (prop_mask & (1u64 << major_pos)) == 0)
+                        {
+                            let x = self.h.args[sa + major_pos];
+                            let y = self.h.args[sb + major_pos];
+                            if x != y && !(use_uf && self.h.uf_same(x, y)) {
+                                if self.proof_argument_opt(x)? {
+                                    self.eq_impure = true;
+                                } else if !self.eq_opt(x, y)? {
+                                    return Some(false);
                                 }
-                                checked_idx = major_pos;
                             }
+                            checked_idx = major_pos;
                         }
                     }
                 }
@@ -1718,7 +1729,7 @@ impl Check<'_> {
             let Val::Pi(dom, body) = self.node(s_type) else {
                 return Ok(None);
             };
-            let x = self.local(dom);
+            let x = self.try_local(dom)?;
             fvars.push(x);
             let next_ty = self.inst(body, x)?;
             s_type = self.whnf(next_ty)?;
@@ -1910,7 +1921,7 @@ impl Check<'_> {
                 let Val::Pi(dom, body) = self.node(t) else {
                     return Ok(false);
                 };
-                let fv = self.local(dom);
+                let fv = self.try_local(dom)?;
                 fvars.push(fv);
                 let next = self.inst(body, fv)?;
                 t = self.whnf(next)?;
@@ -3205,7 +3216,7 @@ impl Check<'_> {
                 let Val::Pi(dom, body) = self.node(cur_t) else {
                     return Ok(None);
                 };
-                let fv = self.local(dom);
+                let fv = self.try_local(dom)?;
                 fvars.push(fv);
                 let next = self.inst(body, fv)?;
                 cur_t = self.whnf(next)?;

@@ -409,10 +409,10 @@ file = "crates/flk-kernel/src/tcb_core/infer.rs"
 description = "Prop-structure projection must reject dependence on any prior non-Prop field"
 anchor = '''            let body = self.inst(s, p)?;
             if proof && !self.prop(field)? {
-                let fresh = self.local(field);'''
+                let fresh = self.try_local(field)?;'''
 replacement = '''            let body = self.inst(s, p)?;
             if false && proof && !self.prop(field)? {
-                let fresh = self.local(field);'''
+                let fresh = self.try_local(field)?;'''
 target = "redteam_soundness_m4"
 positive_test = "m4_proj_matrix_089_091_valid_prop_projs_accepted"
 negative_test = "m4_proj_matrix_090_092_093_094_invalid_prop_projs_rejected"
@@ -1406,7 +1406,7 @@ replacement = '''                                let x = if (s.0 & crate::ABS) !
                                 } else if (t.0 & crate::ABS) != 0 {
                                     t.0 & !crate::ABS
                                 } else {
-                                    self.local(d)
+                                    self.try_local(d)?
                                 };'''
 target = "lib"
 positive_test = "tcb_core::equality::tests::same_syntax_accepts_equal_const_levels"
@@ -1417,14 +1417,14 @@ id = "v2_mod_replace_scope_capture_uses_authoritative_domain"
 category = "mod"
 file = "crates/flk-kernel/src/tcb_core/replace.rs"
 description = "Check::replace_scope capture-avoidance must mint renamed binder from authoritative substituted domain nd, not stale y.ty"
-anchor = '''            let z = self.local(nd);
+anchor = '''            let z = self.try_local(nd)?;
             let t = self.replace(s.1, y, z)?;'''
 replacement = '''            let Val::Local(_, ty) = self.node(y) else {
                 unreachable!("Scope ABS must hold Local")
             };
             let _ = nd;
             let d = self.replace(ty, x, a)?;
-            let z = self.local(d);
+            let z = self.try_local(d)?;
             let t = self.replace(s.1, y, z)?;'''
 target = "lib"
 positive_test = "tests::replace_scope_non_capturing_substitutes"
@@ -1752,26 +1752,14 @@ id = "v2_eval_app_checks_heap_capacity"
 category = "mod"
 file = "crates/flk-kernel/src/tcb_core/eval.rs"
 description = "Check::eval_app_v must call tick_step_ok() (including check_heap_capacity) so native shallow App trees cannot bypass heap soft limits"
-anchor = '''    pub(crate) fn eval_app_v(
-        &mut self,
-        env: Env,
-        cache_key: u64,
-        slot_idx: u32,
-        node: source::SrcExpr,
-    ) -> V {
+anchor = '''    pub(crate) fn eval_app_v(&mut self, env: Env, cache_key: u64, node: source::SrcExpr) -> V {
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return self.eval_iter_v(crate::index::ValueCache::expr_from_key(cache_key), env);
         }
         if !self.tick_step_ok() {
             return 0;
         }'''
-replacement = '''    pub(crate) fn eval_app_v(
-        &mut self,
-        env: Env,
-        cache_key: u64,
-        slot_idx: u32,
-        node: source::SrcExpr,
-    ) -> V {
+replacement = '''    pub(crate) fn eval_app_v(&mut self, env: Env, cache_key: u64, node: source::SrcExpr) -> V {
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return self.eval_iter_v(crate::index::ValueCache::expr_from_key(cache_key), env);
         }
@@ -2832,6 +2820,31 @@ replacement = '''            let _ = &spine[..=np];
 target = "lib"
 positive_test = "accel_vm::compute::tests::issue597_expr_uses_params_runtime_positive_prop_proof_self_rec_fuses"
 negative_test = "accel_vm::compute::tests::issue597_expr_uses_params_runtime_rejects_pi_nonprop_lam_domain_and_k_exploit"
+
+[[guards]]
+id = "issue590_strict_arena_require_meta_header"
+category = "parse"
+file = "crates/flk-frontend/src/parse/ndjson/schema.rs"
+description = "StrictArena NDJSON parsing must require a leading top-level meta header record and reject missing, late, or duplicate meta headers"
+anchor = '''        let builder = DirectProgramBuilder::with_input_len(byte_len, policy);
+        let prealloc_failed = builder.prealloc_failed();
+        let (id_names, id_levels) = if prealloc_failed {
+            (0, 0)
+        } else {
+            (est_names, est_levels)
+        };
+        let require_meta_first = policy == CheckPolicy::StrictArena;'''
+replacement = '''        let builder = DirectProgramBuilder::with_input_len(byte_len, policy);
+        let prealloc_failed = builder.prealloc_failed();
+        let (id_names, id_levels) = if prealloc_failed {
+            (0, 0)
+        } else {
+            (est_names, est_levels)
+        };
+        let require_meta_first = false;'''
+target = "lib"
+positive_test = "parse::ndjson::tests::issue590_strict_arena_requires_leading_meta_header_positive"
+negative_test = "parse::ndjson::tests::issue590_strict_arena_rejects_missing_late_duplicate_meta_and_empty"
 
 # ============================================================================
 # 17. Issue #596: Semantic Type 0 Sort & Cooperative Parallel Cancellation

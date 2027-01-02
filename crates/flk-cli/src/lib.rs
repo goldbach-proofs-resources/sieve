@@ -75,7 +75,7 @@ use std::process;
 use flk_frontend::receipt::pre_clean_output_path;
 use flk_ir::types::KernelOutcome;
 
-use crate::args::{parse_args, print_usage};
+use crate::args::{parse_args, print_usage, print_version};
 use crate::daemon::run_serve_kproof_mode;
 use crate::ndjson::run_ndjson_mode;
 use crate::report::{paths_refer_to_same_file, run_diff_receipt_mode};
@@ -93,6 +93,11 @@ pub fn run_cli() {
 
     if cli.help {
         print_usage();
+        process::exit(0);
+    }
+
+    if cli.version {
+        print_version();
         process::exit(0);
     }
 
