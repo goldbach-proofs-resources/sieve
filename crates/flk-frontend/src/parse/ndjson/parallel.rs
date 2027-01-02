@@ -1,8 +1,8 @@
 //! Pure-safe bounded sliding-window parallel NDJSON parser for `DirectProgramBuilder`.
 //!
-//! Reads large regular NDJSON files in bounded windows (default 8 MiB, max 2 windows in
+//! Reads large regular NDJSON files in bounded windows (default 16 MiB, max 2 windows in
 //! flight via a zero-capacity rendezvous pipeline so transient memory stays strictly bounded
-//! at <= ~24 MiB even on multi-GiB streams like 6.3 GB `mathlib.ndjson`).
+//! at <= ~48 MiB even on multi-GiB streams like 6.3 GB `mathlib.ndjson`).
 //!
 //! - Background coordinator reads each window, enforces `max_bytes` / `max_line_bytes`
 //!   (`NDJSON_LIMIT`), maintains exact streaming SHA-256 when requested, and fans out

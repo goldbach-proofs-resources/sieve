@@ -677,6 +677,11 @@ fn src_expr_mentions_const(nodes: &[SrcNode], lets: &[(E, E)], root: E, target: 
     false
 }
 
+#[inline(always)]
+fn capped_app_growth_extra(id: usize) -> usize {
+    id.max(1_024).min(MAX_28BIT - id)
+}
+
 /// Zero-overhead direct `App` writer holding mutable borrows to `OwnedProgram::{nodes,uses_hi}`
 /// across an entire canonical `app` run, hoisting `has_mdata` and unifying `fun/arg < cur` with
 /// the fused `SrcNode` slice lookup and single `Vec::push`.
@@ -702,7 +707,7 @@ impl DirectAppWriter<'_> {
         if id >= MAX_28BIT {
             return false;
         }
-        let extra = id.clamp(1_024, MAX_28BIT - id);
+        let extra = capped_app_growth_extra(id);
         if self.nodes.try_reserve_exact(extra).is_err() {
             return false;
         }
@@ -799,7 +804,7 @@ impl DirectSlabWriter<'_> {
         if id >= MAX_28BIT {
             return false;
         }
-        let extra = id.clamp(1_024, MAX_28BIT - id);
+        let extra = capped_app_growth_extra(id);
         if self.nodes.try_reserve_exact(extra).is_err() {
             return false;
         }
@@ -933,7 +938,12 @@ impl DirectSlabWriter<'_> {
             return false;
         }
         let has_param = self.level_has_param[l0 as usize];
-        let list_id = self.lists.intern_singleton(l0);
+        let Ok(list_id) = self
+            .lists
+            .try_intern_singleton_bounded(l0, u32::MAX as usize)
+        else {
+            return false;
+        };
         let uses = if has_param { OPEN_LEVELS } else { 0 };
         self.record_name_expr(name, id as u32);
         self.nodes
@@ -952,7 +962,12 @@ impl DirectSlabWriter<'_> {
             return false;
         }
         let has_param = self.level_has_param[l0 as usize] || self.level_has_param[l1 as usize];
-        let list_id = self.lists.intern_pair(l0, l1);
+        let Ok(list_id) = self
+            .lists
+            .try_intern_pair_bounded(l0, l1, u32::MAX as usize)
+        else {
+            return false;
+        };
         let uses = if has_param { OPEN_LEVELS } else { 0 };
         self.record_name_expr(name, id as u32);
         self.nodes
@@ -1419,15 +1434,24 @@ impl DirectProgramBuilder {
         let list_id = if levels.is_empty() {
             0
         } else if levels.len() == 1 {
-            self.exprs.lists.intern_singleton(levels[0].0)
+            self.exprs
+                .lists
+                .try_intern_singleton_bounded(levels[0].0, u32::MAX as usize)
+                .map_err(|msg| KernelError::new("DECLINED_LIMIT", msg))?
         } else if levels.len() == 2 {
-            self.exprs.lists.intern_pair(levels[0].0, levels[1].0)
+            self.exprs
+                .lists
+                .try_intern_pair_bounded(levels[0].0, levels[1].0, u32::MAX as usize)
+                .map_err(|msg| KernelError::new("DECLINED_LIMIT", msg))?
         } else {
             self.lvl_buf.clear();
             for &l in levels {
                 self.lvl_buf.push(l.0);
             }
-            self.exprs.lists.intern(&self.lvl_buf)
+            self.exprs
+                .lists
+                .try_intern_bounded(&self.lvl_buf, u32::MAX as usize)
+                .map_err(|msg| KernelError::new("DECLINED_LIMIT", msg))?
         };
         let uses = if has_param { OPEN_LEVELS } else { 0 };
         let id = self.push_expr_raw(SrcExpr::new(TAG_CONST, name.0, list_id), uses, 0)?;
@@ -1608,7 +1632,13 @@ impl DirectProgramBuilder {
             return None;
         }
         let has_param = self.level_has_param[l0 as usize];
-        let list_id = self.exprs.lists.intern_singleton(l0);
+        let Ok(list_id) = self
+            .exprs
+            .lists
+            .try_intern_singleton_bounded(l0, u32::MAX as usize)
+        else {
+            return None;
+        };
         let uses = if has_param { OPEN_LEVELS } else { 0 };
         self.record_name_expr(name, id as u32);
         self.exprs
@@ -1628,7 +1658,13 @@ impl DirectProgramBuilder {
             return None;
         }
         let has_param = self.level_has_param[l0 as usize] || self.level_has_param[l1 as usize];
-        let list_id = self.exprs.lists.intern_pair(l0, l1);
+        let Ok(list_id) = self
+            .exprs
+            .lists
+            .try_intern_pair_bounded(l0, l1, u32::MAX as usize)
+        else {
+            return None;
+        };
         let uses = if has_param { OPEN_LEVELS } else { 0 };
         self.record_name_expr(name, id as u32);
         self.exprs
@@ -3356,6 +3392,23 @@ mod tests {
             assert_eq!(w.len(), 514);
         }
         assert!(aw.exprs.nodes.capacity() <= MAX_28BIT);
+
+        // 5. `capped_app_growth_extra` never panics near `MAX_28BIT` (`MAX_28BIT - 1_024 < id < MAX_28BIT`),
+        //    always returns `extra >= 1`, and strictly preserves `id + extra <= MAX_28BIT`.
+        assert_eq!(capped_app_growth_extra(0), 1_024);
+        assert_eq!(capped_app_growth_extra(512), 1_024);
+        assert_eq!(capped_app_growth_extra(1_024), 1_024);
+        assert_eq!(capped_app_growth_extra(8_192), 8_192);
+        assert_eq!(capped_app_growth_extra(MAX_28BIT / 2), MAX_28BIT / 2);
+        assert_eq!(capped_app_growth_extra(MAX_28BIT - 1_025), 1_025);
+        assert_eq!(capped_app_growth_extra(MAX_28BIT - 1_024), 1_024);
+        assert_eq!(capped_app_growth_extra(MAX_28BIT - 1_023), 1_023);
+        assert_eq!(capped_app_growth_extra(MAX_28BIT - 1), 1);
+        for id in (MAX_28BIT - 1_030)..MAX_28BIT {
+            let extra = capped_app_growth_extra(id);
+            assert_eq!(extra, MAX_28BIT - id);
+            assert!(extra >= 1 && id + extra == MAX_28BIT);
+        }
     }
 
     #[test]
