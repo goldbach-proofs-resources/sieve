@@ -250,7 +250,17 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
         }
 
         if cli.lazy_proofs {
-            let search = olean_search.as_ref().expect("lazy_proofs requires --olean");
+            let Some(search) = olean_search.as_ref() else {
+                return (
+                    KernelOutcome::Declined(
+                        "--lazy-proofs requires at least one --olean module".to_string(),
+                    ),
+                    CheckStats::default(),
+                    empty_audit_report(cli.allowed_axioms.as_deref(), &cli.check_axioms_of),
+                    ReceiptData::default(),
+                    wall_start.elapsed(),
+                );
+            };
             let wave_budget_mib = cli.wave_budget_mib.unwrap_or(DEFAULT_LAZY_WAVE_BUDGET_MIB);
             let lazy_opts = LazyLoadOptions {
                 base: LoadOptions::default(),
@@ -654,8 +664,12 @@ pub(crate) fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             let mut preloaded_iter = preloaded_kproofs.take().map(Vec::into_iter);
             for path in &cli.kproof_files {
                 let raw_res = if let Some(iter) = preloaded_iter.as_mut() {
-                    iter.next()
-                        .expect("preloaded kproof count matches cli.kproof_files")
+                    iter.next().unwrap_or_else(|| {
+                        Err(KernelError::new(
+                            "KPROOF_IO",
+                            format!("missing preloaded kproof buffer for `{path}`"),
+                        ))
+                    })
                 } else {
                     read_kproof_file_bounded(Path::new(path), DEFAULT_MAX_KPROOF_FILE_BYTES)
                 };

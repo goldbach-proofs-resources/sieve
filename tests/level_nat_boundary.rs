@@ -68,17 +68,17 @@ fn nat_u64_max_promotion_to_big_across_ops() {
     assert_eq!(from_mul, expected_2_64);
 
     // pow(2, 63) stays Small; pow(2, 64) -> Big(2^64)
-    let p63 = nat(2).pow(&nat(63));
+    let p63 = nat(2).checked_pow(&nat(63)).unwrap();
     assert!(p63.is_small());
     assert_eq!(p63, nat(1u64 << 63));
-    let from_pow = nat(2).pow(&nat(64));
+    let from_pow = nat(2).checked_pow(&nat(64)).unwrap();
     assert!(!from_pow.is_small());
     assert_eq!(from_pow, expected_2_64);
 
     // shift_left(1, 63) stays Small; shift_left(1, 64) -> Big(2^64)
-    let shl63 = NatVal::ONE.shift_left(&nat(63));
+    let shl63 = NatVal::ONE.checked_shift_left(&nat(63)).unwrap();
     assert!(shl63.is_small());
-    let from_shl = NatVal::ONE.shift_left(&nat(64));
+    let from_shl = NatVal::ONE.checked_shift_left(&nat(64)).unwrap();
     assert!(!from_shl.is_small());
     assert_eq!(from_shl, expected_2_64);
 
@@ -182,8 +182,8 @@ fn nat_demotion_back_to_small_on_sub_div_mod_xor_shift_right_and_more() {
     assert_eq!(and_mixed, NatVal::ZERO);
 
     // gcd: Big & Big with small gcd demotes to Small
-    let g1 = nat(2).pow(&nat(80)).add(&nat(9));
-    let g2 = nat(2).pow(&nat(80)).add(&nat(19));
+    let g1 = nat(2).checked_pow(&nat(80)).unwrap().add(&nat(9));
+    let g2 = nat(2).checked_pow(&nat(80)).unwrap().add(&nat(19));
     let g = g1.gcd(&g2);
     assert!(g.is_small());
     assert_eq!(g, nat(5));
@@ -258,26 +258,23 @@ fn nat_pow_and_checked_pow_boundaries() {
     let over_u32 = nat(u32::MAX as u64 + 1);
 
     // pow(0, 0) == 1
-    assert_eq!(NatVal::ZERO.pow(&NatVal::ZERO), NatVal::ONE);
     assert_eq!(NatVal::ZERO.checked_pow(&NatVal::ZERO), Some(NatVal::ONE));
 
     // pow(0, k >= 1) == 0
-    assert_eq!(NatVal::ZERO.pow(&NatVal::ONE), NatVal::ZERO);
-    assert_eq!(NatVal::ZERO.pow(&nat(u64::MAX)), NatVal::ZERO);
-    assert_eq!(NatVal::ZERO.pow(&huge), NatVal::ZERO);
+    assert_eq!(NatVal::ZERO.checked_pow(&NatVal::ONE), Some(NatVal::ZERO));
+    assert_eq!(NatVal::ZERO.checked_pow(&nat(u64::MAX)), Some(NatVal::ZERO));
+    assert_eq!(NatVal::ZERO.checked_pow(&huge), Some(NatVal::ZERO));
     assert_eq!(NatVal::ZERO.checked_pow(&over_u32), Some(NatVal::ZERO));
 
     // pow(1, k) == 1 for all k including u64::MAX and Big
-    assert_eq!(NatVal::ONE.pow(&NatVal::ZERO), NatVal::ONE);
-    assert_eq!(NatVal::ONE.pow(&nat(u64::MAX)), NatVal::ONE);
-    assert_eq!(NatVal::ONE.pow(&huge), NatVal::ONE);
+    assert_eq!(NatVal::ONE.checked_pow(&NatVal::ZERO), Some(NatVal::ONE));
     assert_eq!(NatVal::ONE.checked_pow(&nat(u64::MAX)), Some(NatVal::ONE));
     assert_eq!(NatVal::ONE.checked_pow(&huge), Some(NatVal::ONE));
 
     // x^0 == 1 and x^1 == x
-    assert_eq!(nat(u64::MAX).pow(&NatVal::ZERO), NatVal::ONE);
-    assert_eq!(huge.pow(&NatVal::ZERO), NatVal::ONE);
-    assert_eq!(huge.pow(&NatVal::ONE), huge);
+    assert_eq!(nat(u64::MAX).checked_pow(&NatVal::ZERO), Some(NatVal::ONE));
+    assert_eq!(huge.checked_pow(&NatVal::ZERO), Some(NatVal::ONE));
+    assert_eq!(huge.checked_pow(&NatVal::ONE), Some(huge.clone()));
 
     // checked_pow DoS bound: base >= 2 with exp > u32::MAX -> None
     assert_eq!(nat(2).checked_pow(&over_u32), None);
@@ -318,8 +315,8 @@ fn nat_checked_shift_left_and_shift_right_boundaries() {
     assert_eq!(two64.checked_shift_left(&NatVal::ZERO), Some(two64.clone()));
 
     // Bit-width edge for Small -> Big promotion
-    assert!(nat(3).shift_left(&nat(62)).is_small());
-    let s3_63 = nat(3).shift_left(&nat(63));
+    assert!(nat(3).checked_shift_left(&nat(62)).unwrap().is_small());
+    let s3_63 = nat(3).checked_shift_left(&nat(63)).unwrap();
     assert!(!s3_63.is_small());
     assert_eq!(s3_63, nat128(3u128 << 63));
 
@@ -340,7 +337,7 @@ fn nat_remaining_ops_gcd_cmp_bitwise_hash_display_decimal() {
     assert_eq!(gcd_u64(0, u64::MAX), u64::MAX);
     assert_eq!(gcd_u64(u64::MAX, u64::MAX - 1), 1);
     assert_eq!(nat(48).gcd(&nat(18)), nat(6));
-    let big = nat(2).pow(&nat(100));
+    let big = nat(2).checked_pow(&nat(100)).unwrap();
     assert_eq!(big.gcd(&NatVal::ZERO), big);
     assert_eq!(NatVal::ZERO.gcd(&big), big);
     assert_eq!(big.gcd(&nat(1u64 << 32)), nat(1u64 << 32));
@@ -690,7 +687,12 @@ fn guarded_succ_pair(p: &mut Levels, base_param: u32, count: u32, include_x: boo
         let sg = p.succ(g);
         rhs = p.max(rhs, sg);
     }
-    (p.succ(lhs_inner), rhs)
+    // Include a bare non-`Succ` parameter `z` on both sides so `Levels::max`
+    // normalization (`max(Succ(a), Succ(b)) -> Succ(max(a, b))`) does not peel
+    // the outer `Succ` and trivialize the `decide` branch/depth budget stress test.
+    let z = p.param(base_param + 1 + count);
+    let s_lhs = p.succ(lhs_inner);
+    (p.max(s_lhs, z), p.max(rhs, z))
 }
 
 #[test]

@@ -22,6 +22,27 @@ pub(super) fn parse_complete_slice<S: NdjsonSink>(
     saw_non_ws: &mut bool,
 ) -> Result<(), KernelError> {
     let mut offset = 0usize;
+    // Cold path: executes at most once per file until the mandatory leading `meta` header is
+    // parsed (when `StrictArena` requires it), keeping the hot loop below branch-free.
+    while parser.awaiting_meta && offset < slice.len() {
+        let rest = &slice[offset..];
+        *line_no += 1;
+        let (raw_line, next_offset) = match memchr(b'\n', rest) {
+            Some(nl) => (&rest[..nl], offset + nl + 1),
+            None => (rest, slice.len()),
+        };
+        offset = next_offset;
+
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line
+            .iter()
+            .all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            continue;
+        }
+        *saw_non_ws = true;
+        parser.parse_line(line, *line_no)?;
+    }
     while offset < slice.len() {
         let rest = &slice[offset..];
         let (after, ran) = parser.fast_expr_run(rest);
@@ -331,9 +352,11 @@ where
         has_records: saw_non_ws,
         sha256,
     };
+    let awaiting_meta = parser.awaiting_meta;
     let (sink, prealloc_failed) = parser.into_sink();
     let result = match parse_err {
         Some(err) => Err(err),
+        None if awaiting_meta => Err(KernelError::new("EMPTY_INPUT", "empty ndjson input")),
         None => Ok(finish(sink, prealloc_failed)),
     };
     Ok((result, summary))
@@ -405,11 +428,12 @@ impl DirectNdjsonStream {
                 parse_complete_slice(parser, slice, line_no, &mut saw_non_ws)
             })?
         };
+        let awaiting_meta = self.parser.awaiting_meta;
         let (sink, _) = self.parser.into_sink();
         if let Some(err) = parse_err {
             return Err(err);
         }
-        if !saw_non_ws {
+        if !saw_non_ws || awaiting_meta {
             return Err(KernelError::new("EMPTY_INPUT", "empty ndjson input"));
         }
         Ok(sink.finish())

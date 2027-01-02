@@ -540,7 +540,7 @@ impl Check<'_> {
             if !self.captures(a, y) {
                 return Ok(Scope(s.0, self.replace(s.1, x, a)?));
             }
-            let z = self.local(nd);
+            let z = self.try_local(nd)?;
             let t = self.replace(s.1, y, z)?;
             return Ok(Scope(ABS | z, self.replace(t, x, a)?));
         }

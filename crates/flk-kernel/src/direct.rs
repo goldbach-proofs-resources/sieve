@@ -1632,13 +1632,11 @@ impl DirectProgramBuilder {
             return None;
         }
         let has_param = self.level_has_param[l0 as usize];
-        let Ok(list_id) = self
+        let list_id = self
             .exprs
             .lists
             .try_intern_singleton_bounded(l0, u32::MAX as usize)
-        else {
-            return None;
-        };
+            .ok()?;
         let uses = if has_param { OPEN_LEVELS } else { 0 };
         self.record_name_expr(name, id as u32);
         self.exprs
@@ -1658,13 +1656,11 @@ impl DirectProgramBuilder {
             return None;
         }
         let has_param = self.level_has_param[l0 as usize] || self.level_has_param[l1 as usize];
-        let Ok(list_id) = self
+        let list_id = self
             .exprs
             .lists
             .try_intern_pair_bounded(l0, l1, u32::MAX as usize)
-        else {
-            return None;
-        };
+            .ok()?;
         let uses = if has_param { OPEN_LEVELS } else { 0 };
         self.record_name_expr(name, id as u32);
         self.exprs

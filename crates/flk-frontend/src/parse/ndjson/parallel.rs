@@ -512,7 +512,12 @@ fn fast_name_run_slab<'a>(mut rest: &'a [u8], end: usize, recs: &mut Vec<PackedR
 }
 
 /// Parse one newline-aligned sub-slice `window[start..end]` into a compact `WorkerSlab`.
-fn parse_chunk_to_slab(window: &[u8], start: usize, end: usize, slab: &mut WorkerSlab) {
+fn parse_chunk_to_slab(
+    window: &[u8],
+    start: usize,
+    end: usize,
+    slab: &mut WorkerSlab,
+) -> Result<(), KernelError> {
     slab.reset_for_chunk(end.saturating_sub(start));
     let mut ie = AsciiIe::new();
     let mut ie_known = false;
@@ -536,9 +541,16 @@ fn parse_chunk_to_slab(window: &[u8], start: usize, end: usize, slab: &mut Worke
                 .all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
             {
                 push_blank(recs);
-            } else if let (Ok(off), Ok(len)) =
-                (u32::try_from(line_off), u32::try_from(raw_line.len()))
-            {
+            } else {
+                let off = u32::try_from(line_off).map_err(|_| {
+                    KernelError::new(
+                        "NDJSON_LIMIT",
+                        "parallel NDJSON window offset exceeds 4 GiB",
+                    )
+                })?;
+                let len = u32::try_from(raw_line.len()).map_err(|_| {
+                    KernelError::new("NDJSON_LIMIT", "parallel NDJSON line length exceeds 4 GiB")
+                })?;
                 recs.push(PackedRec::new(REC_RAW, REC_RAW_ID, off, len, 0));
                 total_exprs = total_exprs.saturating_add(1);
             }
@@ -1032,14 +1044,22 @@ fn parse_chunk_to_slab(window: &[u8], start: usize, end: usize, slab: &mut Worke
         {
             push_blank(recs);
         } else {
-            let off = u32::try_from(line_off).expect("window offset fits in u32");
-            let len = u32::try_from(raw_line.len()).expect("line len fits in u32");
+            let off = u32::try_from(line_off).map_err(|_| {
+                KernelError::new(
+                    "NDJSON_LIMIT",
+                    "parallel NDJSON window offset exceeds 4 GiB",
+                )
+            })?;
+            let len = u32::try_from(raw_line.len()).map_err(|_| {
+                KernelError::new("NDJSON_LIMIT", "parallel NDJSON line length exceeds 4 GiB")
+            })?;
             recs.push(PackedRec::new(REC_RAW, REC_RAW_ID, off, len, 0));
             total_exprs = total_exprs.saturating_add(1);
         }
         rest = next_rest;
     }
     slab.total_exprs = total_exprs;
+    Ok(())
 }
 
 /// Outlined slow/fallback single-record committer for `REC_RAW`, `REC_CONSTN`, non-ASCII names,
@@ -1328,6 +1348,38 @@ fn commit_slab(
     let res: Result<(), KernelError> = (|| {
         let mut i = 0usize;
         let mut app_run_offset = 0usize;
+        // Cold path: executes at most once per file until the mandatory leading `meta` header is
+        // committed, adding zero per-record branches to the hot commit loop below.
+        while parser.awaiting_meta && i < recs.len() {
+            let rec = recs[i];
+            match rec.tag() {
+                REC_RAW if rec.id() == REC_BLANKS_ID => {
+                    lno += rec.a as usize;
+                    i += 1;
+                }
+                REC_RAW => {
+                    lno += 1;
+                    i += 1;
+                    let raw = &window[rec.a as usize..(rec.a as usize + rec.b as usize)];
+                    let stripped_nl = raw.strip_suffix(b"\n").unwrap_or(raw);
+                    let line = stripped_nl.strip_suffix(b"\r").unwrap_or(stripped_nl);
+                    if !line
+                        .iter()
+                        .all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                    {
+                        non_ws = true;
+                        parser.expr_map.direct_len = cur_expr;
+                        parser.parse_line(line, lno)?;
+                        cur_expr = parser.expr_map.direct_len;
+                    }
+                }
+                _ => {
+                    lno += 1;
+                    non_ws = true;
+                    return Err(parser.missing_meta_header_err(lno));
+                }
+            }
+        }
         while i < recs.len() {
             if let Some(mut cur) = cur_expr {
                 if let Some(mut w) = parser.sink.slab_writer_at(cur) {
@@ -1754,7 +1806,8 @@ pub(super) fn parse_ndjson_reader_direct_parallel_with_window<R: Read + Send>(
     num_threads: usize,
 ) -> Result<(Result<DirectProgram, KernelError>, NdjsonStreamSummary), KernelError> {
     let clamped_hint = size_hint.min(usize::try_from(max_bytes).unwrap_or(usize::MAX));
-    let window_bytes = window_bytes.max(1);
+    let window_bytes = window_bytes.clamp(1, u32::MAX as usize);
+    let max_line_bytes = max_line_bytes.min(u32::MAX as usize);
     let initial_raw_cap = if clamped_hint > 0 {
         clamped_hint.saturating_add(1).min(window_bytes)
     } else {
@@ -1786,18 +1839,20 @@ pub(super) fn parse_ndjson_reader_direct_parallel_with_window<R: Read + Send>(
                 type HelperTask = (Arc<Vec<u8>>, usize, usize, WorkerSlab);
                 let mut task_txs: Vec<mpsc::SyncSender<HelperTask>> =
                     Vec::with_capacity(helper_count);
-                let mut done_rxs: Vec<mpsc::Receiver<WorkerSlab>> =
+                let mut done_rxs: Vec<mpsc::Receiver<Result<WorkerSlab, KernelError>>> =
                     Vec::with_capacity(helper_count);
                 for _ in 0..helper_count {
                     let (task_tx, task_rx) = mpsc::sync_channel::<HelperTask>(0);
-                    let (done_tx, done_rx) = mpsc::sync_channel::<WorkerSlab>(0);
+                    let (done_tx, done_rx) =
+                        mpsc::sync_channel::<Result<WorkerSlab, KernelError>>(0);
                     p_scope.spawn(move || {
                         while let Ok((raw_arc, start, end, mut slab)) = task_rx.recv() {
-                            parse_chunk_to_slab(&raw_arc, start, end, &mut slab);
+                            let parse_res = parse_chunk_to_slab(&raw_arc, start, end, &mut slab);
                             // Release our `Arc` clone before replying so coordinator regains
                             // unique ownership (`Arc::try_unwrap`) with zero reallocation.
                             drop(raw_arc);
-                            if done_tx.send(slab).is_err() {
+                            let msg = parse_res.map(|()| slab);
+                            if done_tx.send(msg).is_err() {
                                 break;
                             }
                         }
@@ -1856,18 +1911,39 @@ pub(super) fn parse_ndjson_reader_direct_parallel_with_window<R: Read + Send>(
                     }
                     if active == 1 {
                         let (s, e) = ranges[0];
-                        parse_chunk_to_slab(&raw_arc[..valid_len], s, e, &mut cur_job.slabs[0]);
+                        parse_chunk_to_slab(&raw_arc[..valid_len], s, e, &mut cur_job.slabs[0])?;
                     } else if active > 1 {
                         for (idx, &(s, e)) in ranges[1..active].iter().enumerate() {
                             let slab = std::mem::take(&mut cur_job.slabs[idx + 1]);
                             let _ = task_txs[idx].send((Arc::clone(&raw_arc), s, e, slab));
                         }
                         let (s0, e0) = ranges[0];
-                        parse_chunk_to_slab(&raw_arc[..valid_len], s0, e0, &mut cur_job.slabs[0]);
+                        let mut chunk_err =
+                            parse_chunk_to_slab(&raw_arc[..valid_len], s0, e0, &mut cur_job.slabs[0])
+                                .err();
                         for idx in 0..(active - 1) {
-                            if let Ok(done_slab) = done_rxs[idx].recv() {
-                                cur_job.slabs[idx + 1] = done_slab;
+                            match done_rxs[idx].recv() {
+                                Ok(Ok(done_slab)) => cur_job.slabs[idx + 1] = done_slab,
+                                Ok(Err(err)) => {
+                                    if chunk_err.is_none() {
+                                        chunk_err = Some(err);
+                                    }
+                                }
+                                Err(_) => {
+                                    if chunk_err.is_none() {
+                                        chunk_err = Some(KernelError::new(
+                                            "NDJSON_IO",
+                                            format!(
+                                                "{source_label}: parallel NDJSON parse helper exited unexpectedly"
+                                            ),
+                                        ));
+                                    }
+                                }
                             }
+                        }
+                        if let Some(err) = chunk_err {
+                            cur_job.raw = raw_arc;
+                            return Err(err);
                         }
                     }
                     cur_job.raw = raw_arc;
@@ -1956,9 +2032,11 @@ pub(super) fn parse_ndjson_reader_direct_parallel_with_window<R: Read + Send>(
         has_records: saw_non_ws,
         sha256,
     };
+    let awaiting_meta = parser.awaiting_meta;
     let (sink, _) = parser.into_sink();
     let result = match parse_err {
         Some(err) => Err(err),
+        None if awaiting_meta => Err(KernelError::new("EMPTY_INPUT", "empty ndjson input")),
         None => Ok(sink.finish()),
     };
     Ok((result, summary))
@@ -2041,7 +2119,7 @@ mod tests {
             "{\"app\":{\"arg\":100000001,\"fn\":100000000},\"ie\":100000002}\n",
             "{\"bvar\":0,\"ie\":100000003}________________________________________________________________________\n"
         );
-        parse_chunk_to_slab(chunk.as_bytes(), 0, chunk.len(), &mut slab);
+        parse_chunk_to_slab(chunk.as_bytes(), 0, chunk.len(), &mut slab).unwrap();
         let run_9_count: u32 = slab
             .recs
             .iter()
@@ -2128,7 +2206,7 @@ mod tests {
             "{\"in\":13,\"str\":{\"pre\":0,\"str\":\"has\\\"escape\"}}\n",
             "{\"in\":14,\"str\":{\"pre\":0,\"str\":\"padding_bytes_to_exceed_64_byte_swar_window\"}}\n"
         );
-        parse_chunk_to_slab(name_stream.as_bytes(), 0, name_stream.len(), &mut slab);
+        parse_chunk_to_slab(name_stream.as_bytes(), 0, name_stream.len(), &mut slab).unwrap();
         assert_eq!(slab.recs.len(), 5);
         assert_eq!(slab.recs[0].tag(), REC_NAME_STR);
         assert_eq!(slab.recs[0].id(), 10);
@@ -2162,7 +2240,7 @@ mod tests {
             "{\"ie\":8,\"natVal\":\"18446744073709551615\"}\n",
             "{\"ie\":9,\"natVal\":\"999999999999999999999999999999\"}\n"
         );
-        parse_chunk_to_slab(chunk.as_bytes(), 0, chunk.len(), &mut slab);
+        parse_chunk_to_slab(chunk.as_bytes(), 0, chunk.len(), &mut slab).unwrap();
         // 2 names + 1 blank run (2 lines) + 7 packed exprs + 3 raw exprs = 13 recs.
         assert_eq!(slab.recs.len(), 13);
         assert_eq!(slab.recs[2].tag(), REC_RAW);
@@ -2190,6 +2268,7 @@ mod tests {
 
         // End-to-end commit parity with serial parser (including invalid leading-zero line number).
         let valid_stream = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
             "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"S\"}}\n",
             "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"x\"}}\n",
             "\n",
@@ -2233,6 +2312,7 @@ mod tests {
 
         // Leading zero natVal error line number parity.
         let bad_stream = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
             "{\"ie\":0,\"sort\":0}\n",
             "\n",
             "{\"ie\":1,\"natVal\":\"01\"}\n"
@@ -2269,6 +2349,7 @@ mod tests {
 
         // Undefined binder name in REC_LET must fail with exact serial error parity.
         let bad_let = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
             "{\"ie\":0,\"sort\":0}\n",
             "{\"bvar\":0,\"ie\":1}\n",
             "{\"ie\":2,\"letE\":{\"body\":1,\"name\":999,\"nondep\":false,\"type\":0,\"value\":1}}\n"

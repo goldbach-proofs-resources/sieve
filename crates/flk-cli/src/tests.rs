@@ -90,6 +90,17 @@ fn parse_args_supports_kproof_allowed_axioms_and_conflicts() {
     .expect("empty allowed axioms");
     assert_eq!(empty_allow.allowed_axioms, Some(Vec::new()));
 
+    for flag in ["-V", "--version"] {
+        let ver =
+            parse_args_from([flag].into_iter().map(String::from)).expect("valid version flag");
+        assert!(ver.version, "flag={flag}");
+        assert!(!ver.help, "flag={flag}");
+    }
+    assert!(
+        parse_args_from(["--version=1"].into_iter().map(String::from)).is_err(),
+        "--version must not accept an inline value"
+    );
+
     let conflict = parse_args_from(
         ["--kproof", "a.kproof", "file.ndjson"]
             .into_iter()

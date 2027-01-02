@@ -669,6 +669,8 @@ enum TopPayload {
 pub(super) struct NdjsonParser<S: NdjsonSink> {
     pub(super) sink: S,
     pub(super) prealloc_failed: bool,
+    pub(super) require_meta_first: bool,
+    pub(super) awaiting_meta: bool,
     pub(super) format_version: Option<ExportVersion>,
     pub(super) name_map: IdMap,
     pub(super) level_map: IdMap,
@@ -682,6 +684,10 @@ pub(super) struct NdjsonParser<S: NdjsonSink> {
 
 impl NdjsonParser<GlobalArena> {
     pub(super) fn with_input_len(byte_len: usize) -> Self {
+        Self::with_input_len_and_policy(byte_len, CheckPolicy::OleanLibrary)
+    }
+
+    pub(super) fn with_input_len_and_policy(byte_len: usize, policy: CheckPolicy) -> Self {
         // Heuristic pre-sizing: lean4export NDJSON averages ~59 bytes per expression line
         // on large corpora (Mathlib: 59.1 B/expr). Reserve large tables fallibly via
         // `try_reserve` and short-circuit remaining reservations after the first failure
@@ -720,7 +726,14 @@ impl NdjsonParser<GlobalArena> {
         } else {
             (est_names, est_levels)
         };
-        Self::with_sink(arena, prealloc_failed, id_names, id_levels)
+        let require_meta_first = policy == CheckPolicy::StrictArena;
+        Self::with_sink(
+            arena,
+            prealloc_failed,
+            id_names,
+            id_levels,
+            require_meta_first,
+        )
     }
 }
 
@@ -736,7 +749,14 @@ impl NdjsonParser<DirectProgramBuilder> {
         } else {
             (est_names, est_levels)
         };
-        Self::with_sink(builder, prealloc_failed, id_names, id_levels)
+        let require_meta_first = policy == CheckPolicy::StrictArena;
+        Self::with_sink(
+            builder,
+            prealloc_failed,
+            id_names,
+            id_levels,
+            require_meta_first,
+        )
     }
 }
 
@@ -753,10 +773,13 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         prealloc_failed: bool,
         est_names: usize,
         est_levels: usize,
+        require_meta_first: bool,
     ) -> Self {
         Self {
             sink,
             prealloc_failed,
+            require_meta_first,
+            awaiting_meta: require_meta_first,
             format_version: None,
             name_map: IdMap::new("name", est_names, Some(NameId::ANONYMOUS.0)),
             level_map: IdMap::new("level", est_levels, Some(LevelId::ZERO.0)),
@@ -767,6 +790,14 @@ impl<S: NdjsonSink> NdjsonParser<S> {
             levels_scratch: Vec::with_capacity(16),
             names_scratch: Vec::with_capacity(16),
         }
+    }
+
+    #[cold]
+    pub(super) fn missing_meta_header_err(&self, line_no: usize) -> KernelError {
+        KernelError::new(
+            "PARSE_ERROR",
+            format!("line {line_no}: the first record must be the 'meta' header"),
+        )
     }
 
     pub(super) fn get_name(&self, ext: u64, line_no: usize) -> Result<NameId, KernelError> {
@@ -869,6 +900,13 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                 }
             };
 
+            if self.awaiting_meta
+                && !matches!(top_key, TopKey::Meta)
+                && matches!(payload, TopPayload::None)
+            {
+                return Err(self.missing_meta_header_err(line_no));
+            }
+
             match top_key {
                 TopKey::In => set_once(&mut in_id, cursor.parse_u64()?, "in", &cursor)?,
                 TopKey::Il => set_once(&mut il_id, cursor.parse_u64()?, "il", &cursor)?,
@@ -955,6 +993,9 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                 }
                 TopKey::Meta => {
                     Self::ensure_no_payload(&payload, &cursor)?;
+                    if self.require_meta_first && !self.awaiting_meta {
+                        return Err(cursor.err("unexpected 'meta' header after first record"));
+                    }
                     self.parse_meta(&mut cursor)?;
                     payload = TopPayload::Single;
                 }
@@ -1009,7 +1050,12 @@ impl<S: NdjsonSink> NdjsonParser<S> {
         }
 
         match (payload, in_id, il_id, ie_id) {
-            (TopPayload::Single, None, None, None) => Ok(()),
+            (TopPayload::Single, None, None, None) => {
+                if self.awaiting_meta {
+                    self.awaiting_meta = false;
+                }
+                Ok(())
+            }
             (TopPayload::Name(nid), Some(ext), None, None) => {
                 self.name_map.set(ext, nid.0, line_no)
             }
@@ -1398,6 +1444,8 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                     ));
                 }
             }
+        } else if self.require_meta_first {
+            return Err(cursor.err("missing required field 'meta.format.version'"));
         }
         Ok(())
     }

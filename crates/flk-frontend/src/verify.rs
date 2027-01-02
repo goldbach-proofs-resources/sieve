@@ -21,7 +21,9 @@ use flk_kernel::{
 pub use crate::axiom_audit::ndjson_error_to_outcome;
 use crate::axiom_audit::{collect_transitive_axioms_for_roots_with_lazy, LazyAxiomTracker};
 use crate::parse::kproof::{load_kproof_bytes, load_kproof_overlay_daemon_with_demoted_bytes};
-use crate::parse::ndjson::{check_ndjson_bytes_with_config, parse_ndjson, parse_ndjson_direct};
+use crate::parse::ndjson::{
+    check_ndjson_bytes_with_config, parse_ndjson_direct, parse_ndjson_with_policy,
+};
 use crate::parse::olean::load_olean_into_arena;
 use crate::parse::reexport::collect_arena_axioms;
 use crate::receipt::is_compiler_trust_axiom;
@@ -402,7 +404,7 @@ impl VerifySession {
                 CheckStats::default(),
             )));
         }
-        let arena = match parse_ndjson(bytes) {
+        let arena = match parse_ndjson_with_policy(bytes, policy_from_strict(strict_arena)) {
             Ok(arena) => arena,
             Err(err) => {
                 return Err(Box::new((
