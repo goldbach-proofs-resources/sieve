@@ -23,7 +23,6 @@ pub(super) fn compute_stripe_digests(
         if eff > 1 {
             let mut out = vec![[0u8; 32]; stripe_count];
             let next = AtomicUsize::new(0);
-            let out_lock = Mutex::new(&mut out);
             let mut results: Vec<Vec<(usize, [u8; 32])>> = Vec::with_capacity(eff);
             std::thread::scope(|scope| {
                 let mut joins = Vec::with_capacity(eff);
@@ -56,10 +55,9 @@ pub(super) fn compute_stripe_digests(
                     std::panic::resume_unwind(payload);
                 }
             });
-            let dst = out_lock.into_inner().expect("stripe lock");
             for part in results {
                 for (idx, dig) in part {
-                    dst[idx] = dig;
+                    out[idx] = dig;
                 }
             }
             return out;

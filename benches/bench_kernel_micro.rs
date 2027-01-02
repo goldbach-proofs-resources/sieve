@@ -787,9 +787,11 @@ fn run_nat_fast_bench(mode: BenchMode) -> NatBenchReport {
 
         // Multi-limb Big values (128..320 bits)
         let p_hi = NatVal::from_u64(2 + (rng.next_u64() % 13))
-            .pow(&NatVal::from_u64(75 + (i as u64 % 30)));
+            .checked_pow(&NatVal::from_u64(75 + (i as u64 % 30)))
+            .unwrap();
         let p_lo = NatVal::from_u64(3 + (rng.next_u64() % 17))
-            .pow(&NatVal::from_u64(60 + (i as u64 % 25)));
+            .checked_pow(&NatVal::from_u64(60 + (i as u64 % 25)))
+            .unwrap();
         let ba = p_hi.add(&NatVal::from_u64((rng.next_u64() | 1) & 0xFFFF_FFFF));
         let bb = p_lo.add(&NatVal::from_u64((rng.next_u64() | 1) & 0xFFFF_FFFF));
         big_a.push(ba);
@@ -894,7 +896,9 @@ fn run_nat_fast_bench(mode: BenchMode) -> NatBenchReport {
         rounds,
         |i| {
             let idx = i & (N - 1);
-            let r = small_pow_base_bb[idx].pow(&small_pow_exp_bb[idx]);
+            let r = small_pow_base_bb[idx]
+                .checked_pow(&small_pow_exp_bb[idx])
+                .unwrap();
             black_box(r.to_u64().unwrap_or(1))
         },
     ));
@@ -923,7 +927,9 @@ fn run_nat_fast_bench(mode: BenchMode) -> NatBenchReport {
         rounds,
         |i| {
             let idx = i & (N - 1);
-            let r = ovf_pow_base_bb[idx].pow(&ovf_pow_exp_bb[idx]);
+            let r = ovf_pow_base_bb[idx]
+                .checked_pow(&ovf_pow_exp_bb[idx])
+                .unwrap();
             let bits = r.bit_len();
             black_box(bits)
         },

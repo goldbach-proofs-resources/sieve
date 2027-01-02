@@ -6,7 +6,7 @@ use rustc_hash::FxHashSet as Set;
 use crate::locals::merge;
 use crate::nat::{NatOp, NatStep};
 use crate::source::{
-    DeclKind, SrcNodeExt as _, BVAR_MASK, NAME_FLAG_DEF, NAME_FLAG_HAS_PROP_DOM, NAME_FLAG_IND,
+    DeclKind, SrcNodeExt as _, BVAR_MASK, NAME_FLAG_HAS_PROP_DOM, NAME_FLAG_IND,
     NAME_FLAG_NOT_PROOF, NAME_FLAG_REC, NAME_FLAG_STRUCT_CTOR, NAME_FLAG_THM, NAME_FLAG_TYPE_CTOR,
     OPEN_LEVELS, TAG_BVAR, TAG_LAM, TAG_PI,
 };
@@ -38,10 +38,7 @@ impl Check<'_> {
                         if a == b || seen.contains(&(a, b)) {
                             break;
                         }
-                        self.steps += 1;
-                        if self.steps >= self.budget {
-                            return Err(V2Error::BudgetExhausted);
-                        }
+                        self.tick_step()?;
                         match (self.node(a), self.node(b)) {
                             (Val::Const(l, u), Val::Const(r, v)) => {
                                 if l != r || !self.h.levels.same_args(u, v)? {
@@ -707,32 +704,43 @@ impl Check<'_> {
                 _ => return Some(false),
             }
         }
-        let prop_mask = self.head_prop_dom(f);
+        let (const_k, head_flags, prop_mask) = if let Val::Const(k, _) = self.node(f) {
+            let fl = self.p.name_flag(k);
+            #[cfg(feature = "accel-vm")]
+            let pm = if (fl & crate::source::NAME_FLAG_HAS_PROP_DOM) != 0 {
+                self.p.prop_dom(k)
+            } else {
+                0
+            };
+            #[cfg(not(feature = "accel-vm"))]
+            let pm = 0u64;
+            (k, fl, pm)
+        } else {
+            (0, 0u16, 0u64)
+        };
         let use_uf = self.transparency == crate::TransparencyMode::All && !self.verify_bypass_eq();
         let mut checked_idx = usize::MAX;
         // On stuck recursors (`NAME_FLAG_REC`, e.g. `Bool.rec` / `Nat.rec`), compare the major
         // premise BEFORE earlier minor branches so mismatches in the scrutinee refute in O(1)
         // instead of traversing nested recursive minor premises (e.g. `loop-unfolded-once-bad`).
         if n >= 2 && start_i + 1 < n {
-            if let Val::Const(k, _) = self.node(f) {
-                if (self.p.name_flag(k) & NAME_FLAG_REC) != 0 {
-                    if let Some(DeclKind::Rec(ri)) = self.p.get(k).map(|d| d.kind) {
-                        if let Some(major_pos) = self.p.recs[ri as usize].checked_major() {
-                            if major_pos > start_i
-                                && major_pos < n
-                                && (major_pos >= 64 || (prop_mask & (1u64 << major_pos)) == 0)
-                            {
-                                let x = self.h.args[sa + major_pos];
-                                let y = self.h.args[sb + major_pos];
-                                if x != y && !(use_uf && self.h.uf_same(x, y)) {
-                                    if self.proof_argument_opt(x)? {
-                                        self.eq_impure = true;
-                                    } else if !self.eq_opt(x, y)? {
-                                        return Some(false);
-                                    }
+            if (head_flags & NAME_FLAG_REC) != 0 {
+                if let Some(DeclKind::Rec(ri)) = self.p.get(const_k).map(|d| d.kind) {
+                    if let Some(major_pos) = self.p.recs[ri as usize].checked_major() {
+                        if major_pos > start_i
+                            && major_pos < n
+                            && (major_pos >= 64 || (prop_mask & (1u64 << major_pos)) == 0)
+                        {
+                            let x = self.h.args[sa + major_pos];
+                            let y = self.h.args[sb + major_pos];
+                            if x != y && !(use_uf && self.h.uf_same(x, y)) {
+                                if self.proof_argument_opt(x)? {
+                                    self.eq_impure = true;
+                                } else if !self.eq_opt(x, y)? {
+                                    return Some(false);
                                 }
-                                checked_idx = major_pos;
                             }
+                            checked_idx = major_pos;
                         }
                     }
                 }
@@ -780,30 +788,6 @@ impl Check<'_> {
             }
         }
         Some(true)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn matching_projection(&mut self, field: V, original: V) -> R<Option<V>> {
-        let Val::Proj(name, index, _) = self.node(field) else {
-            return Ok(None);
-        };
-        let mut v = original;
-        while self.steps < self.budget {
-            if self.delta_height(v).is_none() || self.numeric(v) {
-                return Ok(None);
-            }
-            self.tick_step()?;
-            let next = self.delta(v)?;
-            if next == v {
-                return Ok(None);
-            }
-            v = next;
-            if let Val::Proj(n, i, _) = self.node(v) {
-                return Ok((n == name && i == index).then_some(v));
-            }
-        }
-        Err(V2Error::BudgetExhausted)
     }
 
     /// Run `self.whnf(v)` from inside `compare`/`eq_iter_compare`, strictly propagating
@@ -866,51 +850,11 @@ impl Check<'_> {
         da: u32,
         hb: &mut Option<u32>,
         db: u32,
-        observed: &mut bool,
+        #[cfg_attr(not(feature = "accel-vm"), allow(unused_variables))] observed: &mut bool,
     ) -> Option<u8> {
-        if !*observed
-            && self.steps >= 3072
-            && !self.in_speculate
-            && self.has_compute_budget()
-            && self.top(*a) == 0
-            && self.top(*b) == 0
-        {
-            *observed = true;
-            let rx = self.compute(*a);
-            if let Some(x) = self.try_opt(rx)? {
-                if self.is_scalar(x) {
-                    let ry = self.compute(*b);
-                    if let Some(y) = self.try_opt(ry)? {
-                        if self.is_scalar(y) {
-                            self.eq_impure = true;
-                            *a = x;
-                            *b = y;
-                            return Some(1);
-                        }
-                    }
-                }
-            }
-        }
-
-        if na && self.prim.nat_pred != 0 && matches!(self.node(*b), Val::App(_, _, 1)) {
-            let rs = self.step_nat_sub_against_pred(*a, *b);
-            if let Some(stepped) = self.try_opt(rs)? {
-                if !self.tick_step_ok() {
-                    return None;
-                }
-                *a = stepped;
-                return Some(1);
-            }
-        }
-        if nb && self.prim.nat_pred != 0 && matches!(self.node(*a), Val::App(_, _, 1)) {
-            let rs = self.step_nat_sub_against_pred(*b, *a);
-            if let Some(stepped) = self.try_opt(rs)? {
-                if !self.tick_step_ok() {
-                    return None;
-                }
-                *b = stepped;
-                return Some(1);
-            }
+        #[cfg(feature = "accel-vm")]
+        if self.compare_numeric_pre_accel_opt(a, b, na, nb, observed)? {
+            return Some(1);
         }
 
         if na && !nb && hb.is_some() {
@@ -936,39 +880,18 @@ impl Check<'_> {
             return Some(1);
         }
 
-        if na && self.is_nat_pow_app(*a) {
-            let rd = self.disprove_nat_pow_eq(*a, *b);
-            if self.try_opt(rd)? {
-                return Some(2);
-            }
-        }
-        if nb && self.is_nat_pow_app(*b) {
-            let rd = self.disprove_nat_pow_eq(*b, *a);
-            if self.try_opt(rd)? {
-                return Some(2);
-            }
+        #[cfg(feature = "accel-vm")]
+        if self.compare_numeric_disprove_pow_opt(*a, *b, na, nb)? {
+            return Some(2);
         }
 
         let closed = self.top(*a) == 0 && self.top(*b) == 0;
         let try_nat_a = na
             && ((closed && self.allow_reduce_nat(*a, *b))
                 || matches!(self.node(self.head(*a)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub) || (self.p.v320 && k != 0 && (k == self.prim.byte_array_size || k == self.prim.byte_array_get_as_nat))));
-        if try_nat_a && nb && self.is_nat_pow_app(*a) && !self.is_nat_pow_app(*b) {
-            let try_nat_b_early = (closed && self.allow_reduce_nat(*b, *a))
-                || matches!(self.node(self.head(*b)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub) || (self.p.v320 && k != 0 && (k == self.prim.byte_array_size || k == self.prim.byte_array_get_as_nat)));
-            if try_nat_b_early {
-                let rn = self.reduce_nat(*b);
-                match self.try_opt(rn)? {
-                    NatStep::Reduced(v) if v != *b => {
-                        *b = v;
-                        return Some(1);
-                    }
-                    NatStep::DeferDelta => {
-                        *hb = None;
-                    }
-                    NatStep::Reduced(_) | NatStep::Fallback => {}
-                }
-            }
+        #[cfg(feature = "accel-vm")]
+        if try_nat_a && self.compare_numeric_pow_early_b_opt(*a, b, nb, hb, closed)? {
+            return Some(1);
         }
         if try_nat_a {
             let rn = self.reduce_nat(*a);
@@ -1249,9 +1172,14 @@ impl Check<'_> {
                         let a0 = self.h.args[sa as usize];
                         let b0 = self.h.args[sb as usize];
                         let (na, nb, peeled) = self.peel_unary_type_ctor_chain(f, a0, b0);
+                        let prev_steps = self.steps;
                         self.steps = self.steps.saturating_add(1 + (peeled >> 8));
                         if self.steps >= self.budget {
                             return self.fail_opt(V2Error::BudgetExhausted);
+                        }
+                        if (prev_steps >> 14) != (self.steps >> 14) {
+                            let hc = self.check_heap_capacity_slow();
+                            self.try_opt(hc)?;
                         }
                         a = na;
                         b = nb;
@@ -1421,6 +1349,7 @@ impl Check<'_> {
                 }
             }
 
+            #[cfg(feature = "accel-vm")]
             if self.in_speculate {
                 if matches!(self.node(a), Val::Proj(..)) {
                     let rm = self.matching_projection(a, b);
@@ -1454,6 +1383,7 @@ impl Check<'_> {
 
             let (mut ha, da) = self.delta_height_decl(a);
             let (mut hb, db) = self.delta_height_decl(b);
+            #[cfg(feature = "accel-vm")]
             if ha.is_some() && self.is_struct_ctor_head(b) {
                 let re = self.literal_eta(b, a);
                 if self.try_opt(re)? {
@@ -1461,6 +1391,7 @@ impl Check<'_> {
                     return Some(true);
                 }
             }
+            #[cfg(feature = "accel-vm")]
             if hb.is_some() && self.is_struct_ctor_head(a) {
                 let re = self.literal_eta(a, b);
                 if self.try_opt(re)? {
@@ -1626,50 +1557,6 @@ impl Check<'_> {
         self.eq(a, b)
     }
 
-    #[cold]
-    #[inline(never)]
-    fn literal_eta(&mut self, v: V, x: V) -> R<bool> {
-        let Val::Const(n, _) = self.node(self.head(v)) else {
-            return Ok(false);
-        };
-        let Some(c) = self.p.ctor(n) else {
-            return Ok(false);
-        };
-        let owner = c.induct;
-        let Some(num_ctor_args) = (c.params as usize).checked_add(c.fields as usize) else {
-            return Ok(false);
-        };
-        if c.fields == 0 || self.structure(owner).is_none() || self.slice(v).len() != num_ctor_args
-        {
-            return Ok(false);
-        }
-        let ctor_prop_mask = if (self.p.name_flag(n) & NAME_FLAG_HAS_PROP_DOM) != 0 {
-            self.p.prop_dom(n)
-        } else {
-            0
-        };
-        for i in 0..c.fields {
-            let arg_idx = c.params as usize + i as usize;
-            if arg_idx < 64 && (ctor_prop_mask & (1u64 << arg_idx)) != 0 {
-                continue;
-            }
-            let field = self.slice(v)[arg_idx];
-            let r = if matches!(self.node(field), Val::Proj(..)) {
-                field
-            } else if self.slice(field).last() == Some(&x) {
-                self.delta(field)?
-            } else {
-                return Ok(false);
-            };
-            if !matches!(self.node(r), Val::Proj(k, j, t) if k == owner && j == i && t == x) {
-                return Ok(false);
-            }
-        }
-        let t = self.known_type(v)?;
-        let s = self.known_type(x)?;
-        self.same_syntax(t, s)
-    }
-
     /// Partial recursor eta-expansion + iota-reduction (`lean4#15374` / `3.2.0`):
     /// if `s` is a partial application of a K-like or `has_eta` structure recursor that
     /// can reduce on a neutral major, returns `Some(fun x_0 ... x_{k-1} => red)`.
@@ -1716,7 +1603,7 @@ impl Check<'_> {
             let Val::Pi(dom, body) = self.node(s_type) else {
                 return Ok(None);
             };
-            let x = self.local(dom);
+            let x = self.try_local(dom)?;
             fvars.push(x);
             let next_ty = self.inst(body, x)?;
             s_type = self.whnf(next_ty)?;
@@ -1908,7 +1795,7 @@ impl Check<'_> {
                 let Val::Pi(dom, body) = self.node(t) else {
                     return Ok(false);
                 };
-                let fv = self.local(dom);
+                let fv = self.try_local(dom)?;
                 fvars.push(fv);
                 let next = self.inst(body, fv)?;
                 t = self.whnf(next)?;
@@ -2040,10 +1927,7 @@ impl Check<'_> {
         if stack.len() as u32 + self.depth >= MAX_SEMANTIC_DEPTH {
             return Err(self.semantic_depth_exceeded());
         }
-        self.steps += 1;
-        if self.steps >= self.budget {
-            return Err(V2Error::BudgetExhausted);
-        }
+        self.tick_step()?;
         if cur_a == cur_b {
             return Ok(EqDrive::Deliver(true));
         }
@@ -2085,7 +1969,7 @@ impl Check<'_> {
             if let Val::Const(k, _) = self.node(self.head(t)) {
                 if self.structure(k).is_some()
                     && self.known_type(cur_b)? == t
-                    && self.separated(cur_a, cur_b)
+                    && self.separated(cur_a, cur_b)?
                 {
                     return Ok(EqDrive::Deliver(false));
                 }
@@ -2217,9 +2101,13 @@ impl Check<'_> {
                         let a0 = self.h.args[sa as usize];
                         let b0 = self.h.args[sb as usize];
                         let (na, nb, peeled) = self.peel_unary_type_ctor_chain(f, a0, b0);
+                        let prev_steps = self.steps;
                         self.steps = self.steps.saturating_add(1 + (peeled >> 8));
                         if self.steps >= self.budget {
                             return Err(V2Error::BudgetExhausted);
+                        }
+                        if (prev_steps >> 14) != (self.steps >> 14) {
+                            self.check_heap_capacity_slow()?;
                         }
                         a = na;
                         b = nb;
@@ -2470,46 +2358,11 @@ impl Check<'_> {
                 path_buf[path_len] = (a, b);
                 path_len += 1;
             }
-            if !observed
-                && !self.in_speculate
-                && (self.budget == u64::MAX || self.has_compute_budget())
-            {
-                let candidate = |c: &Self, term: V, other: V| match c.node(term) {
-                    Val::App(..) | Val::Let(..) | Val::Proj(..) => {
-                        c.top(term) == 0
-                            || (c.numeric(term) && matches!(c.node(other), Val::Small(_)))
-                    }
-                    Val::Const(k, 0) => {
-                        !c.is_scalar(term) && (c.p.name_flag(k) & NAME_FLAG_DEF) != 0
-                    }
-                    Val::Const(..)
-                    | Val::Sort(_)
-                    | Val::Local(..)
-                    | Val::Pi(..)
-                    | Val::Lam(..)
-                    | Val::Small(_)
-                    | Val::Big(_)
-                    | Val::Str(_)
-                    | Val::Bytes(_) => false,
-                };
-                if self.is_scalar(a) && candidate(self, b, a) {
-                    observed = true;
-                    if let Some(v) = self.compute(b)? {
-                        if v != b {
-                            b = v;
-                            stage = SpecStage::Start;
-                            continue;
-                        }
-                    }
-                } else if self.is_scalar(b) && candidate(self, a, b) {
-                    observed = true;
-                    if let Some(v) = self.compute(a)? {
-                        if v != a {
-                            a = v;
-                            stage = SpecStage::Start;
-                            continue;
-                        }
-                    }
+            if !observed && !self.in_speculate && (self.is_scalar(a) || self.is_scalar(b)) {
+                let opt = self.compare_scalar_compute_opt(&mut a, &mut b, &mut observed);
+                if self.ok_opt(opt)? {
+                    stage = SpecStage::Start;
+                    continue;
                 }
             }
             if !proof_tested && !self.not_proof_val(a) && !self.not_proof_val(b) {
@@ -2531,6 +2384,7 @@ impl Check<'_> {
                     continue;
                 }
             }
+            #[cfg(feature = "accel-vm")]
             if (self.delta_height(a).is_some()
                 && self.is_struct_ctor_head(b)
                 && self.literal_eta(b, a)?)
@@ -2540,6 +2394,7 @@ impl Check<'_> {
             {
                 return Ok(EqDrive::Deliver(true));
             }
+            #[cfg(feature = "accel-vm")]
             if self.in_speculate {
                 if let Some(v) = self.matching_projection(a, b)? {
                     b = v;
@@ -2584,40 +2439,10 @@ impl Check<'_> {
             let (mut ha, mut hb) = (self.delta_height(a), self.delta_height(b));
             let na = self.numeric(a);
             let nb = self.numeric(b);
-            if (na || nb)
-                && !observed
-                && self.steps >= 3072
-                && !self.in_speculate
-                && self.has_compute_budget()
-                && self.top(a) == 0
-                && self.top(b) == 0
-            {
-                observed = true;
-                if let Some(x) = self.compute(a)? {
-                    if self.is_scalar(x) {
-                        if let Some(y) = self.compute(b)? {
-                            if self.is_scalar(y) {
-                                a = x;
-                                b = y;
-                                stage = SpecStage::Start;
-                                continue;
-                            }
-                        }
-                    }
-                }
-            }
-            if na && self.prim.nat_pred != 0 && matches!(self.node(b), Val::App(_, _, 1)) {
-                if let Some(stepped) = self.step_nat_sub_against_pred(a, b)? {
-                    self.tick_step()?;
-                    a = stepped;
-                    stage = SpecStage::Start;
-                    continue;
-                }
-            }
-            if nb && self.prim.nat_pred != 0 && matches!(self.node(a), Val::App(_, _, 1)) {
-                if let Some(stepped) = self.step_nat_sub_against_pred(b, a)? {
-                    self.tick_step()?;
-                    b = stepped;
+            #[cfg(feature = "accel-vm")]
+            if na || nb {
+                let opt = self.compare_numeric_pre_accel_opt(&mut a, &mut b, na, nb, &mut observed);
+                if self.ok_opt(opt)? {
                     stage = SpecStage::Start;
                     continue;
                 }
@@ -2634,30 +2459,23 @@ impl Check<'_> {
                 stage = SpecStage::Start;
                 continue;
             }
-            if (na && self.is_nat_pow_app(a) && self.disprove_nat_pow_eq(a, b)?)
-                || (nb && self.is_nat_pow_app(b) && self.disprove_nat_pow_eq(b, a)?)
+            #[cfg(feature = "accel-vm")]
             {
-                return Ok(EqDrive::Deliver(false));
+                let opt = self.compare_numeric_disprove_pow_opt(a, b, na, nb);
+                if self.ok_opt(opt)? {
+                    return Ok(EqDrive::Deliver(false));
+                }
             }
             let closed = (na || nb) && self.top(a) == 0 && self.top(b) == 0;
             let try_nat_a = na
                 && ((closed && self.allow_reduce_nat(a, b))
                     || matches!(self.node(self.head(a)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub) || (self.p.v320 && k != 0 && (k == self.prim.byte_array_size || k == self.prim.byte_array_get_as_nat))));
-            if try_nat_a && nb && self.is_nat_pow_app(a) && !self.is_nat_pow_app(b) {
-                let try_nat_b_early = (closed && self.allow_reduce_nat(b, a))
-                    || matches!(self.node(self.head(b)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub) || (self.p.v320 && k != 0 && (k == self.prim.byte_array_size || k == self.prim.byte_array_get_as_nat)));
-                if try_nat_b_early {
-                    match self.reduce_nat(b)? {
-                        NatStep::Reduced(v) if v != b => {
-                            b = v;
-                            stage = SpecStage::Start;
-                            continue;
-                        }
-                        NatStep::DeferDelta => {
-                            hb = None;
-                        }
-                        NatStep::Reduced(_) | NatStep::Fallback => {}
-                    }
+            #[cfg(feature = "accel-vm")]
+            if try_nat_a {
+                let opt = self.compare_numeric_pow_early_b_opt(a, &mut b, nb, &mut hb, closed);
+                if self.ok_opt(opt)? {
+                    stage = SpecStage::Start;
+                    continue;
                 }
             }
             if try_nat_a {
@@ -3202,7 +3020,7 @@ impl Check<'_> {
                 let Val::Pi(dom, body) = self.node(cur_t) else {
                     return Ok(None);
                 };
-                let fv = self.local(dom);
+                let fv = self.try_local(dom)?;
                 fvars.push(fv);
                 let next = self.inst(body, fv)?;
                 cur_t = self.whnf(next)?;

@@ -44,6 +44,7 @@ pub(crate) struct CliArgs {
     pub(crate) session_budget_mib: Option<usize>,
     pub(crate) stats: bool,
     pub(crate) json: bool,
+    pub(crate) version: bool,
     pub(crate) help: bool,
 }
 
@@ -80,7 +81,7 @@ pub(crate) fn print_usage() {
          \n\
          Options:\n\
          \x20 -j, --threads <N>        Worker threads (0 = all cores; default 1 for NDJSON, 0 for --olean/--kproof)\n\
-         \x20 --parse-threads <N>      NDJSON parser threads (0 = match -j; 1 = zero-copy serial parse while checking runs with -j workers)\n\
+         \x20 --parse-threads <N>      NDJSON parser threads (default: min(-j, 4); 0 = match -j; 1 = zero-copy serial parse while checking runs with -j workers)\n\
          \x20 --project-dir <Dir>      Lake project root directory for `lake` / `--lake` mode (default: current directory)\n\
          \x20 --fresh                  lean4checker-compatible flag (independent full-closure checking; always enabled)\n\
          \x20 --lean-path <Dir>        Search path for .olean lookup (repeatable, ':'/';'-separated; fallback: LEAN_PATH, LEAN_INIT_LIB)\n\
@@ -109,8 +110,13 @@ pub(crate) fn print_usage() {
          \x20 --kernel-v2              Compatibility no-op (unified value-domain kernel is the sole engine)\n\
          \x20 --stats                  Print verification statistics to stderr\n\
          \x20 --json                   Print benchmark + Receipt v1 JSON summary to stdout\n\
+         \x20 -V, --version            Show version information\n\
          \x20 -h, --help               Show this help message"
     );
+}
+
+pub(crate) fn print_version() {
+    println!("sieve {}", env!("CARGO_PKG_VERSION"));
 }
 
 fn parse_threads_value(val: &str) -> Result<usize, String> {
@@ -252,6 +258,7 @@ pub(crate) fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<C
         };
         match (flag, inline) {
             ("--", None) => positional_only = true,
+            ("-V" | "--version", None) => cli.version = true,
             ("-h" | "--help", None) => cli.help = true,
             ("--lake", None) => cli.lake_mode = true,
             ("--fresh", None) => cli.fresh = true,
@@ -509,7 +516,11 @@ fn validate_cli_args(cli: &CliArgs) -> Result<(), String> {
         if cli.input_file.is_some() {
             return Err("cannot combine --snapshot-out with a positional NDJSON file".to_string());
         }
-        if !cli.help && !cli.lake_mode && cli.olean_modules.is_empty() && cli.snapshot_in.is_none()
+        if !cli.help
+            && !cli.version
+            && !cli.lake_mode
+            && cli.olean_modules.is_empty()
+            && cli.snapshot_in.is_none()
         {
             return Err("--snapshot-out requires --olean, `lake`, or --snapshot-in".to_string());
         }
@@ -576,7 +587,12 @@ fn validate_cli_args(cli: &CliArgs) -> Result<(), String> {
     if cli.lazy_proofs && cli.input_file.is_some() {
         return Err("cannot combine --lazy-proofs with a positional NDJSON file".to_string());
     }
-    if !cli.help && cli.lazy_proofs && !cli.lake_mode && cli.olean_modules.is_empty() {
+    if !cli.help
+        && !cli.version
+        && cli.lazy_proofs
+        && !cli.lake_mode
+        && cli.olean_modules.is_empty()
+    {
         return Err("--lazy-proofs requires at least one --olean module".to_string());
     }
     if cli.olean_cache.is_some() {
@@ -650,7 +666,8 @@ pub(crate) fn effective_parse_thread_count(
     check_threads: usize,
 ) -> usize {
     match requested {
-        None | Some(0) => check_threads.clamp(1, MAX_CLI_THREADS),
+        None => check_threads.min(4).clamp(1, MAX_CLI_THREADS),
+        Some(0) => check_threads.clamp(1, MAX_CLI_THREADS),
         Some(n) => n.clamp(1, MAX_CLI_THREADS),
     }
 }
