@@ -796,7 +796,7 @@ impl<S: NdjsonSink> NdjsonParser<S> {
     pub(super) fn missing_meta_header_err(&self, line_no: usize) -> KernelError {
         KernelError::new(
             "PARSE_ERROR",
-            format!("line {line_no}: the first line must be the 'meta' header"),
+            format!("line {line_no}: the first record must be the 'meta' header"),
         )
     }
 
@@ -1444,6 +1444,8 @@ impl<S: NdjsonSink> NdjsonParser<S> {
                     ));
                 }
             }
+        } else if self.require_meta_first {
+            return Err(cursor.err("missing required field 'meta.format.version'"));
         }
         Ok(())
     }

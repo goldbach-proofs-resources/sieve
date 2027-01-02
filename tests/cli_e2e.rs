@@ -3231,7 +3231,7 @@ fn pr551_ndjson_audit_receipt_parity_unsafe_sorry_and_post_error_decls() {
     //      `MyUnsafeDef` in `sorry_declarations`.
     //    - `--check-axioms-of MyUnsafeDef` MUST NOT return UNKNOWN_DECL and MUST report `sorryAx`.
     let unsafe_sorry_ndjson = concat!(
-        "{\"meta\":{\"formatVersion\":\"3.1.2\"}}\n",
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
         "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"sorryAx\"}}\n",
         "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"MyUnsafeDef\"}}\n",
         "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"UsesSorry\"}}\n",
@@ -3285,7 +3285,7 @@ fn pr551_ndjson_audit_receipt_parity_unsafe_sorry_and_post_error_decls() {
 
     // `--check-axioms-of MyUnsafeDef` under `--allow-unsafe` must find the skipped unsafe def.
     let unsafe_only_ndjson = concat!(
-        "{\"meta\":{\"formatVersion\":\"3.1.2\"}}\n",
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
         "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"sorryAx\"}}\n",
         "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"MyUnsafeDef\"}}\n",
         "{\"ie\":0,\"sort\":0}\n",
@@ -3325,7 +3325,7 @@ fn pr551_ndjson_audit_receipt_parity_unsafe_sorry_and_post_error_decls() {
     // 2. Post-decline declarations under `--strict-arena` must remain visible in NDJSON
     //    `--json` / `--receipt-out` (`axioms` and `targets`), matching `GlobalArena`.
     let post_decline_ndjson = concat!(
-        "{\"meta\":{\"formatVersion\":\"3.1.2\"}}\n",
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
         "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Lean\"}}\n",
         "{\"in\":2,\"str\":{\"pre\":1,\"str\":\"trustCompiler\"}}\n",
         "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"LaterAx\"}}\n",
@@ -4113,6 +4113,59 @@ fn e2e_issue590_strict_arena_requires_leading_meta_header() {
         "duplicate meta must exit 1, stderr={}",
         String::from_utf8_lossy(&dup_out.stderr)
     );
+
+    // 3b. Malformed `meta` headers omitting `format`/`format.version` or using wrong field types
+    //     MUST reject with exit code 1 (`PARSE_ERROR`) under `--strict-arena`.
+    for (label, payload) in [
+        ("meta_empty", "{\"meta\":{}}\n"),
+        ("meta_format_empty", "{\"meta\":{\"format\":{}}}\n"),
+        ("meta_format_null", "{\"meta\":{\"format\":null}}\n"),
+        (
+            "meta_version_non_string",
+            "{\"meta\":{\"format\":{\"version\":310}}}\n",
+        ),
+        (
+            "meta_format_version_typo",
+            "{\"meta\":{\"formatVersion\":\"3.2.0\"}}\n",
+        ),
+    ] {
+        let path = dir.write_file(&format!("{label}.ndjson"), payload.as_bytes());
+        let path_str = path.to_str().unwrap();
+        for args in [
+            vec!["--strict-arena", "-j", "1", path_str],
+            vec!["--strict-arena", "-j", "2", path_str],
+            vec!["--strict-arena", "--parse-threads", "1", path_str],
+        ] {
+            let out = run_bin(&args, &[], None);
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "{label} args={args:?} must exit 1, stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("PARSE_ERROR"),
+                "{label} args={args:?} expected PARSE_ERROR, got {stderr:?}"
+            );
+        }
+        let stdin_out = run_bin(
+            &["--strict-arena", "-j", "1"],
+            &[],
+            Some(payload.as_bytes()),
+        );
+        assert_eq!(
+            stdin_out.status.code(),
+            Some(1),
+            "{label} stdin must exit 1, stderr={}",
+            String::from_utf8_lossy(&stdin_out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&stdin_out.stderr);
+        assert!(
+            stderr.contains("PARSE_ERROR"),
+            "{label} stdin expected PARSE_ERROR, got {stderr:?}"
+        );
+    }
 
     // 4. Empty and whitespace-only files under `--strict-arena` must reject with exit code 1.
     let empty_path = dir.write_file("empty.ndjson", b"");

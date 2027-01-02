@@ -1439,7 +1439,10 @@ fn issue424_parallel_sliding_window_seams_limits_and_earliest_error_parity() {
         }
     }
 
-    // 2. Empty and whitespace-only streams across parallel sliding window.
+    // 2. Empty and whitespace-only streams across parallel sliding window:
+    //    `StrictArena` rejects with `EMPTY_INPUT` (consistent with `parse_ndjson_direct` /
+    //    `DirectNdjsonStream::finish`) while still reporting exact `bytes_read` and `sha256`;
+    //    non-strict `OleanLibrary` returns `Ok(empty)` with `!has_records`.
     for empty in [b"".as_slice(), b"  \t\r\n\n  \n".as_slice()] {
         let mut cur = std::io::Cursor::new(empty);
         let (res, sum) = parse_ndjson_reader_direct_parallel_with_window(
@@ -1454,11 +1457,32 @@ fn issue424_parallel_sliding_window_seams_limits_and_earliest_error_parity() {
             4,
         )
         .unwrap();
-        assert!(res.is_ok());
+        assert_eq!(res.unwrap_err().code, "EMPTY_INPUT");
         assert!(!sum.has_records);
         assert_eq!(sum.bytes_read, empty.len() as u64);
         assert_eq!(
             sum.sha256.as_deref(),
+            Some(crate::receipt::sha256_hex(empty).as_str())
+        );
+
+        let mut cur_lib = std::io::Cursor::new(empty);
+        let (res_lib, sum_lib) = parse_ndjson_reader_direct_parallel_with_window(
+            &mut cur_lib,
+            0,
+            1024,
+            256,
+            64,
+            "<empty-lib>",
+            true,
+            CheckPolicy::OleanLibrary,
+            4,
+        )
+        .unwrap();
+        assert!(res_lib.is_ok());
+        assert!(!sum_lib.has_records);
+        assert_eq!(sum_lib.bytes_read, empty.len() as u64);
+        assert_eq!(
+            sum_lib.sha256.as_deref(),
             Some(crate::receipt::sha256_hex(empty).as_str())
         );
     }
@@ -2215,42 +2239,42 @@ fn issue590_strict_arena_rejects_missing_late_duplicate_meta_and_empty() {
         (
             "issue590_repro_il",
             "{\"il\":1,\"succ\":0}\n",
-            "line 1: the first line must be the 'meta' header",
+            "line 1: the first record must be the 'meta' header",
         ),
         (
             "issue590_repro_no_trailing_nl",
             "{\"il\":1,\"succ\":0}",
-            "line 1: the first line must be the 'meta' header",
+            "line 1: the first record must be the 'meta' header",
         ),
         (
             "fast_name_str_first_no_meta",
             "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Alpha\"}}\n{\"in\":2,\"str\":{\"pre\":1,\"str\":\"PaddingForSwarWindow64Bytes\"}}\n",
-            "line 1: the first line must be the 'meta' header",
+            "line 1: the first record must be the 'meta' header",
         ),
         (
             "fast_bvar_first_no_meta",
             "{\"bvar\":0,\"ie\":0}\n",
-            "line 1: the first line must be the 'meta' header",
+            "line 1: the first record must be the 'meta' header",
         ),
         (
             "fast_sort_first_no_meta",
             "{\"ie\":0,\"sort\":0}\n",
-            "line 1: the first line must be the 'meta' header",
+            "line 1: the first record must be the 'meta' header",
         ),
         (
             "fast_const_first_no_meta",
             "{\"const\":{\"name\":0,\"us\":[]},\"ie\":0}\n",
-            "line 1: the first line must be the 'meta' header",
+            "line 1: the first record must be the 'meta' header",
         ),
         (
             "leading_blank_then_non_meta",
             "\n{\"il\":1,\"succ\":0}\n",
-            "line 2: the first line must be the 'meta' header",
+            "line 2: the first record must be the 'meta' header",
         ),
         (
             "late_meta_on_line_2",
             "{\"il\":1,\"succ\":0}\n{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
-            "line 1: the first line must be the 'meta' header",
+            "line 1: the first record must be the 'meta' header",
         ),
         (
             "duplicate_meta_on_line_2",
@@ -2265,7 +2289,32 @@ fn issue590_strict_arena_rejects_missing_late_duplicate_meta_and_empty() {
         (
             "id_key_before_meta_on_line_1",
             "{\"il\":1,\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
-            "line 1: the first line must be the 'meta' header",
+            "line 1: the first record must be the 'meta' header",
+        ),
+        (
+            "meta_empty_object",
+            "{\"meta\":{}}\n",
+            "missing required field 'meta.format.version'",
+        ),
+        (
+            "meta_empty_format_object",
+            "{\"meta\":{\"format\":{}}}\n",
+            "missing required field 'meta.format.version'",
+        ),
+        (
+            "meta_format_null",
+            "{\"meta\":{\"format\":null}}\n",
+            "expected '{'",
+        ),
+        (
+            "meta_format_version_non_string",
+            "{\"meta\":{\"format\":{\"version\":310}}}\n",
+            "expected '\"'",
+        ),
+        (
+            "meta_legacy_format_version_key",
+            "{\"meta\":{\"formatVersion\":\"3.2.0\"}}\n",
+            "missing required field 'meta.format.version'",
         ),
     ] {
         let bytes = doc.as_bytes();
@@ -2359,8 +2408,33 @@ fn issue590_strict_arena_rejects_missing_late_duplicate_meta_and_empty() {
         }
     }
 
-    // 2. Empty and whitespace-only inputs reject with `EMPTY_INPUT` under `StrictArena`.
+    // 1b. Non-strict `OleanLibrary` remains lenient for legacy `meta` objects omitting
+    //     `format.version`, while still rejecting malformed types (`"format": null`, non-string version).
+    for lenient in [
+        b"{\"meta\":{}}\n".as_slice(),
+        b"{\"meta\":{\"format\":{}}}\n".as_slice(),
+        b"{\"meta\":{\"formatVersion\":\"3.2.0\"}}\n".as_slice(),
+    ] {
+        parse_ndjson_direct(lenient, CheckPolicy::OleanLibrary)
+            .expect("OleanLibrary permits lenient meta without format.version");
+        parse_ndjson(lenient).expect("legacy parse_ndjson permits lenient meta");
+    }
+    for bad_type in [
+        b"{\"meta\":{\"format\":null}}\n".as_slice(),
+        b"{\"meta\":{\"format\":{\"version\":310}}}\n".as_slice(),
+    ] {
+        assert_eq!(
+            parse_ndjson_direct(bad_type, CheckPolicy::OleanLibrary)
+                .unwrap_err()
+                .code,
+            "PARSE_ERROR"
+        );
+    }
+
+    // 2. Empty and whitespace-only inputs reject with `EMPTY_INPUT` under `StrictArena`
+    //    consistently across slice, push-stream, serial reader, and parallel reader entry points.
     for empty in [b"".as_slice(), b"  \t\r\n\n".as_slice()] {
+        let expected_sha = crate::receipt::sha256_hex(empty);
         let e1 = parse_ndjson_direct(empty, CheckPolicy::StrictArena).unwrap_err();
         assert_eq!(e1.code, "EMPTY_INPUT");
         let e2 = parse_ndjson_with_policy(empty, CheckPolicy::StrictArena).unwrap_err();
@@ -2372,6 +2446,62 @@ fn issue590_strict_arena_rejects_missing_late_duplicate_meta_and_empty() {
         let mut s = DirectNdjsonStream::new(CheckPolicy::StrictArena, 1024);
         s.push(empty).unwrap();
         assert_eq!(s.finish().unwrap_err().code, "EMPTY_INPUT");
+
+        for compute_sha in [false, true] {
+            let mut cur = std::io::Cursor::new(empty);
+            let (r_res, r_sum) = parse_ndjson_reader_direct_with_summary(
+                &mut cur,
+                empty.len(),
+                1024,
+                "<empty-serial>",
+                compute_sha,
+                CheckPolicy::StrictArena,
+            )
+            .unwrap();
+            assert_eq!(r_res.unwrap_err().code, "EMPTY_INPUT");
+            assert!(!r_sum.has_records);
+            assert_eq!(r_sum.bytes_read, empty.len() as u64);
+            if compute_sha {
+                assert_eq!(r_sum.sha256.as_deref(), Some(expected_sha.as_str()));
+            } else {
+                assert!(r_sum.sha256.is_none());
+            }
+        }
+
+        // Non-strict `OleanLibrary` serial reader still returns `Ok(empty)` with `!has_records`.
+        let mut cur_lib = std::io::Cursor::new(empty);
+        let (lib_res, lib_sum) = parse_ndjson_reader_direct_with_summary(
+            &mut cur_lib,
+            empty.len(),
+            1024,
+            "<empty-serial-lib>",
+            false,
+            CheckPolicy::OleanLibrary,
+        )
+        .unwrap();
+        assert!(lib_res.is_ok());
+        assert!(!lib_sum.has_records);
+
+        #[cfg(feature = "native-io")]
+        for threads in [2usize, 4] {
+            let mut pcur = std::io::Cursor::new(empty);
+            let (p_res, p_sum) = super::parallel::parse_ndjson_reader_direct_parallel_with_window(
+                &mut pcur,
+                empty.len(),
+                1024,
+                DEFAULT_MAX_NDJSON_LINE_BYTES,
+                32,
+                "<empty-par>",
+                true,
+                CheckPolicy::StrictArena,
+                threads,
+            )
+            .unwrap();
+            assert_eq!(p_res.unwrap_err().code, "EMPTY_INPUT");
+            assert!(!p_sum.has_records);
+            assert_eq!(p_sum.bytes_read, empty.len() as u64);
+            assert_eq!(p_sum.sha256.as_deref(), Some(expected_sha.as_str()));
+        }
     }
 
     // 3. Unsupported future format version in line-1 `meta` still Declines (`UNSUPPORTED_FORMAT`).
@@ -2414,7 +2544,7 @@ fn issue590_strict_arena_rejects_missing_late_duplicate_meta_and_empty() {
             assert_eq!(err.code, "PARSE_ERROR");
             assert!(
                 err.detail
-                    .contains("line 1: the first line must be the 'meta' header"),
+                    .contains("line 1: the first record must be the 'meta' header"),
                 "threads={threads}: {err:?}"
             );
         }

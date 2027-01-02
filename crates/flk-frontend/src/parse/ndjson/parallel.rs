@@ -1729,9 +1729,11 @@ pub(super) fn parse_ndjson_reader_direct_parallel_with_window<R: Read + Send>(
         has_records: saw_non_ws,
         sha256,
     };
+    let awaiting_meta = parser.awaiting_meta;
     let (sink, _) = parser.into_sink();
     let result = match parse_err {
         Some(err) => Err(err),
+        None if awaiting_meta => Err(KernelError::new("EMPTY_INPUT", "empty ndjson input")),
         None => Ok(sink.finish()),
     };
     Ok((result, summary))
